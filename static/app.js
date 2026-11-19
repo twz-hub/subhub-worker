@@ -471,9 +471,38 @@ function renderChips(d) {
   });
 }
 
+function formatD1Usage(usage) {
+  const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 });
+  const counter = (value, limit) => {
+    const count = Number(value), budget = Number(limit);
+    if (!Number.isFinite(count) || count < 0 || !Number.isFinite(budget) || budget <= 0) return '暂不可用';
+    return number.format(count) + ' / ' + number.format(budget) + ' 行（' + (count / budget * 100).toFixed(1) + '%）';
+  };
+  const resetAt = Number(usage && usage.resets_at);
+  const reset = Number.isFinite(resetAt) && resetAt > 0
+    ? new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+      .format(new Date(resetAt)) + '（北京时间）'
+    : '暂不可用';
+  return {
+    read: counter(usage && usage.rows_read, usage && usage.read_soft_limit),
+    write: counter(usage && usage.rows_written, usage && usage.write_soft_limit),
+    reset,
+  };
+}
+
+function renderD1Usage(rt) {
+  const usage = rt && rt.cloud && rt.cloud.usage;
+  const view = formatD1Usage(usage);
+  $('#d1UsageRead').textContent = view.read;
+  $('#d1UsageWrite').textContent = view.write;
+  $('#d1UsageReset').textContent = view.reset;
+}
+
 function renderRuntime(rt) {
   if (!rt) return;
   state.runtime = rt;
+  renderD1Usage(rt);
   const cloud = rt.cloud || {};
   const interval = Number(cloud.effective_check_interval_min ?? rt.check_interval_min) || 0;
   const requestedInterval = Number(cloud.requested_check_interval_min ?? rt.check_interval_min) || 0;
