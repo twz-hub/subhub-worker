@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { inspectDeployment, parseJsonc, parseSecretsFile } from '../scripts/deploy-readiness.mjs';
+
+test('JSONC parser handles comments, trailing commas, and comment markers inside strings', () => {
+  const parsed = parseJsonc(`{
+    // line comment
+    "url": "https://example.test/a//b",
+    "note": "/* literal */",
+    "items": [1, 2,],
+  }`);
+  assert.deepEqual(parsed, {
+    url: 'https://example.test/a//b',
+    note: '/* literal */',
+    items: [1, 2],
+  });
+});
+
+test('secrets preflight validates names and independent random values without returning values', () => {
+  const sessionSecret = 'a'.repeat(64);
+  const setupToken = 'b'.repeat(64);
+  const source = `SESSION_SECRET=${sessionSecret}\nSETUP_TOKEN=${setupToken}\n`;
+  const result = parseSecretsFile(source, {});
+  assert.deepEqual(result.issues, []);
+  assert.equal(Object.hasOwn(result, 'values'), false);
+
+  const override = parseSecretsFile(source, { SESSION_SECRET: 'private-process-value' });
+  assert.equal(override.issues.some((issue) => issue.includes('SESSION_SECRET')), true);
+  assert.equal(JSON.stringify(override).includes('private-process-value'), false);
+});
+
+test('deployment inspection identifies placeholder D1 IDs and ignores dotenv values in its report', () => {
+  const root = mkdtempSync(join(tmpdir(), 'subhub-deploy-check-'));
+  const token = 'c'.repeat(64);
+  try {
+    mkdirSync(join(root, 'static'));
+    mkdirSync(join(root, 'migrations'));
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'index.ts'), 'export {};');
+    writeFileSync(join(root, 'src', 'coordinator.ts'), 'export {};');
+    writeFileSync(join(root, '.dev.vars.production'), `SESSION_SECRET=${token}\n`);
+    writeFileSync(join(root, 'wrangler.jsonc'), `{
+      // deployment fixture
+      "name": "subhub",
+      "main": "src/index.ts",
+      "compatibility_date": "2026-11-17",
+      "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+      "assets": {"binding": "ASSETS", "directory": "static", "run_worker_first": ["/api/*", "/sub/*", "/static/*"]},
+      "d1_databases": [{"binding": "DB", "database_name": "subhub", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations"}],
+      "durable_objects": {"bindings": [{"name": "COORDINATOR", "class_name": "SubHubCoordinator"}]},
+      "exports": {"SubHubCoordinator": {"type": "durable-object", "storage": "sqlite"}},
+      "triggers": {"crons": ["0 * * * *"]}
+    }`);
+
+    const result = inspectDeployment(root, {});
+    assert.deepEqual(result.issues, []);
+    assert.equal(result.blockers.length, 1);
+    assert.match(result.blockers[0], /database_id/);
+    assert.equal(JSON.stringify(result).includes(token), false);
+
+    const configPath = join(root, 'wrangler.jsonc');
+    const configText = readFileSync(configPath, 'utf8');
+    writeFileSync(configPath, configText.replace('"binding": "ASSETS"', '"binding": "WRONG_ASSETS"'));
+    const wrongBinding = inspectDeployment(root, {});
+    assert.equal(wrongBinding.issues.some((issue) => issue.includes('binding 必须是 ASSETS')), true);
+  } finally {
+    assert.equal(dirname(root), tmpdir());
+    assert.match(basename(root), /^subhub-deploy-check-/);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('production secret initializer creates distinct values once and refuses to overwrite', () => {
+  const root = mkdtempSync(join(tmpdir(), 'subhub-secrets-init-'));
+  const initializer = fileURLToPath(new URL('../scripts/init-production-secrets.mjs', import.meta.url));
+  try {
+    writeFileSync(join(root, '.gitignore'), '.dev.vars.*\n');
+    const first = spawnSync(process.execPath, [initializer], { cwd: root, encoding: 'utf8' });
+    assert.equal(first.status, 0, first.stderr);
+
+    const filePath = join(root, '.dev.vars.production');
+    const createdContents = readFileSync(filePath, 'utf8');
+    assert.deepEqual(parseSecretsFile(createdContents, {}).issues, []);
+    const entries = Object.fromEntries(createdContents.trim().split(/\r?\n/).map((line) => line.split('=')));
+    const fingerprint = (value) => createHash('sha256').update(value).digest('hex');
+    assert.notEqual(fingerprint(entries.SESSION_SECRET), fingerprint(entries.SETUP_TOKEN));
+    assert.equal(first.stdout.includes(entries.SESSION_SECRET), false);
+    assert.equal(first.stdout.includes(entries.SETUP_TOKEN), false);
+
+    const second = spawnSync(process.execPath, [initializer], { cwd: root, encoding: 'utf8' });
+    assert.notEqual(second.status, 0);
+    assert.equal(fingerprint(readFileSync(filePath, 'utf8')), fingerprint(createdContents));
+    assert.equal(`${second.stdout}\n${second.stderr}`.includes(entries.SESSION_SECRET), false);
+    assert.equal(`${second.stdout}\n${second.stderr}`.includes(entries.SETUP_TOKEN), false);
+  } finally {
+    assert.equal(dirname(root), tmpdir());
+    assert.match(basename(root), /^subhub-secrets-init-/);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

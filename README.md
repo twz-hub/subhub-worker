@@ -1,0 +1,248 @@
+# SubHub Worker
+
+WZ PROXY 订阅管家的 Cloudflare 版本。前端、登录、节点解析、订阅同步、测活、备份和导出全部运行在 Cloudflare。浏览器关闭、电脑关机后，已配置的云端任务仍可继续；不需要服务器、容器或本地常驻程序。原 Python/Go 项目独立保留。
+
+本版本按 **Cloudflare Workers Free** 设计，不要求开通 Workers Paid。免费额度有上限：节点多时会降低后台频率、分批或跨日继续，并在达到应用预算时暂停耗费额度的操作。不能保证任意节点量、任意访问量都在免费额度内。当前应用仍保留 **5,000 个节点**的库存保护上限，这不是 Cloudflare 的通用节点限制。
+
+## 云端结构
+
+```text
+访问者 / 订阅客户端
+  ├─ 静态前端 → Cloudflare Workers Static Assets
+  └─ API / 订阅下载 → 轻量 Worker → 一个 SQLite Durable Object
+                                     ├─ 登录、解析、恢复、导出
+                                     ├─ 持久化 Alarm 后台调度
+                                     └─ D1：业务数据、任务进度、备份
+```
+
+- **Worker** 仅处理路由和转发。普通 Free Worker 的 10 ms CPU 限额不承担整库解析或密码哈希。
+- **SQLite Durable Object** 承担业务计算。官方默认单次 CPU 限额为 30 秒，包含 HTTP 和 Alarm 调用；不通过提高 `limits.cpu_ms` 申请付费计算。配置中的类为 `SubHubCoordinator`、绑定为 `COORDINATOR`，对象名称固定，不按访问者或订阅密钥创建新对象。
+- **D1** 保存节点、订阅源、订阅密钥、设置、用户、备份和测活任务。Durable Object 存储调度进度与用量状态，进程重启后从持久状态继续。
+- **Alarm** 自动唤醒并完成一个后台步骤，再安排下次运行。每小时 Cron 仅作为唤醒检查，不执行重计算；浏览器不负责推进后台任务。
+- 静态文件由 Cloudflare 直接提供，`static/_headers` 保留安全响应头。API 和带密钥的订阅下载不使用公开 CDN 缓存。
+
+不要把 DO 配置改成旧的 KV 存储后端；Free 仅支持 SQLite 后端。不要删除或随意改名已部署的 DO 类、Worker 或对象名称，以免丢失原有调度与用量状态。
+
+## Free 用量控制
+
+### 自动测活
+
+云端 TCP 测活每批最多 3 个节点，任务与已完成进度保存在 D1。调度会结合实际节点数调整间隔：
+
+```text
+有效间隔（分钟）=
+  max(用户设置的间隔, 10, ceil((16 × 节点数 + 64) × 1440 / 20000))
+```
+
+用户把自动测活间隔设为 `0` 时关闭自动排队。上式是本应用的保守估计，不是 Cloudflare 的计费公式。节点多时有效间隔可能超过一天；正在运行的大任务也可能跨日完成。
+
+- 每日测活估算预算为 **20,000 次 D1 行写入**，手动和自动测活共用。排队和分批推进都消耗预算；不足时保留任务，等下一个 UTC 日继续。
+- 订阅自动同步和 Clash 自动同步的实际间隔至少为 60 分钟，多个到期任务轮流处理。
+- 后台一次只处理一种任务，网络失败按 1–60 分钟退避；遇到用量限制则等额度重置，避免持续重试。
+- D1 测活索引覆盖 `(job_id, done, node_id)`，避免后期批次重复扫描已完成的整个任务。
+- 状态和节点列表的内部缓存最长可达 5 分钟；手动数据变更会使相关缓存失效，后台测活结果可能延后显示，任务进度单独读取。会话校验和订阅密钥校验仍在每次访问时执行。
+
+### 应用预算与平台额度
+
+应用根据 D1 返回的 `meta.rows_read` / `meta.rows_written` 记录其观察到的用量，使用每日 **4,000,000 行读 / 45,000 行写**的应用软预算，为登录、维护和其他操作预留余量。测活的 20,000 次估算写入另作任务调度依据，二者不是同一个计数器。
+
+软预算并不等于 Cloudflare 账号的剩余额度：其他 Worker、控制台、Wrangler、迁移或统计尚未落盘前的中断都可能产生本应用没有观察到的用量。一次操作也可能跨过预算阈值。以 Cloudflare 控制台的实际用量为准；达到平台硬限额后，相关服务会报错，应用只能等待重置或清理存储。
+
+截至 2026-11-19，官方 Free 限额包括：
+
+| 资源 | Free 限额 |
+| --- | --- |
+| 普通 Worker 动态请求 | 100,000 次 / 日 |
+| Durable Object 请求 | 100,000 次 / 日，HTTP、RPC 与 Alarm 均计入 |
+| Durable Object 活跃时长 | 13,000 GB-s / 日，包含等待网络的活跃时间 |
+| D1 行读 / 行写 | 5,000,000 / 100,000 行 / 日 |
+| D1 存储 | 单库 500 MB，账号合计 5 GB |
+| SQLite DO 行读 / 行写 | 5,000,000 / 100,000 行 / 日 |
+| SQLite DO 总存储 | 5 GB |
+| 内存 | 128 MB，DO 不会提高内存上限 |
+
+日额度在 **00:00 UTC（北京时间 08:00）**重置。D1 的索引写入、删除也可能增加行写量；自动备份占 D1 容量。免费额度还可能由账号内其他项目共享。不要为了本项目启用付费套餐或付费资源。
+
+## 功能与兼容性
+
+- 管理面板必须登录。首次部署使用初始化令牌创建管理员；登录密码以 100,000 轮 PBKDF2-HMAC-SHA-256 保存，最少 12 个字符；无需在浏览器中降低哈希强度。
+- 支持管理员与普通用户；普通用户节点视图不返回节点密码、原始配置和供应商订阅 URL。
+- 远程订阅及普通 API 请求体上限 **8 MiB**。管理员备份恢复、手动备份和自动备份的紧凑 JSON 上限统一为 **32 MiB**；还需满足节点数、单行大小和 128 MB 运行内存等限制。上限不是所有极端内容都一定成功的保证。
+- 订阅同步只要出现解析错误就整次取消，保留旧节点和关联，避免把无法解析的记录当成下架节点删除。
+- 节点指纹升级会在数据写锁下迁移存量，保留配置与订阅关联；等价重复记录的合并摘要存入内部设置。过去已被旧实现丢弃的配置需要重新导入或同步来源。
+- Clash YAML 保留支持的节点参数；sing-box JSON 和分享链接会跳过目标格式不支持的类型，例如 sing-box 不支持 SSR、Snell。
+- TCP 检测只判断 Cloudflare 到公网 TCP 端点能否建立连接，不代表节点协议认证成功或真实代理质量。Hysteria、Hysteria2、TUIC 使用 UDP，显示为跳过；不因 TCP 检测失败自动禁用。
+- 本机、私网和平台限制的 TCP 端点无法在云端测活。Clash 延迟同步只连接公网 HTTPS external-controller，不能访问电脑上的 `127.0.0.1`。
+- 示例节点使用无效域名，只用于展示。验收可以全程使用合成数据，不必提前上传真实节点。
+
+## 本地开发和隔离验收
+
+需要 Node.js 22.12+。在 PowerShell 中运行：
+
+```powershell
+cd D:\节点\subhub-worker
+npm ci
+npx wrangler d1 migrations apply DB --local
+```
+
+创建被 `.gitignore` 忽略的 `.dev.vars`：
+
+```dotenv
+SESSION_SECRET=独立生成的至少32位随机值
+SETUP_TOKEN=另一个至少32位随机值
+```
+
+可分别运行以下命令生成两个值；不要把输出贴到聊天、代码或日志中：
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+启动 `npm run dev`，访问 `http://127.0.0.1:8797`，使用本地初始化令牌创建管理员。本地 Wrangler 状态不会自动读取或上传 Python/Go 的数据库。
+
+独立测试必须给迁移和服务指定相同的新状态目录，同时避开现有服务端口：
+
+```powershell
+npx wrangler d1 migrations apply DB --local --persist-to .wrangler/free-qa
+npm run dev -- --port 8798 --persist-to .wrangler/free-qa
+```
+
+给 QA 配置单独设置随机 secrets，不复用生产数据或凭据。项目的 HTTP 回归脚本会导入、恢复和清理合成数据，必须只对它认可的独立 QA 配置执行。不要对日常预览或生产实例运行此脚本。
+
+```powershell
+npm test
+npm run check
+node --check static/app.js
+npx wrangler deploy --dry-run
+```
+
+单元测试、Wrangler 本地运行和 `--dry-run` 不等于已部署或已证明云端账号额度。实际发布状态以部署结果为准；本轮验收记录单独保存在项目报告中。
+
+## Cloudflare Free 部署方案
+
+需要 Cloudflare 账号；无需 Pages 项目、VPS、R2、Queues 或付费套餐。以下命令会创建或更新远端资源，执行前确认 Worker 名称与 D1 目标属于本项目。
+
+### 部署前的本地准备
+
+以下命令用于重跑本地检查，不需要先导入节点：
+
+```powershell
+cd D:\节点\subhub-worker
+npm run secrets:init:production
+npm run deploy:check
+```
+
+`secrets:init:production` 仅在文件不存在时生成 `.dev.vars.production`，随机创建独立的 `SESSION_SECRET` 和 `SETUP_TOKEN`，不会在终端显示密钥，也不会覆盖已有文件。`.gitignore` 含有 `.dev.vars.*` 忽略规则。`deploy:check` 会运行类型检查、自动化测试、生产依赖审计、前端和回归脚本语法检查，以及 Wrangler dry-run；不会迁移远端 D1 或发布 Worker。
+
+当前工作区已创建空的远端 D1 `subhub`、将其 ID 写入 `wrangler.jsonc`，并应用两条迁移；最终 `npm run deploy:check` 已通过。新账号或新项目才需要执行下一节的 D1 创建步骤。`npm run deploy:preflight` 可单独快速检查配置。部署命令 `npm run deploy` 会先执行完整预检，预检未通过就不会发布，也不会自动迁移远端 D1。若当前 PowerShell 进程设置了同名的 `SESSION_SECRET` 或 `SETUP_TOKEN` 环境变量，预检会停止，避免 Wrangler 用进程变量覆盖文件值。
+
+有一项出站安全边界需要上线前验证：应用会检查订阅域名的 DNS 答案，但后续仍按 hostname 请求，应用代码没有把检查到的 IP 固定到连接。配置中的 `global_fetch_strictly_public` 也不是 IP 固定功能。这个代码层竞态本身不能证明 Cloudflare 运行时会连接私网；目前尚无正式 Cloudflare Worker 上的 DNS 重绑定验收结果。首次导入真实订阅前，应在独立 Worker 和合成域名/响应环境中，验证指向私网、loopback、link-local 与特殊 IPv6 地址的请求确实被拒绝。验证完成前保留该项为待确认，不声称应用已绑定连接 IP；若云端验证未能证明平台出站限制有效，再评估受控出站代理或目标限制策略，并权衡其运维成本与任意订阅域名兼容性。
+
+### 1. 登录并创建 D1
+
+当前工作区已登录 Cloudflare，创建了空的 `subhub` 数据库，并完成迁移；不要重复创建。以下步骤供新账号或新项目首次配置时使用：
+
+```powershell
+cd D:\节点\subhub-worker
+npm ci
+npx wrangler login
+npx wrangler whoami
+npx wrangler d1 create subhub
+```
+
+把创建结果中的 `database_id` 写入 `wrangler.jsonc` 的 `d1_databases[0].database_id`，替换全零占位值，保留绑定名 `DB`。已有专用数据库可以沿用其名称和 ID，不要把测试数据恢复到不相关的数据库。
+
+应用全部 D1 迁移，包含测活索引优化：
+
+```powershell
+npm run db:migrate:remote
+```
+
+迁移只操作配置指定的远端库，不会上传本地 `.wrangler`、Python/Go 数据库或 QA 数据。升级已有实例前先下载业务备份。
+
+### 2. 保留 SQLite DO 配置
+
+项目已经声明 SQLite DO：
+
+```jsonc
+"durable_objects": {
+  "bindings": [{ "name": "COORDINATOR", "class_name": "SubHubCoordinator" }]
+},
+"exports": {
+  "SubHubCoordinator": { "type": "durable-object", "storage": "sqlite" }
+}
+```
+
+首次部署时 Cloudflare 自动创建命名空间；不需要手动填写 DO ID。后续部署保留类与绑定。当前 Wrangler 支持 `exports`；不要同时添加旧 `migrations` 数组，也不要设置 `new_classes` 创建 KV 后端。
+
+### 3. 一次发布代码与 secrets
+
+在被忽略的 `.dev.vars.production` 中填写两个**生产专用**的独立随机值：
+
+```dotenv
+SESSION_SECRET=至少32位的生产专用随机值
+SETUP_TOKEN=另一个至少32位的生产专用随机值
+```
+
+建议分别生成 32 字节随机数的 64 位十六进制字符串。文件名仅区分私密配置，不需要 `--env production`。不要将 secrets 写入 `wrangler.jsonc`。
+
+```powershell
+npm run deploy
+```
+
+该命令一起发布 Worker、静态前端、SQLite DO 声明、Cron 配置与 secrets。用 Wrangler 输出的 HTTPS `workers.dev` 地址打开面板。首次打开动态接口会初始化持久调度；每小时 Cron 也会检查唤醒。无需让页面常开。
+
+### 4. 初始化管理员
+
+在初始化页面填写生产 `SETUP_TOKEN`，创建最少 12 位密码的管理员。初始化令牌只创建首个管理员，不是登录密码。
+
+确认登录成功后移除初始化令牌：
+
+```powershell
+npx wrangler secret delete SETUP_TOKEN
+```
+
+同时删除 `.dev.vars.production` 里的 `SETUP_TOKEN` 项，防止以后再次上传。保留 `SESSION_SECRET`；改变它会使现有会话登出，但不会删除账号和节点。后续仅更新代码运行 `npm run deploy`，Cloudflare 保留已有 secrets。
+
+### 5. 可选绑定自定义域名
+
+域名已接入当前 Cloudflare 账号时，可在 `wrangler.jsonc` 顶层添加：
+
+```jsonc
+"routes": [{ "pattern": "sub.example.com", "custom_domain": true }]
+```
+
+替换为自己的域名，再运行 `npm run deploy`。Cloudflare 为 Custom Domain 配置 DNS 和证书。只使用自定义域名时，可额外设置 `"workers_dev": false`。订阅链接使用最终访问域名。
+
+### 6. 用合成数据核对线上行为
+
+先验证管理员登录、普通用户权限、无效密钥拒绝、示例节点导出；关闭浏览器后再回来检查后台进度。确认配额显示、到期任务、暂停和恢复行为，再按需要上传真实订阅。少量合成节点可以验证链路，大批合成数据用于验证规模，不需要现在决定真实库存量。
+
+在 Cloudflare 控制台检查 Worker、Durable Object 和 D1 的实际错误与用量。CPU 超限、内存超限、存储满与日额度耗尽是不同问题，应按对应提示处理，不能仅靠增加轮次解决所有限制。
+
+## 从 Python / Go 迁移
+
+1. 在原面板下载完整 JSON 备份。
+2. 初始化云端管理员，先下载云端当前备份，再到设置页恢复原版 JSON。
+3. 恢复替换节点、订阅源、密钥和支持的设置；保留云端当前登录账号和会话密钥。本机 Clash 地址会清空。
+4. 检查节点数、分组、订阅下载。有效的旧订阅密钥会保留，客户端链接中的域名改成云端域名。
+
+恢复最多支持 5,000 个节点、32 MiB 紧凑 JSON，仍受应用当天预算与 Cloudflare 内存、单行和数据库容量限制。旧版来源中的供应商 URL 会映射成内部订阅 ID 或清理为恢复来源。恢复覆盖现有业务数据，只在确认目标实例与备份后提交。
+
+自动备份保存在同一个 D1，保留最近 7 份，不能替代独立备份。定期从设置页「导出备份」或登录后访问 `/api/backup?download=1` 下载并另存。删除本地 `.wrangler` 不会删除远端数据；删除 DO 命名空间或远端 D1 则可能造成不可恢复的数据损失。
+
+## 官方依据
+
+额度和产品能力可能调整，上线时再次核对：
+
+- [Durable Objects 限额与默认 CPU](https://developers.cloudflare.com/durable-objects/platform/limits/)
+- [Durable Objects Free 配额与活跃时长](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+- [SQLite DO 类声明与部署](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/)
+- [Durable Object Alarms](https://developers.cloudflare.com/durable-objects/api/alarms/)
+- [D1 限额](https://developers.cloudflare.com/d1/platform/limits/)
+- [D1 读写计量与 Free 配额](https://developers.cloudflare.com/d1/platform/pricing/)
+- [Workers 限额](https://developers.cloudflare.com/workers/platform/limits/)
+- [静态资产与 Worker 路由](https://developers.cloudflare.com/workers/static-assets/binding/)
+- [Secrets 配置与发布](https://developers.cloudflare.com/workers/configuration/secrets/)
+- [Workers Compatibility Flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
+- [Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)

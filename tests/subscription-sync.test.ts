@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { fingerprint } from '../src/parser.ts';
+import { syncSubscription } from '../src/store.ts';
+import type { Env } from '../src/types.ts';
+
+type Row = Record<string, any>;
+
+class MemoryStatement {
+  values: any[] = [];
+  constructor(readonly db: MemoryDB, readonly sql: string) {}
+  bind(...values: any[]) { this.values = values; return this; }
+  async all() { return { results: this.db.execute(this), success: true }; }
+  async run() { this.db.execute(this); return { success: true, meta: { changes: 1 } }; }
+}
+
+// These tests execute the real sync/parser code without opening any database.
+class MemoryDB {
+  prepared: MemoryStatement[] = [];
+  writes: MemoryStatement[] = [];
+  constructor(readonly nodes: Row[], readonly subscriptions: Row[]) {}
+  prepare(sql: string) {
+    const statement = new MemoryStatement(this, sql);
+    this.prepared.push(statement);
+    return statement;
+  }
+  async batch(statements: MemoryStatement[]) {
+    return statements.map(statement => ({ results: this.execute(statement), success: true }));
+  }
+  execute(statement: MemoryStatement): Row[] {
+    const { sql, values } = statement;
+    if (sql.startsWith('SELECT id,fingerprint,source FROM nodes')) {
+      const ids = new Set(JSON.parse(values[0]));
+      return this.nodes.filter(node => ids.has(node.id)).map(node => ({ ...node }));
+    }
+    if (sql.startsWith('SELECT node_ids FROM subscriptions WHERE id!=')) {
+      return this.subscriptions.filter(sub => sub.id !== values[0]).map(sub => ({ node_ids: sub.node_ids }));
+    }
+    if (sql === 'SELECT id,fingerprint FROM nodes') {
+      return this.nodes.map(node => ({ id: node.id, fingerprint: node.fingerprint }));
+    }
+    this.writes.push(statement);
+    if (sql.startsWith('UPDATE subscriptions SET node_ids=')) {
+      const sub = this.subscriptions.find(sub => sub.id === values[5]);
+      assert.ok(sub, 'the referenced subscription must exist');
+      Object.assign(sub, {
+        node_ids: values[0], last_sync: values[1], last_attempt: values[2],
+        traffic: values[3], traffic_updated: values[4],
+      });
+      return [];
+    }
+    if (sql.startsWith('DELETE FROM nodes WHERE id IN')) {
+      const ids = new Set(JSON.parse(values[0]));
+      for (let i = this.nodes.length - 1; i >= 0; i--) {
+        if (ids.has(this.nodes[i].id) && this.nodes[i].source.startsWith('sub:')) this.nodes.splice(i, 1);
+      }
+      return [];
+    }
+    if (sql.startsWith('INSERT INTO nodes')) {
+      this.nodes.push(...JSON.parse(values[0]));
+      return [];
+    }
+    throw new Error(`Unexpected in-memory query: ${sql}`);
+  }
+  snapshot() { return structuredClone({ nodes: this.nodes, subscriptions: this.subscriptions }); }
+}
+
+function detail(name: string) {
+  return { type: 'trojan', server: `${name}.example.com`, port: 443, password: `demo-${name}` };
+}
+
+function uri(name: string) { return `trojan://demo-${name}@${name}.example.com:443#${name}`; }
+function clash(proxies: Row[]) { return JSON.stringify({ proxies }); }
+function proxy(name: string) { return { ...detail(name), name }; }
+
+async function fixture(otherSubscriptions: Row[] = [], oldSource = 'sub:sub-a') {
+  const nodes: Row[] = [];
+  for (const name of ['a', 'b']) {
+    nodes.push({ id: `node-${name}`, name, fingerprint: await fingerprint(detail(name)), source: oldSource });
+  }
+  const sub = {
+    id: 'sub-a', url: 'https://subscriptions.example.com/feed', node_ids: JSON.stringify(['node-a', 'node-b']),
+    last_sync: '2026-11-17 01:00:00', last_attempt: '2026-11-17 01:00:00',
+    traffic: JSON.stringify({ total: 100 }), traffic_updated: '2026-11-17 01:00:00',
+  };
+  const db = new MemoryDB(nodes, [sub, ...otherSubscriptions]);
+  return { db, sub, env: { DB: db } as unknown as Env };
+}
+
+function mockFeed(t: TestContext, text: string) {
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname === 'cloudflare-dns.com' && url.pathname === '/dns-query') {
+      const answer = url.searchParams.get('type') === 'A'
+        ? [{ type: 1, data: '93.184.216.34' }] : [];
+      return Response.json({ Status: 0, Answer: answer });
+    }
+    assert.equal(url.href, 'https://subscriptions.example.com/feed', 'every fetch must remain in the mock');
+    return new Response(text, { headers: { 'subscription-userinfo': 'upload=20;download=30;total=1000' } });
+  });
+}
+
+async function assertRejectedWithoutWrites(t: TestContext, body: string) {
+  const { db, env, sub } = await fixture();
+  const before = db.snapshot();
+  mockFeed(t, body);
+  await assert.rejects(syncSubscription(env, sub), /解析|有效|无效|识别|格式/);
+  assert.deepEqual(db.snapshot(), before, 'nodes, associations, traffic, and successful-sync timestamps must be preserved');
+  assert.equal(db.writes.length, 0, 'an incomplete feed must not write anything');
+  assert.equal(db.prepared.length, 0, 'reject the feed before planning database changes');
+}
+
+test('partial Clash parse rejects new nodes and removals without changing subscription references', async t => {
+  await assertRejectedWithoutWrites(t, clash([proxy('a'), proxy('c'), { ...proxy('b'), port: 'temporarily-bad' }]));
+});
+
+test('partial URI parse rejects a malformed supported link without any writes', async t => {
+  await assertRejectedWithoutWrites(t, `${uri('a')}\ntrojan://demo@b.example.com:invalid#b`);
+});
+
+test('an unknown non-comment line cannot silently remove a previous node', async t => {
+  await assertRejectedWithoutWrites(t, `${uri('a')}\ntrojan:/broken`);
+});
+
+test('an unknown line in a Base64 feed cannot silently remove a previous node', async t => {
+  await assertRejectedWithoutWrites(t, Buffer.from(`${uri('a')}\ntrojan:/broken`).toString('base64'));
+});
+
+test('an entirely invalid Clash feed leaves all data untouched', async t => {
+  await assertRejectedWithoutWrites(t, clash([{ ...proxy('a'), port: 0 }, { ...proxy('b'), server: '' }]));
+});
+
+test('an entirely invalid URI feed leaves all data untouched', async t => {
+  await assertRejectedWithoutWrites(t, 'trojan://demo@b.example.com:invalid#b');
+});
+
+test('a completely valid feed still adds new nodes and removes genuinely withdrawn nodes', async t => {
+  const { db, env, sub } = await fixture();
+  mockFeed(t, clash([proxy('a'), proxy('c')]));
+  const result = await syncSubscription(env, sub);
+  assert.deepEqual(result, { added: 1, removed: 1, skipped: 1, errors: [], kind: 'clash' });
+  assert.equal(db.nodes.some(node => node.id === 'node-b'), false);
+  const created = db.nodes.find(node => node.fingerprint !== db.nodes.find(node => node.id === 'node-a')?.fingerprint);
+  assert.ok(created);
+  assert.equal(created.server, 'c.example.com');
+  assert.equal(created.source, 'sub:sub-a');
+  assert.deepEqual(JSON.parse(sub.node_ids), ['node-a', created.id]);
+  assert.deepEqual(JSON.parse(sub.traffic), { upload: 20, download: 30, total: 1000 });
+  assert.equal(db.writes.filter(statement => statement.sql.startsWith('DELETE FROM nodes')).length, 1);
+});
+
+test('withdrawn nodes referenced by another subscription are preserved', async t => {
+  const other = { id: 'sub-other', node_ids: JSON.stringify(['node-b']) };
+  const { db, env, sub } = await fixture([other]);
+  mockFeed(t, clash([proxy('a')]));
+  const result = await syncSubscription(env, sub);
+  assert.equal(result.removed, 0);
+  assert.deepEqual(db.nodes.map(node => node.id), ['node-a', 'node-b']);
+  assert.deepEqual(JSON.parse(sub.node_ids), ['node-a']);
+  assert.deepEqual(JSON.parse(other.node_ids), ['node-b']);
+  assert.equal(db.writes.some(statement => statement.sql.startsWith('DELETE FROM nodes')), false);
+});
+
+test('withdrawn nodes originally imported manually are preserved', async t => {
+  const { db, env, sub } = await fixture([], 'text');
+  mockFeed(t, clash([proxy('a')]));
+  const result = await syncSubscription(env, sub);
+  assert.equal(result.removed, 0);
+  assert.deepEqual(db.nodes.map(node => node.id), ['node-a', 'node-b']);
+  assert.deepEqual(JSON.parse(sub.node_ids), ['node-a']);
+});
+
+test('comments and blank lines remain valid in URI subscriptions', async t => {
+  const { db, env, sub } = await fixture();
+  mockFeed(t, `# provider comment\n\n${uri('a')}\n  # another comment\n${uri('b')}\n`);
+  const result = await syncSubscription(env, sub);
+  assert.deepEqual(result, { added: 0, removed: 0, skipped: 2, errors: [], kind: 'links' });
+  assert.deepEqual(JSON.parse(sub.node_ids), ['node-a', 'node-b']);
+  assert.equal(db.writes.length, 1, 'only subscription metadata should be refreshed');
+});

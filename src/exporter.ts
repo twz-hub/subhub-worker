@@ -1,0 +1,196 @@
+import { stringify } from 'yaml';
+import type { NodeRecord } from './types';
+import { countryLabel, regionOrder } from './parser';
+import { base64Encode, str } from './util';
+
+const MAIN = '🚀 节点选择', AUTO = '♻️ 自动选择', FALLBACK = '🐟 漏网之鱼';
+const PROBE = 'http://www.gstatic.com/generate_204';
+const label = (key: string) => key.startsWith('G|') ? '🏷️ ' + key.slice(2) : countryLabel(key).join(' ');
+const suffixes = new WeakMap<Set<string>, Map<string, number>>();
+function unique(base: string, used: Set<string>) {
+  let counters = suffixes.get(used);
+  if (!counters) { counters = new Map(); suffixes.set(used, counters); }
+  let value = base, i = counters.get(base) || 2;
+  while (used.has(value)) value = `${base} #${i++}`;
+  used.add(value);
+  counters.set(base, i);
+  return value;
+}
+
+export function collect(nodes: NodeRecord[], excludeDead = false) {
+  const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT']);
+  const groups = new Map<string, string[]>();
+  const entries: Array<{ proxy: Record<string, any>; node: NodeRecord }> = [];
+  for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
+    if (node.disabled || (excludeDead && node.status === 'dead')) continue;
+    if (!node.detail?.server || !node.detail.port) continue;
+    const d = structuredClone(node.detail);
+    for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
+    const name = unique(node.name || `${d.type}-${d.server}`, used);
+    const proxy = { ...d, name, port: Number(d.port) };
+    entries.push({ proxy, node });
+    const key = node.node_group ? 'G|' + node.node_group : node.country || 'OTHER';
+    const members = groups.get(key);
+    if (members) members.push(name);
+    else groups.set(key, [name]);
+  }
+  const rank = (key: string) => key.startsWith('G|') ? -1 : regionOrder.includes(key) ? regionOrder.indexOf(key) : 99;
+  const keys = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  return { entries, groups, keys, used };
+}
+
+export function buildConfig(nodes: NodeRecord[], excludeDead = false, enableDNS = false) {
+  const { entries, groups: byGroup, keys, used } = collect(nodes, excludeDead);
+  const proxies = entries.map(e => e.proxy), names = proxies.map(p => p.name);
+  const groups: any[] = [], autoNames: string[] = [], selectNames: string[] = [];
+  const auto = (name: string, members: string[]) => ({ name, type: 'url-test', url: PROBE, interval: 300, tolerance: 50, lazy: true, proxies: members });
+  for (const key of keys) {
+    const members = byGroup.get(key)!;
+    const selectName = unique(label(key), used);
+    const autoName = members.length >= 2 ? unique(label(key) + ' · Auto', used) : '';
+    if (autoName) { groups.push(auto(autoName, members)); autoNames.push(autoName); }
+    groups.push({ name: selectName, type: 'select', proxies: [...(autoName ? [autoName] : []), ...members, 'DIRECT'] });
+    selectNames.push(selectName);
+  }
+  const allGroups = [{ name: MAIN, type: 'select', proxies: [...(names.length >= 2 ? [AUTO] : []), ...autoNames, ...selectNames, 'DIRECT'] },
+    ...(names.length >= 2 ? [auto(AUTO, names)] : []), ...groups,
+    { name: FALLBACK, type: 'select', proxies: [MAIN, 'DIRECT'] }];
+  const config: Record<string, any> = {
+    'mixed-port': 7890, 'allow-lan': false, mode: 'rule', 'log-level': 'info', 'unified-delay': true,
+    proxies, 'proxy-groups': allGroups,
+    rules: ['DOMAIN-SUFFIX,local,DIRECT', 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+      'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve', 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve', 'IP-CIDR6,::1/128,DIRECT,no-resolve', `MATCH,${MAIN}`],
+  };
+  if (enableDNS) config.dns = {
+    enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'fake-ip-range': '198.18.0.1/16',
+    'fake-ip-filter': ['*.lan', '*.local', '+.stun.*.*'], 'default-nameserver': ['223.5.5.5', '119.29.29.29'],
+    nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query'],
+  };
+  return { config, info: { proxy_count: proxies.length, group_count: allGroups.length,
+    countries: keys.map(key => ({ key, label: label(key), count: byGroup.get(key)!.length })) } };
+}
+export const configYAML = (config: any) => stringify(config, { lineWidth: 0, aliasDuplicateObjects: false });
+
+function sip003Plugin(d: Record<string, any>) {
+  const obfs = d.plugin === 'obfs';
+  return {
+    name: obfs ? 'obfs-local' : d.plugin,
+    options: Object.entries(d['plugin-opts'] || {}).map(([key, value]) => {
+      const name = obfs ? (key === 'mode' ? 'obfs' : 'obfs-' + key) : key;
+      return value === true ? name : `${name}=${value}`;
+    }).join(';'),
+  };
+}
+
+function outbound(d: Record<string, any>): Record<string, any> | null {
+  let ob: Record<string, any> = { tag: d.name, server: d.server, server_port: Number(d.port) };
+  switch (d.type) {
+    case 'ss': {
+      const plugin = sip003Plugin(d);
+      ob = { ...ob, type: 'shadowsocks', method: d.cipher, password: str(d.password), ...(d.plugin ? { plugin: plugin.name, plugin_opts: plugin.options } : {}) };
+      break;
+    }
+    case 'vmess': ob = { ...ob, type: 'vmess', uuid: d.uuid, security: d.cipher || 'auto', alter_id: Number(d.alterId || 0) }; break;
+    case 'vless': ob = { ...ob, type: 'vless', uuid: d.uuid, ...(d.flow ? { flow: d.flow } : {}) }; break;
+    case 'trojan': ob = { ...ob, type: 'trojan', password: str(d.password) }; break;
+    case 'hysteria2': ob = { ...ob, type: 'hysteria2', password: str(d.password), ...(d.obfs ? { obfs: { type: d.obfs, password: str(d['obfs-password']) } } : {}) }; break;
+    case 'hysteria': ob = { ...ob, type: 'hysteria', auth_str: str(d['auth-str']), up_mbps: Number(d.up) || 100, down_mbps: Number(d.down) || 100, ...(d.obfs ? { obfs: d.obfs } : {}) }; break;
+    case 'tuic': ob = { ...ob, type: 'tuic', uuid: d.uuid, password: str(d.password), ...(d['congestion-controller'] ? { congestion_control: d['congestion-controller'] } : {}), ...(d['udp-relay-mode'] ? { udp_relay_mode: d['udp-relay-mode'] } : {}) }; break;
+    case 'http': case 'socks5': ob = { ...ob, type: d.type === 'http' ? 'http' : 'socks', ...(d.type === 'socks5' ? { version: '5' } : {}), ...(d.username ? { username: d.username, password: str(d.password) } : {}) }; break;
+    default: return null;
+  }
+  if (d.tls || ['trojan', 'hysteria', 'hysteria2', 'tuic'].includes(d.type)) {
+    const tls: Record<string, any> = { enabled: true };
+    if (d.servername || d.sni) tls.server_name = d.servername || d.sni;
+    if (d['skip-cert-verify']) tls.insecure = true;
+    if (d.alpn) tls.alpn = d.alpn;
+    if (d['client-fingerprint'] && ['vless', 'vmess', 'trojan'].includes(d.type)) tls.utls = { enabled: true, fingerprint: d['client-fingerprint'] };
+    if (d['reality-opts']?.['public-key']) tls.reality = { enabled: true, public_key: d['reality-opts']['public-key'], short_id: d['reality-opts']['short-id'] || '' };
+    ob.tls = tls;
+  }
+  if (['vmess', 'vless', 'trojan'].includes(d.type)) {
+    if (d.network === 'ws') ob.transport = { type: 'ws', path: d['ws-opts']?.path || '/', ...(d['ws-opts']?.headers ? { headers: d['ws-opts'].headers } : {}) };
+    else if (d.network === 'grpc') ob.transport = { type: 'grpc', service_name: d['grpc-opts']?.['grpc-service-name'] || '' };
+    else if (d.network === 'h2' || d.network === 'http') {
+      const opts = d[d.network === 'h2' ? 'h2-opts' : 'http-opts'] || {};
+      ob.transport = { type: 'http', path: Array.isArray(opts.path) ? opts.path[0] : opts.path || '/', host: opts.host || opts.headers?.Host || [] };
+    } else if (d.network && d.network !== 'tcp') return null;
+  }
+  return ob;
+}
+
+export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false) {
+  const clash = buildConfig(nodes, excludeDead);
+  const outbounds: any[] = [], supported = new Set<string>();
+  for (const p of clash.config.proxies) {
+    const ob = outbound(p);
+    if (ob) { outbounds.push(ob); supported.add(p.name); }
+  }
+  const groups = clash.config['proxy-groups'] as any[];
+  const valid = new Set([...supported, 'DIRECT']);
+  // Groups are acyclic; resolve references before emitting selectors.
+  for (let i = 0; i <= groups.length; i++) for (const g of groups) {
+    if (g.proxies.some((p: string) => valid.has(p))) valid.add(g.name);
+  }
+  for (const g of groups) {
+    const members = g.proxies.filter((p: string) => valid.has(p));
+    if (!members.length) continue;
+    outbounds.push({ type: g.type === 'url-test' ? 'urltest' : 'selector', tag: g.name, outbounds: members,
+      ...(g.type === 'url-test' ? { url: PROBE, interval: '5m', tolerance: 50 } : {}) });
+  }
+  outbounds.push({ type: 'direct', tag: 'DIRECT' });
+  return { config: { log: { level: 'info', timestamp: true }, inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 7890 }], outbounds,
+    route: { rules: [{ ip_is_private: true, outbound: 'DIRECT' }], final: MAIN, auto_detect_interface: true } },
+    info: { proxy_count: supported.size, skipped: clash.config.proxies.length - supported.size, group_count: outbounds.filter(o => ['selector', 'urltest'].includes(o.type)).length } };
+}
+
+export function toLink(d: Record<string, any>, name: string): string | null {
+  const host = str(d.server).includes(':') ? `[${str(d.server).replace(/^\[|\]$/g, '')}]` : d.server;
+  if (!host || !d.port) return null;
+  const fragment = '#' + encodeURIComponent(name), addr = `${host}:${d.port}`, q = new URLSearchParams();
+  const put = (key: string, value: any) => { if (value != null && value !== '') q.set(key, String(value)); };
+  const http = d.network === 'h2' ? d['h2-opts'] : d.network === 'http' ? d['http-opts'] : null;
+  const path = http?.path, hosts = http?.host || http?.headers?.Host;
+  const transportPath = d['ws-opts']?.path || d['grpc-opts']?.['grpc-service-name'] || (Array.isArray(path) ? path[0] : path) || '';
+  const transportHost = d['ws-opts']?.headers?.Host || (Array.isArray(hosts) ? hosts.join(',') : hosts) || '';
+  if (d.type === 'ss') {
+    if (d.plugin) {
+      const plugin = sip003Plugin(d);
+      put('plugin', plugin.name + (plugin.options ? ';' + plugin.options : ''));
+    }
+    return `ss://${base64Encode(`${d.cipher}:${d.password || ''}`)}@${addr}${q.size ? '?' + q : ''}${fragment}`;
+  }
+  if (d.type === 'ssr') {
+    q.set('remarks', base64Encode(name));
+    if (d['protocol-param']) q.set('protoparam', base64Encode(d['protocol-param']));
+    if (d['obfs-param']) q.set('obfsparam', base64Encode(d['obfs-param']));
+    return 'ssr://' + base64Encode(`${d.server}:${d.port}:${d.protocol || 'origin'}:${d.cipher}:${d.obfs || 'plain'}:${base64Encode(str(d.password))}/?${q}`);
+  }
+  if (d.type === 'vmess') return 'vmess://' + base64Encode(JSON.stringify({ v: '2', ps: name, add: d.server, port: str(d.port), id: d.uuid,
+    aid: str(d.alterId || 0), scy: d.cipher || 'auto', net: d.network || 'tcp', type: 'none', tls: d.tls ? 'tls' : '', sni: d.servername || '',
+    host: transportHost, path: transportPath, alpn: (d.alpn || []).join(',') }));
+  if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'tuic'].includes(d.type)) return null;
+  put('sni', d.servername || d.sni); put('fp', d['client-fingerprint']); put('alpn', d.alpn?.join(','));
+  if (d['skip-cert-verify']) put(d.type === 'trojan' ? 'allowInsecure' : 'insecure', 1);
+  if (d.network && d.network !== 'tcp') put('type', d.network);
+  if (d.network !== 'grpc') put('path', transportPath);
+  put('host', transportHost);
+  put('serviceName', d['grpc-opts']?.['grpc-service-name']);
+  let auth = '';
+  if (d.type === 'vless') {
+    auth = encodeURIComponent(d.uuid || '') + '@';
+    put('encryption', 'none'); put('security', d['reality-opts'] ? 'reality' : d.tls ? 'tls' : 'none');
+    put('pbk', d['reality-opts']?.['public-key']); put('sid', d['reality-opts']?.['short-id']); put('flow', d.flow);
+  } else if (d.type === 'tuic') { auth = `${encodeURIComponent(d.uuid || '')}:${encodeURIComponent(d.password || '')}@`; put('congestion_control', d['congestion-controller']); put('udp_relay_mode', d['udp-relay-mode']); }
+  else if (d.type === 'hysteria') { put('auth', d['auth-str']); put('peer', d.sni); put('upmbps', d.up); put('downmbps', d.down); }
+  else auth = encodeURIComponent(d.password || '') + '@';
+  put('obfs', d.obfs); put('obfs-password', d['obfs-password']);
+  return `${d.type}://${auth}${addr}${q.size ? '?' + q : ''}${fragment}`;
+}
+
+export function exportLinks(nodes: NodeRecord[], excludeDead = false, base64 = false) {
+  const active = nodes.filter(n => !n.disabled && (!excludeDead || n.status !== 'dead'));
+  const links = active.map(n => toLink(n.detail, n.name)).filter((x): x is string => Boolean(x));
+  const text = links.join('\n');
+  return { text: base64 ? base64Encode(text) : text, skipped: active.length - links.length };
+}

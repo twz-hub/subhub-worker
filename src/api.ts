@@ -1,0 +1,273 @@
+import type { Context, Env, Handler } from './types';
+import { acquireLease, allNodes, backupPayload, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, updateNode } from './store';
+import { countryLabel, detectCountry, fingerprint, parseSubscriptionResponse } from './parser';
+import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
+import { fetchSubscription, parseTraffic, publicURL } from './fetch';
+import { normalizeSettings, restoreBackup } from './backups';
+import { advanceChecks, queueChecks, runtime } from './health';
+import { clashStatus, syncClash } from './clash';
+import { AppSignal, cleanIds, fail, id, now, ok, parseJSON, randomHex, str } from './util';
+import { nodeView } from './node-view';
+import { serializeBackup } from './backup-format';
+import { ensureIdentity } from './identity';
+export { nodeView } from './node-view';
+
+function textResponse(ctx: Context, text: string, contentType: string, filename: string) {
+  return new Response(text, { headers: { 'Content-Type': contentType + '; charset=utf-8', 'Cache-Control': 'no-store, private',
+    ...(ctx.url.searchParams.get('download') === '1' ? { 'Content-Disposition': `attachment; filename="${filename}"` } : {}) } });
+}
+
+async function subscriptions(env: Env) {
+  const result = await env.DB.prepare('SELECT * FROM subscriptions ORDER BY created,id').all();
+  return result.results.map((s: any) => ({ ...s, node_ids: parseJSON<string[]>(s.node_ids, []), traffic: parseJSON<Record<string, number>>(s.traffic, {}) }));
+}
+async function summary(ctx: Context) {
+  const load = async () => {
+  const [counts, subs, tokenCount] = await Promise.all([
+    ctx.env.DB.prepare('SELECT status,country,disabled,COUNT(*) AS n FROM nodes GROUP BY status,country,disabled').all(),
+    ctx.env.DB.prepare('SELECT id,name,traffic FROM subscriptions').all().then(result => result.results.map((s: any) => ({ ...s, traffic: parseJSON<Record<string, number>>(s.traffic, {}) }))),
+    ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM tokens').first<any>(),
+  ]);
+  const totals: Record<string, number> = { total: 0, alive: 0, dead: 0, unknown: 0, checking: 0, disabled: 0 };
+  const countryStats: Record<string, any> = {};
+  for (const row of counts.results) {
+    const n = Number(row.n), status = str(row.status), country = str(row.country);
+    totals.total += n; totals[status] = (totals[status] || 0) + n;
+    if (row.disabled) totals.disabled += n;
+    const countryTotal = countryStats[country] ||= { alive: 0, dead: 0, unknown: 0, total: 0 };
+    countryTotal.total += n; countryTotal[status] = (countryTotal[status] || 0) + n;
+  }
+  const items = subs.filter(s => Number(s.traffic.total) > 0).map(s => ({ id: s.id, name: s.name, used: Number(s.traffic.upload || 0) + Number(s.traffic.download || 0), total: Number(s.traffic.total), expire: Number(s.traffic.expire || 0) }));
+  const used = items.reduce((n, s) => n + s.used, 0), total = items.reduce((n, s) => n + s.total, 0);
+  const expires = items.map(i => i.expire).filter(i => i > 0);
+  return { ...totals, countries: Object.keys(countryStats).length, country_stats: countryStats, tokens: tokenCount.n, subs: subs.length,
+    version: ctx.env.APP_VERSION || '3.1.0-cf-free', lan_ip: '',
+    traffic: { subs: subs.length, tracked: items.length, used, total, pct: total ? Math.floor(used * 100 / total) : 0, expire: expires.length ? Math.min(...expires) : 0, items } };
+  };
+  const value = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('summary', 300_000, load) : await load();
+  return ok({ ...value, runtime: await runtime(ctx.env) });
+}
+
+async function parsedImport(ctx: Context) {
+  if (ctx.data.mode === 'sub') {
+    const url = publicURL(str(ctx.data.value)).href;
+    const response = await fetchSubscription(url);
+    return { ...parseSubscriptionResponse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url };
+  }
+  return { ...parseSubscriptionResponse(str(ctx.data.value)), traffic: null, url: '' };
+}
+
+export async function withDataLock<T>(env: Env, fn: () => Promise<T>): Promise<T> {
+  const lease = await acquireLease(env, 'data-write', 180);
+  if (!lease) throw new AppSignal('BUSY_DATA_WRITE');
+  try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
+}
+
+const routes: Record<string, Handler> = {
+  'GET /api/summary': summary,
+  'GET /api/runtime': async ctx => ok({ runtime: await runtime(ctx.env) }),
+  'GET /api/nodes': async ctx => {
+    let nodes = await listNodes(ctx.env);
+    const total = nodes.length, q = (ctx.url.searchParams.get('q') || '').trim().toLowerCase();
+    const country = ctx.url.searchParams.get('country'), status = ctx.url.searchParams.get('status');
+    nodes = nodes.filter(n => (!q || [n.name, n.server + ':' + n.port, n.node_group, countryLabel(n.country)[1]].some(v => v.toLowerCase().includes(q))) &&
+      (!status || n.status === status) && (!country || (country.startsWith('group:') ? n.node_group === country.slice(6) : n.country === country)));
+    return ok({ nodes: nodes.map(n => nodeView(n)), total, runtime: await runtime(ctx.env) });
+  },
+  'GET /api/nodes/full': async ctx => {
+    const node = await findNode(ctx.env, ctx.url.searchParams.get('id') || '');
+    return node ? ok({ node: nodeView(node, true) }) : fail('节点不存在', 404);
+  },
+  'GET /api/nodes/link': async ctx => {
+    const node = await findNode(ctx.env, ctx.url.searchParams.get('id') || '');
+    const link = node ? toLink(node.detail, node.name) : null;
+    return link ? ok({ link }) : fail('节点不存在或此类型不支持分享链接', 404);
+  },
+  'GET /api/countries': async ctx => {
+    const load = async () => {
+    const rows = (await ctx.env.DB.prepare('SELECT country,node_group,COUNT(*) AS n FROM nodes GROUP BY country,node_group').all()).results;
+    const countries = new Map<string, number>(), groups = new Map<string, number>();
+    for (const r of rows) {
+      countries.set(str(r.country), (countries.get(str(r.country)) || 0) + Number(r.n));
+      if (r.node_group) groups.set(str(r.node_group), (groups.get(str(r.node_group)) || 0) + Number(r.n));
+    }
+    return { countries: [...[...groups.entries()].sort((a, b) => b[1] - a[1]).map(([key, count]) => ['group:' + key, '🏷️', key, count]),
+      ...[...countries.entries()].sort((a, b) => b[1] - a[1]).map(([key, count]) => [key, ...countryLabel(key), count])] };
+    };
+    return ok(ctx.env.CLOUD ? await ctx.env.CLOUD.memo('countries', 300_000, load) : await load());
+  },
+  'POST /api/nodes/preview-import': async ctx => {
+    const parsed = await parsedImport(ctx);
+    const seen = new Set((await ctx.env.DB.prepare('SELECT fingerprint FROM nodes').all()).results.map(r => r.fingerprint));
+    const items: any[] = []; let duplicates = 0;
+    for (const pair of parsed.nodes) {
+      const fp = await fingerprint(pair.detail), dup = seen.has(fp); if (dup) duplicates++; seen.add(fp);
+      if (items.length < 60) items.push({ name: pair.name, type: pair.detail.type, server: pair.detail.server, port: pair.detail.port, country: detectCountry(pair.name), dup });
+    }
+    return ok({ kind: parsed.kind, count: parsed.nodes.length, new_count: parsed.nodes.length - duplicates, dup_count: duplicates, items, errors: parsed.errors, traffic: parsed.traffic });
+  },
+  'POST /api/nodes/import': async ctx => {
+    const parsed = await parsedImport(ctx);
+    let sub = parsed.url ? await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE url=?').bind(parsed.url).first<any>() : null;
+    if (sub) return fail('此订阅源已存在，请使用同步操作', 409);
+    if (parsed.url && Number((await ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM subscriptions').first<any>())!.n) >= 100) return fail('订阅源上限为 100 条');
+    const subId = parsed.url ? id() : '', source = subId ? 'sub:' + subId : 'text';
+    const result = await prepareNodeInsert(ctx.env, parsed.nodes, source);
+    if (ctx.data.group) for (const node of result.nodes) node.node_group = str(ctx.data.group).trim().slice(0, 40);
+    const statements = result.statements();
+    if (parsed.url) {
+      const name = str(ctx.data.name).trim().slice(0, 128) || new URL(parsed.url).hostname;
+      statements.push(ctx.env.DB.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,last_sync,traffic,traffic_updated) VALUES(?,?,?,?,?,?,?,?)')
+        .bind(subId, name, parsed.url, JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(parsed.traffic || {}), parsed.traffic ? now() : null));
+      sub = { id: subId, name };
+    }
+    if (statements.length) await ctx.env.DB.batch(statements);
+    return ok({ added: result.added, skipped: result.skipped, kind: parsed.kind, errors: parsed.errors, node_ids: result.nodes.map(n => n.id), sub_id: sub?.id, sub_name: sub?.name });
+  },
+  'POST /api/nodes/delete': async ctx => {
+    const ids = cleanIds(ctx.data.ids); if (!ids.length) return fail('未选择节点');
+    const result = await ctx.env.DB.prepare('DELETE FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)).run();
+    return ok({ deleted: result.meta.changes });
+  },
+  'POST /api/nodes/clear': async ctx => {
+    const result = await ctx.env.DB.batch([ctx.env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
+      ctx.env.DB.prepare('DELETE FROM nodes'), ctx.env.DB.prepare("UPDATE subscriptions SET node_ids='[]'")]);
+    return ok({ deleted: result[1].meta.changes });
+  },
+  'POST /api/nodes/test': async ctx => {
+    const ids = 'ids' in ctx.data ? cleanIds(ctx.data.ids) : undefined;
+    if (ids && !ids.length) return fail('未选择节点');
+    const result = await queueChecks(ctx.env, 'manual', ids);
+    return result.queued ? ok(result) : fail('已有测活任务进行中', 409);
+  },
+  'POST /api/health/advance': async ctx => ctx.env.CLOUD
+    ? ok({ advanced: false, cloud_managed: true, runtime: await runtime(ctx.env) })
+    : ok(await advanceChecks(ctx.env)),
+  'POST /api/nodes/rename': async ctx => {
+    const name = str(ctx.data.name).trim().slice(0, 256), nodeId = str(ctx.data.id);
+    if (!name || !await findNode(ctx.env, nodeId)) return fail('节点不存在或名称为空');
+    const country = detectCountry(name);
+    await updateNode(ctx.env, nodeId, { name, country }); return ok({ country });
+  },
+  'POST /api/nodes/set-group': async ctx => {
+    const group = str(ctx.data.group).trim().slice(0, 40);
+    if (!await findNode(ctx.env, str(ctx.data.id))) return fail('节点不存在', 404);
+    await updateNode(ctx.env, str(ctx.data.id), { node_group: group }); return ok({ group });
+  },
+  'POST /api/nodes/toggle-pin': async ctx => {
+    const row = await ctx.env.DB.prepare('UPDATE nodes SET pinned=1-pinned WHERE id=? RETURNING pinned').bind(str(ctx.data.id)).first<any>();
+    return row ? ok({ pinned: Boolean(row.pinned) }) : fail('节点不存在', 404);
+  },
+  'POST /api/nodes/pin': async ctx => {
+    const ids = cleanIds(ctx.data.ids);
+    if (!ids.length || typeof ctx.data.pinned !== 'boolean') return fail('请选择节点并指定置顶状态');
+    const result = await ctx.env.DB.prepare('UPDATE nodes SET pinned=? WHERE id IN(SELECT value FROM json_each(?))').bind(ctx.data.pinned ? 1 : 0, JSON.stringify(ids)).run();
+    return ok({ updated: result.meta.changes, pinned: ctx.data.pinned });
+  },
+  'POST /api/nodes/toggle-disable': async ctx => {
+    if (typeof ctx.data.disabled !== 'boolean') return fail('禁用状态必须为布尔值');
+    if (!await findNode(ctx.env, str(ctx.data.id))) return fail('节点不存在', 404);
+    await updateNode(ctx.env, str(ctx.data.id), { disabled: ctx.data.disabled, ...(!ctx.data.disabled ? { fail_streak: 0 } : {}) }); return ok({ disabled: ctx.data.disabled });
+  },
+  'GET /api/subs': async ctx => {
+    const [subs, nodes] = await Promise.all([subscriptions(ctx.env), ctx.env.DB.prepare('SELECT id FROM nodes').all()]);
+    const ids = new Set(nodes.results.map(n => n.id));
+    return ok({ subs: subs.map(s => ({ ...s, node_count: s.node_ids.filter((i: string) => ids.has(i)).length })) });
+  },
+  'POST /api/subs/sync': async ctx => {
+    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first();
+    return sub ? ok(await syncSubscription(ctx.env, sub)) : fail('订阅源不存在', 404);
+  },
+  'POST /api/subs/update': async ctx => {
+    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<any>();
+    if (!sub) return fail('订阅源不存在', 404);
+    const name = str(ctx.data.name).trim().slice(0, 128) || sub.name, url = ctx.data.url ? publicURL(str(ctx.data.url)).href : sub.url;
+    if (await ctx.env.DB.prepare('SELECT id FROM subscriptions WHERE url=? AND id!=?').bind(url, sub.id).first()) return fail('订阅地址已存在', 409);
+    await ctx.env.DB.prepare('UPDATE subscriptions SET name=?,url=? WHERE id=?').bind(name, url, sub.id).run();
+    return ok({ name, url });
+  },
+  'POST /api/subs/delete': async ctx => {
+    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run(); return ok();
+  },
+  'GET /api/settings': async ctx => {
+    const { clash_api_secret, ...settings } = await getSettings(ctx.env);
+    return ok({ settings: { ...settings, panel_protected: true, clash_secret_set: Boolean(clash_api_secret) }, runtime: await runtime(ctx.env) });
+  },
+  'POST /api/settings': async ctx => {
+    const patch = normalizeSettings(ctx.data);
+    if (!Object.keys(patch).length) return fail('没有可更新的设置');
+    await setSettings(ctx.env, patch); return routes['GET /api/settings'](ctx);
+  },
+  'GET /api/tokens': async ctx => ok({ tokens: (await ctx.env.DB.prepare('SELECT * FROM tokens ORDER BY created DESC,id').all()).results }),
+  'POST /api/tokens/create': async ctx => {
+    const token = { id: id(), token: 'sk-' + randomHex(24), remark: str(ctx.data.remark).trim().slice(0, 128), created: now(), hits: 0, last_hit: null };
+    const result = await ctx.env.DB.prepare('INSERT INTO tokens(id,token,remark,created) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM tokens)<500')
+      .bind(token.id, token.token, token.remark, token.created).run();
+    return result.meta.changes ? ok({ token }) : fail('密钥上限为 500 条');
+  },
+  'POST /api/tokens/delete': async ctx => { await ctx.env.DB.prepare('DELETE FROM tokens WHERE id=?').bind(str(ctx.data.id)).run(); return ok(); },
+  'GET /api/preview': async ctx => {
+    const load = async () => {
+    const st = await getSettings(ctx.env), { config, info } = buildConfig(await allNodes(ctx.env), st.exclude_dead_in_sub, st.clash_dns);
+    return { info, groups: config['proxy-groups'].map((g: any) => ({ name: g.name, type: g.type, count: g.proxies.length })) };
+    };
+    return ok(ctx.env.CLOUD ? await ctx.env.CLOUD.memo('preview', 300_000, load) : await load());
+  },
+  'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash'),
+  'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox'),
+  'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links'),
+  'GET /api/backup': async ctx => textResponse(ctx, serializeBackup(await backupPayload(ctx.env)), 'application/json', 'subhub-backup-' + now().slice(0, 10) + '.json'),
+  'POST /api/restore': async ctx => ok(await restoreBackup(ctx.env, ctx.data)),
+  'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
+  'GET /api/backups/download': async ctx => {
+    const name = ctx.url.searchParams.get('name') || '';
+    if (!/^subhub-[\w-]+\.json$/.test(name)) return fail('备份名称无效');
+    const rows = (await ctx.env.DB.prepare('SELECT body FROM backup_chunks WHERE name=? ORDER BY part').bind(name).all()).results;
+    if (!rows.length) return fail('备份不存在', 404);
+    ctx.url.searchParams.set('download', '1');
+    return textResponse(ctx, rows.map(r => r.body).join(''), 'application/json', name);
+  },
+  'POST /api/backups/delete': async ctx => {
+    const name = str(ctx.data.name);
+    const result = await ctx.env.DB.prepare('DELETE FROM backups WHERE name=?').bind(name).run();
+    return result.meta.changes ? ok({ deleted: name }) : fail('备份不存在', 404);
+  },
+  'GET /api/clash/status': async ctx => ok(await clashStatus(ctx.env)),
+  'POST /api/clash/sync': async ctx => ok(await syncClash(ctx.env)),
+  'POST /api/sample/load': async ctx => {
+    const pairs = ['HK', 'JP', 'SG', 'US'].map((country, i) => ({ name: countryLabel(country)[1] + ' 示例 ' + (i + 1),
+      detail: { type: 'trojan', server: `${country.toLowerCase()}.example.invalid`, port: 443, password: 'example-only', tls: true, udp: true } }));
+    const result = await insertNodes(ctx.env, pairs, 'sample'); return ok({ added: result.added, skipped: result.skipped, errors: [] });
+  },
+};
+
+export async function exportResponse(ctx: Context, target: string) {
+  target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
+  const load = async () => {
+  const st = await getSettings(ctx.env), nodes = await allNodes(ctx.env);
+  if (target === 'singbox') return JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2);
+  if (target === 'base64' || target === 'links') return exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text;
+  return configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
+  };
+  const text = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
+  const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
+    ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
+  const response = textResponse(ctx, text, kind[0], kind[1]);
+  if (target === 'clash') response.headers.set('profile-update-interval', '6');
+  return response;
+}
+
+export async function subscriptionResponse(ctx: Context) {
+  const token = ctx.url.pathname.slice(5);
+  if (!/^sk-[\w-]{16,128}$/.test(token)) return fail('无效的订阅密钥', 403);
+  const row = await ctx.env.DB.prepare('UPDATE tokens SET hits=hits+1,last_hit=? WHERE token=? RETURNING id').bind(now(), token).first();
+  if (!row) return fail('无效的订阅密钥', 403);
+  await ensureIdentity(ctx.env);
+  return exportResponse(ctx, ctx.url.searchParams.get('target') || 'clash');
+}
+
+// Coordinate mutations across Worker isolates, including imports, restores and Cron.
+// Health progress uses its own lease and checks the active job in every write.
+const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance']);
+export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
+  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx)) : handler]));

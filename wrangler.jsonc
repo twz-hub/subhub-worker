@@ -1,0 +1,40 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "subhub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-17",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "routes": [{ "pattern": "proxy.tangwz.cn", "custom_domain": true }],
+  "dev": {
+    "ip": "127.0.0.1",
+    "port": 8797
+  },
+  "vars": {
+    "APP_VERSION": "3.1.0-cf-free"
+  },
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "./static",
+    "run_worker_first": ["/api/*", "/sub/*", "/static/*"],
+    "not_found_handling": "single-page-application"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "subhub",
+      "database_id": "61de39c0-99d2-4d5c-8351-b6d25ab2c928",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "COORDINATOR", "class_name": "SubHubCoordinator" }]
+  },
+  "exports": {
+    "SubHubCoordinator": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  "observability": { "enabled": false }
+}

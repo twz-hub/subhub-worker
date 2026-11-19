@@ -1,0 +1,160 @@
+import { Env, NodeRecord, ParsedNode, Settings } from './types';
+import { id, int, jsonBatches, now, parseJSON, PublicError, str } from './util';
+import { detectCountry, fingerprint } from './parser';
+
+export const defaults: Settings = {
+  check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
+  auto_disable_n: 0, clash_dns: false, auto_backup: true, auto_sync_min: 0,
+  clash_api_url: '', clash_api_secret: '', clash_sync_min: 0, check_concurrency: 3,
+  last_summary: null, last_check: '', last_backup_date: '', last_clash_sync: '',
+};
+
+export async function getSettings(env: Env): Promise<Settings> {
+  const load = async () => {
+    const rows = (await env.DB.prepare('SELECT key, value FROM settings').all()).results;
+    return Object.assign({ ...defaults }, Object.fromEntries(rows.map(r => [str(r.key), parseJSON(r.value, null)]))) as Settings;
+  };
+  return env.CLOUD ? env.CLOUD.memo('settings', 900_000, load) : load();
+}
+
+export async function setSettings(env: Env, patch: Record<string, unknown>): Promise<void> {
+  const statements = Object.entries(patch).map(([key, value]) =>
+    env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .bind(key, JSON.stringify(value)));
+  if (statements.length) await env.DB.batch(statements);
+  // The coordinator clears all data caches after mutations. Settings are also
+  // read within the same mutation (e.g. POST settings -> GET settings).
+  if (statements.length) env.CLOUD?.invalidate('settings');
+}
+
+export function parseNode(row: Record<string, any>): NodeRecord {
+  return { ...row, disabled: Boolean(row.disabled), pinned: Boolean(row.pinned), detail: parseJSON(row.detail, {}), history: parseJSON(row.history, []) } as unknown as NodeRecord;
+}
+
+export async function allNodes(env: Env): Promise<NodeRecord[]> {
+  const rows = (await env.DB.prepare('SELECT * FROM nodes ORDER BY pinned DESC, created, id').all()).results;
+  return rows.map(parseNode);
+}
+
+export async function listNodes(env: Env): Promise<NodeRecord[]> {
+  const load = async () => {
+    // Never load node credentials/fingerprints just to render the public list.
+    const rows = (await env.DB.prepare(`SELECT id,name,type,server,port,country,status,latency_ms,fail_reason,last_check,
+      history,fail_streak,disabled,pinned,node_group,clash_delay_ms,clash_delay_at,source,created
+      FROM nodes ORDER BY pinned DESC,created,id`).all()).results;
+    return rows.map(row => ({ ...parseNode({ ...row, detail: '{}', fingerprint: '' }),
+      history: parseJSON<NodeRecord['history']>(row.history, []).slice(-14) }));
+  };
+  return env.CLOUD ? env.CLOUD.memo('nodes-list', 300_000, load) : load();
+}
+
+export async function findNode(env: Env, nodeId: string): Promise<NodeRecord | null> {
+  const row = await env.DB.prepare('SELECT * FROM nodes WHERE id=?').bind(nodeId).first();
+  return row ? parseNode(row) : null;
+}
+
+export async function prepareNodeInsert(env: Env, pairs: ParsedNode[], source: string, removing = 0) {
+  const existing = new Map((await env.DB.prepare('SELECT id,fingerprint FROM nodes').all()).results.map(r => [str(r.fingerprint), str(r.id)]));
+  const inserted: NodeRecord[] = [];
+  const matchedIds = new Set<string>();
+  for (const p of pairs) {
+    const fp = await fingerprint(p.detail);
+    const match = existing.get(fp);
+    if (match) { matchedIds.add(match); continue; }
+    const node: NodeRecord = {
+      id: id(), name: p.name, detail: p.detail, type: str(p.detail.type), server: str(p.detail.server),
+      port: int(p.detail.port), fingerprint: fp, country: detectCountry(p.name), status: 'unknown',
+      latency_ms: null, fail_reason: null, last_check: null, history: [], fail_streak: 0,
+      disabled: false, pinned: false, node_group: '', clash_delay_ms: null, clash_delay_at: null,
+      source, created: now(),
+    };
+    existing.set(fp, node.id); matchedIds.add(node.id);
+    inserted.push(node);
+  }
+  if (existing.size - removing > 5000) throw new PublicError('节点库存上限为 5000 个，请先清理旧节点');
+  return { added: inserted.length, skipped: pairs.length - inserted.length, nodes: inserted, matchedIds: [...matchedIds],
+    statements: () => nodeInsertStatements(env, inserted) };
+}
+
+export async function insertNodes(env: Env, pairs: ParsedNode[], source: string) {
+  const plan = await prepareNodeInsert(env, pairs, source);
+  const statements = plan.statements();
+  if (statements.length) await env.DB.batch(statements);
+  return { added: plan.added, skipped: plan.skipped, nodes: plan.nodes };
+}
+
+export async function updateNode(env: Env, nodeId: string, fields: Record<string, unknown>): Promise<void> {
+  const allowed = new Set(['name', 'country', 'status', 'latency_ms', 'fail_reason', 'last_check', 'history',
+    'fail_streak', 'disabled', 'pinned', 'node_group', 'clash_delay_ms', 'clash_delay_at']);
+  const entries = Object.entries(fields).filter(([key]) => allowed.has(key));
+  if (!entries.length) return;
+  const values = entries.map(([key, value]) => key === 'history' ? JSON.stringify(value) :
+    ['disabled', 'pinned'].includes(key) ? (value ? 1 : 0) : value);
+  await env.DB.prepare(`UPDATE nodes SET ${entries.map(([k]) => `${k}=?`).join(',')} WHERE id=?`)
+    .bind(...values, nodeId).run();
+}
+
+export async function backupPayload(env: Env) {
+  const [nodes, tokens, subs, settings] = await env.DB.batch<any>([
+    env.DB.prepare('SELECT * FROM nodes ORDER BY created'),
+    env.DB.prepare('SELECT * FROM tokens ORDER BY created'),
+    env.DB.prepare('SELECT * FROM subscriptions ORDER BY created'),
+    env.DB.prepare('SELECT key,value FROM settings'),
+  ]);
+  return {
+    version: 3, exported_at: now(), nodes: nodes.results.map(parseNode).map(n => ({ ...n, group: n.node_group })),
+    tokens: tokens.results, subs: subs.results.map(s => ({ ...s, node_ids: parseJSON(s.node_ids, []), traffic: parseJSON(s.traffic, {}) })),
+    settings: Object.fromEntries(settings.results.map(r => [str(r.key), parseJSON(r.value, null)])),
+  };
+}
+
+export async function syncSubscription(env: Env, sub: Record<string, any>) {
+  const { fetchSubscription, parseTraffic } = await import('./fetch');
+  const { parseSubscriptionResponse } = await import('./parser');
+  const response = await fetchSubscription(sub.url);
+  const traffic = parseTraffic(response.headers.get('subscription-userinfo'));
+  const { nodes, errors, kind } = await parseSubscriptionResponse(response.text);
+  // A partial parse is not an authoritative list of removals or subscription references.
+  if (errors.length) throw new PublicError(`订阅内容未能完整解析，已取消同步并保留现有节点：${errors[0]}`);
+  const source = 'sub:' + sub.id;
+  const oldIds = parseJSON<string[]>(sub.node_ids, []);
+  const [old, otherSubs] = await env.DB.batch<any>([
+    env.DB.prepare('SELECT id,fingerprint,source FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
+    env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id!=?').bind(sub.id),
+  ]);
+  const sharedIds = new Set(otherSubs.results.flatMap(row => parseJSON<string[]>(row.node_ids, [])));
+  const newFPs = new Set(await Promise.all(nodes.map(n => fingerprint(n.detail))));
+  const removed = old.results.filter(n => !newFPs.has(str(n.fingerprint)) && str(n.source).startsWith('sub:') && !sharedIds.has(str(n.id))).map(n => str(n.id));
+  const result = await prepareNodeInsert(env, nodes, source, removed.length);
+  const statements: D1PreparedStatement[] = [env.DB.prepare(
+    'UPDATE subscriptions SET node_ids=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=? WHERE id=?')
+    .bind(JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(traffic || parseJSON(sub.traffic, {})), traffic ? now() : sub.traffic_updated || null, sub.id)];
+  // The caller holds the data-write lease, so the shared reference snapshot stays valid.
+  if (removed.length) statements.push(env.DB.prepare(`DELETE FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND source LIKE 'sub:%'`)
+    .bind(JSON.stringify(removed)));
+  statements.push(...result.statements());
+  await env.DB.batch(statements);
+  return { added: result.added, removed: removed.length, skipped: nodes.length - result.added, errors, kind };
+}
+
+export function nodeInsertStatements(env: Env, nodes: NodeRecord[]): D1PreparedStatement[] {
+  return jsonBatches(nodes).map(batch => env.DB.prepare(`INSERT INTO nodes
+      (id,name,detail,type,server,port,fingerprint,country,status,latency_ms,fail_reason,last_check,history,fail_streak,disabled,pinned,node_group,clash_delay_ms,clash_delay_at,source,created)
+      SELECT json_extract(value,'$.id'),json_extract(value,'$.name'),json_extract(value,'$.detail'),json_extract(value,'$.type'),
+      json_extract(value,'$.server'),json_extract(value,'$.port'),json_extract(value,'$.fingerprint'),json_extract(value,'$.country'),
+      json_extract(value,'$.status'),json_extract(value,'$.latency_ms'),json_extract(value,'$.fail_reason'),json_extract(value,'$.last_check'),
+      json_extract(value,'$.history'),json_extract(value,'$.fail_streak'),json_extract(value,'$.disabled'),json_extract(value,'$.pinned'),
+      json_extract(value,'$.node_group'),json_extract(value,'$.clash_delay_ms'),json_extract(value,'$.clash_delay_at'),json_extract(value,'$.source'),json_extract(value,'$.created')
+      FROM json_each(?)`).bind(batch));
+}
+
+export async function acquireLease(env: Env, name: string, seconds = 60): Promise<string | null> {
+  const token = id(), current = Math.floor(Date.now() / 1000);
+  const result = await env.DB.prepare(`INSERT INTO leases(name,token,expires) VALUES(?,?,?)
+    ON CONFLICT(name) DO UPDATE SET token=excluded.token,expires=excluded.expires WHERE leases.expires < ?`)
+    .bind(name, token, current + seconds, current).run();
+  return result.meta.changes ? token : null;
+}
+export async function releaseLease(env: Env, name: string, token: string): Promise<void> {
+  await env.DB.prepare('DELETE FROM leases WHERE name=? AND token=?').bind(name, token).run();
+}

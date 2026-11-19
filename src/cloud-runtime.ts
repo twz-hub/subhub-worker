@@ -1,0 +1,151 @@
+import type { Settings } from './types';
+import { nextUtcDay, utcDay } from './free-policy';
+import { AppSignal } from './util';
+
+export const READ_SOFT_LIMIT = 4_000_000;
+export const WRITE_SOFT_LIMIT = 45_000;
+export const CACHE_TTL_MS = 300_000;
+
+export interface Usage {
+  day: string;
+  rows_read: number;
+  rows_written: number;
+}
+
+export function freshUsage(nowMs = Date.now()): Usage {
+  return { day: utcDay(nowMs), rows_read: 0, rows_written: 0 };
+}
+
+/** An application circuit breaker, not an account-wide Cloudflare quota meter. */
+export class D1UsageGuard {
+  usage: Usage;
+  writeGeneration = 0;
+  essential = false;
+  constructor(usage?: Usage, private clock: () => number = Date.now) {
+    this.usage = usage && usage.day === utcDay(clock()) ? { ...usage } : freshUsage(clock());
+  }
+  private refresh() {
+    if (this.usage.day !== utcDay(this.clock())) this.usage = freshUsage(this.clock());
+  }
+  check(write: boolean) {
+    this.refresh();
+    if (this.usage.rows_read >= (this.essential ? 4_800_000 : READ_SOFT_LIMIT) ||
+        write && this.usage.rows_written >= (this.essential ? 90_000 : WRITE_SOFT_LIMIT)) {
+      throw new AppSignal('FREE_D1_BUDGET');
+    }
+  }
+  record(result: { meta?: { rows_read?: number; rows_written?: number } }) {
+    this.refresh();
+    this.usage.rows_read += Math.max(0, Number(result.meta?.rows_read) || 0);
+    const written = Math.max(0, Number(result.meta?.rows_written) || 0);
+    this.usage.rows_written += written;
+    if (written) this.writeGeneration++;
+  }
+  view() {
+    this.refresh();
+    return { ...this.usage, read_soft_limit: READ_SOFT_LIMIT, write_soft_limit: WRITE_SOFT_LIMIT,
+      resets_at: nextUtcDay(this.clock()), scope: 'this_application_observed_d1' };
+  }
+}
+
+// Retain native statements for batch(): D1 rejects arbitrary wrapper objects.
+export function meteredDatabase(database: D1Database, guard: D1UsageGuard): D1Database {
+  const originals = new WeakMap<object, D1PreparedStatement>();
+  const writes = new WeakMap<object, boolean>();
+  const isWrite = (sql: string) => /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i.test(sql);
+  const isQuotaFailure = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    return /FREE_D1_(?:BUDGET|QUOTA)|D1[^\n]*(?:daily|quota|read limit|write limit)|daily[^\n]*(?:limit|quota)/i.test(message);
+  };
+  const databaseOperation = async <T>(operation: () => Promise<T>): Promise<T> => {
+    try { return await operation(); }
+    catch (error) { throw new AppSignal(isQuotaFailure(error) ? 'FREE_D1_QUOTA' : 'DATABASE_OPERATION_FAILED'); }
+  };
+  function statement(native: D1PreparedStatement, write: boolean): D1PreparedStatement {
+    const wrapped = {
+      bind(...values: unknown[]) { return statement(native.bind(...values), write); },
+      async all<T>() {
+        guard.check(write);
+        const result = await databaseOperation(() => native.all<T>()); guard.record(result); return result;
+      },
+      async run<T>() {
+        guard.check(write);
+        const result = await databaseOperation(() => native.run<T>()); guard.record(result); return result;
+      },
+      async first<T>(column?: string): Promise<T | null> {
+        guard.check(write);
+        // Native first() omits metadata. all() has the same one-statement SQL
+        // semantics, and lets the guard include auth and token UPDATE RETURNING.
+        const result = await databaseOperation(() => native.all<Record<string, unknown>>()); guard.record(result);
+        const row = result.results[0];
+        if (!row) return null;
+        if (column !== undefined && !Object.hasOwn(row, column)) throw new AppSignal('D1_COLUMN_NOTFOUND');
+        return (column === undefined ? row : row[column]) as T;
+      },
+      async raw<T>(_options?: { columnNames?: boolean }): Promise<T[]> {
+        // raw() omits D1 scan/write metadata. Returned row count is not rows
+        // scanned, and UPDATE RETURNING may also have modified many rows.
+        throw new AppSignal('UNMETERED_D1_OPERATION');
+      },
+    } as D1PreparedStatement;
+    originals.set(wrapped, native); writes.set(wrapped, write); return wrapped;
+  }
+  return new Proxy(database, {
+    get(target, property) {
+      if (property === 'prepare') return (sql: string) => statement(target.prepare(sql), isWrite(sql));
+      if (property === 'batch') return async <T>(batch: D1PreparedStatement[]) => {
+        guard.check(batch.some(item => writes.get(item) !== false));
+        const result = await databaseOperation(() => target.batch<T>(batch.map(item => originals.get(item) || item)));
+        for (const item of result) guard.record(item);
+        return result;
+      };
+      // exec()/sessions would bypass accounting; require explicit integration.
+      if (property === 'exec' || property === 'withSession' || property === 'dump') {
+        return () => { throw new AppSignal('UNMETERED_D1_OPERATION'); };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/** Bounded allowlisted keys only; never cache authentication or token checks. */
+export class ApplicationCache {
+  private entries = new Map<string, { expires: number; value: unknown }>();
+  private generation = 0;
+  clear() { this.generation++; this.entries.clear(); }
+  delete(key: string, ...otherKeys: string[]) {
+    this.generation++;
+    this.entries.delete(key);
+    for (const otherKey of otherKeys) this.entries.delete(otherKey);
+  }
+  async memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+    const hit = this.entries.get(key);
+    if (hit && hit.expires > Date.now()) return hit.value as T;
+    if (hit) this.entries.delete(key);
+    const generation = this.generation;
+    const value = await load();
+    // Keep large export/backup bodies out of the object's persistent cache.
+    // An invalidation while load() was in flight must not reintroduce old data.
+    if (generation === this.generation && ttlMs > 0 && (typeof value !== 'string' || value.length <= 2_000_000)) {
+      const current = Date.now();
+      for (const [entryKey, entry] of this.entries) if (entry.expires <= current) this.entries.delete(entryKey);
+      if (!this.entries.has(key) && this.entries.size >= 12) this.entries.delete(this.entries.keys().next().value!);
+      this.entries.set(key, { value, expires: Date.now() + ttlMs });
+    }
+    return value;
+  }
+}
+
+const HEALTH_VIEW_CACHE_KEYS = ['settings', 'nodes-list', 'summary', 'export-clash', 'export-singbox', 'export-links', 'export-base64'] as const;
+
+export function invalidateHealthViews(cache: ApplicationCache): void {
+  cache.delete(HEALTH_VIEW_CACHE_KEYS[0], ...HEALTH_VIEW_CACHE_KEYS.slice(1));
+}
+
+export interface CloudRuntime {
+  memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;
+  invalidate(key?: string): void;
+  status(settings: Settings): Record<string, unknown>;
+  reserveHealthQueue(count: number): Promise<void>;
+}

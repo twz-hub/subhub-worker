@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { INBOUND_BODY_TIMEOUT_MS, readLimited } from '../src/fetch.ts';
+
+test('inbound body timeout cancels a stream that never finishes', async () => {
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"partial":')); },
+    cancel() { cancelled = true; },
+  });
+  await assert.rejects(readLimited(body, 1024, 20), { message: 'REQUEST_BODY_TIMEOUT' });
+  assert.equal(cancelled, true);
+});
+
+test('inbound timeout is a whole-body deadline and rejects a slow drip', async () => {
+  let cancelled = false;
+  let ticker: ReturnType<typeof setInterval> | undefined;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{'));
+      ticker = setInterval(() => controller.enqueue(new TextEncoder().encode(' ')), 10);
+    },
+    cancel() {
+      cancelled = true;
+      if (ticker) clearInterval(ticker);
+    },
+  });
+  await assert.rejects(readLimited(body, 1024, 35), { message: 'REQUEST_BODY_TIMEOUT' });
+  assert.equal(cancelled, true);
+});
+
+test('the configured inbound timeout remains finite and remote response callers can omit it', async () => {
+  assert.ok(INBOUND_BODY_TIMEOUT_MS >= 1000 && INBOUND_BODY_TIMEOUT_MS <= 60_000);
+  assert.equal(await readLimited(new Blob(['synthetic response']).stream()), 'synthetic response');
+});

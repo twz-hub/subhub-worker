@@ -1,0 +1,222 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { FINGERPRINT_VERSION, fingerprint, MAX_IMPORT_LINE_LENGTH, MAX_IMPORT_LINES, parsePayload, parseURI } from '../src/parser.ts';
+import { collect, toLink, toSingboxConfig } from '../src/exporter.ts';
+import type { NodeRecord } from '../src/types.ts';
+
+const endpoint = { server: 'example.com', port: 443 };
+const uuid = '11111111-1111-1111-1111-111111111111';
+const protocols = [
+  { type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password' },
+  { type: 'ssr', cipher: 'aes-128-cfb', protocol: 'origin', obfs: 'plain', password: 'synthetic-password' },
+  { type: 'vmess', uuid },
+  { type: 'vless', uuid },
+  { type: 'trojan', password: 'synthetic-password' },
+  { type: 'hysteria', 'auth-str': 'synthetic-password' },
+  { type: 'hysteria2', password: 'synthetic-password' },
+  { type: 'tuic', uuid, password: 'synthetic-password' },
+  { type: 'http', username: 'test', password: 'synthetic-password' },
+  { type: 'socks5', username: 'test', password: 'synthetic-password' },
+  { type: 'snell', psk: 'synthetic-password', version: 3 },
+];
+const asNode = (detail: Record<string, any>): NodeRecord => ({
+  id: 'synthetic-id', name: 'synthetic-node', detail, type: detail.type, ...endpoint,
+  fingerprint: '', country: 'OTHER', status: 'unknown', latency_ms: null, fail_reason: null,
+  last_check: null, history: [], fail_streak: 0, disabled: false, pinned: false,
+  node_group: '', clash_delay_ms: null, clash_delay_at: null, source: 'test', created: '',
+});
+
+test('large export grouping preserves order, unique names and node exclusions', () => {
+  const nodes = Array.from({ length: 5000 }, (_, index) => ({
+    ...asNode({ ...endpoint, type: 'trojan', password: 'synthetic-password' }),
+    id: `node-${index}`, name: `node-${index}`, node_group: 'synthetic-group',
+    pinned: index === 4999, disabled: index === 100, status: index === 200 ? 'dead' : 'alive',
+  } as NodeRecord));
+  const result = collect(nodes, true);
+  const members = result.groups.get('G|synthetic-group')!;
+  assert.equal(result.entries.length, 4998);
+  assert.equal(members.length, 4998);
+  assert.equal(members[0], 'node-4999');
+  assert.equal(members[1], 'node-0');
+  assert.equal(members.at(-1), 'node-4998');
+  assert.equal(members.includes('node-100'), false);
+  assert.equal(members.includes('node-200'), false);
+  assert.equal(new Set(members).size, members.length);
+});
+
+test('large exports disambiguate repeated names and existing suffixes consistently', () => {
+  const sample = asNode({ ...endpoint, type: 'trojan', password: 'synthetic-password' });
+  const nodes = Array.from({ length: 5000 }, (_, index) => ({
+    ...sample, id: `node-${index}`, name: index === 0 ? 'duplicate #2' : 'duplicate',
+  }));
+  const names = collect(nodes).entries.map(entry => entry.proxy.name);
+  assert.deepEqual(names.slice(0, 4), ['duplicate #2', 'duplicate', 'duplicate #3', 'duplicate #4']);
+  assert.equal(names.at(-1), 'duplicate #5000');
+  assert.equal(new Set(names).size, 5000);
+});
+
+test('fingerprint schema version supports a one-time persisted-data migration', () => {
+  assert.equal(FINGERPRINT_VERSION, 2);
+});
+
+for (const protocol of protocols) {
+  test(`${protocol.type}: display, field order and parser defaults keep the same identity`, async () => {
+    const detail = { ...endpoint, ...protocol };
+    const reordered = Object.fromEntries(Object.entries(detail).reverse());
+    assert.equal(await fingerprint(detail), await fingerprint({
+      ...reordered, name: 'different display name', udp: true, network: 'tcp', 'skip-cert-verify': false,
+    }));
+  });
+}
+
+for (const protocol of protocols.slice(0, 8)) {
+  test(`${protocol.type}: equivalent share-link imports retain the same fingerprint`, async () => {
+    const detail = { ...endpoint, ...protocol };
+    const link = toLink(detail, 'synthetic round trip');
+    assert.ok(link);
+    const parsed = parseURI(link);
+    assert.ok(parsed);
+    assert.equal(await fingerprint(detail), await fingerprint(parsed.detail));
+  });
+}
+
+for (const type of ['vless', 'vmess', 'http', 'socks5']) {
+  test(`${type}: TLS on/off produces a distinct identity`, async () => {
+    const detail = { ...endpoint, type, uuid, username: 'test' };
+    assert.notEqual(await fingerprint({ ...detail, tls: false }), await fingerprint({ ...detail, tls: true }));
+    assert.equal(await fingerprint(detail), await fingerprint({ ...detail, tls: false }));
+  });
+}
+
+for (const type of ['trojan', 'hysteria', 'hysteria2', 'tuic']) {
+  test(`${type}: implicit TLS is equivalent to explicit TLS`, async () => {
+    const detail = { ...endpoint, type, uuid, password: 'synthetic-password' };
+    assert.equal(await fingerprint(detail), await fingerprint({ ...detail, tls: true }));
+  });
+}
+
+test('TLS certificate policy and client fingerprint remain part of the identity', async () => {
+  const detail = { ...endpoint, type: 'vless', uuid, tls: true };
+  assert.notEqual(await fingerprint(detail), await fingerprint({ ...detail, 'skip-cert-verify': true }));
+  assert.notEqual(await fingerprint(detail), await fingerprint({ ...detail, 'client-fingerprint': 'chrome' }));
+  assert.equal(await fingerprint({ ...detail, sni: 'tls.example.com' }), await fingerprint({ ...detail, servername: 'tls.example.com' }));
+});
+
+test('VMess alterId default is normalized but different values stay distinct', async () => {
+  const detail = { ...endpoint, type: 'vmess', uuid };
+  assert.equal(await fingerprint(detail), await fingerprint({ ...detail, alterId: 0, cipher: 'auto' }));
+  assert.equal(await fingerprint({ ...detail, alterId: '64' }), await fingerprint({ ...detail, alterId: 64 }));
+  assert.notEqual(await fingerprint({ ...detail, alterId: 0 }), await fingerprint({ ...detail, alterId: 64 }));
+});
+
+test('Snell version, TUIC options and future connection fields are not dropped', async () => {
+  const snell = { ...endpoint, type: 'snell', psk: 'synthetic-password' };
+  assert.notEqual(await fingerprint({ ...snell, version: 2 }), await fingerprint({ ...snell, version: 3 }));
+  const tuic = { ...endpoint, type: 'tuic', uuid, password: 'synthetic-password' };
+  assert.notEqual(await fingerprint({ ...tuic, 'udp-relay-mode': 'native' }), await fingerprint({ ...tuic, 'udp-relay-mode': 'quic' }));
+  assert.notEqual(await fingerprint({ ...tuic, 'congestion-controller': 'bbr' }), await fingerprint({ ...tuic, 'congestion-controller': 'cubic' }));
+  assert.notEqual(await fingerprint(tuic), await fingerprint({ ...tuic, 'dialer-proxy': 'other-node' }));
+});
+
+test('all WebSocket headers and Reality connection fields participate in identity', async () => {
+  const detail = { ...endpoint, type: 'vless', uuid, tls: true, network: 'ws' };
+  assert.equal(await fingerprint(detail), await fingerprint({ ...detail, 'ws-opts': { path: '/', headers: {} } }));
+  assert.notEqual(await fingerprint(detail), await fingerprint({ ...detail, 'ws-opts': { headers: { 'X-Custom': 'value' } } }));
+  assert.notEqual(await fingerprint(detail), await fingerprint({ ...detail, 'reality-opts': { 'public-key': 'synthetic-key' } }));
+});
+
+test('SS obfs URI exports SIP003 plugin names and option keys for sing-box', () => {
+  const parsed = parseURI('ss://YWVzLTEyOC1nY206cGFzcw==@example.com:443?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#obfs');
+  assert.ok(parsed);
+  const { config } = toSingboxConfig([asNode(parsed.detail)]);
+  const outbound = config.outbounds.find(value => value.type === 'shadowsocks');
+  assert.ok(outbound);
+  assert.equal(outbound.plugin, 'obfs-local');
+  assert.equal(outbound.plugin_opts, 'obfs=http;obfs-host=cdn.example.com');
+  assert.deepEqual(parseURI(toLink(parsed.detail, 'round trip')!)?.detail, parsed.detail);
+});
+
+test('plugin boolean flags stay bare and explicit false values stay explicit', () => {
+  const detail = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password',
+    plugin: 'v2ray-plugin', 'plugin-opts': { tls: true, mux: false, host: 'cdn.example.com' } };
+  const outbound = toSingboxConfig([asNode(detail)]).config.outbounds.find(value => value.type === 'shadowsocks');
+  assert.equal(outbound?.plugin, 'v2ray-plugin');
+  assert.equal(outbound?.plugin_opts, 'tls;mux=false;host=cdn.example.com');
+  const plugin = new URL(toLink(detail, 'test')!).searchParams.get('plugin');
+  assert.equal(plugin, 'v2ray-plugin;tls;mux=false;host=cdn.example.com');
+});
+
+test('Clash obfs plugin options retain boolean values in SIP003 exports', () => {
+  const detail = { ...endpoint, type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password',
+    plugin: 'obfs', 'plugin-opts': { mode: 'http', host: 'cdn.example.com', flag: true, other: false } };
+  const outbound = toSingboxConfig([asNode(detail)]).config.outbounds.find(value => value.type === 'shadowsocks');
+  assert.equal(outbound?.plugin, 'obfs-local');
+  assert.equal(outbound?.plugin_opts, 'obfs=http;obfs-host=cdn.example.com;obfs-flag;obfs-other=false');
+});
+
+test('non-obfs plugins keep their own option names when parsed', () => {
+  const parsed = parseURI('ss://YWVzLTEyOC1nY206cGFzcw==@example.com:443?plugin=v2ray-plugin%3Bobfs%3Dhttp%3Btls#test');
+  assert.equal(parsed?.detail.plugin, 'v2ray-plugin');
+  assert.deepEqual(parsed?.detail['plugin-opts'], { obfs: 'http', tls: true });
+});
+
+for (const encoded of [false, true]) {
+  test(`malformed nonempty subscription lines are reported (${encoded ? 'Base64' : 'plain'})`, () => {
+    const content = '# comment\n\nss://YWVzLTEyOC1nY206cGFzcw==@example.com:443#valid\ntrojan:/broken\ngarbage';
+    const result = parsePayload(encoded ? Buffer.from(content).toString('base64') : content);
+    assert.equal(result.nodes.length, 1);
+    assert.equal(result.errors.length, 2);
+    assert.match(result.errors[0], /第 4 行/);
+    assert.match(result.errors[1], /第 5 行/);
+  });
+}
+
+test('VLESS security and transport parameter values are case-insensitive', () => {
+  const parsed = parseURI('vless://synthetic-uuid@example.com:443?security=REALITY&type=WS&pbk=synthetic-key&sid=ab12#case');
+  assert.ok(parsed);
+  assert.equal(parsed.detail.tls, true);
+  assert.equal(parsed.detail.network, 'ws');
+  assert.deepEqual(parsed.detail['reality-opts'], { 'public-key': 'synthetic-key', 'short-id': 'ab12' });
+});
+
+test('line input rejects excessive line counts before URI parsing', () => {
+  const input = 'proxies:\n' + ('#\n'.repeat(MAX_IMPORT_LINES)) + 'trojan://pw@example.com:443';
+  assert.throws(() => parsePayload(input), new RegExp(`超过 ${MAX_IMPORT_LINES} 行限制`));
+});
+
+test('single oversized lines are rejected before URI parsing', () => {
+  const input = 'proxies: ' + 'x'.repeat(MAX_IMPORT_LINE_LENGTH);
+  assert.throws(() => parsePayload(input), new RegExp(`超过 ${MAX_IMPORT_LINE_LENGTH} 字符限制`));
+});
+
+test('single line length limit accepts exactly 256 KiB and rejects the next character', () => {
+  const prefix = 'trojan://pw@example.com:443#';
+  const atLimit = prefix + 'n'.repeat(MAX_IMPORT_LINE_LENGTH - prefix.length);
+  assert.equal(atLimit.length, MAX_IMPORT_LINE_LENGTH);
+  assert.equal(parsePayload(atLimit).nodes.length, 1);
+
+  const overLimit = atLimit + 'n';
+  assert.throws(() => parsePayload(overLimit), new RegExp(`超过 ${MAX_IMPORT_LINE_LENGTH} 字符限制`));
+});
+
+test('Clash YAML rejects the 5001st proxy before expanding aliases', () => {
+  const proxies = ['  - &p {name: n0, type: trojan, server: example.com, port: 443, password: pw}',
+    ...Array.from({ length: 5000 }, () => '  - *p')];
+  assert.throws(() => parsePayload(`proxies:\n${proxies.join('\n')}`), /最多导入 5000 个节点/);
+});
+
+test('5000 URI lines remain within the import limit', () => {
+  const link = 'trojan://pw@example.com:443';
+  assert.equal(parsePayload(Array.from({ length: 5000 }, () => link).join('\n')).nodes.length, 5000);
+});
+
+test('Base64 subscriptions with 5000 nodes remain within the import limit', () => {
+  const link = 'trojan://pw@example.com:443';
+  const encoded = Buffer.from(Array.from({ length: 5000 }, () => link).join('\n')).toString('base64');
+  assert.equal(parsePayload(encoded).nodes.length, 5000);
+});
+
+test('URI lists stop on the 5001st valid node', () => {
+  const link = 'trojan://pw@example.com:443';
+  assert.throws(() => parsePayload(Array.from({ length: 5001 }, () => link).join('\n')), /最多导入 5000 个节点/);
+});

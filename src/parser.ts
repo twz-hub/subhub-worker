@@ -1,0 +1,275 @@
+import { parseDocument } from 'yaml';
+import type { ParsedNode } from './types';
+import { base64Decode, PublicError, sha256, str } from './util';
+
+const regions: Array<[string, string, string]> = [
+  ['HK', '香港', '香港|Hong\\s*Kong|HKG'], ['TW', '台湾', '台湾|臺灣|台北|臺北|新北|彰化|台中|Taiwan|TWN'],
+  ['MO', '澳门', '澳门|澳門|Macau|Macao'], ['JP', '日本', '日本|东京|東京|大阪|埼玉|名古屋|横滨|Japan|Tokyo|Osaka|JPN'],
+  ['SG', '新加坡', '新加坡|狮城|Singapore|SGP'], ['US', '美国', '美国|洛杉矶|圣何塞|凤凰城|西雅图|芝加哥|纽约|达拉斯|硅谷|United\\s*States|America|USA'],
+  ['KR', '韩国', '韩国|韓國|首尔|首爾|春川|Korea|Seoul|KOR'], ['GB', '英国', '英国|倫敦|伦敦|曼城|United\\s*Kingdom|Britain|London|UK|GBR'],
+  ['DE', '德国', '德国|法蘭克福|法兰克福|柏林|Germany|Frankfurt|Berlin|DEU'], ['FR', '法国', '法国|巴黎|马赛|France|Paris'],
+  ['CA', '加拿大', '加拿大|多伦多|溫哥華|温哥华|Canada|Toronto'], ['AU', '澳大利亚', '澳大利亚|澳洲|悉尼|墨尔本|Australia|Sydney'],
+  ['NL', '荷兰', '荷兰|阿姆斯特丹|Netherlands|Amsterdam'], ['RU', '俄罗斯', '俄罗斯|莫斯科|圣彼得堡|Russia|Moscow'],
+  ['IN', '印度', '印度(?!尼)|孟买|新德里|India(?!nesia)|Mumbai'], ['MY', '马来西亚', '马来西亚|吉隆坡|Malaysia'],
+  ['TH', '泰国', '泰国|曼谷|Thailand|Bangkok'], ['VN', '越南', '越南|Vietnam'], ['PH', '菲律宾', '菲律宾|Philippines'],
+  ['ID', '印尼', '印尼|印度尼西亚|雅加达|Indonesia'], ['TR', '土耳其', '土耳其|伊斯坦布尔|Turkey|Türkiye'],
+  ['AE', '阿联酋', '阿联酋|迪拜|Dubai|Emirates|UAE'], ['BR', '巴西', '巴西|Brazil'], ['AR', '阿根廷', '阿根廷|Argentina'],
+  ['IT', '意大利', '意大利|米兰|Italy|Milan'], ['ES', '西班牙', '西班牙|马德里|Spain|Madrid'],
+];
+const flag = (code: string) => [...code].map(c => String.fromCodePoint(127397 + c.charCodeAt(0))).join('');
+const regionRules = regions.map(([code, , pattern]) => [code, new RegExp(`${pattern}|${flag(code)}|(?<![a-z0-9])${code}(?![a-z])`, 'i')] as const);
+export const regionOrder = regions.map(r => r[0]);
+export const detectCountry = (name: string): string => regionRules.find(([, re]) => re.test(name))?.[0] || 'OTHER';
+export function countryLabel(code: string): [string, string] {
+  const region = regions.find(r => r[0] === code);
+  return region ? [flag(code), region[1]] : ['🌏', '其他'];
+}
+
+const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'socks5', 'http', 'snell']);
+export const MAX_IMPORT_LINES = 200_000;
+export const MAX_IMPORT_LINE_LENGTH = 256 * 1024;
+const MAX_BASE64_ENVELOPE_LENGTH = 8 * 1024 * 1024;
+const MAX_IMPORT_NODES = 5000;
+const decode = (s: string) => decodeURIComponent(s);
+function normalize(detail: Record<string, any>, name = ''): ParsedNode {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) throw new PublicError('节点配置无效');
+  const type = str(detail.type).toLowerCase();
+  const server = str(detail.server).replace(/^\[|\]$/g, '').trim();
+  const port = Number(detail.port);
+  if (!types.has(type) || !server || server.length > 253 || /[\s/@?#]/.test(server) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new PublicError('节点类型、主机或端口无效');
+  }
+  const clean: Record<string, any> = { ...detail, type, server, port };
+  delete clean.name;
+  if (clean.alpn != null) clean.alpn = (Array.isArray(clean.alpn) ? clean.alpn : str(clean.alpn).split(',')).map(str).filter(Boolean);
+  if (JSON.stringify(clean).length > 65536) throw new PublicError('单节点配置过大');
+  return { detail: clean, name: (name || `${type}-${server}:${port}`).slice(0, 256) };
+}
+export const normalizeNode = normalize;
+
+function netOptions(q: URLSearchParams, d: Record<string, any>) {
+  const network = (q.get('type') || 'tcp').toLowerCase();
+  d.network = network;
+  if (network === 'ws') d['ws-opts'] = { path: q.get('path') || '/', ...(q.get('host') ? { headers: { Host: q.get('host') } } : {}) };
+  if (network === 'grpc') d['grpc-opts'] = { 'grpc-service-name': q.get('serviceName') || '' };
+  if (network === 'h2' || network === 'http') d[network === 'h2' ? 'h2-opts' : 'http-opts'] = {
+    path: network === 'h2' ? (q.get('path') || '/') : [q.get('path') || '/'],
+    ...(q.get('host') ? (network === 'h2' ? { host: q.get('host')!.split(',') } : { headers: { Host: q.get('host')!.split(',') } }) : {}),
+  };
+}
+
+export function parseURI(input: string): ParsedNode | null {
+  try {
+    const uri = input.trim().replace(/^([A-Z0-9]+):/i, m => m.toLowerCase());
+    const scheme = uri.split('://')[0];
+    if (scheme === 'ss') {
+      let [body, fragment = ''] = uri.slice(5).split(/#(.*)/s);
+      const [authority, query = ''] = body.split(/\?(.*)/s);
+      body = authority.replace(/\/$/, '');
+      if (!body.includes('@')) body = base64Decode(body) || '';
+      const at = body.lastIndexOf('@');
+      if (at < 0) return null;
+      const user = decode(body.slice(0, at));
+      const credentials = user.includes(':') ? user : base64Decode(user) || '';
+      const colon = credentials.indexOf(':');
+      if (colon < 1) return null;
+      const address = new URL('ss://' + body.slice(at + 1));
+      const detail: Record<string, any> = { type: 'ss', server: address.hostname, port: Number(address.port), cipher: credentials.slice(0, colon), password: credentials.slice(colon + 1), udp: true };
+      const plugin = new URLSearchParams(query).get('plugin');
+      if (plugin) {
+        const [pluginName, ...opts] = plugin.split(';');
+        detail.plugin = pluginName === 'obfs-local' ? 'obfs' : pluginName;
+        detail['plugin-opts'] = Object.fromEntries(opts.filter(Boolean).map(v => {
+          const eq = v.indexOf('=');
+          const rawKey = eq < 0 ? v : v.slice(0, eq);
+          const key = pluginName === 'obfs-local' ? rawKey.replace(/^obfs-/, '').replace(/^obfs$/, 'mode') : rawKey;
+          return [key, eq < 0 ? true : v.slice(eq + 1)];
+        }));
+      }
+      return normalize(detail, decode(fragment));
+    }
+    if (scheme === 'ssr') {
+      const raw = base64Decode(uri.slice(6));
+      if (!raw) return null;
+      const [main, query = ''] = raw.split('/?');
+      const parts = main.split(':');
+      if (parts.length < 6) return null;
+      const [port, protocol, cipher, obfs, password] = parts.splice(-5);
+      const q = new URLSearchParams(query);
+      const d: Record<string, any> = { type: 'ssr', server: parts.join(':'), port: Number(port), protocol, cipher, obfs, password: base64Decode(password) || '', udp: true };
+      for (const [src, dest] of [['protoparam', 'protocol-param'], ['obfsparam', 'obfs-param']]) {
+        const value = base64Decode(q.get(src) || '');
+        if (value) d[dest] = value;
+      }
+      return normalize(d, base64Decode(q.get('remarks') || '') || '');
+    }
+    if (scheme === 'vmess') {
+      const j = JSON.parse(base64Decode(uri.slice(8)) || '{}');
+      const numericPort = Number(j.port || 443);
+      const d: Record<string, any> = { type: 'vmess', server: j.add, port: Number.isInteger(numericPort) ? numericPort : 443, uuid: str(j.id), alterId: Number(j.aid || 0), cipher: j.scy || 'auto', udp: true };
+      if (['tls', 'true', true, 1].includes(j.tls)) d.tls = true;
+      if (j.sni || (j.tls && j.host)) d.servername = j.sni || j.host;
+      if (j.net && str(j.net).toLowerCase() !== 'tcp') netOptions(new URLSearchParams({ type: str(j.net), path: j.path || '/', host: j.host || '', serviceName: j.path || '' }), d);
+      if (j.alpn) d.alpn = str(j.alpn).split(',');
+      return normalize(d, str(j.ps));
+    }
+    if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'hy2', 'tuic'].includes(scheme)) return null;
+    const u = new URL(uri), q = u.searchParams, type = scheme === 'hy2' ? 'hysteria2' : scheme;
+    const d: Record<string, any> = { type, server: u.hostname, port: Number(u.port || 443), udp: true };
+    const user = decode(u.username), password = decode(u.password);
+    if (type === 'vless') {
+      d.uuid = user;
+      if (q.get('flow')) d.flow = q.get('flow');
+      const security = (q.get('security') || '').toLowerCase();
+      if (['tls', 'reality'].includes(security)) d.tls = true;
+      if (security === 'reality') d['reality-opts'] = { 'public-key': q.get('pbk') || '', 'short-id': q.get('sid') || '' };
+    } else if (type === 'tuic') {
+      d.uuid = user; d.password = password;
+      if (q.get('congestion_control')) d['congestion-controller'] = q.get('congestion_control');
+      if (q.get('udp_relay_mode')) d['udp-relay-mode'] = q.get('udp_relay_mode');
+    } else if (type === 'hysteria') {
+      d['auth-str'] = q.get('auth') || user;
+      for (const [from, to] of [['upmbps', 'up'], ['downmbps', 'down']]) if (q.get(from)) d[to] = Number(q.get(from));
+    } else d.password = (password ? `${user}:${password}` : user) || q.get('auth') || '';
+    if (type === 'trojan') d.tls = true;
+    if (q.get('type')) netOptions(q, d);
+    if (q.get('sni') || q.get('peer')) d[type === 'vless' ? 'servername' : 'sni'] = q.get('sni') || q.get('peer');
+    if (q.get('fp')) d['client-fingerprint'] = q.get('fp');
+    if (['1', 'true'].includes(q.get('insecure') || '') || ['1', 'true'].includes(q.get('allowInsecure') || '')) d['skip-cert-verify'] = true;
+    if (q.get('alpn')) d.alpn = q.get('alpn')!.split(',').filter(Boolean);
+    if (q.get('obfs')) d.obfs = q.get('obfs');
+    if (q.get('obfs-password')) d['obfs-password'] = q.get('obfs-password');
+    return normalize(d, decode(u.hash.slice(1)));
+  } catch { return null; }
+}
+
+export function parsePayload(input: string): { nodes: ParsedNode[]; errors: string[]; kind: string } {
+  const text = str(input).trim();
+  if (!text) return { nodes: [], errors: ['内容为空'], kind: 'empty' };
+  const base64Envelope = !text.includes('://') && /^[A-Za-z0-9+/_=\s-]+$/.test(text);
+  checkImportTextBounds(text, base64Envelope);
+  function clash(raw: string, kind: string) {
+    try {
+      const doc = parseDocument(raw, { uniqueKeys: true, customTags: [] });
+      if (doc.errors.length) return null;
+      const proxyNode = doc.get('proxies', true) as { items?: unknown[] } | undefined;
+      if (Array.isArray(proxyNode?.items) && proxyNode.items.length > MAX_IMPORT_NODES) {
+        throw new PublicError('一次最多导入 5000 个节点');
+      }
+      const obj = doc.toJS({ maxAliasCount: 20 });
+      if (!obj || !Array.isArray(obj.proxies)) return null;
+      if (obj.proxies.length > MAX_IMPORT_NODES) throw new PublicError('一次最多导入 5000 个节点');
+      const nodes: ParsedNode[] = [], errors: string[] = [];
+      obj.proxies.forEach((p: any, i: number) => {
+        try {
+          if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error();
+          nodes.push(normalize(p, str(p.name)));
+        } catch { errors.push(`第 ${i + 1} 项节点配置无效`); }
+      });
+      return { nodes, errors: errors.slice(0, 50), kind };
+    } catch (error) {
+      if (error instanceof PublicError) throw error;
+      return null;
+    }
+  }
+  function lines(raw: string, kind: string) {
+    const nodes: ParsedNode[] = [], errors: string[] = [];
+    let start = 0, index = 0;
+    for (let offset = 0; offset <= raw.length; offset++) {
+      if (offset !== raw.length && raw.charCodeAt(offset) !== 10) continue;
+      let end = offset;
+      if (end > start && raw.charCodeAt(end - 1) === 13) end--;
+      const line = raw.slice(start, end);
+      index++;
+      if (line.trim() && !line.trim().startsWith('#')) {
+        const node = parseURI(line);
+        if (node) {
+          nodes.push(node);
+          if (nodes.length > MAX_IMPORT_NODES) throw new PublicError('一次最多导入 5000 个节点');
+        } else if (errors.length < 50) errors.push(`第 ${index} 行链接无法解析`);
+      }
+      start = offset + 1;
+    }
+    return { nodes, errors, kind };
+  }
+  if (/^\s*(proxies\s*:|\{|---)/m.test(text)) {
+    const result = clash(text, 'clash');
+    if (result) return result;
+  }
+  // A large single-line base64 feed is an encoded envelope, not a semantic
+  // subscription line. Avoid passing the full envelope through URI parsing.
+  const direct = base64Envelope && text.length > MAX_IMPORT_LINE_LENGTH
+    ? { nodes: [] as ParsedNode[], errors: [] as string[], kind: 'links' }
+    : lines(text, 'links');
+  if (direct.nodes.length) return direct;
+  const decoded = base64Decode(text);
+  if (decoded) {
+    checkImportTextBounds(decoded);
+    const yaml = clash(decoded, 'clash-base64');
+    if (yaml) return yaml;
+    const links = lines(decoded, 'base64');
+    if (links.nodes.length) return links;
+  }
+  return { nodes: [], errors: direct.errors.length ? direct.errors : ['无法识别的内容格式'], kind: 'unknown' };
+}
+
+function checkImportTextBounds(text: string, base64Envelope = false): void {
+  let lines = 1, lineLength = 0;
+  const maxLineLength = base64Envelope ? MAX_BASE64_ENVELOPE_LENGTH : MAX_IMPORT_LINE_LENGTH;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code === 10) {
+      lines++;
+      lineLength = 0;
+      if (lines > MAX_IMPORT_LINES) throw new PublicError(`导入内容超过 ${MAX_IMPORT_LINES} 行限制`);
+    } else if (code !== 13) {
+      lineLength++;
+      if (lineLength > maxLineLength) {
+        const label = base64Envelope ? 'Base64 内容' : '单行导入内容';
+        throw new PublicError(`${label}超过 ${maxLineLength} 字符限制`);
+      }
+    }
+  }
+}
+
+export function parseSubscriptionResponse(text: string) {
+  const result = parsePayload(text);
+  if (!result.nodes.length) throw new PublicError(result.errors[0] || '订阅中没有可识别的节点');
+  return result;
+}
+
+function canonical(value: any): any {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])]));
+  return value;
+}
+export async function fingerprint(detail: Record<string, any>): Promise<string> {
+  const normalized = normalize(detail).detail;
+  // Keep all connection options, including future protocol fields. A whitelist here
+  // previously merged nodes that differed in TLS, certificate checks or VMess aid.
+  // The name is removed by normalize; udp retains the legacy deduplication policy.
+  const identity = { ...normalized };
+  delete identity.udp;
+  for (const key of Object.keys(identity)) if (identity[key] == null || identity[key] === '') delete identity[key];
+  for (const key of ['uuid', 'password', 'cipher', 'protocol', 'username', 'psk', 'flow', 'auth-str', 'client-fingerprint',
+    'plugin', 'obfs', 'obfs-password', 'obfs-param', 'protocol-param']) identity[key] = str(normalized[key]);
+  identity.network = normalized.network || 'tcp';
+  identity.tls = ['trojan', 'hysteria', 'hysteria2', 'tuic'].includes(normalized.type) || Boolean(normalized.tls);
+  identity['skip-cert-verify'] = Boolean(normalized['skip-cert-verify']);
+  identity.servername = str(normalized.servername || normalized.sni);
+  // Conflicting aliases are observable by different export targets; do not merge them.
+  if (!normalized.servername || !normalized.sni || normalized.servername === normalized.sni) delete identity.sni;
+  identity.alpn = normalized.alpn || [];
+  if (normalized.type === 'vmess') {
+    identity.alterId = Number(normalized.alterId || 0);
+    identity.cipher = normalized.cipher || 'auto';
+  }
+  const ws = normalized['ws-opts'] || {}, grpc = normalized['grpc-opts'] || {}, reality = normalized['reality-opts'] || {};
+  identity['ws-opts'] = { ...ws, path: ws.path || (identity.network === 'ws' ? '/' : ''), headers: ws.headers || {} };
+  identity['grpc-opts'] = { ...grpc, 'grpc-service-name': str(grpc['grpc-service-name']) };
+  identity['reality-opts'] = { ...reality, 'public-key': str(reality['public-key']), 'short-id': str(reality['short-id']) };
+  for (const key of ['h2-opts', 'http-opts', 'plugin-opts']) identity[key] = normalized[key] || {};
+  return sha256(JSON.stringify(canonical({ version: FINGERPRINT_VERSION, identity })));
+}
+
+export const FINGERPRINT_VERSION = 2;

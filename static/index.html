@@ -1,0 +1,753 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WZ PROXY · 订阅管家</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234f7cff'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1.5' y='1.5' width='45' height='45' rx='13' fill='url(%23g)'/%3E%3Cpath d='M9 32.5c5.5 7 25 7 30-2' stroke='%23fff' stroke-opacity='.45' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='10.5' cy='16.5' r='2.6' fill='%23fff'/%3E%3Ccircle cx='38.5' cy='35' r='2.3' fill='%23fff' fill-opacity='.8'/%3E%3Cg stroke='%23fff' stroke-width='2.7' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M36.5 9.5L21.5 21.5'/%3E%3Cpath d='M36.5 9.5L28 32l-5.5-8.5-9.5-3.5z'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- SVG 图标 sprite（feather 风格线性图标） -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <defs>
+    <linearGradient id="lgb" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4f7cff"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <symbol id="t-activity" viewBox="0 0 24 24">
+  <path d="M3 12h4l3 8l4 -16l3 8h4" /></symbol>
+    <symbol id="t-adjustments-horizontal" viewBox="0 0 24 24">
+  <path d="M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+  <path d="M4 6l8 0" />
+  <path d="M16 6l4 0" />
+  <path d="M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+  <path d="M4 12l2 0" />
+  <path d="M10 12l10 0" />
+  <path d="M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+  <path d="M4 18l11 0" />
+  <path d="M19 18l1 0" /></symbol>
+    <symbol id="t-alert-triangle" viewBox="0 0 24 24">
+  <path d="M12 9v4" />
+  <path d="M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z" />
+  <path d="M12 16h.01" /></symbol>
+    <symbol id="t-arrow-right" viewBox="0 0 24 24">
+  <path d="M5 12l14 0" />
+  <path d="M13 18l6 -6" />
+  <path d="M13 6l6 6" /></symbol>
+    <symbol id="t-ban" viewBox="0 0 24 24">
+  <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+  <path d="M5.7 5.7l12.6 12.6" /></symbol>
+    <symbol id="t-bolt" viewBox="0 0 24 24">
+  <path d="M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11" /></symbol>
+    <symbol id="t-book-2" viewBox="0 0 24 24">
+  <path d="M19 4v16h-12a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2h12z" />
+  <path d="M19 16h-12a2 2 0 0 0 -2 2" />
+  <path d="M9 8h6" /></symbol>
+    <symbol id="t-bookmark" viewBox="0 0 24 24">
+  <path d="M18 7v14l-6 -4l-6 4v-14a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4z" /></symbol>
+    <symbol id="t-chart-bar" viewBox="0 0 24 24">
+  <path d="M3 13a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+  <path d="M15 9a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+  <path d="M9 5a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" />
+  <path d="M4 20h14" /></symbol>
+    <symbol id="t-check" viewBox="0 0 24 24">
+  <path d="M5 12l5 5l10 -10" /></symbol>
+    <symbol id="t-circle-check" viewBox="0 0 24 24">
+  <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+  <path d="M9 12l2 2l4 -4" /></symbol>
+    <symbol id="t-clock" viewBox="0 0 24 24">
+  <path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" />
+  <path d="M12 7v5l3 3" /></symbol>
+    <symbol id="t-compass" viewBox="0 0 24 24">
+  <path d="M8 16l2 -6l6 -2l-2 6l-6 2" />
+  <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+  <path d="M12 3l0 2" />
+  <path d="M12 19l0 2" />
+  <path d="M3 12l2 0" />
+  <path d="M19 12l2 0" /></symbol>
+    <symbol id="t-copy" viewBox="0 0 24 24">
+  <path d="M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z" />
+  <path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></symbol>
+    <symbol id="t-database" viewBox="0 0 24 24">
+  <path d="M12 6m-8 0a8 3 0 1 0 16 0a8 3 0 1 0 -16 0" />
+  <path d="M4 6v6a8 3 0 0 0 16 0v-6" />
+  <path d="M4 12v6a8 3 0 0 0 16 0v-6" /></symbol>
+    <symbol id="t-device-floppy" viewBox="0 0 24 24">
+  <path d="M6 4h10l4 4v10a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2" />
+  <path d="M12 14m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+  <path d="M14 4l0 4l-6 0l0 -4" /></symbol>
+    <symbol id="t-download" viewBox="0 0 24 24">
+  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" />
+  <path d="M7 11l5 5l5 -5" />
+  <path d="M12 4l0 12" /></symbol>
+    <symbol id="t-eye" viewBox="0 0 24 24">
+  <path d="M10 12a2 2 0 1 0 4 0a2 2 0 0 0 -4 0" />
+  <path d="M21 12c-2.4 4 -5.4 6 -9 6c-3.6 0 -6.6 -2 -9 -6c2.4 -4 5.4 -6 9 -6c3.6 0 6.6 2 9 6" /></symbol>
+    <symbol id="t-eye-off" viewBox="0 0 24 24">
+  <path d="M10.585 10.587a2 2 0 0 0 2.829 2.828" />
+  <path d="M16.681 16.673a8.717 8.717 0 0 1 -4.681 1.327c-3.6 0 -6.6 -2 -9 -6c1.272 -2.12 2.712 -3.678 4.32 -4.674m2.86 -1.146a9.055 9.055 0 0 1 1.82 -.18c3.6 0 6.6 2 9 6c-.666 1.11 -1.379 2.067 -2.138 2.87" />
+  <path d="M3 3l18 18" /></symbol>
+    <symbol id="t-focus-2" viewBox="0 0 24 24">
+  <circle cx="12" cy="12" r=".5" />
+  <path d="M12 12m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0" />
+  <path d="M12 3l0 2" />
+  <path d="M3 12l2 0" />
+  <path d="M12 19l0 2" />
+  <path d="M19 12l2 0" /></symbol>
+    <symbol id="t-folder" viewBox="0 0 24 24">
+  <path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2" /></symbol>
+    <symbol id="t-inbox" viewBox="0 0 24 24">
+  <path d="M4 4m0 2a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z" />
+  <path d="M4 13h3l3 3h4l3 -3h3" /></symbol>
+    <symbol id="t-info-circle" viewBox="0 0 24 24">
+  <path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" />
+  <path d="M12 9h.01" />
+  <path d="M11 12h1v4h1" /></symbol>
+    <symbol id="t-key" viewBox="0 0 24 24">
+  <path d="M16.555 3.843l3.602 3.602a2.877 2.877 0 0 1 0 4.069l-2.643 2.643a2.877 2.877 0 0 1 -4.069 0l-.301 -.301l-6.558 6.558a2 2 0 0 1 -1.239 .578l-.175 .008h-1.172a1 1 0 0 1 -.993 -.883l-.007 -.117v-1.172a2 2 0 0 1 .467 -1.284l.119 -.13l.414 -.414h2v-2h2v-2l2.144 -2.144l-.301 -.301a2.877 2.877 0 0 1 0 -4.069l2.643 -2.643a2.877 2.877 0 0 1 4.069 0z" />
+  <path d="M15 9h.01" /></symbol>
+    <symbol id="t-layout-dashboard" viewBox="0 0 24 24">
+  <path d="M5 4h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1" />
+  <path d="M5 16h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1" />
+  <path d="M15 12h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1" />
+  <path d="M15 4h4a1 1 0 0 1 1 1v2a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1v-2a1 1 0 0 1 1 -1" /></symbol>
+    <symbol id="t-link" viewBox="0 0 24 24">
+  <path d="M9 15l6 -6" />
+  <path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464" />
+  <path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463" /></symbol>
+    <symbol id="t-lock" viewBox="0 0 24 24">
+  <path d="M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6z" />
+  <path d="M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0" />
+  <path d="M8 11v-4a4 4 0 1 1 8 0v4" /></symbol>
+    <symbol id="t-lock-open" viewBox="0 0 24 24">
+  <path d="M5 11m0 2a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2z" />
+  <path d="M12 16m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+  <path d="M8 11v-5a4 4 0 0 1 8 0" /></symbol>
+    <symbol id="t-logout" viewBox="0 0 24 24">
+  <path d="M14 8v-2a2 2 0 0 0 -2 -2h-7a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h7a2 2 0 0 0 2 -2v-2" />
+  <path d="M9 12h12l-3 -3" />
+  <path d="M18 15l3 -3" /></symbol>
+    <symbol id="t-moon" viewBox="0 0 24 24">
+  <path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" /></symbol>
+    <symbol id="t-package" viewBox="0 0 24 24">
+  <path d="M12 3l8 4.5l0 9l-8 4.5l-8 -4.5l0 -9l8 -4.5" />
+  <path d="M12 12l8 -4.5" />
+  <path d="M12 12l0 9" />
+  <path d="M12 12l-8 -4.5" />
+  <path d="M16 5.25l-8 4.5" /></symbol>
+    <symbol id="t-player-play" viewBox="0 0 24 24">
+  <path d="M7 4v16l13 -8z" /></symbol>
+    <symbol id="t-plus" viewBox="0 0 24 24">
+  <path d="M12 5l0 14" />
+  <path d="M5 12l14 0" /></symbol>
+    <symbol id="t-refresh" viewBox="0 0 24 24">
+  <path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" />
+  <path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" /></symbol>
+    <symbol id="t-shield-check" viewBox="0 0 24 24">
+  <path d="M11.46 20.846a12 12 0 0 1 -7.96 -14.846a12 12 0 0 0 8.5 -3a12 12 0 0 0 8.5 3a12 12 0 0 1 -.09 7.06" />
+  <path d="M15 19l2 2l4 -4" /></symbol>
+    <symbol id="t-shield-lock" viewBox="0 0 24 24">
+  <path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3" />
+  <path d="M12 11m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+  <path d="M12 12l0 2.5" /></symbol>
+    <symbol id="t-stack-2" viewBox="0 0 24 24">
+  <path d="M12 4l-8 4l8 4l8 -4l-8 -4" />
+  <path d="M4 12l8 4l8 -4" />
+  <path d="M4 16l8 4l8 -4" /></symbol>
+    <symbol id="t-star" viewBox="0 0 24 24">
+  <path d="M12 17.75l-6.172 3.245l1.179 -6.873l-5 -4.867l6.9 -1l3.086 -6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873z" /></symbol>
+    <symbol id="t-sun" viewBox="0 0 24 24">
+  <path d="M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0" />
+  <path d="M3 12h1m8 -9v1m8 8h1m-9 8v1m-6.4 -15.4l.7 .7m12.1 -.7l-.7 .7m0 11.4l.7 .7m-12.1 -.7l-.7 .7" /></symbol>
+    <symbol id="t-tag" viewBox="0 0 24 24">
+  <path d="M7.5 7.5m-1 0a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+  <path d="M3 6v5.172a2 2 0 0 0 .586 1.414l7.71 7.71a2.41 2.41 0 0 0 3.408 0l5.592 -5.592a2.41 2.41 0 0 0 0 -3.408l-7.71 -7.71a2 2 0 0 0 -1.414 -.586h-5.172a3 3 0 0 0 -3 3z" /></symbol>
+    <symbol id="t-trash" viewBox="0 0 24 24">
+  <path d="M4 7l16 0" />
+  <path d="M10 11l0 6" />
+  <path d="M14 11l0 6" />
+  <path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12" />
+  <path d="M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3" /></symbol>
+    <symbol id="t-upload" viewBox="0 0 24 24">
+  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" />
+  <path d="M7 9l5 -5l5 5" />
+  <path d="M12 4l0 12" /></symbol>
+    <symbol id="t-wifi" viewBox="0 0 24 24">
+  <path d="M12 18l.01 0" />
+  <path d="M9.172 15.172a4 4 0 0 1 5.656 0" />
+  <path d="M6.343 12.343a8 8 0 0 1 11.314 0" />
+  <path d="M3.515 9.515c4.686 -4.687 12.284 -4.687 17 0" /></symbol>
+    <symbol id="t-world" viewBox="0 0 24 24">
+  <path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" />
+  <path d="M3.6 9h16.8" />
+  <path d="M3.6 15h16.8" />
+  <path d="M11.5 3a17 17 0 0 0 0 18" />
+  <path d="M12.5 3a17 17 0 0 1 0 18" /></symbol>
+    <symbol id="t-x" viewBox="0 0 24 24">
+  <path d="M18 6l-12 12" />
+  <path d="M6 6l12 12" /></symbol>
+    <symbol id="t-user" viewBox="0 0 24 24">
+  <path d="M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0" />
+  <path d="M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2" /></symbol>
+    <symbol id="t-users" viewBox="0 0 24 24">
+  <path d="M9 7m-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0" />
+  <path d="M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2" />
+  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+  <path d="M21 21v-2a4 4 0 0 0 -3 -3.85" /></symbol>
+  <symbol id="t-server-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M3 4h18v8h-18z" /><path d="M3 12h18v8h-18z" /><path d="M7 8v.01" /><path d="M7 16v.01" /></symbol>
+  <symbol id="t-pencil" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4" /><path d="M13.5 6.5l4 4" /></symbol>
+  <symbol id="t-device-mobile" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><rect x="7" y="3" width="10" height="18" rx="2" /><path d="M12 17v.01" /></symbol>
+  </defs>
+</svg>
+
+<div class="bg-glow" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="url(#lgb)"/>
+          <path d="M9 32.5c5.5 7 25 7 30-2" stroke="#fff" stroke-opacity=".45" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+          <circle cx="10.5" cy="16.5" r="2.6" fill="#fff" fill-opacity=".92"/>
+          <circle cx="38.5" cy="35" r="2.3" fill="#fff" fill-opacity=".78"/>
+          <g stroke="#fff" stroke-width="2.7" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M36.5 9.5L21.5 21.5"/>
+            <path d="M36.5 9.5L28 32l-5.5-8.5-9.5-3.5z"/>
+          </g>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-name">WZ PROXY</div>
+        <div class="brand-sub">订阅管家</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav" aria-label="主导航">
+      <button class="nav-item active" data-page="dashboard" aria-label="总览" title="总览" aria-current="page"><svg class="ic" aria-hidden="true"><use href="#t-layout-dashboard"/></svg><span class="nav-label">总览</span></button>
+      <button class="nav-item" data-page="nodes" aria-label="节点管理" title="节点管理"><svg class="ic" aria-hidden="true"><use href="#t-stack-2"/></svg><span class="nav-label">节点管理</span><span class="nav-badge" id="navNodeCount" hidden></span></button>
+      <button class="nav-item role-admin-only" data-page="import" aria-label="导入" title="导入"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg><span class="nav-label">导入</span></button>
+      <button class="nav-item role-admin-only" data-page="sub" aria-label="订阅" title="订阅"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label">订阅</span></button>
+      <button class="nav-item role-admin-only" data-page="settings" aria-label="设置" title="设置"><svg class="ic" aria-hidden="true"><use href="#t-adjustments-horizontal"/></svg><span class="nav-label">设置</span></button>
+    </nav>
+    <div class="top-status" id="topStatus" title="定时测活状态" role="status" aria-live="polite">
+      <span class="dot dot-idle" id="topStatusDot"></span>
+      <span id="topStatusText">加载中…</span>
+    </div>
+    <div class="top-user" id="topUserChip" hidden title="当前登录用户">
+      <svg class="ic" aria-hidden="true"><use href="#t-user"/></svg>
+      <span id="topUserName"></span>
+      <button class="icon-btn" id="topLogout" title="退出登录" aria-label="退出登录"><svg class="ic" aria-hidden="true"><use href="#t-logout"/></svg></button>
+    </div>
+    <button class="icon-btn theme-btn" id="btnTheme" title="切换亮色 / 暗色主题" aria-label="切换亮色或暗色主题"><svg class="ic" aria-hidden="true"><use href="#t-moon"/></svg></button>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- ============ 总览 ============ -->
+  <section class="page" id="page-dashboard">
+    <div class="hero">
+      <div>
+        <h1 id="heroTitle">运行总览</h1>
+        <p class="hero-sub" id="overviewStatus" role="status">正在读取运行状态...</p>
+      </div>
+      <div class="hero-actions">
+        <button class="btn btn-primary" id="btnQuickTest"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>立即测活</button>
+        <button class="btn btn-ghost role-admin-only" data-goto="import"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>导入节点</button>
+        <button class="btn btn-ghost role-admin-only" data-goto="sub"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg>生成订阅</button>
+        <button class="icon-btn" id="btnRefreshSummary" title="刷新运行状态" aria-label="刷新运行状态"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
+      </div>
+    </div>
+
+    <div class="stat-grid">
+      <button class="stat-card" type="button" data-node-status="" title="查看全部节点">
+        <div class="stat-icon"><svg class="ic" aria-hidden="true"><use href="#t-stack-2"/></svg></div>
+        <div class="stat-num" id="stTotal">–</div>
+        <div class="stat-label">节点总数</div>
+      </button>
+      <button class="stat-card stat-ok" type="button" data-node-status="alive" title="查看存活节点">
+        <div class="stat-icon"><svg class="ic" aria-hidden="true"><use href="#t-check"/></svg></div>
+        <div class="stat-num" id="stAlive">–</div>
+        <div class="stat-label" id="stAlivePct">存活</div>
+      </button>
+      <button class="stat-card stat-bad" type="button" data-node-status="dead" title="查看失效节点">
+        <div class="stat-icon"><svg class="ic" aria-hidden="true"><use href="#t-alert-triangle"/></svg></div>
+        <div class="stat-num" id="stDead">–</div>
+        <div class="stat-label">失效</div>
+      </button>
+      <button class="stat-card stat-pending" type="button" data-node-status="unknown" title="查看未检测节点">
+        <div class="stat-icon"><svg class="ic" aria-hidden="true"><use href="#t-clock"/></svg></div>
+        <div class="stat-num" id="stUnknown">–</div>
+        <div class="stat-label">未检测</div>
+      </button>
+      <button class="stat-card" type="button" data-node-status="" title="查看各地区节点">
+        <div class="stat-icon"><svg class="ic" aria-hidden="true"><use href="#t-world"/></svg></div>
+        <div class="stat-num" id="stCountry">–</div>
+        <div class="stat-label">国家 / 地区</div>
+      </button>
+      <button class="stat-card role-admin-only" type="button" data-goto="sub" title="管理订阅密钥">
+        <div class="stat-icon"><svg class="ic" aria-hidden="true"><use href="#t-key"/></svg></div>
+        <div class="stat-num" id="stTokens">–</div>
+        <div class="stat-label">订阅密钥</div>
+      </button>
+    </div>
+
+    <div class="dashboard-grid">
+      <div class="dashboard-panel">
+        <div class="card-head">
+          <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-activity"/></svg>健康检查</div>
+          <span class="chip" id="hcIntervalChip">–</span>
+        </div>
+        <div class="check-progress" id="hcProgress" hidden>
+          <div class="check-progress-bar"><i id="hcProgressBar"></i></div>
+          <div class="check-progress-text" id="hcProgressText">正在检测节点…</div>
+        </div>
+        <div class="kv-list">
+          <div class="kv"><span class="kv-k">上次检查</span><span class="kv-v" id="hcLast">–</span></div>
+          <div class="kv"><span class="kv-k">上次结果</span><span class="kv-v" id="hcSummary">–</span></div>
+          <div class="kv"><span class="kv-k">下次自动检查</span><span class="kv-v" id="hcNext">–</span></div>
+        </div>
+        <div class="card-foot">
+          <button class="btn btn-primary btn-sm" id="btnTestAll"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>立即测活</button>
+          <button class="btn btn-ghost btn-sm role-admin-only" data-goto="settings"><svg class="ic" aria-hidden="true"><use href="#t-clock"/></svg>调整定时</button>
+        </div>
+      </div>
+
+      <div class="dashboard-panel" id="trafficCard">
+        <div class="card-head">
+          <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-server-2"/></svg>订阅流量</div>
+          <span class="chip chip-dim" id="trafficHint">–</span>
+        </div>
+        <div id="trafficList" class="traffic-list"><div class="empty-mini">加载中...</div></div>
+      </div>
+    </div>
+
+    <div class="dashboard-panel">
+      <div class="card-head">
+        <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-chart-bar"/></svg>各地区节点状态</div>
+        <span class="chip chip-dim" id="distHint">存活 / 失效 / 未检测</span>
+      </div>
+      <div id="distList" class="dist-list"><div class="empty-mini">暂无数据，先去导入节点吧</div></div>
+    </div>
+  </section>
+
+  <!-- ============ 节点管理 ============ -->
+  <section class="page" id="page-nodes" hidden>
+    <div class="page-head">
+      <h2>节点管理</h2>
+      <div class="page-head-actions">
+        <button class="btn btn-primary btn-sm" id="btnTestVisible"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活当前列表</button>
+        <button class="btn btn-ghost btn-sm" id="btnRefreshNodes"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg>刷新</button>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <input class="input search" id="nodeSearch" type="search" aria-label="搜索节点" placeholder="搜索节点名 / 服务器地址 / 地区…">
+      <div class="chip-row" id="statusChips">
+        <button class="chip chip-active" data-status="">全部</button>
+        <button class="chip" data-status="alive">存活</button>
+        <button class="chip" data-status="dead">失效</button>
+        <button class="chip" data-status="unknown">未检测</button>
+      </div>
+      <select class="input select" id="countryFilter"><option value="">全部地区</option></select>
+      <select class="input select" id="sortMode" title="排序方式">
+        <option value="default">默认排序</option>
+        <option value="latency">延迟优先</option>
+        <option value="name">名称 A-Z</option>
+      </select>
+    </div>
+
+    <div class="toolbar toolbar-batch">
+      <label class="cb-label"><input type="checkbox" id="cbAll" aria-label="全选当前筛选结果"> 全选当前结果</label>
+      <button class="btn btn-ghost btn-sm" id="btnTestSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活所选</button>
+      <button class="btn btn-ghost btn-sm role-admin-only" id="btnPinSelected" aria-label="置顶所选节点" disabled><svg class="ic" aria-hidden="true"><use href="#t-bookmark"/></svg>置顶所选</button>
+      <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnDelSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>删除所选</button>
+      <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
+      <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnClearAll"><svg class="ic" aria-hidden="true"><use href="#t-inbox"/></svg>清空全部节点</button>
+      <span class="muted" id="selInfo"></span>
+    </div>
+
+    <div class="node-list-meta" aria-live="polite">
+      <span id="nodeResultCount">当前结果 0 个</span>
+      <span id="nodeSelectionCount"></span>
+    </div>
+
+    <div class="card card-list" id="nodeList">
+      <div class="empty">
+        <div class="empty-emoji"><svg class="ic ic-xl" aria-hidden="true"><use href="#t-stack-2"/></svg></div>
+        <div class="empty-title">还没有节点</div>
+        <div class="empty-sub role-admin-only">可以粘贴分享链接导入，或载入示例体验功能</div>
+        <div class="empty-actions role-admin-only">
+          <button class="btn btn-primary" data-goto="import"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>去导入</button>
+          <button class="btn btn-ghost" id="btnSample2"><svg class="ic" aria-hidden="true"><use href="#t-star"/></svg>载入示例节点</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 导入 ============ -->
+  <section class="page" id="page-import" hidden>
+    <div class="page-head"><h2>导入节点</h2></div>
+    <div class="card">
+      <div class="import-tabs" id="importModeTabs" role="tablist" aria-label="导入来源">
+        <button class="import-tab active" id="importTabUrl" type="button" role="tab" aria-selected="true" aria-controls="importPanelUrl" data-import-mode="url" tabindex="0"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg>订阅链接</button>
+        <button class="import-tab" id="importTabPaste" type="button" role="tab" aria-selected="false" aria-controls="importPanelPaste" data-import-mode="paste" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>粘贴配置</button>
+      </div>
+      <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl">
+        <div class="import-panel-head">
+          <div class="card-title">订阅链接</div>
+        </div>
+        <form class="import-url-form" id="importUrlForm">
+          <input class="input" id="subUrl" type="url" aria-label="订阅链接" placeholder="https://example.com/subscribe?token=xxxx" autocomplete="url" required>
+          <input class="input" id="subName" type="text" aria-label="订阅源备注名" placeholder="备注名（可选）" maxlength="50">
+          <button class="btn btn-primary" id="btnImportSub" type="submit"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>抓取并预览</button>
+        </form>
+      </div>
+      <div class="import-panel" id="importPanelPaste" role="tabpanel" aria-labelledby="importTabPaste" hidden>
+        <div class="import-panel-head">
+          <div class="card-title">节点链接 / Clash 配置 / Base64</div>
+        </div>
+        <textarea class="textarea" id="pasteBox" rows="8" placeholder="支持以下任意格式，会自动识别：
+ss://xxxx@server:port#节点名
+vmess://eyJ2IjoiMiIsInBzIjoi…
+vless://uuid@server:443?security=reality…
+trojan://password@server:443#节点名
+hysteria2://password@server:443#节点名
+ssr://base64
+tuic://uuid:password@server:443
+—— 或直接粘贴完整的 Clash YAML 配置 ——"></textarea>
+        <div class="import-paste-actions">
+          <div class="card-foot">
+            <button class="btn btn-primary" id="btnImportPaste"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>解析并预览</button>
+            <button class="btn btn-ghost" id="btnClearPaste" title="清空粘贴内容" aria-label="清空粘贴内容"><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
+            <span class="muted" id="pasteResult"></span>
+          </div>
+          <button class="link-btn" id="btnSample" type="button"><svg class="ic ic-xs" aria-hidden="true"><use href="#t-star"/></svg>载入示例节点</button>
+        </div>
+      </div>
+    </div>
+    <div class="source-section">
+      <div class="card-head">
+        <div class="card-title">已保存的订阅源 <span class="source-count" id="subSourceCount">0</span></div>
+        <button class="icon-btn" id="btnRefreshSubs" type="button" title="刷新订阅源列表" aria-label="刷新订阅源列表"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
+      </div>
+      <div id="subSourceList" class="sub-source-list" aria-live="polite"><div class="empty-mini">正在加载订阅源...</div></div>
+    </div>
+  </section>
+
+  <!-- ============ 订阅 ============ -->
+  <section class="page" id="page-sub" hidden>
+    <div class="page-head"><h2>订阅生成</h2></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-package"/></svg>一键打包</div>
+        </div>
+        <p class="hint">将当前节点库打包为 Clash 配置：<b>各国 Auto 自动测速分组</b> + <b>各国单独分组</b> + 总入口与兜底分组，可直接被 Clash / Clash Meta 导入。</p>
+        <div class="kv-list">
+          <div class="kv"><span class="kv-k">将包含节点</span><span class="kv-v" id="pkgNodes">–</span></div>
+          <div class="kv"><span class="kv-k">生成分组</span><span class="kv-v" id="pkgGroups">–</span></div>
+        </div>
+        <label class="switch-row">
+          <span>打包时排除「已失效」节点</span>
+          <span class="switch"><input type="checkbox" id="optExcludeDead"><i></i></span>
+        </label>
+        <label class="switch-row">
+          <span>附带 DNS 配置（fake-ip，新设备开箱即用）</span>
+          <span class="switch"><input type="checkbox" id="optClashDns"><i></i></span>
+        </label>
+        <div class="card-foot">
+          <a class="btn btn-primary" id="btnDownloadYaml" href="/api/export/yaml?download=1"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>下载 YAML 文件</a>
+          <a class="btn btn-ghost" href="/api/export/singbox?download=1"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>sing-box JSON</a>
+          <button class="btn btn-ghost" id="btnCopyLinks"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制节点链接</button>
+          <a class="btn btn-ghost" href="/api/export/links?format=base64&download=1"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>Base64 订阅</a>
+          <button class="btn btn-ghost" id="btnRefreshPreview"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg>刷新预览</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-stack-2"/></svg>分组结构预览</div>
+          <span class="chip chip-dim">生成的 YAML 将包含以下分组</span>
+        </div>
+        <div id="groupPreview" class="group-preview"><div class="empty-mini">加载中…</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-key"/></svg>访问密钥</div>
+        <span class="chip chip-dim">订阅链接必须携带密钥才能访问</span>
+      </div>
+      <p class="hint">每个密钥对应一条订阅链接，可直接导入客户端。订阅链接包含节点凭据，请仅分享给信任的设备。</p>
+      <div class="form-row">
+        <input class="input" id="tokenRemark" type="text" placeholder="密钥备注（可选，例如：我的手机）">
+        <button class="btn btn-primary" id="btnCreateToken"><svg class="ic" aria-hidden="true"><use href="#t-plus"/></svg>生成新密钥</button>
+      </div>
+      <div id="tokenList" class="token-list"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-book-2"/></svg>导入效果说明</div></div>
+      <div class="doc-grid">
+        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-focus-2"/></svg>节点选择</b><span>总入口，可选择任意国家分组或自动选择</span></div>
+        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-refresh"/></svg>自动选择</b><span>全部节点按测速自动切换到最快节点</span></div>
+        <div class="doc-item"><b data-flag="HK">香港 · Auto</b><span>该国节点自动测速（每 5 分钟）</span></div>
+        <div class="doc-item"><b data-flag="HK">香港</b><span>该国节点手动选择分组</span></div>
+        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-inbox"/></svg>漏网之鱼</b><span>未匹配规则的流量兜底入口</span></div>
+        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-shield-lock"/></svg>局域网直连</b><span>内网 IP 段与 localhost 自动 DIRECT</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 设置 ============ -->
+  <section class="page" id="page-settings" hidden>
+    <div class="page-head"><h2>设置</h2></div>
+
+    <div class="card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-activity"/></svg>定时测活</div></div>
+      <div class="form-row">
+        <label class="form-label">检查间隔</label>
+        <select class="input select" id="setInterval">
+          <option value="0">关闭</option>
+          <option value="1">每 1 分钟</option>
+          <option value="5">每 5 分钟</option>
+          <option value="10">每 10 分钟</option>
+            <option value="15">每 15 分钟</option>
+          <option value="30">每 30 分钟</option>
+          <option value="60">每 60 分钟</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label class="form-label">单节点超时</label>
+        <select class="input select" id="setTimeout">
+          <option value="2">2 秒</option>
+          <option value="3">3 秒（推荐）</option>
+          <option value="5">5 秒</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label class="form-label">自动禁用</label>
+        <select class="input select" id="setAutoDisable">
+          <option value="0">关闭</option>
+          <option value="3">连续失效 3 次</option>
+          <option value="5">连续失效 5 次</option>
+          <option value="10">连续失效 10 次</option>
+        </select>
+      </div>
+        <p class="hint" id="cloudScheduleHint">解析、同步、备份和测活均在 Cloudflare 云端执行，关闭页面也会继续。自动测活间隔会根据节点数量延长，以减少免费额度消耗。</p>
+        <p class="hint">测活检查公网节点的 TCP 端口连通性，并记录连接延迟。Hysteria、Hysteria2、TUIC 使用 UDP，会跳过检测；本机、内网及受平台限制的端点也会跳过，跳过不会计为失效。开启自动禁用后，连续失效达到次数的节点会被移出订阅，可手动重新启用。</p>
+      <div class="card-foot"><button class="btn btn-primary" id="btnSaveSettings"><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>保存设置</button></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-wifi"/></svg>Clash 真实延迟同步</div>
+        <span class="chip chip-dim" id="clashStatusChip">–</span>
+      </div>
+      <p class="hint">填入可从公网访问的 Clash HTTPS 接口，并设置访问密钥。云端无法连接本机或内网接口。</p>
+      <div class="form-row">
+        <input class="input" id="clashApiUrl" type="url" placeholder="https://clash.example.com" style="flex:1;min-width:200px">
+        <input class="input" id="clashApiSecret" type="password" placeholder="secret（没有可留空）" style="flex:1;min-width:160px">
+      </div>
+      <div class="form-row">
+        <label class="form-label">自动同步</label>
+        <select class="input select" id="clashSyncMin">
+          <option value="0">关闭（手动）</option>
+          <option value="5">每 5 分钟</option>
+          <option value="10">每 10 分钟</option>
+          <option value="30">每 30 分钟</option>
+        </select>
+        <span class="muted" id="clashLastSync">–</span>
+      </div>
+      <div class="card-foot">
+        <button class="btn btn-primary" id="btnSaveClash"><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>保存</button>
+        <button class="btn btn-ghost" id="btnSyncClash"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>立即同步延迟</button>
+        <span class="muted" id="clashSyncResult"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-database"/></svg>数据</div></div>
+      <div class="kv-list">
+        <div class="kv"><span class="kv-k">节点</span><span class="kv-v" id="dbNodes">–</span></div>
+        <div class="kv"><span class="kv-k">订阅源</span><span class="kv-v" id="dbSubs">–</span></div>
+        <div class="kv"><span class="kv-k">密钥</span><span class="kv-v" id="dbTokens">–</span></div>
+        <div class="kv"><span class="kv-k">存储</span><span class="kv-v">Cloudflare D1</span></div>
+      </div>
+      <div class="card-foot">
+        <a class="btn btn-ghost" href="/api/backup?download=1"><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>导出备份</a>
+        <label class="btn btn-ghost" style="position:relative;overflow:hidden">
+          <svg class="ic" aria-hidden="true"><use href="#t-upload"/></svg>恢复备份
+          <input type="file" id="restoreFile" accept=".json" style="position:absolute;inset:0;opacity:0;cursor:pointer">
+        </label>
+        <button class="btn btn-ghost" id="btnManageBackups"><svg class="ic" aria-hidden="true"><use href="#t-folder"/></svg>管理自动备份</button>
+        <button class="btn btn-danger-ghost" id="btnWipe"><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>清空全部节点数据</button>
+      </div>
+      <label class="switch-row">
+        <span>每日自动备份（保留最近 7 份）</span>
+        <span class="switch"><input type="checkbox" id="optAutoBackup"><i></i></span>
+      </label>
+      <div class="form-row" style="margin-top:10px">
+        <label class="form-label">订阅自动同步</label>
+        <select class="input select" id="setAutoSync">
+          <option value="0">关闭</option>
+          <option value="15">每 15 分钟</option>
+          <option value="60">每 1 小时</option>
+          <option value="360">每 6 小时</option>
+          <option value="720">每 12 小时</option>
+        </select>
+        <span class="muted">到期后排队增量同步，每分钟处理一个订阅源</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-users"/></svg>用户管理</div><span class="chip" id="panelStatusChip">–</span></div>
+      <div class="kv-list" id="userList"><div class="empty-mini">加载中…</div></div>
+      <div class="form-row" style="margin-top:10px;flex-wrap:wrap;gap:8px;align-items:center">
+        <input class="input" id="newUsername" type="text" placeholder="用户名（≥2 位，字母/数字/下划线/中划线）" style="flex:1;min-width:180px" autocomplete="off">
+        <input class="input" id="newUserPwd" type="password" placeholder="密码（至少 12 位）" style="flex:1;min-width:140px" autocomplete="new-password">
+        <select class="input select" id="newUserRole" style="width:auto">
+          <option value="user">普通用户（只读）</option>
+          <option value="admin">管理员</option>
+        </select>
+        <button class="btn btn-primary" id="btnCreateUser"><svg class="ic" aria-hidden="true"><use href="#t-plus"/></svg>创建用户</button>
+      </div>
+      <p class="hint">面板始终需要登录。管理员拥有全部权限；普通用户可以只读监控和手动测活。修改用户密码后，该用户已有登录会话将全部失效。云端面板必须保留至少一个管理员。</p>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-info-circle"/></svg>关于</div></div>
+      <p class="hint">WZ PROXY · 订阅管家 —— Cloudflare Worker 订阅管理工具。节点、订阅与密钥保存在 Cloudflare D1，请勿将订阅密钥泄露给不信任的人。</p>
+    </div>
+  </section>
+
+</main>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<div class="modal-mask" id="modalMask" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-title" id="modalTitle">确认操作</div>
+    <div class="modal-body" id="modalBody">确定要执行该操作吗？</div>
+    <div class="modal-input-row" id="modalInputRow" hidden>
+      <input class="input" id="modalInput" type="text" placeholder="">
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" id="modalCancel">取消</button>
+      <button class="btn btn-primary" id="modalOk">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 登录页（启用面板密码时显示） -->
+<div class="auth-mask" id="authMask" hidden>
+  <div class="auth-panel">
+    <aside class="auth-brand">
+      <div class="auth-brand-logo">
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="url(#lgb)"/>
+          <path d="M9 32.5c5.5 7 25 7 30-2" stroke="#fff" stroke-opacity=".45" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+          <circle cx="10.5" cy="16.5" r="2.6" fill="#fff" fill-opacity=".92"/>
+          <circle cx="38.5" cy="35" r="2.3" fill="#fff" fill-opacity=".78"/>
+          <g stroke="#fff" stroke-width="2.7" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M36.5 9.5L21.5 21.5"/>
+            <path d="M36.5 9.5L28 32l-5.5-8.5-9.5-3.5z"/>
+          </g>
+        </svg>
+      </div>
+      <h1 class="auth-brand-name">WZ PROXY</h1>
+      <div class="auth-brand-sub">订阅管家 · 自托管节点订阅中心</div>
+      <ul class="auth-feats">
+        <li><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg><span>导入节点并自动去重分组</span></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#t-activity"/></svg><span>定时测活监控，失效节点自动剔除</span></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span>密钥订阅分发，Clash / sing-box / v2ray 全支持</span></li>
+        <li><svg class="ic" aria-hidden="true"><use href="#t-shield-check"/></svg><span>登录保护，凭密钥分发订阅</span></li>
+      </ul>
+      <div class="auth-brand-foot">WZ PROXY · 让每一份订阅井井有条</div>
+    </aside>
+    <div class="auth-form">
+      <div class="auth-form-logo">
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="url(#lgb)"/>
+          <path d="M36.5 9.5L21.5 21.5" stroke="#fff" stroke-width="2.7" fill="none" stroke-linecap="round"/>
+          <path d="M36.5 9.5L28 32l-5.5-8.5-9.5-3.5z" stroke="#fff" stroke-width="2.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <h2 class="auth-form-title">欢迎回来</h2>
+      <p class="auth-form-sub">本面板已开启访问保护，请登录后继续</p>
+      <div id="authSetupRow" hidden>
+        <label class="auth-label" for="authSetupToken">初始化令牌</label>
+        <input class="input" id="authSetupToken" type="password" placeholder="初始化令牌" autocomplete="off">
+      </div>
+      <label class="auth-label" for="authUsername">用户名</label>
+      <div class="pw-wrap">
+        <span class="pw-ic"><svg class="ic" aria-hidden="true"><use href="#t-user"/></svg></span>
+        <input class="input" id="authUsername" type="text" placeholder="用户名" autocomplete="username">
+      </div>
+      <label class="auth-label" for="authPassword">访问密码</label>
+      <div class="pw-wrap">
+        <span class="pw-ic"><svg class="ic" aria-hidden="true"><use href="#t-lock"/></svg></span>
+        <input class="input" id="authPassword" type="password" placeholder="请输入访问密码" autocomplete="current-password">
+        <button class="pw-toggle" id="authTogglePw" title="显示 / 隐藏密码" aria-label="显示或隐藏密码"><svg class="ic" aria-hidden="true"><use href="#t-eye"/></svg></button>
+      </div>
+      <button class="btn btn-primary auth-submit" id="authGo"><svg class="ic" aria-hidden="true"><use href="#t-lock-open"/></svg>解锁面板</button>
+      <div class="auth-err" id="authErr" role="alert" hidden></div>
+      <div class="auth-foot">管理员拥有全部权限；普通用户为只读监控。管理员可在「设置 → 用户管理」中创建用户</div>
+    </div>
+  </div>
+</div>
+
+<!-- 节点详情弹窗 -->
+<div class="modal-mask" id="detailMask" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+    <div class="modal-title" id="detailTitle">节点详情</div>
+    <pre class="detail-pre" id="detailPre"></pre>
+    <div class="form-row role-admin-only" style="margin-bottom:14px">
+      <input class="input" id="detailGroup" type="text" placeholder="自定义分组（留空 = 按国家自动分组）" style="flex:1">
+      <button class="btn btn-primary btn-sm" id="detailSaveGroup">保存分组</button>
+      <button class="btn btn-ghost btn-sm" id="detailTogglePin"><svg class="ic" aria-hidden="true"><use href="#t-bookmark"/></svg>置顶</button>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" id="detailClose">关闭</button>
+      <button class="btn btn-ghost role-admin-only" id="detailCopyJson"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制参数 JSON</button>
+      <button class="btn btn-primary role-admin-only" id="detailCopy"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制分享链接</button>
+    </div>
+  </div>
+</div>
+
+  <!-- 导入预览弹窗 -->
+  <div class="modal-mask" id="previewMask" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+      <div class="modal-title" id="previewTitle">导入预览</div>
+      <div class="modal-body" id="previewSummary"></div>
+      <div class="preview-list" id="previewList"></div>
+      <div class="form-row" style="margin:12px 0 14px">
+        <input class="input" id="previewGroup" type="text" placeholder="导入到自定义分组（可选，留空按国家自动分组）" style="flex:1">
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" id="previewCancel">取消</button>
+        <button class="btn btn-primary" id="previewConfirm"><svg class="ic" aria-hidden="true"><use href="#t-check"/></svg>确认导入</button>
+      </div>
+    </div>
+  </div>
+
+<!-- 备份管理弹窗 -->
+<div class="modal-mask" id="backupMask" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="backupTitle">
+    <div class="modal-title" id="backupTitle"><svg class="ic ic-t" aria-hidden="true"><use href="#t-folder"/></svg>自动备份管理</div>
+    <div class="modal-body muted" style="margin-bottom:10px">每日自动备份保留最近 7 份；可在此下载或手动清理。</div>
+    <div class="preview-list" id="backupList"></div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" id="backupClose">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- SVG 国旗 / 动态图标 -->
+<script src="/icons.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

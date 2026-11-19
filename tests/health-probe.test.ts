@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { probeTcpHost, resolvePublicProbeAddresses, type ProbeSocket } from '../src/health-probe.ts';
+
+type FetchCall = { url: URL };
+
+async function withDnsMock(
+  answer: (hostname: string, type: 'A' | 'AAAA') => unknown,
+  action: () => Promise<void>,
+) {
+  const originalFetch = globalThis.fetch;
+  const calls: FetchCall[] = [];
+  globalThis.fetch = async input => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    calls.push({ url });
+    if (url.origin !== 'https://cloudflare-dns.com') throw new Error('unexpected network request');
+    const type = url.searchParams.get('type');
+    assert.ok(type === 'A' || type === 'AAAA');
+    const records = answer(url.searchParams.get('name')!, type);
+    return Response.json({ Status: 0, ...(records === undefined ? {} : { Answer: records }) });
+  };
+  try { await action(); } finally { globalThis.fetch = originalFetch; }
+}
+
+class FakeSocket implements ProbeSocket {
+  readonly closed: Promise<unknown>;
+  private readonly finish: (value?: unknown) => void;
+  closedState = false;
+  constructor(readonly opened: Promise<unknown>) {
+    this.closed = new Promise(resolve => { this.finish = resolve; });
+  }
+  async close() { this.closedState = true; this.finish(undefined); }
+}
+
+test('resolves only public numeric addresses and rejects private DNS answers', async () => {
+  await withDnsMock(
+    (_hostname, type) => type === 'A' ? [{ type: 1, data: '93.184.216.34' }] : undefined,
+    async () => assert.deepEqual(await resolvePublicProbeAddresses('edge.example.test'), ['93.184.216.34']),
+  );
+  await withDnsMock(
+    (_hostname, type) => type === 'A' ? [{ type: 1, data: '10.0.0.8' }] : undefined,
+    async () => await assert.rejects(resolvePublicProbeAddresses('edge.example.test'), /PROBE_TARGET_RESTRICTED/),
+  );
+});
+
+test('connects to the checked numeric address instead of re-resolving a hostname', async () => {
+  const connected: Array<{ hostname: string; port: number }> = [];
+  const socket = new FakeSocket(Promise.resolve());
+  const result = await probeTcpHost(
+    'edge.example.test', 443, 3,
+    (hostname, port) => { connected.push({ hostname, port }); return socket; },
+    async () => ['93.184.216.34'],
+  );
+  assert.equal(result.alive, true);
+  assert.deepEqual(connected, [{ hostname: '93.184.216.34', port: 443 }]);
+  assert.equal(socket.closedState, true);
+});
+
+test('does not connect when DNS resolution is restricted or empty', async () => {
+  let attempts = 0;
+  const connect = () => { attempts++; return new FakeSocket(Promise.resolve()); };
+  const restricted = await probeTcpHost('internal.example.test', 443, 3, connect, async () => { throw new Error('PROBE_TARGET_RESTRICTED'); });
+  const missing = await probeTcpHost('missing.example.test', 443, 3, connect, async () => { throw new Error('DNS_LOOKUP_FAILED'); });
+  assert.deepEqual(restricted, { alive: null, ms: null, reason: 'platform_restricted' });
+  assert.deepEqual(missing, { alive: null, ms: null, reason: 'dns' });
+  assert.equal(attempts, 0);
+});
+
+test('rejects invalid probe ports without opening a socket', async () => {
+  let attempts = 0;
+  const result = await probeTcpHost('93.184.216.34', 0, 3, () => {
+    attempts++;
+    return new FakeSocket(Promise.resolve());
+  });
+  assert.deepEqual(result, { alive: null, ms: null, reason: 'platform_restricted' });
+  assert.equal(attempts, 0);
+});
