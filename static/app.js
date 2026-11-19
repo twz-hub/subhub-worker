@@ -279,15 +279,27 @@ function modalCore(title, body, okText, input, isInput, okClass) {
 }
 
 async function copyText(text, btn) {
+  let copied = false;
   try {
     await navigator.clipboard.writeText(text);
+    copied = true;
   } catch (e) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
+    let ta;
+    try {
+      ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      copied = document.execCommand('copy') === true;
+    } catch (fallbackError) {
+      copied = false;
+    } finally {
+      if (ta) ta.remove();
+    }
+  }
+  if (!copied) {
+    toast('复制失败，请检查浏览器剪贴板权限后重试', 'err');
+    return false;
   }
   if (btn) {
     if (!btn.dataset.html) btn.dataset.html = btn.innerHTML;
@@ -296,6 +308,7 @@ async function copyText(text, btn) {
     setTimeout(() => { btn.innerHTML = btn.dataset.html; btn.classList.remove('copied-flash'); }, 1400);
   }
   toast('已复制到剪贴板');
+  return true;
 }
 
 function btnBusy(btn, busy, busyText) {
