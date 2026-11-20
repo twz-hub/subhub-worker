@@ -1688,9 +1688,15 @@ $('#tokenList').addEventListener('click', async e => {
 
 /* ---------------- 设置 ---------------- */
 
+let settingsLoadRequest = 0;
 async function loadSettings() {
+  if (!isAdmin()) return;
+  const requestId = ++settingsLoadRequest;
+  const epoch = authEpoch;
+  const current = () => requestId === settingsLoadRequest && epoch === authEpoch && isAdmin();
   try {
     const d = await api('/api/settings');
+    if (!current()) return;
     state.settings = d.settings;
     if (d.runtime) renderRuntime(d.runtime);
     $('#setInterval').value = String(d.settings.check_interval_min);
@@ -1711,10 +1717,11 @@ async function loadSettings() {
       ? ('上次同步 ' + d.settings.last_clash_sync) : '尚未同步';
     updateClashChip();
     const subs = await api('/api/subs');
+    if (!current()) return;
     $('#dbNodes').textContent = state.summary ? state.summary.total : '–';
     $('#dbSubs').textContent = subs.subs.length;
     $('#dbTokens').textContent = state.summary ? state.summary.tokens : '–';
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) { if (current()) toast(e.message, 'err'); }
 }
 
 function updateClashChip() {
