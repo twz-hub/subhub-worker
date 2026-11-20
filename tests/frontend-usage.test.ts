@@ -33,3 +33,33 @@ test('D1 usage display preserves over-budget ratios and handles unavailable data
   const unavailable = formatD1Usage(null);
   assert.deepEqual({ ...unavailable }, { read: '暂不可用', write: '暂不可用', reset: '暂不可用' });
 });
+
+test('D1 usage display does not coerce missing or nonnumeric counters into zero', () => {
+  for (const invalid of [undefined, null, '', '  ', false, true, {}, [], NaN, Infinity, -1]) {
+    const missingCount = formatD1Usage({ rows_read: invalid, read_soft_limit: 10,
+      rows_written: invalid, write_soft_limit: 10 });
+    assert.equal(missingCount.read, '暂不可用');
+    assert.equal(missingCount.write, '暂不可用');
+
+    const missingLimit = formatD1Usage({ rows_read: 0, read_soft_limit: invalid,
+      rows_written: 0, write_soft_limit: invalid });
+    assert.equal(missingLimit.read, '暂不可用');
+    assert.equal(missingLimit.write, '暂不可用');
+  }
+
+  const numericStrings = formatD1Usage({ rows_read: '0', read_soft_limit: '10',
+    rows_written: '5', write_soft_limit: '10' });
+  assert.equal(numericStrings.read, '0 / 10 行（0.0%）');
+  assert.equal(numericStrings.write, '5 / 10 行（50.0%）');
+});
+
+test('D1 usage display treats invalid and out-of-range reset timestamps as unavailable', () => {
+  for (const resets_at of [undefined, null, '', '  ', false, true, 'invalid-date', {}, [],
+    0, -1, NaN, Infinity, -Infinity, 8_640_000_000_000_001, Number.MAX_SAFE_INTEGER]) {
+    const view = formatD1Usage({ rows_read: 0, read_soft_limit: 10, rows_written: 0,
+      write_soft_limit: 10, resets_at });
+    assert.equal(view.reset, '暂不可用');
+    assert.equal(view.read, '0 / 10 行（0.0%）');
+    assert.equal(view.write, '0 / 10 行（0.0%）');
+  }
+});
