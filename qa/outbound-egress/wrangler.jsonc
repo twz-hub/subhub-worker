@@ -1,0 +1,11 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "subhub-egress-acceptance",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-17",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "vars": { "PLATFORM_PROBES_ENABLED": "false" },
+  "dev": { "ip": "127.0.0.1", "port": 8801 },
+  "observability": { "enabled": false }
+}

@@ -2,6 +2,51 @@ import { AppSignal, isPrivateHost, PublicError } from './util';
 
 export const MAX_BODY = 8 * 1024 * 1024;
 export const INBOUND_BODY_TIMEOUT_MS = 30_000;
+export const MAX_DNS_BODY = 64 * 1024;
+export const MAX_DNS_ANSWERS = 64;
+const REMOTE_TIMEOUT_MS = 20_000;
+const MAX_REMOTE_TIMEOUT_MS = 60_000;
+
+// DNS, redirects and response streaming share one budget. A fetch() timeout
+// alone does not protect against a response that sends headers and never ends.
+async function withDeadline<T>(timeoutMs: number,
+  action: (signal: AbortSignal, remaining: () => number) => Promise<T>, parent?: AbortSignal): Promise<T> {
+  const controller = new AbortController();
+  const expires = Date.now() + timeoutMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let abort!: () => void;
+  const expired = new Promise<never>((_resolve, reject) => {
+    abort = () => {
+      controller.abort();
+      reject(new PublicError('无法连接远程服务或请求超时'));
+    };
+    timer = setTimeout(abort, timeoutMs);
+    if (parent?.aborted) abort();
+    else parent?.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    if (controller.signal.aborted) return await expired;
+    return await Promise.race([action(controller.signal, () => Math.max(1, expires - Date.now())), expired]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    parent?.removeEventListener('abort', abort);
+    controller.abort();
+  }
+}
+
+function cancelBody(body: ReadableStream<Uint8Array> | null): void {
+  // A remote source may have an underlying cancel hook that never resolves.
+  if (body) void body.cancel().catch(() => {});
+}
+
+async function checkedFetch(url: URL, options: RequestInit, signal: AbortSignal): Promise<Response> {
+  const response = await fetch(url, { ...options, signal });
+  if (signal.aborted) {
+    cancelBody(response.body);
+    throw new PublicError('无法连接远程服务或请求超时');
+  }
+  return response;
+}
 
 function isDnsAddress(value: unknown, type: 'A' | 'AAAA'): value is string {
   const address = typeof value === 'string' ? value.trim() : '';
@@ -16,20 +61,24 @@ function isDnsAddress(value: unknown, type: 'A' | 'AAAA'): value is string {
   } catch { return false; }
 }
 
-export async function readLimited(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0): Promise<string> {
+export async function readLimited(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<string> {
   if (!body) return '';
   const reader = body.getReader(), decoder = new TextDecoder();
   let size = 0, text = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
-  const timeout = timeoutMs > 0 ? new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
+  let abort: (() => void) | undefined;
+  const timeout = timeoutMs > 0 || signal ? new Promise<never>((_resolve, reject) => {
+    abort = () => {
       timedOut = true;
       // Cancel the source without waiting for an untrusted underlying cancel hook.
       void reader.cancel().catch(() => {});
       reject(new AppSignal('REQUEST_BODY_TIMEOUT'));
-    }, timeoutMs);
+    };
+    if (timeoutMs > 0) timer = setTimeout(abort, timeoutMs);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
   }) : undefined;
   try {
     for (;;) {
@@ -42,12 +91,13 @@ export async function readLimited(body: ReadableStream<Uint8Array> | null, limit
       if (timedOut) throw new AppSignal('REQUEST_BODY_TIMEOUT');
       if (chunk.done) break;
       size += chunk.value.byteLength;
-      if (size > limit) { await reader.cancel(); throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`); }
+      if (size > limit) { void reader.cancel().catch(() => {}); throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`); }
       text += decoder.decode(chunk.value, { stream: true });
     }
     return text + decoder.decode();
   } finally {
     if (timer) clearTimeout(timer);
+    if (abort) signal?.removeEventListener('abort', abort);
     // Cancellation settles an outstanding read; release the lock only after
     // doing so because ReadableStream forbids releasing it while reads pend.
     if (timedOut && pendingRead) await pendingRead.catch(() => {});
@@ -64,7 +114,7 @@ export function publicURL(input: string, httpsOnly = false): URL {
   return url;
 }
 
-async function assertPublicAddress(url: URL): Promise<void> {
+async function assertPublicAddress(url: URL, signal: AbortSignal, remaining: () => number): Promise<void> {
   if (isPrivateHost(url.hostname)) throw new PublicError('仅允许访问公网订阅地址');
   const host = url.hostname.replace(/^\[|\]$/g, '');
   if (host.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return;
@@ -73,23 +123,36 @@ async function assertPublicAddress(url: URL): Promise<void> {
     const query = new URL('https://cloudflare-dns.com/dns-query');
     query.searchParams.set('name', url.hostname);
     query.searchParams.set('type', type);
-    let response: Response;
-    try {
-      response = await fetch(query, { headers: { Accept: 'application/dns-json' }, signal: AbortSignal.timeout(5000) });
-    } catch { throw new PublicError('无法验证订阅服务器的公网地址'); }
-    if (!response.ok) throw new PublicError('无法验证订阅服务器的公网地址');
-    let data: any;
-    try { data = await response.json(); } catch { throw new PublicError('订阅服务器 DNS 响应无效'); }
-    if (data.Status !== 0) throw new PublicError('订阅服务器无法解析到公网地址');
-    const dnsAnswers = data.Answer === undefined ? [] : data.Answer;
-    if (!Array.isArray(dnsAnswers)) throw new PublicError('订阅服务器 DNS 响应无效');
-    return dnsAnswers
-      .filter((answer: any) => answer?.type === (type === 'A' ? 1 : 28))
-      .map((answer: any) => answer.data)
-      .map((address: unknown) => {
-        if (!isDnsAddress(address, type)) throw new PublicError('订阅服务器 DNS 响应无效');
-        return address;
-      });
+    return withDeadline(Math.min(5000, remaining()), async (dnsSignal, dnsRemaining) => {
+      let response: Response;
+      // Workers only supports manual/follow redirect modes. A 3xx resolver
+      // response is rejected below rather than followed to another endpoint.
+      try { response = await checkedFetch(query, { headers: { Accept: 'application/dns-json' }, redirect: 'manual' }, dnsSignal); }
+      catch { throw new PublicError('无法验证订阅服务器的公网地址'); }
+      if (!response.ok) { cancelBody(response.body); throw new PublicError('无法验证订阅服务器的公网地址'); }
+      if (Number(response.headers.get('Content-Length')) > MAX_DNS_BODY) {
+        cancelBody(response.body);
+        throw new PublicError('订阅服务器 DNS 响应无效');
+      }
+      let data: any;
+      try { data = JSON.parse(await readLimited(response.body, MAX_DNS_BODY, dnsRemaining(), dnsSignal)); }
+      catch { throw new PublicError('订阅服务器 DNS 响应无效'); }
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !Number.isInteger(data.Status)) {
+        throw new PublicError('订阅服务器 DNS 响应无效');
+      }
+      if (data.Status !== 0) throw new PublicError('订阅服务器无法解析到公网地址');
+      const dnsAnswers = data.Answer === undefined ? [] : data.Answer;
+      if (!Array.isArray(dnsAnswers) || dnsAnswers.length > MAX_DNS_ANSWERS) throw new PublicError('订阅服务器 DNS 响应无效');
+      return dnsAnswers
+        .filter((answer: any) => answer?.type === (type === 'A' ? 1 : 28))
+        .map((answer: any) => answer.data)
+        .map((address: unknown) => {
+          if (!isDnsAddress(address, type)) throw new PublicError('订阅服务器 DNS 响应无效');
+          // Apply the same canonical whitespace handling to screening as to
+          // validation; otherwise a padded private literal evades the check.
+          return address.trim();
+        });
+    }, signal);
   }));
   const records = answers.flat();
   if (!records.length) throw new PublicError('订阅服务器无法解析到公网地址');
@@ -99,17 +162,20 @@ async function assertPublicAddress(url: URL): Promise<void> {
 export async function fetchSubscription(input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number } = {}) {
   let url = publicURL(input, options.httpsOnly);
   let forwardedHeaders = new Headers(options.headers);
-  const signal = AbortSignal.timeout(options.timeout || 20000);
+  const requestedTimeout = options.timeout ?? REMOTE_TIMEOUT_MS;
+  const timeout = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+    ? Math.min(MAX_REMOTE_TIMEOUT_MS, Math.max(1, Math.trunc(requestedTimeout))) : REMOTE_TIMEOUT_MS;
+  return withDeadline(timeout, async (signal, remaining) => {
   for (let hops = 0; hops < 6; hops++) {
-    await assertPublicAddress(url);
+    await assertPublicAddress(url, signal, remaining);
     let response: Response;
     try {
       const headers = new Headers(forwardedHeaders);
       headers.set('User-Agent', 'clash-verge/v2.0.0 SubHub-Worker');
-      response = await fetch(url, { headers, redirect: 'manual', signal });
+      response = await checkedFetch(url, { headers, redirect: 'manual' }, signal);
     } catch { throw new PublicError('无法连接远程服务或请求超时'); }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
-      await response.body?.cancel();
+      cancelBody(response.body);
       if (options.redirects === false) throw new PublicError('接口发生重定向，请使用最终 HTTPS 地址');
       const location = response.headers.get('Location');
       if (!location) throw new PublicError('远程服务重定向缺少地址');
@@ -125,11 +191,18 @@ export async function fetchSubscription(input: string, options: { headers?: Head
       url = redirected;
       continue;
     }
-    if (!response.ok) { await response.body?.cancel(); throw new PublicError(`远程服务返回 HTTP ${response.status}`); }
-    if (Number(response.headers.get('Content-Length')) > MAX_BODY) { await response.body?.cancel(); throw new PublicError('远程响应超过 8 MiB 限制'); }
-    return { text: await readLimited(response.body), headers: response.headers };
+    if (!response.ok) { cancelBody(response.body); throw new PublicError(`远程服务返回 HTTP ${response.status}`); }
+    if (Number(response.headers.get('Content-Length')) > MAX_BODY) { cancelBody(response.body); throw new PublicError('远程响应超过 8 MiB 限制'); }
+    try { return { text: await readLimited(response.body, MAX_BODY, remaining(), signal), headers: response.headers }; }
+    catch (error) {
+      if (signal.aborted || error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') {
+        throw new PublicError('无法连接远程服务或请求超时');
+      }
+      throw error;
+    }
   }
   throw new PublicError('远程服务重定向次数过多');
+  });
 }
 
 export function parseTraffic(header: string | null): Record<string, number> | null {
