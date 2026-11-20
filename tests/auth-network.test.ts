@@ -342,6 +342,52 @@ test('Clash sync uses the same endpoint construction and validates proxies JSON'
   });
 });
 
+function seedClashNode(db: MemoryD1) {
+  db.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,status,created)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run('clash-node-id', 'Synthetic Clash Node', JSON.stringify({
+    type: 'ss', server: 'node.example.invalid', port: 443, cipher: 'aes-128-gcm', password: 'synthetic-only',
+  }), 'ss', 'node.example.invalid', 443, 'synthetic-clash-node-fingerprint', 'OTHER', 'unknown', '2026-11-18T00:00:00Z');
+}
+
+test('Clash sync skips malformed history entries and accepts positive safe integer delays', async () => {
+  await withController(JSON.stringify({ proxies: { 'Synthetic Clash Node': { history: [{ delay: 42 }, null] } } }), async db => {
+    seedClashNode(db);
+    assert.deepEqual(await syncClash(environment(db)), { matched: 1, failed: 0, unmatched: 0 });
+    assert.equal((db.sqlite.prepare('SELECT clash_delay_ms FROM nodes WHERE id=?').get('clash-node-id') as any).clash_delay_ms, 42);
+  });
+
+  await withController(JSON.stringify({ proxies: { 'Synthetic Clash Node': { history: [{ delay: 42 }, { delay: '17' }] } } }), async db => {
+    seedClashNode(db);
+    assert.deepEqual(await syncClash(environment(db)), { matched: 1, failed: 0, unmatched: 0 });
+    assert.equal((db.sqlite.prepare('SELECT clash_delay_ms FROM nodes WHERE id=?').get('clash-node-id') as any).clash_delay_ms, 17);
+  });
+});
+
+test('Clash sync ignores invalid delay values and falls back to the latest valid history entry', async () => {
+  await withController('{"proxies":{"Synthetic Clash Node":{"history":[{"delay":42},{"delay":"Infinity"}]}}}', async db => {
+    seedClashNode(db);
+    assert.deepEqual(await syncClash(environment(db)), { matched: 1, failed: 0, unmatched: 0 });
+    assert.equal((db.sqlite.prepare('SELECT clash_delay_ms FROM nodes WHERE id=?').get('clash-node-id') as any).clash_delay_ms, 42);
+  });
+
+  for (const history of [
+    [null], [42], [{}], [{ delay: null }], [{ delay: '' }], [{ delay: '  ' }],
+    [{ delay: 'Infinity' }], [{ delay: -1 }], [{ delay: 1.5 }], [{ delay: false }],
+  ]) {
+    await withController(JSON.stringify({ proxies: { 'Synthetic Clash Node': { history } } }), async db => {
+      seedClashNode(db);
+      assert.deepEqual(await syncClash(environment(db)), { matched: 0, failed: 1, unmatched: 0 });
+      assert.equal((db.sqlite.prepare('SELECT clash_delay_ms FROM nodes WHERE id=?').get('clash-node-id') as any).clash_delay_ms, null);
+    });
+  }
+
+  await withController('{"proxies":{"Synthetic Clash Node":{"history":[{"delay":1e999}]}}}', async db => {
+    seedClashNode(db);
+    assert.deepEqual(await syncClash(environment(db)), { matched: 0, failed: 1, unmatched: 0 });
+    assert.equal((db.sqlite.prepare('SELECT clash_delay_ms FROM nodes WHERE id=?').get('clash-node-id') as any).clash_delay_ms, null);
+  });
+});
+
 test('Clash status retains HTTPS and no-redirect protections', async () => {
   await withController('{"version":"v1"}', async (db, requests) => {
     assert.deepEqual(await clashStatus(environment(db)), { configured: true, reachable: false });

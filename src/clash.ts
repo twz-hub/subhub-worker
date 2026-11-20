@@ -36,7 +36,13 @@ export async function syncClash(env: Env) {
   for (const entry of entries) {
     const proxy = proxies[entry.proxy.name];
     if (!proxy) { unmatched++; continue; }
-    const recent = Array.isArray(proxy.history) ? [...proxy.history].reverse().find(h => Number(h.delay) > 0) : null;
+    const recent = Array.isArray(proxy.history) ? [...proxy.history].reverse().find(h => {
+      if (!h || typeof h !== 'object' || Array.isArray(h)) return false;
+      const raw = h.delay;
+      if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return false;
+      const delay = Number(raw);
+      return Number.isSafeInteger(delay) && delay > 0;
+    }) : null;
     if (!recent) { failed++; continue; }
     matched++; updates.push({ id: entry.node.id, delay: Number(recent.delay) });
   }

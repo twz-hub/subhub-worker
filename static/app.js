@@ -1490,26 +1490,58 @@ $('#btnCopyLinks').addEventListener('click', async e => {
   finally { btnBusy(btn, false); }
 });
 
+let excludeDeadSettingRequest = 0;
+let excludeDeadSettingWrite = Promise.resolve();
 $('#optExcludeDead').addEventListener('change', async e => {
   const input = e.target;
+  const checked = input.checked;
   const previous = !!(state.settings || {}).exclude_dead_in_sub;
-  try {
-    const d = await post('/api/settings', { exclude_dead_in_sub: input.checked });
-    state.settings = d.settings;
-    toast(input.checked ? '打包时将排除失效节点' : '打包时包含全部节点');
-    refreshPreview();
-  } catch (err) { input.checked = previous; toast(err.message, 'err'); }
+  const requestId = ++excludeDeadSettingRequest;
+  const epoch = authEpoch;
+  const current = () => requestId === excludeDeadSettingRequest && epoch === authEpoch && isAdmin();
+  const operation = excludeDeadSettingWrite.then(async () => {
+    if (epoch !== authEpoch || !isAdmin()) return;
+    try {
+      const d = await post('/api/settings', { exclude_dead_in_sub: checked });
+      if (!current()) return;
+      state.settings = { ...(state.settings || {}), exclude_dead_in_sub: d.settings.exclude_dead_in_sub };
+      toast(checked ? '打包时将排除失效节点' : '打包时包含全部节点');
+      refreshPreview();
+    } catch (err) {
+      if (!current()) return;
+      input.checked = previous;
+      toast(err.message, 'err');
+    }
+  });
+  excludeDeadSettingWrite = operation.catch(() => undefined);
+  await operation;
 });
 
+let clashDnsSettingRequest = 0;
+let clashDnsSettingWrite = Promise.resolve();
 $('#optClashDns').addEventListener('change', async e => {
   const input = e.target;
+  const checked = input.checked;
   const previous = !!(state.settings || {}).clash_dns;
-  try {
-    const d = await post('/api/settings', { clash_dns: input.checked });
-    state.settings = d.settings;
-    toast(input.checked ? '生成的配置将附带 DNS（fake-ip）设置' : '生成的配置不再附带 DNS 设置');
-    refreshPreview();
-  } catch (err) { input.checked = previous; toast(err.message, 'err'); }
+  const requestId = ++clashDnsSettingRequest;
+  const epoch = authEpoch;
+  const current = () => requestId === clashDnsSettingRequest && epoch === authEpoch && isAdmin();
+  const operation = clashDnsSettingWrite.then(async () => {
+    if (epoch !== authEpoch || !isAdmin()) return;
+    try {
+      const d = await post('/api/settings', { clash_dns: checked });
+      if (!current()) return;
+      state.settings = { ...(state.settings || {}), clash_dns: d.settings.clash_dns };
+      toast(checked ? '生成的配置将附带 DNS（fake-ip）设置' : '生成的配置不再附带 DNS 设置');
+      refreshPreview();
+    } catch (err) {
+      if (!current()) return;
+      input.checked = previous;
+      toast(err.message, 'err');
+    }
+  });
+  clashDnsSettingWrite = operation.catch(() => undefined);
+  await operation;
 });
 
 $('#btnSaveClash').addEventListener('click', async () => {
@@ -1554,8 +1586,10 @@ $('#optAutoBackup').addEventListener('change', async e => {
 
 async function openBackupManager() {
   const mask = $('#backupMask');
+  const epoch = authEpoch;
   try {
     const d = await api('/api/backups');
+    if (epoch !== authEpoch || !isAdmin()) return;
     const box = $('#backupList');
     if (!d.backups.length) {
       box.innerHTML = '<div class="empty-mini">还没有自动备份文件，等每日任务生成或先手动导出一份</div>';
@@ -1568,7 +1602,7 @@ async function openBackupManager() {
       ).join('');
     }
     mask.hidden = false;
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) { if (epoch === authEpoch && isAdmin()) toast(e.message, 'err'); }
 }
 
 $('#btnManageBackups').addEventListener('click', openBackupManager);
