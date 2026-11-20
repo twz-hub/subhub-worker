@@ -111,6 +111,48 @@ test('Clash DNS toggle ignores stale failures and login-epoch responses', async 
   assert.deepEqual(current.messages, ['setting rejected']);
 });
 
+test('a failed final toggle restores the last successful server value for both export options', async () => {
+  for (const [selector, key] of [['#optExcludeDead', 'exclude_dead_in_sub'], ['#optClashDns', 'clash_dns']] as const) {
+    const view = checkboxHarness();
+    const input = view.element(selector);
+    input.checked = true;
+    const first = input.listeners.change({ target: input });
+    input.checked = false;
+    const last = input.listeners.change({ target: input });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(view.calls.length, 1, 'the second write must wait for the first');
+    view.pending[0].resolve({ settings: { [key]: true } });
+    await first;
+    assert.equal(view.context.state.settings[key], true, 'retain the server-confirmed value while another save is pending');
+    assert.equal(input.checked, false, 'keep the latest user intent visible while saving');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    view.pending[1].reject(new Error('last save rejected'));
+    await last;
+    assert.equal(view.context.state.settings[key], true);
+    assert.equal(input.checked, true, 'failed final save restores the committed server value');
+    assert.deepEqual(view.messages, ['last save rejected']);
+    assert.equal(view.previews, 1, 'refresh export preview after rolling back');
+  }
+});
+
+test('a failed earlier toggle does not stop the next queued save', async () => {
+  const view = checkboxHarness();
+  const input = view.element('#optExcludeDead');
+  input.checked = true;
+  const first = input.listeners.change({ target: input });
+  input.checked = false;
+  const last = input.listeners.change({ target: input });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  view.pending[0].reject(new Error('outdated failure'));
+  await first;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  view.pending[1].resolve({ settings: { exclude_dead_in_sub: false } });
+  await last;
+  assert.equal(input.checked, false);
+  assert.equal(view.context.state.settings.exclude_dead_in_sub, false);
+  assert.deepEqual(view.messages, ['打包时包含全部节点']);
+});
+
 function backupHarness() {
   const elements = new Map<string, { hidden: boolean; innerHTML: string }>([
     ['#backupMask', { hidden: true, innerHTML: '' }],

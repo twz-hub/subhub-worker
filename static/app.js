@@ -1495,7 +1495,6 @@ let excludeDeadSettingWrite = Promise.resolve();
 $('#optExcludeDead').addEventListener('change', async e => {
   const input = e.target;
   const checked = input.checked;
-  const previous = !!(state.settings || {}).exclude_dead_in_sub;
   const requestId = ++excludeDeadSettingRequest;
   const epoch = authEpoch;
   const current = () => requestId === excludeDeadSettingRequest && epoch === authEpoch && isAdmin();
@@ -1503,13 +1502,17 @@ $('#optExcludeDead').addEventListener('change', async e => {
     if (epoch !== authEpoch || !isAdmin()) return;
     try {
       const d = await post('/api/settings', { exclude_dead_in_sub: checked });
-      if (!current()) return;
+      // Every successful queued write is the rollback baseline, even if a newer
+      // click is waiting. An older login must never repopulate this account.
+      if (epoch !== authEpoch || !isAdmin()) return;
       state.settings = { ...(state.settings || {}), exclude_dead_in_sub: d.settings.exclude_dead_in_sub };
+      if (!current()) return;
       toast(checked ? '打包时将排除失效节点' : '打包时包含全部节点');
       refreshPreview();
     } catch (err) {
       if (!current()) return;
-      input.checked = previous;
+      input.checked = !!(state.settings || {}).exclude_dead_in_sub;
+      refreshPreview();
       toast(err.message, 'err');
     }
   });
@@ -1522,7 +1525,6 @@ let clashDnsSettingWrite = Promise.resolve();
 $('#optClashDns').addEventListener('change', async e => {
   const input = e.target;
   const checked = input.checked;
-  const previous = !!(state.settings || {}).clash_dns;
   const requestId = ++clashDnsSettingRequest;
   const epoch = authEpoch;
   const current = () => requestId === clashDnsSettingRequest && epoch === authEpoch && isAdmin();
@@ -1530,13 +1532,15 @@ $('#optClashDns').addEventListener('change', async e => {
     if (epoch !== authEpoch || !isAdmin()) return;
     try {
       const d = await post('/api/settings', { clash_dns: checked });
-      if (!current()) return;
+      if (epoch !== authEpoch || !isAdmin()) return;
       state.settings = { ...(state.settings || {}), clash_dns: d.settings.clash_dns };
+      if (!current()) return;
       toast(checked ? '生成的配置将附带 DNS（fake-ip）设置' : '生成的配置不再附带 DNS 设置');
       refreshPreview();
     } catch (err) {
       if (!current()) return;
-      input.checked = previous;
+      input.checked = !!(state.settings || {}).clash_dns;
+      refreshPreview();
       toast(err.message, 'err');
     }
   });
