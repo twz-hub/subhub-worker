@@ -6,6 +6,14 @@ This review covered Worker/Durable Object routing, outbound forwarding, D1 usage
 
 No remote resources, production databases, real backups, or secrets were accessed.
 
+## 2026-11-20 remediation follow-up
+
+- **DNS answer normalization (fixed):** `src/fetch.ts` previously trimmed A/AAAA answers for syntax validation but passed the original padded text to the private-address check. DNS answer strings are now normalized before screening. Tests include padded private IPv4/IPv6 and mixed public/private answers and verify that no upstream request occurs.
+- **Outbound request resource bounds (fixed):** DNS resolution, redirects, headers and streaming now share a finite operation deadline. Each DNS JSON body is capped at 64 KiB and 64 answer records. Stalled bodies, late responses and non-terminating stream cancellation hooks no longer hold the coordinator request indefinitely. DoH uses Workers-compatible manual redirects and rejects resolver redirects.
+- **Export-option rollback (fixed):** both serialized checkbox write queues now retain each successful server-confirmed value, including an older queued success, so a final rejected write restores the actual confirmed setting. Regression and isolated browser tests cover the first-success/last-failure sequence.
+- **New batch APIs (reviewed):** group/enable/disable operations require an administrator, validate the complete selection (1–5,000 IDs), use one parameterized update, and retain the existing data lock and cache invalidation path. Reader and unauthenticated denial cases are tested.
+- **F-03 remains pending:** these fixes do not pin the checked DNS address to the later hostname connection. `outbound-security.md`, `qa/outbound-egress/`, and `scripts/outbound-egress-check.mjs` provide a separate acceptance fixture. Local rejection tests establish application behavior only; no Cloudflare DNS-rebinding result is claimed. Native platform probes default to disabled and require explicit configuration in a dedicated cloud acceptance Worker.
+
 ## Findings
 
 ### F-01 — Targeted account lockout (fixed)

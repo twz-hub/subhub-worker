@@ -82,6 +82,7 @@ let setupRequired = false;
 function showAuthMask(setup = false) {
   // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
+  window.SubHubRuntimeStatus?.clear();
   setupRequired = setup;
   stopCheckPolling();
   if (cancelActiveModal) cancelActiveModal();
@@ -350,6 +351,7 @@ function goto(page, options) {
     else b.removeAttribute('aria-current');
   });
   $$('.page').forEach(p => { p.hidden = p.id !== 'page-' + page; });
+  if (state.runtime) window.SubHubRuntimeStatus?.render(state.runtime, { authorized: isAdmin });
   window.scrollTo({ top: 0 });
   if (!state.me.authenticated) return;
   if (page === 'nodes') loadNodes(true);
@@ -519,6 +521,7 @@ function renderRuntime(rt) {
   if (!rt) return;
   state.runtime = rt;
   renderD1Usage(rt);
+  window.SubHubRuntimeStatus?.render(rt, { authorized: isAdmin });
   const cloud = rt.cloud || {};
   const interval = Number(cloud.effective_check_interval_min ?? rt.check_interval_min) || 0;
   const requestedInterval = Number(cloud.requested_check_interval_min ?? rt.check_interval_min) || 0;
@@ -922,6 +925,7 @@ function updateBatchBar() {
     cbAll.checked = state.nodes.length > 0 && state.selected.size === state.nodes.length;
     cbAll.indeterminate = state.selected.size > 0 && !cbAll.checked;
   }
+  window.SubHubNodeBatch?.update();
 }
 
 /* 节点列表事件（事件委托） */

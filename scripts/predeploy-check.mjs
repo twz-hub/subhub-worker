@@ -21,7 +21,9 @@ const steps = [
   { label: 'TypeScript 类型检查', command: process.execPath, args: [resolve(projectRoot, 'node_modules/typescript/bin/tsc'), '--noEmit'] },
   { label: '自动化测试', command: process.execPath, args: ['--import', 'tsx', '--test', ...testFiles] },
   { label: '生产依赖安全审计', command: 'npm', args: ['audit', '--omit=dev', '--audit-level=low'], npm: true },
-  { label: '前端脚本语法检查', command: process.execPath, args: ['--check', 'static/app.js'] },
+  ...readdirSync(resolve(projectRoot, 'static')).filter(file => file.endsWith('.js')).sort().map(file => ({
+    label: '前端脚本语法检查 ' + file, command: process.execPath, args: ['--check', 'static/' + file],
+  })),
   { label: 'HTTP 回归脚本语法检查', command: process.execPath, args: ['--check', 'tests/http-regression.mjs'] },
   { label: 'Cloudflare 告警脚本语法检查', command: process.execPath, args: ['--check', 'tests/cloud-alarms.mjs'] },
   {

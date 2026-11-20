@@ -1109,3 +1109,14 @@ body.light .stat-card, body.light .card { box-shadow: none; }
   .node-actions .icon-btn { width: 25px; height: 25px; }
   .type-badge { padding: 2px 6px; font-size: 9px; }
 }
+
+/* 应用预算与云端任务状态 */
+.runtime-status-card .card-head { flex-wrap: wrap; gap: 8px; }
+.runtime-status-card .kv { flex-wrap: wrap; gap: 4px 14px; }
+.runtime-status-card .kv-v { min-width: 0; overflow-wrap: anywhere; margin-left: auto; }
+.runtime-budget-notice { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 12.5px; color: var(--text-dim); }
+.runtime-budget-notice[data-level="warn"] { color: var(--warn); border-color: var(--warn); }
+.runtime-budget-notice[data-level="limit"] { color: var(--bad); border-color: var(--bad); }
+#cloudBudgetLevel[data-level="ok"] { color: var(--ok); }
+#cloudBudgetLevel[data-level="warn"] { color: var(--warn); }
+#cloudBudgetLevel[data-level="limit"] { color: var(--bad); }

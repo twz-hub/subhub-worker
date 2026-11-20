@@ -363,6 +363,9 @@
       <label class="cb-label"><input type="checkbox" id="cbAll" aria-label="全选当前筛选结果"> 全选当前结果</label>
       <button class="btn btn-ghost btn-sm" id="btnTestSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活所选</button>
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnPinSelected" aria-label="置顶所选节点" disabled><svg class="ic" aria-hidden="true"><use href="#t-bookmark"/></svg>置顶所选</button>
+      <button class="btn btn-ghost btn-sm role-admin-only" id="btnGroupSelected" disabled>批量分组</button>
+      <button class="btn btn-ghost btn-sm role-admin-only" id="btnEnableSelected" disabled>启用所选</button>
+      <button class="btn btn-ghost btn-sm role-admin-only" id="btnDisableSelected" disabled>禁用所选</button>
       <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnDelSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>删除所选</button>
       <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
       <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnClearAll"><svg class="ic" aria-hidden="true"><use href="#t-inbox"/></svg>清空全部节点</button>
@@ -507,14 +510,29 @@ tuic://uuid:password@server:443
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
 
-    <div class="card">
-      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-database"/></svg>D1 应用用量</div></div>
+    <div class="card runtime-status-card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-database"/></svg>D1 应用用量</div><span class="chip chip-dim" id="cloudBudgetLevel">等待用量数据</span></div>
       <div class="kv-list">
         <div class="kv"><span class="kv-k">行读取</span><span class="kv-v" id="d1UsageRead">暂不可用</span></div>
         <div class="kv"><span class="kv-k">行写入</span><span class="kv-v" id="d1UsageWrite">暂不可用</span></div>
+        <div class="kv"><span class="kv-k">今日巡检预算</span><span class="kv-v" id="cloudHealthBudget">暂不可用</span></div>
         <div class="kv"><span class="kv-k">预算保护恢复</span><span class="kv-v" id="d1UsageReset">暂不可用</span></div>
+        <div class="kv"><span class="kv-k">恢复倒计时</span><span class="kv-v" id="cloudBudgetCountdown">当前未暂停</span></div>
       </div>
+      <p class="runtime-budget-notice" id="cloudBudgetNotice" role="status">正在读取应用预算状态。</p>
       <p class="hint">这是本应用可观察到的 D1 行读写与应用软预算比例，不代表 Cloudflare 账号实际总量；其他应用或控制台操作可能不在此处统计。观测计数每天北京时间 08:00 换日清零；因预算保护而暂停的后台任务会在 08:01 后恢复。</p>
+    </div>
+
+    <div class="card runtime-status-card">
+      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-clock"/></svg>后台任务状态</div></div>
+      <div class="kv-list">
+        <div class="kv"><span class="kv-k">测活运行情况</span><span class="kv-v" id="cloudTaskStatus">暂不可用</span></div>
+        <div class="kv"><span class="kv-k">最近执行阶段</span><span class="kv-v" id="cloudTaskPhase">暂不可用</span></div>
+        <div class="kv"><span class="kv-k">下次测活调度</span><span class="kv-v" id="cloudTaskNext">暂不可用</span></div>
+        <div class="kv"><span class="kv-k">最近异常</span><span class="kv-v" id="cloudTaskError">暂不可用</span></div>
+        <div class="kv"><span class="kv-k">异常发生时间</span><span class="kv-v" id="cloudTaskErrorAt">—</span></div>
+      </div>
+      <p class="hint">这里显示最近一次读取的云端状态。后台会自动重试；关闭页面不会停止任务。测活关闭时，订阅同步和备份仍按各自设置执行。</p>
     </div>
 
     <div class="card">
@@ -758,6 +776,8 @@ tuic://uuid:password@server:443
 
 <!-- SVG 国旗 / 动态图标 -->
 <script src="/icons.js"></script>
+<script src="/runtime-status.js"></script>
 <script src="/app.js"></script>
+<script src="/node-batch.js"></script>
 </body>
 </html>

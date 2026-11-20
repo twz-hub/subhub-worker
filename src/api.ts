@@ -10,6 +10,7 @@ import { AppSignal, cleanIds, fail, id, now, ok, parseJSON, randomHex, str } fro
 import { nodeView } from './node-view';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
+import { batchDisable, batchGroup } from './node-batch';
 export { nodeView } from './node-view';
 
 function textResponse(ctx: Context, text: string, contentType: string, filename: string) {
@@ -154,6 +155,8 @@ const routes: Record<string, Handler> = {
     if (!await findNode(ctx.env, str(ctx.data.id))) return fail('节点不存在', 404);
     await updateNode(ctx.env, str(ctx.data.id), { node_group: group }); return ok({ group });
   },
+  'POST /api/nodes/batch-group': batchGroup,
+  'POST /api/nodes/batch-disable': batchDisable,
   'POST /api/nodes/toggle-pin': async ctx => {
     const row = await ctx.env.DB.prepare('UPDATE nodes SET pinned=1-pinned WHERE id=? RETURNING pinned').bind(str(ctx.data.id)).first<any>();
     return row ? ok({ pinned: Boolean(row.pinned) }) : fail('节点不存在', 404);
