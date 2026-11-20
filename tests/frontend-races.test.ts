@@ -52,6 +52,62 @@ test('loadTokens ignores an older response that resolves after a newer request',
   assert.equal(renders, 1);
 });
 
+test('loadUsers ignores an older response that resolves after a newer request', async () => {
+  type User = { id: string; username: string; role: 'admin' | 'user' };
+  const pending: Array<ReturnType<typeof deferred<{ users: User[] }>>> = [];
+  const state = { users: [] as User[] };
+  const userList = { innerHTML: '' };
+  const loadSource = section('async function loadUsers() {', "\n$('#btnCreateUser').addEventListener");
+  const loadUsers = runInNewContext('(() => { let userLoadRequest = 0; ' + loadSource + ' return loadUsers; })()', {
+    isAdmin: () => true,
+    api: () => { const next = deferred<{ users: User[] }>(); pending.push(next); return next.promise; },
+    state,
+    $: () => userList,
+    iconHTML: (name: string) => '<' + name + '>',
+    esc: (value: string) => value,
+    authEpoch: 0,
+  }) as () => Promise<void>;
+
+  const older = loadUsers();
+  const newer = loadUsers();
+  pending[1].resolve({ users: [{ id: 'new-id', username: 'new-user', role: 'user' }] });
+  await newer;
+  pending[0].resolve({ users: [{ id: 'old-id', username: 'old-user', role: 'user' }] });
+  await older;
+
+  assert.equal(state.users[0]?.username, 'new-user');
+  assert.match(userList.innerHTML, /new-user/);
+  assert.doesNotMatch(userList.innerHTML, /old-user/);
+});
+
+test('loadCountries ignores an older response that resolves after a newer request', async () => {
+  type Country = [string, string, string, number];
+  const pending: Array<ReturnType<typeof deferred<{ countries: Country[] }>>> = [];
+  const state = { countries: [] as Country[] };
+  const countryFilter = { value: 'US', innerHTML: '' };
+  const loadSource = section('async function loadCountries() {', '\n/* ---------------- 节点列表 ---------------- */');
+  const loadCountries = runInNewContext('(() => { let countryLoadRequest = 0; ' + loadSource + ' return loadCountries; })()', {
+    api: () => { const next = deferred<{ countries: Country[] }>(); pending.push(next); return next.promise; },
+    state,
+    $: () => countryFilter,
+    esc: (value: string) => value,
+    authEpoch: 0,
+  }) as () => Promise<void>;
+  const country = (code: string, label: string): Country => [code, code, label, 1];
+
+  const older = loadCountries();
+  const newer = loadCountries();
+  pending[1].resolve({ countries: [country('CA', 'Canada')] });
+  await newer;
+  pending[0].resolve({ countries: [country('US', 'United States')] });
+  await older;
+
+  assert.equal(state.countries[0]?.[0], 'CA');
+  assert.match(countryFilter.innerHTML, /Canada/);
+  assert.doesNotMatch(countryFilter.innerHTML, /United States/);
+  assert.equal(countryFilter.value, 'US');
+});
+
 test('refreshPreview ignores an older response that resolves after a newer request', async () => {
   type Preview = { info: { proxy_count: number; countries: string[]; group_count: number }; groups: Array<{ type: string; name: string; count: number }> };
   const pending: Array<ReturnType<typeof deferred<Preview>>> = [];

@@ -52,6 +52,19 @@ test('blocks documentation-range DNS answers before connecting upstream', async 
   );
 });
 
+test('blocks mixed public and private DNS answers before connecting upstream', async () => {
+  await withMockFetch(
+    (_hostname, type) => type === 'A'
+      ? [...publicAnswer('A')!, { type: 1, data: '10.0.0.8' }]
+      : undefined,
+    () => { throw new Error('upstream must not be reached'); },
+    async calls => {
+      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /内网或保留地址/);
+      assert.equal(calls.length, 0);
+    },
+  );
+});
+
 test('rejects malformed AAAA records before connecting upstream', async () => {
   await withMockFetch(
     (_hostname, type) => type === 'AAAA' ? [{ type: 28, data: '2606:4700::not-ip' }] : publicAnswer(type),

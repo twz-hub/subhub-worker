@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const start = app.indexOf('function formatD1Usage(usage) {');
 const end = app.indexOf('\nfunction ', start + 1);
 assert.ok(start >= 0 && end > start, 'D1 usage formatter must remain present');
@@ -32,6 +33,22 @@ test('D1 usage display preserves over-budget ratios and handles unavailable data
 
   const unavailable = formatD1Usage(null);
   assert.deepEqual({ ...unavailable }, { read: '暂不可用', write: '暂不可用', reset: '暂不可用' });
+});
+
+test('settings page connects the D1 usage display to runtime updates with the account-scope disclaimer', () => {
+  const runtimeStart = app.indexOf('function renderRuntime(rt) {');
+  const runtimeEnd = app.indexOf('\nfunction renderDist()', runtimeStart);
+  assert.ok(runtimeStart >= 0 && runtimeEnd > runtimeStart, 'runtime renderer must remain present');
+  assert.match(app.slice(runtimeStart, runtimeEnd), /renderD1Usage\(rt\)/);
+
+  const settingsStart = html.indexOf('<section class="page" id="page-settings"');
+  const settingsEnd = html.indexOf('</section>', settingsStart);
+  assert.ok(settingsStart >= 0 && settingsEnd > settingsStart, 'settings page must remain present');
+  const settings = html.slice(settingsStart, settingsEnd);
+  for (const id of ['d1UsageRead', 'd1UsageWrite', 'd1UsageReset']) {
+    assert.match(settings, new RegExp('id="' + id + '"'));
+  }
+  assert.match(settings, /不代表 Cloudflare 账号实际总量/);
 });
 
 test('D1 usage display does not coerce missing or nonnumeric counters into zero', () => {

@@ -29,6 +29,26 @@ test('inbound timeout is a whole-body deadline and rejects a slow drip', async (
   assert.equal(cancelled, true);
 });
 
+test('request body accepts the exact byte limit and cancels a body that exceeds it', async () => {
+  const exact = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('test'));
+      controller.close();
+    },
+  });
+  assert.equal(await readLimited(exact, 4), 'test');
+
+  let cancelled = false;
+  const oversized = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('tests'));
+    },
+    cancel() { cancelled = true; },
+  });
+  await assert.rejects(readLimited(oversized, 4), /响应超过/);
+  assert.equal(cancelled, true);
+});
+
 test('the configured inbound timeout remains finite and remote response callers can omit it', async () => {
   assert.ok(INBOUND_BODY_TIMEOUT_MS >= 1000 && INBOUND_BODY_TIMEOUT_MS <= 60_000);
   assert.equal(await readLimited(new Blob(['synthetic response']).stream()), 'synthetic response');

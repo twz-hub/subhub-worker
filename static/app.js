@@ -624,9 +624,13 @@ function countryLabel(key) {
   return COUNTRY_FALLBACK[key] || key;
 }
 
+let countryLoadRequest = 0;
 async function loadCountries() {
+  const requestId = ++countryLoadRequest;
+  const epoch = authEpoch;
   try {
     const d = await api('/api/countries');
+    if (requestId !== countryLoadRequest || epoch !== authEpoch) return;
     state.countries = d.countries;
     const sel = $('#countryFilter');
     const cur = sel.value;
@@ -1895,10 +1899,14 @@ $('#topLogout').addEventListener('click', async () => {
   location.reload();
 });
 
+let userLoadRequest = 0;
 async function loadUsers() {
   if (!isAdmin()) return;
+  const requestId = ++userLoadRequest;
+  const epoch = authEpoch;
   try {
     const d = await api('/api/users');
+    if (requestId !== userLoadRequest || epoch !== authEpoch || !isAdmin()) return;
     state.users = d.users;
     const box = $('#userList');
     if (!state.users.length) {

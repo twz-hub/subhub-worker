@@ -135,7 +135,9 @@ export async function fetchSubscription(input: string, options: { headers?: Head
 export function parseTraffic(header: string | null): Record<string, number> | null {
   const result: Record<string, number> = {};
   for (const part of (header || '').split(';')) {
-    const [key, raw] = part.trim().split('=');
+    const [rawKey, rawValue, ...extra] = part.trim().split('=');
+    const key = rawKey.trim(), raw = rawValue?.trim() || '';
+    if (extra.length || !/^\d+$/.test(raw)) continue;
     const value = Number(raw);
     if (['upload', 'download', 'total', 'expire'].includes(key) && Number.isSafeInteger(value) && value >= 0) result[key] = value;
   }
