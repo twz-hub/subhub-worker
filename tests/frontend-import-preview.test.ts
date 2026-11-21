@@ -19,6 +19,7 @@ function harness(data: Record<string, unknown>) {
   const previousFocus = { focus() {}, getClientRects: () => [1] };
   const previewImport = runInNewContext('(() => { ' + source + '\nreturn previewImport; })()', {
     authEpoch: 0,
+    cancelActiveModal: null,
     cancelImportPreview: null,
     isAdmin: () => true,
     $: (selector: string) => elements.get(selector.replace(/^#/, '')),
@@ -26,7 +27,8 @@ function harness(data: Record<string, unknown>) {
     kindName: (kind: string) => kind,
     esc: (value: unknown) => String(value ?? '').replace(/[&<>"']/g,
       char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!)),
-    document: { activeElement: previousFocus },
+    document: { activeElement: previousFocus, addEventListener() {}, removeEventListener() {} },
+    setTimeout() {},
   }) as (payload: unknown) => Promise<unknown>;
   return { elements, previewImport };
 }

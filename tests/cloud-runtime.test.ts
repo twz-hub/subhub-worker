@@ -282,8 +282,8 @@ test('delete invalidates selected keys and fences an older pending loader', asyn
 
 test('health updates invalidate dependent views and retain unrelated cached data', async () => {
   const cache = new ApplicationCache();
-  const invalidated = ['settings', 'nodes-list', 'summary', 'export-clash', 'export-singbox', 'export-links', 'export-base64'];
-  const retained = ['countries', 'preview'];
+  const invalidated = ['settings', 'nodes-list', 'summary', 'preview', 'export-clash', 'export-singbox', 'export-links', 'export-base64'];
+  const retained = ['countries'];
   for (const key of [...invalidated, ...retained]) await cache.memo(key, 1000, async () => `old-${key}`);
 
   invalidateHealthViews(cache);

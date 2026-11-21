@@ -14,15 +14,22 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function harness() {
   const elements = new Map<string, any>();
+  const keyboardListeners = new Set<(event: any) => void>();
+  const document = { activeElement: null as any,
+    addEventListener(event: string, listener: (event: any) => void) { if (event === 'keydown') keyboardListeners.add(listener); },
+    removeEventListener(event: string, listener: (event: any) => void) { if (event === 'keydown') keyboardListeners.delete(listener); } };
   function element(selector: string) {
     if (!elements.has(selector)) {
       const listeners = new Map<string, (event?: any) => Promise<unknown>>();
       elements.set(selector, { hidden: selector === '#previewMask', disabled: false, value: '', innerHTML: 'Confirm', textContent: '',
-        dataset: {}, listeners, onclick: null, focus() {}, getClientRects: () => [1],
+        dataset: {}, listeners, onclick: null,
+        focus() { if (!this.disabled) document.activeElement = this; }, getClientRects: () => [1],
+        contains: (candidate: any) => ['#previewGroup', '#previewCancel', '#previewConfirm'].some(id => elements.get(id) === candidate),
         hasAttribute: () => false, addEventListener: (event: string, fn: (event?: any) => Promise<unknown>) => listeners.set(event, fn) });
     }
     return elements.get(selector);
   }
+  document.activeElement = element('#initialFocus');
   element('#authMask').hidden = true;
   const state = { me: { authenticated: true, role: 'admin' }, selected: new Set(), nodes: [], tokens: [], subs: [], users: [],
     countries: [], summary: null, runtime: { remote_http_enabled: true }, settings: null };
@@ -31,7 +38,7 @@ function harness() {
   let automaticPreview = true;
   const context = {
     state, $: element, Response, AbortSignal, URL,
-    document: { activeElement: element('#initialFocus') },
+    document,
     window: { SubHubRuntimeStatus: { clear() {} } },
     setTimeout,
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
@@ -61,10 +68,77 @@ function harness() {
   const actions = runInNewContext(source, context) as {
     previewImport: (payload: unknown) => Promise<unknown>; expire: () => void; login: () => void; cancel: () => void;
   };
-  return { ...actions, element, state, messages, effects, requests, holdPreviews: () => { automaticPreview = false; },
+  return { ...actions, element, state, messages, effects, requests, document, keyboardListeners,
+    keydown(shiftKey = false) { const event = { key: 'Tab', shiftKey, prevented: false, preventDefault() { this.prevented = true; } };
+      keyboardListeners.forEach(listener => listener(event)); return event; },
+    holdPreviews: () => { automaticPreview = false; },
     paste: () => element('#btnImportPaste').listeners.get('click')(),
     url: () => element('#importUrlForm').listeners.get('submit')({ preventDefault() {} }) };
 }
+
+test('import preview traps forward and backward Tab focus and removes its listener on close', async () => {
+  const view = harness();
+  const preview = view.previewImport({ mode: 'text', value: 'synthetic input' });
+  await flush();
+  assert.equal(view.document.activeElement, view.element('#previewConfirm'));
+  assert.equal(view.keydown().prevented, true);
+  assert.equal(view.document.activeElement, view.element('#previewGroup'));
+  assert.equal(view.keydown(true).prevented, true);
+  assert.equal(view.document.activeElement, view.element('#previewConfirm'));
+  view.element('#initialFocus').focus();
+  assert.equal(view.keydown().prevented, true);
+  assert.equal(view.document.activeElement, view.element('#previewGroup'));
+  view.element('#previewCancel').onclick();
+  await preview;
+  assert.equal(view.keyboardListeners.size, 0);
+});
+
+test('empty import previews exclude the disabled confirm button from the focus loop', async () => {
+  const view = harness();
+  view.holdPreviews();
+  const preview = view.previewImport({ mode: 'text', value: 'invalid synthetic input' });
+  await flush();
+  view.requests[0].complete({ ...previewData, count: 0, new_count: 0 });
+  await flush();
+  assert.equal(view.document.activeElement, view.element('#previewCancel'));
+  assert.equal(view.keydown().prevented, true);
+  assert.equal(view.document.activeElement, view.element('#previewGroup'));
+  assert.equal(view.keydown(true).prevented, true);
+  assert.equal(view.document.activeElement, view.element('#previewCancel'));
+  view.cancel();
+  await preview;
+});
+
+for (const mode of ['paste', 'url'] as const) {
+  test(`${mode} preview restores its trigger focus after the busy button is enabled`, async () => {
+    const view = harness();
+    const input = mode === 'paste' ? '#pasteBox' : '#subUrl';
+    const button = mode === 'paste' ? '#btnImportPaste' : '#btnImportSub';
+    view.element(input).value = mode === 'paste' ? 'synthetic input' : 'https://synthetic.example.invalid/feed';
+    const importing = view[mode]();
+    await flush();
+    assert.equal(view.element(button).disabled, true);
+    view.element('#previewCancel').focus();
+    view.element('#previewCancel').onclick();
+    await importing;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(view.element(button).disabled, false);
+    assert.equal(view.document.activeElement, view.element(button));
+  });
+}
+
+test('closing an expired preview cannot steal focus from the new session', async () => {
+  const view = harness();
+  const preview = view.previewImport({ mode: 'text', value: 'synthetic input' });
+  await flush();
+  view.expire();
+  await preview;
+  view.login();
+  view.element('#newSessionFocus').focus();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(view.document.activeElement, view.element('#newSessionFocus'));
+  assert.equal(view.keyboardListeners.size, 0);
+});
 
 test('a late response from an expired import cannot unlock or overwrite a new confirmation', async () => {
   const view = harness();

@@ -120,8 +120,9 @@ export function parseURI(input: string): ParsedNode | null {
     }
     if (scheme === 'vmess') {
       const j = JSON.parse(base64Decode(uri.slice(8)) || '{}');
-      const numericPort = Number(j.port || 443);
-      const d: Record<string, any> = { type: 'vmess', server: j.add, port: Number.isInteger(numericPort) ? numericPort : 443, uuid: str(j.id), alterId: Number(j.aid || 0), cipher: j.scy || 'auto', udp: true };
+      if (j.port != null && !['number', 'string'].includes(typeof j.port)) return null;
+      const numericPort = Number(j.port ?? 443);
+      const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: str(j.id), alterId: Number(j.aid || 0), cipher: j.scy || 'auto', udp: true };
       if (['tls', 'true', true, 1].includes(j.tls)) d.tls = true;
       if (j.sni || (j.tls && j.host)) d.servername = j.sni || j.host;
       if (j.net && str(j.net).toLowerCase() !== 'tcp') netOptions(new URLSearchParams({ type: str(j.net), path: j.path || '/', host: j.host || '', serviceName: j.path || '' }), d);

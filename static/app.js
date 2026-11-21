@@ -97,7 +97,7 @@ function showAuthMask(setup = false) {
   nodeLoadRequest++;
   subLoadRequest++;
   for (const id of ['tokenList', 'subSourceList', 'userList', 'detailTitle', 'detailPre',
-    'previewTitle', 'previewSummary', 'previewErrors', 'previewList', 'backupList', 'modalTitle', 'modalBody', 'toasts', 'topUserName',
+    'previewTitle', 'previewSummary', 'previewErrors', 'previewList', 'backupList', 'groupPreview', 'modalTitle', 'modalBody', 'toasts', 'topUserName',
     'clashStatusChip', 'clashLastSync', 'clashSyncResult', 'pkgNodes', 'pkgGroups', 'pkgSingboxSkipped', 'pkgLinksSkipped']) {
     $('#' + id).textContent = '';
   }
@@ -206,10 +206,11 @@ function confirmModal(title, body, okText) {
 }
 
 /* 带输入框的弹窗：返回输入值或 null */
-function promptModal(title, body, placeholder, defaultValue) {
+function promptModal(title, body, placeholder, defaultValue, options) {
   return modalCore(title, body, '确定', {
     placeholder: placeholder || '',
     value: defaultValue || '',
+    type: options && options.type === 'password' ? 'password' : 'text',
   }, true, '保存');
 }
 
@@ -223,6 +224,10 @@ function modalCore(title, body, okText, input, isInput, okClass) {
     $('#modalOk').className = 'btn ' + (isInput ? 'btn-primary' : 'btn-danger');
     const row = $('#modalInputRow');
     const inputEl = $('#modalInput');
+    const passwordInput = input && input.type === 'password';
+    inputEl.type = passwordInput ? 'password' : 'text';
+    inputEl.autocomplete = passwordInput ? 'new-password' : 'off';
+    const inputValue = () => passwordInput ? inputEl.value : inputEl.value.trim();
     if (input) {
       row.hidden = false;
       inputEl.placeholder = input.placeholder;
@@ -268,16 +273,19 @@ function modalCore(title, body, okText, input, isInput, okClass) {
       $('#modalCancel').onclick = null;
       mask.onclick = null;
       inputEl.onkeydown = null;
+      inputEl.value = '';
+      inputEl.type = 'text';
+      inputEl.autocomplete = 'off';
       if (prevFocus && prevFocus.focus) prevFocus.focus();
       resolve(v);
     };
     const cancel = () => done(null);
     cancelActiveModal = cancel;
-    $('#modalOk').onclick = () => done(input ? inputEl.value.trim() : true);
+    $('#modalOk').onclick = () => done(input ? inputValue() : true);
     $('#modalCancel').onclick = () => done(null);
     mask.onclick = e => { if (e.target === mask) done(null); };
     inputEl.onkeydown = e => {
-      if (e.key === 'Enter') done(inputEl.value.trim());
+      if (e.key === 'Enter') done(inputValue());
       if (e.key === 'Escape') done(null);
     };
   });
@@ -1270,7 +1278,7 @@ function startCheckPolling() {
 
 let importPreviewOpen = false;
 let importPreviewOwner = null;
-async function previewImport(payload) {
+async function previewImport(payload, origin) {
   if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
   if (importPreviewOpen || !isAdmin()) return null;
   const owner = { epoch: authEpoch };
@@ -1319,7 +1327,7 @@ async function previewImport(payload) {
       ).join('') + (count > items.length
         ? '<div class="muted" style="padding:8px 4px">…其余 ' + (count - items.length) + ' 个省略</div>' : '');
       const mask = $('#previewMask');
-      const previousFocus = document.activeElement;
+      const previousFocus = origin || document.activeElement;
       const confirm = $('#previewConfirm');
       const cancel = $('#previewCancel');
       const group = $('#previewGroup');
@@ -1330,16 +1338,34 @@ async function previewImport(payload) {
       return await new Promise(resolve => {
         let importing = false;
         let settled = false;
+        const trapFocus = e => {
+          if (e.key !== 'Tab' || !current() || mask.hidden || cancelActiveModal) return;
+          const focusable = [group, cancel, confirm].filter(el => !el.disabled && el.getClientRects().length);
+          if (!focusable.length) { e.preventDefault(); return; }
+          const first = focusable[0], last = focusable[focusable.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !mask.contains(document.activeElement))) {
+            e.preventDefault(); last.focus();
+          } else if (!e.shiftKey && (document.activeElement === last || !mask.contains(document.activeElement))) {
+            e.preventDefault(); first.focus();
+          }
+        };
+        document.addEventListener('keydown', trapFocus);
         const finish = value => {
           if (settled) return;
           settled = true;
+          document.removeEventListener('keydown', trapFocus);
           if (cancelImportPreview === cancelPreview) cancelImportPreview = null;
           if (ownsPreview()) {
             mask.hidden = true;
             confirm.onclick = null;
             cancel.onclick = null;
             mask.onclick = null;
-            if (current() && previousFocus && previousFocus.getClientRects().length) previousFocus.focus();
+            // Let the awaiting import handler restore its disabled trigger first.
+            if (current()) setTimeout(() => {
+              if (owner.epoch !== authEpoch || !isAdmin() || importPreviewOpen || cancelActiveModal || !mask.hidden) return;
+              if (previousFocus && !previousFocus.disabled && previousFocus.getClientRects().length &&
+                (mask.contains(document.activeElement) || document.activeElement === document.body)) previousFocus.focus();
+            }, 0);
           }
           resolve(value);
         };
@@ -1545,9 +1571,11 @@ $('#subSourceList').addEventListener('click', async e => {
 let previewRequest = 0;
 async function refreshPreview() {
   const requestId = ++previewRequest;
+  const epoch = authEpoch;
+  const current = () => requestId === previewRequest && epoch === authEpoch && state.me.authenticated;
   try {
     const d = await api('/api/preview');
-    if (requestId !== previewRequest) return;
+    if (!current()) return;
     let label = d.info.proxy_count + ' 个（' + d.info.countries.length + ' 个地区）';
     // 与节点库总数对比，显示被禁用/失效排除的节点数
     const total = state.summary ? state.summary.total : d.info.proxy_count;
@@ -1563,7 +1591,12 @@ async function refreshPreview() {
       '<span>' + esc(g.name) + '</span>' +
       '<span class="gp-count">' + g.count + ' 项</span></div>'
     ).join('') || '<div class="empty-mini">暂无节点，导入后即可生成</div>';
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    if (!current()) return;
+    for (const id of ['pkgNodes', 'pkgGroups', 'pkgSingboxSkipped', 'pkgLinksSkipped']) $('#' + id).textContent = '—';
+    $('#groupPreview').innerHTML = '<div class="empty-mini" role="alert">预览加载失败：' +
+      esc(e.message || '请求失败') + '。请点击「刷新预览」重试。</div>';
+  }
 }
 
 $('#btnRefreshPreview').addEventListener('click', refreshPreview);
@@ -2089,7 +2122,7 @@ $('#btnCreateUser').addEventListener('click', async () => {
 $('#userList').addEventListener('click', async e => {
   const reset = e.target.closest('[data-resetpwd]');
   if (reset) {
-    const pw = await promptModal('重置密码', '为该用户设置新密码（至少 12 位）：', '新密码', '');
+    const pw = await promptModal('重置密码', '为该用户设置新密码（至少 12 位）：', '新密码', '', { type: 'password' });
     if (!pw) return;
     try {
       await post('/api/users/password', { id: reset.dataset.resetpwd, password: pw });

@@ -86,10 +86,12 @@ function sip003Plugin(d: Record<string, any>) {
 const ANYTLS_FIELDS = new Set(['name', 'type', 'server', 'port', 'password', 'udp', 'tls', 'network',
   'sni', 'servername', 'skip-cert-verify', 'alpn', 'client-fingerprint', 'ech-opts']);
 const ANYTLS_ECH_FIELDS = new Set(['enable', 'config', 'query-server-name']);
+const DISABLED_TCP_OPTIMIZATIONS = new Set(['tfo', 'mptcp']);
+const disabledTcpOptimization = (key: string, value: unknown) => value === false && DISABLED_TCP_OPTIMIZATIONS.has(key);
 function supportedAnyTlsFields(d: Record<string, any>): boolean {
   // Skip formats that would discard certificate checks, client authentication
   // or a future connection option. Clash export keeps the original fields.
-  if (Object.keys(d).some(key => !ANYTLS_FIELDS.has(key) && d[key] != null && d[key] !== '')) return false;
+  if (Object.keys(d).some(key => !ANYTLS_FIELDS.has(key) && d[key] != null && d[key] !== '' && !disabledTcpOptimization(key, d[key]))) return false;
   if (d.network && d.network !== 'tcp') return false;
   if (d.servername && d.sni && d.servername !== d.sni) return false;
   const ech = d['ech-opts'];
@@ -98,7 +100,73 @@ function supportedAnyTlsFields(d: Record<string, any>): boolean {
   return true;
 }
 
+const CONNECTION_FIELDS: Record<string, string[]> = {
+  ss: ['cipher', 'password', 'plugin', 'plugin-opts'],
+  ssr: ['cipher', 'password', 'protocol', 'protocol-param', 'obfs', 'obfs-param'],
+  vmess: ['uuid', 'alterId', 'cipher'], vless: ['uuid', 'flow'], trojan: ['password'],
+  hysteria: ['auth-str', 'up', 'down', 'obfs'], hysteria2: ['password', 'obfs', 'obfs-password'],
+  tuic: ['uuid', 'password', 'congestion-controller', 'udp-relay-mode'],
+  http: ['username', 'password'], socks5: ['username', 'password'],
+};
+const record = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
+const onlyKeys = (value: unknown, keys: string[]) => value == null || (record(value) && Object.keys(value).every(key => keys.includes(key)));
+const textList = (value: unknown) => typeof value === 'string' || (Array.isArray(value) && value.every(item => typeof item === 'string'));
+
+function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link'): boolean {
+  if (d.type === 'anytls') return supportedAnyTlsFields(d);
+  const fields = CONNECTION_FIELDS[d.type];
+  if (!fields) return false;
+  const allowed = new Set(['name', 'type', 'server', 'port', 'udp', 'network', 'tls', ...fields]);
+  const hasTransport = ['vmess', 'vless', 'trojan'].includes(d.type);
+  const hasTls = !['ss', 'ssr'].includes(d.type);
+  const network = d.network || 'tcp';
+  if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network))) return false;
+  if (!hasTls && d.tls) return false;
+  // SS/SSR do not use TLS here. An explicit false override is still the default,
+  // while true remains unsupported rather than being silently discarded.
+  if (!hasTls && d['skip-cert-verify'] === false) allowed.add('skip-cert-verify');
+  if (hasTls) {
+    for (const field of ['sni', 'servername', 'skip-cert-verify', 'alpn']) allowed.add(field);
+    if (format === 'link' || hasTransport) allowed.add('client-fingerprint');
+    if (d.servername && d.sni && d.servername !== d.sni) return false;
+    if (d.alpn != null && (!Array.isArray(d.alpn) || d.alpn.some((value: unknown) => typeof value !== 'string'))) return false;
+  }
+  if (d.type === 'vless' || (format === 'singbox' && hasTransport)) {
+    allowed.add('reality-opts');
+    if (d['reality-opts'] != null && (!onlyKeys(d['reality-opts'], ['public-key', 'short-id']) ||
+        !d['reality-opts']['public-key'] || (!d.tls && d.type !== 'trojan'))) return false;
+  }
+  if (hasTransport && network === 'ws') {
+    allowed.add('ws-opts');
+    const ws = d['ws-opts'];
+    if (!onlyKeys(ws, ['path', 'headers']) || (ws?.path != null && typeof ws.path !== 'string')) return false;
+    if (ws?.headers != null && (!record(ws.headers) || Object.values(ws.headers).some(value => !textList(value)))) return false;
+    if (format === 'link' && ws?.headers != null && (!onlyKeys(ws.headers, ['Host']) ||
+        (ws.headers.Host != null && typeof ws.headers.Host !== 'string'))) return false;
+  }
+  if (hasTransport && network === 'grpc') {
+    allowed.add('grpc-opts');
+    const grpc = d['grpc-opts'];
+    if (!onlyKeys(grpc, ['grpc-service-name']) || (grpc?.['grpc-service-name'] != null && typeof grpc['grpc-service-name'] !== 'string')) return false;
+  }
+  if (hasTransport && ['h2', 'http'].includes(network)) {
+    const key = network === 'h2' ? 'h2-opts' : 'http-opts';
+    allowed.add(key);
+    const options = d[key];
+    if (!onlyKeys(options, network === 'h2' ? ['path', 'host'] : ['path', 'headers'])) return false;
+    if (options?.path != null && (!textList(options.path) || (Array.isArray(options.path) && options.path.length !== 1))) return false;
+    if (options?.host != null && !textList(options.host)) return false;
+    if (options?.headers != null && (!onlyKeys(options.headers, ['Host']) ||
+        (options.headers.Host != null && !textList(options.headers.Host)))) return false;
+  }
+  // Whitelist what this encoder actually represents. Unknown fields can carry
+  // certificate pins, ECH, client keys or a required transport extension.
+  // Clash keeps them; conversion reports a skipped node instead of losing them.
+  return Object.keys(d).every(key => allowed.has(key) || d[key] == null || d[key] === '' || disabledTcpOptimization(key, d[key]));
+}
+
 function outbound(d: Record<string, any>): Record<string, any> | null {
+  if (!supportedConnectionFields(d, 'singbox')) return null;
   let ob: Record<string, any> = { tag: d.name, server: d.server, server_port: Number(d.port) };
   switch (d.type) {
     case 'ss': {
@@ -191,7 +259,7 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
 }
 
 export function toLink(d: Record<string, any>, name: string): string | null {
-  if (!hasValidTlsFlags(d)) return null;
+  if (!hasValidTlsFlags(d) || !supportedConnectionFields(d, 'link')) return null;
   // xhttp carries mode/extra settings which the share-link encoder cannot
   // preserve. Keep those nodes in Clash YAML instead of emitting a broken URI.
   if (d.type === 'vless' && d.network === 'xhttp') return null;

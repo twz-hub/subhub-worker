@@ -121,7 +121,8 @@ test('refreshPreview ignores an older response that resolves after a newer reque
   const previewSource = section('async function refreshPreview() {', "\n$('#btnRefreshPreview').addEventListener");
   const refreshPreview = runInNewContext('(() => { let previewRequest = 0; ' + previewSource + ' return refreshPreview; })()', {
     api: () => { const next = deferred<Preview>(); pending.push(next); return next.promise; },
-    state: { summary: null },
+    state: { summary: null, me: { authenticated: true } },
+    authEpoch: 0,
     $: (selector: string) => elements.get(selector),
     esc: (value: string) => value,
   }) as () => Promise<void>;
