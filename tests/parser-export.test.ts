@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FINGERPRINT_VERSION, fingerprint, MAX_IMPORT_LINE_LENGTH, MAX_IMPORT_LINES, parsePayload, parseURI } from '../src/parser.ts';
-import { collect, toLink, toSingboxConfig } from '../src/exporter.ts';
+import { buildConfig, collect, exportLinks, toLink, toSingboxConfig } from '../src/exporter.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 const endpoint = { server: 'example.com', port: 443 };
@@ -14,6 +14,7 @@ const protocols = [
   { type: 'trojan', password: 'synthetic-password' },
   { type: 'hysteria', 'auth-str': 'synthetic-password' },
   { type: 'hysteria2', password: 'synthetic-password' },
+  { type: 'anytls', password: 'synthetic-password' },
   { type: 'tuic', uuid, password: 'synthetic-password' },
   { type: 'http', username: 'test', password: 'synthetic-password' },
   { type: 'socks5', username: 'test', password: 'synthetic-password' },
@@ -59,6 +60,79 @@ test('fingerprint schema version supports a one-time persisted-data migration', 
   assert.equal(FINGERPRINT_VERSION, 2);
 });
 
+test('AnyTLS Clash entries are imported and retained in Clash export', () => {
+  const result = parsePayload(`proxies:\n  - name: anytls-demo\n    type: anytls\n    server: anytls.example.com\n    port: 443\n    password: synthetic-password\n    sni: example.com\n    ech-opts:\n      enable: true\n      config: c3ludGhldGljLWVjaC1jb25maWc=\n      query-server-name: resolver.example.com`);
+  assert.equal(result.errors.length, 0);
+  assert.equal(result.nodes.length, 1);
+  assert.equal(result.nodes[0].detail.type, 'anytls');
+  assert.equal(result.nodes[0].detail['ech-opts'].enable, true);
+  const node = asNode(result.nodes[0].detail);
+  node.name = result.nodes[0].name;
+  const clash = buildConfig([node]).config;
+  assert.equal(clash.proxies[0].type, 'anytls');
+  assert.deepEqual(clash.proxies[0]['ech-opts'], { enable: true, config: 'c3ludGhldGljLWVjaC1jb25maWc=', 'query-server-name': 'resolver.example.com' });
+});
+
+test('AnyTLS share links round-trip supported URI fields and refuse ECH loss', async () => {
+  const detail = { ...endpoint, type: 'anytls', password: 'synthetic-password', sni: 'tls.example.com',
+    'skip-cert-verify': true, tls: true };
+  const link = toLink(detail, 'AnyTLS demo');
+  assert.match(link!, /^anytls:\/\//);
+  const parsed = parseURI(link!);
+  assert.ok(parsed);
+  assert.equal(await fingerprint(detail), await fingerprint(parsed.detail));
+  assert.equal(toLink({ ...detail, 'ech-opts': { enable: true, config: 'synthetic-ech-config' } }, 'ECH'), null);
+});
+
+test('AnyTLS sing-box export retains TLS and converts base64 ECH config to PEM', () => {
+  const detail = { ...endpoint, type: 'anytls', password: 'synthetic-password', sni: 'tls.example.com', alpn: ['h2'],
+    'skip-cert-verify': true, 'ech-opts': { enable: true, config: 'c3ludGhldGljLWVjaC1jb25maWc=', 'query-server-name': 'resolver.example.com' } };
+  const { config, info } = toSingboxConfig([asNode(detail)]);
+  const outbound = config.outbounds.find(value => value.type === 'anytls');
+  assert.ok(outbound);
+  assert.equal(outbound.password, 'synthetic-password');
+  assert.equal(outbound.tls.server_name, 'tls.example.com');
+  assert.equal(outbound.tls.insecure, true);
+  assert.deepEqual(outbound.tls.alpn, ['h2']);
+  assert.equal(outbound.tls.ech.enabled, true);
+  assert.equal(outbound.tls.ech.query_server_name, 'resolver.example.com');
+  assert.match(outbound.tls.ech.config[0], /^-----BEGIN ECH CONFIGS-----\n/);
+  assert.match(outbound.tls.ech.config[0], /\n-----END ECH CONFIGS-----$/);
+  assert.equal(info.skipped, 0);
+});
+
+test('AnyTLS exports refuse to drop unconverted certificate or transport protection', () => {
+  const detail = { ...endpoint, type: 'anytls', password: 'synthetic-password' };
+  for (const patch of [{ 'name-cert-verify': 'pinned.example.test' }, { fingerprint: 'synthetic-sha256' },
+    { certificate: 'synthetic-client-cert' }, { 'shadow-tls-opts': { password: 'synthetic-layer-password' } },
+    { network: 'ws', 'ws-opts': { path: '/synthetic-path' } }]) {
+    const node = { ...detail, ...patch };
+    assert.equal(toSingboxConfig([asNode(node)]).info.skipped, 1);
+    assert.equal(toLink(node, 'synthetic'), null);
+  }
+});
+
+test('AnyTLS invalid ECH PEM is skipped while complete PEM is normalized', () => {
+  const detail = { ...endpoint, type: 'anytls', password: 'synthetic-password' };
+  for (const config of ['-----BEGIN ECH CONFIGS-----\nbm9uZW1wdHk=',
+    '-----BEGIN ECH CONFIGS-----\nnot#base64\n-----END ECH CONFIGS-----',
+    '-----BEGIN ECH CONFIGS-----\n\n-----END ECH CONFIGS-----']) {
+    assert.equal(toSingboxConfig([asNode({ ...detail, 'ech-opts': { enable: true, config } })]).info.skipped, 1);
+  }
+  const pem = '-----BEGIN ECH CONFIGS-----\nc3ludGhldGljLWVjaC1jb25maWc=\n-----END ECH CONFIGS-----';
+  const { config, info } = toSingboxConfig([asNode({ ...detail, 'ech-opts': { enable: true, config: pem } })]);
+  assert.equal(info.skipped, 0);
+  assert.equal(config.outbounds.find(value => value.type === 'anytls')?.tls.ech.config[0], pem);
+});
+
+test('xhttp share links are skipped instead of losing connection-specific options', () => {
+  const detail = { ...endpoint, type: 'vless', uuid, network: 'xhttp',
+    'xhttp-opts': { path: '/synthetic-path', host: 'tls.example.test', mode: 'packet-up', extra: { xPaddingBytes: '100-200' } } };
+  assert.equal(toLink(detail, 'xhttp sample'), null);
+  assert.deepEqual(exportLinks([asNode(detail)]), { text: '', skipped: 1 });
+  assert.deepEqual(buildConfig([asNode(detail)]).config.proxies[0]['xhttp-opts'], detail['xhttp-opts']);
+});
+
 for (const protocol of protocols) {
   test(`${protocol.type}: display, field order and parser defaults keep the same identity`, async () => {
     const detail = { ...endpoint, ...protocol };
@@ -69,7 +143,7 @@ for (const protocol of protocols) {
   });
 }
 
-for (const protocol of protocols.slice(0, 8)) {
+for (const protocol of protocols.slice(0, 9)) {
   test(`${protocol.type}: equivalent share-link imports retain the same fingerprint`, async () => {
     const detail = { ...endpoint, ...protocol };
     const link = toLink(detail, 'synthetic round trip');
@@ -88,7 +162,7 @@ for (const type of ['vless', 'vmess', 'http', 'socks5']) {
   });
 }
 
-for (const type of ['trojan', 'hysteria', 'hysteria2', 'tuic']) {
+for (const type of ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']) {
   test(`${type}: implicit TLS is equivalent to explicit TLS`, async () => {
     const detail = { ...endpoint, type, uuid, password: 'synthetic-password' };
     assert.equal(await fingerprint(detail), await fingerprint({ ...detail, tls: true }));

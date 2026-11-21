@@ -211,8 +211,12 @@ const routes: Record<string, Handler> = {
   'POST /api/tokens/delete': async ctx => { await ctx.env.DB.prepare('DELETE FROM tokens WHERE id=?').bind(str(ctx.data.id)).run(); return ok(); },
   'GET /api/preview': async ctx => {
     const load = async () => {
-    const st = await getSettings(ctx.env), { config, info } = buildConfig(await allNodes(ctx.env), st.exclude_dead_in_sub, st.clash_dns);
-    return { info, groups: config['proxy-groups'].map((g: any) => ({ name: g.name, type: g.type, count: g.proxies.length })) };
+    const st = await getSettings(ctx.env), nodes = await allNodes(ctx.env);
+    const clash = buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns);
+    const singbox = toSingboxConfig(nodes, st.exclude_dead_in_sub, clash);
+    const links = exportLinks(nodes, st.exclude_dead_in_sub);
+    return { info: { ...clash.info, singbox_skipped: singbox.info.skipped, links_skipped: links.skipped },
+      groups: clash.config['proxy-groups'].map((g: any) => ({ name: g.name, type: g.type, count: g.proxies.length })) };
     };
     return ok(ctx.env.CLOUD ? await ctx.env.CLOUD.memo('preview', 300_000, load) : await load());
   },

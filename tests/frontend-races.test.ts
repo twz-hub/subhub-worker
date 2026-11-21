@@ -109,11 +109,13 @@ test('loadCountries ignores an older response that resolves after a newer reques
 });
 
 test('refreshPreview ignores an older response that resolves after a newer request', async () => {
-  type Preview = { info: { proxy_count: number; countries: string[]; group_count: number }; groups: Array<{ type: string; name: string; count: number }> };
+  type Preview = { info: { proxy_count: number; countries: string[]; group_count: number; singbox_skipped: number; links_skipped: number }; groups: Array<{ type: string; name: string; count: number }> };
   const pending: Array<ReturnType<typeof deferred<Preview>>> = [];
   const elements = new Map([
     ['#pkgNodes', { textContent: '' }],
     ['#pkgGroups', { textContent: '' }],
+    ['#pkgSingboxSkipped', { textContent: '' }],
+    ['#pkgLinksSkipped', { textContent: '' }],
     ['#groupPreview', { innerHTML: '' }],
   ]);
   const previewSource = section('async function refreshPreview() {', "\n$('#btnRefreshPreview').addEventListener");
@@ -124,7 +126,7 @@ test('refreshPreview ignores an older response that resolves after a newer reque
     esc: (value: string) => value,
   }) as () => Promise<void>;
   const response = (name: string): Preview => ({
-    info: { proxy_count: 1, countries: ['US'], group_count: 1 },
+    info: { proxy_count: 1, countries: ['US'], group_count: 1, singbox_skipped: 15, links_skipped: 9 },
     groups: [{ type: 'vless', name, count: 1 }],
   });
 
@@ -137,4 +139,6 @@ test('refreshPreview ignores an older response that resolves after a newer reque
 
   assert.match(elements.get('#groupPreview')!.innerHTML, /new/);
   assert.doesNotMatch(elements.get('#groupPreview')!.innerHTML, /old/);
+  assert.equal(elements.get('#pkgSingboxSkipped')!.textContent, '15 个');
+  assert.equal(elements.get('#pkgLinksSkipped')!.textContent, '9 个');
 });

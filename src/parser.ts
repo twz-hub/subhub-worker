@@ -25,7 +25,7 @@ export function countryLabel(code: string): [string, string] {
   return region ? [flag(code), region[1]] : ['🌏', '其他'];
 }
 
-const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'socks5', 'http', 'snell']);
+const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'socks5', 'http', 'snell']);
 export const MAX_IMPORT_LINES = 200_000;
 export const MAX_IMPORT_LINE_LENGTH = 256 * 1024;
 const MAX_BASE64_ENVELOPE_LENGTH = 8 * 1024 * 1024;
@@ -40,6 +40,7 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
     throw new PublicError('节点类型、主机或端口无效');
   }
   const clean: Record<string, any> = { ...detail, type, server, port };
+  if (type === 'anytls') clean.tls = true;
   delete clean.name;
   if (clean.alpn != null) clean.alpn = (Array.isArray(clean.alpn) ? clean.alpn : str(clean.alpn).split(',')).map(str).filter(Boolean);
   if (JSON.stringify(clean).length > 65536) throw new PublicError('单节点配置过大');
@@ -113,7 +114,7 @@ export function parseURI(input: string): ParsedNode | null {
       if (j.alpn) d.alpn = str(j.alpn).split(',');
       return normalize(d, str(j.ps));
     }
-    if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'hy2', 'tuic'].includes(scheme)) return null;
+    if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'hy2', 'tuic', 'anytls'].includes(scheme)) return null;
     const u = new URL(uri), q = u.searchParams, type = scheme === 'hy2' ? 'hysteria2' : scheme;
     const d: Record<string, any> = { type, server: u.hostname, port: Number(u.port || 443), udp: true };
     const user = decode(u.username), password = decode(u.password);
@@ -131,7 +132,7 @@ export function parseURI(input: string): ParsedNode | null {
       d['auth-str'] = q.get('auth') || user;
       for (const [from, to] of [['upmbps', 'up'], ['downmbps', 'down']]) if (q.get(from)) d[to] = Number(q.get(from));
     } else d.password = (password ? `${user}:${password}` : user) || q.get('auth') || '';
-    if (type === 'trojan') d.tls = true;
+    if (type === 'trojan' || type === 'anytls') d.tls = true;
     if (q.get('type')) netOptions(q, d);
     if (q.get('sni') || q.get('peer')) d[type === 'vless' ? 'servername' : 'sni'] = q.get('sni') || q.get('peer');
     if (q.get('fp')) d['client-fingerprint'] = q.get('fp');
@@ -254,7 +255,7 @@ export async function fingerprint(detail: Record<string, any>): Promise<string> 
   for (const key of ['uuid', 'password', 'cipher', 'protocol', 'username', 'psk', 'flow', 'auth-str', 'client-fingerprint',
     'plugin', 'obfs', 'obfs-password', 'obfs-param', 'protocol-param']) identity[key] = str(normalized[key]);
   identity.network = normalized.network || 'tcp';
-  identity.tls = ['trojan', 'hysteria', 'hysteria2', 'tuic'].includes(normalized.type) || Boolean(normalized.tls);
+  identity.tls = ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(normalized.type) || Boolean(normalized.tls);
   identity['skip-cert-verify'] = Boolean(normalized['skip-cert-verify']);
   identity.servername = str(normalized.servername || normalized.sni);
   // Conflicting aliases are observable by different export targets; do not merge them.

@@ -74,7 +74,7 @@ Cloudflare 平台日额度在 **00:00 UTC（北京时间 08:00）**重置；本�
 - 订阅同步只要出现解析错误就整次取消，保留旧节点和关联，避免把无法解析的记录当成下架节点删除。
 - 出站订阅的 DNS、重定向、响应头和响应正文共用默认 20 秒截止时间（Clash 保持 6 秒）；DNS 响应限制为 64 KiB、64 条答案，响应正文仍限制为 8 MiB。独立出站验收工具及未完成的云端 DNS 重绑定验收见 [outbound-security.md](outbound-security.md)。
 - 节点指纹升级会在数据写锁下迁移存量，保留配置与订阅关联；等价重复记录的合并摘要存入内部设置。过去已被旧实现丢弃的配置需要重新导入或同步来源。
-- Clash YAML 保留支持的节点参数；sing-box JSON 和分享链接会跳过目标格式不支持的类型，例如 sing-box 不支持 SSR、Snell。
+- Clash YAML 保留支持的节点参数；sing-box JSON 会保留支持字段范围内的 AnyTLS（包括 ECH 配置），并跳过目标格式不支持的类型和传输，例如 SSR、Snell、VLESS xhttp。标准分享链接不输出带 ECH 的 AnyTLS 或 VLESS xhttp，避免丢失连接参数；它们仍保留在 Clash YAML 中。打包预览会显示各格式的未转换数量。
 - TCP 检测只判断 Cloudflare 到公网 TCP 端点能否建立连接，不代表节点协议认证成功或真实代理质量。Hysteria、Hysteria2、TUIC 使用 UDP，显示为跳过；不因 TCP 检测失败自动禁用。
 - 本机、私网和平台限制的 TCP 端点无法在云端测活。Clash 延迟同步只连接公网 HTTPS external-controller，不能访问电脑上的 `127.0.0.1`。
 - 示例节点使用无效域名，只用于展示。验收可以全程使用合成数据，不必提前上传真实节点。

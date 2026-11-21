@@ -418,6 +418,7 @@ vmess://eyJ2IjoiMiIsInBzIjoi…
 vless://uuid@server:443?security=reality…
 trojan://password@server:443#节点名
 hysteria2://password@server:443#节点名
+anytls://password@server:443/?sni=example.com#节点名
 ssr://base64
 tuic://uuid:password@server:443
 —— 或直接粘贴完整的 Clash YAML 配置 ——"></textarea>
@@ -449,10 +450,12 @@ tuic://uuid:password@server:443
         <div class="card-head">
           <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-package"/></svg>一键打包</div>
         </div>
-        <p class="hint">将当前节点库打包为 Clash 配置：<b>各国 Auto 自动测速分组</b> + <b>各国单独分组</b> + 总入口与兜底分组，可直接被 Clash / Clash Meta 导入。</p>
+        <p class="hint">将当前节点库打包为 Clash 配置：<b>各国 Auto 自动测速分组</b> + <b>各国单独分组</b> + 总入口与兜底分组，可直接被 Clash / Clash Meta 导入。下方会显示其他格式无法无损转换的节点数。</p>
         <div class="kv-list">
           <div class="kv"><span class="kv-k">将包含节点</span><span class="kv-v" id="pkgNodes">–</span></div>
           <div class="kv"><span class="kv-k">生成分组</span><span class="kv-v" id="pkgGroups">–</span></div>
+          <div class="kv"><span class="kv-k">sing-box 未转换</span><span class="kv-v" id="pkgSingboxSkipped">–</span></div>
+          <div class="kv"><span class="kv-k">分享链接未生成</span><span class="kv-v" id="pkgLinksSkipped">–</span></div>
         </div>
         <label class="switch-row">
           <span>打包时排除「已失效」节点</span>
@@ -751,6 +754,7 @@ tuic://uuid:password@server:443
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
       <div class="modal-title" id="previewTitle">导入预览</div>
       <div class="modal-body" id="previewSummary"></div>
+      <div class="preview-errors" id="previewErrors" role="alert" hidden></div>
       <div class="preview-list" id="previewList"></div>
       <div class="form-row" style="margin:12px 0 14px">
         <input class="input" id="previewGroup" type="text" placeholder="导入到自定义分组（可选，留空按国家自动分组）" style="flex:1">

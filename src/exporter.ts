@@ -82,6 +82,21 @@ function sip003Plugin(d: Record<string, any>) {
   };
 }
 
+const ANYTLS_FIELDS = new Set(['name', 'type', 'server', 'port', 'password', 'udp', 'tls', 'network',
+  'sni', 'servername', 'skip-cert-verify', 'alpn', 'client-fingerprint', 'ech-opts']);
+const ANYTLS_ECH_FIELDS = new Set(['enable', 'config', 'query-server-name']);
+function supportedAnyTlsFields(d: Record<string, any>): boolean {
+  // Skip formats that would discard certificate checks, client authentication
+  // or a future connection option. Clash export keeps the original fields.
+  if (Object.keys(d).some(key => !ANYTLS_FIELDS.has(key) && d[key] != null && d[key] !== '')) return false;
+  if (d.network && d.network !== 'tcp') return false;
+  if (d.servername && d.sni && d.servername !== d.sni) return false;
+  const ech = d['ech-opts'];
+  if (ech != null && (typeof ech !== 'object' || Array.isArray(ech) ||
+      Object.keys(ech).some(key => !ANYTLS_ECH_FIELDS.has(key)))) return false;
+  return true;
+}
+
 function outbound(d: Record<string, any>): Record<string, any> | null {
   let ob: Record<string, any> = { tag: d.name, server: d.server, server_port: Number(d.port) };
   switch (d.type) {
@@ -94,17 +109,27 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
     case 'vless': ob = { ...ob, type: 'vless', uuid: d.uuid, ...(d.flow ? { flow: d.flow } : {}) }; break;
     case 'trojan': ob = { ...ob, type: 'trojan', password: str(d.password) }; break;
     case 'hysteria2': ob = { ...ob, type: 'hysteria2', password: str(d.password), ...(d.obfs ? { obfs: { type: d.obfs, password: str(d['obfs-password']) } } : {}) }; break;
+    case 'anytls':
+      if (!supportedAnyTlsFields(d)) return null;
+      ob = { ...ob, type: 'anytls', password: str(d.password) }; break;
     case 'hysteria': ob = { ...ob, type: 'hysteria', auth_str: str(d['auth-str']), up_mbps: Number(d.up) || 100, down_mbps: Number(d.down) || 100, ...(d.obfs ? { obfs: d.obfs } : {}) }; break;
     case 'tuic': ob = { ...ob, type: 'tuic', uuid: d.uuid, password: str(d.password), ...(d['congestion-controller'] ? { congestion_control: d['congestion-controller'] } : {}), ...(d['udp-relay-mode'] ? { udp_relay_mode: d['udp-relay-mode'] } : {}) }; break;
     case 'http': case 'socks5': ob = { ...ob, type: d.type === 'http' ? 'http' : 'socks', ...(d.type === 'socks5' ? { version: '5' } : {}), ...(d.username ? { username: d.username, password: str(d.password) } : {}) }; break;
     default: return null;
   }
-  if (d.tls || ['trojan', 'hysteria', 'hysteria2', 'tuic'].includes(d.type)) {
+  if (d.tls || ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(d.type)) {
     const tls: Record<string, any> = { enabled: true };
     if (d.servername || d.sni) tls.server_name = d.servername || d.sni;
     if (d['skip-cert-verify']) tls.insecure = true;
     if (d.alpn) tls.alpn = d.alpn;
-    if (d['client-fingerprint'] && ['vless', 'vmess', 'trojan'].includes(d.type)) tls.utls = { enabled: true, fingerprint: d['client-fingerprint'] };
+    if (d['client-fingerprint'] && ['vless', 'vmess', 'trojan', 'anytls'].includes(d.type)) tls.utls = { enabled: true, fingerprint: d['client-fingerprint'] };
+    if (d.type === 'anytls' && d['ech-opts']?.enable) {
+      const config = str(d['ech-opts'].config);
+      const pem = config ? echConfigPem(config) : '';
+      if (config && !pem) return null;
+      tls.ech = { enabled: true, ...(pem ? { config: [pem] } : {}),
+        ...(d['ech-opts']['query-server-name'] ? { query_server_name: d['ech-opts']['query-server-name'] } : {}) };
+    }
     if (d['reality-opts']?.['public-key']) tls.reality = { enabled: true, public_key: d['reality-opts']['public-key'], short_id: d['reality-opts']['short-id'] || '' };
     ob.tls = tls;
   }
@@ -119,8 +144,28 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
   return ob;
 }
 
-export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false) {
-  const clash = buildConfig(nodes, excludeDead);
+function echConfigPem(value: string): string {
+  value = value.trim();
+  if (value.startsWith('-----BEGIN')) {
+    const pem = /^-----BEGIN ECH CONFIGS-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END ECH CONFIGS-----$/.exec(value);
+    if (!pem) return '';
+    value = pem[1];
+  }
+  const base64 = value.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!base64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64) || base64.length % 4 === 1) return '';
+  try {
+    const padded = base64 + '='.repeat((4 - base64.length % 4) % 4);
+    const decoded = atob(padded);
+    if (!decoded.length) return '';
+    const encoded = btoa(decoded);
+    const lines = encoded.match(/.{1,64}/g) || [];
+    return ['-----BEGIN ECH CONFIGS-----', ...lines, '-----END ECH CONFIGS-----'].join('\n');
+  } catch { return ''; }
+}
+
+export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
+  prebuilt?: ReturnType<typeof buildConfig>) {
+  const clash = prebuilt || buildConfig(nodes, excludeDead);
   const outbounds: any[] = [], supported = new Set<string>();
   for (const p of clash.config.proxies) {
     const ob = outbound(p);
@@ -145,6 +190,9 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false) {
 }
 
 export function toLink(d: Record<string, any>, name: string): string | null {
+  // xhttp carries mode/extra settings which the share-link encoder cannot
+  // preserve. Keep those nodes in Clash YAML instead of emitting a broken URI.
+  if (d.type === 'vless' && d.network === 'xhttp') return null;
   const host = str(d.server).includes(':') ? `[${str(d.server).replace(/^\[|\]$/g, '')}]` : d.server;
   if (!host || !d.port) return null;
   const fragment = '#' + encodeURIComponent(name), addr = `${host}:${d.port}`, q = new URLSearchParams();
@@ -165,6 +213,13 @@ export function toLink(d: Record<string, any>, name: string): string | null {
     if (d['protocol-param']) q.set('protoparam', base64Encode(d['protocol-param']));
     if (d['obfs-param']) q.set('obfsparam', base64Encode(d['obfs-param']));
     return 'ssr://' + base64Encode(`${d.server}:${d.port}:${d.protocol || 'origin'}:${d.cipher}:${d.obfs || 'plain'}:${base64Encode(str(d.password))}/?${q}`);
+  }
+  if (d.type === 'anytls') {
+    if (!supportedAnyTlsFields(d) || d['ech-opts']?.enable || d['client-fingerprint'] || d.alpn?.length) return null;
+    put('sni', d.servername || d.sni);
+    if (d['skip-cert-verify']) put('insecure', 1);
+    const auth = encodeURIComponent(d.password || '');
+    return `anytls://${auth}@${addr}/${q.size ? '?' + q : ''}#${encodeURIComponent(name)}`;
   }
   if (d.type === 'vmess') return 'vmess://' + base64Encode(JSON.stringify({ v: '2', ps: name, add: d.server, port: str(d.port), id: d.uuid,
     aid: str(d.alterId || 0), scy: d.cipher || 'auto', net: d.network || 'tcp', type: 'none', tls: d.tls ? 'tls' : '', sni: d.servername || '',

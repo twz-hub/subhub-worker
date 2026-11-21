@@ -97,8 +97,8 @@ function showAuthMask(setup = false) {
   nodeLoadRequest++;
   subLoadRequest++;
   for (const id of ['tokenList', 'subSourceList', 'userList', 'detailTitle', 'detailPre',
-    'previewTitle', 'previewSummary', 'previewList', 'backupList', 'modalTitle', 'modalBody', 'toasts', 'topUserName',
-    'clashStatusChip', 'clashLastSync', 'clashSyncResult']) {
+    'previewTitle', 'previewSummary', 'previewErrors', 'previewList', 'backupList', 'modalTitle', 'modalBody', 'toasts', 'topUserName',
+    'clashStatusChip', 'clashLastSync', 'clashSyncResult', 'pkgNodes', 'pkgGroups', 'pkgSingboxSkipped', 'pkgLinksSkipped']) {
     $('#' + id).textContent = '';
   }
   for (const id of ['authPassword', 'authSetupToken', 'detailGroup', 'modalInput',
@@ -1231,29 +1231,41 @@ async function previewImport(payload) {
   importPreviewOpen = true;
   try {
     const d = await post('/api/nodes/preview-import', payload);
-      if (!d.count) {
-        throw new Error('未能解析出任何节点');
-      }
+      const errors = Array.isArray(d.errors) ? d.errors : [];
+      const skipped = errors.length;
+      const count = Number.isSafeInteger(d.count) && d.count >= 0 ? d.count : 0;
+      const newCount = Number.isSafeInteger(d.new_count) && d.new_count >= 0 ? d.new_count : 0;
+      const duplicateCount = Number.isSafeInteger(d.dup_count) && d.dup_count >= 0 ? d.dup_count : 0;
+      const skippedLabel = skipped >= 50 ? '至少 50' : String(skipped);
       $('#previewTitle').textContent = '导入预览（' + kindName(d.kind) + '）';
-      $('#previewSummary').innerHTML = '共解析 <b>' + d.count + '</b> 个节点：新增 <b class="ok-text">' +
-        d.new_count + '</b>，重复 <b class="bad-text">' + d.dup_count + '</b>' +
-        (d.errors && d.errors.length ? '<br><span class="muted">' + esc(d.errors.join('；')) + '</span>' : '');
-      $('#previewList').innerHTML = d.items.map(it =>
+      $('#previewSummary').innerHTML = '解析成功 <b>' + count + '</b> 项，跳过 <b class="bad-text">' + skippedLabel + '</b> 项；新增 <b class="ok-text">' +
+        newCount + '</b>，重复 <b class="bad-text">' + duplicateCount + '</b>';
+      const errorBox = $('#previewErrors');
+      errorBox.innerHTML = errors.length
+        ? '<strong>跳过项详情</strong><br>' + errors.map(error => esc(error)).join('<br>') +
+          (skipped >= 50 ? '<br><span class="muted">错误列表已达 50 项上限，实际跳过项可能更多。</span>' : '')
+        : (count ? '' : '<strong>未能解析出节点</strong><br>未返回具体错误原因。');
+      errorBox.hidden = errors.length === 0 && count > 0;
+      const items = Array.isArray(d.items) ? d.items : [];
+      const list = $('#previewList');
+      list.hidden = items.length === 0;
+      list.innerHTML = items.map(it =>
         '<div class="pv-row' + (it.dup ? ' pv-dup' : '') + '">' +
         '<span class="type-badge type-' + esc(it.type) + '">' + esc(it.type) + '</span>' +
         '<span class="pv-name">' + esc(it.name) + '</span>' +
         '<span class="pv-addr mono">' + esc(it.server + ':' + it.port) + '</span>' +
         '<span class="pv-tag">' + (it.dup ? '重复' : '新增') + '</span></div>'
-      ).join('') + (d.count > d.items.length
-        ? '<div class="muted" style="padding:8px 4px">…其余 ' + (d.count - d.items.length) + ' 个省略</div>' : '');
+      ).join('') + (count > items.length
+        ? '<div class="muted" style="padding:8px 4px">…其余 ' + (count - items.length) + ' 个省略</div>' : '');
       const mask = $('#previewMask');
       const previousFocus = document.activeElement;
       const confirm = $('#previewConfirm');
       const cancel = $('#previewCancel');
       const group = $('#previewGroup');
       group.value = '';
+      confirm.disabled = count === 0;
       mask.hidden = false;
-      confirm.focus();
+      (count ? confirm : cancel).focus();
       return await new Promise(resolve => {
         let importing = false;
         let settled = false;
@@ -1271,7 +1283,7 @@ async function previewImport(payload) {
         const cancelPreview = () => finish(null);
         cancelImportPreview = cancelPreview;
         confirm.onclick = async () => {
-          if (importing) return;
+          if (importing || !count) return;
           importing = true;
           btnBusy(confirm, true, '导入中...');
           cancel.disabled = true;
@@ -1465,6 +1477,8 @@ async function refreshPreview() {
     if (excluded > 0) label += ' · 已排除 ' + excluded + ' 个';
     $('#pkgNodes').textContent = label;
     $('#pkgGroups').textContent = d.info.group_count + ' 个';
+    $('#pkgSingboxSkipped').textContent = (d.info.singbox_skipped || 0) + ' 个';
+    $('#pkgLinksSkipped').textContent = (d.info.links_skipped || 0) + ' 个';
     const box = $('#groupPreview');
     box.innerHTML = d.groups.map(g =>
       '<div class="gp-row"><span class="gp-type t-' + esc(g.type) + '">' + esc(g.type) + '</span>' +

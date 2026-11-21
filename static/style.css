@@ -618,6 +618,12 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
   max-height: 44vh; overflow: auto; margin-bottom: 18px;
   border: 1px solid var(--border); border-radius: 10px;
 }
+.preview-errors {
+  max-height: 128px; overflow: auto; margin: -8px 0 14px; padding: 9px 11px;
+  border: 1px solid rgba(248, 113, 113, .32); border-radius: 8px;
+  color: var(--text-dim); background: rgba(248, 113, 113, .06);
+  font-size: 12px; line-height: 1.55; white-space: pre-wrap;
+}
 .pv-row {
   display: flex; align-items: center; gap: 10px;
   padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,.05);
