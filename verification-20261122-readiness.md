@@ -33,7 +33,33 @@
 
 ## 生产发布与验收
 
-发布及上线后验收结果将在完成后补充。本轮开始前线上 version 为 `456a10ab-c492-4406-9bde-0331158c088a`。
+运行代码已提交并发布：`3779794`（`fix: harden conversion and recover preview workflows`）。发布前核对 87 个源码、静态资源和测试文件与完整通过的隔离副本字节一致。
+
+- 目标：现有 Worker `subhub`，域名 `proxy.tangwz.cn`；未新增付费资源或数据库迁移。
+- 最终 version：`3d22509e-c04d-4d4c-8ffd-c053364e53df`。
+- 最终 deployment：`3a3dc310-6d76-42ad-b332-e56d4b7e3eed`，流量 100%。
+- Cloudflare 发布时间：2026-11-22 05:10:21 北京时间（UTC 为 2026-11-21 21:10:21）。
+- 发布命令仅上传代码和静态文件，保留远端 `SESSION_SECRET`；未上传本地 secrets、重置密码、写入生产测试节点或调整用户设置。
+- 本轮开始前 version：`456a10ab-c492-4406-9bde-0331158c088a`。首次上传同一代码产生 `3526ddea-28a8-4d88-9216-10f4f08586cd`，因版本标签填写错误，随后以实际提交号重新发布；最终标签与部署消息均对应 `3779794`。
+
+线上验收：
+
+| 项目 | 结果 |
+| --- | --- |
+| 新登录 | 发布后退出再登录，Tangwz 管理员 `/api/me` 200 |
+| 匿名访问 | me、runtime、preview、YAML 导出均 401 |
+| 初始化状态 | setup_required=false |
+| 运行状态 | remote_http_enabled=false、checking=false、无调度错误 |
+| 静态代码 | 线上 app.js SHA-256 与发布源码一致 |
+| 响应保护 | 首页 no-transform，无边缘注入脚本；API 导出仍 private/no-store |
+| 导入预览 | 合成合法节点 1、非法 VMess 端口跳过 1；仅取消，未导入 |
+| 预览焦点 | Tab 留在弹窗，取消后回到触发按钮 |
+| 密码弹窗 | password/new-password，取消后输入为空，未提交修改 |
+| 导出 | YAML、sing-box、分享链接、Base64 全部 200；当前为空库 |
+| Cookie | HttpOnly、Secure、SameSite=Strict；未保存 Cookie 值 |
+| 页面异常 | 实测 JavaScript 异常 0、CSP 违规 0 |
+| 手机布局 | 390px 视口无横向溢出，当前截图已打开核对 |
+| 库存 | 仍为节点 0、订阅源 0、订阅密钥 0 |
 
 上一份生产报告中“新登录未验收”的结论已由后续操作取代：用户明确授权重置后，仅修改指定管理员密码和会话版本，新密码真实登录及 `/api/me` 均为 200。未记录密码、哈希或 Cookie；本轮不再重置生产密码。
 
@@ -41,12 +67,16 @@
 
 - 继续保持 `REMOTE_HTTP_ENABLED=false`，使用手动粘贴/文件内容导入。远程订阅抓取、自动同步及 Clash 远程调用保持暂停；启用路径的 DNS TOCTOU 风险未宣称已修复。
 - Free 预算保护和分轮调度继续生效，不意味着无限节点或无限调用。真实供应商可用性、客户端连通性及大规模生产负载不由合成测试证明。
-- 超限 `Expect: 100-continue` 请求本地正确返回 413，后续请求正常；workerd 曾输出响应后读流的诊断日志，独立检查中，未确认应用层在响应后主动读取请求体。
+- 两轮超限 `Expect: 100-continue` 请求本地均正确返回 413，后续备份及鉴权正常，但 workerd 输出响应后读流的诊断日志。应用提前拒绝分支不读取 body；独立无业务代码 Worker 的 4 种 Expect 对照返回 413，普通超限上传也能出现客户端 ECONNRESET。原始日志根因尚未精确复现，不宣称已修复；没有为消除日志而取消请求大小限制或读完超限 body。该极端上传路径的运行时诊断保留为后续观察项。
 
 ## 本地证据（Git 忽略）
 
 - `.wrangler/free-qa/readiness-20261122/deploy-check-final.log`
 - `.wrangler/free-qa/readiness-20261122/final-http/http-regression-result.json`
-- `.wrangler/free-qa/readiness-20261122/browser-03.mjs` 到 `browser-11.mjs`
+- `.wrangler/free-qa/readiness-20261122/browser-03.mjs` 到 `browser-15.mjs`
 - `.wrangler/free-qa/readiness-20261122/mobile-import.png`
 - `.wrangler/free-qa/readiness-20261122/browser-export.yaml`（仅合成节点）
+- `.wrangler/free-qa/readiness-20261122/verified-manifest.json`
+- `.wrangler/free-qa/readiness-20261122/production-check.json`
+- `.wrangler/free-qa/readiness-20261122/production-login-check.json`
+- `.wrangler/free-qa/readiness-20261122/production-mobile.png` 与 `production-desktop.png`
