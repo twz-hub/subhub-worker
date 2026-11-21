@@ -23,6 +23,8 @@ WZ PROXY 订阅管家的 Cloudflare 版本。前端、登录、节点解析、�
 - **Alarm** 自动唤醒并完成一个后台步骤，再安排下次运行。每小时 Cron 仅作为唤醒检查，不执行重计算；浏览器不负责推进后台任务。
 - 静态文件由 Cloudflare 直接提供，`static/_headers` 保留安全响应头。API 和带密钥的订阅下载不使用公开 CDN 缓存。
 
+静态响应同时设置 `Cache-Control: public, max-age=0, must-revalidate, no-transform`，保留重新验证缓存的行为，并阻止 Cloudflare 自动注入会被严格 CSP 拦截的统计与 JavaScript 检测脚本。此设置仅用于静态资源，API 仍使用 `no-store, private`。这些页面不产生自动注入的 Web Analytics 数据；它不代表关闭 Cloudflare 的全部挑战或防护。
+
 不要把 DO 配置改成旧的 KV 存储后端；Free 仅支持 SQLite 后端。不要删除或随意改名已部署的 DO 类、Worker 或对象名称，以免丢失原有调度与用量状态。
 
 ## 手动导入与出站策略
