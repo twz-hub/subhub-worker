@@ -1,4 +1,5 @@
 import { AppSignal, isPrivateHost, PublicError } from './util';
+import { assertRemoteHttpEnabled, type RemoteHttpPolicy } from './outbound-policy';
 
 export const MAX_BODY = 8 * 1024 * 1024;
 export const INBOUND_BODY_TIMEOUT_MS = 30_000;
@@ -159,7 +160,8 @@ async function assertPublicAddress(url: URL, signal: AbortSignal, remaining: () 
   if (records.some(isPrivateHost)) throw new PublicError('订阅服务器解析到了内网或保留地址');
 }
 
-export async function fetchSubscription(input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number } = {}) {
+export async function fetchSubscription(env: RemoteHttpPolicy, input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number } = {}) {
+  assertRemoteHttpEnabled(env);
   let url = publicURL(input, options.httpsOnly);
   let forwardedHeaders = new Headers(options.headers);
   const requestedTimeout = options.timeout ?? REMOTE_TIMEOUT_MS;

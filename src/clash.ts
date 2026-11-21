@@ -3,6 +3,7 @@ import { collect } from './exporter';
 import { fetchSubscription } from './fetch';
 import { allNodes, getSettings, setSettings } from './store';
 import { now, PublicError } from './util';
+import { assertRemoteHttpEnabled, remoteHttpEnabled } from './outbound-policy';
 
 function clashEndpoint(base: string, path: 'version' | 'proxies'): string {
   const url = new URL(base);
@@ -12,10 +13,11 @@ function clashEndpoint(base: string, path: 'version' | 'proxies'): string {
 }
 
 export async function clashStatus(env: Env) {
+  if (!remoteHttpEnabled(env)) return { configured: false, reachable: null, disabled: true };
   const st = await getSettings(env);
   if (!st.clash_api_url) return { configured: false, reachable: null };
   try {
-    const response = await fetchSubscription(clashEndpoint(st.clash_api_url, 'version'), { httpsOnly: true, redirects: false, timeout: 6000,
+    const response = await fetchSubscription(env, clashEndpoint(st.clash_api_url, 'version'), { httpsOnly: true, redirects: false, timeout: 6000,
       headers: st.clash_api_secret ? { Authorization: 'Bearer ' + st.clash_api_secret } : {} });
     const data = JSON.parse(response.text);
     if (!data || Array.isArray(data) || typeof data.version !== 'string' || !data.version.trim()) throw new PublicError('Clash API 缺少版本信息');
@@ -23,9 +25,10 @@ export async function clashStatus(env: Env) {
   } catch { return { configured: true, reachable: false }; }
 }
 export async function syncClash(env: Env) {
+  assertRemoteHttpEnabled(env);
   const st = await getSettings(env);
   if (!st.clash_api_url) throw new PublicError('请先配置可访问的 Clash HTTPS 接口');
-  const response = await fetchSubscription(clashEndpoint(st.clash_api_url, 'proxies'), { httpsOnly: true, redirects: false, timeout: 6000,
+  const response = await fetchSubscription(env, clashEndpoint(st.clash_api_url, 'proxies'), { httpsOnly: true, redirects: false, timeout: 6000,
     headers: st.clash_api_secret ? { Authorization: 'Bearer ' + st.clash_api_secret } : {} });
   let proxies: any;
   try { proxies = JSON.parse(response.text).proxies; } catch { throw new PublicError('Clash API 响应格式无效'); }

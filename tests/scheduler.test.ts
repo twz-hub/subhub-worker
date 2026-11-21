@@ -13,7 +13,7 @@ import {
 import { AppSignal } from '../src/util.ts';
 
 const START = Date.parse('2026-11-19T01:00:00Z');
-const env = {} as Env;
+const env = { REMOTE_HTTP_ENABLED: 'true' } as Env;
 
 function dependencies(patch: Partial<SchedulerDependencies> = {}): SchedulerDependencies {
   return {
@@ -183,6 +183,79 @@ test('sync and Clash use Free minimum intervals', async () => {
   const clashResult = await runScheduledStep(env, only('clash'), { nowMs: START, dependencies: deps });
   assert.equal(clashes, 0);
   assert.equal(clashResult.state.due.clash, Date.parse('2026-11-19T01:45:00Z'));
+});
+
+test('manual deployment skips remote phases before settings or remote work is read', async () => {
+  let settingsCalls = 0, syncCalls = 0, clashCalls = 0;
+  const deps = dependencies({
+    settings: async () => { settingsCalls++; throw new Error('unexpected settings read'); },
+    sync: async () => { syncCalls++; throw new Error('unexpected subscription sync'); },
+    clash: async () => { clashCalls++; throw new Error('unexpected Clash request'); },
+  });
+  for (const value of [undefined, 'false', 'TRUE', '1', 'true ']) {
+    const manualEnv = { REMOTE_HTTP_ENABLED: value } as Env;
+    for (const phase of ['sync', 'clash'] as const) {
+      const state = only(phase, { failures: { [phase]: 5 },
+        lastError: { phase, code: 'task_failed', at: START - 1000 } });
+      const result = await runScheduledStep(manualEnv, state, { nowMs: START, dependencies: deps });
+      assert.equal(result.phase, phase);
+      assert.equal(result.changed, false);
+      assert.equal(result.error, undefined);
+      assert.equal(result.state.failures[phase], 0);
+      assert.equal(result.state.lastError, undefined);
+      assert.equal(result.state.due[phase], START + 15 * 60_000);
+      assert.ok(result.nextAlarmMs >= START + 1000);
+    }
+  }
+  assert.equal(settingsCalls, 0);
+  assert.equal(syncCalls, 0);
+  assert.equal(clashCalls, 0);
+});
+
+test('manual deployment still schedules inventory, health, backups and cleanup fairly', async () => {
+  const calls: string[] = [];
+  let settingsCalls = 0;
+  const deps = dependencies({
+    inventory: async () => { calls.push('inventory'); return 100; },
+    queueHealth: async () => { calls.push('health'); return { queued: true, checking: true }; },
+    sync: async () => { throw new Error('unexpected remote sync'); },
+    backup: async () => { calls.push('backup'); },
+    clash: async () => { throw new Error('unexpected remote Clash'); },
+    cleanup: async () => { calls.push('cleanup'); },
+    settings: async () => { settingsCalls++; return { ...defaults, auto_sync_min: 1,
+      clash_api_url: 'https://example.com', clash_sync_min: 1 }; },
+  });
+  let state = createSchedulerState(START);
+  const phases: Array<SchedulerPhase | null> = [];
+  for (let turn = 0; turn < 6; turn++) {
+    const result = await runScheduledStep({} as Env, state, { nowMs: START + turn * 1000, dependencies: deps });
+    assert.equal(result.error, undefined);
+    phases.push(result.phase);
+    state = result.state;
+  }
+  assert.deepEqual(phases, ['inventory', 'health', 'sync', 'backup', 'clash', 'cleanup']);
+  assert.deepEqual(calls, ['inventory', 'health', 'backup', 'cleanup']);
+  assert.equal(settingsCalls, 2);
+});
+
+test('manual deployment clears stale remote errors without changing budgets or unrelated failures', async () => {
+  const input = only('inventory', { healthWrites: 1234, failures: { sync: 4, clash: 2, health: 3 },
+    lastError: { phase: 'sync', code: 'task_failed', at: START - 1000 } });
+  const result = await runScheduledStep({} as Env, input, { nowMs: START, dependencies: dependencies() });
+  assert.equal(result.phase, 'inventory');
+  assert.equal(result.state.failures.sync, 0);
+  assert.equal(result.state.failures.clash, 0);
+  assert.equal(result.state.failures.health, 3);
+  assert.equal(result.state.lastError, undefined);
+  assert.equal(result.state.healthWrites, 1234);
+  assert.equal(input.failures.sync, 4);
+  assert.equal(input.lastError?.phase, 'sync');
+
+  const healthError = { phase: 'health', code: 'task_failed', at: START - 1000 } as const;
+  const other = await runScheduledStep({} as Env, { ...input, lastError: healthError }, {
+    nowMs: START, dependencies: dependencies(),
+  });
+  assert.deepEqual(other.state.lastError, healthError);
 });
 
 test('quota failures persist only a safe code and defer all work to UTC reset', async () => {

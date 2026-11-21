@@ -6,6 +6,7 @@ export interface Env {
   SESSION_SECRET?: string;
   SETUP_TOKEN?: string;
   APP_VERSION?: string;
+  REMOTE_HTTP_ENABLED?: string;
   // Only the coordinator constructs this capability; never derived from HTTP.
   CLOUD?: CloudRuntime;
 }

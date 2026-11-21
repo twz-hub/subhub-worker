@@ -1,5 +1,6 @@
 import type { Env, Settings } from './types';
 import { now, str, timestamp } from './util';
+import { remoteHttpEnabled } from './outbound-policy';
 import {
   FREE_AUTO_SYNC_MINUTES, FREE_CLASH_SYNC_MINUTES, FREE_HEALTH_DAILY_WRITES,
   HEALTH_BATCH_OVERHEAD_WRITES, HEALTH_BATCH_WRITES_PER_NODE,
@@ -289,6 +290,14 @@ export async function runScheduledStep(
   const nowMs = options.nowMs ?? Date.now();
   const deps = options.dependencies || productionDependencies;
   let state = copyState(input, nowMs);
+  const allowRemoteHttp = remoteHttpEnabled(env);
+  if (!allowRemoteHttp) {
+    // Deployment policy pauses these jobs before any stored URL or settings
+    // are read. Do not keep reporting an upstream failure for a stopped job.
+    state.failures.sync = 0;
+    state.failures.clash = 0;
+    if (state.lastError?.phase === 'sync' || state.lastError?.phase === 'clash') delete state.lastError;
+  }
   if (state.quotaPausedUntil > nowMs) return { state, nextAlarmMs: state.quotaPausedUntil, changed: false, phase: null };
   let phase: SchedulerPhase | null = null;
   for (let offset = 0; offset < PHASES.length; offset++) {
@@ -309,6 +318,8 @@ export async function runScheduledStep(
     } else if (phase === 'cleanup') {
       await deps.cleanup(env, nowMs);
       state.due.cleanup = nowMs + 6 * 60 * MINUTE;
+    } else if (!allowRemoteHttp && (phase === 'sync' || phase === 'clash')) {
+      state.due[phase] = nowMs + IDLE_INTERVAL;
     } else {
       const settings = await deps.settings(env);
       if (phase === 'health') {

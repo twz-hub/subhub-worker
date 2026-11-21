@@ -104,3 +104,39 @@ test('production secret initializer creates distinct values once and refuses to 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('deployment policy accepts only absent or exact string remote HTTP settings', () => {
+  const root = mkdtempSync(join(tmpdir(), 'subhub-deploy-policy-'));
+  const config = {
+    name: 'subhub-policy-fixture', main: 'src/index.ts', compatibility_date: '2026-11-17',
+    compatibility_flags: ['nodejs_compat', 'global_fetch_strictly_public'],
+    assets: { binding: 'ASSETS', directory: 'static', run_worker_first: ['/api/*', '/sub/*', '/static/*'] },
+    d1_databases: [{ binding: 'DB', database_name: 'synthetic', database_id: '00000000-0000-4000-8000-000000000021', migrations_dir: 'migrations' }],
+    durable_objects: { bindings: [{ name: 'COORDINATOR', class_name: 'SubHubCoordinator' }] },
+    exports: { SubHubCoordinator: { type: 'durable-object', storage: 'sqlite' } },
+    triggers: { crons: ['0 * * * *'] },
+  };
+  try {
+    for (const directory of ['static', 'migrations', 'src']) mkdirSync(join(root, directory));
+    for (const source of ['index.ts', 'coordinator.ts']) writeFileSync(join(root, 'src', source), 'export {};');
+    writeFileSync(join(root, '.dev.vars.production'), `SESSION_SECRET=${'e'.repeat(64)}\n`);
+    const configPath = join(root, 'wrangler.jsonc');
+    const inspectPolicy = vars => {
+      writeFileSync(configPath, JSON.stringify({ ...config, vars }));
+      return inspectDeployment(root, {});
+    };
+
+    for (const vars of [undefined, {}, { REMOTE_HTTP_ENABLED: 'false' }, { REMOTE_HTTP_ENABLED: 'true' }]) {
+      assert.deepEqual(inspectPolicy(vars), { issues: [], blockers: [] });
+    }
+    for (const value of [true, false, null, 1, '', 'TRUE', ' false ', 'unexpected-private-value']) {
+      const report = inspectPolicy({ REMOTE_HTTP_ENABLED: value });
+      assert.equal(report.issues.some(issue => issue.includes('REMOTE_HTTP_ENABLED')), true);
+      assert.equal(JSON.stringify(report).includes('unexpected-private-value'), false);
+    }
+  } finally {
+    assert.equal(dirname(root), tmpdir());
+    assert.match(basename(root), /^subhub-deploy-policy-/);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

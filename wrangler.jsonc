@@ -11,7 +11,8 @@
     "port": 8797
   },
   "vars": {
-    "APP_VERSION": "3.1.0-cf-free"
+    "APP_VERSION": "3.1.0-cf-free",
+    "REMOTE_HTTP_ENABLED": "false"
   },
   "assets": {
     "binding": "ASSETS",

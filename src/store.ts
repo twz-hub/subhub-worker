@@ -111,7 +111,7 @@ export async function backupPayload(env: Env) {
 export async function syncSubscription(env: Env, sub: Record<string, any>) {
   const { fetchSubscription, parseTraffic } = await import('./fetch');
   const { parseSubscriptionResponse } = await import('./parser');
-  const response = await fetchSubscription(sub.url);
+  const response = await fetchSubscription(env, sub.url);
   const traffic = parseTraffic(response.headers.get('subscription-userinfo'));
   const { nodes, errors, kind } = await parseSubscriptionResponse(response.text);
   // A partial parse is not an authoritative list of removals or subscription references.

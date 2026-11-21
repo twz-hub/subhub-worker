@@ -430,6 +430,11 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
 .dist-count { font-size: 12px; color: var(--text-faint); text-align: right; font-family: var(--mono); }
 
 /* ---------------- 订阅源列表 ---------------- */
+.outbound-policy-notice {
+  margin: 0 0 18px; padding: 12px 14px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); background: rgba(56, 189, 248, .06);
+  color: var(--text-dim); font-size: 13px; line-height: 1.6;
+}
 .sub-source-list { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
 .sub-source {
   display: flex; align-items: center; gap: 12px;
@@ -968,7 +973,8 @@ body.light .stat-card, body.light .card { box-shadow: none; }
 
 .import-tabs { display: flex; gap: 5px; padding: 4px; margin: -2px 0 18px; border-bottom: 1px solid var(--border); }
 .import-tab { appearance: none; display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 13px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-dim); font: inherit; cursor: pointer; }
-.import-tab:hover { color: var(--text); background: var(--panel-strong); }
+.import-tab:hover:not(:disabled) { color: var(--text); background: var(--panel-strong); }
+.import-tab:disabled, .input[data-remote-http]:disabled { opacity: .5; cursor: not-allowed; }
 .import-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .import-panel { padding: 0 2px 5px; }
 .import-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }

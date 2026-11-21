@@ -393,22 +393,23 @@
   <!-- ============ 导入 ============ -->
   <section class="page" id="page-import" hidden>
     <div class="page-head"><h2>导入节点</h2></div>
+    <p class="outbound-policy-notice" id="importPolicyNotice" role="status">当前部署已暂停远程抓取。请在自己的设备下载订阅正文，再粘贴 Clash 配置、Base64 或节点链接。已保存的订阅源会保留，远程同步已暂停。</p>
     <div class="card">
       <div class="import-tabs" id="importModeTabs" role="tablist" aria-label="导入来源">
-        <button class="import-tab active" id="importTabUrl" type="button" role="tab" aria-selected="true" aria-controls="importPanelUrl" data-import-mode="url" tabindex="0"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg>订阅链接</button>
-        <button class="import-tab" id="importTabPaste" type="button" role="tab" aria-selected="false" aria-controls="importPanelPaste" data-import-mode="paste" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>粘贴配置</button>
+        <button class="import-tab" id="importTabUrl" type="button" role="tab" aria-selected="false" aria-controls="importPanelUrl" data-import-mode="url" data-remote-http disabled tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg>订阅链接</button>
+        <button class="import-tab active" id="importTabPaste" type="button" role="tab" aria-selected="true" aria-controls="importPanelPaste" data-import-mode="paste" tabindex="0"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>粘贴配置</button>
       </div>
-      <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl">
+      <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl" hidden>
         <div class="import-panel-head">
           <div class="card-title">订阅链接</div>
         </div>
         <form class="import-url-form" id="importUrlForm">
-          <input class="input" id="subUrl" type="url" aria-label="订阅链接" placeholder="https://example.com/subscribe?token=xxxx" autocomplete="url" required>
-          <input class="input" id="subName" type="text" aria-label="订阅源备注名" placeholder="备注名（可选）" maxlength="50">
-          <button class="btn btn-primary" id="btnImportSub" type="submit"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>抓取并预览</button>
+          <input class="input" id="subUrl" type="url" aria-label="订阅链接" placeholder="https://example.com/subscribe?token=xxxx" autocomplete="url" required data-remote-http disabled>
+          <input class="input" id="subName" type="text" aria-label="订阅源备注名" placeholder="备注名（可选）" maxlength="50" data-remote-http disabled>
+          <button class="btn btn-primary" id="btnImportSub" type="submit" data-remote-http disabled><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>抓取并预览</button>
         </form>
       </div>
-      <div class="import-panel" id="importPanelPaste" role="tabpanel" aria-labelledby="importTabPaste" hidden>
+      <div class="import-panel" id="importPanelPaste" role="tabpanel" aria-labelledby="importTabPaste">
         <div class="import-panel-head">
           <div class="card-title">节点链接 / Clash 配置 / Base64</div>
         </div>
@@ -512,6 +513,7 @@ tuic://uuid:password@server:443
   <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
+    <p class="outbound-policy-notice" id="settingsPolicyNotice" role="status">当前部署已暂停订阅抓取、订阅同步和 Clash 远程调用。原有源记录与设置会保留，备份、导出和 TCP 测活可继续使用。</p>
 
     <div class="card runtime-status-card">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-database"/></svg>D1 应用用量</div><span class="chip chip-dim" id="cloudBudgetLevel">等待用量数据</span></div>
@@ -535,7 +537,7 @@ tuic://uuid:password@server:443
         <div class="kv"><span class="kv-k">最近异常</span><span class="kv-v" id="cloudTaskError">暂不可用</span></div>
         <div class="kv"><span class="kv-k">异常发生时间</span><span class="kv-v" id="cloudTaskErrorAt">—</span></div>
       </div>
-      <p class="hint">这里显示最近一次读取的云端状态。后台会自动重试；关闭页面不会停止任务。测活关闭时，订阅同步和备份仍按各自设置执行。</p>
+      <p class="hint">这里显示最近一次读取的云端状态。关闭页面不会停止任务；任务按部署策略和各自设置执行，暂停的远程调用会被跳过。</p>
     </div>
 
     <div class="card">
@@ -569,7 +571,7 @@ tuic://uuid:password@server:443
           <option value="10">连续失效 10 次</option>
         </select>
       </div>
-        <p class="hint" id="cloudScheduleHint">解析、同步、备份和测活均在 Cloudflare 云端执行，关闭页面也会继续。自动测活间隔会根据节点数量延长，以减少免费额度消耗。</p>
+        <p class="hint" id="cloudScheduleHint">备份和测活在 Cloudflare 云端执行。远程同步遵守部署策略；自动测活间隔会根据节点数量延长，以减少免费额度消耗。</p>
         <p class="hint">测活检查公网节点的 TCP 端口连通性，并记录连接延迟。Hysteria、Hysteria2、TUIC 使用 UDP，会跳过检测；本机、内网及受平台限制的端点也会跳过，跳过不会计为失效。开启自动禁用后，连续失效达到次数的节点会被移出订阅，可手动重新启用。</p>
       <div class="card-foot"><button class="btn btn-primary" id="btnSaveSettings"><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>保存设置</button></div>
     </div>
@@ -580,12 +582,12 @@ tuic://uuid:password@server:443
       </div>
       <p class="hint">填入可从公网访问的 Clash HTTPS 接口，并设置访问密钥。云端无法连接本机或内网接口。</p>
       <div class="form-row">
-        <input class="input" id="clashApiUrl" type="url" placeholder="https://clash.example.com" style="flex:1;min-width:200px">
-        <input class="input" id="clashApiSecret" type="password" placeholder="secret（没有可留空）" style="flex:1;min-width:160px">
+        <input class="input" id="clashApiUrl" type="url" placeholder="https://clash.example.com" style="flex:1;min-width:200px" data-remote-http disabled>
+        <input class="input" id="clashApiSecret" type="password" placeholder="secret（没有可留空）" style="flex:1;min-width:160px" data-remote-http disabled>
       </div>
       <div class="form-row">
         <label class="form-label">自动同步</label>
-        <select class="input select" id="clashSyncMin">
+        <select class="input select" id="clashSyncMin" data-remote-http disabled>
           <option value="0">关闭（手动）</option>
           <option value="5">每 5 分钟</option>
           <option value="10">每 10 分钟</option>
@@ -594,8 +596,8 @@ tuic://uuid:password@server:443
         <span class="muted" id="clashLastSync">–</span>
       </div>
       <div class="card-foot">
-        <button class="btn btn-primary" id="btnSaveClash"><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>保存</button>
-        <button class="btn btn-ghost" id="btnSyncClash"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>立即同步延迟</button>
+        <button class="btn btn-primary" id="btnSaveClash" data-remote-http disabled><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>保存</button>
+        <button class="btn btn-ghost" id="btnSyncClash" data-remote-http disabled><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>立即同步延迟</button>
         <span class="muted" id="clashSyncResult"></span>
       </div>
     </div>
@@ -623,7 +625,7 @@ tuic://uuid:password@server:443
       </label>
       <div class="form-row" style="margin-top:10px">
         <label class="form-label">订阅自动同步</label>
-        <select class="input select" id="setAutoSync">
+        <select class="input select" id="setAutoSync" data-remote-http disabled>
           <option value="0">关闭</option>
           <option value="15">每 15 分钟</option>
           <option value="60">每 1 小时</option>

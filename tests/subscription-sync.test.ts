@@ -84,7 +84,7 @@ async function fixture(otherSubscriptions: Row[] = [], oldSource = 'sub:sub-a') 
     traffic: JSON.stringify({ total: 100 }), traffic_updated: '2026-11-17 01:00:00',
   };
   const db = new MemoryDB(nodes, [sub, ...otherSubscriptions]);
-  return { db, sub, env: { DB: db } as unknown as Env };
+  return { db, sub, env: { DB: db, REMOTE_HTTP_ENABLED: 'true' } as unknown as Env };
 }
 
 function mockFeed(t: TestContext, text: string) {

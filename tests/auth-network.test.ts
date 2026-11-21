@@ -69,7 +69,7 @@ const password = 'a-valid-test-password';
 const sessionSecret = 'test-session-secret-used-only-in-memory-123456789';
 const setupToken = 'test-setup-token-used-only-in-memory-123456789';
 function environment(db: MemoryD1): Env {
-  return { DB: db as unknown as D1Database, SESSION_SECRET: sessionSecret, SETUP_TOKEN: setupToken } as Env;
+  return { DB: db as unknown as D1Database, REMOTE_HTTP_ENABLED: 'true', SESSION_SECRET: sessionSecret, SETUP_TOKEN: setupToken } as Env;
 }
 function context(db: MemoryD1, path: string, data: Record<string, unknown>, ip = '198.51.100.10'): Context {
   const url = new URL(path, 'https://panel.example.invalid');

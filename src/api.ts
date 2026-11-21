@@ -52,7 +52,7 @@ async function summary(ctx: Context) {
 async function parsedImport(ctx: Context) {
   if (ctx.data.mode === 'sub') {
     const url = publicURL(str(ctx.data.value)).href;
-    const response = await fetchSubscription(url);
+    const response = await fetchSubscription(ctx.env, url);
     return { ...parseSubscriptionResponse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url };
   }
   return { ...parseSubscriptionResponse(str(ctx.data.value)), traffic: null, url: '' };

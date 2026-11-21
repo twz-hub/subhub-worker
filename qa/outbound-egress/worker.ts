@@ -49,7 +49,8 @@ export default {
     }
     try {
       if (mode === 'app') {
-        await fetchSubscription(target, { redirects: false, timeout: 2500 });
+        // This isolated fixture explicitly exercises the legacy opt-in path.
+        await fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, target, { redirects: false, timeout: 2500 });
         return response({ mode, case: id, outcome: 'response_received' });
       }
       const result = await fetch(target, { redirect: 'manual', signal: AbortSignal.timeout(2500) });

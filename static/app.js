@@ -313,6 +313,7 @@ async function copyText(text, btn) {
 }
 
 function btnBusy(btn, busy, busyText) {
+  if (btn.hasAttribute('data-remote-http')) btn.dataset.remoteBusy = busy ? '1' : '';
   if (busy) {
     btn.dataset.html = btn.innerHTML;
     btn.disabled = true;
@@ -321,6 +322,34 @@ function btnBusy(btn, busy, busyText) {
     btn.disabled = false;
     if (btn.dataset.html) btn.innerHTML = btn.dataset.html;
   }
+  if (btn.hasAttribute('data-remote-http')) applyRemoteHttpPolicy();
+}
+
+function remoteHttpAvailable() {
+  return isAdmin() && state.runtime?.remote_http_enabled === true;
+}
+
+function requireRemoteHttp() {
+  if (remoteHttpAvailable()) return true;
+  toast('当前部署已暂停远程抓取，请下载订阅正文后使用粘贴配置。', 'warn');
+  return false;
+}
+
+function applyRemoteHttpPolicy() {
+  const available = remoteHttpAvailable();
+  $$('[data-remote-http]').forEach(control => {
+    control.disabled = !available || control.dataset.remoteBusy === '1' ||
+      control.hasAttribute('data-sync') && subActionBusy;
+  });
+  for (const id of ['importPolicyNotice', 'settingsPolicyNotice']) {
+    const notice = $('#' + id);
+    if (notice) notice.hidden = available;
+  }
+  $$('[data-source-policy]').forEach(label => { label.hidden = available; });
+  if (!available && $('#importTabUrl')?.getAttribute('aria-selected') === 'true') {
+    activateImportMode($('#importTabPaste'));
+  }
+  updateClashChip();
 }
 
 /* ---------------- 页面切换 ---------------- */
@@ -520,6 +549,7 @@ function renderD1Usage(rt) {
 function renderRuntime(rt) {
   if (!rt) return;
   state.runtime = rt;
+  applyRemoteHttpPolicy();
   renderD1Usage(rt);
   window.SubHubRuntimeStatus?.render(rt, { authorized: isAdmin });
   const cloud = rt.cloud || {};
@@ -549,10 +579,12 @@ function renderRuntime(rt) {
     ? '设置间隔为 ' + requestedInterval + ' 分钟；根据当前节点数量延长，减少免费额度消耗' : '';
   const scheduleHint = $('#cloudScheduleHint');
   if (scheduleHint) {
-    scheduleHint.textContent = '解析、同步、备份和测活均在 Cloudflare 云端执行，关闭页面也会继续。' +
+    scheduleHint.textContent = (remoteHttpAvailable()
+      ? '解析、同步、备份和测活均在 Cloudflare 云端执行，关闭页面也会继续。'
+      : '当前部署使用手动导入，订阅抓取、远程同步和 Clash 远程调用已暂停。备份与测活继续按各自设置在云端执行。') +
       (interval > 0 ? ('当前自动测活间隔为 ' + interval + ' 分钟' +
         (adjusted ? '（已按节点数量延长以节省 Free 额度）' : '') + '。') : '自动测活已关闭。') +
-      '免费额度有限，手动导入、同步和测活也会消耗额度。' +
+      '免费额度有限，导入和测活也会消耗额度。' +
       '统计和节点列表最多缓存 ' + (Number(cloud.cache_ttl_s) || 300) / 60 + ' 分钟，测活进度单独刷新。' +
       (paused ? (' 测活已暂停，预计 ' + pausedLabel + ' 后恢复。') : '') +
       (cloud.limited_reason ? (' ' + cloud.limited_reason) : '');
@@ -1100,6 +1132,7 @@ $('#sortMode').addEventListener('change', e => {
 
 /* 回车快捷提交 */
 function activateImportMode(tab, focusInput = false) {
+    if (tab.dataset.importMode === 'url' && !remoteHttpAvailable()) tab = $('#importTabPaste');
     const mode = tab.dataset.importMode;
     $$('[data-import-mode]').forEach(item => {
       const active = item === tab;
@@ -1120,15 +1153,18 @@ $('#importModeTabs').addEventListener('keydown', e => {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
   e.preventDefault();
   const tabs = $$('[data-import-mode]');
-  const current = tabs.indexOf(document.activeElement);
+  const enabledTabs = tabs.filter(tab => !tab.disabled);
+  if (!enabledTabs.length) return;
+  const current = enabledTabs.indexOf(document.activeElement);
   const step = e.key === 'ArrowRight' ? 1 : -1;
-  const next = tabs[(current + step + tabs.length) % tabs.length];
+  const next = enabledTabs[(current + step + enabledTabs.length) % enabledTabs.length];
   activateImportMode(next);
   next.focus();
 });
 
 $('#importUrlForm').addEventListener('submit', async e => {
   e.preventDefault();
+  if (!requireRemoteHttp()) return;
   const btn = $('#btnImportSub');
   if (btn.disabled) return;
   const url = $('#subUrl').value.trim();
@@ -1227,6 +1263,7 @@ function startCheckPolling() {
 
 let importPreviewOpen = false;
 async function previewImport(payload) {
+  if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
   if (importPreviewOpen) return null;
   importPreviewOpen = true;
   try {
@@ -1284,6 +1321,7 @@ async function previewImport(payload) {
         cancelImportPreview = cancelPreview;
         confirm.onclick = async () => {
           if (importing || !count) return;
+          if (payload.mode === 'sub' && !requireRemoteHttp()) return;
           importing = true;
           btnBusy(confirm, true, '导入中...');
           cancel.disabled = true;
@@ -1407,11 +1445,13 @@ function renderSubs() {
     '<div class="sub-source" data-id="' + esc(s.id) + '">' +
     '<div class="sub-source-info"><div class="sub-source-name">' + esc(s.name) + '</div>' +
     '<div class="sub-source-url" title="' + esc(s.url) + '">' + esc(s.url) + '</div>' +
-    '<div class="sub-source-meta">' + s.node_count + ' 节点 · ' + (s.last_sync ? '上次同步 ' + esc(s.last_sync) : '尚未同步') + '</div>' +
+    '<div class="sub-source-meta">' + s.node_count + ' 节点 · ' + (s.last_sync ? '上次同步 ' + esc(s.last_sync) : '尚未同步') +
+      '<span data-source-policy' + (remoteHttpAvailable() ? ' hidden' : '') + '> · 远程同步已暂停</span></div>' +
     trafficBar(s.traffic) + '</div>' +
     '<div class="sub-source-actions">' +
     '<button class="icon-btn" data-editsub="' + esc(s.id) + '" title="编辑订阅源" aria-label="编辑订阅源 ' + esc(s.name) + '">' + iconHTML('edit') + '</button>' +
-    '<button class="btn btn-ghost btn-sm" data-sync="' + esc(s.id) + '">' + iconHTML('refresh') + '同步</button>' +
+    '<button class="btn btn-ghost btn-sm" data-remote-http data-sync="' + esc(s.id) + '"' +
+      (remoteHttpAvailable() ? '' : ' disabled') + '>' + iconHTML('refresh') + '同步</button>' +
     '<button class="icon-btn danger" data-delsub="' + esc(s.id) + '" title="删除订阅源" aria-label="删除订阅源 ' + esc(s.name) + '">' + iconHTML('trash') + '</button>' +
     '</div></div>'
   ).join('');
@@ -1420,6 +1460,7 @@ function renderSubs() {
 $('#subSourceList').addEventListener('click', async e => {
   const btn = e.target.closest('[data-editsub],[data-sync],[data-delsub]');
   if (!btn || btn.disabled || subActionBusy || !isAdmin()) return;
+  if (btn.hasAttribute('data-sync') && !requireRemoteHttp()) return;
   const sub = state.subs.find(x => x.id === (btn.dataset.editsub || btn.dataset.sync || btn.dataset.delsub));
   if (!sub) return;
   subActionBusy = true;
@@ -1458,6 +1499,7 @@ $('#subSourceList').addEventListener('click', async e => {
     if (busy) btnBusy(btn, false);
     buttons.forEach(button => { button.disabled = false; });
     subActionBusy = false;
+    applyRemoteHttpPolicy();
     if (changed) { loadSubs(true); refreshSummary(); }
   }
 });
@@ -1567,6 +1609,7 @@ $('#optClashDns').addEventListener('change', async e => {
 });
 
 $('#btnSaveClash').addEventListener('click', async () => {
+  if (!requireRemoteHttp()) return;
   try {
     const payload = { clash_api_url: $('#clashApiUrl').value.trim() };
     const secret = $('#clashApiSecret').value.trim();
@@ -1579,14 +1622,18 @@ $('#btnSaveClash').addEventListener('click', async () => {
 });
 
 $('#btnSyncClash').addEventListener('click', async () => {
+  if (!requireRemoteHttp()) return;
+  const epoch = authEpoch;
   const btn = $('#btnSyncClash');
   btnBusy(btn, true, '同步中…');
   try {
     const d = await post('/api/clash/sync', {});
+    if (epoch !== authEpoch || !remoteHttpAvailable()) return;
     $('#clashSyncResult').textContent = '匹配 ' + d.matched + ' · 失效 ' + d.failed + ' · 未匹配 ' + d.unmatched;
     toast('已同步 Clash 真实延迟：匹配 ' + d.matched + ' 个节点');
     if (state.page === 'nodes') loadNodes(false);
   } catch (e) {
+    if (epoch !== authEpoch) return;
     $('#clashSyncResult').textContent = '';
     toast('' + e.message, 'err', 5200);
   } finally {
@@ -1646,6 +1693,7 @@ $('#backupList').addEventListener('click', async e => {
 $('#setAutoSync').addEventListener('change', async e => {
   const input = e.target;
   const previous = Number((state.settings || {}).auto_sync_min) || 0;
+  if (!requireRemoteHttp()) { input.value = String(previous); return; }
   const value = parseInt(input.value, 10);
   try {
     const d = await post('/api/settings', { auto_sync_min: value });
@@ -1782,7 +1830,8 @@ async function loadSettings() {
 
 function updateClashChip() {
   const st = state.settings || {};
-  $('#clashStatusChip').textContent = st.clash_api_url ? ('已配置 ' + st.clash_api_url) : '未配置';
+  $('#clashStatusChip').textContent = remoteHttpAvailable()
+    ? (st.clash_api_url ? ('已配置 ' + st.clash_api_url) : '未配置') : '远程调用已暂停';
 }
 
 $('#btnSaveSettings').addEventListener('click', async () => {
@@ -1954,6 +2003,7 @@ function applyRole() {
   $$('.role-admin-only').forEach(el => { el.hidden = !admin; });
   if (!admin && ADMIN_PAGES.has(state.page)) goto('dashboard');
   renderNodes();
+  applyRemoteHttpPolicy();
 }
 
 $('#topLogout').addEventListener('click', async () => {

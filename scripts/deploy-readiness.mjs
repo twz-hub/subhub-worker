@@ -195,6 +195,10 @@ function validateConfig(config, projectRoot) {
   if (Object.keys(config.vars ?? {}).some((key) => ALLOWED_SECRETS.has(key))) {
     issues.push('SESSION_SECRET 和 SETUP_TOKEN 必须通过 secrets 配置，不能放入 vars。');
   }
+  if (Object.hasOwn(config.vars ?? {}, 'REMOTE_HTTP_ENABLED') &&
+      !['true', 'false'].includes(config.vars.REMOTE_HTTP_ENABLED)) {
+    issues.push('REMOTE_HTTP_ENABLED 必须省略或使用字符串 "true" / "false"；省略时关闭远程 HTTP。');
+  }
 
   return { issues, blockers };
 }

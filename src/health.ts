@@ -3,6 +3,7 @@ import type { Env, NodeRecord } from './types';
 import { getSettings, parseNode, setSettings } from './store';
 import { probeTcpHost } from './health-probe';
 import { id, now, PublicError, str, timestamp } from './util';
+import { remoteHttpEnabled } from './outbound-policy';
 
 export async function runtime(env: Env) {
   const st = await getSettings(env);
@@ -10,7 +11,7 @@ export async function runtime(env: Env) {
   const last = timestamp(str(st.last_check));
   const cloud = env.CLOUD?.status(st);
   const effective = cloud ? Number(cloud.effective_check_interval_min) : st.check_interval_min;
-  return { checking: Boolean(job), check_interval_min: effective, check_timeout_s: st.check_timeout_s,
+  return { remote_http_enabled: remoteHttpEnabled(env), checking: Boolean(job), check_interval_min: effective, check_timeout_s: st.check_timeout_s,
     last_summary: st.last_summary || null, next_check_ts: effective > 0 ? Math.max(last + effective * 60, Number(cloud?.health_paused_until || 0) / 1000) : null,
     next_check: effective > 0 ? (last ? null : '下次调度时执行') : null,
     progress: job ? { done: job.done, total: job.total } : null, ...(cloud ? { cloud } : {}) };

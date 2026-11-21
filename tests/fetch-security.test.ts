@@ -35,7 +35,7 @@ test('rejects malformed DNS answer records before connecting upstream', async ()
     (_hostname, type) => type === 'A' ? [{ type: 1, data: 'not-an-ip' }] : undefined,
     () => { throw new Error('upstream must not be reached'); },
     async calls => {
-      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /DNS 响应无效/);
+      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed'), /DNS 响应无效/);
       assert.equal(calls.length, 0);
     },
   );
@@ -46,7 +46,7 @@ test('blocks documentation-range DNS answers before connecting upstream', async 
     (_hostname, type) => type === 'A' ? [{ type: 1, data: '192.0.2.123' }] : undefined,
     () => { throw new Error('upstream must not be reached'); },
     async calls => {
-      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /内网或保留地址/);
+      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed'), /内网或保留地址/);
       assert.equal(calls.length, 0);
     },
   );
@@ -59,7 +59,7 @@ test('blocks mixed public and private DNS answers before connecting upstream', a
       : undefined,
     () => { throw new Error('upstream must not be reached'); },
     async calls => {
-      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /内网或保留地址/);
+      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed'), /内网或保留地址/);
       assert.equal(calls.length, 0);
     },
   );
@@ -70,7 +70,7 @@ test('rejects malformed AAAA records before connecting upstream', async () => {
     (_hostname, type) => type === 'AAAA' ? [{ type: 28, data: '2606:4700::not-ip' }] : publicAnswer(type),
     () => { throw new Error('upstream must not be reached'); },
     async calls => {
-      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /DNS 响应无效/);
+      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed'), /DNS 响应无效/);
       assert.equal(calls.length, 0);
     },
   );
@@ -83,7 +83,7 @@ test('cross-origin redirects do not forward caller supplied headers', async () =
       ? new Response(null, { status: 302, headers: { Location: 'https://cdn.example.test/feed' } })
       : new Response('nodes', { status: 200 }),
     async calls => {
-      const result = await fetchSubscription('https://subscription.example.test/feed', {
+      const result = await fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed', {
         headers: { Authorization: 'Bearer local-secret', 'X-Import-Key': 'local-secret' },
       });
       assert.equal(result.text, 'nodes');
@@ -103,7 +103,7 @@ test('private redirect destinations are rejected before the redirected request',
     (_hostname, type) => publicAnswer(type),
     () => new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1/admin' } }),
     async calls => {
-      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /公网 HTTP\/HTTPS 地址/);
+      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed'), /公网 HTTP\/HTTPS 地址/);
       assert.equal(calls.length, 1);
     },
   );
@@ -114,7 +114,7 @@ test('HTTPS redirects cannot downgrade to HTTP', async () => {
     (_hostname, type) => publicAnswer(type),
     () => new Response(null, { status: 302, headers: { Location: 'http://subscription.example.test/feed' } }),
     async calls => {
-      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /不允许从 HTTPS 降级到 HTTP/);
+      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed'), /不允许从 HTTPS 降级到 HTTP/);
       assert.equal(calls.length, 1);
     },
   );
@@ -127,7 +127,7 @@ test('rechecks DNS after redirects and rejects a hostname resolving to a private
       : publicAnswer(type),
     () => new Response(null, { status: 302, headers: { Location: 'https://cdn.example.test/feed' } }),
     async calls => {
-      await assert.rejects(fetchSubscription('https://subscription.example.test/feed'), /内网或保留地址/);
+      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://subscription.example.test/feed'), /内网或保留地址/);
       assert.equal(calls.length, 1);
     },
   );
