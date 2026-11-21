@@ -1,6 +1,6 @@
 import { stringify } from 'yaml';
 import type { NodeRecord } from './types';
-import { countryLabel, regionOrder } from './parser';
+import { assertValidTlsFlags, countryLabel, hasValidTlsFlags, regionOrder } from './parser';
 import { base64Encode, str } from './util';
 
 const MAIN = '🚀 节点选择', AUTO = '♻️ 自动选择', FALLBACK = '🐟 漏网之鱼';
@@ -24,6 +24,7 @@ export function collect(nodes: NodeRecord[], excludeDead = false) {
   for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
     if (!node.detail?.server || !node.detail.port) continue;
+    assertValidTlsFlags(node.detail);
     const d = structuredClone(node.detail);
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
     const name = unique(node.name || `${d.type}-${d.server}`, used);
@@ -190,6 +191,7 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
 }
 
 export function toLink(d: Record<string, any>, name: string): string | null {
+  if (!hasValidTlsFlags(d)) return null;
   // xhttp carries mode/extra settings which the share-link encoder cannot
   // preserve. Keep those nodes in Clash YAML instead of emitting a broken URI.
   if (d.type === 'vless' && d.network === 'xhttp') return null;
@@ -221,9 +223,20 @@ export function toLink(d: Record<string, any>, name: string): string | null {
     const auth = encodeURIComponent(d.password || '');
     return `anytls://${auth}@${addr}/${q.size ? '?' + q : ''}#${encodeURIComponent(name)}`;
   }
-  if (d.type === 'vmess') return 'vmess://' + base64Encode(JSON.stringify({ v: '2', ps: name, add: d.server, port: str(d.port), id: d.uuid,
-    aid: str(d.alterId || 0), scy: d.cipher || 'auto', net: d.network || 'tcp', type: 'none', tls: d.tls ? 'tls' : '', sni: d.servername || '',
-    host: transportHost, path: transportPath, alpn: (d.alpn || []).join(',') }));
+  if (d.type === 'vmess') {
+    // This JSON URI has no reliable mapping for these TLS/transport settings.
+    // Keep them in structured exports rather than silently changing a link.
+    if (d['skip-cert-verify'] === true || str(d['client-fingerprint']) ||
+        d.servername && d.sni && d.servername !== d.sni) return null;
+    if (d.network === 'ws') {
+      const ws = d['ws-opts'] || {};
+      if (Object.keys(ws).some(key => !['path', 'headers'].includes(key)) ||
+          Object.keys(ws.headers || {}).some(key => key !== 'Host')) return null;
+    }
+    return 'vmess://' + base64Encode(JSON.stringify({ v: '2', ps: name, add: d.server, port: str(d.port), id: d.uuid,
+      aid: str(d.alterId || 0), scy: d.cipher || 'auto', net: d.network || 'tcp', type: 'none', tls: d.tls ? 'tls' : '', sni: d.servername || d.sni || '',
+      host: transportHost, path: transportPath, alpn: (d.alpn || []).join(',') }));
+  }
   if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'tuic'].includes(d.type)) return null;
   put('sni', d.servername || d.sni); put('fp', d['client-fingerprint']); put('alpn', d.alpn?.join(','));
   if (d['skip-cert-verify']) put(d.type === 'trojan' ? 'allowInsecure' : 'insecure', 1);

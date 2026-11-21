@@ -1,6 +1,6 @@
 import type { Context, Env, Handler } from './types';
 import { acquireLease, allNodes, backupPayload, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, updateNode } from './store';
-import { countryLabel, detectCountry, fingerprint, parseSubscriptionResponse } from './parser';
+import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, restoreBackup } from './backups';
@@ -49,13 +49,16 @@ async function summary(ctx: Context) {
   return ok({ ...value, runtime: await runtime(ctx.env) });
 }
 
-async function parsedImport(ctx: Context) {
+async function parsedImport(ctx: Context, allowEmpty = false) {
+  // Previews need the parser's full error list even if no nodes were valid.
+  // Confirmed imports still require at least one node before planning writes.
+  const parse = allowEmpty ? parsePayload : parseSubscriptionResponse;
   if (ctx.data.mode === 'sub') {
     const url = publicURL(str(ctx.data.value)).href;
     const response = await fetchSubscription(ctx.env, url);
-    return { ...parseSubscriptionResponse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url };
+    return { ...parse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url };
   }
-  return { ...parseSubscriptionResponse(str(ctx.data.value)), traffic: null, url: '' };
+  return { ...parse(str(ctx.data.value)), traffic: null, url: '' };
 }
 
 export async function withDataLock<T>(env: Env, fn: () => Promise<T>): Promise<T> {
@@ -98,7 +101,7 @@ const routes: Record<string, Handler> = {
     return ok(ctx.env.CLOUD ? await ctx.env.CLOUD.memo('countries', 300_000, load) : await load());
   },
   'POST /api/nodes/preview-import': async ctx => {
-    const parsed = await parsedImport(ctx);
+    const parsed = await parsedImport(ctx, true);
     const seen = new Set((await ctx.env.DB.prepare('SELECT fingerprint FROM nodes').all()).results.map(r => r.fingerprint));
     const items: any[] = []; let duplicates = 0;
     for (const pair of parsed.nodes) {

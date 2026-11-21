@@ -31,8 +31,22 @@ export const MAX_IMPORT_LINE_LENGTH = 256 * 1024;
 const MAX_BASE64_ENVELOPE_LENGTH = 8 * 1024 * 1024;
 const MAX_IMPORT_NODES = 5000;
 const decode = (s: string) => decodeURIComponent(s);
+
+export function hasValidTlsFlags(detail: Record<string, any>): boolean {
+  const booleanOrAbsent = (value: unknown) => value == null || typeof value === 'boolean';
+  return booleanOrAbsent(detail.tls) && booleanOrAbsent(detail['skip-cert-verify']) &&
+    booleanOrAbsent(detail['ech-opts']?.enable);
+}
+
+export function assertValidTlsFlags(detail: Record<string, any>): void {
+  // A quoted "false" is truthy in JavaScript and must never turn off certificate
+  // verification or silently enable TLS/ECH when converting a configuration.
+  if (!hasValidTlsFlags(detail)) throw new PublicError('节点 TLS 开关必须为布尔值 true 或 false，请检查配置后重新导入');
+}
+
 function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) throw new PublicError('节点配置无效');
+  assertValidTlsFlags(detail);
   const type = str(detail.type).toLowerCase();
   const server = str(detail.server).replace(/^\[|\]$/g, '').trim();
   const port = Number(detail.port);

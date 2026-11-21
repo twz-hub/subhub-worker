@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import type { Env } from '../src/types.ts';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch } = await import('../src/application.ts');
+
+class MemoryD1 {
+  readonly db = new DatabaseSync(':memory:');
+
+  constructor() {
+    this.db.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
+    this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', '2');
+  }
+
+  prepare(sql: string) {
+    const execute = (values: any[]) => {
+      const statement = this.db.prepare(sql);
+      if (statement.columns().length) return { results: statement.all(...values), success: true, meta: { changes: 0 } };
+      const result = statement.run(...values);
+      return { results: [], success: true, meta: { changes: Number(result.changes) } };
+    };
+    let values: any[] = [];
+    return {
+      bind(...args: any[]) { values = args; return this; },
+      all: async () => execute(values),
+      first: async () => execute(values).results[0] ?? null,
+      run: async () => execute(values),
+    };
+  }
+
+  async batch(statements: Array<{ all: () => Promise<unknown> }>) {
+    this.db.exec('BEGIN');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.all());
+      this.db.exec('COMMIT');
+      return results;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+}
+
+async function fixture(t: TestContext) {
+  const database = new MemoryD1();
+  t.after(() => database.db.close());
+  const env = { DB: database, SESSION_SECRET: 'synthetic-import-preview-session-only-abcdefghijklmnopqrstuvwxyz' } as unknown as Env;
+  database.db.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)')
+    .run('admin', 'qa_admin', 'unused', 'admin', '2026-11-21', 'synthetic-version');
+  const payload = Buffer.from(JSON.stringify({ id: 'admin', version: 'synthetic-version', exp: Date.now() + 600_000 })).toString('base64url');
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.SESSION_SECRET!), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = [...new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload)))]
+    .map(value => value.toString(16).padStart(2, '0')).join('');
+  const cookie = 'subhub_panel=' + payload + '.' + signature;
+  let networkCalls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { networkCalls++; throw new Error('UNEXPECTED_NETWORK_CALL'); });
+  const post = async (path: string, body: unknown) => {
+    const response = await applicationFetch(new Request('http://127.0.0.1:8798' + path, { method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:8798' },
+      body: JSON.stringify(body) }), env);
+    return { status: response.status, data: await response.json() as Record<string, any> };
+  };
+  return { database, post, networkCalls: () => networkCalls };
+}
+
+const invalidYaml = `proxies:
+  - {name: first-invalid, type: unknown, server: first.example.invalid, port: 443}
+  - {name: second-invalid, type: trojan, server: second.example.invalid, port: 0, password: synthetic-only}`;
+
+test('all-invalid manual preview returns both parser errors without importing nodes', async t => {
+  const view = await fixture(t);
+  const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value: invalidYaml });
+
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.ok, true);
+  assert.equal(preview.data.count, 0);
+  assert.equal(preview.data.new_count, 0);
+  assert.equal(preview.data.dup_count, 0);
+  assert.deepEqual(preview.data.errors, ['第 1 项节点配置无效', '第 2 项节点配置无效']);
+  assert.deepEqual(preview.data.items, []);
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  assert.equal(view.networkCalls(), 0);
+});
+
+test('confirming an all-invalid manual import remains rejected without node writes', async t => {
+  const view = await fixture(t);
+  const imported = await view.post('/api/nodes/import', { mode: 'text', value: invalidYaml });
+
+  assert.equal(imported.status, 400);
+  assert.equal(imported.data.ok, false);
+  assert.match(imported.data.error, /第 1 项节点配置无效/);
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM subscriptions').get()!.n, 0);
+  assert.equal(view.networkCalls(), 0);
+});
+
+test('mixed manual preview and confirmation retain matching new and duplicate counts', async t => {
+  const view = await fixture(t);
+  const existing = 'trojan://synthetic-password@existing.example.invalid:443#existing';
+  const first = await view.post('/api/nodes/import', { mode: 'text', value: existing });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.added, 1);
+  const value = existing + '\ntrojan://synthetic-password@new.example.invalid:443#new\ninvalid-synthetic-line';
+  const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.count, 2);
+  assert.equal(preview.data.new_count, 1);
+  assert.equal(preview.data.dup_count, 1);
+  assert.deepEqual(preview.data.errors, ['第 3 行链接无法解析']);
+
+  const imported = await view.post('/api/nodes/import', { mode: 'text', value });
+  assert.equal(imported.status, 200);
+  assert.equal(imported.data.added, preview.data.new_count);
+  assert.equal(imported.data.skipped, preview.data.dup_count);
+  assert.deepEqual(imported.data.errors, preview.data.errors);
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 2);
+  assert.equal(view.networkCalls(), 0);
+});
+
+test('allowing empty previews does not grant the deployment remote HTTP capability', async t => {
+  const view = await fixture(t);
+  const preview = await view.post('/api/nodes/preview-import', { mode: 'sub', value: 'https://provider.example.invalid/feed',
+    allowEmpty: true, REMOTE_HTTP_ENABLED: 'true', remote_http_enabled: true });
+
+  assert.equal(preview.status, 403);
+  assert.equal(preview.data.remote_http_enabled, false);
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  assert.equal(view.networkCalls(), 0);
+});

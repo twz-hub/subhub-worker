@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+function section(startMarker: string, endMarker: string) {
+  const start = app.indexOf(startMarker), end = app.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `expected ${startMarker}`);
+  return app.slice(start, end);
+}
+const previewData = { ok: true, count: 1, new_count: 1, dup_count: 0, kind: 'clash', errors: [], items: [] };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function harness() {
+  const elements = new Map<string, any>();
+  function element(selector: string) {
+    if (!elements.has(selector)) {
+      const listeners = new Map<string, (event?: any) => Promise<unknown>>();
+      elements.set(selector, { hidden: selector === '#previewMask', disabled: false, value: '', innerHTML: 'Confirm', textContent: '',
+        dataset: {}, listeners, onclick: null, focus() {}, getClientRects: () => [1],
+        hasAttribute: () => false, addEventListener: (event: string, fn: (event?: any) => Promise<unknown>) => listeners.set(event, fn) });
+    }
+    return elements.get(selector);
+  }
+  element('#authMask').hidden = true;
+  const state = { me: { authenticated: true, role: 'admin' }, selected: new Set(), nodes: [], tokens: [], subs: [], users: [],
+    countries: [], summary: null, runtime: { remote_http_enabled: true }, settings: null };
+  const messages: string[] = [], effects: string[] = [];
+  const requests: Array<{ path: string; complete: (data?: unknown) => void }> = [];
+  let automaticPreview = true;
+  const context = {
+    state, $: element, Response, AbortSignal, URL,
+    document: { activeElement: element('#initialFocus') },
+    window: { SubHubRuntimeStatus: { clear() {} } },
+    setTimeout,
+    isAdmin: () => state.me.authenticated && state.me.role === 'admin',
+    requireRemoteHttp: () => state.me.authenticated && state.me.role === 'admin',
+    applyRole() {}, applyRemoteHttpPolicy() {}, stopCheckPolling() {}, closeDetail() {},
+    kindName: (kind: string) => kind, esc: (value: unknown) => String(value ?? ''),
+    toast: (message: string) => messages.push(message),
+    loadSubs: () => effects.push('subs'), loadCountries: () => effects.push('countries'),
+    refreshSummary: () => effects.push('summary'), showNodeResults: () => effects.push('results'),
+    fetch: async (path: string) => {
+      if (automaticPreview && path.includes('preview-import')) return new Response(JSON.stringify(previewData));
+      return new Promise<Response>(resolve => requests.push({ path, complete: (data = { ok: true, added: 1, skipped: 0 }) => resolve(new Response(JSON.stringify(data))) }));
+    },
+  };
+  const source = `(() => {
+    let authEpoch = 0, cancelImportPreview = null, cancelActiveModal = null, setupRequired = false;
+    let nodeLoadRequest = 0, subLoadRequest = 0;
+    ${section('async function api(path, opts) {', '/* ---------------- 面板登录 ---------------- */')}
+    ${section('function post(path, body) {', 'function toast(')}
+    ${section('function btnBusy(', 'function remoteHttpAvailable()')}
+    ${section('function showAuthMask(', 'async function tryLogin()')}
+    ${section('let importPreviewOpen = false;', '\nfunction kindName(')}
+    ${section("$('#importUrlForm').addEventListener", "\n$('#tokenRemark')")}
+    return { previewImport, expire: showAuthMask, login() { state.me = { authenticated: true, role: 'admin' }; $('#authMask').hidden = true; },
+      cancel() { cancelImportPreview?.(); } };
+  })()`;
+  const actions = runInNewContext(source, context) as {
+    previewImport: (payload: unknown) => Promise<unknown>; expire: () => void; login: () => void; cancel: () => void;
+  };
+  return { ...actions, element, state, messages, effects, requests, holdPreviews: () => { automaticPreview = false; },
+    paste: () => element('#btnImportPaste').listeners.get('click')(),
+    url: () => element('#importUrlForm').listeners.get('submit')({ preventDefault() {} }) };
+}
+
+test('a late response from an expired import cannot unlock or overwrite a new confirmation', async () => {
+  const view = harness();
+  const oldPreview = view.previewImport({ mode: 'text', value: 'old synthetic input' });
+  await flush();
+  const oldConfirm = view.element('#previewConfirm').onclick();
+  await flush();
+  view.expire();
+  await oldPreview;
+  view.login();
+  const currentPreview = view.previewImport({ mode: 'text', value: 'current synthetic input' });
+  await flush();
+  const currentConfirm = view.element('#previewConfirm').onclick();
+  await flush();
+  const busyLabel = view.element('#previewConfirm').innerHTML;
+  view.requests[0].complete();
+  await oldConfirm;
+  assert.deepEqual(view.messages, []);
+  assert.equal(view.element('#previewConfirm').disabled, true);
+  assert.equal(view.element('#previewConfirm').innerHTML, busyLabel);
+  assert.equal(view.element('#previewCancel').disabled, true);
+  assert.equal(view.element('#previewGroup').disabled, true);
+  assert.deepEqual(view.effects, []);
+  view.requests[1].complete();
+  await currentConfirm;
+  await currentPreview;
+  assert.equal(view.messages.length, 1);
+  assert.deepEqual(view.effects, ['subs', 'countries', 'summary', 'results']);
+});
+
+test('an expired pending preview releases its slot and cannot hide the next session preview', async () => {
+  const view = harness();
+  view.holdPreviews();
+  const oldPreview = view.previewImport({ mode: 'text', value: 'old synthetic input' });
+  await flush();
+  view.expire();
+  view.login();
+  const currentPreview = view.previewImport({ mode: 'text', value: 'current synthetic input' });
+  await flush();
+  assert.equal(view.requests.length, 2);
+  view.requests[1].complete(previewData);
+  await flush();
+  assert.equal(view.element('#previewMask').hidden, false);
+  view.requests[0].complete(previewData);
+  assert.equal(await oldPreview, null);
+  assert.equal(view.element('#previewMask').hidden, false);
+  assert.deepEqual(view.messages, []);
+  view.cancel();
+  assert.equal(await currentPreview, null);
+});
+
+for (const mode of ['paste', 'url'] as const) {
+  test(`${mode} import cleanup after login changes does not unlock a newer import or clear its input`, async () => {
+    const view = harness();
+    const input = mode === 'paste' ? '#pasteBox' : '#subUrl';
+    const button = mode === 'paste' ? '#btnImportPaste' : '#btnImportSub';
+    view.element(input).value = mode === 'paste' ? 'old synthetic input' : 'https://old.example.invalid/feed';
+    const oldImport = view[mode]();
+    await flush();
+    view.expire();
+    view.login();
+    view.holdPreviews();
+    const newValue = mode === 'paste' ? 'new synthetic input' : 'https://new.example.invalid/feed';
+    view.element(input).value = newValue;
+    const currentImport = view[mode]();
+    await oldImport;
+    await flush();
+    assert.equal(view.requests.length, 1);
+    assert.equal(view.element(button).disabled, true);
+    assert.equal(view.element(input).value, newValue);
+    assert.deepEqual(view.messages, []);
+    view.requests[0].complete(previewData);
+    await flush();
+    view.cancel();
+    await currentImport;
+    assert.equal(view.element(button).disabled, false);
+    assert.equal(view.element(input).value, newValue);
+  });
+}

@@ -18,6 +18,9 @@ function harness(data: Record<string, unknown>) {
   }
   const previousFocus = { focus() {}, getClientRects: () => [1] };
   const previewImport = runInNewContext('(() => { ' + source + '\nreturn previewImport; })()', {
+    authEpoch: 0,
+    cancelImportPreview: null,
+    isAdmin: () => true,
     $: (selector: string) => elements.get(selector.replace(/^#/, '')),
     post: async () => data,
     kindName: (kind: string) => kind,

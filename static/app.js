@@ -106,6 +106,10 @@ function showAuthMask(setup = false) {
     'clashApiSecret', 'newUsername', 'newUserPwd', 'restoreFile']) {
     $('#' + id).value = '';
   }
+  // Expired import requests must not own shared controls in the next session.
+  for (const id of ['btnImportPaste', 'btnImportSub', 'previewConfirm']) btnBusy($('#' + id), false);
+  $('#previewCancel').disabled = false;
+  $('#previewGroup').disabled = false;
   $('#clashApiSecret').placeholder = 'secret（没有可留空）';
   $('#countryFilter').innerHTML = '<option value="">全部地区</option>';
   applyRole();
@@ -1167,6 +1171,8 @@ $('#importUrlForm').addEventListener('submit', async e => {
   if (!requireRemoteHttp()) return;
   const btn = $('#btnImportSub');
   if (btn.disabled) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   const url = $('#subUrl').value.trim();
   if (!url) { toast('请输入订阅链接', 'warn'); $('#subUrl').focus(); return; }
   if (!$('#subName').value.trim()) {
@@ -1178,12 +1184,13 @@ $('#importUrlForm').addEventListener('submit', async e => {
   btnBusy(btn, true, '抓取中…');
   try {
     const r = await previewImport({ mode: 'sub', value: url, name: $('#subName').value.trim() }, btn);
+    if (!current()) return;
     if (r) {
       $('#subUrl').value = '';
       $('#subName').value = '';
     }
-  } catch (err) { toast('' + err.message, 'err', 5200); }
-  finally { btnBusy(btn, false); }
+  } catch (err) { if (current()) toast('' + err.message, 'err', 5200); }
+  finally { if (current()) btnBusy(btn, false); }
 });
 $('#tokenRemark').addEventListener('keydown', e => {
   if (e.key === 'Enter') $('#btnCreateToken').click();
@@ -1262,12 +1269,29 @@ function startCheckPolling() {
 /* ---------------- 导入前预览 ---------------- */
 
 let importPreviewOpen = false;
+let importPreviewOwner = null;
 async function previewImport(payload) {
   if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
-  if (importPreviewOpen) return null;
+  if (importPreviewOpen || !isAdmin()) return null;
+  const owner = { epoch: authEpoch };
+  importPreviewOwner = owner;
   importPreviewOpen = true;
+  let dismissed = false;
+  let dismissDialog = null;
+  const ownsPreview = () => importPreviewOwner === owner;
+  const current = () => ownsPreview() && owner.epoch === authEpoch && isAdmin() && !dismissed;
+  // Register cancellation before the preview request starts, so a new login
+  // does not have to wait for the previous session's network request to end.
+  const cancelPreview = () => {
+    dismissed = true;
+    if (dismissDialog) dismissDialog();
+    if (ownsPreview()) { importPreviewOwner = null; importPreviewOpen = false; }
+    if (cancelImportPreview === cancelPreview) cancelImportPreview = null;
+  };
+  cancelImportPreview = cancelPreview;
   try {
     const d = await post('/api/nodes/preview-import', payload);
+      if (!current()) return null;
       const errors = Array.isArray(d.errors) ? d.errors : [];
       const skipped = errors.length;
       const count = Number.isSafeInteger(d.count) && d.count >= 0 ? d.count : 0;
@@ -1310,17 +1334,18 @@ async function previewImport(payload) {
           if (settled) return;
           settled = true;
           if (cancelImportPreview === cancelPreview) cancelImportPreview = null;
-          mask.hidden = true;
-          confirm.onclick = null;
-          cancel.onclick = null;
-          mask.onclick = null;
-          if (previousFocus && previousFocus.getClientRects().length) previousFocus.focus();
+          if (ownsPreview()) {
+            mask.hidden = true;
+            confirm.onclick = null;
+            cancel.onclick = null;
+            mask.onclick = null;
+            if (current() && previousFocus && previousFocus.getClientRects().length) previousFocus.focus();
+          }
           resolve(value);
         };
-        const cancelPreview = () => finish(null);
-        cancelImportPreview = cancelPreview;
+        dismissDialog = () => finish(null);
         confirm.onclick = async () => {
-          if (importing || !count) return;
+          if (importing || settled || !count || !current()) return;
           if (payload.mode === 'sub' && !requireRemoteHttp()) return;
           importing = true;
           btnBusy(confirm, true, '导入中...');
@@ -1329,6 +1354,7 @@ async function previewImport(payload) {
           try {
             const grp = group.value.trim();
             const r = await post('/api/nodes/import', { ...payload, group: grp });
+            if (!current() || settled) return;
             let msg = '导入成功：新增 ' + r.added + ' 个节点';
             if (r.skipped) msg += '，跳过重复 ' + r.skipped + ' 个';
             if (grp && r.added) msg += '，已归入分组「' + grp + '」';
@@ -1337,34 +1363,44 @@ async function previewImport(payload) {
             finish(r);
             if (r.added > 0) showNodeResults('');
           } catch (err) {
-            toast(err.message, 'err', 5200);
+            if (current() && !settled) toast(err.message, 'err', 5200);
           } finally {
             importing = false;
-            btnBusy(confirm, false);
-            cancel.disabled = false;
-            group.disabled = false;
+            if (ownsPreview() && owner.epoch === authEpoch && isAdmin()) {
+              btnBusy(confirm, false);
+              cancel.disabled = false;
+              group.disabled = false;
+            }
           }
         };
         cancel.onclick = () => { if (!importing) finish(null); };
         mask.onclick = e => { if (e.target === mask && !importing) finish(null); };
       });
+  } catch (error) {
+    if (!current()) return null;
+    throw error;
   } finally {
-    importPreviewOpen = false;
+    if (ownsPreview()) { importPreviewOwner = null; importPreviewOpen = false; }
+    if (cancelImportPreview === cancelPreview) cancelImportPreview = null;
   }
 }
 
 $('#btnImportPaste').addEventListener('click', async () => {
   const btn = $('#btnImportPaste');
+  if (btn.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   const text = $('#pasteBox').value.trim();
   if (!text) { toast('请先粘贴节点内容', 'warn'); return; }
   btnBusy(btn, true, '解析中…');
   try {
     const r = await previewImport({ mode: 'text', value: text }, btn);
+    if (!current()) return;
     if (r) $('#pasteBox').value = '';   // 仅确认导入后清空
   } catch (e) {
-    toast('' + e.message, 'err', 5200);
+    if (current()) toast('' + e.message, 'err', 5200);
   } finally {
-    btnBusy(btn, false);
+    if (current()) btnBusy(btn, false);
   }
 });
 
