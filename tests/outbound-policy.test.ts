@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fetchSubscription, MAX_DNS_ANSWERS, MAX_DNS_BODY, readLimited } from '../src/fetch.ts';
+import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 const PUBLIC_A = [{ type: 1, data: '93.184.216.34' }];
+const environment = { REMOTE_HTTP_ENABLED: 'true', EGRESS: syntheticEgress };
 
 async function withTransport(action: () => Promise<void>, transport: typeof fetch) {
   const original = globalThis.fetch;
@@ -25,7 +27,7 @@ test('outbound DNS rejects malformed root values and excessive answer records wi
     { Status: 0, Answer: Array.from({ length: MAX_DNS_ANSWERS + 1 }, () => PUBLIC_A[0]) }]) {
     let upstream = 0;
     await withTransport(async () => {
-      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed'), /DNS 响应无效/);
+      await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed'), /DNS 响应无效/);
       assert.equal(upstream, 0);
     }, async input => {
       if (hostname(input).hostname === 'cloudflare-dns.com') return Response.json(value);
@@ -38,7 +40,7 @@ test('outbound DNS rejects malformed root values and excessive answer records wi
 test('outbound DNS bounds actual streamed bytes before parsing JSON', async () => {
   let upstream = 0, cancelled = 0;
   await withTransport(async () => {
-    await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed'), /DNS 响应无效/);
+    await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed'), /DNS 响应无效/);
     assert.equal(upstream, 0);
     assert.ok(cancelled > 0);
   }, async input => {
@@ -57,7 +59,7 @@ test('DNS answer screening normalizes whitespace before testing private IPv4 or 
   for (const address of [' 10.0.0.1 ', '\t127.0.0.1\n', ' 169.254.1.1 ', ' fc00::1 ', ' ::1 ']) {
     let upstreamCalls = 0;
     await withTransport(async () => {
-      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed'), /内网或保留地址/);
+      await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed'), /内网或保留地址/);
       assert.equal(upstreamCalls, 0);
     }, async input => {
       if (hostname(input).hostname !== 'cloudflare-dns.com') {
@@ -75,7 +77,7 @@ test('DNS answer screening normalizes whitespace before testing private IPv4 or 
 test('whitespace around valid public DNS literals remains compatible', async () => {
   let upstreamCalls = 0;
   await withTransport(async () => {
-    const result = await fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed');
+    const result = await fetchSubscription(environment, 'https://synthetic.example.invalid/feed');
     assert.equal(result.text, 'synthetic nodes');
     assert.equal(upstreamCalls, 1);
   }, async input => {
@@ -93,7 +95,7 @@ test('outbound DNS cancels a response rejected by its declared size or status', 
     { headers: { 'Content-Length': String(MAX_DNS_BODY + 1) } }]) {
     let cancelled = 0;
     await withTransport(async () => {
-      await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed'), /DNS 响应无效|无法验证/);
+      await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed'), /DNS 响应无效|无法验证/);
       assert.ok(cancelled > 0);
     }, async input => {
       assert.equal(hostname(input).hostname, 'cloudflare-dns.com');
@@ -105,7 +107,7 @@ test('outbound DNS cancels a response rejected by its declared size or status', 
 test('resolver requests use Workers-supported manual redirects and never follow a resolver redirect', async () => {
   let calls = 0;
   await withTransport(async () => {
-    await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed'), /无法验证/);
+    await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed'), /无法验证/);
     assert.equal(calls, 2);
   }, async (input, options) => {
     assert.equal(hostname(input).hostname, 'cloudflare-dns.com');
@@ -118,7 +120,7 @@ test('resolver requests use Workers-supported manual redirects and never follow 
 test('the whole outbound budget cancels a DNS body which never ends', async () => {
   let upstream = 0, cancelled = 0;
   await withTransport(async () => {
-    await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed', { timeout: 25 }), /超时|DNS 响应无效/);
+    await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed', { timeout: 25 }), /超时|DNS 响应无效/);
     assert.equal(upstream, 0);
     assert.equal(cancelled, 2);
   }, async input => {
@@ -136,7 +138,7 @@ test('the whole outbound budget cancels a DNS body which never ends', async () =
 test('the whole outbound budget cancels an upstream body which never ends', async () => {
   let cancelled = false;
   await withTransport(async () => {
-    await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed', { timeout: 25 }), /请求超时/);
+    await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed', { timeout: 25 }), /请求超时/);
     assert.equal(cancelled, true);
   }, async input => {
     if (hostname(input).hostname === 'cloudflare-dns.com') return dns(input);
@@ -151,7 +153,7 @@ test('outbound fetch aborts a pending header request and closes a response deliv
   let signal: AbortSignal | undefined, finish!: (value: Response) => void, cancelled = false;
   const late = new Promise<Response>(resolve => { finish = resolve; });
   await withTransport(async () => {
-    await assert.rejects(fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed', { timeout: 25 }), /请求超时/);
+    await assert.rejects(fetchSubscription(environment, 'https://synthetic.example.invalid/feed', { timeout: 25 }), /请求超时/);
     assert.equal(signal?.aborted, true);
     finish(new Response(new ReadableStream({ cancel() { cancelled = true; } })));
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -176,7 +178,7 @@ test('oversized stream cancellation does not await an untrusted hanging cancel h
 test('a redirect does not wait forever for the previous response cancel hook', async () => {
   let upstreamCalls = 0, cancelled = false;
   await withTransport(async () => {
-    const result = await fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed');
+    const result = await fetchSubscription(environment, 'https://synthetic.example.invalid/feed');
     assert.equal(result.text, 'synthetic nodes');
     assert.equal(upstreamCalls, 2);
     assert.equal(cancelled, true);
@@ -190,7 +192,7 @@ test('a redirect does not wait forever for the previous response cancel hook', a
 
 test('a successful bounded fetch retains ordinary subscription contents and response headers', async () => {
   await withTransport(async () => {
-    const result = await fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, 'https://synthetic.example.invalid/feed');
+    const result = await fetchSubscription(environment, 'https://synthetic.example.invalid/feed');
     assert.equal(result.text, 'synthetic nodes');
     assert.equal(result.headers.get('subscription-userinfo'), 'upload=1;download=2;total=10');
   }, async input => hostname(input).hostname === 'cloudflare-dns.com' ? dns(input)

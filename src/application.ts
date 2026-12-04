@@ -1,13 +1,15 @@
 import type { Context, Env } from './types';
 import { apiRoutes, subscriptionResponse } from './api';
 import { authRoutes, authorize } from './auth';
+import { subscriptionAccessRoutes } from './subscription-access';
 import { AppSignal, fail, secureHeaders } from './util';
 import { errorResponse } from './error-response';
 import { INBOUND_BODY_TIMEOUT_MS, MAX_BODY, readLimited } from './fetch';
 import { BACKUP_MAX_BODY } from './backup-format';
 import { ensureIdentity } from './identity';
+import { isSmallJsonPost, readSmallJsonBody } from './request-body';
 
-const routes = { ...apiRoutes, ...authRoutes };
+const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes };
 const methods = new Map<string, string[]>();
 for (const route of Object.keys(routes)) {
   const [method, path] = route.split(' ');
@@ -33,15 +35,21 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (ctx.session) await ensureIdentity(env);
   if (ctx.session?.role === 'admin' && ['/api/restore', '/api/backup', '/api/backups/download'].includes(url.pathname)) env.CLOUD?.invalidate();
   if (request.method === 'POST') {
-    const limit = url.pathname === '/api/restore' ? BACKUP_MAX_BODY : MAX_BODY;
-    const label = `${limit / 1024 / 1024} MiB`;
-    if (Number(request.headers.get('Content-Length')) > limit) return fail(`请求超过 ${label} 限制`, 413);
-    try { ctx.data = JSON.parse(await readLimited(request.body, limit, INBOUND_BODY_TIMEOUT_MS) || '{}'); }
-    catch (error) {
-      if (error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') throw error;
-      return fail(`请求 JSON 无效或超过 ${label} 限制`, 400);
+    if (isSmallJsonPost(request)) {
+      const body = await readSmallJsonBody(request);
+      if (body instanceof Response) return body;
+      ctx.data = body.data;
+    } else {
+      const limit = url.pathname === '/api/restore' ? BACKUP_MAX_BODY : MAX_BODY;
+      const label = `${limit / 1024 / 1024} MiB`;
+      if (Number(request.headers.get('Content-Length')) > limit) return fail(`请求超过 ${label} 限制`, 413);
+      try { ctx.data = JSON.parse(await readLimited(request.body, limit, INBOUND_BODY_TIMEOUT_MS) || '{}'); }
+      catch (error) {
+        if (error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') throw error;
+        return fail(`请求 JSON 无效或超过 ${label} 限制`, 400);
+      }
+      if (!ctx.data || typeof ctx.data !== 'object' || Array.isArray(ctx.data)) return fail('请求内容必须为 JSON 对象');
     }
-    if (!ctx.data || typeof ctx.data !== 'object' || Array.isArray(ctx.data)) return fail('请求内容必须为 JSON 对象');
   }
   return route(ctx);
 }

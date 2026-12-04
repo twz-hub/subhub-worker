@@ -11,6 +11,6 @@ test('Worker fetch stays on the public internet instead of same-zone internal ro
   assert.ok(config.compatibility_flags?.includes('global_fetch_strictly_public'));
 });
 
-test('the checked-in deployment explicitly disables user-directed remote HTTP', () => {
+test('the checked-in deployment keeps unverified arbitrary outbound fetch disabled', () => {
   assert.equal(config.vars?.REMOTE_HTTP_ENABLED, 'false');
 });

@@ -1,6 +1,7 @@
 import { Env, NodeRecord, ParsedNode, Settings } from './types';
 import { id, int, jsonBatches, now, parseJSON, PublicError, str } from './util';
 import { detectCountry, fingerprint } from './parser';
+import { groupNodesBySource } from './source-groups';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
@@ -34,6 +35,15 @@ export function parseNode(row: Record<string, any>): NodeRecord {
 export async function allNodes(env: Env): Promise<NodeRecord[]> {
   const rows = (await env.DB.prepare('SELECT * FROM nodes ORDER BY pinned DESC, created, id').all()).results;
   return rows.map(parseNode);
+}
+
+export async function exportNodes(env: Env): Promise<NodeRecord[]> {
+  const [nodes, subscriptions] = await Promise.all([
+    allNodes(env),
+    env.DB.prepare('SELECT id,name,node_ids FROM subscriptions ORDER BY created,id')
+      .all<{ id: string; name: string; node_ids: string }>(),
+  ]);
+  return groupNodesBySource(nodes, subscriptions.results);
 }
 
 export async function listNodes(env: Env): Promise<NodeRecord[]> {

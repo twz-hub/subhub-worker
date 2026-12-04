@@ -69,7 +69,11 @@ async function fixture(t: TestContext) {
       body: JSON.stringify(body) }), env);
     return { status: response.status, data: await response.json() as Record<string, any> };
   };
-  return { database, post, networkCalls: () => networkCalls };
+  const get = async (path: string) => {
+    const response = await applicationFetch(new Request('http://127.0.0.1:8798' + path, { headers: { Cookie: cookie } }), env);
+    return { status: response.status, data: await response.json() as Record<string, any> };
+  };
+  return { database, post, get, networkCalls: () => networkCalls };
 }
 
 const invalidYaml = `proxies:
@@ -135,4 +139,50 @@ test('allowing empty previews does not grant the deployment remote HTTP capabili
   assert.equal(preview.data.remote_http_enabled, false);
   assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
   assert.equal(view.networkCalls(), 0);
+});
+
+test('manual import batches persist independently, keep deduplicated ownership, and survive backup restore', async t => {
+  const view = await fixture(t);
+  const uri = (name: string, region: string) => `trojan://synthetic-only@${name}.example.invalid:443#${region}-${name}`;
+  const first = await view.post('/api/nodes/import', { mode: 'text', value: uri('a', 'HK') + '\n' + uri('b', 'US') });
+  const second = await view.post('/api/nodes/import', { mode: 'text', value: uri('c', 'HK') + '\n' + uri('d', 'JP') });
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.notEqual(first.data.group, second.data.group);
+  const rows = () => view.database.db.prepare('SELECT id,name,source,node_group FROM nodes ORDER BY name').all();
+  const before = rows();
+  const firstSources = before.filter(node => /-[ab]$/.test(String(node.name))).map(node => node.source);
+  const secondSources = before.filter(node => /-[cd]$/.test(String(node.name))).map(node => node.source);
+  assert.equal(new Set(firstSources).size, 1);
+  assert.equal(new Set(secondSources).size, 1);
+  assert.notEqual(firstSources[0], secondSources[0]);
+  assert.match(String(firstSources[0]), /^batch:/);
+  const duplicate = await view.post('/api/nodes/import', { mode: 'text', value: uri('a', 'HK'), group: 'Do not move existing node' });
+  assert.equal(duplicate.data.added, 0);
+  assert.equal(duplicate.data.skipped, 1);
+  assert.deepEqual(rows(), before);
+
+  const preview = await view.get('/api/preview');
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.info.countries.length, 2);
+  assert.deepEqual(preview.data.info.countries.map((group: any) => group.count), [2, 2]);
+  const backup = await view.get('/api/backup');
+  assert.equal((await view.post('/api/restore', backup.data)).status, 200);
+  assert.deepEqual(rows(), before);
+  assert.deepEqual((await view.get('/api/preview')).data, preview.data);
+
+  const named = await view.post('/api/nodes/import', { mode: 'text', value: uri('named', 'US'), group: '  Provider C  ' });
+  assert.equal(named.data.group, 'Provider C');
+  assert.equal(rows().find(node => node.name === 'US-named')?.node_group, 'Provider C');
+  assert.equal(view.networkCalls(), 0);
+});
+
+test('invalid batch names do not create nodes or silently truncate the group', async t => {
+  const view = await fixture(t);
+  for (const group of [null, 7, {}, 'x'.repeat(41)]) {
+    assert.equal((await view.post('/api/nodes/import', {
+      mode: 'text', value: 'trojan://synthetic-only@never.example.invalid:443#never', group,
+    })).status, 400);
+  }
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
 });

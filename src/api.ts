@@ -1,16 +1,18 @@
 import type { Context, Env, Handler } from './types';
-import { acquireLease, allNodes, backupPayload, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, updateNode } from './store';
+import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { clashStatus, syncClash } from './clash';
-import { AppSignal, cleanIds, fail, id, now, ok, parseJSON, randomHex, str } from './util';
+import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, str } from './util';
 import { nodeView } from './node-view';
+import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
 import { batchDisable, batchGroup } from './node-batch';
+import { createImportSource, importSourceLabel } from './source-groups';
 export { nodeView } from './node-view';
 
 function textResponse(ctx: Context, text: string, contentType: string, filename: string) {
@@ -71,12 +73,9 @@ const routes: Record<string, Handler> = {
   'GET /api/summary': summary,
   'GET /api/runtime': async ctx => ok({ runtime: await runtime(ctx.env) }),
   'GET /api/nodes': async ctx => {
-    let nodes = await listNodes(ctx.env);
-    const total = nodes.length, q = (ctx.url.searchParams.get('q') || '').trim().toLowerCase();
-    const country = ctx.url.searchParams.get('country'), status = ctx.url.searchParams.get('status');
-    nodes = nodes.filter(n => (!q || [n.name, n.server + ':' + n.port, n.node_group, countryLabel(n.country)[1]].some(v => v.toLowerCase().includes(q))) &&
-      (!status || n.status === status) && (!country || (country.startsWith('group:') ? n.node_group === country.slice(6) : n.country === country)));
-    return ok({ nodes: nodes.map(n => nodeView(n)), total, runtime: await runtime(ctx.env) });
+    const inventory = await listNodes(ctx.env);
+    const nodes = queryNodes(inventory, ctx.url.searchParams);
+    return ok({ nodes: nodes.map(n => nodeView(n)), total: inventory.length, runtime: await runtime(ctx.env) });
   },
   'GET /api/nodes/full': async ctx => {
     const node = await findNode(ctx.env, ctx.url.searchParams.get('id') || '');
@@ -111,11 +110,14 @@ const routes: Record<string, Handler> = {
     return ok({ kind: parsed.kind, count: parsed.nodes.length, new_count: parsed.nodes.length - duplicates, dup_count: duplicates, items, errors: parsed.errors, traffic: parsed.traffic });
   },
   'POST /api/nodes/import': async ctx => {
+    if (ctx.data.group !== undefined && (typeof ctx.data.group !== 'string' || ctx.data.group.trim().length > 40)) {
+      return fail('分组名称需为不超过 40 个字符的文本');
+    }
     const parsed = await parsedImport(ctx);
     let sub = parsed.url ? await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE url=?').bind(parsed.url).first<any>() : null;
     if (sub) return fail('此订阅源已存在，请使用同步操作', 409);
     if (parsed.url && Number((await ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM subscriptions').first<any>())!.n) >= 100) return fail('订阅源上限为 100 条');
-    const subId = parsed.url ? id() : '', source = subId ? 'sub:' + subId : 'text';
+    const subId = parsed.url ? id() : '', source = subId ? 'sub:' + subId : createImportSource();
     const result = await prepareNodeInsert(ctx.env, parsed.nodes, source);
     if (ctx.data.group) for (const node of result.nodes) node.node_group = str(ctx.data.group).trim().slice(0, 40);
     const statements = result.statements();
@@ -126,7 +128,8 @@ const routes: Record<string, Handler> = {
       sub = { id: subId, name };
     }
     if (statements.length) await ctx.env.DB.batch(statements);
-    return ok({ added: result.added, skipped: result.skipped, kind: parsed.kind, errors: parsed.errors, node_ids: result.nodes.map(n => n.id), sub_id: sub?.id, sub_name: sub?.name });
+    return ok({ added: result.added, skipped: result.skipped, kind: parsed.kind, errors: parsed.errors, node_ids: result.nodes.map(n => n.id),
+      sub_id: sub?.id, sub_name: sub?.name, group: str(ctx.data.group).trim() || (sub ? '订阅 · ' + sub.name : importSourceLabel(source)) });
   },
   'POST /api/nodes/delete': async ctx => {
     const ids = cleanIds(ctx.data.ids); if (!ids.length) return fail('未选择节点');
@@ -213,15 +216,39 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/tokens/delete': async ctx => { await ctx.env.DB.prepare('DELETE FROM tokens WHERE id=?').bind(str(ctx.data.id)).run(); return ok(); },
   'GET /api/preview': async ctx => {
+    const target = ctx.url.searchParams.get('target');
     const load = async () => {
-    const st = await getSettings(ctx.env), nodes = await allNodes(ctx.env);
-    const clash = buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns);
-    const singbox = toSingboxConfig(nodes, st.exclude_dead_in_sub, clash);
+    const st = await getSettings(ctx.env), nodes = await exportNodes(ctx.env);
     const links = exportLinks(nodes, st.exclude_dead_in_sub);
-    return { info: { ...clash.info, singbox_skipped: singbox.info.skipped, links_skipped: links.skipped },
-      groups: clash.config['proxy-groups'].map((g: any) => ({ name: g.name, type: g.type, count: g.proxies.length })) };
+    const common = { links_skipped: links.skipped, excluded_count: nodes.filter(n => n.disabled ||
+      (st.exclude_dead_in_sub && n.status === 'dead') || !n.detail?.server || !n.detail.port).length };
+    const base64 = { target: 'base64', info: { ...common, singbox_skipped: null as number | null,
+      proxy_count: links.proxy_count, group_count: 0, countries: [] }, groups: [] };
+    let clash: ReturnType<typeof buildConfig>;
+    try {
+      clash = buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns);
+    } catch (error) {
+      if (!(error instanceof PublicError)) throw error;
+      // Structured validation must not block the independently convertible URI list.
+      return { clash: { error: error.message }, singbox: { error: error.message }, base64 };
+    }
+    const singbox = toSingboxConfig(nodes, st.exclude_dead_in_sub, clash);
+    const structuredCommon = { ...common, singbox_skipped: singbox.info.skipped };
+    base64.info.singbox_skipped = singbox.info.skipped;
+    return {
+      clash: { target: 'clash', info: { ...clash.info, ...structuredCommon },
+        groups: clash.config['proxy-groups'].map((g: any) => ({ name: g.name, type: g.type, count: g.proxies.length })) },
+      singbox: { target: 'singbox', info: { ...singbox.info, ...structuredCommon },
+        groups: singbox.config.outbounds.filter((g: any) => ['selector', 'urltest'].includes(g.type))
+          .map((g: any) => ({ name: g.tag, type: g.type, count: g.outbounds.length })) },
+      base64,
     };
-    return ok(ctx.env.CLOUD ? await ctx.env.CLOUD.memo('preview', 300_000, load) : await load());
+    };
+    // Cache all formats together so switching clients shares one inventory read.
+    const previews = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('preview', 300_000, load) : await load();
+    const preview = previews[target === 'singbox' || target === 'base64' ? target : 'clash'];
+    if ('error' in preview && typeof preview.error === 'string') throw new PublicError(preview.error);
+    return ok(preview);
   },
   'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash'),
   'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox'),
@@ -254,7 +281,7 @@ const routes: Record<string, Handler> = {
 export async function exportResponse(ctx: Context, target: string) {
   target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
   const load = async () => {
-  const st = await getSettings(ctx.env), nodes = await allNodes(ctx.env);
+  const st = await getSettings(ctx.env), nodes = await exportNodes(ctx.env);
   if (target === 'singbox') return JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2);
   if (target === 'base64' || target === 'links') return exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text;
   return configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
@@ -269,8 +296,24 @@ export async function exportResponse(ctx: Context, target: string) {
 
 export async function subscriptionResponse(ctx: Context) {
   const token = ctx.url.pathname.slice(5);
-  if (!/^sk-[\w-]{16,128}$/.test(token)) return fail('无效的订阅密钥', 403);
-  const row = await ctx.env.DB.prepare('UPDATE tokens SET hits=hits+1,last_hit=? WHERE token=? RETURNING id').bind(now(), token).first();
+  if (!/^uk-[a-f0-9]{48}$/.test(token) && !/^sk-[\w-]{16,128}$/.test(token)) return fail('无效的订阅密钥', 403);
+  const denied = await ctx.env.CLOUD?.subscriptionDownload?.('request:' + token, false);
+  if (denied) return denied;
+  let row: unknown;
+  if (/^uk-[a-f0-9]{48}$/.test(token)) {
+    // Authorization must be checked before serving any shared export cache.
+    const access = await ctx.env.DB.prepare(`SELECT s.user_id FROM user_subscriptions s JOIN users u ON u.id=s.user_id
+      WHERE s.token=? AND s.status='approved' AND u.role='user'`).bind(token).first<{ user_id: string }>();
+    row = access;
+    if (access && ctx.env.CLOUD?.subscriptionDownload) {
+      // Token admission already counted this request against the global limit.
+      const denied = await ctx.env.CLOUD.subscriptionDownload('user:' + access.user_id, false, false);
+      if (denied) return denied;
+    }
+  } else if (/^sk-[\w-]{16,128}$/.test(token)) {
+    row = await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first<{ id: string }>();
+    if (row) await ctx.env.CLOUD?.recordSubscriptionDownload?.((row as { id: string }).id);
+  }
   if (!row) return fail('无效的订阅密钥', 403);
   await ensureIdentity(ctx.env);
   return exportResponse(ctx, ctx.url.searchParams.get('target') || 'clash');

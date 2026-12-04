@@ -112,7 +112,10 @@ const productionDependencies: SchedulerDependencies = {
   async cleanup(env, nowMs) {
     const current = Math.floor(nowMs / 1000);
     await env.DB.batch([
-      env.DB.prepare('DELETE FROM login_attempts WHERE updated_at < ?').bind(current - 3600),
+      env.DB.prepare(`DELETE FROM login_attempts
+        WHERE (username LIKE 'register:%' AND locked_until <= ?)
+          OR (username NOT LIKE 'register:%' AND updated_at < ?)`)
+        .bind(current, current - 3600),
       env.DB.prepare("DELETE FROM health_jobs WHERE state!='running' AND updated_at < ?").bind(current - 86400),
     ]);
   },

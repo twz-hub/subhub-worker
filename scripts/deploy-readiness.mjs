@@ -139,7 +139,38 @@ function isNonEmpty(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function validateConfig(config, projectRoot) {
+export function inspectEgressBinding(config, environment = process.env) {
+  const enabled = config.vars?.REMOTE_HTTP_ENABLED;
+  if (enabled === undefined || enabled === 'false') return [];
+  if (enabled !== 'true') {
+    return ['REMOTE_HTTP_ENABLED 必须省略或使用字符串 "true" / "false"；省略时关闭远程 HTTP。'];
+  }
+  const transport = config.vars?.REMOTE_HTTP_TRANSPORT;
+  if (transport === 'public-fetch') {
+    return ['public-fetch 尚未通过云端 DNS 重绑定连接级验收，不能启用远程 HTTP。'];
+  }
+  if (transport !== undefined && transport !== 'gateway') {
+    return ['REMOTE_HTTP_TRANSPORT 必须省略或使用字符串 "gateway" / "public-fetch"。'];
+  }
+  const bindings = Array.isArray(config.vpc_networks) ? config.vpc_networks.filter(entry => entry?.binding === 'EGRESS') : [];
+  const binding = bindings.length === 1 ? bindings[0] : undefined;
+  const issues = [];
+  if (!binding || binding.network_id !== 'cf1:network' || binding.remote !== true ||
+      Object.keys(binding).some(key => !['binding', 'network_id', 'remote'].includes(key))) {
+    issues.push('远程 HTTP 开启时必须绑定 EGRESS 到 cf1:network，且 remote 必须是 true。');
+  }
+  const processAccount = environment.CLOUDFLARE_ACCOUNT_ID ?? environment.CF_ACCOUNT_ID;
+  if (typeof config.account_id !== 'string' || !/^[a-f0-9]{32}$/i.test(config.account_id) ||
+      (processAccount !== undefined && processAccount !== config.account_id)) {
+    issues.push('远程 HTTP 开启时必须显式配置目标 account_id，并与进程中的 CLOUDFLARE_ACCOUNT_ID 一致。');
+  }
+  if (['CLOUDFLARE_API_BASE_URL', 'CF_API_BASE_URL', 'CLOUDFLARE_BASE_URL'].some(key => environment[key] !== undefined)) {
+    issues.push('公网出口检查不支持自定义 Cloudflare API 地址，停止发布。');
+  }
+  return issues;
+}
+
+function validateConfig(config, projectRoot, environment) {
   const issues = [];
   const blockers = [];
 
@@ -195,10 +226,7 @@ function validateConfig(config, projectRoot) {
   if (Object.keys(config.vars ?? {}).some((key) => ALLOWED_SECRETS.has(key))) {
     issues.push('SESSION_SECRET 和 SETUP_TOKEN 必须通过 secrets 配置，不能放入 vars。');
   }
-  if (Object.hasOwn(config.vars ?? {}, 'REMOTE_HTTP_ENABLED') &&
-      !['true', 'false'].includes(config.vars.REMOTE_HTTP_ENABLED)) {
-    issues.push('REMOTE_HTTP_ENABLED 必须省略或使用字符串 "true" / "false"；省略时关闭远程 HTTP。');
-  }
+  issues.push(...inspectEgressBinding(config, environment));
 
   return { issues, blockers };
 }
@@ -214,7 +242,7 @@ export function inspectDeployment(projectRoot = process.cwd(), environment = pro
   } else {
     try {
       const config = parseJsonc(readFileSync(configPath, 'utf8'));
-      const result = validateConfig(config, projectRoot);
+      const result = validateConfig(config, projectRoot, environment);
       issues.push(...result.issues);
       blockers.push(...result.blockers);
     } catch {

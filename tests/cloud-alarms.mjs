@@ -86,7 +86,7 @@ async function request(path, { method = 'GET', cookie, body, expected = 200, tim
 function sessionCookie(response) {
   const values = typeof response.headers.getSetCookie === 'function'
     ? response.headers.getSetCookie() : [response.headers.get('Set-Cookie') || ''];
-  const value = values.find(item => item.startsWith('subhub_panel='));
+  const value = values.find(item => item.startsWith('__Host-subhub_panel=') || item.startsWith('subhub_panel='));
   requireCondition(Boolean(value), 'QA_SESSION_COOKIE_MISSING');
   return value.split(';')[0];
 }

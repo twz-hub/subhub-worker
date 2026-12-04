@@ -12,10 +12,6 @@
 <!-- SVG 图标 sprite（feather 风格线性图标） -->
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
   <defs>
-    <linearGradient id="lgb" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#4f7cff"/>
-      <stop offset="1" stop-color="#22d3ee"/>
-    </linearGradient>
     <symbol id="t-activity" viewBox="0 0 24 24">
   <path d="M3 12h4l3 8l4 -16l3 8h4" /></symbol>
     <symbol id="t-adjustments-horizontal" viewBox="0 0 24 24">
@@ -209,7 +205,7 @@
     <div class="brand">
       <div class="logo">
         <svg viewBox="0 0 48 48" aria-hidden="true">
-          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="url(#lgb)"/>
+          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="#285c50"/>
           <path d="M9 32.5c5.5 7 25 7 30-2" stroke="#fff" stroke-opacity=".45" stroke-width="2.4" fill="none" stroke-linecap="round"/>
           <circle cx="10.5" cy="16.5" r="2.6" fill="#fff" fill-opacity=".92"/>
           <circle cx="38.5" cy="35" r="2.3" fill="#fff" fill-opacity=".78"/>
@@ -225,11 +221,12 @@
       </div>
     </div>
     <nav class="nav" id="nav" aria-label="主导航">
-      <button class="nav-item active" data-page="dashboard" aria-label="总览" title="总览" aria-current="page"><svg class="ic" aria-hidden="true"><use href="#t-layout-dashboard"/></svg><span class="nav-label">总览</span></button>
-      <button class="nav-item" data-page="nodes" aria-label="节点管理" title="节点管理"><svg class="ic" aria-hidden="true"><use href="#t-stack-2"/></svg><span class="nav-label">节点管理</span><span class="nav-badge" id="navNodeCount" hidden></span></button>
+      <button class="nav-item active role-admin-only" data-page="dashboard" aria-label="总览" title="总览" aria-current="page"><svg class="ic" aria-hidden="true"><use href="#t-layout-dashboard"/></svg><span class="nav-label">总览</span></button>
+      <button class="nav-item role-admin-only" data-page="nodes" aria-label="节点管理" title="节点管理"><svg class="ic" aria-hidden="true"><use href="#t-stack-2"/></svg><span class="nav-label">节点管理</span><span class="nav-badge" id="navNodeCount" hidden></span></button>
       <button class="nav-item role-admin-only" data-page="import" aria-label="导入" title="导入"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg><span class="nav-label">导入</span></button>
       <button class="nav-item role-admin-only" data-page="sub" aria-label="订阅" title="订阅"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label">订阅</span></button>
       <button class="nav-item role-admin-only" data-page="settings" aria-label="设置" title="设置"><svg class="ic" aria-hidden="true"><use href="#t-adjustments-horizontal"/></svg><span class="nav-label">设置</span></button>
+      <button class="nav-item role-user-only" data-page="my-subscription" aria-label="我的订阅" title="我的订阅" hidden><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label">我的订阅</span></button>
     </nav>
     <div class="top-status" id="topStatus" title="定时测活状态" role="status" aria-live="polite">
       <span class="dot dot-idle" id="topStatusDot"></span>
@@ -245,6 +242,33 @@
 </header>
 
 <main class="container">
+
+  <section class="page" id="page-my-subscription" hidden>
+    <div class="hero">
+      <div><h1>我的订阅</h1><p class="hero-sub" id="mySubscriptionMessage" role="status">正在读取订阅状态...</p></div>
+      <div class="hero-actions"><span class="chip" id="mySubscriptionStatus">加载中</span><button class="icon-btn" id="btnRefreshMySubscription" title="刷新订阅状态" aria-label="刷新订阅状态"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button></div>
+    </div>
+    <p class="access-error" id="mySubscriptionError" role="alert" hidden></p>
+    <div class="subscription-access-body" id="mySubscriptionBody" hidden>
+      <dl class="access-meta" id="mySubscriptionDetails" hidden>
+        <div><dt>申请说明</dt><dd id="mySubscriptionRequestNote"></dd></div>
+        <div id="mySubscriptionReviewRow" hidden><dt>审核说明</dt><dd id="mySubscriptionReviewNote"></dd></div>
+        <div><dt>更新时间</dt><dd id="mySubscriptionUpdated"></dd></div>
+      </dl>
+      <form class="subscription-request-form" id="mySubscriptionForm" hidden>
+        <label class="form-label" for="mySubscriptionNote">申请说明（选填）</label>
+        <textarea class="input" id="mySubscriptionNote" rows="4" maxlength="500" placeholder="填写订阅用途或需要补充的信息"></textarea>
+        <div><button class="btn btn-primary" id="btnRequestSubscription" type="submit"><svg class="ic" aria-hidden="true"><use href="#t-plus"/></svg>申请订阅</button></div>
+      </form>
+      <div class="personal-subscription" id="mySubscriptionApproved" hidden>
+        <div class="form-row"><label class="form-label" for="mySubscriptionTarget">订阅格式</label><select class="input select" id="mySubscriptionTarget"><option value="clash">Clash / Mihomo</option><option value="singbox">sing-box</option><option value="base64">Base64 通用链接</option></select></div>
+        <label class="form-label" for="mySubscriptionUrl">专属订阅链接</label>
+        <input class="input" id="mySubscriptionUrl" type="text" readonly autocomplete="off" spellcheck="false">
+        <p class="hint" id="mySubscriptionFormatNote"></p>
+        <div class="form-row"><button class="btn btn-primary" id="btnCopyMySubscription"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制链接</button><a class="btn btn-ghost" id="btnDownloadMySubscription"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>下载订阅</a></div>
+      </div>
+    </div>
+  </section>
 
   <!-- ============ 总览 ============ -->
   <section class="page" id="page-dashboard">
@@ -282,7 +306,7 @@
         <div class="stat-num" id="stUnknown">–</div>
         <div class="stat-label">未检测</div>
       </button>
-      <button class="stat-card" type="button" data-node-status="" title="查看各地区节点">
+      <button class="stat-card" type="button" id="btnRegionBreakdown" aria-controls="distList" title="查看地区分布">
         <div class="stat-icon"><svg class="ic" aria-hidden="true"><use href="#t-world"/></svg></div>
         <div class="stat-num" id="stCountry">–</div>
         <div class="stat-label">国家 / 地区</div>
@@ -311,7 +335,7 @@
         </div>
         <div class="card-foot">
           <button class="btn btn-primary btn-sm" id="btnTestAll"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>立即测活</button>
-          <button class="btn btn-ghost btn-sm role-admin-only" data-goto="settings"><svg class="ic" aria-hidden="true"><use href="#t-clock"/></svg>调整定时</button>
+          <button class="btn btn-ghost btn-sm role-admin-only" data-goto="settings" data-schedule-shortcut><svg class="ic" aria-hidden="true"><use href="#t-clock"/></svg>调整定时</button>
         </div>
       </div>
 
@@ -326,7 +350,7 @@
 
     <div class="dashboard-panel">
       <div class="card-head">
-        <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-chart-bar"/></svg>各地区节点状态</div>
+        <h2 class="card-title jump-target" id="distTitle" tabindex="-1"><svg class="ic ic-t" aria-hidden="true"><use href="#t-chart-bar"/></svg>各地区节点状态</h2>
         <span class="chip chip-dim" id="distHint">存活 / 失效 / 未检测</span>
       </div>
       <div id="distList" class="dist-list"><div class="empty-mini">暂无数据，先去导入节点吧</div></div>
@@ -343,23 +367,24 @@
       </div>
     </div>
 
-    <div class="toolbar">
-      <input class="input search" id="nodeSearch" type="search" aria-label="搜索节点" placeholder="搜索节点名 / 服务器地址 / 地区…">
-      <div class="chip-row" id="statusChips">
-        <button class="chip chip-active" data-status="">全部</button>
-        <button class="chip" data-status="alive">存活</button>
-        <button class="chip" data-status="dead">失效</button>
-        <button class="chip" data-status="unknown">未检测</button>
+    <div class="node-filters" role="group" aria-label="筛选节点">
+      <label class="filter-field filter-search"><span>搜索节点</span><input class="input" id="nodeSearch" type="search" placeholder="名称、地址、地区或分组"></label>
+      <label class="filter-field"><span>地区或分组</span><select class="input" id="countryFilter"><option value="">不限地区或分组</option></select></label>
+      <label class="filter-field"><span>排序方式</span><select class="input" id="sortMode">
+        <option value="default">默认排序</option><option value="latency">延迟优先</option><option value="name">名称 A-Z</option>
+      </select></label>
+      <div class="node-filter-footer">
+        <div class="chip-row choice-strip" id="statusChips" role="group" aria-label="检测状态">
+          <button class="chip chip-active" data-status="" aria-pressed="true">全部</button>
+          <button class="chip" data-status="alive" aria-pressed="false">存活</button>
+          <button class="chip" data-status="dead" aria-pressed="false">失效</button>
+          <button class="chip" data-status="unknown" aria-pressed="false">未检测</button>
+        </div>
+        <button type="button" class="link-btn" id="nodeReset" hidden>清除筛选</button>
       </div>
-      <select class="input select" id="countryFilter"><option value="">全部地区</option></select>
-      <select class="input select" id="sortMode" title="排序方式">
-        <option value="default">默认排序</option>
-        <option value="latency">延迟优先</option>
-        <option value="name">名称 A-Z</option>
-      </select>
     </div>
 
-    <div class="toolbar toolbar-batch">
+    <div class="toolbar toolbar-batch" id="nodeBatch" data-selected="false">
       <label class="cb-label"><input type="checkbox" id="cbAll" aria-label="全选当前筛选结果"> 全选当前结果</label>
       <button class="btn btn-ghost btn-sm" id="btnTestSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活所选</button>
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnPinSelected" aria-label="置顶所选节点" disabled><svg class="ic" aria-hidden="true"><use href="#t-bookmark"/></svg>置顶所选</button>
@@ -368,7 +393,6 @@
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnDisableSelected" disabled>禁用所选</button>
       <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnDelSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>删除所选</button>
       <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
-      <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnClearAll"><svg class="ic" aria-hidden="true"><use href="#t-inbox"/></svg>清空全部节点</button>
       <span class="muted" id="selInfo"></span>
     </div>
 
@@ -388,16 +412,22 @@
         </div>
       </div>
     </div>
+    <details class="inventory-maintenance role-admin-only">
+      <summary>全部节点维护</summary>
+      <p>清空操作影响全部节点，不受当前筛选条件限制。</p>
+      <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnClearAll"><svg class="ic" aria-hidden="true"><use href="#t-inbox"/></svg>清空全部节点</button>
+    </details>
   </section>
 
   <!-- ============ 导入 ============ -->
   <section class="page" id="page-import" hidden>
     <div class="page-head"><h2>导入节点</h2></div>
-    <p class="outbound-policy-notice" id="importPolicyNotice" role="status">当前部署已暂停远程抓取。请在自己的设备下载订阅正文，再粘贴 Clash 配置、Base64 或节点链接。已保存的订阅源会保留，远程同步已暂停。</p>
+    <p class="outbound-policy-notice" id="importPolicyNotice" role="status">当前部署已暂停远程抓取。可选择本地文件或粘贴订阅正文。已保存的订阅源会保留，远程同步已暂停。</p>
     <div class="card">
       <div class="import-tabs" id="importModeTabs" role="tablist" aria-label="导入来源">
         <button class="import-tab" id="importTabUrl" type="button" role="tab" aria-selected="false" aria-controls="importPanelUrl" data-import-mode="url" data-remote-http disabled tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg>订阅链接</button>
         <button class="import-tab active" id="importTabPaste" type="button" role="tab" aria-selected="true" aria-controls="importPanelPaste" data-import-mode="paste" tabindex="0"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>粘贴配置</button>
+        <button class="import-tab" id="importTabFile" type="button" role="tab" aria-selected="false" aria-controls="importPanelFile" data-import-mode="file" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#t-folder"/></svg>本地文件</button>
       </div>
       <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl" hidden>
         <div class="import-panel-head">
@@ -411,25 +441,25 @@
       </div>
       <div class="import-panel" id="importPanelPaste" role="tabpanel" aria-labelledby="importTabPaste">
         <div class="import-panel-head">
-          <div class="card-title">节点链接 / Clash 配置 / Base64</div>
+          <label class="card-title" for="pasteBox">配置内容</label>
         </div>
-        <textarea class="textarea" id="pasteBox" rows="8" placeholder="支持以下任意格式，会自动识别：
-ss://xxxx@server:port#节点名
-vmess://eyJ2IjoiMiIsInBzIjoi…
-vless://uuid@server:443?security=reality…
-trojan://password@server:443#节点名
-hysteria2://password@server:443#节点名
-anytls://password@server:443/?sni=example.com#节点名
-ssr://base64
-tuic://uuid:password@server:443
-—— 或直接粘贴完整的 Clash YAML 配置 ——"></textarea>
+        <p class="import-input-hint" id="pasteHint">支持分享链接、Clash YAML 和 Base64。先预览识别结果，确认后才会添加节点。</p>
+        <textarea class="textarea" id="pasteBox" rows="6" aria-describedby="pasteHint" spellcheck="false" placeholder="在这里粘贴配置；多个分享链接请每行一个。"></textarea>
         <div class="import-paste-actions">
           <div class="card-foot">
             <button class="btn btn-primary" id="btnImportPaste"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>解析并预览</button>
             <button class="btn btn-ghost" id="btnClearPaste" title="清空粘贴内容" aria-label="清空粘贴内容"><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
-            <span class="muted" id="pasteResult"></span>
+            <span class="muted" id="pasteResult" role="status"></span>
           </div>
           <button class="link-btn" id="btnSample" type="button"><svg class="ic ic-xs" aria-hidden="true"><use href="#t-star"/></svg>载入示例节点</button>
+        </div>
+      </div>
+      <div class="import-panel" id="importPanelFile" role="tabpanel" aria-labelledby="importTabFile" hidden>
+        <div class="import-panel-head"><div class="card-title">Clash YAML / Base64 / 节点链接列表</div></div>
+        <div class="form-row">
+          <input type="file" id="importFile" accept=".yaml,.yml,.txt,.base64,.b64,text/plain,text/yaml,application/yaml" aria-label="本地配置文件" hidden>
+          <button class="btn btn-primary" id="btnImportFile" type="button" aria-describedby="importFileHint"><svg class="ic" aria-hidden="true"><use href="#t-upload"/></svg>选择文件</button>
+          <span class="muted" id="importFileHint">UTF-8 · 最大 8 MiB</span>
         </div>
       </div>
     </div>
@@ -445,13 +475,21 @@ tuic://uuid:password@server:443
   <!-- ============ 订阅 ============ -->
   <section class="page" id="page-sub" hidden>
     <div class="page-head"><h2>订阅生成</h2></div>
+    <div class="export-format-row">
+      <label for="exportTarget">客户端格式</label>
+      <select class="input select" id="exportTarget" aria-describedby="exportFormatNote">
+        <option value="clash">Clash / Mihomo（分组配置）</option>
+        <option value="singbox">sing-box（分组配置）</option>
+        <option value="base64">Base64（节点列表）</option>
+      </select>
+    </div>
+    <p class="hint export-format-note" id="exportFormatNote">Clash / Mihomo 完整配置，按订阅来源或导入批次分组，保留自定义分组和自动测速组。</p>
 
     <div class="grid-2">
       <div class="card">
         <div class="card-head">
           <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-package"/></svg>一键打包</div>
         </div>
-        <p class="hint">将当前节点库打包为 Clash 配置：<b>各国 Auto 自动测速分组</b> + <b>各国单独分组</b> + 总入口与兜底分组，可直接被 Clash / Clash Meta 导入。下方会显示其他格式无法无损转换的节点数。</p>
         <div class="kv-list">
           <div class="kv"><span class="kv-k">将包含节点</span><span class="kv-v" id="pkgNodes">–</span></div>
           <div class="kv"><span class="kv-k">生成分组</span><span class="kv-v" id="pkgGroups">–</span></div>
@@ -462,15 +500,13 @@ tuic://uuid:password@server:443
           <span>打包时排除「已失效」节点</span>
           <span class="switch"><input type="checkbox" id="optExcludeDead"><i></i></span>
         </label>
-        <label class="switch-row">
+        <label class="switch-row" id="clashDnsRow">
           <span>附带 DNS 配置（fake-ip，新设备开箱即用）</span>
           <span class="switch"><input type="checkbox" id="optClashDns"><i></i></span>
         </label>
         <div class="card-foot">
-          <a class="btn btn-primary" id="btnDownloadYaml" href="/api/export/yaml?download=1"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>下载 YAML 文件</a>
-          <a class="btn btn-ghost" href="/api/export/singbox?download=1"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>sing-box JSON</a>
+          <a class="btn btn-primary" id="btnDownloadYaml" href="/api/export/yaml?download=1"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>下载 Clash 配置</a>
           <button class="btn btn-ghost" id="btnCopyLinks"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制节点链接</button>
-          <a class="btn btn-ghost" href="/api/export/links?format=base64&download=1"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>Base64 订阅</a>
           <button class="btn btn-ghost" id="btnRefreshPreview"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg>刷新预览</button>
         </div>
       </div>
@@ -478,7 +514,7 @@ tuic://uuid:password@server:443
       <div class="card">
         <div class="card-head">
           <div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-stack-2"/></svg>分组结构预览</div>
-          <span class="chip chip-dim">生成的 YAML 将包含以下分组</span>
+          <span class="chip chip-dim" id="groupPreviewFormat">Clash / Mihomo</span>
         </div>
         <div id="groupPreview" class="group-preview"><div class="empty-mini">加载中…</div></div>
       </div>
@@ -491,19 +527,19 @@ tuic://uuid:password@server:443
       </div>
       <p class="hint">每个密钥对应一条订阅链接，可直接导入客户端。订阅链接包含节点凭据，请仅分享给信任的设备。</p>
       <div class="form-row">
-        <input class="input" id="tokenRemark" type="text" placeholder="密钥备注（可选，例如：我的手机）">
+        <input class="input" id="tokenRemark" type="text" aria-label="访问密钥备注（可选）" placeholder="密钥备注（可选，例如：我的手机）">
         <button class="btn btn-primary" id="btnCreateToken"><svg class="ic" aria-hidden="true"><use href="#t-plus"/></svg>生成新密钥</button>
       </div>
       <div id="tokenList" class="token-list"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="exportGroupDetails">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-book-2"/></svg>导入效果说明</div></div>
       <div class="doc-grid">
-        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-focus-2"/></svg>节点选择</b><span>总入口，可选择任意国家分组或自动选择</span></div>
+        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-focus-2"/></svg>节点选择</b><span>总入口，可选择订阅来源、导入批次或自定义分组</span></div>
         <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-refresh"/></svg>自动选择</b><span>全部节点按测速自动切换到最快节点</span></div>
-        <div class="doc-item"><b data-flag="HK">香港 · Auto</b><span>该国节点自动测速（每 5 分钟）</span></div>
-        <div class="doc-item"><b data-flag="HK">香港</b><span>该国节点手动选择分组</span></div>
+        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-refresh"/></svg>导入批次 · Auto</b><span>同一来源或批次的节点自动测速（每 5 分钟）</span></div>
+        <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-folder"/></svg>订阅来源</b><span>各订阅来源和导入批次分别保留手动选择分组</span></div>
         <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-inbox"/></svg>漏网之鱼</b><span>未匹配规则的流量兜底入口</span></div>
         <div class="doc-item"><b><svg class="ic ic-t" aria-hidden="true"><use href="#t-shield-lock"/></svg>局域网直连</b><span>内网 IP 段与 localhost 自动 DIRECT</span></div>
       </div>
@@ -513,9 +549,15 @@ tuic://uuid:password@server:443
   <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
+    <div class="choice-strip settings-filter" id="settingsFilter" role="group" aria-label="设置分类">
+      <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
+      <button class="chip" type="button" data-category="runtime" aria-pressed="false">运行与调度</button>
+      <button class="chip" type="button" data-category="data" aria-pressed="false">数据与备份</button>
+      <button class="chip" type="button" data-category="access" aria-pressed="false">用户与审批</button>
+    </div>
     <p class="outbound-policy-notice" id="settingsPolicyNotice" role="status">当前部署已暂停订阅抓取、订阅同步和 Clash 远程调用。原有源记录与设置会保留，备份、导出和 TCP 测活可继续使用。</p>
 
-    <div class="card runtime-status-card">
+    <div class="card runtime-status-card" data-settings-section="runtime">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-database"/></svg>D1 应用用量</div><span class="chip chip-dim" id="cloudBudgetLevel">等待用量数据</span></div>
       <div class="kv-list">
         <div class="kv"><span class="kv-k">行读取</span><span class="kv-v" id="d1UsageRead">暂不可用</span></div>
@@ -528,7 +570,7 @@ tuic://uuid:password@server:443
       <p class="hint">这是本应用可观察到的 D1 行读写与应用软预算比例，不代表 Cloudflare 账号实际总量；其他应用或控制台操作可能不在此处统计。观测计数每天北京时间 08:00 换日清零；因预算保护而暂停的后台任务会在 08:01 后恢复。</p>
     </div>
 
-    <div class="card runtime-status-card">
+    <div class="card runtime-status-card" data-settings-section="runtime">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-clock"/></svg>后台任务状态</div></div>
       <div class="kv-list">
         <div class="kv"><span class="kv-k">测活运行情况</span><span class="kv-v" id="cloudTaskStatus">暂不可用</span></div>
@@ -540,11 +582,11 @@ tuic://uuid:password@server:443
       <p class="hint">这里显示最近一次读取的云端状态。关闭页面不会停止任务；任务按部署策略和各自设置执行，暂停的远程调用会被跳过。</p>
     </div>
 
-    <div class="card">
-      <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-activity"/></svg>定时测活</div></div>
+    <div class="card" data-settings-section="runtime">
+      <div class="card-head"><h2 class="card-title jump-target" id="scheduleTitle" tabindex="-1"><svg class="ic ic-t" aria-hidden="true"><use href="#t-activity"/></svg>定时测活</h2></div>
       <div class="form-row">
-        <label class="form-label">检查间隔</label>
-        <select class="input select" id="setInterval">
+        <label class="form-label" for="setInterval">检查间隔</label>
+        <select class="input select" id="setInterval" disabled>
           <option value="0">关闭</option>
           <option value="1">每 1 分钟</option>
           <option value="5">每 5 分钟</option>
@@ -555,16 +597,16 @@ tuic://uuid:password@server:443
         </select>
       </div>
       <div class="form-row">
-        <label class="form-label">单节点超时</label>
-        <select class="input select" id="setTimeout">
+        <label class="form-label" for="setTimeout">单节点超时</label>
+        <select class="input select" id="setTimeout" disabled>
           <option value="2">2 秒</option>
           <option value="3">3 秒（推荐）</option>
           <option value="5">5 秒</option>
         </select>
       </div>
       <div class="form-row">
-        <label class="form-label">自动禁用</label>
-        <select class="input select" id="setAutoDisable">
+        <label class="form-label" for="setAutoDisable">自动禁用</label>
+        <select class="input select" id="setAutoDisable" disabled>
           <option value="0">关闭</option>
           <option value="3">连续失效 3 次</option>
           <option value="5">连续失效 5 次</option>
@@ -573,20 +615,24 @@ tuic://uuid:password@server:443
       </div>
         <p class="hint" id="cloudScheduleHint">备份和测活在 Cloudflare 云端执行。远程同步遵守部署策略；自动测活间隔会根据节点数量延长，以减少免费额度消耗。</p>
         <p class="hint">测活检查公网节点的 TCP 端口连通性，并记录连接延迟。Hysteria、Hysteria2、TUIC 使用 UDP，会跳过检测；本机、内网及受平台限制的端点也会跳过，跳过不会计为失效。开启自动禁用后，连续失效达到次数的节点会被移出订阅，可手动重新启用。</p>
-      <div class="card-foot"><button class="btn btn-primary" id="btnSaveSettings"><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>保存设置</button></div>
+      <div class="card-foot">
+        <button class="btn btn-primary" id="btnSaveSettings" disabled><svg class="ic" aria-hidden="true"><use href="#t-device-floppy"/></svg>保存设置</button>
+        <button class="btn btn-ghost" id="btnRetrySchedule" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg>重新读取</button>
+        <span class="muted" id="scheduleLoadStatus" role="status"></span>
+      </div>
     </div>
 
-    <div class="card">
+    <div class="card" data-settings-section="runtime">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-wifi"/></svg>Clash 真实延迟同步</div>
         <span class="chip chip-dim" id="clashStatusChip">–</span>
       </div>
       <p class="hint">填入可从公网访问的 Clash HTTPS 接口，并设置访问密钥。云端无法连接本机或内网接口。</p>
       <div class="form-row">
-        <input class="input" id="clashApiUrl" type="url" placeholder="https://clash.example.com" style="flex:1;min-width:200px" data-remote-http disabled>
-        <input class="input" id="clashApiSecret" type="password" placeholder="secret（没有可留空）" style="flex:1;min-width:160px" data-remote-http disabled>
+        <input class="input" id="clashApiUrl" aria-label="Clash 接口地址" type="url" placeholder="https://clash.example.com" style="flex:1;min-width:200px" data-remote-http disabled>
+        <input class="input" id="clashApiSecret" aria-label="Clash 访问密钥" type="password" placeholder="secret（没有可留空）" style="flex:1;min-width:160px" data-remote-http disabled>
       </div>
       <div class="form-row">
-        <label class="form-label">自动同步</label>
+        <label class="form-label" for="clashSyncMin">自动同步</label>
         <select class="input select" id="clashSyncMin" data-remote-http disabled>
           <option value="0">关闭（手动）</option>
           <option value="5">每 5 分钟</option>
@@ -602,7 +648,7 @@ tuic://uuid:password@server:443
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" data-settings-section="data">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-database"/></svg>数据</div></div>
       <div class="kv-list">
         <div class="kv"><span class="kv-k">节点</span><span class="kv-v" id="dbNodes">–</span></div>
@@ -617,14 +663,13 @@ tuic://uuid:password@server:443
           <input type="file" id="restoreFile" accept=".json" style="position:absolute;inset:0;opacity:0;cursor:pointer">
         </label>
         <button class="btn btn-ghost" id="btnManageBackups"><svg class="ic" aria-hidden="true"><use href="#t-folder"/></svg>管理自动备份</button>
-        <button class="btn btn-danger-ghost" id="btnWipe"><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>清空全部节点数据</button>
       </div>
       <label class="switch-row">
         <span>每日自动备份（保留最近 7 份）</span>
         <span class="switch"><input type="checkbox" id="optAutoBackup"><i></i></span>
       </label>
       <div class="form-row" style="margin-top:10px">
-        <label class="form-label">订阅自动同步</label>
+        <label class="form-label" for="setAutoSync">订阅自动同步</label>
         <select class="input select" id="setAutoSync" data-remote-http disabled>
           <option value="0">关闭</option>
           <option value="15">每 15 分钟</option>
@@ -634,24 +679,35 @@ tuic://uuid:password@server:443
         </select>
         <span class="muted">到期后排队增量同步，每分钟处理一个订阅源</span>
       </div>
+      <details class="inventory-maintenance settings-maintenance">
+        <summary>节点维护</summary>
+        <p>清空会移除全部节点，不受当前筛选限制。建议先导出备份。</p>
+        <button class="btn btn-danger-ghost" id="btnWipe"><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>清空全部节点数据</button>
+      </details>
     </div>
 
-    <div class="card">
+    <div class="card" data-settings-section="access">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-users"/></svg>用户管理</div><span class="chip" id="panelStatusChip">–</span></div>
       <div class="kv-list" id="userList"><div class="empty-mini">加载中…</div></div>
       <div class="form-row" style="margin-top:10px;flex-wrap:wrap;gap:8px;align-items:center">
-        <input class="input" id="newUsername" type="text" placeholder="用户名（≥2 位，字母/数字/下划线/中划线）" style="flex:1;min-width:180px" autocomplete="off">
-        <input class="input" id="newUserPwd" type="password" placeholder="密码（至少 12 位）" style="flex:1;min-width:140px" autocomplete="new-password">
-        <select class="input select" id="newUserRole" style="width:auto">
-          <option value="user">普通用户（只读）</option>
+        <input class="input" id="newUsername" aria-label="新用户名" type="text" placeholder="用户名（≥2 位，字母/数字/下划线/中划线）" style="flex:1;min-width:180px" autocomplete="off">
+        <input class="input" id="newUserPwd" aria-label="新用户密码" type="password" placeholder="密码（至少 12 位）" style="flex:1;min-width:140px" autocomplete="new-password">
+        <select class="input select" id="newUserRole" aria-label="新用户角色" style="width:auto">
+          <option value="user">普通用户</option>
           <option value="admin">管理员</option>
         </select>
         <button class="btn btn-primary" id="btnCreateUser"><svg class="ic" aria-hidden="true"><use href="#t-plus"/></svg>创建用户</button>
       </div>
-      <p class="hint">面板始终需要登录。管理员拥有全部权限；普通用户可以只读监控和手动测活。修改用户密码后，该用户已有登录会话将全部失效。云端面板必须保留至少一个管理员。</p>
+      <p class="hint">普通用户可自行注册，订阅权限须单独审核。修改用户密码后，该用户已有登录会话将全部失效。云端面板必须保留至少一个管理员。</p>
     </div>
 
-    <div class="card">
+    <section class="subscription-requests-section" data-settings-section="access" aria-labelledby="subscriptionRequestsTitle">
+      <div class="card-head"><h2 class="card-title" id="subscriptionRequestsTitle"><svg class="ic ic-t" aria-hidden="true"><use href="#t-users"/></svg>订阅申请</h2><div class="access-list-tools"><span class="chip" id="subscriptionRequestCount">加载中</span><button class="icon-btn" id="btnRefreshSubscriptionRequests" title="刷新订阅申请" aria-label="刷新订阅申请"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button></div></div>
+      <p class="access-error" id="subscriptionRequestsError" role="alert" hidden></p>
+      <div id="subscriptionRequestList" aria-live="polite"><div class="empty-mini">加载中...</div></div>
+    </section>
+
+    <div class="card" data-settings-section="all">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-info-circle"/></svg>关于</div></div>
       <p class="hint">WZ PROXY · 订阅管家 —— Cloudflare Worker 订阅管理工具。节点、订阅与密钥保存在 Cloudflare D1，请勿将订阅密钥泄露给不信任的人。</p>
     </div>
@@ -681,7 +737,7 @@ tuic://uuid:password@server:443
     <aside class="auth-brand">
       <div class="auth-brand-logo">
         <svg viewBox="0 0 48 48" aria-hidden="true">
-          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="url(#lgb)"/>
+          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="#285c50"/>
           <path d="M9 32.5c5.5 7 25 7 30-2" stroke="#fff" stroke-opacity=".45" stroke-width="2.4" fill="none" stroke-linecap="round"/>
           <circle cx="10.5" cy="16.5" r="2.6" fill="#fff" fill-opacity=".92"/>
           <circle cx="38.5" cy="35" r="2.3" fill="#fff" fill-opacity=".78"/>
@@ -704,13 +760,14 @@ tuic://uuid:password@server:443
     <div class="auth-form">
       <div class="auth-form-logo">
         <svg viewBox="0 0 48 48" aria-hidden="true">
-          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="url(#lgb)"/>
+          <rect x="1.5" y="1.5" width="45" height="45" rx="13" fill="#285c50"/>
           <path d="M36.5 9.5L21.5 21.5" stroke="#fff" stroke-width="2.7" fill="none" stroke-linecap="round"/>
           <path d="M36.5 9.5L28 32l-5.5-8.5-9.5-3.5z" stroke="#fff" stroke-width="2.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </div>
       <h2 class="auth-form-title">欢迎回来</h2>
       <p class="auth-form-sub">本面板已开启访问保护，请登录后继续</p>
+      <div class="auth-modes" id="authModes" role="group" aria-label="登录或注册"><button type="button" id="authModeLogin" aria-pressed="true">登录</button><button type="button" id="authModeRegister" aria-pressed="false">注册</button></div>
       <div id="authSetupRow" hidden>
         <label class="auth-label" for="authSetupToken">初始化令牌</label>
         <input class="input" id="authSetupToken" type="password" placeholder="初始化令牌" autocomplete="off">
@@ -726,9 +783,13 @@ tuic://uuid:password@server:443
         <input class="input" id="authPassword" type="password" placeholder="请输入访问密码" autocomplete="current-password">
         <button class="pw-toggle" id="authTogglePw" title="显示 / 隐藏密码" aria-label="显示或隐藏密码"><svg class="ic" aria-hidden="true"><use href="#t-eye"/></svg></button>
       </div>
+      <div id="authConfirmRow" hidden>
+        <label class="auth-label" for="authConfirmPassword">确认密码</label>
+        <input class="input" id="authConfirmPassword" type="password" placeholder="再次输入密码" autocomplete="new-password" maxlength="256">
+      </div>
       <button class="btn btn-primary auth-submit" id="authGo"><svg class="ic" aria-hidden="true"><use href="#t-lock-open"/></svg>解锁面板</button>
       <div class="auth-err" id="authErr" role="alert" hidden></div>
-      <div class="auth-foot">管理员拥有全部权限；普通用户为只读监控。管理员可在「设置 → 用户管理」中创建用户</div>
+      <div class="auth-foot">注册后可申请订阅，管理员审核通过后即可获取个人订阅链接。</div>
     </div>
   </div>
 </div>
@@ -739,7 +800,7 @@ tuic://uuid:password@server:443
     <div class="modal-title" id="detailTitle">节点详情</div>
     <pre class="detail-pre" id="detailPre"></pre>
     <div class="form-row role-admin-only" style="margin-bottom:14px">
-      <input class="input" id="detailGroup" type="text" placeholder="自定义分组（留空 = 按国家自动分组）" style="flex:1">
+      <input class="input" id="detailGroup" type="text" aria-label="自定义分组名称" maxlength="40" placeholder="自定义分组（留空按来源或批次分组）" style="flex:1">
       <button class="btn btn-primary btn-sm" id="detailSaveGroup">保存分组</button>
       <button class="btn btn-ghost btn-sm" id="detailTogglePin"><svg class="ic" aria-hidden="true"><use href="#t-bookmark"/></svg>置顶</button>
     </div>
@@ -759,7 +820,7 @@ tuic://uuid:password@server:443
       <div class="preview-errors" id="previewErrors" role="alert" hidden></div>
       <div class="preview-list" id="previewList"></div>
       <div class="form-row" style="margin:12px 0 14px">
-        <input class="input" id="previewGroup" type="text" placeholder="导入到自定义分组（可选，留空按国家自动分组）" style="flex:1">
+        <input class="input" id="previewGroup" type="text" aria-label="导入批次或分组名称" maxlength="40" placeholder="批次名称（可选，留空自动生成）" style="flex:1">
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" id="previewCancel">取消</button>
@@ -783,6 +844,7 @@ tuic://uuid:password@server:443
 <!-- SVG 国旗 / 动态图标 -->
 <script src="/icons.js"></script>
 <script src="/runtime-status.js"></script>
+<script src="/subscription-access.js"></script>
 <script src="/app.js"></script>
 <script src="/node-batch.js"></script>
 </body>

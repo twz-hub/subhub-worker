@@ -1,7 +1,8 @@
 import type { Context, Handler, Session } from './types';
 import { AppSignal, base64Decode, base64Encode, fail, id, json, now, ok, randomHex, safeEqual, sha256, str, textEncoder } from './util';
 
-const COOKIE = 'subhub_panel', TTL = 7 * 86400;
+const COOKIE = 'subhub_panel', HOST_COOKIE = '__Host-subhub_panel', TTL = 7 * 86400;
+const REGISTRATION_WINDOW_SECONDS = 86400;
 function secret(ctx: Context) {
   const value = ctx.env.SESSION_SECRET;
   if (!value || value.length < 32 || value.startsWith('replace-')) throw new AppSignal('CONFIG_SESSION_SECRET');
@@ -24,12 +25,17 @@ async function verifyPassword(password: string, hash: string) {
 }
 function passwordValid(value: unknown) { return typeof value === 'string' && value.length >= 12 && value.length <= 256; }
 function cookie(ctx: Context, value: string, age = TTL) {
-  return `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${ctx.url.protocol === 'https:' ? '; Secure' : ''}`;
+  const secure = ctx.url.protocol === 'https:';
+  return `${secure ? HOST_COOKIE : COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secure ? '; Secure' : ''}`;
 }
 async function hasUsers(ctx: Context) { return Boolean(await ctx.env.DB.prepare('SELECT 1 FROM users LIMIT 1').first()); }
 
 export async function getSession(ctx: Context): Promise<Session | null> {
-  const value = ctx.request.headers.get('Cookie')?.split(';').map(v => v.trim()).find(v => v.startsWith(COOKIE + '='))?.slice(COOKIE.length + 1);
+  const name = ctx.url.protocol === 'https:' ? HOST_COOKIE : COOKIE;
+  const values = ctx.request.headers.get('Cookie')?.split(';').map(v => v.trim())
+    .filter(v => v.startsWith(name + '=')) || [];
+  if (values.length !== 1) return null;
+  const value = values[0].slice(name.length + 1);
   if (!value || value.length > 2048) return null;
   try {
     const [payload, sig] = value.split('.');
@@ -48,15 +54,15 @@ async function loginResponse(ctx: Context, user: any) {
   const payload = base64Encode(JSON.stringify({ id: user.id, version: user.session_version, exp: Date.now() + TTL * 1000 })).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
   return json({ ok: true, username: user.username, role: user.role }, 200, { 'Set-Cookie': cookie(ctx, payload + '.' + await signature(payload, secret(ctx))) });
 }
-const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup']);
-const readPaths = new Set(['/api/summary', '/api/nodes', '/api/countries', '/api/runtime', '/api/preview', '/api/clash/status']);
+const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
+const readPaths = new Set(['/api/my/subscription']);
 export async function authorize(ctx: Context): Promise<Response | null> {
   if (publicPaths.has(ctx.url.pathname)) return null;
   ctx.session = await getSession(ctx) || undefined;
   if (!ctx.session) return fail('请先登录', 401, { auth: true, setup_required: !await hasUsers(ctx) });
   if (ctx.session.role === 'admin') return null;
   if (ctx.request.method === 'GET' && readPaths.has(ctx.url.pathname)) return null;
-  if (ctx.request.method === 'POST' && ['/api/nodes/test', '/api/health/advance', '/api/logout', '/api/users/password'].includes(ctx.url.pathname)) return null;
+  if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/logout', '/api/users/password'].includes(ctx.url.pathname)) return null;
   return fail('需要管理员权限', 403, { need_admin: true });
 }
 
@@ -72,6 +78,20 @@ async function reserveAttempt(ctx: Context, username: string): Promise<Attempt |
     RETURNING username,locked_until`)
     .bind(username, current + 300, current, current, current, current + 300, current, current).first<Attempt>();
 }
+async function reserveRegistration(ctx: Context, key: string): Promise<Attempt | null> {
+  const current = Math.floor(Date.now() / 1000);
+  return ctx.env.DB.prepare(`INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,1,?,?)
+    ON CONFLICT(username) DO UPDATE SET failures=1,locked_until=?,updated_at=?
+    WHERE locked_until <= ? RETURNING username,locked_until`)
+    .bind(key, current + REGISTRATION_WINDOW_SECONDS, current, current + REGISTRATION_WINDOW_SECONDS,
+      current, current).first<Attempt>();
+}
+async function releaseRegistration(ctx: Context, attempt: Attempt): Promise<void> {
+  try {
+    await ctx.env.DB.prepare('DELETE FROM login_attempts WHERE username=? AND locked_until=?')
+      .bind(attempt.username, attempt.locked_until).run();
+  } catch { console.error('registration_reservation_release_failed'); }
+}
 async function releaseAttempts(ctx: Context, ...attempts: Attempt[]): Promise<void> {
   // Refund only this successful request; never erase concurrent attempts or a newer window.
   await ctx.env.DB.batch(attempts.map(attempt => ctx.env.DB.prepare(`UPDATE login_attempts SET failures=failures-1
@@ -83,7 +103,7 @@ export const authRoutes: Record<string, Handler> = {
   'GET /api/me': async ctx => {
     const session = await getSession(ctx);
     if (!session) return fail('请先登录', 401, { auth: true, authenticated: false, protected: true, setup_required: !await hasUsers(ctx) });
-    return ok({ authenticated: true, username: session.username, role: session.role, protected: true });
+    return ok({ id: session.id, authenticated: true, username: session.username, role: session.role, protected: true });
   },
   'POST /api/setup': async ctx => {
     secret(ctx);
@@ -101,6 +121,39 @@ export const authRoutes: Record<string, Handler> = {
       .bind(user.id, username, await hashPassword(ctx.data.password), now(), user.session_version).run();
     if (!result.meta.changes) return fail('管理员已经初始化', 409);
     await releaseAttempts(ctx, reserved);
+    return loginResponse(ctx, user);
+  },
+  'POST /api/register': async ctx => {
+    secret(ctx);
+    if (!await hasUsers(ctx)) return fail('请先由管理员完成初始化', 409, { setup_required: true });
+    const ip = ctx.request.headers.get('CF-Connecting-IP') || 'local';
+    if (!await reserveAttempt(ctx, 'register-attempt:' + ip)) return fail('注册尝试过多，请 5 分钟后再试', 429);
+    const username = str(ctx.data.username).trim();
+    if (!/^[a-zA-Z0-9_-]{2,32}$/.test(username) || !passwordValid(ctx.data.password)) {
+      return fail('用户名需为 2–32 位字母、数字、下划线或连字符，密码需为 12–256 位');
+    }
+    if (await ctx.env.DB.prepare('SELECT 1 FROM users WHERE username=?').bind(username).first()) return fail('用户名已存在', 409);
+    if (Number((await ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<{ n: number }>())?.n) >= 500) {
+      return fail('账号数量已达上限，请联系管理员', 409);
+    }
+    const registration = await reserveRegistration(ctx, 'register:' + ip);
+    if (!registration) return fail('此 IP 注册过于频繁，请 24 小时后再试', 429);
+    const user = { id: id(), username, role: 'user', session_version: randomHex() };
+    let result: { meta: { changes: number } };
+    try {
+      const passwordHash = await hashPassword(ctx.data.password);
+      result = await ctx.env.DB.prepare(`INSERT OR IGNORE INTO users(id,username,password_sha,role,created,session_version)
+        SELECT ?,?,?,'user',?,? WHERE (SELECT COUNT(*) FROM users)<500`)
+        .bind(user.id, username, passwordHash, now(), user.session_version).run();
+    } catch (error) {
+      await releaseRegistration(ctx, registration);
+      throw error;
+    }
+    if (!result.meta.changes) {
+      await releaseRegistration(ctx, registration);
+      return fail('用户名已存在或账号数量已达上限', 409);
+    }
+    // Successful registrations also consume the IP allowance to bound public signup writes.
     return loginResponse(ctx, user);
   },
   'POST /api/login': async ctx => {
@@ -145,7 +198,9 @@ export const authRoutes: Record<string, Handler> = {
     if (!passwordValid(ctx.data.password)) return fail('密码需为 12–256 位');
     const user = await ctx.env.DB.prepare('SELECT * FROM users WHERE id=?').bind(str(ctx.data.id)).first<any>();
     if (!user) return fail('用户不存在', 404);
-    if (ctx.session!.role !== 'admin' && (ctx.session!.id !== user.id || !await verifyPassword(str(ctx.data.old_password), user.password_sha))) return fail('旧密码不正确', 403);
+    if (ctx.session!.role !== 'admin' && (ctx.session!.id !== user.id ||
+        typeof ctx.data.old_password !== 'string' || ctx.data.old_password.length > 256 ||
+        !await verifyPassword(ctx.data.old_password, user.password_sha))) return fail('旧密码不正确', 403);
     await ctx.env.DB.prepare('UPDATE users SET password_sha=?,session_version=? WHERE id=?')
       .bind(await hashPassword(ctx.data.password), randomHex(), user.id).run();
     return ok();

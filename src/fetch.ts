@@ -1,5 +1,5 @@
 import { AppSignal, isPrivateHost, PublicError } from './util';
-import { assertRemoteHttpEnabled, type RemoteHttpPolicy } from './outbound-policy';
+import { assertRemoteHttpEnabled, requireRemoteHttpEgress, type RemoteHttpEgress, type RemoteHttpPolicy } from './outbound-policy';
 
 export const MAX_BODY = 8 * 1024 * 1024;
 export const INBOUND_BODY_TIMEOUT_MS = 30_000;
@@ -40,8 +40,9 @@ function cancelBody(body: ReadableStream<Uint8Array> | null): void {
   if (body) void body.cancel().catch(() => {});
 }
 
-async function checkedFetch(url: URL, options: RequestInit, signal: AbortSignal): Promise<Response> {
-  const response = await fetch(url, { ...options, signal });
+async function checkedFetch(url: URL, options: RequestInit, signal: AbortSignal,
+  transport: RemoteHttpEgress): Promise<Response> {
+  const response = await transport.fetch(url, { ...options, signal });
   if (signal.aborted) {
     cancelBody(response.body);
     throw new PublicError('无法连接远程服务或请求超时');
@@ -128,7 +129,7 @@ async function assertPublicAddress(url: URL, signal: AbortSignal, remaining: () 
       let response: Response;
       // Workers only supports manual/follow redirect modes. A 3xx resolver
       // response is rejected below rather than followed to another endpoint.
-      try { response = await checkedFetch(query, { headers: { Accept: 'application/dns-json' }, redirect: 'manual' }, dnsSignal); }
+      try { response = await checkedFetch(query, { headers: { Accept: 'application/dns-json' }, redirect: 'manual' }, dnsSignal, globalThis); }
       catch { throw new PublicError('无法验证订阅服务器的公网地址'); }
       if (!response.ok) { cancelBody(response.body); throw new PublicError('无法验证订阅服务器的公网地址'); }
       if (Number(response.headers.get('Content-Length')) > MAX_DNS_BODY) {
@@ -162,8 +163,14 @@ async function assertPublicAddress(url: URL, signal: AbortSignal, remaining: () 
 
 export async function fetchSubscription(env: RemoteHttpPolicy, input: string, options: { headers?: HeadersInit; httpsOnly?: boolean; redirects?: boolean; timeout?: number } = {}) {
   assertRemoteHttpEnabled(env);
-  let url = publicURL(input, options.httpsOnly);
+  // The selected deployment transport owns the connection boundary. DNS
+  // prechecks do not pin the address used by a later hostname connection.
+  const egress = requireRemoteHttpEgress(env);
   let forwardedHeaders = new Headers(options.headers);
+  if (env.REMOTE_HTTP_TRANSPORT === 'public-fetch' && forwardedHeaders.has('Host')) {
+    throw new PublicError('公网出站模式不允许覆盖 Host 请求头');
+  }
+  let url = publicURL(input, options.httpsOnly);
   const requestedTimeout = options.timeout ?? REMOTE_TIMEOUT_MS;
   const timeout = Number.isFinite(requestedTimeout) && requestedTimeout > 0
     ? Math.min(MAX_REMOTE_TIMEOUT_MS, Math.max(1, Math.trunc(requestedTimeout))) : REMOTE_TIMEOUT_MS;
@@ -174,7 +181,7 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
     try {
       const headers = new Headers(forwardedHeaders);
       headers.set('User-Agent', 'clash-verge/v2.0.0 SubHub-Worker');
-      response = await checkedFetch(url, { headers, redirect: 'manual' }, signal);
+      response = await checkedFetch(url, { headers, redirect: 'manual' }, signal, egress);
     } catch { throw new PublicError('无法连接远程服务或请求超时'); }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       cancelBody(response.body);

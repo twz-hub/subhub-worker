@@ -148,4 +148,6 @@ export interface CloudRuntime {
   invalidate(key?: string): void;
   status(settings: Settings): Record<string, unknown>;
   reserveHealthQueue(count: number): Promise<void>;
+  subscriptionDownload?(id: string, recordStatistics?: boolean, countGlobal?: boolean): Promise<Response | null>;
+  recordSubscriptionDownload?(id: string): Promise<void>;
 }

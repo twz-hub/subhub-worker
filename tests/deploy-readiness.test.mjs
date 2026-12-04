@@ -109,6 +109,8 @@ test('deployment policy accepts only absent or exact string remote HTTP settings
   const root = mkdtempSync(join(tmpdir(), 'subhub-deploy-policy-'));
   const config = {
     name: 'subhub-policy-fixture', main: 'src/index.ts', compatibility_date: '2026-11-17',
+    account_id: '00000000000000000000000000000021',
+    vpc_networks: [{ binding: 'EGRESS', network_id: 'cf1:network', remote: true }],
     compatibility_flags: ['nodejs_compat', 'global_fetch_strictly_public'],
     assets: { binding: 'ASSETS', directory: 'static', run_worker_first: ['/api/*', '/sub/*', '/static/*'] },
     d1_databases: [{ binding: 'DB', database_name: 'synthetic', database_id: '00000000-0000-4000-8000-000000000021', migrations_dir: 'migrations' }],

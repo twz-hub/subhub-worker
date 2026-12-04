@@ -6,6 +6,7 @@ import { authRoutes, getSession } from '../src/auth';
 import { clashStatus, syncClash } from '../src/clash';
 import type { Context, Env } from '../src/types';
 import { isPrivateHost, sha256 } from '../src/util';
+import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 // Execute the real SQL against a new in-memory SQLite database for each test.
 class MemoryD1 {
@@ -69,7 +70,8 @@ const password = 'a-valid-test-password';
 const sessionSecret = 'test-session-secret-used-only-in-memory-123456789';
 const setupToken = 'test-setup-token-used-only-in-memory-123456789';
 function environment(db: MemoryD1): Env {
-  return { DB: db as unknown as D1Database, REMOTE_HTTP_ENABLED: 'true', SESSION_SECRET: sessionSecret, SETUP_TOKEN: setupToken } as Env;
+  return { DB: db as unknown as D1Database, REMOTE_HTTP_ENABLED: 'true', EGRESS: syntheticEgress,
+    SESSION_SECRET: sessionSecret, SETUP_TOKEN: setupToken } as Env;
 }
 function context(db: MemoryD1, path: string, data: Record<string, unknown>, ip = '198.51.100.10'): Context {
   const url = new URL(path, 'https://panel.example.invalid');
@@ -403,4 +405,25 @@ test('Clash status reports an unconfigured controller without fetching', async (
   const db = new MemoryD1();
   try { assert.deepEqual(await clashStatus(environment(db)), { configured: false, reachable: null }); }
   finally { db.close(); }
+});
+
+test('missing or rejecting egress prevents Clash updates and never uses the ordinary target fetch', async () => {
+  await withController('{"proxies":{}}', async (db, requests) => {
+    seedClashNode(db);
+    const before = {
+      nodes: db.sqlite.prepare('SELECT * FROM nodes').all(),
+      settings: db.sqlite.prepare('SELECT * FROM settings').all(),
+    };
+    for (const egress of [undefined, { async fetch() { throw new Error('synthetic-gateway-block'); } }]) {
+      const env = environment(db);
+      env.EGRESS = egress;
+      assert.deepEqual(await clashStatus(env), { configured: true, reachable: false });
+      await assert.rejects(syncClash(env), egress ? /无法连接远程服务或请求超时/ : /安全出站服务未配置/);
+      assert.deepEqual({
+        nodes: db.sqlite.prepare('SELECT * FROM nodes').all(),
+        settings: db.sqlite.prepare('SELECT * FROM settings').all(),
+      }, before);
+    }
+    assert.equal(requests.length, 0);
+  });
 });

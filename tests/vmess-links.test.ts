@@ -48,7 +48,7 @@ test('VMess link exports skip connection options that the standard encoder canno
   for (const patch of patches) {
     const detail = { ...base, tls: true, ...patch };
     assert.equal(toLink(detail, 'synthetic'), null);
-    assert.deepEqual(exportLinks([node(detail)]), { text: '', skipped: 1 });
+    assert.deepEqual(exportLinks([node(detail)]), { text: '', proxy_count: 0, skipped: 1 });
     assert.equal(buildConfig([node(detail)]).info.proxy_count, 1);
     for (const [key, value] of Object.entries(patch)) {
       assert.deepEqual(buildConfig([node(detail)]).config.proxies[0][key], value);

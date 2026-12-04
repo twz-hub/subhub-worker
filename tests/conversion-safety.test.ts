@@ -85,7 +85,7 @@ test('non-AnyTLS converters skip ECH rather than silently disabling it', () => {
     const detail = { ...connection(type), tls: true,
       'ech-opts': { enable: true, config: 'c3ludGhldGlj' } };
     assert.equal(toSingboxConfig([asNode(detail)]).info.skipped, 1);
-    assert.deepEqual(exportLinks([asNode(detail)]), { text: '', skipped: 1 });
+    assert.deepEqual(exportLinks([asNode(detail)]), { text: '', proxy_count: 0, skipped: 1 });
   }
 });
 

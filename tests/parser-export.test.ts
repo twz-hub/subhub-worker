@@ -129,7 +129,7 @@ test('xhttp share links are skipped instead of losing connection-specific option
   const detail = { ...endpoint, type: 'vless', uuid, network: 'xhttp',
     'xhttp-opts': { path: '/synthetic-path', host: 'tls.example.test', mode: 'packet-up', extra: { xPaddingBytes: '100-200' } } };
   assert.equal(toLink(detail, 'xhttp sample'), null);
-  assert.deepEqual(exportLinks([asNode(detail)]), { text: '', skipped: 1 });
+  assert.deepEqual(exportLinks([asNode(detail)]), { text: '', proxy_count: 0, skipped: 1 });
   assert.deepEqual(buildConfig([asNode(detail)]).config.proxies[0]['xhttp-opts'], detail['xhttp-opts']);
 });
 

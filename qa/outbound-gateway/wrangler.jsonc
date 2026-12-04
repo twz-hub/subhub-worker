@@ -1,0 +1,16 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "subhub-gateway-acceptance",
+  "account_id": "28ca313fcc2b1faad0d544949a8ca429",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-17",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "vars": {
+    "CLOUD_PROBES_ENABLED": "false",
+    "SYNTHETIC_PUBLIC_HOST": "",
+    "SYNTHETIC_REBIND_HOST": "egress-rebind-20261204.tangwz.cn"
+  },
+  "vpc_networks": [{ "binding": "EGRESS", "network_id": "cf1:network", "remote": true }],
+  "observability": { "enabled": false }
+}

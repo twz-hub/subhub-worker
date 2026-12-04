@@ -4,6 +4,7 @@ import { detectCountry, fingerprint, FINGERPRINT_VERSION, normalizeNode, regionO
 import { id, int, jsonBatches, now, parseJSON, PublicError, str, textEncoder } from './util';
 import { publicURL } from './fetch';
 import { serializeBackup } from './backup-format';
+import { isImportSource } from './source-groups';
 
 export function normalizeSettings(data: Record<string, any>) {
   const patch: Record<string, unknown> = {};
@@ -149,7 +150,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   const safeSources = new Set(['text', 'url', 'manual', 'sample', 'restore', 'demo', 'subscription']);
   for (const node of nodes) {
     const source = originalSources.get(node.id) || '';
-    if (safeSources.has(source)) { node.source = source; continue; }
+    if (safeSources.has(source) || isImportSource(source)) { node.source = source; continue; }
     const internalId = source.startsWith('sub:') ? subscriptionIdMap.get(source.slice(4)) : undefined;
     const legacyMatches = legacySources.get(source);
     // Old Go backups embedded credential-bearing URLs in source. Persist only internal IDs.

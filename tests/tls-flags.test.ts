@@ -50,7 +50,7 @@ test('legacy stored invalid TLS flags cannot become insecure exports', () => {
     assert.throws(() => buildConfig([node]), /TLS.*布尔/);
     assert.throws(() => toSingboxConfig([node]), /TLS.*布尔/);
     assert.equal(toLink(detail, 'synthetic'), null);
-    assert.deepEqual(exportLinks([node]), { text: '', skipped: 1 });
+    assert.deepEqual(exportLinks([node]), { text: '', proxy_count: 0, skipped: 1 });
     assert.equal(node.detail, detail);
   }
 });

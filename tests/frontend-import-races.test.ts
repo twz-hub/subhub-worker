@@ -22,7 +22,7 @@ function harness() {
     if (!elements.has(selector)) {
       const listeners = new Map<string, (event?: any) => Promise<unknown>>();
       elements.set(selector, { hidden: selector === '#previewMask', disabled: false, value: '', innerHTML: 'Confirm', textContent: '',
-        dataset: {}, listeners, onclick: null,
+        dataset: {}, listeners, onclick: null, isConnected: true, closest: () => null,
         focus() { if (!this.disabled) document.activeElement = this; }, getClientRects: () => [1],
         contains: (candidate: any) => ['#previewGroup', '#previewCancel', '#previewConfirm'].some(id => elements.get(id) === candidate),
         hasAttribute: () => false, addEventListener: (event: string, fn: (event?: any) => Promise<unknown>) => listeners.set(event, fn) });
@@ -37,13 +37,14 @@ function harness() {
   const requests: Array<{ path: string; complete: (data?: unknown) => void }> = [];
   let automaticPreview = true;
   const context = {
-    state, $: element, Response, AbortSignal, URL,
+    state, $: element, $$: (_selector: string, mask: any) => mask === element('#previewMask')
+      ? ['#previewGroup', '#previewCancel', '#previewConfirm'].map(element).filter(item => !item.disabled) : [], Response, AbortSignal, URL,
     document,
     window: { SubHubRuntimeStatus: { clear() {} } },
     setTimeout,
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     requireRemoteHttp: () => state.me.authenticated && state.me.role === 'admin',
-    applyRole() {}, applyRemoteHttpPolicy() {}, stopCheckPolling() {}, closeDetail() {},
+    applyRole() {}, applyRemoteHttpPolicy() {}, stopCheckPolling() {}, closeDetail() {}, closeDialogFocus() {}, resetScheduleForm() {},
     kindName: (kind: string) => kind, esc: (value: unknown) => String(value ?? ''),
     toast: (message: string) => messages.push(message),
     loadSubs: () => effects.push('subs'), loadCountries: () => effects.push('countries'),
@@ -56,9 +57,11 @@ function harness() {
   const source = `(() => {
     let authEpoch = 0, cancelImportPreview = null, cancelActiveModal = null, setupRequired = false;
     let nodeLoadRequest = 0, subLoadRequest = 0;
+    ${section('const dialogFocusStack = [];', '/* 带输入框的弹窗')}
     ${section('async function api(path, opts) {', '/* ---------------- 面板登录 ---------------- */')}
     ${section('function post(path, body) {', 'function toast(')}
     ${section('function btnBusy(', 'function remoteHttpAvailable()')}
+    ${section('function setNodeFilters(next)', 'function applyNodeFilters(')}
     ${section('function showAuthMask(', 'async function tryLogin()')}
     ${section('let importPreviewOpen = false;', '\nfunction kindName(')}
     ${section("$('#importUrlForm').addEventListener", "\n$('#tokenRemark')")}

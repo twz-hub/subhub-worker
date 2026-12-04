@@ -3,6 +3,7 @@ import test, { type TestContext } from 'node:test';
 import { fingerprint } from '../src/parser.ts';
 import { syncSubscription } from '../src/store.ts';
 import type { Env } from '../src/types.ts';
+import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
 
@@ -84,7 +85,7 @@ async function fixture(otherSubscriptions: Row[] = [], oldSource = 'sub:sub-a') 
     traffic: JSON.stringify({ total: 100 }), traffic_updated: '2026-11-17 01:00:00',
   };
   const db = new MemoryDB(nodes, [sub, ...otherSubscriptions]);
-  return { db, sub, env: { DB: db, REMOTE_HTTP_ENABLED: 'true' } as unknown as Env };
+  return { db, sub, env: { DB: db, REMOTE_HTTP_ENABLED: 'true', EGRESS: syntheticEgress } as unknown as Env };
 }
 
 function mockFeed(t: TestContext, text: string) {
@@ -177,4 +178,29 @@ test('comments and blank lines remain valid in URI subscriptions', async t => {
   assert.deepEqual(result, { added: 0, removed: 0, skipped: 2, errors: [], kind: 'links' });
   assert.deepEqual(JSON.parse(sub.node_ids), ['node-a', 'node-b']);
   assert.equal(db.writes.length, 1, 'only subscription metadata should be refreshed');
+});
+
+test('missing or rejecting egress preserves saved subscription data before any write planning', async t => {
+  let dnsCalls = 0, ordinaryTargetCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin !== 'https://cloudflare-dns.com') {
+      ordinaryTargetCalls++;
+      throw new Error('UNEXPECTED_GLOBAL_TARGET_FETCH');
+    }
+    dnsCalls++;
+    return Response.json({ Status: 0, Answer: url.searchParams.get('type') === 'A'
+      ? [{ type: 1, data: '93.184.216.34' }] : [] });
+  });
+  for (const egress of [undefined, { async fetch() { throw new Error('synthetic-gateway-block'); } }]) {
+    const { db, env, sub } = await fixture();
+    env.EGRESS = egress;
+    const before = db.snapshot();
+    await assert.rejects(syncSubscription(env, sub), egress ? /无法连接远程服务或请求超时/ : /安全出站服务未配置/);
+    assert.deepEqual(db.snapshot(), before);
+    assert.equal(db.writes.length, 0);
+    assert.equal(db.prepared.length, 0);
+  }
+  assert.equal(dnsCalls, 2);
+  assert.equal(ordinaryTargetCalls, 0);
 });

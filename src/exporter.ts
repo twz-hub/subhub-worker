@@ -1,7 +1,9 @@
 import { stringify } from 'yaml';
 import type { NodeRecord } from './types';
 import { assertValidTlsFlags, countryLabel, hasValidTlsFlags, regionOrder } from './parser';
-import { base64Encode, str } from './util';
+import { base64Encode, PublicError, str } from './util';
+
+export const MAX_EXPORT_GROUP_MEMBERSHIPS = 20_000;
 
 const MAIN = '🚀 节点选择', AUTO = '♻️ 自动选择', FALLBACK = '🐟 漏网之鱼';
 const PROBE = 'http://www.gstatic.com/generate_204';
@@ -20,6 +22,8 @@ function unique(base: string, used: Set<string>) {
 export function collect(nodes: NodeRecord[], excludeDead = false) {
   const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT']);
   const groups = new Map<string, string[]>();
+  const labels = new Map<string, string>();
+  let membershipCount = 0;
   const entries: Array<{ proxy: Record<string, any>; node: NodeRecord }> = [];
   for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
@@ -30,28 +34,42 @@ export function collect(nodes: NodeRecord[], excludeDead = false) {
     const name = unique(node.name || `${d.type}-${d.server}`, used);
     const proxy = { ...d, name, port: Number(d.port) };
     entries.push({ proxy, node });
-    const key = node.node_group ? 'G|' + node.node_group : node.country || 'OTHER';
-    const members = groups.get(key);
-    if (members) members.push(name);
-    else groups.set(key, [name]);
+    const fallbackKey = node.node_group ? 'G|' + node.node_group : node.country || 'OTHER';
+    const memberships = node.export_groups?.length ? node.export_groups : [{ key: fallbackKey, label: label(fallbackKey) }];
+    const seen = new Set<string>();
+    for (const group of memberships) {
+      if (seen.has(group.key)) continue;
+      seen.add(group.key);
+      if (++membershipCount > MAX_EXPORT_GROUP_MEMBERSHIPS) {
+        throw new PublicError('来源分组中的节点引用超过 20,000 个，请减少重叠来源或合并自定义分组后重试');
+      }
+      if (!labels.has(group.key)) labels.set(group.key, group.label);
+      const members = groups.get(group.key);
+      if (members) members.push(name);
+      else groups.set(group.key, [name]);
+    }
   }
-  const rank = (key: string) => key.startsWith('G|') ? -1 : regionOrder.includes(key) ? regionOrder.indexOf(key) : 99;
+  const rank = (key: string) => key.startsWith('G|') ? -4 : key.startsWith('S|') ? -3 : key.startsWith('B|') ? -2 :
+    key.startsWith('L|') ? -1 : regionOrder.includes(key) ? regionOrder.indexOf(key) : 99;
   const keys = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  return { entries, groups, keys, used };
+  return { entries, groups, keys, used, labels };
 }
 
 export function buildConfig(nodes: NodeRecord[], excludeDead = false, enableDNS = false) {
-  const { entries, groups: byGroup, keys, used } = collect(nodes, excludeDead);
+  const { entries, groups: byGroup, keys, used, labels } = collect(nodes, excludeDead);
   const proxies = entries.map(e => e.proxy), names = proxies.map(p => p.name);
   const groups: any[] = [], autoNames: string[] = [], selectNames: string[] = [];
+  const groupNames = new Map<string, string>();
   const auto = (name: string, members: string[]) => ({ name, type: 'url-test', url: PROBE, interval: 300, tolerance: 50, lazy: true, proxies: members });
   for (const key of keys) {
     const members = byGroup.get(key)!;
-    const selectName = unique(label(key), used);
-    const autoName = members.length >= 2 ? unique(label(key) + ' · Auto', used) : '';
+    const groupLabel = labels.get(key) || label(key);
+    const selectName = unique(groupLabel, used);
+    const autoName = members.length >= 2 ? unique(groupLabel + ' · Auto', used) : '';
     if (autoName) { groups.push(auto(autoName, members)); autoNames.push(autoName); }
     groups.push({ name: selectName, type: 'select', proxies: [...(autoName ? [autoName] : []), ...members, 'DIRECT'] });
     selectNames.push(selectName);
+    groupNames.set(key, selectName);
   }
   const allGroups = [{ name: MAIN, type: 'select', proxies: [...(names.length >= 2 ? [AUTO] : []), ...autoNames, ...selectNames, 'DIRECT'] },
     ...(names.length >= 2 ? [auto(AUTO, names)] : []), ...groups,
@@ -68,7 +86,7 @@ export function buildConfig(nodes: NodeRecord[], excludeDead = false, enableDNS 
     nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query'],
   };
   return { config, info: { proxy_count: proxies.length, group_count: allGroups.length,
-    countries: keys.map(key => ({ key, label: label(key), count: byGroup.get(key)!.length })) } };
+    countries: keys.map(key => ({ key, label: groupNames.get(key)!, count: byGroup.get(key)!.length })) } };
 }
 export const configYAML = (config: any) => stringify(config, { lineWidth: 0, aliasDuplicateObjects: false });
 
@@ -112,10 +130,29 @@ const record = (value: unknown): value is Record<string, any> => !!value && type
 const onlyKeys = (value: unknown, keys: string[]) => value == null || (record(value) && Object.keys(value).every(key => keys.includes(key)));
 const textList = (value: unknown) => typeof value === 'string' || (Array.isArray(value) && value.every(item => typeof item === 'string'));
 
+function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null } | undefined | null {
+  if (value == null || value === '') return undefined;
+  if (typeof value !== 'string' && (typeof value !== 'number' || !Number.isSafeInteger(value))) return null;
+  const match = /^(\d{1,20})(?:\s*([KMGT]?)([Bb])ps)?$/.exec(String(value));
+  if (!match) return null;
+  // Mihomo uses decimal units and implicit Mbps. Convert through bytes so a
+  // target's different unit-prefix conventions cannot change the bandwidth.
+  const scales: Record<string, bigint> = { '': 1n, K: 1000n, M: 1000000n, G: 1000000000n, T: 1000000000000n };
+  const amount = BigInt(match[1]) * scales[match[2] ?? 'M'];
+  if (amount > 18446744073709551615n) return null;
+  const bytes = (match[3] ?? 'b') === 'b' ? amount / 8n : amount;
+  if (bytes < 16384n) return null;
+  return { bytes, mbps: bytes % 125000n === 0n ? Number(bytes / 125000n) : null };
+}
+
 function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link'): boolean {
   if (d.type === 'anytls') return supportedAnyTlsFields(d);
   const fields = CONNECTION_FIELDS[d.type];
   if (!fields) return false;
+  if (d.type === 'hysteria' && [d.up, d.down].some(value => {
+    const bandwidth = hysteriaBandwidth(value);
+    return bandwidth === null || (format === 'link' && bandwidth !== undefined && bandwidth.mbps === null);
+  })) return false;
   const allowed = new Set(['name', 'type', 'server', 'port', 'udp', 'network', 'tls', ...fields]);
   const hasTransport = ['vmess', 'vless', 'trojan'].includes(d.type);
   const hasTls = !['ss', 'ssr'].includes(d.type);
@@ -181,7 +218,14 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
     case 'anytls':
       if (!supportedAnyTlsFields(d)) return null;
       ob = { ...ob, type: 'anytls', password: str(d.password) }; break;
-    case 'hysteria': ob = { ...ob, type: 'hysteria', auth_str: str(d['auth-str']), up_mbps: Number(d.up) || 100, down_mbps: Number(d.down) || 100, ...(d.obfs ? { obfs: d.obfs } : {}) }; break;
+    case 'hysteria': {
+      const up = hysteriaBandwidth(d.up), down = hysteriaBandwidth(d.down);
+      ob = { ...ob, type: 'hysteria', auth_str: str(d['auth-str']),
+        ...(up && up.mbps === null ? { up: `${up.bytes} Bps` } : { up_mbps: up?.mbps ?? 100 }),
+        ...(down && down.mbps === null ? { down: `${down.bytes} Bps` } : { down_mbps: down?.mbps ?? 100 }),
+        ...(d.obfs ? { obfs: d.obfs } : {}) };
+      break;
+    }
     case 'tuic': ob = { ...ob, type: 'tuic', uuid: d.uuid, password: str(d.password), ...(d['congestion-controller'] ? { congestion_control: d['congestion-controller'] } : {}), ...(d['udp-relay-mode'] ? { udp_relay_mode: d['udp-relay-mode'] } : {}) }; break;
     case 'http': case 'socks5': ob = { ...ob, type: d.type === 'http' ? 'http' : 'socks', ...(d.type === 'socks5' ? { version: '5' } : {}), ...(d.username ? { username: d.username, password: str(d.password) } : {}) }; break;
     default: return null;
@@ -241,21 +285,29 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
     if (ob) { outbounds.push(ob); supported.add(p.name); }
   }
   const groups = clash.config['proxy-groups'] as any[];
-  const valid = new Set([...supported, 'DIRECT']);
-  // Groups are acyclic; resolve references before emitting selectors.
-  for (let i = 0; i <= groups.length; i++) for (const g of groups) {
-    if (g.proxies.some((p: string) => valid.has(p))) valid.add(g.name);
+  const valid = new Set([...supported, 'DIRECT', MAIN, FALLBACK]);
+  const supportedCounts = new Map<string, number>();
+  // Generated subgroups list their leaf proxies directly. DIRECT alone must
+  // not retain a group whose nodes were all skipped during conversion.
+  for (const g of groups) {
+    const count = g.proxies.filter((p: string) => supported.has(p)).length;
+    supportedCounts.set(g.name, count);
+    if (count >= (g.type === 'url-test' ? 2 : 1)) valid.add(g.name);
   }
   for (const g of groups) {
+    if (!valid.has(g.name)) continue;
     const members = g.proxies.filter((p: string) => valid.has(p));
     if (!members.length) continue;
     outbounds.push({ type: g.type === 'url-test' ? 'urltest' : 'selector', tag: g.name, outbounds: members,
       ...(g.type === 'url-test' ? { url: PROBE, interval: '5m', tolerance: 50 } : {}) });
   }
   outbounds.push({ type: 'direct', tag: 'DIRECT' });
+  const countries = clash.info.countries.map(country => ({ ...country,
+    count: supportedCounts.get(country.label) || 0 })).filter(country => country.count > 0);
   return { config: { log: { level: 'info', timestamp: true }, inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 7890 }], outbounds,
     route: { rules: [{ ip_is_private: true, outbound: 'DIRECT' }], final: MAIN, auto_detect_interface: true } },
-    info: { proxy_count: supported.size, skipped: clash.config.proxies.length - supported.size, group_count: outbounds.filter(o => ['selector', 'urltest'].includes(o.type)).length } };
+    info: { proxy_count: supported.size, skipped: clash.config.proxies.length - supported.size,
+      group_count: outbounds.filter(o => ['selector', 'urltest'].includes(o.type)).length, countries } };
 }
 
 export function toLink(d: Record<string, any>, name: string): string | null {
@@ -318,7 +370,10 @@ export function toLink(d: Record<string, any>, name: string): string | null {
     put('encryption', 'none'); put('security', d['reality-opts'] ? 'reality' : d.tls ? 'tls' : 'none');
     put('pbk', d['reality-opts']?.['public-key']); put('sid', d['reality-opts']?.['short-id']); put('flow', d.flow);
   } else if (d.type === 'tuic') { auth = `${encodeURIComponent(d.uuid || '')}:${encodeURIComponent(d.password || '')}@`; put('congestion_control', d['congestion-controller']); put('udp_relay_mode', d['udp-relay-mode']); }
-  else if (d.type === 'hysteria') { put('auth', d['auth-str']); put('peer', d.sni); put('upmbps', d.up); put('downmbps', d.down); }
+  else if (d.type === 'hysteria') {
+    put('auth', d['auth-str']); put('peer', d.sni);
+    put('upmbps', hysteriaBandwidth(d.up)?.mbps); put('downmbps', hysteriaBandwidth(d.down)?.mbps);
+  }
   else auth = encodeURIComponent(d.password || '') + '@';
   put('obfs', d.obfs); put('obfs-password', d['obfs-password']);
   return `${d.type}://${auth}${addr}${q.size ? '?' + q : ''}${fragment}`;
@@ -328,5 +383,5 @@ export function exportLinks(nodes: NodeRecord[], excludeDead = false, base64 = f
   const active = nodes.filter(n => !n.disabled && (!excludeDead || n.status !== 'dead'));
   const links = active.map(n => toLink(n.detail, n.name)).filter((x): x is string => Boolean(x));
   const text = links.join('\n');
-  return { text: base64 ? base64Encode(text) : text, skipped: active.length - links.length };
+  return { text: base64 ? base64Encode(text) : text, proxy_count: links.length, skipped: active.length - links.length };
 }

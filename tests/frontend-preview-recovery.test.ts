@@ -47,7 +47,7 @@ test('preview failures clear old counts and groups, escape the error, and allow 
   const retry = view.refreshPreview();
   view.pending[1].resolve(response());
   await retry;
-  assert.equal(view.element('#pkgNodes').textContent, '4 个（1 个地区）');
+  assert.equal(view.element('#pkgNodes').textContent, '4 个（1 个节点组）');
   assert.match(view.element('#groupPreview').innerHTML, /current group/);
   assert.doesNotMatch(view.element('#groupPreview').innerHTML, /预览加载失败/);
 });
@@ -59,7 +59,7 @@ test('an older preview failure cannot erase a newer successful preview', async (
   await current;
   view.pending[0].reject(new Error('old failure'));
   await old;
-  assert.equal(view.element('#pkgNodes').textContent, '4 个（1 个地区）');
+  assert.equal(view.element('#pkgNodes').textContent, '4 个（1 个节点组）');
   assert.match(view.element('#groupPreview').innerHTML, /new group/);
   assert.doesNotMatch(view.element('#groupPreview').innerHTML, /old failure/);
 });

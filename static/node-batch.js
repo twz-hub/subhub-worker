@@ -25,7 +25,7 @@
       let path, payload, message;
       if (action === 'group') {
         const group = await promptModal('批量设置分组',
-          '将修改选中的 ' + ids.length + ' 个节点。留空可清除自定义分组，恢复按国家分组。', '分组名称（最多 40 个字符）', '');
+          '将修改选中的 ' + ids.length + ' 个节点。留空可清除自定义分组，恢复按订阅来源或导入批次分组。', '分组名称（最多 40 个字符）', '');
         if (group === null || !current()) return;
         if (group.trim().length > 40) { toast('分组名称不能超过 40 个字符', 'warn'); return; }
         path = '/api/nodes/batch-group';

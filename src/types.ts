@@ -1,4 +1,5 @@
 import type { CloudRuntime } from './cloud-runtime';
+import type { RemoteHttpEgress } from './outbound-policy';
 
 export interface Env {
   DB: D1Database;
@@ -7,6 +8,8 @@ export interface Env {
   SETUP_TOKEN?: string;
   APP_VERSION?: string;
   REMOTE_HTTP_ENABLED?: string;
+  REMOTE_HTTP_TRANSPORT?: string;
+  EGRESS?: RemoteHttpEgress;
   // Only the coordinator constructs this capability; never derived from HTTP.
   CLOUD?: CloudRuntime;
 }
@@ -46,6 +49,7 @@ export interface NodeRecord {
   disabled: number | boolean;
   pinned: number | boolean;
   node_group: string;
+  export_groups?: Array<{ key: string; label: string }>;
   clash_delay_ms: number | null;
   clash_delay_at: string | null;
   source: string;

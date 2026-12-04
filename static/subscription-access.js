@@ -1,0 +1,243 @@
+/* Personal subscription access and administrator review. */
+'use strict';
+
+window.SubHubSubscriptionAccess = (() => {
+  const statuses = {
+    none: ['未申请', '提交订阅申请后，等待管理员审核。'],
+    pending: ['待审核', '申请已提交，正在等待管理员审核。'],
+    approved: ['已开通', '订阅已开通。'],
+    rejected: ['未通过', '申请未通过，可补充说明后重新申请。'],
+    disabled: ['已停用', '订阅已停用，可重新提交申请。'],
+  };
+  let deps;
+  let subscription = null;
+  let requests = [];
+  let target = 'clash';
+  let mineRequest = 0;
+  let listRequest = 0;
+  let applying = false;
+  let reviewing = false;
+
+  function subscriptionUrl(token, format, origin, download = false) {
+    const query = new URLSearchParams();
+    if (format === 'singbox' || format === 'base64') query.set('target', format);
+    if (download) query.set('download', '1');
+    return origin + '/sub/' + encodeURIComponent(token) + (query.size ? '?' + query.toString() : '');
+  }
+
+  function current(session) {
+    const now = deps.getSession();
+    return now.authenticated && now.epoch === session.epoch && now.admin === session.admin;
+  }
+
+  function clearLink() {
+    deps.$('#mySubscriptionUrl').value = '';
+    deps.$('#btnDownloadMySubscription').removeAttribute('href');
+    deps.$('#btnCopyMySubscription').disabled = true;
+    deps.$('#mySubscriptionApproved').hidden = true;
+  }
+
+  function clear() {
+    mineRequest++;
+    listRequest++;
+    subscription = null;
+    requests = [];
+    applying = false;
+    reviewing = false;
+    target = 'clash';
+    if (!deps) return;
+    clearLink();
+    for (const id of ['mySubscriptionBody', 'mySubscriptionForm', 'mySubscriptionDetails',
+      'mySubscriptionError', 'subscriptionRequestsError']) deps.$('#' + id).hidden = true;
+    for (const id of ['mySubscriptionRequestNote', 'mySubscriptionReviewNote', 'mySubscriptionUpdated',
+      'mySubscriptionError', 'subscriptionRequestsError', 'subscriptionRequestList']) deps.$('#' + id).textContent = '';
+    deps.$('#mySubscriptionNote').value = '';
+    deps.$('#mySubscriptionTarget').value = target;
+    deps.$('#mySubscriptionStatus').textContent = '加载中';
+    deps.$('#mySubscriptionMessage').textContent = '正在读取订阅状态...';
+    deps.$('#subscriptionRequestCount').textContent = '';
+    for (const id of ['btnRequestSubscription', 'btnRefreshMySubscription', 'btnRefreshSubscriptionRequests']) deps.$('#' + id).disabled = false;
+  }
+
+  function renderLink() {
+    clearLink();
+    if (!subscription || subscription.status !== 'approved' || !subscription.token) return;
+    deps.$('#mySubscriptionApproved').hidden = false;
+    deps.$('#mySubscriptionUrl').value = subscriptionUrl(subscription.token, target, location.origin);
+    deps.$('#btnDownloadMySubscription').href = subscriptionUrl(subscription.token, target, location.origin, true);
+    deps.$('#btnCopyMySubscription').disabled = false;
+    deps.$('#mySubscriptionFormatNote').textContent = target === 'base64'
+      ? 'Base64 仅包含节点链接，不保留分组；需要分组请选择 Clash / Mihomo 或 sing-box。'
+      : '订阅按来源或导入批次分组，自定义分组优先。';
+  }
+
+  function renderMine() {
+    if (!subscription) return;
+    const status = subscription.status;
+    const description = statuses[status];
+    if (!description) throw new Error('订阅状态异常，请刷新后重试');
+    if (status === 'approved' && !subscription.token) throw new Error('订阅链接暂不可用，请刷新后重试');
+    deps.$('#mySubscriptionBody').hidden = false;
+    deps.$('#mySubscriptionError').hidden = true;
+    deps.$('#mySubscriptionStatus').textContent = description[0];
+    deps.$('#mySubscriptionStatus').dataset.status = status;
+    deps.$('#mySubscriptionMessage').textContent = description[1];
+    deps.$('#mySubscriptionDetails').hidden = status === 'none';
+    deps.$('#mySubscriptionRequestNote').textContent = subscription.request_note || '未填写';
+    deps.$('#mySubscriptionReviewRow').hidden = !subscription.review_note;
+    deps.$('#mySubscriptionReviewNote').textContent = subscription.review_note || '';
+    deps.$('#mySubscriptionUpdated').textContent = subscription.updated || subscription.created || '-';
+    deps.$('#mySubscriptionForm').hidden = !['none', 'rejected', 'disabled'].includes(status);
+    deps.$('#btnRequestSubscription').innerHTML = deps.iconHTML('plus') + (status === 'none' ? '申请订阅' : '重新申请');
+    renderLink();
+  }
+
+  async function loadMine() {
+    const session = deps.getSession();
+    if (!session.authenticated || session.admin || applying) return;
+    const request = ++mineRequest;
+    deps.$('#btnRefreshMySubscription').disabled = true;
+    try {
+      const result = await deps.api('/api/my/subscription');
+      if (!current(session) || request !== mineRequest) return;
+      subscription = result.subscription;
+      if (!subscription) throw new Error('订阅状态暂不可用');
+      renderMine();
+    } catch (error) {
+      if (!current(session) || request !== mineRequest) return;
+      subscription = null;
+      clearLink();
+      deps.$('#mySubscriptionBody').hidden = true;
+      deps.$('#mySubscriptionStatus').textContent = '加载失败';
+      deps.$('#mySubscriptionMessage').textContent = '暂时无法读取订阅状态。';
+      deps.$('#mySubscriptionError').textContent = error.message;
+      deps.$('#mySubscriptionError').hidden = false;
+    } finally {
+      if (current(session) && request === mineRequest) deps.$('#btnRefreshMySubscription').disabled = false;
+    }
+  }
+
+  async function apply(event) {
+    event.preventDefault();
+    const session = deps.getSession();
+    if (!session.authenticated || session.admin || applying || !subscription ||
+      !['none', 'rejected', 'disabled'].includes(subscription.status)) return;
+    const note = deps.$('#mySubscriptionNote').value.trim();
+    if (note.length > 500) { deps.toast('申请说明不能超过 500 字', 'warn'); return; }
+    applying = true;
+    const request = ++mineRequest;
+    deps.$('#btnRequestSubscription').disabled = true;
+    deps.$('#btnRefreshMySubscription').disabled = true;
+    try {
+      const result = await deps.post('/api/my/subscription/request', { note });
+      if (!current(session) || request !== mineRequest) return;
+      subscription = result.subscription;
+      if (!subscription) throw new Error('申请状态暂不可用，请刷新确认');
+      renderMine();
+      deps.$('#mySubscriptionNote').value = '';
+      deps.toast('订阅申请已提交');
+    } catch (error) {
+      if (!current(session) || request !== mineRequest) return;
+      deps.toast(error.message, 'err');
+    } finally {
+      if (current(session) && request === mineRequest) {
+        applying = false;
+        deps.$('#btnRequestSubscription').disabled = false;
+        deps.$('#btnRefreshMySubscription').disabled = false;
+      }
+    }
+  }
+
+  function renderRequests() {
+    const pending = requests.filter(item => item.status === 'pending').length;
+    deps.$('#subscriptionRequestCount').textContent = pending + ' 条待审核 / ' + requests.length + ' 条申请';
+    deps.$('#subscriptionRequestList').innerHTML = requests.length ? requests.map(item => {
+      const status = statuses[item.status]?.[0] || item.status;
+      const actions = item.status === 'pending' ? [['approve', 'check', '开通'], ['reject', 'x', '拒绝']] :
+        (item.status === 'approved' ? [['disable', 'x', '停用']] : []);
+      return '<article class="subscription-request-row"><div class="request-heading"><strong>' + deps.esc(item.username) +
+        '</strong><span class="chip" data-status="' + deps.esc(item.status) + '">' + deps.esc(status) + '</span></div>' +
+        '<dl class="access-meta"><div><dt>申请说明</dt><dd>' + deps.esc(item.request_note || '未填写') + '</dd></div>' +
+        (item.review_note ? '<div><dt>审核说明</dt><dd>' + deps.esc(item.review_note) + '</dd></div>' : '') +
+        '<div><dt>更新时间</dt><dd>' + deps.esc(item.updated || item.created || '-') + '</dd></div></dl>' +
+        '<div class="request-actions">' + actions.map(([action, icon, label]) => '<button class="btn btn-sm ' +
+          (action === 'approve' ? 'btn-primary' : 'btn-ghost') + '" data-review-user="' + deps.esc(item.user_id) +
+          '" data-review-action="' + action + '"' + (reviewing ? ' disabled' : '') + '>' + deps.iconHTML(icon) + label + '</button>').join('') + '</div></article>';
+    }).join('') : '<div class="empty-mini">暂无订阅申请</div>';
+  }
+
+  async function loadRequests() {
+    const session = deps.getSession();
+    if (!session.authenticated || !session.admin || reviewing) return;
+    const request = ++listRequest;
+    deps.$('#btnRefreshSubscriptionRequests').disabled = true;
+    try {
+      const result = await deps.api('/api/subscription-requests');
+      if (!current(session) || request !== listRequest) return;
+      requests = Array.isArray(result.requests) ? result.requests : [];
+      deps.$('#subscriptionRequestsError').hidden = true;
+      renderRequests();
+    } catch (error) {
+      if (!current(session) || request !== listRequest) return;
+      requests = [];
+      renderRequests();
+      deps.$('#subscriptionRequestsError').textContent = error.message;
+      deps.$('#subscriptionRequestsError').hidden = false;
+    } finally {
+      if (current(session) && request === listRequest) deps.$('#btnRefreshSubscriptionRequests').disabled = false;
+    }
+  }
+
+  async function review(event) {
+    const button = event.target.closest('[data-review-user]');
+    const session = deps.getSession();
+    if (!button || reviewing || !session.authenticated || !session.admin) return;
+    const userId = button.dataset.reviewUser;
+    const action = button.dataset.reviewAction;
+    const item = requests.find(entry => entry.user_id === userId);
+    if (!item || !(item.status === 'pending' && ['approve', 'reject'].includes(action) ||
+      item.status === 'approved' && action === 'disable')) return;
+    const labels = { approve: '开通订阅', reject: '拒绝申请', disable: '停用订阅' };
+    const note = await deps.promptModal(labels[action], '用户：' + item.username, '审核说明（选填，最多 500 字）', '');
+    if (note === null || !current(session) || reviewing) return;
+    if (note.length > 500) { deps.toast('审核说明不能超过 500 字', 'warn'); return; }
+    reviewing = true;
+    const request = ++listRequest;
+    renderRequests();
+    deps.$('#btnRefreshSubscriptionRequests').disabled = true;
+    try {
+      await deps.post('/api/subscription-requests/review', { user_id: userId, action, note: note.trim() });
+      if (!current(session) || request !== listRequest) return;
+      deps.toast(labels[action] + '成功');
+    } catch (error) {
+      if (!current(session) || request !== listRequest) return;
+      deps.toast(error.message, 'err');
+    } finally {
+      if (current(session) && request === listRequest) {
+        reviewing = false;
+        await loadRequests();
+      }
+    }
+  }
+
+  function bind(helpers) {
+    deps = helpers;
+    deps.$('#mySubscriptionForm').addEventListener('submit', apply);
+    deps.$('#btnRefreshMySubscription').addEventListener('click', loadMine);
+    deps.$('#btnRefreshSubscriptionRequests').addEventListener('click', loadRequests);
+    deps.$('#subscriptionRequestList').addEventListener('click', review);
+    deps.$('#mySubscriptionTarget').addEventListener('change', event => {
+      target = ['clash', 'singbox', 'base64'].includes(event.target.value) ? event.target.value : 'clash';
+      deps.$('#mySubscriptionTarget').value = target;
+      renderLink();
+    });
+    deps.$('#btnCopyMySubscription').addEventListener('click', async () => {
+      const session = deps.getSession();
+      if (!session.authenticated || session.admin || !subscription || subscription.status !== 'approved' || !subscription.token) return;
+      await deps.copyText(subscriptionUrl(subscription.token, target, location.origin), deps.$('#btnCopyMySubscription'));
+    });
+    clear();
+  }
+
+  return { bind, clear, loadMine, loadRequests, subscriptionUrl };
+})();

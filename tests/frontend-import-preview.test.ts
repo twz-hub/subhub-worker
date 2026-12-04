@@ -28,6 +28,8 @@ function harness(data: Record<string, unknown>) {
     esc: (value: unknown) => String(value ?? '').replace(/[&<>"']/g,
       char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!)),
     document: { activeElement: previousFocus, addEventListener() {}, removeEventListener() {} },
+    openDialogFocus: (_mask: unknown, initial: any) => initial.focus(),
+    closeDialogFocus: (mask: any) => { mask.hidden = true; },
     setTimeout() {},
   }) as (payload: unknown) => Promise<unknown>;
   return { elements, previewImport };

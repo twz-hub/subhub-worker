@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { Context, Env } from '../src/types.ts';
 import { ApplicationCache, invalidateHealthViews } from '../src/cloud-runtime.ts';
+import { parse as parseYAML } from 'yaml';
 
 // This test exercises a read-only route. Any accidental socket use must fail.
 register('data:text/javascript,' + encodeURIComponent(`
@@ -33,6 +34,11 @@ class MemoryD1 {
 
   setHealth(id: string, status: string, disabled = 0) {
     this.db.prepare('UPDATE nodes SET status=?,disabled=? WHERE id=?').run(status, disabled, id);
+  }
+
+  addSubscription(id: string, name: string, nodeIds: string[]) {
+    this.db.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+      .run(id, name, `https://${id}.example.invalid/sub?token=synthetic-only`, JSON.stringify(nodeIds), '2026-11-29');
   }
 
   excludeDead() { this.db.prepare("INSERT INTO settings(key,value) VALUES('exclude_dead_in_sub','true')").run(); }
@@ -65,6 +71,137 @@ test('package preview reports format-specific losses for the same enabled invent
   assert.equal(data.info.proxy_count, 2);
   assert.equal(data.info.singbox_skipped, 1);
   assert.equal(data.info.links_skipped, 2);
+});
+
+test('client previews match downloaded groups and share one cached inventory snapshot', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.excludeDead();
+  for (const [id, patch] of [
+    ['custom-a', { country: 'US', node_group: 'Work' }],
+    ['custom-b', { country: 'JP', node_group: 'Work' }],
+    ['hong-kong-a', { country: 'HK' }],
+    ['hong-kong-b', { country: 'US' }],
+    ['disabled', { country: 'DE', disabled: 1 }],
+    ['dead', { country: 'FR', status: 'dead' }],
+  ] as const) {
+    db.addNode(id, { type: 'ss', server: `${id}.example.invalid`, port: 443,
+      cipher: 'aes-128-gcm', password: 'synthetic-password' }, patch);
+  }
+  db.addNode('unsupported', { type: 'vless', server: 'unsupported.example.invalid', port: 443,
+    uuid: '11111111-1111-4111-8111-111111111111', network: 'xhttp' }, { node_group: 'Clash only' });
+  db.addSubscription('source-a', 'Provider A', ['hong-kong-a', 'hong-kong-b', 'unsupported']);
+  const cache = new ApplicationCache();
+  let previewLoads = 0;
+  const env = { DB: db, CLOUD: { memo: (key: string, ttl: number, load: () => Promise<unknown>) =>
+    cache.memo(key, ttl, async () => { if (key === 'preview') previewLoads++; return load(); }) } } as unknown as Env;
+  const context = (path: string) => ({ env, url: new URL(path, 'https://groups.example.invalid'),
+    request: new Request(new URL(path, 'https://groups.example.invalid')), data: {} } as Context);
+  const preview = async (target: string) => await (await apiRoutes['GET /api/preview'](
+    context('/api/preview?target=' + target))).json() as any;
+  const clash = await preview('clash');
+  const singbox = await preview('singbox');
+  const base64 = await preview('base64');
+  assert.equal(previewLoads, 1);
+  assert.equal(clash.info.proxy_count, 5);
+  assert.equal(singbox.info.proxy_count, 4);
+  assert.equal(base64.info.proxy_count, 4);
+  assert.equal(base64.info.group_count, 0);
+  assert.deepEqual(base64.groups, []);
+  assert.deepEqual(base64.info.countries, []);
+  for (const view of [clash, singbox, base64]) {
+    assert.equal(view.info.excluded_count, 2);
+    assert.equal(view.info.singbox_skipped, 1);
+    assert.equal(view.info.links_skipped, 1);
+  }
+  assert.deepEqual(singbox.info.countries.map((group: any) => [group.key, group.count]), [['G|Work', 2], ['S|source-a', 2]]);
+  assert.ok(clash.groups.some((group: any) => group.name.includes('Clash only')));
+  assert.ok(singbox.groups.every((group: any) => !group.name.includes('Clash only')));
+
+  const yaml = parseYAML(await (await apiRoutes['GET /api/export/yaml'](context('/api/export/yaml'))).text());
+  const json = await (await apiRoutes['GET /api/export/singbox'](context('/api/export/singbox'))).json() as any;
+  const encoded = await (await apiRoutes['GET /api/export/links'](context('/api/export/links?format=base64'))).text();
+  assert.deepEqual(clash.groups, yaml['proxy-groups'].map((group: any) =>
+    ({ name: group.name, type: group.type, count: group.proxies.length })));
+  assert.deepEqual(singbox.groups, json.outbounds.filter((group: any) => ['selector', 'urltest'].includes(group.type))
+    .map((group: any) => ({ name: group.tag, type: group.type, count: group.outbounds.length })));
+  assert.equal(Buffer.from(encoded, 'base64').toString('utf8').trim().split('\n').length, base64.info.proxy_count);
+  assert.deepEqual(await preview('unexpected'), clash);
+
+  db.setHealth('custom-a', 'alive', 1);
+  db.setHealth('custom-b', 'alive', 1);
+  invalidateHealthViews(cache);
+  const updated = await preview('singbox');
+  assert.equal(previewLoads, 2);
+  assert.equal(updated.info.proxy_count, 2);
+  assert.equal(updated.info.excluded_count, 4);
+  assert.ok(updated.groups.every((group: any) => !group.name.includes('Work')));
+  assert.equal((await preview('clash')).info.proxy_count, 3);
+  assert.equal(previewLoads, 2);
+});
+
+for (const firstTarget of ['clash', 'base64']) {
+  test(`Base64 preview survives grouped export limits when ${firstTarget} is requested first`, async t => {
+    const db = new MemoryD1();
+    t.after(() => db.close());
+    const nodeIds = Array.from({ length: 201 }, (_, i) => 'shared-' + i);
+    for (const id of nodeIds) {
+      db.addNode(id, { type: 'ss', server: `${id}.example.invalid`, port: 443,
+        cipher: 'aes-128-gcm', password: 'synthetic-password' });
+    }
+    for (let i = 0; i < 100; i++) db.addSubscription('source-' + i, 'Provider ' + i, nodeIds);
+    const cache = new ApplicationCache();
+    let previewLoads = 0;
+    const env = { DB: db, CLOUD: { memo: (key: string, ttl: number, load: () => Promise<unknown>) =>
+      cache.memo(key, ttl, async () => { if (key === 'preview') previewLoads++; return load(); }) } } as unknown as Env;
+    const context = (path: string) => ({ env, url: new URL(path, 'https://groups.example.invalid'),
+      request: new Request(new URL(path, 'https://groups.example.invalid')), data: {} } as Context);
+    const preview = async (target: string) => await (await apiRoutes['GET /api/preview'](
+      context('/api/preview?target=' + target))).json() as any;
+
+    if (firstTarget === 'clash') await assert.rejects(preview('clash'), /20,000/);
+    const base64 = await preview('base64');
+    assert.equal(base64.info.proxy_count, 201);
+    assert.equal(base64.info.group_count, 0);
+    assert.equal(base64.info.excluded_count, 0);
+    assert.equal(base64.info.links_skipped, 0);
+    assert.equal(base64.info.singbox_skipped, null);
+    assert.deepEqual(base64.groups, []);
+    assert.deepEqual(base64.info.countries, []);
+    for (const target of ['clash', 'singbox']) await assert.rejects(preview(target), /20,000/);
+    assert.equal(previewLoads, 1);
+    const encoded = await (await apiRoutes['GET /api/export/links'](
+      context('/api/export/links?format=base64'))).text();
+    assert.equal(Buffer.from(encoded, 'base64').toString('utf8').trim().split('\n').length, base64.info.proxy_count);
+
+    db.setHealth(nodeIds[0], 'alive', 1);
+    invalidateHealthViews(cache);
+    const recovered = await preview('singbox');
+    assert.equal(recovered.info.proxy_count, 200);
+    assert.equal(recovered.info.countries.length, 100);
+    assert.equal(recovered.info.excluded_count, 1);
+    assert.equal((await preview('clash')).info.proxy_count, 200);
+    const updatedLinks = await preview('base64');
+    assert.equal(updatedLinks.info.proxy_count, 200);
+    assert.equal(updatedLinks.info.singbox_skipped, 0);
+    assert.equal(previewLoads, 2);
+  });
+}
+
+test('Base64 preview skips invalid TLS nodes when structured exports reject them', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.addNode('valid', { type: 'trojan', server: 'valid.example.invalid', port: 443, password: 'synthetic-password' });
+  db.addNode('invalid', { type: 'trojan', server: 'invalid.example.invalid', port: 443, password: 'synthetic-password',
+    'skip-cert-verify': 'false' });
+  const context = (target: string) => ({ env: { DB: db } as unknown as Env,
+    url: new URL('https://groups.example.invalid/api/preview?target=' + target),
+    request: new Request('https://groups.example.invalid/api/preview'), data: {} } as Context);
+  const base64 = await (await apiRoutes['GET /api/preview'](context('base64'))).json() as any;
+  assert.equal(base64.info.proxy_count, 1);
+  assert.equal(base64.info.links_skipped, 1);
+  assert.equal(base64.info.singbox_skipped, null);
+  await assert.rejects(apiRoutes['GET /api/preview'](context('clash')), /TLS/);
 });
 
 for (const change of ['dead', 'disabled'] as const) {

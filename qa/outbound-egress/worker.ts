@@ -1,9 +1,12 @@
-import { fetchSubscription } from '../../src/fetch';
+import { fetchSubscription, publicURL } from '../../src/fetch';
+import type { RemoteHttpPolicy } from '../../src/outbound-policy';
 import { PublicError } from '../../src/util';
 
 // Standalone acceptance Worker only. No production bindings, sessions, storage
 // or caller-supplied URL/header are accepted by this fixture.
-interface QAEnv { SYNTHETIC_PUBLIC_HOST?: string; SYNTHETIC_REBIND_HOST?: string; PLATFORM_PROBES_ENABLED?: string }
+interface QAEnv extends Pick<RemoteHttpPolicy, 'EGRESS'> {
+  SYNTHETIC_PUBLIC_HOST?: string; SYNTHETIC_REBIND_HOST?: string; PLATFORM_PROBES_ENABLED?: string;
+}
 const marker = 'subhub-isolated-egress-acceptance-v1';
 const cases: Record<string, string> = {
   loopback: 'http://127.0.0.1/__subhub_synthetic_canary__',
@@ -49,8 +52,8 @@ export default {
     }
     try {
       if (mode === 'app') {
-        // This isolated fixture explicitly exercises the legacy opt-in path.
-        await fetchSubscription({ REMOTE_HTTP_ENABLED: 'true' }, target, { redirects: false, timeout: 2500 });
+        publicURL(target);
+        await fetchSubscription({ REMOTE_HTTP_ENABLED: 'true', EGRESS: env.EGRESS }, target, { redirects: false, timeout: 2500 });
         return response({ mode, case: id, outcome: 'response_received' });
       }
       const result = await fetch(target, { redirect: 'manual', signal: AbortSignal.timeout(2500) });

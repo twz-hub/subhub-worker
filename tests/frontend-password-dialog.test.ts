@@ -28,7 +28,7 @@ function harness() {
     ${section("$('#userList').addEventListener('click'", '/* ---------------- 启动 ---------------- */')}
     return { promptModal, cancel: () => cancelActiveModal?.() };
   })()`, {
-    $: element, $$: () => [], setTimeout: () => 1, clearTimeout() {},
+    $: element, $$: () => [], authEpoch: 0, setTimeout: () => 1, clearTimeout() {},
     document: { activeElement: element('#previous'), addEventListener() {}, removeEventListener() {} },
     post: async (path: string, payload: any) => { posts.push({ path, payload }); return { ok: true }; },
     toast() {}, loadUsers() {}, loadSettings() {}, state: { users: [] },

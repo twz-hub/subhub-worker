@@ -6,9 +6,11 @@
   "engines": { "node": ">=22.12.0" },
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "npm run deploy:check && wrangler deploy --secrets-file .dev.vars.production",
+    "deploy": "node scripts/deploy.mjs",
     "deploy:preflight": "node scripts/deploy-preflight.mjs",
     "deploy:check": "node scripts/predeploy-check.mjs",
+    "deploy:schema": "node scripts/deploy-schema-check.mjs",
+    "deploy:egress": "node scripts/deploy-egress-check.mjs",
     "secrets:init:production": "node scripts/init-production-secrets.mjs",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",

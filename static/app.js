@@ -9,6 +9,8 @@ const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 const state = {
   page: 'dashboard',
   nodes: [],
+  nodeQueryKey: null,
+  nodeTotal: null,
   summary: null,
   runtime: null,
   filters: { q: '', status: '', country: '' },
@@ -17,6 +19,8 @@ const state = {
   selected: new Set(),
   countries: [],
   tokens: [],
+  exportTarget: 'clash',
+  authMode: 'login',
   subs: [],
   users: [],
   me: { authenticated: false, username: '', role: 'user' },
@@ -83,15 +87,19 @@ function showAuthMask(setup = false) {
   // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
   window.SubHubRuntimeStatus?.clear();
+  window.SubHubSubscriptionAccess?.clear();
   setupRequired = setup;
+  state.authMode = 'login';
   stopCheckPolling();
   if (cancelActiveModal) cancelActiveModal();
   if (cancelImportPreview) cancelImportPreview();
   closeDetail();
+  closeDialogFocus($('#backupMask'));
   for (const id of ['previewMask', 'backupMask']) $('#' + id).hidden = true;
   state.me = { authenticated: false, username: '', role: 'user' };
   state.nodes = []; state.tokens = []; state.subs = []; state.users = [];
   state.summary = null; state.runtime = null; state.settings = null;
+  resetScheduleForm();
   state.countries = [];
   state.selected.clear();
   nodeLoadRequest++;
@@ -101,26 +109,47 @@ function showAuthMask(setup = false) {
     'clashStatusChip', 'clashLastSync', 'clashSyncResult', 'pkgNodes', 'pkgGroups', 'pkgSingboxSkipped', 'pkgLinksSkipped']) {
     $('#' + id).textContent = '';
   }
-  for (const id of ['authPassword', 'authSetupToken', 'detailGroup', 'modalInput',
-    'pasteBox', 'subUrl', 'subName', 'previewGroup', 'tokenRemark', 'clashApiUrl',
+  for (const id of ['authPassword', 'authConfirmPassword', 'authSetupToken', 'detailGroup', 'modalInput',
+    'pasteBox', 'importFile', 'subUrl', 'subName', 'previewGroup', 'tokenRemark', 'clashApiUrl',
     'clashApiSecret', 'newUsername', 'newUserPwd', 'restoreFile']) {
     $('#' + id).value = '';
   }
   // Expired import requests must not own shared controls in the next session.
-  for (const id of ['btnImportPaste', 'btnImportSub', 'previewConfirm']) btnBusy($('#' + id), false);
+  for (const id of ['btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm']) btnBusy($('#' + id), false);
   $('#previewCancel').disabled = false;
   $('#previewGroup').disabled = false;
   $('#clashApiSecret').placeholder = 'secret（没有可留空）';
-  $('#countryFilter').innerHTML = '<option value="">全部地区</option>';
+  $('#countryFilter').innerHTML = '<option value="">不限地区或分组</option>';
+  setNodeFilters({ q: '', status: '', country: '' });
+  state.nodeQueryKey = null; state.nodeTotal = null;
   applyRole();
-  $('#authSetupRow').hidden = !setup;
-  $('.auth-form-title').textContent = setup ? '创建管理员' : '欢迎回来';
-  $('.auth-form-sub').textContent = setup ? '输入初始化令牌，设置管理员账号与密码' : '本面板已开启访问保护，请登录后继续';
-  $('#authGo').textContent = setup ? '创建并登录' : '登录';
-  $('#authPassword').autocomplete = setup ? 'new-password' : 'current-password';
-  $('#authPassword').placeholder = setup ? '至少 12 位密码' : '请输入访问密码';
+  renderAuthMode();
   $('#authMask').hidden = false;
   setTimeout(() => $('#authPassword').focus(), 60);
+}
+
+function renderAuthMode() {
+  const registering = !setupRequired && state.authMode === 'register';
+  $('#authSetupRow').hidden = !setupRequired;
+  $('#authModes').hidden = setupRequired;
+  $('#authConfirmRow').hidden = !registering;
+  $('#authModeLogin').ariaPressed = String(!registering);
+  $('#authModeRegister').ariaPressed = String(registering);
+  $('.auth-form-title').textContent = setupRequired ? '创建管理员' : (registering ? '创建账号' : '欢迎回来');
+  $('.auth-form-sub').textContent = setupRequired ? '输入初始化令牌，设置管理员账号与密码' :
+    (registering ? '创建普通用户账号，订阅权限需管理员审核' : '登录账号，查看订阅或管理站点');
+  $('#authGo').textContent = setupRequired ? '创建并登录' : (registering ? '注册并登录' : '登录');
+  $('#authPassword').autocomplete = setupRequired || registering ? 'new-password' : 'current-password';
+  $('#authPassword').placeholder = setupRequired || registering ? '至少 12 位密码' : '请输入访问密码';
+}
+
+function switchAuthMode(mode) {
+  if (setupRequired || $('#authGo').disabled) return;
+  state.authMode = mode === 'register' ? 'register' : 'login';
+  $('#authPassword').value = '';
+  $('#authConfirmPassword').value = '';
+  $('#authErr').hidden = true;
+  renderAuthMode();
 }
 
 async function tryLogin() {
@@ -131,22 +160,34 @@ async function tryLogin() {
   const err = $('#authErr');
   if (!username) { err.hidden = false; err.textContent = '请输入用户名'; return; }
   if (!pwd) { err.hidden = false; err.textContent = '请输入密码'; return; }
+  const registering = !setupRequired && state.authMode === 'register';
+  if (registering && (pwd.length < 12 || pwd.length > 256)) {
+    err.hidden = false; err.textContent = '密码需为 12 至 256 位'; return;
+  }
+  if (registering && pwd !== $('#authConfirmPassword').value) {
+    err.hidden = false; err.textContent = '两次输入的密码不一致'; return;
+  }
+  const epoch = authEpoch;
+  $('#authModeLogin').disabled = true;
+  $('#authModeRegister').disabled = true;
   btnBusy(loginButton, true, '正在验证…');
   try {
-    const r = await fetch(setupRequired ? '/api/setup' : '/api/login', {
+    const r = await fetch(setupRequired ? '/api/setup' : (registering ? '/api/register' : '/api/login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: username, password: pwd, ...(setupRequired ? { setup_token: $('#authSetupToken').value.trim() } : {}) }),
       signal: AbortSignal.timeout(30000),
     });
     const d = await r.json().catch(() => ({}));
+    if (epoch !== authEpoch) return;
     if (r.ok && d.ok) {
       err.hidden = true;
       $('#authMask').hidden = true;
       $('#authPassword').value = '';
+      $('#authConfirmPassword').value = '';
       $('#authSetupToken').value = '';
       setupRequired = false;
-      toast('欢迎回来，' + (d.username || username) + '（' + (d.role === 'admin' ? '管理员' : '普通用户') + '）');
+      toast((registering ? '注册成功，' : '欢迎回来，') + (d.username || username) + '（' + (d.role === 'admin' ? '管理员' : '普通用户') + '）');
       await init();
     } else {
       err.hidden = false;
@@ -158,16 +199,28 @@ async function tryLogin() {
       panel.classList.add('shake');
     }
   } catch (e) {
+    if (epoch !== authEpoch) return;
     err.hidden = false;
-    err.textContent = '登录请求失败：' + e.message;
+    err.textContent = (registering ? '注册请求失败：' : '登录请求失败：') + e.message;
   } finally {
     btnBusy(loginButton, false);
+    $('#authModeLogin').disabled = false;
+    $('#authModeRegister').disabled = false;
+    renderAuthMode();
   }
 }
 
 $('#authGo').addEventListener('click', tryLogin);
+$('#authModeLogin').addEventListener('click', () => switchAuthMode('login'));
+$('#authModeRegister').addEventListener('click', () => switchAuthMode('register'));
 $('#authUsername').addEventListener('keydown', e => { if (e.key === 'Enter') $('#authPassword').focus(); });
-$('#authPassword').addEventListener('keydown', e => { if (e.key === 'Enter') tryLogin(); });
+$('#authPassword').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    if (!setupRequired && state.authMode === 'register') $('#authConfirmPassword').focus();
+    else tryLogin();
+  }
+});
+$('#authConfirmPassword').addEventListener('keydown', e => { if (e.key === 'Enter') tryLogin(); });
 
 /* 密码可见切换 */
 $('#authTogglePw').addEventListener('click', () => {
@@ -205,6 +258,80 @@ function confirmModal(title, body, okText) {
   return modalCore(title, body, okText || '确定', null, false, '确定');
 }
 
+const dialogFocusStack = [];
+const dialogInertState = new Map();
+function syncDialogFocus() {
+  const top = dialogFocusStack[dialogFocusStack.length - 1];
+  if (!top) {
+    for (const [element, inert] of dialogInertState) element.inert = inert;
+    dialogInertState.clear();
+    return;
+  }
+  for (let node = top.mask; node.parentElement; node = node.parentElement) {
+    for (const sibling of node.parentElement.children) {
+      if (sibling === node) continue;
+      if (!dialogInertState.has(sibling)) dialogInertState.set(sibling, sibling.inert);
+      sibling.inert = true;
+    }
+  }
+  let layer = 90;
+  for (const entry of dialogFocusStack) {
+    if (!dialogInertState.has(entry.mask)) dialogInertState.set(entry.mask, entry.mask.inert);
+    entry.mask.inert = entry !== top;
+    layer = Math.max(layer, entry.mask.id === 'modalMask' ? 110 : 90);
+    if (entry.mask.style) entry.mask.style.zIndex = String(layer);
+    layer += 20;
+  }
+  top.mask.inert = false;
+}
+function openDialogFocus(mask, initial, origin = document.activeElement, close = () => closeDialogFocus(mask), fallbackOrigin) {
+  if (mask.dialogCleanup) return;
+  const epoch = authEpoch;
+  const entry = { mask, initial, origin, epoch, close, zIndex: mask.style?.zIndex, focus: null };
+  dialogFocusStack.push(entry);
+  const focusable = () => $$('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])', mask)
+    .filter(el => !el.hidden && !el.inert && el.getClientRects().length);
+  entry.focus = () => {
+    if (dialogFocusStack[dialogFocusStack.length - 1] !== entry) return;
+    const items = focusable();
+    (initial && items.includes(initial) ? initial : items[0])?.focus();
+  };
+  syncDialogFocus();
+  const top = () => dialogFocusStack[dialogFocusStack.length - 1] === entry && !mask.hidden && !mask.inert;
+  const onFocus = e => { if (top() && !mask.contains(e.target)) entry.focus(); };
+  const onKey = e => {
+    if (e.key !== 'Tab' || !top()) return;
+    const items = focusable(), first = items[0], last = items[items.length - 1];
+    if (!first) { e.preventDefault(); return; }
+    if (!mask.contains(document.activeElement) || (e.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  };
+  document.addEventListener('keydown', onKey);
+  document.addEventListener('focusin', onFocus);
+  mask.dialogCleanup = () => {
+    mask.dialogCleanup = null;
+    document.removeEventListener('keydown', onKey);
+    document.removeEventListener('focusin', onFocus);
+    const index = dialogFocusStack.indexOf(entry);
+    if (index !== -1) dialogFocusStack.splice(index, 1);
+    if (mask.style) mask.style.zIndex = entry.zIndex;
+    syncDialogFocus();
+    const next = dialogFocusStack[dialogFocusStack.length - 1];
+    if (next) next.focus();
+    else if (epoch === authEpoch) {
+      const target = origin?.isConnected ? origin : fallbackOrigin?.();
+      if (target?.isConnected && !target.closest('[hidden], [inert]')) target.focus();
+    }
+  };
+  entry.focus();
+}
+function closeDialogFocus(mask) {
+  mask.hidden = true;
+  mask.dialogCleanup?.();
+}
+
 /* 带输入框的弹窗：返回输入值或 null */
 function promptModal(title, body, placeholder, defaultValue, options) {
   return modalCore(title, body, '确定', {
@@ -238,12 +365,14 @@ function modalCore(title, body, okText, input, isInput, okClass) {
     }
     const mask = $('#modalMask');
     mask.hidden = false;
+    openDialogFocus(mask, input ? inputEl : $('#modalOk'), prevFocus, () => done(null));
     const focusTimer = setTimeout(() => {
       if (input) { inputEl.focus(); inputEl.select(); }
       else $('#modalOk').focus();
     }, 60);
     let settled = false;
     const escHandler = e => {
+      if (e.defaultPrevented || dialogFocusStack[dialogFocusStack.length - 1]?.mask !== mask) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         done(null);
@@ -267,7 +396,7 @@ function modalCore(title, body, okText, input, isInput, okClass) {
       settled = true;
       clearTimeout(focusTimer);
       if (cancelActiveModal === cancel) cancelActiveModal = null;
-      mask.hidden = true;
+      closeDialogFocus(mask);
       document.removeEventListener('keydown', escHandler);
       $('#modalOk').onclick = null;
       $('#modalCancel').onclick = null;
@@ -276,7 +405,6 @@ function modalCore(title, body, okText, input, isInput, okClass) {
       inputEl.value = '';
       inputEl.type = 'text';
       inputEl.autocomplete = 'off';
-      if (prevFocus && prevFocus.focus) prevFocus.focus();
       resolve(v);
     };
     const cancel = () => done(null);
@@ -286,17 +414,24 @@ function modalCore(title, body, okText, input, isInput, okClass) {
     mask.onclick = e => { if (e.target === mask) done(null); };
     inputEl.onkeydown = e => {
       if (e.key === 'Enter') done(inputValue());
-      if (e.key === 'Escape') done(null);
+      if (e.key === 'Escape') { e.preventDefault(); done(null); }
     };
   });
 }
 
 async function copyText(text, btn) {
+  const feedback = btn ? buttonFeedback(btn) : null;
+  if (feedback && !feedback.busy) resetButtonFeedback(btn, feedback);
+  const request = feedback ? ++feedback.request : 0;
+  const epoch = typeof authEpoch === 'number' ? authEpoch : null;
+  const current = () => (!feedback || feedback.request === request && !feedback.busy && btn.isConnected !== false) &&
+    (epoch === null || epoch === authEpoch);
   let copied = false;
   try {
     await navigator.clipboard.writeText(text);
     copied = true;
   } catch (e) {
+    if (!current()) return false;
     let ta;
     try {
       ta = document.createElement('textarea');
@@ -310,31 +445,83 @@ async function copyText(text, btn) {
       if (ta) ta.remove();
     }
   }
+  if (!current()) return copied;
   if (!copied) {
     toast('复制失败，请检查浏览器剪贴板权限后重试', 'err');
     return false;
   }
-  if (btn) {
-    if (!btn.dataset.html) btn.dataset.html = btn.innerHTML;
-    btn.innerHTML = iconHTML('check') + '已复制';
+  if (btn && !btn.disabled) {
+    saveButtonFeedback(btn, feedback);
+    btn.innerHTML = iconHTML('check') + buttonFeedbackLabel(btn, '已复制');
+    btn.setAttribute?.('aria-label', '已复制');
     btn.classList.add('copied-flash');
-    setTimeout(() => { btn.innerHTML = btn.dataset.html; btn.classList.remove('copied-flash'); }, 1400);
+    feedback.timer = setTimeout(() => {
+      if (feedback.request === request && !feedback.busy) resetButtonFeedback(btn, feedback);
+    }, 1400);
   }
   toast('已复制到剪贴板');
   return true;
 }
 
 function btnBusy(btn, busy, busyText) {
+  const feedback = buttonFeedback(btn);
   if (btn.hasAttribute('data-remote-http')) btn.dataset.remoteBusy = busy ? '1' : '';
   if (busy) {
-    btn.dataset.html = btn.innerHTML;
+    if (!feedback.busy) {
+      resetButtonFeedback(btn, feedback);
+      saveButtonFeedback(btn, feedback);
+    }
+    feedback.busy = true;
     btn.disabled = true;
-    btn.innerHTML = '<span class="spin"></span>' + (busyText || '处理中…');
+    btn.setAttribute?.('aria-busy', 'true');
+    btn.setAttribute?.('aria-label', busyText || '处理中…');
+    btn.innerHTML = '<span class="spin" aria-hidden="true"></span>' + buttonFeedbackLabel(btn, busyText || '处理中…');
   } else {
+    resetButtonFeedback(btn, feedback);
+    feedback.busy = false;
     btn.disabled = false;
-    if (btn.dataset.html) btn.innerHTML = btn.dataset.html;
+    btn.removeAttribute?.('aria-busy');
   }
   if (btn.hasAttribute('data-remote-http')) applyRemoteHttpPolicy();
+}
+
+function buttonFeedback(btn) {
+  return btn._subhubFeedback || (btn._subhubFeedback = { request: 0, busy: false, timer: null, original: null });
+}
+
+function buttonFeedbackLabel(btn, text) {
+  if (btn.classList?.contains?.('icon-btn')) return '';
+  const label = String(text).replace(/[&<>"']/g,
+    char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  return '<span class="button-feedback-label">' + label + '</span>';
+}
+
+function saveButtonFeedback(btn, feedback) {
+  if (feedback.original) return;
+  feedback.original = { html: btn.innerHTML, label: btn.getAttribute?.('aria-label') ?? null,
+    inlineSize: btn.style?.inlineSize || '', blockSize: btn.style?.blockSize || '' };
+  // Keep the action's footprint while its label is temporarily replaced.
+  if (btn.style && btn.offsetWidth > 0 && btn.offsetHeight > 0) {
+    btn.style.inlineSize = btn.offsetWidth + 'px';
+    btn.style.blockSize = btn.offsetHeight + 'px';
+  }
+}
+
+function resetButtonFeedback(btn, feedback) {
+  feedback.request++;
+  if (feedback.timer !== null) clearTimeout(feedback.timer);
+  feedback.timer = null;
+  if (!feedback.original) return;
+  const original = feedback.original;
+  btn.innerHTML = original.html;
+  if (btn.style) {
+    btn.style.inlineSize = original.inlineSize;
+    btn.style.blockSize = original.blockSize;
+  }
+  if (original.label === null) btn.removeAttribute?.('aria-label');
+  else btn.setAttribute?.('aria-label', original.label);
+  btn.classList?.remove('copied-flash');
+  feedback.original = null;
 }
 
 function remoteHttpAvailable() {
@@ -343,7 +530,7 @@ function remoteHttpAvailable() {
 
 function requireRemoteHttp() {
   if (remoteHttpAvailable()) return true;
-  toast('当前部署已暂停远程抓取，请下载订阅正文后使用粘贴配置。', 'warn');
+  toast('当前部署已暂停远程抓取，请选择本地文件或粘贴订阅正文。', 'warn');
   return false;
 }
 
@@ -366,24 +553,26 @@ function applyRemoteHttpPolicy() {
 
 /* ---------------- 页面切换 ---------------- */
 
-const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
-const ADMIN_PAGES = new Set(['import', 'sub', 'settings']);
+const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings', 'my-subscription']);
+const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
 
 function pageFromLocation() {
   const page = (location.hash || '').replace(/^#\/?/, '').trim();
-  return VALID_PAGES.has(page) ? page : 'dashboard';
+  return VALID_PAGES.has(page) ? page : (isAdmin() ? 'dashboard' : 'my-subscription');
 }
 
 function goto(page, options) {
   const push = !options || options.push !== false;
-  if (!VALID_PAGES.has(page)) page = 'dashboard';
+  if (!VALID_PAGES.has(page)) page = isAdmin() ? 'dashboard' : 'my-subscription';
   if (ADMIN_PAGES.has(page) && !isAdmin()) {
-    page = 'dashboard';
-    if (!push && location.hash !== '#dashboard') history.replaceState({ page: page }, '', '#dashboard');
+    page = 'my-subscription';
   }
+  if (page === 'my-subscription' && isAdmin()) page = 'dashboard';
+  if (!push && location.hash !== '#' + page) history.replaceState({ page: page }, '', '#' + page);
   if (push && location.hash !== '#' + page) {
     history.pushState({ page: page }, '', '#' + page);
   }
+  if (state.page === 'import' && page !== 'import') resetFileImport();
   state.page = page;
   $$('.nav-item').forEach(b => {
     const active = b.dataset.page === page;
@@ -395,6 +584,7 @@ function goto(page, options) {
   if (state.runtime) window.SubHubRuntimeStatus?.render(state.runtime, { authorized: isAdmin });
   window.scrollTo({ top: 0 });
   if (!state.me.authenticated) return;
+  if (page === 'my-subscription') { window.SubHubSubscriptionAccess?.loadMine(); return; }
   if (page === 'nodes') loadNodes(true);
   if (page === 'dashboard') refreshSummary();
   if (page === 'sub') { refreshPreview(); loadTokens(); }
@@ -414,7 +604,30 @@ $('#nav').addEventListener('click', e => {
 });
 document.addEventListener('click', e => {
   const g = e.target.closest('[data-goto]');
-  if (g) goto(g.dataset.goto);
+  if (!g) return;
+  goto(g.dataset.goto);
+  if (state.page === 'settings' && g.hasAttribute('data-schedule-shortcut')) {
+    setSettingsCategory('runtime');
+    $('#scheduleTitle').focus();
+  }
+});
+
+function setSettingsCategory(category) {
+  $$('#settingsFilter [data-category]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.category === category));
+  });
+  $$('[data-settings-section]').forEach(section => {
+    section.hidden = category !== 'all' && section.dataset.settingsSection !== category;
+  });
+}
+$('#settingsFilter').addEventListener('click', e => {
+  const btn = e.target.closest('[data-category]');
+  if (btn) setSettingsCategory(btn.dataset.category);
+});
+$('#btnRegionBreakdown').addEventListener('click', () => {
+  const title = $('#distTitle');
+  title.focus({ preventScroll: true });
+  title.scrollIntoView({ block: 'start' });
 });
 
 /* ---------------- 总览 ---------------- */
@@ -651,13 +864,28 @@ $('#distList').addEventListener('click', e => {
   showNodeResults('', row.dataset.country);
 });
 
-function showNodeResults(status, country) {
-  state.filters = { q: '', status: status || '', country: country || '' };
+function setNodeFilters(next) {
+  state.filters = next;
   state.renderLimit = 200;
   state.selected.clear();
-  $('#nodeSearch').value = '';
-  $('#countryFilter').value = state.filters.country;
-  $$('#statusChips .chip').forEach(c => c.classList.toggle('chip-active', c.dataset.status === state.filters.status));
+  if ($('#nodeSearch').value.trim() !== next.q || !next.q) $('#nodeSearch').value = next.q;
+  $('#countryFilter').value = next.country;
+  $('#nodeReset').hidden = !(next.q || next.status || next.country);
+  $$('#statusChips .chip').forEach(chip => {
+    const active = chip.dataset.status === next.status;
+    chip.classList.toggle('chip-active', active);
+    chip.setAttribute('aria-pressed', String(active));
+  });
+}
+
+function applyNodeFilters(patch) {
+  if (Object.entries(patch).every(([key, value]) => state.filters[key] === value)) return;
+  setNodeFilters({ ...state.filters, ...patch });
+  loadNodes(true);
+}
+
+function showNodeResults(status, country) {
+  setNodeFilters({ q: '', status: status || '', country: country || '' });
   goto('nodes');
 }
 
@@ -680,9 +908,15 @@ async function loadCountries() {
     if (requestId !== countryLoadRequest || epoch !== authEpoch) return;
     state.countries = d.countries;
     const sel = $('#countryFilter');
-    const cur = sel.value;
-    sel.innerHTML = '<option value="">全部地区</option>' +
-      state.countries.map(c => '<option value="' + esc(c[0]) + '">' + esc(c[2]) + ' (' + c[3] + ')</option>').join('');
+    const cur = state.filters.country;
+    const options = (label, rows) => rows.length ? '<optgroup label="' + label + '">' + rows.map(c =>
+      '<option value="' + esc(c[0]) + '">' + esc(c[2]) + ' (' + c[3] + ')</option>').join('') + '</optgroup>' : '';
+    sel.innerHTML = '<option value="">不限地区或分组</option>' +
+      options('地区', state.countries.filter(c => !c[0].startsWith('group:'))) +
+      options('自定义分组', state.countries.filter(c => c[0].startsWith('group:')));
+    if (cur && !state.countries.some(c => c[0] === cur)) {
+      sel.innerHTML += '<option value="' + esc(cur) + '">' + esc(cur.replace(/^group:/, '')) + ' (0)</option>';
+    }
     sel.value = cur;
   } catch (e) { /* ignore */ }
 }
@@ -700,10 +934,20 @@ async function loadNodes(showLoading) {
     if (state.filters.q) params.set('q', state.filters.q);
     if (state.filters.status) params.set('status', state.filters.status);
     if (state.filters.country) params.set('country', state.filters.country);
-    const d = await api('/api/nodes?' + params.toString());
+    const key = params.toString();
+    if (state.nodeQueryKey !== key) {
+      state.nodeQueryKey = null;
+      state.nodes = []; state.selected.clear();
+      updateBatchBar();
+      $('#btnTestVisible').disabled = true;
+      list.innerHTML = '<div class="empty" role="status">正在读取节点…</div>';
+    }
+    const d = await api('/api/nodes?' + key);
     if (requestId !== nodeLoadRequest) return;
     nodeLoadFailNotified = false;
     nodesFetchedAt = Date.now();
+    state.nodeQueryKey = key;
+    state.nodeTotal = d.total;
     state.nodes = d.nodes;
     const visibleIds = new Set(state.nodes.map(n => n.id));
     state.selected = new Set(Array.from(state.selected).filter(id => visibleIds.has(id)));
@@ -712,6 +956,10 @@ async function loadNodes(showLoading) {
     if (state.runtime) renderRuntime(state.runtime);
   } catch (e) {
     if (requestId !== nodeLoadRequest) return;
+    if (state.nodeQueryKey == null) {
+      list.innerHTML = '<div class="empty"><div class="empty-title">无法读取节点</div><div class="empty-sub">筛选条件已保留，请重试。</div><button type="button" class="btn btn-ghost" id="retryNodes">重新加载</button></div>';
+      $('#retryNodes').onclick = () => loadNodes(true);
+    }
     // 后台轮询失败静默处理（服务离线时不轰炸用户），仅首次提示
     if (showLoading && !nodeLoadFailNotified) {
       nodeLoadFailNotified = true;
@@ -753,26 +1001,14 @@ function statusBadge(n) {
 }
 
 function sortedNodes() {
-  const arr = state.nodes.slice();
-  // 置顶节点始终排最前
-  arr.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
-  if (state.sortMode === 'latency') {
-    arr.sort((a, b) => {
-      if ((a.pinned ? 1 : 0) !== (b.pinned ? 1 : 0)) return 0;   // 保持置顶在前
-      const la = (a.status === 'alive' && a.latency_ms != null) ? a.latency_ms : Infinity;
-      const lb = (b.status === 'alive' && b.latency_ms != null) ? b.latency_ms : Infinity;
-      return la - lb;
-    });
-    const pinned = arr.filter(n => n.pinned);
-    const rest = arr.filter(n => !n.pinned);
-    return pinned.concat(rest);
-  }
-  if (state.sortMode === 'name') {
-    const pinned = arr.filter(n => n.pinned);
-    const rest = arr.filter(n => !n.pinned).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
-    return pinned.concat(rest);
-  }
-  return arr;
+  const latency = n => n.status === 'alive' && n.latency_ms != null ? n.latency_ms : Infinity;
+  return state.nodes.slice().sort((a, b) => {
+    const pinOrder = Number(!!b.pinned) - Number(!!a.pinned);
+    if (pinOrder) return pinOrder;
+    if (state.sortMode === 'name') return a.name.localeCompare(b.name, 'zh-Hans-CN');
+    if (state.sortMode === 'latency') return (latency(a) - latency(b)) || 0;
+    return 0;
+  });
 }
 
 /* ---------------- 节点详情弹窗 ---------------- */
@@ -783,13 +1019,14 @@ let detailRequest = 0;
 function closeDetail() {
   detailRequest++;
   detailNodeId = null;
-  $('#detailMask').hidden = true;
+  closeDialogFocus($('#detailMask'));
   $('#detailCopyJson').onclick = null;
   $('#detailCopy').onclick = null;
 }
 
 async function openDetail(nodeId) {
   closeDetail();
+  const origin = document.activeElement;
   const requestId = detailRequest;
   const epoch = authEpoch;
   const admin = isAdmin();
@@ -825,7 +1062,7 @@ async function openDetail(nodeId) {
     类型: node.type,
     服务器: node.server + ':' + node.port,
     地区: countryLabel(node.country || 'OTHER'),
-    自定义分组: node.group || '（无，按国家自动分组）',
+    自定义分组: node.group || '（按订阅来源或导入批次分组）',
     置顶: node.pinned ? '是' : '否',
     状态: node.status + (node.status === 'alive' && node.latency_ms != null ? ' (' + node.latency_ms + 'ms)' : '')
       + failText,
@@ -847,6 +1084,8 @@ async function openDetail(nodeId) {
   $('#detailTogglePin').innerHTML = iconHTML('bookmark') + (node.pinned ? '取消置顶' : '置顶');
   $('#detailCopy').onclick = admin ? () => { if (link) copyText(link); else toast('该节点类型不支持分享链接', 'warn'); } : null;
   $('#detailMask').hidden = false;
+  openDialogFocus($('#detailMask'), $('#detailClose'), origin, closeDetail,
+    () => $$('#nodeList .node-row').find(row => row.dataset.id === nodeId)?.querySelector('.node-name'));
 }
 
 $('#detailSaveGroup').addEventListener('click', async () => {
@@ -895,22 +1134,13 @@ function trendBars(node) {
 function renderNodes() {
   const list = $('#nodeList');
   if (!state.nodes.length) {
+    const filtered = !!(state.filters.q || state.filters.status || state.filters.country);
     list.innerHTML = '<div class="empty">' +
       '<div class="empty-emoji">' + iconHTML('layers', 'ic-xl') + '</div>' +
-      '<div class="empty-title">' + (hasAnyNode() ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
-      '<div class="empty-sub">' + (hasAnyNode() ? '换个筛选条件试试' : (isAdmin() ? '可以导入节点或载入示例' : '暂无节点')) + '</div>' +
-      '<div class="empty-actions">' +
-      (hasAnyNode() ? '<button class="btn btn-ghost" id="btnResetFilter">清除筛选</button>'
-        : (isAdmin() ? '<button class="btn btn-primary" data-goto="import">' + iconHTML('download') + '去导入</button><button class="btn btn-ghost" id="btnSample2">' + iconHTML('star') + '载入示例节点</button>' : '')) +
+      '<div class="empty-title">' + (filtered ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
+      '<div class="empty-sub">' + (filtered ? '清除筛选可返回完整列表。' : (isAdmin() ? '可以导入节点或载入示例' : '暂无节点')) + '</div>' +
+      '<div class="empty-actions">' + (!filtered && isAdmin() ? '<button class="btn btn-primary" data-goto="import">' + iconHTML('download') + '去导入</button><button class="btn btn-ghost" id="btnSample2">' + iconHTML('star') + '载入示例节点</button>' : '') +
       '</div></div>';
-    const r = $('#btnResetFilter');
-    if (r) r.onclick = () => {
-      state.filters = { q: '', status: '', country: '' };
-      $('#nodeSearch').value = '';
-      $('#countryFilter').value = '';
-      $$('#statusChips .chip').forEach(c => c.classList.toggle('chip-active', !c.dataset.status));
-      loadNodes(true);
-    };
     const s = $('#btnSample2');
     if (s) s.onclick = loadSample;
     state.selected.clear();
@@ -925,7 +1155,7 @@ function renderNodes() {
     (n.disabled ? '<span class="disabled-tag">已禁用</span>' : '') + '</button>' +
     '<div class="node-type-cell"><span class="type-badge type-' + esc(n.type) + '">' + esc(n.type) + '</span></div>' +
     '<div class="node-addr" title="' + esc(n.server + ':' + n.port) + '">' + esc(n.server + ':' + n.port) + '</div>' +
-    '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.country || 'OTHER') + '" title="点击筛选该国节点" aria-label="筛选地区：' + esc(countryLabel(n.country || 'OTHER')) + '">' +
+    '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.group ? 'group:' + n.group : (n.country || 'OTHER')) + '" aria-label="' + esc(n.group ? '筛选分组：' + n.group : '筛选地区：' + countryLabel(n.country || 'OTHER')) + '">' +
     (n.group ? iconHTML('tag') + ' ' + esc(n.group) : flagSVG(n.country || 'OTHER') + ' ' + esc(countryLabel(n.country || 'OTHER'))) + '</button></div>' +
     '<div class="node-status-cell">' + statusBadge(n) + '</div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
@@ -948,11 +1178,12 @@ function renderNodes() {
 }
 
 function hasAnyNode() {
-  return state.summary ? state.summary.total > 0 : state.nodes.length > 0;
+  return (state.nodeTotal ?? state.summary?.total ?? state.nodes.length) > 0;
 }
 
 function updateBatchBar() {
   const sel = state.selected;
+  $('#nodeBatch').dataset.selected = String(sel.size > 0);
   const selectedNodes = state.nodes.filter(n => sel.has(n.id));
   const pinAction = !selectedNodes.length || selectedNodes.some(n => !n.pinned);
   $('#btnTestSelected').disabled = !sel.size || (state.runtime && state.runtime.checking);
@@ -966,6 +1197,7 @@ function updateBatchBar() {
   $('#nodeResultCount').textContent = '当前结果 ' + state.nodes.length + ' 个';
   const cbAll = $('#cbAll');
   if (cbAll) {
+    cbAll.disabled = !state.nodes.length;
     cbAll.checked = state.nodes.length > 0 && state.selected.size === state.nodes.length;
     cbAll.indeterminate = state.selected.size > 0 && !cbAll.checked;
   }
@@ -977,10 +1209,7 @@ $('#nodeList').addEventListener('click', async e => {
   // 点击地区徽章 → 快速筛选该国
   const chip = e.target.closest('.country-chip[data-country]');
   if (chip) {
-    state.filters.country = chip.dataset.country;
-    state.renderLimit = 200;
-    $('#countryFilter').value = state.filters.country;
-    loadNodes(true);
+    applyNodeFilters({ country: chip.dataset.country, q: $('#nodeSearch').value.trim() });
     toast('已筛选：' + countryLabel(chip.dataset.country));
     return;
   }
@@ -1060,27 +1289,19 @@ $('#btnClearSelection').addEventListener('click', () => {
 
 /* 筛选 */
 $('#nodeSearch').addEventListener('input', debounce(() => {
-  state.filters.q = $('#nodeSearch').value.trim();
-  state.renderLimit = 200;
-  loadNodes(true);
+  const q = $('#nodeSearch').value.trim();
+  if (q !== state.filters.q) applyNodeFilters({ q });
 }, 350));
 
 $('#statusChips').addEventListener('click', e => {
   const chip = e.target.closest('.chip');
-  if (!chip) return;
-  $$('#statusChips .chip').forEach(c => c.classList.remove('chip-active'));
-  chip.classList.add('chip-active');
-  state.filters.status = chip.dataset.status;
-  state.renderLimit = 200;
-  loadNodes(true);
+  if (chip) applyNodeFilters({ status: chip.dataset.status, q: $('#nodeSearch').value.trim() });
 });
-
-$('#countryFilter').addEventListener('change', e => {
-  state.filters.country = e.target.value;
-  state.renderLimit = 200;
-  loadNodes(true);
+$('#countryFilter').addEventListener('change', e => applyNodeFilters({ country: e.target.value, q: $('#nodeSearch').value.trim() }));
+$('#nodeReset').addEventListener('click', () => {
+  applyNodeFilters({ q: '', status: '', country: '' });
+  $('#nodeSearch').focus();
 });
-
 $('#btnRefreshNodes').addEventListener('click', () => { loadNodes(true); loadCountries(); });
 
 /* 批量操作 */
@@ -1139,13 +1360,14 @@ $('#btnTestVisible').addEventListener('click', async () => {
 /* 排序 */
 $('#sortMode').addEventListener('change', e => {
   state.sortMode = e.target.value;
-  renderNodes();
+  if (state.nodeQueryKey !== null) renderNodes();
 });
 
 /* 回车快捷提交 */
 function activateImportMode(tab, focusInput = false) {
     if (tab.dataset.importMode === 'url' && !remoteHttpAvailable()) tab = $('#importTabPaste');
     const mode = tab.dataset.importMode;
+    if (mode !== 'file' && !$('#importPanelFile').hidden) resetFileImport();
     $$('[data-import-mode]').forEach(item => {
       const active = item === tab;
       item.classList.toggle('active', active);
@@ -1154,7 +1376,8 @@ function activateImportMode(tab, focusInput = false) {
     });
     $('#importPanelUrl').hidden = mode !== 'url';
     $('#importPanelPaste').hidden = mode !== 'paste';
-    if (focusInput) (mode === 'paste' ? $('#pasteBox') : $('#subUrl')).focus();
+    $('#importPanelFile').hidden = mode !== 'file';
+    if (focusInput) $({ paste: '#pasteBox', file: '#btnImportFile', url: '#subUrl' }[mode]).focus();
 }
 
 $$('[data-import-mode]').forEach(tab => {
@@ -1281,7 +1504,7 @@ let importPreviewOwner = null;
 async function previewImport(payload, origin) {
   if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
   if (importPreviewOpen || !isAdmin()) return null;
-  const owner = { epoch: authEpoch };
+  const owner = { epoch: authEpoch, origin };
   importPreviewOwner = owner;
   importPreviewOpen = true;
   let dismissed = false;
@@ -1332,37 +1555,26 @@ async function previewImport(payload, origin) {
       const cancel = $('#previewCancel');
       const group = $('#previewGroup');
       group.value = '';
+      group.placeholder = payload.mode === 'sub'
+        ? '自定义分组（可选，留空按订阅来源分组）'
+        : '批次名称（可选，留空自动生成）';
       confirm.disabled = count === 0;
       mask.hidden = false;
-      (count ? confirm : cancel).focus();
       return await new Promise(resolve => {
         let importing = false;
         let settled = false;
-        const trapFocus = e => {
-          if (e.key !== 'Tab' || !current() || mask.hidden || cancelActiveModal) return;
-          const focusable = [group, cancel, confirm].filter(el => !el.disabled && el.getClientRects().length);
-          if (!focusable.length) { e.preventDefault(); return; }
-          const first = focusable[0], last = focusable[focusable.length - 1];
-          if (e.shiftKey && (document.activeElement === first || !mask.contains(document.activeElement))) {
-            e.preventDefault(); last.focus();
-          } else if (!e.shiftKey && (document.activeElement === last || !mask.contains(document.activeElement))) {
-            e.preventDefault(); first.focus();
-          }
-        };
-        document.addEventListener('keydown', trapFocus);
         const finish = value => {
           if (settled) return;
           settled = true;
-          document.removeEventListener('keydown', trapFocus);
           if (cancelImportPreview === cancelPreview) cancelImportPreview = null;
           if (ownsPreview()) {
-            mask.hidden = true;
+            closeDialogFocus(mask);
             confirm.onclick = null;
             cancel.onclick = null;
             mask.onclick = null;
             // Let the awaiting import handler restore its disabled trigger first.
             if (current()) setTimeout(() => {
-              if (owner.epoch !== authEpoch || !isAdmin() || importPreviewOpen || cancelActiveModal || !mask.hidden) return;
+              if (owner.epoch !== authEpoch || !isAdmin() || importPreviewOpen || cancelActiveModal || mask.inert || !mask.hidden) return;
               if (previousFocus && !previousFocus.disabled && previousFocus.getClientRects().length &&
                 (mask.contains(document.activeElement) || document.activeElement === document.body)) previousFocus.focus();
             }, 0);
@@ -1383,7 +1595,7 @@ async function previewImport(payload, origin) {
             if (!current() || settled) return;
             let msg = '导入成功：新增 ' + r.added + ' 个节点';
             if (r.skipped) msg += '，跳过重复 ' + r.skipped + ' 个';
-            if (grp && r.added) msg += '，已归入分组「' + grp + '」';
+            if ((r.group || grp) && r.added) msg += '，已归入分组「' + (r.group || grp) + '」';
             toast(msg, 'ok', 5000);
             loadSubs(); loadCountries(); refreshSummary();
             finish(r);
@@ -1401,6 +1613,7 @@ async function previewImport(payload, origin) {
         };
         cancel.onclick = () => { if (!importing) finish(null); };
         mask.onclick = e => { if (e.target === mask && !importing) finish(null); };
+        openDialogFocus(mask, count ? confirm : cancel, previousFocus, () => { if (!importing) finish(null); });
       });
   } catch (error) {
     if (!current()) return null;
@@ -1428,6 +1641,54 @@ $('#btnImportPaste').addEventListener('click', async () => {
   } finally {
     if (current()) btnBusy(btn, false);
   }
+});
+
+const IMPORT_FILE_MAX_BYTES = 8 * 1024 * 1024;
+let importFileRequest = 0;
+
+function resetFileImport() {
+  importFileRequest++;
+  const btn = $('#btnImportFile');
+  if (importPreviewOwner?.origin === btn && cancelImportPreview) cancelImportPreview();
+  $('#importFile').value = '';
+  if (btn.disabled) btnBusy(btn, false);
+}
+
+$('#btnImportFile').addEventListener('click', e => {
+  if (!e.currentTarget.disabled && isAdmin() && state.page === 'import' && !$('#importPanelFile').hidden) {
+    $('#importFile').click();
+  }
+});
+$('#importFile').addEventListener('change', async e => {
+  const file = e.currentTarget.files?.[0];
+  e.currentTarget.value = '';
+  if (!file || !isAdmin() || state.page !== 'import' || $('#importPanelFile').hidden || importPreviewOpen) return;
+  const request = ++importFileRequest, epoch = authEpoch;
+  const current = () => request === importFileRequest && epoch === authEpoch && isAdmin() &&
+    state.page === 'import' && !$('#importPanelFile').hidden;
+  const btn = $('#btnImportFile');
+  btnBusy(btn, true, '读取中…');
+  try {
+    if (file.size > IMPORT_FILE_MAX_BYTES) throw new Error('文件超过 8 MiB，请拆分后导入');
+    let bytes;
+    try { bytes = await file.arrayBuffer(); }
+    catch { throw new Error('无法读取文件，请重新选择'); }
+    if (!current()) return;
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+    catch { throw new Error('无法读取为 UTF-8 文本，请检查文件编码'); }
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error('不支持二进制文件，请选择文本配置');
+    text = text.trim();
+    if (!text) throw new Error('文件内容为空');
+    const payload = { mode: 'text', value: text };
+    // Allow for JSON escaping in the body and the optional 40-character group on confirmation.
+    if (new Blob([JSON.stringify({ ...payload, group: '\0'.repeat(40) })]).size > IMPORT_FILE_MAX_BYTES) {
+      throw new Error('文件编码后的导入请求超过 8 MiB，请拆分后导入');
+    }
+    btnBusy(btn, true, '解析中…');
+    await previewImport(payload, btn);
+  } catch (error) { if (current()) toast(error.message, 'err', 5200); }
+  finally { if (current()) btnBusy(btn, false); }
 });
 
 function kindName(k) {
@@ -1489,8 +1750,9 @@ function trafficBar(t) {
   const pct = Math.min(100, Math.round(used / t.total * 100));
   let expire = '';
   if (t.expire) {
-    const days = Math.floor((t.expire * 1000 - Date.now()) / 86400000);
-    expire = days > 0 ? (' · 剩 ' + days + ' 天') : ' · 已到期';
+    const remaining = t.expire * 1000 - Date.now();
+    const days = Math.floor(remaining / 86400000);
+    expire = remaining <= 0 ? ' · 已到期' : days > 0 ? (' · 剩 ' + days + ' 天') : ' · 剩余不足一天';
   }
   const warn = pct >= 90 || (t.expire && t.expire * 1000 - Date.now() < 3 * 86400000);
   return '<div class="traffic-wrap' + (warn ? ' traffic-warn' : '') + '">' +
@@ -1568,29 +1830,75 @@ $('#subSourceList').addEventListener('click', async e => {
 
 /* ---------------- 订阅生成 ---------------- */
 
+const EXPORT_FORMATS = {
+  clash: {
+    label: 'Clash / Mihomo',
+    download: '/api/export/yaml?download=1',
+    downloadLabel: '下载 Clash 配置',
+    note: 'Clash / Mihomo 完整配置，按订阅来源或导入批次分组，保留自定义分组和自动测速组。',
+  },
+  singbox: {
+    label: 'sing-box',
+    download: '/api/export/singbox?download=1',
+    downloadLabel: '下载 sing-box 配置',
+    note: 'sing-box 完整配置，按订阅来源或导入批次分组；保留自定义分组和可转换的节点。',
+  },
+  base64: {
+    label: 'Base64',
+    download: '/api/export/links?format=base64&download=1',
+    downloadLabel: '下载 Base64 节点列表',
+    note: '适用于 v2rayN、Shadowrocket 等客户端的节点订阅；Base64 不包含客户端分组。',
+  },
+};
+
+function subscriptionUrl(token, origin = location.origin, download = false) {
+  const target = state.exportTarget || 'clash';
+  const params = [];
+  if (target !== 'clash') params.push('target=' + encodeURIComponent(target));
+  if (download) params.push('download=1');
+  return origin + '/sub/' + encodeURIComponent(token) + (params.length ? '?' + params.join('&') : '');
+}
+
+function updateExportControls() {
+  const target = state.exportTarget || 'clash';
+  const format = EXPORT_FORMATS[target];
+  $('#exportTarget').value = target;
+  $('#exportFormatNote').textContent = format.note;
+  $('#btnDownloadYaml').href = format.download;
+  $('#btnDownloadYaml').innerHTML = iconHTML('download') + esc(format.downloadLabel);
+  $('#groupPreviewFormat').textContent = target === 'base64' ? '不含分组' : format.label;
+  $('#clashDnsRow').hidden = target !== 'clash';
+  $('#exportGroupDetails').hidden = target === 'base64';
+}
+
 let previewRequest = 0;
 async function refreshPreview() {
   const requestId = ++previewRequest;
   const epoch = authEpoch;
-  const current = () => requestId === previewRequest && epoch === authEpoch && state.me.authenticated;
+  const target = state.exportTarget || 'clash';
+  const current = () => requestId === previewRequest && epoch === authEpoch &&
+    state.me.authenticated && target === (state.exportTarget || 'clash');
+  for (const id of ['pkgNodes', 'pkgGroups', 'pkgSingboxSkipped', 'pkgLinksSkipped']) $('#' + id).textContent = '—';
+  $('#groupPreview').innerHTML = '<div class="empty-mini">加载中…</div>';
   try {
-    const d = await api('/api/preview');
+    const d = await api('/api/preview' + (target === 'clash' ? '' : '?target=' + target));
     if (!current()) return;
-    let label = d.info.proxy_count + ' 个（' + d.info.countries.length + ' 个地区）';
-    // 与节点库总数对比，显示被禁用/失效排除的节点数
+    let label = d.info.proxy_count + ' 个' +
+      (target === 'base64' ? '' : '（' + d.info.countries.length + ' 个节点组）');
     const total = state.summary ? state.summary.total : d.info.proxy_count;
-    const excluded = total - d.info.proxy_count;
+    const excluded = d.info.excluded_count ?? Math.max(0, total - d.info.proxy_count);
     if (excluded > 0) label += ' · 已排除 ' + excluded + ' 个';
     $('#pkgNodes').textContent = label;
     $('#pkgGroups').textContent = d.info.group_count + ' 个';
-    $('#pkgSingboxSkipped').textContent = (d.info.singbox_skipped || 0) + ' 个';
+    $('#pkgSingboxSkipped').textContent = d.info.singbox_skipped === null ? '暂不可用' : (d.info.singbox_skipped || 0) + ' 个';
     $('#pkgLinksSkipped').textContent = (d.info.links_skipped || 0) + ' 个';
     const box = $('#groupPreview');
     box.innerHTML = d.groups.map(g =>
       '<div class="gp-row"><span class="gp-type t-' + esc(g.type) + '">' + esc(g.type) + '</span>' +
       '<span>' + esc(g.name) + '</span>' +
       '<span class="gp-count">' + g.count + ' 项</span></div>'
-    ).join('') || '<div class="empty-mini">暂无节点，导入后即可生成</div>';
+    ).join('') || '<div class="empty-mini">' +
+      (target === 'base64' ? 'Base64 节点列表不包含客户端分组' : '暂无节点，导入后即可生成') + '</div>';
   } catch (e) {
     if (!current()) return;
     for (const id of ['pkgNodes', 'pkgGroups', 'pkgSingboxSkipped', 'pkgLinksSkipped']) $('#' + id).textContent = '—';
@@ -1600,6 +1908,13 @@ async function refreshPreview() {
 }
 
 $('#btnRefreshPreview').addEventListener('click', refreshPreview);
+$('#exportTarget').addEventListener('change', e => {
+  state.exportTarget = Object.hasOwn(EXPORT_FORMATS, e.target.value) ? e.target.value : 'clash';
+  updateExportControls();
+  renderTokens();
+  return refreshPreview();
+});
+updateExportControls();
 
 $('#btnCopyLinks').addEventListener('click', async e => {
   const epoch = authEpoch;
@@ -1626,16 +1941,19 @@ $('#optExcludeDead').addEventListener('change', async e => {
   const checked = input.checked;
   const requestId = ++excludeDeadSettingRequest;
   const epoch = authEpoch;
+  const owner = beginSettingWrite('exclude_dead_in_sub');
   const current = () => requestId === excludeDeadSettingRequest && epoch === authEpoch && isAdmin();
   const operation = excludeDeadSettingWrite.then(async () => {
-    if (epoch !== authEpoch || !isAdmin()) return;
     try {
+      if (epoch !== authEpoch || !isAdmin()) return;
       const d = await post('/api/settings', { exclude_dead_in_sub: checked });
       // Every successful queued write is the rollback baseline, even if a newer
       // click is waiting. An older login must never repopulate this account.
       if (epoch !== authEpoch || !isAdmin()) return;
       state.settings = { ...(state.settings || {}), exclude_dead_in_sub: d.settings.exclude_dead_in_sub };
+      owner.successVersion++;
       if (!current()) return;
+      input.checked = !!d.settings.exclude_dead_in_sub;
       toast(checked ? '打包时将排除失效节点' : '打包时包含全部节点');
       refreshPreview();
     } catch (err) {
@@ -1643,7 +1961,7 @@ $('#optExcludeDead').addEventListener('change', async e => {
       input.checked = !!(state.settings || {}).exclude_dead_in_sub;
       refreshPreview();
       toast(err.message, 'err');
-    }
+    } finally { finishSettingWrite(owner); }
   });
   excludeDeadSettingWrite = operation.catch(() => undefined);
   await operation;
@@ -1656,14 +1974,17 @@ $('#optClashDns').addEventListener('change', async e => {
   const checked = input.checked;
   const requestId = ++clashDnsSettingRequest;
   const epoch = authEpoch;
+  const owner = beginSettingWrite('clash_dns');
   const current = () => requestId === clashDnsSettingRequest && epoch === authEpoch && isAdmin();
   const operation = clashDnsSettingWrite.then(async () => {
-    if (epoch !== authEpoch || !isAdmin()) return;
     try {
+      if (epoch !== authEpoch || !isAdmin()) return;
       const d = await post('/api/settings', { clash_dns: checked });
       if (epoch !== authEpoch || !isAdmin()) return;
       state.settings = { ...(state.settings || {}), clash_dns: d.settings.clash_dns };
+      owner.successVersion++;
       if (!current()) return;
+      input.checked = !!d.settings.clash_dns;
       toast(checked ? '生成的配置将附带 DNS（fake-ip）设置' : '生成的配置不再附带 DNS 设置');
       refreshPreview();
     } catch (err) {
@@ -1671,7 +1992,7 @@ $('#optClashDns').addEventListener('change', async e => {
       input.checked = !!(state.settings || {}).clash_dns;
       refreshPreview();
       toast(err.message, 'err');
-    }
+    } finally { finishSettingWrite(owner); }
   });
   clashDnsSettingWrite = operation.catch(() => undefined);
   await operation;
@@ -1712,12 +2033,9 @@ $('#btnSyncClash').addEventListener('click', async () => {
 
 $('#optAutoBackup').addEventListener('change', async e => {
   const input = e.target;
-  const previous = !!(state.settings || {}).auto_backup;
-  try {
-    const d = await post('/api/settings', { auto_backup: input.checked });
-    state.settings = d.settings;
-    toast(input.checked ? '已开启每日自动备份' : '已关闭每日自动备份');
-  } catch (err) { input.checked = previous; toast(err.message, 'err'); }
+  await saveInlineSetting('auto_backup', input.checked, input, value => {
+    toast(value ? '已开启每日自动备份' : '已关闭每日自动备份');
+  });
 });
 
 /* ---------------- 自动备份管理 ---------------- */
@@ -1725,6 +2043,7 @@ $('#optAutoBackup').addEventListener('change', async e => {
 async function openBackupManager() {
   const mask = $('#backupMask');
   const epoch = authEpoch;
+  const origin = document.activeElement;
   try {
     const d = await api('/api/backups');
     if (epoch !== authEpoch || !isAdmin()) return;
@@ -1740,12 +2059,13 @@ async function openBackupManager() {
       ).join('');
     }
     mask.hidden = false;
+    openDialogFocus(mask, $('#backupClose'), origin);
   } catch (e) { if (epoch === authEpoch && isAdmin()) toast(e.message, 'err'); }
 }
 
 $('#btnManageBackups').addEventListener('click', openBackupManager);
-$('#backupClose').addEventListener('click', () => { $('#backupMask').hidden = true; });
-$('#backupMask').addEventListener('click', e => { if (e.target === $('#backupMask')) $('#backupMask').hidden = true; });
+$('#backupClose').addEventListener('click', () => { closeDialogFocus($('#backupMask')); });
+$('#backupMask').addEventListener('click', e => { if (e.target === $('#backupMask')) closeDialogFocus($('#backupMask')); });
 $('#backupList').addEventListener('click', async e => {
   const del = e.target.closest('[data-delbackup]');
   if (!del) return;
@@ -1764,12 +2084,10 @@ $('#setAutoSync').addEventListener('change', async e => {
   const previous = Number((state.settings || {}).auto_sync_min) || 0;
   if (!requireRemoteHttp()) { input.value = String(previous); return; }
   const value = parseInt(input.value, 10);
-  try {
-    const d = await post('/api/settings', { auto_sync_min: value });
-    state.settings = d.settings;
-    toast(value > 0 ? ('订阅每 ' + value + ' 分钟到期后排队增量同步') : '已关闭订阅自动同步');
+  await saveInlineSetting('auto_sync_min', value, input, saved => {
+    toast(saved > 0 ? ('订阅每 ' + saved + ' 分钟到期后排队增量同步') : '已关闭订阅自动同步');
     loadSubs();
-  } catch (err) { input.value = String(previous); toast(err.message, 'err'); }
+  });
 });
 
 let tokenLoadRequest = 0;
@@ -1792,20 +2110,19 @@ function renderTokens() {
   const lanIp = state.summary && state.summary.lan_ip;
   const isLocal = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
   box.innerHTML = state.tokens.map(t => {
-    const url = location.origin + '/sub/' + t.token;
-    const lanUrl = (lanIp && isLocal) ? 'http://' + lanIp + ':' + location.port + '/sub/' + t.token : null;
-    return '<div class="token-card" data-id="' + t.id + '">' +
+    const url = subscriptionUrl(t.token);
+    const lanUrl = (lanIp && isLocal) ? subscriptionUrl(t.token, 'http://' + lanIp + (location.port ? ':' + location.port : '')) : null;
+    return '<div class="token-card" data-id="' + esc(t.id) + '">' +
       '<div class="token-head">' +
       '<span class="token-remark">' + iconHTML('key') + ' ' + esc(t.remark) + '</span>' +
       '<span class="token-key">' + esc(t.token.slice(0, 11)) + '…</span>' +
       '<span class="token-meta">' + esc(t.created) + ' 创建 · 被访问 ' + (t.hits || 0) + ' 次' + (t.last_hit ? ' · 最近 ' + esc(t.last_hit) : '') + '</span>' +
       '<div class="token-actions">' +
-      '<button class="btn btn-ghost btn-sm" data-copyurl="' + esc(t.id) + '">' + iconHTML('copy') + 'Clash 订阅</button>' +
-      '<button class="btn btn-ghost btn-sm" data-copyv2ray="' + esc(t.id) + '" title="v2rayN / Shadowrocket 等">' + iconHTML('copy') + 'v2ray 订阅</button>' +
+      '<button class="btn btn-ghost btn-sm" data-copyurl="' + esc(t.id) + '">' + iconHTML('copy') + '复制订阅</button>' +
       '<button class="btn btn-danger-ghost btn-sm" data-deltoken="' + esc(t.id) + '">删除</button>' +
       '</div></div>' +
       '<div class="token-url-row"><span class="token-url" title="' + esc(url) + '">' + esc(url) + '</span>' +
-      '<a class="btn btn-ghost btn-sm" href="' + esc(url) + '?download=1" target="_blank">' + iconHTML('download') + '试下载</a></div>' +
+      '<a class="btn btn-ghost btn-sm" href="' + esc(subscriptionUrl(t.token, location.origin, true)) + '" target="_blank">' + iconHTML('download') + '试下载</a></div>' +
       (lanUrl ? '<div class="token-url-row"><span class="token-url" title="' + esc(lanUrl) + '">' + iconHTML('phone') + ' 局域网导入：' + esc(lanUrl) + '</span>' +
       '<button class="btn btn-ghost btn-sm" data-copylan="' + esc(t.id) + '">复制</button></div>' : '') +
       '</div>';
@@ -1828,20 +2145,14 @@ $('#tokenList').addEventListener('click', async e => {
   const cp = e.target.closest('[data-copyurl]');
   if (cp) {
     const t = state.tokens.find(x => x.id === cp.dataset.copyurl);
-    if (t) copyText(location.origin + '/sub/' + t.token, cp);
+    if (t) copyText(subscriptionUrl(t.token), cp);
     return;
   }
   const lan = e.target.closest('[data-copylan]');
   if (lan) {
     const t = state.tokens.find(x => x.id === lan.dataset.copylan);
     const lanIp = state.summary && state.summary.lan_ip;
-    if (t && lanIp) copyText('http://' + lanIp + ':' + location.port + '/sub/' + t.token, lan);
-    return;
-  }
-  const v2 = e.target.closest('[data-copyv2ray]');
-  if (v2) {
-    const t = state.tokens.find(x => x.id === v2.dataset.copyv2ray);
-    if (t) copyText(location.origin + '/sub/' + t.token + '?target=base64', v2);
+    if (t && lanIp) copyText(subscriptionUrl(t.token, 'http://' + lanIp + (location.port ? ':' + location.port : '')), lan);
     return;
   }
   const del = e.target.closest('[data-deltoken]');
@@ -1862,25 +2173,132 @@ $('#tokenList').addEventListener('click', async e => {
 /* ---------------- 设置 ---------------- */
 
 let settingsLoadRequest = 0;
+const settingWrites = new Map();
+function settingWriteState(key) {
+  let value = settingWrites.get(key);
+  if (!value || value.epoch !== authEpoch) {
+    value = { epoch: authEpoch, successVersion: 0, pending: 0 };
+    settingWrites.set(key, value);
+  }
+  return value;
+}
+function beginSettingWrite(key) {
+  const owner = settingWriteState(key);
+  owner.pending++;
+  return owner;
+}
+function finishSettingWrite(owner) {
+  owner.pending--;
+}
+const inlineSettings = { exclude_dead_in_sub: ['#optExcludeDead', 'checked'],
+  clash_dns: ['#optClashDns', 'checked'], auto_backup: ['#optAutoBackup', 'checked'],
+  auto_sync_min: ['#setAutoSync', 'value'] };
+const inlineSettingQueues = new Map();
+async function saveInlineSetting(key, value, input, onSuccess) {
+  if (!isAdmin()) return;
+  const epoch = authEpoch;
+  const owner = beginSettingWrite(key);
+  const request = owner.request = (owner.request || 0) + 1;
+  const current = () => epoch === authEpoch && isAdmin();
+  const latest = () => current() && request === owner.request;
+  const previous = inlineSettingQueues.get(key);
+  const operation = (previous?.epoch === epoch ? previous.done : Promise.resolve()).then(async () => {
+    try {
+      if (!current() || (key === 'auto_sync_min' && !remoteHttpAvailable())) return;
+      const d = await post('/api/settings', { [key]: value });
+      if (!current()) return;
+      state.settings = { ...(state.settings || {}), [key]: d.settings[key] };
+      owner.successVersion++;
+      if (latest()) {
+        input[inlineSettings[key][1]] = key === 'auto_backup' ? !!d.settings[key] : String(d.settings[key] || 0);
+        onSuccess(d.settings[key]);
+      }
+    } catch (err) {
+      if (!latest()) return;
+      input[inlineSettings[key][1]] = key === 'auto_backup' ? !!state.settings?.[key] : String(state.settings?.[key] || 0);
+      toast(err.message, 'err');
+    } finally {
+      finishSettingWrite(owner);
+    }
+  });
+  inlineSettingQueues.set(key, { epoch, done: operation.catch(() => undefined) });
+  await operation;
+}
+let scheduleBaseline = null;
+let scheduleSave = null;
+let scheduleDraft = null;
+const scheduleFields = { check_interval_min: '#setInterval', check_timeout_s: '#setTimeout', auto_disable_n: '#setAutoDisable' };
+function requireSchedule(settings) {
+  if (!Object.keys(scheduleFields).every(key => Number.isSafeInteger(settings?.[key]) && settings[key] >= 0)
+      || settings.check_timeout_s < 1) throw new Error('定时设置响应不完整，请重新读取。');
+  return settings;
+}
+function scheduleChanges(previous) {
+  const changes = {};
+  for (const [key, selector] of Object.entries(scheduleFields)) {
+    const value = $(selector).value;
+    // A custom server value may not be represented by an option in this select.
+    if (value !== '' && Number(value) !== previous[key]) changes[key] = Number(value);
+  }
+  return changes;
+}
+function setScheduleControls(disabled, message = '', retry = false) {
+  for (const id of ['setInterval', 'setTimeout', 'setAutoDisable', 'btnSaveSettings']) $('#' + id).disabled = disabled;
+  $('#scheduleLoadStatus').textContent = message;
+  $('#btnRetrySchedule').hidden = !retry;
+}
+function resetScheduleForm() {
+  scheduleBaseline = null;
+  scheduleSave = null;
+  scheduleDraft = null;
+  btnBusy($('#btnSaveSettings'), false);
+  setScheduleControls(true);
+  for (const id of ['setInterval', 'setTimeout', 'setAutoDisable']) $('#' + id).value = '';
+}
+function finishScheduleFocus(selector) {
+  if (state.page === 'settings' && document.activeElement === $('#scheduleTitle') && $(selector).getClientRects().length) {
+    $(selector).focus();
+  }
+}
+function fillSchedule(settings) {
+  for (const [key, selector] of Object.entries(scheduleFields)) $(selector).value = String(settings[key]);
+}
 async function loadSettings() {
   if (!isAdmin()) return;
   const requestId = ++settingsLoadRequest;
   const epoch = authEpoch;
   const current = () => requestId === settingsLoadRequest && epoch === authEpoch && isAdmin();
+  const successVersions = Object.fromEntries(Object.keys(inlineSettings).map(key => [key, settingWriteState(key).successVersion]));
+  if (scheduleSave) {
+    await scheduleSave.done;
+    if (!current()) return;
+  }
+  if (scheduleBaseline?.epoch === epoch) scheduleDraft = scheduleChanges(scheduleBaseline.settings);
+  scheduleBaseline = null;
+  setScheduleControls(true, '正在读取定时设置…');
   try {
     const d = await api('/api/settings');
     if (!current()) return;
-    state.settings = d.settings;
+    requireSchedule(d.settings);
+    const settings = { ...d.settings };
+    for (const [key, [selector, property]] of Object.entries(inlineSettings)) {
+      const owner = settingWriteState(key);
+      const newerWriteSucceeded = owner.successVersion !== successVersions[key];
+      if (newerWriteSucceeded) settings[key] = state.settings?.[key];
+      if (!owner.pending && !newerWriteSucceeded) {
+        $(selector)[property] = property === 'checked' ? !!settings[key] : String(settings[key] || 0);
+      }
+    }
+    state.settings = settings;
     if (d.runtime) renderRuntime(d.runtime);
-    $('#setInterval').value = String(d.settings.check_interval_min);
-    $('#setTimeout').value = String(d.settings.check_timeout_s);
-    $('#setAutoDisable').value = String(d.settings.auto_disable_n || 0);
-    $('#setAutoSync').value = String(d.settings.auto_sync_min || 0);
-    $('#optExcludeDead').checked = !!d.settings.exclude_dead_in_sub;
-    $('#optClashDns').checked = !!d.settings.clash_dns;
-    $('#optAutoBackup').checked = !!d.settings.auto_backup;
+    fillSchedule({ ...d.settings, ...scheduleDraft });
+    scheduleDraft = null;
+    scheduleBaseline = { epoch, settings: d.settings };
+    setScheduleControls(false);
+    finishScheduleFocus('#setInterval');
     $('#panelStatusChip').textContent = d.settings.panel_protected ? '已开启保护' : '无保护模式';
     loadUsers();
+    globalThis.SubHubSubscriptionAccess?.loadRequests();
     $('#clashApiUrl').value = d.settings.clash_api_url || '';
     const hasSecret = !!d.settings.clash_secret_set;
     $('#clashApiSecret').value = '';   // 脱敏：不回显明文
@@ -1894,7 +2312,14 @@ async function loadSettings() {
     $('#dbNodes').textContent = state.summary ? state.summary.total : '–';
     $('#dbSubs').textContent = subs.subs.length;
     $('#dbTokens').textContent = state.summary ? state.summary.tokens : '–';
-  } catch (e) { if (current()) toast(e.message, 'err'); }
+  } catch (e) {
+    if (!current()) return;
+    if (scheduleBaseline?.epoch !== epoch) {
+      setScheduleControls(true, '定时设置读取失败。', true);
+      finishScheduleFocus('#btnRetrySchedule');
+    }
+    toast(e.message, 'err');
+  }
 }
 
 function updateClashChip() {
@@ -1903,36 +2328,56 @@ function updateClashChip() {
     ? (st.clash_api_url ? ('已配置 ' + st.clash_api_url) : '未配置') : '远程调用已暂停';
 }
 
+$('#btnRetrySchedule').addEventListener('click', () => {
+  if (!isAdmin() || state.page !== 'settings') return;
+  $('#scheduleTitle').focus();
+  loadSettings();
+});
 $('#btnSaveSettings').addEventListener('click', async () => {
   const btn = $('#btnSaveSettings');
-  const previous = state.settings || {};
-  const restoreForm = () => {
-    $('#setInterval').value = String(previous.check_interval_min ?? 10);
-    $('#setTimeout').value = String(previous.check_timeout_s ?? 3);
-    $('#setAutoDisable').value = String(previous.auto_disable_n ?? 0);
-  };
-  const interval = parseInt($('#setInterval').value, 10);
-  if (interval === 0) {
-    const yes = await confirmModal('关闭定时测活',
-      '关闭后节点存活状态将不再自动更新，需要手动点「立即测活」。确定关闭吗？', '关闭');
-    if (!yes) { restoreForm(); return; }
-  }
-  btnBusy(btn, true, '保存中…');
+  const epoch = authEpoch;
+  if (!isAdmin() || state.page !== 'settings' || btn.disabled || scheduleBaseline?.epoch !== epoch || scheduleSave) return;
+  const previous = scheduleBaseline.settings;
+  const changes = scheduleChanges(previous);
+  if (!Object.keys(changes).length) { toast('设置没有变化'); return; }
+  const owner = {};
+  let finish;
+  owner.done = new Promise(resolve => { finish = resolve; });
+  scheduleSave = owner;
+  const current = () => scheduleSave === owner && authEpoch === epoch && isAdmin();
+  setScheduleControls(true);
   try {
-    const d = await post('/api/settings', {
-      check_interval_min: interval,
-      check_timeout_s: parseInt($('#setTimeout').value, 10),
-      auto_disable_n: parseInt($('#setAutoDisable').value, 10),
-    });
-    state.settings = d.settings;
+    if (changes.check_interval_min === 0) {
+      const yes = await confirmModal('关闭定时测活',
+        '关闭后节点存活状态将不再自动更新，需要手动点「立即测活」。确定关闭吗？', '关闭');
+      if (!current()) return;
+      if (!yes) { fillSchedule(previous); return; }
+    }
+    btnBusy(btn, true, '保存中…');
+    const d = await post('/api/settings', changes);
+    if (!current()) return;
+    const saved = requireSchedule(d.settings);
+    scheduleBaseline = { epoch, settings: saved };
+    state.settings = { ...state.settings, check_interval_min: saved.check_interval_min,
+      check_timeout_s: saved.check_timeout_s, auto_disable_n: saved.auto_disable_n };
+    fillSchedule(saved);
     renderRuntime(d.runtime);
     toast('设置已保存，定时任务已按新配置运行');
     refreshSummary();
   } catch (e) {
-    restoreForm();
+    if (!current()) return;
+    scheduleDraft = changes;
+    scheduleBaseline = null;
     toast(e.message, 'err');
+  } finally {
+    if (current()) {
+      scheduleSave = null;
+      btnBusy(btn, false);
+      const failed = scheduleBaseline?.epoch !== epoch;
+      setScheduleControls(failed, failed ? '请重新读取以确认当前设置。' : '', failed);
+    }
+    finish();
   }
-  finally { btnBusy(btn, false); }
 });
 
 $('#btnWipe').addEventListener('click', async () => {
@@ -2001,29 +2446,16 @@ document.addEventListener('keydown', e => {
   goto(map[e.key]);
 });
 
-/* Escape 关闭节点详情 / 导入预览 / 备份管理弹窗（复用各自的关闭按钮逻辑）。
-   modalMask（确认/输入弹窗）在最上层时交给 modalCore 自己的 escHandler，只关最上层 */
+/* Escape only closes the top dialog, including dialogs opened by late requests. */
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape') return;
-  if (!$('#modalMask').hidden) return;
-  const closers = [
-    ['previewMask', 'previewCancel'],
-    ['detailMask', 'detailClose'],
-    ['backupMask', 'backupClose'],
-  ];
-  for (const [maskId, btnId] of closers) {
-    const m = $('#' + maskId);
-    if (m && !m.hidden) {
-      const btn = $('#' + btnId);
-      if (btn) btn.click();
-      else m.hidden = true;
-      return;
-    }
-  }
+  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  const top = dialogFocusStack[dialogFocusStack.length - 1];
+  if (top && !top.mask.hidden) { e.preventDefault(); top.close(); }
 });
 
 setInterval(() => {
   if (document.hidden || !$('#authMask').hidden || checkPolling) return;
+  if (!isAdmin()) { window.SubHubSubscriptionAccess?.loadMine(); return; }
   refreshSummary();
 }, 60000);
 
@@ -2034,6 +2466,7 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   if (!$('#authMask').hidden) return;
+  if (!isAdmin()) { window.SubHubSubscriptionAccess?.loadMine(); return; }
   if (checkPolling) {
     if (!checkPollBusy) {
       clearTimeout(checkPollTimer);
@@ -2065,19 +2498,23 @@ function applyRole() {
   if (state.me.authenticated && state.me.username) {
     chip.hidden = false;
     $('#topUserName').textContent = state.me.username +
-      (admin ? ' · 管理员' : ' · 只读');
+      (admin ? ' · 管理员' : ' · 普通用户');
   } else {
     chip.hidden = true;
   }
   $$('.role-admin-only').forEach(el => { el.hidden = !admin; });
-  if (!admin && ADMIN_PAGES.has(state.page)) goto('dashboard');
+  $$('.role-user-only').forEach(el => { el.hidden = admin || !state.me.authenticated; });
+  $('#topStatus').hidden = !admin;
+  if (!admin && ADMIN_PAGES.has(state.page)) goto('my-subscription');
   renderNodes();
   applyRemoteHttpPolicy();
 }
 
 $('#topLogout').addEventListener('click', async () => {
   stopCheckPolling();
-  try { await post('/api/logout', {}); } catch (e) { /* ignore */ }
+  const logout = post('/api/logout', {});
+  showAuthMask();
+  try { await logout; } catch (e) { /* ignore */ }
   location.reload();
 });
 
@@ -2155,6 +2592,7 @@ async function init() {
   });
   if (!await loadMe() || epoch !== authEpoch) return;
   goto(pageFromLocation(), { push: false });
+  if (!isAdmin()) return;
   await loadCountries();
   if (epoch !== authEpoch) return;
   await refreshSummary();
@@ -2166,4 +2604,8 @@ async function init() {
   if (state.me.role === 'admin') loadSettings();   // 设置接口仅管理员可读，普通用户跳过避免 403 toast
 }
 
+window.SubHubSubscriptionAccess?.bind({
+  $, api, post, esc, iconHTML, toast, copyText, promptModal,
+  getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
+});
 init();

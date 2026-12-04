@@ -11,9 +11,10 @@ import {
   type SchedulerDependencies, type SchedulerPhase, type SchedulerState,
 } from '../src/scheduler.ts';
 import { AppSignal } from '../src/util.ts';
+import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 const START = Date.parse('2026-11-19T01:00:00Z');
-const env = { REMOTE_HTTP_ENABLED: 'true' } as Env;
+const env = { REMOTE_HTTP_ENABLED: 'true', EGRESS: syntheticEgress } as Env;
 
 function dependencies(patch: Partial<SchedulerDependencies> = {}): SchedulerDependencies {
   return {

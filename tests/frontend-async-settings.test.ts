@@ -52,7 +52,7 @@ function checkboxHarness() {
     refreshPreview: () => { previews++; },
   };
   const source = section('let excludeDeadSettingRequest = 0;', "\n$('#btnSaveClash'");
-  runInNewContext('(() => { ' + source + ' })()', context);
+  runInNewContext('(() => { ' + section('let settingsLoadRequest = 0;', 'let scheduleBaseline = null;') + source + ' })()', context);
   return {
     element: (selector: string) => elements.get(selector)!, pending, messages,
     context, calls, get authEpoch() { return authEpoch; }, set authEpoch(value: number) { authEpoch = value; context.authEpoch = value; },
@@ -168,6 +168,8 @@ function backupHarness() {
     api: () => request.promise,
     authEpoch,
     isAdmin: () => admin,
+    document: { activeElement: null },
+    openDialogFocus() {},
     toast: (message: string) => messages.push(message),
     esc: (value: string) => value,
     fmtBytes: (value: number) => value + ' B',

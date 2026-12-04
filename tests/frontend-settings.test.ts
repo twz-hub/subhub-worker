@@ -4,10 +4,11 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
-const start = app.indexOf('async function loadSettings() {');
+const start = app.indexOf('let settingsLoadRequest = 0;');
 const end = app.indexOf('\nfunction updateClashChip() {', start);
 assert.ok(start >= 0 && end > start, 'settings loader must remain present');
 const source = app.slice(start, end);
+const saveSource = app.slice(app.indexOf("$('#btnRetrySchedule').addEventListener"), app.indexOf("$('#btnWipe').addEventListener"));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -17,7 +18,9 @@ function deferred<T>() {
 }
 
 type PendingRequest = ReturnType<typeof deferred<unknown>>;
-type Element = { value: string; textContent: string | number; checked: boolean; placeholder: string };
+type Element = { value: string; textContent: string | number; checked: boolean; placeholder: string;
+  disabled: boolean; hidden: boolean; addEventListener(event: string, listener: () => Promise<void>): void;
+  focus(): void; getClientRects(): number[] };
 type Settings = ReturnType<typeof response>['settings'];
 
 function response(interval: number) {
@@ -35,7 +38,10 @@ function harness() {
   const requests = new Map<string, PendingRequest[]>();
   const arrivals = new Map<string, ReturnType<typeof deferred<PendingRequest>>>();
   const elements = new Map<string, Element>();
-  const state = { settings: null as Settings | null, summary: { total: 72, tokens: 1 } };
+  const state = { page: 'settings', settings: null as Settings | null, summary: { total: 72, tokens: 1 } };
+  const clicks = new Map<string, () => Promise<void>>();
+  const document = { activeElement: null as Element | null };
+  const writes: { body: Record<string, number>; pending: PendingRequest }[] = [];
   const messages: Array<{ text: string; type: string }> = [];
   const runtimes: unknown[] = [];
   let admin = true;
@@ -43,14 +49,16 @@ function harness() {
   let chipUpdates = 0;
   const element = (selector: string) => {
     if (!elements.has(selector)) elements.set(selector, {
-      value: 'untouched', textContent: 'untouched', checked: false, placeholder: 'untouched',
+      value: 'untouched', textContent: 'untouched', checked: false, placeholder: 'untouched', disabled: false, hidden: false,
+      addEventListener(event, listener) { assert.equal(event, 'click'); clicks.set(selector, listener); },
+      focus() { document.activeElement = this; }, getClientRects: () => [1],
     });
     return elements.get(selector)!;
   };
   const context = {
     authEpoch: 0,
     isAdmin: () => admin,
-    state,
+    state, document,
     $: element,
     api: (path: string) => {
       assert.ok(['/api/settings', '/api/subs'].includes(path), 'unexpected settings request');
@@ -62,12 +70,20 @@ function harness() {
       return request.promise;
     },
     renderRuntime: (runtime: unknown) => { runtimes.push(runtime); },
+    post: (path: string, body: Record<string, number>) => {
+      assert.equal(path, '/api/settings');
+      const pending = deferred<unknown>();
+      writes.push({ body: { ...body }, pending });
+      return pending.promise;
+    },
+    btnBusy: (button: Element, busy: boolean) => { button.disabled = busy; },
+    refreshSummary: () => {},
     loadUsers: () => { userLoads++; },
     updateClashChip: () => { chipUpdates++; },
     toast: (text: string, type: string) => { messages.push({ text, type }); },
   };
-  const loadSettings = runInNewContext('(() => { let settingsLoadRequest = 0; ' + source +
-    '\nreturn loadSettings; })()', context) as () => Promise<void>;
+  const { loadSettings, resetScheduleForm } = runInNewContext('(() => { ' + source + saveSource +
+    '\nreturn { loadSettings, resetScheduleForm }; })()', context) as { loadSettings(): Promise<void>; resetScheduleForm(): void };
   const request = (path: string, index = 0): Promise<PendingRequest> => {
     const existing = requests.get(path)?.[index];
     if (existing) return Promise.resolve(existing);
@@ -77,7 +93,8 @@ function harness() {
     return arrival.promise;
   };
 
-  return { loadSettings, request, state, element, messages, runtimes, context,
+  return { loadSettings, resetScheduleForm, request, state, element, messages, runtimes, context, writes, document,
+    click: (id: string) => clicks.get(id)!(),
     setAdmin: (value: boolean) => { admin = value; },
     get userLoads() { return userLoads; }, get chipUpdates() { return chipUpdates; } };
 }
@@ -203,5 +220,87 @@ test('loadSettings stops applying an in-flight response when administrator acces
 
   assert.equal(view.state.settings, null);
   assert.equal(view.element('#setInterval').value, 'untouched');
+  assert.deepEqual(view.messages, []);
+});
+
+const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
+const controls = ['setInterval', 'setTimeout', 'setAutoDisable', 'btnSaveSettings'];
+const persisted = () => ({ settings: { ...response(30).settings, check_timeout_s: 5, auto_disable_n: 10 } });
+
+async function hydrate(view: ReturnType<typeof harness>) {
+  const load = view.loadSettings();
+  (await view.request('/api/settings')).resolve(persisted());
+  (await view.request('/api/subs')).resolve({ subs: [] });
+  await load;
+}
+
+test('schedule shortcut cannot save placeholders or a malformed settings response; retry submits only an edited interval', async () => {
+  const view = harness();
+  for (const id of controls) assert.match(html, new RegExp('id="' + id + '"[^>]*\\bdisabled\\b'));
+  view.element('#scheduleTitle').focus();
+  const load = view.loadSettings();
+  assert.ok(controls.every(id => view.element('#' + id).disabled));
+  await view.click('#btnSaveSettings');
+  (await view.request('/api/settings')).resolve({ settings: { check_interval_min: 30 } });
+  await load;
+  assert.equal(view.element('#btnRetrySchedule').hidden, false);
+  assert.equal(view.document.activeElement, view.element('#btnRetrySchedule'));
+  await view.click('#btnSaveSettings');
+  assert.equal(view.writes.length, 0);
+
+  await view.click('#btnRetrySchedule');
+  (await view.request('/api/settings', 1)).resolve(persisted());
+  (await view.request('/api/subs')).resolve({ subs: [] });
+  assert.equal(view.document.activeElement, view.element('#setInterval'));
+  assert.ok(controls.every(id => !view.element('#' + id).disabled));
+  assert.equal(view.element('#setTimeout').value, '5');
+  assert.equal(view.element('#setAutoDisable').value, '10');
+  view.element('#setInterval').value = '15';
+  const save = view.click('#btnSaveSettings');
+  assert.deepEqual(view.writes.map(w => w.body), [{ check_interval_min: 15 }]);
+  await view.click('#btnSaveSettings');
+  assert.equal(view.writes.length, 1);
+  view.writes[0].pending.resolve({ settings: { ...persisted().settings, check_interval_min: 15 } });
+  await save;
+  assert.equal(view.element('#setTimeout').value, '5');
+  assert.equal(view.element('#setAutoDisable').value, '10');
+});
+
+test('overlapping settings refreshes preserve local edits and adopt new untouched values', async () => {
+  const view = harness();
+  await hydrate(view);
+  view.element('#setInterval').value = '15';
+  const a = view.loadSettings();
+  const b = view.loadSettings();
+  (await view.request('/api/settings', 2)).resolve({ settings: { ...persisted().settings, auto_disable_n: 3 } });
+  (await view.request('/api/subs', 1)).resolve({ subs: [] });
+  await b;
+  view.element('#setTimeout').value = '2';
+  (await view.request('/api/settings', 1)).resolve(response(60));
+  await a;
+  assert.deepEqual(controls.slice(0, 3).map(id => view.element('#' + id).value), ['15', '2', '3']);
+  const save = view.click('#btnSaveSettings');
+  assert.deepEqual(view.writes[0].body, { check_interval_min: 15, check_timeout_s: 2 });
+  view.writes[0].pending.resolve({ settings: { ...persisted().settings, ...view.writes[0].body, auto_disable_n: 3 } });
+  await save;
+});
+
+test('logout discards pending schedule writes and drafts before another account loads', async () => {
+  const view = harness();
+  await hydrate(view);
+  view.element('#setInterval').value = '15';
+  const save = view.click('#btnSaveSettings');
+  const oldLoad = view.loadSettings();
+  view.context.authEpoch++;
+  view.resetScheduleForm();
+  const newLoad = view.loadSettings();
+  (await view.request('/api/settings', 1)).resolve(response(60));
+  (await view.request('/api/subs', 1)).resolve({ subs: [] });
+  await newLoad;
+  view.writes[0].pending.resolve({ settings: { ...persisted().settings, check_interval_min: 15 } });
+  await Promise.all([save, oldLoad]);
+  assert.equal(view.element('#setInterval').value, '60');
+  assert.equal(view.state.settings?.check_interval_min, 60);
+  assert.equal(view.element('#btnSaveSettings').disabled, false);
   assert.deepEqual(view.messages, []);
 });

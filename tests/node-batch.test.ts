@@ -111,7 +111,7 @@ async function readerCookie(secret: string) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const signature = [...new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload)))]
     .map(value => value.toString(16).padStart(2, '0')).join('');
-  return 'subhub_panel=' + payload + '.' + signature;
+  return '__Host-subhub_panel=' + payload + '.' + signature;
 }
 
 test('ordinary readers and unauthenticated requests cannot mutate either batch API', async t => {

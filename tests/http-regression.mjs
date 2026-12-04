@@ -3,7 +3,7 @@ import { request as httpRequest } from 'node:http';
 import { isAbsolute, join } from 'node:path';
 import { parse as parseYAML } from 'yaml';
 
-const TARGET = 'http://127.0.0.1:8798';
+let TARGET = 'http://127.0.0.1:8798';
 const QA_NAME = 'subhub-security-qa';
 const MIB = 1024 * 1024;
 const SOURCE_MARKER = 'DEMO_QA_ONLY_NOT_SECRET';
@@ -113,20 +113,9 @@ async function rejectOversizedBeforeUpload(path, body, cookie, expected = 413) {
 function sessionCookie(response) {
   const values = typeof response.headers.getSetCookie === 'function'
     ? response.headers.getSetCookie() : [response.headers.get('Set-Cookie') || ''];
-  const value = values.find(item => item.startsWith('subhub_panel='));
+  const value = values.find(item => item.startsWith('__Host-subhub_panel=') || item.startsWith('subhub_panel='));
   requireCondition(Boolean(value), 'MISSING_SESSION_COOKIE');
   return value.split(';')[0];
-}
-
-function safeReaderNodes(data) {
-  requireCondition(Array.isArray(data.nodes), 'MISSING_READER_NODES');
-  const encoded = JSON.stringify(data);
-  requireCondition(!encoded.includes(SOURCE_MARKER) && !encoded.includes(SOURCE_URL), 'LEGACY_SOURCE_CREDENTIAL_EXPOSED');
-  requireCondition(!encoded.includes(NODE_PASSWORD), 'NODE_CREDENTIAL_EXPOSED');
-  for (const node of data.nodes) {
-    requireCondition(!Object.hasOwn(node, 'detail') && !Object.hasOwn(node, 'fingerprint'), 'READER_RECEIVED_PRIVATE_NODE_FIELDS');
-    requireCondition(['text', 'url', 'manual', 'sample', 'restore', 'demo', 'subscription'].includes(node.source), 'READER_RECEIVED_RAW_SOURCE');
-  }
 }
 
 const settings = { check_interval_min: 0, auto_sync_min: 0, auto_backup: false, clash_sync_min: 0,
@@ -179,7 +168,8 @@ async function run() {
   requireCondition(runtimeStat.isFile() && runtimeStat.size <= 64 * 1024, 'INVALID_QA_RUNTIME_FILE');
   let runtime;
   try { runtime = JSON.parse(await readFile(runtimePath, 'utf8')); } catch { throw new Error('INVALID_QA_RUNTIME_JSON'); }
-  requireCondition(runtime?.name === QA_NAME && runtime?.baseUrl === TARGET, 'REFUSING_NON_QA_TARGET');
+  requireCondition(runtime?.name === QA_NAME && /^http:\/\/127\.0\.0\.1:(8798|88\d{2})$/.test(runtime?.baseUrl), 'REFUSING_NON_QA_TARGET');
+  TARGET = runtime.baseUrl;
   requireCondition(typeof runtime.setupToken === 'string' && runtime.setupToken.length >= 32, 'INVALID_QA_SETUP_CONFIGURATION');
   for (const value of [runtime.adminPassword, runtime.readerPassword]) {
     requireCondition(typeof value === 'string' && value.length >= 12 && value.length <= 256, 'INVALID_QA_PASSWORD_CONFIGURATION');
@@ -192,16 +182,14 @@ async function run() {
   });
 
   let adminCookie, readerCookie;
-  await check('setup admin and create reader', async () => {
+  await check('setup admin and self-register ordinary user', async () => {
     const setup = await jsonRequest('/api/setup', { data: { setup_token: runtime.setupToken, username: 'qa_admin', password: runtime.adminPassword } });
     requireCondition(setup.data.role === 'admin', 'SETUP_DID_NOT_CREATE_ADMIN');
     adminCookie = sessionCookie(setup.response);
-    const created = await jsonRequest('/api/users/create', { cookie: adminCookie,
-      data: { username: 'qa_reader', password: runtime.readerPassword, role: 'user' } });
-    requireCondition(created.data.user?.role === 'user', 'READER_CREATION_FAILED');
-    const loggedIn = await jsonRequest('/api/login', { data: { username: 'qa_reader', password: runtime.readerPassword } });
-    requireCondition(loggedIn.data.role === 'user', 'READER_LOGIN_FAILED');
-    readerCookie = sessionCookie(loggedIn.response);
+    const created = await jsonRequest('/api/register', {
+      data: { username: 'qa_reader', password: runtime.readerPassword, role: 'admin' } });
+    requireCondition(created.data.role === 'user', 'REGISTERED_USER_ROLE_ESCALATION');
+    readerCookie = sessionCookie(created.response);
     const status = await jsonRequest('/api/panel/status');
     requireCondition(status.data.setup_required === false, 'SETUP_STATE_NOT_UPDATED');
   });
@@ -214,11 +202,12 @@ async function run() {
     return { restored_nodes: restored.data.restored_nodes, subscriptions: 1 };
   });
 
-  await check('reader node view excludes credentials and private fields', async () => {
-    const { data } = await jsonRequest('/api/nodes', { cookie: readerCookie });
-    requireCondition(data.nodes?.length === 3, 'READER_NODE_COUNT_MISMATCH');
-    safeReaderNodes(data);
-    requireCondition(data.nodes.filter(item => item.source === 'subscription').length === 2, 'READER_SOURCE_NORMALIZATION_MISMATCH');
+  await check('new user has no subscription token or inventory access', async () => {
+    const { data } = await jsonRequest('/api/my/subscription', { cookie: readerCookie });
+    requireCondition(data.subscription?.status === 'none' && !data.subscription.token, 'REGISTRATION_GRANTED_SUBSCRIPTION');
+    for (const path of ['/api/nodes', '/api/summary', '/api/countries', '/api/subscription-requests']) {
+      await jsonRequest(path, { cookie: readerCookie, expected: 403 });
+    }
   });
 
   await check('reader cannot use full node and management export interfaces', async () => {
@@ -244,8 +233,7 @@ async function run() {
     requireCondition(imported.data.added === 1 && imported.data.skipped === 0, 'TLS_VARIANT_WRONGLY_DEDUPLICATED');
     const repeated = await jsonRequest('/api/nodes/import', { cookie: adminCookie, data });
     requireCondition(repeated.data.added === 0 && repeated.data.skipped === 1, 'IDENTICAL_NODE_NOT_DEDUPLICATED');
-    const listed = await jsonRequest('/api/nodes', { cookie: readerCookie });
-    safeReaderNodes(listed.data);
+    const listed = await jsonRequest('/api/nodes', { cookie: adminCookie });
     requireCondition(listed.data.nodes.length === 4, 'TLS_VARIANT_TOTAL_MISMATCH');
     return { nodes_after_variant_import: 4, repeated_import_added: 0 };
   });
@@ -337,10 +325,51 @@ async function run() {
     }
   }
 
-  await check('final reader response remains redacted after round trips', async () => {
-    const { data } = await jsonRequest('/api/nodes', { cookie: readerCookie });
-    safeReaderNodes(data);
-    requireCondition(data.nodes?.length === 4, 'FINAL_QA_INVENTORY_MISMATCH');
+  await check('subscription approval grants personal links and disable revokes cached downloads', async () => {
+    const me = await jsonRequest('/api/me', { cookie: readerCookie });
+    const userId = me.data.id;
+    const apply = await jsonRequest('/api/my/subscription/request', { cookie: readerCookie, data: { note: 'Synthetic QA application', user_id: 'forged-id' } });
+    requireCondition(apply.data.subscription.status === 'pending' && !apply.data.subscription.token, 'PENDING_APPLICATION_HAS_ACCESS');
+    await jsonRequest('/api/my/subscription/request', { cookie: readerCookie, data: { note: 'duplicate' } });
+    const list = await jsonRequest('/api/subscription-requests', { cookie: adminCookie });
+    requireCondition(list.data.requests.length === 1 && list.data.requests[0].user_id === userId, 'APPLICATION_OWNER_MISMATCH');
+    requireCondition(!Object.hasOwn(list.data.requests[0], 'token'), 'ADMIN_LIST_EXPOSED_PERSONAL_TOKEN');
+    await jsonRequest('/api/subscription-requests/review', { cookie: readerCookie, data: { user_id: userId, action: 'approve' }, expected: 403 });
+    await jsonRequest('/api/subscription-requests/review', { cookie: adminCookie, data: { user_id: userId, action: 'approve' } });
+    const approved = await jsonRequest('/api/my/subscription', { cookie: readerCookie });
+    const token = approved.data.subscription.token;
+    requireCondition(/^uk-[a-f0-9]{48}$/.test(token), 'PERSONAL_TOKEN_MISSING');
+    async function download(value, target, expected = 200) {
+      const response = await fetch(new URL('/sub/' + value + '?target=' + target, TARGET), { signal: AbortSignal.timeout(15000) });
+      requireCondition(response.status === expected, 'PERSONAL_SUBSCRIPTION_STATUS_MISMATCH');
+      return response.text();
+    }
+    const clash = parseYAML(await download(token, 'clash'));
+    requireCondition(clash.proxies?.length === 4 && clash['proxy-groups'].length >= 2, 'PERSONAL_CLASH_EXPORT_INVALID');
+    const singbox = JSON.parse(await download(token, 'singbox'));
+    requireCondition(singbox.outbounds.filter(item => item.server).length === 4, 'PERSONAL_SINGBOX_EXPORT_INVALID');
+    requireCondition(Buffer.from(await download(token, 'base64'), 'base64').toString('utf8').trim().split('\n').length === 4, 'PERSONAL_BASE64_EXPORT_INVALID');
+    const backup = await downloadBackup(adminCookie);
+    requireCondition(!JSON.stringify(backup.backup).includes(token) && !Object.hasOwn(backup.backup, 'user_subscriptions'), 'BACKUP_EXPOSED_PERSONAL_GRANT');
+    await jsonRequest('/api/restore', { cookie: adminCookie, data: backup.backup });
+    requireCondition((await jsonRequest('/api/my/subscription', { cookie: readerCookie })).data.subscription.token === token, 'RESTORE_CHANGED_PERSONAL_GRANT');
+    await jsonRequest('/api/subscription-requests/review', { cookie: adminCookie, data: { user_id: userId, action: 'disable', note: 'QA revocation' } });
+    for (const target of ['clash', 'singbox', 'base64']) await download(token, target, 403);
+    const disabled = await jsonRequest('/api/my/subscription', { cookie: readerCookie });
+    requireCondition(disabled.data.subscription.status === 'disabled' && !disabled.data.subscription.token, 'DISABLED_GRANT_EXPOSED_TOKEN');
+    await jsonRequest('/api/my/subscription/request', { cookie: readerCookie, data: {} });
+    await jsonRequest('/api/subscription-requests/review', { cookie: adminCookie, data: { user_id: userId, action: 'reject', note: 'QA rejection' } });
+    requireCondition((await jsonRequest('/api/my/subscription', { cookie: readerCookie })).data.subscription.status === 'rejected', 'APPLICATION_REJECTION_FAILED');
+    await jsonRequest('/api/my/subscription/request', { cookie: readerCookie, data: {} });
+    await jsonRequest('/api/subscription-requests/review', { cookie: adminCookie, data: { user_id: userId, action: 'approve' } });
+    const renewed = (await jsonRequest('/api/my/subscription', { cookie: readerCookie })).data.subscription.token;
+    requireCondition(renewed !== token, 'REAPPROVAL_REUSED_REVOKED_TOKEN');
+    await download(token, 'clash', 403);
+    await download(renewed, 'clash');
+    await jsonRequest('/api/users/delete', { cookie: adminCookie, data: { id: userId } });
+    await download(renewed, 'clash', 403);
+    await jsonRequest('/api/my/subscription', { cookie: readerCookie, expected: 401 });
+    return { formats_verified: 3, token_rotated: true, deletion_revoked: true };
   });
 }
 

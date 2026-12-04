@@ -1,7 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, Settings } from './types';
 import { applicationFetch } from './application';
-import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, type Usage } from './cloud-runtime';
+import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
+import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
+import { prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerRecoveryAlarmAt,
   type SchedulerState } from './scheduler';
@@ -17,26 +19,36 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private cache = new ApplicationCache();
   private savedScheduler = '';
   private savedUsage = '';
+  private downloads!: SubscriptionDownloads;
+  private savedDownloadBudget = '';
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<Usage | SchedulerState>(['usage', 'scheduler']);
+      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget>(['usage', 'scheduler', 'download-budget']);
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined);
       if (stored.has('scheduler')) this.savedScheduler = JSON.stringify(stored.get('scheduler'));
       if (stored.has('usage')) this.savedUsage = JSON.stringify(stored.get('usage'));
+      if (stored.has('download-budget')) this.savedDownloadBudget = JSON.stringify(stored.get('download-budget'));
       // Recover a lost alarm after a restart, but preserve any alarm already
       // persisted by the Durable Object.
       if (stored.has('scheduler')) {
         const alarm = await ctx.storage.getAlarm();
         if (alarm === null) await ctx.storage.setAlarm(schedulerRecoveryAlarmAt(this.scheduler));
       }
-      this.application = { ...env, DB: meteredDatabase(env.DB, this.guard), CLOUD: {
+      const database = meteredDatabase(env.DB, this.guard);
+      this.downloads = new SubscriptionDownloads(async (id, count, at) => {
+        await database.prepare('UPDATE tokens SET hits=hits+?,last_hit=? WHERE id=?').bind(count, at, id).run();
+      }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
+      stored.get('download-budget') as DownloadBudget | undefined);
+      this.application = { ...env, DB: database, CLOUD: {
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),
+        subscriptionDownload: (id, recordStatistics = true, countGlobal = true) => this.downloads.admit(id, recordStatistics, countGlobal),
+        recordSubscriptionDownload: id => this.downloads.recordDownload(id),
         reserveHealthQueue: async count => {
           const reservation = reserveHealthQueue(this.scheduler, count);
           this.scheduler = reservation.state;
@@ -69,11 +81,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private async saveState() {
     const scheduler = JSON.stringify(this.scheduler), usage = JSON.stringify(this.guard.usage);
-    const update: Record<string, SchedulerState | Usage> = {};
+    const downloadBudget = JSON.stringify(this.downloads.budget);
+    const update: Record<string, SchedulerState | Usage | DownloadBudget> = {};
     if (scheduler !== this.savedScheduler) update.scheduler = this.scheduler;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
+    if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
     if (Object.keys(update).length) await this.ctx.storage.put(update);
     this.savedScheduler = scheduler; this.savedUsage = usage;
+    this.savedDownloadBudget = downloadBudget;
   }
 
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {
@@ -85,11 +100,19 @@ export class SubHubCoordinator extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const prepared = await prepareSmallJsonRequest(request);
+    if (prepared instanceof Response) return prepared;
+    request = prepared;
     return this.serialized(async () => {
       const path = new URL(request.url).pathname;
-      const mutation = request.method === 'POST' && !['/api/login', '/api/nodes/preview-import', '/api/health/advance'].includes(path);
+      const mutation = request.method === 'POST' && ![
+        '/api/login', '/api/register', '/api/my/subscription/request', '/api/subscription-requests/review',
+        '/api/nodes/preview-import', '/api/health/advance',
+      ].includes(path);
       const before = this.guard.writeGeneration;
-      this.guard.essential = ['/api/login', '/api/logout', '/api/users/password', '/api/setup', '/api/me', '/api/panel/status'].includes(path);
+      // Recovery mutations still pass normal administrator authorization.
+      this.guard.essential = ['/api/login', '/api/logout', '/api/users/password', '/api/setup', '/api/me', '/api/panel/status',
+        '/api/tokens/delete', '/api/subscription-requests/review'].includes(path);
       try {
         const response = await applicationFetch(request, this.application);
         return response;
