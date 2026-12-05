@@ -107,6 +107,24 @@ test('confirming an all-invalid manual import remains rejected without node writ
   assert.equal(view.networkCalls(), 0);
 });
 
+test('unsupported XHTTP links preview with guidance and cannot create incomplete nodes', async t => {
+  const view = await fixture(t);
+  const value = 'vless://11111111-1111-4111-8111-111111111111@edge.example.invalid:443?' +
+    'security=tls&type=xhttp&path=%2Frequired&host=front.example.invalid&mode=packet-up';
+  const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.count, 0);
+  assert.equal(preview.data.new_count, 0);
+  assert.deepEqual(preview.data.items, []);
+  assert.match(preview.data.errors[0], /XHTTP.*Clash YAML/);
+
+  const imported = await view.post('/api/nodes/import', { mode: 'text', value });
+  assert.equal(imported.status, 400);
+  assert.match(imported.data.error, /XHTTP.*Clash YAML/);
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  assert.equal(view.networkCalls(), 0);
+});
+
 test('mixed manual preview and confirmation retain matching new and duplicate counts', async t => {
   const view = await fixture(t);
   const existing = 'trojan://synthetic-password@existing.example.invalid:443#existing';

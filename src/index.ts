@@ -13,15 +13,24 @@ const coordinator = (env: GatewayEnv) => env.COORDINATOR.getByName('subhub-v1');
 export default {
   async fetch(request: Request, env: GatewayEnv): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/sub/')) {
-      try { return await coordinator(env).fetch(request); }
-      catch {
-        const headers = secureHeaders({ 'Cache-Control': 'no-store, private' });
-        return Response.json({ ok: false, error: '云端执行器暂时不可用，请稍后重试' }, { status: 503, headers });
+    let response: Response;
+    try {
+      if (url.pathname === '/api' || url.pathname === '/sub' ||
+          url.pathname.startsWith('/api/') || url.pathname.startsWith('/sub/')) {
+        response = await coordinator(env).fetch(request);
+      } else {
+        if (url.pathname.startsWith('/static/')) url.pathname = url.pathname.slice(7);
+        response = await env.ASSETS.fetch(new Request(url, request));
       }
+    } catch {
+      response = Response.json({ ok: false, error: '云端服务暂时不可用，请稍后重试' }, {
+        status: 503, headers: { 'Cache-Control': 'no-store, private' },
+      });
     }
-    if (url.pathname.startsWith('/static/')) url.pathname = url.pathname.slice(7);
-    return env.ASSETS.fetch(new Request(url, request));
+    return new Response(request.method === 'HEAD' ? null : response.body, {
+      status: response.status, statusText: response.statusText,
+      headers: secureHeaders(response.headers, request.url),
+    });
   },
   // Hourly watchdog restores missing alarms; business work only runs in the DO.
   async scheduled(_event: ScheduledController, env: GatewayEnv): Promise<void> {

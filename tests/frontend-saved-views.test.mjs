@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const script = readFileSync(new URL('../static/node-saved-views.js', import.meta.url), 'utf8');
+
+const key = id => 'subhub_node_views_v2:' + id;
+
+function fixture(initial = '[]', initialUser = 'admin-a', values = new Map()) {
+  if (initial !== null) values.set(key(initialUser), initial);
+  const elements = new Map();
+  for (const id of ['savedNodeViews', 'savedNodeViewName', 'savedNodeViewStatus', 'btnSaveNodeView',
+    'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter']) {
+    const handlers = new Map();
+    elements.set(id, { value: '', disabled: false, textContent: '', children: [], dataset: {},
+      replaceChildren(...children) { this.children = children; },
+      addEventListener(type, callback) { handlers.set(type, callback); },
+      dispatch(type) { handlers.get(type)?.({ target: this }); },
+      click() { handlers.get('click')?.({ target: this }); },
+    });
+  }
+  elements.get('sortMode').value = 'default';
+  elements.get('countryFilter').value = '';
+  const activeStatus = { dataset: { status: '' } };
+  const events = [];
+  let user = initialUser;
+  const window = {};
+  runInNewContext(script, {
+    window,
+    document: {
+      getElementById: id => elements.get(id),
+      createElement: tag => ({ tag, value: '', textContent: '' }),
+      querySelector: () => activeStatus,
+      dispatchEvent: event => events.push(event),
+    },
+    localStorage: {
+      getItem: key => values.get(key) ?? null,
+      setItem(key, value) { values.set(key, value); },
+      removeItem(key) { values.delete(key); },
+    },
+    CustomEvent: function (type, init) { return { type, ...init }; },
+  });
+  window.SubHubNodeSavedViews.bind({ getUser: () => user });
+  return { elements, values, activeStatus, events, savedViews: window.SubHubNodeSavedViews,
+    setUser(value, synchronize = true) { user = value; if (synchronize) window.SubHubNodeSavedViews.sync(); } };
+}
+
+test('saved node views expose labeled controls and load as a separate local module', () => {
+  for (const id of ['savedNodeViews', 'savedNodeViewName', 'btnSaveNodeView', 'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView']) {
+    assert.match(html, new RegExp('id="' + id + '"'));
+  }
+  assert.match(html, /<script src="\/node-saved-views\.js"><\/script>/);
+});
+
+test('views create, apply, update, and delete only bounded non-secret filters', () => {
+  const view = fixture();
+  const { elements, values, activeStatus, events } = view;
+  elements.get('savedNodeViewName').value = 'Fast Japan';
+  activeStatus.dataset.status = 'alive';
+  elements.get('countryFilter').value = 'JP';
+  elements.get('sortMode').value = 'latency';
+  elements.get('btnSaveNodeView').click();
+  assert.deepEqual(JSON.parse(values.get(key('admin-a'))), [
+    { name: 'Fast Japan', status: 'alive', country: 'JP', sort: 'latency' },
+  ]);
+  assert.equal(elements.get('savedNodeViewStatus').textContent, '已保存（搜索关键词不保存）');
+
+  elements.get('savedNodeViews').value = '0';
+  elements.get('savedNodeViews').dispatch('change');
+  elements.get('btnApplyNodeView').click();
+  assert.equal(events[0].type, 'subhub:apply-node-view');
+  assert.equal(events[0].detail.name, 'Fast Japan');
+
+  activeStatus.dataset.status = 'dead';
+  elements.get('countryFilter').value = 'SG';
+  elements.get('sortMode').value = 'name';
+  elements.get('btnUpdateNodeView').click();
+  assert.deepEqual(JSON.parse(values.get(key('admin-a')))[0], {
+    name: 'Fast Japan', status: 'dead', country: 'SG', sort: 'name',
+  });
+
+  elements.get('btnDeleteNodeView').click();
+  assert.deepEqual(JSON.parse(values.get(key('admin-a'))), []);
+  assert.equal(elements.get('btnApplyNodeView').disabled, true);
+});
+
+test('malformed storage is filtered, names are unique, and saved views are capped', () => {
+  const unsafe = JSON.stringify([
+    { name: '<img src=x onerror=alert(1)>', status: '', country: '', sort: 'default' },
+    { name: 'bad', status: 'admin', country: '', sort: 'default' },
+    ...Array.from({ length: 21 }, (_, index) => ({ name: 'View ' + index, status: '', country: '', sort: 'default' })),
+  ]);
+  const view = fixture(unsafe);
+  assert.equal(view.elements.get('savedNodeViews').children.length, 21);
+  assert.ok(view.elements.get('savedNodeViews').children.every(child => child.tag === 'option'));
+  assert.equal(view.elements.get('savedNodeViews').children[1].textContent, '<img src=x onerror=alert(1)>');
+  view.elements.get('savedNodeViewName').value = 'view 0';
+  view.elements.get('btnSaveNodeView').click();
+  assert.equal(view.elements.get('savedNodeViewStatus').textContent, '名称已存在');
+  view.elements.get('savedNodeViewName').value = 'Another';
+  view.elements.get('btnSaveNodeView').click();
+  assert.equal(view.elements.get('savedNodeViewStatus').textContent, '最多保存 20 个视图');
+});
+
+test('saved views never load legacy device-wide labels or render account metadata while signed out', () => {
+  const values = new Map([['subhub_node_views_v1', JSON.stringify([
+    { name: 'Private project', status: '', country: 'group:private', sort: 'default' },
+  ])]]);
+  const view = fixture(null, null, values);
+  assert.equal(values.has('subhub_node_views_v1'), false);
+  assert.equal(view.elements.get('savedNodeViews').children.length, 1);
+  for (const id of ['savedNodeViews', 'savedNodeViewName', 'btnSaveNodeView', 'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView']) {
+    assert.equal(view.elements.get(id).disabled, true);
+  }
+  view.elements.get('savedNodeViewName').value = 'Attempt';
+  view.elements.get('btnSaveNodeView').click();
+  assert.equal(values.size, 0);
+  view.setUser('admin-a');
+  assert.equal(view.elements.get('savedNodeViews').children.length, 1);
+  assert.equal(view.elements.get('btnSaveNodeView').disabled, false);
+});
+
+test('saved view metadata stays with its administrator across account changes and role loss', () => {
+  const view = fixture();
+  const { elements, values } = view;
+  elements.get('savedNodeViewName').value = 'Private A';
+  elements.get('countryFilter').value = 'group:private-a';
+  elements.get('btnSaveNodeView').click();
+  view.setUser('admin-b');
+  assert.equal(elements.get('savedNodeViews').children.length, 1);
+  assert.equal(elements.get('savedNodeViewName').value, '');
+  assert.equal(elements.get('savedNodeViewStatus').textContent, '');
+  elements.get('savedNodeViewName').value = 'Private B';
+  elements.get('countryFilter').value = 'group:private-b';
+  elements.get('btnSaveNodeView').click();
+  assert.equal(JSON.parse(values.get(key('admin-a')))[0].name, 'Private A');
+  assert.equal(JSON.parse(values.get(key('admin-b')))[0].name, 'Private B');
+
+  view.setUser(null);
+  assert.equal(elements.get('savedNodeViews').children.length, 1);
+  assert.equal(elements.get('savedNodeViewName').value, '');
+  assert.equal(elements.get('btnSaveNodeView').disabled, true);
+  view.setUser('admin-a');
+  assert.equal(elements.get('savedNodeViews').children[1].textContent, 'Private A');
+  assert.equal(elements.get('savedNodeViewName').value, '');
+});
+
+test('a saved-view click observes the latest account before writing or applying stale controls', () => {
+  const view = fixture();
+  const { elements, events, values } = view;
+  elements.get('savedNodeViewName').value = 'Private A';
+  elements.get('btnSaveNodeView').click();
+  elements.get('savedNodeViews').value = '0';
+  view.setUser('admin-b', false);
+  elements.get('btnApplyNodeView').click();
+  assert.equal(events.length, 0);
+  assert.equal(elements.get('savedNodeViewName').value, '');
+  assert.equal(values.has(key('admin-b')), false);
+});
+
+test('authentication lifecycle binds both modules before startup and keeps the stable user ID', () => {
+  assert.ok(html.indexOf('src="/node-saved-views.js"') < html.indexOf('src="/app.js"'));
+  assert.ok(html.indexOf('src="/subscription-tools.js"') < html.indexOf('src="/app.js"'));
+  assert.match(app, /state\.me = \{ id: typeof d\.id === 'string' \? d\.id : ''/);
+  const mask = app.slice(app.indexOf('function showAuthMask('), app.indexOf('function renderAuthMode('));
+  assert.match(mask, /SubHubSubscriptionTools\?\.clear\(\)/);
+  assert.match(mask, /SubHubNodeSavedViews\?\.clear\(\)/);
+  const role = app.slice(app.indexOf('function applyRole('), app.indexOf("$('#topLogout')"));
+  assert.match(role, /SubHubSubscriptionTools\?\.sync\(\)/);
+  assert.match(role, /SubHubNodeSavedViews\?\.sync\(\)/);
+});
+
+test('loading the authenticated subject preserves its stable ID before applying account-scoped views', async () => {
+  const start = app.indexOf('async function loadMe() {');
+  const end = app.indexOf('\nfunction applyRole() {', start);
+  assert.ok(start >= 0 && end > start);
+  const state = { me: null };
+  const applied = [];
+  const loadMe = runInNewContext('(() => { ' + app.slice(start, end) + '; return loadMe; })()', {
+    state, api: async () => ({ id: 'admin-stable-id', authenticated: true, username: 'admin-name', role: 'admin', protected: true }),
+    applyRole: () => applied.push(state.me.id),
+  });
+  assert.equal(await loadMe(), true);
+  assert.equal(state.me.id, 'admin-stable-id');
+  assert.deepEqual(applied, ['admin-stable-id']);
+});
+
+test('app applies validated view filters, drops stale countries, and rejects invalid shapes', () => {
+  const handlers = new Map();
+  const sort = { value: 'default' };
+  const state = { countries: [['JP'], ['group:lab']] };
+  const applied = [];
+  let loads = 0;
+  const start = app.indexOf("document.addEventListener('subhub:apply-node-view'");
+  const end = app.indexOf("$('#nodeReset').addEventListener", start);
+  assert.ok(start >= 0 && end > start);
+  runInNewContext(app.slice(start, end), {
+    document: { addEventListener: (type, callback) => handlers.set(type, callback) },
+    isAdmin: () => true, state,
+    $: selector => selector === '#sortMode' ? sort : {},
+    setNodeFilters: filters => applied.push(filters), loadNodes: () => { loads++; },
+  });
+  const apply = detail => handlers.get('subhub:apply-node-view')({ detail });
+  apply({ status: 'alive', country: 'JP', sort: 'latency' });
+  assert.deepEqual({ ...applied[0] }, { q: '', status: 'alive', country: 'JP' });
+  assert.equal(sort.value, 'latency');
+  apply({ status: 'dead', country: 'removed', sort: 'name' });
+  assert.equal(applied[1].country, '');
+  apply({ status: 'admin', country: '', sort: 'name' });
+  assert.equal(applied.length, 2);
+  assert.equal(loads, 2);
+});

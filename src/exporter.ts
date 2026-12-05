@@ -155,12 +155,12 @@ function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | '
   })) return false;
   const allowed = new Set(['name', 'type', 'server', 'port', 'udp', 'network', 'tls', ...fields]);
   const hasTransport = ['vmess', 'vless', 'trojan'].includes(d.type);
-  const hasTls = !['ss', 'ssr'].includes(d.type);
+  const hasTls = !['ss', 'ssr', 'socks5'].includes(d.type);
   const network = d.network || 'tcp';
   if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network))) return false;
   if (!hasTls && d.tls) return false;
-  // SS/SSR do not use TLS here. An explicit false override is still the default,
-  // while true remains unsupported rather than being silently discarded.
+  // These encoders cannot represent TLS for SS/SSR/SOCKS5. An explicit false
+  // override is still the default; enabled TLS options must not be discarded.
   if (!hasTls && d['skip-cert-verify'] === false) allowed.add('skip-cert-verify');
   if (hasTls) {
     for (const field of ['sni', 'servername', 'skip-cert-verify', 'alpn']) allowed.add(field);

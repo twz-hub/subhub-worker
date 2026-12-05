@@ -109,6 +109,21 @@ test('application submission prevents repeats and pending users cannot reapply',
   assert.equal(view.calls.length, 2);
 });
 
+test('conflicting application reports the server error and retains the unsaved draft', async () => {
+  const view = fixture();
+  const loading = view.access.loadMine();
+  view.respond('none');
+  await loading;
+  view.element('#mySubscriptionNote').value = 'Unsaved application';
+  const submission = view.event('#mySubscriptionForm', 'submit', { preventDefault() {} });
+  view.calls.at(-1)!.reject(new Error('申请正在审核中，无法重复提交'));
+  await submission;
+  assert.deepEqual(view.messages, ['申请正在审核中，无法重复提交']);
+  assert.equal(view.element('#mySubscriptionNote').value, 'Unsaved application');
+  assert.equal(view.element('#btnRequestSubscription').disabled, false);
+  assert.equal(view.element('#btnRefreshMySubscription').disabled, false);
+});
+
 test('account switching clears links and discards both stale successes and failures', async () => {
   const view = fixture();
   const loading = view.access.loadMine();
@@ -221,7 +236,7 @@ test('ordinary user initialization skips all inventory, settings and preview req
   assert.deepEqual(calls, ['my-subscription']);
 });
 
-test('registration validates confirmation and password length while existing short-password login still works', async () => {
+test('registration validates inputs and returns to login without treating the accepted request as a session', async () => {
   const elements = new Map<string, any>();
   const element = (selector: string) => {
     if (!elements.has(selector)) elements.set(selector, { value: '', hidden: false, disabled: false, textContent: '', focus() {} });
@@ -254,11 +269,11 @@ test('registration validates confirmation and password length while existing sho
   await actions.tryLogin();
   assert.equal(calls[0].path, '/api/register');
   assert.equal(element('#authConfirmPassword').value, '');
-  assert.equal(initialized, 1);
-  actions.switchAuthMode('login');
+  assert.equal(initialized, 0);
+  assert.equal(state.authMode, 'login');
   element('#authPassword').value = 'short';
   await actions.tryLogin();
   assert.equal(calls[1].path, '/api/login');
-  assert.equal(initialized, 2);
+  assert.equal(initialized, 1);
   assert.ok(html.indexOf('/subscription-access.js') < html.indexOf('/app.js'));
 });

@@ -2,7 +2,10 @@ import type { Context, Handler, Session } from './types';
 import { AppSignal, base64Decode, base64Encode, fail, id, json, now, ok, randomHex, safeEqual, sha256, str, textEncoder } from './util';
 
 const COOKIE = 'subhub_panel', HOST_COOKIE = '__Host-subhub_panel', TTL = 7 * 86400;
-const REGISTRATION_WINDOW_SECONDS = 86400;
+const ATTEMPT_WINDOW_SECONDS = 300;
+const LOGIN_WORK_KEY = 'auth-work:login', LOGIN_WORK_LIMIT = 60, LOGIN_WORK_WINDOW_SECONDS = 60;
+const REGISTRATION_MESSAGE = '注册请求已处理，请尝试登录；如无法登录，请更换用户名或联系管理员。';
+const base64Url = (value: string) => base64Encode(value).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 function secret(ctx: Context) {
   const value = ctx.env.SESSION_SECRET;
   if (!value || value.length < 32 || value.startsWith('replace-')) throw new AppSignal('CONFIG_SESSION_SECRET');
@@ -38,10 +41,18 @@ export async function getSession(ctx: Context): Promise<Session | null> {
   const value = values[0].slice(name.length + 1);
   if (!value || value.length > 2048) return null;
   try {
-    const [payload, sig] = value.split('.');
-    if (!sig || !safeEqual(await signature(payload, secret(ctx)), sig)) return null;
-    const data = JSON.parse(base64Decode(payload) || '{}');
-    if (!Number.isFinite(data.exp) || data.exp < Date.now() || data.exp > Date.now() + TTL * 1000 + 60000) return null;
+    // Authenticate one canonical payload/signature pair; never ignore trailing segments.
+    const parts = /^([A-Za-z0-9_-]+)\.([a-f0-9]{64})$/.exec(value);
+    if (!parts) return null;
+    const [, payload, sig] = parts;
+    if (!safeEqual(await signature(payload, secret(ctx)), sig)) return null;
+    const decoded = base64Decode(payload);
+    if (!decoded || base64Url(decoded) !== payload) return null;
+    const data = JSON.parse(decoded);
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        typeof data.id !== 'string' || !data.id || data.id.length > 128 ||
+        typeof data.version !== 'string' || !data.version || data.version.length > 128 ||
+        !Number.isSafeInteger(data.exp) || data.exp <= Date.now() || data.exp > Date.now() + TTL * 1000 + 60000) return null;
     const user = await ctx.env.DB.prepare('SELECT id,username,role,session_version FROM users WHERE id=?').bind(data.id).first<any>();
     if (!user || user.session_version !== data.version) return null;
     return { id: user.id, username: user.username, role: user.role, version: user.session_version };
@@ -51,7 +62,7 @@ export async function getSession(ctx: Context): Promise<Session | null> {
   }
 }
 async function loginResponse(ctx: Context, user: any) {
-  const payload = base64Encode(JSON.stringify({ id: user.id, version: user.session_version, exp: Date.now() + TTL * 1000 })).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+  const payload = base64Url(JSON.stringify({ id: user.id, version: user.session_version, exp: Date.now() + TTL * 1000 }));
   return json({ ok: true, username: user.username, role: user.role }, 200, { 'Set-Cookie': cookie(ctx, payload + '.' + await signature(payload, secret(ctx))) });
 }
 const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
@@ -62,35 +73,29 @@ export async function authorize(ctx: Context): Promise<Response | null> {
   if (!ctx.session) return fail('请先登录', 401, { auth: true, setup_required: !await hasUsers(ctx) });
   if (ctx.session.role === 'admin') return null;
   if (ctx.request.method === 'GET' && readPaths.has(ctx.url.pathname)) return null;
-  if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/logout', '/api/users/password'].includes(ctx.url.pathname)) return null;
+  if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/logout', '/api/me/password', '/api/me/sessions/revoke-all'].includes(ctx.url.pathname)) return null;
   return fail('需要管理员权限', 403, { need_admin: true });
 }
 
 interface Attempt { username: string; locked_until: number }
-async function reserveAttempt(ctx: Context, username: string): Promise<Attempt | null> {
+async function reserveAttempt(ctx: Context, username: string, limit = 10, windowSeconds = ATTEMPT_WINDOW_SECONDS): Promise<Attempt | null> {
   const current = Math.floor(Date.now() / 1000);
   // Reserve before password hashing: a conditional SQL write also limits concurrent isolates.
   return ctx.env.DB.prepare(`INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,1,?,?)
     ON CONFLICT(username) DO UPDATE SET
     failures=CASE WHEN locked_until <= ? THEN 1 ELSE failures+1 END,
     locked_until=CASE WHEN locked_until <= ? THEN ? ELSE locked_until END,updated_at=?
-    WHERE locked_until <= ? OR failures < 10
+    WHERE locked_until <= ? OR failures < ?
     RETURNING username,locked_until`)
-    .bind(username, current + 300, current, current, current, current + 300, current, current).first<Attempt>();
+    .bind(username, current + windowSeconds, current, current, current,
+      current + windowSeconds, current, current, limit).first<Attempt>();
 }
-async function reserveRegistration(ctx: Context, key: string): Promise<Attempt | null> {
+async function attemptLimit(ctx: Context, key: string): Promise<Response> {
   const current = Math.floor(Date.now() / 1000);
-  return ctx.env.DB.prepare(`INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,1,?,?)
-    ON CONFLICT(username) DO UPDATE SET failures=1,locked_until=?,updated_at=?
-    WHERE locked_until <= ? RETURNING username,locked_until`)
-    .bind(key, current + REGISTRATION_WINDOW_SECONDS, current, current + REGISTRATION_WINDOW_SECONDS,
-      current, current).first<Attempt>();
-}
-async function releaseRegistration(ctx: Context, attempt: Attempt): Promise<void> {
-  try {
-    await ctx.env.DB.prepare('DELETE FROM login_attempts WHERE username=? AND locked_until=?')
-      .bind(attempt.username, attempt.locked_until).run();
-  } catch { console.error('registration_reservation_release_failed'); }
+  const attempt = await ctx.env.DB.prepare('SELECT locked_until FROM login_attempts WHERE username=?').bind(key).first<Attempt>();
+  const retryAfter = Math.max(1, (attempt?.locked_until ?? current + ATTEMPT_WINDOW_SECONDS) - current);
+  return json({ ok: false, error: '请求过于频繁，请稍后重试', retry_after: retryAfter }, 429,
+    { 'Retry-After': String(retryAfter) });
 }
 async function releaseAttempts(ctx: Context, ...attempts: Attempt[]): Promise<void> {
   // Refund only this successful request; never erase concurrent attempts or a newer window.
@@ -111,7 +116,7 @@ export const authRoutes: Record<string, Handler> = {
     const ipKey = 'setup:' + (ctx.request.headers.get('CF-Connecting-IP') || 'local');
     if (!ctx.env.SETUP_TOKEN || ctx.env.SETUP_TOKEN.length < 32 || ctx.env.SETUP_TOKEN.startsWith('replace-')) return fail('尚未配置初始化令牌', 503);
     const reserved = await reserveAttempt(ctx, ipKey);
-    if (!reserved) return fail('尝试过于频繁，请 5 分钟后再试', 429);
+    if (!reserved) return attemptLimit(ctx, ipKey);
     if (!safeEqual(str(ctx.data.setup_token), ctx.env.SETUP_TOKEN)) return fail('初始化令牌不正确', 403);
     const username = str(ctx.data.username).trim();
     if (!/^[a-zA-Z0-9_-]{2,32}$/.test(username) || !passwordValid(ctx.data.password)) return fail('用户名需为 2–32 位字母、数字或下划线，密码需为 12–256 位');
@@ -127,47 +132,62 @@ export const authRoutes: Record<string, Handler> = {
     secret(ctx);
     if (!await hasUsers(ctx)) return fail('请先由管理员完成初始化', 409, { setup_required: true });
     const ip = ctx.request.headers.get('CF-Connecting-IP') || 'local';
-    if (!await reserveAttempt(ctx, 'register-attempt:' + ip)) return fail('注册尝试过多，请 5 分钟后再试', 429);
-    const username = str(ctx.data.username).trim();
+    const attemptKey = 'register-attempt:' + ip;
+    if (!await reserveAttempt(ctx, attemptKey, 30)) return attemptLimit(ctx, attemptKey);
+    if (typeof ctx.data.username !== 'string') return fail('用户名和密码必须为文本');
+    const username = ctx.data.username.trim();
     if (!/^[a-zA-Z0-9_-]{2,32}$/.test(username) || !passwordValid(ctx.data.password)) {
       return fail('用户名需为 2–32 位字母、数字、下划线或连字符，密码需为 12–256 位');
     }
-    if (await ctx.env.DB.prepare('SELECT 1 FROM users WHERE username=?').bind(username).first()) return fail('用户名已存在', 409);
-    if (Number((await ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<{ n: number }>())?.n) >= 500) {
-      return fail('账号数量已达上限，请联系管理员', 409);
-    }
-    const registration = await reserveRegistration(ctx, 'register:' + ip);
-    if (!registration) return fail('此 IP 注册过于频繁，请 24 小时后再试', 429);
+    // Every registration attempt consumes the same short quota, preventing a quota-boundary oracle.
     const user = { id: id(), username, role: 'user', session_version: randomHex() };
-    let result: { meta: { changes: number } };
-    try {
-      const passwordHash = await hashPassword(ctx.data.password);
-      result = await ctx.env.DB.prepare(`INSERT OR IGNORE INTO users(id,username,password_sha,role,created,session_version)
-        SELECT ?,?,?,'user',?,? WHERE (SELECT COUNT(*) FROM users)<500`)
-        .bind(user.id, username, passwordHash, now(), user.session_version).run();
-    } catch (error) {
-      await releaseRegistration(ctx, registration);
-      throw error;
-    }
-    if (!result.meta.changes) {
-      await releaseRegistration(ctx, registration);
-      return fail('用户名已存在或账号数量已达上限', 409);
-    }
-    // Successful registrations also consume the IP allowance to bound public signup writes.
-    return loginResponse(ctx, user);
+    const passwordHash = await hashPassword(ctx.data.password);
+    await ctx.env.DB.prepare(`INSERT OR IGNORE INTO users(id,username,password_sha,role,created,session_version)
+      SELECT ?,?,?,'user',?,? WHERE (SELECT COUNT(*) FROM users)<500`)
+      .bind(user.id, username, passwordHash, now(), user.session_version).run();
+    // Occupied and newly created names have the same result and never authenticate callers.
+    return json({ ok: true, message: REGISTRATION_MESSAGE }, 202);
   },
   'POST /api/login': async ctx => {
     secret(ctx);
-    const username = str(ctx.data.username).trim().slice(0, 32).toLowerCase();
-    const password = str(ctx.data.password);
+    if (typeof ctx.data.username !== 'string' || typeof ctx.data.password !== 'string') {
+      return fail('用户名和密码必须为文本');
+    }
+    const username = ctx.data.username.trim().toLowerCase();
+    const password = ctx.data.password;
     if (!await hasUsers(ctx)) return fail('请先初始化管理员', 401, { auth: true, setup_required: true });
     const ipKey = 'ip:' + (ctx.request.headers.get('CF-Connecting-IP') || 'local');
-    const ipAttempt = await reserveAttempt(ctx, ipKey);
-    if (!ipAttempt) return fail('登录尝试过多，请 5 分钟后再试', 429);
+    const ipAttempt = await reserveAttempt(ctx, ipKey, 100);
+    if (!ipAttempt) return attemptLimit(ctx, ipKey);
     if (!/^[a-z0-9_-]{2,32}$/.test(username)) return fail('用户名或密码不正确', 401);
-    const user = await ctx.env.DB.prepare('SELECT * FROM users WHERE username=?').bind(username).first<any>();
-    if (!user || password.length > 256 || !await verifyPassword(password, user.password_sha)) {
+    const pairKey = 'login:' + (ctx.request.headers.get('CF-Connecting-IP') || 'local') + ':' + username;
+    const pairAttempt = await reserveAttempt(ctx, pairKey);
+    if (!pairAttempt) {
+      await releaseAttempts(ctx, ipAttempt);
+      return attemptLimit(ctx, pairKey);
+    }
+    if (password.length > 256) {
       return fail('用户名或密码不正确', 401);
+    }
+    // Count every valid-shaped request equally, including unknown usernames, to avoid a budget oracle.
+    if (!await reserveAttempt(ctx, LOGIN_WORK_KEY, LOGIN_WORK_LIMIT, LOGIN_WORK_WINDOW_SECONDS)) {
+      await releaseAttempts(ctx, ipAttempt, pairAttempt);
+      return attemptLimit(ctx, LOGIN_WORK_KEY);
+    }
+    let user = await ctx.env.DB.prepare('SELECT * FROM users WHERE username=?').bind(username).first<any>();
+    if (!user || !await verifyPassword(password, user.password_sha)) {
+      return fail('用户名或密码不正确', 401);
+    }
+    if (user.session_version === '') {
+      // Legacy rows use an empty default; initialize once without overwriting a concurrent reset.
+      await ctx.env.DB.prepare("UPDATE users SET session_version=? WHERE id=? AND session_version='' AND password_sha=?")
+        .bind(randomHex(), user.id, user.password_sha).run();
+      const current = await ctx.env.DB.prepare('SELECT * FROM users WHERE id=?').bind(user.id).first<any>();
+      if (!current || typeof current.session_version !== 'string' || !current.session_version ||
+          (current.password_sha !== user.password_sha && !await verifyPassword(password, current.password_sha))) {
+        return fail('用户名或密码不正确', 401);
+      }
+      user = current;
     }
     if (isLegacyPasswordHash(user.password_sha)) {
       try {
@@ -178,7 +198,7 @@ export const authRoutes: Record<string, Handler> = {
         console.error('legacy_password_upgrade_failed');
       }
     }
-    await releaseAttempts(ctx, ipAttempt);
+    await releaseAttempts(ctx, ipAttempt, pairAttempt);
     return loginResponse(ctx, user);
   },
   'POST /api/logout': async ctx => {
@@ -195,15 +215,40 @@ export const authRoutes: Record<string, Handler> = {
     return result.meta.changes ? ok({ user }) : fail('用户名已存在', 409);
   },
   'POST /api/users/password': async ctx => {
+    if (!ctx.session) return fail('请先登录', 401);
+    if (ctx.session.role !== 'admin') return fail('需要管理员权限', 403, { need_admin: true });
     if (!passwordValid(ctx.data.password)) return fail('密码需为 12–256 位');
     const user = await ctx.env.DB.prepare('SELECT * FROM users WHERE id=?').bind(str(ctx.data.id)).first<any>();
     if (!user) return fail('用户不存在', 404);
-    if (ctx.session!.role !== 'admin' && (ctx.session!.id !== user.id ||
-        typeof ctx.data.old_password !== 'string' || ctx.data.old_password.length > 256 ||
-        !await verifyPassword(ctx.data.old_password, user.password_sha))) return fail('旧密码不正确', 403);
     await ctx.env.DB.prepare('UPDATE users SET password_sha=?,session_version=? WHERE id=?')
       .bind(await hashPassword(ctx.data.password), randomHex(), user.id).run();
     return ok();
+  },
+  'POST /api/me/password': async ctx => {
+    if (!ctx.session) return fail('请先登录', 401);
+    if (!passwordValid(ctx.data.password)) return fail('密码需为 12–256 位');
+    if (typeof ctx.data.old_password !== 'string' || !ctx.data.old_password.length || ctx.data.old_password.length > 256) {
+      return fail('旧密码不正确', 403);
+    }
+    const key = 'password:' + ctx.session.id;
+    const reserved = await reserveAttempt(ctx, key);
+    if (!reserved) return attemptLimit(ctx, key);
+    // Bind the lookup to the authenticated subject, never to a supplied target id.
+    const user = await ctx.env.DB.prepare('SELECT * FROM users WHERE id=?').bind(ctx.session.id).first<any>();
+    if (!user || user.session_version !== ctx.session.version || !await verifyPassword(ctx.data.old_password, user.password_sha)) {
+      return fail('旧密码不正确', 403);
+    }
+    const updated = await ctx.env.DB.prepare('UPDATE users SET password_sha=?,session_version=? WHERE id=? AND session_version=?')
+      .bind(await hashPassword(ctx.data.password), randomHex(), user.id, ctx.session.version).run();
+    if (!updated.meta.changes) return fail('登录状态已变化，请重新登录', 401);
+    await releaseAttempts(ctx, reserved);
+    return json({ ok: true }, 200, { 'Set-Cookie': cookie(ctx, '', 0) });
+  },
+  'POST /api/me/sessions/revoke-all': async ctx => {
+    if (!ctx.session) return fail('请先登录', 401);
+    await ctx.env.DB.prepare('UPDATE users SET session_version=? WHERE id=? AND session_version=?')
+      .bind(randomHex(), ctx.session.id, ctx.session.version).run();
+    return json({ ok: true }, 200, { 'Set-Cookie': cookie(ctx, '', 0) });
   },
   'POST /api/users/delete': async ctx => {
     if (str(ctx.data.id) === ctx.session!.id) return fail('不能删除当前登录账号');

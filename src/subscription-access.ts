@@ -61,14 +61,20 @@ export const subscriptionAccessRoutes: Record<string, Handler> = {
     if (throttled) return throttled;
     if (!await userExists(ctx, userId)) return fail('账号不可用', 403);
     const at = now();
-    // Duplicate pending/approved requests preserve the current decision and token.
-    await ctx.env.DB.prepare(`INSERT INTO user_subscriptions(user_id,status,request_note,created,updated)
+    // Check the conditional write result so concurrent duplicates cannot report a discarded note as saved.
+    const result = await ctx.env.DB.prepare(`INSERT INTO user_subscriptions(user_id,status,request_note,created,updated)
       SELECT id,'pending',?,?,? FROM users WHERE id=? AND role='user'
       ON CONFLICT(user_id) DO UPDATE SET status='pending',token=NULL,request_note=excluded.request_note,
         review_note='',updated=excluded.updated,reviewed_at=NULL
       WHERE user_subscriptions.status IN ('rejected','disabled')`)
       .bind((ctx.data.note || '').trim(), at, at, userId).run();
-    return ok({ subscription: subscriptionView(await subscriptionFor(ctx, userId)) });
+    const current = await subscriptionFor(ctx, userId);
+    if (!current) return fail('账号不可用', 403);
+    if (!result.meta.changes) {
+      return fail(current.status === 'pending' ? '申请正在审核中，无法重复提交' :
+        current.status === 'approved' ? '订阅已开通，无需重复申请' : '申请状态已变化，请刷新后重试', 409);
+    }
+    return ok({ subscription: subscriptionView(current) });
   },
   'GET /api/subscription-requests': async ctx => {
     const denied = requireRole(ctx, 'admin');

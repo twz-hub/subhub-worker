@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, Settings } from './types';
-import { applicationFetch } from './application';
+import { applicationFetch, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { prepareSmallJsonRequest } from './request-body';
@@ -8,7 +8,12 @@ import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQue
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerRecoveryAlarmAt,
   type SchedulerState } from './scheduler';
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
-import { AppSignal } from './util';
+import { AppSignal, json } from './util';
+
+const AUTHENTICATION_QUEUE_LIMIT = 4;
+const authenticationPaths = new Set([
+  '/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/create', '/api/users/password',
+]);
 
 export class SubHubCoordinator extends DurableObject<Env> {
   private ready: Promise<void>;
@@ -21,6 +26,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedUsage = '';
   private downloads!: SubscriptionDownloads;
   private savedDownloadBudget = '';
+  private authenticationPending = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -103,27 +109,42 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const prepared = await prepareSmallJsonRequest(request);
     if (prepared instanceof Response) return prepared;
     request = prepared;
-    return this.serialized(async () => {
-      const path = new URL(request.url).pathname;
-      const mutation = request.method === 'POST' && ![
-        '/api/login', '/api/register', '/api/my/subscription/request', '/api/subscription-requests/review',
-        '/api/nodes/preview-import', '/api/health/advance',
-      ].includes(path);
-      const before = this.guard.writeGeneration;
-      // Recovery mutations still pass normal administrator authorization.
-      this.guard.essential = ['/api/login', '/api/logout', '/api/users/password', '/api/setup', '/api/me', '/api/panel/status',
-        '/api/tokens/delete', '/api/subscription-requests/review'].includes(path);
-      try {
-        const response = await applicationFetch(request, this.application);
-        return response;
-      } finally {
-        this.guard.essential = false;
-        const changed = mutation && this.guard.writeGeneration !== before;
-        if (changed) { this.cache.clear(); this.scheduler = invalidateSchedulerInventory(this.scheduler); }
-        await this.saveState();
-        await this.ensureAlarm(Math.max(Date.now() + 1000, this.scheduler.quotaPausedUntil), changed);
-      }
-    });
+    const path = new URL(request.url).pathname;
+    const authentication = request.method === 'POST' && authenticationPaths.has(path);
+    const cancelled = () => secureResponse(json({ ok: false, error: '请求已取消，请重试' }, 408), request.url);
+    if (authentication && request.signal.aborted) return cancelled();
+    // Reserve before joining the serial executor; this includes both waiting and active work.
+    if (authentication && this.authenticationPending >= AUTHENTICATION_QUEUE_LIMIT) {
+      return secureResponse(json({ ok: false, error: '请求过于频繁，请稍后重试', retry_after: 1 }, 429,
+        { 'Retry-After': '1' }), request.url);
+    }
+    if (authentication) this.authenticationPending++;
+    try {
+      return await this.serialized(async () => {
+        if (authentication && request.signal.aborted) return cancelled();
+        const mutation = request.method === 'POST' && ![
+          '/api/login', '/api/register', '/api/my/subscription/request', '/api/subscription-requests/review',
+          '/api/me/password', '/api/me/sessions/revoke-all',
+          '/api/nodes/preview-import', '/api/health/advance',
+        ].includes(path);
+        const before = this.guard.writeGeneration;
+        // Recovery mutations still pass normal administrator authorization.
+        this.guard.essential = ['/api/login', '/api/logout', '/api/users/password', '/api/me/password', '/api/me/sessions/revoke-all', '/api/setup', '/api/me', '/api/panel/status',
+          '/api/security/summary', '/api/security/revoke-sessions', '/api/tokens/delete', '/api/subscription-requests/review'].includes(path);
+        try {
+          const response = await applicationFetch(request, this.application);
+          return response;
+        } finally {
+          this.guard.essential = false;
+          const changed = mutation && this.guard.writeGeneration !== before;
+          if (changed) { this.cache.clear(); this.scheduler = invalidateSchedulerInventory(this.scheduler); }
+          await this.saveState();
+          await this.ensureAlarm(Math.max(Date.now() + 1000, this.scheduler.quotaPausedUntil), changed);
+        }
+      });
+    } finally {
+      if (authentication) this.authenticationPending--;
+    }
   }
 
   async alarm(): Promise<void> {

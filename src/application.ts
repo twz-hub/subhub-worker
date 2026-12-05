@@ -2,14 +2,18 @@ import type { Context, Env } from './types';
 import { apiRoutes, subscriptionResponse } from './api';
 import { authRoutes, authorize } from './auth';
 import { subscriptionAccessRoutes } from './subscription-access';
-import { AppSignal, fail, secureHeaders } from './util';
+import { accountSecurityRoutes } from './account-security';
+import { healthAnalyticsRoutes } from './health-analytics';
+import { subscriptionToolRoutes } from './subscription-tools';
+import { AppSignal, fail, PublicError, secureHeaders } from './util';
 import { errorResponse } from './error-response';
 import { INBOUND_BODY_TIMEOUT_MS, MAX_BODY, readLimited } from './fetch';
-import { BACKUP_MAX_BODY } from './backup-format';
+import { BACKUP_MAX_BODY, parseBackup } from './backup-format';
+import { API_JSON_LIMITS, assertJsonTextLimits } from './json-limits';
 import { ensureIdentity } from './identity';
 import { isSmallJsonPost, readSmallJsonBody } from './request-body';
 
-const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes };
+const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes, ...accountSecurityRoutes, ...healthAnalyticsRoutes, ...subscriptionToolRoutes };
 const methods = new Map<string, string[]>();
 for (const route of Object.keys(routes)) {
   const [method, path] = route.split(' ');
@@ -43,9 +47,14 @@ async function handle(request: Request, env: Env): Promise<Response> {
       const limit = url.pathname === '/api/restore' ? BACKUP_MAX_BODY : MAX_BODY;
       const label = `${limit / 1024 / 1024} MiB`;
       if (Number(request.headers.get('Content-Length')) > limit) return fail(`请求超过 ${label} 限制`, 413);
-      try { ctx.data = JSON.parse(await readLimited(request.body, limit, INBOUND_BODY_TIMEOUT_MS) || '{}'); }
+      try {
+        const text = await readLimited(request.body, limit, INBOUND_BODY_TIMEOUT_MS, request.signal) || '{}';
+        if (url.pathname === '/api/restore') ctx.data = parseBackup(text);
+        else { assertJsonTextLimits(text, API_JSON_LIMITS); ctx.data = JSON.parse(text); }
+      }
       catch (error) {
         if (error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') throw error;
+        if (error instanceof PublicError) return fail(error.message, 400);
         return fail(`请求 JSON 无效或超过 ${label} 限制`, 400);
       }
       if (!ctx.data || typeof ctx.data !== 'object' || Array.isArray(ctx.data)) return fail('请求内容必须为 JSON 对象');
@@ -54,8 +63,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   return route(ctx);
 }
 
-export function secureResponse(response: Response): Response {
-  const headers = secureHeaders(response.headers);
+export function secureResponse(response: Response, requestUrl?: string | URL): Response {
+  const headers = secureHeaders(response.headers, requestUrl);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
@@ -63,5 +72,5 @@ export async function applicationFetch(request: Request, env: Env): Promise<Resp
   let response: Response;
   try { response = await handle(request, env); }
   catch (error) { response = errorResponse(error); }
-  return secureResponse(response);
+  return secureResponse(response, request.url);
 }

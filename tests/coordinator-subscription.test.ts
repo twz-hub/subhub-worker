@@ -132,19 +132,26 @@ test('successful, invalid and duplicate registrations retain inventory caches an
   const { db, request, checkUnchanged } = await fixture(t);
   assert.equal((await request('/api/register', { username: 'bad name', password })).status, 400);
   await checkUnchanged();
-  assert.equal((await request('/api/register', { username: 'ADMIN', password })).status, 409);
+  assert.equal((await request('/api/register', { username: 'ADMIN', password })).status, 202);
   await checkUnchanged();
-  assert.equal((await request('/api/register', { username: 'new-user', password })).status, 200);
+  const registration = await request('/api/register', { username: 'new-user', password });
+  assert.equal(registration.status, 202);
+  assert.equal(registration.headers.has('Set-Cookie'), false);
   await checkUnchanged();
-  assert.equal(db.sqlite.prepare("SELECT failures FROM login_attempts WHERE username='register:198.51.100.7'").get()!.failures, 1);
+  assert.equal(db.sqlite.prepare("SELECT failures FROM login_attempts WHERE username='register-attempt:198.51.100.7'").get()!.failures, 3);
 });
 
 test('subscription application and review retain caches while disabled tokens are immediately rejected', async t => {
   const { request, checkUnchanged } = await fixture(t);
   const adminCookie = sessionCookie(await request('/api/login', { username: 'admin', password }));
-  const userCookie = sessionCookie(await request('/api/register', { username: 'applicant', password }));
+  assert.equal((await request('/api/register', { username: 'applicant', password })).status, 202);
+  const userCookie = sessionCookie(await request('/api/login', { username: 'applicant', password }));
   const me = await (await request('/api/me', undefined, userCookie)).json() as any;
   assert.equal((await request('/api/my/subscription/request', { note: 'Synthetic request' }, userCookie)).status, 200);
+  await checkUnchanged();
+  const duplicate = await request('/api/my/subscription/request', { note: 'Discarded request' }, userCookie);
+  assert.equal(duplicate.status, 409);
+  assert.equal((await duplicate.json() as any).ok, false);
   await checkUnchanged();
   assert.equal((await request('/api/subscription-requests/review', { user_id: me.id, action: 'approve' }, adminCookie)).status, 200);
   await checkUnchanged();
@@ -159,13 +166,33 @@ test('subscription application and review retain caches while disabled tokens ar
 
 test('subscription portal actions are throttled per account before repeated D1 work', async t => {
   const { request } = await fixture(t);
-  const userCookie = sessionCookie(await request('/api/register', { username: 'rate-limited-user', password }));
+  assert.equal((await request('/api/register', { username: 'rate-limited-user', password })).status, 202);
+  const userCookie = sessionCookie(await request('/api/login', { username: 'rate-limited-user', password }));
   for (let index = 0; index < 60; index++) {
     assert.equal((await request('/api/my/subscription', undefined, userCookie)).status, 200);
   }
   const denied = await request('/api/my/subscription/request', { note: 'Too frequent' }, userCookie);
   assert.equal(denied.status, 429);
   assert.equal(denied.headers.get('Retry-After'), '60');
+});
+
+test('self password attempts, changes and session revocation retain inventory caches and scheduling', async t => {
+  const { request, checkUnchanged } = await fixture(t);
+  const cookie = sessionCookie(await request('/api/login', { username: 'existing-user', password }));
+  const changedPassword = 'synthetic-updated-account-password';
+  assert.equal((await request('/api/me/password', {
+    old_password: 'synthetic-wrong-password', password: changedPassword,
+  }, cookie)).status, 403);
+  await checkUnchanged();
+  assert.equal((await request('/api/me/password', {
+    old_password: password, password: changedPassword,
+  }, cookie)).status, 200);
+  await checkUnchanged();
+  const updatedCookie = sessionCookie(await request('/api/login', {
+    username: 'existing-user', password: changedPassword,
+  }));
+  assert.equal((await request('/api/me/sessions/revoke-all', {}, updatedCookie)).status, 200);
+  await checkUnchanged();
 });
 
 test('node mutations still invalidate inventory exports and advance maintenance scheduling', async t => {

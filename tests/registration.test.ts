@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { pbkdf2Sync } from 'node:crypto';
+import { createHmac, pbkdf2Sync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
@@ -89,6 +89,12 @@ function sessionCookie(response: Response) {
   assert.ok(header, 'successful authentication must set a session cookie');
   return header.split(';')[0];
 }
+async function registeredSession(db: MemoryD1, username: string) {
+  assert.equal((await register(db, username)).status, 202);
+  const response = await authRoutes['POST /api/login'](context(db, 'POST', '/api/login', { username, password }));
+  assert.equal(response.status, 200);
+  return sessionCookie(response);
+}
 
 test('public registration requires administrator initialization', async t => {
   const db = await database(t, false);
@@ -99,13 +105,14 @@ test('public registration requires administrator initialization', async t => {
   assert.equal(response.headers.get('Set-Cookie'), null);
 });
 
-test('registration ignores supplied privileges and creates a salted password and authenticated user session', async t => {
+test('registration ignores supplied privileges, salts the password, and requires explicit login', async t => {
   const db = await database(t);
   const response = await register(db, 'New_User-1', {
     id: 'admin-id', role: 'admin', session_version: 'attacker-version', approved: true,
   });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true, username: 'New_User-1', role: 'user' });
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { ok: true, message: '注册请求已处理，请尝试登录；如无法登录，请更换用户名或联系管理员。' });
+  assert.equal(response.headers.get('Set-Cookie'), null);
   const created = user(db, 'new_user-1');
   assert.equal(created.role, 'user');
   assert.notEqual(created.id, 'admin-id');
@@ -114,10 +121,11 @@ test('registration ignores supplied privileges and creates a salted password and
   assert.match(created.password_sha, /^pbkdf2\$[a-f0-9]{32}\$[a-f0-9]{64}$/);
   const [, salt, encoded] = created.password_sha.split('$');
   assert.equal(encoded, pbkdf2Sync(password, salt, 100000, 32, 'sha256').toString('hex'));
-  const header = response.headers.get('Set-Cookie')!;
+  const login = await authRoutes['POST /api/login'](context(db, 'POST', '/api/login', { username: created.username, password }));
+  const header = login.headers.get('Set-Cookie')!;
   for (const flag of ['Path=/', 'HttpOnly', 'SameSite=Strict', 'Secure']) assert.ok(header.includes(flag), flag);
   assert.match(header, /^__Host-subhub_panel=/);
-  const cookie = sessionCookie(response);
+  const cookie = sessionCookie(login);
   const me = context(db, 'GET', '/api/me', {}, { cookie });
   assert.deepEqual(await getSession(me), {
     id: created.id, username: created.username, role: 'user', version: created.session_version,
@@ -128,7 +136,7 @@ test('registration ignores supplied privileges and creates a salted password and
     ok: true, id: created.id, authenticated: true, username: created.username, role: 'user', protected: true,
   });
   const second = await register(db, 'second-user', {}, '198.51.100.43');
-  assert.equal(second.status, 200);
+  assert.equal(second.status, 202);
   assert.notEqual(user(db, 'second-user').password_sha.split('$')[1], salt);
 });
 
@@ -150,10 +158,10 @@ test('registration rejects invalid usernames and passwords without creating acco
 test('registration accepts trimmed usernames and the documented credential length boundaries', async t => {
   const db = await database(t);
   const minimum = await register(db, '  ab  ', { password: 'a'.repeat(12) });
-  assert.equal(minimum.status, 200);
-  assert.equal((await minimum.json() as any).username, 'ab');
+  assert.equal(minimum.status, 202);
+  assert.equal(user(db, 'ab').username, 'ab');
   const maximum = await register(db, 'a'.repeat(32), { password: 'b'.repeat(256) }, '198.51.100.43');
-  assert.equal(maximum.status, 200);
+  assert.equal(maximum.status, 202);
   assert.equal(countUsers(db), 3);
 });
 
@@ -161,66 +169,125 @@ test('case-insensitive duplicate registration cannot overwrite an existing accou
   const db = await database(t);
   const before = user(db, 'Admin');
   const response = await register(db, '  aDmIn  ', { password: 'another-test-password', role: 'user' });
-  assert.equal(response.status, 409);
+  assert.equal(response.status, 202);
   assert.equal(response.headers.get('Set-Cookie'), null);
   assert.deepEqual(user(db, 'Admin'), before);
   assert.equal(countUsers(db), 1);
 });
 
-test('concurrent case-insensitive registrations create one account and one session', async t => {
+test('concurrent case-insensitive registrations create one account with identical non-authenticating responses', async t => {
   const db = await database(t);
   const responses = await Promise.all([
     register(db, 'same-user', {}, '198.51.100.1'),
     register(db, 'SAME-USER', {}, '198.51.100.2'),
   ]);
-  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
-  assert.equal(responses.filter(response => response.headers.has('Set-Cookie')).length, 1);
+  assert.deepEqual(responses.map(response => response.status), [202, 202]);
+  assert.deepEqual(await responses[0].json(), await responses[1].json());
+  assert.equal(responses.filter(response => response.headers.has('Set-Cookie')).length, 0);
   assert.equal(countUsers(db), 2);
   assert.equal(user(db, 'same-user').role, 'user');
 });
 
-test('one registration per IP is allowed per 24-hour window', async t => {
+test('shared IPs can register multiple accounts and only a fixed short request quota applies', async t => {
   const db = await database(t);
   const originalNow = Date.now;
   const start = Math.floor(originalNow() / 1000) * 1000;
   Date.now = () => start;
   try {
-    assert.equal((await register(db, 'quota-user')).status, 200);
+    for (let index = 0; index < 30; index++) assert.equal((await register(db, 'quota-user-' + index)).status, 202);
     const blocked = await register(db, 'quota-blocked');
     assert.equal(blocked.status, 429);
     assert.equal(blocked.headers.get('Set-Cookie'), null);
-    assert.equal(countUsers(db), 2);
-    assert.equal((await register(db, 'another-ip', {}, '198.51.100.43')).status, 200);
-    Date.now = () => start + 86_399_000;
-    assert.equal((await register(db, 'still-blocked')).status, 429);
-    Date.now = () => start + 86_400_000;
-    assert.equal((await register(db, 'after-window')).status, 200);
-    assert.equal(countUsers(db), 4);
+    assert.equal(blocked.headers.get('Retry-After'), '300');
+    assert.equal(countUsers(db), 31);
+    assert.equal((await register(db, 'another-ip', {}, '198.51.100.43')).status, 202);
+    Date.now = () => start + 299_000;
+    const stillBlocked = await register(db, 'still-blocked');
+    assert.equal(stillBlocked.status, 429);
+    assert.equal(stillBlocked.headers.get('Retry-After'), '1');
+    Date.now = () => start + 300_000;
+    assert.equal((await register(db, 'after-window')).status, 202);
+    assert.equal(countUsers(db), 33);
   } finally {
     Date.now = originalNow;
   }
 });
 
-test('same-IP concurrent registrations reserve only one daily slot', async t => {
+test('registration short-window holds return the same response for existing and unused usernames', async t => {
+  const db = await database(t);
+  assert.equal((await register(db, 'quota-owner')).status, 202);
+  for (let index = 0; index < 29; index++) assert.equal((await register(db, 'ADMIN')).status, 202);
+  const before = user(db, 'Admin');
+  const existing = await register(db, 'ADMIN');
+  const unused = await register(db, 'unused-username');
+  assert.equal(existing.status, 429);
+  assert.equal(unused.status, 429);
+  assert.deepEqual(await existing.json(), await unused.json());
+  assert.equal(existing.headers.get('Set-Cookie'), null);
+  assert.equal(unused.headers.get('Set-Cookie'), null);
+  assert.deepEqual(user(db, 'Admin'), before);
+  assert.equal(countUsers(db), 2);
+  assert.equal(db.sqlite.prepare('SELECT failures FROM login_attempts WHERE username=?')
+    .get('register-attempt:' + defaultIp)!.failures, 30);
+});
+
+test('duplicate attempts exhaust the same short window without creating daily registration holds', async t => {
+  const db = await database(t);
+  for (let index = 0; index < 30; index++) {
+    const duplicate = await register(db, 'Admin');
+    assert.equal(duplicate.status, 202);
+    assert.equal(duplicate.headers.get('Set-Cookie'), null);
+  }
+  const existing = await register(db, 'ADMIN');
+  const unused = await register(db, 'unused-username');
+  assert.equal(existing.status, 429);
+  assert.equal(unused.status, 429);
+  assert.deepEqual(await existing.json(), await unused.json());
+  assert.equal(db.sqlite.prepare('SELECT failures FROM login_attempts WHERE username=?')
+    .get('register-attempt:' + defaultIp)!.failures, 30);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE username LIKE 'register:%'").get()!.n, 0);
+  assert.equal(countUsers(db), 1);
+});
+
+test('duplicate and account-capacity failures use one generic response without authenticating', async t => {
+  const db = await database(t);
+  const duplicate = await register(db, 'ADMIN');
+  const duplicateBody = await duplicate.json();
+  const insert = db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)');
+  for (let index = 0; index < 499; index++) {
+    insert.run(`seed-${index}`, `seed-${index}`, 'synthetic-unused-hash', 'user', '2026-11-29T00:00:00.000Z', `seed-version-${index}`);
+  }
+  const capacity = await register(db, 'over-capacity');
+  assert.equal(duplicate.status, 202);
+  assert.equal(capacity.status, 202);
+  assert.deepEqual(await capacity.json(), duplicateBody);
+  assert.doesNotMatch(JSON.stringify(duplicateBody), /用户名已存在|账号数量已达上限/);
+  assert.equal(duplicate.headers.get('Set-Cookie'), null);
+  assert.equal(capacity.headers.get('Set-Cookie'), null);
+  assert.equal(countUsers(db), 500);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE username LIKE 'register:%'").get()!.n, 0);
+});
+
+test('same-IP concurrent registrations allow multiple legitimate NAT users', async t => {
   const db = await database(t);
   const responses = await Promise.all([
     register(db, 'same-ip-a'),
     register(db, 'same-ip-b'),
   ]);
-  assert.deepEqual(responses.map(response => response.status).sort(), [200, 429]);
-  assert.equal(countUsers(db), 2);
+  assert.deepEqual(responses.map(response => response.status), [202, 202]);
+  assert.equal(countUsers(db), 3);
 });
 
-test('invalid and duplicate registration attempts consume short-window attempts, not the daily slot', async t => {
+test('invalid and duplicate registration attempts consume only the same short window', async t => {
   const db = await database(t);
   for (let index = 0; index < 3; index++) {
-    assert.equal((await register(db, 'admin')).status, 409);
+    assert.equal((await register(db, 'admin')).status, 202);
     assert.equal((await register(db, 'bad name')).status, 400);
   }
   assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE username LIKE 'register:%'").get()!.n, 0);
-  assert.equal((await register(db, 'valid-after-failures')).status, 200);
-  assert.equal((await register(db, 'blocked-after-success')).status, 429);
-  assert.equal(countUsers(db), 2);
+  assert.equal((await register(db, 'valid-after-failures')).status, 202);
+  assert.equal((await register(db, 'another-after-success')).status, 202);
+  assert.equal(countUsers(db), 3);
 });
 
 test('concurrent registrations cannot exceed the 500-account ceiling', async t => {
@@ -233,18 +300,18 @@ test('concurrent registrations cannot exceed the 500-account ceiling', async t =
     register(db, 'last-account-a', {}, '198.51.100.1'),
     register(db, 'last-account-b', {}, '198.51.100.2'),
   ]);
-  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+  assert.deepEqual(responses.map(response => response.status), [202, 202]);
   assert.equal(countUsers(db), 500);
-  assert.equal((await register(db, 'over-capacity')).status, 409);
+  assert.equal((await register(db, 'over-capacity')).status, 202);
   assert.equal(countUsers(db), 500);
 });
 
 test('ordinary users can only access their subscription portal and account actions', async t => {
   const db = await database(t);
-  const cookie = sessionCookie(await register(db, 'portal-user'));
+  const cookie = await registeredSession(db, 'portal-user');
   for (const [method, path] of [
     ['GET', '/api/my/subscription'], ['POST', '/api/my/subscription/request'],
-    ['POST', '/api/logout'], ['POST', '/api/users/password'],
+    ['POST', '/api/logout'], ['POST', '/api/me/password'], ['POST', '/api/me/sessions/revoke-all'],
   ]) {
     const ctx = context(db, method, path, {}, { cookie });
     assert.equal(await authorize(ctx), null, `${method} ${path}`);
@@ -257,6 +324,7 @@ test('ordinary users can only access their subscription portal and account actio
     ['GET', '/api/export/clash'], ['GET', '/api/export/base64'],
     ['GET', '/api/tokens'], ['POST', '/api/tokens/create'],
     ['GET', '/api/users'], ['POST', '/api/users/create'], ['POST', '/api/users/delete'],
+    ['POST', '/api/users/password'],
     ['GET', '/api/settings'], ['POST', '/api/settings'], ['POST', '/api/import'],
     ['GET', '/api/subscription-requests'], ['POST', '/api/subscription-requests/review'],
     ['POST', '/api/my/subscription'], ['GET', '/api/my/subscription/request'],
@@ -284,22 +352,24 @@ test('anonymous users retain public authentication routes but cannot access the 
 
 test('ordinary users must verify their old password and cannot change another account password', async t => {
   const db = await database(t);
-  const cookie = sessionCookie(await register(db, 'password-user'));
+  const cookie = await registeredSession(db, 'password-user');
   const ownBefore = user(db, 'password-user');
   const adminBefore = user(db, 'Admin');
   const newPassword = 'changed-synthetic-password';
   async function change(data: Record<string, unknown>) {
-    const ctx = context(db, 'POST', '/api/users/password', data, { cookie });
+    const ctx = context(db, 'POST', '/api/me/password', data, { cookie });
     assert.equal(await authorize(ctx), null);
-    return authRoutes['POST /api/users/password'](ctx);
+    return authRoutes['POST /api/me/password'](ctx);
   }
   for (const old_password of [undefined, 'wrong-old-password']) {
     assert.equal((await change({ id: ownBefore.id, password: newPassword, old_password })).status, 403);
     assert.deepEqual(user(db, 'password-user'), ownBefore);
   }
-  assert.equal((await change({ id: adminBefore.id, password: newPassword, old_password: password })).status, 403);
+  // A supplied cross-account id is ignored: this endpoint always changes the authenticated subject.
+  const changed = await change({ id: adminBefore.id, password: newPassword, old_password: password });
+  assert.equal(changed.status, 200);
+  assert.match(changed.headers.get('Set-Cookie')!, /Max-Age=0/);
   assert.deepEqual(user(db, 'Admin'), adminBefore);
-  assert.equal((await change({ id: ownBefore.id, password: newPassword, old_password: password })).status, 200);
   assert.notEqual(user(db, 'password-user').session_version, ownBefore.session_version);
   assert.equal(await getSession(context(db, 'GET', '/api/me', {}, { cookie })), null);
   assert.equal((await authRoutes['POST /api/login'](context(db, 'POST', '/api/login', {
@@ -314,9 +384,125 @@ test('ordinary users must verify their old password and cannot change another ac
 
 test('HTTPS sessions reject duplicate host-cookie values', async t => {
   const db = await database(t);
-  const cookie = sessionCookie(await register(db, 'single-cookie-user'));
+  const cookie = await registeredSession(db, 'single-cookie-user');
   const ctx = context(db, 'GET', '/api/me', {}, { cookie: cookie + '; ' + cookie });
   assert.equal(await getSession(ctx), null);
+});
+
+test('session token parser rejects trailing segments and malformed encodings', async t => {
+  const db = await database(t);
+  const cookie = await registeredSession(db, 'strict-cookie-user');
+  const token = cookie.slice(cookie.indexOf('=') + 1);
+  const [payload, sig] = token.split('.');
+  for (const variant of [token + '.x', token + '.anything.else', token + '.?a=b', token + '.',
+    '.' + sig, payload + '.', payload + '.' + sig.toUpperCase(), payload + '=.' + sig,
+    payload + '.' + sig.slice(1), payload + ' .' + sig]) {
+    const response = await authRoutes['GET /api/me'](context(db, 'GET', '/api/me', {}, {
+      cookie: '__Host-subhub_panel=' + variant,
+    }));
+    assert.equal(response.status, 401, variant);
+  }
+  assert.ok(await getSession(context(db, 'GET', '/api/me', {}, { cookie })));
+});
+
+test('even correctly signed payloads require canonical base64url and scalar session claims', async t => {
+  const db = await database(t);
+  const base = { id: 'admin-id', version: 'admin-session-version', exp: Date.now() + 60000 };
+  const secret = context(db, 'GET', '/api/me').env.SESSION_SECRET!;
+  const variants: unknown[] = [null, [], { ...base, id: ['admin-id'] }, { ...base, id: 123 },
+    { ...base, version: ['admin-session-version'] }, { ...base, exp: String(base.exp) },
+    { ...base, exp: base.exp + 0.5 }, { ...base, exp: Date.now() - 1 }];
+  for (const variant of variants) {
+    const payload = Buffer.from(JSON.stringify(variant)).toString('base64url');
+    const signature = createHmac('sha256', secret).update(payload).digest('hex');
+    assert.equal(await getSession(context(db, 'GET', '/api/me', {}, {
+      cookie: '__Host-subhub_panel=' + payload + '.' + signature,
+    })), null);
+  }
+  const padded = Buffer.from(JSON.stringify(base)).toString('base64') + '=';
+  const signature = createHmac('sha256', secret).update(padded).digest('hex');
+  assert.equal(await getSession(context(db, 'GET', '/api/me', {}, {
+    cookie: '__Host-subhub_panel=' + padded + '.' + signature,
+  })), null);
+});
+
+test('registration quota hides username existence even at its boundary and ignores old daily holds', async t => {
+  const db = await database(t);
+  const current = Math.floor(Date.now() / 1000);
+  db.sqlite.prepare('INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,1,?,?)')
+    .run('register:' + defaultIp, current + 86400, current);
+  const first = await register(db, 'created-after-old-hold');
+  assert.equal(first.status, 202);
+  const body = await first.text();
+  for (let index = 1; index < 30; index++) {
+    const response = await register(db, index % 2 ? 'admin' : 'created-' + index);
+    assert.equal(response.status, 202);
+    assert.equal(await response.text(), body);
+    assert.equal(response.headers.get('Set-Cookie'), null);
+  }
+  const known = await register(db, 'admin'), unknown = await register(db, 'not-created');
+  assert.equal(known.status, 429);
+  assert.equal(unknown.status, 429);
+  assert.deepEqual(await known.json(), await unknown.json());
+  assert.equal(known.headers.get('Retry-After'), unknown.headers.get('Retry-After'));
+  assert.equal(db.sqlite.prepare('SELECT failures FROM login_attempts WHERE username=?')
+    .get('register-attempt:' + defaultIp)!.failures, 30);
+});
+
+test('ordinary callers receive one admin-password response before all validation and account lookups', async t => {
+  const db = await database(t);
+  const session = { id: 'ordinary-id', username: 'ordinary', role: 'user' as const, version: 'ordinary-version' };
+  t.mock.method(db, 'prepare', () => { throw new Error('Unauthorized password reset must never query target state'); });
+  for (const id of ['admin-id', 'missing-id', '', [], null]) {
+    for (const password of ['short', 'valid-new-password', null]) {
+      const ctx = context(db, 'POST', '/api/users/password', { id, password });
+      ctx.session = session;
+      const response = await authRoutes['POST /api/users/password'](ctx);
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), { ok: false, error: '需要管理员权限', need_admin: true });
+    }
+  }
+});
+
+test('users can revoke all their own sessions without modifying another account', async t => {
+  const db = await database(t);
+  const first = await registeredSession(db, 'revoke-user');
+  const second = sessionCookie(await authRoutes['POST /api/login'](context(db, 'POST', '/api/login', {
+    username: 'revoke-user', password,
+  })));
+  const adminBefore = user(db, 'Admin');
+  const ctx = context(db, 'POST', '/api/me/sessions/revoke-all', { id: 'admin-id' }, { cookie: first });
+  assert.equal(await authorize(ctx), null);
+  const response = await authRoutes['POST /api/me/sessions/revoke-all'](ctx);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('Set-Cookie')!, /Max-Age=0/);
+  for (const cookie of [first, second]) assert.equal(await getSession(context(db, 'GET', '/api/me', {}, { cookie })), null);
+  assert.deepEqual(user(db, 'Admin'), adminBefore);
+});
+
+test('self-service password verification is rate limited and cannot prolong the fixed window', async t => {
+  const db = await database(t);
+  const cookie = await registeredSession(db, 'password-quota-user');
+  const before = user(db, 'password-quota-user');
+  const originalNow = Date.now;
+  let clock = Math.floor(originalNow() / 1000) * 1000;
+  Date.now = () => clock;
+  try {
+    const change = async (old_password = 'wrong-old-password') => {
+      const ctx = context(db, 'POST', '/api/me/password', { password: 'valid-new-password', old_password }, { cookie });
+      assert.equal(await authorize(ctx), null);
+      return authRoutes['POST /api/me/password'](ctx);
+    };
+    for (let index = 0; index < 10; index++) assert.equal((await change()).status, 403);
+    clock += 299000;
+    const limited = await change(password);
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get('Retry-After'), '1');
+    assert.deepEqual(user(db, 'password-quota-user'), before);
+    clock += 1000;
+    assert.equal((await change(password)).status, 200);
+    assert.notEqual(user(db, 'password-quota-user').session_version, before.session_version);
+  } finally { Date.now = originalNow; }
 });
 
 test('administrator sessions retain access to management and approval endpoints', async t => {

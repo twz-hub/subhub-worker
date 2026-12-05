@@ -23,7 +23,7 @@ const state = {
   authMode: 'login',
   subs: [],
   users: [],
-  me: { authenticated: false, username: '', role: 'user' },
+  me: { id: '', authenticated: false, username: '', role: 'user' },
   settings: null,
   pollTimer: null,
 };
@@ -88,15 +88,22 @@ function showAuthMask(setup = false) {
   authEpoch++;
   window.SubHubRuntimeStatus?.clear();
   window.SubHubSubscriptionAccess?.clear();
+  globalThis.SubHubHealthAnalytics?.clear();
+  globalThis.SubHubAccountSecurity?.clear();
+  globalThis.SubHubSelfSecurity?.clear();
+  globalThis.SubHubSubscriptionTools?.clear();
+  globalThis.SubHubNodeSavedViews?.clear();
   setupRequired = setup;
   state.authMode = 'login';
+  $('#authNotice').hidden = true;
+  $('#authNotice').textContent = '';
   stopCheckPolling();
   if (cancelActiveModal) cancelActiveModal();
   if (cancelImportPreview) cancelImportPreview();
   closeDetail();
   closeDialogFocus($('#backupMask'));
   for (const id of ['previewMask', 'backupMask']) $('#' + id).hidden = true;
-  state.me = { authenticated: false, username: '', role: 'user' };
+  state.me = { id: '', authenticated: false, username: '', role: 'user' };
   state.nodes = []; state.tokens = []; state.subs = []; state.users = [];
   state.summary = null; state.runtime = null; state.settings = null;
   resetScheduleForm();
@@ -104,6 +111,7 @@ function showAuthMask(setup = false) {
   state.selected.clear();
   nodeLoadRequest++;
   subLoadRequest++;
+  tokenLoadRequest++;
   for (const id of ['tokenList', 'subSourceList', 'userList', 'detailTitle', 'detailPre',
     'previewTitle', 'previewSummary', 'previewErrors', 'previewList', 'backupList', 'groupPreview', 'modalTitle', 'modalBody', 'toasts', 'topUserName',
     'clashStatusChip', 'clashLastSync', 'clashSyncResult', 'pkgNodes', 'pkgGroups', 'pkgSingboxSkipped', 'pkgLinksSkipped']) {
@@ -138,7 +146,7 @@ function renderAuthMode() {
   $('.auth-form-title').textContent = setupRequired ? '创建管理员' : (registering ? '创建账号' : '欢迎回来');
   $('.auth-form-sub').textContent = setupRequired ? '输入初始化令牌，设置管理员账号与密码' :
     (registering ? '创建普通用户账号，订阅权限需管理员审核' : '登录账号，查看订阅或管理站点');
-  $('#authGo').textContent = setupRequired ? '创建并登录' : (registering ? '注册并登录' : '登录');
+  $('#authGo').textContent = setupRequired ? '创建并登录' : (registering ? '注册' : '登录');
   $('#authPassword').autocomplete = setupRequired || registering ? 'new-password' : 'current-password';
   $('#authPassword').placeholder = setupRequired || registering ? '至少 12 位密码' : '请输入访问密码';
 }
@@ -149,6 +157,7 @@ function switchAuthMode(mode) {
   $('#authPassword').value = '';
   $('#authConfirmPassword').value = '';
   $('#authErr').hidden = true;
+  $('#authNotice').hidden = true;
   renderAuthMode();
 }
 
@@ -181,13 +190,23 @@ async function tryLogin() {
     const d = await r.json().catch(() => ({}));
     if (epoch !== authEpoch) return;
     if (r.ok && d.ok) {
+      if (registering) {
+        state.authMode = 'login';
+        $('#authPassword').value = '';
+        $('#authConfirmPassword').value = '';
+        $('#authNotice').textContent = d.message || '注册请求已处理，请使用所填账号登录；如无法登录，请更换用户名或联系管理员。';
+        $('#authNotice').hidden = false;
+        err.hidden = true;
+        return;
+      }
       err.hidden = true;
+      $('#authNotice').hidden = true;
       $('#authMask').hidden = true;
       $('#authPassword').value = '';
       $('#authConfirmPassword').value = '';
       $('#authSetupToken').value = '';
       setupRequired = false;
-      toast((registering ? '注册成功，' : '欢迎回来，') + (d.username || username) + '（' + (d.role === 'admin' ? '管理员' : '普通用户') + '）');
+      toast('欢迎回来，' + (d.username || username) + '（' + (d.role === 'admin' ? '管理员' : '普通用户') + '）');
       await init();
     } else {
       err.hidden = false;
@@ -646,6 +665,7 @@ async function refreshSummary(showError) {
       state.runtime = d.runtime;
       summaryFetchedAt = Date.now();
       renderSummary(d);
+      if (state.page === 'dashboard' && isAdmin()) globalThis.SubHubHealthAnalytics?.refresh();
       if (d.runtime.checking) ensureCheckPolling();
       return true;
     } catch (e) {
@@ -1298,6 +1318,18 @@ $('#statusChips').addEventListener('click', e => {
   if (chip) applyNodeFilters({ status: chip.dataset.status, q: $('#nodeSearch').value.trim() });
 });
 $('#countryFilter').addEventListener('change', e => applyNodeFilters({ country: e.target.value, q: $('#nodeSearch').value.trim() }));
+document.addEventListener('subhub:apply-node-view', e => {
+  if (!isAdmin()) return;
+  const view = e.detail;
+  const statuses = new Set(['', 'alive', 'dead', 'unknown']);
+  const sorts = new Set(['default', 'latency', 'name']);
+  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128) return;
+  const country = state.countries.some(item => item[0] === view.country) ? view.country : '';
+  state.sortMode = view.sort;
+  $('#sortMode').value = view.sort;
+  setNodeFilters({ q: '', status: view.status, country });
+  loadNodes(true);
+});
 $('#nodeReset').addEventListener('click', () => {
   applyNodeFilters({ q: '', status: '', country: '' });
   $('#nodeSearch').focus();
@@ -2092,10 +2124,12 @@ $('#setAutoSync').addEventListener('change', async e => {
 
 let tokenLoadRequest = 0;
 async function loadTokens() {
+  if (!isAdmin()) return;
   const requestId = ++tokenLoadRequest;
+  const epoch = authEpoch;
   try {
     const d = await api('/api/tokens');
-    if (requestId !== tokenLoadRequest) return;
+    if (requestId !== tokenLoadRequest || epoch !== authEpoch || !isAdmin()) return;
     state.tokens = d.tokens;
     renderTokens();
   } catch (e) { /* ignore */ }
@@ -2298,6 +2332,7 @@ async function loadSettings() {
     finishScheduleFocus('#setInterval');
     $('#panelStatusChip').textContent = d.settings.panel_protected ? '已开启保护' : '无保护模式';
     loadUsers();
+    globalThis.SubHubAccountSecurity?.refresh();
     globalThis.SubHubSubscriptionAccess?.loadRequests();
     $('#clashApiUrl').value = d.settings.clash_api_url || '';
     const hasSecret = !!d.settings.clash_secret_set;
@@ -2483,7 +2518,7 @@ async function loadMe() {
   let loaded = false;
   try {
     const d = await api('/api/me');
-    state.me = { authenticated: !!d.authenticated, username: d.username || '',
+    state.me = { id: typeof d.id === 'string' ? d.id : '', authenticated: !!d.authenticated, username: d.username || '',
       role: d.role || 'user', protected: !!d.protected };
     loaded = true;
   } catch (e) { /* 401 时由 api() 弹登录 */ }
@@ -2493,6 +2528,12 @@ async function loadMe() {
 
 function applyRole() {
   const admin = isAdmin();
+  globalThis.SubHubSubscriptionTools?.sync();
+  globalThis.SubHubNodeSavedViews?.sync();
+  if (!admin) {
+    globalThis.SubHubHealthAnalytics?.clear();
+    globalThis.SubHubAccountSecurity?.clear();
+  }
   document.body.classList.toggle('role-user', !admin);
   const chip = $('#topUserChip');
   if (state.me.authenticated && state.me.username) {
@@ -2608,4 +2649,21 @@ window.SubHubSubscriptionAccess?.bind({
   $, api, post, esc, iconHTML, toast, copyText, promptModal,
   getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
 });
+globalThis.SubHubHealthAnalytics?.bind({
+  api, authorized: isAdmin, epoch: () => authEpoch,
+  onCountry: country => showNodeResults('', country),
+  onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
+});
+globalThis.SubHubHealthAnalytics?.mount($('#healthAnalyticsMount'));
+globalThis.SubHubAccountSecurity?.bind({ api, post, isAdmin, epoch: () => authEpoch, confirmModal });
+globalThis.SubHubSelfSecurity?.bind({
+  post, epoch: () => authEpoch, authenticated: () => state.me.authenticated,
+  openDialogFocus, closeDialogFocus, confirmModal,
+  signedOut: () => showAuthMask(),
+});
+globalThis.SubHubSubscriptionTools?.bind({
+  getSession: () => ({ epoch: authEpoch, id: state.me.id, admin: isAdmin() }),
+  signedOut: setup => showAuthMask(setup),
+});
+globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
 init();

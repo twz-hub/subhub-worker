@@ -56,7 +56,7 @@ function harness() {
   };
   const source = `(() => {
     let authEpoch = 0, cancelImportPreview = null, cancelActiveModal = null, setupRequired = false;
-    let nodeLoadRequest = 0, subLoadRequest = 0;
+    let nodeLoadRequest = 0, subLoadRequest = 0, tokenLoadRequest = 0;
     ${section('const dialogFocusStack = [];', '/* 带输入框的弹窗')}
     ${section('async function api(path, opts) {', '/* ---------------- 面板登录 ---------------- */')}
     ${section('function post(path, body) {', 'function toast(')}

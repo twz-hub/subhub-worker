@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from '../src/exporter.ts';
-import { fingerprint, parseURI } from '../src/parser.ts';
+import { fingerprint, parsePayload, parseURI } from '../src/parser.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 const base = { server: 'synthetic.example.invalid', port: 443 };
@@ -39,6 +39,79 @@ test('SS and SSR keep their baseline conversions with an explicitly disabled TLS
     assert.equal(toSingboxConfig([asNode({ ...detail, 'skip-cert-verify': true })]).info.skipped, 1, `${type} enabled override`);
     assert.equal(toLink({ ...detail, 'skip-cert-verify': 'false' }, 'synthetic'), null, `${type} invalid override`);
   }
+});
+
+test('sing-box skips imported TLS-enabled SOCKS5 while Clash keeps every connection field', () => {
+  for (const patch of [{}, { sni: 'tls.example.invalid' }, { servername: 'tls.example.invalid' },
+    { 'skip-cert-verify': true }, { alpn: ['h2'] },
+    { sni: 'tls.example.invalid', 'skip-cert-verify': false, alpn: ['h2'] }]) {
+    const detail = { ...connection('socks5'), tls: true, ...patch };
+    const parsed = parsePayload(JSON.stringify({ proxies: [{ ...detail, name: 'synthetic' }] }));
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(parsed.nodes.length, 1);
+    const node = asNode(parsed.nodes[0].detail), clash = buildConfig([node]);
+    assert.deepEqual(clash.config.proxies[0], { ...detail, name: 'synthetic' });
+    const result = toSingboxConfig([node], false, clash);
+    assert.equal(result.info.proxy_count, 0, JSON.stringify(patch));
+    assert.equal(result.info.skipped, 1, JSON.stringify(patch));
+    assert.deepEqual(result.info.countries, []);
+    assert.equal(result.config.outbounds.some(value => value.type === 'socks'), false);
+    assert.equal(result.config.outbounds.some(value => value.type === 'urltest'), false);
+  }
+});
+
+test('plain SOCKS5 retains authentication and disabled TLS defaults without an outbound TLS field', () => {
+  for (const patch of [{}, { tls: false }, { 'skip-cert-verify': false },
+    { tls: false, 'skip-cert-verify': false }]) {
+    const result = toSingboxConfig([asNode({ ...connection('socks5'), ...patch })]);
+    assert.equal(result.info.proxy_count, 1);
+    assert.equal(result.info.skipped, 0);
+    assert.deepEqual(result.config.outbounds.find(value => value.type === 'socks'), {
+      tag: 'synthetic', server: base.server, server_port: base.port, type: 'socks', version: '5',
+      username: 'synthetic', password: 'synthetic',
+    });
+  }
+});
+
+test('SOCKS5 conversion does not discard unrepresentable TLS options when TLS is absent or disabled', () => {
+  for (const tls of [undefined, false]) {
+    for (const patch of [{ sni: 'tls.example.invalid' }, { servername: 'tls.example.invalid' },
+      { 'skip-cert-verify': true }, { alpn: ['h2'] }]) {
+      const detail = { ...connection('socks5'), ...(tls === undefined ? {} : { tls }), ...patch };
+      const result = toSingboxConfig([asNode(detail)]);
+      assert.equal(result.info.skipped, 1, JSON.stringify({ tls, ...patch }));
+      assert.equal(result.config.outbounds.some(value => value.type === 'socks'), false);
+      assert.deepEqual(buildConfig([asNode(detail)]).config.proxies[0], { ...detail, name: 'synthetic' });
+    }
+  }
+});
+
+test('sing-box keeps HTTP TLS and prunes SOCKS TLS nodes from mixed source groups', () => {
+  const mixed = { key: 'S|mixed', label: 'Mixed source' }, tlsOnly = { key: 'S|tls-only', label: 'TLS SOCKS only' };
+  const http = { ...connection('http'), tls: true, sni: 'tls.example.invalid',
+    'skip-cert-verify': true, alpn: ['h2'] };
+  const nodes = [
+    { ...asNode(connection('socks5')), id: 'plain', name: 'plain', export_groups: [mixed] },
+    { ...asNode({ ...connection('socks5'), tls: true }), id: 'tls', name: 'tls', export_groups: [mixed, tlsOnly] },
+    { ...asNode(http), id: 'https', name: 'https', export_groups: [{ key: 'S|http', label: 'HTTPS source' }] },
+  ];
+  const clash = buildConfig(nodes), result = toSingboxConfig(nodes, false, clash);
+  assert.equal(result.info.proxy_count, 2);
+  assert.equal(result.info.skipped, 1);
+  assert.deepEqual(result.info.countries.map(group => [group.key, group.count]), [['S|http', 1], ['S|mixed', 1]]);
+  const outbounds = result.config.outbounds;
+  assert.deepEqual(outbounds.find(value => value.tag === mixed.label)?.outbounds, ['plain', 'DIRECT']);
+  assert.equal(outbounds.some(value => value.tag === mixed.label + ' \u00b7 Auto'), false);
+  assert.equal(outbounds.some(value => value.tag === tlsOnly.label || value.tag === 'tls'), false);
+  assert.deepEqual(outbounds.find(value => value.type === 'http')?.tls,
+    { enabled: true, server_name: http.sni, insecure: true, alpn: http.alpn });
+  const tags = new Set(outbounds.map(value => value.tag));
+  for (const group of outbounds.filter(value => ['selector', 'urltest'].includes(value.type))) {
+    assert.ok(group.outbounds.length > 0);
+    for (const member of group.outbounds) assert.ok(tags.has(member), 'group reference exists: ' + member);
+  }
+  assert.equal(clash.info.proxy_count, 3);
+  assert.equal(clash.config.proxies.find((value: any) => value.name === 'tls').tls, true);
 });
 
 test('known disabled TCP optimizations preserve conversion while enabled and unknown flags stay rejected', () => {

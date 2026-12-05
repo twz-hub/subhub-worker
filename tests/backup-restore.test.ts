@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
-import { BACKUP_MAX_BODY, serializeBackup } from '../src/backup-format.ts';
+import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
 import { restoreBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
-import { backupPayload, nodeInsertStatements } from '../src/store.ts';
+import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
 import type { Env, NodeRecord } from '../src/types.ts';
+import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
 const schema = readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8');
@@ -79,6 +80,18 @@ function payload(nodes: NodeRecord[], subs: Row[] = []) {
   return { version: 3, nodes, tokens: [], subs, settings: {} };
 }
 
+function mockReplacementFeed(t: TestContext, url: string) {
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const target = new URL(input instanceof Request ? input.url : String(input));
+    if (target.origin === 'https://cloudflare-dns.com') {
+      return Response.json({ Status: 0, Answer: target.searchParams.get('type') === 'A'
+        ? [{ type: 1, data: '93.184.216.34' }] : [] });
+    }
+    assert.equal(target.href, url, 'all requests must stay within the synthetic feed');
+    return Response.json({ proxies: [{ name: 'Replacement', ...node(1).detail }] });
+  });
+}
+
 test('all backup entry points support 5,000 normal nodes with 40 history results', async t => {
   const original = fixture(t);
   const restored = fixture(t);
@@ -94,7 +107,7 @@ test('all backup entry points support 5,000 normal nodes with 40 history results
 
   // This is the same parse/reserialize round trip used by the restore UI.
   const posted = JSON.stringify(JSON.parse(download));
-  const result = await restoreBackup(restored.env, JSON.parse(posted));
+  const result = await restoreBackup(restored.env, parseBackup(posted));
   assert.equal(result.restored_nodes, 5000);
   assert.equal(result.skipped_bad, 0);
   assert.equal(restored.db.rows('SELECT COUNT(*) AS count FROM nodes')[0].count, 5000);
@@ -140,7 +153,7 @@ test('over-32 MiB backup export, restore and automatic backup fail before any mu
 });
 
 test('backup limits count UTF-8 bytes rather than JavaScript characters', () => {
-  const oversized = { nodes: [], padding: '界'.repeat(Math.floor(BACKUP_MAX_BODY / 3) + 1) };
+  const oversized = { nodes: [], settings: { clash_api_secret: '界'.repeat(Math.floor(BACKUP_MAX_BODY / 3) + 1) } };
   assert.ok(JSON.stringify(oversized).length < BACKUP_MAX_BODY);
   assert.throws(() => serializeBackup(oversized), /32 MiB/);
 });
@@ -224,6 +237,140 @@ test('restore recomputes fingerprint v2, remaps duplicate IDs, and writes the cu
   assert.equal(db.rows("SELECT value FROM settings WHERE key='fingerprint_version'")[0].value, String(FINGERPRINT_VERSION));
 });
 
+for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
+  test(`equivalent legacy nodes preserve manual ownership and merged state with ${sameId ? 'shared' : 'distinct'} IDs and manual ${manualFirst ? 'first' : 'last'}`, async t => {
+    const { db, env } = fixture(t);
+    const history = Array.from({ length: 60 }, (_, i) => ({
+      t: `2026-11-20T00:${String(i).padStart(2, '0')}:00.000Z`, ok: i % 2, ms: i, reason: '',
+    }));
+    const provider: NodeRecord = { ...node(0, 'sub:provider'), name: 'Provider name', country: 'JP', node_group: 'Provider group',
+      pinned: true, status: 'alive', latency_ms: 12, fail_reason: null, fail_streak: 0,
+      last_check: '2026-11-22T00:00:00.000Z', history: history.slice(0, 40),
+      clash_delay_ms: 42, clash_delay_at: '2026-11-20T00:00:00.000Z' };
+    const manual: NodeRecord = { ...node(0, 'text', { network: 'tcp' }), id: sameId ? provider.id : 'manual-node', name: 'Manual name',
+      country: 'US', node_group: 'Manual group', created: '2026-11-19 01:01:01', disabled: true,
+      status: 'dead', latency_ms: null, fail_reason: 'timeout', fail_streak: 7,
+      last_check: '2026-11-21T00:00:00.000Z', history: history.slice(20),
+      clash_delay_ms: 15, clash_delay_at: '2026-11-23T00:00:00.000Z' };
+    assert.equal(await fingerprint(provider.detail), await fingerprint(manual.detail));
+    const url = 'https://subscriptions.example.com/feed?token=SYNTHETIC_PROVIDER';
+    const input = { ...payload(manualFirst ? [manual, provider] : [provider, manual], [
+      { id: 'provider', url, node_ids: [provider.id, manual.id, provider.id] },
+    ]), version: 2 };
+    assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, warnings: [] });
+    const restored = db.rows('SELECT * FROM nodes')[0];
+    assert.equal(restored.id, manual.id);
+    assert.equal(restored.source, 'text');
+    assert.equal(restored.name, manual.name);
+    assert.equal(restored.country, manual.country);
+    assert.equal(restored.node_group, manual.node_group);
+    assert.equal(restored.pinned, 1);
+    assert.equal(restored.disabled, 1);
+    assert.equal(restored.status, provider.status);
+    assert.equal(restored.latency_ms, provider.latency_ms);
+    assert.equal(restored.fail_reason, provider.fail_reason);
+    assert.equal(restored.fail_streak, provider.fail_streak);
+    assert.equal(restored.last_check, provider.last_check);
+    assert.equal(restored.clash_delay_ms, manual.clash_delay_ms);
+    assert.equal(restored.clash_delay_at, manual.clash_delay_at);
+    assert.deepEqual(JSON.parse(restored.history), history.slice(20));
+    const sub = db.rows('SELECT * FROM subscriptions')[0];
+    assert.deepEqual(JSON.parse(sub.node_ids), [manual.id]);
+
+    mockReplacementFeed(t, url);
+    env.REMOTE_HTTP_ENABLED = 'true';
+    env.EGRESS = syntheticEgress;
+    const sync = await syncSubscription(env, sub);
+    assert.equal(sync.removed, 0, 'withdrawing a provider node must not delete its manually owned equivalent');
+    assert.equal(db.rows('SELECT * FROM nodes WHERE id=?', manual.id).length, 1);
+    assert.equal(db.rows('SELECT disabled FROM nodes WHERE id=?', manual.id)[0].disabled, 1);
+  });
+}
+
+for (const source of ['', 'https://unknown.example/sub?token=SYNTHETIC_SECRET']) for (const unknownFirst of [false, true]) {
+  test(`equivalent ${source ? 'unknown' : 'empty'} source keeps independent ownership when ${unknownFirst ? 'first' : 'last'}`, async t => {
+    const { db, env } = fixture(t);
+    const unknown = { ...node(0, source), id: 'old-manual', created: '2026-11-17 00:00:00' };
+    const provider = { ...node(0, 'sub:provider', { network: 'tcp' }), id: 'old-provider', created: '2026-11-18 00:00:00' };
+    const url = 'https://subscriptions.example.com/feed';
+    await restoreBackup(env, payload(unknownFirst ? [unknown, provider] : [provider, unknown], [
+      { id: 'provider', url, node_ids: [provider.id] },
+    ]));
+    assert.deepEqual(db.rows('SELECT id,source FROM nodes'), [{ id: unknown.id, source: 'restore' }]);
+    const [sub] = db.rows('SELECT * FROM subscriptions');
+    assert.deepEqual(JSON.parse(sub.node_ids), [unknown.id]);
+    mockReplacementFeed(t, url);
+    env.REMOTE_HTTP_ENABLED = 'true';
+    env.EGRESS = syntheticEgress;
+    assert.equal((await syncSubscription(env, sub)).removed, 0);
+    assert.equal(db.rows('SELECT 1 FROM nodes WHERE id=?', unknown.id).length, 1);
+  });
+}
+
+test('regenerated legacy IDs map equivalent references without admitting a conflicting identity', async t => {
+  const { db, env } = fixture(t);
+  const provider = { ...node(0, 'sub:provider'), id: 'legacy provider node' };
+  const manual = { ...node(0, 'text', { network: 'tcp' }), id: 'legacy manual node', pinned: true, disabled: true };
+  const conflicting = { ...node(1), id: provider.id };
+  const result = await restoreBackup(env, payload([provider, conflicting, manual], [
+    { id: 'provider', url: 'https://provider.example/sub', node_ids: [provider.id, manual.id, 'missing node'] },
+  ]));
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.skipped_bad, 2);
+  const [restored] = db.rows('SELECT id,source,server,pinned,disabled FROM nodes');
+  assert.match(restored.id, /^[\w-]{1,128}$/);
+  assert.equal(restored.source, 'text');
+  assert.equal(restored.server, manual.server);
+  assert.equal(restored.pinned, 1);
+  assert.equal(restored.disabled, 1);
+  assert.deepEqual(JSON.parse(db.rows('SELECT node_ids FROM subscriptions')[0].node_ids), [restored.id]);
+});
+
+test('equivalent legacy subscription sources retain only internal IDs after restore', async t => {
+  const { db, env } = fixture(t);
+  const url = 'https://provider.example/sub?token=' + 'SYNTHETIC_SECRET_'.repeat(10);
+  const older = { ...node(0, 'sub:' + url), created: '2026-11-17 00:00:00' };
+  const newer = { ...node(0, 'sub:' + url.slice(0, 120), { network: 'tcp' }), id: 'equivalent-node',
+    created: '2026-11-18 00:00:00', disabled: true, pinned: true };
+  await restoreBackup(env, payload([newer, older], [
+    { id: 'legacy provider', url, node_ids: [newer.id, older.id] },
+  ]));
+  const [restored] = db.rows('SELECT id,source,disabled,pinned FROM nodes');
+  const [sub] = db.rows('SELECT id,node_ids FROM subscriptions');
+  assert.equal(restored.id, older.id);
+  assert.equal(restored.source, 'sub:' + sub.id);
+  assert.doesNotMatch(restored.source, /SYNTHETIC_SECRET|https?:/);
+  assert.equal(restored.disabled, 1);
+  assert.equal(restored.pinned, 1);
+  assert.deepEqual(JSON.parse(sub.node_ids), [older.id]);
+});
+
+for (const conflictFirst of [false, true]) {
+  test(`conflicting legacy IDs cannot remap or merge distinct nodes when conflict is ${conflictFirst ? 'first' : 'last'}`, async t => {
+    const { db, env } = fixture(t);
+    const original = { ...node(0), id: 'shared-id' };
+    const other = node(1, 'sub:provider');
+    const conflicting = { ...node(1, 'text', { network: 'tcp' }), id: original.id,
+      name: 'Conflicting identity', pinned: true, disabled: true, last_check: '2099-01-01T00:00:00.000Z' };
+    const candidates = conflictFirst ? [original, conflicting, other] : [original, other, conflicting];
+    const result = await restoreBackup(env, payload(candidates, [
+      { id: 'provider', url: 'https://provider.example/sub', node_ids: [original.id, other.id] },
+    ]));
+    assert.equal(result.restored_nodes, 2);
+    assert.equal(result.skipped_bad, 1);
+    const rows = db.rows('SELECT id,name,server,source,pinned,disabled,last_check FROM nodes ORDER BY id');
+    const restoredOther = rows.find(row => row.id === other.id)!;
+    assert.equal(restoredOther.name, other.name);
+    assert.equal(restoredOther.server, other.server);
+    assert.equal(restoredOther.source, 'sub:provider');
+    assert.equal(restoredOther.pinned, 0);
+    assert.equal(restoredOther.disabled, 0);
+    assert.equal(restoredOther.last_check, other.last_check);
+    assert.equal(rows.find(row => row.id === original.id)!.server, original.server);
+    assert.deepEqual(JSON.parse(db.rows('SELECT node_ids FROM subscriptions')[0].node_ids), [original.id, other.id]);
+  });
+}
+
 test('a malformed restore leaves existing data unchanged', async t => {
   const { db, env } = fixture(t);
   await env.DB.batch(nodeInsertStatements(env, [node(99)]));
@@ -235,4 +382,16 @@ test('a malformed restore leaves existing data unchanged', async t => {
   ])), /重复/);
   assert.equal(db.writes, writes);
   assert.deepEqual(db.rows('SELECT * FROM nodes'), before);
+});
+
+test('unknown or excessively nested restore fields reject before database reads or writes', async t => {
+  const { db, env } = fixture(t);
+  const nested: Record<string, any> = {};
+  let cursor = nested;
+  for (let index = 0; index < 40; index++) cursor = cursor.next = {};
+  for (const input of [{ ...payload([]), unused: [{}] }, { ...payload([]), settings: nested }]) {
+    await assert.rejects(restoreBackup(env, input), /顶层字段|结构过于复杂/);
+  }
+  assert.equal(db.reads, 0);
+  assert.equal(db.writes, 0);
 });

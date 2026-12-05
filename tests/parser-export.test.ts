@@ -133,6 +133,50 @@ test('xhttp share links are skipped instead of losing connection-specific option
   assert.deepEqual(buildConfig([asNode(detail)]).config.proxies[0]['xhttp-opts'], detail['xhttp-opts']);
 });
 
+test('unsupported URI transports are rejected instead of importing incomplete nodes', () => {
+  for (const network of ['xhttp', 'XHTTP', 'httpupgrade', 'synthetic-future-transport']) {
+    const link = `vless://${uuid}@example.com:443?security=tls&type=${network}&path=%2Frequired&host=front.example.invalid&mode=packet-up`;
+    assert.equal(parseURI(link), null, network);
+    for (const value of [link, Buffer.from(link).toString('base64')]) {
+      const result = parsePayload(value);
+      assert.equal(result.nodes.length, 0, network);
+      assert.equal(result.errors.length, 1, network);
+      assert.match(result.errors[0], /第 1 行链接无法解析.*Clash YAML/, network);
+      assert.doesNotMatch(result.errors[0], new RegExp(uuid), 'diagnostics must not expose credentials');
+    }
+  }
+  const vmess = 'vmess://' + Buffer.from(JSON.stringify({ add: endpoint.server, port: 443, id: uuid,
+    net: 'xhttp', path: '/required', host: 'front.example.invalid' })).toString('base64');
+  assert.equal(parseURI(vmess), null);
+  assert.match(parsePayload(vmess).errors[0], /Clash YAML/);
+});
+
+test('plain and Base64 mixed feeds report XHTTP rejection while retaining supported nodes', () => {
+  const valid = 'trojan://synthetic@example.com:443#supported';
+  const unsupported = (path: string) => `vless://${uuid}@example.com:443?type=xhttp&path=${path}&mode=packet-up`;
+  const input = [valid, unsupported('/first'), unsupported('/second')].join('\n');
+  for (const value of [input, Buffer.from(input).toString('base64')]) {
+    const result = parsePayload(value);
+    assert.equal(result.nodes.length, 1);
+    assert.equal(result.nodes[0].detail.type, 'trojan');
+    assert.equal(result.errors.length, 2);
+    assert.match(result.errors[0], /第 2 行链接无法解析.*XHTTP.*Clash YAML/);
+    assert.match(result.errors[1], /第 3 行链接无法解析.*XHTTP.*Clash YAML/);
+  }
+});
+
+test('complete XHTTP Clash imports retain their options and distinct identities', async () => {
+  const proxies = ['/first', '/second'].map(path => ({ ...endpoint, type: 'vless', uuid, name: 'synthetic-xhttp',
+    tls: true, network: 'xhttp', 'xhttp-opts': { path, host: 'front.example.invalid', mode: 'packet-up',
+      extra: { xPaddingBytes: '100-200' } } }));
+  const parsed = parsePayload(JSON.stringify({ proxies }));
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.nodes.length, 2);
+  assert.notEqual(await fingerprint(parsed.nodes[0].detail), await fingerprint(parsed.nodes[1].detail));
+  assert.deepEqual(buildConfig(parsed.nodes.map(node => asNode(node.detail))).config.proxies
+    .map(proxy => proxy['xhttp-opts']), proxies.map(proxy => proxy['xhttp-opts']));
+});
+
 for (const protocol of protocols) {
   test(`${protocol.type}: display, field order and parser defaults keep the same identity`, async () => {
     const detail = { ...endpoint, ...protocol };

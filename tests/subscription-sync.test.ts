@@ -127,6 +127,12 @@ test('an unknown line in a Base64 feed cannot silently remove a previous node', 
   await assertRejectedWithoutWrites(t, Buffer.from(`${uri('a')}\ntrojan:/broken`).toString('base64'));
 });
 
+test('unsupported XHTTP links abort source synchronization before planning removals', async t => {
+  const xhttp = 'vless://11111111-1111-4111-8111-111111111111@edge.example.invalid:443?' +
+    'security=tls&type=xhttp&path=%2Frequired&mode=packet-up';
+  await assertRejectedWithoutWrites(t, `${uri('a')}\n${xhttp}`);
+});
+
 test('an entirely invalid Clash feed leaves all data untouched', async t => {
   await assertRejectedWithoutWrites(t, clash([{ ...proxy('a'), port: 0 }, { ...proxy('b'), server: '' }]));
 });

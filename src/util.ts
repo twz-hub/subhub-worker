@@ -2,13 +2,21 @@ export const textEncoder = new TextEncoder();
 export const textDecoder = new TextDecoder();
 export const SECURITY_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
-export function secureHeaders(headers: HeadersInit = {}): Headers {
+export function secureHeaders(headers: HeadersInit = {}, requestUrl?: string | URL): Headers {
   const result = new Headers(headers);
   result.set('X-Frame-Options', 'DENY');
   result.set('X-Content-Type-Options', 'nosniff');
   result.set('Content-Security-Policy', SECURITY_CSP);
   result.set('Referrer-Policy', 'no-referrer');
   result.set('X-Robots-Tag', 'noindex, nofollow');
+  if (/^text\/html(?:\s*;|$)/i.test(result.get('Content-Type') || '')) {
+    result.set('Content-Type', 'text/html; charset=utf-8');
+  }
+  if (requestUrl !== undefined) {
+    // Scope the HTTPS policy to this host without committing sibling subdomains.
+    if (new URL(requestUrl).protocol === 'https:') result.set('Strict-Transport-Security', 'max-age=31536000');
+    else result.delete('Strict-Transport-Security');
+  }
   return result;
 }
 

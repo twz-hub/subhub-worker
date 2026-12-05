@@ -16,7 +16,7 @@ class MemoryD1 {
   prepare(sql: string) {
     const database = this;
     return {
-      args: [] as any[],
+      sql, args: [] as any[],
       bind(...args: any[]) { this.args = args; return this; },
       async first() { return database.sqlite.prepare(sql).get(...this.args) ?? null; },
       async run() {
@@ -24,6 +24,12 @@ class MemoryD1 {
         return { success: true, meta: { changes: Number(result.changes) } };
       },
     };
+  }
+  async batch(statements: Array<{ sql: string; args: any[] }>) {
+    return statements.map(statement => {
+      const result = this.sqlite.prepare(statement.sql).run(...statement.args);
+      return { success: true, meta: { changes: Number(result.changes) } };
+    });
   }
   user() { return this.sqlite.prepare('SELECT * FROM users WHERE id=?').get('user-id'); }
 }
@@ -37,8 +43,9 @@ function fixture(t: TestContext, passwordHash: string, role: 'user' | 'admin' = 
   t.after(() => db.sqlite.close());
   db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)')
     .run('user-id', 'synthetic-user', passwordHash, role, '2026-12-04', 'original-session-version');
-  const url = new URL('https://panel.example.invalid/api/users/password');
-  const change = (oldPassword: unknown) => authRoutes['POST /api/users/password']({
+  const path = role === 'admin' ? '/api/users/password' : '/api/me/password';
+  const url = new URL(path, 'https://panel.example.invalid');
+  const change = (oldPassword: unknown) => authRoutes['POST ' + path]({
     env: { DB: db as unknown as D1Database } as Env,
     url, request: new Request(url, { method: 'POST' }),
     data: { id: 'user-id', password: newPassword, old_password: oldPassword },

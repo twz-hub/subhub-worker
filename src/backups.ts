@@ -68,9 +68,9 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   // Direct callers and HTTP restores share the same limit as downloadable backups.
   serializeBackup(payload);
   if (!Array.isArray(payload.nodes) || payload.nodes.length > 5000) throw new PublicError('备份需要 nodes 列表，且不超过 5000 个节点');
-  const nodes: NodeRecord[] = [], ids = new Set<string>(), fps = new Map<string, string>();
-  const nodeIdMap = new Map<string, string>();
-  const originalSources = new Map<string, string>();
+  const nodes: NodeRecord[] = [], groups = new Map<string, NodeRecord[]>();
+  const ids = new Map<string, string>(), originalFingerprints = new Map<string, string>();
+  const originalIds = new Map<NodeRecord, string>();
   const validId = (value: unknown) => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
   const numberOrNull = (value: any) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   const timeOrNull = (value: any) => typeof value === 'string' ? value.slice(0, 32) : null;
@@ -80,17 +80,10 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
       if (!raw || typeof raw !== 'object' || !raw.detail || !raw.name) throw new Error();
       const parsed = normalizeNode(raw.detail, str(raw.name)), fp = await fingerprint(parsed.detail);
       const nodeId = validId(raw.id) ? raw.id : id();
-      const duplicate = fps.get(fp);
-      if (duplicate) {
-        if (typeof raw.id === 'string' && !nodeIdMap.has(raw.id)) nodeIdMap.set(raw.id, duplicate);
-        skipped++; continue;
-      }
-      if (ids.has(nodeId)) { skipped++; continue; }
-      ids.add(nodeId); fps.set(fp, nodeId);
-      if (typeof raw.id === 'string') nodeIdMap.set(raw.id, nodeId);
-      originalSources.set(nodeId, str(raw.source));
+      const existing = ids.get(nodeId) || (typeof raw.id === 'string' ? originalFingerprints.get(raw.id) : undefined);
+      if (existing && existing !== fp) { skipped++; continue; }
       const status = ['alive', 'dead'].includes(raw.status) ? raw.status : 'unknown';
-      nodes.push({ id: nodeId, name: parsed.name, detail: parsed.detail, type: parsed.detail.type, server: parsed.detail.server,
+      const node: NodeRecord = { id: nodeId, name: parsed.name, detail: parsed.detail, type: parsed.detail.type, server: parsed.detail.server,
         port: parsed.detail.port, fingerprint: fp, country: [...regionOrder, 'OTHER'].includes(raw.country) ? raw.country : detectCountry(parsed.name), status, latency_ms: numberOrNull(raw.latency_ms),
         fail_reason: typeof raw.fail_reason === 'string' ? raw.fail_reason.slice(0, 64) : null,
         last_check: typeof raw.last_check === 'string' ? raw.last_check.slice(0, 32) : null,
@@ -98,11 +91,15 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
         fail_streak: Math.trunc(Math.max(0, Math.min(9999, Number(raw.fail_streak) || 0))), disabled: raw.disabled === true || raw.disabled === 1,
         pinned: raw.pinned === true || raw.pinned === 1, node_group: str(raw.group || raw.node_group).slice(0, 40),
         clash_delay_ms: numberOrNull(raw.clash_delay_ms), clash_delay_at: typeof raw.clash_delay_at === 'string' ? raw.clash_delay_at.slice(0, 32) : null,
-        source: 'restore', created: str(raw.created || now()).slice(0, 32),
-      });
+        source: str(raw.source), created: str(raw.created || now()).slice(0, 32),
+      };
+      ids.set(nodeId, fp);
+      if (typeof raw.id === 'string') { originalFingerprints.set(raw.id, fp); originalIds.set(node, raw.id); }
+      const group = groups.get(fp) || [];
+      group.push(node); groups.set(fp, group);
     } catch { skipped++; }
   }
-  if (payload.nodes.length && !nodes.length) throw new PublicError('备份中没有有效节点，已取消恢复');
+  if (payload.nodes.length && !groups.size) throw new PublicError('备份中没有有效节点，已取消恢复');
   // Keep the current cloud login accounts and signing secret; restoring data must not lock out the operator.
   const [tokens, subs] = await env.DB.batch<any>([
     env.DB.prepare('SELECT * FROM tokens'), env.DB.prepare('SELECT * FROM subscriptions'),
@@ -142,21 +139,45 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
       if (new Set(rows.map(row => row[key])).size !== rows.length) throw new PublicError(`备份包含重复的${label}`);
     }
   }
-  restoredSubs = restoredSubs.map(sub => ({ ...sub, node_ids: [...new Set(sub.node_ids.map((oldId: string) => nodeIdMap.get(oldId)).filter(Boolean))].slice(0, 5000) }));
   const owners = new Map<string, string>();
-  for (const sub of restoredSubs) for (const nodeId of sub.node_ids) {
-    if (!owners.has(nodeId)) owners.set(nodeId, sub.id);
+  for (const sub of restoredSubs) for (const oldId of sub.node_ids) {
+    if (originalFingerprints.has(oldId) && !owners.has(oldId)) owners.set(oldId, sub.id);
   }
   const safeSources = new Set(['text', 'url', 'manual', 'sample', 'restore', 'demo', 'subscription']);
-  for (const node of nodes) {
-    const source = originalSources.get(node.id) || '';
-    if (safeSources.has(source) || isImportSource(source)) { node.source = source; continue; }
-    const internalId = source.startsWith('sub:') ? subscriptionIdMap.get(source.slice(4)) : undefined;
-    const legacyMatches = legacySources.get(source);
-    // Old Go backups embedded credential-bearing URLs in source. Persist only internal IDs.
-    const owner = internalId || owners.get(node.id) || (legacyMatches?.size === 1 ? [...legacyMatches][0] : undefined);
-    node.source = owner ? 'sub:' + owner : 'restore';
+  const restoredIds = new Map<string, string>();
+  for (const [fp, group] of groups) {
+    for (const node of group) {
+      const source = node.source;
+      if (safeSources.has(source) || isImportSource(source)) continue;
+      const internalId = source.startsWith('sub:') ? subscriptionIdMap.get(source.slice(4)) : undefined;
+      const legacyMatches = legacySources.get(source);
+      const originalId = originalIds.get(node);
+      // Resolve legacy URL ownership before choosing a keeper; persist only internal IDs.
+      const owner = internalId || (originalId !== undefined ? owners.get(originalId) : undefined) ||
+        (legacyMatches?.size === 1 ? [...legacyMatches][0] : undefined);
+      node.source = owner ? 'sub:' + owner : 'restore';
+    }
+    // Match identity migration: retain manual ownership, conservative flags and the latest observations.
+    group.sort((a, b) => Number(a.source.startsWith('sub:')) - Number(b.source.startsWith('sub:')) ||
+      a.created.localeCompare(b.created) || a.id.localeCompare(b.id));
+    const keeper = group[0];
+    if (group.length > 1) {
+      const latest = (key: 'last_check' | 'clash_delay_at') => [...group].sort((a, b) =>
+        (b[key] || '').localeCompare(a[key] || '') || a.id.localeCompare(b.id))[0];
+      const health = latest('last_check'), clash = latest('clash_delay_at');
+      const history = new Map(group.flatMap(node => node.history).map(entry => [JSON.stringify(entry), entry]));
+      Object.assign(keeper, { pinned: group.some(node => node.pinned), disabled: group.some(node => node.disabled),
+        status: health.status, latency_ms: health.latency_ms, fail_reason: health.fail_reason,
+        last_check: health.last_check, fail_streak: health.fail_streak,
+        clash_delay_ms: clash.clash_delay_ms, clash_delay_at: clash.clash_delay_at,
+        history: [...history].sort(([aKey, a], [bKey, b]) => a.t.localeCompare(b.t) || aKey.localeCompare(bKey))
+          .slice(-40).map(([, entry]) => entry) });
+      skipped += group.length - 1;
+    }
+    nodes.push(keeper); restoredIds.set(fp, keeper.id);
   }
+  const nodeIdMap = new Map([...originalFingerprints].map(([oldId, fp]) => [oldId, restoredIds.get(fp)!]));
+  restoredSubs = restoredSubs.map(sub => ({ ...sub, node_ids: [...new Set(sub.node_ids.map((oldId: string) => nodeIdMap.get(oldId)).filter(Boolean))].slice(0, 5000) }));
   if (payload.settings != null && (typeof payload.settings !== 'object' || Array.isArray(payload.settings))) throw new PublicError('备份设置格式无效');
   const settings = { ...(payload.settings || {}) };
   // Local controller addresses cannot be reached from Cloudflare; leave that feature unconfigured.

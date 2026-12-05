@@ -64,6 +64,11 @@ export const normalizeNode = normalize;
 
 function netOptions(q: URLSearchParams, d: Record<string, any>) {
   const network = (q.get('type') || 'tcp').toLowerCase();
+  if (!['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network)) {
+    throw new PublicError(network === 'xhttp'
+      ? '暂不支持 XHTTP 分享链接导入，请改用包含完整 xhttp-opts 的 Clash YAML 配置'
+      : '暂不支持此分享链接的传输方式，请改用包含完整连接参数的 Clash YAML 配置');
+  }
   d.network = network;
   if (network === 'ws') d['ws-opts'] = { path: q.get('path') || '/', ...(q.get('host') ? { headers: { Host: q.get('host') } } : {}) };
   if (network === 'grpc') d['grpc-opts'] = { 'grpc-service-name': q.get('serviceName') || '' };
@@ -74,6 +79,10 @@ function netOptions(q: URLSearchParams, d: Record<string, any>) {
 }
 
 export function parseURI(input: string): ParsedNode | null {
+  return parseURIWithErrors(input);
+}
+
+function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null {
   try {
     const uri = input.trim().replace(/^([A-Z0-9]+):/i, m => m.toLowerCase());
     const scheme = uri.split('://')[0];
@@ -156,7 +165,10 @@ export function parseURI(input: string): ParsedNode | null {
     if (q.get('obfs')) d.obfs = q.get('obfs');
     if (q.get('obfs-password')) d['obfs-password'] = q.get('obfs-password');
     return normalize(d, decode(u.hash.slice(1)));
-  } catch { return null; }
+  } catch (error) {
+    if (error instanceof PublicError) errors?.push(error.message);
+    return null;
+  }
 }
 
 export function parsePayload(input: string): { nodes: ParsedNode[]; errors: string[]; kind: string } {
@@ -198,11 +210,12 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
       const line = raw.slice(start, end);
       index++;
       if (line.trim() && !line.trim().startsWith('#')) {
-        const node = parseURI(line);
+        const problems: string[] = [];
+        const node = parseURIWithErrors(line, problems);
         if (node) {
           nodes.push(node);
           if (nodes.length > MAX_IMPORT_NODES) throw new PublicError('一次最多导入 5000 个节点');
-        } else if (errors.length < 50) errors.push(`第 ${index} 行链接无法解析`);
+        } else if (errors.length < 50) errors.push(`第 ${index} 行链接无法解析${problems[0] ? '：' + problems[0] : ''}`);
       }
       start = offset + 1;
     }
@@ -224,7 +237,7 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
     const yaml = clash(decoded, 'clash-base64');
     if (yaml) return yaml;
     const links = lines(decoded, 'base64');
-    if (links.nodes.length) return links;
+    if (links.nodes.length || (base64Envelope && links.errors.length)) return links;
   }
   return { nodes: [], errors: direct.errors.length ? direct.errors : ['无法识别的内容格式'], kind: 'unknown' };
 }

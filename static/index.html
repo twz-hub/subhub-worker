@@ -6,6 +6,9 @@
 <title>WZ PROXY · 订阅管家</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234f7cff'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1.5' y='1.5' width='45' height='45' rx='13' fill='url(%23g)'/%3E%3Cpath d='M9 32.5c5.5 7 25 7 30-2' stroke='%23fff' stroke-opacity='.45' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='10.5' cy='16.5' r='2.6' fill='%23fff'/%3E%3Ccircle cx='38.5' cy='35' r='2.3' fill='%23fff' fill-opacity='.8'/%3E%3Cg stroke='%23fff' stroke-width='2.7' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M36.5 9.5L21.5 21.5'/%3E%3Cpath d='M36.5 9.5L28 32l-5.5-8.5-9.5-3.5z'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/health-analytics.css">
+<link rel="stylesheet" href="/subscription-tools.css">
+<link rel="stylesheet" href="/account-security.css">
 </head>
 <body>
 
@@ -235,6 +238,7 @@
     <div class="top-user" id="topUserChip" hidden title="当前登录用户">
       <svg class="ic" aria-hidden="true"><use href="#t-user"/></svg>
       <span id="topUserName"></span>
+      <button class="icon-btn" id="topAccountSecurity" title="本人账户安全" aria-label="本人账户安全"><svg class="ic" aria-hidden="true"><use href="#t-shield-check"/></svg></button>
       <button class="icon-btn" id="topLogout" title="退出登录" aria-label="退出登录"><svg class="ic" aria-hidden="true"><use href="#t-logout"/></svg></button>
     </div>
     <button class="icon-btn theme-btn" id="btnTheme" title="切换亮色 / 暗色主题" aria-label="切换亮色或暗色主题"><svg class="ic" aria-hidden="true"><use href="#t-moon"/></svg></button>
@@ -355,6 +359,7 @@
       </div>
       <div id="distList" class="dist-list"><div class="empty-mini">暂无数据，先去导入节点吧</div></div>
     </div>
+    <div id="healthAnalyticsMount"></div>
   </section>
 
   <!-- ============ 节点管理 ============ -->
@@ -381,6 +386,18 @@
           <button class="chip" data-status="unknown" aria-pressed="false">未检测</button>
         </div>
         <button type="button" class="link-btn" id="nodeReset" hidden>清除筛选</button>
+      </div>
+    </div>
+
+    <div class="node-saved-views" aria-label="保存的筛选视图">
+      <label class="filter-field"><span>筛选视图</span><select class="input" id="savedNodeViews" aria-label="选择筛选视图"><option value="">选择已保存视图</option></select></label>
+      <label class="filter-field"><span>视图名称</span><input class="input" id="savedNodeViewName" type="text" maxlength="40" autocomplete="off" placeholder="输入名称"></label>
+      <div class="node-saved-actions">
+        <button class="btn btn-ghost btn-sm" id="btnSaveNodeView" type="button">保存当前筛选</button>
+        <button class="btn btn-ghost btn-sm" id="btnApplyNodeView" type="button" disabled>应用</button>
+        <button class="btn btn-ghost btn-sm" id="btnUpdateNodeView" type="button" disabled>更新</button>
+        <button class="icon-btn" id="btnDeleteNodeView" type="button" title="删除筛选视图" aria-label="删除筛选视图" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg></button>
+        <span class="muted" id="savedNodeViewStatus" role="status" aria-live="polite"></span>
       </div>
     </div>
 
@@ -701,6 +718,21 @@
       <p class="hint">普通用户可自行注册，订阅权限须单独审核。修改用户密码后，该用户已有登录会话将全部失效。云端面板必须保留至少一个管理员。</p>
     </div>
 
+    <section class="account-security" id="accountSecurity" data-settings-section="access" aria-labelledby="accountSecurityTitle" hidden>
+      <div class="account-security-head">
+        <h2 class="card-title" id="accountSecurityTitle">账户安全</h2>
+        <button class="icon-btn" id="btnRefreshAccountSecurity" type="button" title="刷新安全状态" aria-label="刷新安全状态"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
+      </div>
+      <p class="account-security-status" id="accountSecurityStatus" role="status" aria-live="polite">等待加载安全状态</p>
+      <div class="account-security-metrics" id="accountSecurityMetrics"></div>
+      <div class="account-security-actions">
+        <label class="filter-field" for="accountSecurityUser"><span>撤销账号会话</span>
+          <select class="input select" id="accountSecurityUser"><option value="">选择其它账号</option></select>
+        </label>
+        <button class="btn btn-danger-ghost" id="btnRevokeAccountSessions" type="button" disabled>撤销会话</button>
+      </div>
+    </section>
+
     <section class="subscription-requests-section" data-settings-section="access" aria-labelledby="subscriptionRequestsTitle">
       <div class="card-head"><h2 class="card-title" id="subscriptionRequestsTitle"><svg class="ic ic-t" aria-hidden="true"><use href="#t-users"/></svg>订阅申请</h2><div class="access-list-tools"><span class="chip" id="subscriptionRequestCount">加载中</span><button class="icon-btn" id="btnRefreshSubscriptionRequests" title="刷新订阅申请" aria-label="刷新订阅申请"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button></div></div>
       <p class="access-error" id="subscriptionRequestsError" role="alert" hidden></p>
@@ -729,6 +761,28 @@
       <button class="btn btn-primary" id="modalOk">确定</button>
     </div>
   </div>
+</div>
+
+<div class="modal-mask" id="selfSecurityMask" hidden>
+  <section class="modal self-security-modal" role="dialog" aria-modal="true" aria-labelledby="selfSecurityTitle" aria-describedby="selfSecurityPolicy">
+    <h2 class="modal-title" id="selfSecurityTitle">本人账户安全</h2>
+    <p class="hint" id="selfSecurityPolicy">修改密码或退出所有会话后，所有设备都需要重新登录。会话最长有效期为 7 天。</p>
+    <form id="selfPasswordForm" class="self-password-form">
+      <label class="form-label" for="selfOldPassword">当前密码</label>
+      <input class="input" id="selfOldPassword" type="password" autocomplete="current-password" maxlength="256" required>
+      <label class="form-label" for="selfNewPassword">新密码</label>
+      <input class="input" id="selfNewPassword" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+      <label class="form-label" for="selfConfirmPassword">确认新密码</label>
+      <input class="input" id="selfConfirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+      <p class="access-error" id="selfSecurityError" role="alert" hidden></p>
+      <button class="btn btn-primary" id="btnSelfPassword" type="submit"><svg class="ic" aria-hidden="true"><use href="#t-lock"/></svg>修改密码并退出</button>
+    </form>
+    <div class="self-security-session">
+      <p class="hint">发现异常登录时，可立即使当前账号的所有登录会话失效。</p>
+      <button class="btn btn-ghost" id="btnSelfRevokeAll" type="button"><svg class="ic" aria-hidden="true"><use href="#t-logout"/></svg>退出所有会话</button>
+    </div>
+    <div class="modal-foot"><button class="btn btn-ghost" id="selfSecurityClose" type="button">关闭</button></div>
+  </section>
 </div>
 
 <!-- 登录页（启用面板密码时显示） -->
@@ -789,6 +843,8 @@
       </div>
       <button class="btn btn-primary auth-submit" id="authGo"><svg class="ic" aria-hidden="true"><use href="#t-lock-open"/></svg>解锁面板</button>
       <div class="auth-err" id="authErr" role="alert" hidden></div>
+      <p class="hint" id="authNotice" role="status" hidden></p>
+      <p class="hint">忘记密码请联系站点管理员重置；重置后所有旧会话都会失效。</p>
       <div class="auth-foot">注册后可申请订阅，管理员审核通过后即可获取个人订阅链接。</div>
     </div>
   </div>
@@ -845,6 +901,11 @@
 <script src="/icons.js"></script>
 <script src="/runtime-status.js"></script>
 <script src="/subscription-access.js"></script>
+<script src="/health-analytics.js"></script>
+<script src="/account-security.js"></script>
+<script src="/self-security.js"></script>
+<script src="/node-saved-views.js"></script>
+<script src="/subscription-tools.js"></script>
 <script src="/app.js"></script>
 <script src="/node-batch.js"></script>
 </body>

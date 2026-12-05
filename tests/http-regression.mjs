@@ -187,9 +187,11 @@ async function run() {
     requireCondition(setup.data.role === 'admin', 'SETUP_DID_NOT_CREATE_ADMIN');
     adminCookie = sessionCookie(setup.response);
     const created = await jsonRequest('/api/register', {
-      data: { username: 'qa_reader', password: runtime.readerPassword, role: 'admin' } });
-    requireCondition(created.data.role === 'user', 'REGISTERED_USER_ROLE_ESCALATION');
-    readerCookie = sessionCookie(created.response);
+      data: { username: 'qa_reader', password: runtime.readerPassword, role: 'admin' }, expected: 202 });
+    requireCondition(!created.response.headers.has('Set-Cookie'), 'REGISTRATION_ESTABLISHED_SESSION');
+    const readerLogin = await jsonRequest('/api/login', { data: { username: 'qa_reader', password: runtime.readerPassword } });
+    requireCondition(readerLogin.data.role === 'user', 'REGISTERED_USER_ROLE_ESCALATION');
+    readerCookie = sessionCookie(readerLogin.response);
     const status = await jsonRequest('/api/panel/status');
     requireCondition(status.data.setup_required === false, 'SETUP_STATE_NOT_UPDATED');
   });
@@ -330,7 +332,7 @@ async function run() {
     const userId = me.data.id;
     const apply = await jsonRequest('/api/my/subscription/request', { cookie: readerCookie, data: { note: 'Synthetic QA application', user_id: 'forged-id' } });
     requireCondition(apply.data.subscription.status === 'pending' && !apply.data.subscription.token, 'PENDING_APPLICATION_HAS_ACCESS');
-    await jsonRequest('/api/my/subscription/request', { cookie: readerCookie, data: { note: 'duplicate' } });
+    await jsonRequest('/api/my/subscription/request', { cookie: readerCookie, data: { note: 'duplicate' }, expected: 409 });
     const list = await jsonRequest('/api/subscription-requests', { cookie: adminCookie });
     requireCondition(list.data.requests.length === 1 && list.data.requests[0].user_id === userId, 'APPLICATION_OWNER_MISMATCH');
     requireCondition(!Object.hasOwn(list.data.requests[0], 'token'), 'ADMIN_LIST_EXPOSED_PERSONAL_TOKEN');

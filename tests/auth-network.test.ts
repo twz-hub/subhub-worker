@@ -121,7 +121,7 @@ async function pbkdf2(value: string) {
   return `pbkdf2$${salt}$${Buffer.from(bits).toString('hex')}`;
 }
 
-test('parallel password guesses reserve only ten IP attempts before password verification', async () => {
+test('parallel password guesses reserve only ten IP-account attempts before password verification', async () => {
   const db = new MemoryD1();
   try {
     await seedUser(db, 'admin', await pbkdf2(password));
@@ -130,6 +130,7 @@ test('parallel password guesses reserve only ten IP attempts before password ver
     assert.equal(responses.filter(response => response.status === 429).length, 14);
     assert.equal(db.userReads, 10);
     assert.equal(db.attempts('ip:198.51.100.10')?.failures, 10);
+    assert.equal(db.attempts('login:198.51.100.10:admin')?.failures, 10);
   } finally { db.close(); }
 });
 
@@ -142,7 +143,10 @@ test('serial guesses stop at ten and denied requests do not extend the five-minu
     for (let count = 0; count < 10; count++) assert.equal((await login(db)).status, 401);
     const expiry = db.attempts('ip:198.51.100.10')!.locked_until;
     clock += 299_000;
-    assert.equal((await login(db)).status, 429);
+    const denied = await login(db);
+    assert.equal(denied.status, 429);
+    assert.equal(denied.headers.get('Retry-After'), '1');
+    assert.equal((await denied.json() as any).retry_after, 1);
     assert.equal(db.attempts('ip:198.51.100.10')!.locked_until, expiry);
     clock += 1_000;
     assert.equal((await login(db)).status, 401);
@@ -164,14 +168,57 @@ test('failed guesses from different IPs do not lock a valid account', async () =
   } finally { db.close(); }
 });
 
-test('IP quota applies across account names', async () => {
-  const db = new MemoryD1();
+test('higher aggregate IP quota still limits password spraying across account names', async () => {
+  const db = new MemoryD1(), realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
   try {
     await seedUser(db);
-    const responses = await Promise.all(Array.from({ length: 24 }, (_, index) => login(db, 'wrong', `user-${index}`)));
-    assert.equal(responses.filter(response => response.status === 401).length, 10);
-    assert.equal(responses.filter(response => response.status === 429).length, 14);
-    assert.equal(db.userReads, 10);
+    for (let index = 0; index < 60; index++) assert.equal((await login(db, 'wrong', `user-${index}`)).status, 401);
+    const workLimited = await login(db, 'wrong', 'limited-before-next-minute');
+    assert.equal(workLimited.status, 429);
+    assert.equal(workLimited.headers.get('Retry-After'), '60');
+    assert.equal(db.attempts('ip:198.51.100.10')?.failures, 60);
+    clock += 60_000;
+    const responses = await Promise.all(Array.from({ length: 64 }, (_, index) => login(db, 'wrong', `user-${index + 60}`)));
+    assert.equal(responses.filter(response => response.status === 401).length, 40);
+    assert.equal(responses.filter(response => response.status === 429).length, 24);
+    assert.equal(db.userReads, 100);
+    assert.equal(db.attempts('ip:198.51.100.10')?.failures, 100);
+    assert.equal(db.attempts('auth-work:login')?.failures, 40);
+    assert.equal((await login(db, 'wrong', 'aggregate-limit')).headers.get('Retry-After'), '240');
+  } finally { Date.now = realNow; db.close(); }
+});
+
+test('one account pair lock does not deny other valid accounts sharing the same NAT', async () => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db, 'admin', await pbkdf2(password));
+    await seedUser(db, 'another-user', await pbkdf2(password));
+    for (let count = 0; count < 10; count++) assert.equal((await login(db, 'incorrect', 'probe-user')).status, 401);
+    for (let count = 0; count < 20; count++) assert.equal((await login(db, 'incorrect', 'probe-user')).status, 429);
+    assert.equal((await login(db, password, 'admin')).status, 200);
+    assert.equal((await login(db, password, 'another-user')).status, 200);
+    assert.equal(db.attempts('ip:198.51.100.10')?.failures, 10);
+  } finally { db.close(); }
+});
+
+test('login rejects coerced credential types and overlong usernames without authenticating', async () => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db, 'a'.repeat(32));
+    const invalid = [undefined, null, false, 123456789012, ['a'.repeat(32)], { value: 'a'.repeat(32) }];
+    for (const value of invalid) {
+      for (const data of [{ username: value, password }, { username: 'a'.repeat(32), password: value }]) {
+        const response = await authRoutes['POST /api/login'](context(db, '/api/login', data));
+        assert.equal(response.status, 400);
+        assert.equal(response.headers.get('Set-Cookie'), null);
+      }
+    }
+    const overlong = await login(db, password, 'a'.repeat(33));
+    assert.equal(overlong.status, 401);
+    assert.equal(overlong.headers.get('Set-Cookie'), null);
+    assert.equal(db.userReads, 0);
   } finally { db.close(); }
 });
 
@@ -215,6 +262,158 @@ test('successful PBKDF2 and legacy logins retain signed sessions; legacy hashes 
   } finally { db.close(); }
 });
 
+test('successful login work is bounded by one persistent budget across account names and IPs', async t => {
+  const db = new MemoryD1();
+  try {
+    const hash = await pbkdf2(password);
+    await seedUser(db, 'first-user', hash);
+    await seedUser(db, 'second-user', hash);
+    const deriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+    let derivations = 0;
+    t.mock.method(crypto.subtle, 'deriveBits', (...args: Parameters<SubtleCrypto['deriveBits']>) => {
+      derivations++;
+      return deriveBits(...args);
+    });
+    for (let index = 0; index < 60; index++) {
+      assert.equal((await login(db, password, index % 2 ? 'first-user' : 'second-user', `198.51.100.${index + 1}`)).status, 200);
+    }
+    const denied = await login(db, password, 'first-user', '203.0.113.50');
+    assert.equal(denied.status, 429);
+    assert.equal(denied.headers.get('Set-Cookie'), null);
+    assert.ok(Number(denied.headers.get('Retry-After')) > 0);
+    assert.equal(derivations, 60, 'rejected correct passwords must not start PBKDF2 work');
+    assert.equal(db.attempts('auth-work:login')?.failures, 60);
+    assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE username LIKE 'auth-work:%'").get()!.n, 1);
+    assert.equal(db.attempts('ip:203.0.113.50')?.failures, 0);
+    assert.equal(db.attempts('login:203.0.113.50:first-user')?.failures, 0);
+  } finally { db.close(); }
+});
+
+test('parallel login work reservations admit only the remaining budget and refund overload failure counters', async t => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db, 'admin', await pbkdf2(password));
+    const current = Math.floor(Date.now() / 1000);
+    db.sqlite.prepare('INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,?,?,?)')
+      .run('auth-work:login', 59, current + 60, current);
+    const deriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+    let derivations = 0;
+    t.mock.method(crypto.subtle, 'deriveBits', (...args: Parameters<SubtleCrypto['deriveBits']>) => {
+      derivations++;
+      return deriveBits(...args);
+    });
+    const responses = await Promise.all(Array.from({ length: 16 }, (_, index) =>
+      login(db, password, 'admin', `203.0.113.${index + 1}`)));
+    assert.equal(responses.filter(response => response.status === 200).length, 1);
+    assert.equal(responses.filter(response => response.status === 429).length, 15);
+    assert.equal(derivations, 1);
+    assert.equal(db.userReads, 1, 'work admission must occur before any candidate account lookup');
+    assert.equal(db.attempts('auth-work:login')?.failures, 60);
+    for (let index = 0; index < responses.length; index++) {
+      assert.equal(db.attempts(`ip:203.0.113.${index + 1}`)?.failures, 0);
+      assert.equal(db.attempts(`login:203.0.113.${index + 1}:admin`)?.failures, 0);
+    }
+  } finally { db.close(); }
+});
+
+test('work budget refusals preserve existing failure counts and expire without extending the short window', async () => {
+  const db = new MemoryD1(), realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    await seedUser(db, 'admin', await pbkdf2(password));
+    const current = clock / 1000;
+    const insert = db.sqlite.prepare('INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,?,?,?)');
+    insert.run('auth-work:login', 60, current + 60, current);
+    insert.run('ip:198.51.100.10', 3, current + 300, current);
+    insert.run('login:198.51.100.10:admin', 2, current + 300, current);
+    for (let index = 0; index < 12; index++) assert.equal((await login(db, password)).status, 429);
+    assert.equal(db.attempts('ip:198.51.100.10')?.failures, 3);
+    assert.equal(db.attempts('login:198.51.100.10:admin')?.failures, 2);
+    clock += 59_000;
+    const denied = await login(db, password);
+    assert.equal(denied.status, 429);
+    assert.equal(denied.headers.get('Retry-After'), '1');
+    assert.equal((await denied.json() as any).retry_after, 1);
+    assert.equal(db.attempts('auth-work:login')?.locked_until, current + 60);
+    clock += 1_000;
+    assert.equal((await login(db, password)).status, 200);
+    assert.equal(db.attempts('auth-work:login')?.failures, 1);
+    assert.equal(db.attempts('auth-work:login')?.locked_until, current + 120);
+    assert.equal(db.attempts('ip:198.51.100.10')?.failures, 3);
+    assert.equal(db.attempts('login:198.51.100.10:admin')?.failures, 2);
+  } finally { Date.now = realNow; db.close(); }
+});
+
+test('valid-shaped login requests consume the shared budget before lookup and both success and failure retain it', async () => {
+  const db = new MemoryD1();
+  try {
+    await seedUser(db, 'admin', await pbkdf2(password));
+    assert.equal((await login(db, password, 'missing-user')).status, 401);
+    assert.equal(db.attempts('auth-work:login')?.failures, 1);
+    assert.equal((await login(db, 'a'.repeat(257))).status, 401);
+    assert.equal(db.attempts('auth-work:login')?.failures, 1);
+    assert.equal((await login(db)).status, 401);
+    assert.equal(db.attempts('auth-work:login')?.failures, 2);
+    assert.equal((await login(db, password)).status, 200);
+    assert.equal(db.attempts('auth-work:login')?.failures, 3);
+    assert.equal(db.attempts('ip:198.51.100.10')?.failures, 3);
+    assert.equal(db.userReads, 3);
+  } finally { db.close(); }
+});
+
+test('a full work budget gives existing and unused usernames identical responses before any account lookup', async () => {
+  const db = new MemoryD1(), realNow = Date.now;
+  const clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    await seedUser(db, 'admin', await pbkdf2(password));
+    db.sqlite.prepare('INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,?,?,?)')
+      .run('auth-work:login', 60, clock / 1000 + 60, clock / 1000);
+    const known = await login(db, 'incorrect-password', 'admin');
+    const unknown = await login(db, 'incorrect-password', 'unused-user');
+    assert.equal(known.status, 429);
+    assert.equal(unknown.status, 429);
+    assert.deepEqual(await known.json(), await unknown.json());
+    assert.equal(known.headers.get('Retry-After'), '60');
+    assert.equal(unknown.headers.get('Retry-After'), '60');
+    assert.equal(known.headers.get('Set-Cookie'), null);
+    assert.equal(unknown.headers.get('Set-Cookie'), null);
+    assert.equal(db.userReads, 0);
+    assert.equal(db.attempts('auth-work:login')?.failures, 60);
+    assert.equal(db.attempts('auth-work:login')?.locked_until, clock / 1000 + 60);
+    assert.equal(db.attempts('ip:198.51.100.10')?.failures, 0);
+    assert.equal(db.attempts('login:198.51.100.10:admin')?.failures, 0);
+    assert.equal(db.attempts('login:198.51.100.10:unused-user')?.failures, 0);
+  } finally { Date.now = realNow; db.close(); }
+});
+
+test('candidate username existence cannot be inferred by consuming the last slot and probing the next budget response', async () => {
+  const realNow = Date.now, clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  const observations: unknown[] = [];
+  try {
+    for (const candidate of ['admin', 'unused-user']) {
+      const db = new MemoryD1();
+      try {
+        await seedUser(db, 'admin', await pbkdf2(password));
+        db.sqlite.prepare('INSERT INTO login_attempts(username,failures,locked_until,updated_at) VALUES(?,?,?,?)')
+          .run('auth-work:login', 59, clock / 1000 + 60, clock / 1000);
+        const candidateResponse = await login(db, 'incorrect-password', candidate);
+        const next = await login(db, password, 'admin', '203.0.113.90');
+        assert.equal(candidateResponse.status, 401);
+        assert.equal(next.status, 429);
+        assert.equal(db.attempts('auth-work:login')?.failures, 60);
+        assert.equal(db.attempts('ip:203.0.113.90')?.failures, 0);
+        observations.push({ candidate: await candidateResponse.json(), next: await next.json(),
+          retryAfter: next.headers.get('Retry-After'), cookie: next.headers.get('Set-Cookie'),
+          reads: db.userReads, failures: db.attempts('ip:198.51.100.10')?.failures });
+      } finally { db.close(); }
+    }
+    assert.deepEqual(observations[0], observations[1]);
+  } finally { Date.now = realNow; }
+});
+
 test('legacy hash upgrade failure does not reject a valid login', async () => {
   const db = new MemoryD1();
   try {
@@ -227,6 +426,44 @@ test('legacy hash upgrade failure does not reject a valid login', async () => {
     const ctx = context(db, '/api/me', {});
     ctx.request = new Request(ctx.url, { headers: { Cookie: response.headers.get('Set-Cookie')!.split(';')[0] } });
     assert.deepEqual(await getSession(ctx), { id: 'legacy-id', username: 'legacy', role: 'admin', version: 'test-session-version' });
+  } finally { db.close(); }
+});
+
+test('schema-default empty session versions initialize only after valid modern and legacy passwords', async () => {
+  const db = new MemoryD1();
+  try {
+    for (const [username, hash] of [['modern-default', await pbkdf2(password)], ['legacy-default', await sha256(password)]]) {
+      db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created) VALUES(?,?,?,?,?)')
+        .run(username + '-id', username, hash, 'user', '2026-12-05T00:00:00Z');
+      assert.equal((await login(db, 'incorrect-password', username)).status, 401);
+      assert.equal((db.sqlite.prepare('SELECT session_version FROM users WHERE id=?').get(username + '-id') as any).session_version, '');
+      const response = await login(db, password, username);
+      assert.equal(response.status, 200);
+      const version = (db.sqlite.prepare('SELECT session_version FROM users WHERE id=?').get(username + '-id') as any).session_version;
+      assert.match(version, /^[a-f0-9]{32}$/);
+      const ctx = context(db, '/api/me', {});
+      ctx.request = new Request(ctx.url, { headers: { Cookie: response.headers.get('Set-Cookie')!.split(';')[0] } });
+      assert.deepEqual(await getSession(ctx), { id: username + '-id', username, role: 'user', version });
+    }
+  } finally { db.close(); }
+});
+
+test('concurrent initial logins retain one session version and all issued cookies work', async () => {
+  const db = new MemoryD1();
+  try {
+    for (const [username, hash] of [['modern-concurrent', await pbkdf2(password)], ['legacy-concurrent', await sha256(password)]]) {
+      db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created) VALUES(?,?,?,?,?)')
+        .run(username + '-id', username, hash, 'user', '2026-12-05T00:00:00Z');
+      const responses = await Promise.all([login(db, password, username), login(db, password, username)]);
+      const version = (db.sqlite.prepare('SELECT session_version FROM users WHERE id=?').get(username + '-id') as any).session_version;
+      assert.match(version, /^[a-f0-9]{32}$/);
+      for (const response of responses) {
+        assert.equal(response.status, 200);
+        const ctx = context(db, '/api/me', {});
+        ctx.request = new Request(ctx.url, { headers: { Cookie: response.headers.get('Set-Cookie')!.split(';')[0] } });
+        assert.equal((await getSession(ctx))?.version, version);
+      }
+    }
   } finally { db.close(); }
 });
 

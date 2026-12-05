@@ -122,11 +122,18 @@ test('personal requests are isolated and body user identifiers cannot impersonat
   assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscriptions').get()!.count, 1);
 });
 
-test('duplicate requests remain one pending row and duplicate approvals preserve one personal token', async t => {
+test('duplicate requests report conflicts and preserve pending notes and approved tokens', async t => {
   const { request, review, view, db } = fixture(t);
   await request('alice', 'Original request');
-  await Promise.all([request('alice', 'Second request'), request('alice', 'Third request')]);
-  assert.equal((await view()).request_note, 'Original request');
+  const original = await view();
+  const duplicates = await Promise.all([request('alice', 'Second request'), request('alice', 'Third request')]);
+  for (const response of duplicates) {
+    assert.equal(response.status, 409);
+    const body = await response.json() as any;
+    assert.equal(body.ok, false);
+    assert.match(body.error, /审核/);
+  }
+  assert.deepEqual(await view(), original);
   const decisions = await Promise.all([review('approve'), review('approve')]);
   for (const response of decisions) {
     assert.equal(response.status, 200);
@@ -135,9 +142,30 @@ test('duplicate requests remain one pending row and duplicate approvals preserve
   const approved = await view();
   assert.match(approved.token, /^uk-[a-f0-9]{48}$/);
   await review('approve');
-  await request('alice', 'Attempt to replace token');
+  const conflict = await request('alice', 'Attempt to replace token');
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json() as any).ok, false);
   assert.deepEqual(await view(), approved);
   assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscriptions').get()!.count, 1);
+});
+
+test('concurrent first applications report only the request that actually persisted as successful', async t => {
+  const { request, view, db } = fixture(t);
+  const responses = await Promise.all([request('alice', 'First application'), request('alice', 'Racing application')]);
+  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+  const success = responses.find(response => response.status === 200)!;
+  const saved = await view();
+  assert.deepEqual((await success.json() as any).subscription, saved);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS count FROM user_subscriptions').get()!.count, 1);
+});
+
+test('pending application conflicts retain the 500-character note and validate 501 characters first', async t => {
+  const { request, view } = fixture(t);
+  assert.equal((await request('alice', 'x'.repeat(500))).status, 200);
+  const saved = await view();
+  assert.equal((await request('alice', 'y'.repeat(500))).status, 409);
+  assert.equal((await request('alice', 'y'.repeat(501))).status, 400);
+  assert.deepEqual(await view(), saved);
 });
 
 test('only owners receive tokens, and administrators receive token-free request and review views', async t => {

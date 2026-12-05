@@ -1,11 +1,37 @@
-import { PublicError, textEncoder } from './util';
+import { API_JSON_LIMITS, assertJsonTextLimits, assertJsonValueLimits, type JsonLimits } from './json-limits';
+import { PublicError } from './util';
 
 // Backup uploads alone need room for the supported 5,000-node library and history.
 export const BACKUP_MAX_BODY = 32 * 1024 * 1024;
+export const BACKUP_JSON_LIMITS: JsonLimits = {
+  ...API_JSON_LIMITS, containers: 250_000, values: 2_500_000,
+  rootKeys: new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings']),
+};
+
+export function parseBackup(text: string): Record<string, any> {
+  assertJsonTextLimits(text, BACKUP_JSON_LIMITS);
+  return JSON.parse(text);
+}
+
+function withinByteLimit(text: string): boolean {
+  let bytes = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) bytes++;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length &&
+        text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) { bytes += 4; index++; }
+    else bytes += 3;
+    if (bytes > BACKUP_MAX_BODY) return false;
+  }
+  return true;
+}
 
 export function serializeBackup(payload: Record<string, unknown>): string {
+  assertJsonValueLimits(payload, BACKUP_JSON_LIMITS);
   const serialized = JSON.stringify(payload);
-  if (textEncoder.encode(serialized).byteLength > BACKUP_MAX_BODY) {
+  // Count UTF-8 without allocating another full-size encoded backup buffer.
+  if (!withinByteLimit(serialized)) {
     throw new PublicError('备份超过 32 MiB 限制，请减少库存或节点历史后重试');
   }
   return serialized;

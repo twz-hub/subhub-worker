@@ -192,7 +192,7 @@ function validateConfig(config, projectRoot, environment) {
     issues.push('Worker 静态资源 binding 必须是 ASSETS，且目录必须存在。');
   }
   const workerFirstRoutes = new Set(Array.isArray(assets?.run_worker_first) ? assets.run_worker_first : []);
-  if (!['/api/*', '/sub/*', '/static/*'].every((route) => workerFirstRoutes.has(route))) {
+  if (assets?.run_worker_first !== true && !['/api/*', '/sub/*', '/static/*'].every((route) => workerFirstRoutes.has(route))) {
     issues.push('静态资源路由未将 API、订阅和静态路径交给 Worker 优先处理。');
   }
 

@@ -38,6 +38,8 @@ test('loadTokens ignores an older response that resolves after a newer request',
   const loadTokens = runInNewContext('(() => { let tokenLoadRequest = 0; ' + loadSource + ' return loadTokens; })()', {
     api: () => { const next = deferred<{ tokens: string[] }>(); pending.push(next); return next.promise; },
     state,
+    authEpoch: 0,
+    isAdmin: () => true,
     renderTokens: () => { renders++; },
   }) as () => Promise<void>;
 

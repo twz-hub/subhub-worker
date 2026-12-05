@@ -69,6 +69,9 @@ test('deployment inspection identifies placeholder D1 IDs and ignores dotenv val
     writeFileSync(configPath, configText.replace('"binding": "ASSETS"', '"binding": "WRONG_ASSETS"'));
     const wrongBinding = inspectDeployment(root, {});
     assert.equal(wrongBinding.issues.some((issue) => issue.includes('binding 必须是 ASSETS')), true);
+
+    writeFileSync(configPath, configText.replace('["/api/*", "/sub/*", "/static/*"]', 'true'));
+    assert.deepEqual(inspectDeployment(root, {}).issues, []);
   } finally {
     assert.equal(dirname(root), tmpdir());
     assert.match(basename(root), /^subhub-deploy-check-/);
