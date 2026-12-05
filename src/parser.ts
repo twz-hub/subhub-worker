@@ -140,6 +140,9 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
     }
     if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'hy2', 'tuic', 'anytls'].includes(scheme)) return null;
     const u = new URL(uri), q = u.searchParams, type = scheme === 'hy2' ? 'hysteria2' : scheme;
+    if (type === 'hysteria2' && q.has('pinSHA256')) {
+      throw new PublicError('暂不支持含 pinSHA256 的 Hysteria2 分享链接，已拒绝导入，避免丢失证书校验约束');
+    }
     const d: Record<string, any> = { type, server: u.hostname, port: Number(u.port || 443), udp: true };
     const user = decode(u.username), password = decode(u.password);
     if (type === 'vless') {

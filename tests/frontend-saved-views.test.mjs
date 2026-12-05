@@ -180,7 +180,7 @@ test('loading the authenticated subject preserves its stable ID before applying 
   const state = { me: null };
   const applied = [];
   const loadMe = runInNewContext('(() => { ' + app.slice(start, end) + '; return loadMe; })()', {
-    state, api: async () => ({ id: 'admin-stable-id', authenticated: true, username: 'admin-name', role: 'admin', protected: true }),
+    state, authEpoch: 0, api: async () => ({ id: 'admin-stable-id', authenticated: true, username: 'admin-name', role: 'admin', protected: true }),
     applyRole: () => applied.push(state.me.id),
   });
   assert.equal(await loadMe(), true);

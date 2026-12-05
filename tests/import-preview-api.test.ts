@@ -125,6 +125,47 @@ test('unsupported XHTTP links preview with guidance and cannot create incomplete
   assert.equal(view.networkCalls(), 0);
 });
 
+test('pinned Hysteria2 preview explains rejection and confirmation cannot create a downgraded node', async t => {
+  const view = await fixture(t);
+  for (const scheme of ['hy2', 'hysteria2']) {
+    const uri = `${scheme}://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=${'ab'.repeat(32)}`;
+    for (const value of [uri, Buffer.from(uri).toString('base64')]) {
+      const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value });
+      assert.equal(preview.status, 200);
+      assert.equal(preview.data.count, 0);
+      assert.equal(preview.data.new_count, 0);
+      assert.deepEqual(preview.data.items, []);
+      assert.ok(preview.data.errors.some((error: string) => error.includes('pinSHA256')));
+      const imported = await view.post('/api/nodes/import', { mode: 'text', value });
+      assert.equal(imported.status, 400);
+      assert.match(imported.data.error, /pinSHA256/);
+    }
+  }
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM subscriptions').get()!.n, 0);
+  assert.equal(view.networkCalls(), 0);
+});
+
+test('mixed Hysteria2 import adds only unpinned nodes and preserves the pin error from preview', async t => {
+  const view = await fixture(t);
+  const value = 'hy2://synthetic-password@valid.example.invalid:443/#valid\n' +
+    `hy2://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=${'ab'.repeat(32)}#pinned`;
+  const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.count, 1);
+  assert.equal(preview.data.new_count, 1);
+  assert.match(preview.data.errors[0], /第 2 行.*pinSHA256/);
+  const imported = await view.post('/api/nodes/import', { mode: 'text', value });
+  assert.equal(imported.status, 200);
+  assert.equal(imported.data.added, 1);
+  assert.deepEqual(imported.data.errors, preview.data.errors);
+  const rows = view.database.db.prepare('SELECT server,detail FROM nodes').all();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].server, 'valid.example.invalid');
+  assert.equal(JSON.parse(String(rows[0].detail))['skip-cert-verify'], undefined);
+  assert.equal(view.networkCalls(), 0);
+});
+
 test('mixed manual preview and confirmation retain matching new and duplicate counts', async t => {
   const view = await fixture(t);
   const existing = 'trojan://synthetic-password@existing.example.invalid:443#existing';

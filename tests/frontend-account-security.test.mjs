@@ -91,3 +91,85 @@ test('in-flight security summaries cannot repaint a different login session', as
   assert.equal(view.elements.get('accountSecurityMetrics').children.length, 0);
   assert.equal(view.elements.get('accountSecurityStatus').textContent, '正在读取安全状态');
 });
+
+test('security refresh respects the active settings category at start and after loading', async () => {
+  const view = fixture();
+  let category = 'runtime', finishSummary;
+  view.security.bind({
+    isAdmin: () => true, shouldShow: () => category === 'all' || category === 'access', epoch: () => 1,
+    api: path => path === '/api/security/summary' ? new Promise(resolve => { finishSummary = resolve; })
+      : Promise.resolve(path === '/api/users' ? { users: [] } : { id: 'admin' }),
+  });
+  const root = view.elements.get('accountSecurity');
+  const pending = view.security.refresh();
+  assert.equal(root.hidden, true);
+  finishSummary({ accounts: {}, protections: {} });
+  await pending;
+  assert.equal(root.hidden, true);
+  assert.equal(view.elements.get('accountSecurityMetrics').children.length, 11);
+  assert.equal(view.elements.get('btnRefreshAccountSecurity').disabled, false);
+
+  category = 'access';
+  const visiblePending = view.security.refresh();
+  assert.equal(root.hidden, false);
+  finishSummary({ accounts: {}, protections: {} });
+  await visiblePending;
+  assert.equal(root.hidden, false);
+});
+
+test('a late security response follows category changes made during the request', async () => {
+  const view = fixture();
+  let category = 'all', finishSummary;
+  view.security.bind({
+    isAdmin: () => true, shouldShow: () => category === 'all' || category === 'access', epoch: () => 1,
+    api: path => path === '/api/security/summary' ? new Promise(resolve => { finishSummary = resolve; })
+      : Promise.resolve(path === '/api/users' ? { users: [] } : { id: 'admin' }),
+  });
+  const root = view.elements.get('accountSecurity');
+  const pending = view.security.refresh();
+  assert.equal(root.hidden, false);
+  category = 'data';
+  finishSummary({ accounts: {}, protections: {} });
+  await pending;
+  assert.equal(root.hidden, true);
+
+  const hiddenPending = view.security.refresh();
+  assert.equal(root.hidden, true);
+  category = 'access';
+  finishSummary({ accounts: {}, protections: {} });
+  await hiddenPending;
+  assert.equal(root.hidden, false);
+});
+
+test('a failed security refresh cannot reveal a newly hidden settings category', async () => {
+  const view = fixture();
+  let visible = true, failSummary;
+  view.security.bind({
+    isAdmin: () => true, shouldShow: () => visible, epoch: () => 1,
+    api: path => path === '/api/security/summary' ? new Promise((_, reject) => { failSummary = reject; })
+      : Promise.resolve(path === '/api/users' ? { users: [] } : { id: 'admin' }),
+  });
+  const pending = view.security.refresh();
+  visible = false;
+  failSummary(new Error('temporary failure'));
+  await pending;
+  assert.equal(view.elements.get('accountSecurity').hidden, true);
+  assert.equal(view.elements.get('btnRefreshAccountSecurity').disabled, false);
+});
+
+test('clear keeps security hidden when an old visible-category request completes', async () => {
+  const view = fixture();
+  let finishSummary;
+  view.security.bind({
+    isAdmin: () => true, shouldShow: () => true, epoch: () => 1,
+    api: path => path === '/api/security/summary' ? new Promise(resolve => { finishSummary = resolve; })
+      : Promise.resolve(path === '/api/users' ? { users: [] } : { id: 'admin' }),
+  });
+  const pending = view.security.refresh();
+  view.security.clear();
+  finishSummary({ accounts: {}, protections: {} });
+  await pending;
+  assert.equal(view.elements.get('accountSecurity').hidden, true);
+  assert.equal(view.elements.get('accountSecurityMetrics').children.length, 0);
+  assert.equal(view.elements.get('btnRefreshAccountSecurity').disabled, true);
+});

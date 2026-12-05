@@ -654,13 +654,16 @@ $('#btnRegionBreakdown').addEventListener('click', () => {
 let summaryRequest = null;
 let summaryFetchedAt = 0;
 async function refreshSummary(showError) {
+  if (!isAdmin()) return false;
   // Navigation, startup and polling may request the same summary together.
   // Share only requests belonging to the current authenticated account.
   if (summaryRequest && summaryRequest.epoch === authEpoch) return summaryRequest.promise;
   const request = { epoch: authEpoch, promise: null };
+  const current = () => request.epoch === authEpoch && isAdmin();
   request.promise = (async () => {
     try {
       const d = await api('/api/summary');
+      if (!current()) return false;
       state.summary = d;
       state.runtime = d.runtime;
       summaryFetchedAt = Date.now();
@@ -669,7 +672,7 @@ async function refreshSummary(showError) {
       if (d.runtime.checking) ensureCheckPolling();
       return true;
     } catch (e) {
-      if (request.epoch !== authEpoch) return false;
+      if (!current()) return false;
       $('#overviewStatus').textContent = state.summary
         ? '连接中断，当前显示上次获取的数据' : '暂时无法读取运行状态，请刷新重试';
       if (showError) toast('刷新失败：' + e.message, 'err');
@@ -2087,7 +2090,7 @@ async function openBackupManager() {
         '<div class="pv-row"><span class="pv-name mono">' + esc(b.name) + '</span>' +
         '<span class="pv-addr">' + fmtBytes(b.size) + ' · ' + esc(b.mtime) + '</span>' +
         '<span class="pv-tag"><a class="link-btn" href="/api/backups/download?name=' + encodeURIComponent(b.name) + '">下载</a>' +
-        ' · <button class="link-btn" data-delbackup="' + esc(b.name) + '" style="color:#fca5a5">删除</button></span></div>'
+        ' · <button class="link-btn link-btn-danger" data-delbackup="' + esc(b.name) + '">删除</button></span></div>'
       ).join('');
     }
     mask.hidden = false;
@@ -2515,13 +2518,16 @@ document.addEventListener('visibilitychange', () => {
 function isAdmin() { return state.me.authenticated && state.me.role === 'admin'; }
 
 async function loadMe() {
+  const epoch = authEpoch;
   let loaded = false;
   try {
     const d = await api('/api/me');
+    if (epoch !== authEpoch) return false;
     state.me = { id: typeof d.id === 'string' ? d.id : '', authenticated: !!d.authenticated, username: d.username || '',
       role: d.role || 'user', protected: !!d.protected };
     loaded = true;
   } catch (e) { /* 401 时由 api() 弹登录 */ }
+  if (epoch !== authEpoch) return false;
   applyRole();
   return loaded;
 }
@@ -2540,8 +2546,10 @@ function applyRole() {
     chip.hidden = false;
     $('#topUserName').textContent = state.me.username +
       (admin ? ' · 管理员' : ' · 普通用户');
+    $('#topUserName').title = $('#topUserName').textContent;
   } else {
     chip.hidden = true;
+    $('#topUserName').title = '';
   }
   $$('.role-admin-only').forEach(el => { el.hidden = !admin; });
   $$('.role-user-only').forEach(el => { el.hidden = admin || !state.me.authenticated; });
@@ -2578,7 +2586,7 @@ async function loadUsers() {
       iconHTML(u.role === 'admin' ? 'shield' : 'user') + ' ' + esc(u.username) + '</span>' +
       '<span class="kv-v">' + (u.role === 'admin' ? '管理员' : '普通用户') +
       ' · <button class="link-btn" data-resetpwd="' + esc(u.id) + '">重置密码</button>' +
-      ' · <button class="link-btn" data-deluser="' + esc(u.id) + '" style="color:#fca5a5">删除</button>' +
+      ' · <button class="link-btn link-btn-danger" data-deluser="' + esc(u.id) + '">删除</button>' +
       '</span></div>'
     ).join('');
   } catch (e) { /* 普通用户 403，忽略 */ }
@@ -2650,12 +2658,15 @@ window.SubHubSubscriptionAccess?.bind({
   getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
 });
 globalThis.SubHubHealthAnalytics?.bind({
-  api, authorized: isAdmin, epoch: () => authEpoch,
+  api, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
   onCountry: country => showNodeResults('', country),
   onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
 });
 globalThis.SubHubHealthAnalytics?.mount($('#healthAnalyticsMount'));
-globalThis.SubHubAccountSecurity?.bind({ api, post, isAdmin, epoch: () => authEpoch, confirmModal });
+globalThis.SubHubAccountSecurity?.bind({
+  api, post, isAdmin, epoch: () => authEpoch, confirmModal,
+  shouldShow: () => ['all', 'access'].includes($('#settingsFilter [aria-pressed="true"]')?.dataset.category),
+});
 globalThis.SubHubSelfSecurity?.bind({
   post, epoch: () => authEpoch, authenticated: () => state.me.authenticated,
   openDialogFocus, closeDialogFocus, confirmModal,

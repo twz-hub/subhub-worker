@@ -18,6 +18,7 @@
   let epoch = () => 0;
   let onCountry = null;
   let onNode = null;
+  let countryLabel = value => value;
   let requestId = 0;
   let days = 14;
   let controls = null;
@@ -99,10 +100,20 @@
 
   function drawTrend(container, points) {
     container.replaceChildren();
-    const rows = Array.isArray(points) ? points.slice(-30) : [];
-    if (!rows.length) { container.appendChild(node('p', 'empty-mini', '暂无测活历史')); return; }
+    const rows = Array.isArray(points) ? points.slice(-30).map(record) : [];
+    const usable = rows.map(item => {
+      const pct = item.alive_pct;
+      return typeof pct !== 'number' || !Number.isFinite(pct) ? null : Math.max(0, Math.min(100, pct));
+    });
+    if (!usable.some(pct => pct !== null)) {
+      container.appendChild(node('p', 'health-analytics-empty', '所选周期内暂无有效测活历史'));
+      return;
+    }
+    const chart = node('div', 'health-analytics-chart');
+    const yAxis = node('div', 'health-analytics-axis-y');
+    for (const pct of [100, 50, 0]) yAxis.appendChild(node('span', 'health-analytics-axis-label', `${pct}%`));
     const svg = document.createElementNS(NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 640 180');
+    svg.setAttribute('viewBox', '0 0 640 200');
     svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', '每日存活率趋势图');
     const title = document.createElementNS(NS, 'title');
@@ -110,31 +121,42 @@
     svg.appendChild(title);
     for (const y of [24, 90, 156]) {
       const line = document.createElementNS(NS, 'line');
-      line.setAttribute('x1', '36'); line.setAttribute('x2', '624');
+      line.setAttribute('x1', '80'); line.setAttribute('x2', '624');
       line.setAttribute('y1', String(y)); line.setAttribute('y2', String(y));
       line.setAttribute('class', 'health-analytics-grid-line');
       svg.appendChild(line);
     }
-    const usable = rows.map(item => {
-      const pct = item.alive_pct;
-      return pct === null || !Number.isFinite(pct) ? null : Math.max(0, Math.min(100, pct));
+    const coords = usable.map((pct, index) => pct === null ? null : {
+      x: 80 + (rows.length < 2 ? 272 : index * 544 / (rows.length - 1)), y: 156 - pct * 1.32,
+      description: `${safeText(rows[index].day, 10)} · ${number.format(pct)}% 存活 · ${number.format(safeCount(rows[index].checks))} 次`,
     });
-    const coords = usable.flatMap((pct, index) => pct === null ? [] : [{
-      x: 36 + (rows.length < 2 ? 294 : index * 588 / (rows.length - 1)), y: 156 - pct * 1.32,
-    }]);
-    if (coords.length) {
-      const path = document.createElementNS(NS, 'path');
-      path.setAttribute('d', coords.map((point, index) => `${index ? 'L' : 'M'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join(' '));
-      path.setAttribute('class', 'health-analytics-trend-line');
-      svg.appendChild(path);
-      for (const point of coords) {
-        const circle = document.createElementNS(NS, 'circle');
-        circle.setAttribute('cx', point.x.toFixed(1)); circle.setAttribute('cy', point.y.toFixed(1)); circle.setAttribute('r', '3.5');
-        circle.setAttribute('class', 'health-analytics-trend-point');
-        svg.appendChild(circle);
-      }
+    let continuing = false;
+    const pathData = [];
+    for (const point of coords) {
+      if (!point) { continuing = false; continue; }
+      pathData.push(`${continuing ? 'L' : 'M'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`);
+      continuing = true;
     }
-    container.appendChild(svg);
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', pathData.join(' '));
+    path.setAttribute('class', 'health-analytics-trend-line');
+    svg.appendChild(path);
+    for (const point of coords) {
+      if (!point) continue;
+      const circle = document.createElementNS(NS, 'circle');
+      circle.setAttribute('cx', point.x.toFixed(1)); circle.setAttribute('cy', point.y.toFixed(1)); circle.setAttribute('r', '3.5');
+      circle.setAttribute('class', 'health-analytics-trend-point');
+      const pointTitle = document.createElementNS(NS, 'title');
+      pointTitle.textContent = point.description;
+      circle.appendChild(pointTitle);
+      svg.appendChild(circle);
+    }
+    const xAxis = node('div', 'health-analytics-axis-x' + (rows.length < 2 ? ' is-single' : ''));
+    for (const index of rows.length < 2 ? [0] : [0, rows.length - 1]) {
+      xAxis.appendChild(node('span', 'health-analytics-axis-label', safeText(rows[index].day, 10)));
+    }
+    chart.append(svg, yAxis, xAxis);
+    container.appendChild(chart);
     const latest = rows.slice(-7);
     const list = node('div', 'health-analytics-trend-list');
     for (const item of latest) {
@@ -155,7 +177,11 @@
       latency.min_ms === null ? '暂无有效延迟' : `范围 ${number.format(safeCount(latency.min_ms))}–${number.format(safeCount(latency.max_ms))} ms`);
     addMetric(controls.metrics, '当前库存', number.format(safeCount(report.total)),
       `${number.format(safeCount(status.disabled))} 个已禁用`);
-    controls.status.textContent = `按最近 ${number.format(safeCount(report.days))} 天测活历史汇总 · ${safeText(report.generated_at, 32)}`;
+    const generatedAt = safeText(report.generated_at, 64);
+    const generatedTime = generatedAt ? new Date(generatedAt) : null;
+    const updated = generatedTime && Number.isFinite(generatedTime.getTime())
+      ? ` · 更新于 ${generatedTime.toLocaleString('zh-CN', { hour12: false })}` : '';
+    controls.status.textContent = `按最近 ${number.format(safeCount(report.days))} 天测活历史汇总${updated}`;
     drawTrend(controls.trendChart, report.trend);
 
     controls.countrySection.replaceChildren(node('h3', '', '地区健康'));
@@ -163,14 +189,16 @@
     if (!countries.length) controls.countrySection.appendChild(node('p', 'empty-mini', '暂无地区数据'));
     for (const item of countries.slice(0, 10)) {
       const country = safeText(item.country, 16);
-      const count = safeCount(item.total), rate = item.alive_pct === null ? '—' : `${number.format(safeCount(item.alive_pct))}%`;
+      const alivePct = typeof item.alive_pct === 'number' && Number.isFinite(item.alive_pct)
+        ? Math.max(0, Math.min(100, item.alive_pct)) : null;
+      const count = safeCount(item.total), rate = alivePct === null ? '—' : `${number.format(alivePct)}%`;
       const row = onCountry ? node('button', 'health-analytics-row health-analytics-action', '') : node('div', 'health-analytics-row', '');
       if (onCountry) {
         row.type = 'button';
         row.addEventListener('click', () => { if (authorized()) onCountry(country); });
       }
-      row.append(node('span', 'health-analytics-row-name', country),
-        node('span', 'health-analytics-row-meta', `${number.format(count)} 个 · ${rate} 存活`));
+      row.append(node('span', 'health-analytics-row-name', safeText(countryLabel(country)) || country),
+        node('span', 'health-analytics-row-meta', `${number.format(count)} 个 · ${alivePct === null ? '未检测' : `${rate} 存活`}`));
       if (onCountry) row.title = '筛选此地区节点';
       controls.countrySection.appendChild(row);
     }
@@ -195,7 +223,7 @@
         row.addEventListener('click', () => { if (authorized()) onNode(name); });
       }
       row.append(node('span', 'health-analytics-row-name', name || country),
-        node('span', 'health-analytics-row-meta', `${number.format(safeCount(item.latency_ms))} ms · ${country}`));
+        node('span', 'health-analytics-row-meta', `${number.format(safeCount(item.latency_ms))} ms · ${safeText(countryLabel(country)) || country}`));
       controls.slowSection.appendChild(row);
     }
     controls.refresh.disabled = false;
@@ -224,6 +252,7 @@
     epoch = typeof options?.epoch === 'function' ? options.epoch : () => 0;
     onCountry = typeof options?.onCountry === 'function' ? options.onCountry : null;
     onNode = typeof options?.onNode === 'function' ? options.onNode : null;
+    countryLabel = typeof options?.countryLabel === 'function' ? options.countryLabel : value => value;
   }
 
   window.SubHubHealthAnalytics = Object.freeze({ bind, mount, refresh: refreshData, render, clear });

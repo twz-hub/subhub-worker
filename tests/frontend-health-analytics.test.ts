@@ -47,6 +47,14 @@ function find(root: ElementStub, predicate: (node: ElementStub) => boolean): Ele
   }
 }
 
+function renderReport(report: Record<string, unknown>) {
+  const analytics = fixture();
+  analytics.bind({ authorized: () => true });
+  const root = analytics.mount(new ElementStub('main')) as ElementStub;
+  analytics.render(report);
+  return root;
+}
+
 test('analytics view mounts accessible controls and renders summaries as text', async () => {
   const analytics = fixture();
   let called = '';
@@ -93,4 +101,70 @@ test('analytics view does not request or render data after authorization is lost
   allowed = false;
   analytics.clear();
   assert.match(root.textContent, /分析暂不可用/);
+});
+
+test('analytics trend uses a compact empty state when every day is missing a rate', () => {
+  const root = renderReport({ trend: [
+    { day: '2026-12-01', checks: 0, alive_pct: null },
+    { day: '2026-12-02', checks: 2, alive_pct: null },
+  ] });
+  assert.match(root.textContent, /所选周期内暂无有效测活历史/);
+  assert.equal(find(root, node => node.tagName === 'svg'), undefined);
+  assert.equal(find(root, node => node.className === 'health-analytics-trend-list'), undefined);
+});
+
+test('analytics trend labels its axes and breaks its line across days without measurements', () => {
+  const root = renderReport({ trend: [
+    { day: '2026-12-01', checks: 1, alive_pct: 100 },
+    { day: '2026-12-02', checks: 1, alive_pct: 50 },
+    { day: '2026-12-03', checks: 0, alive_pct: null },
+    { day: '2026-12-04', checks: 1, alive_pct: 0 },
+  ] });
+  const path = find(root, node => node.tagName === 'path');
+  assert.equal(path?.attributes.get('d'), 'M80.0 24.0 L261.3 90.0 M624.0 156.0');
+  for (const label of ['100%', '50%', '0%', '2026-12-01', '2026-12-04']) {
+    assert.ok(find(root, node => node.tagName === 'span' && node.className === 'health-analytics-axis-label' && node.textContent === label));
+  }
+  assert.equal(find(root, node => node.tagName === 'text'), undefined);
+  assert.ok(find(root, node => node.tagName === 'title' && node.textContent === '2026-12-02 · 50% 存活 · 1 次'));
+  assert.ok(find(root, node => node.tagName === 'span' && node.textContent === '2026-12-03 · 暂无检测 · 0 次'));
+});
+
+test('analytics generation time follows the local Chinese date format and omits invalid timestamps', () => {
+  const generatedAt = '2026-12-05T12:00:00Z';
+  const root = renderReport({ days: 14, generated_at: generatedAt });
+  const formatted = new Date(generatedAt).toLocaleString('zh-CN', { hour12: false });
+  assert.ok(root.textContent.includes(`按最近 14 天测活历史汇总 · 更新于 ${formatted}`));
+  assert.ok(!root.textContent.includes(generatedAt));
+  const invalid = renderReport({ days: 7, generated_at: '<img src=x>' });
+  assert.match(invalid.textContent, /按最近 7 天测活历史汇总/);
+  assert.doesNotMatch(invalid.textContent, /更新于|Invalid Date|undefined|<img src=x>/);
+});
+
+test('analytics country labels are localized while country navigation keeps the original key', async () => {
+  const analytics = fixture();
+  const navigated: string[] = [];
+  analytics.bind({ authorized: () => true, countryLabel: (country: string) => country === 'JP' ? '日本' : country,
+    onCountry: (country: string) => navigated.push(country) });
+  const root = analytics.mount(new ElementStub('main')) as ElementStub;
+  analytics.render({ countries: [{ country: 'JP', total: 1, alive_pct: null }],
+    slow_nodes: [{ name: 'Tokyo', country: 'JP', latency_ms: 15 }] });
+  const country = find(root, node => node.className.includes('health-analytics-action') && node.textContent.startsWith('日本'));
+  assert.ok(country);
+  assert.match(country.textContent, /1 个 · 未检测/);
+  assert.match(root.textContent, /15 ms · 日本/);
+  await country.click();
+  assert.deepEqual(navigated, ['JP']);
+});
+
+test('analytics treats missing or invalid country rates as not detected', () => {
+  const root = renderReport({ countries: [
+    { country: 'JP', total: 1 },
+    { country: 'US', total: 2, alive_pct: Number.NaN },
+    { country: 'DE', total: 3, alive_pct: 150 },
+  ] });
+  assert.match(root.textContent, /1 个 · 未检测/);
+  assert.match(root.textContent, /2 个 · 未检测/);
+  assert.match(root.textContent, /3 个 · 100% 存活/);
+  assert.doesNotMatch(root.textContent, /NaN/);
 });

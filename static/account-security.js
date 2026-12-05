@@ -9,8 +9,12 @@
   const status = $('accountSecurityStatus');
   const refreshButton = $('btnRefreshAccountSecurity');
   const revokeButton = $('btnRevokeAccountSessions');
-  let api = null, post = null, isAdmin = () => false, epoch = () => 0, confirmModal = null;
+  let api = null, post = null, isAdmin = () => false, shouldShow = () => true, epoch = () => 0, confirmModal = null;
   let requestId = 0, users = [], busy = false;
+
+  function syncVisibility() {
+    root.hidden = !isAdmin() || !shouldShow();
+  }
 
   function count(value) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -69,7 +73,7 @@
       userSelect.appendChild(option);
     }
     revokeButton.disabled = busy || !validUsers.some(user => user.id === userSelect.value);
-    root.hidden = false;
+    syncVisibility();
   }
 
   async function refresh() {
@@ -77,7 +81,7 @@
     if (!session.admin || !api) { clear(); return; }
     const sequence = ++requestId;
     const current = () => sequence === requestId && session.epoch === epoch() && isAdmin();
-    root.hidden = false;
+    syncVisibility();
     refreshButton.disabled = true;
     status.textContent = '正在读取安全状态';
     try {
@@ -90,7 +94,10 @@
     } catch (error) {
       if (current()) status.textContent = error instanceof Error ? error.message : '安全状态暂时不可用';
     } finally {
-      if (current()) refreshButton.disabled = false;
+      if (current()) {
+        syncVisibility();
+        refreshButton.disabled = false;
+      }
     }
   }
 
@@ -128,6 +135,7 @@
       api = typeof options?.api === 'function' ? options.api : null;
       post = typeof options?.post === 'function' ? options.post : null;
       isAdmin = typeof options?.isAdmin === 'function' ? options.isAdmin : () => false;
+      shouldShow = typeof options?.shouldShow === 'function' ? options.shouldShow : () => true;
       epoch = typeof options?.epoch === 'function' ? options.epoch : () => 0;
       confirmModal = typeof options?.confirmModal === 'function' ? options.confirmModal : null;
     },

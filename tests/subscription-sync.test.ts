@@ -133,6 +133,13 @@ test('unsupported XHTTP links abort source synchronization before planning remov
   await assertRejectedWithoutWrites(t, `${uri('a')}\n${xhttp}`);
 });
 
+test('pinned Hysteria2 links abort source synchronization without altering the previous inventory', async t => {
+  const pinned = `hy2://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=${'ab'.repeat(32)}`;
+  const mixed = `${uri('a')}\n${pinned}`;
+  await assertRejectedWithoutWrites(t, mixed);
+  await assertRejectedWithoutWrites(t, Buffer.from(mixed).toString('base64'));
+});
+
 test('an entirely invalid Clash feed leaves all data untouched', async t => {
   await assertRejectedWithoutWrites(t, clash([{ ...proxy('a'), port: 0 }, { ...proxy('b'), server: '' }]));
 });
