@@ -1,0 +1,304 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-12-06T11:13:00.183Z",
+  "source": {
+    "kind": "git-commit",
+    "commit": "67582e9deb3b05a43c5c195bc54b1aa4968b7226",
+    "clean": true,
+    "byteEncoding": "git-blob"
+  },
+  "workingTreeMatchesSource": true,
+  "deployment": {
+    "worker": "subhub",
+    "version": "d784a71c-98f7-4dfb-a5ea-6f479ec31b86",
+    "previousVersion": "bc7e93e3-bbf9-4820-b506-8ea4cf95d675",
+    "deployedAt": "2026-12-06T18:12:52+08:00",
+    "evidence": {
+      "kind": "operator-supplied",
+      "reference": "verification-20261206-production-67582e9.md"
+    },
+    "remoteVerification": "not-performed-by-this-tool"
+  },
+  "files": [
+    {
+      "path": "migrations/0001_initial.sql",
+      "bytes": 3129,
+      "sha256": "610e73895c2101fb0bc23fb46a566bcc7b25e91037e108c2aeb989b00acd192d"
+    },
+    {
+      "path": "migrations/0002_free_indexes.sql",
+      "bytes": 288,
+      "sha256": "d61854b1b695d6e3c1bbba01285acf5dde2df074324910390bbd11b6812acf38"
+    },
+    {
+      "path": "migrations/0003_subscription_access.sql",
+      "bytes": 635,
+      "sha256": "ad5eb7c5074cba44b06a7598589ceff74e1e8991e65cc043c22fa8b4f973899b"
+    },
+    {
+      "path": "package-lock.json",
+      "bytes": 51763,
+      "sha256": "f53f4bc0d7dcc05397cf3cc3281c4dd5404873a04ace6ca14c1e457d2c63128e"
+    },
+    {
+      "path": "package.json",
+      "bytes": 1496,
+      "sha256": "b28ebe120faf8ca919993eb11c36da290bbb4b703b677461377c0863c51b7919"
+    },
+    {
+      "path": "src/account-security.ts",
+      "bytes": 3146,
+      "sha256": "8850ec36d562984a911e2f4fb9b1c6f546eca2b3de033659bd786c1865bde560"
+    },
+    {
+      "path": "src/api.ts",
+      "bytes": 22234,
+      "sha256": "6d656ad4a625da1d7f77119dbb10574f9ac792b6cc97d6ffeff39e7439bcdfb5"
+    },
+    {
+      "path": "src/application.ts",
+      "bytes": 4029,
+      "sha256": "48f7a4bdaf98c11741e97751d70af93a4f136840f9aa6e1fcca989d08a0a625e"
+    },
+    {
+      "path": "src/auth.ts",
+      "bytes": 17301,
+      "sha256": "9433b2519a991e7f12b3e91b2b3fffda6fb7054998b0f7d250fd22094e907241"
+    },
+    {
+      "path": "src/backup-format.ts",
+      "bytes": 1567,
+      "sha256": "14e06969a47b5d354c0de7b2dc8ea3a436b39188cad432c4943f4e0e8c00d17b"
+    },
+    {
+      "path": "src/backups.ts",
+      "bytes": 14855,
+      "sha256": "fdcb57a8d023bc32ea071371b9a1e5c8b48da3995257af0cabcd3b01160baf7e"
+    },
+    {
+      "path": "src/clash.ts",
+      "bytes": 3235,
+      "sha256": "54b18df9e712d5be3f81d1744ca2291dcaf4538688547974f7b5cd6f8af18514"
+    },
+    {
+      "path": "src/cloud-runtime.ts",
+      "bytes": 7273,
+      "sha256": "723441cbbddfab65834e3f803bcddff31d79ed7359758f436f154ce78ab3ff9f"
+    },
+    {
+      "path": "src/coordinator.ts",
+      "bytes": 10095,
+      "sha256": "a96b60d50455a7ce27b915203d792580973c142c285f71dcaa6651d307be274e"
+    },
+    {
+      "path": "src/error-response.ts",
+      "bytes": 1484,
+      "sha256": "220d63fefd4e600df8d552c414cc1e0e79de7fc993aed356a147f0267501d3e0"
+    },
+    {
+      "path": "src/exporter.ts",
+      "bytes": 24032,
+      "sha256": "86f6d40c37c37ae7c912be4ad907ecc4c93c6a57631ac00286cbf24b5968eb50"
+    },
+    {
+      "path": "src/fetch.ts",
+      "bytes": 11795,
+      "sha256": "76ec5237aaeb803b2735d77e468b3063ec23b9c337875dbbf5cba6c21eb8ac3b"
+    },
+    {
+      "path": "src/free-policy.ts",
+      "bytes": 2329,
+      "sha256": "860f28dc89ee903a99c92adfe3da575ef1cad7f809e72e4466980314a2dfeb22"
+    },
+    {
+      "path": "src/health-analytics.ts",
+      "bytes": 8716,
+      "sha256": "7c49e81e81b8e04eea1e841044dc6e1dc768452a1640dafbcce2b461857a55c2"
+    },
+    {
+      "path": "src/health-probe.ts",
+      "bytes": 6459,
+      "sha256": "508ab557712d239e804557ab0d8f6cc5506fa7030faa9944ef19850a109b31e2"
+    },
+    {
+      "path": "src/health.ts",
+      "bytes": 6905,
+      "sha256": "2d7e25326fb9402584547b4e4f11f63ba5da228eeb145983b38dbebaa5f23765"
+    },
+    {
+      "path": "src/identity.ts",
+      "bytes": 11091,
+      "sha256": "4a2b1d7bd17fde496f87d2e3d3a9f547e2e99ff54020d8d6ad8c182f596b398d"
+    },
+    {
+      "path": "src/index.ts",
+      "bytes": 1654,
+      "sha256": "a4be2cff41187dfd95be670b10c8b1c4a8a9639e2b27e5c81bf4856a2204896e"
+    },
+    {
+      "path": "src/json-limits.ts",
+      "bytes": 4692,
+      "sha256": "f2e736d4c249a16a7af28d199885a62df6475d50bb481b6b535e3de5cb945459"
+    },
+    {
+      "path": "src/node-batch.ts",
+      "bytes": 1905,
+      "sha256": "c2a3b4e257c749684882288c00f41974f2caafea61487ba1c5db3010076b6f82"
+    },
+    {
+      "path": "src/node-query.ts",
+      "bytes": 1000,
+      "sha256": "d77cff3057656c5687ca8c4ac161b0408568e666ed45e55896cab2a56f56abf4"
+    },
+    {
+      "path": "src/node-view.ts",
+      "bytes": 776,
+      "sha256": "3609e08bac240812bcda2f6805834a3ec1e160b1cbb2ac664f1df502b1814a0a"
+    },
+    {
+      "path": "src/outbound-policy.ts",
+      "bytes": 1562,
+      "sha256": "b7bb552f97201ad0b4c6e6643d72f1e0a739739f8d7e43ab272199f4a918acce"
+    },
+    {
+      "path": "src/parser.ts",
+      "bytes": 18039,
+      "sha256": "915de694e559946c5c12705101e9df5b929e2d2d1407a6f13c9077e775e601d5"
+    },
+    {
+      "path": "src/request-body.ts",
+      "bytes": 2657,
+      "sha256": "719de00616aad4c052b8808dd27c19aa8ee02322b0c1dda7b51c51e67e66e403"
+    },
+    {
+      "path": "src/scheduler.ts",
+      "bytes": 19295,
+      "sha256": "b9aa53f80bfe809e91999ab7a899b3f57ec9fa8f3a3a58f438a0a658a526f514"
+    },
+    {
+      "path": "src/source-groups.ts",
+      "bytes": 2712,
+      "sha256": "f29090400208abbade386a3eb72d3a240ac41904fe43424731232217a1eaa5f3"
+    },
+    {
+      "path": "src/store.ts",
+      "bytes": 10494,
+      "sha256": "91224a6ee51fbfe56402e3b58d7aecc841c9c4b3c80fe6c54b560cd458e60652"
+    },
+    {
+      "path": "src/subscription-access.ts",
+      "bytes": 6003,
+      "sha256": "f21e9f5e64edddf90d4d174edc969c9bd0795e4d21ddf569a2dddf3f42a8675f"
+    },
+    {
+      "path": "src/subscription-downloads.ts",
+      "bytes": 3763,
+      "sha256": "aa776d6fac022798f9e63ffac0daea8e24362c6bdb304805c8474e30a1dffbb5"
+    },
+    {
+      "path": "src/subscription-tools.ts",
+      "bytes": 3811,
+      "sha256": "8a5f5ee7d82bfdce3c8f98e62b048c7ff772dde52f6bba2c5b0fcd02f326857f"
+    },
+    {
+      "path": "src/types.ts",
+      "bytes": 1860,
+      "sha256": "516be3c8b24a165558cf9c4bd01f43e6455fa13fc599a354f60e5ffaa0a32efd"
+    },
+    {
+      "path": "src/util.ts",
+      "bytes": 7081,
+      "sha256": "f11ee8b54935dc2c6d8335db14651a1e9e69a8eed7b09b82d0b16d40993abdd7"
+    },
+    {
+      "path": "static/_headers",
+      "bytes": 393,
+      "sha256": "63e4be1ee19f40eddb15e6d770eaf0583af9d26dc43abf3092fa26c6a12b5349"
+    },
+    {
+      "path": "static/account-security.css",
+      "bytes": 1519,
+      "sha256": "3d750c8db2b1083a390cfd3c437361102281ed49d3359423a58d85ee943c4d72"
+    },
+    {
+      "path": "static/account-security.js",
+      "bytes": 6476,
+      "sha256": "5dae7638d91b5b58ba3d96b10c9fc329ba8c694410005eda7742f2a0c0889f4f"
+    },
+    {
+      "path": "static/app.js",
+      "bytes": 116175,
+      "sha256": "74da47ad9ace8a0adf68c903e0153c0ffe26dbe1bddae4b96c6797bed04d962f"
+    },
+    {
+      "path": "static/health-analytics.css",
+      "bytes": 4025,
+      "sha256": "feb03a201f7bc581dece6fb6d5e3a14577e8c663ae2f89d99c48bcd800730817"
+    },
+    {
+      "path": "static/health-analytics.js",
+      "bytes": 14071,
+      "sha256": "2b10bc4509928fe6cbb9a3619a83c3b8ab8aa4429e99477de2bdbdb5f8c544aa"
+    },
+    {
+      "path": "static/icons.js",
+      "bytes": 10557,
+      "sha256": "6888b2c8c92426dc062b35391fd6033d1aecbd5c9cc06f672bbbd7cc1a35b90e"
+    },
+    {
+      "path": "static/index.html",
+      "bytes": 63667,
+      "sha256": "147fde8b8fe963ad99f411a78a345308db5205a9e8d10befd7a2c8815a4842e1"
+    },
+    {
+      "path": "static/node-batch.js",
+      "bytes": 2775,
+      "sha256": "850152699a399b5c5f537872bf13b3d046aec2f2151443a073cfb350040e6fab"
+    },
+    {
+      "path": "static/node-saved-views.js",
+      "bytes": 6531,
+      "sha256": "50a70abd75214a9ab852105d25249f6269eb4c387b8bb649439a033ef381c820"
+    },
+    {
+      "path": "static/runtime-status.js",
+      "bytes": 7526,
+      "sha256": "95d700ef34c4e300917183e3f80b4780fd17258a6fbde987c3c3e69d7f73a232"
+    },
+    {
+      "path": "static/self-security.js",
+      "bytes": 3192,
+      "sha256": "2564a3de28ac2caafbf9c20dd27f6aeab720c7899b6580c73d8b1bda525fd997"
+    },
+    {
+      "path": "static/style.css",
+      "bytes": 66042,
+      "sha256": "f6a1720b3beaf1996a59de5bc3773d9611608065fd22050633606bf3634934bb"
+    },
+    {
+      "path": "static/subscription-access.js",
+      "bytes": 12231,
+      "sha256": "490fb502fbd9b95c41fd222e46fa5e350e8e00fe23ca6aeb86a13d954071b15b"
+    },
+    {
+      "path": "static/subscription-tools.css",
+      "bytes": 682,
+      "sha256": "740ab543a97349cb8bf814457ac081416505a55b0e64135470af4ea50649aad1"
+    },
+    {
+      "path": "static/subscription-tools.js",
+      "bytes": 8794,
+      "sha256": "81480b471467e278ab68a0bb5833079458f21e298a5a786c4855a27be3dc98dc"
+    },
+    {
+      "path": "tsconfig.json",
+      "bytes": 375,
+      "sha256": "6f4d4962987e7865f4784c83124754a09b21d68605d1606db2a3b8f4d7056ecb"
+    },
+    {
+      "path": "wrangler.jsonc",
+      "bytes": 1128,
+      "sha256": "a6442a03f294459dd6b44b33c86fa40ffc68cf958cfee9bc1f13e8149daa00b0"
+    }
+  ]
+}
