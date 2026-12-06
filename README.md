@@ -1,6 +1,6 @@
 # SubHub Worker
 
-本说明对应 2026-12-05 审核后的待发布主线源码；组装和本地检查不代表已经上线，实际部署状态须以远端查询及本轮发布报告为准。
+2026-12-06 登录界面修复已发布，发布与回滚依据见 [本次验收报告](verification-20261206-auth-viewport.md) 和 [源码归档记录](releases/20261206-auth-viewport.json)。后续本地保障工具的提交不代表 Worker 再次发布；实际线上状态以远端查询与对应发布记录为准。
 
 WZ PROXY 订阅管家的 Cloudflare 版本。前端、登录、节点解析、订阅同步、测活、备份和导出全部运行在 Cloudflare。浏览器关闭、电脑关机后，已配置的云端任务仍可继续；不需要服务器、容器或本地常驻程序。原 Python/Go 项目独立保留。
 
@@ -165,6 +165,24 @@ npx wrangler deploy --dry-run
 ```
 
 单元测试、Wrangler 本地运行和 `--dry-run` 不等于已部署或已证明云端账号额度。实际发布状态以部署结果为准；本轮验收记录单独保存在项目报告中。
+
+### 可重复的发布保障
+
+```powershell
+npm run verify
+npm run verify:isolated
+npm run test:auth-viewport
+npm run test:recovery
+npm run monitor:public -- --url https://proxy.tangwz.cn --assets-from ./static
+npm run release:record -- check --record releases/20261206-auth-viewport.json
+```
+
+- `verify` 运行类型检查、全部 Node 测试和前端/运维脚本语法检查；GitHub workflow 在推送、PR 或手动触发时运行这些检查及生产依赖审计，不执行部署。
+- `verify:isolated` 用当前源码、新目录、合成部署标识与合成 secrets 执行完整 `deploy:check`，不读取原工作树的生产 secrets，保留审计和 Wrangler dry-run。详见 [隔离验证](docs/local-verification.md)。
+- `test:auth-viewport` 需要本机 ego-browser，会自行创建隔离 Worker 与测试库，运行 60 组布局和真实登录/注册/主题交互，随后停止预览。详见 [浏览器回归](docs/auth-viewport-regression.md)。
+- `test:recovery` 使用合成业务备份和内存 SQLite 验证加密、解密与真实恢复路径；本地归档工具支持显式文件输入。详见 [库外备份与恢复](docs/backup-recovery.md)。
+- `monitor:public` 是匿名只读的一次性探针，返回状态、安全头和可选资源哈希，不提交登录或业务数据。持续调度和通知尚未配置。详见 [探针说明](docs/monitoring.md)。
+- `release:record` 将指定 Git 提交的白名单源码哈希与人工提供的 Worker 发布标识对应，独立校验历史提交；工具本身不查询远端。详见 [发布归档](docs/release-records.md)。
 
 ## Cloudflare Free 部署方案
 

@@ -15,7 +15,15 @@
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "check": "tsc --noEmit",
-    "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs"
+    "test": "node --import tsx --test tests/*.test.ts tests/*.test.mjs",
+    "check:scripts": "node scripts/check-syntax.mjs",
+    "verify": "npm run check && npm test && npm run check:scripts",
+    "verify:isolated": "node scripts/verify-isolated.mjs",
+    "test:auth-viewport": "node scripts/auth-viewport-qa.mjs",
+    "test:recovery": "node --import tsx --test tests/backup-archive.test.mjs tests/backup-recovery-drill.test.ts",
+    "release:record": "node scripts/release-record.mjs",
+    "backup:archive": "node scripts/backup-archive.mjs",
+    "monitor:public": "node scripts/public-smoke.mjs"
   },
   "dependencies": {
     "yaml": "^2.8.2"
