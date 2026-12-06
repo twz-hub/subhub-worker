@@ -672,10 +672,11 @@ body.light .detail-pre { background: var(--panel-strong); }
     radial-gradient(560px 480px at 50% 112%, rgba(99, 102, 241, 0.12), transparent 62%),
     var(--bg);
   overflow: auto;
-  display: flex; align-items: center; justify-content: center; padding: 26px;
+  display: flex; align-items: flex-start; justify-content: center; padding: 26px;
 }
 .auth-panel {
   width: min(940px, 100%);
+  margin-block: auto;
   display: grid; grid-template-columns: 1.04fr 1fr;
   border-radius: 24px; overflow: hidden;
   border: 1px solid var(--border-strong);
@@ -711,6 +712,8 @@ body.light .detail-pre { background: var(--panel-strong); }
   padding: 46px 40px 30px;
   display: flex; flex-direction: column; gap: 12px;
 }
+.auth-form-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.auth-form-head .theme-btn { align-self: center; }
 .auth-form-logo { margin-bottom: 4px; }
 .auth-form-title { font-size: 21px; font-weight: 800; }
 .auth-form-sub { color: var(--text-faint); font-size: 13px; margin-top: -6px; }

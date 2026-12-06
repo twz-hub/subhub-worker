@@ -2462,14 +2462,18 @@ $('#restoreFile').addEventListener('change', async e => {
 function applyTheme() {
   const t = localStorage.getItem('subhub_theme') || 'dark';
   document.body.classList.toggle('light', t === 'light');
-  $('#btnTheme').innerHTML = iconHTML(t === 'light' ? 'sun' : 'moon');
+  for (const button of $$('#btnTheme, #btnAuthTheme')) {
+    button.innerHTML = iconHTML(t === 'light' ? 'sun' : 'moon');
+  }
 }
 
-$('#btnTheme').addEventListener('click', () => {
-  const cur = localStorage.getItem('subhub_theme') || 'dark';
-  localStorage.setItem('subhub_theme', cur === 'light' ? 'dark' : 'light');
-  applyTheme();
-});
+for (const button of $$('#btnTheme, #btnAuthTheme')) {
+  button.addEventListener('click', () => {
+    const cur = localStorage.getItem('subhub_theme') || 'dark';
+    localStorage.setItem('subhub_theme', cur === 'light' ? 'dark' : 'light');
+    applyTheme();
+  });
+}
 
 /* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
