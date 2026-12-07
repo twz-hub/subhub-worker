@@ -200,7 +200,11 @@ npm run deploy:check
 
 `secrets:init:production` 仅在文件不存在时生成 `.dev.vars.production`，随机创建独立的 `SESSION_SECRET` 和 `SETUP_TOKEN`，不会在终端显示密钥，也不会覆盖已有文件。`.gitignore` 含有 `.dev.vars.*` 忽略规则。`deploy:check` 会运行类型检查、自动化测试、生产依赖审计、前端和回归脚本语法检查，以及 Wrangler dry-run；不会迁移远端 D1 或发布 Worker。
 
-本仓库的 `wrangler.jsonc` 已填写专用 D1 `subhub` 的 ID；源码配置不能证明当前账号的远端数据库、迁移或登录状态。已有实例沿用专用资源，核对后再操作；新账号或新项目才需要执行下一节的 D1 创建步骤。`npm run deploy:preflight` 可单独快速检查配置。部署命令 `npm run deploy` 会先执行完整预检，再用只读查询核对远端 D1 迁移记录；缺少发布包迁移、网络失败或记录无法确认时均停止发布。也可运行 `npm run deploy:schema` 单独核对。两种检查都不会自动迁移远端 D1。若当前 PowerShell 进程设置了同名的 `SESSION_SECRET` 或 `SETUP_TOKEN` 环境变量，预检会停止，避免 Wrangler 用进程变量覆盖文件值。
+本仓库的 `wrangler.jsonc` 已填写专用 D1 `subhub` 的 ID；源码配置不能证明当前账号的远端数据库、迁移或登录状态。已有实例沿用专用资源，核对后再操作；新账号或新项目才需要执行下一节的 D1 创建步骤。`npm run deploy:preflight` 可单独快速检查配置。部署命令 `npm run deploy` 只接受 Git 仓库根目录的干净提交快照，并在远端检查后、上传前再次确认提交未变；任何未提交或未跟踪改动都会停止发布。它还会校验 `migrations/checksums.json` 中的迁移 SQL SHA-256 基线，再用只读查询核对远端 D1 迁移记录；迁移内容漂移、缺少发布包迁移、网络失败或记录无法确认时均停止发布。`migrations_dir` 必须是仓库内非符号链接目录；为保证清单覆盖 Wrangler 实际会执行的 SQL，暂不接受 `migrations_pattern`。目标账号固定为 `wrangler.jsonc` 的 `account_id`，并拒绝 Wrangler API 环境、Cloudflare 合规区域及 API 地址覆写。也可运行 `npm run deploy:schema` 单独核对迁移。两种检查都不会自动迁移远端 D1。新增迁移时应先审核 SQL，再同步更新校验清单；已发布迁移文件不得原地修改。若当前 PowerShell 进程设置了同名的 `SESSION_SECRET` 或 `SETUP_TOKEN` 环境变量，预检会停止，避免 Wrangler 用进程变量覆盖文件值。
+
+部署源码冻结会额外扫描 `src/` 与 `static/` 中被仓库、全局或 `.git/info/exclude` 忽略的文件，并拒绝这两个打包树中的符号链接。Worker `main` 仅允许指向仓库内 `src/`，Assets 固定使用仓库内 `static/`，D1 迁移目录固定为仓库内 `migrations/`；绝对路径、路径回退和符号链接均会阻断预检。根目录下 `.dev.vars.production`、`node_modules/`、`.wrangler/` 等本地辅助物仍按原规则处理。
+
+手动巡检会在创建 D1 任务前持久化预留应用级巡检预算。若随后 D1 原子写入失败，预留不会退回，因为无法在跨 Durable Object 与 D1 的故障中确定请求是否已提交；可在“面板状态”查看剩余额度，额度按 UTC 日恢复。
 
 远程 HTTP 开启时，发布还须通过出站检查，可用 `npm run deploy:egress` 单独核对。当前关闭配置不需要出站凭据；`public-fetch` 在本项目完成连接级验收前会被运行时和部署门禁拒绝。`gateway` 模式仍要求 `cf1:network`、完整 DNS/Network 阻断策略及 Gateway API 的只读核验；不能将两种模式混用。
 
@@ -230,7 +234,7 @@ npx wrangler d1 create subhub
 npm run db:migrate:remote
 ```
 
-迁移只操作配置指定的远端库，不会上传本地 `.wrangler`、Python/Go 数据库或 QA 数据。升级已有实例前先下载业务备份。
+`db:migrate:remote` 会验证 Git 根目录、干净提交、默认环境、固定 Cloudflare 账号/API 地址和迁移校验清单后才调用 Wrangler；它仍会对当前 `wrangler.jsonc` 指定的远端 D1 执行迁移。升级已有实例前先下载业务备份。
 
 ### 2. 保留 SQLite DO 配置
 

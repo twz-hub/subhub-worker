@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
+function section(startMarker, endMarker) {
+  const start = app.indexOf(startMarker), end = app.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `expected ${startMarker}`);
+  return app.slice(start, end);
+}
+const authKeyHandlers = section("$('#authSetupToken').addEventListener('keydown'", '/* 密码可见切换 */');
+
+function fixture() {
+  const listeners = new Map();
+  function dispatchDocument(type, event) {
+    for (const listener of [...(listeners.get(type) || [])]) listener(event);
+  }
+  const document = {
+    activeElement: null,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+  };
+  function node(id, tagName = 'div', parentElement = null, options = {}) {
+    const controls = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
+    const item = {
+      id, tagName: tagName.toUpperCase(), parentElement, children: [],
+      hidden: false, inert: false, disabled: false, isConnected: true,
+      href: '', tabIndex: controls.has(tagName.toUpperCase()) || options.href ? 0 : -1,
+      classList: { add() {}, remove() {} }, style: {}, handlers: {},
+      addEventListener(type, handler) { item.handlers[type] = handler; },
+      focus() {
+        if (item.disabled || item.closest('[hidden], [inert]')) return;
+        document.activeElement = item;
+        dispatchDocument('focusin', { target: item });
+      },
+      matches(selector) {
+        return selector.split(',').some(part => {
+          const value = part.trim();
+          if (value === '[hidden]') return item.hidden;
+          if (value === '[inert]') return item.inert;
+          if (value === ':disabled') return item.disabled;
+          if (value === 'button') return item.tagName === 'BUTTON';
+          if (value === 'input') return item.tagName === 'INPUT';
+          if (value === 'select') return item.tagName === 'SELECT';
+          if (value === 'textarea') return item.tagName === 'TEXTAREA';
+          if (value === 'a[href]') return item.tagName === 'A' && !!item.href;
+          if (value === '[tabindex]') return options.tabIndex !== undefined;
+          return false;
+        });
+      },
+      closest(selector) {
+        for (let parent = item; parent; parent = parent.parentElement) {
+          if (parent.matches(selector)) return parent;
+        }
+        return null;
+      },
+      getClientRects() {
+        for (let parent = item; parent; parent = parent.parentElement) if (parent.hidden) return [];
+        return [1];
+      },
+      contains(target) {
+        for (let parent = target; parent; parent = parent.parentElement) if (parent === item) return true;
+        return false;
+      },
+      querySelectorAll(selector) {
+        const result = [];
+        const visit = parent => {
+          for (const child of parent.children) {
+            if (child.matches(selector)) result.push(child);
+            visit(child);
+          }
+        };
+        visit(item);
+        return result;
+      },
+    };
+    if (options.disabled) item.disabled = true;
+    if (options.tabIndex !== undefined) item.tabIndex = options.tabIndex;
+    if (options.href) item.href = options.href;
+    if (options.hidden) item.hidden = true;
+    if (options.inert) item.inert = true;
+    parentElement?.children.push(item);
+    return item;
+  }
+  const body = node('body', 'body');
+  const main = node('main', 'main', body), opener = node('opener', 'button', main);
+  const outside = node('outside', 'button', main);
+  const toastRoot = node('toastRoot', 'div', body, { inert: true });
+  node('toasts', 'div', toastRoot);
+  const modalMask = node('modalMask', 'div', body);
+  modalMask.hidden = true;
+  const mask = node('authMask', 'div', body);
+  const panel = node('authPanel', 'section', mask);
+  const theme = node('btnAuthTheme', 'button', panel);
+  const modes = node('authModes', 'div', panel);
+  const modeLogin = node('authModeLogin', 'button', modes);
+  const modeRegister = node('authModeRegister', 'button', modes);
+  const setupRow = node('authSetupRow', 'div', panel, { hidden: true });
+  const setupToken = node('authSetupToken', 'input', setupRow);
+  const username = node('authUsername', 'input', panel);
+  const password = node('authPassword', 'input', panel);
+  const reveal = node('authTogglePw', 'button', panel);
+  const confirmRow = node('authConfirmRow', 'div', panel, { hidden: true });
+  const confirmPassword = node('authConfirmPassword', 'input', confirmRow);
+  const submit = node('authGo', 'button', panel);
+  const disabledAction = node('disabledAction', 'button', panel, { disabled: true });
+  const negativeTabindex = node('negativeTabindex', 'button', panel, { tabIndex: -1 });
+  const formTitle = node('authFormTitle', 'h2', panel);
+  const formSub = node('authFormSub', 'p', panel);
+  const authModes = modes;
+  const authErr = node('authErr', 'div', panel, { hidden: true });
+  const authNotice = node('authNotice', 'p', panel, { hidden: true });
+  const elements = new Map([
+    ['#authMask', mask], ['#authSetupRow', setupRow], ['#authSetupToken', setupToken],
+    ['#authPassword', password], ['#authUsername', username], ['#authTogglePw', reveal],
+    ['#authGo', submit], ['#authConfirmRow', confirmRow], ['#authConfirmPassword', confirmPassword],
+    ['#authModes', authModes], ['#authModeLogin', modeLogin], ['#authModeRegister', modeRegister],
+    ['#authNotice', authNotice], ['#authErr', authErr], ['#toasts', [...toastRoot.children][0]],
+    ['.auth-form-title', formTitle], ['.auth-form-sub', formSub],
+  ]);
+  const element = selector => {
+    if (!elements.has(selector)) elements.set(selector, node(selector.replace(/^#/, ''), 'div', mask));
+    return elements.get(selector);
+  };
+  let submits = 0;
+  document.activeElement = opener;
+  const state = { authMode: 'login', me: { authenticated: true, role: 'admin' }, nodes: [], tokens: [], subs: [], users: [],
+    selected: new Set(), countries: [], filters: { q: '', status: '', country: '' } };
+  const actions = runInNewContext(`(() => {
+    let authEpoch = 0, setupRequired = false, cancelActiveModal = null, cancelImportPreview = null;
+    let nodeLoadRequest = 0, subLoadRequest = 0, tokenLoadRequest = 0;
+    ${section('const dialogFocusStack = [];', '/* 带输入框的弹窗')}
+    ${section('/* Escape only closes the top dialog', 'setInterval(() =>')}
+    ${section('function showAuthMask(', 'function setAuthPasswordVisible(')}
+    ${section('function renderAuthMode()', 'function switchAuthMode(')}
+    ${authKeyHandlers}
+    return { showAuthMask, closeDialogFocus, dialogFocusStack, invalidateAuthEpoch: () => authEpoch++ };
+  })()`, {
+    state, document, $: selector => selector.startsWith('.') ? element(selector) : element(selector),
+    $$: (selector, root) => root.querySelectorAll(selector),
+    window: {}, stopCheckPolling() {}, closeDetail() {}, resetScheduleForm() {},
+    setNodeFilters() {}, applyRole() {}, setAuthPasswordVisible() {}, btnBusy() {},
+    clearSortedNodeCache() {},
+    setTimeout() {},
+    tryLogin() { submits++; },
+  });
+  return { ...actions, document, listeners, dispatchDocument, main, opener, outside, toastRoot, modalMask,
+    mask, setupRow, setupToken, password, username, reveal, submit, theme, modeLogin, modeRegister,
+    confirmRow, disabledAction, negativeTabindex,
+    get submits() { return submits; } };
+}
+
+test('authentication overlay has a named modal dialog and traps keyboard and programmatic focus', () => {
+  assert.match(html, /class="auth-panel" role="dialog" aria-modal="true" aria-labelledby="authTitle" aria-describedby="authSub"/);
+  assert.match(html, /class="auth-form-title" id="authTitle"/);
+  assert.match(html, /class="auth-form-sub" id="authSub"/);
+
+  const view = fixture();
+  view.showAuthMask();
+  assert.equal(view.mask.hidden, false);
+  assert.equal(view.document.activeElement, view.password);
+  assert.equal(view.main.inert, true);
+  assert.equal(view.modalMask.inert, true);
+  assert.equal(view.toastRoot.inert, true, 'an already-inert sibling remains inert while the dialog is open');
+  assert.equal(Number(view.mask.style.zIndex), 200);
+  assert.ok(Number(view.mask.style.zIndex) > 100, 'authentication must remain above toast notifications');
+  assert.ok(Number(view.mask.style.zIndex) > 110, 'authentication must remain above modal notifications');
+
+  const tab = { key: 'Tab', shiftKey: false, prevented: false, preventDefault() { this.prevented = true; } };
+  view.document.activeElement = view.submit;
+  view.dispatchDocument('keydown', tab);
+  assert.equal(tab.prevented, true);
+  assert.equal(view.document.activeElement, view.theme);
+
+  tab.shiftKey = true;
+  tab.prevented = false;
+  view.document.activeElement = view.theme;
+  view.dispatchDocument('keydown', tab);
+  assert.equal(tab.prevented, true);
+  assert.equal(view.document.activeElement, view.submit);
+  assert.equal(view.disabledAction.disabled, true);
+  assert.equal(view.negativeTabindex.tabIndex, -1);
+
+  view.outside.focus();
+  assert.equal(view.document.activeElement, view.submit, 'native focus cannot enter the inert background');
+  view.dispatchDocument('focusin', { target: view.outside });
+  assert.equal(view.document.activeElement, view.password);
+
+  view.showAuthMask();
+  assert.equal(view.document.activeElement, view.password, 'reopening an active authentication dialog restores its initial focus');
+
+  const escape = { key: 'Escape', defaultPrevented: false, prevented: false, preventDefault() {
+    this.prevented = true;
+    this.defaultPrevented = true;
+  } };
+  view.dispatchDocument('keydown', escape);
+  assert.equal(escape.prevented, true);
+  assert.equal(view.mask.hidden, false, 'Escape must not dismiss authentication');
+  assert.equal(view.main.inert, true, 'the protected page must remain inert');
+  assert.equal(view.dialogFocusStack.length, 1);
+
+  view.invalidateAuthEpoch();
+  view.closeDialogFocus(view.mask);
+  assert.equal(view.mask.hidden, true);
+  assert.equal(view.main.inert, false);
+  assert.equal(view.modalMask.inert, false, 'pre-existing modal inert state is restored');
+  assert.equal(view.toastRoot.inert, true, 'pre-existing inert state is restored');
+  assert.notEqual(view.document.activeElement, view.opener, 'a stale authentication opener must not regain focus');
+  assert.equal(view.listeners.get('keydown').size, 1, 'the global Escape handler remains installed');
+  assert.equal(view.listeners.get('focusin').size, 0);
+});
+
+test('setup authentication starts at the token and retains the normal login password focus', () => {
+  const view = fixture();
+  view.showAuthMask(true);
+  assert.equal(view.setupRow.hidden, false);
+  assert.equal(view.document.activeElement, view.setupToken);
+  view.showAuthMask(false);
+  assert.equal(view.setupRow.hidden, true);
+  assert.equal(view.document.activeElement, view.password);
+});
+
+test('setup Enter advances token to username to password without submitting early', () => {
+  const view = fixture();
+  view.showAuthMask(true);
+  const otherKey = { key: 'Tab', prevented: false, preventDefault() { this.prevented = true; } };
+  view.setupToken.handlers.keydown(otherKey);
+  assert.equal(otherKey.prevented, false);
+  assert.equal(view.document.activeElement, view.setupToken);
+
+  const enter = { key: 'Enter', prevented: false, preventDefault() { this.prevented = true; } };
+
+  view.setupToken.handlers.keydown(enter);
+  assert.equal(enter.prevented, true);
+  assert.equal(view.document.activeElement, view.username);
+
+  view.username.handlers.keydown({ key: 'Enter' });
+  assert.equal(view.document.activeElement, view.password);
+  assert.equal(view.submits, 0);
+
+  view.password.handlers.keydown({ key: 'Enter' });
+  assert.equal(view.submits, 1);
+});

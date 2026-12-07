@@ -107,6 +107,54 @@ test('write limit still permits normal reads, including auth first(), while bloc
   assert.equal(native.runCalls, 0);
 });
 
+test('lease release remains available at the normal write limit without relaxing business writes', async () => {
+  const { native, guard, database } = fixture();
+  guard.usage.rows_written = WRITE_SOFT_LIMIT;
+  const release = 'DELETE FROM leases WHERE name=? AND token=?';
+  native.set(release, [], 1, 1);
+
+  await assert.rejects(database.prepare('DELETE FROM leases').run(), /FREE_D1_BUDGET/);
+  await assert.rejects(database.batch([
+    database.prepare(release).bind('data-write', 'lease-token'),
+    database.prepare('DELETE FROM nodes WHERE id=?').bind('node-id'),
+  ]), /FREE_D1_BUDGET/);
+  assert.equal(native.runCalls, 0);
+  assert.equal(native.batchCalls, 0);
+
+  guard.usage.rows_read = READ_SOFT_LIMIT;
+  guard.usage.rows_written = WRITE_SOFT_LIMIT;
+  native.set(release, [], 1, 1);
+  await database.prepare(release).bind('data-write', 'lease-token').run();
+  assert.equal(guard.usage.rows_written, WRITE_SOFT_LIMIT + 1);
+  assert.equal(guard.usage.rows_read, READ_SOFT_LIMIT + 1);
+  assert.equal(native.runCalls, 1);
+
+  const scan = 'SELECT id FROM nodes';
+  native.set(scan, [{ id: 'synthetic-node' }], 1);
+  guard.usage.rows_read = READ_SOFT_LIMIT;
+  guard.usage.rows_written = WRITE_SOFT_LIMIT;
+  await assert.rejects(database.batch([
+    database.prepare(release).bind('data-write', 'lease-token'),
+    database.prepare(scan),
+  ]), /FREE_D1_BUDGET/);
+  assert.equal(native.batchCalls, 0, 'a read query must not inherit the lease release read allowance');
+
+  native.set(release, [], 1, 1);
+  await database.batch([database.prepare(release).bind('data-write', 'lease-token')]);
+  assert.equal(native.batchCalls, 1, 'a lease-only batch retains its bounded cleanup allowance');
+
+  await assert.rejects(database.prepare('DELETE FROM nodes WHERE id=?').bind('node-id').run(), /FREE_D1_BUDGET/);
+  assert.equal(native.runCalls, 1);
+
+  guard.usage.rows_read = 4_800_000;
+  guard.usage.rows_written = 0;
+  await assert.rejects(database.prepare(release).bind('data-write', 'lease-token').run(), /FREE_D1_BUDGET/);
+  guard.usage.rows_read = 0;
+  guard.usage.rows_written = 90_000;
+  await assert.rejects(database.prepare(release).bind('data-write', 'lease-token').run(), /FREE_D1_BUDGET/);
+  assert.equal(native.runCalls, 1);
+});
+
 test('all and run retain native result identity and count D1 scan/write metadata', async () => {
   const { native, guard, database } = fixture();
   const selected = native.set('SELECT id FROM nodes', [{ id: 'a' }], 5000);
@@ -117,6 +165,51 @@ test('all and run retain native result identity and count D1 scan/write metadata
   assert.equal(guard.usage.rows_written, 5000);
   assert.equal(native.allCalls, 1);
   assert.equal(native.runCalls, 1);
+});
+
+test('mutation generations distinguish cached summary counts from inventory views and scheduler effects', async () => {
+  const { native, guard, database } = fixture();
+  native.set('INSERT INTO leases(name,token,expires) VALUES(?,?,?)', [], 0, 1);
+  await database.prepare('INSERT INTO leases(name,token,expires) VALUES(?,?,?)').bind('data-write', 'lease', 123).run();
+  assert.equal(guard.writeGeneration, 1);
+  assert.equal(guard.viewGeneration, 0);
+  assert.equal(guard.summaryGeneration, 0);
+  assert.equal(guard.schedulerGeneration, 0);
+
+  native.set('UPDATE tokens SET hits=hits+1 WHERE id=?', [], 0, 1);
+  await database.prepare('UPDATE tokens SET hits=hits+1 WHERE id=?').bind('token-id').run();
+  assert.equal(guard.viewGeneration, 0);
+  assert.equal(guard.summaryGeneration, 0);
+  assert.equal(guard.schedulerGeneration, 0);
+
+  native.set('INSERT INTO tokens(id,token,remark,created) VALUES(?,?,?,?)', [], 0, 1);
+  await database.prepare('INSERT INTO tokens(id,token,remark,created) VALUES(?,?,?,?)')
+    .bind('token-id', 'sk-synthetic', '', '2026-11-19').run();
+  assert.equal(guard.viewGeneration, 0);
+  assert.equal(guard.summaryGeneration, 1);
+  assert.equal(guard.schedulerGeneration, 0);
+
+  native.set('UPDATE nodes SET pinned=1 WHERE id=?', [], 0, 1);
+  await database.prepare('UPDATE nodes SET pinned=1 WHERE id=?').bind('node-id').run();
+  assert.equal(guard.viewGeneration, 1);
+  assert.equal(guard.summaryGeneration, 2);
+  assert.equal(guard.schedulerGeneration, 1);
+
+  native.set('UPDATE health_jobs SET done=done+1 WHERE id=?', [], 0, 1);
+  await database.prepare('UPDATE health_jobs SET done=done+1 WHERE id=?').bind('job-id').run();
+  assert.equal(guard.viewGeneration, 1);
+  assert.equal(guard.summaryGeneration, 2);
+  assert.equal(guard.schedulerGeneration, 2);
+
+  native.set('DELETE FROM login_attempts WHERE username=?', [], 0, 1);
+  native.set("UPDATE subscriptions SET node_ids='[]'", [], 0, 1);
+  await database.batch([
+    database.prepare('DELETE FROM login_attempts WHERE username=?').bind('expired'),
+    database.prepare("UPDATE subscriptions SET node_ids='[]'"),
+  ]);
+  assert.equal(guard.viewGeneration, 2);
+  assert.equal(guard.summaryGeneration, 3);
+  assert.equal(guard.schedulerGeneration, 3);
 });
 
 test('first() executes UPDATE RETURNING exactly once through all() and meters token writes', async () => {

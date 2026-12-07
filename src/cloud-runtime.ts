@@ -20,6 +20,9 @@ export function freshUsage(nowMs = Date.now()): Usage {
 export class D1UsageGuard {
   usage: Usage;
   writeGeneration = 0;
+  viewGeneration = 0;
+  summaryGeneration = 0;
+  schedulerGeneration = 0;
   essential = false;
   constructor(usage?: Usage, private clock: () => number = Date.now) {
     this.usage = usage && usage.day === utcDay(clock()) ? { ...usage } : freshUsage(clock());
@@ -27,19 +30,26 @@ export class D1UsageGuard {
   private refresh() {
     if (this.usage.day !== utcDay(this.clock())) this.usage = freshUsage(this.clock());
   }
-  check(write: boolean) {
+  check(write: boolean, essentialWrite = false, essentialRead = essentialWrite) {
     this.refresh();
-    if (this.usage.rows_read >= (this.essential ? 4_800_000 : READ_SOFT_LIMIT) ||
-        write && this.usage.rows_written >= (this.essential ? 90_000 : WRITE_SOFT_LIMIT)) {
+    const readLimit = this.essential || essentialRead ? 4_800_000 : READ_SOFT_LIMIT;
+    const writeLimit = this.essential || essentialWrite ? 90_000 : WRITE_SOFT_LIMIT;
+    if (this.usage.rows_read >= readLimit || write && this.usage.rows_written >= writeLimit) {
       throw new AppSignal('FREE_D1_BUDGET');
     }
   }
-  record(result: { meta?: { rows_read?: number; rows_written?: number } }) {
+  record(result: { meta?: { rows_read?: number; rows_written?: number } },
+    effects: { views?: boolean; summary?: boolean; scheduler?: boolean } = {}) {
     this.refresh();
     this.usage.rows_read += Math.max(0, Number(result.meta?.rows_read) || 0);
     const written = Math.max(0, Number(result.meta?.rows_written) || 0);
     this.usage.rows_written += written;
-    if (written) this.writeGeneration++;
+    if (written) {
+      this.writeGeneration++;
+      if (effects.views) this.viewGeneration++;
+      if (effects.summary) this.summaryGeneration++;
+      if (effects.scheduler) this.schedulerGeneration++;
+    }
   }
   view() {
     this.refresh();
@@ -52,7 +62,21 @@ export class D1UsageGuard {
 export function meteredDatabase(database: D1Database, guard: D1UsageGuard): D1Database {
   const originals = new WeakMap<object, D1PreparedStatement>();
   const writes = new WeakMap<object, boolean>();
+  const essentialWrites = new WeakMap<object, boolean>();
+  const effects = new WeakMap<object, { views: boolean; summary: boolean; scheduler: boolean }>();
   const isWrite = (sql: string) => /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i.test(sql);
+  // Releasing a held data lease is cleanup; keep acquisition under the normal write budget.
+  const isEssentialWrite = (sql: string) =>
+    /^\s*DELETE\s+FROM\s+(?:main\.)?leases\s+WHERE\s+name\s*=\s*\?\s+AND\s+token\s*=\s*\?\s*;?\s*$/i.test(sql);
+  const mutationEffects = (sql: string) => {
+    const target = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:main\.)?([a-z_]+)/i.exec(sql)?.[1]?.toLowerCase();
+    const tokenMembershipChange = target === 'tokens' && /^\s*(?:INSERT|REPLACE|DELETE)\b/i.test(sql);
+    return {
+      views: ['nodes', 'subscriptions', 'settings'].includes(target || ''),
+      summary: ['nodes', 'subscriptions'].includes(target || '') || tokenMembershipChange,
+      scheduler: ['nodes', 'subscriptions', 'settings', 'health_jobs'].includes(target || ''),
+    };
+  };
   const isQuotaFailure = (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     return /FREE_D1_(?:BUDGET|QUOTA)|D1[^\n]*(?:daily|quota|read limit|write limit)|daily[^\n]*(?:limit|quota)/i.test(message);
@@ -61,22 +85,24 @@ export function meteredDatabase(database: D1Database, guard: D1UsageGuard): D1Da
     try { return await operation(); }
     catch (error) { throw new AppSignal(isQuotaFailure(error) ? 'FREE_D1_QUOTA' : 'DATABASE_OPERATION_FAILED'); }
   };
-  function statement(native: D1PreparedStatement, write: boolean): D1PreparedStatement {
+  function statement(native: D1PreparedStatement, write: boolean, sql: string): D1PreparedStatement {
+    const effect = mutationEffects(sql);
+    const essentialWrite = isEssentialWrite(sql);
     const wrapped = {
-      bind(...values: unknown[]) { return statement(native.bind(...values), write); },
+      bind(...values: unknown[]) { return statement(native.bind(...values), write, sql); },
       async all<T>() {
-        guard.check(write);
-        const result = await databaseOperation(() => native.all<T>()); guard.record(result); return result;
+        guard.check(write, essentialWrite);
+        const result = await databaseOperation(() => native.all<T>()); guard.record(result, effect); return result;
       },
       async run<T>() {
-        guard.check(write);
-        const result = await databaseOperation(() => native.run<T>()); guard.record(result); return result;
+        guard.check(write, essentialWrite);
+        const result = await databaseOperation(() => native.run<T>()); guard.record(result, effect); return result;
       },
       async first<T>(column?: string): Promise<T | null> {
-        guard.check(write);
+        guard.check(write, essentialWrite);
         // Native first() omits metadata. all() has the same one-statement SQL
         // semantics, and lets the guard include auth and token UPDATE RETURNING.
-        const result = await databaseOperation(() => native.all<Record<string, unknown>>()); guard.record(result);
+        const result = await databaseOperation(() => native.all<Record<string, unknown>>()); guard.record(result, effect);
         const row = result.results[0];
         if (!row) return null;
         if (column !== undefined && !Object.hasOwn(row, column)) throw new AppSignal('D1_COLUMN_NOTFOUND');
@@ -88,15 +114,19 @@ export function meteredDatabase(database: D1Database, guard: D1UsageGuard): D1Da
         throw new AppSignal('UNMETERED_D1_OPERATION');
       },
     } as D1PreparedStatement;
-    originals.set(wrapped, native); writes.set(wrapped, write); return wrapped;
+    originals.set(wrapped, native); writes.set(wrapped, write); essentialWrites.set(wrapped, essentialWrite);
+    effects.set(wrapped, effect); return wrapped;
   }
   return new Proxy(database, {
     get(target, property) {
-      if (property === 'prepare') return (sql: string) => statement(target.prepare(sql), isWrite(sql));
+      if (property === 'prepare') return (sql: string) => statement(target.prepare(sql), isWrite(sql), sql);
       if (property === 'batch') return async <T>(batch: D1PreparedStatement[]) => {
-        guard.check(batch.some(item => writes.get(item) !== false));
+        const writeItems = batch.filter(item => writes.get(item) !== false);
+        const leaseOnly = batch.length > 0 && batch.every(item => essentialWrites.get(item) === true);
+        const essentialWrite = writeItems.length > 0 && writeItems.every(item => essentialWrites.get(item) === true);
+        guard.check(writeItems.length > 0, essentialWrite, leaseOnly);
         const result = await databaseOperation(() => target.batch<T>(batch.map(item => originals.get(item) || item)));
-        for (const item of result) guard.record(item);
+        result.forEach((item, index) => guard.record(item, effects.get(batch[index]) || {}));
         return result;
       };
       // exec()/sessions would bypass accounting; require explicit integration.

@@ -50,7 +50,7 @@ function fixture() {
     location: { origin: 'https://panel.example.invalid', hostname: 'panel.example.invalid' },
     fetch: (path: string) => new Promise(resolve => requests.push({ path, complete: resolve })),
     setTimeout() {}, stopCheckPolling() {}, closeDetail() {}, closeDialogFocus() {},
-    resetScheduleForm() {}, btnBusy() {}, setNodeFilters() {}, applyRole() {}, renderAuthMode() {},
+    resetScheduleForm() {}, btnBusy() {}, setNodeFilters() {}, applyRole() {}, renderAuthMode() {}, clearSortedNodeCache() {},
     iconHTML: () => '<svg></svg>', applyTheme() {}, loadMe: async () => true,
     pageFromLocation: () => 'my-subscription', goto() {},
     loadCountries() {}, refreshSummary() {}, loadNodes() {}, refreshPreview() {}, loadSubs() {}, loadSettings() {},

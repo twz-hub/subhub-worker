@@ -128,6 +128,27 @@ test('real downloads aggregate counter writes and apply the token admission limi
   assert.equal(db.counterWrites(), 1);
 });
 
+test('download counters keep unrelated caches warm while token membership refreshes only the summary', async t => {
+  const { db, coordinator, cookie } = fixture(t);
+  const runtime = coordinator as unknown as {
+    cache: { memo<T>(key: string, ttl: number, load: () => Promise<T>): Promise<T> };
+  };
+  let summaryLoads = 0, inventoryLoads = 0;
+  const summary = () => runtime.cache.memo('summary', 60_000, async () => ++summaryLoads);
+  const inventory = () => runtime.cache.memo('nodes-list', 60_000, async () => ++inventoryLoads);
+  assert.equal(await summary(), 1);
+  assert.equal(await inventory(), 1);
+
+  assert.equal((await download(coordinator)).status, 200);
+  assert.equal(db.counterWrites(), 1);
+  assert.equal(await summary(), 1, 'hit statistics do not change the cached token count');
+  assert.equal(await inventory(), 1, 'hit statistics do not invalidate node inventory');
+
+  assert.equal((await removeToken(coordinator, cookie('admin'))).status, 200);
+  assert.equal(await summary(), 2, 'adding or removing a token refreshes the summary token count');
+  assert.equal(await inventory(), 1, 'token membership does not invalidate node inventory');
+});
+
 test('well-formed unknown subscription tokens are throttled before repeated D1 lookups', async t => {
   const { db, coordinator } = fixture(t);
   const missing = 'sk-' + 'd'.repeat(48);

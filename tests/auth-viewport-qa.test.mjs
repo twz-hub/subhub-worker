@@ -67,7 +67,7 @@ test('layout checks reject clipped forms, blocked controls and mismatched theme 
 });
 
 test('browser recovery reuses only the current goal and stops for user control', () => {
-  const name = 'SubHub repeatable authentication regression';
+  const name = 'SubHub auth focus QA';
   assert.equal(reusableQaSpace([{ id: 9, name: 'unrelated', ownership: 'user' }]), undefined);
   assert.equal(reusableQaSpace([{ id: 6, name, ownership: 'agent' }]), 6);
   for (const ownership of ['user', 'agentDelegatedToUser']) {

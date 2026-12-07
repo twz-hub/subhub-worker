@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const REQUIRED_SECRETS = ['SESSION_SECRET'];
 const OPTIONAL_SECRETS = ['SETUP_TOKEN'];
@@ -139,6 +139,37 @@ function isNonEmpty(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function isControlledPath(projectRoot, configuredPath, rootDirectory, kind) {
+  if (!isNonEmpty(configuredPath) || configuredPath !== configuredPath.trim() ||
+      configuredPath.includes('\\') || isAbsolute(configuredPath) || /^[a-z]:/i.test(configuredPath)) return false;
+  const value = configuredPath.startsWith('./') ? configuredPath.slice(2) : configuredPath;
+  const parts = value.split('/');
+  if (parts[0] !== rootDirectory ||
+      parts.some(part => !part || part.startsWith('.') || part === '..' || part.includes(':')) ||
+      (kind === 'directory' && parts.length !== 1) || (kind === 'file' && parts.length < 2)) return false;
+
+  const root = resolve(projectRoot);
+  const target = resolve(root, ...parts);
+  const relativeTarget = relative(root, target);
+  if (!relativeTarget || relativeTarget === '..' || relativeTarget.startsWith(`..${sep}`) ||
+      isAbsolute(relativeTarget)) return false;
+
+  let current = root;
+  try {
+    for (const [index, part] of parts.entries()) {
+      current = join(current, part);
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink()) return false;
+      const isFinal = index === parts.length - 1;
+      if (!isFinal && !stat.isDirectory()) return false;
+      if (isFinal && (kind === 'file' ? !stat.isFile() : !stat.isDirectory())) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function inspectEgressBinding(config, environment = process.env) {
   const enabled = config.vars?.REMOTE_HTTP_ENABLED;
   if (enabled === undefined || enabled === 'false') return [];
@@ -175,8 +206,8 @@ function validateConfig(config, projectRoot, environment) {
   const blockers = [];
 
   if (!isNonEmpty(config.name)) issues.push('wrangler.jsonc 缺少 Worker name。');
-  if (!isNonEmpty(config.main) || !existsSync(resolve(projectRoot, config.main))) {
-    issues.push('wrangler.jsonc 的 main 文件不存在。');
+  if (!isControlledPath(projectRoot, config.main, 'src', 'file')) {
+    issues.push('Worker main 必须指向仓库内受控的 src/ 文件，且路径组件不得为符号链接。');
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(config.compatibility_date ?? '')) {
     issues.push('wrangler.jsonc 的 compatibility_date 格式无效。');
@@ -187,9 +218,8 @@ function validateConfig(config, projectRoot, environment) {
   }
 
   const assets = config.assets;
-  if (assets?.binding !== 'ASSETS' || !isNonEmpty(assets?.directory) ||
-      !existsSync(resolve(projectRoot, assets.directory))) {
-    issues.push('Worker 静态资源 binding 必须是 ASSETS，且目录必须存在。');
+  if (assets?.binding !== 'ASSETS' || !isControlledPath(projectRoot, assets?.directory, 'static', 'directory')) {
+    issues.push('Worker 静态资源 binding 必须是 ASSETS，且目录必须是仓库内非符号链接 static/。');
   }
   const workerFirstRoutes = new Set(Array.isArray(assets?.run_worker_first) ? assets.run_worker_first : []);
   if (assets?.run_worker_first !== true && !['/api/*', '/sub/*', '/static/*'].every((route) => workerFirstRoutes.has(route))) {
@@ -205,9 +235,8 @@ function validateConfig(config, projectRoot, environment) {
   } else if (database.database_id === PLACEHOLDER_DATABASE_ID) {
     blockers.push('需要将 D1 database_id 替换为目标 Cloudflare 数据库的 ID。');
   }
-  if (!database || !isNonEmpty(database.migrations_dir) ||
-      !existsSync(resolve(projectRoot, database.migrations_dir))) {
-    issues.push('D1 migrations_dir 目录不存在。');
+  if (!database || !isControlledPath(projectRoot, database.migrations_dir, 'migrations', 'directory')) {
+    issues.push('D1 migrations_dir 必须是仓库内非符号链接 migrations/。');
   }
 
   const doBindings = Array.isArray(config.durable_objects?.bindings) ? config.durable_objects.bindings : [];
@@ -217,8 +246,8 @@ function validateConfig(config, projectRoot, environment) {
       doExport?.storage !== 'sqlite') {
     issues.push('SQLite Durable Object 的 COORDINATOR 绑定或类导出不完整。');
   }
-  if (!existsSync(resolve(projectRoot, 'src/coordinator.ts'))) {
-    issues.push('SubHubCoordinator 实现文件 src/coordinator.ts 不存在。');
+  if (!isControlledPath(projectRoot, 'src/coordinator.ts', 'src', 'file')) {
+    issues.push('SubHubCoordinator 实现文件必须是仓库内非符号链接 src/coordinator.ts。');
   }
   if (!Array.isArray(config.triggers?.crons) || !config.triggers.crons.includes('0 * * * *')) {
     issues.push('Worker 的 Cron trigger 未配置。');

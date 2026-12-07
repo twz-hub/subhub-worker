@@ -1,6 +1,6 @@
 import { connect } from 'cloudflare:sockets';
 import type { Env, NodeRecord } from './types';
-import { getSettings, parseNode, setSettings } from './store';
+import { getSettings, parseNode } from './store';
 import { probeTcpHost } from './health-probe';
 import { id, now, PublicError, str, timestamp } from './util';
 import { remoteHttpEnabled } from './outbound-policy';
@@ -26,15 +26,19 @@ export async function queueChecks(env: Env, reason: string, ids?: string[]) {
     if (await env.DB.prepare("SELECT 1 FROM health_jobs WHERE state='running' LIMIT 1").first()) return { queued: false, checking: true };
     await env.CLOUD.reserveHealthQueue(nodes.length);
   }
-  const jobId = id(), current = Math.floor(Date.now() / 1000);
+  const jobId = id(), current = Math.floor(Date.now() / 1000), checkedAt = now();
   const result = await env.DB.batch([
     env.DB.prepare("INSERT OR IGNORE INTO health_jobs(id,state,reason,created,updated_at,total) VALUES(?,'running',?,?,?,?)")
-      .bind(jobId, reason, now(), current, nodes.length),
+      .bind(jobId, reason, checkedAt, current, nodes.length),
     env.DB.prepare(`INSERT INTO health_items(job_id,node_id) SELECT ?,value FROM json_each(?)
-      WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=?)`).bind(jobId, JSON.stringify(nodes.map(n => n.id)), jobId),
+      WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running')`).bind(jobId, JSON.stringify(nodes.map(n => n.id)), jobId),
+    env.DB.prepare(`INSERT INTO settings(key,value)
+      SELECT 'last_check',? WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running')
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+      .bind(JSON.stringify(checkedAt), jobId),
   ]);
   if (!result[0].meta.changes) return { queued: false, checking: true };
-  await setSettings(env, { last_check: now() });
+  env.CLOUD?.invalidate('settings');
   return { queued: true, checking: true, job_id: jobId, total: nodes.length };
 }
 

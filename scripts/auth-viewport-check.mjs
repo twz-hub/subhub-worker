@@ -31,15 +31,24 @@ export async function runAuthViewportChecks(page, options) {
   await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
     source: `window.__authViewportErrors = [];
       window.__authQaRegistrationRequests = 0;
+      window.__authQaRequests = [];
       const originalFetch = window.fetch;
       window.fetch = function(...args) {
+        let path = '', method = 'GET';
         try {
-          const path = new URL(typeof args[0] === 'string' ? args[0] : args[0].url, location.href).pathname;
-          if (path === '/api/register' && String(args[1]?.method || args[0]?.method || 'GET').toUpperCase() === 'POST') {
+          path = new URL(typeof args[0] === 'string' ? args[0] : args[0].url, location.href).pathname;
+          method = String(args[1]?.method || args[0]?.method || 'GET').toUpperCase();
+          if (path === '/api/register' && method === 'POST') {
             window.__authQaRegistrationRequests++;
           }
         } catch {}
-        return Reflect.apply(originalFetch, this, args);
+        const result = Reflect.apply(originalFetch, this, args);
+        if (path.startsWith('/api/')) {
+          const entry = { path, method, status: null, failed: false };
+          window.__authQaRequests.push(entry);
+          Promise.resolve(result).then(response => { entry.status = response.status; }, () => { entry.failed = true; });
+        }
+        return result;
       };
       addEventListener('error', event => window.__authViewportErrors.push(String(event.message)));
       addEventListener('unhandledrejection', event => window.__authViewportErrors.push(String(event.reason)));`,
@@ -48,11 +57,50 @@ export async function runAuthViewportChecks(page, options) {
   await page.waitForSelector('#authMask:not([hidden])');
   await page.waitForFunction(() => !document.querySelector('#authSetupRow').hidden);
   console.log(await page.snapshot());
+  requireCheck(await page.evaluate(() => document.activeElement?.id === 'authSetupToken'),
+    'SETUP_TOKEN_INITIAL_FOCUS_FAILED');
   await page.fill('#authSetupToken', options.setupToken);
+  await page.press('#authSetupToken', 'Enter');
+  await page.waitForFunction(() => document.activeElement?.id === 'authUsername');
+  requireCheck(await page.evaluate(() => !window.__authQaRequests.some(request =>
+    request.path === '/api/setup' && request.method === 'POST')), 'SETUP_TOKEN_ENTER_SUBMITTED_EARLY');
   await page.fill('#authUsername', 'viewport_qa_admin');
+  await page.press('#authUsername', 'Enter');
+  await page.waitForFunction(() => document.activeElement?.id === 'authPassword');
+  requireCheck(await page.evaluate(() => !window.__authQaRequests.some(request =>
+    request.path === '/api/setup' && request.method === 'POST')), 'SETUP_USERNAME_ENTER_SUBMITTED_EARLY');
   await page.fill('#authPassword', options.adminPassword);
-  await page.click('#authGo', { label: 'Initialize isolated QA account' });
+  await page.press('#authPassword', 'Enter');
   await page.waitForFunction(() => document.querySelector('#authMask').hidden);
+  requireCheck(await page.evaluate(() => [...document.body.children]
+    .filter(element => element.id !== 'authMask').every(element => !element.inert)),
+  'AUTH_BACKGROUND_INERT_NOT_RESTORED');
+
+  await page.click('[data-page="nodes"]', { label: 'Open isolated node list' });
+  await page.waitForSelector('#btnSample2', { state: 'visible' });
+  const nodeListFocus = await page.evaluate(() => {
+    window.eval(`state.nodes = [{
+      id: 'ego-focus-node', name: 'Focus QA node', type: 'ss', server: '127.0.0.1', port: 9,
+      country: 'US', status: 'alive', latency_ms: 4, history: [], pinned: false, disabled: false
+    }];
+    state.selected = new Set();
+    state.renderLimit = 200;
+    state.runtime = { checking: false };
+    renderNodes();`);
+    document.querySelector('#nodeList [data-rename="ego-focus-node"]').focus();
+    window.renderNodes();
+    const renameRestored = document.activeElement?.getAttribute('data-rename') === 'ego-focus-node';
+    document.querySelector('#nodeList [data-test="ego-focus-node"]').focus();
+    window.eval(`state.runtime = { checking: true }; renderNodes();`);
+    return { renameRestored, disabledTestFallsBackToName:
+      document.activeElement?.matches('#nodeList .node-row[data-id="ego-focus-node"] .node-name') === true };
+  });
+  requireCheck(nodeListFocus.renameRestored && nodeListFocus.disabledTestFallsBackToName,
+    'NODE_LIST_FOCUS_RESTORE_FAILED');
+  requireCheck(await page.evaluate(() => !window.__authQaRequests.some(request =>
+    request.method === 'POST' && /^\/api\/nodes(?:\/[^/]+)?\/test$/.test(request.path))),
+  'NODE_FOCUS_QA_SENT_HEALTH_REQUEST');
+
   await page.click('#topLogout', { label: 'Log out isolated QA account' });
   await page.waitForSelector('#authMask:not([hidden])');
   const zoom = (await page.cdp('Page.getLayoutMetrics')).cssVisualViewport.zoom || 1;
@@ -73,7 +121,8 @@ export async function runAuthViewportChecks(page, options) {
       await page.waitForFunction(() => !document.querySelector('#authConfirmRow').hidden);
     } else {
       await page.evaluate(setup => window.showAuthMask(setup), name === 'setup');
-      await page.waitForFunction(() => document.activeElement?.id === 'authPassword');
+      await page.waitForFunction(setup => document.activeElement?.id ===
+        (setup ? 'authSetupToken' : 'authPassword'), name === 'setup');
     }
     await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== 'running'));
   }
@@ -126,13 +175,126 @@ export async function runAuthViewportChecks(page, options) {
     }
   }
   const matrix = { checkedAt: new Date().toISOString(), origin, browserZoom: zoom,
-    scope: 'Isolated local Worker. Setup layout uses showAuthMask(true) after one actual initialization. No physical keyboard coverage.',
+    scope: 'Isolated local Worker. Keyboard setup path and synthetic node-list redraw tested; no node health requests are sent.',
     total: results.length, passed: results.filter(result => !result.failures.length).length,
     errors: await page.evaluate(() => window.__authViewportErrors), screenshots, results };
   await writeFile(join(directory, 'viewport-matrix.json'), JSON.stringify(matrix, null, 2) + '\n', { flag: 'wx' });
   requireCheck(matrix.total === 60 && matrix.passed === 60 && !matrix.errors.length, 'VIEWPORT_MATRIX_FAILED');
 
+  const authenticationFocus = {};
+  async function checkAuthenticationFocus(name) {
+    await mode(name);
+    const initialId = name === 'setup' ? 'authSetupToken' :
+      name === 'register' ? 'authModeRegister' : 'authPassword';
+    const focusRecoveryId = name === 'setup' ? 'authSetupToken' : 'authPassword';
+    const nextId = name === 'setup' || name === 'register' ? 'authUsername' : 'authTogglePw';
+    const initial = await page.evaluate(() => {
+      const mask = document.querySelector('#authMask');
+      const items = [...mask.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')]
+        .filter(element => element.tabIndex >= 0 && !element.matches(':disabled') &&
+          !element.closest('[hidden], [inert]') && element.getClientRects().length);
+      return {
+        visible: !mask.hidden,
+        active: document.activeElement?.id,
+        first: items[0]?.id,
+        last: items.at(-1)?.id,
+        backgroundInert: [...document.body.children].filter(element => element !== mask).every(element => element.inert),
+        dialogAriaModal: mask.querySelector('[role="dialog"]')?.getAttribute('aria-modal') === 'true',
+      };
+    });
+    requireCheck(initial.visible && initial.active === initialId, `AUTH_${name.toUpperCase()}_INITIAL_FOCUS_FAILED`);
+    requireCheck(initial.first === 'btnAuthTheme' && initial.last === 'authGo',
+      `AUTH_${name.toUpperCase()}_FOCUS_ORDER_FAILED`);
+    requireCheck(initial.backgroundInert && initial.dialogAriaModal,
+      `AUTH_${name.toUpperCase()}_MODAL_ISOLATION_FAILED`);
+
+    await page.keyboard.press('Tab');
+    await page.waitForFunction(id => document.activeElement?.id === id, nextId);
+    await page.keyboard.press('Shift+Tab');
+    await page.waitForFunction(id => document.activeElement?.id === id, initialId);
+    await page.focus('#authGo');
+    await page.keyboard.press('Tab');
+    await page.waitForFunction(() => document.activeElement?.id === 'btnAuthTheme');
+    await page.keyboard.press('Shift+Tab');
+    await page.waitForFunction(() => document.activeElement?.id === 'authGo');
+
+    const outsideFocus = await page.evaluate(() => {
+      const mask = document.querySelector('#authMask');
+      const background = document.querySelector('#btnTheme');
+      background.focus();
+      return { stayedInDialog: mask.contains(document.activeElement), active: document.activeElement?.id };
+    });
+    requireCheck(outsideFocus.stayedInDialog && outsideFocus.active === 'authGo',
+      `AUTH_${name.toUpperCase()}_BACKGROUND_FOCUS_ESCAPED`);
+
+    const focusinActive = await page.evaluate(() => {
+      document.querySelector('#btnTheme').dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      return document.activeElement?.id;
+    });
+    requireCheck(focusinActive === focusRecoveryId, `AUTH_${name.toUpperCase()}_FOCUSIN_NOT_RECOVERED`);
+    await page.keyboard.press('Escape');
+    const escapeState = await page.evaluate(() => ({
+      visible: !document.querySelector('#authMask').hidden,
+      activeInside: document.querySelector('#authMask').contains(document.activeElement),
+      backgroundInert: [...document.body.children]
+        .filter(element => element.id !== 'authMask').every(element => element.inert),
+    }));
+    requireCheck(escapeState.visible && escapeState.activeInside && escapeState.backgroundInert,
+      `AUTH_${name.toUpperCase()}_ESCAPE_DISMISSED_MODAL`);
+
+    authenticationFocus[name] = {
+      initialId, focusRecoveryId, nextId, first: initial.first, last: initial.last,
+      forwardTab: true, reverseTab: true, forwardWrap: true, reverseWrap: true,
+      backgroundNativeFocusBlocked: true, externalFocusinRedirected: true,
+      escapeDismissalBlocked: true, backgroundInert: true,
+    };
+  }
+  await checkAuthenticationFocus('setup');
+  await checkAuthenticationFocus('login');
+  await checkAuthenticationFocus('register');
+
   await viewport(320, 568);
+  await mode('login');
+  const visibility = {};
+  async function checkVisibility(visible, key, cleared = false) {
+    const correct = await page.evaluate(({ visible, cleared }) => {
+      const input = document.querySelector('#authPassword');
+      const button = document.querySelector('#authTogglePw');
+      const label = visible ? '隐藏密码' : '显示密码';
+      return input.type === (visible ? 'text' : 'password') &&
+        button.getAttribute('aria-label') === label && button.title === label &&
+        button.getAttribute('aria-controls') === input.id &&
+        button.querySelector('use')?.getAttribute('href') === (visible ? '#t-eye-off' : '#t-eye') &&
+        (!cleared || input.value === '' && document.querySelector('#authConfirmPassword').value === '');
+    }, { visible, cleared });
+    requireCheck(correct, 'PASSWORD_VISIBILITY_' + key.toUpperCase() + '_FAILED');
+    visibility[key] = true;
+  }
+  await checkVisibility(false, 'initial', true);
+  await page.fill('#authPassword', options.userPassword);
+  await page.click('#authTogglePw', { label: 'Reveal synthetic QA password' });
+  await checkVisibility(true, 'revealed');
+  requireCheck(await page.evaluate(password => document.querySelector('#authPassword').value === password &&
+    document.activeElement?.id === 'authPassword', options.userPassword), 'PASSWORD_REVEAL_VALUE_OR_FOCUS_CHANGED');
+  await page.click('#authTogglePw', { label: 'Conceal synthetic QA password' });
+  await checkVisibility(false, 'concealed');
+  requireCheck(await page.evaluate(password => document.querySelector('#authPassword').value === password,
+    options.userPassword), 'PASSWORD_CONCEAL_VALUE_CHANGED');
+  await page.click('#authTogglePw', { label: 'Reveal before mode change' });
+  await page.click('#authModeRegister', { label: 'Verify registration visibility reset' });
+  await checkVisibility(false, 'registerMode', true);
+  await page.fill('#authPassword', options.userPassword);
+  await page.click('#authTogglePw', { label: 'Reveal before login mode' });
+  await page.click('#authModeLogin', { label: 'Verify login visibility reset' });
+  await checkVisibility(false, 'loginMode', true);
+  await page.fill('#authPassword', options.userPassword);
+  await page.click('#authTogglePw', { label: 'Reveal before authentication reset' });
+  await mode('login');
+  await checkVisibility(false, 'reopened', true);
+  await page.fill('#authPassword', options.userPassword);
+  await page.click('#authTogglePw', { label: 'Reveal before setup reset' });
+  await mode('setup');
+  await checkVisibility(false, 'setupMode', true);
   await mode('login');
   await page.click('#authModeRegister', { label: 'Check registration validation' });
   const registrationRequests = await page.evaluate(() => window.__authQaRegistrationRequests);
@@ -151,17 +313,23 @@ export async function runAuthViewportChecks(page, options) {
   requireCheck(await page.evaluate(() => !document.querySelector('#authConfirmRow').hidden &&
     !document.querySelector('#authMask').hidden), 'CONFIRMATION_VALIDATION_FAILED');
   await page.fill('#authConfirmPassword', options.userPassword);
-  await page.click('#authGo', { label: 'Register isolated synthetic user' });
+  await page.click('#authTogglePw', { label: 'Reveal before synthetic registration' });
+  await page.press('#authConfirmPassword', 'Enter');
   await page.waitForSelector('#authNotice:not([hidden])');
   await page.waitForFunction(() => document.querySelector('#authConfirmRow').hidden && !document.querySelector('#authGo').disabled);
   const registration = await page.evaluate(() => ({ stillAnonymous: !document.querySelector('#authMask').hidden,
     loginSelected: document.querySelector('#authModeLogin').ariaPressed === 'true' }));
   requireCheck(registration.stillAnonymous && registration.loginSelected, 'REGISTRATION_STATE_FAILED');
+  requireCheck(await page.evaluate(() => document.activeElement?.id === 'authPassword'),
+    'REGISTRATION_FOCUS_RESTORATION_FAILED');
   requireCheck(await page.evaluate(() => window.__authQaRegistrationRequests) === registrationRequests + 1,
     'REGISTRATION_REQUEST_COUNT_FAILED');
+  await checkVisibility(false, 'registrationAccepted', true);
   await page.fill('#authPassword', options.userPassword);
+  await page.click('#authTogglePw', { label: 'Reveal before synthetic login' });
   await page.press('#authPassword', 'Enter');
   await page.waitForFunction(() => document.querySelector('#authMask').hidden);
+  await checkVisibility(false, 'loginAccepted', true);
   const before = await page.evaluate(() => document.body.classList.contains('light'));
   await page.click('#btnTheme', { label: 'Check authenticated theme synchronization' });
   await page.waitForFunction(light => document.body.classList.contains('light') !== light, before);
@@ -172,6 +340,7 @@ export async function runAuthViewportChecks(page, options) {
   requireCheck(synchronized, 'AUTHENTICATED_THEME_FAILED');
   await page.click('#topLogout', { label: 'Log out synthetic regression user' });
   await page.waitForSelector('#authMask:not([hidden])');
+  await checkVisibility(false, 'loggedOut', true);
   const beforeKeyboard = await page.evaluate(() => document.body.classList.contains('light'));
   await page.focus('#btnAuthTheme');
   await page.press('#btnAuthTheme', 'Enter');
@@ -184,9 +353,10 @@ export async function runAuthViewportChecks(page, options) {
     'THEME_PERSISTENCE_FAILED');
   errors.push(...await page.evaluate(() => window.__authViewportErrors));
   requireCheck(!errors.length, 'BROWSER_RUNTIME_ERRORS');
-  const interactions = { checkedAt: new Date().toISOString(), registration, setup: true,
+  const interactions = { checkedAt: new Date().toISOString(), registration, setup: true, nodeListFocus,
+    authenticationFocus, passwordVisibility: visibility,
     requiredField: true, mismatchedConfirmation: true, invalidRegistrationRequests: 0,
-    enterToLogin: true, authenticatedTheme: synchronized,
+    enterToLogin: true, registrationViaEnter: true, authenticatedTheme: synchronized,
     logout: true, keyboardTheme: true, refreshPersistence: true, errors };
   await writeFile(join(directory, 'interactions.json'), JSON.stringify(interactions, null, 2) + '\n', { flag: 'wx' });
   console.log(JSON.stringify({ total: matrix.total, passed: matrix.passed, interactions, screenshots }));

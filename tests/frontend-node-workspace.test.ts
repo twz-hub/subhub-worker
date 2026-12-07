@@ -11,10 +11,29 @@ function section(start: string, end: string) {
 
 test('name and latency sorts order each pin tier without mutating the inventory', () => {
   const state = { sortMode: 'name', nodes: [ ['B', true, 10], ['C', false, null], ['A', true, 20], ['D', false, 30] ].map(([name,pinned,latency_ms]) => ({name,pinned,latency_ms,status:'alive'})) };
-  const sort = runInNewContext(section('function sortedNodes()', '/* ---------------- 节点详情') + ';sortedNodes', {state});
+  const sort = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') + ';sortedNodes', {state});
   const names = () => Array.from(sort(), (n: any) => n.name).join('');
   assert.equal(names(), 'ABCD'); state.sortMode = 'latency'; assert.equal(names(), 'BADC');
   assert.equal(state.nodes.map(n => n.name).join(''), 'BCAD');
+});
+
+test('authentication clears cached node references with the visible inventory', () => {
+  const nodes = [{name:'Sensitive node', history:[{ok:0, ms:null}]}];
+  const state = { sortMode:'default', nodes };
+  const cache = runInNewContext(
+    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
+      ';({ sortedNodes, clearSortedNodeCache, getCache:() => sortedNodeCache })',
+    {state},
+  ) as { sortedNodes: () => unknown[]; clearSortedNodeCache: () => void; getCache: () => any };
+
+  cache.sortedNodes();
+  assert.equal(cache.getCache().source, nodes);
+  assert.equal(cache.getCache().nodes.length, 1);
+  assert.match(section('function showAuthMask(', 'function setAuthPasswordVisible('), /clearSortedNodeCache\(\)/);
+  state.nodes = [];
+  cache.clearSortedNodeCache();
+  assert.equal(cache.getCache().source, null);
+  assert.deepEqual(Array.from(cache.getCache().nodes), []);
 });
 
 test('changing queries removes obsolete rows and selection even if the new request fails', async () => {
@@ -22,7 +41,7 @@ test('changing queries removes obsolete rows and selection even if the new reque
   const state = { nodeQueryKey:'status=alive', nodes:[{id:'old'}], selected:new Set(['old']), filters:{status:'dead'} };
   const load = runInNewContext(section('let nodeLoadFailNotified', 'const FAIL_REASON_LABELS') + ';loadNodes', {
     state, URLSearchParams, $:(s:string) => s === '#nodeList' ? list : s === '#retryNodes' ? retry : button,
-    updateBatchBar() {}, toast() {}, api:async () => { throw Error('Offline'); },
+    clearSortedNodeCache() {}, updateBatchBar() {}, toast() {}, api:async () => { throw Error('Offline'); },
   });
   await load(true);
   assert.equal(state.selected.size, 0); assert.equal(state.nodes.length, 0); assert.equal(button.disabled, true);
@@ -54,13 +73,14 @@ test('sort changes preserve loading and retry states and take effect when the re
     ['#sortMode', {addEventListener: (_: string, fn: typeof changeSort) => { changeSort = fn; }}],
   ]);
   const load = runInNewContext([
-    section('function sortedNodes()', '/* ---------------- 节点详情'),
+    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
     section('let nodeLoadFailNotified', 'const FAIL_REASON_LABELS'),
     section("$('#sortMode').addEventListener", '/* 回车快捷提交'),
     "function renderNodes() { list.innerHTML = sortedNodes().map(n => n.name).join(','); }",
     'loadNodes',
   ].join('\n'), {
     state, list, URLSearchParams, $:(key: string) => controls.get(key), updateBatchBar() {}, toast() {},
+    clearSortedNodeCache() {},
     api:() => new Promise((ok, fail) => { resolve = ok; reject = fail; }),
   });
   const loading = load(true);
@@ -76,4 +96,66 @@ test('sort changes preserve loading and retry states and take effect when the re
   assert.equal(list.innerHTML, 'A,Z');
   changeSort({target:{value:'default'}});
   assert.equal(list.innerHTML, 'Z,A');
+});
+
+test('show more appends only the next rows and reuses the sorted snapshot', () => {
+  let sortCalls = 0;
+  class MeasuredArray<T> extends Array<T> {
+    sort(compare?: (a: T, b: T) => number) { sortCalls++; return super.sort(compare); }
+  }
+  const nodes = MeasuredArray.from(Array.from({ length: 650 }, (_, index) => ({
+    id: 'node-' + index, name: 'Node ' + index, type: 'vless', server: 'node.example.invalid', port: 443,
+    country: 'US', status: 'unknown', disabled: false, pinned: false, history: [],
+  })));
+  const state = { nodes, selected: new Set(), filters: {q:'', status:'', country:''}, renderLimit:200,
+    sortMode:'default', runtime:null };
+  let html = '', renderedRows = 0, footerVisible = false, focused: unknown = null;
+  const batches: number[] = [];
+  const button: any = { textContent:'', onclick:null as null | (() => void) };
+  const lastName = { focus() { focused = this; } };
+  const footer = {
+    insertAdjacentHTML(position: string, content: string) {
+      assert.equal(position, 'beforebegin');
+      const count = content.match(/class="node-row/g)?.length || 0;
+      renderedRows += count; batches.push(count);
+    },
+    remove() { footerVisible = false; },
+  };
+  const list: any = {
+    set innerHTML(value: string) {
+      html = value;
+      renderedRows = value.match(/class="node-row/g)?.length || 0;
+      footerVisible = value.includes('id="nodeRenderFooter"');
+    },
+    get innerHTML() { return html; },
+    querySelector() { return lastName; },
+  };
+  const document = { activeElement:null as unknown };
+  const element = (selector: string) => selector === '#nodeList' ? list
+    : selector === '#nodeRenderFooter' ? (footerVisible ? footer : null)
+    : selector === '#btnRenderMore' ? (footerVisible ? button : null) : {};
+  const render = runInNewContext([
+    section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗'),
+    section('function trendBars(node)', 'function hasAnyNode()'),
+    ';renderNodes',
+  ].join('\n'),
+    { state, document, updateBatchBar() {}, isAdmin:() => false,
+      esc:String, flagSVG:() => '', iconHTML:() => '', countryLabel:() => 'US',
+      statusBadge:() => '', trendBars:() => '', $:element });
+
+  render();
+  assert.equal(renderedRows, 200);
+  assert.equal(sortCalls, 1);
+  document.activeElement = button;
+  button.onclick();
+  assert.equal(renderedRows, 500);
+  assert.deepEqual(batches, [300]);
+  assert.equal(sortCalls, 1);
+  assert.match(button.textContent, /500 \/ 650/);
+  button.onclick();
+  assert.equal(renderedRows, 650);
+  assert.deepEqual(batches, [300, 150]);
+  assert.equal(sortCalls, 1);
+  assert.equal(footerVisible, false);
+  assert.equal(focused, lastName);
 });

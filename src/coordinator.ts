@@ -1,9 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, Settings } from './types';
-import { applicationFetch, secureResponse } from './application';
+import { applicationFetch, cancelledRequestResponse, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
-import { prepareSmallJsonRequest } from './request-body';
+import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerRecoveryAlarmAt,
   type SchedulerState } from './scheduler';
@@ -11,9 +11,20 @@ import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-poli
 import { AppSignal, json } from './util';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
+const SMALL_BODY_REQUEST_LIMIT = 4;
+const BUFFERED_BODY_REQUEST_LIMIT = 1;
 const authenticationPaths = new Set([
   '/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/create', '/api/users/password',
 ]);
+const essentialPaths = new Set(['/api/login', '/api/logout', '/api/users/password', '/api/me/password', '/api/me/sessions/revoke-all',
+  '/api/setup', '/api/me', '/api/panel/status', '/api/security/summary', '/api/security/revoke-sessions',
+  '/api/tokens/delete', '/api/subscription-requests/review']);
+
+function discardUnreadBody(request: Request): void {
+  const body = request.body;
+  if (!body || body.locked) return;
+  try { void body.cancel().catch(() => {}); } catch {}
+}
 
 export class SubHubCoordinator extends DurableObject<Env> {
   private ready: Promise<void>;
@@ -27,6 +38,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private downloads!: SubscriptionDownloads;
   private savedDownloadBudget = '';
   private authenticationPending = 0;
+  private smallBodyPending = 0;
+  private bufferedBodyPending = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -106,49 +119,91 @@ export class SubHubCoordinator extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const prepared = await prepareSmallJsonRequest(request);
-    if (prepared instanceof Response) return prepared;
-    request = prepared;
-    const path = new URL(request.url).pathname;
-    const authentication = request.method === 'POST' && authenticationPaths.has(path);
-    const cancelled = () => secureResponse(json({ ok: false, error: '请求已取消，请重试' }, 408), request.url);
-    if (authentication && request.signal.aborted) return cancelled();
-    // Reserve before joining the serial executor; this includes both waiting and active work.
-    if (authentication && this.authenticationPending >= AUTHENTICATION_QUEUE_LIMIT) {
-      return secureResponse(json({ ok: false, error: '请求过于频繁，请稍后重试', retry_after: 1 }, 429,
+    const cancelled = () => cancelledRequestResponse(request);
+    if (request.signal.aborted) return cancelled();
+    const smallJson = isSmallJsonPost(request);
+    if (smallJson && this.smallBodyPending >= SMALL_BODY_REQUEST_LIMIT) {
+      discardUnreadBody(request);
+      return secureResponse(json({ ok: false, error: '请求体处理中请求过多，请稍后重试', retry_after: 1 }, 429,
         { 'Retry-After': '1' }), request.url);
     }
-    if (authentication) this.authenticationPending++;
+    if (smallJson) this.smallBodyPending++;
     try {
-      return await this.serialized(async () => {
-        if (authentication && request.signal.aborted) return cancelled();
-        const mutation = request.method === 'POST' && ![
-          '/api/login', '/api/register', '/api/my/subscription/request', '/api/subscription-requests/review',
-          '/api/me/password', '/api/me/sessions/revoke-all',
-          '/api/nodes/preview-import', '/api/health/advance',
-        ].includes(path);
-        const before = this.guard.writeGeneration;
-        // Recovery mutations still pass normal administrator authorization.
-        this.guard.essential = ['/api/login', '/api/logout', '/api/users/password', '/api/me/password', '/api/me/sessions/revoke-all', '/api/setup', '/api/me', '/api/panel/status',
-          '/api/security/summary', '/api/security/revoke-sessions', '/api/tokens/delete', '/api/subscription-requests/review'].includes(path);
-        try {
-          const response = await applicationFetch(request, this.application);
-          return response;
-        } finally {
-          this.guard.essential = false;
-          const changed = mutation && this.guard.writeGeneration !== before;
-          if (changed) { this.cache.clear(); this.scheduler = invalidateSchedulerInventory(this.scheduler); }
-          await this.saveState();
-          await this.ensureAlarm(Math.max(Date.now() + 1000, this.scheduler.quotaPausedUntil), changed);
+      const prepared = await prepareSmallJsonRequest(request);
+      if (prepared instanceof Response) return prepared;
+      request = prepared;
+      const path = new URL(request.url).pathname;
+      const authentication = request.method === 'POST' && authenticationPaths.has(path);
+      // Reserve before joining the serial executor; this includes both waiting and active work.
+      if (authentication && this.authenticationPending >= AUTHENTICATION_QUEUE_LIMIT) {
+        return secureResponse(json({ ok: false, error: '请求过于频繁，请稍后重试', retry_after: 1 }, 429,
+          { 'Retry-After': '1' }), request.url);
+      }
+      if (authentication) this.authenticationPending++;
+      let bodyReserved = false;
+      try {
+        if (request.method === 'POST' && !isSmallJsonPost(request)) {
+          const preflight = await this.serialized(async () => {
+            if (request.signal.aborted) return cancelled();
+            this.guard.essential = essentialPaths.has(path);
+            try {
+              const denied = await preauthorizeApplicationRequest(request, this.application);
+              if (denied) return denied;
+              if (this.bufferedBodyPending >= BUFFERED_BODY_REQUEST_LIMIT) {
+                return secureResponse(json({ ok: false, error: '另一个请求体仍在处理中，请稍后重试', retry_after: 1 }, 429,
+                  { 'Retry-After': '1' }), request.url);
+              }
+              this.bufferedBodyPending++;
+              bodyReserved = true;
+              return null;
+            } finally {
+              this.guard.essential = false;
+              await this.saveState();
+            }
+          });
+          if (preflight) {
+            discardUnreadBody(request);
+            return preflight;
+          }
+          const bodyFailure = await prepareApplicationRequestBody(request);
+          if (bodyFailure) return bodyFailure;
         }
-      });
+        return await this.serialized(async () => {
+          if (request.signal.aborted) return cancelled();
+          const beforeViews = this.guard.viewGeneration;
+          const beforeSummary = this.guard.summaryGeneration;
+          const beforeScheduler = this.guard.schedulerGeneration;
+          // Recovery mutations still pass normal administrator authorization.
+          this.guard.essential = essentialPaths.has(path);
+          try {
+            const response = await applicationFetch(request, this.application);
+            return response;
+          } finally {
+            this.guard.essential = false;
+            if (this.guard.viewGeneration !== beforeViews) this.cache.clear();
+            else if (this.guard.summaryGeneration !== beforeSummary) this.cache.delete('summary');
+            const schedulerChanged = this.guard.schedulerGeneration !== beforeScheduler;
+            if (schedulerChanged) {
+              this.scheduler = invalidateSchedulerInventory(this.scheduler);
+            }
+            await this.saveState();
+            await this.ensureAlarm(Math.max(Date.now() + 1000, this.scheduler.quotaPausedUntil), schedulerChanged);
+          }
+        });
+      } finally {
+        if (bodyReserved) this.bufferedBodyPending--;
+        if (authentication) this.authenticationPending--;
+      }
     } finally {
-      if (authentication) this.authenticationPending--;
+      if (smallJson) this.smallBodyPending--;
     }
   }
 
   async alarm(): Promise<void> {
     return this.serialized(async () => {
+      const beforeViews = this.guard.viewGeneration;
+      const beforeSummary = this.guard.summaryGeneration;
+      let cacheInvalidated = false;
       // Keep the currently firing alarm intact while its phase runs. Replacing
       // it here can cancel the active SQLite-backed alarm dispatch locally;
       // save and schedule the next alarm after the phase completes below.
@@ -161,10 +216,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
             invalidateHealthViews(this.cache);
           }
           else this.cache.clear();
+          cacheInvalidated = true;
         }
       } catch {
         this.scheduler.lastError = { phase: this.scheduler.lastPhase || 'inventory', code: 'scheduler_failed', at: Date.now() };
       } finally {
+        if (!cacheInvalidated) {
+          if (this.guard.viewGeneration !== beforeViews) this.cache.clear();
+          else if (this.guard.summaryGeneration !== beforeSummary) this.cache.delete('summary');
+        }
         const usage = this.guard.view();
         if (usage.rows_read >= usage.read_soft_limit) {
           this.scheduler.quotaPausedUntil = extendQuotaPause(this.scheduler.quotaPausedUntil, nextUtcDay());

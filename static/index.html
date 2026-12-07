@@ -787,7 +787,7 @@
 
 <!-- 登录页（启用面板密码时显示） -->
 <div class="auth-mask" id="authMask" hidden>
-  <div class="auth-panel">
+  <section class="auth-panel" role="dialog" aria-modal="true" aria-labelledby="authTitle" aria-describedby="authSub">
     <aside class="auth-brand">
       <div class="auth-brand-logo">
         <svg viewBox="0 0 48 48" aria-hidden="true">
@@ -822,8 +822,8 @@
         </div>
         <button class="icon-btn theme-btn" id="btnAuthTheme" type="button" title="切换亮色 / 暗色主题" aria-label="切换亮色或暗色主题"><svg class="ic" aria-hidden="true"><use href="#t-moon"/></svg></button>
       </div>
-      <h2 class="auth-form-title">欢迎回来</h2>
-      <p class="auth-form-sub">本面板已开启访问保护，请登录后继续</p>
+      <h2 class="auth-form-title" id="authTitle">欢迎回来</h2>
+      <p class="auth-form-sub" id="authSub">本面板已开启访问保护，请登录后继续</p>
       <div class="auth-modes" id="authModes" role="group" aria-label="登录或注册"><button type="button" id="authModeLogin" aria-pressed="true">登录</button><button type="button" id="authModeRegister" aria-pressed="false">注册</button></div>
       <div id="authSetupRow" hidden>
         <label class="auth-label" for="authSetupToken">初始化令牌</label>
@@ -838,7 +838,7 @@
       <div class="pw-wrap">
         <span class="pw-ic"><svg class="ic" aria-hidden="true"><use href="#t-lock"/></svg></span>
         <input class="input" id="authPassword" type="password" placeholder="请输入访问密码" autocomplete="current-password">
-        <button class="pw-toggle" id="authTogglePw" title="显示 / 隐藏密码" aria-label="显示或隐藏密码"><svg class="ic" aria-hidden="true"><use href="#t-eye"/></svg></button>
+        <button class="pw-toggle" id="authTogglePw" type="button" title="显示密码" aria-label="显示密码" aria-controls="authPassword"><svg class="ic" aria-hidden="true"><use href="#t-eye"/></svg></button>
       </div>
       <div id="authConfirmRow" hidden>
         <label class="auth-label" for="authConfirmPassword">确认密码</label>
@@ -850,7 +850,7 @@
       <p class="hint">忘记密码请联系站点管理员重置；重置后所有旧会话都会失效。</p>
       <div class="auth-foot">注册后可申请订阅，管理员审核通过后即可获取个人订阅链接。</div>
     </div>
-  </div>
+  </section>
 </div>
 
 <!-- 节点详情弹窗 -->

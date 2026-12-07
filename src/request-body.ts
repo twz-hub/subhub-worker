@@ -32,6 +32,7 @@ export async function readSmallJsonBody(request: Request): Promise<{ text: strin
   try { text = await readLimited(request.body, SMALL_JSON_BODY_LIMIT, SMALL_JSON_BODY_TIMEOUT_MS, request.signal); }
   catch (error) {
     if (error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') return fail('请求体读取超时，请重试', 408);
+    if (error instanceof AppSignal && error.code === 'REQUEST_CANCELLED') return fail('请求已取消，请重试', 408);
     if (error instanceof PublicError) return fail('请求超过 8 KiB 限制', 413);
     return fail('请求 JSON 无效', 400);
   }

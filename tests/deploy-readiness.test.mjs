@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { inspectDeployment, parseJsonc, parseSecretsFile } from '../scripts/deploy-readiness.mjs';
@@ -37,8 +37,11 @@ test('secrets preflight validates names and independent random values without re
 
 test('deployment inspection identifies placeholder D1 IDs and ignores dotenv values in its report', () => {
   const root = mkdtempSync(join(tmpdir(), 'subhub-deploy-check-'));
+  const outside = mkdtempSync(join(tmpdir(), 'subhub-deploy-outside-'));
   const token = 'c'.repeat(64);
   try {
+    mkdirSync(join(outside, 'assets'));
+    writeFileSync(join(outside, 'entry.ts'), 'export {};');
     mkdirSync(join(root, 'static'));
     mkdirSync(join(root, 'migrations'));
     mkdirSync(join(root, 'src'));
@@ -72,10 +75,43 @@ test('deployment inspection identifies placeholder D1 IDs and ignores dotenv val
 
     writeFileSync(configPath, configText.replace('["/api/*", "/sub/*", "/static/*"]', 'true'));
     assert.deepEqual(inspectDeployment(root, {}).issues, []);
+
+    const baseConfig = parseJsonc(configText);
+    const writeConfig = (config) => writeFileSync(configPath, JSON.stringify(config));
+    const externalEntry = join(outside, 'entry.ts');
+    const externalAssets = join(outside, 'assets');
+    const traversalEntry = relative(root, externalEntry).replaceAll('\\', '/');
+    const traversalAssets = relative(root, externalAssets).replaceAll('\\', '/');
+
+    for (const main of [externalEntry, traversalEntry]) {
+      writeConfig({ ...baseConfig, main });
+      assert.equal(inspectDeployment(root, {}).issues.some((issue) => issue.includes('受控的 src/')), true);
+    }
+    for (const directory of [externalAssets, traversalAssets]) {
+      writeConfig({ ...baseConfig, assets: { ...baseConfig.assets, directory } });
+      assert.equal(inspectDeployment(root, {}).issues.some((issue) => issue.includes('static/')), true);
+    }
+    for (const migrations_dir of [externalAssets, traversalAssets]) {
+      writeConfig({ ...baseConfig, d1_databases: [{ ...baseConfig.d1_databases[0], migrations_dir }] });
+      assert.equal(inspectDeployment(root, {}).issues.some((issue) => issue.includes('migrations_dir 必须')), true);
+    }
+
+    rmSync(join(root, 'src'), { recursive: true, force: true });
+    symlinkSync(outside, join(root, 'src'), process.platform === 'win32' ? 'junction' : 'dir');
+    writeConfig(baseConfig);
+    assert.equal(inspectDeployment(root, {}).issues.some((issue) => issue.includes('受控的 src/')), true);
+    rmSync(join(root, 'src'), { recursive: true, force: true });
+
+    rmSync(join(root, 'static'), { recursive: true, force: true });
+    symlinkSync(externalAssets, join(root, 'static'), process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(inspectDeployment(root, {}).issues.some((issue) => issue.includes('static/')), true);
   } finally {
     assert.equal(dirname(root), tmpdir());
     assert.match(basename(root), /^subhub-deploy-check-/);
     rmSync(root, { recursive: true, force: true });
+    assert.equal(dirname(outside), tmpdir());
+    assert.match(basename(outside), /^subhub-deploy-outside-/);
+    rmSync(outside, { recursive: true, force: true });
   }
 });
 

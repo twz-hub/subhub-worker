@@ -5,6 +5,7 @@ import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { FINGERPRINT_VERSION } from '../src/parser';
+import { WRITE_SOFT_LIMIT } from '../src/cloud-runtime';
 import type { Env } from '../src/types';
 import { SECURITY_CSP, sha256 } from '../src/util';
 
@@ -108,6 +109,13 @@ async function promptResponse<T>(promise: Promise<T>): Promise<T> {
   } finally { if (timer) clearTimeout(timer); }
 }
 
+async function waitForBufferedBody(coordinator: SubHubCoordinator) {
+  const runtime = coordinator as unknown as { bufferedBodyPending: number };
+  await promptResponse((async () => {
+    while (!runtime.bufferedBodyPending) await new Promise<void>(resolve => setImmediate(resolve));
+  })());
+}
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
@@ -119,21 +127,162 @@ function signedCookie(env: Env, user: string) {
   return '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', env.SESSION_SECRET!).update(payload).digest('hex');
 }
 
-test('unfinished login, registration and setup bodies do not block status or subscription downloads', async t => {
+test('lease-only POST failures keep warm caches and do not expedite scheduler inventory', async t => {
+  const { db, env, coordinator } = await fixture(t);
+  const runtime = coordinator as unknown as {
+    cache: { memo<T>(key: string, ttl: number, load: () => Promise<T>): Promise<T> };
+    scheduler: { due: Record<string, number> };
+  };
+  let cacheLoads = 0;
+  const readCachedNodes = () => runtime.cache.memo('nodes-list', 60_000, async () => ++cacheLoads);
+  const future = Date.now() + 60 * 60_000;
+  for (const phase of Object.keys(runtime.scheduler.due)) runtime.scheduler.due[phase] = future;
+  assert.equal(await readCachedNodes(), 1);
+
+  const rejected = await coordinator.fetch(post('/api/nodes/rename', { id: 'missing-node', name: 'Renamed' },
+    signedCookie(env, 'admin')));
+  assert.equal(rejected.status, 400);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM leases WHERE name='data-write'").get()!.n, 0);
+  assert.equal(await readCachedNodes(), 1);
+  assert.equal(runtime.scheduler.due.inventory, future);
+
+  db.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,status,latency_ms,fail_reason,last_check,
+    history,fail_streak,disabled,pinned,node_group,clash_delay_ms,clash_delay_at,source,created)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    'node-a', 'Original name', JSON.stringify({ type: 'vless', server: 'node.example.invalid', port: 443 }),
+    'vless', 'node.example.invalid', 443, 'synthetic-node-fingerprint', 'US', 'unknown', null, null, null,
+    '[]', 0, 0, 0, '', null, null, 'text', '2026-12-05');
+  const renamed = await coordinator.fetch(post('/api/nodes/rename', { id: 'node-a', name: 'Updated name' },
+    signedCookie(env, 'admin')));
+  assert.equal(renamed.status, 200);
+  assert.equal(await readCachedNodes(), 2);
+  assert.ok(runtime.scheduler.due.inventory <= Date.now());
+});
+
+test('identity migration triggered by a read invalidates views and expedites inventory', async t => {
+  const { db, env, coordinator } = await fixture(t);
+  db.sqlite.prepare("DELETE FROM settings WHERE key='fingerprint_version'").run();
+  const runtime = coordinator as unknown as {
+    cache: { memo<T>(key: string, ttl: number, load: () => Promise<T>): Promise<T> };
+    scheduler: { due: Record<string, number> };
+  };
+  let settingsLoads = 0;
+  const readCachedSettings = () => runtime.cache.memo('settings', 60_000, async () => ++settingsLoads);
+  const future = Date.now() + 60 * 60_000;
+  for (const phase of Object.keys(runtime.scheduler.due)) runtime.scheduler.due[phase] = future;
+  assert.equal(await readCachedSettings(), 1);
+
+  const response = await coordinator.fetch(new Request(origin + '/api/nodes', {
+    headers: { Cookie: signedCookie(env, 'admin') },
+  }));
+  assert.equal(response.status, 200);
+  assert.equal(db.sqlite.prepare("SELECT value FROM settings WHERE key='fingerprint_version'").get()!.value,
+    String(FINGERPRINT_VERSION));
+  assert.equal(await readCachedSettings(), 2);
+  assert.ok(runtime.scheduler.due.inventory <= Date.now());
+});
+
+test('identity migration triggered by the inventory alarm invalidates cached views', async t => {
   const { db, coordinator } = await fixture(t);
+  db.sqlite.prepare("DELETE FROM settings WHERE key='fingerprint_version'").run();
+  const runtime = coordinator as unknown as {
+    cache: { memo<T>(key: string, ttl: number, load: () => Promise<T>): Promise<T> };
+    scheduler: { due: Record<string, number> };
+  };
+  let settingsLoads = 0;
+  const readCachedSettings = () => runtime.cache.memo('settings', 60_000, async () => ++settingsLoads);
+  const future = Date.now() + 60 * 60_000;
+  for (const phase of Object.keys(runtime.scheduler.due)) runtime.scheduler.due[phase] = future;
+  runtime.scheduler.due.inventory = Date.now() - 1;
+  assert.equal(await readCachedSettings(), 1);
+
+  await coordinator.alarm();
+
+  assert.equal(db.sqlite.prepare("SELECT value FROM settings WHERE key='fingerprint_version'").get()!.value,
+    String(FINGERPRINT_VERSION));
+  assert.equal(await readCachedSettings(), 2);
+});
+
+test('manual health queue commits its job, items, and last_check together at the write-budget boundary', async t => {
+  const { db, env, state, coordinator } = await fixture(t);
+  await coordinator.fetch(new Request(origin + '/api/panel/status'));
+  const ids = Array.from({ length: 100 }, (_, index) => `health-node-${index}`);
+  const insertNode = db.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,created)
+    VALUES(?,?,?,?,?,?,?,?)`);
+  for (const nodeId of ids) insertNode.run(
+    nodeId, `Synthetic health node ${nodeId}`, JSON.stringify({ type: 'trojan', server: 'health.example.invalid', port: 443 }),
+    'trojan', 'health.example.invalid', 443, `synthetic-${nodeId}`, '2026-12-05');
+
+  const runtime = coordinator as unknown as {
+    guard: { usage: { rows_written: number } };
+    scheduler: { due: Record<string, number> };
+  };
+  const future = Date.now() + 60 * 60_000;
+  for (const phase of Object.keys(runtime.scheduler.due)) runtime.scheduler.due[phase] = future;
+  await state.storage.setAlarm(future);
+  runtime.guard.usage.rows_written = WRITE_SOFT_LIMIT - 100;
+
+  const response = await coordinator.fetch(post('/api/nodes/test', { ids }, signedCookie(env, 'admin')));
+
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  const body = await response.json() as { job_id: string; total: number };
+  assert.equal(body.total, ids.length);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM health_jobs WHERE id=? AND state='running'").get(body.job_id)!.n, 1);
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM health_items WHERE job_id=?').get(body.job_id)!.n, ids.length);
+  const lastCheck = db.sqlite.prepare("SELECT value FROM settings WHERE key='last_check'").get() as { value: string };
+  assert.equal(typeof JSON.parse(lastCheck.value), 'string');
+  assert.ok(runtime.guard.usage.rows_written > WRITE_SOFT_LIMIT, 'the atomic batch may cross the soft limit as a whole');
+  assert.ok(runtime.scheduler.due.health <= Date.now());
+  assert.ok((await state.storage.getAlarm())! < future, 'successful enqueue expedites the durable alarm');
+});
+
+test('manual health queue rolls back job, items, and last_check when any batch write fails', async t => {
+  const { db, env, coordinator } = await fixture(t);
+  db.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,created)
+    VALUES(?,?,?,?,?,?,?,?)`).run(
+    'health-node', 'Synthetic health node', JSON.stringify({ type: 'trojan', server: 'health.example.invalid', port: 443 }),
+    'trojan', 'health.example.invalid', 443, 'synthetic-health-fingerprint', '2026-12-05');
+  db.sqlite.exec(`CREATE TRIGGER fail_last_check BEFORE INSERT ON settings
+    WHEN NEW.key='last_check' BEGIN SELECT RAISE(ABORT, 'synthetic last_check failure'); END`);
+
+  const response = await coordinator.fetch(post('/api/nodes/test', { ids: ['health-node'] }, signedCookie(env, 'admin')));
+
+  assert.equal(response.status, 503);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM health_jobs WHERE state='running'").get()!.n, 0);
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM health_items').get()!.n, 0);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM settings WHERE key='last_check'").get()!.n, 0);
+});
+
+test('unfinished small JSON bodies are capped without blocking status or subscription downloads', async t => {
+  const { db, env, coordinator } = await fixture(t);
   const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
   let settled = 0;
-  const pending = ['/api/login', '/api/register', '/api/setup'].map(path => {
+  const pending = ['/api/login', '/api/register', '/api/setup', '/api/me/sessions/revoke-all'].map(path => {
     const body = new ReadableStream<Uint8Array>({ start(controller) {
       controllers.push(controller);
       controller.enqueue(new TextEncoder().encode('{'));
     } });
     return coordinator.fetch(new Request(origin + path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.22' },
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.22',
+        ...(path === '/api/me/sessions/revoke-all' ? { Cookie: signedCookie(env, 'reader') } : {}) },
       body, duplex: 'half',
     } as RequestInit)).then(response => { settled++; return response; });
   });
+  let overflowCancelled = false;
+  const overflow = new Request(origin + '/api/my/subscription/request', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: new ReadableStream<Uint8Array>({ cancel() { overflowCancelled = true; } }),
+    duplex: 'half',
+  } as RequestInit);
   try {
+    const runtime = coordinator as unknown as { smallBodyPending: number };
+    await promptResponse((async () => {
+      while (runtime.smallBodyPending !== 4) await new Promise<void>(resolve => setImmediate(resolve));
+    })());
+    const rejected = await promptResponse(coordinator.fetch(overflow));
+    assert.equal(rejected.status, 429);
+    assert.equal(rejected.headers.get('Retry-After'), '1');
+    assert.equal(overflowCancelled, true);
     assert.equal((await promptResponse(coordinator.fetch(new Request(origin + '/api/panel/status')))).status, 200);
     assert.equal((await promptResponse(coordinator.fetch(new Request(origin + '/sub/' + userToken + '?target=links')))).status, 200);
     assert.equal(settled, 0);
@@ -144,20 +293,162 @@ test('unfinished login, registration and setup bodies do not block status or sub
       controller.close();
     }
     const responses = await Promise.all(pending);
-    assert.deepEqual(responses.map(response => response.status), [400, 400, 409]);
+    assert.deepEqual(responses.map(response => response.status), [400, 400, 409, 200]);
+    assert.equal((coordinator as unknown as { smallBodyPending: number }).smallBodyPending, 0);
   }
 });
 
 test('protected slow bodies still receive authentication errors before being read', async t => {
   const { coordinator } = await fixture(t);
+  let incomingCancelled = false;
   const incoming = new Request(origin + '/api/restore', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Subhub-Prepared': 'true' },
-    body: new ReadableStream<Uint8Array>(), duplex: 'half',
+    body: new ReadableStream<Uint8Array>({ cancel() { incomingCancelled = true; } }), duplex: 'half',
   } as RequestInit);
+  assert.equal((await promptResponse(coordinator.fetch(incoming))).status, 401);
+  assert.equal(incomingCancelled, true);
+});
+
+test('authorized slow POST bodies do not block reads and only one buffered request is admitted', async t => {
+  const { env, coordinator } = await fixture(t);
+  const payload = JSON.stringify({ mode: 'text', value: 'trojan://synthetic-only@slow.example.invalid:443#slow' });
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  let released = false;
+  const incoming = new Request(origin + '/api/nodes/preview-import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: signedCookie(env, 'admin') },
+    body: new ReadableStream<Uint8Array>({ start(controller) {
+      source = controller;
+      controller.enqueue(new TextEncoder().encode(payload.slice(0, payload.length >> 1)));
+    } }),
+    duplex: 'half',
+  } as RequestInit);
+  const pending = coordinator.fetch(incoming);
   try {
-    assert.equal((await promptResponse(coordinator.fetch(incoming))).status, 401);
-    assert.equal(incoming.bodyUsed, false);
-  } finally { await incoming.body?.cancel(); }
+    await waitForBufferedBody(coordinator);
+    let rejectedBodyCancelled = false;
+    const rejectedBody = new Request(origin + '/api/nodes/preview-import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin,
+        'Content-Length': '9000', Cookie: signedCookie(env, 'admin') },
+      body: new ReadableStream<Uint8Array>({ cancel() { rejectedBodyCancelled = true; } }),
+      duplex: 'half',
+    } as RequestInit);
+    const busy = await coordinator.fetch(rejectedBody);
+    assert.equal(busy.status, 429);
+    assert.equal(busy.headers.get('Retry-After'), '1');
+    assert.equal(rejectedBodyCancelled, true);
+    assert.equal((await promptResponse(coordinator.fetch(new Request(origin + '/api/panel/status')))).status, 200);
+    assert.equal((await promptResponse(coordinator.fetch(new Request(origin + '/sub/' + userToken + '?target=links')))).status, 200);
+    source.enqueue(new TextEncoder().encode(payload.slice(payload.length >> 1)));
+    source.close();
+    released = true;
+    const preview = await promptResponse(pending);
+    assert.equal(preview.status, 200);
+    assert.equal((await preview.json() as any).count, 1);
+  } finally {
+    if (!released) {
+      source.enqueue(new TextEncoder().encode(payload.slice(payload.length >> 1)));
+      source.close();
+    }
+    await pending.catch(() => {});
+  }
+});
+
+test('aborted buffered POSTs waiting for the serialized queue do not write and release their body slot', async t => {
+  const { env, db, coordinator } = await fixture(t);
+  const payload = JSON.stringify({
+    mode: 'text',
+    value: 'trojan://synthetic-only@cancel.example.invalid:443#cancel',
+    padding: 'x'.repeat(9_000),
+  });
+  const controller = new AbortController();
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  let bodyClosed = false;
+  let continueQuery!: () => void;
+  const queryGate = new Promise<void>(resolve => { continueQuery = resolve; });
+  const queryEntered = deferred();
+  const incoming = new Request(origin + '/api/nodes/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: signedCookie(env, 'admin') },
+    body: new ReadableStream<Uint8Array>({ start(value) {
+      source = value;
+      value.enqueue(new TextEncoder().encode(payload.slice(0, payload.length >> 1)));
+    } }),
+    signal: controller.signal,
+    duplex: 'half',
+  } as RequestInit);
+  const pending = coordinator.fetch(incoming);
+  const runtime = coordinator as unknown as { tail: Promise<unknown>; bufferedBodyPending: number };
+  let blocker: Promise<Response> | undefined;
+  try {
+    await waitForBufferedBody(coordinator);
+    db.beforeQuery = async sql => {
+      if (sql === 'SELECT id,username,role,session_version FROM users WHERE id=?') {
+        queryEntered.resolve();
+        await queryGate;
+      }
+    };
+    blocker = coordinator.fetch(new Request(origin + '/api/nodes', {
+      headers: { Cookie: signedCookie(env, 'admin') },
+    }));
+    await promptResponse(queryEntered.promise);
+
+    const blockerTail = runtime.tail;
+    source.enqueue(new TextEncoder().encode(payload.slice(payload.length >> 1)));
+    source.close();
+    bodyClosed = true;
+    await promptResponse((async () => {
+      while (runtime.tail === blockerTail) await new Promise<void>(resolve => setImmediate(resolve));
+    })());
+    controller.abort();
+    continueQuery();
+
+    assert.equal((await promptResponse(blocker)).status, 200);
+    assert.equal((await promptResponse(pending)).status, 408);
+    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+    assert.equal(runtime.bufferedBodyPending, 0);
+    db.beforeQuery = undefined;
+
+    const next = await coordinator.fetch(post('/api/settings', { unused: 'x'.repeat(9_000) }, signedCookie(env, 'admin')));
+    assert.equal(next.status, 400, 'the next large request should reserve the released slot and reach validation');
+    assert.equal(runtime.bufferedBodyPending, 0);
+  } finally {
+    controller.abort();
+    continueQuery();
+    if (!bodyClosed) {
+      source.close();
+    }
+    db.beforeQuery = undefined;
+    await Promise.all([pending.catch(() => {}), blocker?.catch(() => {})]);
+  }
+});
+
+test('authorized body buffering rechecks the session before running the handler', async t => {
+  const { env, db, coordinator } = await fixture(t);
+  const payload = JSON.stringify({ mode: 'text', value: 'trojan://synthetic-only@revoked.example.invalid:443#revoked' });
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const incoming = new Request(origin + '/api/nodes/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: signedCookie(env, 'admin') },
+    body: new ReadableStream<Uint8Array>({ start(controller) {
+      source = controller;
+      controller.enqueue(new TextEncoder().encode(payload.slice(0, payload.length >> 1)));
+    } }),
+    duplex: 'half',
+  } as RequestInit);
+  const pending = coordinator.fetch(incoming);
+  try {
+    await waitForBufferedBody(coordinator);
+    db.sqlite.prepare('UPDATE users SET session_version=? WHERE id=?').run('rotated-version', 'admin');
+    source.enqueue(new TextEncoder().encode(payload.slice(payload.length >> 1)));
+    source.close();
+    const response = await promptResponse(pending);
+    assert.equal(response.status, 401);
+    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  } finally {
+    await incoming.body?.cancel().catch(() => {});
+    await pending.catch(() => {});
+  }
 });
 
 test('ordinary-user slow bodies cannot block the queue and buffering grants no anonymous access', async t => {
@@ -200,6 +491,41 @@ test('direct application calls recheck public limits without trusting HTTP prepa
   assert.equal(response.status, 413);
   assert.equal(response.headers.get('Content-Security-Policy'), SECURITY_CSP);
   assert.equal(response.headers.get('Cache-Control'), 'no-store, private');
+});
+
+test('direct application calls stop after authorization when the client disconnects', async t => {
+  const { env, db } = await fixture(t);
+  const entered = deferred();
+  let continueQuery!: () => void;
+  const queryGate = new Promise<void>(resolve => { continueQuery = resolve; });
+  db.beforeQuery = async sql => {
+    if (sql === 'SELECT id,username,role,session_version FROM users WHERE id=?') {
+      entered.resolve();
+      await queryGate;
+    }
+  };
+  const controller = new AbortController();
+  const incoming = new Request(origin + '/api/nodes/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: signedCookie(env, 'admin') },
+    body: JSON.stringify({ mode: 'text', value: 'trojan://synthetic-only@cancel.example.invalid:443#cancel' }),
+    signal: controller.signal,
+  });
+  const pending = applicationFetch(incoming, env);
+  try {
+    await promptResponse(entered.promise);
+    controller.abort();
+    continueQuery();
+    const response = await promptResponse(pending);
+    assert.equal(response.status, 408);
+    assert.equal(incoming.bodyUsed, false);
+    assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  } finally {
+    controller.abort();
+    continueQuery();
+    db.beforeQuery = undefined;
+    await pending.catch(() => {});
+  }
 });
 
 test('buffered public authentication preserves setup, login, registration and signed sessions', async t => {

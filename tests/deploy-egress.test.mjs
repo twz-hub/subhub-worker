@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -29,7 +30,12 @@ const apiResponse = (result, extra = {}) => Response.json({ success: true, resul
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'subhub-deploy-egress-'));
   mkdirSync(join(root, 'migrations'));
-  writeFileSync(join(root, 'migrations', '0001_initial.sql'), '-- synthetic');
+  const migration = '-- synthetic';
+  writeFileSync(join(root, 'migrations', '0001_initial.sql'), migration);
+  writeFileSync(join(root, 'migrations', 'checksums.json'), JSON.stringify({
+    schemaVersion: 1,
+    sha256: { '0001_initial.sql': createHash('sha256').update(migration).digest('hex') },
+  }));
   const config = {
     account_id: accountId, vars: { REMOTE_HTTP_ENABLED: 'true' },
     vpc_networks: [{ binding: 'EGRESS', network_id: 'cf1:network', remote: true }],
@@ -131,6 +137,7 @@ test('deployment gate blocks unverified public-fetch before Worker upload', asyn
     const steps = [];
     const code = await deploy(view.root, [], {
       environment: {}, log: { error() {} },
+      inspectSource: () => ({ ok: true, head: 'a'.repeat(40) }),
       run(_command, args) {
         if (args[1] === 'd1') {
           steps.push('schema');
@@ -396,6 +403,7 @@ test('normal deployment awaits local checks, schema and the live egress gate bef
       const steps = [];
       const code = await deploy(view.root, [], {
         environment, log: { error() {} },
+        inspectSource: () => ({ ok: true, head: 'a'.repeat(40) }),
         run(_command, args) {
           if (args[1] === 'd1') {
             steps.push('schema');

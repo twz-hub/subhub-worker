@@ -1,4 +1,4 @@
-import type { Context, Env } from './types';
+import type { Context, Env, Handler } from './types';
 import { apiRoutes, subscriptionResponse } from './api';
 import { authRoutes, authorize } from './auth';
 import { subscriptionAccessRoutes } from './subscription-access';
@@ -20,13 +20,11 @@ for (const route of Object.keys(routes)) {
   methods.set(path, [...(methods.get(path) || []), method]);
 }
 
-async function handle(request: Request, env: Env): Promise<Response> {
+const preparedBodies = new WeakMap<Request, Record<string, any>>();
+
+async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Context; route: Handler } | Response> {
   const url = new URL(request.url);
   const ctx: Context = { request, url, env, data: {} };
-  if (url.pathname.startsWith('/sub/')) {
-    if (request.method !== 'GET') return fail('方法不允许', 405);
-    return subscriptionResponse(ctx);
-  }
   const route = routes[request.method + ' ' + url.pathname];
   if (!route) return fail(methods.has(url.pathname) ? '方法不允许' : '接口不存在', methods.has(url.pathname) ? 405 : 404);
   if (request.method === 'POST') {
@@ -36,36 +34,82 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
   const authError = await authorize(ctx);
   if (authError) return authError;
+  return { ctx, route };
+}
+
+async function readRequestBody(request: Request, pathname: string): Promise<Record<string, any> | Response> {
+  if (isSmallJsonPost(request)) {
+    const body = await readSmallJsonBody(request);
+    return body instanceof Response ? body : body.data;
+  }
+  const limit = pathname === '/api/restore' ? BACKUP_MAX_BODY : MAX_BODY;
+  const label = `${limit / 1024 / 1024} MiB`;
+  if (Number(request.headers.get('Content-Length')) > limit) return fail(`请求超过 ${label} 限制`, 413);
+  try {
+    const text = await readLimited(request.body, limit, INBOUND_BODY_TIMEOUT_MS, request.signal) || '{}';
+    const data = pathname === '/api/restore' ? parseBackup(text) : (assertJsonTextLimits(text, API_JSON_LIMITS), JSON.parse(text));
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return fail('请求内容必须为 JSON 对象');
+    return data;
+  } catch (error) {
+    if (error instanceof AppSignal && ['REQUEST_BODY_TIMEOUT', 'REQUEST_CANCELLED'].includes(error.code)) throw error;
+    if (error instanceof PublicError) return fail(error.message, 400);
+    return fail(`请求 JSON 无效或超过 ${label} 限制`, 400);
+  }
+}
+
+export async function preauthorizeApplicationRequest(request: Request, env: Env): Promise<Response | null> {
+  try {
+    const pathname = new URL(request.url).pathname;
+    if (pathname.startsWith('/sub/')) return secureResponse(fail('方法不允许', 405), request.url);
+    const dispatch = await prepareApiDispatch(request, env);
+    return dispatch instanceof Response ? secureResponse(dispatch, request.url) : null;
+  } catch (error) {
+    return secureResponse(errorResponse(error), request.url);
+  }
+}
+
+export async function prepareApplicationRequestBody(request: Request): Promise<Response | null> {
+  try {
+    const data = await readRequestBody(request, new URL(request.url).pathname);
+    if (data instanceof Response) return secureResponse(data, request.url);
+    preparedBodies.set(request, data);
+    return null;
+  } catch (error) {
+    return secureResponse(errorResponse(error), request.url);
+  }
+}
+
+async function handle(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  if (request.signal.aborted) return cancelledRequestResponse(request);
+  if (url.pathname.startsWith('/sub/')) {
+    if (request.method !== 'GET') return fail('方法不允许', 405);
+    const ctx: Context = { request, url, env, data: {} };
+    return subscriptionResponse(ctx);
+  }
+  const dispatch = await prepareApiDispatch(request, env);
+  if (request.signal.aborted) return cancelledRequestResponse(request);
+  if (dispatch instanceof Response) return dispatch;
+  const { ctx, route } = dispatch;
   if (ctx.session) await ensureIdentity(env);
+  if (request.signal.aborted) return cancelledRequestResponse(request);
   if (ctx.session?.role === 'admin' && ['/api/restore', '/api/backup', '/api/backups/download'].includes(url.pathname)) env.CLOUD?.invalidate();
   if (request.method === 'POST') {
-    if (isSmallJsonPost(request)) {
-      const body = await readSmallJsonBody(request);
-      if (body instanceof Response) return body;
-      ctx.data = body.data;
-    } else {
-      const limit = url.pathname === '/api/restore' ? BACKUP_MAX_BODY : MAX_BODY;
-      const label = `${limit / 1024 / 1024} MiB`;
-      if (Number(request.headers.get('Content-Length')) > limit) return fail(`请求超过 ${label} 限制`, 413);
-      try {
-        const text = await readLimited(request.body, limit, INBOUND_BODY_TIMEOUT_MS, request.signal) || '{}';
-        if (url.pathname === '/api/restore') ctx.data = parseBackup(text);
-        else { assertJsonTextLimits(text, API_JSON_LIMITS); ctx.data = JSON.parse(text); }
-      }
-      catch (error) {
-        if (error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') throw error;
-        if (error instanceof PublicError) return fail(error.message, 400);
-        return fail(`请求 JSON 无效或超过 ${label} 限制`, 400);
-      }
-      if (!ctx.data || typeof ctx.data !== 'object' || Array.isArray(ctx.data)) return fail('请求内容必须为 JSON 对象');
-    }
+    const data = preparedBodies.get(request) ?? await readRequestBody(request, url.pathname);
+    if (data instanceof Response) return data;
+    ctx.data = data;
   }
+  if (request.signal.aborted) return cancelledRequestResponse(request);
   return route(ctx);
 }
 
 export function secureResponse(response: Response, requestUrl?: string | URL): Response {
   const headers = secureHeaders(response.headers, requestUrl);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+export function cancelledRequestResponse(request: Request): Response {
+  return secureResponse(fail('请求已取消，请重试', 408), request.url);
 }
 
 export async function applicationFetch(request: Request, env: Env): Promise<Response> {

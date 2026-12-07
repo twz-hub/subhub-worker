@@ -32,7 +32,7 @@ export function qaEnvironment(source = process.env) {
 }
 
 export function reusableQaSpace(spaces) {
-  const previous = spaces.find(space => space.name === 'SubHub repeatable authentication regression');
+  const previous = spaces.find(space => space.name === 'SubHub auth focus QA');
   if (previous && ['user', 'agentDelegatedToUser'].includes(previous.ownership)) {
     throw new Error('QA_BROWSER_USER_CONTROL');
   }
@@ -136,7 +136,7 @@ export async function runQa(args = process.argv.slice(2)) {
     await writeFile(browserScript, `const { runAuthViewportChecks } = await import(${JSON.stringify(pathToFileURL(join(projectRoot, 'scripts/auth-viewport-check.mjs')).href)});
 const { writeFile } = await import('node:fs/promises');
 const { reusableQaSpace } = await import(${JSON.stringify(pathToFileURL(join(projectRoot, 'scripts/auth-viewport-qa.mjs')).href)});
-const task = await taskSpace(reusableQaSpace(await listTaskSpaces()) ?? 'SubHub repeatable authentication regression');
+const task = await taskSpace(reusableQaSpace(await listTaskSpaces()) ?? 'SubHub auth focus QA');
 const page = task.page('p1');
 await writeFile(${JSON.stringify(join(directory, 'browser-context.json'))}, JSON.stringify({ spaceId: task.spaceId, page: page.label }));
 await runAuthViewportChecks(page, ${JSON.stringify(options)});

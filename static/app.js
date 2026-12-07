@@ -84,6 +84,7 @@ async function api(path, opts) {
 
 let setupRequired = false;
 function showAuthMask(setup = false) {
+  const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
   // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
   window.SubHubRuntimeStatus?.clear();
@@ -105,6 +106,7 @@ function showAuthMask(setup = false) {
   for (const id of ['previewMask', 'backupMask']) $('#' + id).hidden = true;
   state.me = { id: '', authenticated: false, username: '', role: 'user' };
   state.nodes = []; state.tokens = []; state.subs = []; state.users = [];
+  clearSortedNodeCache();
   state.summary = null; state.runtime = null; state.settings = null;
   resetScheduleForm();
   state.countries = [];
@@ -131,9 +133,21 @@ function showAuthMask(setup = false) {
   setNodeFilters({ q: '', status: '', country: '' });
   state.nodeQueryKey = null; state.nodeTotal = null;
   applyRole();
+  setAuthPasswordVisible(false);
   renderAuthMode();
-  $('#authMask').hidden = false;
-  setTimeout(() => $('#authPassword').focus(), 60);
+  const mask = $('#authMask');
+  mask.hidden = false;
+  if (typeof openDialogFocus === 'function') {
+    openDialogFocus(mask, setup ? $('#authSetupToken') : $('#authPassword'), authOrigin, () => {});
+  }
+}
+
+function setAuthPasswordVisible(visible) {
+  $('#authPassword').type = visible ? 'text' : 'password';
+  const button = $('#authTogglePw');
+  button.innerHTML = iconHTML(visible ? 'eye-off' : 'eye');
+  button.title = visible ? '隐藏密码' : '显示密码';
+  button.ariaLabel = button.title;
 }
 
 function renderAuthMode() {
@@ -156,6 +170,7 @@ function switchAuthMode(mode) {
   state.authMode = mode === 'register' ? 'register' : 'login';
   $('#authPassword').value = '';
   $('#authConfirmPassword').value = '';
+  setAuthPasswordVisible(false);
   $('#authErr').hidden = true;
   $('#authNotice').hidden = true;
   renderAuthMode();
@@ -176,7 +191,8 @@ async function tryLogin() {
   if (registering && pwd !== $('#authConfirmPassword').value) {
     err.hidden = false; err.textContent = '两次输入的密码不一致'; return;
   }
-  const epoch = authEpoch;
+  const epoch = ++authEpoch;
+  let restoreRegistrationFocus = false;
   $('#authModeLogin').disabled = true;
   $('#authModeRegister').disabled = true;
   btnBusy(loginButton, true, '正在验证…');
@@ -190,7 +206,10 @@ async function tryLogin() {
     const d = await r.json().catch(() => ({}));
     if (epoch !== authEpoch) return;
     if (r.ok && d.ok) {
+      setAuthPasswordVisible(false);
       if (registering) {
+        restoreRegistrationFocus = typeof document !== 'undefined' &&
+          document.activeElement === $('#authConfirmPassword');
         state.authMode = 'login';
         $('#authPassword').value = '';
         $('#authConfirmPassword').value = '';
@@ -199,9 +218,12 @@ async function tryLogin() {
         err.hidden = true;
         return;
       }
+      authEpoch++;
       err.hidden = true;
       $('#authNotice').hidden = true;
-      $('#authMask').hidden = true;
+      const authMask = $('#authMask');
+      if (typeof closeDialogFocus === 'function') closeDialogFocus(authMask);
+      else authMask.hidden = true;
       $('#authPassword').value = '';
       $('#authConfirmPassword').value = '';
       $('#authSetupToken').value = '';
@@ -226,12 +248,19 @@ async function tryLogin() {
     $('#authModeLogin').disabled = false;
     $('#authModeRegister').disabled = false;
     renderAuthMode();
+    if (restoreRegistrationFocus) $('#authPassword').focus();
   }
 }
 
 $('#authGo').addEventListener('click', tryLogin);
 $('#authModeLogin').addEventListener('click', () => switchAuthMode('login'));
 $('#authModeRegister').addEventListener('click', () => switchAuthMode('register'));
+$('#authSetupToken').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    $('#authUsername').focus();
+  }
+});
 $('#authUsername').addEventListener('keydown', e => { if (e.key === 'Enter') $('#authPassword').focus(); });
 $('#authPassword').addEventListener('keydown', e => {
   if (e.key === 'Enter') {
@@ -239,14 +268,17 @@ $('#authPassword').addEventListener('keydown', e => {
     else tryLogin();
   }
 });
-$('#authConfirmPassword').addEventListener('keydown', e => { if (e.key === 'Enter') tryLogin(); });
+$('#authConfirmPassword').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    tryLogin();
+  }
+});
 
 /* 密码可见切换 */
 $('#authTogglePw').addEventListener('click', () => {
   const input = $('#authPassword');
-  const show = input.type === 'password';
-  input.type = show ? 'text' : 'password';
-  $('#authTogglePw').innerHTML = iconHTML(show ? 'eye-off' : 'eye');
+  setAuthPasswordVisible(input.type === 'password');
   input.focus();
 });
 
@@ -297,23 +329,31 @@ function syncDialogFocus() {
   for (const entry of dialogFocusStack) {
     if (!dialogInertState.has(entry.mask)) dialogInertState.set(entry.mask, entry.mask.inert);
     entry.mask.inert = entry !== top;
-    layer = Math.max(layer, entry.mask.id === 'modalMask' ? 110 : 90);
+    layer = Math.max(layer, entry.mask.id === 'authMask' ? 200 : entry.mask.id === 'modalMask' ? 110 : 90);
     if (entry.mask.style) entry.mask.style.zIndex = String(layer);
     layer += 20;
   }
   top.mask.inert = false;
 }
 function openDialogFocus(mask, initial, origin = document.activeElement, close = () => closeDialogFocus(mask), fallbackOrigin) {
-  if (mask.dialogCleanup) return;
+  if (mask.dialogCleanup) {
+    const entry = dialogFocusStack.find(item => item.mask === mask);
+    if (entry) {
+      entry.initial = initial;
+      entry.focus();
+    }
+    return;
+  }
   const epoch = authEpoch;
   const entry = { mask, initial, origin, epoch, close, zIndex: mask.style?.zIndex, focus: null };
   dialogFocusStack.push(entry);
-  const focusable = () => $$('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])', mask)
-    .filter(el => !el.hidden && !el.inert && el.getClientRects().length);
+  const focusable = () => $$('button, input, select, textarea, a[href], [tabindex]', mask)
+    .filter(el => (el.tabIndex == null || el.tabIndex >= 0) && !el.disabled && !el.hidden && !el.inert &&
+      !el.matches?.(':disabled') && !el.closest?.('[hidden], [inert]') && el.getClientRects().length);
   entry.focus = () => {
     if (dialogFocusStack[dialogFocusStack.length - 1] !== entry) return;
     const items = focusable();
-    (initial && items.includes(initial) ? initial : items[0])?.focus();
+    (entry.initial && items.includes(entry.initial) ? entry.initial : items[0])?.focus();
   };
   syncDialogFocus();
   const top = () => dialogFocusStack[dialogFocusStack.length - 1] === entry && !mask.hidden && !mask.inert;
@@ -961,6 +1001,7 @@ async function loadNodes(showLoading) {
     if (state.nodeQueryKey !== key) {
       state.nodeQueryKey = null;
       state.nodes = []; state.selected.clear();
+      clearSortedNodeCache();
       updateBatchBar();
       $('#btnTestVisible').disabled = true;
       list.innerHTML = '<div class="empty" role="status">正在读取节点…</div>';
@@ -1023,15 +1064,25 @@ function statusBadge(n) {
   return '<span class="status-badge ' + cls + '"><span class="status-dot"></span>' + label + '</span>' + lat + clash;
 }
 
+let sortedNodeCache = { source: null, mode: null, nodes: [] };
+function clearSortedNodeCache() {
+  sortedNodeCache = { source: null, mode: null, nodes: [] };
+}
+
 function sortedNodes() {
+  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode) {
+    return sortedNodeCache.nodes;
+  }
   const latency = n => n.status === 'alive' && n.latency_ms != null ? n.latency_ms : Infinity;
-  return state.nodes.slice().sort((a, b) => {
+  const nodes = state.nodes.slice().sort((a, b) => {
     const pinOrder = Number(!!b.pinned) - Number(!!a.pinned);
     if (pinOrder) return pinOrder;
     if (state.sortMode === 'name') return a.name.localeCompare(b.name, 'zh-Hans-CN');
     if (state.sortMode === 'latency') return (latency(a) - latency(b)) || 0;
     return 0;
   });
+  sortedNodeCache = { source: state.nodes, mode: state.sortMode, nodes };
+  return nodes;
 }
 
 /* ---------------- 节点详情弹窗 ---------------- */
@@ -1154,24 +1205,8 @@ function trendBars(node) {
     }).join('') + '</div>';
 }
 
-function renderNodes() {
-  const list = $('#nodeList');
-  if (!state.nodes.length) {
-    const filtered = !!(state.filters.q || state.filters.status || state.filters.country);
-    list.innerHTML = '<div class="empty">' +
-      '<div class="empty-emoji">' + iconHTML('layers', 'ic-xl') + '</div>' +
-      '<div class="empty-title">' + (filtered ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
-      '<div class="empty-sub">' + (filtered ? '清除筛选可返回完整列表。' : (isAdmin() ? '可以导入节点或载入示例' : '暂无节点')) + '</div>' +
-      '<div class="empty-actions">' + (!filtered && isAdmin() ? '<button class="btn btn-primary" data-goto="import">' + iconHTML('download') + '去导入</button><button class="btn btn-ghost" id="btnSample2">' + iconHTML('star') + '载入示例节点</button>' : '') +
-      '</div></div>';
-    const s = $('#btnSample2');
-    if (s) s.onclick = loadSample;
-    state.selected.clear();
-    updateBatchBar();
-    return;
-  }
-  list.innerHTML = sortedNodes().slice(0, state.renderLimit).map(n =>
-    '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
+function renderNodeRow(n) {
+  return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
     '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
     '<button class="node-name" type="button" aria-label="查看节点详情：' + esc(n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
     (n.pinned ? '<span class="pin-tag" title="已置顶">' + iconHTML('bookmark') + '</span>' : '') +
@@ -1187,17 +1222,83 @@ function renderNodes() {
     (isAdmin() ? '<button class="icon-btn" data-rename="' + n.id + '" title="重命名" aria-label="重命名 ' + esc(n.name) + '">' + iconHTML('edit') + '</button>' +
     '<button class="icon-btn" data-toggle="' + n.id + '" title="' + (n.disabled ? '重新启用' : '禁用（移出订阅）') + '" aria-label="' + (n.disabled ? '重新启用 ' : '禁用 ') + esc(n.name) + '">' + iconHTML(n.disabled ? 'player-play' : 'ban') + '</button>' +
     '<button class="icon-btn danger" data-del="' + n.id + '" title="删除" aria-label="删除 ' + esc(n.name) + '">' + iconHTML('trash') + '</button>' : '') +
-    '</div></div>'
-  ).join('');
-  // 分块渲染：超过 renderLimit 时追加“显示更多”
-  if (state.nodes.length > state.renderLimit) {
-    list.innerHTML += '<div style="text-align:center;padding:12px">' +
-      '<button class="btn btn-ghost btn-sm" id="btnRenderMore">显示更多（已显示 ' +
-      Math.min(state.renderLimit, state.nodes.length) + ' / ' + state.nodes.length + '）</button></div>';
-    const more = $('#btnRenderMore');
-    if (more) more.onclick = () => { state.renderLimit += 300; renderNodes(); };
+    '</div></div>';
+}
+
+function renderNodeRows(nodes) {
+  return nodes.map(renderNodeRow).join('');
+}
+
+function bindRenderMoreButton(button, list, nodes) {
+  if (!button) return;
+  button.onclick = () => {
+    const start = Math.min(state.renderLimit, nodes.length);
+    if (start >= nodes.length) return;
+    const end = Math.min(start + 300, nodes.length);
+    const footer = $('#nodeRenderFooter');
+    const keepFocus = document.activeElement === button;
+    footer.insertAdjacentHTML('beforebegin', renderNodeRows(nodes.slice(start, end)));
+    state.renderLimit = end;
+    if (end < nodes.length) {
+      button.textContent = '显示更多（已显示 ' + end + ' / ' + nodes.length + '）';
+    } else {
+      footer.remove();
+      if (keepFocus) list.querySelector('.node-row:last-of-type .node-name')?.focus();
+    }
+    updateBatchBar();
+  };
+}
+
+function captureNodeListFocus(list) {
+  const active = document.activeElement;
+  if (!active || !list.contains(active)) return null;
+  const row = active.closest('.node-row');
+  if (!row || row.dataset.id == null) return null;
+  const selector = ['.node-name', '[data-check]', '[data-country]', '[data-test]',
+    '[data-rename]', '[data-toggle]', '[data-del]'].find(item => active.matches(item));
+  return selector ? { id: row.dataset.id, selector } : null;
+}
+
+function restoreNodeListFocus(list, focus) {
+  if (!focus) return;
+  const row = Array.from(list.querySelectorAll('.node-row')).find(item => item.dataset.id === focus.id);
+  if (!row) {
+    $('#nodeSearch')?.focus({ preventScroll: true });
+    return;
   }
+  const target = row.querySelector(focus.selector);
+  const fallback = row.querySelector('.node-name');
+  (target && !target.disabled ? target : fallback && !fallback.disabled ? fallback : null)
+    ?.focus({ preventScroll: true });
+}
+
+function renderNodes() {
+  const list = $('#nodeList');
+  const focus = captureNodeListFocus(list);
+  if (!state.nodes.length) {
+    const filtered = !!(state.filters.q || state.filters.status || state.filters.country);
+    list.innerHTML = '<div class="empty">' +
+      '<div class="empty-emoji">' + iconHTML('layers', 'ic-xl') + '</div>' +
+      '<div class="empty-title">' + (filtered ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
+      '<div class="empty-sub">' + (filtered ? '清除筛选可返回完整列表。' : (isAdmin() ? '可以导入节点或载入示例' : '暂无节点')) + '</div>' +
+      '<div class="empty-actions">' + (!filtered && isAdmin() ? '<button class="btn btn-primary" data-goto="import">' + iconHTML('download') + '去导入</button><button class="btn btn-ghost" id="btnSample2">' + iconHTML('star') + '载入示例节点</button>' : '') +
+      '</div></div>';
+    const s = $('#btnSample2');
+    if (s) s.onclick = loadSample;
+    state.selected.clear();
+    updateBatchBar();
+    restoreNodeListFocus(list, focus);
+    return;
+  }
+  const nodes = sortedNodes();
+  const visible = Math.min(state.renderLimit, nodes.length);
+  const footer = visible < nodes.length
+    ? '<div id="nodeRenderFooter" style="text-align:center;padding:12px"><button class="btn btn-ghost btn-sm" id="btnRenderMore">显示更多（已显示 ' +
+      visible + ' / ' + nodes.length + '）</button></div>' : '';
+  list.innerHTML = renderNodeRows(nodes.slice(0, visible)) + footer;
+  bindRenderMoreButton($('#btnRenderMore'), list, nodes);
   updateBatchBar();
+  restoreNodeListFocus(list, focus);
 }
 
 function hasAnyNode() {
@@ -1302,12 +1403,20 @@ $('#nodeList').addEventListener('change', e => {
 $('#cbAll').addEventListener('change', e => {
   if (e.target.checked) state.nodes.forEach(n => state.selected.add(n.id));
   else state.selected.clear();
-  renderNodes();
+  $$('#nodeList [data-check]').forEach(cb => {
+    cb.checked = state.selected.has(cb.dataset.check);
+    cb.closest('.node-row')?.classList.toggle('is-selected', cb.checked);
+  });
+  updateBatchBar();
 });
 
 $('#btnClearSelection').addEventListener('click', () => {
   state.selected.clear();
-  renderNodes();
+  $$('#nodeList [data-check]').forEach(cb => {
+    cb.checked = false;
+    cb.closest('.node-row')?.classList.remove('is-selected');
+  });
+  updateBatchBar();
 });
 
 /* 筛选 */

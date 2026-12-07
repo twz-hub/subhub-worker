@@ -29,6 +29,19 @@ test('inbound timeout is a whole-body deadline and rejects a slow drip', async (
   assert.equal(cancelled, true);
 });
 
+test('client cancellation has its own response and does not await an untrusted cancel hook', async () => {
+  const controller = new AbortController();
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(value) { value.enqueue(new TextEncoder().encode('{"partial":')); },
+    cancel() { cancelled = true; return new Promise<void>(() => {}); },
+  });
+  const pending = readLimited(body, 1024, 60_000, controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { message: 'REQUEST_CANCELLED' });
+  assert.equal(cancelled, true);
+});
+
 test('request body accepts the exact byte limit and cancels a body that exceeds it', async () => {
   const exact = new ReadableStream<Uint8Array>({
     start(controller) {

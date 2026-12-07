@@ -45,7 +45,8 @@ function harness() {
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     requireRemoteHttp: () => state.me.authenticated && state.me.role === 'admin',
     applyRole() {}, applyRemoteHttpPolicy() {}, stopCheckPolling() {}, closeDetail() {}, closeDialogFocus() {}, resetScheduleForm() {},
-    kindName: (kind: string) => kind, esc: (value: unknown) => String(value ?? ''),
+    clearSortedNodeCache() {},
+    kindName: (kind: string) => kind, esc: (value: unknown) => String(value ?? ''), iconHTML: () => '<svg></svg>',
     toast: (message: string) => messages.push(message),
     loadSubs: () => effects.push('subs'), loadCountries: () => effects.push('countries'),
     refreshSummary: () => effects.push('summary'), showNodeResults: () => effects.push('results'),
@@ -65,7 +66,10 @@ function harness() {
     ${section('function showAuthMask(', 'async function tryLogin()')}
     ${section('let importPreviewOpen = false;', '\nfunction kindName(')}
     ${section("$('#importUrlForm').addEventListener", "\n$('#tokenRemark')")}
-    return { previewImport, expire: showAuthMask, login() { state.me = { authenticated: true, role: 'admin' }; $('#authMask').hidden = true; },
+    return { previewImport, expire: showAuthMask, login() {
+      state.me = { authenticated: true, role: 'admin' };
+      closeDialogFocus($('#authMask'));
+    },
       cancel() { cancelImportPreview?.(); } };
   })()`;
   const actions = runInNewContext(source, context) as {
