@@ -60,7 +60,14 @@ test('source snapshot rejects symlinks inside Wrangler input trees', t => {
     mkdirSync(join(outside, 'linked-assets'));
     symlinkSync(join(outside, 'linked-assets'), join(view.root, 'static', 'linked-assets'),
       process.platform === 'win32' ? 'junction' : 'dir');
-    assert.equal(inspectSourceState(view.root).code, 'SOURCE_DEPLOY_INPUT_SYMLINK');
+    const runWithCleanWorktree = (command, args, options) => {
+      if (command === 'git' && args[0] === 'status') {
+        return { status: 0, stdout: '' };
+      }
+      return spawnSync(command, args, options);
+    };
+    assert.equal(inspectSourceState(view.root, runWithCleanWorktree).code,
+      'SOURCE_DEPLOY_INPUT_SYMLINK');
   } catch (error) {
     if (process.platform === 'win32' && error.code === 'EPERM') {
       t.skip('The current Windows account cannot create a directory junction.');
