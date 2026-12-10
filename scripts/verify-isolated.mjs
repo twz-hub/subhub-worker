@@ -13,12 +13,27 @@ const SOURCE_DIRECTORIES = ['src', 'static', 'migrations', 'scripts', 'tests', '
 const ROOT_FILES = ['package.json', 'package-lock.json', 'tsconfig.json', 'README.md'];
 const CONFIG_KEYS = new Set(['$schema', 'name', 'account_id', 'main', 'compatibility_date', 'compatibility_flags',
   'workers_dev', 'routes', 'dev', 'vars', 'assets', 'd1_databases', 'durable_objects', 'exports', 'triggers', 'observability']);
+const FAILURE_LOG_CHAR_LIMIT = 12_000;
+const FAILURE_LOG_LINE_LIMIT = 80;
 const SAFE_ENV_KEYS = new Set(['path', 'pathext', 'systemroot', 'windir', 'comspec', 'systemdrive',
   'os', 'processor_architecture', 'processor_identifier', 'number_of_processors',
   'programfiles', 'programfiles(x86)', 'programdata', 'lang', 'lc_all', 'term', 'no_color', 'force_color']);
 
 function requireCondition(condition, code) {
   if (!condition) throw new Error(code);
+}
+
+function failureLogTail(path) {
+  const contents = readFileSync(path, 'utf8');
+  const truncated = contents.length > FAILURE_LOG_CHAR_LIMIT;
+  const tail = contents.slice(-FAILURE_LOG_CHAR_LIMIT);
+  const lines = tail.split(/\r?\n/).slice(-FAILURE_LOG_LINE_LIMIT);
+  const safeLines = lines.map(line => line
+    .replace(/("(?:[^"]*(?:secret|token|password|api[_-]?key|private[_-]?key)[^"]*)"\s*:\s*")[^"]*(")/gi,
+      '$1[REDACTED]$2')
+    .replace(/\b((?:[A-Z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|API[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_.-]*|AUTHORIZATION|COOKIE|SET-COOKIE)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1[REDACTED]'));
+  return `${truncated ? '[Earlier verification output truncated]\n' : ''}${safeLines.join('\n').trim()}`;
 }
 
 function inputFile(path) {
@@ -185,6 +200,12 @@ export function runVerification(projectRoot = process.cwd(), options = {}) {
   };
   writeFileSync(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
   log.log(JSON.stringify(evidence));
+  if (!evidence.passed) {
+    let details;
+    try { details = failureLogTail(logPath); }
+    catch { details = 'Unable to read the isolated verification log.'; }
+    log.log(`Isolated verification failed; bounded log tail follows:\n${details || '(log was empty)'}`);
+  }
   return evidence;
 }
 

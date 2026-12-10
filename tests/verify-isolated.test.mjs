@@ -169,11 +169,19 @@ test('nested source symlinks are skipped instead of following them into unrelate
 
 test('runner executes the unchanged gate in the copy and preserves its failure status and evidence', t => {
   const view = fixture(t);
-  writeFileSync(join(view.root, 'scripts', 'predeploy-check.mjs'), 'console.log("SYNTHETIC_EXPECTED_FAILURE"); process.exitCode = 7;');
-  const result = runVerification(view.root, { environment: process.env, log: { log() {} } });
+  writeFileSync(join(view.root, 'scripts', 'predeploy-check.mjs'),
+    'console.log("X".repeat(20000)); console.log("SESSION_SECRET=synthetic-secret-marker"); console.log("SYNTHETIC_EXPECTED_FAILURE"); process.exitCode = 7;');
+  const output = [];
+  const result = runVerification(view.root, { environment: process.env, log: { log(message) { output.push(message); } } });
   assert.equal(result.exitCode, 7);
   assert.equal(result.passed, false);
   assert.match(readFileSync(result.logPath, 'utf8'), /SYNTHETIC_EXPECTED_FAILURE/);
+  const failureDetails = output.find(message => message.startsWith('Isolated verification failed;'));
+  assert.match(failureDetails, /SYNTHETIC_EXPECTED_FAILURE/);
+  assert.match(failureDetails, /SESSION_SECRET=\[REDACTED\]/);
+  assert.doesNotMatch(failureDetails, /synthetic-secret-marker/);
+  assert.match(failureDetails, /\[Earlier verification output truncated\]/);
+  assert.ok(failureDetails.length <= 12_100);
   const evidence = JSON.parse(readFileSync(result.evidencePath, 'utf8'));
   assert.equal(evidence.exitCode, 7);
   assert.equal(evidence.passed, false);
