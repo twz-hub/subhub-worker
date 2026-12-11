@@ -66,14 +66,14 @@ async function loginResponse(ctx: Context, user: any) {
   return json({ ok: true, username: user.username, role: user.role }, 200, { 'Set-Cookie': cookie(ctx, payload + '.' + await signature(payload, secret(ctx))) });
 }
 const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
-const readPaths = new Set(['/api/my/subscription']);
+const readPaths = new Set(['/api/my/subscription', '/api/my/overview', '/api/my/nodes', '/api/my/subscription/check']);
 export async function authorize(ctx: Context): Promise<Response | null> {
   if (publicPaths.has(ctx.url.pathname)) return null;
   ctx.session = await getSession(ctx) || undefined;
   if (!ctx.session) return fail('请先登录', 401, { auth: true, setup_required: !await hasUsers(ctx) });
   if (ctx.session.role === 'admin') return null;
   if (ctx.request.method === 'GET' && readPaths.has(ctx.url.pathname)) return null;
-  if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/logout', '/api/me/password', '/api/me/sessions/revoke-all'].includes(ctx.url.pathname)) return null;
+  if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/my/subscription/rotate', '/api/logout', '/api/me/password', '/api/me/sessions/revoke-all'].includes(ctx.url.pathname)) return null;
   return fail('需要管理员权限', 403, { need_admin: true });
 }
 

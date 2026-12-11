@@ -369,6 +369,8 @@ test('ordinary users can only access their subscription portal and account actio
   const cookie = await registeredSession(db, 'portal-user');
   for (const [method, path] of [
     ['GET', '/api/my/subscription'], ['POST', '/api/my/subscription/request'],
+    ['GET', '/api/my/overview'], ['GET', '/api/my/nodes'], ['GET', '/api/my/subscription/check'],
+    ['POST', '/api/my/subscription/rotate'],
     ['POST', '/api/logout'], ['POST', '/api/me/password'], ['POST', '/api/me/sessions/revoke-all'],
   ]) {
     const ctx = context(db, method, path, {}, { cookie });
@@ -386,6 +388,8 @@ test('ordinary users can only access their subscription portal and account actio
     ['GET', '/api/settings'], ['POST', '/api/settings'], ['POST', '/api/import'],
     ['GET', '/api/subscription-requests'], ['POST', '/api/subscription-requests/review'],
     ['POST', '/api/my/subscription'], ['GET', '/api/my/subscription/request'],
+    ['POST', '/api/my/overview'], ['POST', '/api/my/nodes'], ['POST', '/api/my/subscription/check'],
+    ['GET', '/api/my/subscription/rotate'], ['DELETE', '/api/my/subscription/rotate'],
     ['DELETE', '/api/my/subscription'], ['GET', '/api/logout'],
   ]) {
     const response = await authorize(context(db, method, path, {}, { cookie }));
@@ -402,6 +406,8 @@ test('anonymous users retain public authentication routes but cannot access the 
   ]) assert.equal(await authorize(context(db, method, path)), null, path);
   for (const [method, path] of [
     ['GET', '/api/my/subscription'], ['POST', '/api/my/subscription/request'], ['GET', '/api/nodes'],
+    ['GET', '/api/my/overview'], ['GET', '/api/my/nodes'], ['GET', '/api/my/subscription/check'],
+    ['POST', '/api/my/subscription/rotate'],
   ]) assert.equal((await authorize(context(db, method, path)))?.status, 401, path);
   const response = await authRoutes['GET /api/me'](context(db, 'GET', '/api/me'));
   assert.equal(response.status, 401);

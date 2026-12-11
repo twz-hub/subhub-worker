@@ -20,6 +20,8 @@
     "verify": "npm run check && npm test && npm run check:scripts",
     "verify:isolated": "node scripts/verify-isolated.mjs",
     "test:auth-viewport": "node scripts/auth-viewport-qa.mjs",
+    "test:user-workspace": "node scripts/user-workspace-qa.mjs",
+    "dev:user-preview": "node scripts/user-workspace-qa.mjs --preview",
     "test:recovery": "node --import tsx --test tests/backup-archive.test.mjs tests/backup-recovery-drill.test.ts",
     "release:record": "node scripts/release-record.mjs",
     "backup:archive": "node scripts/backup-archive.mjs",

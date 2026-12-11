@@ -69,5 +69,5 @@
   revoke.addEventListener('click', revokeAll);
   $('selfSecurityClose').addEventListener('click', clear);
   mask.addEventListener('click', event => { if (event.target === mask) clear(); });
-  window.SubHubSelfSecurity = Object.freeze({ bind(value) { options = value; }, clear });
+  window.SubHubSelfSecurity = Object.freeze({ bind(value) { options = value; }, clear, open });
 })();

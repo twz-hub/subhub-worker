@@ -5,7 +5,7 @@ export const SMALL_JSON_BODY_LIMIT = 8 * 1024;
 export const SMALL_JSON_BODY_TIMEOUT_MS = 5_000;
 const smallJsonPaths = new Set([
   '/api/login', '/api/register', '/api/setup',
-  '/api/my/subscription/request', '/api/users/create', '/api/users/password', '/api/logout',
+  '/api/my/subscription/request', '/api/my/subscription/rotate', '/api/users/create', '/api/users/password', '/api/logout',
   '/api/me/password', '/api/me/sessions/revoke-all',
   '/api/security/revoke-sessions',
 ]);

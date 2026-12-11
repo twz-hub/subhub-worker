@@ -21,7 +21,7 @@ async function rejected(value: Promise<Request | Response>, status: number) {
 }
 
 test('small public and user bodies are buffered with their headers and JSON intact', async () => {
-  for (const path of ['/api/login', '/api/register?source=panel', '/api/setup', '/api/my/subscription/request', '/api/users/password', '/api/logout',
+  for (const path of ['/api/login', '/api/register?source=panel', '/api/setup', '/api/my/subscription/request', '/api/my/subscription/rotate', '/api/users/password', '/api/logout',
     '/api/me/password', '/api/me/sessions/revoke-all', '/api/users/create', '/api/security/revoke-sessions']) {
     const text = JSON.stringify({ username: 'synthetic-user', password: 'synthetic-password', note: '\u4e2d' });
     const incoming = request(path, text, {

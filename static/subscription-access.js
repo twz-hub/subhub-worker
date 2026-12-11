@@ -17,6 +17,10 @@ window.SubHubSubscriptionAccess = (() => {
   let listRequest = 0;
   let applying = false;
   let reviewing = false;
+  let rotating = false;
+  let subscriptionOwner = null;
+  let activeDownload = null;
+  const formats = new Set(['clash', 'singbox', 'base64']);
 
   function subscriptionUrl(token, format, origin, download = false) {
     const query = new URLSearchParams();
@@ -27,13 +31,20 @@ window.SubHubSubscriptionAccess = (() => {
 
   function current(session) {
     const now = deps.getSession();
-    return now.authenticated && now.epoch === session.epoch && now.admin === session.admin;
+    return !!session && now.authenticated && now.epoch === session.epoch && now.admin === session.admin;
+  }
+
+  function getUrl(format = target, download = false) {
+    if (!formats.has(format) || !current(subscriptionOwner) || subscriptionOwner.admin || rotating ||
+      !subscription || subscription.status !== 'approved' || !subscription.token) return '';
+    return subscriptionUrl(subscription.token, format, location.origin, download);
   }
 
   function clearLink() {
     deps.$('#mySubscriptionUrl').value = '';
     deps.$('#btnDownloadMySubscription').removeAttribute('href');
     deps.$('#btnCopyMySubscription').disabled = true;
+    deps.$('#btnRotateMySubscription').disabled = true;
     deps.$('#mySubscriptionApproved').hidden = true;
   }
 
@@ -41,9 +52,13 @@ window.SubHubSubscriptionAccess = (() => {
     mineRequest++;
     listRequest++;
     subscription = null;
+    subscriptionOwner = null;
     requests = [];
     applying = false;
     reviewing = false;
+    rotating = false;
+    if (activeDownload) activeDownload.controller.abort();
+    activeDownload = null;
     target = 'clash';
     if (!deps) return;
     clearLink();
@@ -56,16 +71,19 @@ window.SubHubSubscriptionAccess = (() => {
     deps.$('#mySubscriptionStatus').textContent = '加载中';
     deps.$('#mySubscriptionMessage').textContent = '正在读取订阅状态...';
     deps.$('#subscriptionRequestCount').textContent = '';
+    deps.$('#btnDownloadMySubscription').removeAttribute('aria-busy');
     for (const id of ['btnRequestSubscription', 'btnRefreshMySubscription', 'btnRefreshSubscriptionRequests']) deps.$('#' + id).disabled = false;
   }
 
   function renderLink() {
     clearLink();
-    if (!subscription || subscription.status !== 'approved' || !subscription.token) return;
+    const url = getUrl();
+    if (!url) return;
     deps.$('#mySubscriptionApproved').hidden = false;
-    deps.$('#mySubscriptionUrl').value = subscriptionUrl(subscription.token, target, location.origin);
-    deps.$('#btnDownloadMySubscription').href = subscriptionUrl(subscription.token, target, location.origin, true);
+    deps.$('#mySubscriptionUrl').value = url;
+    deps.$('#btnDownloadMySubscription').href = getUrl(target, true);
     deps.$('#btnCopyMySubscription').disabled = false;
+    deps.$('#btnRotateMySubscription').disabled = false;
     deps.$('#mySubscriptionFormatNote').textContent = target === 'base64'
       ? 'Base64 仅包含节点链接，不保留分组；需要分组请选择 Clash / Mihomo 或 sing-box。'
       : '订阅按来源或导入批次分组，自定义分组优先。';
@@ -94,24 +112,28 @@ window.SubHubSubscriptionAccess = (() => {
 
   async function loadMine() {
     const session = deps.getSession();
-    if (!session.authenticated || session.admin || applying) return;
+    if (!session.authenticated || session.admin || applying || rotating) return null;
     const request = ++mineRequest;
     deps.$('#btnRefreshMySubscription').disabled = true;
     try {
       const result = await deps.api('/api/my/subscription');
       if (!current(session) || request !== mineRequest) return;
       subscription = result.subscription;
+      subscriptionOwner = session;
       if (!subscription) throw new Error('订阅状态暂不可用');
       renderMine();
+      return subscription;
     } catch (error) {
       if (!current(session) || request !== mineRequest) return;
       subscription = null;
+      subscriptionOwner = null;
       clearLink();
       deps.$('#mySubscriptionBody').hidden = true;
       deps.$('#mySubscriptionStatus').textContent = '加载失败';
       deps.$('#mySubscriptionMessage').textContent = '暂时无法读取订阅状态。';
       deps.$('#mySubscriptionError').textContent = error.message;
       deps.$('#mySubscriptionError').hidden = false;
+      return null;
     } finally {
       if (current(session) && request === mineRequest) deps.$('#btnRefreshMySubscription').disabled = false;
     }
@@ -122,7 +144,8 @@ window.SubHubSubscriptionAccess = (() => {
     const session = deps.getSession();
     if (!session.authenticated || session.admin || applying || !subscription ||
       !['none', 'rejected', 'disabled'].includes(subscription.status)) return;
-    const note = deps.$('#mySubscriptionNote').value.trim();
+    const inputNote = deps.$('#mySubscriptionNote').value;
+    const note = inputNote.trim();
     if (note.length > 500) { deps.toast('申请说明不能超过 500 字', 'warn'); return; }
     applying = true;
     const request = ++mineRequest;
@@ -132,9 +155,10 @@ window.SubHubSubscriptionAccess = (() => {
       const result = await deps.post('/api/my/subscription/request', { note });
       if (!current(session) || request !== mineRequest) return;
       subscription = result.subscription;
+      subscriptionOwner = session;
       if (!subscription) throw new Error('申请状态暂不可用，请刷新确认');
       renderMine();
-      deps.$('#mySubscriptionNote').value = '';
+      if (deps.$('#mySubscriptionNote').value === inputNote) deps.$('#mySubscriptionNote').value = '';
       deps.toast('订阅申请已提交');
     } catch (error) {
       if (!current(session) || request !== mineRequest) return;
@@ -144,6 +168,91 @@ window.SubHubSubscriptionAccess = (() => {
         applying = false;
         deps.$('#btnRequestSubscription').disabled = false;
         deps.$('#btnRefreshMySubscription').disabled = false;
+      }
+    }
+  }
+
+  async function rotate() {
+    const session = deps.getSession();
+    if (!getUrl() || applying || rotating) return;
+    const expectedToken = subscription.token;
+    const beforeConfirmation = mineRequest;
+    const confirmed = await deps.confirmModal('重置订阅链接',
+      '原订阅链接将立即失效。重置后需要在所有客户端更新订阅地址，确定继续？', '重置链接');
+    if (!confirmed || !current(session) || beforeConfirmation !== mineRequest || rotating || applying ||
+      subscription?.token !== expectedToken || !getUrl()) return;
+    rotating = true;
+    const request = ++mineRequest;
+    if (activeDownload) activeDownload.controller.abort();
+    clearLink();
+    deps.$('#btnRefreshMySubscription').disabled = true;
+    try {
+      const result = await deps.post('/api/my/subscription/rotate', { expected_token: expectedToken });
+      if (!current(session) || request !== mineRequest) return;
+      if (typeof result.token !== 'string' || !/^uk-[a-f0-9]{48}$/.test(result.token)) {
+        throw new Error('新链接未能确认，请刷新订阅状态');
+      }
+      subscription = { ...subscription, token: result.token, updated: result.updated };
+      subscriptionOwner = session;
+      rotating = false;
+      renderMine();
+      deps.toast('订阅链接已重置，请更新客户端中的订阅地址');
+    } catch (error) {
+      if (!current(session) || request !== mineRequest) return;
+      subscription = null;
+      subscriptionOwner = null;
+      clearLink();
+      deps.$('#mySubscriptionBody').hidden = true;
+      deps.$('#mySubscriptionStatus').textContent = '请刷新确认';
+      deps.$('#mySubscriptionMessage').textContent = '链接重置结果尚未确认。';
+      deps.$('#mySubscriptionError').textContent = error.message + '；请刷新后使用服务器确认的链接。';
+      deps.$('#mySubscriptionError').hidden = false;
+    } finally {
+      if (current(session) && request === mineRequest) {
+        rotating = false;
+        deps.$('#btnRefreshMySubscription').disabled = false;
+      }
+    }
+  }
+
+  async function copy(format = target, button) {
+    const url = getUrl(format);
+    if (!url) return false;
+    return deps.copyText(url, button || deps.$('#btnCopyMySubscription'));
+  }
+
+  async function download(format = target) {
+    const url = getUrl(format, true);
+    if (!url || activeDownload || !deps.downloadFile) return false;
+    const session = deps.getSession(), token = subscription.token;
+    const owner = { controller: new AbortController(), current: () => current(session) &&
+      !rotating && subscription?.token === token && subscription?.status === 'approved' };
+    activeDownload = owner;
+    deps.$('#btnDownloadMySubscription').setAttribute?.('aria-busy', 'true');
+    try {
+      const saved = await deps.downloadFile(url, format, owner);
+      if (!owner.current()) return false;
+      if (saved) deps.toast('已开始下载订阅配置');
+      return saved === true;
+    } catch (error) {
+      if (owner.current()) {
+        if (error.status === 403) {
+          subscription = null;
+          subscriptionOwner = null;
+          clearLink();
+          deps.$('#mySubscriptionBody').hidden = true;
+          deps.$('#mySubscriptionStatus').textContent = '请刷新确认';
+          deps.$('#mySubscriptionMessage').textContent = '订阅权限或链接已变化。';
+          deps.$('#mySubscriptionError').textContent = '请刷新订阅状态，确认当前权限与有效链接。';
+          deps.$('#mySubscriptionError').hidden = false;
+        }
+        deps.toast(error.message || '配置下载失败，请重试', 'err');
+      }
+      return false;
+    } finally {
+      if (activeDownload === owner) {
+        activeDownload = null;
+        deps.$('#btnDownloadMySubscription').removeAttribute('aria-busy');
       }
     }
   }
@@ -224,20 +333,21 @@ window.SubHubSubscriptionAccess = (() => {
     deps = helpers;
     deps.$('#mySubscriptionForm').addEventListener('submit', apply);
     deps.$('#btnRefreshMySubscription').addEventListener('click', loadMine);
+    deps.$('#btnRotateMySubscription').addEventListener('click', rotate);
+    deps.$('#btnDownloadMySubscription').addEventListener('click', event => {
+      event.preventDefault();
+      return download();
+    });
     deps.$('#btnRefreshSubscriptionRequests').addEventListener('click', loadRequests);
     deps.$('#subscriptionRequestList').addEventListener('click', review);
     deps.$('#mySubscriptionTarget').addEventListener('change', event => {
-      target = ['clash', 'singbox', 'base64'].includes(event.target.value) ? event.target.value : 'clash';
+      target = formats.has(event.target.value) ? event.target.value : 'clash';
       deps.$('#mySubscriptionTarget').value = target;
       renderLink();
     });
-    deps.$('#btnCopyMySubscription').addEventListener('click', async () => {
-      const session = deps.getSession();
-      if (!session.authenticated || session.admin || !subscription || subscription.status !== 'approved' || !subscription.token) return;
-      await deps.copyText(subscriptionUrl(subscription.token, target, location.origin), deps.$('#btnCopyMySubscription'));
-    });
+    deps.$('#btnCopyMySubscription').addEventListener('click', () => copy());
     clear();
   }
 
-  return { bind, clear, loadMine, loadRequests, subscriptionUrl };
+  return { bind, clear, loadMine, loadRequests, subscriptionUrl, getUrl, copy, download };
 })();

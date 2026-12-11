@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/health-analytics.css">
 <link rel="stylesheet" href="/subscription-tools.css">
 <link rel="stylesheet" href="/account-security.css">
+<link rel="stylesheet" href="/user-workspace.css">
 </head>
 <body>
 
@@ -229,7 +230,11 @@
       <button class="nav-item role-admin-only" data-page="import" aria-label="导入" title="导入"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg><span class="nav-label">导入</span></button>
       <button class="nav-item role-admin-only" data-page="sub" aria-label="订阅" title="订阅"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label">订阅</span></button>
       <button class="nav-item role-admin-only" data-page="settings" aria-label="设置" title="设置"><svg class="ic" aria-hidden="true"><use href="#t-adjustments-horizontal"/></svg><span class="nav-label">设置</span></button>
+      <button class="nav-item role-user-only" data-page="my-home" aria-label="个人总览" title="个人总览" hidden><svg class="ic" aria-hidden="true"><use href="#t-layout-dashboard"/></svg><span class="nav-label">个人总览</span></button>
       <button class="nav-item role-user-only" data-page="my-subscription" aria-label="我的订阅" title="我的订阅" hidden><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label">我的订阅</span></button>
+      <button class="nav-item role-user-only" data-page="my-nodes" aria-label="线路状态" title="线路状态" hidden><svg class="ic" aria-hidden="true"><use href="#t-world"/></svg><span class="nav-label">线路状态</span></button>
+      <button class="nav-item role-user-only" data-page="my-tools" aria-label="连接工具" title="连接工具" hidden><svg class="ic" aria-hidden="true"><use href="#t-adjustments-horizontal"/></svg><span class="nav-label">连接工具</span></button>
+      <button class="nav-item role-user-only" data-page="my-account" aria-label="账户中心" title="账户中心" hidden><svg class="ic" aria-hidden="true"><use href="#t-user"/></svg><span class="nav-label">账户中心</span></button>
     </nav>
     <div class="top-status" id="topStatus" title="定时测活状态" role="status" aria-live="polite">
       <span class="dot dot-idle" id="topStatusDot"></span>
@@ -247,7 +252,12 @@
 
 <main class="container">
 
-  <section class="page" id="page-my-subscription" hidden>
+  <section class="page user-page" id="page-my-home" hidden></section>
+  <section class="page user-page" id="page-my-nodes" hidden></section>
+  <section class="page user-page" id="page-my-tools" hidden></section>
+  <section class="page user-page" id="page-my-account" hidden></section>
+
+  <section class="page user-page" id="page-my-subscription" hidden>
     <div class="hero">
       <div><h1>我的订阅</h1><p class="hero-sub" id="mySubscriptionMessage" role="status">正在读取订阅状态...</p></div>
       <div class="hero-actions"><span class="chip" id="mySubscriptionStatus">加载中</span><button class="icon-btn" id="btnRefreshMySubscription" title="刷新订阅状态" aria-label="刷新订阅状态"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button></div>
@@ -270,6 +280,10 @@
         <input class="input" id="mySubscriptionUrl" type="text" readonly autocomplete="off" spellcheck="false">
         <p class="hint" id="mySubscriptionFormatNote"></p>
         <div class="form-row"><button class="btn btn-primary" id="btnCopyMySubscription"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制链接</button><a class="btn btn-ghost" id="btnDownloadMySubscription"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg>下载订阅</a></div>
+        <div class="personal-subscription-security">
+          <p class="hint">订阅链接包含个人访问密钥，请妥善保管。链接泄露后可重置，原地址将立即失效。</p>
+          <button class="btn btn-danger-ghost btn-sm" id="btnRotateMySubscription" type="button"><svg class="ic" aria-hidden="true"><use href="#t-key"/></svg>重置订阅链接</button>
+        </div>
       </div>
     </div>
   </section>
@@ -909,6 +923,7 @@
 <script src="/self-security.js"></script>
 <script src="/node-saved-views.js"></script>
 <script src="/subscription-tools.js"></script>
+<script src="/user-workspace.js"></script>
 <script src="/app.js"></script>
 <script src="/node-batch.js"></script>
 </body>
