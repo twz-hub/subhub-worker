@@ -31,7 +31,7 @@ function harness() {
     $: element, $$: () => [], authEpoch: 0, setTimeout: () => 1, clearTimeout() {},
     document: { activeElement: element('#previous'), addEventListener() {}, removeEventListener() {} },
     post: async (path: string, payload: any) => { posts.push({ path, payload }); return { ok: true }; },
-    toast() {}, loadUsers() {}, loadSettings() {}, state: { users: [] },
+    toast() {}, loadUsers() {}, loadSettings() {}, btnBusy() {}, isAdmin: () => true, state: { users: [] },
   }) as { promptModal: (title: string, body: string, placeholder: string, value: string, options?: any) => Promise<string | null>; cancel: () => void };
   return { ...actions, element, posts,
     reset: () => handlers.get('#userList:click')!({ target: { closest: (selector: string) => selector === '[data-resetpwd]' ? { dataset: { resetpwd: 'synthetic-user' } } : null } }),

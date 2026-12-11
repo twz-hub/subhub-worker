@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from '../src/exporter.ts';
-import { fingerprint, parsePayload, parseURI } from '../src/parser.ts';
+import { fingerprint, normalizeNode, parsePayload, parseURI } from '../src/parser.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 const base = { server: 'synthetic.example.invalid', port: 443 };
@@ -24,6 +24,29 @@ test('VMess URI rejects an explicit invalid port instead of selecting a differen
   for (const port of [443, '443', undefined]) {
     const link = 'vmess://' + Buffer.from(JSON.stringify({ add: base.server, id: uuid, port })).toString('base64');
     assert.equal(parseURI(link)?.detail.port, 443);
+  }
+});
+
+test('structured imports reject boolean and composite ports instead of coercing their endpoint', () => {
+  for (const port of [true, false, [], [443], [[443]], {}]) {
+    const detail = { ...connection('trojan'), port };
+    assert.throws(() => normalizeNode(detail), /端口无效/, JSON.stringify(port));
+    for (const payload of [JSON.stringify({ proxies: [{ ...detail, name: 'synthetic' }] }),
+      `proxies:\n  - {name: synthetic, type: trojan, server: synthetic.example.invalid, password: synthetic, port: ${JSON.stringify(port)}}`]) {
+      const result = parsePayload(payload);
+      assert.equal(result.nodes.length, 0, JSON.stringify(port));
+      assert.equal(result.errors.length, 1, JSON.stringify(port));
+    }
+  }
+});
+
+test('structured imports continue to accept numeric and numeric-string ports at valid boundaries', () => {
+  for (const port of [1, '1', 443, '443', 65535, '65535']) {
+    const detail = { ...connection('trojan'), port };
+    assert.equal(normalizeNode(detail).detail.port, Number(port));
+    const result = parsePayload(JSON.stringify({ proxies: [{ ...detail, name: 'synthetic' }] }));
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.nodes[0].detail.port, Number(port));
   }
 });
 

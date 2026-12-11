@@ -125,7 +125,7 @@ function showAuthMask(setup = false) {
     $('#' + id).value = '';
   }
   // Expired requests must not own shared controls in the next session.
-  for (const id of ['btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm', 'btnRefreshSubs']) btnBusy($('#' + id), false);
+  for (const id of ['btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm', 'btnRefreshSubs', 'btnCreateToken', 'btnCreateUser']) btnBusy($('#' + id), false);
   $('#previewCancel').disabled = false;
   $('#previewGroup').disabled = false;
   $('#clashApiSecret').placeholder = 'secret（没有可留空）';
@@ -1330,6 +1330,8 @@ function updateBatchBar() {
 
 /* 节点列表事件（事件委托） */
 $('#nodeList').addEventListener('click', async e => {
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   // 点击地区徽章 → 快速筛选该国
   const chip = e.target.closest('.country-chip[data-country]');
   if (chip) {
@@ -1346,47 +1348,56 @@ $('#nodeList').addEventListener('click', async e => {
   }
   const testBtn = e.target.closest('[data-test]');
   if (testBtn) {
+    if (!current() || testBtn.disabled) return;
     try {
       await post('/api/nodes/test', { ids: [testBtn.dataset.test] });
+      if (!current()) return;
       startCheckPolling();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { if (current()) toast(err.message, 'err'); }
     return;
   }
   const renameBtn = e.target.closest('[data-rename]');
   if (renameBtn) {
+    if (!current() || renameBtn.disabled) return;
     const node = state.nodes.find(n => n.id === renameBtn.dataset.rename);
     if (!node) return;
     const name = await promptModal('重命名节点', '修改「' + node.name + '」的显示名称，保存后会重新识别所属国家：', '节点名称', node.name);
-    if (!name || name === node.name) return;
+    if (!name || name === node.name || !current()) return;
     try {
       await post('/api/nodes/rename', { id: node.id, name: name });
+      if (!current()) return;
       toast('已重命名并重新识别国家');
       loadNodes(); loadCountries(); refreshSummary(); refreshPreview();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { if (current()) toast(err.message, 'err'); }
     return;
   }
   const toggleBtn = e.target.closest('[data-toggle]');
   if (toggleBtn) {
+    if (!current() || toggleBtn.disabled) return;
     const node = state.nodes.find(n => n.id === toggleBtn.dataset.toggle);
     if (!node) return;
     try {
       await post('/api/nodes/toggle-disable', { id: node.id, disabled: !node.disabled });
+      if (!current()) return;
       toast(node.disabled ? '已重新启用，节点回到订阅中' : '已禁用，节点不再进入订阅');
       loadNodes(); refreshSummary(); refreshPreview();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { if (current()) toast(err.message, 'err'); }
     return;
   }
   const delBtn = e.target.closest('[data-del]');
   if (delBtn) {
-    const node = state.nodes.find(n => n.id === delBtn.dataset.del);
+    if (!current() || delBtn.disabled) return;
+    const id = delBtn.dataset.del;
+    const node = state.nodes.find(n => n.id === id);
     const yes = await confirmModal('删除节点', '确定删除「' + (node ? node.name : '') + '」吗？该操作不可恢复。', '删除');
-    if (!yes) return;
+    if (!yes || !current()) return;
     try {
-      await post('/api/nodes/delete', { ids: [delBtn.dataset.del] });
-      state.selected.delete(delBtn.dataset.del);
+      await post('/api/nodes/delete', { ids: [id] });
+      if (!current()) return;
+      state.selected.delete(id);
       toast('节点已删除');
       loadNodes(true); loadCountries(); refreshSummary();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { if (current()) toast(err.message, 'err'); }
   }
 });
 
@@ -1450,55 +1461,73 @@ $('#btnRefreshNodes').addEventListener('click', () => { loadNodes(true); loadCou
 
 /* 批量操作 */
 $('#btnTestSelected').addEventListener('click', async () => {
-  if (!state.selected.size) return;
+  if (!isAdmin() || !state.selected.size) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   try {
     await post('/api/nodes/test', { ids: Array.from(state.selected) });
+    if (!current()) return;
     startCheckPolling();
-  } catch (err) { toast(err.message, 'err'); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
 $('#btnPinSelected').addEventListener('click', async () => {
-  if (!state.selected.size) return;
+  if (!isAdmin() || !state.selected.size) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   const nodes = state.nodes.filter(n => state.selected.has(n.id));
   if (!nodes.length) return;
   const pin = nodes.some(n => !n.pinned);
   try {
     const result = await post('/api/nodes/pin', { ids: nodes.map(n => n.id), pinned: pin });
+    if (!current()) return;
     toast((pin ? '已置顶 ' : '已取消置顶 ') + result.updated + ' 个节点');
     loadNodes(); refreshPreview();
-  } catch (err) { toast(err.message, 'err'); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
 $('#btnDelSelected').addEventListener('click', async () => {
-  if (!state.selected.size) return;
-  const yes = await confirmModal('删除所选节点', '确定删除已选的 ' + state.selected.size + ' 个节点吗？该操作不可恢复。', '删除');
-  if (!yes) return;
+  if (!isAdmin() || !state.selected.size) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
+  const ids = Array.from(state.selected);
+  const yes = await confirmModal('删除所选节点', '确定删除已选的 ' + ids.length + ' 个节点吗？该操作不可恢复。', '删除');
+  if (!yes || !current()) return;
   try {
-    const d = await post('/api/nodes/delete', { ids: Array.from(state.selected) });
+    const d = await post('/api/nodes/delete', { ids });
+    if (!current()) return;
     toast('已删除 ' + d.deleted + ' 个节点');
-    state.selected.clear();
+    for (const id of ids) state.selected.delete(id);
     loadNodes(true); loadCountries(); refreshSummary();
-  } catch (err) { toast(err.message, 'err'); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
 $('#btnClearAll').addEventListener('click', async () => {
+  if (!isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   if (!hasAnyNode()) { toast('当前没有节点', 'warn'); return; }
   const yes = await confirmModal('清空全部节点', '将删除节点库中的全部节点（订阅源与密钥保留）。确定继续吗？', '全部删除');
-  if (!yes) return;
+  if (!yes || !current()) return;
   try {
     const d = await post('/api/nodes/clear', {});
+    if (!current()) return;
     toast('已清空 ' + d.deleted + ' 个节点');
     state.selected.clear();
     loadNodes(true); loadCountries(); refreshSummary();
-  } catch (err) { toast(err.message, 'err'); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
 $('#btnTestVisible').addEventListener('click', async () => {
+  if (!isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   if (!state.nodes.length) { toast('当前列表没有节点', 'warn'); return; }
   try {
     await post('/api/nodes/test', { ids: state.nodes.map(n => n.id) });
+    if (!current()) return;
     startCheckPolling();
-  } catch (err) { toast(err.message, 'err'); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
 /* 排序 */
@@ -1582,10 +1611,14 @@ function debounce(fn, ms) {
 /* ---------------- 测活 ---------------- */
 
 async function runTestAll() {
+  if (!isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   try {
     await post('/api/nodes/test', {});
+    if (!current()) return;
     startCheckPolling();
-  } catch (err) { toast(err.message, 'err'); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
 }
 
 $('#btnQuickTest').addEventListener('click', runTestAll);
@@ -1596,41 +1629,53 @@ let checkPollBusy = false;
 let checkPolling = false;
 function stopCheckPolling() {
   checkPolling = false;
+  checkPollBusy = false;
   clearTimeout(checkPollTimer);
   checkPollTimer = null;
 }
 function ensureCheckPolling() {
-  if (checkPolling || !$('#authMask').hidden) return;
+  if (checkPolling || !$('#authMask').hidden || !isAdmin()) return;
   checkPolling = true;
+  checkPollBusy = false;
   checkPollTimer = setTimeout(pollChecks, 50);
 }
 async function pollChecks() {
-  if (!checkPolling || checkPollBusy) return;
+  if (!checkPolling || checkPollBusy || !isAdmin()) return;
   checkPollTimer = null;
   if (document.hidden) return;
-  checkPollBusy = true;
+  const owner = { epoch: authEpoch };
+  const current = () => checkPollBusy === owner && owner.epoch === authEpoch && isAdmin();
+  checkPollBusy = owner;
   try {
     // Durable Object alarms execute the job in the cloud. The browser only
     // reads its progress and can be closed without interrupting the job.
     const d = await api('/api/runtime');
-    if (!checkPolling) return;
+    if (!current() || !checkPolling || checkPollBusy !== owner) return;
     renderRuntime(d.runtime);
     if (!d.runtime.checking) {
-      stopCheckPolling();
+      checkPolling = false;
+      clearTimeout(checkPollTimer);
+      checkPollTimer = null;
       await refreshSummary();
+      if (!current()) return;
       if (state.page === 'nodes') await loadNodes(false);
+      if (!current()) return;
       const s = d.runtime.last_summary;
       if (s) toast('测活完成：' + s.alive + ' 存活 / ' + s.dead + ' 失效 / ' + s.skipped + ' 跳过', 'ok', 5000);
       refreshPreview(); loadCountries();
     } else {
       if (Date.now() - summaryFetchedAt >= 30000) await refreshSummary();
+      if (!current() || !checkPolling || checkPollBusy !== owner) return;
       if (state.page === 'nodes' && Date.now() - nodesFetchedAt >= 30000) await loadNodes(false);
     }
   } catch (error) {
-    if ($('#authMask').hidden) $('#hcProgressText').textContent = '暂时无法读取进度，云端任务继续执行';
+    if (current() && checkPolling && checkPollBusy === owner && $('#authMask').hidden) $('#hcProgressText').textContent = '暂时无法读取进度，云端任务继续执行';
   } finally {
-    checkPollBusy = false;
-    if (checkPolling && !document.hidden) checkPollTimer = setTimeout(pollChecks, 5000);
+    if (checkPollBusy === owner) {
+      const schedule = current() && checkPolling && !document.hidden;
+      checkPollBusy = false;
+      if (schedule) checkPollTimer = setTimeout(pollChecks, 5000);
+    }
   }
 }
 function startCheckPolling() {
@@ -2229,15 +2274,20 @@ $('#backupClose').addEventListener('click', () => { closeDialogFocus($('#backupM
 $('#backupMask').addEventListener('click', e => { if (e.target === $('#backupMask')) closeDialogFocus($('#backupMask')); });
 $('#backupList').addEventListener('click', async e => {
   const del = e.target.closest('[data-delbackup]');
-  if (!del) return;
+  if (!del || del.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   const name = del.dataset.delbackup;
   const yes = await confirmModal('删除备份', '确定删除备份文件「' + name + '」吗？', '删除');
-  if (!yes) return;
+  if (!yes || !current()) return;
+  btnBusy(del, true, '删除中...');
   try {
     await post('/api/backups/delete', { name: name });
+    if (!current()) return;
     toast('备份已删除');
     openBackupManager();
-  } catch (err) { toast(err.message, 'err'); }
+  } catch (err) { if (current()) toast(err.message, 'err'); }
+  finally { if (current()) btnBusy(del, false); }
 });
 
 $('#setAutoSync').addEventListener('change', async e => {
@@ -2294,17 +2344,23 @@ function renderTokens() {
 
 $('#btnCreateToken').addEventListener('click', async () => {
   const btn = $('#btnCreateToken');
+  if (btn.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
+  const remark = $('#tokenRemark').value;
   btnBusy(btn, true, '生成中…');
   try {
-    await post('/api/tokens/create', { remark: $('#tokenRemark').value.trim() });
-    $('#tokenRemark').value = '';
+    await post('/api/tokens/create', { remark: remark.trim() });
+    if (!current()) return;
+    if ($('#tokenRemark').value === remark) $('#tokenRemark').value = '';
     toast('新密钥已生成，订阅链接立即可用', 'ok');
     loadTokens(); refreshSummary();
-  } catch (e) { toast(e.message, 'err'); }
-  finally { btnBusy(btn, false); }
+  } catch (e) { if (current()) toast(e.message, 'err'); }
+  finally { if (current()) btnBusy(btn, false); }
 });
 
 $('#tokenList').addEventListener('click', async e => {
+  if (!isAdmin()) return;
   const cp = e.target.closest('[data-copyurl]');
   if (cp) {
     const t = state.tokens.find(x => x.id === cp.dataset.copyurl);
@@ -2319,17 +2375,21 @@ $('#tokenList').addEventListener('click', async e => {
     return;
   }
   const del = e.target.closest('[data-deltoken]');
-  if (del) {
-    const t = state.tokens.find(x => x.id === del.dataset.deltoken);
+  if (del && !del.disabled) {
+    const epoch = authEpoch;
+    const current = () => epoch === authEpoch && isAdmin();
+    const id = del.dataset.deltoken;
+    const t = state.tokens.find(x => x.id === id);
     const yes = await confirmModal('删除密钥', '删除后使用该密钥的订阅链接将立即失效（客户端更新会失败）。确定删除「' + (t ? t.remark : '') + '」吗？', '删除');
-    if (!yes) return;
+    if (!yes || !current()) return;
     btnBusy(del, true, '删除中...');
     try {
-      await post('/api/tokens/delete', { id: del.dataset.deltoken });
+      await post('/api/tokens/delete', { id });
+      if (!current()) return;
       toast('密钥已删除');
       loadTokens(); refreshSummary();
-    } catch (err) { toast(err.message, 'err'); }
-    finally { btnBusy(del, false); }
+    } catch (err) { if (current()) toast(err.message, 'err'); }
+    finally { if (current()) btnBusy(del, false); }
   }
 });
 
@@ -2736,41 +2796,62 @@ async function loadUsers() {
 }
 
 $('#btnCreateUser').addEventListener('click', async () => {
-  const username = $('#newUsername').value.trim();
+  const btn = $('#btnCreateUser');
+  if (btn.disabled || !isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
+  const inputUsername = $('#newUsername').value;
+  const username = inputUsername.trim();
   const password = $('#newUserPwd').value;
   const role = $('#newUserRole').value;
   if (!username || !password) { toast('请填写用户名与密码', 'warn'); return; }
+  btnBusy(btn, true, '创建中…');
   try {
     await post('/api/users/create', { username: username, password: password, role: role });
+    if (!current()) return;
     toast('用户 ' + username + ' 已创建（' + (role === 'admin' ? '管理员' : '普通用户') + '）');
-    $('#newUsername').value = ''; $('#newUserPwd').value = '';
+    if ($('#newUsername').value === inputUsername && $('#newUserPwd').value === password && $('#newUserRole').value === role) {
+      $('#newUsername').value = ''; $('#newUserPwd').value = '';
+    }
     loadUsers(); loadSettings();
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) { if (current()) toast(e.message, 'err'); }
+  finally { if (current()) btnBusy(btn, false); }
 });
 
 $('#userList').addEventListener('click', async e => {
+  if (!isAdmin()) return;
+  const epoch = authEpoch;
+  const current = () => epoch === authEpoch && isAdmin();
   const reset = e.target.closest('[data-resetpwd]');
-  if (reset) {
+  if (reset && !reset.disabled) {
+    const id = reset.dataset.resetpwd;
     const pw = await promptModal('重置密码', '为该用户设置新密码（至少 12 位）：', '新密码', '', { type: 'password' });
-    if (!pw) return;
+    if (!pw || !current()) return;
+    btnBusy(reset, true, '重置中...');
     try {
-      await post('/api/users/password', { id: reset.dataset.resetpwd, password: pw });
+      await post('/api/users/password', { id, password: pw });
+      if (!current()) return;
       toast('密码已重置');
       loadUsers();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { if (current()) toast(err.message, 'err'); }
+    finally { if (current()) btnBusy(reset, false); }
     return;
   }
   const del = e.target.closest('[data-deluser]');
-  if (del) {
-    const u = state.users.find(x => x.id === del.dataset.deluser);
+  if (del && !del.disabled) {
+    const id = del.dataset.deluser;
+    const u = state.users.find(x => x.id === id);
     const yes = await confirmModal('删除用户',
-      '确定删除用户「' + (u ? u.username : del.dataset.deluser) + '」吗？', '删除');
-    if (!yes) return;
+      '确定删除用户「' + (u ? u.username : id) + '」吗？', '删除');
+    if (!yes || !current()) return;
+    btnBusy(del, true, '删除中...');
     try {
-      await post('/api/users/delete', { id: del.dataset.deluser });
+      await post('/api/users/delete', { id });
+      if (!current()) return;
       toast('用户已删除');
       loadUsers(); loadSettings();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { if (current()) toast(err.message, 'err'); }
+    finally { if (current()) btnBusy(del, false); }
   }
 });
 

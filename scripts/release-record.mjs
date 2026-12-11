@@ -87,6 +87,8 @@ function currentSourceMatches(root, commit) {
   if (ignored.length > 0) return false;
   const status = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...SOURCE_PATHS]);
   if (status.length > 0) return false;
+  const tracked = git(root, ['ls-files', '-v', '-z', '--cached', '--', ...SOURCE_PATHS]);
+  if (tracked.split('\0').some(entry => /^[a-zS] /.test(entry))) return false;
   const diff = git(root, ['diff', '--quiet', '--no-ext-diff', '--no-textconv', commit, 'HEAD', '--', ...SOURCE_PATHS], { allowNonzero: true });
   requireCondition(diff.status === 0 || diff.status === 1, 'SOURCE_GIT_COMMAND_FAILED');
   return diff.status === 0;

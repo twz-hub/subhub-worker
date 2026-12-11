@@ -153,6 +153,60 @@ test('history merges latest live SQL values, removes duplicates and keeps only t
   db.connection.close();
 });
 
+for (const times of [
+  { label: 'Shanghai legacy and UTC', older: '2026-11-20T00:00:00Z', newer: '2026-11-20 12:00:00' },
+  { label: 'different ISO offsets', older: '2026-11-20T10:00:00+08:00', newer: '2026-11-20T03:00:00Z' },
+  { label: 'zone-less ISO and UTC', older: '2026-11-20T09:00:00', newer: '2026-11-20T02:00:00Z' },
+  { label: 'lowercase ISO and Shanghai', older: '2026-11-20t01:00:00z', newer: '2026-11-20 12:00:00' },
+]) {
+  test(`identity merge preserves the latest health, Clash and history across ${times.label} timestamps`, async t => {
+    const { db, env } = fixture();
+    t.after(() => db.connection.close());
+    const oldHistory = Array.from({ length: 39 }, (_, index) => ({
+      t: `2026-11-19T00:00:${String(index).padStart(2, '0')}Z`, ok: 0, ms: null,
+    }));
+    node(db, 'earlier', { last_check: times.older, status: 'dead', latency_ms: null, fail_reason: 'timeout', fail_streak: 9,
+      clash_delay_ms: 21, clash_delay_at: times.newer,
+      history: JSON.stringify([...oldHistory, { t: times.older, ok: 0, ms: null }]) });
+    node(db, 'later', { detail: JSON.stringify({ ...endpoint, network: 'tcp' }), last_check: times.newer,
+      status: 'alive', latency_ms: 13, fail_reason: null, fail_streak: 0,
+      clash_delay_ms: 99, clash_delay_at: times.older, history: JSON.stringify([{ t: times.newer, ok: 1, ms: 13 }]) });
+    await ensureIdentity(env);
+    const [merged] = db.rows('nodes');
+    assert.equal(merged.status, 'alive');
+    assert.equal(merged.latency_ms, 13);
+    assert.equal(merged.fail_reason, null);
+    assert.equal(merged.fail_streak, 0);
+    assert.equal(merged.last_check, times.newer);
+    assert.equal(merged.clash_delay_ms, 21);
+    assert.equal(merged.clash_delay_at, times.newer);
+    const history = JSON.parse(merged.history);
+    assert.equal(history.length, 40);
+    assert.equal(history[0].t, oldHistory[1].t);
+    assert.equal(history.at(-2).t, times.older);
+    assert.equal(history.at(-1).t, times.newer);
+  });
+}
+
+test('equivalent end-of-day ISO observations use the same ID tie-break as UTC midnight', async t => {
+  const { db, env } = fixture();
+  t.after(() => db.connection.close());
+  const midnight = '2026-11-20T24:00:00Z', nextDay = '2026-11-21T00:00:00Z';
+  node(db, 'a-end-day', { last_check: midnight, status: 'alive', latency_ms: 13, fail_reason: null,
+    fail_streak: 0, clash_delay_at: midnight, clash_delay_ms: 21,
+    history: JSON.stringify([{ t: midnight, ok: 1, ms: 13 }]) });
+  node(db, 'z-next-day', { detail: JSON.stringify({ ...endpoint, network: 'tcp' }), last_check: nextDay,
+    status: 'dead', clash_delay_at: nextDay, clash_delay_ms: 99,
+    history: JSON.stringify([{ t: nextDay, ok: 0, ms: null }]) });
+  await ensureIdentity(env);
+  const [merged] = db.rows('nodes');
+  assert.equal(merged.status, 'alive');
+  assert.equal(merged.last_check, midnight);
+  assert.equal(merged.clash_delay_ms, 21);
+  assert.equal(merged.clash_delay_at, midnight);
+  assert.deepEqual(JSON.parse(merged.history).map((entry: Row) => entry.t), [midnight, nextDay]);
+});
+
 test('a failed batch rolls back nodes, references, job state, logs and the version marker', async () => {
   const { db, env } = fixture();
   node(db, 'a'); node(db, 'b'); job(db);

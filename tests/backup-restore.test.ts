@@ -237,6 +237,81 @@ test('restore recomputes fingerprint v2, remaps duplicate IDs, and writes the cu
   assert.equal(db.rows("SELECT value FROM settings WHERE key='fingerprint_version'")[0].value, String(FINGERPRINT_VERSION));
 });
 
+for (const times of [
+  { label: 'Shanghai legacy and UTC', older: '2026-11-20T00:00:00Z', newer: '2026-11-20 12:00:00' },
+  { label: 'different ISO offsets', older: '2026-11-20T10:00:00+08:00', newer: '2026-11-20T03:00:00Z' },
+  { label: 'zone-less ISO and UTC', older: '2026-11-20T09:00:00', newer: '2026-11-20T02:00:00Z' },
+  { label: 'lowercase ISO and Shanghai', older: '2026-11-20t01:00:00z', newer: '2026-11-20 12:00:00' },
+]) {
+  test(`equivalent backup nodes select observations and retain history chronologically across ${times.label} timestamps`, async t => {
+    const { db, env } = fixture(t);
+    const oldHistory = Array.from({ length: 40 }, (_, index) => ({
+      t: `2026-11-19T00:00:${String(index).padStart(2, '0')}Z`, ok: 0, ms: null, reason: 'timeout',
+    }));
+    const earlier = { ...node(0), id: 'earlier', status: 'dead' as const, fail_streak: 9,
+      last_check: times.older, clash_delay_ms: 21, clash_delay_at: times.newer,
+      history: [...oldHistory.slice(0, 39), { t: times.older, ok: 0, ms: null, reason: 'timeout' }] };
+    const later = { ...node(0, 'text', { network: 'tcp' }), id: 'later', status: 'alive' as const,
+      latency_ms: 13, fail_reason: null, fail_streak: 0, last_check: times.newer,
+      clash_delay_ms: 99, clash_delay_at: times.older,
+      history: [{ t: times.newer, ok: 1, ms: 13, reason: '' }] };
+    await restoreBackup(env, payload([earlier, later]));
+    const [restored] = db.rows('SELECT status,latency_ms,fail_reason,fail_streak,last_check,clash_delay_ms,clash_delay_at,history FROM nodes');
+    assert.equal(restored.status, 'alive');
+    assert.equal(restored.latency_ms, 13);
+    assert.equal(restored.fail_reason, null);
+    assert.equal(restored.fail_streak, 0);
+    assert.equal(restored.last_check, times.newer);
+    assert.equal(restored.clash_delay_ms, 21);
+    assert.equal(restored.clash_delay_at, times.newer);
+    const history = JSON.parse(restored.history);
+    assert.equal(history.length, 40);
+    assert.equal(history.at(-2).t, times.older);
+    assert.equal(history.at(-1).t, times.newer);
+    assert.equal(history[0].t, oldHistory[1].t);
+  });
+}
+
+test('equivalent end-of-day ISO timestamps break observation ties by node ID after normalization', async t => {
+  const { db, env } = fixture(t);
+  const midnight = '2026-11-20T24:00:00Z', nextDay = '2026-11-21T00:00:00Z';
+  const expected = { ...node(0), id: 'a-end-day', last_check: midnight, status: 'alive' as const,
+    latency_ms: 13, fail_reason: null, fail_streak: 0, clash_delay_at: midnight, clash_delay_ms: 21,
+    history: [{ t: midnight, ok: 1, ms: 13, reason: '' }] };
+  const equivalent = { ...node(0, 'text', { network: 'tcp' }), id: 'z-next-day', last_check: nextDay,
+    status: 'dead' as const, clash_delay_at: nextDay, clash_delay_ms: 99,
+    history: [{ t: nextDay, ok: 0, ms: null, reason: 'timeout' }] };
+  await restoreBackup(env, payload([equivalent, expected]));
+  const [restored] = db.rows('SELECT status,last_check,clash_delay_ms,clash_delay_at,history FROM nodes');
+  assert.equal(restored.status, 'alive');
+  assert.equal(restored.last_check, midnight);
+  assert.equal(restored.clash_delay_ms, 21);
+  assert.equal(restored.clash_delay_at, midnight);
+  assert.deepEqual(JSON.parse(restored.history).map((entry: Row) => entry.t), [midnight, nextDay]);
+});
+
+test('maximum duplicate backup group normalizes each observation once and keeps the latest 40 results', async t => {
+  const { db, env } = fixture(t);
+  const entries = 5000 * 40, start = Date.parse('2026-11-18T00:00:00Z');
+  const entry = (index: number) => ({ t: new Date(start + index * 1000).toISOString(), ok: 1, ms: index, reason: '' });
+  const expected = Array.from({ length: 40 }, (_, index) => entry(entries - 40 + index));
+  const original = node(0), nodes = Array.from({ length: 5000 }, (_, nodeIndex) => ({
+    ...original, id: `equivalent-${String(nodeIndex).padStart(4, '0')}`,
+    history: Array.from({ length: 40 }, (_, offset) => entry((nodeIndex * 40 + offset) * 7919 % entries)),
+  }));
+  let parsedTimes = 0;
+  const parse = Date.parse;
+  let result: Awaited<ReturnType<typeof restoreBackup>>;
+  Date.parse = (value: string) => { parsedTimes++; return parse(value); };
+  try { result = await restoreBackup(env, payload(nodes)); }
+  finally { Date.parse = parse; }
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.skipped_bad, 4999);
+  assert.deepEqual(JSON.parse(db.rows('SELECT history FROM nodes')[0].history), expected);
+  assert.ok(parsedTimes <= entries + nodes.length * 4,
+    `normalization must run at most once per history entry or node observation, received ${parsedTimes}`);
+});
+
 for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
   test(`equivalent legacy nodes preserve manual ownership and merged state with ${sameId ? 'shared' : 'distinct'} IDs and manual ${manualFirst ? 'first' : 'last'}`, async t => {
     const { db, env } = fixture(t);

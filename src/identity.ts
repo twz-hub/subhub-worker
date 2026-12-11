@@ -103,8 +103,15 @@ export async function migrateIdentity(env: Env): Promise<IdentityMigration> {
 
   for (const batch of jsonBatches(plans)) {
     const memberWhere = `member.id IN (SELECT value FROM json_each((SELECT ids FROM planned WHERE keeper=nodes.id)))`;
+    // Zone-less legacy times use Shanghai independently of the execution host.
+    const observationOrder = (column: string) => {
+      const normalized = `replace(replace(replace(${column},' ','T'),'t','T'),'z','Z')`;
+      return `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',CASE
+        WHEN ${column} GLOB '*[Zz]' OR ${column} GLOB '*[+-][0-9][0-9]:[0-9][0-9]'
+        THEN ${normalized} ELSE ${normalized} || '+08:00' END,'+0 seconds'),${column},'')`;
+    };
     const latest = (column: string, order: string) => `(SELECT member.${column} FROM nodes AS member WHERE ${memberWhere}
-      ORDER BY COALESCE(member.${order},'') DESC,member.id LIMIT 1)`;
+      ORDER BY ${observationOrder('member.' + order)} DESC,member.id LIMIT 1)`;
     statements.push(env.DB.prepare(`WITH planned AS (
       SELECT json_extract(value,'$.keeper') AS keeper,json_extract(value,'$.ids') AS ids FROM json_each(?)
     ) UPDATE nodes SET
@@ -113,8 +120,8 @@ export async function migrateIdentity(env: Env): Promise<IdentityMigration> {
       history=(SELECT json_group_array(json(record)) FROM (
         SELECT record FROM (
           SELECT DISTINCT entry.value AS record FROM nodes AS member,json_each(member.history) AS entry
-          WHERE ${memberWhere} ORDER BY json_extract(record,'$.t') DESC,record DESC LIMIT 40
-        ) ORDER BY json_extract(record,'$.t'),record
+          WHERE ${memberWhere} ORDER BY ${observationOrder("json_extract(record,'$.t')")} DESC,record DESC LIMIT 40
+        ) ORDER BY ${observationOrder("json_extract(record,'$.t')")},record
       )),
       status=${latest('status', 'last_check')},latency_ms=${latest('latency_ms', 'last_check')},
       fail_reason=${latest('fail_reason', 'last_check')},last_check=${latest('last_check', 'last_check')},

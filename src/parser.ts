@@ -49,7 +49,7 @@ function normalize(detail: Record<string, any>, name = ''): ParsedNode {
   assertValidTlsFlags(detail);
   const type = str(detail.type).toLowerCase();
   const server = str(detail.server).replace(/^\[|\]$/g, '').trim();
-  const port = Number(detail.port);
+  const port = typeof detail.port === 'number' || typeof detail.port === 'string' ? Number(detail.port) : NaN;
   if (!types.has(type) || !server || server.length > 253 || /[\s/@?#]/.test(server) || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new PublicError('节点类型、主机或端口无效');
   }

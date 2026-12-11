@@ -33,6 +33,7 @@ function fixture(t) {
     'package.json': '{"name":"synthetic"}\n',
     'package-lock.json': '{"name":"synthetic","lockfileVersion":3}\n',
     'tsconfig.json': '{"compilerOptions":{}}\n',
+    'README.md': 'Synthetic documentation\n',
     '.gitignore': '.dev.vars*\n.env*\n',
   };
   for (const [name, contents] of Object.entries(files)) {
@@ -115,6 +116,29 @@ test('ignored deployment files and subtrees invalidate current source but preser
   }
   assert.equal(verifyReleaseRecord(view.root, record).workingTreeMatchesSource, true);
 });
+
+for (const flag of ['assume-unchanged', 'skip-worktree']) {
+  test(`release source matching rejects regular-file changes hidden by ${flag}`, t => {
+    const view = fixture(t);
+    const record = createReleaseRecord(view.root, metadata);
+    view.git('update-index', `--${flag}`, 'README.md');
+    assert.equal(verifyReleaseRecord(view.root, record).workingTreeMatchesSource, true);
+    view.git('update-index', `--${flag}`, 'static/index.html');
+    assert.equal(verifyReleaseRecord(view.root, record).workingTreeMatchesSource, false);
+    writeFileSync(join(view.root, 'static', 'index.html'), '<title>Uncommitted asset</title>\n');
+    assert.equal(view.git('status', '--porcelain=v1'), '');
+    assert.throws(() => createReleaseRecord(view.root, metadata), /SOURCE_WORKTREE_DIRTY/);
+    const historical = createReleaseRecord(view.root, metadata, { commit: view.sourceCommit });
+    assert.equal(historical.workingTreeMatchesSource, false);
+    assert.deepEqual(historical.files, record.files);
+    const checked = verifyReleaseRecord(view.root, record);
+    assert.equal(checked.valid, true);
+    assert.equal(checked.workingTreeMatchesSource, false);
+    view.git('update-index', `--no-${flag}`, 'static/index.html');
+    writeFileSync(join(view.root, 'static', 'index.html'), view.files['static/index.html']);
+    assert.equal(verifyReleaseRecord(view.root, record).workingTreeMatchesSource, true);
+  });
+}
 
 test('working tree directory links cannot masquerade as the committed deployment source', t => {
   const view = fixture(t);

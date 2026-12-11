@@ -34,7 +34,7 @@ function fixture(local = false) {
   const requests: Array<{ path: string; resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
   const copied: string[] = [];
   const actions = runInNewContext('(() => { ' + source + '\nreturn { refreshPreview, renderTokens }; })()', {
-    state, $: element, authEpoch: 0, esc: escapeHtml,
+    state, $: element, authEpoch: 0, esc: escapeHtml, isAdmin: () => true,
     location: { origin, hostname: local ? 'localhost' : 'panel.example.invalid', port: local ? '8797' : '' },
     iconHTML: (icon: string) => '<svg data-icon="' + icon + '"></svg>',
     api: (path: string) => new Promise((resolve, reject) => requests.push({ path, resolve, reject })),

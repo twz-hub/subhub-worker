@@ -321,6 +321,26 @@ test('deployment aborts if the source snapshot changes during remote checks', as
   } finally { view.close(); }
 });
 
+test('deployment and migrations explain hidden deployment index flags before invoking commands', async () => {
+  const view = fixture();
+  try {
+    for (const operation of [deploy, migrateRemote]) {
+      const messages = [];
+      let commands = 0;
+      const code = await operation(view.root, [], {
+        environment: {}, log: { error(message) { messages.push(message); } },
+        inspectSource: () => ({ ok: false, code: 'SOURCE_DEPLOY_INPUT_INDEX_FLAGS' }),
+        run() { commands++; return { status: 0 }; },
+      });
+      assert.equal(code, 1);
+      assert.equal(commands, 0);
+      assert.match(messages.join('\n'), /assume-unchanged.*skip-worktree/);
+      assert.match(messages.join('\n'), /git update-index --no-assume-unchanged -- <path>/);
+      assert.match(messages.join('\n'), /git update-index --no-skip-worktree -- <path>/);
+    }
+  } finally { view.close(); }
+});
+
 test('passing release checks read migration state before uploading against the same fixed config', async () => {
   const view = fixture();
   try {

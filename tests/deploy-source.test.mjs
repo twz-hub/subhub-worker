@@ -17,6 +17,7 @@ function fixture(t) {
   };
   git('init', '--quiet');
   writeFileSync(join(root, '.gitignore'), '.dev.vars.*\n');
+  writeFileSync(join(root, 'README.md'), 'Synthetic documentation\n');
   mkdirSync(join(root, 'src'));
   writeFileSync(join(root, 'src', 'index.ts'), 'export {};\n');
   git('add', '--all');
@@ -97,6 +98,22 @@ test('source snapshot rejects modified, staged, deleted, and untracked files', t
   rmSync(path);
   assert.equal(inspectSourceState(view.root).code, 'SOURCE_WORKTREE_DIRTY');
 });
+
+for (const flag of ['assume-unchanged', 'skip-worktree']) {
+  test(`source snapshot rejects edits hidden by ${flag} index flags`, t => {
+    const view = fixture(t);
+    view.git('update-index', `--${flag}`, 'README.md');
+    assert.equal(inspectSourceState(view.root).ok, true);
+    view.git('update-index', `--${flag}`, 'src/index.ts');
+    assert.equal(inspectSourceState(view.root).code, 'SOURCE_DEPLOY_INPUT_INDEX_FLAGS');
+    writeFileSync(join(view.root, 'src', 'index.ts'), 'export const uncommitted = true;\n');
+    assert.equal(view.git('status', '--porcelain=v1'), '');
+    assert.equal(inspectSourceState(view.root).code, 'SOURCE_DEPLOY_INPUT_INDEX_FLAGS');
+    view.git('update-index', `--no-${flag}`, 'src/index.ts');
+    writeFileSync(join(view.root, 'src', 'index.ts'), 'export {};\n');
+    assert.equal(inspectSourceState(view.root).ok, true);
+  });
+}
 
 test('source snapshot comparison requires the same valid commit', () => {
   const source = { ok: true, head: 'a'.repeat(40) };

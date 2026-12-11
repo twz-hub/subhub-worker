@@ -204,6 +204,8 @@ npm run deploy:check
 
 部署源码冻结会额外扫描 `src/` 与 `static/` 中被仓库、全局或 `.git/info/exclude` 忽略的文件，并拒绝这两个打包树中的符号链接。Worker `main` 仅允许指向仓库内 `src/`，Assets 固定使用仓库内 `static/`，D1 迁移目录固定为仓库内 `migrations/`；绝对路径、路径回退和符号链接均会阻断预检。根目录下 `.dev.vars.production`、`node_modules/`、`.wrangler/` 等本地辅助物仍按原规则处理。
 
+发布和迁移输入上的 Git `assume-unchanged` / `skip-worktree` 标记也会阻断检查，因为它们可能使已修改文件仍显示为干净。请分别使用 `git update-index --no-assume-unchanged -- <path>` 与 `git update-index --no-skip-worktree -- <path>` 清除标记，再检查并提交实际改动。无关文档上的标记不参与此项判断。
+
 手动巡检会在创建 D1 任务前持久化预留应用级巡检预算。若随后 D1 原子写入失败，预留不会退回，因为无法在跨 Durable Object 与 D1 的故障中确定请求是否已提交；可在“面板状态”查看剩余额度，额度按 UTC 日恢复。
 
 远程 HTTP 开启时，发布还须通过出站检查，可用 `npm run deploy:egress` 单独核对。当前关闭配置不需要出站凭据；`public-fetch` 在本项目完成连接级验收前会被运行时和部署门禁拒绝。`gateway` 模式仍要求 `cf1:network`、完整 DNS/Network 阻断策略及 Gateway API 的只读核验；不能将两种模式混用。

@@ -15,7 +15,9 @@ export function migrateRemote(projectRoot = process.cwd(), args = process.argv.s
   const sourceCheck = options.inspectSource ?? (root => inspectSourceState(root));
   const source = sourceCheck(projectRoot);
   if (!source?.ok) {
-    log.error('远端迁移要求在 Git 仓库根目录使用干净、已提交的源码快照。');
+    log.error(source?.code === 'SOURCE_DEPLOY_INPUT_INDEX_FLAGS'
+      ? '迁移输入存在 assume-unchanged 或 skip-worktree 标记；请分别运行 git update-index --no-assume-unchanged -- <path> 和 git update-index --no-skip-worktree -- <path> 清除标记，再确认并提交改动。'
+      : '远端迁移要求在 Git 仓库根目录使用干净、已提交的源码快照。');
     return 1;
   }
   const local = inspectLocalMigrations(projectRoot);

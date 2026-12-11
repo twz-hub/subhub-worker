@@ -26,7 +26,10 @@ layout cases invoke the actual application's `showAuthMask(true)` presentation.
 Interaction checks cover required fields, mismatched confirmation without a
 registration request, successful synthetic registration returning to login,
 Enter-to-login, authenticated theme switching, logout, keyboard theme activation
-and persistence after reload. Runtime errors fail the run. Browser viewport
+and persistence after reload. The isolated administrator also creates and deletes
+a synthetic subscription token and managed account, resets that account's
+password through the masked prompt, and verifies that creation controls recover.
+Runtime errors fail the run. Browser viewport
 emulation does not test a physical phone keyboard, Safari or installed-app mode.
 
 Results include `viewport-matrix.json`, `interactions.json`, selected screenshots,

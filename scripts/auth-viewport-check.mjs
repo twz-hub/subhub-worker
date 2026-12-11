@@ -101,6 +101,51 @@ export async function runAuthViewportChecks(page, options) {
     request.method === 'POST' && /^\/api\/nodes(?:\/[^/]+)?\/test$/.test(request.path))),
   'NODE_FOCUS_QA_SENT_HEALTH_REQUEST');
 
+  await page.click('[data-page="sub"]', { label: 'Open isolated subscription settings' });
+  await page.waitForSelector('#btnCreateToken', { state: 'visible' });
+  console.log(await page.snapshot());
+  await page.fill('#tokenRemark', 'ego-admin-actions-token');
+  await page.click('#btnCreateToken', { label: 'Create synthetic subscription token' });
+  await page.waitForSelector('#tokenList [data-deltoken]', { state: 'visible' });
+  requireCheck(await page.evaluate(() => document.querySelector('#tokenRemark').value === '' &&
+    !document.querySelector('#btnCreateToken').disabled), 'TOKEN_CREATE_CONTROLS_NOT_RECOVERED');
+  await page.click('#tokenList [data-deltoken]', { label: 'Delete synthetic subscription token' });
+  await page.waitForSelector('#modalMask:not([hidden])');
+  await page.click('#modalOk', { label: 'Confirm synthetic token deletion' });
+  await page.waitForFunction(() => !document.querySelector('#tokenList [data-deltoken]'));
+
+  await page.click('[data-page="settings"]', { label: 'Open isolated account settings' });
+  await page.click('#settingsFilter [data-category="access"]', { label: 'Select account settings category' });
+  await page.waitForSelector('#newUsername', { state: 'visible' });
+  console.log(await page.snapshot());
+  await page.fill('#newUsername', 'ego_actions_user');
+  await page.fill('#newUserPwd', options.userPassword);
+  await page.click('#btnCreateUser', { label: 'Create synthetic managed account' });
+  await page.waitForFunction(() => [...document.querySelectorAll('#userList .kv')]
+    .some(row => row.textContent.includes('ego_actions_user')));
+  requireCheck(await page.evaluate(() => document.querySelector('#newUsername').value === '' &&
+    document.querySelector('#newUserPwd').value === '' && !document.querySelector('#btnCreateUser').disabled),
+  'USER_CREATE_CONTROLS_NOT_RECOVERED');
+  const qaUserId = await page.evaluate(() => [...document.querySelectorAll('#userList .kv')]
+    .find(row => row.textContent.includes('ego_actions_user'))?.querySelector('[data-resetpwd]')?.dataset.resetpwd);
+  requireCheck(typeof qaUserId === 'string' && /^[\w-]+$/.test(qaUserId), 'MANAGED_QA_USER_NOT_FOUND');
+  await page.click(`[data-resetpwd="${qaUserId}"]`, { label: 'Reset synthetic account password' });
+  await page.waitForSelector('#modalMask:not([hidden])');
+  requireCheck(await page.evaluate(() => document.querySelector('#modalInput').type === 'password'),
+    'MANAGED_PASSWORD_PROMPT_NOT_MASKED');
+  await page.fill('#modalInput', options.userPassword + '-reset');
+  await page.click('#modalOk', { label: 'Confirm synthetic password reset' });
+  await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')]
+    .some(item => item.textContent.includes('密码已重置')));
+  requireCheck(await page.evaluate(() => document.querySelector('#modalInput').value === ''),
+    'MANAGED_PASSWORD_PROMPT_NOT_CLEARED');
+  await page.click(`[data-deluser="${qaUserId}"]`, { label: 'Delete synthetic managed account' });
+  await page.waitForSelector('#modalMask:not([hidden])');
+  await page.click('#modalOk', { label: 'Confirm synthetic account deletion' });
+  await page.waitForFunction(id => !document.querySelector(`[data-deluser="${id}"]`), qaUserId);
+  const adminActions = { tokenCreate: true, tokenDelete: true, userCreate: true,
+    passwordReset: true, userDelete: true, controlsRecovered: true };
+
   await page.click('#topLogout', { label: 'Log out isolated QA account' });
   await page.waitForSelector('#authMask:not([hidden])');
   const zoom = (await page.cdp('Page.getLayoutMetrics')).cssVisualViewport.zoom || 1;
@@ -353,7 +398,7 @@ export async function runAuthViewportChecks(page, options) {
     'THEME_PERSISTENCE_FAILED');
   errors.push(...await page.evaluate(() => window.__authViewportErrors));
   requireCheck(!errors.length, 'BROWSER_RUNTIME_ERRORS');
-  const interactions = { checkedAt: new Date().toISOString(), registration, setup: true, nodeListFocus,
+  const interactions = { checkedAt: new Date().toISOString(), registration, setup: true, nodeListFocus, adminActions,
     authenticationFocus, passwordVisibility: visibility,
     requiredField: true, mismatchedConfirmation: true, invalidRegistrationRequests: 0,
     enterToLogin: true, registrationViaEnter: true, authenticatedTheme: synchronized,

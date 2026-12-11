@@ -6,6 +6,35 @@ import { publicURL } from './fetch';
 import { serializeBackup } from './backup-format';
 import { isImportSource } from './source-groups';
 
+function observationOrder(value: string | null): string {
+  if (!value) return '';
+  const zone = /(?:z|[+-]\d{2}:\d{2})$/i.test(value) ? '' : '+08:00';
+  const parsed = Date.parse(value.replace(' ', 'T') + zone);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : value;
+}
+
+function latestHistory(group: NodeRecord[]): NodeRecord['history'] {
+  type Entry = { key: string; order: string; value: NodeRecord['history'][number] };
+  const latest: Entry[] = [], keys = new Set<string>();
+  const compare = (a: Entry, b: Entry) => a.order.localeCompare(b.order) || a.key.localeCompare(b.key);
+  // Only the latest 40 can survive; do not sort or retain a 200,000-entry duplicate group.
+  for (const node of group) for (const value of node.history) {
+    const key = JSON.stringify(value);
+    if (keys.has(key)) continue;
+    const entry = { key, order: observationOrder(value.t), value };
+    if (latest.length === 40 && compare(entry, latest[0]) <= 0) continue;
+    let lower = 0, upper = latest.length;
+    while (lower < upper) {
+      const middle = Math.floor((lower + upper) / 2);
+      if (compare(entry, latest[middle]) < 0) upper = middle;
+      else lower = middle + 1;
+    }
+    latest.splice(lower, 0, entry); keys.add(key);
+    if (latest.length > 40) keys.delete(latest.shift()!.key);
+  }
+  return latest.map(entry => entry.value);
+}
+
 export function normalizeSettings(data: Record<string, any>) {
   const patch: Record<string, unknown> = {};
   const limits: Record<string, [number, number]> = { check_interval_min: [0, 1440], check_timeout_s: [1, 10],
@@ -162,16 +191,22 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
       a.created.localeCompare(b.created) || a.id.localeCompare(b.id));
     const keeper = group[0];
     if (group.length > 1) {
-      const latest = (key: 'last_check' | 'clash_delay_at') => [...group].sort((a, b) =>
-        (b[key] || '').localeCompare(a[key] || '') || a.id.localeCompare(b.id))[0];
+      const latest = (key: 'last_check' | 'clash_delay_at') => {
+        let selected = group[0], order = observationOrder(selected[key]);
+        for (const node of group.slice(1)) {
+          const candidate = observationOrder(node[key]), comparison = candidate.localeCompare(order);
+          if (comparison > 0 || comparison === 0 && node.id.localeCompare(selected.id) < 0) {
+            selected = node; order = candidate;
+          }
+        }
+        return selected;
+      };
       const health = latest('last_check'), clash = latest('clash_delay_at');
-      const history = new Map(group.flatMap(node => node.history).map(entry => [JSON.stringify(entry), entry]));
       Object.assign(keeper, { pinned: group.some(node => node.pinned), disabled: group.some(node => node.disabled),
         status: health.status, latency_ms: health.latency_ms, fail_reason: health.fail_reason,
         last_check: health.last_check, fail_streak: health.fail_streak,
         clash_delay_ms: clash.clash_delay_ms, clash_delay_at: clash.clash_delay_at,
-        history: [...history].sort(([aKey, a], [bKey, b]) => a.t.localeCompare(b.t) || aKey.localeCompare(bKey))
-          .slice(-40).map(([, entry]) => entry) });
+        history: latestHistory(group) });
       skipped += group.length - 1;
     }
     nodes.push(keeper); restoredIds.set(fp, keeper.id);

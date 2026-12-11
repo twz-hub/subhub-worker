@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+function section(startMarker: string, endMarker: string) {
+  const start = app.indexOf(startMarker), end = app.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `missing ${startMarker}`);
+  return app.slice(start, end);
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+function response(status: number, body: unknown) {
+  return { status, ok: status >= 200 && status < 300, json: async () => body };
+}
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function fixture(pauseSummary = false) {
+  const elements = new Map<string, any>(), handlers = new Map<string, (event?: any) => Promise<void>>();
+  const element = (selector: string) => {
+    if (!elements.has(selector)) elements.set(selector, {
+      value: '', hidden: true, disabled: false, textContent: '', innerHTML: '',
+      addEventListener(type: string, handler: any) { handlers.set(selector + ':' + type, handler); },
+    });
+    return elements.get(selector);
+  };
+  element('#authMask').hidden = true;
+  const node = { id: 'node-a', name: 'Synthetic node', disabled: false, pinned: false };
+  const state = { me: { id: 'admin-a', authenticated: true, role: 'admin' }, selected: new Set(['node-a']),
+    nodes: [node], tokens: [], subs: [], users: [], countries: [], summary: null, runtime: null, settings: null, page: 'nodes' };
+  const requests: Array<{ path: string; options: any; complete: (reply: ReturnType<typeof response>) => void }> = [];
+  const dialogs: Array<ReturnType<typeof deferred<any>>> = [];
+  const summaryWait = deferred<void>();
+  const messages: string[] = [], effects: string[] = [], renders: any[] = [];
+  let timer = 0;
+  const timers = new Map<number, { handler: () => Promise<void>; delay: number }>();
+  const actions = runInNewContext(`(() => {
+    let authEpoch = 0, nodeLoadRequest = 0, subLoadRequest = 0, tokenLoadRequest = 0;
+    let cancelActiveModal = null, cancelImportPreview = null;
+    ${section('async function api(path, opts) {', 'let setupRequired = false;')}
+    ${section('let setupRequired = false;', 'function renderAuthMode() {')}
+    ${section('function post(path, body) {', 'function toast(')}
+    ${section("$('#nodeList').addEventListener('click'", "$('#nodeList').addEventListener('change'")}
+    ${section("$('#btnTestSelected').addEventListener", '/* 排序 */')}
+    ${section('async function runTestAll() {', '/* ---------------- 导入 ---------------- */')}
+    return { api, expire: showAuthMask, runTestAll, ensureCheckPolling, pollChecks,
+      get polling() { return checkPolling; }, get busy() { return !!checkPollBusy; } };
+  })()`, {
+    state, $: element, $$: () => [], window: {}, AbortSignal, document: { hidden: false },
+    fetch: (path: string, options: any) => new Promise(complete => requests.push({ path, options, complete })),
+    isAdmin: () => state.me.authenticated && state.me.role === 'admin',
+    confirmModal: () => { const pending = deferred<boolean>(); dialogs.push(pending); return pending.promise; },
+    promptModal: () => { const pending = deferred<string | null>(); dialogs.push(pending); return pending.promise; },
+    btnBusy: (button: any, busy: boolean) => { button.disabled = busy; },
+    toast: (message: string) => messages.push(message),
+    loadNodes: async () => { effects.push('nodes'); }, loadCountries: () => effects.push('countries'),
+    refreshSummary: async () => { effects.push('summary'); if (pauseSummary) await summaryWait.promise; },
+    refreshPreview: () => effects.push('preview'),
+    renderRuntime: (runtime: any) => { renders.push(runtime); state.runtime = runtime; },
+    hasAnyNode: () => state.nodes.length > 0,
+    setTimeout(handler: () => Promise<void>, delay: number) { timers.set(++timer, { handler, delay }); return timer; },
+    clearTimeout(id: number) { timers.delete(id); }, summaryFetchedAt: 0, nodesFetchedAt: 0,
+    closeDetail() {}, closeDialogFocus() {}, resetScheduleForm() {}, setNodeFilters() {},
+    clearSortedNodeCache() {}, applyRole() {}, renderAuthMode() {}, iconHTML: () => '',
+  });
+  return { actions, state, requests, dialogs, messages, effects, renders, timers, element, summaryWait,
+    poll() {
+      const next = [...timers.entries()].find(([, timer]) => timer.delay === 50 || timer.delay === 5000);
+      assert.ok(next, 'poll timer must be scheduled');
+      timers.delete(next[0]);
+      return next[1].handler();
+    },
+    click(selector: string) { return handlers.get(selector + ':click')!(); },
+    row(kind: 'rename' | 'delete' | 'toggle' | 'test') {
+      const attribute = { rename: 'rename', delete: 'del', toggle: 'toggle', test: 'test' }[kind];
+      const button = { dataset: { [attribute]: 'node-a' }, disabled: false };
+      return handlers.get('#nodeList:click')!({ target: {
+        closest: (query: string) => query === `[data-${attribute}]` ? button : null,
+      } });
+    },
+    enterSession() {
+      actions.expire();
+      state.me = { id: 'admin-b', authenticated: true, role: 'admin' };
+      state.nodes = [node]; state.selected = new Set(['node-a']);
+      element('#authMask').hidden = true;
+    },
+  };
+}
+
+for (const kind of ['rename', 'delete', 'selected', 'clear'] as const) {
+  test(`${kind} node confirmation cannot submit under a different account`, async () => {
+    const view = fixture();
+    const pending = kind === 'selected' ? view.click('#btnDelSelected') : kind === 'clear'
+      ? view.click('#btnClearAll') : view.row(kind);
+    view.dialogs[0].resolve(kind === 'rename' ? 'New node name' : true);
+    view.enterSession();
+    await flush();
+    view.requests[0]?.complete(response(200, { ok: true, deleted: 1 }));
+    await pending;
+    assert.equal(view.requests.length, 0);
+    assert.deepEqual(view.messages, []);
+    assert.deepEqual(view.effects, []);
+  });
+}
+
+test('bulk deletion posts the captured confirmed selection instead of a later selection', async () => {
+  const view = fixture();
+  const pending = view.click('#btnDelSelected');
+  view.state.selected = new Set(['different-node']);
+  view.dialogs[0].resolve(true);
+  await flush();
+  const ids = JSON.parse(view.requests[0].options.body).ids;
+  view.requests[0].complete(response(200, { ok: true, deleted: 1 }));
+  await pending;
+  assert.deepEqual(ids, ['node-a']);
+  assert.deepEqual([...view.state.selected], ['different-node'], 'a later selection is preserved');
+});
+
+for (const kind of ['rename', 'delete', 'toggle', 'test', 'selected-test', 'visible-test', 'all-test', 'pin', 'clear'] as const) {
+  test(`${kind} completion cannot mutate another session after concurrent 401 cleanup`, async () => {
+    const view = fixture();
+    const pending = kind === 'all-test' ? view.actions.runTestAll() : kind === 'selected-test'
+      ? view.click('#btnTestSelected') : kind === 'visible-test' ? view.click('#btnTestVisible')
+      : kind === 'pin' ? view.click('#btnPinSelected') : kind === 'clear' ? view.click('#btnClearAll') : view.row(kind);
+    if (view.dialogs[0]) {
+      view.dialogs[0].resolve(kind === 'rename' ? 'New node name' : true);
+      await flush();
+    }
+    const expiring = view.actions.api('/api/settings');
+    view.requests[0].complete(response(200, { ok: true, updated: 1, deleted: 1 }));
+    view.requests[1].complete(response(401, { auth: true, error: 'Expired session' }));
+    await Promise.allSettled([pending, expiring]);
+    assert.equal(view.state.me.authenticated, false);
+    assert.deepEqual(view.messages, []);
+    assert.deepEqual(view.effects, []);
+    assert.equal(view.renders.length, 0);
+    assert.equal(view.actions.polling, false);
+  });
+}
+
+test('an old runtime poll cannot overwrite a new session or release its poll request', async () => {
+  const view = fixture();
+  view.actions.ensureCheckPolling();
+  const older = view.poll();
+  view.enterSession();
+  view.actions.ensureCheckPolling();
+  const newer = view.poll();
+  assert.equal(view.requests.length, 2, 'new session must not wait on an old request');
+  view.requests[0].complete(response(200, { runtime: { checking: false } }));
+  await older;
+  assert.equal(view.actions.busy, true, 'old finally cannot release the new poll');
+  assert.equal(view.renders.length, 0);
+  assert.deepEqual(view.messages, []);
+  view.requests[1].complete(response(200, { runtime: { checking: true } }));
+  await newer;
+  assert.equal(view.renders.length, 1);
+  assert.equal(view.actions.busy, false);
+  assert.equal([...view.timers.values()].filter(timer => timer.delay === 5000).length, 1);
+});
+
+test('a poll cannot publish runtime after its HTTP 200 passes alongside a session-expiring 401', async () => {
+  const view = fixture();
+  view.actions.ensureCheckPolling();
+  const poll = view.poll(), expiring = view.actions.api('/api/settings');
+  view.requests[0].complete(response(200, { runtime: { checking: true } }));
+  view.requests[1].complete(response(401, { auth: true, error: 'Expired session' }));
+  await Promise.allSettled([poll, expiring]);
+  assert.equal(view.state.runtime, null);
+  assert.equal(view.renders.length, 0);
+  assert.equal(view.timers.size, 0);
+});
+
+test('a finished poll stops after an awaited refresh changes the login session', async () => {
+  const view = fixture(true);
+  view.actions.ensureCheckPolling();
+  const pending = view.poll();
+  view.requests[0].complete(response(200, { runtime: {
+    checking: false, last_summary: { alive: 1, dead: 0, skipped: 0 },
+  } }));
+  await flush();
+  assert.deepEqual(view.effects, ['summary']);
+  view.actions.expire();
+  view.summaryWait.resolve();
+  await pending;
+  assert.equal(view.state.me.authenticated, false);
+  assert.deepEqual(view.effects, ['summary']);
+  assert.deepEqual(view.messages, []);
+  assert.equal(view.timers.size, 0);
+});
+
+test('a completed poll cannot announce completion or release a newer round in the same session', async () => {
+  const view = fixture(true);
+  view.actions.ensureCheckPolling();
+  const older = view.poll();
+  view.requests[0].complete(response(200, { runtime: {
+    checking: false, last_summary: { alive: 1, dead: 0, skipped: 0 },
+  } }));
+  await flush();
+  assert.deepEqual(view.effects, ['summary']);
+  view.actions.ensureCheckPolling();
+  const newer = view.poll();
+  view.summaryWait.resolve();
+  await older;
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.effects, ['summary']);
+  assert.equal(view.actions.busy, true);
+  view.requests[1].complete(response(200, { runtime: { checking: true } }));
+  await newer;
+  assert.equal(view.actions.polling, true);
+  assert.equal([...view.timers.values()].filter(timer => timer.delay === 5000).length, 1);
+});
