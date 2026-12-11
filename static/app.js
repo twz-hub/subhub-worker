@@ -124,8 +124,8 @@ function showAuthMask(setup = false) {
     'clashApiSecret', 'newUsername', 'newUserPwd', 'restoreFile']) {
     $('#' + id).value = '';
   }
-  // Expired import requests must not own shared controls in the next session.
-  for (const id of ['btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm']) btnBusy($('#' + id), false);
+  // Expired requests must not own shared controls in the next session.
+  for (const id of ['btnImportPaste', 'btnImportSub', 'btnImportFile', 'previewConfirm', 'btnRefreshSubs']) btnBusy($('#' + id), false);
   $('#previewCancel').disabled = false;
   $('#previewGroup').disabled = false;
   $('#clashApiSecret').placeholder = 'secret（没有可留空）';
@@ -597,7 +597,7 @@ function applyRemoteHttpPolicy() {
   const available = remoteHttpAvailable();
   $$('[data-remote-http]').forEach(control => {
     control.disabled = !available || control.dataset.remoteBusy === '1' ||
-      control.hasAttribute('data-sync') && subActionBusy;
+      control.hasAttribute('data-sync') && subActionBusy?.epoch === authEpoch;
   });
   for (const id of ['importPolicyNotice', 'settingsPolicyNotice']) {
     const notice = $('#' + id);
@@ -1855,18 +1855,21 @@ $('#btnSample').addEventListener('click', loadSample);
 
 /* 订阅源列表 */
 let subLoadRequest = 0;
-let subActionBusy = false;
+let subActionBusy = null;
 async function loadSubs(showError) {
-  if (!isAdmin() || subActionBusy) return false;
+  if (!isAdmin() || subActionBusy?.epoch === authEpoch) return false;
   const requestId = ++subLoadRequest;
+  const epoch = authEpoch;
+  const current = () => requestId === subLoadRequest && epoch === authEpoch && isAdmin() &&
+    subActionBusy?.epoch !== epoch;
   try {
     const d = await api('/api/subs');
-    if (requestId !== subLoadRequest || subActionBusy) return false;
+    if (!current()) return false;
     state.subs = d.subs;
     renderSubs();
     return true;
   } catch (e) {
-    if (requestId !== subLoadRequest || subActionBusy) return false;
+    if (!current()) return false;
     if (!state.subs.length) $('#subSourceList').innerHTML = '<div class="empty-mini">订阅源加载失败</div>';
     if (showError) toast('加载订阅源失败：' + e.message, 'err');
     return false;
@@ -1875,9 +1878,16 @@ async function loadSubs(showError) {
 
 $('#btnRefreshSubs').addEventListener('click', async e => {
   const btn = e.currentTarget;
+  const epoch = authEpoch;
+  if (btn.disabled || !isAdmin() || subActionBusy?.epoch === epoch) return;
   btnBusy(btn, true);
   try { await loadSubs(true); }
-  finally { btnBusy(btn, false); }
+  finally {
+    if (epoch === authEpoch && isAdmin()) {
+      btnBusy(btn, false);
+      if (subActionBusy?.epoch === epoch) btn.disabled = true;
+    }
+  }
 });
 
 function fmtBytes(b) {
@@ -1927,11 +1937,13 @@ function renderSubs() {
 
 $('#subSourceList').addEventListener('click', async e => {
   const btn = e.target.closest('[data-editsub],[data-sync],[data-delsub]');
-  if (!btn || btn.disabled || subActionBusy || !isAdmin()) return;
+  if (!btn || btn.disabled || subActionBusy?.epoch === authEpoch || !isAdmin()) return;
   if (btn.hasAttribute('data-sync') && !requireRemoteHttp()) return;
   const sub = state.subs.find(x => x.id === (btn.dataset.editsub || btn.dataset.sync || btn.dataset.delsub));
   if (!sub) return;
-  subActionBusy = true;
+  const owner = { epoch: authEpoch };
+  subActionBusy = owner;
+  const current = () => subActionBusy === owner && owner.epoch === authEpoch && isAdmin();
   subLoadRequest++;
   const buttons = $$('#subSourceList button, #btnRefreshSubs');
   buttons.forEach(button => { button.disabled = true; });
@@ -1940,35 +1952,40 @@ $('#subSourceList').addEventListener('click', async e => {
   try {
     if (btn.hasAttribute('data-editsub')) {
       const name = await promptModal('编辑订阅源（1/2）', '订阅源名称：', '名称', sub.name);
-      if (name === null) return;
+      if (!current() || name === null) return;
       const url = await promptModal('编辑订阅源（2/2）', '订阅链接：', 'https://...', sub.url);
-      if (url === null) return;
+      if (!current() || url === null) return;
       await post('/api/subs/update', { id: sub.id, name: name, url: url });
+      if (!current()) return;
       toast('订阅源已更新');
       changed = true;
     } else if (btn.hasAttribute('data-sync')) {
       btnBusy(btn, true, '同步中...');
       busy = true;
       const d = await post('/api/subs/sync', { id: sub.id });
+      if (!current()) return;
       toast('同步完成：新增 ' + d.added + '，移除 ' + d.removed + '，跳过 ' + d.skipped, 'ok', 5000);
       changed = true;
       loadNodes(true); loadCountries(); refreshPreview();
     } else {
       const yes = await confirmModal('删除订阅源', '删除「' + sub.name + '」的订阅源记录？已导入的节点会保留。', '删除');
-      if (!yes) return;
+      if (!current() || !yes) return;
       btnBusy(btn, true);
       busy = true;
       await post('/api/subs/delete', { id: sub.id });
+      if (!current()) return;
       toast('订阅源已删除');
       changed = true;
     }
-  } catch (err) { toast(err.message, 'err', 5200); }
+  } catch (err) { if (current()) toast(err.message, 'err', 5200); }
   finally {
-    if (busy) btnBusy(btn, false);
-    buttons.forEach(button => { button.disabled = false; });
-    subActionBusy = false;
-    applyRemoteHttpPolicy();
-    if (changed) { loadSubs(true); refreshSummary(); }
+    if (current()) {
+      if (busy) btnBusy(btn, false);
+      buttons.forEach(button => { button.disabled = false; });
+      subActionBusy = null;
+      applyRemoteHttpPolicy();
+      if (changed) { loadSubs(true); refreshSummary(); }
+    }
   }
 });
 
@@ -2538,19 +2555,25 @@ $('#btnWipe').addEventListener('click', async () => {
 });
 
 /* 备份恢复 */
+let restoreRequest = null;
 $('#restoreFile').addEventListener('change', async e => {
-  const file = e.target.files && e.target.files[0];
-  if (!file) return;
+  const input = e.target;
+  const file = input.files && input.files[0];
+  if (!file || !isAdmin() || restoreRequest?.epoch === authEpoch) return;
   const maxSize = 32 * 1024 * 1024;
   if (file.size > maxSize) {
     toast('备份超过 32 MiB 限制，请选择较小的文件', 'err', 5200);
-    e.target.value = '';
+    input.value = '';
     return;
   }
-  const yes = await confirmModal('恢复备份',
-    '将用「' + file.name + '」中的数据覆盖当前节点/密钥/订阅源/设置。确定继续吗？', '恢复');
-  if (!yes) { e.target.value = ''; return; }
+  const owner = { epoch: authEpoch };
+  restoreRequest = owner;
+  const current = () => restoreRequest === owner && owner.epoch === authEpoch && isAdmin();
+  let restored = false;
   try {
+    const yes = await confirmModal('恢复备份',
+      '将用「' + file.name + '」中的数据覆盖当前节点/密钥/订阅源/设置。确定继续吗？', '恢复');
+    if (!current() || !yes) return;
     // Upload the original bytes. Cloudflare validates/parses the backup within
     // its bounded request-body path, so this remains usable on low-memory clients.
     const d = await api('/api/restore', {
@@ -2558,11 +2581,18 @@ $('#restoreFile').addEventListener('change', async e => {
       headers: { 'Content-Type': 'application/json' },
       body: file,
     });
+    if (!current()) return;
     toast('已恢复 ' + d.restored_nodes + ' 个节点' + (d.skipped_bad ? '，跳过 ' + d.skipped_bad + ' 个重复或无效节点' : '') + '，页面即将刷新');
     if (d.warnings && d.warnings.length) toast(d.warnings.join('；'), 'warn', 8000);
-    setTimeout(() => location.reload(), 1200);
-  } catch (err) { toast('' + err.message, 'err', 5200); }
-  finally { e.target.value = ''; }
+    restored = true;
+    setTimeout(() => { if (current()) location.reload(); }, 1200);
+  } catch (err) { if (current()) toast('' + err.message, 'err', 5200); }
+  finally {
+    if (current()) {
+      input.value = '';
+      if (!restored) restoreRequest = null;
+    }
+  }
 });
 
 /* ---------------- 全局轮询 ---------------- */

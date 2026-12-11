@@ -4,6 +4,7 @@ import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { authRoutes } from '../src/auth';
+import { D1UsageGuard, meteredDatabase } from '../src/cloud-runtime';
 import type { Context, Env } from '../src/types';
 import { sha256 } from '../src/util';
 import { FINGERPRINT_VERSION } from '../src/parser';
@@ -20,6 +21,7 @@ const { applicationFetch } = await import('../src/application.ts');
 
 class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
+  sessionReadFailure?: string;
   constructor() {
     for (const file of ['0001_initial.sql', '0003_subscription_access.sql']) {
       this.sqlite.exec(readFileSync(new URL('../migrations/' + file, import.meta.url), 'utf8'));
@@ -31,6 +33,9 @@ class MemoryD1 {
       sql, values: [] as unknown[],
       bind(...values: unknown[]) { this.values = values; return this; },
       async all<T>() {
+        if (database.sessionReadFailure && sql === 'SELECT id,username,role,session_version FROM users WHERE id=?') {
+          throw new Error(database.sessionReadFailure);
+        }
         const results = database.sqlite.prepare(sql).all(...this.values) as T[];
         const rowsWritten = Number((database.sqlite.prepare('SELECT changes() AS n').get() as { n: number }).n) || 0;
         return { results, success: true, meta: { rows_read: results.length, rows_written: rowsWritten, changes: rowsWritten } };
@@ -102,6 +107,55 @@ test('new administrator features are wired through the authenticated application
   const anonymous = await applicationFetch(new Request('https://panel.example.invalid/api/subs/tools'), { DB: db as unknown as D1Database,
     SESSION_SECRET: 'synthetic-session-secret-at-least-32-characters' } as Env);
   assert.equal(anonymous.status, 401);
+});
+
+test('session service failures preserve signed sessions and recover without another login', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  const password = 'synthetic-session-recovery-password';
+  db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)')
+    .run('recovery-admin', 'recovery-admin', await sha256(password), 'admin', '2026-12-12', 'recovery-version');
+  db.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', String(FINGERPRINT_VERSION));
+  const login = await authRoutes['POST /api/login'](context(db, 'POST', '/api/login', {
+    username: 'recovery-admin', password,
+  }));
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get('Set-Cookie')!.split(';')[0];
+  const env = { ...context(db, 'GET', '/api/me').env,
+    DB: meteredDatabase(db as unknown as D1Database, new D1UsageGuard()) };
+  const request = (path: string) => new Request('https://panel.example.invalid' + path, {
+    headers: { Cookie: cookie },
+  });
+
+  db.sessionReadFailure = 'SYNTHETIC_PRIVATE_DATABASE_DETAIL';
+  for (const path of ['/api/me', '/api/security/summary']) {
+    const response = await applicationFetch(request(path), env);
+    assert.equal(response.status, 503, path);
+    const body = await response.json() as any;
+    assert.equal(body.auth, undefined, 'temporary failures must not signal an expired login');
+    assert.equal(body.authenticated, undefined);
+    assert.doesNotMatch(JSON.stringify(body), /SYNTHETIC_PRIVATE_DATABASE_DETAIL/);
+    assert.equal(response.headers.get('Set-Cookie'), null);
+  }
+
+  db.sessionReadFailure = undefined;
+  const originalSecret = env.SESSION_SECRET;
+  for (const invalidSecret of [undefined, 'SYNTHETIC_TOO_SHORT', 'replace-SYNTHETIC_PRIVATE_SESSION_CONFIG']) {
+    env.SESSION_SECRET = invalidSecret;
+    for (const path of ['/api/me', '/api/security/summary']) {
+      const response = await applicationFetch(request(path), env);
+      assert.equal(response.status, 503, path);
+      const body = await response.json() as any;
+      assert.equal(body.auth, undefined);
+      assert.equal(body.authenticated, undefined);
+      assert.doesNotMatch(JSON.stringify(body), /SYNTHETIC|replace-/);
+      assert.equal(response.headers.get('Set-Cookie'), null);
+    }
+  }
+  env.SESSION_SECRET = originalSecret;
+  for (const path of ['/api/me', '/api/security/summary']) {
+    assert.equal((await applicationFetch(request(path), env)).status, 200, path);
+  }
 });
 
 test('restore resource checks run after authorization and before any restore handler mutation', async t => {

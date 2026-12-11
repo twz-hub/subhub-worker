@@ -169,8 +169,27 @@ test('nested source symlinks are skipped instead of following them into unrelate
 
 test('runner executes the unchanged gate in the copy and preserves its failure status and evidence', t => {
   const view = fixture(t);
+  const childOutput = [
+    'X'.repeat(20000),
+    'Authorization: Bearer ' + 'synthetic-boundary-secret-marker'.repeat(600),
+    'SESSION_SECRET=synthetic-secret-marker',
+    'Authorization: Bearer synthetic-bearer-marker',
+    'Authorization: Basic synthetic-basic-marker',
+    'Proxy-Authorization: Basic synthetic-proxy-marker',
+    '\u001b[32mAuthor\u001b[0mization: Bearer synthetic-ansi-marker',
+    'Cookie: sid=synthetic-cookie-first; refresh=synthetic-cookie-second with spaces',
+    'Set-Cookie: sid=synthetic-set-cookie-first; Path=/, refresh=synthetic-set-cookie-second; Path=/',
+    JSON.stringify({ authorization: 'Bearer synthetic-json-auth-marker', detail: 'SYNTHETIC_JSON_DIAGNOSTIC' }),
+    JSON.stringify({ cookie: 'sid=synthetic-json-cookie-first; refresh=synthetic-json-cookie-second', detail: 'SYNTHETIC_COOKIE_DIAGNOSTIC' }),
+    JSON.stringify({ 'set-cookie': ['sid=synthetic-json-set-cookie-first', 'refresh=synthetic-json-set-cookie-second'], detail: 'SYNTHETIC_ARRAY_DIAGNOSTIC' }),
+    JSON.stringify({ headers: { Authorization: 'Basic synthetic-nested-json-auth-marker' }, detail: 'SYNTHETIC_NESTED_DIAGNOSTIC' }),
+    JSON.stringify({ authorization: 'Bearer synthetic-escaped-json-marker" escaped value', detail: 'SYNTHETIC_ESCAPED_DIAGNOSTIC' }),
+    String.raw`{"authoriz\u0061tion":"Bearer synthetic-unicode-key-marker","detail":"SYNTHETIC_KEY_DIAGNOSTIC"}`,
+    JSON.stringify({ 'set-cookie': ['sid=synthetic-multiline-cookie-first', 'refresh=synthetic-multiline-cookie-second'] }, null, 2),
+    'SYNTHETIC_EXPECTED_FAILURE',
+  ].join('\n');
   writeFileSync(join(view.root, 'scripts', 'predeploy-check.mjs'),
-    'console.log("X".repeat(20000)); console.log("SESSION_SECRET=synthetic-secret-marker"); console.log("SYNTHETIC_EXPECTED_FAILURE"); process.exitCode = 7;');
+    `console.log(${JSON.stringify(childOutput)}); process.exitCode = 7;`);
   const output = [];
   const result = runVerification(view.root, { environment: process.env, log: { log(message) { output.push(message); } } });
   assert.equal(result.exitCode, 7);
@@ -179,7 +198,10 @@ test('runner executes the unchanged gate in the copy and preserves its failure s
   const failureDetails = output.find(message => message.startsWith('Isolated verification failed;'));
   assert.match(failureDetails, /SYNTHETIC_EXPECTED_FAILURE/);
   assert.match(failureDetails, /SESSION_SECRET=\[REDACTED\]/);
-  assert.doesNotMatch(failureDetails, /synthetic-secret-marker/);
+  assert.doesNotMatch(failureDetails, /synthetic-(?:secret|bearer|basic|proxy|ansi|cookie|set-cookie|json|nested|escaped|unicode|multiline|boundary)/);
+  for (const kind of ['JSON', 'COOKIE', 'ARRAY', 'NESTED', 'ESCAPED', 'KEY']) {
+    assert.match(failureDetails, new RegExp(`SYNTHETIC_${kind}_DIAGNOSTIC`));
+  }
   assert.match(failureDetails, /\[Earlier verification output truncated\]/);
   assert.ok(failureDetails.length <= 12_100);
   const evidence = JSON.parse(readFileSync(result.evidencePath, 'utf8'));

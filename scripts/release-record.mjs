@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -60,15 +60,31 @@ function sourceEntries(root, commit) {
   return paths;
 }
 
-function sourceFiles(root, commit) {
-  return sourceEntries(root, commit).map(path => {
+function sourceFiles(root, commit, paths = sourceEntries(root, commit)) {
+  return paths.map(path => {
     // Reading Git objects avoids dotenv files, working tree symlinks and filters.
     const bytes = git(root, ['show', `${commit}:${path}`], { binary: true });
     return { path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
   });
 }
 
+function ordinarySourceTree(path) {
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink()) return false;
+  if (stat.isFile()) return true;
+  return stat.isDirectory() && readdirSync(path).every(name => ordinarySourceTree(resolve(path, name)));
+}
+
 function currentSourceMatches(root, commit) {
+  // Git omits ignored files and can hide replaced paths via index flags. Check
+  // only deployment inputs, using metadata without following links or reading them.
+  try {
+    if (!ROOT_FILES.every(path => lstatSync(resolve(root, path)).isFile()) ||
+        !DIRECTORIES.every(path => lstatSync(resolve(root, path)).isDirectory()) ||
+        ![...ROOT_FILES, ...DIRECTORIES].every(path => ordinarySourceTree(resolve(root, path)))) return false;
+  } catch { return false; }
+  const ignored = git(root, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ...SOURCE_PATHS]);
+  if (ignored.length > 0) return false;
   const status = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...SOURCE_PATHS]);
   if (status.length > 0) return false;
   const diff = git(root, ['diff', '--quiet', '--no-ext-diff', '--no-textconv', commit, 'HEAD', '--', ...SOURCE_PATHS], { allowNonzero: true });
@@ -83,9 +99,10 @@ export function createReleaseRecord(projectRoot, metadata, options = {}) {
   const commit = options.commit ?? head;
   requireCondition(typeof commit === 'string' && COMMIT.test(commit), 'INVALID_SOURCE_COMMIT');
   git(root, ['cat-file', '-e', `${commit}^{commit}`]);
+  const paths = sourceEntries(root, commit);
   const matches = currentSourceMatches(root, commit);
   requireCondition(options.commit !== undefined || matches, 'SOURCE_WORKTREE_DIRTY');
-  const files = sourceFiles(root, commit);
+  const files = sourceFiles(root, commit, paths);
   requireCondition(git(root, ['rev-parse', '--verify', 'HEAD']).trim() === head && currentSourceMatches(root, commit) === matches,
     'SOURCE_CHANGED_DURING_CAPTURE');
   return {

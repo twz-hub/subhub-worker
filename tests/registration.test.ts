@@ -306,6 +306,64 @@ test('concurrent registrations cannot exceed the 500-account ceiling', async t =
   assert.equal(countUsers(db), 500);
 });
 
+test('administrator account creation honors the 500-account boundary and reuses deleted capacity', async t => {
+  const db = await database(t);
+  const insert = db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)');
+  for (let index = 0; index < 498; index++) {
+    insert.run(`seed-${index}`, `seed-${index}`, 'synthetic-unused-hash', 'user', '2026-12-12', `seed-version-${index}`);
+  }
+  const admin = user(db, 'Admin');
+  const create = (username: string, role = 'user') => authRoutes['POST /api/users/create'](context(db, 'POST', '/api/users/create', {
+    username, password, role,
+  }));
+  const duplicate = await create('ADMIN');
+  assert.equal(duplicate.status, 409);
+  assert.match((await duplicate.json() as any).error, /用户名已存在/);
+  assert.equal(countUsers(db), 499);
+  assert.equal((await create('last-account')).status, 200);
+  assert.equal(countUsers(db), 500);
+  for (const role of ['user', 'admin']) {
+    const rejected = await create('over-capacity-' + role, role);
+    assert.equal(rejected.status, 409);
+    assert.match((await rejected.json() as any).error, /账号数量已达上限.*500/);
+    assert.equal(rejected.headers.get('Set-Cookie'), null);
+    assert.equal(countUsers(db), 500);
+  }
+  const remove = context(db, 'POST', '/api/users/delete', { id: user(db, 'last-account').id });
+  remove.session = { id: admin.id, username: admin.username, role: 'admin', version: admin.session_version };
+  assert.equal((await authRoutes['POST /api/users/delete'](remove)).status, 200);
+  assert.equal(countUsers(db), 499);
+  assert.equal((await create('replacement-admin', 'admin')).status, 200);
+  assert.equal(user(db, 'replacement-admin').role, 'admin');
+  assert.equal(countUsers(db), 500);
+  assert.deepEqual(user(db, 'Admin'), admin);
+});
+
+for (const publicRegistration of [false, true]) {
+  test(`concurrent administrator creation and ${publicRegistration ? 'public registration' : 'another administrator creation'} cannot exceed 500 accounts`, async t => {
+    const db = await database(t);
+    const insert = db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)');
+    for (let index = 0; index < 498; index++) {
+      insert.run(`seed-${index}`, `seed-${index}`, 'synthetic-unused-hash', 'user', '2026-12-12', `seed-version-${index}`);
+    }
+    const create = (username: string) => authRoutes['POST /api/users/create'](context(db, 'POST', '/api/users/create', {
+      username, password, role: 'admin',
+    }));
+    const responses = await Promise.all([
+      create('last-admin-a'),
+      publicRegistration ? register(db, 'last-account-b') : create('last-account-b'),
+    ]);
+    assert.equal(countUsers(db), 500);
+    assert.equal(Number(Boolean(user(db, 'last-admin-a'))) + Number(Boolean(user(db, 'last-account-b'))), 1);
+    if (publicRegistration) {
+      assert.ok([200, 409].includes(responses[0].status));
+      assert.equal(responses[1].status, 202);
+    } else {
+      assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+    }
+  });
+}
+
 test('ordinary users can only access their subscription portal and account actions', async t => {
   const db = await database(t);
   const cookie = await registeredSession(db, 'portal-user');

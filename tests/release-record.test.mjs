@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,6 +90,55 @@ test('default capture rejects modified, deleted and untracked deployment sources
   rmSync(join(view.root, 'static', 'extra.js'));
   rmSync(join(view.root, 'static', 'index.html'));
   assert.throws(() => createReleaseRecord(view.root, metadata), /SOURCE_WORKTREE_DIRTY/);
+});
+
+test('ignored deployment files and subtrees invalidate current source but preserve committed records', t => {
+  const view = fixture(t);
+  const record = createReleaseRecord(view.root, metadata);
+  writeFileSync(join(view.root, '.git', 'info', 'exclude'),
+    'src/local/\nstatic/private.local\nmigrations/local/\ndocs/\n');
+  mkdirSync(join(view.root, 'docs'));
+  writeFileSync(join(view.root, 'docs', 'ignored.md'), 'Unrelated ignored documentation');
+  assert.equal(verifyReleaseRecord(view.root, record).workingTreeMatchesSource, true);
+  for (const path of ['src/local/extra.ts', 'static/private.local', 'migrations/local/extra.sql']) {
+    const input = join(view.root, path);
+    mkdirSync(dirname(input), { recursive: true });
+    writeFileSync(input, 'SYNTHETIC_IGNORED_INPUT');
+    assert.throws(() => createReleaseRecord(view.root, metadata), /SOURCE_WORKTREE_DIRTY/);
+    const historical = createReleaseRecord(view.root, metadata, { commit: view.sourceCommit });
+    assert.equal(historical.workingTreeMatchesSource, false);
+    assert.deepEqual(historical.files, record.files);
+    const checked = verifyReleaseRecord(view.root, record);
+    assert.equal(checked.valid, true);
+    assert.equal(checked.workingTreeMatchesSource, false);
+    rmSync(input);
+  }
+  assert.equal(verifyReleaseRecord(view.root, record).workingTreeMatchesSource, true);
+});
+
+test('working tree directory links cannot masquerade as the committed deployment source', t => {
+  const view = fixture(t);
+  const record = createReleaseRecord(view.root, metadata);
+  const linked = join(view.root, 'linked-static');
+  mkdirSync(linked);
+  writeFileSync(join(linked, 'index.html'), view.files['static/index.html']);
+  view.git('update-index', '--assume-unchanged', 'static/index.html');
+  rmSync(join(view.root, 'static', 'index.html'));
+  rmdirSync(join(view.root, 'static'));
+  try {
+    symlinkSync(linked, join(view.root, 'static'), process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    if (process.platform === 'win32' && error.code === 'EPERM') {
+      t.skip('The current Windows account cannot create a directory junction.');
+      return;
+    }
+    throw error;
+  }
+  assert.throws(() => createReleaseRecord(view.root, metadata), /SOURCE_WORKTREE_DIRTY/);
+  assert.equal(createReleaseRecord(view.root, metadata, { commit: view.sourceCommit }).workingTreeMatchesSource, false);
+  const checked = verifyReleaseRecord(view.root, record);
+  assert.equal(checked.valid, true);
+  assert.equal(checked.workingTreeMatchesSource, false);
 });
 
 test('explicit historical commit captures Git objects and distinguishes later working tree changes', t => {

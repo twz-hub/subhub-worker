@@ -57,7 +57,7 @@ export async function getSession(ctx: Context): Promise<Session | null> {
     if (!user || user.session_version !== data.version) return null;
     return { id: user.id, username: user.username, role: user.role, version: user.session_version };
   } catch (error) {
-    if (error instanceof AppSignal && error.code.startsWith('FREE_D1_')) throw error;
+    if (error instanceof AppSignal) throw error;
     return null;
   }
 }
@@ -210,9 +210,10 @@ export const authRoutes: Record<string, Handler> = {
     const username = str(ctx.data.username).trim();
     if (!/^[a-zA-Z0-9_-]{2,32}$/.test(username) || !passwordValid(ctx.data.password)) return fail('用户名需为 2–32 位字母、数字或下划线，密码需为 12–256 位');
     const user = { id: id(), username, role: ctx.data.role === 'admin' ? 'admin' : 'user', created: now() };
-    const result = await ctx.env.DB.prepare('INSERT OR IGNORE INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)')
+    const result = await ctx.env.DB.prepare(`INSERT OR IGNORE INTO users(id,username,password_sha,role,created,session_version)
+      SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM users)<500`)
       .bind(user.id, user.username, await hashPassword(ctx.data.password), user.role, user.created, randomHex()).run();
-    return result.meta.changes ? ok({ user }) : fail('用户名已存在', 409);
+    return result.meta.changes ? ok({ user }) : fail('用户名已存在或账号数量已达上限（500）', 409);
   },
   'POST /api/users/password': async ctx => {
     if (!ctx.session) return fail('请先登录', 401);

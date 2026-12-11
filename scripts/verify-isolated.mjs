@@ -7,6 +7,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { parseJsonc } from './deploy-readiness.mjs';
 
 const SOURCE_DIRECTORIES = ['src', 'static', 'migrations', 'scripts', 'tests', 'qa'];
@@ -15,6 +16,9 @@ const CONFIG_KEYS = new Set(['$schema', 'name', 'account_id', 'main', 'compatibi
   'workers_dev', 'routes', 'dev', 'vars', 'assets', 'd1_databases', 'durable_objects', 'exports', 'triggers', 'observability']);
 const FAILURE_LOG_CHAR_LIMIT = 12_000;
 const FAILURE_LOG_LINE_LIMIT = 80;
+const SENSITIVE_LOG_KEY = /secret|token|password|api[_-]?key|private[_-]?key|^(?:proxy[-_])?authorization$|^(?:set[-_])?cookie$/i;
+const JSON_LOG_STRING = String.raw`"(?:\\[\s\S]|[^"\\])*"`;
+const JSON_LOG_FIELD = new RegExp(`(${JSON_LOG_STRING})(\\s*:\\s*)(${JSON_LOG_STRING}|\\[\\s*(?:${JSON_LOG_STRING}(?:\\s*,\\s*${JSON_LOG_STRING})*)?\\s*\\])`, 'g');
 const SAFE_ENV_KEYS = new Set(['path', 'pathext', 'systemroot', 'windir', 'comspec', 'systemdrive',
   'os', 'processor_architecture', 'processor_identifier', 'number_of_processors',
   'programfiles', 'programfiles(x86)', 'programdata', 'lang', 'lc_all', 'term', 'no_color', 'force_color']);
@@ -25,15 +29,21 @@ function requireCondition(condition, code) {
 
 function failureLogTail(path) {
   const contents = readFileSync(path, 'utf8');
-  const truncated = contents.length > FAILURE_LOG_CHAR_LIMIT;
-  const tail = contents.slice(-FAILURE_LOG_CHAR_LIMIT);
-  const lines = tail.split(/\r?\n/).slice(-FAILURE_LOG_LINE_LIMIT);
-  const safeLines = lines.map(line => line
-    .replace(/("(?:[^"]*(?:secret|token|password|api[_-]?key|private[_-]?key)[^"]*)"\s*:\s*")[^"]*(")/gi,
-      '$1[REDACTED]$2')
-    .replace(/\b((?:[A-Z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|API[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_.-]*|AUTHORIZATION|COOKIE|SET-COOKIE)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
-      '$1[REDACTED]'));
-  return `${truncated ? '[Earlier verification output truncated]\n' : ''}${safeLines.join('\n').trim()}`;
+  // Redact whole values before truncating so a long header cannot lose its key
+  // at the output boundary. JSON arrays cover multi-value Set-Cookie logs.
+  const sanitized = stripVTControlCharacters(contents)
+    .replace(JSON_LOG_FIELD, (field, key, separator) => {
+      try { return SENSITIVE_LOG_KEY.test(JSON.parse(key)) ? `${key}${separator}"[REDACTED]"` : field; }
+      catch { return field; }
+    })
+    .replace(/\b((?:(?:PROXY[-_])?AUTHORIZATION|(?:SET[-_])?COOKIE)[ \t]*[:=][ \t]*)[^\r\n]*/gi,
+      '$1[REDACTED]')
+    .replace(/\b([A-Z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|API[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_.-]*[ \t]*[:=][ \t]*)[^\r\n]*/gi,
+      '$1[REDACTED]');
+  const lines = sanitized.split(/\r?\n/);
+  const tail = lines.slice(-FAILURE_LOG_LINE_LIMIT).join('\n');
+  const truncated = lines.length > FAILURE_LOG_LINE_LIMIT || tail.length > FAILURE_LOG_CHAR_LIMIT;
+  return `${truncated ? '[Earlier verification output truncated]\n' : ''}${tail.slice(-FAILURE_LOG_CHAR_LIMIT).trim()}`;
 }
 
 function inputFile(path) {

@@ -43,6 +43,48 @@ test('resolves only public numeric addresses and rejects private DNS answers', a
   );
 });
 
+test('normalizes DNS address whitespace before deduplication and socket connection', async () => {
+  await withDnsMock(
+    (_hostname, type) => type === 'A'
+      ? [{ type: 1, data: ' 93.184.216.34\t' }, { type: 1, data: '93.184.216.34' }]
+      : [{ type: 28, data: '\t2606:4700:4700::1111 ' }],
+    async () => {
+      assert.deepEqual(await resolvePublicProbeAddresses('edge.example.test'), [
+        '93.184.216.34', '2606:4700:4700::1111',
+      ]);
+      const connected: string[] = [];
+      const result = await probeTcpHost('edge.example.test', 443, 3, hostname => {
+        connected.push(hostname);
+        return new FakeSocket(Promise.resolve());
+      });
+      assert.equal(result.alive, true);
+      assert.deepEqual(connected, ['93.184.216.34']);
+    },
+  );
+});
+
+test('rejects mixed public and whitespace-padded private DNS answers before connecting', async () => {
+  let attempts = 0;
+  for (const address of ['\t10.0.0.8 ', ' fd00::1\t']) {
+    const privateType = address.includes(':') ? 'AAAA' : 'A';
+    await withDnsMock(
+      (_hostname, type) => [
+        ...(type === 'A' ? [{ type: 1, data: '93.184.216.34' }] : []),
+        ...(type === privateType ? [{ type: type === 'A' ? 1 : 28, data: address }] : []),
+      ],
+      async () => {
+        await assert.rejects(resolvePublicProbeAddresses('edge.example.test'), /PROBE_TARGET_RESTRICTED/);
+        const result = await probeTcpHost('edge.example.test', 443, 3, () => {
+          attempts++;
+          return new FakeSocket(Promise.resolve());
+        });
+        assert.deepEqual(result, { alive: null, ms: null, reason: 'platform_restricted' });
+      },
+    );
+  }
+  assert.equal(attempts, 0);
+});
+
 test('connects to the checked numeric address instead of re-resolving a hostname', async () => {
   const connected: Array<{ hostname: string; port: number }> = [];
   const socket = new FakeSocket(Promise.resolve());

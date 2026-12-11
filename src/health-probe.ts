@@ -67,7 +67,7 @@ async function lookupType(hostname: string, type: 'A' | 'AAAA', timeoutMs: numbe
   const recordType = type === 'A' ? 1 : 28;
   return answers.filter((answer: any) => answer?.type === recordType).map((answer: any) => {
     if (!validAnswer(answer.data, type)) throw new Error('DNS_RESPONSE_INVALID');
-    return answer.data;
+    return answer.data.trim();
   });
 }
 
