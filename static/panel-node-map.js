@@ -125,7 +125,7 @@
       button.addEventListener('click', () => { if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code); });
       cell.appendChild(button); line.appendChild(cell);
       const checked = row.alive + row.dead;
-      const availability = checked ? Math.round(row.alive * 100 / checked) + '%' : '—';
+      const availability = checked ? Math.round(row.alive * 100 / checked) + '% (' + row.alive + '/' + checked + ')' : '— (' + text('0 次测活', '0 checks') + ')';
       for (const value of [row.total, row.alive + ' / ' + row.dead + ' / ' + row.unknown, availability, row.averageScore === null ? '—' : row.averageScore, row.coverage + '%']) line.appendChild(create('td', value));
       entries.appendChild(line);
     }

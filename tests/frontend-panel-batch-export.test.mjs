@@ -18,7 +18,7 @@ function fixture(language = 'zh') {
   const document = { createElement: tag => { const element = new Element(tag); element.document = document; return element; } }, context = { document, SubHubI18n: { getLang: () => language } };
   runInNewContext(readFileSync(new URL('../static/panel-batch-export.js', import.meta.url), 'utf8'), context);
   let epoch = 1, authorized = true, selected = new Set(['a']), calls = [];
-  const nodes = [{ id: 'a', type: 'vless' }, { id: 'b', type: 'ss' }];
+  const nodes = [{ id: 'a', name: 'Tokyo edge', type: 'vless', server: 'secret.invalid' }, { id: 'b', name: 'Osaka exit', type: 'ss', server: 'other.invalid' }];
   const api = context.SubHubPanelBatchExport;
   const dependencies = { authorized: () => authorized, epoch: () => epoch, getNodes: () => nodes, getSelected: () => selected, onExport: value => { calls.push(value); return true; } };
   api.bind(dependencies); const root = api.mount(document.createElement('main'));
@@ -38,6 +38,15 @@ test('selection changes and old detached controls cannot export a new scope', as
   view.setSelected(new Set(['b'])); assert.equal(await view.api.confirm(), false); assert.equal(view.calls.length, 0);
   view.api.update(); oldButton.events.click(); assert.equal(view.calls.length, 0);
   assert.match(view.root.textContent, /选择已变化/);
+});
+test('confirmation previews a bounded set of selected names without exposing server addresses', () => {
+  const view = fixture();
+  view.api.preview();
+  assert.match(view.root.textContent, /Tokyo edge/);
+  assert.match(view.root.textContent, /服务器地址/);
+  assert.doesNotMatch(view.root.textContent, /secret\.invalid/);
+  view.setSelected(new Set(['a', 'b'])); view.api.update(); view.api.preview();
+  assert.match(view.root.textContent, /Osaka exit/);
 });
 test('logout and stale asynchronous export never show success in another session', async () => {
   const view = fixture(); let resolve;

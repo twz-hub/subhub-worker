@@ -197,7 +197,21 @@ test('regional probe availability excludes untested nodes and remains unknown wi
   ] });
   const root = api.mount(parent), tables = descendants(root).filter(element => element.tag === 'tr');
   assert.match(tables[0].textContent, /测活可用率/);
-  assert.deepEqual(tables.slice(1).map(row => row.children[3].textContent), ['50%', '—']);
+  assert.deepEqual(tables.slice(1).map(row => row.children[3].textContent), ['50% (1/2)', '— (0 次测活)']);
+  assert.match(tables[0].textContent, /测活可用率/);
+});
+
+test('regional probe availability identifies numerator and denominator in both languages', () => {
+  let language = 'zh';
+  const api = fixture({ language: () => language }), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'JP', status: 'alive' }, { country: 'JP' }] });
+  const root = api.mount(parent);
+  let rows = descendants(root).filter(element => element.tag === 'tr');
+  assert.equal(rows[1].children[3].textContent, '100% (1/1)');
+  language = 'en'; api.update();
+  rows = descendants(root).filter(element => element.tag === 'tr');
+  assert.equal(rows[1].children[3].textContent, '100% (1/1)');
+  assert.match(root.textContent, /Alive \/ dead \/ untested/);
 });
 
 test('map reports truncated input without fabricating geographical meaning', () => {

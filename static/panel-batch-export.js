@@ -26,7 +26,7 @@
     const nodes = selectedNodes();
     if (!nodes.length) return false;
     revision++;
-    plan = { format, ids: nodes.map(node => node.id), signature: signature(nodes) };
+    plan = { format, ids: nodes.map(node => node.id), signature: signature(nodes), names: nodes.slice(0, 10).map(node => typeof node.name === 'string' ? node.name.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 120) || text('未命名节点', 'Unnamed node') : text('未命名节点', 'Unnamed node')) };
     message = ''; render(); return true;
   }
   async function confirm() {
@@ -81,6 +81,11 @@
     };
     if (plan) {
       root.appendChild(create('p', text('已预览：CSV，', 'Previewed: CSV, ') + plan.ids.length + text(' 个节点。确认后仅生成本地文件。', ' nodes. Confirm to generate a local file.')));
+      const preview = create('p', text('选中名称预览（最多 10 个，不含服务器地址）：', 'Selected names (up to 10; server addresses are hidden):'));
+      const nameList = create('ul');
+      plan.names.forEach(name => nameList.appendChild(create('li', name)));
+      if (plan.ids.length > plan.names.length) nameList.appendChild(create('li', text('另有 ', 'And ') + (plan.ids.length - plan.names.length) + text(' 个节点未列出。', ' more nodes not shown.')));
+      root.appendChild(preview); root.appendChild(nameList);
       action('confirm', text('确认导出 CSV', 'Confirm CSV export'), () => { void confirm(); });
       action('back', text('返回重新预览', 'Back to preview'), () => { plan = null; message = ''; revision++; render(); });
     } else action('preview', text('预览所选清单', 'Preview selected inventory'), () => preview(select.value), !nodes.length);

@@ -58,6 +58,7 @@ test('invalid counters do not replace valid evidence and old snapshots expire', 
   assert.equal(view.api.update({ ...summary, alive: -1 }), false);
   assert.match(view.text(), /暂无可用快照/);
   view.api.update(summary);
+  assert.equal(view.api.update({ ...summary, unknown: 2 }), false);
   assert.equal(view.api.update({ ...summary, total: 1 }), false);
   assert.equal(view.api.update({ ...summary, total: Infinity }), false);
   assert.match(view.text(), /节点 10/);

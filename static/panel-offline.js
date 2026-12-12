@@ -148,7 +148,7 @@
     if (owner !== epoch()) clear();
     owner = epoch();
     const fields = ['total', 'alive', 'dead', 'unknown'];
-    if (!summary || !fields.every(field => counter(summary[field])) || summary.alive + summary.dead + summary.unknown > summary.total) {
+    if (!summary || !fields.every(field => counter(summary[field])) || summary.alive + summary.dead + summary.unknown !== summary.total) {
       render();
       return false;
     }
