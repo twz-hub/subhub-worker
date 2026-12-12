@@ -24,6 +24,9 @@ export function buildHealthReport(trends: Trends) {
   const sampledDays = dailyBuckets.filter(bucket => bucket.samples > 0);
   const dailyCoverage = { windowDays: dailyBuckets.length, sampledDays: sampledDays.length,
     emptyDays: dailyBuckets.length - sampledDays.length, complete: dailyBuckets.length > 0 && sampledDays.length === dailyBuckets.length };
+  const classifiedSamples = trends.summary.samples + trends.summary.skippedSamples + trends.summary.invalidSamples;
+  const invalidSamplePercent = classifiedSamples
+    ? Math.round(trends.summary.invalidSamples * 1000 / classifiedSamples) / 10 : null;
   const latestDay = sampledDays.at(-1);
   const previousDay = sampledDays.at(-2);
   const consecutiveDays = latestDay && previousDay &&
@@ -51,6 +54,7 @@ export function buildHealthReport(trends: Trends) {
     coverage: { selectedNodes: trends.summary.nodeCount, measuredNodes,
       insufficientNodes: trends.summary.nodeCount - measuredNodes, maxRetainedSamplesPerNode: 40,
       skippedSamples: trends.summary.skippedSamples, invalidSamples: trends.summary.invalidSamples,
+      invalidSamplePercent,
       oversizedHistories: trends.summary.oversizedHistories, completeInventory: false,
       probe: 'retained_tcp_only', minimumSamplesPerMeasuredNode: 3 },
     statistics: { samples: trends.summary.samples, successes: trends.summary.successes, failures: trends.summary.failures,
@@ -96,6 +100,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Daily coverage: ${report.dailyCoverage.sampledDays}/${report.dailyCoverage.windowDays} UTC days sampled; ${report.dailyCoverage.emptyDays} empty; complete=${report.dailyCoverage.complete}`,
     `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
+    `Invalid sample share: ${report.coverage.invalidSamplePercent === null ? 'unknown' : report.coverage.invalidSamplePercent + '%'}`,
     `Recommendations: ${report.recommendations.join(', ') || 'none'}`,
     ...report.buckets.map(bucket => `${bucket.day}: samples=${bucket.samples}; success-rate=${bucket.successRatePercent === null ? 'unknown' : bucket.successRatePercent + '%'}`),
   ].join('\n') + '\n';

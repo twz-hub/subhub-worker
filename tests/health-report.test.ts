@@ -105,6 +105,19 @@ test('daily coverage identifies complete sampled windows without exposing node i
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-coverage-node/);
 });
 
+test('coverage reports invalid sample share separately from skipped and oversized evidence', () => {
+  const history = [sample(1), { ...sample(0), reason: 'udp_unsupported' }, { t: 'bad-time', ok: 1 }, sample(0)];
+  const report = buildHealthReport(buildHealthTrends([{ id: 'private-quality-node', history, history_oversized: 1 }], 1, now));
+  assert.equal(report.coverage.invalidSamples, 1);
+  assert.equal(report.coverage.skippedSamples, 1);
+  assert.equal(report.coverage.oversizedHistories, 1);
+  assert.equal(report.coverage.invalidSamplePercent, 25);
+  assert.match(healthReportText(report), /Invalid sample share: 25%/);
+  const empty = buildHealthReport(buildHealthTrends([], 1, now));
+  assert.equal(empty.coverage.invalidSamplePercent, null);
+  assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-quality-node/);
+});
+
 test('health report delegates bounded trend selection, shares cached read and validates format before D1', async () => {
   let reads = 0;
   const env = { DB: { prepare(query: string) {

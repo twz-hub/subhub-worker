@@ -91,6 +91,18 @@ test('rate limit view exposes the fixed window start and expiry without exposing
   assert.doesNotMatch(JSON.stringify(heavy), new RegExp(owner));
 });
 
+test('rate limit view summarizes remaining bounded owner-registry slots without exposing keys', () => {
+  const empty = apiRateLimitView(undefined, current);
+  assert.equal(empty.ownerSlotsRemaining, API_RATE_OWNER_LIMIT);
+  const state = { version: 1, global: {}, owners: Array.from({ length: API_RATE_OWNER_LIMIT }, (_, index) => ({
+    key: index.toString(16).padStart(64, '0'), windows: { read: { at: current, count: 1 } },
+  })) };
+  const full = apiRateLimitView(state, current);
+  assert.equal(full.activeOwners, API_RATE_OWNER_LIMIT);
+  assert.equal(full.ownerSlotsRemaining, 0);
+  assert.doesNotMatch(JSON.stringify(full), /[a-f0-9]{64}/);
+});
+
 function fixture(denied = false) {
   let admissions = 0, identityReads = 0;
   const secret = 'synthetic-api-rate-secret-at-least-32-characters';

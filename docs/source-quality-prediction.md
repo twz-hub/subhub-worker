@@ -84,3 +84,11 @@ and are not treated as contradictions. These diagnostics do not alter either
 score, status, confidence, or synchronization behavior, and expose no raw error
 content.
 
+## Phase 8 hash-hit ordering
+
+The fixed `assessment.dataQuality` code `hash_hit_after_last_attempt` flags a
+last unchanged-body sync timestamp later than the latest recorded source
+attempt. It is included in `inconsistent_timestamps`; absent timestamps remain
+unknown. This additive integrity diagnostic does not change scores, status,
+confidence, or synchronization behavior and exposes no source content.
+

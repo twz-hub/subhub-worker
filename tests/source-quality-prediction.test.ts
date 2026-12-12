@@ -113,3 +113,13 @@ test('phase seven flags contradictions against observation start and latest erro
   assert.equal(result.assessment.conservativeScore !== null, true);
   assert.doesNotMatch(JSON.stringify(result), /password|token|url|PRIVATE/i);
 });
+
+test('phase eight flags hash-hit timestamps newer than all recorded attempts without changing score', () => {
+  const now = 1_800_000_000_000;
+  const result = predictSourceQuality('source', { attempts: 10, successes: 8, lastHashHit: 3,
+    lastAttemptAt: now - 200, lastSyncAt: now - 300, lastHashHitAt: now - 100 }, now);
+  assert.deepEqual(result.assessment.dataQuality, ['hash_hit_after_last_attempt']);
+  assert.ok(result.assessment.reasons.includes('inconsistent_timestamps'));
+  assert.equal(result.score, 80);
+  assert.doesNotMatch(JSON.stringify(result), /password|token|url|PRIVATE/i);
+});

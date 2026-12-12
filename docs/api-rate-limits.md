@@ -92,3 +92,11 @@ until that class receives its first admitted request in the current window.
 `resetAt` remains the start plus 60 seconds; per-account window anchors are not
 exposed. This makes the documented first-request window semantics explicit to
 read-only consumers without revealing account-level activity.
+
+## Phase 7 registry capacity
+
+The administrator summary also returns `ownerSlotsRemaining`, the number of
+free entries in the bounded active-owner registry (`maxOwners - activeOwners`).
+This helps diagnose when normal requests from new accounts may be held at the
+registry cap; it reveals no owner identity and changes neither admission nor
+eviction behavior.

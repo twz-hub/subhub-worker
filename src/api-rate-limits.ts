@@ -108,6 +108,7 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
   const state = normalizeApiRateLimits(input, nowMs);
   return { version: 1, scope: 'coordinator_api_admission', windowMs: API_RATE_WINDOW_MS,
     activeOwners: state.owners.length, maxOwners: API_RATE_OWNER_LIMIT,
+    ownerSlotsRemaining: Math.max(0, API_RATE_OWNER_LIMIT - state.owners.length),
     classes: Object.entries(API_RATE_LIMITS).map(([rawCategory, limits]) => {
       const category = rawCategory as ManagedClass;
       const window = state.global[category];

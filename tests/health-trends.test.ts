@@ -28,24 +28,31 @@ test('health prediction is bounded, damped and conservative', () => {
   const samples = [0, 0, 0, 1, 1, 1].map((ok, index) => ({ at: now - (5 - index) * 60 * 60_000, ok: Boolean(ok), latency: 100 }));
   const prediction = predictNodeHealth(samples, 100, now);
   assert.deepEqual(prediction, { state: 'improving', confidence: 'low', horizonHours: 24,
-    evidenceSpanHours: 5, latestEvidenceAgeHours: 0, projectedSuccessRatePercent: 100, basis: 'damped_recent_trend' });
+    evidenceSpanHours: 5, largestEvidenceGapHours: 1, latestEvidenceAgeHours: 0,
+    projectedSuccessRatePercent: 100, basis: 'damped_recent_trend' });
   const conservative = predictNodeHealth(samples, -1000, now);
   assert.equal(conservative.projectedSuccessRatePercent, 85);
   assert.equal(predictNodeHealth(samples.slice(0, 5), 100).state, 'unknown');
   const staleSamples = samples.map(sample => ({ ...sample, at: now - 25 * 60 * 60 * 1000 }));
   assert.deepEqual(predictNodeHealth(staleSamples, 100, now), { state: 'unknown', confidence: 'none', horizonHours: 24,
-    evidenceSpanHours: 0, latestEvidenceAgeHours: 25, projectedSuccessRatePercent: null, basis: 'stale_evidence' });
+    evidenceSpanHours: 0, largestEvidenceGapHours: 0, latestEvidenceAgeHours: 25,
+    projectedSuccessRatePercent: null, basis: 'stale_evidence' });
   const freshBoundary = samples.map(sample => ({ ...sample, at: sample.at - 24 * 60 * 60 * 1000 }));
   assert.equal(predictNodeHealth(freshBoundary, 100, now).basis, 'damped_recent_trend');
   const clustered = samples.map((sample, index) => ({ ...sample, at: now - index * 60_000 }));
   assert.deepEqual(predictNodeHealth(clustered, 100, now), { state: 'unknown', confidence: 'none', horizonHours: 24,
-    evidenceSpanHours: 0.1, latestEvidenceAgeHours: 0, projectedSuccessRatePercent: null, basis: 'insufficient_time_span' });
+    evidenceSpanHours: 0.1, largestEvidenceGapHours: 0, latestEvidenceAgeHours: 0,
+    projectedSuccessRatePercent: null, basis: 'insufficient_time_span' });
   const oneHourBoundary = samples.map((sample, index) => ({ ...sample, at: now - (5 - index) * 12 * 60_000 }));
   assert.equal(predictNodeHealth(oneHourBoundary, 100, now).basis, 'damped_recent_trend');
   assert.equal(predictNodeHealth(samples.slice(0, 1), 100, now).evidenceSpanHours, 0);
+  assert.equal(predictNodeHealth(samples.slice(0, 1), 100, now).largestEvidenceGapHours, null);
   assert.equal(predictNodeHealth(samples.slice(0, 1), 100, now).latestEvidenceAgeHours, 5);
   assert.equal(predictNodeHealth([], null, now).latestEvidenceAgeHours, null);
+  assert.equal(predictNodeHealth([], null, now).largestEvidenceGapHours, null);
   assert.equal(predictNodeHealth([{ ...samples[5], at: now - 90_000 }], null, now).latestEvidenceAgeHours, 0);
+  const uneven = [0, 1, 20].map(hours => ({ at: now - hours * 3_600_000, ok: true, latency: 100 }));
+  assert.equal(predictNodeHealth(uneven, null, now).largestEvidenceGapHours, 19);
   const report = buildHealthTrends([{ id: 'forecast', history: [0, 0, 0, 1, 1, 1].map((ok, index) => observation(ok, index + 1)) }], 7, now);
   assert.equal(report.nodes[0].prediction.state, 'improving');
   assert.equal(report.scoring.prediction.reportOnly, true);
