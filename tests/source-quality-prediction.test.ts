@@ -73,3 +73,27 @@ test('phase four exposes an unresolved fixed sync error and discounts only the c
   assert.equal(invalid.assessment.activeSyncError, null);
   assert.doesNotMatch(JSON.stringify([active, invalid]), /PRIVATE_TOKEN|lastError/);
 });
+
+test('phase five reports fixed data-quality flags for clamped counters and contradictory timestamps', () => {
+  const now = 1_800_000_000_000;
+  const result = predictSourceQuality('source', { attempts: 2, successes: 3, lastHashHit: 4,
+    lastAttemptAt: now - 2_000, lastSyncAt: now - 1_000 }, now);
+  assert.equal(result.attempts, 2);
+  assert.equal(result.successes, 2);
+  assert.equal(result.hashHitRate, 1);
+  assert.deepEqual(result.assessment.dataQuality, [
+    'successes_exceed_attempts', 'hash_hits_exceed_successes', 'attempt_before_success',
+  ]);
+  assert.deepEqual(result.assessment.reasons.slice(-2), ['inconsistent_counters', 'inconsistent_timestamps']);
+  assert.doesNotMatch(JSON.stringify(result), /lastError|PRIVATE|password|url/i);
+});
+
+test('phase five leaves valid observation scores and quality flags unchanged', () => {
+  const now = 1_800_000_000_000;
+  const result = predictSourceQuality('valid', { attempts: 10, successes: 9, lastHashHit: 4,
+    lastAttemptAt: now, lastSyncAt: now - 1_000 }, now);
+  assert.deepEqual(result.assessment.dataQuality, []);
+  assert.equal(result.score, 90);
+  assert.ok(!result.assessment.reasons.includes('inconsistent_counters'));
+  assert.ok(!result.assessment.reasons.includes('inconsistent_timestamps'));
+});

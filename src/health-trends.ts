@@ -9,10 +9,11 @@ export type HealthPrediction = {
   confidence: 'none' | 'low' | 'medium' | 'high';
   horizonHours: 24;
   projectedSuccessRatePercent: number | null;
-  basis: 'insufficient_samples' | 'stale_evidence' | 'damped_recent_trend';
+  basis: 'insufficient_samples' | 'insufficient_time_span' | 'stale_evidence' | 'damped_recent_trend';
 };
 const DAY_MS = 86_400_000;
 const MIN_SAMPLES = 3;
+const PREDICTION_MIN_SPAN_MS = 60 * 60_000;
 const PREDICTION_MAX_AGE_MS = DAY_MS;
 const SKIPPED_REASONS = new Set(['udp_unsupported', 'platform_restricted']);
 
@@ -79,6 +80,11 @@ export function predictNodeHealth(samples: Sample[], trendDelta: number | null, 
   if (latestAt !== null && nowMs - latestAt > PREDICTION_MAX_AGE_MS) {
     return { state: 'unknown', confidence: 'none', horizonHours: 24,
       projectedSuccessRatePercent: null, basis: 'stale_evidence' };
+  }
+  const earliestAt = samples.length ? Math.min(...samples.map(sample => sample.at)) : null;
+  if (samples.length >= MIN_SAMPLES * 2 && earliestAt !== null && latestAt !== null && latestAt - earliestAt < PREDICTION_MIN_SPAN_MS) {
+    return { state: 'unknown', confidence: 'none', horizonHours: 24,
+      projectedSuccessRatePercent: null, basis: 'insufficient_time_span' };
   }
   if (samples.length < MIN_SAMPLES * 2 || trendDelta === null) {
     return { state: 'unknown', confidence: 'none', horizonHours: 24,

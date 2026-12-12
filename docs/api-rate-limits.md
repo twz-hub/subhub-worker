@@ -72,3 +72,14 @@ consume two allowances in a short interval. Existing body, concurrency and
 password-work controls still apply independently. The fairness reserve reduces
 contention near the global cap without changing these established window or
 retry semantics.
+
+## Phase 4 fairness diagnostics
+
+Each class in the administrator view now includes `fairnessStartsAtGlobalCount`
+and `fairnessPerOwnerThreshold`. For classes with a reserve, the first value is
+the global count at which an account that has already consumed at least the
+second value may be denied to preserve capacity for lighter-use accounts. The
+threshold is `ceil(perOwnerLimit / 2)`; both values are `null` when the class has
+no reserve. This makes the fixed admission policy observable without exposing
+owner identity or changing admission decisions, counters, retry timing, or
+persistence.

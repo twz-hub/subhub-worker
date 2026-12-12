@@ -25,7 +25,7 @@ test('trend scores measured evidence, exposes insufficient samples and never sco
 });
 
 test('health prediction is bounded, damped and conservative', () => {
-  const samples = [0, 0, 0, 1, 1, 1].map((ok, index) => ({ at: now - (6 - index) * 1000, ok: Boolean(ok), latency: 100 }));
+  const samples = [0, 0, 0, 1, 1, 1].map((ok, index) => ({ at: now - (5 - index) * 60 * 60_000, ok: Boolean(ok), latency: 100 }));
   const prediction = predictNodeHealth(samples, 100);
   assert.deepEqual(prediction, { state: 'improving', confidence: 'low', horizonHours: 24,
     projectedSuccessRatePercent: 100, basis: 'damped_recent_trend' });
@@ -35,8 +35,13 @@ test('health prediction is bounded, damped and conservative', () => {
   const staleSamples = samples.map(sample => ({ ...sample, at: now - 25 * 60 * 60 * 1000 }));
   assert.deepEqual(predictNodeHealth(staleSamples, 100, now), { state: 'unknown', confidence: 'none', horizonHours: 24,
     projectedSuccessRatePercent: null, basis: 'stale_evidence' });
-  const freshBoundary = samples.map(sample => ({ ...sample, at: now - 24 * 60 * 60 * 1000 }));
+  const freshBoundary = samples.map(sample => ({ ...sample, at: sample.at - 24 * 60 * 60 * 1000 }));
   assert.equal(predictNodeHealth(freshBoundary, 100, now).basis, 'damped_recent_trend');
+  const clustered = samples.map((sample, index) => ({ ...sample, at: now - index * 60_000 }));
+  assert.deepEqual(predictNodeHealth(clustered, 100, now), { state: 'unknown', confidence: 'none', horizonHours: 24,
+    projectedSuccessRatePercent: null, basis: 'insufficient_time_span' });
+  const oneHourBoundary = samples.map((sample, index) => ({ ...sample, at: now - (5 - index) * 12 * 60_000 }));
+  assert.equal(predictNodeHealth(oneHourBoundary, 100, now).basis, 'damped_recent_trend');
   const report = buildHealthTrends([{ id: 'forecast', history: [0, 0, 0, 1, 1, 1].map((ok, index) => observation(ok, index + 1)) }], 7, now);
   assert.equal(report.nodes[0].prediction.state, 'improving');
   assert.equal(report.scoring.prediction.reportOnly, true);

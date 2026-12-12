@@ -16,6 +16,18 @@ export function buildHealthReport(trends: Trends) {
   const projectedSuccessRatePercent = usablePredictions.length
     ? Math.round(usablePredictions.reduce((sum, prediction) => sum + prediction.projectedSuccessRatePercent!, 0) /
       usablePredictions.length * 10) / 10 : null;
+  const dailyBuckets = trends.buckets.slice(0, 30);
+  const sampledDays = dailyBuckets.filter(bucket => bucket.samples > 0);
+  const latestDay = sampledDays.at(-1);
+  const previousDay = sampledDays.at(-2);
+  const consecutiveDays = latestDay && previousDay &&
+    Date.parse(`${latestDay.day}T00:00:00.000Z`) - Date.parse(`${previousDay.day}T00:00:00.000Z`) === 86_400_000;
+  const dailyChange = consecutiveDays && latestDay.samples > 0 && previousDay.samples > 0 &&
+    latestDay.successRatePercent !== null && previousDay.successRatePercent !== null
+    ? { previousDay: previousDay.day, latestDay: latestDay.day,
+      successRateDeltaPercentagePoints: Math.round((latestDay.successRatePercent - previousDay.successRatePercent) * 10) / 10,
+      sampleDelta: latestDay.samples - previousDay.samples, reportOnly: true }
+    : null;
   const recommendations: string[] = [];
   const sufficient = measuredNodes > 0;
   const degraded = sufficient && trends.summary.successRatePercent !== null && trends.summary.successRatePercent < 50;
@@ -41,7 +53,8 @@ export function buildHealthReport(trends: Trends) {
     forecast: { scope: 'measured_nodes_in_selected_page', horizonHours: 24, method: 'damped_recent_trend',
       confidenceBasis: 'per_node_sample_count', projectedNodes: usablePredictions.length, staleEvidenceNodes, states: forecastStates,
       meanProjectedSuccessRatePercent: projectedSuccessRatePercent, reportOnly: true },
-    buckets: trends.buckets.slice(0, 30).map(bucket => ({ day: bucket.day, samples: bucket.samples,
+    dailyChange,
+    buckets: dailyBuckets.map(bucket => ({ day: bucket.day, samples: bucket.samples,
       successes: bucket.successes, failures: bucket.failures, successRatePercent: bucket.successRatePercent,
       medianLatencyMs: bucket.medianLatencyMs })),
     recommendations,
@@ -71,6 +84,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `24-hour forecast: ${report.forecast.projectedNodes} projected nodes; mean success rate=${report.forecast.meanProjectedSuccessRatePercent === null ? 'unknown' : report.forecast.meanProjectedSuccessRatePercent + '%'}`,
     `Forecast stale evidence: ${report.forecast.staleEvidenceNodes}`,
     `Forecast states: unknown=${report.forecast.states.unknown}; stable=${report.forecast.states.stable}; improving=${report.forecast.states.improving}; declining=${report.forecast.states.declining}`,
+    `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Recommendations: ${report.recommendations.join(', ') || 'none'}`,
     ...report.buckets.map(bucket => `${bucket.day}: samples=${bucket.samples}; success-rate=${bucket.successRatePercent === null ? 'unknown' : bucket.successRatePercent + '%'}`),

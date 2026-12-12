@@ -5,7 +5,8 @@ export const SOURCE_QUALITY_LIMITS = Object.freeze({ maxSources: 100, staleAfter
 
 export type SourceQualityStatus = 'healthy' | 'degraded' | 'unknown';
 type QualityReason = 'no_observations' | 'limited_observations' | 'stale_success' | 'missing_success_time' |
-  'attempt_after_last_success' | 'observed_failures' | 'active_sync_error';
+  'attempt_after_last_success' | 'observed_failures' | 'active_sync_error' | 'inconsistent_counters' | 'inconsistent_timestamps';
+type SourceDataQuality = 'successes_exceed_attempts' | 'hash_hits_exceed_successes' | 'attempt_before_success';
 export interface SourceQualityPrediction {
   sourceId: string;
   status: SourceQualityStatus;
@@ -25,6 +26,7 @@ export interface SourceQualityPrediction {
     recencyMultiplier: number;
     activeSyncError: SourceSyncErrorCode | null;
     unresolvedFailureMultiplier: number;
+    dataQuality: SourceDataQuality[];
     reasons: QualityReason[];
   };
 }
@@ -33,22 +35,29 @@ const validId = (value: unknown): value is string => typeof value === 'string' &
 const integer = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
 const time = (value: unknown, nowMs: number) => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= nowMs ? Number(value) : null;
 
-function observation(value: unknown, nowMs: number): SourceSyncObservation {
+function observation(value: unknown, nowMs: number): { value: SourceSyncObservation; dataQuality: SourceDataQuality[] } {
   const raw = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const attempts = integer(raw.attempts), successes = Math.min(attempts, integer(raw.successes));
+  const rawAttempts = integer(raw.attempts), rawSuccesses = integer(raw.successes);
+  const rawHashHits = integer(raw.lastHashHit);
+  const dataQuality: SourceDataQuality[] = [];
+  if (rawSuccesses > rawAttempts) dataQuality.push('successes_exceed_attempts');
+  if (rawHashHits > rawSuccesses) dataQuality.push('hash_hits_exceed_successes');
   const rawError = raw.lastError && typeof raw.lastError === 'object' && !Array.isArray(raw.lastError)
     ? raw.lastError as Record<string, unknown> : {};
   const lastError = ['parse_failed', 'fetch_failed', 'quota_limited', 'sync_failed'].includes(String(rawError.code)) &&
     Number.isSafeInteger(rawError.at) && Number(rawError.at) >= 0 && Number(rawError.at) <= nowMs
     ? { code: rawError.code as SourceSyncErrorCode, at: Number(rawError.at) } : null;
-  return {
-    attempts, successes, lastHashHit: Math.min(successes, integer(raw.lastHashHit)),
-    lastSyncAt: time(raw.lastSyncAt, nowMs), lastAttemptAt: time(raw.lastAttemptAt, nowMs),
+  const attempts = rawAttempts, successes = Math.min(attempts, rawSuccesses);
+  const lastSyncAt = time(raw.lastSyncAt, nowMs), lastAttemptAt = time(raw.lastAttemptAt, nowMs);
+  if (lastAttemptAt !== null && lastSyncAt !== null && lastAttemptAt < lastSyncAt) dataQuality.push('attempt_before_success');
+  return { value: {
+    attempts, successes, lastHashHit: Math.min(successes, rawHashHits),
+    lastSyncAt, lastAttemptAt,
     lastHashHitAt: time(raw.lastHashHitAt, nowMs), observedSince: time(raw.observedSince, nowMs), lastError,
-  };
+  }, dataQuality };
 }
 
-function assessment(value: SourceSyncObservation, freshness: SourceQualityPrediction['freshness']) {
+function assessment(value: SourceSyncObservation, freshness: SourceQualityPrediction['freshness'], dataQuality: SourceDataQuality[]) {
   const reasons: QualityReason[] = [];
   const activeSyncError = value.lastError && (value.lastSyncAt === null || value.lastError.at > value.lastSyncAt)
     ? value.lastError.code : null;
@@ -59,6 +68,8 @@ function assessment(value: SourceSyncObservation, freshness: SourceQualityPredic
   if (value.attempts > value.successes) reasons.push('observed_failures');
   if (value.lastAttemptAt !== null && value.lastSyncAt !== null && value.lastAttemptAt > value.lastSyncAt) reasons.push('attempt_after_last_success');
   if (activeSyncError !== null) reasons.push('active_sync_error');
+  if (dataQuality.includes('successes_exceed_attempts') || dataQuality.includes('hash_hits_exceed_successes')) reasons.push('inconsistent_counters');
+  if (dataQuality.includes('attempt_before_success')) reasons.push('inconsistent_timestamps');
   const recencyMultiplier = freshness === 'fresh' ? 1 : freshness === 'stale' ? 0.35 : 0.5;
   const unresolvedFailureMultiplier = activeSyncError === null ? 1 : 0.5;
   const attempts = value.attempts, proportion = attempts ? value.successes / attempts : 0;
@@ -68,17 +79,17 @@ function assessment(value: SourceSyncObservation, freshness: SourceQualityPredic
   return { method: 'wilson_95_lower_bound_with_recency' as const,
     conservativeScore: lower === null ? null : Math.floor(lower * 100 * recencyMultiplier * unresolvedFailureMultiplier),
     reliabilityLowerBoundPercent: lower === null ? null : Math.floor(lower * 1000) / 10,
-    recencyMultiplier, activeSyncError, unresolvedFailureMultiplier, reasons };
+    recencyMultiplier, activeSyncError, unresolvedFailureMultiplier, dataQuality, reasons };
 }
 
 export function predictSourceQuality(sourceId: string, input: unknown, nowMs = Date.now()): SourceQualityPrediction {
-  const value = observation(input, nowMs), attempts = value.attempts, successes = value.successes;
+  const normalized = observation(input, nowMs), value = normalized.value, attempts = value.attempts, successes = value.successes;
   const failures = Math.max(0, attempts - successes);
   const failureRate = attempts ? failures / attempts : null;
   const hashHitRate = successes ? value.lastHashHit / successes : null;
   const lastSuccessAt = value.lastSyncAt;
   const freshness = lastSuccessAt === null ? 'unknown' : nowMs - lastSuccessAt <= SOURCE_QUALITY_LIMITS.staleAfterMs ? 'fresh' : 'stale';
-  const evidence = assessment(value, freshness);
+  const evidence = assessment(value, freshness, normalized.dataQuality);
   if (!attempts) return { sourceId, status: 'unknown', score: null, confidence: 'none', attempts, successes,
     failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, lastSuccessAt, freshness, assessment: evidence };
   const recency = freshness === 'fresh' ? 1 : freshness === 'stale' ? 0.35 : 0.5;

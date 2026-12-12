@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { register } from 'node:module';
 import test from 'node:test';
-import { admitApiRequest, apiRateLimitClass, API_RATE_LIMITS, API_RATE_OWNER_LIMIT, normalizeApiRateLimits } from '../src/api-rate-limits';
+import { admitApiRequest, apiRateLimitClass, apiRateLimitView, API_RATE_LIMITS, API_RATE_OWNER_LIMIT, normalizeApiRateLimits } from '../src/api-rate-limits';
 import { FINGERPRINT_VERSION } from '../src/parser';
 import type { Env } from '../src/types';
 
@@ -65,6 +65,20 @@ test('persisted owner/global budgets are isolated by class, bounded and reset by
   for (let index = 0; index < API_RATE_LIMITS.public_read.global; index++) global = admitApiRequest(global, 'GET', '/api/me', '', current).state;
   assert.equal(admitApiRequest(global, 'GET', '/api/me', '', current).retrySeconds, 60);
   assert.equal(admitApiRequest(global, 'POST', '/api/login', '', current).retrySeconds, 0);
+});
+
+test('rate limit view explains fixed fairness eligibility thresholds without owner data', () => {
+  const classes = apiRateLimitView(undefined, current).classes;
+  const read = classes.find(entry => entry.category === 'read');
+  const heavy = classes.find(entry => entry.category === 'heavy');
+  const publicRead = classes.find(entry => entry.category === 'public_read');
+  assert.deepEqual({ reserved: read?.fairnessReserved, starts: read?.fairnessStartsAtGlobalCount, owner: read?.fairnessPerOwnerThreshold },
+    { reserved: 120, starts: 1080, owner: 120 });
+  assert.deepEqual({ reserved: heavy?.fairnessReserved, starts: heavy?.fairnessStartsAtGlobalCount, owner: heavy?.fairnessPerOwnerThreshold },
+    { reserved: 20, starts: 80, owner: 10 });
+  assert.deepEqual({ reserved: publicRead?.fairnessReserved, starts: publicRead?.fairnessStartsAtGlobalCount, owner: publicRead?.fairnessPerOwnerThreshold },
+    { reserved: 0, starts: null, owner: null });
+  assert.doesNotMatch(JSON.stringify(classes), /owner hash|[a-f0-9]{64}/);
 });
 
 function fixture(denied = false) {

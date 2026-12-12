@@ -54,3 +54,15 @@ conservative score; otherwise the multiplier is `1`. The legacy `score`,
 `status`, `confidence`, and version remain unchanged. This is a triage signal,
 not an automatic source disablement or proof that the provider is unavailable.
 
+## Phase 5 evidence integrity
+
+The additive `assessment.dataQuality` array reports fixed codes when stored
+counters or timestamps contradict one another: `successes_exceed_attempts`,
+`hash_hits_exceed_successes`, and `attempt_before_success`. Existing
+normalization still clamps successes and hash hits to their parent counters;
+these flags make that correction visible without exposing raw input. The
+assessment also adds `inconsistent_counters` or `inconsistent_timestamps` to
+its fixed `reasons` list. Valid observations return an empty array. This does
+not change legacy score/status or the conservative score calculation, and it
+does not imply source failure or change synchronization behavior.
+

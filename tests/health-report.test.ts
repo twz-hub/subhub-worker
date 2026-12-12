@@ -5,7 +5,7 @@ import { buildHealthTrends } from '../src/health-trends';
 import type { Env } from '../src/types';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
-const sample = (ok: number) => ({ t: '2026-12-12T10:00:00Z', ok, ms: 42 });
+const sample = (ok: number, index = 0) => ({ t: new Date(Date.parse('2026-12-12T10:00:00Z') + index * 20 * 60_000).toISOString(), ok, ms: 42 });
 
 test('health report retains evidence scope and never claims healthy for missing samples or platform skips', () => {
   const report = buildHealthReport(buildHealthTrends([{ id: 'SECRET_ID', history: [{ ...sample(1), reason: 'udp_unsupported' }] }], 7, now));
@@ -55,6 +55,24 @@ test('health report identifies stale prediction evidence separately from insuffi
   assert.equal(report.forecast.states.unknown, 1);
   assert.equal(report.forecast.staleEvidenceNodes, 1);
   assert.equal(report.forecast.projectedNodes, 0);
+});
+
+test('health report compares adjacent sampled UTC days without inventing missing-day changes', () => {
+  const history = [
+    ...[1, 1, 0].map((ok, index) => ({ t: new Date(Date.parse('2026-12-10T12:00:00Z') + index * 60_000).toISOString(), ok, ms: 42 })),
+    ...[1, 1, 1].map((ok, index) => ({ t: new Date(Date.parse('2026-12-11T12:00:00Z') + index * 60_000).toISOString(), ok, ms: 42 })),
+  ];
+  const trends = buildHealthTrends([{ id: 'private-daily-node', history }], 7, now);
+  const report = buildHealthReport(trends);
+  assert.deepEqual(report.dailyChange, { previousDay: '2026-12-10', latestDay: '2026-12-11',
+    successRateDeltaPercentagePoints: 33.3, sampleDelta: 0, reportOnly: true });
+  assert.match(healthReportText(report), /Daily change: 2026-12-10 to 2026-12-11/);
+  assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-daily-node/);
+
+  const withGap = buildHealthTrends([{ id: 'private-gap-node', history: [
+    ...history.slice(0, 3), ...[1, 1, 1].map((ok, index) => ({ t: new Date(Date.parse('2026-12-12T12:00:00Z') + index * 60_000).toISOString(), ok, ms: 42 })),
+  ] }], 7, now);
+  assert.equal(buildHealthReport(withGap).dailyChange, null);
 });
 
 test('health report delegates bounded trend selection, shares cached read and validates format before D1', async () => {
