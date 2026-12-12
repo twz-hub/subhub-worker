@@ -50,10 +50,13 @@ test('list navigation and selection only use rendered visible nodes and no write
   view.key('j'); assert.equal(view.document.activeElement, view.list[1].name);
   view.key('j'); assert.equal(view.document.activeElement, view.list[1].name);
   view.key('x'); assert.equal(view.list[1].checkbox.checked, true);
+  assert.match(view.mask.children[0].children[2].textContent, /已选择节点/);
   view.key('a'); assert.equal(view.list[0].checkbox.checked, true);
+  assert.match(view.mask.children[0].children[2].textContent, /已选择当前显示的 2 个节点/);
   assert.equal(view.list[2].checkbox.checked, false);
   view.key('a'); assert.equal(view.list[0].checkbox.checked, false);
   view.key('/'); assert.equal(view.document.activeElement, view.search);
+  assert.match(view.mask.children[0].children[2].textContent, /已聚焦节点搜索/);
 });
 
 test('custom mappings reject duplicate or reserved keys and leave the previous mapping intact', () => {

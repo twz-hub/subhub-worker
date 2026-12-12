@@ -59,7 +59,7 @@
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
     root.hidden = false; content.replaceChildren();
-    let preview = null, generatedAt = 0;
+    let preview = null, generatedAt = 0, previewInfo = null;
     const heading = create('h3', text('分享快照导出', 'Share snapshot export'));
     const note = create('p', text('先选择格式和隐私范围，再生成、检查和复制。不会创建公开分享地址，也不会保存快照。', 'Choose format and privacy scope, then generate, review and copy. No public share address is created and no snapshot is saved.'));
     const controls = create('div', undefined, 'panel-share-v2-controls');
@@ -78,6 +78,7 @@
     copy.disabled = download.disabled = true;
     const output = create('pre', undefined, 'panel-share-v2-output'); output.tabIndex = 0;
     output.setAttribute('aria-label', text('匿名快照导出预览', 'Anonymous snapshot export preview'));
+    previewInfo = create('p', undefined, 'panel-share-v2-preview-info');
     const privacy = create('p', text('隐私边界：始终移除来源名称、地址和凭证；来源节点数量仍可能透露库存规模。导出的文件或剪贴板内容无法撤回，也不会自动过期。', 'Privacy boundary: source names, addresses and credentials are always removed; source node counts can still reveal inventory size. Exported files and clipboard contents cannot be revoked and do not expire automatically.'), 'panel-share-v2-privacy');
     const reviewLabel = create('label', undefined, 'panel-share-v2-review');
     const reviewed = create('input'); reviewed.type = 'checkbox'; reviewed.disabled = true;
@@ -98,7 +99,7 @@
     const invalidate = () => {
       operation++;
       busy = false;
-      preview = null; output.textContent = ''; copy.disabled = download.disabled = true;
+      preview = null; output.textContent = ''; previewInfo.textContent = ''; copy.disabled = download.disabled = true;
       generate.disabled = false; actions.setAttribute('aria-busy', 'false');
       reviewed.checked = false; reviewed.disabled = clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
@@ -114,7 +115,10 @@
     generate.addEventListener('click', () => {
       if (!current() || busy) return;
       operation++;
-      preview = serialize(aggregate(dependencies.getSubs?.()), format, includeQuota); output.textContent = preview;
+      const data = aggregate(dependencies.getSubs?.());
+      preview = serialize(data, format, includeQuota); output.textContent = preview;
+      previewInfo.textContent = text('预览范围：' + data.rows.length + ' 个已加载来源' + (data.truncated ? '（已截断）' : '') + '；' + preview.length + ' 个字符。计数只代表当前预览。',
+        'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters. Counts describe this preview only.');
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
       status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
     });
@@ -138,7 +142,7 @@
     copy.addEventListener('click', () => run('copy', copy)); download.addEventListener('click', () => run('download', download));
     controls.append(formatLabel, quotaLabel); actions.append(generate, copy, download);
     actions.append(clearPreview);
-    content.append(heading, note, controls, actions, output, privacy, reviewLabel);
+    content.append(heading, note, controls, actions, output, previewInfo, privacy, reviewLabel);
     status.textContent = text('尚未生成快照；导出只读取当前已加载来源。', 'No snapshot generated; exports read only currently loaded sources.');
   }
 

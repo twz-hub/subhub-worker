@@ -43,6 +43,7 @@ test('comparison uses only 2–4 selected loaded nodes and never silently trunca
   assert.match(view.mask.textContent, /Node one.*Node two/);
   assert.doesNotMatch(view.mask.textContent, /Node three|secret/);
   assert.match(view.mask.textContent, /1 存活 \/ 2 次/);
+  assert.match(view.mask.textContent, /所选中评分位置.*第 1 \/ 2/);
   view.select(['one']); assert.equal(view.mask.hidden, true); assert.equal(view.trigger.disabled, true);
   view.select(['one', 'two', 'three', 'four', 'five']); assert.equal(view.api.open(), false);
   view.select(['one', 'missing']); assert.equal(view.api.open(), false);

@@ -78,6 +78,7 @@
       partialSamples: recentTrend.at(-1)?.samples || 0,
       partialFailures: recentTrend.at(-1)?.failures || 0,
     };
+    recentEvidence.failureRate = recentEvidence.samples ? Math.round(recentEvidence.failures / recentEvidence.samples * 1000) / 10 : null;
     return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution, recentTrend, recentEvidence,
       nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
       scored, averageScore: scored ? Math.round(scoreTotal / scored) : null,
@@ -160,6 +161,7 @@
     metrics.append(metric(text('节点总数', 'Nodes'), data.total, text('当前已加载节点', 'Currently loaded nodes')),
       metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : data.availability + '%', data.alive + text(' 存活 · ', ' alive · ') + data.dead + text(' 失效', ' unavailable'), data.availability === null ? 'unknown' : data.availability >= 90 ? 'good' : 'warn'),
       metric(text('平均评分', 'Average score'), data.averageScore === null ? text('待评估', 'Unrated') : data.averageScore + ' / 100', data.scored + text(' 个节点有评分', ' nodes rated')),
+      metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : data.recentEvidence.failureRate + '%', data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failureRate > 0 ? 'warn' : 'good'),
       metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('评分检测到超过 24 小时或缺少可信时间', 'Scoring detects evidence older than 24 hours or missing a trusted timestamp'), data.stale ? 'warn' : 'good'),
       metric(text('来源状态', 'Source status'), data.sources ? data.sourceFresh + ' / ' + data.sources : text('无来源', 'No sources'), text('7 天内有同步证据', 'with sync evidence in 7 days')),
       metric(text('供应商配额快照名义合计', 'Nominal supplier quota snapshot total'), data.remaining === null ? text('未知', 'Unknown') : data.remaining + ' B', text(data.quotaKnown + ' 个来源字段完整；来源可能共用账户并重复计数，不代表可用总量或平台流量。', data.quotaKnown + ' complete source snapshots; shared accounts may be double-counted. Not total available or platform traffic.')));

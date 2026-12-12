@@ -13,6 +13,7 @@
   const storageKey = 'subhub_shortcuts_v1';
   let preferences = { enabled: true, keys: { ...defaults } }, persisted = true, settings = null, helpBody = null;
   let recording = null;
+  let actionStatus = null;
   const copy = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   function normalize(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, 'enabled') || !Object.hasOwn(value, 'keys') || typeof value.enabled !== 'boolean' ||
@@ -157,7 +158,7 @@
     if (!preferences.enabled || event.shiftKey || dependencies.isNodePage?.() !== true) return;
     if (event.key === preferences.keys.search) {
       const search = document.getElementById('nodeSearch');
-      if (visible(search)) { event.preventDefault(); search.focus(); }
+      if (visible(search)) { event.preventDefault(); search.focus(); announce('已聚焦节点搜索。', 'Node search focused.'); }
       return;
     }
     const list = rows();
@@ -168,16 +169,21 @@
       const step = ['ArrowDown', preferences.keys.next].includes(event.key) ? 1 : -1;
       const next = index < 0 ? (step > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, index + step));
       const button = list[next].querySelector('.node-name');
-      if (button) { event.preventDefault(); button.focus(); }
+      if (button) { event.preventDefault(); button.focus(); announce('已聚焦第 ' + (next + 1) + ' 个当前显示节点。', 'Focused visible node ' + (next + 1) + '.'); }
     } else if (event.key === preferences.keys.select && index >= 0) {
       const checkbox = current.querySelector('[data-check]');
-      if (checkbox && !checkbox.disabled) { event.preventDefault(); checkbox.click(); }
+      if (checkbox && !checkbox.disabled) { event.preventDefault(); checkbox.click(); announce(checkbox.checked ? '已选择节点。' : '已取消选择节点。', checkbox.checked ? 'Node selected.' : 'Node selection cleared.'); }
     } else if (event.key === preferences.keys.all) {
       const boxes = list.map(row => row.querySelector('[data-check]')).filter(box => box && !box.disabled);
       const checked = !boxes.every(box => box.checked);
       event.preventDefault();
       for (const box of boxes) if (box.checked !== checked) box.click();
+      announce(checked ? '已选择当前显示的 ' + boxes.length + ' 个节点。' : '已取消当前显示节点的选择。', checked ? 'Selected ' + boxes.length + ' visible nodes.' : 'Cleared visible node selection.');
     }
+  }
+
+  function announce(chinese, english) {
+    if (actionStatus) actionStatus.textContent = copy(chinese, english);
   }
 
   function cancelRecording() {
@@ -237,8 +243,10 @@
     dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'keyboardHelpTitle');
     const title = document.createElement('h2'); title.id = 'keyboardHelpTitle'; title.textContent = '键盘快捷键';
     const body = document.createElement('p'); helpBody = body; renderPreferences();
+    actionStatus = document.createElement('p'); actionStatus.className = 'keyboard-action-status';
+    actionStatus.setAttribute('role', 'status'); actionStatus.setAttribute('aria-live', 'polite'); actionStatus.setAttribute('aria-atomic', 'true');
     closeButton = document.createElement('button'); closeButton.type = 'button'; closeButton.className = 'btn btn-primary'; closeButton.textContent = '关闭帮助'; closeButton.addEventListener('click', () => close());
-    dialog.append(title, body, closeButton); mask.appendChild(dialog); document.body.appendChild(mask);
+    dialog.append(title, body, actionStatus, closeButton); mask.appendChild(dialog); document.body.appendChild(mask);
     mask.addEventListener('click', event => { if (event.target === mask) close(); });
     document.addEventListener('keydown', keydown);
     document.addEventListener('focusin', event => {

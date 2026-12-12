@@ -31,7 +31,7 @@ function fixture(options = {}) {
 }
 
 function confirm(view) {
-  const checkbox = view.root.children[0].children[6].children[0];
+  const checkbox = view.root.children[0].children[7].children[0];
   checkbox.checked = true; checkbox.events.change();
 }
 
@@ -64,6 +64,8 @@ test('preview must be generated before copy and copy failure is actionable', asy
   await actions[1].events.click();
   assert.equal(view.copied.length, 0);
   actions[0].events.click();
+  assert.match(content.children[5].textContent, /1 个已加载来源.*个字符。计数只代表当前预览/);
+  assert.equal(content.children[4].textContent.length, Number(content.children[5].textContent.match(/；(\d+) 个字符/)[1]));
   confirm(view);
   await actions[1].events.click();
   assert.equal(view.copied.length, 1);
@@ -93,8 +95,9 @@ test('sharing requires review and changed options reset confirmation', async () 
   const format = content.children[2].children[0].children[0];
   format.value = 'json'; format.events.change();
   assert.equal(actions[1].disabled, true);
-  assert.equal(content.children[6].children[0].checked, false);
-  assert.match(content.children[5].textContent, /无法撤回|cannot be revoked/);
+  assert.equal(content.children[7].children[0].checked, false);
+  assert.equal(content.children[5].textContent, '');
+  assert.match(content.children[6].textContent, /无法撤回|cannot be revoked/);
 });
 
 test('expired or changed previews cannot be exported without renewed review', async () => {

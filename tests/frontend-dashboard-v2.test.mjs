@@ -87,6 +87,14 @@ test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-
   assert.equal(data.recentEvidence.failures, 1);
   assert.equal(data.recentEvidence.partialSamples, 2);
   assert.equal(data.recentEvidence.partialFailures, 1);
+  assert.equal(data.recentEvidence.failureRate, 33.3);
+});
+
+test('dashboard marks a missing seven-day probe window unknown rather than zero percent', () => {
+  const api = fixture();
+  const data = api.analyze([{ status: 'alive', history: [{ t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' }] }], [], now);
+  assert.equal(data.recentEvidence.samples, 0);
+  assert.equal(data.recentEvidence.failureRate, null);
 });
 
 test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {
@@ -105,6 +113,7 @@ test('dashboard renders readable attention and trend evidence without leaking no
   const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
   const output = walk(root);
   assert.match(output, /优先关注/); assert.match(output, /最近 7 个 UTC 日/); assert.match(output, /无样本/); assert.match(output, /1 \/ 1 · 100%/); assert.match(output, /完整 UTC 日有样本：0 \/ 6/);
+  assert.match(output, /7 日测活失败率/); assert.match(output, /1 \/ 1 个有效 TCP 样本失败；非 SLA/);
   assert.doesNotMatch(output, /PRIVATE|private\/token/);
   const content = root.children[3]; assert.equal(content.getAttribute('aria-busy'), 'false');
   api.clear(); assert.equal(content.children.length, 0); assert.equal(root.hidden, true);

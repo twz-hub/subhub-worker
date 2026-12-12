@@ -100,17 +100,24 @@
     content.replaceChildren();
     heading.textContent = copy('节点对比', 'Node comparison');
     closeButton.textContent = copy('关闭对比', 'Close comparison');
+    const scores = nodes.map(node => {
+      const result = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
+      return result && Number.isFinite(result.score) ? result.score : null;
+    });
     for (const node of nodes) {
       const card = create('article', 'node-compare-card');
       card.appendChild(create('h3', '', typeof node.name === 'string' ? node.name.slice(0, 256) : copy('未命名节点', 'Unnamed node')));
       const rawQuality = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
       const quality = rawQuality && (globalThis.SubHubBusinessCopy?.translateQuality(rawQuality, english() ? 'en' : 'zh-CN') || rawQuality);
+      const scorePosition = Number.isFinite(quality?.score) ? 1 + scores.filter(score => score !== null && score > quality.score).length : null;
+      const rank = scorePosition ? copy(`第 ${scorePosition} / ${scores.length}`, `Rank ${scorePosition} / ${scores.length}`) : copy('评分未知', 'Score unknown');
       const samples = history(node);
       const successes = samples.filter(sample => sample.ok === 1).length;
       const latency = typeof node.latency_ms === 'number' && Number.isFinite(node.latency_ms) && node.latency_ms >= 0 ? node.latency_ms + ' ms' : '—';
       const labels = { alive: copy('存活', 'Alive'), dead: copy('失效', 'Unavailable'), unknown: copy('未检测', 'Untested'), checking: copy('检测中', 'Probing') };
       const values = [
         [copy('质量评分', 'Quality score'), quality?.score == null ? copy('待评估', 'Unrated') : quality.score + ' / 100 · ' + quality.label],
+        [copy('所选中评分位置', 'Selected-set score position'), rank],
         [copy('检测状态', 'Probe status'), Object.hasOwn(labels, node.status) ? labels[node.status] : labels.unknown],
         [copy('TCP 延迟', 'TCP latency'), latency],
         [copy('协议', 'Protocol'), typeof node.type === 'string' ? node.type : '—'],
