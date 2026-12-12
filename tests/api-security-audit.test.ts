@@ -88,7 +88,7 @@ test('ordinary users cannot access administrative mutations and source observabi
   const env = { SESSION_SECRET: sessionSecret, DB: { prepare: () => ({ bind: () => ({
     first: async () => ({ id: 'reader', username: 'reader', role: 'user', session_version: 'v1' }),
   }) }) } } as unknown as Env;
-  for (const [method, path] of [['POST', '/api/nodes/import'], ['POST', '/api/restore'], ['GET', '/api/subs/status']]) {
+  for (const [method, path] of [['POST', '/api/nodes/import'], ['POST', '/api/restore'], ['GET', '/api/subs/status'], ['GET', '/api/health/trends']]) {
     const response = await preauthorizeApplicationRequest(new Request('https://panel.example.invalid' + path, {
       method, headers: { 'Content-Type': 'application/json', Cookie: `__Host-subhub_panel=${payload}.${signature}` },
       ...(method === 'POST' ? { body: '{}' } : {}),

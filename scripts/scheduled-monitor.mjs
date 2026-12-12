@@ -171,6 +171,7 @@ export async function runMonitor(options) {
               !['DISTRIBUTION_RATE_LIMIT_BURST', 'DISTRIBUTION_INVALID_ACCESS_BURST'].includes(alert))) throw new Error('API_SHAPE');
         distributionMetrics = { requests: distribution.requests, served: distribution.served,
           denied: distribution.denied, failed: distribution.failed, throttled: distribution.throttled,
+          bodyBytes: count(distribution.bodyBytes ?? 0), notModified: count(distribution.notModified ?? 0),
           alerts: distribution.alerts };
       }
       report.metrics = { status: 'ok', nodes: { total, alive, dead,

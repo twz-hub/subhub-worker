@@ -53,13 +53,41 @@ function source(database: MemoryD1, id: string) {
 
 test('merge policy rejects ambiguous input and safely defaults persisted invalid values', () => {
   for (const nameConflict of ['source-owned', 'preserve-existing', 'unshared-source-owned']) {
-    assert.deepEqual(normalizeNodeMergePolicy({ nameConflict }), { nameConflict });
+    assert.deepEqual(normalizeNodeMergePolicy({ nameConflict }), { nameConflict, countryConflict: 'follow-name' });
   }
   for (const value of [null, [], {}, { nameConflict: 'endpoint' }, { nameConflict: 'source-owned', credentials: 'incoming' }]) {
     assert.throws(() => normalizeNodeMergePolicy(value), /node_merge_policy/);
-    assert.deepEqual(readNodeMergePolicy(value), { nameConflict: 'source-owned' });
+    assert.deepEqual(readNodeMergePolicy(value), { nameConflict: 'source-owned', countryConflict: 'follow-name' });
   }
+  assert.throws(() => normalizeNodeMergePolicy({ nameConflict: 'source-owned', countryConflict: 'incoming' }), /node_merge_policy/);
+  assert.throws(() => normalizeNodeMergePolicy({ nameConflict: 'source-owned', countryConflict: undefined }), /node_merge_policy/);
 });
+
+for (const countryConflict of ['follow-name', 'preserve-existing'] as const) {
+  test(`${countryConflict}: owner renames independently preserve or derive country without touching connection or user fields`, async t => {
+    const database = new MemoryD1();
+    t.after(() => database.sqlite.close());
+    const env = { DB: database } as unknown as Env;
+    const first = source(database, 'first'), second = source(database, 'second');
+    await syncSubscriptionContent(env, first(), body('US first'));
+    await syncSubscriptionContent(env, second(), body('other-source'));
+    database.sqlite.exec("UPDATE nodes SET country='DE',node_group='manual',pinned=1,disabled=1,status='alive'");
+    const original = database.sqlite.prepare('SELECT * FROM nodes').get()!;
+    await setSettings(env, { node_merge_policy: { nameConflict: 'source-owned', countryConflict } });
+    await syncSubscriptionContent(env, second(), body('JP non-owner'));
+    assert.equal(database.sqlite.prepare('SELECT country FROM nodes').get()!.country, 'DE');
+    await syncSubscriptionContent(env, first(), body('JP owner'));
+    const updated = database.sqlite.prepare('SELECT * FROM nodes').get()!;
+    assert.equal(updated.country, countryConflict === 'follow-name' ? 'JP' : 'DE');
+    assert.equal(updated.name, 'JP owner');
+    for (const field of ['id', 'detail', 'fingerprint', 'source', 'node_group', 'pinned', 'disabled', 'status', 'history']) {
+      assert.equal(updated[field], original[field], field);
+    }
+    const before = database.changes();
+    await syncSubscriptionContent(env, first(), body('JP owner'));
+    assert.equal(database.changes(), before);
+  });
+}
 
 for (const nameConflict of ['source-owned', 'preserve-existing', 'unshared-source-owned']) {
   test(`${nameConflict}: exact duplicates share membership while name conflicts follow configured policy`, async t => {

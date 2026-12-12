@@ -35,6 +35,7 @@ function fixture(cleanup: (callback: () => void) => void) {
     .run('node', 'Synthetic', JSON.stringify(detail), detail.type, detail.server, detail.port, 'synthetic-fingerprint', 'manual', '2026-12-12');
   const events: string[] = [];
   const outcomes: Array<{ outcome: string; format?: string }> = [];
+  const transfers: Array<{ bytes: number; notModified: boolean } | undefined> = [];
   const cache = new Map<string, unknown>();
   let failExport = false;
   const env = {
@@ -50,7 +51,9 @@ function fixture(cleanup: (callback: () => void) => void) {
     } },
     CLOUD: {
       async subscriptionDownload() { return null; },
-      recordDistributionOutcome(outcome: string, format?: string) { outcomes.push({ outcome, format }); },
+      recordDistributionOutcome(outcome: string, format?: string, transfer?: { bytes: number; notModified: boolean }) {
+        outcomes.push({ outcome, format }); transfers.push(transfer);
+      },
       async memo(key: string, ttl: number, load: () => Promise<unknown>) {
         events.push('memo:' + key);
         if (failExport && key.startsWith('export-')) throw new Error('synthetic-export-failure');
@@ -59,13 +62,13 @@ function fixture(cleanup: (callback: () => void) => void) {
       },
     },
   } as unknown as Env;
-  function download(key = token, query = '', agent?: string) {
+  function download(key = token, query = '', agent?: string, etag?: string) {
     const url = new URL('https://panel.example.invalid/sub/' + key + query);
     return subscriptionResponse({ env, url, request: new Request(url, {
-      headers: agent === undefined ? {} : { 'User-Agent': agent },
+      headers: { ...(agent === undefined ? {} : { 'User-Agent': agent }), ...(etag ? { 'If-None-Match': etag } : {}) },
     }), data: {} } as Context);
   }
-  return { database, events, outcomes, download, token, userToken, fail: () => { failExport = true; } };
+  return { database, events, outcomes, transfers, download, token, userToken, clear: () => cache.clear(), fail: () => { failExport = true; } };
 }
 
 test('subscription API chooses UA formats, preserves no-UA output and honors explicit overrides', async context => {
@@ -111,4 +114,44 @@ test('subscription API records output failures without successful-download obser
   view.fail();
   await assert.rejects(view.download(view.token, '', 'sing-box/1'), /synthetic-export-failure/);
   assert.deepEqual(view.outcomes, [{ outcome: 'failed', format: undefined }]);
+});
+
+test('conditional subscription responses authenticate every request and isolate format validators', async context => {
+  const view = fixture(callback => context.after(callback));
+  const first = await view.download(view.token, '?target=links');
+  const etag = first.headers.get('ETag')!;
+  const text = await first.text();
+  assert.match(etag, /^"[a-f0-9]{64}"$/);
+  assert.deepEqual(view.transfers.at(-1), { bytes: Buffer.byteLength(text), notModified: false });
+  for (const condition of [etag, 'W/' + etag, '"other", W/' + etag, '*']) {
+    const response = await view.download(view.token, '?target=links', undefined, condition);
+    assert.equal(response.status, 304);
+    assert.equal(response.body, null);
+    assert.equal(response.headers.get('ETag'), etag);
+    assert.equal(response.headers.get('Content-Length'), null);
+    assert.match(response.headers.get('Cache-Control')!, /no-store, private/);
+    assert.equal(response.headers.get('Vary'), 'User-Agent');
+    assert.deepEqual(view.transfers.at(-1), { bytes: 0, notModified: true });
+  }
+  const otherFormat = await view.download(view.token, '?target=base64', undefined, etag);
+  assert.equal(otherFormat.status, 200);
+  assert.notEqual(otherFormat.headers.get('ETag'), etag);
+  view.database.prepare('DELETE FROM tokens').run();
+  view.events.length = 0;
+  assert.equal((await view.download(view.token, '?target=links', undefined, etag)).status, 403);
+  assert.ok(!view.events.some(event => event.startsWith('memo:')));
+  view.database.prepare("UPDATE user_subscriptions SET status='rejected',token=NULL").run();
+  assert.equal((await view.download(view.userToken, '?target=links', undefined, '*')).status, 403);
+});
+
+test('conditional cache refresh changes validators together with the representation', async context => {
+  const view = fixture(callback => context.after(callback));
+  const initial = await view.download(view.token, '?target=clash');
+  const etag = initial.headers.get('ETag')!;
+  view.database.prepare("UPDATE nodes SET name='Changed node'").run();
+  view.clear();
+  const response = await view.download(view.token, '?target=clash', undefined, etag);
+  assert.equal(response.status, 200);
+  assert.notEqual(response.headers.get('ETag'), etag);
+  assert.match(await response.text(), /Changed node/);
 });

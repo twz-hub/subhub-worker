@@ -161,7 +161,7 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
   const source = 'sub:' + sub.id;
   const oldIds = parseJSON<string[]>(sub.node_ids, []);
   const [old, otherSubs] = await env.DB.batch<any>([
-    env.DB.prepare('SELECT id,fingerprint,source,name FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
+    env.DB.prepare('SELECT id,fingerprint,source,name,country FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
     env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id!=?').bind(sub.id),
   ]);
   const sharedIds = new Set(otherSubs.results.flatMap(row => parseJSON<string[]>(row.node_ids, [])));
@@ -185,7 +185,8 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
     const previous = oldByFingerprint.get(fingerprints[index]);
     if (previous && canRenameSourceNode(mergePolicy, str(previous.source), source, sharedIds.has(str(previous.id))) &&
         previous.name !== node.name && !renamed.has(str(previous.id))) {
-      updates.push({ id: str(previous.id), name: node.name, country: detectCountry(node.name) });
+      updates.push({ id: str(previous.id), name: node.name,
+        country: mergePolicy.countryConflict === 'preserve-existing' ? str(previous.country) : detectCountry(node.name) });
       renamed.add(str(previous.id));
     }
   }

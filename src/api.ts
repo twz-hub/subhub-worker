@@ -5,13 +5,14 @@ import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from '.
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, readVerifiedBackup, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
+import { healthTrends } from './health-trends';
 import { clashStatus, syncClash } from './clash';
-import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, timestamp } from './util';
+import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, textEncoder, timestamp } from './util';
 import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
-import { subscriptionTarget } from './subscription-distribution';
+import { matchesSubscriptionETag, subscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 export { nodeView } from './node-view';
@@ -84,6 +85,7 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/health/trends': async ctx => ok(await healthTrends(ctx.env, ctx.url)),
   'GET /api/summary': summary,
   'GET /api/runtime': async ctx => ok({ runtime: await runtime(ctx.env) }),
   'GET /api/nodes': async ctx => {
@@ -350,19 +352,27 @@ const routes: Record<string, Handler> = {
   },
 };
 
-export async function exportResponse(ctx: Context, target: string) {
+export async function exportResponse(ctx: Context, target: string, conditional = false) {
   target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
   const load = async () => {
   const st = await getSettings(ctx.env), nodes = await exportNodes(ctx.env);
-  if (target === 'singbox') return JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2);
-  if (target === 'base64' || target === 'links') return exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text;
-  return configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
+  const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
+    : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
+    : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
+  return { text, etag: '"' + await sha256(target + '\n' + text) + '"', bytes: textEncoder.encode(text).byteLength };
   };
-  const text = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
+  const representation = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
     ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
-  const response = textResponse(ctx, text, kind[0], kind[1]);
+  const response = textResponse(ctx, representation.text, kind[0], kind[1]);
+  response.headers.set('ETag', representation.etag);
+  response.headers.set('Content-Length', String(representation.bytes));
   if (target === 'clash') response.headers.set('profile-update-interval', '6');
+  if (conditional && matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
+    const headers = new Headers(response.headers);
+    headers.delete('Content-Length');
+    return new Response(null, { status: 304, headers });
+  }
   return response;
 }
 
@@ -393,9 +403,10 @@ export async function subscriptionResponse(ctx: Context) {
   if (!row) { record?.('denied'); return fail('无效的订阅密钥', 403); }
   await ensureIdentity(ctx.env);
   const target = subscriptionTarget(ctx.url, ctx.request.headers.get('User-Agent'));
-  const response = await exportResponse(ctx, target);
+  const response = await exportResponse(ctx, target, true);
   response.headers.set('Vary', 'User-Agent');
-  record?.('served', target);
+  record?.('served', target, { bytes: response.status === 304 ? 0 : Number(response.headers.get('Content-Length')),
+    notModified: response.status === 304 });
   return response;
   } catch (error) { record?.('failed'); throw error; }
 }

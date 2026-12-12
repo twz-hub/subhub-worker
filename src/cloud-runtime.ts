@@ -145,6 +145,10 @@ export class ApplicationCache {
   private entries = new Map<string, { expires: number; value: unknown }>();
   private generation = 0;
   clear() { this.generation++; this.entries.clear(); }
+  deletePrefix(prefix: string) {
+    this.generation++;
+    for (const key of this.entries.keys()) if (key.startsWith(prefix)) this.entries.delete(key);
+  }
   delete(key: string, ...otherKeys: string[]) {
     this.generation++;
     this.entries.delete(key);
@@ -158,7 +162,9 @@ export class ApplicationCache {
     const value = await load();
     // Keep large export/backup bodies out of the object's persistent cache.
     // An invalidation while load() was in flight must not reintroduce old data.
-    if (generation === this.generation && ttlMs > 0 && (typeof value !== 'string' || value.length <= 2_000_000)) {
+    const body = typeof value === 'string' ? value : value && typeof value === 'object' &&
+      'text' in value && typeof value.text === 'string' ? value.text : null;
+    if (generation === this.generation && ttlMs > 0 && (body === null || body.length <= 2_000_000)) {
       const current = Date.now();
       for (const [entryKey, entry] of this.entries) if (entry.expires <= current) this.entries.delete(entryKey);
       if (!this.entries.has(key) && this.entries.size >= 12) this.entries.delete(this.entries.keys().next().value!);
@@ -172,6 +178,7 @@ const HEALTH_VIEW_CACHE_KEYS = ['settings', 'nodes-list', 'summary', 'preview', 
   'health-analytics-7', 'health-analytics-14', 'health-analytics-30'] as const;
 
 export function invalidateHealthViews(cache: ApplicationCache): void {
+  cache.deletePrefix('health-trends:');
   cache.delete(HEALTH_VIEW_CACHE_KEYS[0], ...HEALTH_VIEW_CACHE_KEYS.slice(1));
 }
 
@@ -187,5 +194,5 @@ export interface CloudRuntime {
   reserveHealthQueue(count: number): Promise<void>;
   subscriptionDownload?(id: string, recordStatistics?: boolean, countGlobal?: boolean): Promise<Response | null>;
   recordSubscriptionDownload?(id: string): Promise<void>;
-  recordDistributionOutcome?(outcome: 'served' | 'denied' | 'failed', format?: 'clash' | 'singbox' | 'base64' | 'links'): void;
+  recordDistributionOutcome?(outcome: 'served' | 'denied' | 'failed', format?: 'clash' | 'singbox' | 'base64' | 'links', transfer?: { bytes: number; notModified: boolean }): void;
 }

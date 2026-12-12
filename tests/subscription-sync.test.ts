@@ -31,7 +31,7 @@ class MemoryDB {
   execute(statement: MemoryStatement): Row[] {
     const { sql, values } = statement;
     if (sql === 'SELECT key, value FROM settings') return [];
-    if (sql.startsWith('SELECT id,fingerprint,source,name FROM nodes')) {
+    if (sql.startsWith('SELECT id,fingerprint,source,name,country FROM nodes')) {
       const ids = new Set(JSON.parse(values[0]));
       return this.nodes.filter(node => ids.has(node.id)).map(node => ({ ...node }));
     }

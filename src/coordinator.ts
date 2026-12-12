@@ -89,7 +89,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         subscriptionDownload: (id, recordStatistics = true, countGlobal = true) => this.downloads.admit(id, recordStatistics, countGlobal),
         recordSubscriptionDownload: id => this.downloads.recordDownload(id),
-        recordDistributionOutcome: (outcome, format) => this.downloads.recordOutcome(outcome, format),
+        recordDistributionOutcome: (outcome, format, transfer) => this.downloads.recordOutcome(outcome, format, transfer),
         reserveHealthQueue: async count => {
           const reservation = reserveHealthQueue(this.scheduler, count);
           this.scheduler = reservation.state;

@@ -11,6 +11,7 @@ const MAX_TOKENS = 2048;
 type DistributionFormat = 'clash' | 'singbox' | 'base64' | 'links';
 interface DownloadActivity {
   requests: number; served: number; denied: number; failed: number; throttled: number;
+  bodyBytes?: number; notModified?: number;
   formats: Record<DistributionFormat, number>;
   windowAt: number; windowRequests: number; windowDenied: number; windowThrottled: number;
 }
@@ -25,6 +26,7 @@ function activity(input: DownloadActivity | undefined, current: number): Downloa
   const validWindow = count(input?.windowAt) <= current && current - count(input?.windowAt) < WINDOW_MS;
   return { requests: count(input?.requests), served: count(input?.served), denied: count(input?.denied),
     failed: count(input?.failed), throttled: count(input?.throttled),
+    bodyBytes: count(input?.bodyBytes), notModified: count(input?.notModified),
     formats: { clash: count(input?.formats?.clash), singbox: count(input?.formats?.singbox),
       base64: count(input?.formats?.base64), links: count(input?.formats?.links) },
     windowAt: validWindow ? count(input?.windowAt) : current,
@@ -62,11 +64,16 @@ export class SubscriptionDownloads {
     return currentActivity;
   }
 
-  recordOutcome(outcome: 'served' | 'denied' | 'failed', format?: DistributionFormat): void {
+  recordOutcome(outcome: 'served' | 'denied' | 'failed', format?: DistributionFormat,
+    transfer?: { bytes: number; notModified: boolean }): void {
     const current = this.currentActivity();
     current[outcome] = increment(current[outcome]);
     if (outcome === 'denied') current.windowDenied = increment(current.windowDenied);
     if (outcome === 'served' && format && Object.hasOwn(current.formats, format)) current.formats[format] = increment(current.formats[format]);
+    if (outcome === 'served' && transfer) {
+      current.bodyBytes = Math.min(Number.MAX_SAFE_INTEGER, count(current.bodyBytes) + count(transfer.bytes));
+      if (transfer.notModified) current.notModified = increment(count(current.notModified));
+    }
   }
 
   view() {
@@ -77,6 +84,7 @@ export class SubscriptionDownloads {
     return { scope: 'this_coordinator_observed_subscription_requests', day: this.budget.day,
       requests: current.requests, served: current.served, denied: current.denied, failed: current.failed,
       throttled: current.throttled, formats: { ...current.formats },
+      bodyBytes: count(current.bodyBytes), notModified: count(current.notModified),
       window: { startedAt: new Date(current.windowAt).toISOString(), requests: current.windowRequests,
         denied: current.windowDenied, throttled: current.windowThrottled }, alerts };
   }

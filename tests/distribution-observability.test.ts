@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { subscriptionTarget } from '../src/subscription-distribution.ts';
+import { matchesSubscriptionETag, subscriptionTarget } from '../src/subscription-distribution.ts';
 import { SubscriptionDownloads } from '../src/subscription-downloads.ts';
 
 test('subscription format detection honors explicit formats ahead of bounded UA recognition', () => {
@@ -84,4 +84,24 @@ test('persisted distribution observations normalize invalid counters and future 
   assert.equal(view.formats.singbox, 0);
   assert.equal(view.window.requests, 0);
   assert.deepEqual(view.alerts, []);
+});
+
+test('conditional body transfer aggregates survive restart without adding D1 writes', async () => {
+  const now = Date.UTC(2026, 11, 12);
+  let writes = 0;
+  const downloads = new SubscriptionDownloads(async () => { writes++; }, () => true, undefined, () => now);
+  downloads.recordOutcome('served', 'clash', { bytes: 1024, notModified: false });
+  downloads.recordOutcome('served', 'clash', { bytes: 0, notModified: true });
+  downloads.recordOutcome('failed', 'clash', { bytes: 1024, notModified: false });
+  const restarted = new SubscriptionDownloads(async () => { writes++; }, () => true,
+    JSON.parse(JSON.stringify(downloads.budget)), () => now);
+  assert.equal(restarted.view().bodyBytes, 1024);
+  assert.equal(restarted.view().notModified, 1);
+  assert.equal(writes, 0);
+});
+
+test('If-None-Match handles weak/list/star validators and ignores malformed or excessive values', () => {
+  const etag = '"abc"';
+  for (const value of ['"abc"', 'W/"abc"', '"other", W/"abc"', '*']) assert.equal(matchesSubscriptionETag(value, etag), true);
+  for (const value of [null, '', 'abc', 'w/"abc"', '"abc" junk', '"other"', 'x'.repeat(8193)]) assert.equal(matchesSubscriptionETag(value, etag), false);
 });

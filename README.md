@@ -325,6 +325,8 @@ npx wrangler secret delete SETUP_TOKEN
 
 订阅分发可按客户端 User-Agent 选择 Clash、sing-box 或通用 Base64，也可通过显式 `target` 固定输出；管理员汇总只显示无密钥/IP/原始 UA 的 DO 聚合计数与异常告警，D1 写策略不变。详见 [分发契约](docs/subscription-distribution.md)。
 
+订阅条件请求在每次鉴权后按格式校验 ETag，匹配时返回无正文的 304；DO 另聚合正文 UTF-8 字节与 304 次数。管理员可读取有界脱敏的 [健康趋势 API](docs/health-trends-api.md)，评分表示保留的 TCP 历史成功率，样本不足不评分。`npm run load:budget` 运行无生产目标的隔离合成链路并输出实测与每日额度模型，见 [压测与额度报告](docs/load-budget-report.md)。
+
 来源同步保留完整连接指纹作为去重身份，名称冲突可配置为保留已有名称或限制共享节点改名；不会因同端点而合并凭证或 TLS 不同的节点，详见 [节点合并策略](docs/node-merge-policy.md)。导入错误页与编码/畸形边界见 [解析鲁棒性](docs/import-robustness.md)，闹钟修复和公平性见 [调度可靠性](docs/scheduler-reliability.md)。
 
 导出字段及客户端兼容边界见 [导出格式契约](docs/export-compatibility.md)，测活写入量对比见 [测活额度审计](docs/health-write-budget.md)，鉴权、导入限流与错误脱敏回归见 [API 安全审查](docs/api-security-review.md)。

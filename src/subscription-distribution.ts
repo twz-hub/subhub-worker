@@ -1,5 +1,11 @@
 export type SubscriptionTarget = 'clash' | 'singbox' | 'base64' | 'links';
 
+export function matchesSubscriptionETag(header: string | null, etag: string): boolean {
+  if (!header || header.length > 8192) return false;
+  if (header.trim() === '*') return true;
+  return header.split(',').some(candidate => candidate.trim().replace(/^W\//, '') === etag);
+}
+
 export function subscriptionTarget(url: URL, userAgent: string | null): SubscriptionTarget {
   const explicit = url.searchParams.get('target') ?? url.searchParams.get('format');
   if (explicit !== null && explicit !== 'auto') {
