@@ -3,8 +3,10 @@
 (() => {
   const pages = Object.freeze({ dashboard: ['总览', 'Overview'], nodes: ['节点工作区', 'Node workspace'], import: ['导入', 'Import'], sub: ['订阅', 'Subscriptions'], settings: ['设置', 'Settings'], 'my-subscription': ['我的订阅', 'My subscription'] });
   const preferenceKey = 'subhub_a11y_display_v1';
-  let dependencies = {}, root = null, button = null, status = null, contrastButton = null, settingNote = null, owner = null, revision = 0;
+  const motionPreferenceKey = 'subhub_a11y_motion_v1';
+  let dependencies = {}, root = null, button = null, status = null, contrastButton = null, motionButton = null, settingNote = null, motionNote = null, owner = null, revision = 0;
   let highContrast = false;
+  let reduceMotion = false;
   const allowed = () => dependencies.authorized?.() === true;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const text = (chinese, translated) => english() ? translated : chinese;
@@ -15,13 +17,15 @@
   function readPreferences() {
     try {
       highContrast = JSON.parse(localStorage.getItem(preferenceKey) || 'false') === true;
-    } catch { highContrast = false; }
+      reduceMotion = JSON.parse(localStorage.getItem(motionPreferenceKey) || 'false') === true;
+    } catch { highContrast = false; reduceMotion = false; }
   }
 
   function applyPreferences() {
     if (!document.body) return;
     if (document.body.dataset) {
       if (highContrast) document.body.dataset.panelContrast = 'high'; else delete document.body.dataset.panelContrast;
+      if (reduceMotion) document.body.dataset.panelMotion = 'reduced'; else delete document.body.dataset.panelMotion;
     }
   }
 
@@ -31,16 +35,27 @@
     updateLabels();
   }
 
+  function saveMotionPreference() {
+    applyPreferences();
+    try { localStorage.setItem(motionPreferenceKey, JSON.stringify(reduceMotion)); } catch { }
+    updateLabels();
+  }
+
   function updateLabels() {
     if (contrastButton) {
       contrastButton.textContent = highContrast
         ? text('关闭高对比度', 'Turn off high contrast') : text('开启高对比度', 'Turn on high contrast');
       contrastButton.setAttribute('aria-pressed', String(highContrast));
     }
+    if (motionButton) {
+      motionButton.textContent = reduceMotion
+        ? text('关闭减少动态效果', 'Turn off reduced motion') : text('减少动态效果', 'Reduce motion');
+      motionButton.setAttribute('aria-pressed', String(reduceMotion));
+    }
   }
 
   function clear() {
-    revision++; owner = null; button = status = contrastButton = settingNote = null;
+    revision++; owner = null; button = status = contrastButton = motionButton = settingNote = motionNote = null;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
 
@@ -80,6 +95,15 @@
       settingNote.id = 'panelAccessibilitySettingNote';
       settingNote.setAttribute('role', 'note');
       root.append(settingNote);
+      motionButton = create('button', 'btn btn-ghost btn-sm panel-accessibility-setting'); motionButton.type = 'button';
+      motionButton.addEventListener('click', () => {
+        if (version !== revision || captured !== dependencies.epoch?.()) return;
+        reduceMotion = !reduceMotion; saveMotionPreference();
+      });
+      root.append(motionButton);
+      motionNote = create('p', 'panel-accessibility-setting-note');
+      motionNote.id = 'panelAccessibilityMotionNote'; motionNote.setAttribute('role', 'note');
+      root.append(motionNote);
     }
     const currentPage = page();
     root.hidden = !currentPage;
@@ -92,6 +116,8 @@
     updateLabels();
     contrastButton.setAttribute('aria-describedby', settingNote.id);
     settingNote.textContent = text('高对比度仅保存在此浏览器，不会更改账号或系统设置。', 'High contrast is saved only in this browser; it does not change account or system settings.');
+    motionButton.setAttribute('aria-describedby', motionNote.id);
+    motionNote.textContent = text('减少动态效果仅保存在此浏览器；系统的减少动态效果偏好始终生效。', 'Reduced motion is saved only in this browser; your operating system preference always remains in effect.');
     return !!currentPage;
   }
 

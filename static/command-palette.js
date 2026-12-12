@@ -109,17 +109,22 @@
     return { terms, filters };
   }
 
-  function nodeMatches(node, query) {
-    if (!node || typeof node.id !== 'string' || typeof node.name !== 'string') return false;
+  function nodeMatchScore(node, query) {
+    if (!node || typeof node.id !== 'string' || typeof node.name !== 'string') return -1;
     const type = typeof node.type === 'string' ? node.type.toLocaleLowerCase() : '';
     const region = typeof node.country === 'string' ? node.country.toLocaleLowerCase() : '';
     const state = typeof node.status === 'string' ? node.status.toLocaleLowerCase() : '';
     const filters = query.filters;
-    if (filters.type && type !== filters.type) return false;
-    if (filters.region && region !== filters.region) return false;
-    if (filters.status && state !== filters.status) return false;
-    const fields = [node.name, type, region, state].map(value => String(value).toLocaleLowerCase());
-    return query.terms.every(term => fields.some(value => value.includes(term)));
+    if (filters.type && type !== filters.type) return -1;
+    if (filters.region && region !== filters.region) return -1;
+    if (filters.status && state !== filters.status) return -1;
+    const name = node.name.toLocaleLowerCase();
+    const fields = [name, type, region, state];
+    if (!query.terms.every(term => fields.some(value => value.includes(term)))) return -1;
+    if (!query.terms.length) return 0;
+    if (query.terms.length === 1 && name === query.terms[0]) return 0;
+    if (query.terms.every(term => name.includes(term))) return name.startsWith(query.terms[0]) ? 1 : 2;
+    return 3;
   }
 
   function search() {
@@ -151,10 +156,12 @@
       matches = [...currentRecent.map(item => ({ ...item, recent: true })), ...matches];
     }
     if (!parsed.error && (parsed.terms.length || Object.keys(parsed.filters).length) && Array.isArray(nodes)) {
+      const ranked = [[], [], [], []];
       for (const node of nodes.slice(0, 5000)) {
-        if (matches.length >= 20) break;
-        if (nodeMatches(node, parsed)) matches.push({ kind: 'node', id: node.id, name: node.name.slice(0, 256) });
+        const score = nodeMatchScore(node, parsed);
+        if (score >= 0 && ranked[score].length < 20) ranked[score].push({ kind: 'node', id: node.id, name: node.name.slice(0, 256) });
       }
+      matches.push(...ranked.flat().slice(0, Math.max(0, 20 - matches.length)));
     }
     matches = matches.slice(0, 20);
     active = 0;

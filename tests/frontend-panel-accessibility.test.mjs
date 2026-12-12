@@ -84,6 +84,22 @@ test('high contrast preference toggles, persists locally and exposes pressed sta
   assert.match(root.children[3].textContent, /saved only in this browser/);
 });
 
+test('reduced-motion preference is locally persisted, described and system reduction remains supported', () => {
+  const view = fixture(), root = view.body.children[0], motion = root.children[4], note = root.children[5];
+  assert.equal(motion.attributes['aria-pressed'], 'false');
+  assert.equal(motion.attributes['aria-describedby'], note.id);
+  assert.match(note.textContent, /系统的减少动态效果偏好始终生效/);
+  motion.events.click();
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  assert.equal(motion.attributes['aria-pressed'], 'true');
+  assert.equal(view.storage.get('subhub_a11y_motion_v1'), 'true');
+  view.setLanguage('en'); view.api.update();
+  assert.match(root.children[4].textContent, /Turn off reduced motion/);
+  const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
+  assert.match(css, /data-panel-motion="reduced"/);
+  assert.match(css, /prefers-reduced-motion:reduce\)\{html body/);
+});
+
 test('saved accessibility preferences restore and stale controls cannot change a later session', () => {
   const view = fixture(), stale = view.body.children[0].children[2];
   stale.events.click();
@@ -100,5 +116,8 @@ test('saved accessibility preferences restore and stale controls cannot change a
 test('high contrast preference and touch-sized control have style support', () => {
   const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
   assert.match(css, /data-panel-contrast="high"/);
+  assert.match(css, /--text-faint:#fff/);
+  assert.match(css, /--panel-strong:#101010/);
   assert.match(css, /panel-accessibility-setting\{[^}]*min-height:44px/);
+  assert.match(css, /max-width:560px\)\{\.panel-accessibility-setting\{min-height:48px/);
 });

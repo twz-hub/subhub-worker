@@ -51,11 +51,17 @@
   download.className = 'btn btn-primary';
   download.type = 'button';
   download.textContent = '下载来源配置';
+  const safety = document.createElement('div');
+  safety.className = 'source-export-safety';
+  safety.id = 'sourceExportSafety';
+  safety.textContent = '配置可能包含服务器地址、端口和连接参数。“清除暂存正文”只清除页面内存，不会删除下载文件或清空系统剪贴板。';
+  download.setAttribute('aria-describedby', safety.id + ' ' + formatHint.id);
   const copy = document.createElement('button');
   copy.className = 'btn btn-ghost source-export-copy';
   copy.type = 'button';
   copy.textContent = '复制刚生成配置';
   copy.hidden = true;
+  copy.setAttribute('aria-describedby', safety.id);
   const refresh = document.createElement('button');
   refresh.className = 'icon-btn';
   refresh.type = 'button';
@@ -79,7 +85,7 @@
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
   status.setAttribute('aria-atomic', 'true');
-  panel.append(heading, form, status);
+  panel.append(heading, safety, form, status);
   section.before(panel);
 
   let deps;

@@ -209,3 +209,29 @@ test('quality explanation describes the implemented history slice and sample-cou
   assert.match(explanation.reasons.find((reason: any) => reason.code === 'samples').detail, /历史队列末尾 14 条/);
   assert.match(explanation.reasons.find((reason: any) => reason.code === 'samples').nextStep, /不同时段手动测活/);
 });
+
+test('latency and freshness explanations identify the selected threshold without inventing measurements', () => {
+  const context: any = {};
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
+  const engine = context.SubHubNodeQuality;
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const input = (latency: number, hoursAgo: number) => ({ status: 'alive', latency_ms: latency,
+    last_check: new Date(now - hoursAgo * 3600000).toISOString(), history: [] });
+  for (const [latency, points, threshold] of [[201, 5, 200], [501, 15, 500], [1001, 25, 1000], [3001, 35, 3000]]) {
+    const result = engine.scoreNodeQuality(input(latency, 1), now);
+    const detail = engine.explainQuality(result).reasons.find((reason: any) => reason.code === 'latency')?.detail;
+    assert.equal(result.deductions.find((item: any) => item.code === 'latency')?.points, points);
+    assert.match(detail, new RegExp(`超过 ${threshold} ms`));
+    assert.match(detail, /不包含精确实测值/);
+  }
+  for (const [hoursAgo, points, threshold] of [[25, 5, '24 小时'], [73, 15, '72 小时'], [169, 25, '7 天']]) {
+    const result = engine.scoreNodeQuality(input(0, hoursAgo), now);
+    const detail = engine.explainQuality(result).reasons.find((reason: any) => reason.code === 'freshness')?.detail;
+    assert.equal(result.deductions.find((item: any) => item.code === 'freshness')?.points, points);
+    assert.match(detail, new RegExp(`超过 ${threshold}`));
+    assert.match(detail, /不使用节点入库时间/);
+  }
+  const english = engine.explainQuality(engine.scoreNodeQuality(input(600, 73), now), 'en');
+  assert.match(english.reasons.find((reason: any) => reason.code === 'latency').detail, /exceeded 500 ms/);
+  assert.match(english.reasons.find((reason: any) => reason.code === 'freshness').detail, /exceeded 72 hours/);
+});

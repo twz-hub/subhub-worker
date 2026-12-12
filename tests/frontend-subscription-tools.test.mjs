@@ -88,6 +88,7 @@ function fixture() {
     set clipboardError(value) { clipboardError = value; },
     source: selects[0], target: selects[1], download: buttons[0], copy: buttons[1], refresh: buttons[2], retry: buttons[3],
     hint: elements.find(item => item.className === 'source-export-format-hint'),
+    safety: elements.find(item => item.className === 'source-export-safety'),
     status: elements.find(item => item.tag === 'p'),
     set clipboardGate(value) { clipboardGate = value; },
     setSession(value, synchronize = true) { session = value; if (synchronize) tools.sync(); },
@@ -118,6 +119,10 @@ test('source tools do not request or display data without an authenticated admin
 
 test('source tools load and download the selected format in the current session', async () => {
   const view = fixture();
+  assert.match(view.safety.textContent, /地址、端口和连接参数/);
+  assert.match(view.safety.textContent, /不会删除下载文件或清空系统剪贴板/);
+  assert.equal(view.download['aria-describedby'], 'sourceExportSafety sourceExportFormatHint');
+  assert.equal(view.copy['aria-describedby'], 'sourceExportSafety');
   await load(view, 'Safe <source>');
   assert.match(view.hint.textContent, /Clash \/ Mihomo：YAML；sing-box：JSON 配置；Base64：节点链接文本/);
   assert.equal(view.target['aria-describedby'], 'sourceExportFormatHint');

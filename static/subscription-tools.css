@@ -1,6 +1,7 @@
 .subscription-export-tools { margin-top: 22px; padding: 16px 0 18px; border-top: 1px solid var(--border); }
 .subscription-export-tools > .card-head { margin-bottom: 10px; }
 .subscription-export-tools .card-title { font-size: 14px; }
+.source-export-safety { max-width: 72ch; margin: 6px 0 10px; color: var(--text-dim); font-size: .85rem; line-height: 1.5; }
 .source-export-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(9rem, 1fr) auto auto; gap: 9px; align-items: end; }
 .source-export-field { display: grid; gap: 6px; min-width: 0; color: var(--text-dim); font-size: 12px; }
 .source-export-status { margin: 8px 0 0; }

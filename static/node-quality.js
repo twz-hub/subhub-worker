@@ -106,8 +106,26 @@
     const rated = typeof result?.score === 'number' && Number.isFinite(result.score) && result.score >= 0 && result.score <= 100;
     const deductions = Array.isArray(result?.deductions) ? result.deductions.filter(item => item &&
       Object.hasOwn(explanationText.reasons, item.code) && Number.isSafeInteger(item.points) && item.points >= 0 && item.points <= 100) : [];
+    const thresholdDetail = item => {
+      if (item.code === 'latency') {
+        const thresholds = { 5: 200, 15: 500, 25: 1000, 35: 3000 };
+        const threshold = thresholds[item.points];
+        if (threshold) return choose([
+          `此扣分档对应 TCP 延迟超过 ${threshold} ms；结果不包含精确实测值，也不使用 Clash 延迟。`,
+          `TCP latency exceeded ${threshold} ms; not an exact measurement. Clash latency is excluded.`,
+        ]);
+      }
+      if (item.code === 'freshness') {
+        const threshold = { 5: ['24 小时', '24 hours'], 15: ['72 小时', '72 hours'], 25: ['7 天', '7 days'] }[item.points];
+        if (threshold) return choose([
+          `此扣分档对应可验证测活时间超过 ${threshold[0]}；不使用节点入库时间推断新鲜度。`,
+          `Probe age exceeded ${threshold[1]}; node creation time is excluded.`,
+        ]);
+      }
+      return choose(explanationText.details[item.code]);
+    };
     const reasons = deductions.map(item => ({ code: item.code, points: item.points,
-      title: choose(explanationText.reasons[item.code]), detail: choose(explanationText.details[item.code]),
+      title: choose(explanationText.reasons[item.code]), detail: thresholdDetail(item),
       nextStep: choose(explanationText.nextSteps[item.code]) }));
     const samples = Number.isSafeInteger(result?.samples) && result.samples >= 0 && result.samples <= 14 ? result.samples : null;
     if (!rated) reasons.push({ code: 'unrated', points: null,

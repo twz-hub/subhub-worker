@@ -71,10 +71,11 @@ test('search only reads safe node fields, bounds results and scans, and renders 
   view.setNodes(Array.from({ length: 5001 }, (_, index) => ({ id: 'n' + index,
     name: index === 5000 ? 'beyond-window' : index === 0 ? '<img onerror=alert(1)> match' : 'match ' + index,
     server: 'secret-server', source: 'secret-provider', detail: { password: 'secret-password' } })));
-  view.api.open(); view.search('match'); assert.equal(view.results.children.length, 20);
+  view.api.open(); view.search('<img'); assert.equal(view.results.children.length, 1);
   assert.match(view.results.textContent, /<img onerror/);
   assert.doesNotMatch(view.results.textContent, /secret-server|secret-provider|secret-password/);
-  view.key('ArrowDown'); view.key('Enter'); assert.deepEqual(view.calls, [['node', 'n1']]);
+  view.search('match'); assert.equal(view.results.children.length, 20);
+  view.key('ArrowDown'); view.key('Enter'); assert.deepEqual(view.calls, [['node', 'n2']]);
   view.api.open(); view.search('secret-server'); assert.equal(view.results.children.length, 0);
   view.search('beyond-window'); assert.equal(view.results.children.length, 0);
 });
@@ -100,6 +101,17 @@ test('multiword search and explicit type, region, and health filters use safe lo
   assert.equal(view.results.children.length, 0);
   view.search('hidden-source');
   assert.equal(view.results.children.length, 0);
+});
+
+test('query relevance ranks exact node names ahead of earlier partial matches', () => {
+  const view = fixture();
+  view.setNodes([
+    ...Array.from({ length: 25 }, (_, index) => ({ id: 'partial-' + index, name: 'Tokyo edge ' + index })),
+    { id: 'exact', name: 'Tokyo' },
+  ]);
+  view.api.open(); view.search('Tokyo');
+  assert.equal(view.results.children.length, 20);
+  view.key('Enter'); assert.deepEqual(view.calls, [['node', 'exact']]);
 });
 
 test('invalid or unknown query filters explain errors and do not search broadly', () => {
