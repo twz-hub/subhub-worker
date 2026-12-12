@@ -3,13 +3,16 @@
 (() => {
   const themeKey = 'subhub_theme';
   const densityKey = 'subhub_density';
+  const motionKey = 'subhub_motion';
   let theme = 'dark';
   let density = 'comfortable';
+  let motion = 'system';
   let persisted = true;
   let root = null;
   let themeControl = null;
   let densityControl = null;
   let languageControl = null;
+  let motionControl = null;
   let transferStatus = null;
   let transferInput = null;
   let transferPreview = null;
@@ -21,20 +24,28 @@
   const languages = ['zh-CN', 'en'];
   const languageApi = () => globalThis.SubHubI18n || window.SubHubI18n;
   const language = () => languages.includes(languageApi()?.getLang?.()) ? languageApi().getLang() : 'zh-CN';
+  const media = query => {
+    try { return typeof window.matchMedia === 'function' ? window.matchMedia(query) : null; }
+    catch { return null; }
+  };
+  const darkQuery = media('(prefers-color-scheme: dark)');
+  const motionQuery = media('(prefers-reduced-motion: reduce)');
+  const effectiveTheme = () => theme === 'system' ? (darkQuery ? darkQuery.matches ? 'dark' : 'light' : 'dark') : theme;
 
   function snapshot() {
-    return { version: 1, preferences: { theme, density, language: language() } };
+    return { version: 2, preferences: { theme, density, language: language(), motion } };
   }
 
   function normalize(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 ||
-      !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'preferences') || value.version !== 1) return null;
+      !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'preferences') || ![1, 2].includes(value.version)) return null;
     const preferences = value.preferences;
-    if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences) || Object.keys(preferences).length !== 3 ||
+    const legacy = value.version === 1;
+    if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences) || Object.keys(preferences).length !== (legacy ? 3 : 4) ||
       !['theme', 'density', 'language'].every(key => Object.hasOwn(preferences, key)) ||
-      !['dark', 'light'].includes(preferences.theme) || !['comfortable', 'compact'].includes(preferences.density) ||
-      !languages.includes(preferences.language)) return null;
-    return { version: 1, preferences: { theme: preferences.theme, density: preferences.density, language: preferences.language } };
+      !(legacy ? ['dark', 'light'] : ['dark', 'light', 'system']).includes(preferences.theme) || !['comfortable', 'compact'].includes(preferences.density) ||
+      !languages.includes(preferences.language) || !legacy && (!Object.hasOwn(preferences, 'motion') || !['system', 'reduce'].includes(preferences.motion))) return null;
+    return { version: 2, preferences: { theme: preferences.theme, density: preferences.density, language: preferences.language, motion: legacy ? 'system' : preferences.motion } };
   }
 
   function previewImport(text) {
@@ -47,13 +58,13 @@
       try { value = normalize(JSON.parse(text)); } catch {}
     }
     if (!value) {
-      if (transferStatus) transferStatus.textContent = '无法预览：请粘贴不超过 4096 字符的版本 1 偏好 JSON，仅允许主题、密度和语言。';
+      if (transferStatus) transferStatus.textContent = '无法预览：请粘贴不超过 4096 字符的版本 1 或 2 偏好 JSON，仅允许主题、密度、语言及动态效果。';
       return null;
     }
     pendingImport = value;
     if (transferPreview) transferPreview.textContent = JSON.stringify(value, null, 2);
     if (applyButton) applyButton.disabled = false;
-    if (transferStatus) transferStatus.textContent = '预览已就绪。确认后覆盖本浏览器的主题、密度和语言；不修改服务端设置。';
+    if (transferStatus) transferStatus.textContent = '预览已就绪。确认后覆盖本浏览器的主题、密度、语言及动态效果；不修改服务端设置。';
     return normalize(value);
   }
 
@@ -66,6 +77,7 @@
     }
     setTheme(value.preferences.theme);
     setDensity(value.preferences.density);
+    setMotion(value.preferences.motion);
     languageApi().setLang(value.preferences.language);
     pendingImport = null;
     transferRevision++;
@@ -110,24 +122,27 @@
   }
 
   function render() {
-    document.body.classList.toggle('light', theme === 'light');
+    const resolvedTheme = effectiveTheme();
+    document.body.classList.toggle('light', resolvedTheme === 'light');
     document.body.dataset.density = density;
-    document.documentElement.style.colorScheme = theme;
+    document.body.dataset.motion = motion === 'reduce' || motionQuery?.matches ? 'reduce' : 'normal';
+    document.documentElement.style.colorScheme = resolvedTheme;
     for (const button of document.querySelectorAll('#btnTheme, #btnAuthTheme')) {
-      if (typeof dependencies.iconHTML === 'function') button.innerHTML = dependencies.iconHTML(theme === 'light' ? 'sun' : 'moon');
-      button.setAttribute('aria-label', theme === 'light' ? '切换为深色主题' : '切换为浅色主题');
-      button.setAttribute('aria-pressed', String(theme === 'light'));
+      if (typeof dependencies.iconHTML === 'function') button.innerHTML = dependencies.iconHTML(resolvedTheme === 'light' ? 'sun' : 'moon');
+      button.setAttribute('aria-label', resolvedTheme === 'light' ? '切换为深色主题' : '切换为浅色主题');
+      button.setAttribute('aria-pressed', String(resolvedTheme === 'light'));
     }
     if (themeControl) themeControl.value = theme;
     if (densityControl) densityControl.value = density;
     if (languageControl) languageControl.value = language();
+    if (motionControl) motionControl.value = motion;
     if (status) status.textContent = persisted
-      ? '外观偏好保存在当前浏览器，对所有页面生效。'
+      ? '外观偏好保存在当前浏览器，对所有页面生效。' + (theme === 'system' ? ' 主题跟随系统，当前为' + (resolvedTheme === 'light' ? '浅色。' : '深色。') : '')
       : '当前浏览器无法保存偏好；本次页面内仍可使用，刷新后可能恢复默认。';
   }
 
   function setTheme(value) {
-    if (!['dark', 'light'].includes(value)) return false;
+    if (!['dark', 'light', 'system'].includes(value)) return false;
     theme = value;
     save(themeKey, value);
     render();
@@ -138,6 +153,14 @@
     if (!['comfortable', 'compact'].includes(value)) return false;
     density = value;
     save(densityKey, value);
+    render();
+    return true;
+  }
+
+  function setMotion(value) {
+    if (!['system', 'reduce'].includes(value)) return false;
+    motion = value;
+    save(motionKey, value);
     render();
     return true;
   }
@@ -171,12 +194,13 @@
       fields.appendChild(label);
       return select;
     }
-    themeControl = control('主题', [['dark', '深色'], ['light', '浅色']], setTheme);
+    themeControl = control('主题', [['dark', '深色'], ['light', '浅色'], ['system', '跟随系统']], setTheme);
     densityControl = control('节点列表密度', [['comfortable', '舒适'], ['compact', '紧凑']], setDensity);
     languageControl = control('界面语言', [['zh-CN', '简体中文'], ['en', 'English']], value => {
       if (languages.includes(value)) languageApi()?.setLang?.(value);
       render();
     });
+    motionControl = control('动态效果', [['system', '跟随系统'], ['reduce', '始终减少动态效果']], setMotion);
     status = document.createElement('p');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
@@ -203,7 +227,7 @@
     applyButton = action('确认应用预览', applyImport); applyButton.disabled = true;
     action('导出偏好 JSON', exportSettings);
     action('复制偏好 JSON', copySettings);
-    action('预览恢复默认', () => previewImport(JSON.stringify({ version: 1, preferences: { theme: 'dark', density: 'comfortable', language: 'zh-CN' } })));
+    action('预览恢复默认', () => previewImport(JSON.stringify({ version: 2, preferences: { theme: 'dark', density: 'comfortable', language: 'zh-CN', motion: 'system' } })));
     transferStatus = document.createElement('p'); transferStatus.setAttribute('role', 'status'); transferStatus.setAttribute('aria-live', 'polite');
     transferPreview = document.createElement('pre'); transferPreview.tabIndex = 0; transferPreview.setAttribute('aria-label', '偏好导入或导出 JSON 预览');
     tools.append(note, inputLabel, actions, transferStatus, transferPreview); root.appendChild(tools);
@@ -213,21 +237,27 @@
     return root;
   }
 
-  theme = read(themeKey, 'dark', ['dark', 'light']);
+  theme = read(themeKey, 'dark', ['dark', 'light', 'system']);
   density = read(densityKey, 'comfortable', ['comfortable', 'compact']);
+  motion = read(motionKey, 'system', ['system', 'reduce']);
+  for (const query of [darkQuery, motionQuery]) {
+    if (typeof query?.addEventListener === 'function') query.addEventListener('change', render);
+    else if (typeof query?.addListener === 'function') query.addListener(render);
+  }
   window.addEventListener('storage', event => {
-    if (event.key !== null && ![themeKey, densityKey].includes(event.key)) return;
+    if (event.key !== null && ![themeKey, densityKey, motionKey].includes(event.key)) return;
     const themeFallback = event.key === null ? 'dark' : theme;
     const densityFallback = event.key === null ? 'comfortable' : density;
-    theme = read(themeKey, themeFallback, ['dark', 'light']);
+    theme = read(themeKey, themeFallback, ['dark', 'light', 'system']);
     density = read(densityKey, densityFallback, ['comfortable', 'compact']);
+    motion = read(motionKey, event.key === null ? 'system' : motion, ['system', 'reduce']);
     render();
   });
   window.SubHubPanelPreferences = Object.freeze({
     bind(value) { dependencies = value || {}; render(); },
     applyTheme: render,
-    toggleTheme: () => setTheme(theme === 'light' ? 'dark' : 'light'),
-    setTheme, setDensity, mount, snapshot, normalize, previewImport, applyImport, exportSettings, copySettings,
+    toggleTheme: () => setTheme(effectiveTheme() === 'light' ? 'dark' : 'light'),
+    setTheme, setDensity, setMotion, getEffectiveTheme: effectiveTheme, mount, snapshot, normalize, previewImport, applyImport, exportSettings, copySettings,
   });
   render();
 })();

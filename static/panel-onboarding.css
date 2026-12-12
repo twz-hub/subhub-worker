@@ -37,6 +37,9 @@
   min-height: 44px;
 }
 
+.onboarding-actions .btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.onboarding-recommended { flex-basis: 100%; }
+
 .onboarding-sample {
   margin-top: 12px;
   padding: 12px;

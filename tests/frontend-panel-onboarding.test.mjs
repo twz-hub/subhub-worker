@@ -35,6 +35,7 @@ function fixture({ admin = true, snapshot = {} } = {}) {
   const parent = new ElementStub('main');
   const window = {};
   const navigated = [];
+  const actions = [];
   let allowed = admin;
   let epoch = 1;
   let stateSnapshot = { ...snapshot };
@@ -49,12 +50,14 @@ function fixture({ admin = true, snapshot = {} } = {}) {
     epoch: () => epoch,
     getState: () => stateSnapshot,
     goto: page => navigated.push(page),
+    onAction: action => actions.push(action),
   });
   const root = onboarding.mount(parent);
   return {
     onboarding,
     root,
     navigated,
+    actions,
     setState(next) { stateSnapshot = { ...next }; },
     setAuth(nextAllowed, nextEpoch = epoch + 1) { allowed = nextAllowed; epoch = nextEpoch; },
   };
@@ -142,4 +145,33 @@ test('unauthorized and logged-out sessions clear sample preview and ignore stale
 
   importBtn.click();
   assert.deepEqual(view.navigated, []);
+});
+
+test('each incomplete stage offers an explicit safe next step without automatic actions', () => {
+  const view = fixture({ snapshot: {} });
+  assert.deepEqual(view.actions, []);
+  view.root.children[3].children.at(-1).click();
+  assert.deepEqual(view.actions, ['refresh']);
+  view.setState({ totalNodes: 3, loadedNodes: 3, visibleNodes: 0, subsCount: 1, hasFilters: true });
+  view.onboarding.update();
+  view.root.children[3].children.at(-1).click();
+  assert.deepEqual(view.actions, ['refresh', 'resetFilters']);
+  view.setState({ totalNodes: 3, loadedNodes: 3, visibleNodes: 3, subsCount: 0 });
+  view.onboarding.update();
+  assert.match(view.root.textContent, /无需为使用节点额外创建来源/);
+  view.root.children[3].children.at(-1).click();
+  assert.deepEqual(view.actions, ['refresh', 'resetFilters', 'wizard']);
+});
+
+test('same-session clear and redraw invalidate previously captured action buttons', () => {
+  const view = fixture({ snapshot: { totalNodes: 0, loadedNodes: 0, subsCount: 0 } });
+  const previousNavigation = view.root.children[3].children[0];
+  const previousAction = view.root.children[3].children.at(-1);
+  view.onboarding.clear();
+  view.onboarding.update();
+  previousNavigation.click(); previousAction.click();
+  assert.deepEqual(view.actions, []);
+  assert.deepEqual(view.navigated, []);
+  view.root.children[3].children.at(-1).click();
+  assert.deepEqual(view.actions, ['wizard']);
 });

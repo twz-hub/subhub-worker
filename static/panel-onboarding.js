@@ -17,6 +17,7 @@
   let samplePanel = null;
   let ownerEpoch = null;
   let sampleOpen = false;
+  let generation = 0;
 
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -112,12 +113,16 @@
     };
   }
 
-  function navigate(page) {
-    if (!authorized() || ownerEpoch !== epoch()) {
-      clear();
-      return;
-    }
+  function navigate(page, capturedGeneration, capturedEpoch) {
+    if (!authorized() || capturedEpoch !== epoch() || capturedGeneration !== generation || root?.hidden) return;
     if (typeof dependencies.goto === 'function') dependencies.goto(page);
+  }
+
+  function recommendation(kind) {
+    if (kind === 'unloaded') return { action: 'refresh', label: '重新读取面板数据', note: '下一步：等待读取完成；若长时间未完成，可手动重新读取。不据此判断库存为空或服务故障。' };
+    if (kind === 'empty_query') return { action: 'resetFilters', label: '清除筛选并查看节点', note: '下一步：先清除筛选，保留节点数据，无需重复导入。' };
+    if (kind === 'empty_sources') return { action: 'wizard', label: '选择导出或更新方式', note: '下一步：已有节点可直接导出；无需为使用节点额外创建来源。' };
+    return { action: 'wizard', label: '选择节点导入方式', note: '下一步：先选择正文或文件导入方式，检查预览后再确认导入。' };
   }
 
   function renderSamplePanel() {
@@ -147,6 +152,7 @@
       return null;
     }
     const currentEpoch = epoch();
+    const capturedGeneration = ++generation;
     if (ownerEpoch !== currentEpoch) {
       sampleOpen = false;
       ownerEpoch = currentEpoch;
@@ -163,6 +169,8 @@
     root.hidden = false;
     titleNode.textContent = plan.title;
     summaryNode.textContent = plan.summary;
+    const next = recommendation(plan.kind);
+    summaryNode.textContent += ' ' + next.note;
     stepsList.replaceChildren(...plan.steps.map(step => el('li', 'onboarding-step', step)));
     stepsList.hidden = !plan.showSteps || !plan.steps.length;
 
@@ -175,17 +183,27 @@
     for (const [page, label, className] of buttons) {
       const btn = el('button', className, label);
       btn.type = 'button';
-      btn.addEventListener('click', () => navigate(page));
+      btn.addEventListener('click', () => navigate(page, capturedGeneration, currentEpoch));
       actionsRow.appendChild(btn);
     }
     sampleToggle.hidden = !plan.allowSample;
     if (!plan.allowSample) sampleOpen = false;
     actionsRow.appendChild(sampleToggle);
+    if (typeof dependencies.onAction === 'function') {
+      const recommended = el('button', 'btn btn-primary btn-sm onboarding-recommended', next.label);
+      recommended.type = 'button';
+      recommended.setAttribute('aria-label', '建议下一步：' + next.label);
+      recommended.addEventListener('click', () => {
+        if (authorized() && currentEpoch === epoch() && capturedGeneration === generation && !root.hidden) dependencies.onAction(next.action);
+      });
+      actionsRow.appendChild(recommended);
+    }
     renderSamplePanel();
     return plan;
   }
 
   function clear() {
+    generation++;
     ownerEpoch = authorized() ? epoch() : null;
     sampleOpen = false;
     if (!root) return;
@@ -222,7 +240,7 @@
     sampleToggle.setAttribute('aria-expanded', 'false');
     sampleToggle.setAttribute('aria-controls', 'panelOnboardingSample');
     sampleToggle.addEventListener('click', () => {
-      if (!authorized() || ownerEpoch !== epoch()) {
+      if (!authorized() || ownerEpoch !== epoch() || root.hidden) {
         clear();
         return;
       }
@@ -247,6 +265,7 @@
     update,
     clear,
     classify,
+    recommendation,
     SAMPLE_PREVIEW,
   });
 })();

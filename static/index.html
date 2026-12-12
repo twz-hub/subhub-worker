@@ -616,6 +616,11 @@
     <div class="page-head"><h2>设置</h2></div>
     <div class="card" id="panelLanguageMount" hidden></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
+    <div class="card" data-settings-section="all" id="panelShortcutSettingsMount"></div>
+    <div id="panelDataWizardMount" data-settings-section="data">
+      <button id="panelDataWizardLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelDataWizardMount" aria-describedby="panelDataWizardLoadStatus">打开数据导入导出向导</button>
+      <span id="panelDataWizardLoadStatus" role="status">逐步选择导入、导出或迁移入口；不会自动上传、下载或覆盖数据。</span>
+    </div>
     <div id="healthAlertRulesMount" data-settings-section="runtime">
       <button id="healthAlertRulesLoad" class="btn btn-ghost panel-deferred-trigger" type="button" data-panel-deferred="healthAlertRules" aria-controls="healthAlertRulesMount" aria-describedby="healthAlertRulesLoadStatus">按需加载健康告警规则</button>
       <span id="healthAlertRulesLoadStatus" class="panel-deferred-status" role="status" aria-live="polite">点击后加载本地草稿工具；不会自动读取告警报告。</span>

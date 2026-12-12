@@ -9,6 +9,7 @@
     healthTrends: { mount: 'healthTrendsMount', button: 'healthTrendsLoad', label: '加载保留健康趋势', script: 'health-trends-api', style: 'health-trends-api' },
     regions: { mount: 'panelRegionsMount', button: 'panelRegionsLoad', label: '查看地区分布', script: 'panel-regions', style: 'panel-regions' },
     weeklyReport: { mount: 'panelWeeklyReportMount', button: 'panelWeeklyReportLoad', label: '生成本地健康周报', script: 'panel-weekly-report', style: 'panel-weekly-report' },
+    dataWizard: { mount: 'panelDataWizardMount', button: 'panelDataWizardLoad', label: '打开数据导入导出向导', script: 'panel-data-wizard', style: 'panel-data-wizard' },
   });
   const records = new Map();
 

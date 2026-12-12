@@ -4,3 +4,11 @@
 .keyboard-help p { line-height: 1.9; overflow-wrap: anywhere; }
 .keyboard-help button { min-height: 44px; }
 .keyboard-help button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.keyboard-settings { padding: 16px; border: 1px solid var(--border); border-radius: 12px; overflow-wrap: anywhere; }
+.keyboard-settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 12px 0; }
+.keyboard-settings label { display: flex; gap: 8px; align-items: center; }
+.keyboard-settings-fields label { display: grid; }
+.keyboard-settings :is(input, button) { min-height: 44px; }
+.keyboard-settings button { margin: 4px; }
+.keyboard-settings p { line-height: 1.7; }
+.keyboard-settings :is(input, button):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }

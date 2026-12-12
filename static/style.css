@@ -53,6 +53,13 @@ body.light .stat-card, body.light .card { box-shadow: 0 10px 26px rgba(23, 32, 5
 body.light .token-card, body.light .gp-row, body.light .sub-source { background: rgba(15, 23, 42, 0.03); }
 body.light .node-row:hover { background: rgba(79, 124, 255, 0.06); }
 
+body[data-motion="reduce"], body[data-motion="reduce"] *, body[data-motion="reduce"] *::before, body[data-motion="reduce"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 [hidden] { display: none !important; }

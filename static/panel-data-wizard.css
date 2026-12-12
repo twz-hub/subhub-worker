@@ -1,0 +1,10 @@
+.panel-data-wizard { margin: 16px 0; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); min-width: 0; overflow-wrap: anywhere; }
+.panel-data-wizard h2 { margin: 0 0 10px; }
+.panel-data-wizard p { line-height: 1.6; }
+.panel-data-wizard-choices, .panel-data-wizard-confirmation { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.panel-data-wizard :is(button) { min-height: 44px; }
+.panel-data-wizard button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.panel-data-wizard [aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent); }
+.panel-data-wizard-confirmation { padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.panel-data-wizard-confirmation h3, .panel-data-wizard-confirmation p { flex: 1 1 100%; margin: 4px 0; }
+@media (max-width: 480px) { .panel-data-wizard { padding: 12px; } .panel-data-wizard-choices button { flex: 1 1 100%; } .panel-data-wizard-confirmation button { flex: 1 1 120px; } }

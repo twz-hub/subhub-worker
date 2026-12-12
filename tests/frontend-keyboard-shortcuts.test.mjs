@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/keyboard-shortcuts.js', import.meta.url), 'utf8');
-function fixture(focusHelpers = {}) {
+function fixture(focusHelpers = {}, storage = new Map()) {
   let identity = { admin: true, epoch: 1 }, page = true, modal = false;
   const listeners = new Map();
   const document = { activeElement: null };
@@ -31,7 +31,8 @@ function fixture(focusHelpers = {}) {
     getElementById: () => search,
     querySelectorAll(query) { return query === '#nodeList .node-row' ? list : modal ? [element()] : []; },
   });
-  const context = { document };
+  const storageListeners = new Map();
+  const context = { document, localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) }, addEventListener(name, callback) { storageListeners.set(name, callback); } };
   runInNewContext(script, context);
   const api = context.SubHubKeyboardShortcuts;
   api.bind({ getSession: () => identity, isNodePage: () => page, ...focusHelpers }); api.mount(parent);
@@ -39,7 +40,7 @@ function fixture(focusHelpers = {}) {
     const event = { key, target: document.activeElement, preventDefault() { this.prevented = true; }, stopPropagation() {}, ...options };
     listeners.get('keydown')(event); return event;
   }
-  return { api, list, search, document, parent, key, listeners, mask: document.body.children[0],
+  return { api, list, search, document, parent, key, listeners, storage, storageListeners, mask: document.body.children[0],
     setSession(value) { identity = value; }, setPage(value) { page = value; }, setModal(value) { modal = value; } };
 }
 
@@ -53,6 +54,58 @@ test('list navigation and selection only use rendered visible nodes and no write
   assert.equal(view.list[2].checkbox.checked, false);
   view.key('a'); assert.equal(view.list[0].checkbox.checked, false);
   view.key('/'); assert.equal(view.document.activeElement, view.search);
+});
+
+test('custom mappings reject duplicate or reserved keys and leave the previous mapping intact', () => {
+  const view = fixture();
+  const value = { enabled: true, keys: { search: 's', next: 'n', previous: 'p', select: 't', all: 'z' } };
+  assert.equal(view.api.configure(value), true);
+  for (const invalid of ['1', 'Tab', '?', 'ArrowDown', 'Ctrl+k', 'S', 'Escape', ' ']) {
+    assert.equal(view.api.configure({ ...value, keys: { ...value.keys, search: invalid } }), false);
+  }
+  assert.equal(view.api.configure({ ...value, keys: { ...value.keys, search: 'n' } }), false);
+  assert.equal(view.api.configure({ ...value, token: 'secret' }), false);
+  view.key('n'); assert.equal(view.document.activeElement, view.list[0].name);
+  view.key('t'); assert.equal(view.list[0].checkbox.checked, true);
+  view.key('s'); assert.equal(view.document.activeElement, view.search);
+  assert.equal(view.key('/').prevented, undefined);
+  view.key('?'); assert.match(view.mask.children[0].children[1].textContent, /s 聚焦搜索/);
+});
+
+test('settings mount supports disabling, default restoration and browser-only persistence', () => {
+  const view = fixture();
+  const panel = view.api.mountSettings(view.parent);
+  assert.ok(panel);
+  const enabled = panel.children[2].children[0], save = panel.children[4], reset = panel.children[5];
+  enabled.checked = false; save.click();
+  assert.equal(view.api.snapshot().enabled, false);
+  assert.equal(view.key('ArrowDown').prevented, undefined);
+  assert.equal(view.key('/').prevented, undefined);
+  view.key('?'); assert.equal(view.api.isOpen(), true); view.key('Escape');
+  reset.click();
+  assert.equal(view.api.snapshot().enabled, true);
+  view.key('/'); assert.equal(view.document.activeElement, view.search);
+  assert.equal(view.storage.size, 1);
+  const persisted = JSON.parse(view.storage.get('subhub_shortcuts_v1'));
+  assert.deepEqual(Object.keys(persisted).sort(), ['enabled', 'keys']);
+  assert.equal(fixture({}, view.storage).api.snapshot().keys.search, '/');
+});
+
+test('storage changes validate payloads and blocked storage keeps current-page customization usable', () => {
+  const view = fixture();
+  view.storage.set('subhub_shortcuts_v1', JSON.stringify({ enabled: false, keys: { search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' } }));
+  view.storageListeners.get('storage')({ key: 'subhub_shortcuts_v1' });
+  assert.equal(view.api.snapshot().enabled, false);
+  view.storage.set('subhub_shortcuts_v1', '{invalid');
+  view.storageListeners.get('storage')({ key: 'unrelated' });
+  assert.equal(view.api.snapshot().enabled, false);
+  view.storageListeners.get('storage')({ key: 'subhub_shortcuts_v1' });
+  assert.equal(view.api.snapshot().enabled, true);
+  const broken = fixture({}, { get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); } });
+  const panel = broken.api.mountSettings(broken.parent);
+  assert.equal(broken.api.configure({ enabled: true, keys: { search: 's', next: 'n', previous: 'p', select: 't', all: 'z' } }), true);
+  assert.match(panel.children[6].textContent, /无法保存/);
+  broken.key('s'); assert.equal(broken.document.activeElement, broken.search);
 });
 
 test('help fallback makes the background inert and returns escaped programmatic focus', () => {
@@ -87,7 +140,7 @@ test('help uses the shared focus stack and invalidation cannot restore old accou
 
 test('typing, composition, modifiers, modals and other pages suppress shortcuts', () => {
   const view = fixture();
-  for (const options of [{ isComposing: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { target: { closest: () => ({}) } }]) {
+  for (const options of [{ repeat: true }, { isComposing: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { target: { closest: () => ({}) } }]) {
     assert.equal(view.key('/', options).prevented, undefined);
   }
   view.setModal(true); assert.equal(view.key('/').prevented, undefined);

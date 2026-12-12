@@ -96,6 +96,7 @@ function showAuthMask(setup = false) {
   globalThis.SubHubHealthAnalytics?.clear();
   globalThis.SubHubPanelRegions?.clear();
   globalThis.SubHubPanelWeeklyReport?.clear();
+  globalThis.SubHubPanelDataWizard?.clear();
   globalThis.SubHubAccountSecurity?.clear();
   globalThis.SubHubSelfSecurity?.clear();
   globalThis.SubHubSubscriptionTools?.clear();
@@ -3065,6 +3066,7 @@ async function loadMe() {
 
 function applyRole() {
   const admin = isAdmin();
+  globalThis.SubHubPanelDataWizard?.update();
   globalThis.SubHubHealthTrends?.sync();
   globalThis.SubHubCommandPalette?.sync();
   globalThis.SubHubPanelObservations?.sync();
@@ -3076,6 +3078,7 @@ function applyRole() {
     globalThis.SubHubHealthAnalytics?.clear();
     globalThis.SubHubPanelRegions?.clear();
     globalThis.SubHubPanelWeeklyReport?.clear();
+    globalThis.SubHubPanelDataWizard?.clear();
     globalThis.SubHubAccountSecurity?.clear();
     globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
     globalThis.SubHubSubLinksUX?.clear();
@@ -3249,10 +3252,20 @@ globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
 globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes', openDialogFocus, closeDialogFocus });
 globalThis.SubHubKeyboardShortcuts?.mount($('#page-nodes .page-head-actions'));
+globalThis.SubHubKeyboardShortcuts?.mountSettings?.($('#panelShortcutSettingsMount'));
 globalThis.SubHubPanelOnboarding?.bind({
   authorized: isAdmin,
   epoch: () => authEpoch,
   goto: page => goto(page),
+  onAction: action => {
+    if (!isAdmin()) return;
+    if (action === 'refresh') { refreshSummary(); loadNodes(true); loadSubs(); }
+    else if (action === 'resetFilters') { setNodeFilters({ q: '', status: '', country: '' }); goto('nodes'); }
+    else if (action === 'wizard') {
+      goto('settings'); setSettingsCategory('data');
+      globalThis.SubHubPanelDeferredAssets?.ensure('dataWizard');
+    }
+  },
   getState: () => ({
     summaryLoaded: state.summary !== null,
     nodesLoaded: state.nodeQueryKey !== null,
@@ -3315,6 +3328,24 @@ globalThis.SubHubPanelDeferredAssets?.register('weeklyReport', parent => {
   globalThis.SubHubPanelWeeklyReport?.bind({ getNodes: () => state.nodes, getSubs: () => state.subs,
     authorized: isAdmin, epoch: () => authEpoch, copyText });
   globalThis.SubHubPanelWeeklyReport?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+function openDataWizardTarget(target) {
+  if (!isAdmin()) return false;
+  const targets = {
+    paste: ['import', '#pasteBox'], file: ['import', '#btnImportFile'], export: ['sub', '#exportTarget'],
+    preferences: ['settings', '#panelPreferencesMount select'], backup: ['settings', '#btnManageBackups'],
+  };
+  if (!Object.hasOwn(targets, target)) return false;
+  const [page, selector] = targets[target];
+  goto(page);
+  if (page === 'settings') setSettingsCategory(target === 'preferences' ? 'all' : 'data');
+  if (target === 'paste' || target === 'file') activateImportMode($('#' + (target === 'paste' ? 'importTabPaste' : 'importTabFile')));
+  $(selector)?.focus();
+  return true;
+}
+globalThis.SubHubPanelDeferredAssets?.register('dataWizard', parent => {
+  globalThis.SubHubPanelDataWizard?.bind({ authorized: isAdmin, epoch: () => authEpoch, goto, onTarget: openDataWizardTarget });
+  globalThis.SubHubPanelDataWizard?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
   globalThis.SubHubPanelPreferences?.applyTheme();
