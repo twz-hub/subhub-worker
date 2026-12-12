@@ -45,9 +45,10 @@ function fixture(overrides = {}) {
 
 test('health rules are opt-in, use fixed codes and omit backend metadata', async () => {
   const view = fixture({ '/api/health/alerts': { ok: true, enabled: true, nodeCount: 3,
-    notifications: ['HEALTH_SUCCESS_RATE_LOW'], private: privateValue } });
+    notifications: ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_SUCCESS_RATE_RECOVERED'], private: privateValue } });
   const report = await runMonitor({ url, cookie: privateValue, healthAlerts: true, fetch: view.fetch });
   assert.ok(report.alerts.includes('HEALTH_SUCCESS_RATE_LOW'));
+  assert.ok(report.alerts.includes('HEALTH_SUCCESS_RATE_RECOVERED'));
   assert.doesNotMatch(JSON.stringify(report), /SENTINEL_PRIVATE/);
   const invalid = await runMonitor({ url, cookie: privateValue, healthAlerts: true,
     fetch: fixture({ '/api/health/alerts': { ok: true, enabled: true, nodeCount: 1, notifications: [privateValue] } }).fetch });

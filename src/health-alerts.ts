@@ -11,8 +11,8 @@ export interface HealthAlertRule {
 }
 export interface HealthAlertRules { enabled: boolean; rules: HealthAlertRule[] }
 export interface HealthAlertState {
-  version: 1;
-  rules: Array<{ id: string; signature: string; lastNotifiedAt: number }>;
+  version: 2;
+  rules: Array<{ id: string; signature: string; lastNotifiedAt: number; active: boolean }>;
 }
 type TrendReport = ReturnType<typeof buildHealthTrends>;
 const CODES: Record<HealthAlertMetric, string> = {
@@ -50,7 +50,8 @@ function signature(rule: HealthAlertRule): string {
 
 export function normalizeHealthAlertState(value: unknown, nowMs = Date.now()): HealthAlertState {
   const now = timestamp(nowMs) ? nowMs : Date.now();
-  const entries = record(value) && value.version === 1 && Array.isArray(value.rules) ? value.rules.slice(0, 8) : [];
+  const version = record(value) ? value.version : undefined;
+  const entries = record(value) && (version === 1 || version === 2) && Array.isArray(value.rules) ? value.rules.slice(0, 8) : [];
   const rules: HealthAlertState['rules'] = [];
   for (const entry of entries) {
     let parsed: unknown;
@@ -58,12 +59,21 @@ export function normalizeHealthAlertState(value: unknown, nowMs = Date.now()): H
       ? JSON.parse((entry as { signature: string }).signature) : null; } catch { parsed = null; }
     const validSignature = Array.isArray(parsed) && parsed.length === 4 &&
       Object.hasOwn(CODES, String(parsed[0])) && typeof parsed[1] === 'number' && Number.isFinite(parsed[1]) &&
-      Number.isInteger(parsed[2]) && Number.isInteger(parsed[3]);
+      parsed[1] >= 0 && parsed[1] <= (parsed[0] === 'latency-above' ? 120_000 : 100) &&
+      Number.isInteger(parsed[2]) && parsed[2] >= 3 && parsed[2] <= 40 &&
+      Number.isInteger(parsed[3]) && parsed[3] >= 60 && parsed[3] <= 86_400;
     if (!record(entry) || !validId(entry.id) || typeof entry.signature !== 'string' || entry.signature.length > 128 || !validSignature ||
-        !timestamp(entry.lastNotifiedAt) || entry.lastNotifiedAt > now || rules.some(rule => rule.id === entry.id)) continue;
-    rules.push({ id: entry.id, signature: entry.signature, lastNotifiedAt: entry.lastNotifiedAt });
+        !timestamp(entry.lastNotifiedAt) || entry.lastNotifiedAt > now || version === 2 && typeof entry.active !== 'boolean' ||
+        rules.some(rule => rule.id === entry.id)) continue;
+    rules.push({ id: entry.id, signature: entry.signature, lastNotifiedAt: entry.lastNotifiedAt,
+      // Version 1 state only recorded a notification, so treat it as an ongoing incident during migration.
+      active: version === 1 ? true : entry.active as boolean });
   }
-  return { version: 1, rules };
+  return { version: 2, rules };
+}
+
+function recoveryCode(metric: HealthAlertMetric): string {
+  return metric === 'latency-above' ? 'HEALTH_LATENCY_RECOVERED' : 'HEALTH_SUCCESS_RATE_RECOVERED';
 }
 
 function matches(rule: HealthAlertRule, node: TrendReport['nodes'][number]): boolean {
@@ -80,22 +90,27 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const settings = normalizeHealthAlertRules(config);
   const now = timestamp(nowMs) ? nowMs : Date.now();
   const previous = normalizeHealthAlertState(inputState, now);
-  const state: HealthAlertState = { version: 1, rules: [] };
+  const state: HealthAlertState = { version: 2, rules: [] };
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean; notify: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
     const retained = previous.rules.find(entry => entry.id === rule.id && entry.signature === policySignature);
-    if (retained) state.rules.push(retained);
     if (!settings.enabled) continue;
     const matchedNodes = trends.nodes.slice(0, 100).filter(node => matches(rule, node)).length;
-    if (!matchedNodes) continue;
-    const suppressed = retained !== undefined && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;
-    active.push({ ruleId: rule.id, code: CODES[rule.metric], matchedNodes, suppressed, notify: !suppressed });
-    if (!suppressed) {
-      if (retained) retained.lastNotifiedAt = now;
-      else state.rules.push({ id: rule.id, signature: policySignature, lastNotifiedAt: now });
-      if (!notifications.includes(CODES[rule.metric])) notifications.push(CODES[rule.metric]);
+    if (matchedNodes) {
+      const ongoing = retained?.active === true;
+      const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;
+      active.push({ ruleId: rule.id, code: CODES[rule.metric], matchedNodes, suppressed, notify: !suppressed });
+      const lastNotifiedAt = suppressed ? retained.lastNotifiedAt : now;
+      state.rules.push({ id: rule.id, signature: policySignature, lastNotifiedAt, active: true });
+      if (!suppressed && !notifications.includes(CODES[rule.metric])) notifications.push(CODES[rule.metric]);
+    } else if (retained) {
+      if (retained.active) {
+        const code = recoveryCode(rule.metric);
+        if (!notifications.includes(code)) notifications.push(code);
+      }
+      state.rules.push({ ...retained, active: false });
     }
   }
   return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(),

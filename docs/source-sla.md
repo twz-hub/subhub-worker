@@ -6,6 +6,8 @@ The default version-1 policy requires at least five observed attempts, allows a 
 
 `enabled:false` sources and sources below the minimum attempt count remain `unknown`; this avoids treating absent or sparse observations as healthy or failing. A source with no successful observation cannot be declared stale because there is no reliable retained start boundary for its service expectation. Hash-hit ratios do not affect SLA. Output contains source IDs, bounded counters, fixed finding codes, and policy; provider URLs, names, error text, traffic headers and credentials are omitted.
 
+If retained observations report successes but have no usable `lastSyncAt` (including a timestamp later than report generation), the source is also `unknown` with `dataQuality: "missing_success_timestamp"`; it is not silently counted as within SLA. Independently observable failure-rate breaches still take precedence and remain `breached`. This is a conservative compatibility rule for incomplete/legacy telemetry; it does not rewrite observation state.
+
 The underlying counters are cumulative over retained DO observations, not a reconstructed rolling SLA window. This is an operational summary for triage, not a contractual uptime guarantee or platform availability measurement. Alerts never imply automatic remediation.
 # API 接入
 

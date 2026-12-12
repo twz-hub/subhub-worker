@@ -41,6 +41,16 @@ test('suppression persists across restarts, is bounded and resets only on change
   assert.deepEqual(evaluateHealthAlerts({ enabled: false, rules: [] }, report(), first.state, now).state.rules, []);
 });
 
+test('recovery closes an incident and a later recurrence alerts immediately', () => {
+  const opened = evaluateHealthAlerts(config, report(), undefined, now);
+  const recovered = evaluateHealthAlerts(config, report([1, 1, 1, 1, 1, 1]), opened.state, now + 10_000);
+  assert.deepEqual(recovered.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(recovered.state.rules[0].active, false);
+  const recurred = evaluateHealthAlerts(config, report(), recovered.state, now + 11_000);
+  assert.deepEqual(recurred.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.equal(recurred.report.active[0].suppressed, false);
+});
+
 test('engine requires measured sample coverage and successful latency observations', () => {
   const latency = { ...rule, id: 'latency', metric: 'latency-above', threshold: 150 };
   const declining = { ...rule, id: 'decline', metric: 'decline-at-least', threshold: 10, minSamples: 6 };
@@ -63,4 +73,12 @@ test('state normalization discards raw messages, duplicate rules and future supp
   ] }, now);
   assert.deepEqual(normalized, state);
   assert.doesNotMatch(JSON.stringify(normalized), /PRIVATE_SECRET|private/);
+  const legacy = normalizeHealthAlertState({ version: 1, rules: state.rules.map(entry => ({
+    id: entry.id, signature: entry.signature, lastNotifiedAt: entry.lastNotifiedAt,
+  })) }, now);
+  assert.equal(legacy.version, 2);
+  assert.equal(legacy.rules[0].active, true);
+  const invalid = normalizeHealthAlertState({ version: 2, rules: [{ ...state.rules[0], active: 'yes',
+    signature: JSON.stringify(['success-rate-below', 101, 3, 300]) }] }, now);
+  assert.deepEqual(invalid.rules, []);
 });

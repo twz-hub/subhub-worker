@@ -10,8 +10,9 @@ export interface NodePoolCandidate {
 
 export interface NodePoolBatchPlan {
   version: 1;
-  order: 'never-checked,pinned,oldest,id';
+  order: 'never-checked,pinned,oldest,cursor-id';
   candidates: NodePoolCandidate[];
+  nextCursorId: string | null;
   metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number };
 }
 
@@ -23,12 +24,20 @@ function priority(candidate: NodePoolCandidate): readonly [number, number, numbe
     candidate.lastCheckAt ?? 0, candidate.id];
 }
 
-function compare(left: NodePoolCandidate, right: NodePoolCandidate): number {
+function compareBase(left: NodePoolCandidate, right: NodePoolCandidate): number {
   const a = priority(left), b = priority(right);
   if (a[0] !== b[0]) return a[0] - b[0];
   if (a[1] !== b[1]) return a[1] - b[1];
   if (a[2] !== b[2]) return a[2] - b[2];
   return a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0;
+}
+
+function compare(left: NodePoolCandidate, right: NodePoolCandidate, cursor: NodePoolCandidate | null): number {
+  if (!cursor) return compareBase(left, right);
+  const leftRank = compareBase(left, cursor) > 0 ? 0 : 1;
+  const rightRank = compareBase(right, cursor) > 0 ? 0 : 1;
+  if (leftRank !== rightRank) return leftRank - rightRank;
+  return compareBase(left, right);
 }
 
 function candidate(input: unknown): NodePoolCandidate {
@@ -39,43 +48,47 @@ function candidate(input: unknown): NodePoolCandidate {
   return { id: raw.id, lastCheckAt: raw.lastCheckAt as number | null, pinned: raw.pinned };
 }
 
-function heapPush(heap: NodePoolCandidate[], value: NodePoolCandidate): void {
+function heapPush(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null): void {
   heap.push(value);
   let index = heap.length - 1;
   while (index > 0) {
     const parent = Math.floor((index - 1) / 2);
-    if (compare(heap[parent], heap[index]) >= 0) break;
+    if (compare(heap[parent], heap[index], cursor) >= 0) break;
     [heap[parent], heap[index]] = [heap[index], heap[parent]];
     index = parent;
   }
 }
 
-function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate): void {
+function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null): void {
   heap[0] = value;
   let index = 0;
   while (true) {
     const left = index * 2 + 1, right = left + 1;
     let largest = index;
-    if (left < heap.length && compare(heap[left], heap[largest]) > 0) largest = left;
-    if (right < heap.length && compare(heap[right], heap[largest]) > 0) largest = right;
+    if (left < heap.length && compare(heap[left], heap[largest], cursor) > 0) largest = left;
+    if (right < heap.length && compare(heap[right], heap[largest], cursor) > 0) largest = right;
     if (largest === index) break;
     [heap[index], heap[largest]] = [heap[largest], heap[index]];
     index = largest;
   }
 }
 
-export function planNodePoolBatch(input: unknown, limit = 3): NodePoolBatchPlan {
+export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
-      limit < 1 || limit > NODE_POOL_LIMITS.maxBatch) throw invalid();
+      limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter)) throw invalid();
+  const cursorInput = cursorAfter === null ? undefined : input.find(value => !!value && typeof value === 'object' &&
+    !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
+  const cursor = cursorInput === undefined ? null : candidate(cursorInput);
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   for (const value of input) {
     const row = candidate(value);
     if (seen.has(row.id)) throw invalid();
     seen.add(row.id);
-    if (heap.length < limit) heapPush(heap, row);
-    else if (compare(row, heap[0]) < 0) heapReplaceRoot(heap, row);
+    if (heap.length < limit) heapPush(heap, row, cursor);
+    else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
   }
-  const candidates = heap.sort(compare);
-  return { version: 1, order: 'never-checked,pinned,oldest,id', candidates,
+  const candidates = heap.sort((left, right) => compare(left, right, cursor));
+  return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', candidates,
+    nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit } };
 }

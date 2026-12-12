@@ -93,6 +93,12 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
   for (const archiveId of selectBuckets(archives, date => date.toISOString().slice(0, 7), retention.monthly)) selected.add(archiveId);
   const latest = [...archives].sort((left, right) => right.created - left.created)[0] || null;
   const latestReplicas = latest ? archives.filter(item => item.snapshotId === latest.snapshotId) : [];
+  const targetCoverage = policy.targets.map(target => {
+    const newest = archives.filter(item => item.targetId === target.id).reduce((current, item) =>
+      !current || item.created > current.created ? item : current, null);
+    return { targetId: target.id, status: newest ? 'present' : 'missing', latestArchiveAt: newest?.createdAt ?? null,
+      ageDays: newest ? Math.floor((nowMs - newest.created) / 86_400_000) : null };
+  });
   const domains = new Set(latestReplicas.map(item => targets.get(item.targetId).failureDomain));
   const missingDomains = policy.enabled ? Math.max(0, policy.minimumFailureDomains - domains.size) : 0;
   const missingTargetIds = policy.enabled ? policy.targets.filter(target => !latestReplicas.some(item => item.targetId === target.id)).map(target => target.id) : [];
@@ -101,7 +107,7 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
   return { version: 1, enabled: policy.enabled, scope: 'local_offsite_backup_retention_advisory', generatedAt: new Date(nowMs).toISOString(),
     status: !policy.enabled ? 'disabled' : !latest ? 'missing_inventory' : missingDomains ? 'degraded' : 'ready',
     requirements: { minimumFailureDomains: policy.minimumFailureDomains, configuredTargets: policy.targets.length,
-      latestSnapshotId: latest?.snapshotId ?? null, observedFailureDomains: domains.size, missingDomains, missingTargetIds },
+      latestSnapshotId: latest?.snapshotId ?? null, observedFailureDomains: domains.size, missingDomains, missingTargetIds, targetCoverage },
     retention: { ...retention, retainedArchiveIds, reviewCandidates, neverDeleteAutomatically: true },
     limitations: { archiveIntegrityMustBeVerifiedBeforeInventoryEntry: true, encryptedCopiesOnly: true,
       uploadsPerformed: false, networkAccess: false, targetCredentialsIncluded: false } };

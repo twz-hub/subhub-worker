@@ -19,6 +19,19 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), ['never-a', 'never-z', 'recent-pin']);
   assert.deepEqual(plan, planNodePoolBatch([...nodes].reverse(), 3));
+  assert.equal(plan.nextCursorId, 'recent-pin');
+});
+
+test('cursor continues after the selected ID, wraps deterministically and preserves base order', () => {
+  const nodes = ['a', 'b', 'c', 'd'].map(id => ({ id, lastCheckAt: 100, pinned: false }))
+    .concat([{ id: 'z-stale', lastCheckAt: 100, pinned: false }]);
+  const first = planNodePoolBatch(nodes, 2);
+  assert.deepEqual(first.candidates.map(node => node.id), ['a', 'b']);
+  const second = planNodePoolBatch(nodes, 2, first.nextCursorId);
+  assert.deepEqual(second.candidates.map(node => node.id), ['c', 'd']);
+  assert.equal(second.nextCursorId, 'd');
+  assert.throws(() => planNodePoolBatch(nodes, 2, '../bad'), /节点池/);
+  assert.deepEqual(planNodePoolBatch(nodes, 2, 'd').candidates.map(node => node.id), ['z-stale', 'a']);
 });
 
 test('bounded heap returns the same top batch as full deterministic ranking for a 5,000-node pool', () => {

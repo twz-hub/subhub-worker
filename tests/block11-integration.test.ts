@@ -102,9 +102,12 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.deepEqual(plan.candidates.map((node: any) => node.id), ['never-pin', 'never']);
   assert.equal(plan.metrics.inventorySize, 3);
   assert.equal(plan.metrics.retained, 2);
+  assert.equal(plan.nextCursorId, 'never');
   assert.equal(plan.schedulerChanged, false);
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|pool\.private|password|detail|server/i);
-  for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'unknown=x']) {
+  const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
+  assert.deepEqual((await nextPage.json() as any).candidates.map((node: any) => node.id), ['checked', 'never-pin']);
+  for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x']) {
     assert.equal((await view.call('/api/nodes/pool-plan?' + query, 'admin')).status, 400, query);
   }
   assert.equal(view.changes(), before);

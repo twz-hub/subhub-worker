@@ -30,6 +30,22 @@ test('latest snapshot requires independent verified encrypted replicas only when
   assert.equal(enabled.status, 'ready');
   assert.equal(enabled.requirements.observedFailureDomains, 2);
   assert.deepEqual(enabled.limitations.uploadsPerformed, false);
+  assert.deepEqual(enabled.requirements.targetCoverage, [
+    { targetId: 'primary', status: 'present', latestArchiveAt: '2026-12-12T11:00:00.000Z', ageDays: 0 },
+    { targetId: 'offline', status: 'present', latestArchiveAt: '2026-12-12T10:00:00.000Z', ageDays: 0 }
+  ]);
+});
+
+test('target coverage reports missing copies and archive age without exposing labels', () => {
+  const result = planOffsiteBackups(policy, { version: 1, archives: [
+    archive('old', 'snap-old', 'primary', '2026-12-01T11:00:00Z')
+  ] }, now);
+  assert.deepEqual(result.requirements.targetCoverage, [
+    { targetId: 'primary', status: 'present', latestArchiveAt: '2026-12-01T11:00:00.000Z', ageDays: 11 },
+    { targetId: 'offline', status: 'missing', latestArchiveAt: null, ageDays: null }
+  ]);
+  assert.equal(JSON.stringify(result).includes('Primary removable'), false);
+  assert.equal(JSON.stringify(result).includes('home'), false);
 });
 
 test('retention selects daily weekly monthly representatives and only proposes review ids', () => {

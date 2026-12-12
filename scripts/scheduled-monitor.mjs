@@ -204,7 +204,8 @@ export async function runMonitor(options) {
   if (options.cookie && options.healthAlerts) {
     try {
       const result = await requestJSON(fetcher, `${origin}/api/health/alerts`, options.cookie);
-      const allowed = ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING'];
+      const allowed = ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING',
+        'HEALTH_SUCCESS_RATE_RECOVERED', 'HEALTH_LATENCY_RECOVERED'];
       if (typeof result.enabled !== 'boolean' || !Array.isArray(result.notifications) ||
           result.notifications.length > 8 || result.notifications.some(code => !allowed.includes(code)) ||
           !Number.isSafeInteger(result.nodeCount) || result.nodeCount < 0 || result.nodeCount > 100) throw new Error('API_SHAPE');

@@ -37,3 +37,15 @@ test('source SLA bounds policy, rows, timestamps and exposes no source metadata'
   assert.ok(!text.includes('private') && !text.includes('secret'));
   assert.equal(result.sources[0].lastSuccessAt, null);
 });
+
+test('source SLA does not label success history with unusable timestamps healthy', () => {
+  const result = evaluateSourceSla([
+    { id: 'missing-time', enabled: true, observation: { attempts: 10, successes: 8, lastSyncAt: null } },
+    { id: 'future-time', enabled: true, observation: success(10, 8, now + 1) },
+    { id: 'failure-still-breaches', enabled: true, observation: { attempts: 10, successes: 2, lastSyncAt: null } },
+  ], undefined, now);
+  assert.equal(result.sources.find(row => row.sourceId === 'missing-time')?.status, 'unknown');
+  assert.equal(result.sources.find(row => row.sourceId === 'missing-time')?.dataQuality, 'missing_success_timestamp');
+  assert.equal(result.sources.find(row => row.sourceId === 'future-time')?.status, 'unknown');
+  assert.equal(result.sources.find(row => row.sourceId === 'failure-still-breaches')?.status, 'breached');
+});
