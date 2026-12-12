@@ -15,6 +15,7 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
   assert.equal(result.groups[0].keeperId, 'manual');
   assert.deepEqual(result.groups[0].duplicateIds, ['plain', 'remote']);
   assert.deepEqual(result.groups[0].sourceIds, ['feed', 'manual']);
+  assert.deepEqual(result.groups[0].sourceCoverage, { distinctSources: 2, sourceLinks: 2, multiSourceMembers: 0, unattributedMembers: 1 });
   assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
   assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
   assert.deepEqual(result.groups[0].fieldCoverage, [
@@ -65,6 +66,23 @@ test('dedup keeper reason identifies the first stable tie-break without exposing
   assert.equal(pinnedPolicy.groups[0].keeperReason, 'pinned_priority');
   const json = JSON.stringify(scenarios.map(scenario => buildDedupPolicyV2(scenario.nodes, scenario.policy)));
   assert.ok(!json.includes(fingerprint));
+});
+
+test('dedup source coverage counts cross-source links without exposing source payloads', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'multi', fingerprint, sourceIds: ['feed-a', 'feed-b'] },
+    { id: 'one', fingerprint, sourceId: 'feed-a' },
+    { id: 'none', fingerprint },
+  ]);
+  assert.deepEqual(result.groups[0].sourceCoverage, {
+    distinctSources: 2, sourceLinks: 3, multiSourceMembers: 1, unattributedMembers: 1,
+  });
+  assert.doesNotMatch(JSON.stringify(result), /url|password|secret|endpointFingerprint/);
+  assert.deepEqual(result, buildDedupPolicyV2([
+    { id: 'none', fingerprint },
+    { id: 'one', fingerprint, sourceId: 'feed-a' },
+    { id: 'multi', fingerprint, sourceIds: ['feed-a', 'feed-b'] },
+  ]));
 });
 
 test('dedup v2 rejects hostile, oversized, and ambiguous inputs', () => {

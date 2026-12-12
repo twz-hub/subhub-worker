@@ -12,6 +12,11 @@ and are included in the export metadata. The summary reflects exactly the
 filtered entry set. Filtered exports remain a view over the same retained log,
 not a completeness guarantee.
 
+Metadata `timeRange.from` and `timeRange.through` identify the oldest and newest
+timestamps in the filtered entries; both are null when no retained entry
+matches. This is evidence coverage only, not a claim that no omitted event
+occurred between those timestamps.
+
 The export is deliberately bounded to the existing 200-entry and seven-day
 retention policy. It is not a complete audit archive. Metadata also contains a
 deterministic `summary`: `byAction` is a sorted list of fixed audited action

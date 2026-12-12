@@ -40,8 +40,10 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([day, totals]) => ({ day, ...totals })),
   };
+  const timestamps = entries.map(entry => entry.at).sort();
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false,
+    timeRange: { from: timestamps[0] ?? null, through: timestamps.at(-1) ?? null },
     filters: { since, action, outcome }, summary };
   return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries }) :
     [JSON.stringify({ type: 'metadata', ...metadata }), ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',

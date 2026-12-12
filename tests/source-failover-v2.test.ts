@@ -31,6 +31,20 @@ test('attempt ages expose only valid non-future timestamps and do not affect eli
   assert.equal(result.decisions[0].backups[0].eligible, true);
 });
 
+test('timestamp order diagnostics identify contradictory clocks without changing health eligibility', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: { ...obs(4, 4), lastAttemptAt: now - 2_000, lastSyncAt: now - 1_000 },
+    'backup-a': { ...obs(4, 4), lastAttemptAt: now + 1, lastSyncAt: now - 1_000 },
+    'backup-b': { ...obs(4, 4), lastAttemptAt: null },
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.timestampOrder, 'attempt_before_success');
+  assert.equal(result.decisions[0].primary.eligible, true);
+  assert.equal(result.decisions[0].backups[0].timestampOrder, 'unknown');
+  assert.equal(result.decisions[0].backups[0].eligible, true);
+  assert.equal(result.decisions[0].backups[1].timestampOrder, 'unknown');
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|https?:\/\//);
+});
+
 test('healthy primary, unknown, quota and parse failures are held conservatively', () => {
   assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 4) } }, undefined, now).decisions[0].status, 'primary_healthy');
   assert.equal(planSourceFailover(policy, { sources: { primary: obs(1, 0), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].status, 'held');

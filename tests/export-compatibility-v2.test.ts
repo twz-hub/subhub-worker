@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildExportCompatibilityPlan, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
+import { buildConfig } from '../src/exporter.ts';
 
 test('reports supported formats without exposing values', () => {
   const node = { id: 'node-1', detail: { type: 'vless', server: 'secret.example', port: 443, uuid: 'private-uuid', network: 'xhttp', 'xhttp-opts': { path: '/x' } } };
@@ -10,6 +11,20 @@ test('reports supported formats without exposing values', () => {
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'singbox')?.status, 'unsupported');
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'links')?.status, 'lossless');
   assert.doesNotMatch(JSON.stringify(plan), /secret\.example|private-uuid|\/x/);
+});
+
+test('Clash diagnostics match fields emitted by the actual config builder', () => {
+  const detail = { type: 'vless', server: 'edge.example', port: 443, uuid: 'private',
+    'client-fingerprint': 'chrome', 'empty-option': '', 'missing-option': null, password: '' };
+  const output = buildConfig([{ id: 'node-1', name: 'edge', detail, fingerprint: '', country: '', status: 'unknown',
+    latency_ms: null, fail_reason: null, last_check: null, history: [], fail_streak: 0, disabled: false, pinned: false,
+    node_group: '', clash_delay_ms: null, clash_delay_at: null, source: '', created: '' } as any]).config.proxies[0];
+  const report = diagnoseExportCompatibility({ id: 'node-1', detail }, 'clash');
+
+  assert.deepEqual(report.preservedFields, Object.keys(output).filter(key => key !== 'name').sort((left, right) => left.localeCompare(right)));
+  assert.deepEqual(report.droppedFields, ['empty-option', 'missing-option']);
+  assert.equal(output.password, '');
+  assert.equal(output['client-fingerprint'], 'chrome');
 });
 
 test('covers pinSHA256 and unsupported native link protocols', () => {

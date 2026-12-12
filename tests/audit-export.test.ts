@@ -11,6 +11,7 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   const json = JSON.parse(auditExport(input, new URL('https://panel.invalid/api/audit/export'), now).text);
   assert.equal(json.count, 2);
   assert.equal(json.completeHistory, false);
+  assert.deepEqual(json.timeRange, { from: new Date(now - 1000).toISOString(), through: new Date(now).toISOString() });
   assert.deepEqual(json.summary.byOutcome, { success: 1, rejected: 1, failed: 0 });
   assert.deepEqual(json.summary.byStatus, [{ status: 200, count: 1 }, { status: 403, count: 1 }]);
   assert.deepEqual(json.summary.byUtcDay, [{ day: '2026-12-12', count: 2, byOutcome: { success: 1, rejected: 1, failed: 0 } }]);
@@ -34,6 +35,7 @@ test('audit export summary follows since filter and remains bounded and determin
   const result = JSON.parse(auditExport(state,
     new URL('https://panel.invalid/api/audit/export?since=2026-12-12T12%3A00%3A00.000Z'), now).text);
   assert.equal(result.count, 1);
+  assert.deepEqual(result.timeRange, { from: new Date(now).toISOString(), through: new Date(now).toISOString() });
   assert.deepEqual(result.summary, {
     byAction: [{ action: 'POST /api/restore', count: 1 }],
     byStatus: [{ status: 500, count: 1 }],
@@ -74,6 +76,14 @@ test('audit export rejects invalid filters without reflecting values', () => {
     'action=POST%20%2Fapi%2Flogin', 'outcome=unknown', 'token=secret']) {
     assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?' + query)), /^PublicError: 审计导出参数无效$/);
   }
+});
+
+test('audit export uses a null time range when filters select no retained entries', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  const result = JSON.parse(auditExport(null,
+    new URL('https://panel.invalid/api/audit/export?action=POST%20%2Fapi%2Fsettings'), now).text);
+  assert.equal(result.count, 0);
+  assert.deepEqual(result.timeRange, { from: null, through: null });
 });
 
 test('audit export retains only the bounded seven-day evidence window', () => {
