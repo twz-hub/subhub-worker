@@ -19,3 +19,37 @@ test('unknown, stale and malformed observations never fabricate confidence', () 
   assert.equal(report.sources.length, 100);
   assert.equal(report.sources[0].confidence, 'low');
 });
+
+test('phase three assessment distinguishes sparse perfection from sustained evidence without changing legacy scores', () => {
+  const now = 1_800_000_000_000;
+  const sparse = predictSourceQuality('sparse', { attempts: 1, successes: 1, lastSyncAt: now }, now);
+  const sustained = predictSourceQuality('sustained', { attempts: 100, successes: 100, lastSyncAt: now }, now);
+  assert.equal(sparse.score, 100);
+  assert.equal(sustained.score, 100);
+  assert.equal(sparse.assessment.conservativeScore, 20);
+  assert.equal(sustained.assessment.conservativeScore, 96);
+  assert.deepEqual(sparse.assessment.reasons, ['limited_observations']);
+  assert.deepEqual(sustained.assessment.reasons, []);
+  const stale = predictSourceQuality('stale', { attempts: 100, successes: 100, lastSyncAt: now - 8 * 86_400_000 }, now);
+  assert.equal(stale.assessment.conservativeScore, 33);
+  assert.deepEqual(stale.assessment.reasons, ['stale_success']);
+});
+
+test('phase three evidence normalizes malformed counters and never exposes raw errors', () => {
+  const now = 1_800_000_000_000;
+  const unknown = predictSourceQuality('empty', null, now);
+  assert.equal(unknown.assessment.conservativeScore, null);
+  assert.equal(unknown.assessment.reliabilityLowerBoundPercent, null);
+  assert.deepEqual(unknown.assessment.reasons, ['no_observations']);
+  const failed = predictSourceQuality('failed', { attempts: 20, successes: 10, lastSyncAt: now - 1000,
+    lastAttemptAt: now, lastError: 'PRIVATE_PASSWORD' }, now);
+  assert.deepEqual(failed.assessment.reasons, ['observed_failures', 'attempt_after_last_success']);
+  assert.ok(failed.assessment.conservativeScore! < failed.score!);
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_PASSWORD|lastError/);
+  for (const input of [[], 'bad', { attempts: Infinity }, { attempts: -1 }, { attempts: 1, successes: 100 },
+    { attempts: Number.MAX_SAFE_INTEGER, successes: Number.MAX_SAFE_INTEGER }]) {
+    const result = predictSourceQuality('malformed', input, now);
+    assert.ok(result.assessment.conservativeScore === null ||
+      (Number.isFinite(result.assessment.conservativeScore) && result.assessment.conservativeScore >= 0 && result.assessment.conservativeScore <= 100));
+  }
+});

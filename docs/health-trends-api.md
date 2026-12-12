@@ -6,10 +6,12 @@
 
 响应 `version:1`、`scope:selected_nodes_retained_tcp_observations`，包含 `generatedAt`、UTC 日范围 `window`、固定评分定义 `scoring`、`nodes`、`summary`、逐 UTC 日 `buckets`、`nextCursor` 和 `limits`。查询至多取 101 行（分页额外一行判断下一页），每节点最多解析最近 40 条历史，最多 30 个桶。SQL 对超过 65,536 字符的历史以空数组代替，`coverage.historyOversized` 明示历史缺失。DO 可缓存 60 秒，`generatedAt` 表示采样时间；常规节点/测活变更沿现有缓存失效路径处理，DO 重启可冷读。
 
-节点输出只有 `id`、有效样本计数 `samples/successes/failures`、`successRatePercent`、成功延迟的下中位数 `medianLatencyMs`、`score`、`coverage`、`trend`。`score` 是保留 TCP 测量历史成功率四舍五入到 0–100，至少 3 个有效样本才产生分数，否则为 `null`、coverage.state 为 `insufficient`。这不是完整协议连通性、供应商 SLA 或未来表现预测；未检查、UDP 不支持、平台限制都不能推导成功。
+节点输出只有 `id`、有效样本计数 `samples/successes/failures`、`successRatePercent`、成功延迟的下中位数 `medianLatencyMs`、`score`、`coverage`、`trend` 和 `prediction`。`score` 是保留 TCP 测量历史成功率四舍五入到 0–100，至少 3 个有效样本才产生分数，否则为 `null`、coverage.state 为 `insufficient`。`prediction` 是仅供排序/提示的 24 小时保守展望：至少 6 个样本且早晚两组各至少 3 个样本时才会输出 `stable`、`improving` 或 `declining`，并以 `confidence`（仅按样本数）和 `projectedSuccessRatePercent`（对近期成功率最多施加 ±15 个百分点的阻尼趋势）说明依据；其余情况为 `unknown`/`null`。这不是完整协议连通性、供应商 SLA 或可用性保证，也不会触发探测或写库；未检查、UDP 不支持、平台限制都不能推导成功。
 
 `coverage` 包含有效/跳过/无效历史数量、首末有效测量 UTC 时间和超大历史标记。`udp_unsupported`、`platform_restricted` 历史不参与评分；无效时间、未来时间、非布尔/0/1结果不参与统计。旧无时区时间按北京时间解释，带时区时间按其时区处理。只考虑所选 UTC 日范围内保留历史，缺样本日返回零计数和 null 比率/延迟，不能解释为故障。
 
 `trend` 将按时间排序的有效历史等分为早晚两组；每组至少 3 个样本后比较成功率，差值为 `deltaPercentagePoints`，达到 +10 为 `improving`，达到 -10 为 `declining`，其余 `stable`；样本不足为 `insufficient`，差值为 null。不能用该趋势比较不同采样密度的绝对服务质量。历史最多 40 条，因此窗口覆盖不足是正常现象。
+
+`prediction` 使用同一个早晚分组差值，但将其乘以 0.25 并限制在 ±15 个百分点内，避免短暂波动造成过度预测。`basis` 固定为 `damped_recent_trend` 或 `insufficient_samples`，`horizonHours` 固定为 24；字段是确定性报告值，不代表未来一定成功，也不改变测活调度或节点状态。
 
 `tests/health-trends.test.ts` 使用真实内存 SQLite 验证投影、分页、选择、超大历史保护、零写和脱敏，并覆盖评分/跳过/边界校验。最终 API 路由授权由应用集中管理员路由策略约束。

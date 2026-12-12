@@ -16,6 +16,9 @@ export const API_RATE_LIMITS = Object.freeze({
   heavy: { owner: 20, global: 100 }, recovery: { owner: 30, global: 120 },
   public_read: { owner: 120, global: 600 },
 });
+const FAIRNESS_RESERVE_PERCENT: Partial<Record<ManagedClass, number>> = Object.freeze({
+  read: 0.1, write: 0.2, heavy: 0.2,
+});
 const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
@@ -24,6 +27,10 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
   '/api/nodes/history/replay', '/api/health/report', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
   '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
+
+function fairnessReserve(category: ManagedClass) {
+  return Math.ceil(API_RATE_LIMITS[category].global * (FAIRNESS_RESERVE_PERCENT[category] || 0));
+}
 
 export function apiRateLimitClass(method: string, path: string): ApiRateClass {
   path = canonicalApiPath(path) || path;
@@ -85,7 +92,8 @@ export function admitApiRequest(input: unknown, method: string, path: string, ow
     }
     const current = local?.windows[category];
     if (current && current.count >= limits.owner) return { state, retrySeconds: retry(current.at) };
-    if ((category === 'heavy' || category === 'write') && global.count >= Math.floor(limits.global * 0.8) &&
+    const reserve = fairnessReserve(category);
+    if (reserve > 0 && global.count >= limits.global - reserve &&
         (current?.count || 0) >= Math.ceil(limits.owner / 2)) {
       return { state, retrySeconds: retry(global.at) };
     }
@@ -100,11 +108,12 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
   const state = normalizeApiRateLimits(input, nowMs);
   return { version: 1, scope: 'coordinator_api_admission', windowMs: API_RATE_WINDOW_MS,
     activeOwners: state.owners.length, maxOwners: API_RATE_OWNER_LIMIT,
-    classes: Object.entries(API_RATE_LIMITS).map(([category, limits]) => {
-      const window = state.global[category as ManagedClass];
+    classes: Object.entries(API_RATE_LIMITS).map(([rawCategory, limits]) => {
+      const category = rawCategory as ManagedClass;
+      const window = state.global[category];
       const count = window?.count || 0;
       return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
         remaining: Math.max(0, limits.global - count), resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
-        fairnessReserved: category === 'heavy' || category === 'write' ? Math.ceil(limits.global * 0.2) : 0 };
+        fairnessReserved: fairnessReserve(category) };
     }) };
 }

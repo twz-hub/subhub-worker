@@ -18,3 +18,27 @@ alert threshold remain owned by the coordinator/application layer.
 
 `GET /api/subs/quality` 为管理员只读接口，最多读取 100 个现存来源 ID；响应 `{ok:true,version:1,generatedAt,scope,sources}`，每来源字段遵循 `SourceQualityPrediction`，不含地址、名称或凭据。依据 DO 当前观测作确定性启发式评分，无训练模型；少量或缺失观测必须结合 confidence 判断。不发出探测，也不自动停用来源。
 
+## Phase 3 evidence assessment
+
+Each source now includes an additive `assessment`; existing `score`, `status`,
+confidence and version 1 semantics remain stable. `method` is fixed to
+`wilson_95_lower_bound_with_recency`. `reliabilityLowerBoundPercent` is the
+95% Wilson lower bound for cumulative successful sync attempts, rounded down
+to one decimal place. `conservativeScore` is that unrounded lower bound times
+100 and `recencyMultiplier`, rounded down to an integer. The multiplier is 1
+for fresh evidence, 0.35 for stale evidence and 0.5 when the success time is
+unknown. With no attempts, both values are null. One successful attempt thus
+has legacy score 100 but conservative score 20; 100 successful attempts yield
+96. Unchanged successful bodies count as successes, without awarding extra
+quality for a high hash hit rate.
+
+`reasons` contains only fixed codes: `no_observations`, `limited_observations`
+(1–9 attempts), `stale_success`, `missing_success_time`, `observed_failures`,
+and `attempt_after_last_success`. The last code means a newer attempt exists;
+it does not assert a consecutive failure count or expose error text. Counters
+are cumulative, so this assessment cannot detect recent recovery hidden by
+old failures or promise future performance. The Wilson value is an evidence
+ranking heuristic: synchronization outcomes may be correlated, so it is not
+a calibrated uptime confidence guarantee. Assessment performs no reads,
+writes, scheduling changes, automatic failover or outbound requests.
+

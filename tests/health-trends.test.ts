@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { buildHealthTrends, healthTrends } from '../src/health-trends.ts';
+import { buildHealthTrends, healthTrends, predictNodeHealth } from '../src/health-trends.ts';
 import type { Env } from '../src/types.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
@@ -22,6 +22,20 @@ test('trend scores measured evidence, exposes insufficient samples and never sco
   assert.equal(report.summary.samples, 7);
   assert.equal(report.buckets.length, 7);
   assert.equal(report.buckets[6].samples, 7);
+});
+
+test('health prediction is bounded, damped and conservative', () => {
+  const samples = [0, 0, 0, 1, 1, 1].map((ok, index) => ({ at: now - (6 - index) * 1000, ok: Boolean(ok), latency: 100 }));
+  const prediction = predictNodeHealth(samples, 100);
+  assert.deepEqual(prediction, { state: 'improving', confidence: 'low', horizonHours: 24,
+    projectedSuccessRatePercent: 100, basis: 'damped_recent_trend' });
+  const conservative = predictNodeHealth(samples, -1000);
+  assert.equal(conservative.projectedSuccessRatePercent, 85);
+  assert.equal(predictNodeHealth(samples.slice(0, 5), 100).state, 'unknown');
+  const report = buildHealthTrends([{ id: 'forecast', history: [0, 0, 0, 1, 1, 1].map((ok, index) => observation(ok, index + 1)) }], 7, now);
+  assert.equal(report.nodes[0].prediction.state, 'improving');
+  assert.equal(report.scoring.prediction.reportOnly, true);
+  assert.doesNotMatch(JSON.stringify(report.nodes[0].prediction), /server|password|url/);
 });
 
 test('bounded history ignores stale/future/malformed evidence and handles Shanghai legacy timestamps', () => {

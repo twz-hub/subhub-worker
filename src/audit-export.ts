@@ -12,8 +12,19 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
       new Date(since).toISOString() !== since || Date.parse(since) > nowMs)) throw new PublicError('审计导出参数无效');
   const state = normalizeAuditLog(input, nowMs);
   const entries = state.entries.filter(entry => since === null || Date.parse(entry.at) >= Date.parse(since));
+  const byAction = new Map<string, number>();
+  const byOutcome = { success: 0, rejected: 0, failed: 0 };
+  for (const entry of entries) {
+    byAction.set(entry.action, (byAction.get(entry.action) || 0) + 1);
+    byOutcome[entry.outcome]++;
+  }
+  const summary = {
+    byAction: [...byAction.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+      .map(([action, count]) => ({ action, count })),
+    byOutcome,
+  };
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
-    maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false };
+    maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false, summary };
   return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries }) :
     [JSON.stringify({ type: 'metadata', ...metadata }), ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',
     contentType: format === 'json' ? 'application/json' : 'application/x-ndjson' };

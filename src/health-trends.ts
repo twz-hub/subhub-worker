@@ -4,6 +4,13 @@ import { PublicError } from './util';
 type TrendRow = { id: string; history: unknown; history_oversized?: number };
 type Sample = { at: number; ok: boolean; latency: number | null };
 type Options = { days: number; limit: number; ids: string[]; after: string };
+export type HealthPrediction = {
+  state: 'unknown' | 'stable' | 'improving' | 'declining';
+  confidence: 'none' | 'low' | 'medium' | 'high';
+  horizonHours: 24;
+  projectedSuccessRatePercent: number | null;
+  basis: 'insufficient_samples' | 'damped_recent_trend';
+};
 const DAY_MS = 86_400_000;
 const MIN_SAMPLES = 3;
 const SKIPPED_REASONS = new Set(['udp_unsupported', 'platform_restricted']);
@@ -66,6 +73,19 @@ function stats(samples: Sample[]) {
     successRatePercent: rate(samples), medianLatencyMs: latencies.length ? Math.round(latencies[Math.floor((latencies.length - 1) / 2)]) : null };
 }
 
+export function predictNodeHealth(samples: Sample[], trendDelta: number | null): HealthPrediction {
+  if (samples.length < MIN_SAMPLES * 2 || trendDelta === null) {
+    return { state: 'unknown', confidence: 'none', horizonHours: 24,
+      projectedSuccessRatePercent: null, basis: 'insufficient_samples' };
+  }
+  const recent = rate(samples.slice(Math.floor(samples.length / 2)))!;
+  const dampedDelta = Math.max(-15, Math.min(15, trendDelta * 0.25));
+  const projectedSuccessRatePercent = Math.max(0, Math.min(100, Math.round(recent + dampedDelta)));
+  const state = trendDelta >= 10 ? 'improving' : trendDelta <= -10 ? 'declining' : 'stable';
+  const confidence = samples.length >= 20 ? 'high' : samples.length >= 10 ? 'medium' : 'low';
+  return { state, confidence, horizonHours: 24, projectedSuccessRatePercent, basis: 'damped_recent_trend' };
+}
+
 export function buildHealthTrends(rows: TrendRow[], days = 7, nowMs = Date.now()) {
   const boundedDays = [1, 7, 14, 30].includes(days) ? days : 7;
   const dayStart = Math.floor(nowMs / DAY_MS) * DAY_MS;
@@ -86,11 +106,14 @@ export function buildHealthTrends(rows: TrendRow[], days = 7, nowMs = Date.now()
         skippedSamples: skipped, invalidSamples: invalid, historyOversized: row.history_oversized === 1,
         firstMeasuredAt: samples.length ? new Date(samples[0].at).toISOString() : null,
         lastMeasuredAt: samples.length ? new Date(samples[samples.length - 1].at).toISOString() : null },
-      trend: { direction: delta === null ? 'insufficient' : delta >= 10 ? 'improving' : delta <= -10 ? 'declining' : 'stable', deltaPercentagePoints: delta } };
+      trend: { direction: delta === null ? 'insufficient' : delta >= 10 ? 'improving' : delta <= -10 ? 'declining' : 'stable', deltaPercentagePoints: delta },
+      prediction: predictNodeHealth(samples, delta) };
   });
   return { version: 1, scope: 'selected_nodes_retained_tcp_observations', generatedAt: new Date(nowMs).toISOString(),
     window: { days: boundedDays, from: new Date(cutoff).toISOString(), through: new Date(nowMs).toISOString(), timezone: 'UTC' },
-    scoring: { method: 'retained_tcp_success_percentage', minimumSamples: MIN_SAMPLES, trendMinimumSamples: MIN_SAMPLES * 2, trendThresholdPercentagePoints: 10 },
+    scoring: { method: 'retained_tcp_success_percentage', minimumSamples: MIN_SAMPLES, trendMinimumSamples: MIN_SAMPLES * 2, trendThresholdPercentagePoints: 10,
+      prediction: { method: 'damped_recent_trend', horizonHours: 24, minimumSamples: MIN_SAMPLES * 2, maxDeltaPercentagePoints: 15,
+        confidence: 'sample-count only', reportOnly: true } },
     nodes, summary: { nodeCount: nodes.length, ...stats(allSamples), skippedSamples: skippedTotal, invalidSamples: invalidTotal, oversizedHistories: oversizedTotal },
     buckets: buckets.map(bucket => ({ day: bucket.day, ...stats(bucket.samples) })) };
 }

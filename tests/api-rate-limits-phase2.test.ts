@@ -43,3 +43,26 @@ test('new bounded reports and conflict previews share heavy budgets across API a
     assert.equal(apiRateLimitClass('GET', path.replace('/api/', '/api/v1/')), 'heavy');
   }
 });
+
+test('read classes reserve capacity for accounts that have not consumed their share', () => {
+  const state = normalizeApiRateLimits({ version: 1,
+    global: { read: { at: now, count: 1080 } },
+    owners: [{ key: owner(1), windows: { read: { at: now, count: 120 } } }] }, now);
+  assert.equal(admitApiRequest(state, 'GET', '/api/nodes', owner(1), now + 1000).retrySeconds, 59);
+  assert.equal(admitApiRequest(state, 'GET', '/api/nodes', owner(2), now + 1000).retrySeconds, 0);
+  const view = apiRateLimitView(state, now + 1000);
+  assert.equal(view.classes.find(item => item.category === 'read')?.fairnessReserved, 120);
+  assert.equal(view.classes.find(item => item.category === 'public_read')?.fairnessReserved, 0);
+});
+
+test('public-read traffic retains its documented global allowance', () => {
+  let state = normalizeApiRateLimits(undefined, now);
+  for (let index = 0; index < 600; index++) {
+    const result = admitApiRequest(state, 'GET', '/api/me', '', now);
+    assert.equal(result.retrySeconds, 0);
+    state = result.state;
+  }
+  const denied = admitApiRequest(state, 'GET', '/api/me', '', now + 1000);
+  assert.equal(denied.retrySeconds, 59);
+  assert.equal(denied.state.global.public_read?.count, 600);
+});

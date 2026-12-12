@@ -47,7 +47,10 @@ account-security mutations.
 ## Phase 2 fairness and inspection
 
 Heavy and write classes reserve the final 20% of each coordinator window for
-accounts that have used less than half their per-account allowance. Once that
+accounts that have used less than half their per-account allowance. Read and
+read classes reserve the final 10% using the same rule. Public-read remains a
+coordinator-wide 600-request cap because its routes do not resolve an account
+owner before admission. Once that
 reserve is reached, an account at or above half receives 429 even when its own
 full allowance has not been consumed. A new or lightly used account can still
 enter until the coordinator cap is reached. Denials neither consume counts nor
@@ -57,8 +60,10 @@ bounded fairness safeguard, not guaranteed service under a flood of accounts.
 History replay, generated health reports and synchronization conflict previews
 are heavy operations, including their API v1 aliases. `apiRateLimitView` exposes
 only fixed class counters, remaining coordinator allowance, reset timestamps,
-per-account limits, reserved capacity and the active-owner count. It never
-returns owner hashes. The remaining field is coordinator capacity, not a
+per-account limits, reserved capacity and the active-owner count. The
+`fairnessReserved` value is 20% for heavy/write, 10% for read and zero for
+public-read/recovery. It never returns owner hashes. The remaining field is
+coordinator capacity, not a
 promise that the requesting account can consume it. Normalization across a DO
 restart retains admission counts and strips expired state without D1 writes.
 

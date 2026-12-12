@@ -11,12 +11,32 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   const json = JSON.parse(auditExport(input, new URL('https://panel.invalid/api/audit/export'), now).text);
   assert.equal(json.count, 2);
   assert.equal(json.completeHistory, false);
+  assert.deepEqual(json.summary.byOutcome, { success: 1, rejected: 1, failed: 0 });
+  assert.deepEqual(json.summary.byAction, [
+    { action: 'POST /api/nodes/import', count: 1 },
+    { action: 'POST /api/users/delete', count: 1 },
+  ]);
   assert.doesNotMatch(JSON.stringify(json), /PRIVATE_PASSWORD|password/);
   const lines = auditExport(input, new URL('https://panel.invalid/api/audit/export?format=ndjson&since=2026-12-12T12%3A00%3A00.000Z'), now)
     .text.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(lines.length, 2);
   assert.equal(lines[0].type, 'metadata');
   assert.equal(lines[1].action, 'POST /api/users/delete');
+});
+
+test('audit export summary follows since filter and remains bounded and deterministic', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 2000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now);
+  const result = JSON.parse(auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?since=2026-12-12T12%3A00%3A00.000Z'), now).text);
+  assert.equal(result.count, 1);
+  assert.deepEqual(result.summary, {
+    byAction: [{ action: 'POST /api/restore', count: 1 }],
+    byOutcome: { success: 0, rejected: 0, failed: 1 },
+  });
+  assert.ok(result.summary.byAction.length <= 200);
 });
 
 test('audit export rejects invalid filters without reflecting values', () => {
