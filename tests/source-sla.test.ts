@@ -114,3 +114,18 @@ test('source SLA reports time remaining to the stale threshold without changing 
   assert.equal(byId.get('stale')?.status, 'breached');
   assert.equal(byId.get('no-success-time')?.staleInMs, null);
 });
+
+test('source SLA reports age of the latest hash hit without changing SLA findings', () => {
+  const result = evaluateSourceSla([
+    { id: 'recent-hit', enabled: true, observation: { ...success(5, 5), lastHashHit: 2, lastHashHitAt: now - 1234 } },
+    { id: 'missing-hit-time', enabled: true, observation: { attempts: 5, successes: 5, lastHashHit: 1 } },
+    { id: 'future-hit-time', enabled: true, observation: { ...success(5, 5), lastHashHit: 1, lastHashHitAt: now + 1 } },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('recent-hit')?.lastHashHitAgeMs, 1234);
+  assert.equal(byId.get('missing-hit-time')?.lastHashHitAgeMs, null);
+  assert.equal(byId.get('future-hit-time')?.lastHashHitAgeMs, null);
+  assert.equal(byId.get('recent-hit')?.status, 'within_sla');
+  assert.equal(byId.get('missing-hit-time')?.status, 'unknown');
+  assert.equal(byId.get('future-hit-time')?.status, 'within_sla');
+});

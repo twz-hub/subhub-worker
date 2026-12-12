@@ -15,6 +15,8 @@ The underlying counters are cumulative over retained DO observations, not a reco
 Each source also reports `attemptsBelowMinimum`, the non-negative gap between its retained attempts and the policy's `minimumAttempts`. A value of zero means only that the attempt-count gate is met; it does not imply that the source is enabled, has usable timestamps, or meets the SLA. The field is diagnostic and does not change status or findings.
 
 Each source also reports `staleInMs`, the non-negative time remaining before its last successful sync crosses the configured stale threshold. It is `null` when no usable success timestamp exists and zero both at the exact boundary and after it; consumers must use the finding/status to distinguish those cases. The stale breach remains strict (`staleMs > staleAfterMs`), and this countdown does not change evaluation or scheduling.
+
+Each source also reports `lastHashHitAgeMs`, the elapsed age of the latest unchanged-body sync hit. It is `null` when no valid non-future hit timestamp exists. This diagnostic does not alter cumulative attempts, success rate, SLA status, or findings.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

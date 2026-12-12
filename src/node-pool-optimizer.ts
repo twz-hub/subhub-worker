@@ -14,7 +14,7 @@ export interface NodePoolBatchPlan {
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
   candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
   nextCursorId: string | null;
-  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number;
+  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number; cursorWrappedSelected: number;
     priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
 }
 
@@ -102,6 +102,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
     nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit,
+      cursorWrappedSelected: candidates.filter(row => row.cursorWrapped).length,
       priorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const).map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
         selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null })) } };

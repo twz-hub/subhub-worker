@@ -54,9 +54,12 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
     const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
       ? observation.lastAttemptAt : null;
+    const lastHashHitAt = typeof observation.lastHashHitAt === 'number' && observation.lastHashHitAt <= nowMs
+      ? observation.lastHashHitAt : null;
     const observedSince = typeof observation.observedSince === 'number' && observation.observedSince <= nowMs
       ? observation.observedSince : null;
     const observationWindowMs = observedSince === null ? null : Math.max(0, nowMs - observedSince);
+    const lastHashHitAgeMs = lastHashHitAt === null ? null : Math.max(0, nowMs - lastHashHitAt);
     const lastError = observation.lastError && observation.lastError.at <= nowMs ? observation.lastError : null;
     const latestAttempt = lastAttemptAt === null ? { at: null, ageMs: null, outcome: 'unknown' as const, errorCode: null }
       : lastSuccessAt === lastAttemptAt ? { at: lastAttemptAt, outcome: 'success' as const, errorCode: null }
@@ -78,7 +81,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
     return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
       attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
-      lastSuccessAt, staleMs, staleInMs, dataQuality, findings };
+      lastSuccessAt, staleMs, staleInMs, lastHashHitAgeMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
