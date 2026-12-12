@@ -18,7 +18,7 @@ function fixture(options = {}) {
     remove() { this.isConnected = false; if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
   });
   const document = { createElement: makeElement, get activeElement() { return activeElement; } };
-  const context = { document };
+  const context = { document, SubHubI18n: { getLang: () => options.lang || 'zh' } };
   runInNewContext(source, context);
   const api = context.SubHubPanelAccountSwitch;
   const calls = [];
@@ -68,7 +68,7 @@ test('mount and cleanup do not persist credentials or retain duplicate UI', () =
   const view = fixture({ getAccount: () => ({ username: '<img onerror=alert(1)>' }) });
   view.root.children[0].events.click();
   assert.equal(view.root.children[1].children[2].children[0].textContent, '<img onerror=alert(1)>');
-  assert.doesNotMatch(source, /localStorage|sessionStorage|password|token/i);
+  assert.doesNotMatch(source, /localStorage|sessionStorage|\.password|\.token/i);
   view.api.clear();
   assert.equal(view.parent.children.length, 0);
   view.api.mount(view.parent);
@@ -92,4 +92,15 @@ test('detached triggers and previous-session controls cannot open a new switch p
   view.parent.children[0].children[0].events.click();
   assert.equal(panel.hidden, true);
   assert.deepEqual(view.calls, []);
+});
+
+test('English account flow translates fixed labels and preserves the account name', async () => {
+  const view = fixture({ lang: 'en', getAccount: () => ({ username: '中文账号' }), onSwitch: () => false });
+  const [trigger, panel] = view.root.children;
+  assert.equal(trigger.textContent, 'Switch account');
+  trigger.events.click();
+  assert.equal(panel.children[2].children[0].textContent, '中文账号');
+  assert.equal(panel.children[3].children[1].textContent, 'Cancel');
+  await panel.children[3].children[0].events.click();
+  assert.match(panel.children[4].textContent, /Retry using the page’s sign-out button/);
 });

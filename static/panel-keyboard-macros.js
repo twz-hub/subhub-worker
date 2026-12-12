@@ -1,8 +1,10 @@
 'use strict';
 
 (() => {
+  const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
   const storageKey = 'subhub_navigation_macros_v1';
   const actions = { overview: '总览', nodes: '节点', search: '节点搜索', subscriptions: '订阅', settings: '设置' };
+  const englishActions = { overview: 'Overview', nodes: 'Nodes', search: 'Node search', subscriptions: 'Subscriptions', settings: 'Settings' };
   let dependencies = {}, root = null, feedback = null, editor = null, nameInput = null, selector = null;
   let macros = [], generation = 0, owner = null, persisted = true;
   const allowed = () => dependencies.authorized?.() === true;
@@ -40,17 +42,17 @@
         if (!allowed() || session !== epoch() || render !== generation || dependencies.runAction(step) === false) throw new Error('stopped');
         if (!allowed() || session !== epoch() || render !== generation) throw new Error('stopped');
       }
-      if (feedback) feedback.textContent = '导航步骤已执行；未运行测活、删除或提交操作。';
+      if (feedback) feedback.textContent = text('导航步骤已执行；未运行测活、删除或提交操作。', 'Navigation completed. No health checks, deletions or submissions were run.');
       return true;
-    } catch { if (feedback && session === epoch() && render === generation) feedback.textContent = '导航已停止，请检查当前页面后重试。'; return false; }
+    } catch { if (feedback && session === epoch() && render === generation) feedback.textContent = text('导航已停止，请检查当前页面后重试。', 'Navigation stopped. Check the current page and retry.'); return false; }
   }
   function update() {
     if (!root) return;
     if (!allowed() || owner !== epoch()) { clear(); return; }
     selector.replaceChildren();
-    for (const [index, macro] of macros.entries()) { const option = create('option', macro.name + '：' + macro.steps.map(step => actions[step]).join(' → ')); option.value = String(index); selector.appendChild(option); }
+    for (const [index, macro] of macros.entries()) { const option = create('option', macro.name + text('：', ': ') + macro.steps.map(step => text(actions[step], englishActions[step])).join(' → ')); option.value = String(index); selector.appendChild(option); }
     selector.value = '0';
-    feedback.textContent = persisted ? '宏仅在本浏览器保存，最多 3 个，每个最多 5 步。' : '浏览器无法保存，本页仍可使用；刷新后可能丢失。';
+    feedback.textContent = persisted ? text('宏仅在本浏览器保存，最多 3 个，每个最多 5 步。', 'Macros are saved only in this browser: up to 3 macros with 5 steps each.') : text('浏览器无法保存，本页仍可使用；刷新后可能丢失。', 'Browser storage is unavailable. Macros work on this page but may be lost after refresh.');
   }
   function clear() {
     generation++; owner = null; macros = []; root?.remove(); root = feedback = editor = nameInput = selector = null;
@@ -61,20 +63,20 @@
     owner = epoch(); read(); const render = generation;
     const current = () => allowed() && owner === epoch() && render === generation;
     root = create('section'); root.className = 'panel-keyboard-macros';
-    root.append(create('h3', '导航宏'), create('p', '仅串联固定导航动作，不记录键盘输入或执行脚本。请勿在名称中填写账号或敏感信息。执行后停留在最后一步；搜索动作聚焦节点搜索框。'));
-    const nameLabel = create('label', '宏名称'); nameInput = create('input'); nameInput.className = 'input'; nameInput.maxLength = 32; nameInput.autocomplete = 'off'; nameLabel.appendChild(nameInput);
-    const stepsLabel = create('label', '步骤（用英文逗号分隔）'); editor = create('input'); editor.className = 'input'; editor.maxLength = 128; editor.placeholder = 'nodes,search'; editor.setAttribute('aria-describedby', 'panelMacroActions'); stepsLabel.appendChild(editor);
-    const note = create('p', '允许动作：overview、nodes、search、subscriptions、settings。'); note.id = 'panelMacroActions';
-    const choice = create('label', '已保存的宏'); selector = create('select'); selector.className = 'input'; choice.appendChild(selector);
+    root.append(create('h3', text('导航宏', 'Navigation macros')), create('p', text('仅串联固定导航动作，不记录键盘输入或执行脚本。请勿在名称中填写账号或敏感信息。执行后停留在最后一步；搜索动作聚焦节点搜索框。', 'Chain fixed navigation actions without recording keystrokes or running scripts. Keep account details and sensitive information out of names. Execution ends at the last step; search focuses the node search field.')));
+    const nameLabel = create('label', text('宏名称', 'Macro name')); nameInput = create('input'); nameInput.className = 'input'; nameInput.maxLength = 32; nameInput.autocomplete = 'off'; nameLabel.appendChild(nameInput);
+    const stepsLabel = create('label', text('步骤（用英文逗号分隔）', 'Steps (comma-separated)')); editor = create('input'); editor.className = 'input'; editor.maxLength = 128; editor.placeholder = 'nodes,search'; editor.setAttribute('aria-describedby', 'panelMacroActions'); stepsLabel.appendChild(editor);
+    const note = create('p', text('允许动作：overview、nodes、search、subscriptions、settings。', 'Allowed actions: overview, nodes, search, subscriptions, settings.')); note.id = 'panelMacroActions';
+    const choice = create('label', text('已保存的宏', 'Saved macros')); selector = create('select'); selector.className = 'input'; choice.appendChild(selector);
     const buttons = create('div'); buttons.className = 'panel-keyboard-macros-actions';
     const button = (label, callback) => { const element = create('button', label); element.type = 'button'; element.className = 'btn btn-ghost'; element.addEventListener('click', () => { if (current()) callback(); }); buttons.appendChild(element); };
-    button('保存为新宏', () => {
+    button(text('保存为新宏', 'Save as new macro'), () => {
       const value = normalize({ version: 1, macros: [...macros, { name: nameInput.value, steps: editor.value.split(',').map(step => step.trim()) }] });
-      if (!value) { feedback.textContent = '无法保存：最多 3 个宏；名称为 1–32 个文字、数字、空格、横线或下划线；步骤仅允许列出的 1–5 项。'; return; }
+      if (!value) { feedback.textContent = text('无法保存：最多 3 个宏；名称为 1–32 个文字、数字、空格、横线或下划线；步骤仅允许列出的 1–5 项。', 'Cannot save: use up to 3 macros, a 1–32 character name containing letters, numbers, spaces, hyphens or underscores, and 1–5 allowed steps.'); return; }
       macros = value.macros; save(); update();
     });
-    button('执行所选导航宏', () => run(Number(selector.value)));
-    button('删除所选宏', () => { const index = Number(selector.value); if (!Number.isInteger(index) || !macros[index]) return; macros.splice(index, 1); save(); update(); });
+    button(text('执行所选导航宏', 'Run selected navigation macro'), () => run(Number(selector.value)));
+    button(text('删除所选宏', 'Delete selected macro'), () => { const index = Number(selector.value); if (!Number.isInteger(index) || !macros[index]) return; macros.splice(index, 1); save(); update(); });
     feedback = create('p'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
     root.append(nameLabel, stepsLabel, note, choice, buttons, feedback); parent.appendChild(root); update(); return root;
   }

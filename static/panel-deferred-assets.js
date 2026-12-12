@@ -2,6 +2,10 @@
 
 (() => {
   const definitions = Object.freeze({
+    nodeMap: { mount: 'panelNodeMapMount', button: 'panelNodeMapLoad', label: '查看节点标签地图', script: 'panel-node-map', style: 'panel-node-map' },
+    subHealth: { mount: 'panelSubHealthMount', button: 'panelSubHealthLoad', label: '查看订阅证据评分卡', script: 'panel-sub-health', style: 'panel-sub-health' },
+    nodeTags: { mount: 'panelNodeTagsMount', button: 'panelNodeTagsLoad', label: '编辑本地节点标签', script: 'panel-node-tags', style: 'panel-node-tags' },
+    pwa: { mount: 'panelPwaMount', button: 'panelPwaLoad', label: '配置安全离线说明', script: 'panel-pwa', style: 'panel-pwa' },
     observations: { mount: 'panelObservationsMount', button: 'panelObservationsLoad', label: '按需加载运维观察', script: 'panel-observations', style: 'panel-observations' },
     signedLinks: { mount: 'signedLinksMount', button: 'signedLinksLoad', label: '按需加载签名链接管理', script: 'signed-links', style: 'signed-links' },
     healthAlertRules: { mount: 'healthAlertRulesMount', button: 'healthAlertRulesLoad', label: '按需加载健康告警规则', script: 'health-alert-rules', style: 'health-alert-rules' },

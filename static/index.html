@@ -376,6 +376,14 @@
       </div>
       <div id="distList" class="dist-list"><div class="empty-mini">暂无数据，先去导入节点吧</div></div>
     </div>
+    <div id="panelNodeMapMount">
+      <button id="panelNodeMapLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelNodeMapMount" aria-describedby="panelNodeMapLoadStatus">查看节点标签地图</button>
+      <span id="panelNodeMapLoadStatus" role="status">基于已加载地区标签，不代表真实定位，不请求外部地图。</span>
+    </div>
+    <div id="panelSubHealthMount">
+      <button id="panelSubHealthLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSubHealthMount" aria-describedby="panelSubHealthLoadStatus">查看订阅证据评分卡</button>
+      <span id="panelSubHealthLoadStatus" role="status">评估同步与配额证据完整性，不推断节点健康。</span>
+    </div>
     <div id="panelRegionsMount">
       <button id="panelRegionsLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelRegionsMount" aria-describedby="panelRegionsLoadStatus">查看地区分布</button>
       <span id="panelRegionsLoadStatus" role="status">按已加载节点的地区标签聚合，不请求定位或测活。</span>
@@ -474,6 +482,10 @@
       <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnDelSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>删除所选</button>
       <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
       <span class="muted" id="selInfo"></span>
+    </div>
+    <div id="panelNodeTagsMount">
+      <button id="panelNodeTagsLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelNodeTagsMount" aria-describedby="panelNodeTagsLoadStatus">编辑本地节点标签</button>
+      <span id="panelNodeTagsLoadStatus" role="status">仅保存在此浏览器、按账号隔离；不会同步云端标签。</span>
     </div>
     <div id="panelBatchSpeedMount">
       <button id="panelBatchSpeedLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelBatchSpeedMount" aria-describedby="panelBatchSpeedLoadStatus">预览批量测速</button>
@@ -653,6 +665,10 @@
     <div id="panelSettingsBackupMount" data-settings-section="all">
       <button id="panelSettingsBackupLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSettingsBackupMount" aria-describedby="panelSettingsBackupLoadStatus">打开设置本地备份</button>
       <span id="panelSettingsBackupLoadStatus" role="status">仅本浏览器外观与快捷键，不包含账号、节点或云端配置。</span>
+    </div>
+    <div id="panelPwaMount" data-settings-section="data">
+      <button id="panelPwaLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelPwaMount" aria-describedby="panelPwaLoadStatus">配置安全离线说明</button>
+      <span id="panelPwaLoadStatus" role="status">明确启用后仅缓存公开离线说明，不缓存账号或订阅数据。</span>
     </div>
     <div id="panelDataWizardMount" data-settings-section="data">
       <button id="panelDataWizardLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelDataWizardMount" aria-describedby="panelDataWizardLoadStatus">打开数据导入导出向导</button>

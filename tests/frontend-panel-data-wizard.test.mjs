@@ -19,9 +19,10 @@ class Element {
     return null;
   }
 }
-function fixture() {
+function fixture(language = 'zh') {
   let admin = true, epoch = 4, navigation = [], actions = [];
   const context = { window: {}, document: { createElement: () => new Element() },
+    SubHubI18n: { getLang: () => language },
     fetch() { assert.fail('wizard cannot make requests'); }, localStorage: { setItem() { assert.fail('wizard cannot persist data'); } },
   };
   runInNewContext(script, context);
@@ -52,7 +53,7 @@ test('explicit two-step choice confirms and navigates only to existing whitelist
   assert.equal(view.nodes().children.at(-1).disabled, false);
   view.nodes().children.at(-1).events.click();
   assert.equal(view.api.getState().step, 1);
-  assert.match(view.status().textContent, /不会在此读取或传输数据/);
+  assert.match(view.status().textContent, /不会上传或抓取/);
   view.details().children.at(-1).events.click();
   assert.deepEqual(view.actions, ['paste']);
   assert.deepEqual(view.navigation, []);
@@ -127,6 +128,60 @@ test('route errors remain actionable without exposing arbitrary exception detail
   view.details().children.at(-1).events.click();
   assert.match(view.status().textContent, /无法打开/);
   assert.doesNotMatch(view.status().textContent, /PRIVATE/);
+});
+
+test('optional import recognition classifies formats without exposing sample contents', () => {
+  const view = fixture();
+  view.api.choose('paste'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const input = description.children.find(child => child.tagName === 'textarea' || child.id === 'dataWizardSample');
+  assert.ok(input);
+  const recognize = description.children.find(child => child.textContent === '识别格式');
+  input.value = 'https://example.invalid/sub?token=secret'; recognize.events.click();
+  assert.match(description.children.at(-1).textContent, /不是订阅正文/);
+  assert.doesNotMatch(description.children.at(-1).textContent, /secret|example/);
+  input.value = 'vless://secret@host'; recognize.events.click();
+  assert.match(description.children.at(-1).textContent, /分享链接类型/);
+  input.value = '{"proxies":[]}'; recognize.events.click();
+  assert.match(description.children.at(-1).textContent, /JSON/);
+  input.value = 'proxies:\n  - name: sample'; recognize.events.click();
+  assert.match(description.children.at(-1).textContent, /YAML/);
+  input.value = 'private arbitrary text'; recognize.events.click();
+  assert.match(description.children.at(-1).textContent, /无法识别/);
+  assert.equal(view.api.getState().hasSample, true);
+  view.api.clear();
+  assert.equal(input.value, '');
+  assert.equal(view.api.getState().hasSample, false);
+});
+
+test('recognized text never changes the existing import destination', () => {
+  const view = fixture();
+  view.api.choose('paste'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const input = description.children.find(child => child.id === 'dataWizardSample');
+  input.value = 'vmess://sensitive'; description.children.find(child => child.textContent === '识别格式').events.click();
+  view.details().children.at(-1).events.click();
+  assert.deepEqual(view.actions, ['paste']);
+  assert.deepEqual(view.navigation, []);
+});
+
+test('English format feedback and session cleanup do not reveal sample text', () => {
+  const view = fixture('en');
+  assert.equal(view.root.children[0].textContent, 'Data import and export guide');
+  view.api.choose('paste'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const input = description.children.find(child => child.id === 'dataWizardSample');
+  input.value = 'https://example.invalid/private';
+  const button = description.children.find(child => child.textContent === 'Identify format');
+  button.events.click();
+  const feedback = description.children.at(-1);
+  assert.match(feedback.textContent, /will not be fetched/);
+  assert.doesNotMatch(feedback.textContent, /private/);
+  view.changeSession(false); view.api.update(); button.events.click();
+  assert.equal(input.value, '');
+  assert.equal(view.root.hidden, true);
+  assert.deepEqual(view.actions, []);
+  assert.match(view.api.identify('x'.repeat(200001)), /too long/);
 });
 
 test('mobile wizard buttons retain touch targets, visible focus and wrap safely', () => {

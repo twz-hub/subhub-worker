@@ -2,17 +2,20 @@
 
 (() => {
   const choices = Object.freeze({
-    paste: { title: '导入节点正文', description: '粘贴订阅正文或节点分享链接，再预览确认。不会自动抓取订阅 URL。', page: 'import', action: 'paste', button: '打开粘贴导入' },
-    file: { title: '从本地文件导入', description: '选择已有配置文件；文件读取与解析仍由现有导入页面完成。', page: 'import', action: 'file', button: '打开文件导入' },
-    export: { title: '导出客户端配置', description: '前往订阅页选择客户端格式并使用现有导出流程。', page: 'sub', action: 'export', button: '打开订阅导出' },
-    preferences: { title: '迁移本地偏好', description: '导入主题、密度、语言与减少动态效果偏好。版本 2 兼容原版本 1；不包含账号、节点、凭证或云端设置。', page: 'settings', action: 'preferences', button: '打开偏好迁移' },
-    backup: { title: '备份与恢复', description: '前往现有备份说明与管理入口；本向导不会创建、下载或恢复备份。', page: 'settings', action: 'backup', button: '打开备份管理' },
+    paste: { title: '导入节点正文', titleEn: 'Import node content', description: '粘贴订阅正文或节点分享链接，再预览确认。不会自动抓取订阅 URL。', descriptionEn: 'Paste subscription content or node links, then review in the existing import flow. Subscription URLs are never fetched automatically.', page: 'import', action: 'paste', button: '打开粘贴导入', buttonEn: 'Open paste import' },
+    file: { title: '从本地文件导入', titleEn: 'Import from file', description: '选择已有配置文件；文件读取与解析仍由现有导入页面完成。', descriptionEn: 'Choose a configuration file; the existing import page handles file reading and parsing.', page: 'import', action: 'file', button: '打开文件导入', buttonEn: 'Open file import' },
+    export: { title: '导出客户端配置', titleEn: 'Export client config', description: '前往订阅页选择客户端格式并使用现有导出流程。', descriptionEn: 'Choose a client format and use the existing export flow on the subscriptions page.', page: 'sub', action: 'export', button: '打开订阅导出', buttonEn: 'Open subscription export' },
+    preferences: { title: '迁移本地偏好', titleEn: 'Migrate local preferences', description: '导入主题、密度、语言与减少动态效果偏好。版本 2 兼容原版本 1；不包含账号、节点、凭证或云端设置。', descriptionEn: 'Import theme, density, language, and reduced-motion preferences. Version 2 accepts version 1; no accounts, nodes, credentials, or cloud settings.', page: 'settings', action: 'preferences', button: '打开偏好迁移', buttonEn: 'Open preference migration' },
+    backup: { title: '备份与恢复', titleEn: 'Backup and restore', description: '前往现有备份说明与管理入口；本向导不会创建、下载或恢复备份。', descriptionEn: 'Open existing backup guidance and management. This guide does not create, download, or restore backups.', page: 'settings', action: 'backup', button: '打开备份管理', buttonEn: 'Open backup management' },
   });
   let dependencies = {}, root = null, choicesNode = null, status = null, details = null;
+  let sampleInput = null, recognition = null;
   let selected = '', step = 0, ownerEpoch = null, revision = 0;
 
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
+  const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
+  const words = (zh, en) => english() ? en : zh;
   const create = (tag, text, className) => {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -25,6 +28,9 @@
     selected = '';
     step = 0;
     ownerEpoch = null;
+    if (sampleInput) sampleInput.value = '';
+    sampleInput = null;
+    recognition = null;
     choicesNode?.replaceChildren();
     details?.replaceChildren();
     if (status) status.textContent = '';
@@ -40,7 +46,7 @@
     selected = key;
     revision++;
     renderChoices();
-    status.textContent = '已选择「' + choices[key].title + '」。请继续查看下一步。';
+    status.textContent = words('已选择「' + choices[key].title + '」。请继续查看下一步。', 'Selected ' + choices[key].titleEn + '. Continue to the next step.');
     return true;
   }
 
@@ -52,7 +58,7 @@
     for (const [key, item] of Object.entries(choices)) {
       const button = create('button', undefined, 'btn btn-ghost data-wizard-choice');
       button.type = 'button';
-      button.textContent = item.title;
+      button.textContent = words(item.title, item.titleEn);
       button.setAttribute('data-wizard-choice', key);
       button.setAttribute('aria-pressed', String(selected === key));
       button.addEventListener('click', () => {
@@ -63,7 +69,7 @@
       choicesNode.appendChild(button);
     }
     details.replaceChildren();
-    const next = create('button', '下一步', 'btn btn-primary');
+    const next = create('button', words('下一步', 'Next'), 'btn btn-primary');
     next.type = 'button'; next.disabled = !selected;
     next.addEventListener('click', () => {
       if (current(capturedEpoch) && capturedRevision === revision) showConfirmation();
@@ -73,21 +79,43 @@
 
   function showConfirmation() {
     if (!current() || !Object.hasOwn(choices, selected)) return false;
+    if (sampleInput) sampleInput.value = '';
+    sampleInput = null; recognition = null; revision++;
     step = 1;
     const item = choices[selected], capturedEpoch = ownerEpoch, capturedRevision = revision;
     details.replaceChildren();
     choicesNode.setAttribute('aria-current', 'false');
     details.setAttribute('aria-current', 'step');
-    const title = create('h3', item.title);
-    const description = create('p', item.description);
-    const back = create('button', '返回选择', 'btn btn-ghost');
+    const title = create('h3', words(item.title, item.titleEn));
+    const description = create('p', words(item.description, item.descriptionEn));
+    if (selected === 'paste') {
+      const label = create('label', words('可选：在此本地识别格式（内容只留在此页面内）', 'Optional: identify the format locally (text stays in this page)'));
+      label.htmlFor = 'dataWizardSample';
+      sampleInput = create('textarea'); sampleInput.id = 'dataWizardSample';
+      sampleInput.rows = 4; sampleInput.maxLength = 200000;
+      sampleInput.setAttribute('autocomplete', 'off');
+      sampleInput.setAttribute('spellcheck', 'false');
+      sampleInput.setAttribute('aria-label', words('粘贴样例内容，仅本地识别', 'Paste sample text for local recognition only'));
+      const recognize = create('button', words('识别格式', 'Identify format'), 'btn btn-ghost');
+      recognize.type = 'button';
+      recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
+      const captured = ownerEpoch, capturedRevision = revision;
+      recognize.addEventListener('click', () => {
+        if (!current(captured) || capturedRevision !== revision || !sampleInput) return;
+        recognition.textContent = identify(sampleInput.value);
+      });
+      description.append(label, sampleInput, recognize, recognition);
+    }
+    const back = create('button', words('返回选择', 'Back to choices'), 'btn btn-ghost');
     back.type = 'button';
     back.addEventListener('click', () => {
       if (!current(capturedEpoch) || capturedRevision !== revision) return;
-      step = 0; renderChoices(); status.textContent = '返回选择；尚未离开向导。';
+      if (sampleInput) sampleInput.value = '';
+      sampleInput = null; recognition = null;
+      step = 0; revision++; renderChoices(); status.textContent = words('返回选择；尚未离开向导。', 'Back to choices; you are still in the wizard.');
       choicesNode.querySelector?.('[aria-pressed="true"]')?.focus?.();
     });
-    const confirm = create('button', item.button, 'btn btn-primary');
+    const confirm = create('button', words(item.button, item.buttonEn), 'btn btn-primary');
     confirm.type = 'button';
     confirm.addEventListener('click', () => {
       if (!current(capturedEpoch) || capturedRevision !== revision || step !== 1) return;
@@ -96,20 +124,44 @@
         result = typeof dependencies.onTarget === 'function'
           ? dependencies.onTarget(item.action) : dependencies.goto?.(item.page);
       } catch {
-        if (current(capturedEpoch)) status.textContent = '无法打开该入口；请检查权限后重试。';
+        if (current(capturedEpoch)) status.textContent = words('无法打开该入口；请检查权限后重试。', 'Cannot open this feature. Check permissions and retry.');
         return;
       }
       if (result === false || !current(capturedEpoch)) {
-        status.textContent = '无法打开该入口；请检查权限后重试。';
+        status.textContent = words('无法打开该入口；请检查权限后重试。', 'Cannot open this feature. Check permissions and retry.');
         return;
       }
-      status.textContent = '已打开现有「' + item.title + '」页面；实际导入、导出或备份需在该页单独确认。';
+      status.textContent = words('已打开现有「' + item.title + '」页面；实际导入、导出或备份需在该页单独确认。', 'Opened the existing ' + item.titleEn + ' page. Confirm any import, export, or backup there.');
+      if (sampleInput) sampleInput.value = '';
+      sampleInput = null; recognition = null;
       step = 0; selected = ''; revision++; renderChoices();
     });
     details.append(title, description, back, confirm);
-    status.textContent = '第 2 步，共 2 步。确认后只会跳转到现有功能，不会在此读取或传输数据。';
+    status.textContent = selected === 'paste'
+      ? words('第 2 步，共 2 步。可选格式识别仅在本地执行；继续只会打开现有导入页，不会上传或抓取。', 'Step 2 of 2. Optional format recognition runs locally; continuing only opens the existing import page. Nothing is uploaded or fetched.')
+      : words('第 2 步，共 2 步。确认后只会跳转到现有功能，不会在此读取或传输数据。', 'Step 2 of 2. Continue only opens the existing feature; this wizard does not read or transmit data.');
     confirm.focus?.();
     return true;
+  }
+
+  function identify(value) {
+    const text = String(value || '').trim();
+    if (text.length > 200000) return words('内容过长；请直接使用现有文件导入入口。', 'Text is too long. Use the existing file import instead.');
+    if (!text) return words('未输入内容；没有识别任何数据。', 'No text entered; nothing was identified.');
+    let kind = 'unknown';
+    if (/^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(text)) kind = 'share';
+    else if (/^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(text)) kind = 'url';
+    else if (/^[{[]/.test(text)) {
+      try { JSON.parse(text); kind = 'json'; } catch { kind = 'unknown'; }
+    } else if (/^(?:proxies|proxy-groups|rules|outbounds|inbounds):\s*(?:\n|$)/m.test(text)) kind = 'yaml';
+    const labels = {
+      url: ['检测到 URL：它不是订阅正文，不会被抓取。请在现有页面按需处理。', 'URL detected. It is not subscription content and will not be fetched. Handle it in the existing page if needed.'],
+      share: ['检测到节点分享链接类型；未解析链接内容。请继续到现有导入预览。', 'Node share-link format detected; its content was not parsed. Continue to the existing import preview.'],
+      json: ['看起来是 JSON 文本；未解析或校验节点。请继续到现有导入预览。', 'Looks like JSON text; nodes were not parsed or validated. Continue to the existing import preview.'],
+      yaml: ['看起来是 YAML 配置；未解析或校验节点。请继续到现有导入预览。', 'Looks like YAML config; nodes were not parsed or validated. Continue to the existing import preview.'],
+      unknown: ['格式无法识别；内容未上传、保存或显示。可继续在现有导入页处理。', 'Format not recognized; text was not uploaded, saved, or displayed. Continue in the existing import page if appropriate.'],
+    };
+    return words(...labels[kind]);
   }
 
   function mount(parent) {
@@ -118,11 +170,11 @@
     ownerEpoch = epoch();
     root = create('section', undefined, 'panel-data-wizard');
     root.setAttribute('aria-labelledby', 'panelDataWizardTitle');
-    const title = create('h2', '数据导入与导出向导'); title.id = 'panelDataWizardTitle';
-    const note = create('p', '选择要完成的任务。向导只提供现有面板入口，不读取、解析、上传或保存数据。');
+    const title = create('h2', words('数据导入与导出向导', 'Data import and export guide')); title.id = 'panelDataWizardTitle';
+    const note = create('p', words('选择任务，可选识别样例格式。样例不上传或保存；节点解析和差异预览仍由现有导入页完成。', 'Choose a task and optionally identify a sample format locally. Samples are not uploaded or saved. Node parsing and change previews remain in the existing import page.'));
     status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
     choicesNode = create('div', undefined, 'panel-data-wizard-choices');
-    choicesNode.setAttribute('role', 'group'); choicesNode.setAttribute('aria-label', '选择数据任务');
+    choicesNode.setAttribute('role', 'group'); choicesNode.setAttribute('aria-label', words('选择数据任务', 'Choose a data task'));
     details = create('div', undefined, 'panel-data-wizard-confirmation');
     root.append(title, note, status, choicesNode, details); parent.appendChild(root);
     root.hidden = !authorized();
@@ -143,7 +195,7 @@
   window.SubHubPanelDataWizard = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; ownerEpoch = epoch(); },
     mount, update, clear, choose, showConfirmation,
-    getState: () => ({ selected, step, revision }),
+    getState: () => ({ selected, step, revision, hasSample: !!sampleInput?.value }), identify,
     choices: Object.freeze(Object.keys(choices)),
   });
 })();

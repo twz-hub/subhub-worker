@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-layout.js', import.meta.url), 'utf8');
 const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'];
-function fixture(blocked = false) {
+function fixture(blocked = false, lang = 'zh') {
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.parentNode = null; this.events = {}; this.attributes = {}; }
     appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
@@ -21,7 +21,7 @@ function fixture(blocked = false) {
   for (const id of ['fixed-before', ...ids.slice(0, 2), 'fixed-between', ...ids.slice(2), 'fixed-after']) { const node = new Element('div'); node.id = id; nodes.set(id, node); dashboard.appendChild(node); }
   const document = { createElement: tag => new Element(tag), createComment: () => new Element('comment'), getElementById: id => nodes.get(id) };
   const localStorage = { getItem: key => storage.get(key), setItem(key, value) { if (blocked) throw new Error('blocked'); storage.set(key, value); } };
-  const context = { document, localStorage }; runInNewContext(source, context); const api = context.SubHubPanelLayout;
+  const context = { document, localStorage, SubHubI18n: { getLang: () => lang } }; runInNewContext(source, context); const api = context.SubHubPanelLayout;
   api.bind({ authorized: () => authorized, epoch: () => epoch }); const parent = new Element('div'), root = api.mount(parent);
   const enable = () => { const checkbox = root.children[2].children[0]; checkbox.checked = true; checkbox.events.change(); };
   return { api, root, dashboard, storage, enable, setEpoch: value => { epoch = value; }, setAuth: value => { authorized = value; } };
@@ -59,4 +59,15 @@ test('detached drag callbacks cannot cancel a new rendered drag operation', () =
   detached.events.dragend();
   current[2].events.drop({ preventDefault() {} });
   assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), [ids[0], ids[2], ids[1], ...ids.slice(3)]);
+});
+
+test('English layout provides localized accessible move controls and preserves stored IDs', () => {
+  const view = fixture(false, 'en'); view.enable();
+  assert.equal(view.root.children[0].textContent, 'Overview layout');
+  const first = view.root.children[3].children[0];
+  assert.equal(first.children[0].textContent, 'Regions');
+  assert.equal(first.children[2].attributes['aria-label'], 'Move down: Regions');
+  first.children[2].events.click();
+  assert.deepEqual(JSON.parse([...view.storage.values()][0]).order, [ids[1], ids[0], ...ids.slice(2)]);
+  assert.match(view.root.children.at(-1).textContent, /saved only in this browser/);
 });

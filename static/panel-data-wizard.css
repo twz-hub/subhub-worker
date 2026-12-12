@@ -7,4 +7,7 @@
 .panel-data-wizard [aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent); }
 .panel-data-wizard-confirmation { padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
 .panel-data-wizard-confirmation h3, .panel-data-wizard-confirmation p { flex: 1 1 100%; margin: 4px 0; }
+.panel-data-wizard-confirmation label { display: block; margin: 8px 0; }
+.panel-data-wizard-confirmation textarea { display: block; width: 100%; max-width: 100%; box-sizing: border-box; min-height: 96px; padding: 10px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; resize: vertical; }
+.panel-data-wizard-confirmation textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 480px) { .panel-data-wizard { padding: 12px; } .panel-data-wizard-choices button { flex: 1 1 100%; } .panel-data-wizard-confirmation button { flex: 1 1 120px; } }

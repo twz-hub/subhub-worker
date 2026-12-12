@@ -1,8 +1,11 @@
 'use strict';
 
 (() => {
+  const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
   const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'];
   const labels = ['地区分布', '健康周报', '健康日历', '健康分析', '健康趋势', '运维观察', '同步时间线', 'PNG 导出'];
+  const englishLabels = ['Regions', 'Health weekly report', 'Health calendar', 'Health analytics', 'Health trends', 'Operations observations', 'Sync timeline', 'PNG export'];
+  const moduleLabel = id => text(labels[ids.indexOf(id)], englishLabels[ids.indexOf(id)]);
   const storageKey = 'subhub_panel_layout_v1';
   let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, dragged = null, order = ids.slice(), persisted = true;
   const authorized = () => dependencies.authorized?.() === true;
@@ -40,32 +43,32 @@
     if (!root || !current()) return;
     const renderVersion = ++generation;
     root.replaceChildren();
-    root.appendChild(create('h3', '总览布局'));
-    root.appendChild(create('p', '只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目，或使用上移、下移按钮。'));
-    const label = create('label', '启用布局编辑 '), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
+    root.appendChild(create('h3', text('总览布局', 'Overview layout')));
+    root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目，或使用上移、下移按钮。', 'Reorder these overview tools locally in this browser. Enable editing to drag items or use the move up and move down buttons.')));
+    const label = create('label', text('启用布局编辑 ', 'Enable layout editing ')), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
     const valid = () => current() && renderVersion === generation;
     checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; dragged = null; render('toggle'); });
     label.appendChild(checkbox); root.appendChild(label);
     const list = create('ol'); list.className = 'panel-layout-list';
     let focus = null;
     for (const [index, id] of order.entries()) {
-      const item = create('li'); item.draggable = enabled; item.appendChild(create('span', labels[ids.indexOf(id)]));
+      const item = create('li'); item.draggable = enabled; item.appendChild(create('span', moduleLabel(id)));
       item.addEventListener('dragstart', event => { if (!valid() || !enabled) { event.preventDefault(); return; } dragged = id; event.dataTransfer?.setData('text/plain', id); });
       item.addEventListener('dragover', event => { if (valid() && enabled && dragged) event.preventDefault(); });
       item.addEventListener('drop', event => { if (!valid() || !enabled || !dragged) return; event.preventDefault(); const source = dragged; dragged = null; move(source, index); });
       item.addEventListener('dragend', () => { if (valid()) dragged = null; });
-      for (const [caption, delta] of [['上移', -1], ['下移', 1]]) {
+      for (const [caption, delta] of [[text('上移', 'Move up'), -1], [text('下移', 'Move down'), 1]]) {
         const button = create('button', caption); button.type = 'button'; button.className = 'btn btn-ghost'; button.disabled = !enabled || index + delta < 0 || index + delta >= ids.length;
-        button.setAttribute('aria-label', caption + labels[ids.indexOf(id)]);
+        button.setAttribute('aria-label', caption + text('', ': ') + moduleLabel(id));
         button.addEventListener('click', () => { if (valid()) move(id, index + delta); });
         item.appendChild(button); if (id === focusId && !button.disabled && !focus) focus = button;
       }
       list.appendChild(item);
     }
     root.appendChild(list);
-    const reset = create('button', '恢复默认顺序'); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled;
+    const reset = create('button', text('恢复默认顺序', 'Restore default order')); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled;
     reset.addEventListener('click', () => { if (!valid() || !enabled) return; const previous = order; order = ids.slice(); if (arrange()) { save(); render('reset'); } else order = previous; }); root.appendChild(reset);
-    const status = create('p', persisted ? '布局顺序只保存在此浏览器；拖动不触发请求。' : '浏览器无法保存布局，本页仍可调整；刷新后可能丢失。'); status.setAttribute('role', 'status'); root.appendChild(status);
+    const status = create('p', persisted ? text('布局顺序只保存在此浏览器；拖动不触发请求。', 'Layout order is saved only in this browser. Dragging does not send requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.')); status.setAttribute('role', 'status'); root.appendChild(status);
     (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : focus)?.focus?.();
   }
   function clear() { generation++; enabled = false; dragged = null; owner = null; root?.remove(); root = null; }

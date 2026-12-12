@@ -16,7 +16,7 @@ function fixture(options = {}) {
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(value => value !== this); }
   }
   const document = { createElement: tag => new Element(tag) };
-  const context = { document, localStorage: { getItem: key => storage.get(key), setItem(key, value) { if (options.blocked) throw new Error('blocked'); storage.set(key, value); } } };
+  const context = { document, SubHubI18n: { getLang: () => options.lang || 'zh' }, localStorage: { getItem: key => storage.get(key), setItem(key, value) { if (options.blocked) throw new Error('blocked'); storage.set(key, value); } } };
   runInNewContext(source, context);
   const api = context.SubHubPanelKeyboardMacros;
   api.bind({ authorized: () => authorized, epoch: () => epoch, runAction(action) { calls.push(action); options.onAction?.(action, () => { epoch++; }); } });
@@ -61,4 +61,14 @@ test('a final navigation that invalidates the session cannot report success', ()
   assert.equal(view.api.run(0), false);
   assert.deepEqual(view.calls, ['nodes', 'search']);
   assert.doesNotMatch(view.root.children[7].textContent, /导航步骤已执行/);
+});
+
+test('English macro labels retain user names and fixed stored action IDs', () => {
+  const view = fixture({ lang: 'en' }); save(view, '查找节点');
+  assert.equal(view.root.children[0].textContent, 'Navigation macros');
+  assert.equal(view.root.children[5].children[0].children[0].textContent, '查找节点: Nodes → Node search');
+  assert.equal(view.api.run(0), true);
+  assert.deepEqual(view.calls, ['nodes', 'search']);
+  assert.match(view.root.children[7].textContent, /Navigation completed/);
+  assert.deepEqual(JSON.parse([...view.storage.values()][0]).macros[0], { name: '查找节点', steps: ['nodes', 'search'] });
 });

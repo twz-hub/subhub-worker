@@ -1,0 +1,83 @@
+'use strict';
+
+(() => {
+  const anchors = { US: [85, 94], CA: [85, 60], MX: [77, 126], BR: [140, 175], AR: [130, 218], CL: [115, 207], GB: [238, 67], FR: [243, 83], DE: [257, 76], NL: [250, 70], ES: [232, 95], IT: [259, 94], CH: [251, 88], SE: [268, 45], NO: [253, 43], FI: [282, 42], PL: [273, 75], UA: [292, 83], RU: [365, 51], TR: [294, 101], IL: [294, 118], AE: [324, 129], IN: [357, 133], SG: [390, 158], MY: [389, 150], TH: [386, 132], VN: [399, 133], ID: [411, 176], PH: [424, 142], CN: [402, 97], HK: [408, 121], TW: [424, 116], JP: [450, 98], KR: [431, 99], AU: [443, 207], NZ: [485, 235], ZA: [280, 211], EG: [289, 125], NG: [249, 153], KE: [303, 167], PT: [223, 96], IE: [229, 66], RO: [283, 88], CZ: [265, 82], AT: [263, 88], BE: [246, 77], DK: [256, 60] };
+  let dependencies = {}, root = null, body = null, heading = null, generation = 0;
+  const authorized = () => dependencies.authorized?.() === true;
+  const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
+  const create = (tag, value, className) => {
+    const element = document.createElement(tag);
+    if (value !== undefined) element.textContent = String(value);
+    if (className) element.className = className;
+    return element;
+  };
+  const svgElement = (tag, attributes) => {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
+    return element;
+  };
+
+  function aggregate(nodes, now = Date.now()) {
+    const groups = new Map();
+    let count = 0;
+    for (const node of Array.isArray(nodes) ? nodes.slice(0, 5000) : []) {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+      const code = typeof node.country === 'string' && /^[A-Z]{2}$/.test(node.country) ? node.country : 'OTHER';
+      if (!groups.has(code)) groups.set(code, { code, total: 0, alive: 0, dead: 0, unknown: 0, scored: 0, scoreTotal: 0 });
+      const row = groups.get(code);
+      row.total++; count++;
+      row[node.status === 'alive' || node.status === 'dead' ? node.status : 'unknown']++;
+      const score = globalThis.SubHubNodeQuality?.scoreNodeQuality(node, now)?.score;
+      if (typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 100) { row.scored++; row.scoreTotal += score; }
+    }
+    const regions = [...groups.values()].map(row => ({ ...row, averageScore: row.scored ? Math.round(row.scoreTotal / row.scored) : null, coverage: Math.round(100 * row.scored / row.total) })).sort((first, second) => second.total - first.total || first.code.localeCompare(second.code));
+    const mapped = regions.filter(row => Object.hasOwn(anchors, row.code));
+    return { count, regions, visible: mapped.slice(0, 20), omitted: mapped.slice(20).reduce((sum, row) => sum + row.total, 0), unmapped: regions.filter(row => row.code !== 'OTHER' && !Object.hasOwn(anchors, row.code)).reduce((sum, row) => sum + row.total, 0), unknown: groups.get('OTHER')?.total || 0 };
+  }
+
+  function clear() { generation++; body?.replaceChildren(); if (root) root.hidden = true; }
+
+  function update() {
+    if (!body || !root) return null;
+    if (!authorized()) { clear(); return null; }
+    const owner = dependencies.epoch?.(), revision = ++generation;
+    const data = aggregate(dependencies.getNodes?.());
+    heading.textContent = text('节点地区示意地图', 'Schematic node region map');
+    body.replaceChildren(); root.hidden = false;
+    body.appendChild(create('p', text('示意地图仅表示节点地区标签的固定锚点，不是实际定位或地区探测结果；最多处理当前已加载的 5000 个节点。', 'Schematic map uses fixed anchors for node region labels, not physical locations or regional measurements. Up to 5,000 loaded nodes.'), 'panel-node-map-note'));
+    body.appendChild(create('p', text('节点总数 ', 'Total nodes ') + data.count + text(' · 未知标签 ', ' · Unknown labels ') + data.unknown + text(' · 无地图锚点 ', ' · Unmapped labels ') + data.unmapped + text(' · 其余已知地区节点 ', ' · Other mapped nodes ') + data.omitted));
+    if (!data.count) { body.appendChild(create('p', text('暂无节点。导入或刷新后查看地区标签示意图。', 'No nodes. Import or refresh to view region labels.'))); return data; }
+    const map = svgElement('svg', { viewBox: '0 0 520 260', class: 'panel-node-map-svg', role: 'img', 'aria-label': text('节点地区标签示意图；完整数据见后方表格', 'Schematic node region labels; equivalent data follows in the table'), focusable: 'false' });
+    for (const latitude of [65, 130, 195]) map.appendChild(svgElement('path', { d: 'M 10 ' + latitude + ' H 510', class: 'panel-node-map-grid' }));
+    for (const longitude of [130, 260, 390]) map.appendChild(svgElement('path', { d: 'M ' + longitude + ' 10 V 250', class: 'panel-node-map-grid' }));
+    for (const row of data.visible) {
+      const [horizontal, vertical] = anchors[row.code];
+      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / data.visible[0].total), class: 'panel-node-map-point' });
+      const title = svgElement('title', {}); title.textContent = row.code + ': ' + row.total; point.appendChild(title); map.appendChild(point);
+      const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label' }); label.textContent = row.code; map.appendChild(label);
+    }
+    body.appendChild(map);
+    body.appendChild(create('p', text('圆点大小表示节点数量。图中最多展示 20 个有锚点的地区，表格保留全部标签；质量分使用近期最多 14 条有效 TCP 历史，待评估不算零分。', 'Dot size represents node count. The map shows up to 20 anchored regions; the table retains all labels. Quality uses up to 14 recent valid TCP observations; unevaluated nodes are not zero scores.'), 'panel-node-map-note'));
+    const table = create('table'), caption = create('caption', text('全部地区标签与质量（地区按钮可筛选节点）', 'All region labels and quality (region buttons filter nodes)')), head = create('thead'), headings = create('tr');
+    for (const title of [text('地区标签', 'Region label'), text('节点数', 'Nodes'), text('存活 / 失效 / 待检测', 'Alive / dead / untested'), text('平均质量', 'Average quality'), text('评分覆盖', 'Score coverage')]) { const cell = create('th', title); cell.setAttribute('scope', 'col'); headings.appendChild(cell); }
+    head.appendChild(headings);
+    const entries = create('tbody');
+    for (const row of data.regions) {
+      const line = create('tr'), cell = create('td'), button = create('button', row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code, 'btn btn-ghost btn-sm');
+      button.type = 'button'; button.setAttribute('aria-label', text('筛选地区：', 'Filter region: ') + (row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code));
+      button.addEventListener('click', () => { if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code); });
+      cell.appendChild(button); line.appendChild(cell);
+      for (const value of [row.total, row.alive + ' / ' + row.dead + ' / ' + row.unknown, row.averageScore === null ? '—' : row.averageScore, row.coverage + '%']) line.appendChild(create('td', value));
+      entries.appendChild(line);
+    }
+    table.append(caption, head, entries);
+    const scroll = create('div', undefined, 'panel-node-map-table'); scroll.setAttribute('tabindex', '0'); scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', text('地图文字数据，可横向滚动', 'Map text data; scroll horizontally')); scroll.appendChild(table); body.appendChild(scroll);
+    return data;
+  }
+
+  function mount(parent) {
+    if (!parent) return null;
+    clear(); root?.remove(); root = create('section', undefined, 'panel-node-map'); heading = create('h2'); root.appendChild(heading); body = create('div'); root.appendChild(body); parent.appendChild(root); update(); return root;
+  }
+  window.SubHubPanelNodeMap = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, aggregate });
+})();
