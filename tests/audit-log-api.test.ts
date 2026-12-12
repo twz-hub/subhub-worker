@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { register } from 'node:module';
+import test from 'node:test';
+import type { Env } from '../src/types.ts';
+import type { AdminAuditEvent } from '../src/audit-log.ts';
+import { FINGERPRINT_VERSION } from '../src/parser.ts';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch } = await import('../src/application.ts');
+const secret = 'synthetic-audit-secret-with-at-least-32-characters';
+function fixture(role: 'admin' | 'user') {
+  const events: AdminAuditEvent[] = [];
+  let failAudit = false;
+  const env = { SESSION_SECRET: secret, CLOUD: {
+    recordAdminAudit: (event: AdminAuditEvent) => { if (failAudit) throw new Error('PRIVATE_ERROR'); events.push(event); },
+    revokeSignedLink: () => {},
+  }, DB: { prepare(sql: string) {
+    const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
+      if (sql.startsWith('SELECT id,username,role,session_version FROM users')) return { id: 'PRIVATE_ID', username: 'PRIVATE_USER', role, session_version: 'v1' };
+      if (sql === 'SELECT value FROM settings WHERE key=?') return { value: JSON.stringify(FINGERPRINT_VERSION) };
+      if (sql === 'SELECT 1 FROM users LIMIT 1') return { '1': 1 };
+      throw new Error('PRIVATE_DATABASE_ERROR');
+    } }; return statement;
+  } } } as unknown as Env;
+  const payload = Buffer.from(JSON.stringify({ id: 'PRIVATE_ID', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+  const signature = createHmac('sha256', secret).update(payload).digest('hex');
+  const cookie = `__Host-subhub_panel=${payload}.${signature}`;
+  const request = (path: string, data: unknown, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://panel.invalid', ...(authenticated ? { Cookie: cookie } : {}) },
+    body: JSON.stringify(data),
+  }), env);
+  return { env, events, request, failAudit: () => { failAudit = true; } };
+}
+
+test('only authenticated admin actions are audited, without request bodies or identities', async () => {
+  const view = fixture('admin');
+  assert.equal((await view.request('/api/users/wipe', { password: 'PRIVATE_PASSWORD' })).status, 409);
+  assert.equal((await view.request('/api/subscriptions/signed-link/revoke', { nonce: 'a'.repeat(32) })).status, 200);
+  assert.deepEqual(view.events, [{ action: 'POST /api/users/wipe', status: 409 }, { action: 'POST /api/subscriptions/signed-link/revoke', status: 200 }]);
+  assert.doesNotMatch(JSON.stringify(view.events), /PRIVATE|password|nonce/);
+  assert.equal((await view.request('/api/users/wipe', {}, false)).status, 401);
+  assert.equal((await fixture('user').request('/api/users/wipe', {})).status, 403);
+  assert.equal((await view.request('/api/unknown', {})).status, 404);
+  assert.equal(view.events.length, 2);
+});
+
+test('audit failure cannot turn a completed operation into an error', async t => {
+  const view = fixture('admin');
+  view.failAudit();
+  const errors: unknown[][] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => { errors.push(args); });
+  assert.equal((await view.request('/api/subscriptions/signed-link/revoke', { nonce: 'a'.repeat(32) })).status, 200);
+  assert.deepEqual(errors, [['audit_record_deferred']]);
+});
+
+test('thrown administrative failures are recorded with status only and preserve sanitized errors', async t => {
+  const view = fixture('admin');
+  view.env.CLOUD!.revokeSignedLink = () => { throw new Error('PRIVATE_INTERNAL_TOKEN'); };
+  const errors: unknown[][] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => { errors.push(args); });
+  const response = await view.request('/api/subscriptions/signed-link/revoke', { nonce: 'PRIVATE_REQUEST_NONCE' });
+  assert.equal(response.status, 500);
+  assert.deepEqual(view.events, [{ action: 'POST /api/subscriptions/signed-link/revoke', status: 500 }]);
+  assert.deepEqual(errors, [['application_request_failed']]);
+  assert.doesNotMatch(await response.text() + JSON.stringify(view.events), /PRIVATE/);
+});

@@ -5,6 +5,8 @@ import type { SourceSyncOutcome, SourceSyncObservation } from './sync-observatio
 import type { SignedSubscriptionClaims } from './signed-subscriptions';
 import type { evaluateHealthAlerts } from './health-alerts';
 import type { buildHealthTrends } from './health-trends';
+import type { RegionalProbe, regionalProbeReport } from './regional-probes';
+import type { sourceLabelsView } from './source-labels';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -186,6 +188,13 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  recordAdminAudit?(event: { action: string; status: number }): void;
+  adminAuditLog?(url: URL): Record<string, unknown>;
+  sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
+  setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
+  forgetSourceLabels?(id: string): void;
+  regionalProbes?(ids: string[]): ReturnType<typeof regionalProbeReport>;
+  recordRegionalProbes?(batch: RegionalProbe[]): void;
   registerSignedLink?(claims: SignedSubscriptionClaims): void;
   revokeSignedLink?(nonce: string): void;
   isSignedLinkActive?(claims: SignedSubscriptionClaims): boolean;

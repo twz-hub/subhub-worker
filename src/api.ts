@@ -9,6 +9,8 @@ import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules } from './health-alerts';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
+import { normalizeSourceLabelsValue } from './source-labels';
+import { parseRegionalProbeBatch } from './regional-probes';
 import { clashStatus, syncClash } from './clash';
 import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, textEncoder, timestamp } from './util';
 import { nodeView } from './node-view';
@@ -88,6 +90,42 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/subs/labels': async ctx => {
+    if (!ctx.env.CLOUD?.sourceLabels) return fail('来源标签需要云端协调器', 503);
+    if (ctx.url.search) throw new PublicError('来源标签查询参数无效');
+    const ids = (await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>()).results.map(row => row.id);
+    return ok({ labels: ctx.env.CLOUD.sourceLabels(ids) });
+  },
+  'POST /api/subs/labels': async ctx => {
+    if (!ctx.env.CLOUD?.setSourceLabels) return fail('来源标签需要云端协调器', 503);
+    if (Object.keys(ctx.data).some(key => !['id', 'group', 'tags'].includes(key)) || typeof ctx.data.id !== 'string' || !/^[\w-]{1,128}$/.test(ctx.data.id)) throw new PublicError('来源标签参数无效');
+    const value = normalizeSourceLabelsValue({ group: ctx.data.group, tags: ctx.data.tags });
+    const ids = (await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>()).results.map(row => row.id);
+    if (!ids.includes(ctx.data.id)) return fail('订阅不存在', 404);
+    ctx.env.CLOUD.setSourceLabels(ctx.data.id, value, ids);
+    return ok({ updated: true });
+  },
+  'GET /api/health/regional': async ctx => {
+    if (!ctx.env.CLOUD?.regionalProbes) return fail('地区结果需要云端协调器', 503);
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'ids' || ctx.url.searchParams.getAll(key).length !== 1) throw new PublicError('地区结果查询无效'); });
+    const selected = ctx.url.searchParams.has('ids') ? ctx.url.searchParams.get('ids')!.split(',') : [];
+    if (selected.length > 100 || selected.some(id => !/^[\w-]{1,128}$/.test(id)) || new Set(selected).size !== selected.length) throw new PublicError('地区结果查询无效');
+    const query = selected.length ? ctx.env.DB.prepare('SELECT id FROM nodes WHERE id IN(SELECT value FROM json_each(?)) ORDER BY id LIMIT 100').bind(JSON.stringify(selected))
+      : ctx.env.DB.prepare('SELECT id FROM nodes ORDER BY id LIMIT 100');
+    return ok(ctx.env.CLOUD.regionalProbes((await query.all<{ id: string }>()).results.map(row => row.id)));
+  },
+  'POST /api/health/regional': async ctx => {
+    if (!ctx.env.CLOUD?.recordRegionalProbes) return fail('地区结果需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'observations')) throw new PublicError('地区结果参数无效');
+    const batch = parseRegionalProbeBatch(ctx.data.observations);
+    const ids = [...new Set(batch.map(item => item.nodeId))];
+    const existing = (await ctx.env.DB.prepare('SELECT id FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)).all<{ id: string }>()).results;
+    if (existing.length !== ids.length) return fail('节点不存在', 404);
+    ctx.env.CLOUD.recordRegionalProbes(batch);
+    return ok({ accepted: batch.length });
+  },
+  'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
+    ? ok(ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
   'POST /api/subscriptions/signed-link': async ctx => {
     if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
     const { token, target, ttlSeconds } = ctx.data;
@@ -308,6 +346,7 @@ const routes: Record<string, Handler> = {
   'POST /api/subs/delete': async ctx => {
     await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run();
     ctx.env.CLOUD?.forgetSourceSync?.(str(ctx.data.id));
+    ctx.env.CLOUD?.forgetSourceLabels?.(str(ctx.data.id));
     return ok();
   },
   'GET /api/settings': async ctx => {
@@ -460,6 +499,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

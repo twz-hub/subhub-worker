@@ -5,6 +5,9 @@ import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, me
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, type HealthAlertState } from './health-alerts';
+import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } from './audit-log';
+import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
+import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
@@ -47,6 +50,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private healthAlerts!: HealthAlertState;
   private savedSignedLinks = '';
   private savedHealthAlerts = '';
+  private auditLog!: AuditLogState;
+  private savedAuditLog = '';
+  private sourceLabelState!: SourceLabelsState;
+  private regionalState!: RegionalProbesState;
+  private savedSourceLabels = '';
+  private savedRegionalProbes = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -54,7 +63,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts']);
+      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes']);
+      this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
+      this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
+      this.auditLog = normalizeAuditLog(stored.get('audit-log'));
       this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
       this.healthAlerts = normalizeHealthAlertState(stored.get('health-alerts'));
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
@@ -76,6 +88,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        recordAdminAudit: event => { this.auditLog = appendAuditLog(this.auditLog, event); },
+        adminAuditLog: url => auditLogPage(this.auditLog, url),
+        sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
+        setSourceLabels: (id, value, existingIds) => {
+          this.sourceLabelState = setSourceLabels(pruneSourceLabels(this.sourceLabelState, existingIds), id, value);
+        },
+        forgetSourceLabels: id => { delete this.sourceLabelState.entries[id]; },
+        regionalProbes: ids => regionalProbeReport(this.regionalState, ids),
+        recordRegionalProbes: batch => { this.regionalState = applyRegionalProbes(this.regionalState, batch); },
         registerSignedLink: claims => { this.signedLinks = registerSignedLink(this.signedLinks, claims); },
         revokeSignedLink: nonce => { this.signedLinks = revokeSignedLink(this.signedLinks, nonce); },
         isSignedLinkActive: claims => isSignedLinkActive(this.signedLinks, claims),
@@ -143,7 +164,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const downloadBudget = JSON.stringify(this.downloads.budget);
     const syncObservations = JSON.stringify(this.syncObservations);
     const signedLinks = JSON.stringify(this.signedLinks), healthAlerts = JSON.stringify(this.healthAlerts);
-    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState> = {};
+    const auditLog = JSON.stringify(this.auditLog);
+    const sourceLabels = JSON.stringify(this.sourceLabelState), regionalProbes = JSON.stringify(this.regionalState);
+    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState> = {};
+    if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
+    if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
+    if (auditLog !== this.savedAuditLog) update['audit-log'] = this.auditLog;
     if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
     if (scheduler !== this.savedScheduler) update.scheduler = this.scheduler;
@@ -156,6 +182,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedSyncObservations = syncObservations;
     this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
+    this.savedAuditLog = auditLog;
+    this.savedSourceLabels = sourceLabels;
+    this.savedRegionalProbes = regionalProbes;
   }
 
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {

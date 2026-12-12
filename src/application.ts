@@ -12,6 +12,7 @@ import { BACKUP_MAX_BODY, parseBackup } from './backup-format';
 import { API_JSON_LIMITS, assertJsonTextLimits } from './json-limits';
 import { ensureIdentity } from './identity';
 import { isSmallJsonPost, readSmallJsonBody } from './request-body';
+import { isAuditedAction } from './audit-log';
 
 const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes, ...accountSecurityRoutes, ...healthAnalyticsRoutes, ...subscriptionToolRoutes };
 const methods = new Map<string, string[]>();
@@ -91,16 +92,26 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.signal.aborted) return cancelledRequestResponse(request);
   if (dispatch instanceof Response) return dispatch;
   const { ctx, route } = dispatch;
+  const action = request.method + ' ' + url.pathname;
+  const record = (response: Response) => {
+    if (ctx.session?.role === 'admin' && isAuditedAction(action)) {
+      try { env.CLOUD?.recordAdminAudit?.({ action, status: response.status }); }
+      catch { console.error('audit_record_deferred'); }
+    }
+    return response;
+  };
+  try {
   if (ctx.session) await ensureIdentity(env);
-  if (request.signal.aborted) return cancelledRequestResponse(request);
+  if (request.signal.aborted) return record(cancelledRequestResponse(request));
   if (ctx.session?.role === 'admin' && ['/api/restore', '/api/backup', '/api/backups/download'].includes(url.pathname)) env.CLOUD?.invalidate();
   if (request.method === 'POST') {
     const data = preparedBodies.get(request) ?? await readRequestBody(request, url.pathname);
-    if (data instanceof Response) return data;
+    if (data instanceof Response) return record(data);
     ctx.data = data;
   }
-  if (request.signal.aborted) return cancelledRequestResponse(request);
-  return route(ctx);
+  if (request.signal.aborted) return record(cancelledRequestResponse(request));
+  return record(await route(ctx));
+  } catch (error) { return record(errorResponse(error)); }
 }
 
 export function secureResponse(response: Response, requestUrl?: string | URL): Response {
