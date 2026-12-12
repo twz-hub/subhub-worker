@@ -45,6 +45,7 @@ export interface SourceFailoverDecision {
   reason: SourceFailoverReason;
   primaryReason: SourceFailoverReason;
   selectedSourceId: string | null;
+  cooldownRemainingMs: number | null;
   primary: SourceFailoverHealth;
   backups: SourceFailoverHealth[];
   notification: boolean;
@@ -183,6 +184,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const previous = nextState.groups[group.id];
     let status: SourceFailoverStatus = 'unknown', reason: SourceFailoverReason = primaryReason(primary);
     let selectedSourceId: string | null = primary.eligible ? primary.sourceId : null;
+    let cooldownRemainingMs: number | null = null;
     let notification = false;
     if (!policy.enabled) { status = 'disabled'; reason = 'PRIMARY_UNKNOWN'; }
     else if (primary.eligible) status = 'primary_healthy';
@@ -193,14 +195,18 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       else {
         selectedSourceId = candidate.sourceId;
         const cooling = previous?.lastRecommendedSourceId === candidate.sourceId && previous.lastRecommendedAt !== null && nowMs - previous.lastRecommendedAt < policy.cooldownSeconds * 1000;
-        if (cooling) { status = 'cooldown'; reason = 'FAILOVER_COOLDOWN'; }
+        if (cooling) {
+          status = 'cooldown'; reason = 'FAILOVER_COOLDOWN';
+          cooldownRemainingMs = Math.max(0, policy.cooldownSeconds * 1000 - (nowMs - previous.lastRecommendedAt!));
+        }
         else {
           status = 'failover_recommended'; reason = 'FAILOVER_RECOMMENDED'; notification = true;
           Object.defineProperty(nextState.groups, group.id, { value: { lastRecommendedSourceId: candidate.sourceId, lastRecommendedAt: nowMs }, enumerable: true, writable: true, configurable: true });
         }
       }
     }
-    decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary), selectedSourceId, primary, backups, notification });
+    decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary),
+      selectedSourceId, cooldownRemainingMs, primary, backups, notification });
   }
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
 }

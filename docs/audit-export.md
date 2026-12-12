@@ -16,6 +16,10 @@ Metadata `timeRange.from` and `timeRange.through` identify the oldest and newest
 timestamps in the filtered entries; both are null when no retained entry
 matches. This is evidence coverage only, not a claim that no omitted event
 occurred between those timestamps.
+`timeRangeAgeMs.oldest` and `.newest` give their non-negative ages relative to
+`generatedAt`, or null for an empty result, so consumers can assess evidence
+recency without deriving it from timestamps. They are not an alert or a
+completeness claim.
 
 The export is deliberately bounded to the existing 200-entry and seven-day
 retention policy. It is not a complete audit archive. Metadata also contains a

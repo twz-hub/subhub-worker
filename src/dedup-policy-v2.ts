@@ -35,7 +35,8 @@ export interface DedupPolicyV2Plan {
     duplicateIds: string[];
     memberCount: number;
     sourceIds: string[];
-    sourceCoverage: { distinctSources: number; sourceLinks: number; multiSourceMembers: number; unattributedMembers: number };
+    sourceCoverage: { distinctSources: number; sourceLinks: number; singleSourceMembers: number;
+      multiSourceMembers: number; unattributedMembers: number };
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
     fieldConflicts: Array<{ field: string; nodeIds: string[] }>;
@@ -170,6 +171,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const duplicateIds = ordered.slice(1).map(node => node.id).sort(compareText);
     const sourceIds = [...new Set(members.flatMap(node => node.sourceIds))].sort(compareText);
     const sourceLinks = members.reduce((sum, node) => sum + node.sourceIds.length, 0);
+    const singleSourceMembers = members.filter(node => node.sourceIds.length === 1).length;
     const multiSourceMembers = members.filter(node => node.sourceIds.length > 1).length;
     const unattributedMembers = members.filter(node => node.sourceIds.length === 0).length;
     const fieldConflicts: Array<{ field: typeof fields[number]; nodeIds: string[] }> = [];
@@ -188,7 +190,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
           .map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
-      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, multiSourceMembers, unattributedMembers },
+      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers, multiSourceMembers, unattributedMembers },
       keeperPinned: !!keeper.pinned, keeperReason: keeperReason(keeper, ordered[1], policy), fieldConflicts, fieldGaps, fieldCoverage });
   }
   const conflicts: DedupPolicyV2Plan['conflicts'] = [];

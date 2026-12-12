@@ -81,9 +81,13 @@ test('eligibility diagnostics explain bounded backup blockers using fixed codes 
 
 test('cooldown suppresses duplicate recommendation and state is bounded', () => {
   const first = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, undefined, now);
+  assert.equal(first.decisions[0].cooldownRemainingMs, null);
   const second = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 1000);
   assert.equal(second.decisions[0].status, 'cooldown');
   assert.equal(second.decisions[0].notification, false);
+  assert.equal(second.decisions[0].cooldownRemainingMs, 599_000);
+  const expired = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 600_000);
+  assert.equal(expired.decisions[0].cooldownRemainingMs, null);
   const hostile = JSON.parse('{"version":1,"groups":{"__proto__":{"lastRecommendedSourceId":"x","lastRecommendedAt":1800000000000}}}');
   assert.equal(normalizeSourceFailoverState(hostile, now).groups['__proto__'].lastRecommendedSourceId, 'x');
 });

@@ -41,9 +41,12 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
       .map(([day, totals]) => ({ day, ...totals })),
   };
   const timestamps = entries.map(entry => entry.at).sort();
+  const timeRange = { from: timestamps[0] ?? null, through: timestamps.at(-1) ?? null };
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false,
-    timeRange: { from: timestamps[0] ?? null, through: timestamps.at(-1) ?? null },
+    timeRange,
+    timeRangeAgeMs: { oldest: timeRange.from === null ? null : nowMs - Date.parse(timeRange.from),
+      newest: timeRange.through === null ? null : nowMs - Date.parse(timeRange.through) },
     filters: { since, action, outcome }, summary };
   return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries }) :
     [JSON.stringify({ type: 'metadata', ...metadata }), ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',

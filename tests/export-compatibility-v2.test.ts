@@ -51,6 +51,26 @@ test('reports fixed endpoint diagnostics aligned with actual exporter validation
   assert.equal(diagnoseExportCompatibility({ ...base, detail: { ...base.detail, port: '443' } }, 'links').status, 'lossless');
 });
 
+test('endpoint diagnostics reject the same invalid persisted fields in every export format', () => {
+  const formats = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
+  const detail = { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private' };
+  for (const [patch, code] of [
+    [{ server: '' }, 'HOST_INVALID'],
+    [{ server: '   ' }, 'HOST_INVALID'],
+    [{ port: 0 }, 'PORT_INVALID'],
+    [{ port: 65536 }, 'PORT_INVALID'],
+    [{ port: 443.5 }, 'PORT_INVALID'],
+    [{ port: 'bad' }, 'PORT_INVALID'],
+  ] as const) {
+    for (const format of formats) {
+      const result = diagnoseExportCompatibility({ id: 'edge', detail: { ...detail, ...patch } }, format);
+      assert.equal(result.status, 'unsupported', `${format}: ${code}`);
+      assert.deepEqual(result.codes, [code]);
+      assert.doesNotMatch(JSON.stringify(result), /edge\.example|private|443/);
+    }
+  }
+});
+
 test('uses the real exporter allowlist for protocol-specific Reality and transport options', () => {
   const reality = { id: 'vmess', detail: { type: 'vmess', server: 'edge', port: 443, uuid: 'private', tls: true,
     'reality-opts': { 'public-key': 'private-key' } } };

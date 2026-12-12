@@ -8,6 +8,8 @@ Each decision exposes a fixed `primaryReason` in addition to the overall `reason
 
 Each source health record also reports `lastAttemptAt` and `attemptAgeMs` when the latest attempt timestamp is a valid non-future millisecond timestamp. Missing, invalid, or future timestamps produce `null` for both fields. These are diagnostic values only; attempt recency does not change eligibility or recommendation behavior.
 
+Each decision reports `cooldownRemainingMs` while a repeated recommendation is suppressed. It is `null` outside the active cooldown and otherwise counts down to zero based on the selected backup's prior recommendation timestamp. This is advisory timing only and does not extend or alter the configured cooldown.
+
 `timestampOrder` provides a fixed diagnostic comparing the valid last-attempt and last-success timestamps: `consistent` when the attempt is at or after the success, `attempt_before_success` when the timestamps contradict that expected ordering, and `unknown` when either timestamp is unavailable or invalid. It is informational only and does not alter eligibility, cooldowns, or recommendation behavior.
 
 Each primary and backup health record includes a bounded `eligibilityReasons` array of fixed codes: `INSUFFICIENT_ATTEMPTS`, `NO_SUCCESS`, `FAILURE_RATE_EXCEEDED`, `SUCCESS_TIME_UNKNOWN`, `SUCCESS_STALE`, and `ACTIVE_SYNC_ERROR`. An empty array means the source is eligible. Multiple blockers may be reported together; for example, a source can have too few attempts and no successful sync. This makes a `no_eligible_backup` result diagnosable without exposing raw error text, URLs, or credentials. The codes describe the configured policy check, not a provider-side root cause.
