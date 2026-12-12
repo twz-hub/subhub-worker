@@ -14,6 +14,8 @@
 .health-trends-api th, .health-trends-api td { text-align: start; padding: 8px; border-bottom: 1px solid var(--border); }
 .health-trends-api caption { text-align: start; padding: 8px; color: var(--text-dim); }
 .health-trends-api h4 { margin: 16px 0 8px; }
+.health-trends-coverage { padding-inline-start: 12px; border-inline-start: 3px solid var(--accent); font-variant-numeric: tabular-nums; }
+.health-trends-coverage p { margin: 4px 0; }
 .health-trends-comparison { padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
 .health-trends-periods { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .health-trends-period { min-width: 0; }

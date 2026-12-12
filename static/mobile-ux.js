@@ -55,13 +55,13 @@
   update();
 
   const nav = document.querySelector?.('#nav');
-  nav.addEventListener('keydown', event => {
-    if (window.innerWidth > 760) return;
+  nav?.addEventListener('keydown', event => {
+    if (window.innerWidth > 760 || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
     const buttons = [...nav.querySelectorAll('.nav-item:not([hidden]):not(:disabled)')];
     let index = buttons.indexOf(document.activeElement), key = event.key;
     if (index < 0) return;
-    if (key !== 'ArrowLeft' && key !== 'ArrowRight') return;
-    index = (index + (key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(key)) return;
+    index = key === 'Home' ? 0 : key === 'End' ? buttons.length - 1 : (index + (key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
     event.preventDefault();
     buttons[index].focus();
   });

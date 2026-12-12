@@ -15,7 +15,7 @@ function fixture(blocked = false, lang = 'zh') {
     replaceChildren() { this.children = []; }
     addEventListener(name, fn) { this.events[name] = fn; }
     setAttribute(name, value) { this.attributes[name] = value; }
-    focus() {}
+    focus() { document.activeElement = this; }
   }
   const nodes = new Map(), storage = new Map(); let authorized = true, epoch = 1;
   const dashboard = new Element('main'); dashboard.id = 'page-dashboard'; nodes.set(dashboard.id, dashboard);
@@ -25,7 +25,7 @@ function fixture(blocked = false, lang = 'zh') {
   const context = { document, localStorage, SubHubI18n: { getLang: () => language } }; runInNewContext(source, context); const api = context.SubHubPanelLayout;
   api.bind({ authorized: () => authorized, epoch: () => epoch }); const parent = new Element('div'), root = api.mount(parent);
   const enable = () => { const checkbox = root.children[2].children[0]; checkbox.checked = true; checkbox.events.change(); };
-  return { api, root, parent, dashboard, storage, enable, setEpoch: value => { epoch = value; }, setAuth: value => { authorized = value; }, setLanguage: value => { language = value; } };
+  return { api, root, parent, dashboard, storage, document, enable, setEpoch: value => { epoch = value; }, setAuth: value => { authorized = value; }, setLanguage: value => { language = value; } };
 }
 test('layout only accepts complete unique fixed-ID permutations', () => {
   const view = fixture(); assert.ok(view.api.normalize({ version: 1, order: ids }));
@@ -109,4 +109,53 @@ test('version one order migrates as custom and version two preset claims are val
   assert.equal(fixture().api.normalize({ version: 2, preset: 'health', order: ids }), null);
   assert.equal(fixture().api.normalize({ version: 2, preset: 'unknown', order: ids }), null);
   assert.equal(fixture().api.normalize({ version: 2, preset: 'custom', order: ids, token: 'secret' }), null);
+});
+
+test('one-step layout undo restores order and preset without changing storage schema', () => {
+  const view = fixture(); view.enable();
+  assert.equal(view.root.children[6].disabled, true);
+  view.api.move(ids[0], 7);
+  assert.equal(view.root.children[6].disabled, false);
+  view.root.children[6].events.click();
+  assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 2, preset: 'overview', order: ids });
+  assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), ids);
+  assert.equal(view.root.children[6].disabled, true);
+  assert.equal(view.document.activeElement, view.root.children[2].children[0]);
+});
+
+test('preset and reset can be undone while no-op changes preserve the previous edit', () => {
+  const view = fixture(false, 'en'); view.enable();
+  view.api.applyPreset('health');
+  const health = [...view.storage.values()][0];
+  assert.equal(view.api.applyPreset('health'), false);
+  view.root.children[6].events.click();
+  assert.equal(JSON.parse([...view.storage.values()][0]).preset, 'overview');
+  view.api.applyPreset('health');
+  view.root.children[5].events.click();
+  const saved = [...view.storage.values()][0];
+  view.root.children[5].events.click();
+  assert.equal([...view.storage.values()][0], saved);
+  assert.equal(view.api.move(ids[0], 0), false);
+  assert.equal(view.root.children[6].textContent, 'Undo last layout change');
+  view.root.children[6].events.click();
+  assert.equal([...view.storage.values()][0], health);
+});
+
+test('undo rejects stale controls, disabling editing clears history and sessions remain isolated', () => {
+  const view = fixture(); view.enable(); view.api.move(ids[0], 1);
+  const stale = view.root.children[6];
+  view.api.move(ids[1], 2);
+  const saved = [...view.storage.values()][0];
+  stale.events.click(); assert.equal([...view.storage.values()][0], saved);
+  const checkbox = view.root.children[2].children[0]; checkbox.checked = false; checkbox.events.change();
+  assert.equal(view.root.children[6].disabled, true);
+  view.root.children[6].events.click(); assert.equal([...view.storage.values()][0], saved);
+  view.enable(); const previousSessionUndo = view.root.children[6];
+  assert.equal(previousSessionUndo.disabled, true);
+  view.setEpoch(2); previousSessionUndo.events.click();
+  assert.equal([...view.storage.values()][0], saved);
+  view.api.clear(); const remounted = view.api.mount(view.parent);
+  const toggle = remounted.children[2].children[0]; toggle.checked = true; toggle.events.change();
+  assert.equal(remounted.children[6].disabled, true);
+  previousSessionUndo.events.click(); assert.equal([...view.storage.values()][0], saved);
 });

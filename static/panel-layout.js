@@ -13,7 +13,7 @@
   const presetNames = { overview: ['总览', 'Overview'], health: ['健康分析', 'Health'], operations: ['运维', 'Operations'], custom: ['自定义', 'Custom'] };
   const moduleLabel = id => text(labels[ids.indexOf(id)], englishLabels[ids.indexOf(id)]);
   const storageKey = 'subhub_panel_layout_v1';
-  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, dragged = null, order = ids.slice(), activePreset = 'overview', persisted = true;
+  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, dragged = null, order = ids.slice(), activePreset = 'overview', persisted = true, previous = null;
   const authorized = () => dependencies.authorized?.() === true;
   const current = () => authorized() && owner === dependencies.epoch?.();
   const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
@@ -45,17 +45,30 @@
   function move(id, target) {
     if (!current() || !enabled || !ids.includes(id) || !Number.isInteger(target) || target < 0 || target >= ids.length) return false;
     const previous = order.slice(), index = order.indexOf(id);
+    if (index === target) return false;
+    const previousPreset = activePreset;
     order.splice(index, 1); order.splice(target, 0, id);
     if (!arrange()) { order = previous; return false; }
     activePreset = 'custom';
+    remember(previous, previousPreset);
     save(); render(id); return true;
   }
   function applyPreset(name) {
     if (!current() || !enabled || !Object.hasOwn(presets, name)) return false;
+    if (activePreset === name) return false;
     const previousOrder = order, previousPreset = activePreset;
     order = presets[name].slice(); activePreset = name;
     if (!arrange()) { order = previousOrder; activePreset = previousPreset; return false; }
+    remember(previousOrder, previousPreset);
     save(); render('preset:' + name); return true;
+  }
+  function remember(value, preset) { previous = { order: value.slice(), preset }; }
+  function undo() {
+    if (!current() || !enabled || !previous) return false;
+    const latestOrder = order, latestPreset = activePreset;
+    order = previous.order.slice(); activePreset = previous.preset;
+    if (!arrange()) { order = latestOrder; activePreset = latestPreset; return false; }
+    previous = null; save(); render('undo'); return true;
   }
   function render(focusId) {
     if (!root || !current()) return;
@@ -65,7 +78,7 @@
     root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目，或使用上移、下移按钮。', 'Reorder these overview tools locally in this browser. Enable editing to drag items or use the move up and move down buttons.')));
     const label = create('label', text('启用布局编辑 ', 'Enable layout editing ')), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
     const valid = () => current() && renderVersion === generation;
-    checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; dragged = null; render('toggle'); });
+    checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; dragged = null; if (!enabled) previous = null; render('toggle'); });
     label.appendChild(checkbox); root.appendChild(label);
     const list = create('ol'); list.className = 'panel-layout-list';
     let focus = null;
@@ -97,11 +110,13 @@
     const custom = create('span', text(...presetNames[activePreset])); custom.className = 'panel-layout-current-preset';
     custom.setAttribute('aria-live', 'polite'); presetGroup.appendChild(custom); root.appendChild(presetGroup);
     const reset = create('button', text('恢复默认顺序', 'Restore default order')); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled;
-    reset.addEventListener('click', () => { if (!valid() || !enabled) return; const previous = order, previousPreset = activePreset; order = ids.slice(); activePreset = 'overview'; if (arrange()) { save(); render('reset'); } else { order = previous; activePreset = previousPreset; } }); root.appendChild(reset);
+    reset.addEventListener('click', () => { if (!valid() || !enabled || activePreset === 'overview') return; const previous = order, previousPreset = activePreset; order = ids.slice(); activePreset = 'overview'; if (arrange()) { remember(previous, previousPreset); save(); render('reset'); } else { order = previous; activePreset = previousPreset; } }); root.appendChild(reset);
+    const undoButton = create('button', text('撤销上次布局调整', 'Undo last layout change')); undoButton.type = 'button'; undoButton.className = 'btn btn-ghost'; undoButton.disabled = !enabled || !previous;
+    undoButton.addEventListener('click', () => { if (valid()) undo(); }); root.appendChild(undoButton);
     const status = create('p', persisted ? text('布局顺序只保存在此浏览器；拖动不触发请求。', 'Layout order is saved only in this browser. Dragging does not send requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.')); status.setAttribute('role', 'status'); root.appendChild(status);
-    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : presetFocus || focus)?.focus?.();
+    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : focusId === 'undo' ? checkbox : presetFocus || focus)?.focus?.();
   }
-  function clear() { generation++; enabled = false; dragged = null; owner = null; root?.remove(); root = null; }
+  function clear() { generation++; enabled = false; dragged = null; previous = null; owner = null; root?.remove(); root = null; }
   function mount(parent) {
     if (root && root.parentNode === parent && current()) { render(); return root; }
     clear(); if (!parent || !authorized()) return null; owner = dependencies.epoch?.(); order = ids.slice(); persisted = true;

@@ -72,6 +72,33 @@
     return { from: first.day, through: last.day, delta: Math.round((last.rate - first.rate) * 10) / 10, days: observed.length };
   }
 
+  function coverage(data) {
+    const complete = data.buckets.slice(0, -1);
+    let sparse = 0, missing = 0, streak = 0, gap = null;
+    for (const [index, bucket] of complete.entries()) {
+      if (bucket.samples) {
+        if (bucket.samples < 3) sparse++;
+        streak = 0;
+      } else {
+        missing++;
+        streak++;
+        if (!gap || streak > gap.length) gap = { length: streak, from: complete[index - streak + 1].day, through: bucket.day };
+      }
+    }
+    return { total: complete.length, measured: complete.length - sparse - missing, sparse, missing, gap };
+  }
+
+  function renderCoverage(data) {
+    const { total, measured, sparse, missing, gap } = coverage(data);
+    const box = create('div', undefined, 'health-trends-coverage');
+    const day = data.buckets.at(-1).day;
+    box.appendChild(create('strong', label(`完整 UTC 日采样：${measured}/${total} 天达到 3 个样本`, `Complete UTC days with ≥3 samples: ${measured}/${total}`)));
+    box.appendChild(create('p', label(`仅 1–2 个样本：${sparse} 天 · 无样本：${missing} 天`, `Days with 1–2 samples: ${sparse} · No samples: ${missing}`)));
+    if (gap) box.appendChild(create('p', label(`最长采样空白：${gap.length} 天`, `Longest gap (days): ${gap.length}`) + ' · ' + gap.from + (gap.length > 1 ? ' — ' + gap.through : '')));
+    box.appendChild(create('p', day + label(' 尚未结束，计入总量但不参与完整日对比。', ' is partial; included in totals but excluded from complete-day comparisons.')));
+    return box;
+  }
+
   function renderComparison(data) {
     const result = comparison(data);
     const box = create('section', undefined, 'health-trends-comparison');
@@ -138,8 +165,13 @@
         (signal.delta > 0 ? '+' : '') + signal.delta + label(' 个百分点（至少 3 个样本/日）', ' percentage points (at least 3 samples/day)');
     const signalSummary = create('p', signalText, 'health-trends-daily-signal');
     signalSummary.setAttribute('role', 'note');
-    content.append(heading, note, totals, time, signalSummary, renderComparison(data));
-    if (!data.summary.samples) content.appendChild(create('p', label('范围内暂无有效 TCP 样本。可在测活后手动重新读取；不会自动测活。', 'No valid TCP samples in this scope. Load again after probing; this panel never starts probes automatically.')));
+    content.append(heading, note, totals, time);
+    if (!data.summary.samples) {
+      content.appendChild(create('p', label('范围内暂无有效 TCP 样本。可在测活后手动重新读取；不会自动测活。', 'No valid TCP samples in this scope. Load again after probing; this panel never starts probes automatically.')));
+      return;
+    }
+    if (data.days > 1) content.append(renderCoverage(data), signalSummary);
+    content.append(renderComparison(data), create('h4', label('每日 TCP 成功率', 'Daily TCP success rate')));
     const svg = document.createElementNS(namespace, 'svg');
     svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', label('每日 TCP 成功率，完整数据见下方表格', 'Daily TCP success rate; full data follows in the table'));
@@ -164,7 +196,9 @@
     const tableHead = create('thead'); tableHead.appendChild(head); const body = create('tbody');
     for (const bucket of data.buckets) {
       const row = create('tr');
-      for (const value of [bucket.day, bucket.samples, bucket.failures, bucket.rate === null ? '—' : bucket.rate + '%', bucket.latency === null ? '—' : bucket.latency + ' ms']) row.appendChild(create('td', String(value)));
+      const date = create('th', bucket.day + (bucket === data.buckets.at(-1) ? label('（未结束）', ' (partial)') : ''));
+      date.setAttribute('scope', 'row'); row.appendChild(date);
+      for (const value of [bucket.samples, bucket.failures, bucket.rate === null ? '—' : bucket.rate + '%', bucket.latency === null ? '—' : bucket.latency + ' ms']) row.appendChild(create('td', String(value)));
       body.appendChild(row);
     }
     table.append(caption, tableHead, body); details.append(summary, table); content.appendChild(details);
@@ -231,7 +265,7 @@
     content = create('div', undefined, 'health-trends-content'); controls.append(field, button); root.append(heading, controls, status, content); parent.appendChild(root); root.hidden = !authorized(); return root;
   }
 
-  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal,
+  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, coverage,
     sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); else if (cache) render(cache.data); if (root) root.hidden = !authorized(); },
   });
 })();

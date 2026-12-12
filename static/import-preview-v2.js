@@ -3,6 +3,7 @@
 (() => {
   const MAX_ITEMS = 60;
   const MAX_TEXT = 256;
+  const owners = new WeakMap();
   const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const text = (value, fallback = '') => typeof value === 'string' && value.length <= MAX_TEXT ? value : fallback;
   const language = value => value === 'en' ? 'en' : 'zh';
@@ -32,6 +33,9 @@
     if (!data) return null;
     const doc = parent.ownerDocument || document;
     const lang = language(options.language || globalThis.SubHubI18n?.getLang?.());
+    const owner = {};
+    owners.set(parent, owner);
+    const current = () => owners.get(parent) === owner;
     parent.replaceChildren();
     parent.classList?.add('import-preview-v2');
     parent.setAttribute?.('aria-label', words('导入节点预览（二期）', 'Import node preview', lang));
@@ -44,7 +48,7 @@
       { label: words('解析成功', 'Parsed', lang), value: data.count },
       { label: words('新增', 'New', lang), value: data.added, tone: 'success' },
       { label: words('重复', 'Duplicate', lang), value: data.duplicates, tone: 'neutral' },
-      { label: words('已列跳过原因', 'Skip reasons listed', lang), value: data.errors.length, note: words('最多展示 50 项；不是跳过总数', 'Up to 50 shown; not a total') },
+      { label: words('已列跳过原因', 'Skip reasons listed', lang), value: data.errors.length, note: words('最多展示 50 项；不是跳过总数', 'Up to 50 shown; not a total', lang) },
     ];
     const sharedMetrics = globalThis.SubHubPanelComponents?.metrics?.(metricItems, words('导入解析计数', 'Import parse counts', lang));
     if (sharedMetrics) parent.appendChild(sharedMetrics);
@@ -78,16 +82,22 @@
       addressToggle.textContent = showAddresses ? words('隐藏服务器地址', 'Hide server addresses', lang) : words('显示服务器地址', 'Show server addresses', lang);
       addressToggle.setAttribute('aria-pressed', String(showAddresses));
     };
-    addressToggle.addEventListener('click', () => { showAddresses = !showAddresses; updateAddressToggle(); draw(); });
+    addressToggle.addEventListener('click', () => { if (!current()) return; showAddresses = !showAddresses; updateAddressToggle(); draw(); });
     const list = doc.createElement('div'); list.className = 'import-preview-v2-list'; list.setAttribute('aria-live', 'polite');
+    const searchLabel = doc.createElement('label'); searchLabel.textContent = words('查找预览节点 ', 'Find preview nodes ', lang);
+    const search = doc.createElement('input'); search.type = 'search'; search.maxLength = 80; search.value = ''; search.autocomplete = 'off';
+    search.setAttribute('aria-label', words('按名称或协议查找预览节点', 'Find preview nodes by name or protocol', lang)); searchLabel.appendChild(search);
+    const count = doc.createElement('p'); count.className = 'import-preview-v2-result-count'; count.setAttribute('role', 'status');
     const filters = [ ['all', words('全部', 'All', lang)], ['new', words('新增', 'New', lang)], ['duplicate', words('重复', 'Duplicate', lang)] ]; let active = 'all';
     const buttons = new Map();
-    const draw = () => { list.replaceChildren(); const shown = data.items.filter(item => active === 'all' || active === (item.duplicate ? 'duplicate' : 'new')); if (!shown.length) { const empty = doc.createElement('p'); empty.className = 'empty-mini'; empty.textContent = words('当前筛选没有可展示的节点。', 'No nodes match this filter.', lang); list.appendChild(empty); } shown.forEach(item => { const row = doc.createElement('div'); row.className = 'import-preview-v2-row ' + (item.duplicate ? 'is-duplicate' : 'is-new'); const name = doc.createElement('span'); name.className = 'pv-name'; name.textContent = item.name; const address = doc.createElement('span'); address.className = 'mono'; address.textContent = showAddresses ? [item.server, item.port].filter(value => value !== '' && value !== null).join(':') || '—' : words('地址已隐藏', 'Address hidden', lang); const type = doc.createElement('span'); type.className = 'type-badge'; type.textContent = item.type; const tag = doc.createElement('span'); tag.className = 'pv-tag'; tag.textContent = item.duplicate ? words('重复', 'Duplicate', lang) : words('新增', 'New', lang); row.append(name, type, address, tag); list.appendChild(row); }); };
-    filters.forEach(([value, label]) => { const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label; button.setAttribute('aria-pressed', String(value === active)); button.addEventListener('click', () => { active = value; buttons.forEach((node, key) => node.setAttribute('aria-pressed', String(key === active))); draw(); }); buttons.set(value, button); controls.appendChild(button); });
+    const draw = () => { if (!current()) return; list.replaceChildren(); const query = search.value.trim().slice(0, 80).toLocaleLowerCase(); const shown = data.items.filter(item => (active === 'all' || active === (item.duplicate ? 'duplicate' : 'new')) && (item.name + ' ' + item.type).toLocaleLowerCase().includes(query)); count.textContent = words('显示 ' + shown.length + ' / ' + data.items.length + ' 个预览节点；筛选不改变导入范围。', 'Showing ' + shown.length + ' / ' + data.items.length + ' preview nodes; filters do not change the import scope.', lang); if (!shown.length) { const empty = doc.createElement('p'); empty.className = 'empty-mini'; empty.textContent = words('当前筛选没有可展示的节点。', 'No nodes match this filter.', lang); list.appendChild(empty); } shown.forEach(item => { const row = doc.createElement('div'); row.className = 'import-preview-v2-row ' + (item.duplicate ? 'is-duplicate' : 'is-new'); const name = doc.createElement('span'); name.className = 'pv-name'; name.textContent = item.name; const address = doc.createElement('span'); address.className = 'mono'; address.textContent = showAddresses ? [item.server, item.port].filter(value => value !== '' && value !== null).join(':') || '—' : words('地址已隐藏', 'Address hidden', lang); const type = doc.createElement('span'); type.className = 'type-badge'; type.textContent = item.type; const tag = doc.createElement('span'); tag.className = 'pv-tag'; tag.textContent = item.duplicate ? words('重复', 'Duplicate', lang) : words('新增', 'New', lang); row.append(name, type, address, tag); list.appendChild(row); }); };
+    filters.forEach(([value, label]) => { const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label; button.setAttribute('aria-pressed', String(value === active)); button.addEventListener('click', () => { if (!current()) return; active = value; buttons.forEach((node, key) => node.setAttribute('aria-pressed', String(key === active))); draw(); }); buttons.set(value, button); controls.appendChild(button); });
+    search.addEventListener('input', draw);
+    controls.appendChild(searchLabel);
     updateAddressToggle(); controls.appendChild(addressToggle);
-    parent.append(controls, list); draw();
+    parent.append(controls, count, list); draw();
     if (data.errors.length) { const errors = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = words('跳过原因（最多 50 项）', 'Skip reasons (up to 50)', lang); const errorList = doc.createElement('ul'); data.errors.forEach(value => { const item = doc.createElement('li'); item.textContent = value; errorList.appendChild(item); }); errors.append(summary, errorList); parent.appendChild(errors); }
-    return { data, list, setFilter(value) { if (buttons.has(value)) buttons.get(value).click(); }, destroy() { parent.replaceChildren(); } };
+    return { data, list, setFilter(value) { if (current() && buttons.has(value)) buttons.get(value).click(); }, destroy() { if (current()) { owners.delete(parent); parent.replaceChildren(); } } };
   }
 
   globalThis.SubHubImportPreviewV2 = Object.freeze({ normalize, render, MAX_ITEMS });

@@ -39,6 +39,15 @@ test('narrow navigation wraps arrow focus without activating routes', () => {
   assert.equal(document.activeElement === buttons[3], true);
   action = event('ArrowRight'); listeners.keydown(action);
   assert.equal(document.activeElement === buttons[0], true);
+  action = event('End'); listeners.keydown(action);
+  assert.equal(action.prevented, true); assert.equal(document.activeElement, buttons[3]);
+  action = event('Home'); listeners.keydown(action);
+  assert.equal(action.prevented, true); assert.equal(document.activeElement, buttons[0]);
+  for (const extra of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { defaultPrevented: true }]) {
+    action = { ...event('End'), ...extra }; listeners.keydown(action);
+    assert.equal(action.prevented, false);
+    assert.equal(document.activeElement, buttons[0]);
+  }
 });
 
 test('desktop navigation leaves arrow key behavior to the browser', () => {

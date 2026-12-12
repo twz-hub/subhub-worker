@@ -53,6 +53,9 @@ test('trends load on demand, cache for the scope and expose only bounded aggrega
   assert.equal(view.requests.length, 1);
   assert.ok(view.root.children[3].children.some(node => node.tag === 'svg'));
   assert.match(view.root.textContent, /无样本日不代表故障/);
+  assert.match(view.root.textContent, /完整 UTC 日采样：0\/6 天达到 3 个样本/);
+  assert.match(view.root.textContent, /最长采样空白：5 天/);
+  assert.match(view.root.textContent, /（未结束）/);
 });
 
 test('invalid and contradictory contracts degrade without leaking payload fields', async () => {
@@ -86,6 +89,7 @@ test('zero evidence is empty rather than zero availability and selection is capp
   const view = fixture(payload(true));
   assert.equal(await view.api.refresh(), true);
   assert.match(view.root.textContent, /暂无有效 TCP 样本/);
+  assert.ok(!view.root.children[3].children.some(node => node.tag === 'svg'));
   assert.doesNotMatch(view.root.textContent, /成功率 0%/);
   const selected = fixture(payload(), () => Array.from({ length: 150 }, (_, index) => ({ id: 'node-' + index })));
   await selected.api.refresh();

@@ -23,3 +23,56 @@ test('server addresses are hidden by default and revealed only by explicit acces
   toggle.click();
   assert.doesNotMatch(flatten(view.list), /private\.example/);
 });
+test('local name and protocol search composes with status filters without changing import scope', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 3, new_count: 2, dup_count: 1, items: [
+    { name: 'Tokyo edge', type: 'vless', server: 'one.invalid', port: 443, dup: true },
+    { name: 'Osaka exit', type: 'ss', server: 'two.invalid', port: 8443 },
+    { name: 'Kyoto relay', type: 'vless', server: 'three.invalid', port: 443 },
+  ] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
+  const count = parent.children.find(child => child.className === 'import-preview-v2-result-count');
+  assert.equal(search.type, 'search');
+  assert.equal(search.maxLength, 80);
+  assert.equal(search.attributes['aria-label'], '按名称或协议查找预览节点');
+  search.value = 'VLESS'; search.events.input();
+  assert.match(flatten(view.list), /Tokyo edge/); assert.match(flatten(view.list), /Kyoto relay/);
+  assert.doesNotMatch(flatten(view.list), /Osaka exit/);
+  assert.match(count.textContent, /显示 2 \/ 3 个预览节点/);
+  assert.match(count.textContent, /筛选不改变导入范围/);
+  controls.children.find(child => child.textContent === '重复').click();
+  assert.match(flatten(view.list), /Tokyo edge/); assert.doesNotMatch(flatten(view.list), /Kyoto relay/);
+  assert.match(count.textContent, /显示 1 \/ 3 个预览节点/);
+  search.value = 'Osaka'; search.events.input();
+  assert.match(flatten(view.list), /当前筛选没有可展示的节点/);
+  assert.match(count.textContent, /显示 0 \/ 3 个预览节点/);
+});
+test('local search never searches or reveals server-address data', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 1, new_count: 1, dup_count: 0, items: [{ name: 'edge', type: 'vless', server: 'private.example', port: 443 }] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
+  const addressToggle = controls.children.find(child => child.className?.includes('import-preview-v2-address-toggle'));
+  search.value = 'private.example'; search.events.input();
+  assert.match(flatten(view.list), /没有可展示/);
+  assert.equal(addressToggle.attributes['aria-pressed'], 'false');
+  search.value = 'edge'; search.events.input();
+  assert.match(flatten(view.list), /edge/);
+  assert.doesNotMatch(flatten(view.list), /private\.example/);
+  addressToggle.click();
+  assert.match(flatten(view.list), /private\.example/);
+});
+test('stale preview controls and destroy cannot alter a later render', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const oldView = api.render(parent, { count: 1, items: [{ name: 'old', type: 'ss', dup: true }] });
+  const oldControls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const oldSearch = oldControls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
+  const newView = api.render(parent, { count: 1, items: [{ name: 'current', type: 'vless' }] });
+  oldView.setFilter('duplicate'); oldSearch.value = 'old'; oldSearch.events.input(); oldView.destroy();
+  assert.match(flatten(newView.list), /current/);
+  assert.equal(parent.children.find(child => child.className === 'import-preview-v2-result-count').textContent, '显示 1 / 1 个预览节点；筛选不改变导入范围。');
+  newView.destroy();
+  oldSearch.events.input();
+  assert.equal(parent.children.length, 0);
+});

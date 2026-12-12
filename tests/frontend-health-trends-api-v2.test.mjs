@@ -26,6 +26,21 @@ function data(days = 7) {
   return { buckets, generatedAt: `2026-12-${String(days).padStart(2, '0')}T18:00:00.000Z` };
 }
 
+test('coverage distinguishes low sample days, complete failures and missing runs, excluding the partial day', () => {
+  const sample = data();
+  sample.buckets = [0, 1, 3, 2, 0, 0, 0].map((samples, index) => ({ day: sample.buckets[index].day, samples, successes: 0, failures: samples, rate: samples ? 0 : null }));
+  assert.deepEqual({ ...view().coverage(sample), gap: { ...view().coverage(sample).gap } }, {
+    total: 6, measured: 1, sparse: 2, missing: 3, gap: { length: 2, from: '2026-12-05', through: '2026-12-06' },
+  });
+});
+
+test('coverage neither invents a gap nor counts a partial day', () => {
+  const api = view();
+  for (const days of [1, 7, 14, 30]) {
+    assert.deepEqual({ ...api.coverage(data(days)) }, { total: days - 1, measured: days - 1, sparse: 0, missing: 0, gap: null });
+  }
+});
+
 test('comparison uses complete equal windows and weighted rates', () => {
   const result = view().comparison(data());
   assert.equal(result.width, 3);
