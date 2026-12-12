@@ -2,6 +2,7 @@ import { Env, NodeRecord, ParsedNode, Settings } from './types';
 import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str } from './util';
 import { detectCountry, fingerprint } from './parser';
 import { groupNodesBySource } from './source-groups';
+import { isQuotaError } from './scheduler';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
@@ -120,19 +121,39 @@ export async function backupPayload(env: Env) {
 
 export async function syncSubscription(env: Env, sub: Record<string, any>) {
   const { fetchSubscription } = await import('./fetch');
-  const response = await fetchSubscription(env, sub.url);
+  let response;
+  try {
+    response = await fetchSubscription(env, sub.url);
+  } catch (error) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : 'fetch_failed');
+    throw error;
+  }
   return syncSubscriptionContent(env, sub, response.text, response.headers.get('subscription-userinfo'));
 }
 
 export async function syncSubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null = null) {
+  try {
+    return await applySubscriptionContent(env, sub, text, userinfo);
+  } catch (error) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : error instanceof PublicError ? 'parse_failed' : 'sync_failed');
+    throw error;
+  }
+}
+
+async function applySubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null) {
   const { parseTraffic } = await import('./fetch');
   const { parseSubscriptionResponse } = await import('./parser');
   const contentHash = await sha256(text);
-  if (sub.content_hash === contentHash) return { added: 0, removed: 0, skipped: parseJSON<string[]>(sub.node_ids, []).length, unchanged: true };
+  if (sub.content_hash === contentHash) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
+    return { added: 0, removed: 0, skipped: parseJSON<string[]>(sub.node_ids, []).length, unchanged: true };
+  }
   const traffic = parseTraffic(userinfo);
   const { nodes, errors, kind } = await parseSubscriptionResponse(text);
   // A partial parse is not an authoritative list of removals or subscription references.
-  if (errors.length) throw new PublicError(`订阅内容未能完整解析，已取消同步并保留现有节点：${errors[0]}`);
+  if (errors.length) {
+    throw new PublicError(`订阅内容未能完整解析，已取消同步并保留现有节点：${errors[0]}`);
+  }
   const source = 'sub:' + sub.id;
   const oldIds = parseJSON<string[]>(sub.node_ids, []);
   const [old, otherSubs] = await env.DB.batch<any>([
@@ -165,6 +186,7 @@ export async function syncSubscriptionContent(env: Env, sub: Record<string, any>
     .bind(JSON.stringify(removed)));
   statements.push(...result.statements());
   await env.DB.batch(statements);
+  env.CLOUD?.recordSourceSync?.(str(sub.id), 'changed');
   return { added: result.added, removed: removed.length, skipped: nodes.length - result.added, errors, kind };
 }
 

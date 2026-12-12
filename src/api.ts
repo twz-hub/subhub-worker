@@ -6,7 +6,7 @@ import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { clashStatus, syncClash } from './clash';
-import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str } from './util';
+import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, timestamp } from './util';
 import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
@@ -14,6 +14,12 @@ import { ensureIdentity } from './identity';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 export { nodeView } from './node-view';
+
+function sourceMutationLimited(retry: number): Response {
+  return new Response(JSON.stringify({ ok: false, error: '手动同步请求过于频繁，请稍后重试', retry_after: retry }), {
+    status: 429, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store, private', 'Retry-After': String(retry) },
+  });
+}
 
 function textResponse(ctx: Context, text: string, contentType: string, filename: string) {
   return new Response(text, { headers: { 'Content-Type': contentType + '; charset=utf-8', 'Cache-Control': 'no-store, private',
@@ -118,6 +124,10 @@ const routes: Record<string, Handler> = {
     if (ctx.data.group !== undefined && (typeof ctx.data.group !== 'string' || ctx.data.group.trim().length > 40)) {
       return fail('分组名称需为不超过 40 个字符的文本');
     }
+    if (ctx.data.source_url && ctx.env.CLOUD?.admitSourceMutation) {
+      const retry = ctx.env.CLOUD.admitSourceMutation();
+      if (retry) return sourceMutationLimited(retry);
+    }
     const parsed = await parsedImport(ctx);
     if (parsed.url && parsed.errors.length) {
       throw new PublicError(`订阅内容未能完整解析，已取消导入：${parsed.errors[0]}`);
@@ -194,7 +204,44 @@ const routes: Record<string, Handler> = {
     const ids = new Set(nodes.results.map(n => n.id));
     return ok({ subs: subs.map(s => ({ ...s, node_count: s.node_ids.filter((i: string) => ids.has(i)).length })) });
   },
+  'GET /api/subs/status': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const [rows, settings] = await Promise.all([
+      ctx.env.DB.prepare('SELECT id,last_sync,last_attempt FROM subscriptions ORDER BY id LIMIT 100').all<any>(),
+      getSettings(ctx.env),
+    ]);
+    const sources = rows.results.map(row => {
+      const observation = ctx.env.CLOUD?.sourceSyncStatus?.(str(row.id));
+      const remoteEnabled = ctx.env.REMOTE_HTTP_ENABLED === 'true';
+      const autoEnabled = settings.auto_sync_min > 0;
+      const scheduleReason = !remoteEnabled ? 'remote_disabled' : !autoEnabled ? 'auto_sync_disabled'
+        : observation?.quotaPausedUntil && observation.quotaPausedUntil > Date.now() ? 'quota_paused' : 'scheduled';
+      const interval = Math.max(60, Number(settings.auto_sync_min) || 0) * 60_000;
+      const attempt = Math.max(observation?.scheduledAttemptAt || 0, timestamp(str(row.last_attempt || row.last_sync)) * 1000);
+      const nextMs = scheduleReason === 'scheduled' || scheduleReason === 'quota_paused'
+        ? Math.max(Date.now(), attempt + interval, observation?.quotaPausedUntil || 0) : null;
+      const epoch = (value: number | null | undefined) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8_640_000_000_000_000
+        ? new Date(value).toISOString() : null;
+      const successes = observation?.successes || 0, attempts = observation?.attempts || 0;
+      return {
+        id: str(row.id), lastSyncAt: epoch(observation?.lastSyncAt) || (timestamp(str(row.last_sync)) ? epoch(timestamp(str(row.last_sync)) * 1000) : null),
+        lastContentChangedAt: timestamp(str(row.last_sync)) ? epoch(timestamp(str(row.last_sync)) * 1000) : null,
+        lastAttemptAt: epoch(observation?.lastAttemptAt), lastHashHit: observation?.lastHashHit || 0,
+        lastHashHitAt: epoch(observation?.lastHashHitAt), attempts, successes,
+        hashHitRate: successes ? (observation?.lastHashHit || 0) / successes : null,
+        observedSince: epoch(observation?.observedSince), lastError: observation?.lastError
+          ? { code: observation.lastError.code, at: epoch(observation.lastError.at) } : null,
+        nextSyncAt: nextMs === null ? null : epoch(nextMs), scheduleReason,
+        observationAvailable: observation?.observedSince != null,
+      };
+    });
+    return ok({ sources });
+  },
   'POST /api/subs/sync': async ctx => {
+    if (ctx.env.CLOUD?.admitSourceMutation) {
+      const retry = ctx.env.CLOUD.admitSourceMutation();
+      if (retry) return sourceMutationLimited(retry);
+    }
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first();
     if (!sub) return fail('订阅源不存在', 404);
     if ('value' in ctx.data) {
@@ -212,7 +259,9 @@ const routes: Record<string, Handler> = {
     return ok({ name, url });
   },
   'POST /api/subs/delete': async ctx => {
-    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run(); return ok();
+    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run();
+    ctx.env.CLOUD?.forgetSourceSync?.(str(ctx.data.id));
+    return ok();
   },
   'GET /api/settings': async ctx => {
     const { clash_api_secret, ...settings } = await getSettings(ctx.env);

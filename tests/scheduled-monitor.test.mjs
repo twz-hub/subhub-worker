@@ -36,6 +36,7 @@ function fixture(overrides = {}) {
         runtime: { cloud: { usage: { scope: 'this_application_observed_d1', rows_read: 100, rows_written: 200,
           read_soft_limit: 4000000, write_soft_limit: 45000 } } } },
       '/api/backups': { ok: true, backups: [{ name: privateValue, mtime: new Date().toISOString(), size: 100 }] },
+      '/api/subs/status': { ok: true, sources: [] },
     };
     return Response.json(Object.hasOwn(overrides, path) ? overrides[path] : data[path]);
   };
@@ -64,6 +65,9 @@ test('scheduled monitor reports only counts, measured alive rate, budget and bac
   assert.equal(view.calls[0].options.headers.Cookie, undefined);
   assert.equal(view.calls[1].options.headers.Cookie, privateValue);
   assert.ok(view.calls.every(call => call.options.redirect === 'manual' && call.options.method === 'GET'));
+  assert.equal(view.calls[3].target, url + '/api/subs/status');
+  assert.deepEqual(report.sync, { status: 'ok', sourceCount: 0, staleSources: 0, unknownSources: 0,
+    highHashHitSources: 0, lowHashHitSources: 0, hashHitRate: null });
   assert.doesNotMatch(JSON.stringify(report) + textReport(report), /SENTINEL_PRIVATE|country_stats/);
 });
 
@@ -87,6 +91,47 @@ test('zero tested nodes have an unknown alive rate and quota thresholds trigger 
   assert.equal(report.metrics.nodes.alivePercent, null);
   assert.ok(report.alerts.includes('APPLICATION_BUDGET_ABOVE_80_PERCENT'));
   assert.ok(!report.alerts.includes('NODE_ALIVE_BELOW_50_PERCENT'));
+});
+
+test('sync status alerts only scheduled work stale over 48 hours and leaves unknown observation alone', async () => {
+  const old = new Date(Date.now() - 49 * 3600000).toISOString();
+  const source = (patch = {}) => ({ id: privateValue, lastSyncAt: null, lastContentChangedAt: null,
+    lastAttemptAt: null, lastHashHit: 0, attempts: 0, successes: 0, hashHitRate: null, observedSince: null,
+    lastHashHitAt: null, lastError: null, nextSyncAt: null, scheduleReason: 'scheduled', observationAvailable: true, ...patch });
+  const onlyStatus = sources => ({ '/api/subs/status': { ok: true, sources } });
+  const unknown = await runMonitor({ url, cookie: privateValue, fetch: fixture(onlyStatus([
+    source(), source({ scheduleReason: 'remote_disabled', observedSince: old }),
+    source({ scheduleReason: 'auto_sync_disabled', observedSince: old }),
+  ])).fetch });
+  assert.equal(unknown.sync.unknownSources, 1);
+  assert.ok(!unknown.alerts.includes('SUBSCRIPTION_SYNC_STALE'));
+  const stale = await runMonitor({ url, cookie: privateValue, fetch: fixture(onlyStatus([
+    source({ observedSince: old }), source({ scheduleReason: 'quota_paused', lastSyncAt: old }),
+  ])).fetch });
+  assert.equal(stale.sync.staleSources, 2);
+  assert.ok(stale.alerts.includes('SUBSCRIPTION_SYNC_STALE'));
+  assert.doesNotMatch(JSON.stringify(stale), /SENTINEL_PRIVATE/);
+});
+
+test('sync hash-hit notices require ten successes and never make the monitor unhealthy', async () => {
+  const source = successes => ({ id: privateValue, lastSyncAt: new Date().toISOString(), lastContentChangedAt: null,
+    lastAttemptAt: null, lastHashHit: successes, attempts: successes, successes, hashHitRate: 1,
+    observedSince: new Date().toISOString(), lastHashHitAt: new Date().toISOString(), lastError: null,
+    nextSyncAt: null, scheduleReason: 'scheduled', observationAvailable: true });
+  const report = await runMonitor({ url, cookie: privateValue,
+    fetch: fixture({ '/api/subs/status': { ok: true, sources: [source(9), source(20)] } }).fetch });
+  assert.equal(report.sync.highHashHitSources, 1);
+  assert.ok(report.notices.includes('SUBSCRIPTION_SYNC_HASH_HIT_HIGH'));
+  assert.equal(report.healthy, true);
+});
+
+test('sync status failure is isolated and API error details are redacted', async () => {
+  const view = fixture({ '/api/subs/status': { ok: false, error: privateValue } });
+  const report = await runMonitor({ url, cookie: privateValue, fetch: view.fetch });
+  assert.equal(report.metrics.status, 'ok');
+  assert.equal(report.sync.status, 'unavailable');
+  assert.ok(report.alerts.includes('SYNC_STATUS_UNAVAILABLE'));
+  assert.doesNotMatch(JSON.stringify(report), /SENTINEL_PRIVATE/);
 });
 
 test('metrics response bodies are bounded and failures do not retain backend content', async () => {

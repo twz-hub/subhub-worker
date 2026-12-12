@@ -73,6 +73,56 @@ export function backupTimestamp(value) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 
+function syncTimestamp(value) {
+  if (value === null) return null;
+  if (typeof value !== 'string') throw new Error('API_SHAPE');
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== value) throw new Error('API_SHAPE');
+  return value;
+}
+
+function summarizeSync(sources, now = Date.now()) {
+  if (!Array.isArray(sources) || sources.length > 100) throw new Error('API_SHAPE');
+  let ratedSuccesses = 0, weightedHashRate = 0, ratedSources = 0;
+  let highHashHitSources = 0, lowHashHitSources = 0, staleSources = 0, unknownSources = 0;
+  for (const source of sources) {
+    if (!source || typeof source !== 'object' || Array.isArray(source) ||
+        !Number.isSafeInteger(source.lastHashHit) || source.lastHashHit < 0 ||
+        !Number.isSafeInteger(source.attempts) || source.attempts < 0 ||
+        !Number.isSafeInteger(source.successes) || source.successes < 0 || source.lastHashHit > source.successes ||
+        !['scheduled', 'remote_disabled', 'auto_sync_disabled', 'quota_paused'].includes(source.scheduleReason) ||
+        typeof source.observationAvailable !== 'boolean') throw new Error('API_SHAPE');
+    const lastSuccess = syncTimestamp(source.lastSyncAt);
+    const observedSince = syncTimestamp(source.observedSince);
+    syncTimestamp(source.lastContentChangedAt);
+    syncTimestamp(source.lastAttemptAt);
+    syncTimestamp(source.lastHashHitAt);
+    syncTimestamp(source.nextSyncAt);
+    if (source.lastError !== null) {
+      if (!source.lastError || typeof source.lastError !== 'object' || Array.isArray(source.lastError) ||
+          typeof source.lastError.code !== 'string' || !/^[a-z0-9_]{1,48}$/.test(source.lastError.code)) throw new Error('API_SHAPE');
+      syncTimestamp(source.lastError.at);
+    }
+    const rate = source.hashHitRate;
+    if (rate !== null && (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 1)) throw new Error('API_SHAPE');
+    if (rate !== null && source.successes > 0) {
+      ratedSources++;
+      ratedSuccesses += source.successes;
+      weightedHashRate += rate * source.successes;
+      if (source.successes >= 10 && rate >= 0.95) highHashHitSources++;
+      if (source.successes >= 10 && rate <= 0.05) lowHashHitSources++;
+    }
+    if (['scheduled', 'quota_paused'].includes(source.scheduleReason)) {
+      const observed = lastSuccess || observedSince;
+      if (!observed) unknownSources++;
+      else if (now - Date.parse(observed) > 48 * 3600000) staleSources++;
+    }
+  }
+  return { status: 'ok', sourceCount: sources.length, staleSources, unknownSources,
+    highHashHitSources, lowHashHitSources,
+    hashHitRate: ratedSources && ratedSuccesses ? weightedHashRate / ratedSuccesses : null };
+}
+
 export async function runMonitor(options) {
   const origin = normalizeTarget(options.url), fetcher = options.fetch ?? globalThis.fetch;
   const report = { checkedAt: new Date().toISOString(), origin, healthy: false,
@@ -116,6 +166,16 @@ export async function runMonitor(options) {
       report.metrics = { status: 'unavailable' };
       report.alerts.push('METRICS_UNAVAILABLE');
     }
+    try {
+      const status = await requestJSON(fetcher, `${origin}/api/subs/status`, options.cookie);
+      report.sync = summarizeSync(status.sources);
+      if (report.sync.staleSources > 0) report.alerts.push('SUBSCRIPTION_SYNC_STALE');
+      if (report.sync.highHashHitSources > 0) report.notices = [...(report.notices || []), 'SUBSCRIPTION_SYNC_HASH_HIT_HIGH'];
+      if (report.sync.lowHashHitSources > 0) report.notices = [...(report.notices || []), 'SUBSCRIPTION_SYNC_HASH_HIT_LOW'];
+    } catch {
+      report.sync = { status: 'unavailable' };
+      report.alerts.push('SYNC_STATUS_UNAVAILABLE');
+    }
   }
   report.healthy = report.healthy && report.alerts.length === 0;
   return report;
@@ -127,6 +187,8 @@ export function textReport(report) {
     metrics.status === 'ok' ? `Nodes: ${metrics.nodes.alive}/${metrics.nodes.total} alive; tested alive rate ${metrics.nodes.alivePercent ?? 'unknown'}%` : `Metrics: ${metrics.status}`,
     ...(metrics.status === 'ok' ? [`D1 observed: read ${metrics.usage.readPercent}%, write ${metrics.usage.writePercent}% of application soft budget`,
       `Backup: ${metrics.backups.latestAt ?? 'missing'}; stale=${metrics.backups.stale}`] : []),
+    ...(report.sync?.status === 'ok' ? [`Sync: ${report.sync.sourceCount} sources; stale=${report.sync.staleSources}; unknown=${report.sync.unknownSources}; hash-hit-rate=${report.sync.hashHitRate === null ? 'unknown' : (report.sync.hashHitRate * 100).toFixed(1) + '%'}`] : []),
+    ...(report.notices?.length ? [`Notices: ${report.notices.join(', ')}`] : []),
     `Alerts: ${report.alerts.join(', ') || 'none'}`, `Notification: ${report.notification ?? 'pending'}`].join('\n');
 }
 

@@ -9,6 +9,8 @@ import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQue
   type SchedulerState } from './scheduler';
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
 import { AppSignal, json } from './util';
+import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
+  type SourceSyncOutcome, type SyncObservationsState } from './sync-observations';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
@@ -30,6 +32,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private ready: Promise<void>;
   private tail: Promise<unknown> = Promise.resolve();
   private scheduler!: SchedulerState;
+  private syncObservations!: SyncObservationsState;
   private guard!: D1UsageGuard;
   private application!: Env;
   private cache = new ApplicationCache();
@@ -37,6 +40,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedUsage = '';
   private downloads!: SubscriptionDownloads;
   private savedDownloadBudget = '';
+  private savedSyncObservations = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -44,13 +48,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget>(['usage', 'scheduler', 'download-budget']);
+      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState>(['usage', 'scheduler', 'download-budget', 'sync-observations']);
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined);
+      this.syncObservations = normalizeSyncObservations(stored.get('sync-observations'));
       if (stored.has('scheduler')) this.savedScheduler = JSON.stringify(stored.get('scheduler'));
       if (stored.has('usage')) this.savedUsage = JSON.stringify(stored.get('usage'));
       if (stored.has('download-budget')) this.savedDownloadBudget = JSON.stringify(stored.get('download-budget'));
+      if (stored.has('sync-observations')) this.savedSyncObservations = JSON.stringify(stored.get('sync-observations'));
       // Recover a lost alarm after a restart, but preserve any alarm already
       // persisted by the Durable Object.
       if (stored.has('scheduler')) {
@@ -67,6 +73,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),
+        recordSourceSync: (sourceId: string, outcome: SourceSyncOutcome) => {
+          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome);
+        },
+        forgetSourceSync: (sourceId: string) => {
+          this.syncObservations = forgetSourceSync(this.syncObservations, sourceId);
+        },
+        sourceSyncStatus: (sourceId: string) => ({ ...sourceSyncObservation(this.syncObservations, sourceId),
+          scheduledAttemptAt: Object.hasOwn(this.scheduler.syncAttempts || {}, sourceId)
+            ? this.scheduler.syncAttempts![sourceId] : null,
+          quotaPausedUntil: this.scheduler.quotaPausedUntil }),
+        admitSourceMutation: () => {
+          const result = admitSourceMutation(this.syncObservations);
+          this.syncObservations = result.state;
+          return result.retrySeconds;
+        },
         subscriptionDownload: (id, recordStatistics = true, countGlobal = true) => this.downloads.admit(id, recordStatistics, countGlobal),
         recordSubscriptionDownload: id => this.downloads.recordDownload(id),
         reserveHealthQueue: async count => {
@@ -102,13 +123,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private async saveState() {
     const scheduler = JSON.stringify(this.scheduler), usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
-    const update: Record<string, SchedulerState | Usage | DownloadBudget> = {};
+    const syncObservations = JSON.stringify(this.syncObservations);
+    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState> = {};
     if (scheduler !== this.savedScheduler) update.scheduler = this.scheduler;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
+    if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
     if (Object.keys(update).length) await this.ctx.storage.put(update);
     this.savedScheduler = scheduler; this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
+    this.savedSyncObservations = syncObservations;
   }
 
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {

@@ -1,6 +1,7 @@
 import type { Settings } from './types';
 import { nextUtcDay, utcDay } from './free-policy';
 import { AppSignal } from './util';
+import type { SourceSyncOutcome, SourceSyncObservation } from './sync-observations';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -179,6 +180,10 @@ export interface CloudRuntime {
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;
   invalidate(key?: string): void;
   status(settings: Settings): Record<string, unknown>;
+  recordSourceSync?(id: string, outcome: SourceSyncOutcome): void;
+  forgetSourceSync?(id: string): void;
+  sourceSyncStatus?(id: string): SourceSyncObservation & { scheduledAttemptAt: number | null; quotaPausedUntil: number };
+  admitSourceMutation?(): number | null;
   reserveHealthQueue(count: number): Promise<void>;
   subscriptionDownload?(id: string, recordStatistics?: boolean, countGlobal?: boolean): Promise<Response | null>;
   recordSubscriptionDownload?(id: string): Promise<void>;
