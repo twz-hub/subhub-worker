@@ -72,11 +72,18 @@ test('cursor continues after the selected ID, wraps deterministically and preser
   assert.deepEqual(second.candidates.map(node => node.id), ['c', 'd']);
   assert.equal(second.nextCursorId, 'd');
   assert.equal(second.cursorStatus, 'continued');
+  assert.equal(second.metrics.cursorEligibleAfter, 3);
+  assert.equal(second.metrics.cursorEligibleBefore, 2);
   assert.throws(() => planNodePoolBatch(nodes, 2, '../bad'), /节点池/);
   const wrapped = planNodePoolBatch(nodes, 2, 'd').candidates;
   assert.deepEqual(wrapped.map(node => node.id), ['z-stale', 'a']);
   assert.deepEqual(wrapped.map(node => node.cursorWrapped), [false, true]);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorWrappedSelected, 1);
+  assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorEligibleAfter, 1);
+  assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorEligibleBefore, 4);
+  const initial = planNodePoolBatch(nodes, 2);
+  assert.equal(initial.metrics.cursorEligibleAfter, null);
+  assert.equal(initial.metrics.cursorEligibleBefore, null);
   assert.equal(planNodePoolBatch(nodes, 2, 'removed-node').cursorStatus, 'stale_restart');
 });
 
@@ -87,6 +94,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
   assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3, cursorWrappedSelected: 0,
+    cursorEligibleAfter: null, cursorEligibleBefore: null,
     priorityBuckets: [
       { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1 },
       { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0 },

@@ -15,6 +15,7 @@ export interface NodePoolBatchPlan {
   candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
   nextCursorId: string | null;
   metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number; cursorWrappedSelected: number;
+    cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
     priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
 }
 
@@ -83,6 +84,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const cursor = cursorInput === undefined ? null : candidate(cursorInput);
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  let cursorEligibleAfter = 0, cursorEligibleBefore = 0;
   for (const value of input) {
     const row = candidate(value);
     if (seen.has(row.id)) throw invalid();
@@ -90,6 +92,10 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     if (row.lastCheckAt === null) eligible.never_checked++;
     else if (row.pinned) eligible.pinned++;
     else eligible.oldest_check++;
+    if (cursor !== null) {
+      if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
+      else cursorEligibleBefore++;
+    }
     if (heap.length < limit) heapPush(heap, row, cursor);
     else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
   }
@@ -103,6 +109,8 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit,
       cursorWrappedSelected: candidates.filter(row => row.cursorWrapped).length,
+      cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
+      cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
       priorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const).map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
         selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null })) } };

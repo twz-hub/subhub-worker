@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readVerifiedBackup } from '../src/backups.ts';
+import { parseBackup } from '../src/backup-format.ts';
 import { sha256, textEncoder } from '../src/util.ts';
 import type { Env } from '../src/types.ts';
 
@@ -45,4 +46,11 @@ test('backup integrity validates digest, UTF8 length, contiguous chunks and lega
     reset(); mutate();
     await assert.rejects(readVerifiedBackup(env, name), error => error instanceof Error && error.message === '备份完整性校验失败，请选择其他备份');
   }
+});
+
+test('backup parser rejects valid JSON roots that cannot represent a backup', () => {
+  for (const text of ['null', '[]', '"backup"', '1', '{}', '{"nodes":{}}']) {
+    assert.throws(() => parseBackup(text), /备份格式无效/);
+  }
+  assert.deepEqual(parseBackup('{"version":3,"nodes":[]}'), { version: 3, nodes: [] });
 });

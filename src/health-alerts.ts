@@ -98,7 +98,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
     suppressionRemainingMs: number | null; notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
-    eligiblePercent: number | null; matchedPercent: number | null; complete: boolean }> = [];
+    eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
@@ -106,16 +106,23 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     if (!settings.enabled) continue;
     const nodes = trends.nodes.slice(0, 100);
     let eligibleNodes = 0, matchedNodes = 0;
+    const eligibleEvidenceAges: number[] = [];
     for (const node of nodes) {
       const matched = evaluateNode(rule, node, now);
-      if (matched !== null) eligibleNodes++;
+      if (matched !== null) {
+        eligibleNodes++;
+        const latestAt = Date.parse(node.coverage.lastMeasuredAt as string);
+        eligibleEvidenceAges.push(now - latestAt);
+      }
       if (matched) matchedNodes++;
     }
     const unknownNodes = nodes.length - eligibleNodes;
     const complete = nodes.length > 0 && unknownNodes === 0;
     const eligiblePercent = nodes.length ? Math.round(eligibleNodes * 1000 / nodes.length) / 10 : null;
     const matchedPercent = eligibleNodes ? Math.round(matchedNodes * 1000 / eligibleNodes) / 10 : null;
-    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent, complete });
+    const oldestEligibleEvidenceAgeMs = eligibleEvidenceAges.length ? Math.max(...eligibleEvidenceAges) : null;
+    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent,
+      oldestEligibleEvidenceAgeMs, complete });
     if (matchedNodes) {
       const ongoing = retained?.active === true;
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;

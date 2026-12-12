@@ -12,6 +12,9 @@ export const BACKUP_JSON_LIMITS: JsonLimits = {
 export function parseBackup(text: string): Record<string, any> {
   assertJsonTextLimits(text, BACKUP_JSON_LIMITS);
   const payload = JSON.parse(text);
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Array.isArray(payload.nodes)) {
+    throw new PublicError('备份格式无效');
+  }
   if (Object.hasOwn(payload, 'metadata')) validateMetadataBackup(payload.metadata);
   return payload;
 }

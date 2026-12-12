@@ -16,12 +16,29 @@ test('source SLA keeps insufficient and disabled sources unknown and reports thr
   ], undefined, now);
   assert.equal(result.sources.find(row => row.sourceId === 'few')?.status, 'unknown');
   assert.equal(result.sources.find(row => row.sourceId === 'few')?.attemptsBelowMinimum, 3);
+  assert.equal(result.sources.find(row => row.sourceId === 'few')?.failureRateMarginPercentagePoints, 0);
   assert.equal(result.sources.find(row => row.sourceId === 'disabled')?.status, 'unknown');
   assert.equal(result.sources.find(row => row.sourceId === 'met')?.status, 'within_sla');
   assert.deepEqual(result.sources.find(row => row.sourceId === 'failed')?.findings.map(row => row.code), ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
   assert.deepEqual(result.sources.find(row => row.sourceId === 'stale')?.findings.map(row => row.code), ['SLA_SYNC_SUCCESS_STALE']);
   assert.equal(result.summary.breached, 2);
   assert.equal(result.sources.find(row => row.sourceId === 'met')?.attemptsBelowMinimum, 0);
+  assert.equal(result.sources.find(row => row.sourceId === 'met')?.failureRateMarginPercentagePoints, 30);
+  assert.equal(result.sources.find(row => row.sourceId === 'failed')?.failureRateMarginPercentagePoints, -30);
+});
+
+test('source SLA exposes failure-rate margin as diagnostic headroom only', () => {
+  const result = evaluateSourceSla([
+    { id: 'no-attempts', enabled: true, observation: {} },
+    { id: 'exact-boundary', enabled: true, observation: success(4, 2) },
+    { id: 'over-boundary', enabled: true, observation: success(4, 1) },
+  ], { version: 1, staleAfterMs: 7 * 86_400_000, minimumAttempts: 1, maximumFailureRate: 0.5 }, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('no-attempts')?.failureRateMarginPercentagePoints, null);
+  assert.equal(byId.get('exact-boundary')?.failureRateMarginPercentagePoints, 0);
+  assert.equal(byId.get('exact-boundary')?.status, 'within_sla');
+  assert.equal(byId.get('over-boundary')?.failureRateMarginPercentagePoints, -25);
+  assert.equal(byId.get('over-boundary')?.status, 'breached');
 });
 
 test('source SLA exposes only the minimum-attempt gap without affecting disabled or breach state', () => {

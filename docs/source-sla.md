@@ -17,6 +17,13 @@ Each source also reports `attemptsBelowMinimum`, the non-negative gap between it
 Each source also reports `staleInMs`, the non-negative time remaining before its last successful sync crosses the configured stale threshold. It is `null` when no usable success timestamp exists and zero both at the exact boundary and after it; consumers must use the finding/status to distinguish those cases. The stale breach remains strict (`staleMs > staleAfterMs`), and this countdown does not change evaluation or scheduling.
 
 Each source also reports `lastHashHitAgeMs`, the elapsed age of the latest unchanged-body sync hit. It is `null` when no valid non-future hit timestamp exists. This diagnostic does not alter cumulative attempts, success rate, SLA status, or findings.
+
+Phase 10 adds `failureRateMarginPercentagePoints`: the configured maximum failure
+rate minus the observed cumulative failure rate, expressed in percentage points
+and rounded to one decimal place. A negative value means the observed rate is
+above the policy threshold; exactly zero remains within SLA because the breach
+comparison is strict. It is `null` when there are no attempts. The margin is a
+diagnostic only and does not change the SLA decision.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

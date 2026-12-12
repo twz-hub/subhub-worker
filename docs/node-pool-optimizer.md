@@ -9,3 +9,10 @@ The admin `GET /api/nodes/pool-plan?limit=3&after=<node-id>` endpoint exposes th
 Candidates only accept a safe node ID, nullable nonnegative check timestamp and pinned boolean. The planner rejects duplicates, invalid/out-of-range timestamps and pools over 5,000. The API normalizes future persisted checks to unknown before planning. It makes no D1 writes, network calls, or persistent changes. The API is admin-only, limited to `limit=1..100` (default 3), and classified as a heavy read. It does not claim improved production probe order until the persisted scheduler is changed separately.
 
 `metrics.cursorWrappedSelected` counts selected rows that wrapped before the cursor in base order. It is zero on initial and stale-restart pages and summarizes selected candidates only; it does not imply scheduler work was executed.
+
+Phase 10 adds `metrics.cursorEligibleAfter` and `cursorEligibleBefore` for a
+matched cursor. They count the current inventory rows strictly after the cursor
+and at-or-before it in base priority order, respectively. Both are `null` when
+the request has no cursor or the cursor is stale. Counts describe the current
+bounded planning snapshot, not durable scheduler queue progress; selection and
+probe behavior remain unchanged.

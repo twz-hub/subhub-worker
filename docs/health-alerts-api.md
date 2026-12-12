@@ -2,6 +2,12 @@
 
 每条规则的只读 `evaluations` 提供 `matchedNodes` 与 `matchedPercent`：前者是当前所选页中证据有效且匹配阈值的节点数；后者以该规则的可评估节点数为分母，保留一位小数。没有可评估节点时百分比为 `null`。这两个聚合字段不暴露节点标识，不改变事件恢复、抑制或通知行为。
 
+Phase 10 adds `oldestEligibleEvidenceAgeMs` to each rule evaluation: the age
+at evaluation time of the oldest latest-TCP measurement among eligible nodes.
+It is null when no node has eligible evidence. Eligibility still uses the
+existing 24-hour freshness boundary; this aggregate does not alter rule matches,
+recovery, suppression, or notifications and reveals no node identity.
+
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
 
 管理员设置字段 `health_alert_rules` 默认 `{"enabled":false,"rules":[]}`。规则不开启时不产生异常通知，不改变测活频率或 D1 写入策略。规则基于 `/api/health/trends` 的有界 TCP 保留历史，不代表完整协议连通性或供应商 SLA。
