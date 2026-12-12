@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 export const MAX_BACKUP_BYTES = 32 * 1024 * 1024;
 const MAGIC = Buffer.from('SUBHUB01');
 const HEADER_BYTES = 52;
-const ROOT_KEYS = new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings']);
+const ROOT_KEYS = new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings', 'metadata']);
 const USAGE = 'Usage: node scripts/backup-archive.mjs encrypt|decrypt --input FILE --output NEW_FILE';
 
 function validatePassword(password) {

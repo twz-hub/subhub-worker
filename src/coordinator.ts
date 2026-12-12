@@ -8,6 +8,9 @@ import { evaluateHealthAlerts, normalizeHealthAlertState, type HealthAlertState 
 import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } from './audit-log';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
+import { validateMetadataBackup } from './metadata-backup';
+import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
+import { captureScoreSnapshots, normalizeScoreSnapshots, scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
@@ -24,6 +27,7 @@ const authenticationPaths = new Set([
   '/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/create', '/api/users/password',
 ]);
 const essentialPaths = new Set(['/api/login', '/api/logout', '/api/users/password', '/api/me/password', '/api/me/sessions/revoke-all',
+  '/api/me/sessions', '/api/me/sessions/revoke',
   '/api/setup', '/api/me', '/api/panel/status', '/api/security/summary', '/api/security/revoke-sessions',
   '/api/tokens/delete', '/api/subscription-requests/review']);
 
@@ -56,6 +60,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private regionalState!: RegionalProbesState;
   private savedSourceLabels = '';
   private savedRegionalProbes = '';
+  private scoreSnapshots!: ScoreSnapshotsState;
+  private savedScoreSnapshots = '';
+  private deviceSessionState: DeviceSession[] = [];
+  private savedDeviceSessions = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -63,7 +71,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes']);
+      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState | ScoreSnapshotsState | DeviceSession[]>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions']);
+      this.scoreSnapshots = normalizeScoreSnapshots(stored.get('score-snapshots'));
+      this.deviceSessionState = normalizeDeviceSessions(stored.get('device-sessions'));
+      this.savedDeviceSessions = JSON.stringify(this.deviceSessionState);
       this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
       this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
       this.auditLog = normalizeAuditLog(stored.get('audit-log'));
@@ -88,6 +99,23 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        registerDeviceSession: async entry => registerSession(this.deviceSessionState, entry),
+        checkDeviceSession: async (userId, version, sid) => checkSession(this.deviceSessionState, userId, version, sid),
+        deviceSessions: async (userId, version, sid) => listSessions(this.deviceSessionState, userId, version, sid),
+        revokeDeviceSession: async (userId, version, sid) => revokeSession(this.deviceSessionState, userId, version, sid),
+        exportMetadataBackup: () => validateMetadataBackup({ version: 1, sourceLabels: normalizeSourceLabels(this.sourceLabelState), regionalProbes: normalizeRegionalProbes(this.regionalState) }),
+        restoreMetadataBackup: metadata => {
+          const validated = validateMetadataBackup(metadata);
+          this.sourceLabelState = validated.sourceLabels;
+          this.regionalState = validated.regionalProbes;
+        },
+        scoreSnapshots: ids => scoreSnapshotReport(this.scoreSnapshots, ids),
+        captureScoreSnapshots: trends => {
+          const result = captureScoreSnapshots(this.scoreSnapshots, trends);
+          this.scoreSnapshots = result.state;
+          return { captured: result.captured, skipped: result.skipped };
+        },
+        syncWriteBudget: () => ({ remaining: Math.max(0, WRITE_SOFT_LIMIT - this.guard.view().rows_written), limit: WRITE_SOFT_LIMIT }),
         recordAdminAudit: event => { this.auditLog = appendAuditLog(this.auditLog, event); },
         adminAuditLog: url => auditLogPage(this.auditLog, url),
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
@@ -166,7 +194,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const signedLinks = JSON.stringify(this.signedLinks), healthAlerts = JSON.stringify(this.healthAlerts);
     const auditLog = JSON.stringify(this.auditLog);
     const sourceLabels = JSON.stringify(this.sourceLabelState), regionalProbes = JSON.stringify(this.regionalState);
-    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState> = {};
+    const scoreSnapshots = JSON.stringify(this.scoreSnapshots);
+    const deviceSessions = JSON.stringify(this.deviceSessionState);
+    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState | ScoreSnapshotsState | DeviceSession[]> = {};
+    if (deviceSessions !== this.savedDeviceSessions) update['device-sessions'] = this.deviceSessionState;
+    if (scoreSnapshots !== this.savedScoreSnapshots) update['score-snapshots'] = this.scoreSnapshots;
     if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
     if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
     if (auditLog !== this.savedAuditLog) update['audit-log'] = this.auditLog;
@@ -185,6 +217,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedAuditLog = auditLog;
     this.savedSourceLabels = sourceLabels;
     this.savedRegionalProbes = regionalProbes;
+    this.savedScoreSnapshots = scoreSnapshots;
+    this.savedDeviceSessions = deviceSessions;
   }
 
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {

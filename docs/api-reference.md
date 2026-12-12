@@ -23,6 +23,8 @@
 | POST | /api/logout | session | 注销 |
 | POST | /api/me/password | session | 修改本人密码 |
 | POST | /api/me/sessions/revoke-all | session | 撤销本人会话 |
+| GET | /api/me/sessions | session | 本人有界设备会话列表 |
+| POST | /api/me/sessions/revoke | session | 撤销本人单设备会话 |
 | GET | /api/my/subscription | user | 个人订阅状态 |
 | POST | /api/my/subscription/request | user | 申请个人订阅 |
 | GET | /api/users | admin | 账号列表 |
@@ -55,6 +57,8 @@
 | POST | /api/nodes/pin | admin | 设置置顶 |
 | POST | /api/nodes/toggle-disable | admin | 切换禁用 |
 | GET | /api/health/trends | admin | 有界保留历史评分/趋势 |
+| GET | /api/health/scores | admin | 评分解释与有界历史快照 |
+| POST | /api/health/scores/snapshot | admin | 显式保存 DO 评分快照 |
 | GET | /api/health/alerts | admin | 按需规则评估，可能消费 DO 抑制窗口 |
 | GET | /api/health/regional | admin | 管理员报告的多地区结果聚合 |
 | POST | /api/health/regional | admin | 手动提交结果，不启动探针 |
@@ -97,4 +101,4 @@
 
 ## 专项契约
 
-同步见 `source-sync-api.md`；导出见 `export-compatibility.md`；分发/ETag 见 `subscription-distribution.md`；签名见 `signed-subscriptions.md`；健康趋势/规则见 `health-trends-api.md`、`health-alerts-api.md`；来源预检见 `source-preflight.md`；本轮元数据与审计见 `source-labels-api.md`、`regional-probes-api.md`、`audit-log-api.md`。错误映射见 `api-errors.md`。
+同步见 `source-sync-api.md`、`sync-queue.md`；导出见 `export-compatibility.md`；分发/ETag 见 `subscription-distribution.md`；签名见 `signed-subscriptions.md`；健康趋势/规则/评分解释见 `health-trends-api.md`、`health-alerts-api.md`、`score-explanations-api.md`；来源预检见 `source-preflight.md`；元数据与审计见 `source-labels-api.md`、`regional-probes-api.md`、`audit-log-api.md`；可选备份段见 `metadata-backup.md`；本人设备会话与登录限流审计见 `device-sessions.md`。错误映射见 `api-errors.md`。

@@ -14,7 +14,7 @@ test('API documentation inventories every composed route exactly once with its a
   assert.equal(new Set(keys).size, keys.length);
   assert.deepEqual(keys.sort(), routes.sort());
   const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
-  const sessionPaths = new Set(['/api/logout', '/api/me/password', '/api/me/sessions/revoke-all']);
+  const sessionPaths = new Set(['/api/logout', '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions', '/api/me/sessions/revoke']);
   const userPaths = new Set(['/api/my/subscription', '/api/my/subscription/request']);
   for (const match of documented) {
     const access = publicPaths.has(match[2]) ? 'public' : sessionPaths.has(match[2]) ? 'session' : userPaths.has(match[2]) ? 'user' : 'admin';

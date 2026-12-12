@@ -11,6 +11,8 @@ import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubsc
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
 import { parseRegionalProbeBatch } from './regional-probes';
+import { validateMetadataBackup } from './metadata-backup';
+import { explainHealthScores } from './score-explanations';
 import { clashStatus, syncClash } from './clash';
 import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, textEncoder, timestamp } from './util';
 import { nodeView } from './node-view';
@@ -90,6 +92,16 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/health/scores': async ctx => {
+    const trends = await healthTrends(ctx.env, ctx.url);
+    return ok({ ...explainHealthScores(trends), history: ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null });
+  },
+  'POST /api/health/scores/snapshot': async ctx => {
+    if (!ctx.env.CLOUD?.captureScoreSnapshots) return fail('评分快照需要云端协调器', 503);
+    if (Object.keys(ctx.data).length) throw new PublicError('快照正文需为空对象');
+    const trends = await healthTrends(ctx.env, ctx.url);
+    return ok(ctx.env.CLOUD.captureScoreSnapshots(trends));
+  },
   'GET /api/subs/labels': async ctx => {
     if (!ctx.env.CLOUD?.sourceLabels) return fail('来源标签需要云端协调器', 503);
     if (ctx.url.search) throw new PublicError('来源标签查询参数无效');
@@ -404,8 +416,35 @@ const routes: Record<string, Handler> = {
   'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash'),
   'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox'),
   'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links'),
-  'GET /api/backup': async ctx => textResponse(ctx, serializeBackup(await backupPayload(ctx.env)), 'application/json', 'subhub-backup-' + now().slice(0, 10) + '.json'),
-  'POST /api/restore': async ctx => ok(await restoreBackup(ctx.env, ctx.data)),
+  'GET /api/backup': async ctx => {
+    const payload = await backupPayload(ctx.env);
+    if (ctx.url.searchParams.has('metadata')) {
+      if (ctx.url.searchParams.getAll('metadata').length !== 1 || ctx.url.searchParams.get('metadata') !== '1') throw new PublicError('元数据备份选项无效');
+      if (!ctx.env.CLOUD?.exportMetadataBackup) return fail('元数据备份需要云端协调器', 503);
+      return textResponse(ctx, serializeBackup({ ...payload, metadata: ctx.env.CLOUD.exportMetadataBackup() }), 'application/json', 'subhub-backup-' + now().slice(0, 10) + '.json');
+    }
+    return textResponse(ctx, serializeBackup(payload), 'application/json', 'subhub-backup-' + now().slice(0, 10) + '.json');
+  },
+  'POST /api/restore': async ctx => {
+    const applyMetadata = ctx.url.searchParams.has('metadata');
+    if (applyMetadata && (ctx.url.searchParams.getAll('metadata').length !== 1 || ctx.url.searchParams.get('metadata') !== '1')) throw new PublicError('元数据恢复选项无效');
+    const metadata = ctx.data.metadata === undefined ? undefined : validateMetadataBackup(ctx.data.metadata);
+    if (applyMetadata && (!metadata || !ctx.env.CLOUD?.restoreMetadataBackup)) return fail('元数据恢复需要有效备份段与云端协调器', 400);
+    const result = await restoreBackup(ctx.env, ctx.data);
+    if (applyMetadata) {
+      try {
+        const sources = new Set((await ctx.env.DB.prepare('SELECT id FROM subscriptions').all<{ id: string }>()).results.map(row => row.id));
+        const nodes = new Set((await ctx.env.DB.prepare('SELECT id FROM nodes').all<{ id: string }>()).results.map(row => row.id));
+        const filtered = validateMetadataBackup({ ...metadata!, sourceLabels: { version: 1,
+          entries: Object.fromEntries(Object.entries(metadata!.sourceLabels.entries).filter(([id]) => sources.has(id))) },
+          regionalProbes: { version: 1, observations: metadata!.regionalProbes.observations.filter(row => nodes.has(row.nodeId)) } });
+        ctx.env.CLOUD!.restoreMetadataBackup!(filtered);
+      } catch {
+        return fail('业务数据已恢复，但元数据未应用；请检查状态后重试', 503, { businessRestored: true, metadataApplied: false });
+      }
+    }
+    return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
+  },
   'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
   'GET /api/backups/download': async ctx => {
     const name = ctx.url.searchParams.get('name') || '';
@@ -499,6 +538,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>

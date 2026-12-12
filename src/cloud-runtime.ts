@@ -7,6 +7,9 @@ import type { evaluateHealthAlerts } from './health-alerts';
 import type { buildHealthTrends } from './health-trends';
 import type { RegionalProbe, regionalProbeReport } from './regional-probes';
 import type { sourceLabelsView } from './source-labels';
+import type { MetadataBackup } from './metadata-backup';
+import type { captureScoreSnapshots, scoreSnapshotReport } from './score-explanations';
+import type { DeviceSession, DeviceSessionView } from './device-sessions';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -188,6 +191,15 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  exportMetadataBackup?(): MetadataBackup;
+  registerDeviceSession?(entry: DeviceSession): Promise<boolean>;
+  checkDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
+  deviceSessions?(userId: string, version: string, currentSid?: string): Promise<DeviceSessionView[]>;
+  revokeDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
+  restoreMetadataBackup?(metadata: MetadataBackup): void;
+  scoreSnapshots?(ids: string[]): ReturnType<typeof scoreSnapshotReport>;
+  captureScoreSnapshots?(trends: ReturnType<typeof buildHealthTrends>): Pick<ReturnType<typeof captureScoreSnapshots>, 'captured' | 'skipped'>;
+  syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
   adminAuditLog?(url: URL): Record<string, unknown>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;

@@ -13,6 +13,7 @@ const actions = new Set([
   'POST /api/subscription-requests/review', 'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke',
   'POST /api/me/password', 'POST /api/me/sessions/revoke-all', 'GET /api/backup', 'GET /api/backups/download',
   'POST /api/subs/labels', 'POST /api/health/regional',
+  'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
 ]);
 
 export interface AdminAuditEvent { action: string; status: number }

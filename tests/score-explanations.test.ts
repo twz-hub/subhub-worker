@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildHealthTrends } from '../src/health-trends.ts';
+import { captureScoreSnapshots, explainHealthScores, normalizeScoreSnapshots, scoreSnapshotReport, SCORE_SNAPSHOT_LIMITS } from '../src/score-explanations.ts';
+
+const now = Date.parse('2026-12-12T12:00:00Z');
+const report = (at = now) => buildHealthTrends([
+  { id: 'measured', history: [1, 0, 1].map(ok => ({ t: new Date(at - 1000).toISOString(), ok, ms: 10 })) },
+  { id: 'skipped', history: [{ t: new Date(at - 1000).toISOString(), ok: 1, reason: 'udp_unsupported' }] },
+], 7, at);
+
+test('explanations exactly describe current score evidence without treating latency or regional data as score inputs', () => {
+  const trends = report();
+  const output = explainHealthScores(trends);
+  assert.equal(output.nodes[0].score, 67);
+  assert.equal(output.nodes[0].evidence.successes, 2);
+  assert.equal(output.nodes[0].explanation, 'RETAINED_TCP_SUCCESS_PERCENTAGE');
+  assert.equal(output.nodes[1].score, null);
+  assert.equal(output.nodes[1].explanation, 'INSUFFICIENT_MEASURED_SAMPLES');
+  assert.equal(output.nodes[0].trend.explanation, 'INSUFFICIENT_TREND_SAMPLES');
+  assert.equal(output.method.regionalObservationsAffectScore, false);
+  assert.equal(output.method.latencyAffectsScore, false);
+  assert.doesNotMatch(JSON.stringify(output), /password|server|endpoint/);
+});
+
+test('explicit snapshots persist across JSON restart and enforce hourly capture without read mutation', () => {
+  const first = captureScoreSnapshots(undefined, report(), now);
+  assert.equal(first.captured, 2);
+  const state = JSON.parse(JSON.stringify(first.state));
+  const original = JSON.stringify(state);
+  const read = scoreSnapshotReport(state, ['measured'], now);
+  assert.equal(read.nodes[0].snapshots[0].score, 67);
+  assert.equal(JSON.stringify(state), original);
+  assert.equal(captureScoreSnapshots(state, report(now + 1000), now + 1000).captured, 0);
+  const later = now + SCORE_SNAPSHOT_LIMITS.minimumIntervalMs;
+  const next = captureScoreSnapshots(state, report(later), later);
+  assert.equal(next.captured, 2);
+  assert.equal(scoreSnapshotReport(next.state, ['measured'], later).nodes[0].snapshots.length, 2);
+  assert.throws(() => captureScoreSnapshots(state, report(now - 300001), now), /最新/);
+  assert.throws(() => captureScoreSnapshots(state, report(now + 1), now), /最新/);
+});
+
+test('normalization bounds retention, nodes, samples, versions and per-node history while stripping unknown fields', () => {
+  const value = captureScoreSnapshots(undefined, report(), now).state.snapshots[0];
+  const entries = Array.from({ length: 11 }, (_, index) => ({ ...value, at: now - index * 3600000,
+    observedThrough: now - index * 3600000, password: 'PRIVATE' }));
+  const normalized = normalizeScoreSnapshots({ version: 1, snapshots: entries }, now);
+  assert.equal(normalized.snapshots.length, 10);
+  assert.doesNotMatch(JSON.stringify(normalized), /PRIVATE|password/);
+  assert.equal(normalizeScoreSnapshots({ version: 2, snapshots: entries }, now).snapshots.length, 0);
+  assert.equal(normalizeScoreSnapshots({ version: 1, snapshots: Array(501).fill(value) }, now).snapshots.length, 0);
+  assert.equal(normalizeScoreSnapshots({ version: 1, snapshots: [{ ...value, score: 101 }, { ...value, at: now + 1 }] }, now).snapshots.length, 0);
+  const nodes = Array.from({ length: 101 }, (_, index) => ({ ...value, nodeId: 'node-' + index }));
+  assert.equal(normalizeScoreSnapshots({ version: 1, snapshots: nodes }, now).snapshots.length, 100);
+  assert.equal(normalizeScoreSnapshots({ version: 1, snapshots: [value] }, now + SCORE_SNAPSHOT_LIMITS.retentionMs).snapshots.length, 0);
+  assert.throws(() => scoreSnapshotReport(normalized, ['measured', 'measured'], now), /节点选择/);
+});

@@ -1,6 +1,8 @@
 import type { Env, Settings } from './types';
 import { str, timestamp } from './util';
 import { remoteHttpEnabled } from './outbound-policy';
+import { selectSyncSource } from './sync-queue';
+import { parseJSON } from './util';
 import {
   FREE_AUTO_SYNC_MINUTES, FREE_CLASH_SYNC_MINUTES, FREE_HEALTH_DAILY_WRITES,
   HEALTH_BATCH_OVERHEAD_WRITES, HEALTH_BATCH_WRITES_PER_NODE,
@@ -92,10 +94,12 @@ const productionDependencies: SchedulerDependencies = {
       const attemptedAt = Object.hasOwn(attempts, str(sub.id)) ? attempts[str(sub.id)] : 0;
       return Math.max(timestamp(str(sub.last_attempt || sub.last_sync)) * 1000 || 0, Number.isSafeInteger(attemptedAt) ? attemptedAt : 0);
     };
-    const due = subscriptions.sort((first, second) => lastAttempt(first) - lastAttempt(second))[0];
-    if (!due) return { nextAt: nowMs + IDLE_INTERVAL, changed: false };
-    const nextAt = lastAttempt(due) + intervalMin * MINUTE;
-    if (nextAt > nowMs) return { nextAt, changed: false };
+    const queued = selectSyncSource(subscriptions.map(sub => {
+      const nodeIds = parseJSON<unknown>(sub.node_ids, null);
+      return { id: str(sub.id), lastAttemptAt: lastAttempt(sub), nodeCount: Array.isArray(nodeIds) ? nodeIds.length : 5000 };
+    }), intervalMin, nowMs, env.CLOUD?.syncWriteBudget?.());
+    const due = subscriptions.find(sub => str(sub.id) === queued.sourceId);
+    if (!due) return { nextAt: queued.nextAt, changed: false };
     const { withDataLock } = await import('./api');
     const { syncSubscription } = await import('./store');
     Object.defineProperty(attempts, str(due.id), { value: nowMs, enumerable: true, writable: true, configurable: true });
@@ -175,7 +179,7 @@ export function normalizeSchedulerState(input: unknown, nowMs = Date.now()): Sch
     ? Number(raw.cursor) : 0;
   const failures: SchedulerState['failures'] = {};
   const syncAttempts: Record<string, number> = {};
-  if (isRecord(raw.syncAttempts)) for (const [subId, attemptedAt] of Object.entries(raw.syncAttempts).slice(0, 100)) {
+  if (isRecord(raw.syncAttempts)) for (const [subId, attemptedAt] of Object.entries(raw.syncAttempts)) {
     if (/^[\w-]{1,128}$/.test(subId) && isSchedulerTimestamp(attemptedAt)) {
       Object.defineProperty(syncAttempts, subId, { value: attemptedAt, enumerable: true, writable: true, configurable: true });
     }

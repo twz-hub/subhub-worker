@@ -329,7 +329,9 @@ npx wrangler secret delete SETUP_TOKEN
 
 可选 [签名订阅包装](docs/signed-subscriptions.md) 支持限定格式、到期与 DO nonce 撤销；不替代底层 bearer 密钥撤销。[健康规则引擎](docs/health-alerts-api.md) 与 [来源骤减预检](docs/source-preflight.md) 默认关闭，前者按需评估并抑制重复通知，后者可保留上次有效节点；均不打开出站抓取。解析模块职责拆分的行为回归与行数量化见 [代码质量说明](docs/code-quality-refactor.md)。
 
-管理员可读取 [有界操作审计](docs/audit-log-api.md)、管理 [来源分组标签](docs/source-labels-api.md)，并手动提交 [多地区观测结果](docs/regional-probes-api.md)。这些元数据仅保存在 DO，不增加日常 D1 写入，也不进入业务 JSON 备份。地区数据标注为管理员上报且未经验证，不运行远程探针、不影响现有 TCP 评分。完整路由权限与错误处理见 [API 清单](docs/api-reference.md) 和 [错误契约](docs/api-errors.md)。
+管理员可读取 [有界操作审计](docs/audit-log-api.md)、管理 [来源分组标签](docs/source-labels-api.md)，并手动提交 [多地区观测结果](docs/regional-probes-api.md)。这些元数据仅保存在 DO，不增加日常 D1 写入；来源标签和地区观测可显式纳入 [版本化元数据备份](docs/metadata-backup.md)，默认备份仍仅含业务数据，审计与安全状态不导出。地区数据标注为管理员上报且未经验证，不运行远程探针、不影响现有 TCP 评分。完整路由权限与错误处理见 [API 清单](docs/api-reference.md) 和 [错误契约](docs/api-errors.md)。
+
+[评分解释与历史快照](docs/score-explanations-api.md) 提供有界脱敏管理员 API，快照需显式提交并限制每节点每小时一条。[设备会话](docs/device-sessions.md) 支持本人设备列表与单设备撤销，兼容旧 Cookie 的全会话撤销。[预算感知同步队列](docs/sync-queue.md) 按来源轮转并跳过暂时超预算来源，保留延后任务优先级；单来源正文仍完整校验并原子更新，不跨闹钟分批提交。
 
 来源同步保留完整连接指纹作为去重身份，名称冲突可配置为保留已有名称或限制共享节点改名；不会因同端点而合并凭证或 TLS 不同的节点，详见 [节点合并策略](docs/node-merge-policy.md)。导入错误页与编码/畸形边界见 [解析鲁棒性](docs/import-robustness.md)，闹钟修复和公平性见 [调度可靠性](docs/scheduler-reliability.md)。
 

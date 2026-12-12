@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import { FINGERPRINT_VERSION } from '../src/parser.ts';
+import type { Env } from '../src/types.ts';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') return {
+      url: 'data:text/javascript,export class DurableObject{constructor(ctx,env){this.ctx=ctx;this.env=env}}', shortCircuit: true
+    };
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { SubHubCoordinator } = await import('../src/coordinator.ts');
+
+class MemoryD1 {
+  readonly sqlite = new DatabaseSync(':memory:');
+  readonly queries: string[] = [];
+  constructor() {
+    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity']) {
+      this.sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
+    }
+  }
+  prepare(sql: string) {
+    const database = this;
+    const statement = { sql, values: [] as any[],
+      bind(...values: any[]) { statement.values = values; return statement; },
+      async all() { return database.execute(statement); },
+      async run() { return database.execute(statement); },
+      async first() { return database.execute(statement).results[0] ?? null; },
+    };
+    return statement;
+  }
+  execute(statement: { sql: string; values: any[] }) {
+    this.queries.push(statement.sql);
+    const before = Number(this.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+    const results = this.sqlite.prepare(statement.sql).all(...statement.values);
+    const changes = Number(this.sqlite.prepare('SELECT total_changes() AS n').get()!.n) - before;
+    return { results, success: true, meta: { changes, rows_read: results.length, rows_written: changes } };
+  }
+  async batch(statements: Array<{ sql: string; values: any[] }>) {
+    this.sqlite.exec('BEGIN');
+    try { const results = statements.map(statement => this.execute(statement)); this.sqlite.exec('COMMIT'); return results; }
+    catch (error) { this.sqlite.exec('ROLLBACK'); throw error; }
+  }
+}
+
+function fixture(context: TestContext) {
+  const db = new MemoryD1();
+  context.after(() => db.sqlite.close());
+  const secret = 'synthetic-metadata-backup-secret-at-least-32-characters';
+  db.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)')
+    .run('admin', 'admin', 'unused', 'admin', '2026-12-12', 'v1');
+  db.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', String(FINGERPRINT_VERSION));
+  db.sqlite.prepare('INSERT INTO subscriptions(id,name,url,created) VALUES(?,?,?,?)')
+    .run('source-a', 'Source', 'https://provider.example.invalid/sub', '2026-12-12');
+  db.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,created) VALUES(?,?,?,?,?,?,?,?)')
+    .run('node-a', 'Node', JSON.stringify({ type: 'trojan', server: 'node.example.invalid', port: 443, password: 'synthetic-password' }),
+      'trojan', 'node.example.invalid', 443, 'synthetic-fingerprint', '2026-12-12');
+  const timestamp = Date.now() - 1000;
+  const labels = { version: 1, entries: { 'source-a': { group: 'Original', tags: ['backup'], updatedAt: timestamp } } };
+  const regional = { version: 1, observations: [{ nodeId: 'node-a', region: 'ap-east', observedAt: timestamp, status: 'alive', latencyMs: 42 }] };
+  const stored = new Map<string, unknown>([['source-labels', labels], ['regional-probes', regional],
+    ['signed-links', { version: 1, active: { ['ab'.repeat(16)]: Date.now() + 60_000 } }],
+    ['private-operational-state', { session: 'DO_PRIVATE_SENTINEL', nonce: 'DO_PRIVATE_SENTINEL' }]]);
+  let alarm: number | null = null;
+  const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
+    get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
+    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
+  } } as unknown as DurableObjectState;
+  const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
+  const payload = Buffer.from(JSON.stringify({ id: 'admin', version: 'v1', exp: Date.now() + 600_000 })).toString('base64url');
+  const cookie = '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex');
+  let coordinator = new SubHubCoordinator(state, env);
+  return { db, stored, labels, regional,
+    restart() { coordinator = new SubHubCoordinator(state, env); },
+    async call(path: string, body?: unknown) {
+      return coordinator.fetch(new Request('https://panel.example.invalid' + path, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { Cookie: cookie, ...(body === undefined ? {} : { 'Content-Type': 'application/json', Origin: 'https://panel.example.invalid' }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }));
+    },
+  };
+}
+
+test('real coordinator backups require opt-in and export only whitelisted DO metadata', async context => {
+  const view = fixture(context);
+  const legacy = await view.call('/api/backup');
+  assert.equal(legacy.status, 200);
+  assert.equal(Object.hasOwn(await legacy.json() as object, 'metadata'), false);
+  const response = await view.call('/api/backup?metadata=1');
+  assert.equal(response.status, 200);
+  const backup = await response.json() as any;
+  assert.deepEqual(backup.metadata, { version: 1, sourceLabels: view.labels, regionalProbes: view.regional });
+  assert.deepEqual(Object.keys(backup.metadata), ['version', 'sourceLabels', 'regionalProbes']);
+  assert.doesNotMatch(JSON.stringify(backup.metadata), /DO_PRIVATE_SENTINEL|password|session|nonce|audit|scheduler|usage|budget/);
+  assert.equal(JSON.stringify(backup).includes('ab'.repeat(16)), false);
+  assert.ok(Object.keys((view.stored.get('signed-links') as { active: object }).active).length);
+  assert.ok(view.stored.has('audit-log'));
+  assert.equal(view.stored.has('private-operational-state'), true);
+});
+
+test('restore without opt-in validates but ignores metadata and legacy backup preserves DO state', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.metadata.sourceLabels.entries['source-a'].group = 'Ignored';
+  assert.equal((await view.call('/api/restore', backup)).status, 200);
+  view.restart();
+  let exported = await (await view.call('/api/backup?metadata=1')).json() as any;
+  assert.equal(exported.metadata.sourceLabels.entries['source-a'].group, 'Original');
+  delete backup.metadata;
+  assert.equal((await view.call('/api/restore', backup)).status, 200);
+  view.restart();
+  exported = await (await view.call('/api/backup?metadata=1')).json() as any;
+  assert.equal(exported.metadata.sourceLabels.entries['source-a'].group, 'Original');
+  assert.equal((await view.call('/api/restore?metadata=1', backup)).status, 400);
+});
+
+test('opt-in restore persists DO metadata across restart and filters non-restored business IDs', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.metadata.sourceLabels.entries['source-a'].group = 'Restored';
+  backup.metadata.sourceLabels.entries.missing = { ...backup.metadata.sourceLabels.entries['source-a'] };
+  backup.metadata.regionalProbes.observations.push({ ...backup.metadata.regionalProbes.observations[0], nodeId: 'missing' });
+  const response = await view.call('/api/restore?metadata=1', backup);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json() as any).metadataApplied, true);
+  view.restart();
+  const exported = await (await view.call('/api/backup?metadata=1')).json() as any;
+  assert.deepEqual(Object.keys(exported.metadata.sourceLabels.entries), ['source-a']);
+  assert.equal(exported.metadata.sourceLabels.entries['source-a'].group, 'Restored');
+  assert.deepEqual(exported.metadata.regionalProbes.observations.map((row: any) => row.nodeId), ['node-a']);
+});
+
+test('unknown metadata versions and invalid opt-in parameters fail before business D1 mutations', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.metadata.version = 999;
+  for (const path of ['/api/restore', '/api/restore?metadata=1', '/api/restore?metadata=0', '/api/restore?metadata=1&metadata=1']) {
+    view.db.queries.length = 0;
+    assert.equal((await view.call(path, backup)).status, 400);
+    assert.equal(view.db.queries.some(sql => /^(DELETE FROM (nodes|tokens|subscriptions|settings)|INSERT INTO (nodes|tokens|subscriptions|settings)|UPDATE health_jobs)/i.test(sql)), false);
+  }
+  assert.deepEqual(view.stored.get('source-labels'), view.labels);
+  assert.equal(view.db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 1);
+});
