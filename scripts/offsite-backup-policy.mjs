@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const OFFSITE_BACKUP_LIMITS = Object.freeze({ targets: 20, archives: 2000, inputBytes: 1024 * 1024, idLength: 64, labelLength: 64 });
+const ARCHIVE_FRESHNESS_WARNING_DAYS = 30;
 const targetKinds = new Set(['local', 'removable', 'offline', 'remote']);
 const integer = value => Number.isSafeInteger(value) && value >= 1;
 const id = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
@@ -100,8 +101,9 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
   const targetCoverage = policy.targets.map(target => {
     const newest = archives.filter(item => item.targetId === target.id).reduce((current, item) =>
       !current || item.created > current.created ? item : current, null);
+    const ageDays = newest ? Math.floor((nowMs - newest.created) / 86_400_000) : null;
     return { targetId: target.id, status: newest ? 'present' : 'missing', latestArchiveAt: newest?.createdAt ?? null,
-      ageDays: newest ? Math.floor((nowMs - newest.created) / 86_400_000) : null };
+      ageDays, freshness: !newest ? 'unknown' : ageDays > ARCHIVE_FRESHNESS_WARNING_DAYS ? 'stale' : 'current' };
   });
   const domains = new Set(latestReplicas.map(item => targets.get(item.targetId).failureDomain));
   const missingDomains = policy.enabled ? Math.max(0, policy.minimumFailureDomains - domains.size) : 0;
@@ -111,7 +113,9 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
   return { version: 1, enabled: policy.enabled, scope: 'local_offsite_backup_retention_advisory', generatedAt: new Date(nowMs).toISOString(),
     status: !policy.enabled ? 'disabled' : !latest ? 'missing_inventory' : missingDomains ? 'degraded' : 'ready',
     requirements: { minimumFailureDomains: policy.minimumFailureDomains, configuredTargets: policy.targets.length,
-      latestSnapshotId: latest?.snapshotId ?? null, observedFailureDomains: domains.size, missingDomains, missingTargetIds, targetCoverage },
+      latestSnapshotId: latest?.snapshotId ?? null, observedFailureDomains: domains.size, missingDomains, missingTargetIds,
+      freshnessPolicy: { maxAgeDays: ARCHIVE_FRESHNESS_WARNING_DAYS, scope: 'per_target_latest_archive' },
+      staleTargetIds: targetCoverage.filter(target => target.freshness === 'stale').map(target => target.targetId), targetCoverage },
     retention: { ...retention, retainedArchiveIds, reviewCandidates, neverDeleteAutomatically: true },
     limitations: { archiveIntegrityMustBeVerifiedBeforeInventoryEntry: true, encryptedCopiesOnly: true,
       uploadsPerformed: false, networkAccess: false, targetCredentialsIncluded: false } };

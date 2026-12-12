@@ -35,6 +35,22 @@ test('pool plan gives fixed bounded reasons without exposing candidate input fie
   assert.doesNotMatch(JSON.stringify(plan), /private\.invalid|PRIVATE_PASSWORD|PRIVATE_DETAIL|server|password|detail/);
 });
 
+test('pool plan reports selected and deferred priority coverage without changing ranking', () => {
+  const plan = planNodePoolBatch([
+    { id: 'never-a', lastCheckAt: null, pinned: false },
+    { id: 'never-b', lastCheckAt: null, pinned: true },
+    { id: 'pin', lastCheckAt: 20, pinned: true },
+    { id: 'old-a', lastCheckAt: 10, pinned: false },
+    { id: 'old-b', lastCheckAt: 11, pinned: false },
+  ], 3);
+  assert.deepEqual(plan.candidates.map(row => row.id), ['never-b', 'never-a', 'pin']);
+  assert.deepEqual(plan.metrics.priorityBuckets, [
+    { reason: 'never_checked', eligible: 2, selected: 2, deferred: 0 },
+    { reason: 'pinned', eligible: 1, selected: 1, deferred: 0 },
+    { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2 },
+  ]);
+});
+
 test('cursor continues after the selected ID, wraps deterministically and preserves base order', () => {
   const nodes = ['a', 'b', 'c', 'd'].map(id => ({ id, lastCheckAt: 100, pinned: false }))
     .concat([{ id: 'z-stale', lastCheckAt: 100, pinned: false }]);
@@ -53,7 +69,12 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
   const expected = [...nodes].sort(compare).slice(0, 3).map(node => node.id);
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
-  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3 });
+  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3,
+    priorityBuckets: [
+      { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292 },
+      { reason: 'pinned', eligible: 128, selected: 0, deferred: 128 },
+      { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577 },
+    ] });
 });
 
 test('input and batch limits reject invalid, duplicate, future and oversized candidates', () => {

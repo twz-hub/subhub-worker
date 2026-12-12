@@ -23,6 +23,7 @@ const CODES: Record<HealthAlertMetric, string> = {
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const timestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
+const ALERT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60_000;
 
 export function normalizeHealthAlertRules(value: unknown = { enabled: false, rules: [] }): HealthAlertRules {
   const invalid = () => new PublicError('health_alert_rules 配置无效');
@@ -76,8 +77,8 @@ function recoveryCode(metric: HealthAlertMetric): string {
   return metric === 'latency-above' ? 'HEALTH_LATENCY_RECOVERED' : 'HEALTH_SUCCESS_RATE_RECOVERED';
 }
 
-function matches(rule: HealthAlertRule, node: TrendReport['nodes'][number]): boolean {
-  if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) return false;
+function matches(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number): boolean {
+  if (!hasEvidence(rule, node, nowMs)) return false;
   if (rule.metric === 'success-rate-below') return typeof node.successRatePercent === 'number' &&
     Number.isFinite(node.successRatePercent) && node.successRatePercent < rule.threshold;
   if (rule.metric === 'latency-above') return node.successes >= rule.minSamples && typeof node.medianLatencyMs === 'number' &&
@@ -86,8 +87,10 @@ function matches(rule: HealthAlertRule, node: TrendReport['nodes'][number]): boo
     node.trend.deltaPercentagePoints <= -rule.threshold;
 }
 
-function hasEvidence(rule: HealthAlertRule, node: TrendReport['nodes'][number]): boolean {
+function hasEvidence(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number): boolean {
   if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) return false;
+  const latestAt = typeof node.coverage.lastMeasuredAt === 'string' ? Date.parse(node.coverage.lastMeasuredAt) : NaN;
+  if (!Number.isFinite(latestAt) || latestAt > nowMs || nowMs - latestAt > ALERT_EVIDENCE_MAX_AGE_MS) return false;
   if (rule.metric === 'success-rate-below') return typeof node.successRatePercent === 'number' && Number.isFinite(node.successRatePercent);
   if (rule.metric === 'latency-above') return node.successes >= rule.minSamples &&
     typeof node.medianLatencyMs === 'number' && Number.isFinite(node.medianLatencyMs);
@@ -107,11 +110,11 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const retained = previous.rules.find(entry => entry.id === rule.id && entry.signature === policySignature);
     if (!settings.enabled) continue;
     const nodes = trends.nodes.slice(0, 100);
-    const eligibleNodes = nodes.filter(node => hasEvidence(rule, node)).length;
+    const eligibleNodes = nodes.filter(node => hasEvidence(rule, node, now)).length;
     const unknownNodes = nodes.length - eligibleNodes;
     const complete = nodes.length > 0 && unknownNodes === 0;
     evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, complete });
-    const matchedNodes = nodes.filter(node => matches(rule, node)).length;
+    const matchedNodes = nodes.filter(node => matches(rule, node, now)).length;
     if (matchedNodes) {
       const ongoing = retained?.active === true;
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;

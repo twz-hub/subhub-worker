@@ -8,6 +8,8 @@ The inventory accepts only successful metadata for encrypted, already verified a
 
 Retention is advisory: for each target it retains the newest archive in each selected UTC day, ISO week and calendar month bucket, then returns the union of archive IDs to retain and review candidates. If timestamps tie, the lexicographically smaller archive ID wins, so inventory ordering cannot change the report. It never deletes anything. When enabled, it checks that replicas of the newest snapshot occupy the configured minimum distinct failure domains and reports missing target IDs; snapshots tied at the newest timestamp use the same stable archive-ID tie break. Labels and domain names remain configuration input and are not returned in the report.
 
+Target coverage also reports archive freshness using a fixed advisory window of 30 days: `current` is at most 30 whole days old, `stale` is older, and `unknown` means no archive is present. `staleTargetIds` contains only configured target IDs. This warning does not change readiness, retention, or deletion decisions and is not a durability guarantee.
+
 This local planner does not provide remote storage credentials, transport, scheduling, durability evidence, or actual failure-domain verification. A distinct label is only an operator assertion; separate directories or drives do not by themselves prove geographic/provider independence. Keep encrypted copies and credentials independently protected, and perform restore drills separately. It does not change Worker behavior, D1, Cloudflare configuration, or automatic backup schedules.
 
 ## Example policy

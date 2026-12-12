@@ -80,6 +80,25 @@ test('recovery requires sufficient evidence for every node in the selected page'
   assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 1, complete: false }]);
 });
 
+test('stale or future measurements neither trigger nor falsely recover an alert', () => {
+  const opened = evaluateHealthAlerts(config, report(), undefined, now);
+  const stale = buildHealthTrends([{ id: 'stale', history: [0, 0, 0, 0, 0, 0].map((ok, index) => ({
+    t: new Date(now - 25 * 60 * 60_000 + index * 60_000).toISOString(), ok, ms: 200,
+  })) }], 7, now + 25 * 60 * 60_000);
+  const staleResult = evaluateHealthAlerts(config, stale, opened.state, now + 25 * 60 * 60_000);
+  assert.deepEqual(staleResult.report.notifications, []);
+  assert.equal(staleResult.report.active.length, 0);
+  assert.equal(staleResult.state.rules[0].active, true);
+  assert.deepEqual(staleResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, complete: false }]);
+
+  const future = buildHealthTrends([{ id: 'future', history: Array.from({ length: 6 }, (_, index) => ({
+    t: new Date(now + 20 * 60_000 + index * 60_000).toISOString(), ok: 0, ms: 200,
+  })) }], 7, now + 10 * 60_000);
+  const futureResult = evaluateHealthAlerts(config, future, undefined, now + 10 * 60_000);
+  assert.deepEqual(futureResult.report.notifications, []);
+  assert.deepEqual(futureResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, complete: false }]);
+});
+
 test('engine requires measured sample coverage and successful latency observations', () => {
   const latency = { ...rule, id: 'latency', metric: 'latency-above', threshold: 150 };
   const declining = { ...rule, id: 'decline', metric: 'decline-at-least', threshold: 10, minSamples: 6 };

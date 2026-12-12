@@ -13,7 +13,8 @@ export interface NodePoolBatchPlan {
   order: 'never-checked,pinned,oldest,cursor-id';
   candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check' }>;
   nextCursorId: string | null;
-  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number };
+  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number;
+    priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number }> };
 }
 
 const invalid = () => new PublicError('节点池计划输入无效');
@@ -80,16 +81,24 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
   const cursor = cursorInput === undefined ? null : candidate(cursorInput);
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
+  const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
   for (const value of input) {
     const row = candidate(value);
     if (seen.has(row.id)) throw invalid();
     seen.add(row.id);
+    if (row.lastCheckAt === null) eligible.never_checked++;
+    else if (row.pinned) eligible.pinned++;
+    else eligible.oldest_check++;
     if (heap.length < limit) heapPush(heap, row, cursor);
     else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
   }
   const candidates = heap.sort((left, right) => compare(left, right, cursor)).map(row => ({ ...row,
     selectionReason: row.lastCheckAt === null ? 'never_checked' as const : row.pinned ? 'pinned' as const : 'oldest_check' as const }));
+  const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  for (const row of candidates) selected[row.selectionReason]++;
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', candidates,
     nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
-    metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit } };
+    metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit,
+      priorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const).map(reason => ({ reason,
+        eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason] })) } };
 }

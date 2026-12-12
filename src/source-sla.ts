@@ -55,10 +55,11 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
       ? observation.lastAttemptAt : null;
     const lastError = observation.lastError && observation.lastError.at <= nowMs ? observation.lastError : null;
-    const latestAttempt = lastAttemptAt === null ? { at: null, outcome: 'unknown' as const, errorCode: null }
+    const latestAttempt = lastAttemptAt === null ? { at: null, ageMs: null, outcome: 'unknown' as const, errorCode: null }
       : lastSuccessAt === lastAttemptAt ? { at: lastAttemptAt, outcome: 'success' as const, errorCode: null }
         : lastError?.at === lastAttemptAt ? { at: lastAttemptAt, outcome: 'failure' as const, errorCode: lastError.code }
           : { at: lastAttemptAt, outcome: 'unknown' as const, errorCode: null };
+    if (latestAttempt.at !== null) Object.assign(latestAttempt, { ageMs: Math.max(0, nowMs - latestAttempt.at) });
     const dataQuality = observation.successes > 0 && lastSuccessAt === null ? 'missing_success_timestamp' : 'complete';
     const staleMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
     const enabled = row.enabled === true;
