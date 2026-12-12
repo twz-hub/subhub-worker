@@ -98,6 +98,7 @@ test('empty and unscored map states remain usable and CSS supports touch/focus',
   assert.ok(descendants(root).some(element => element.attributes.role === 'list'));
   const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
   assert.match(css, /min-height:44px/); assert.match(css, /:focus-visible/); assert.match(css, /overflow-x:auto/);
+  assert.match(css, /\.panel-node-map-point:focus-visible/);
 });
 
 test('region search and sorting are local, bounded, accessible and preserve control focus', () => {
@@ -128,6 +129,26 @@ test('region search and sorting are local, bounded, accessible and preserve cont
   search = find().find(element => element.tag === 'input'); search.value = 'not-a-region'; search.events.input();
   assert.match(root.textContent, /没有匹配地区|No matching region/);
   assert.match(root.textContent, /0 \/ 4/);
+});
+
+test('map points act as accessible keyboard and pointer region filters', () => {
+  const api = fixture(), parent = new Element('main');
+  let owner = 1;
+  const selected = [];
+  api.bind({ authorized: () => true, epoch: () => owner, getNodes: () => [{ country: 'JP', status: 'alive' }], onCountry: code => selected.push(code) });
+  const root = api.mount(parent);
+  const point = descendants(root).find(element => element.tag === 'circle');
+  assert.equal(point.attributes.role, 'button');
+  assert.equal(point.attributes.tabindex, '0');
+  assert.match(point.attributes['aria-label'], /筛选地区：JP/);
+  let prevented = false;
+  point.events.keydown({ type: 'keydown', key: 'Enter', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  point.events.click({ type: 'click' });
+  assert.deepEqual(selected, ['JP', 'JP']);
+  owner++;
+  point.events.click({ type: 'click' });
+  assert.equal(selected.length, 2);
 });
 
 test('coverage sorting surfaces regions with the least rated evidence first', () => {

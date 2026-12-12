@@ -147,6 +147,9 @@ test('optional import recognition classifies formats without exposing sample con
   assert.match(description.children.at(-1).textContent, /JSON/);
   input.value = 'proxies:\n  - name: sample'; recognize.events.click();
   assert.match(description.children.at(-1).textContent, /YAML/);
+  input.value = 'Q'.repeat(40); recognize.events.click();
+  assert.match(description.children.at(-1).textContent, /可能是 Base64/);
+  assert.match(description.children.at(-1).textContent, /未解码/);
   input.value = 'private arbitrary text'; recognize.events.click();
   assert.match(description.children.at(-1).textContent, /无法识别/);
   assert.equal(view.api.getState().hasSample, true);
@@ -221,6 +224,7 @@ test('export guide explains existing formats and scopes without passing a select
   assert.match(guide, /Base64 节点列表/);
   assert.match(guide, /CSV.*不是客户端配置/);
   assert.match(guide, /不会向导出页传入选择/);
+  assert.match(guide, /分享前先检查内容/);
   view.details().children.at(-1).events.click();
   assert.deepEqual(view.actions, ['export']); assert.deepEqual(view.navigation, []);
 });

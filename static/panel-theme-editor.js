@@ -12,6 +12,28 @@
   const create = (tag, value) => { const node = document.createElement(tag); if (value !== undefined) node.textContent = value; return node; };
   const same = (first, second) => first.palette === second.palette && first.corners === second.corners;
   const describe = value => ({ default: text('默认', 'Default'), ocean: text('海蓝', 'Ocean'), violet: text('紫罗兰', 'Violet'), forest: text('森林', 'Forest') })[value.palette] + ' · ' + ({ default: text('默认圆角', 'Default corners'), square: text('小圆角', 'Small corners'), round: text('大圆角', 'Large corners') })[value.corners];
+  const contrastColors = Object.freeze({
+    default: { dark: ['#88cf9c', '#347b50'], light: ['#2f7547', '#317449'] },
+    ocean: { dark: ['#75c9ff', '#075985'], light: ['#075985', '#075985'] },
+    violet: { dark: ['#c4b5fd', '#6d28d9'], light: ['#6d28d9', '#6d28d9'] },
+    forest: { dark: ['#6ee7b7', '#065f46'], light: ['#065f46', '#065f46'] },
+  });
+  function luminance(hex) {
+    const channels = hex.slice(1).match(/../g).map(value => parseInt(value, 16) / 255)
+      .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  }
+  function contrastRatio(first, second) {
+    const values = [luminance(first), luminance(second)].sort((left, right) => right - left);
+    return (values[0] + 0.05) / (values[1] + 0.05);
+  }
+  const contrastMetrics = (palette, mode) => {
+    const colors = contrastColors[palette]?.[mode];
+    if (!colors || !['dark', 'light'].includes(mode)) return null;
+    const background = mode === 'dark' ? '#0a0e16' : '#ffffff';
+    const foreground = mode === 'dark' ? '#eef2f9' : '#0a0e16';
+    return { accent: contrastRatio(colors[0], background), buttonLabel: contrastRatio('#ffffff', colors[1]), bodyText: contrastRatio(foreground, background) };
+  };
   function save() {
     try {
       if (same(applied, defaults())) localStorage.removeItem(key);
@@ -122,7 +144,13 @@
       sample.appendChild(create('h3', mode === 'dark' ? text('深色样例', 'Dark sample') : text('浅色样例', 'Light sample')));
       sample.appendChild(create('p', text('普通文本 · ', 'Normal text · ') + describe(draft)));
       const accent = create('strong', text('强调文字', 'Accent text')); accent.className = 'theme-editor-accent'; sample.appendChild(accent);
-      const demo = create('button', text('样例按钮（无操作）', 'Sample button (no action)')); demo.type = 'button'; demo.className = 'btn btn-primary'; sample.appendChild(demo); comparison.appendChild(sample);
+      const demo = create('button', text('样例按钮（无操作）', 'Sample button (no action)')); demo.type = 'button'; demo.className = 'btn btn-primary'; sample.appendChild(demo);
+      const metrics = contrastMetrics(draft.palette, mode);
+      const contrastNote = create('p', text(
+        `对比度：强调文字 ${metrics.accent.toFixed(2)}:1，按钮文字 ${metrics.buttonLabel.toFixed(2)}:1，普通文字 ${metrics.bodyText.toFixed(2)}:1；均达到 WCAG AA 普通文字 4.5:1。`,
+        `Contrast: accent ${metrics.accent.toFixed(2)}:1, button label ${metrics.buttonLabel.toFixed(2)}:1, body text ${metrics.bodyText.toFixed(2)}:1; each meets WCAG AA 4.5:1 for normal text.`));
+      contrastNote.className = 'theme-editor-contrast'; sample.appendChild(contrastNote);
+      comparison.appendChild(sample);
     }
     root.appendChild(comparison);
     root.appendChild(create('p', text('两种明暗样例仅供比较，不切换页面主题。预设强调文字与白字按钮在样例背景上的对比度至少为 4.5:1；不代表所有设备或自定义浏览器样式的验收。', 'Both mode samples are for comparison and do not switch the page theme. Preset accent text and white button labels have at least 4.5:1 contrast on sample backgrounds; this does not verify every device or browser customization.')));
@@ -155,5 +183,5 @@
     if (saved && saved.length <= 512) applied = normalize(JSON.parse(saved)) || defaults();
   } catch { persisted = false; }
   draft = { ...applied }; paint(applied);
-  globalThis.SubHubPanelThemeEditor = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, normalize, preview, apply, reset, discard, undo });
+  globalThis.SubHubPanelThemeEditor = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, normalize, preview, apply, reset, discard, undo, contrastMetrics });
 })();

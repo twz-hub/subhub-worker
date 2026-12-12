@@ -140,7 +140,8 @@
         const entry = create('li'); entry.append(create('strong', name), create('span', ' · ' + descriptionText)); formatList.appendChild(entry);
       }
       const csvNote = create('p', words('需要导出所选节点清单时，请使用节点批量导出入口：CSV 可能包含名称、服务器和端口等资产信息；它不是客户端配置。', 'For selected-node inventory, use the node batch export. CSV may contain names, servers and ports; it is not a client configuration.'), 'data-wizard-export-scope');
-      formats.append(formatTitle, formatNote, formatList, csvNote);
+      const sensitiveNote = create('p', words('客户端配置可能包含可直接连接的敏感信息；下载后请妥善保管，分享前先检查内容。', 'Client configs may contain sensitive connection details. Store downloads carefully and review contents before sharing.'), 'data-wizard-export-safety');
+      formats.append(formatTitle, formatNote, formatList, csvNote, sensitiveNote);
       description.appendChild(formats);
     }
     if (selected === 'file') {
@@ -204,6 +205,7 @@
       share: ['检测到节点分享链接类型；未解析链接内容。请继续到现有导入预览。', 'Node share-link format detected; its content was not parsed. Continue to the existing import preview.'],
       json: ['看起来是 JSON 文本；未解析或校验节点。请继续到现有导入预览。', 'Looks like JSON text; nodes were not parsed or validated. Continue to the existing import preview.'],
       yaml: ['看起来是 YAML 配置；未解析或校验节点。请继续到现有导入预览。', 'Looks like YAML config; nodes were not parsed or validated. Continue to the existing import preview.'],
+      'base64?': ['可能是 Base64 文本；未解码或验证内容。请继续到现有导入预览确认。', 'This may be Base64 text; it was not decoded or validated. Confirm it in the existing import preview.'],
       unknown: ['格式无法识别；内容未上传、保存或显示。可继续在现有导入页处理。', 'Format not recognized; text was not uploaded, saved, or displayed. Continue in the existing import page if appropriate.'],
     };
     const label = labels[kind] || labels.unknown;

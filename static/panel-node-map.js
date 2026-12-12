@@ -89,7 +89,19 @@
     for (const row of visible) {
       const [horizontal, vertical] = anchors[row.code];
       const band = row.averageScore === null ? 'unknown' : row.averageScore >= 80 ? 'excellent' : row.averageScore >= 60 ? 'good' : 'watch';
-      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / largestVisible), class: 'panel-node-map-point quality-' + band });
+      const regionName = row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code;
+      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / largestVisible), class: 'panel-node-map-point quality-' + band,
+        role: 'button', tabindex: '0', 'aria-label': text('筛选地区：', 'Filter region: ') + regionName + ' · ' + row.total + text(' 个节点', ' nodes') });
+      const selectRegion = event => {
+        if (!authorized() || owner !== dependencies.epoch?.() || revision !== generation) return;
+        if (event.type === 'keydown') {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+        }
+        dependencies.onCountry?.(row.code);
+      };
+      point.addEventListener('click', selectRegion);
+      point.addEventListener('keydown', selectRegion);
       const title = svgElement('title', {}); title.textContent = row.code + ': ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
       const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label' }); label.textContent = row.code; map.appendChild(label);
     }

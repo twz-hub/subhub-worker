@@ -186,3 +186,21 @@ test('default palette samples have contrast evidence and responsive comparison r
   assert.match(css, /data-preview-mode="light"/);
   assert.doesNotMatch(source, /fetch\s*\(|\.innerHTML\s*=/);
 });
+
+test('theme previews report calculated accent, button-label and body-text contrast for both modes', () => {
+  const view = fixture();
+  for (const palette of ['default', 'ocean', 'violet', 'forest']) {
+    for (const mode of ['dark', 'light']) {
+      const metrics = view.api.contrastMetrics(palette, mode);
+      assert.ok(metrics.accent >= 4.5);
+      assert.ok(metrics.buttonLabel >= 4.5);
+      assert.ok(metrics.bodyText >= 4.5);
+    }
+  }
+  assert.equal(view.api.contrastMetrics('invalid', 'dark'), null);
+  const notes = descendants(view.root).filter(node => node.className === 'theme-editor-contrast');
+  assert.equal(notes.length, 2);
+  assert.match(notes[0].textContent, /WCAG AA.*4\.5:1/);
+  view.english();
+  assert.match(descendants(view.root).find(node => node.className === 'theme-editor-contrast').textContent, /Contrast: accent/);
+});

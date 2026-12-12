@@ -62,6 +62,7 @@
     root.replaceChildren();
     if (snapshot && (Date.now() - snapshot.at > MAX_AGE || Date.now() < snapshot.at)) snapshot = null;
     root.hidden = false;
+    root.setAttribute('aria-label', text('当前会话脱敏参考快照', 'Redacted reference snapshot for this session'));
     root.setAttribute('aria-busy', retrying ? 'true' : 'false');
     root.dataset.state = offline() ? 'offline' : retrying ? 'retrying' : restored ? 'restored' : unavailable ? 'unavailable' : 'online';
     root.appendChild(create('h3', 'offline-snapshot-title', text('当前会话参考快照', 'Current-session reference snapshot')));

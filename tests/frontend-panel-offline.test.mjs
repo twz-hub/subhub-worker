@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-offline.js', import.meta.url), 'utf8');
 function fixture() {
   let admin = true, epoch = 1, now = Date.parse('2026-12-12T12:00:00Z');
+  let language = 'zh';
   const events = new Map();
   const timers = new Map();
   let timerId = 0;
@@ -30,10 +31,10 @@ function fixture() {
     document, fetch: forbidden, setInterval: forbidden,
     localStorage: { getItem: forbidden, setItem: forbidden }, sessionStorage: { getItem: forbidden, setItem: forbidden } });
   const api = window.SubHubPanelOffline;
-  api.bind({ authorized: () => admin, epoch: () => epoch });
+  api.bind({ authorized: () => admin, epoch: () => epoch, getLanguage: () => language });
   const root = api.mount(new Element());
   const text = () => root.children.map(node => node.textContent).join(' ');
-  return { api, root, text, navigator, events, timers, document, setAuth(nextAdmin, nextEpoch) { admin = nextAdmin; epoch = nextEpoch; }, advance(ms) { now += ms; } };
+  return { api, root, text, navigator, events, timers, document, setAuth(nextAdmin, nextEpoch) { admin = nextAdmin; epoch = nextEpoch; }, setLanguage(value) { language = value; }, advance(ms) { now += ms; } };
 }
 const summary = { total: 10, alive: 5, dead: 2, unknown: 3 };
 
@@ -47,6 +48,9 @@ test('snapshot retains only copied aggregate counters with local capture time', 
   assert.match(view.text(), /本机保存时间/);
   assert.doesNotMatch(view.text(), /secret|password|https:/);
   assert.equal(view.root.attributes['aria-live'], 'polite');
+  assert.equal(view.root.attributes['aria-label'], '当前会话脱敏参考快照');
+  view.setLanguage('en'); view.api.sync();
+  assert.equal(view.root.attributes['aria-label'], 'Redacted reference snapshot for this session');
 });
 
 test('invalid counters do not replace valid evidence and old snapshots expire', () => {
