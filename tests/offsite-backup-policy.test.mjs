@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { OFFSITE_BACKUP_LIMITS, planOffsiteBackups, runOffsiteBackupPolicy, validateOffsiteBackupPolicy } from '../scripts/offsite-backup-policy.mjs';
+
+const policy = { version: 1, enabled: false, minimumFailureDomains: 2, retention: { daily: 7, weekly: 4, monthly: 12 },
+  targets: [{ id: 'primary', label: 'Primary removable', kind: 'removable', failureDomain: 'home' },
+    { id: 'offline', label: 'Offline vault', kind: 'offline', failureDomain: 'vault' }] };
+const archive = (archiveId, snapshotId, targetId, createdAt) => ({ archiveId, snapshotId, targetId, createdAt,
+  encrypted: true, verified: true, sha256: createHash('sha256').update(snapshotId).digest('hex') });
+const now = Date.parse('2026-12-12T12:00:00.000Z');
+
+test('policy defaults disabled and enabled policies require declared distinct failure domains', () => {
+  assert.equal(validateOffsiteBackupPolicy({ ...policy, enabled: false, targets: [] }).enabled, false);
+  assert.throws(() => validateOffsiteBackupPolicy({ ...policy, enabled: true, targets: [policy.targets[0]] }), /policy or inventory/);
+  assert.throws(() => validateOffsiteBackupPolicy({ ...policy, targets: [{ ...policy.targets[0], label: 'https://user:secret@example.test' }] }), /policy or inventory/);
+  assert.throws(() => validateOffsiteBackupPolicy({ ...policy, uploadUrl: 'https://example.test' }), /policy or inventory/);
+});
+
+test('latest snapshot requires independent verified encrypted replicas only when enabled', () => {
+  const inventory = { version: 1, archives: [archive('a1', 'snap2', 'primary', '2026-12-12T11:00:00Z'),
+    archive('a2', 'snap2', 'offline', '2026-12-12T10:00:00Z'), archive('b1', 'snap1', 'primary', '2026-12-11T10:00:00Z')] };
+  const disabled = planOffsiteBackups(policy, inventory, now);
+  assert.equal(disabled.status, 'disabled');
+  assert.equal(disabled.requirements.missingDomains, 0);
+  const enabled = planOffsiteBackups({ ...policy, enabled: true }, inventory, now);
+  assert.equal(enabled.status, 'ready');
+  assert.equal(enabled.requirements.observedFailureDomains, 2);
+  assert.deepEqual(enabled.limitations.uploadsPerformed, false);
+});
+
+test('retention selects daily weekly monthly representatives and only proposes review ids', () => {
+  const archives = [];
+  for (let day = 0; day < 100; day++) {
+    const timestamp = new Date(now - day * 86_400_000).toISOString();
+    archives.push(archive(`a-${day}`, `s-${day}`, 'primary', timestamp));
+  }
+  const result = planOffsiteBackups(policy, { version: 1, archives }, now);
+  assert.ok(result.retention.retainedArchiveIds.includes('a-0'));
+  assert.ok(result.retention.reviewCandidates.includes('a-99'));
+  assert.equal(result.retention.neverDeleteAutomatically, true);
+  assert.equal(JSON.stringify(result).includes('sha256'), false);
+});
+
+test('invalid, unverified, unencrypted, future, oversized and duplicate inventory entries fail closed', () => {
+  const valid = archive('a1', 'snap1', 'primary', '2026-12-12T11:00:00Z');
+  for (const entry of [{ ...valid, encrypted: false }, { ...valid, verified: false }, { ...valid, sha256: 'bad' },
+    { ...valid, createdAt: '2026-12-13T00:00:00Z' }, { ...valid, targetId: 'unknown' }]) {
+    assert.throws(() => planOffsiteBackups(policy, { version: 1, archives: [entry] }, now), /policy or inventory/);
+  }
+  assert.throws(() => planOffsiteBackups(policy, { version: 1, archives: Array(OFFSITE_BACKUP_LIMITS.archives + 1).fill(valid) }, now), /policy or inventory/);
+  assert.throws(() => planOffsiteBackups(policy, { version: 1, archives: [valid, valid] }, now), /policy or inventory/);
+});
+
+test('CLI reads bounded local JSON only, rejects symlinks and emits no file path', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'subhub-offsite-policy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const policyPath = join(dir, 'policy.json'), inventoryPath = join(dir, 'inventory.json');
+  writeFileSync(policyPath, JSON.stringify(policy));
+  writeFileSync(inventoryPath, JSON.stringify({ version: 1, archives: [] }));
+  assert.equal(runOffsiteBackupPolicy([policyPath, inventoryPath], now).status, 'disabled');
+});

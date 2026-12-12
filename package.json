@@ -27,7 +27,9 @@
     "backup:drill:scheduled": "node scripts/scheduled-backup-drill.mjs",
     "load:budget": "node scripts/load-budget.mjs",
     "monitor:public": "node scripts/public-smoke.mjs",
-    "monitor:scheduled": "node scripts/scheduled-monitor.mjs"
+    "monitor:scheduled": "node scripts/scheduled-monitor.mjs",
+    "api:docs": "node scripts/generate-api-docs.mjs",
+    "api:docs:check": "node scripts/generate-api-docs.mjs --check"
   },
   "dependencies": {
     "yaml": "^2.8.2"

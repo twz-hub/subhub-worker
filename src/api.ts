@@ -39,6 +39,8 @@ import { evaluateSourceSla } from './source-sla';
 import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
+import { sourceHealthForecastReport } from './source-health-forecast';
+import { planNodePoolBatch } from './node-pool-optimizer';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -109,6 +111,18 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/nodes/pool-plan': async ctx => {
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'limit' || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
+    const limit = ctx.url.searchParams.get('limit') ?? '3';
+    if (invalid || !/^(?:[1-9]|[1-9]\d|100)$/.test(limit)) throw new PublicError('节点池计划参数无效');
+    const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
+    const nowMs = Date.now();
+    return ok({ ...planNodePoolBatch(rows.results.map(row => {
+      const measured = timestamp(str(row.last_check)) * 1000;
+      return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
+    }), Number(limit)), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+  },
   'GET /api/subs/sla': async ctx => {
     if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
     const [rows, settings] = await Promise.all([
@@ -179,6 +193,12 @@ const routes: Record<string, Handler> = {
     const generatedAt = Date.now();
     return ok({ version: 1, generatedAt, scope: 'bounded_source_sync_quality_prediction', sources: rows.results.map(row =>
       predictSourceQuality(row.id, ctx.env.CLOUD?.sourceSyncStatus?.(row.id), generatedAt)) });
+  },
+  'GET /api/subs/forecast': async ctx => {
+    if (ctx.url.search) throw new PublicError('来源健康预测查询参数无效');
+    const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
+    return ok(sourceHealthForecastReport(rows.results.map(row => ({ id: row.id,
+      observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id) }))));
   },
   'GET /api/nodes/dedup-preview': async ctx => {
     const rows = await ctx.env.DB.prepare('SELECT id,fingerprint,source,created,pinned,type,server,port FROM nodes ORDER BY id LIMIT 5001').all<any>();

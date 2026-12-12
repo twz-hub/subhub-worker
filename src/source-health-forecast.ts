@@ -1,0 +1,70 @@
+import { normalizeSyncObservations, type SourceSyncObservation } from './sync-observations';
+import { PublicError } from './util';
+
+export const SOURCE_HEALTH_FORECAST_LIMITS = Object.freeze({ sources: 100, minAttempts: 3, staleAfterMs: 7 * 86_400_000,
+  severeStaleAfterMs: 14 * 86_400_000, elevatedFailureRate: 0.25, highFailureRate: 0.5 });
+
+export type SourceForecastRisk = 'unknown' | 'low' | 'moderate' | 'high';
+export type SourceForecastTrend = 'insufficient' | 'stable' | 'deteriorating';
+
+export interface SourceHealthForecastInput { id: string; observation?: unknown }
+
+function emptyObservation(): SourceSyncObservation {
+  return { attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null,
+    lastHashHitAt: null, observedSince: null, lastError: null };
+}
+
+function safeObservation(input: unknown, id: string): SourceSyncObservation {
+  const value = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  return normalizeSyncObservations({ sources: { [id]: value } }).sources[id] || emptyObservation();
+}
+
+export function forecastSourceHealth(sourceId: string, input: unknown, nowMs = Date.now()) {
+  if (typeof sourceId !== 'string' || !/^[\w-]{1,128}$/.test(sourceId) || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
+      nowMs > 8_640_000_000_000_000) throw new PublicError('来源健康预测输入无效');
+  const observation = safeObservation(input, sourceId);
+  const attempts = observation.attempts, successes = observation.successes, failures = Math.max(0, attempts - successes);
+  const failureRate = attempts ? failures / attempts : null;
+  const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
+  const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs ? observation.lastAttemptAt : null;
+  const lastErrorAt = observation.lastError?.at != null && observation.lastError.at <= nowMs ? observation.lastError.at : null;
+  const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+  const recentFailure = lastErrorAt !== null && (lastSuccessAt === null || lastErrorAt > lastSuccessAt);
+  const trend: SourceForecastTrend = attempts < SOURCE_HEALTH_FORECAST_LIMITS.minAttempts
+    ? 'insufficient' : recentFailure ? 'deteriorating' : 'stable';
+  const stale = successAgeMs !== null && successAgeMs > SOURCE_HEALTH_FORECAST_LIMITS.staleAfterMs;
+  const severeStale = successAgeMs !== null && successAgeMs > SOURCE_HEALTH_FORECAST_LIMITS.severeStaleAfterMs;
+  let risk: SourceForecastRisk = 'unknown';
+  if (attempts >= SOURCE_HEALTH_FORECAST_LIMITS.minAttempts) {
+    risk = failureRate! >= SOURCE_HEALTH_FORECAST_LIMITS.highFailureRate || severeStale || recentFailure
+      ? 'high' : failureRate! >= SOURCE_HEALTH_FORECAST_LIMITS.elevatedFailureRate || stale ? 'moderate' : 'low';
+  }
+  const findings: string[] = [];
+  if (attempts >= SOURCE_HEALTH_FORECAST_LIMITS.minAttempts && failureRate! >= SOURCE_HEALTH_FORECAST_LIMITS.elevatedFailureRate) {
+    findings.push(failureRate! >= SOURCE_HEALTH_FORECAST_LIMITS.highFailureRate ? 'SYNC_FAILURE_RATE_HIGH' : 'SYNC_FAILURE_RATE_ELEVATED');
+  }
+  if (stale) findings.push('SYNC_SUCCESS_STALE');
+  if (recentFailure) findings.push('SYNC_FAILURE_AFTER_LAST_SUCCESS');
+  return { sourceId, risk, trend, confidence: attempts === 0 ? 'none' : attempts < 5 ? 'low' : attempts < 10 ? 'medium' : 'high',
+    attempts, successes, failures, failureRate, lastSuccessAt, lastAttemptAt, successAgeMs, findings };
+}
+
+export function sourceHealthForecastReport(rows: SourceHealthForecastInput[], nowMs = Date.now()) {
+  if (!Array.isArray(rows) || rows.length > SOURCE_HEALTH_FORECAST_LIMITS.sources || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
+      nowMs > 8_640_000_000_000_000) throw new PublicError('来源健康预测范围无效');
+  const seen = new Set<string>();
+  const sources = rows.map(row => {
+    if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !/^[\w-]{1,128}$/.test(row.id) || seen.has(row.id)) {
+      throw new PublicError('来源健康预测标识无效');
+    }
+    seen.add(row.id);
+    return forecastSourceHealth(row.id, row.observation, nowMs);
+  }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
+  return { version: 1, scope: 'bounded_cumulative_source_sync_health_outlook', generatedAt: nowMs,
+    methodology: { kind: 'deterministic_thresholds', minAttempts: SOURCE_HEALTH_FORECAST_LIMITS.minAttempts,
+      noTimeSeries: true, reportOnly: true }, sources,
+    summary: { sourceCount: sources.length, unknown: sources.filter(source => source.risk === 'unknown').length,
+      lowRisk: sources.filter(source => source.risk === 'low').length,
+      moderateRisk: sources.filter(source => source.risk === 'moderate').length,
+      highRisk: sources.filter(source => source.risk === 'high').length } };
+}

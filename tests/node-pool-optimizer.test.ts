@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { NODE_POOL_LIMITS, planNodePoolBatch } from '../src/node-pool-optimizer';
+
+const compare = (left: any, right: any) => {
+  const value = (item: any) => [item.lastCheckAt === null ? 0 : 1, item.pinned ? 0 : 1, item.lastCheckAt ?? 0, item.id] as const;
+  const a = value(left), b = value(right);
+  for (let index = 0; index < 3; index++) if (a[index] !== b[index]) return Number(a[index]) - Number(b[index]);
+  return a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0;
+};
+
+test('pool planning prioritizes never checked, pinned and stale nodes deterministically', () => {
+  const nodes = [
+    { id: 'recent-pin', lastCheckAt: 90, pinned: true },
+    { id: 'never-z', lastCheckAt: null, pinned: false },
+    { id: 'never-a', lastCheckAt: null, pinned: true },
+    { id: 'old', lastCheckAt: 1, pinned: false },
+  ];
+  const plan = planNodePoolBatch(nodes, 3);
+  assert.deepEqual(plan.candidates.map(node => node.id), ['never-a', 'never-z', 'recent-pin']);
+  assert.deepEqual(plan, planNodePoolBatch([...nodes].reverse(), 3));
+});
+
+test('bounded heap returns the same top batch as full deterministic ranking for a 5,000-node pool', () => {
+  const nodes = Array.from({ length: NODE_POOL_LIMITS.nodes }, (_, index) => ({ id: 'node-' + String(index).padStart(4, '0'),
+    lastCheckAt: index % 17 === 0 ? null : (index * 7919) % 100_000, pinned: index % 37 === 0 }));
+  const expected = [...nodes].sort(compare).slice(0, 3).map(node => node.id);
+  const plan = planNodePoolBatch(nodes, 3);
+  assert.deepEqual(plan.candidates.map(node => node.id), expected);
+  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3 });
+});
+
+test('input and batch limits reject invalid, duplicate, future and oversized candidates', () => {
+  for (const input of [null, {}, [{ id: '../a', lastCheckAt: null, pinned: false }],
+    [{ id: 'a', lastCheckAt: null, pinned: false }, { id: 'a', lastCheckAt: 1, pinned: true }],
+    [{ id: 'a', lastCheckAt: Number.MAX_SAFE_INTEGER, pinned: false }],
+    Array.from({ length: NODE_POOL_LIMITS.nodes + 1 }, (_, index) => ({ id: 'node-' + index, lastCheckAt: null, pinned: false }))]) {
+    assert.throws(() => planNodePoolBatch(input), /节点池/);
+  }
+  for (const limit of [0, 101, 1.5, NaN]) assert.throws(() => planNodePoolBatch([], limit), /节点池/);
+});

@@ -16,6 +16,8 @@
 
 | Method | Path | 权限 | 用途 |
 | --- | --- | --- | --- |
+| GET | /api/subs/forecast | admin | 保留同步观测风险展望 |
+| GET | /api/nodes/pool-plan | admin | 只读有界节点池批次规划 |
 | GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |
 | GET | /api/nodes/tag-rules | admin | 查询默认关闭的节点标签规则 |
 | POST | /api/nodes/tag-rules | admin | 更新节点标签规则 |

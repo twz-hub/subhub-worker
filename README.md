@@ -97,6 +97,8 @@ Cloudflare 平台日额度在 **00:00 UTC（北京时间 08:00）**重置；本�
 
 ## 功能与兼容性
 
+新增基于保留观测的[订阅健康风险展望](docs/source-health-forecast.md)、管理员可查看的[节点池批次规划预览](docs/node-pool-optimizer.md)、从路由权限契约生成的 [OpenAPI 3.1 文档](docs/api-doc-generation.md)，以及只生成保留建议的[离线异地备份策略规划器](docs/offsite-backup-policy.md)。节点池预览尚未改变持久测活调度顺序；异地策略不上传、不删除，要求操作者独立验证归档。
+
 后端新增[订阅源 SLA 报告](docs/source-sla.md)、默认关闭且只做投影的[节点标签规则](docs/node-tag-rules.md)、[导出增量清单](docs/export-incremental.md)、默认关闭的[审计告警](docs/audit-alerts.md)和[配置快照对比](docs/config-snapshot-diff.md)。SLA 基于保留累计观测，不是可用性承诺；增量清单需要读取现有库存，不能替代完整订阅正文。均不自动改节点数据或发起网络探测。
 
 新增管理员[订阅异常检测](docs/subscription-anomalies.md)、[节点历史时间点回放](docs/node-history-replay.md)、[同步冲突策略预览](docs/sync-conflicts.md)与 [JSON/文本健康报告](docs/health-report.md)。这些接口只使用已有观测，不触发远程探测；[限流二期](docs/api-rate-limits.md)为重型和写入请求保留部分低用量账户容量。离线[备份加密工具](docs/backup-recovery.md)支持不落明文的 `verify` 与 `rekey`，保持旧归档兼容；本轮源码提交不代表部署。
