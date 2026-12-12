@@ -7,7 +7,7 @@ const fingerprint = 'a'.repeat(64), endpointFingerprint = 'b'.repeat(64);
 test('dedup v2 is deterministic, manual-first by default, and reports field conflicts', () => {
   const nodes = [
     { id: 'remote', fingerprint, source: 'sub:feed', pinned: true, name: 'remote-name', server: 'edge.example' },
-    { id: 'manual', fingerprint, source: 'manual', name: 'manual-name', server: 'edge.example' },
+    { id: 'manual', fingerprint, source: 'manual', name: 'manual-name', server: 'edge.example', node_group: 'preferred' },
     { id: 'plain', fingerprint, created: '2024', name: 'manual-name', server: 'other.example' },
   ];
   const snapshot = structuredClone(nodes);
@@ -16,6 +16,7 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
   assert.deepEqual(result.groups[0].duplicateIds, ['plain', 'remote']);
   assert.deepEqual(result.groups[0].sourceIds, ['feed', 'manual']);
   assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
+  assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
   assert.deepEqual(result, buildDedupPolicyV2([...nodes].reverse()));
   assert.deepEqual(nodes, snapshot);
 });

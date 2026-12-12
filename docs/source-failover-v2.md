@@ -4,6 +4,8 @@
 
 The planner never fetches a source, mutates subscriptions, changes node ownership, or switches traffic. It returns `automaticSwitching: false`; `failover_recommended` is a notification/selection suggestion for a separately authorized workflow. `quota_limited` and `parse_failed` primary errors are held rather than switching automatically, because they do not prove a provider outage. A cooldown suppresses duplicate notifications but retains the candidate in the decision.
 
+Each decision exposes a fixed `primaryReason` in addition to the overall `reason`, which may describe a backup recommendation or cooldown. Primary active errors map to distinct fixed values (`PRIMARY_QUOTA_LIMITED`, `PRIMARY_PARSE_FAILED`, `PRIMARY_FETCH_FAILED`, or `PRIMARY_SYNC_FAILED`) without changing the existing decision flow.
+
 Each primary and backup health record includes a bounded `eligibilityReasons` array of fixed codes: `INSUFFICIENT_ATTEMPTS`, `NO_SUCCESS`, `FAILURE_RATE_EXCEEDED`, `SUCCESS_TIME_UNKNOWN`, `SUCCESS_STALE`, and `ACTIVE_SYNC_ERROR`. An empty array means the source is eligible. Multiple blockers may be reported together; for example, a source can have too few attempts and no successful sync. This makes a `no_eligible_backup` result diagnosable without exposing raw error text, URLs, or credentials. The codes describe the configured policy check, not a provider-side root cause.
 
 Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.

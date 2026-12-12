@@ -22,6 +22,20 @@ test('healthy primary, unknown, quota and parse failures are held conservatively
   assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 2, now - 1000, 'parse_failed'), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].reason, 'PRIMARY_PARSE_FAILED');
 });
 
+test('active fetch and sync failures expose distinct fixed primary reasons', () => {
+  const fetchFailure = planSourceFailover(policy, { sources: {
+    primary: obs(4, 2, now - 1000, 'fetch_failed'), 'backup-a': obs(4, 4),
+  } }, undefined, now).decisions[0];
+  assert.equal(fetchFailure.primaryReason, 'PRIMARY_FETCH_FAILED');
+  assert.equal(fetchFailure.status, 'failover_recommended');
+  const syncFailure = planSourceFailover(policy, { sources: {
+    primary: obs(4, 2, now - 1000, 'sync_failed'), 'backup-a': obs(4, 4),
+  } }, undefined, now).decisions[0];
+  assert.equal(syncFailure.primaryReason, 'PRIMARY_SYNC_FAILED');
+  assert.equal(syncFailure.status, 'failover_recommended');
+  assert.doesNotMatch(JSON.stringify([fetchFailure, syncFailure]), /PRIVATE_URL|password|token/);
+});
+
 test('eligibility diagnostics explain bounded backup blockers using fixed codes only', () => {
   const result = planSourceFailover(policy, { sources: {
     primary: obs(4, 1),

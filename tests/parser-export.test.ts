@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FINGERPRINT_VERSION, fingerprint, MAX_IMPORT_LINE_LENGTH, MAX_IMPORT_LINES, parsePayload, parseURI } from '../src/parser.ts';
-import { buildConfig, collect, exportLinks, toLink, toSingboxConfig } from '../src/exporter.ts';
+import { buildConfig, collect, exportLinks, normalizeExportPort, toLink, toSingboxConfig } from '../src/exporter.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 const endpoint = { server: 'example.com', port: 443 };
@@ -43,6 +43,17 @@ test('large export grouping preserves order, unique names and node exclusions', 
   assert.equal(members.includes('node-100'), false);
   assert.equal(members.includes('node-200'), false);
   assert.equal(new Set(members).size, members.length);
+});
+
+test('export port validation rejects malformed and out-of-range endpoints consistently', () => {
+  assert.equal(normalizeExportPort('443'), 443);
+  assert.equal(normalizeExportPort(65535), 65535);
+  for (const value of [0, -1, 65536, 1.5, '000000', '443x', null, true]) assert.equal(normalizeExportPort(value), null);
+  const detail = { type: 'vless', server: 'edge.example', port: 70000, uuid: 'secret', network: 'tcp' };
+  assert.equal(toLink(detail, 'bad-port'), null);
+  assert.equal(exportLinks([asNode(detail)]).proxy_count, 0);
+  assert.equal(buildConfig([asNode(detail)]).info.proxy_count, 0);
+  assert.equal(toSingboxConfig([asNode(detail)]).info.proxy_count, 0);
 });
 
 test('large exports disambiguate repeated names and existing suffixes consistently', () => {

@@ -8,7 +8,8 @@ export const SOURCE_FAILOVER_LIMITS = Object.freeze({
 });
 
 type SourceFailoverReason = 'PRIMARY_HEALTHY' | 'PRIMARY_UNKNOWN' | 'PRIMARY_QUOTA_LIMITED' |
-  'PRIMARY_PARSE_FAILED' | 'PRIMARY_DEGRADED' | 'PRIMARY_STALE' | 'BACKUP_NOT_ELIGIBLE' | 'FAILOVER_RECOMMENDED' | 'FAILOVER_COOLDOWN';
+  'PRIMARY_PARSE_FAILED' | 'PRIMARY_FETCH_FAILED' | 'PRIMARY_SYNC_FAILED' | 'PRIMARY_DEGRADED' | 'PRIMARY_STALE' |
+  'BACKUP_NOT_ELIGIBLE' | 'FAILOVER_RECOMMENDED' | 'FAILOVER_COOLDOWN';
 export type SourceFailoverStatus = 'disabled' | 'primary_healthy' | 'unknown' | 'held' | 'failover_recommended' | 'cooldown' | 'no_eligible_backup';
 
 export interface SourceFailoverGroup {
@@ -42,6 +43,7 @@ export interface SourceFailoverDecision {
   primarySourceId: string;
   status: SourceFailoverStatus;
   reason: SourceFailoverReason;
+  primaryReason: SourceFailoverReason;
   selectedSourceId: string | null;
   primary: SourceFailoverHealth;
   backups: SourceFailoverHealth[];
@@ -150,6 +152,8 @@ function primaryReason(primary: SourceFailoverHealth): SourceFailoverReason {
   if (primary.attempts < 1) return 'PRIMARY_UNKNOWN';
   if (primary.activeError === 'quota_limited') return 'PRIMARY_QUOTA_LIMITED';
   if (primary.activeError === 'parse_failed') return 'PRIMARY_PARSE_FAILED';
+  if (primary.activeError === 'fetch_failed') return 'PRIMARY_FETCH_FAILED';
+  if (primary.activeError === 'sync_failed') return 'PRIMARY_SYNC_FAILED';
   if (primary.attempts === 0 || primary.successes === 0) return 'PRIMARY_UNKNOWN';
   if (primary.failureRate !== null && primary.failureRate > 0) return 'PRIMARY_DEGRADED';
   return 'PRIMARY_STALE';
@@ -189,7 +193,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
         }
       }
     }
-    decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, selectedSourceId, primary, backups, notification });
+    decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary), selectedSourceId, primary, backups, notification });
   }
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
 }

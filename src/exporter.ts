@@ -5,6 +5,12 @@ import { base64Encode, PublicError, str } from './util';
 
 export const MAX_EXPORT_GROUP_MEMBERSHIPS = 20_000;
 
+export function normalizeExportPort(value: unknown): number | null {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d{1,5}$/.test(value))) return null;
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
 const MAIN = '🚀 节点选择', AUTO = '♻️ 自动选择', FALLBACK = '🐟 漏网之鱼';
 const PROBE = 'http://www.gstatic.com/generate_204';
 const label = (key: string) => key.startsWith('G|') ? '🏷️ ' + key.slice(2) : countryLabel(key).join(' ');
@@ -27,10 +33,12 @@ export function collect(nodes: NodeRecord[], excludeDead = false) {
   const entries: Array<{ proxy: Record<string, any>; node: NodeRecord }> = [];
   for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
-    if (!node.detail?.server || !node.detail.port) continue;
+    const port = normalizeExportPort(node.detail?.port);
+    if (typeof node.detail?.server !== 'string' || !node.detail.server.trim() || port === null) continue;
     assertValidTlsFlags(node.detail);
     const d = structuredClone(node.detail);
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
+    d.port = port;
     const name = unique(node.name || `${d.type}-${d.server}`, used);
     const proxy = { ...d, name, port: Number(d.port) };
     entries.push({ proxy, node });
@@ -335,9 +343,10 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
 
 export function toLink(d: Record<string, any>, name: string): string | null {
   if (!hasValidTlsFlags(d) || !supportedConnectionFields(d, 'link')) return null;
+  const port = normalizeExportPort(d.port);
   const host = str(d.server).includes(':') ? `[${str(d.server).replace(/^\[|\]$/g, '')}]` : d.server;
-  if (!host || !d.port) return null;
-  const fragment = '#' + encodeURIComponent(name), addr = `${host}:${d.port}`, q = new URLSearchParams();
+  if (!host || !host.trim() || port === null) return null;
+  const fragment = '#' + encodeURIComponent(name), addr = `${host}:${port}`, q = new URLSearchParams();
   const put = (key: string, value: any) => { if (value != null && value !== '') q.set(key, String(value)); };
   const http = d.network === 'xhttp' ? d['xhttp-opts'] : d.network === 'h2' ? d['h2-opts'] : d.network === 'http' ? d['http-opts'] : null;
   const path = http?.path, hosts = http?.host || http?.headers?.Host;

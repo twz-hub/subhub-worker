@@ -12,6 +12,7 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   assert.equal(json.count, 2);
   assert.equal(json.completeHistory, false);
   assert.deepEqual(json.summary.byOutcome, { success: 1, rejected: 1, failed: 0 });
+  assert.deepEqual(json.summary.byUtcDay, [{ day: '2026-12-12', count: 2, byOutcome: { success: 1, rejected: 1, failed: 0 } }]);
   assert.deepEqual(json.summary.byAction, [
     { action: 'POST /api/nodes/import', count: 1 },
     { action: 'POST /api/users/delete', count: 1 },
@@ -35,6 +36,7 @@ test('audit export summary follows since filter and remains bounded and determin
   assert.deepEqual(result.summary, {
     byAction: [{ action: 'POST /api/restore', count: 1 }],
     byOutcome: { success: 0, rejected: 0, failed: 1 },
+    byUtcDay: [{ day: '2026-12-12', count: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } }],
   });
   assert.ok(result.summary.byAction.length <= 200);
 });
@@ -50,6 +52,18 @@ test('audit export applies exact fixed action and outcome filters to entries and
   assert.deepEqual(result.filters, { since: null, action: 'POST /api/settings', outcome: 'rejected' });
   assert.deepEqual(result.summary.byOutcome, { success: 0, rejected: 1, failed: 0 });
   assert.deepEqual(result.summary.byAction, [{ action: 'POST /api/settings', count: 1 }]);
+  assert.deepEqual(result.summary.byUtcDay, [{ day: '2026-12-12', count: 1, byOutcome: { success: 0, rejected: 1, failed: 0 } }]);
+});
+
+test('audit export daily buckets use UTC dates and deterministic ordering across midnight', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, Date.parse('2026-12-12T23:59:59.000Z'));
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 500 }, Date.parse('2026-12-13T00:00:00.000Z'));
+  const result = JSON.parse(auditExport(state, new URL('https://panel.invalid/api/audit/export'), now).text);
+  assert.deepEqual(result.summary.byUtcDay, [
+    { day: '2026-12-12', count: 1, byOutcome: { success: 1, rejected: 0, failed: 0 } },
+    { day: '2026-12-13', count: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } },
+  ]);
 });
 
 test('audit export rejects invalid filters without reflecting values', () => {

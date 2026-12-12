@@ -19,14 +19,22 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     (action === null || entry.action === action) && (outcome === null || entry.outcome === outcome));
   const byAction = new Map<string, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
+  const byUtcDay = new Map<string, { count: number; byOutcome: { success: number; rejected: number; failed: number } }>();
   for (const entry of entries) {
     byAction.set(entry.action, (byAction.get(entry.action) || 0) + 1);
     byOutcome[entry.outcome]++;
+    const day = entry.at.slice(0, 10);
+    const daily = byUtcDay.get(day) || { count: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } };
+    daily.count++;
+    daily.byOutcome[entry.outcome]++;
+    byUtcDay.set(day, daily);
   }
   const summary = {
     byAction: [...byAction.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([action, count]) => ({ action, count })),
     byOutcome,
+    byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+      .map(([day, totals]) => ({ day, ...totals })),
   };
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false,

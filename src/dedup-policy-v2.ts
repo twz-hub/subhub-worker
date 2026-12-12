@@ -38,6 +38,7 @@ export interface DedupPolicyV2Plan {
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
     fieldConflicts: Array<{ field: string; nodeIds: string[] }>;
+    fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
   }>;
   conflicts: Array<{ ids: string[]; reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; redundantNodes: number; conflictGroups: number };
@@ -167,13 +168,18 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const duplicateIds = ordered.slice(1).map(node => node.id).sort(compareText);
     const sourceIds = [...new Set(members.flatMap(node => node.sourceIds))].sort(compareText);
     const fieldConflicts: Array<{ field: typeof fields[number]; nodeIds: string[] }> = [];
+    const fieldGaps: DedupPolicyV2Plan['groups'][number]['fieldGaps'] = [];
     for (const field of fields) {
       const present = members.filter(node => (node as unknown as Record<string, unknown>)[field] !== undefined);
       const values = new Set(present.map(node => fieldKey((node as unknown as Record<string, unknown>)[field])));
       if (values.size > 1) fieldConflicts.push({ field, nodeIds: present.map(node => node.id).sort(compareText) });
+      if (present.length && present.length < members.length) fieldGaps.push({ field,
+        presentNodeIds: present.map(node => node.id).sort(compareText),
+        missingNodeIds: members.filter(node => (node as unknown as Record<string, unknown>)[field] === undefined)
+          .map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
-      keeperPinned: !!keeper.pinned, keeperReason: keeperReason(keeper, ordered[1], policy), fieldConflicts });
+      keeperPinned: !!keeper.pinned, keeperReason: keeperReason(keeper, ordered[1], policy), fieldConflicts, fieldGaps });
   }
   const conflicts: DedupPolicyV2Plan['conflicts'] = [];
   for (const members of endpoints.values()) {
