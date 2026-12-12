@@ -113,7 +113,17 @@
       reviewed.checked = false; reviewed.disabled = clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
     };
-    reviewed.addEventListener('change', () => { if (current()) enableActions(); });
+    reviewed.addEventListener('change', () => {
+      if (!current()) return;
+      if (reviewed.checked && (!preview || !Number.isFinite(now() - generatedAt) || now() - generatedAt < 0 ||
+        now() - generatedAt >= reviewWindow || preview !== serialize(aggregate(dependencies.getSubs?.()), format, includeQuota))) {
+        invalidate();
+        status.textContent = text('预览已过期或来源数据已变化，尚未确认。请重新生成并检查当前快照。',
+          'The preview expired or source data changed before confirmation. Nothing was confirmed; regenerate and review the current snapshot.');
+        return;
+      }
+      enableActions();
+    });
     clearPreview.addEventListener('click', () => {
       if (!current()) return;
       invalidate(); status.textContent = text('面板预览已清除；已复制或下载的内容不会被撤回。', 'Panel preview cleared; previously copied or downloaded content is not revoked.');

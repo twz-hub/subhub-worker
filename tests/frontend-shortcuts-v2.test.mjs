@@ -13,9 +13,9 @@ class Element {
   addEventListener(name, callback) { this.events[name] = callback; }
   remove() {}
 }
-function fixture() {
+function fixture(clipboard = { writeText: async () => {} }) {
   const document = { createElement: tag => new Element(tag), activeElement: null };
-  const context = { document }; runInNewContext(source, context);
+  const context = { document, navigator: { clipboard } }; runInNewContext(source, context);
   let epoch = 1;
   const preferences = { enabled: true, keys: { search: '/', next: 'n', previous: 'p', select: 'x', all: 'a' } };
   const api = context.SubHubPanelShortcutsV2;
@@ -112,4 +112,20 @@ test('practice tracks unique enabled node actions only and reset is session guar
   view.preferences.enabled = true; press('p'); view.expire(); reset.events.click();
   assert.match(progress.textContent, /1\/5/);
   view.api.clear(); assert.equal(view.root.children.length, 0);
+});
+
+test('copy exports only the visible filtered shortcuts and reports clipboard failures actionably', async () => {
+  let copied = '';
+  const view = fixture({ writeText: async value => { copied = value; } });
+  const controls = view.root.children[2].children.find(child => child.className === 'shortcut-discovery-controls');
+  const search = view.root.children[2].children[0], copy = controls.children[2], feedback = view.root.children[8];
+  search.value = '下一个节点'; search.events.input();
+  await copy.events.click();
+  assert.match(copied, /^n\t下一个节点\tnodes$/);
+  assert.match(feedback.textContent, /已复制 1 项/);
+  assert.doesNotMatch(copied, /删除|PRIVATE/);
+  const unavailable = fixture({});
+  await unavailable.root.children[2].children.find(child => child.className === 'shortcut-discovery-controls').children[2].events.click();
+  assert.match(unavailable.root.children[8].textContent, /手动复制/);
+  unavailable.api.clear();
 });

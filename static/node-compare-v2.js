@@ -96,7 +96,12 @@
     const difference = Math.round((value - baseline) * 10) / 10;
     if (difference === 0) return text('与基准相同', 'Same as reference');
     const amount = `${difference > 0 ? '+' : ''}${difference}`;
-    if (key === 'latency') return text(`较基准 ${amount} ms`, `${amount} ms vs reference`);
+    if (key === 'latency') {
+      const magnitude = `${Math.abs(difference)} ms`;
+      return difference < 0
+        ? text(`较基准低 ${magnitude}`, `${magnitude} lower than reference`)
+        : text(`较基准高 ${magnitude}`, `${magnitude} higher than reference`);
+    }
     if (key === 'successRate') return text(`较基准 ${amount} 个百分点`, `${amount} percentage points vs reference`);
     return text(`较基准 ${amount} 分`, `${amount} points vs reference`);
   }

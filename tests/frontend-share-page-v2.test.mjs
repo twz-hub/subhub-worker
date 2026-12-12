@@ -119,6 +119,19 @@ test('expired or changed previews cannot be exported without renewed review', as
   }
 });
 
+test('review confirmation rejects expired or changed previews before enabling export', () => {
+  for (const change of [view => view.setClock(601000), view => view.setSubs([{ node_count: 99 }])]) {
+    const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+    actions[0].events.click();
+    change(view);
+    confirm(view);
+    assert.equal(content.children[7].children[0].checked, false);
+    assert.equal(content.children[7].children[0].disabled, true);
+    assert.equal(actions[1].disabled, true);
+    assert.match(view.root.children[1].textContent, /尚未确认|Nothing was confirmed/);
+  }
+});
+
 test('clear removes the local preview and restores keyboard focus', () => {
   const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
   actions[0].events.click(); confirm(view); actions[3].events.click();

@@ -128,7 +128,7 @@ test('reference node produces evidence-bounded metric deltas and can be switched
   const parent = view.document.createElement('div');
   view.api.render(parent, view.nodes.slice(0, 2), { baselineIndex: 1 });
   assert.match(parent.textContent, /比较基准|Reference node/);
-  assert.match(parent.textContent, /较基准 -760 ms|-760 ms vs reference/);
+  assert.match(parent.textContent, /较基准低 760 ms|760 ms lower than reference/);
   assert.match(parent.textContent, /较基准 \+53 分|\+53 points vs reference/);
   const reference = descendants(parent).find(node => node.tagName === 'select');
   assert.equal(reference.attributes['aria-label'], '比较基准节点');
@@ -136,6 +136,8 @@ test('reference node produces evidence-bounded metric deltas and can be switched
   const table = descendants(parent).find(node => node.tagName === 'table');
   assert.equal(descendants(table).some(node => node.className === 'node-compare-v2-reference-badge'), true);
   assert.equal(view.api.delta('latency', null, 40), null);
+  assert.equal(view.api.delta('latency', 800, 40), '较基准高 760 ms');
+  assert.equal(view.api.delta('latency', 40, 40), '与基准相同');
   assert.equal(view.api.delta('quality', 200, 40), '较基准 +160 分');
 });
 

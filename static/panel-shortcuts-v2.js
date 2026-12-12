@@ -57,19 +57,38 @@
     }
     scope.value = 'all'; scopeLabel.appendChild(scope);
     const reset = create('button', text('清空筛选', 'Clear filters')); reset.type = 'button'; reset.className = 'btn btn-ghost';
-    controls.append(scopeLabel, reset);
+    const copy = create('button', text('复制当前快捷键', 'Copy visible shortcuts')); copy.type = 'button'; copy.className = 'btn btn-ghost';
+    copy.setAttribute('aria-label', text('复制当前筛选显示的快捷键文本', 'Copy the currently filtered shortcut list as text'));
+    controls.append(scopeLabel, reset, copy);
+    const copyStatus = create('p'); copyStatus.setAttribute('role', 'status'); copyStatus.setAttribute('aria-live', 'polite');
     const renderRows = () => {
       body.replaceChildren(); const query = search.value.trim().slice(0, 80).toLowerCase();
       const filtered = entries.filter(item => (scope.value === 'all' || item.scope === scope.value) && (item.key + ' ' + item.label + ' ' + item.scope + ' ' + (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages'))).toLowerCase().includes(query));
+      copy.disabled = filtered.length === 0;
       for (const item of filtered) {
         const line = create('tr'); const key = create('th', item.key); key.scope = 'row';
         line.append(key, create('td', item.label), create('td', (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages')) + (item.enabled ? '' : text(' · 已停用', ' · Disabled')))); body.appendChild(line);
       }
       status.textContent = filtered.length ? text('显示 ', 'Showing ') + filtered.length + text(' 项快捷键。', ' shortcuts.') : text('没有匹配项。可清空搜索，或到快捷键设置修改映射。', 'No matches. Clear the search or edit mappings in shortcut settings.');
+      return filtered;
     };
     search.addEventListener('input', () => { if (current()) renderRows(); });
     scope.addEventListener('change', () => { if (current()) renderRows(); });
     reset.addEventListener('click', () => { if (!current()) return; search.value = ''; scope.value = 'all'; renderRows(); search.focus?.(); });
+    copy.addEventListener('click', async () => {
+      if (!current()) return;
+      const filtered = renderRows();
+      if (!filtered.length) return;
+      const content = filtered.map(item => `${item.key}\t${item.label}\t${item.scope}${item.enabled ? '' : text('\t已停用', '\tDisabled')}`).join('\n');
+      try {
+        const writeText = globalThis.navigator?.clipboard?.writeText;
+        if (typeof writeText !== 'function') throw new Error('clipboard_unavailable');
+        await writeText.call(globalThis.navigator.clipboard, content);
+        if (current()) copyStatus.textContent = text('已复制 ', 'Copied ') + filtered.length + text(' 项当前筛选快捷键。', ' visible shortcuts.');
+      } catch {
+        if (current()) copyStatus.textContent = text('无法访问剪贴板；可选择下方表格内容并手动复制。', 'Clipboard access is unavailable. Select and copy the table text manually.');
+      }
+    });
     const practiced = new Set();
     const progress = create('p'); progress.className = 'shortcut-practice-progress'; progress.setAttribute('role', 'status'); progress.setAttribute('aria-live', 'polite');
     const showProgress = () => { progress.textContent = text('本次已练习节点按键：', 'Node keys practiced this session: ') + practiced.size + '/5' + text('。仅当前页面内存；不执行实际操作。', '. Page memory only; no actual actions.'); };
@@ -92,7 +111,7 @@
       if (entry.enabled && Object.hasOwn(defaults, entry.action)) { practiced.add(entry.action); showProgress(); }
     });
     label.appendChild(controls);
-    root.append(heading, note, label, table, practice, status, progress, resetPractice); renderRows();
+    root.append(heading, note, label, table, practice, status, progress, resetPractice, copyStatus); renderRows();
   }
   function mount(parent) { clear(); root?.remove(); if (!parent) return null; root = create('section'); root.className = 'panel-shortcuts-v2'; root.setAttribute('aria-label', text('快捷键学习工具', 'Shortcut learning tool')); parent.appendChild(root); update(); return root; }
   globalThis.SubHubPanelShortcutsV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, catalog, matchPractice, mount, update, clear });

@@ -105,11 +105,17 @@
       bar.setAttribute('x', String(x)); bar.setAttribute('y', String(130 - height)); bar.setAttribute('width', '64'); bar.setAttribute('height', String(height)); bar.setAttribute('class', 'dashboard-v2-bar dashboard-v2-' + grade);
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'title'); title.textContent = label(gradeLabels[grade]) + ': ' + count; bar.appendChild(title); svg.appendChild(bar);
       const caption = document.createElementNS('http://www.w3.org/2000/svg', 'text'); caption.setAttribute('x', String(x + 32)); caption.setAttribute('y', '151'); caption.setAttribute('text-anchor', 'middle'); caption.textContent = label(gradeLabels[grade]); svg.appendChild(caption);
+      const share = data.total ? Math.round(count / data.total * 1000) / 10 + '%' : '—';
       const number = document.createElementNS('http://www.w3.org/2000/svg', 'text'); number.setAttribute('x', String(x + 32)); number.setAttribute('y', String(Math.max(14, 123 - height))); number.setAttribute('text-anchor', 'middle'); number.textContent = String(count); svg.appendChild(number);
+      const proportion = document.createElementNS('http://www.w3.org/2000/svg', 'text'); proportion.setAttribute('x', String(x + 32)); proportion.setAttribute('y', '169'); proportion.setAttribute('text-anchor', 'middle'); proportion.textContent = share; svg.appendChild(proportion);
     });
     section.appendChild(svg);
     const list = create('ul', undefined, 'panel-dashboard-v2-legend');
-    for (const grade of grades) list.appendChild(create('li', label(gradeLabels[grade]) + ': ' + data.distribution[grade]));
+    for (const grade of grades) {
+      const count = data.distribution[grade], share = data.total ? Math.round(count / data.total * 1000) / 10 + '%' : text('无节点', 'No nodes');
+      list.appendChild(create('li', label(gradeLabels[grade]) + ': ' + count + ' / ' + data.total + ' · ' + share));
+    }
+    section.appendChild(create('p', text('占比按当前已加载节点计算；待评估节点保留在分母中。', 'Shares use currently loaded nodes as the denominator; unrated nodes remain included.')));
     section.appendChild(list);
     return section;
   }
@@ -172,7 +178,10 @@
     content.appendChild(renderEvidence(data));
     const details = create('section', undefined, 'panel-dashboard-v2-details'); details.appendChild(create('h3', text('来源构成', 'Source composition')));
     const sourceList = create('ul');
-    for (const item of data.origins) sourceList.appendChild(create('li', label(item.label) + ': ' + item.count));
+    for (const item of data.origins) {
+      const share = data.total ? Math.round(item.count / data.total * 1000) / 10 + '%' : text('无节点', 'No nodes');
+      sourceList.appendChild(create('li', label(item.label) + ': ' + item.count + ' / ' + data.total + ' · ' + share));
+    }
     if (!data.origins.length) sourceList.appendChild(create('li', text('暂无节点来源信息', 'No node source information')));
     details.appendChild(sourceList);
     details.appendChild(create('p', text('数据为本地已加载快照；不代表全库、SLA 或平台额度。生成时间：', 'Data is a local loaded snapshot; it is not full inventory, SLA, or platform quota. Generated: ') + data.generatedAt));
