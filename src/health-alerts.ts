@@ -103,7 +103,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const previous = normalizeHealthAlertState(inputState, now);
   const state: HealthAlertState = { version: 2, rules: [] };
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean; notify: boolean }> = [];
-  const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; complete: boolean }> = [];
+  const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; eligiblePercent: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
@@ -113,7 +113,8 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const eligibleNodes = nodes.filter(node => hasEvidence(rule, node, now)).length;
     const unknownNodes = nodes.length - eligibleNodes;
     const complete = nodes.length > 0 && unknownNodes === 0;
-    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, complete });
+    const eligiblePercent = nodes.length ? Math.round(eligibleNodes * 1000 / nodes.length) / 10 : null;
+    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, eligiblePercent, complete });
     const matchedNodes = nodes.filter(node => matches(rule, node, now)).length;
     if (matchedNodes) {
       const ongoing = retained?.active === true;

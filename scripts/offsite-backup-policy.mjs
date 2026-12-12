@@ -110,13 +110,19 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
   const missingTargetIds = policy.enabled ? policy.targets.filter(target => !latestReplicas.some(item => item.targetId === target.id)).map(target => target.id) : [];
   const retainedArchiveIds = [...selected].sort();
   const reviewCandidates = archives.filter(item => !selected.has(item.archiveId)).map(item => item.archiveId).sort();
+  const retentionByTarget = policy.targets.map(target => {
+    const targetArchives = archives.filter(item => item.targetId === target.id);
+    return { targetId: target.id,
+      retainedArchives: targetArchives.filter(item => selected.has(item.archiveId)).length,
+      reviewCandidates: targetArchives.filter(item => !selected.has(item.archiveId)).length };
+  });
   return { version: 1, enabled: policy.enabled, scope: 'local_offsite_backup_retention_advisory', generatedAt: new Date(nowMs).toISOString(),
     status: !policy.enabled ? 'disabled' : !latest ? 'missing_inventory' : missingDomains ? 'degraded' : 'ready',
     requirements: { minimumFailureDomains: policy.minimumFailureDomains, configuredTargets: policy.targets.length,
       latestSnapshotId: latest?.snapshotId ?? null, observedFailureDomains: domains.size, missingDomains, missingTargetIds,
       freshnessPolicy: { maxAgeDays: ARCHIVE_FRESHNESS_WARNING_DAYS, scope: 'per_target_latest_archive' },
       staleTargetIds: targetCoverage.filter(target => target.freshness === 'stale').map(target => target.targetId), targetCoverage },
-    retention: { ...retention, retainedArchiveIds, reviewCandidates, neverDeleteAutomatically: true },
+    retention: { ...retention, retainedArchiveIds, reviewCandidates, byTarget: retentionByTarget, neverDeleteAutomatically: true },
     limitations: { archiveIntegrityMustBeVerifiedBeforeInventoryEntry: true, encryptedCopiesOnly: true,
       uploadsPerformed: false, networkAccess: false, targetCredentialsIncluded: false } };
 }

@@ -62,6 +62,10 @@ test('retention selects daily weekly monthly representatives and only proposes r
   assert.ok(result.retention.reviewCandidates.includes('a-99'));
   assert.equal(result.retention.neverDeleteAutomatically, true);
   assert.equal(JSON.stringify(result).includes('sha256'), false);
+  assert.deepEqual(result.retention.byTarget, [
+    { targetId: 'primary', retainedArchives: result.retention.retainedArchiveIds.length, reviewCandidates: result.retention.reviewCandidates.length },
+    { targetId: 'offline', retainedArchives: 0, reviewCandidates: 0 },
+  ]);
 });
 
 test('identical archive timestamps use a stable archive ID tie break', () => {

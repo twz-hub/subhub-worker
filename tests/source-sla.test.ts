@@ -67,3 +67,16 @@ test('source SLA reports the latest observed attempt without changing cumulative
   assert.equal(byId.get('last-success')?.status, 'unknown');
   assert.doesNotMatch(JSON.stringify(result), /fetch_failed.*private|lastError|url/);
 });
+
+test('source SLA reports a bounded cumulative observation age without changing eligibility', () => {
+  const result = evaluateSourceSla([
+    { id: 'known-window', enabled: true, observation: { ...success(5, 4), observedSince: now - 123_456 } },
+    { id: 'missing-window', enabled: true, observation: { ...success(5, 4), observedSince: null } },
+    { id: 'future-window', enabled: true, observation: { ...success(5, 4), observedSince: now + 1 } },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('known-window')?.observationWindowMs, 123_456);
+  assert.equal(byId.get('missing-window')?.observationWindowMs, null);
+  assert.equal(byId.get('future-window')?.observationWindowMs, null);
+  assert.ok(result.sources.every(row => row.status === 'within_sla'));
+});
