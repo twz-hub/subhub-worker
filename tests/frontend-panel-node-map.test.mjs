@@ -72,7 +72,7 @@ test('map exposes aggregate text, native filter buttons and session-safe callbac
   const root = api.mount(parent);
   assert.match(root.textContent, /不是实际定位/);
   assert.doesNotMatch(root.textContent, /SECRET|secret\.example/);
-  const button = descendants(root).find(element => element.tag === 'button');
+  const button = descendants(root).find(element => element.tag === 'button' && element.className.includes('btn-sm'));
   assert.equal(button.type, 'button');
   button.events.click(); assert.deepEqual(selected, ['JP']);
   owner++; button.events.click(); assert.equal(selected.length, 1);
@@ -123,7 +123,7 @@ test('region search and sorting are local, bounded, accessible and preserve cont
   assert.doesNotMatch(root.textContent, /JP/);
   const sort = find().find(element => element.tag === 'select');
   sort.value = 'quality'; sort.events.change(); assert.equal(find().find(element => element.tag === 'select').focused, true);
-  const tableButtons = find().filter(element => element.tag === 'button');
+  const tableButtons = find().filter(element => element.tag === 'button' && element.className.includes('btn-sm'));
   assert.equal(tableButtons.length, 1);
   assert.equal(tableButtons[0].textContent, '未知地区');
   search = find().find(element => element.tag === 'input'); search.value = 'not-a-region'; search.events.input();
@@ -168,6 +168,25 @@ test('coverage sorting surfaces regions with the least rated evidence first', ()
   assert.match(rows[1].textContent, /FR/);
   assert.match(rows[2].textContent, /US/);
   assert.match(rows[3].textContent, /JP/);
+});
+
+test('reset map view clears a no-result search, restores node order and returns focus to search', () => {
+  const api = fixture(), parent = new Element('main');
+  const nodes = [{ country: 'US' }, { country: 'JP' }, { country: 'FR' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(parent), find = () => descendants(root);
+  let search = find().find(element => element.tag === 'input');
+  search.value = 'absent'; search.events.input();
+  assert.match(root.textContent, /没有匹配地区/);
+  let sort = find().find(element => element.tag === 'select'); sort.value = 'code'; sort.events.change();
+  const reset = find().find(element => element.tag === 'button' && element.className.includes('panel-node-map-reset'));
+  assert.ok(reset);
+  reset.events.click();
+  search = find().find(element => element.tag === 'input');
+  sort = find().find(element => element.tag === 'select');
+  assert.equal(search.value, ''); assert.equal(search.focused, true); assert.equal(sort.value, 'nodes');
+  assert.match(root.textContent, /3 \/ 3/);
+  assert.deepEqual(find().filter(element => element.tag === 'tr').slice(1).map(row => row.children[0].textContent), ['FR', 'JP', 'US']);
 });
 
 test('regional probe availability excludes untested nodes and remains unknown without checks', () => {

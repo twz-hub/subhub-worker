@@ -7,12 +7,12 @@ import { webcrypto } from 'node:crypto';
 const script = readFileSync(new URL('../static/panel-pwa.js', import.meta.url), 'utf8');
 const worker = readFileSync(new URL('../static/panel-offline-worker.js', import.meta.url), 'utf8');
 class Element {
-  children = []; content = ''; listeners = {};
+  children = []; content = ''; listeners = {}; attributes = {};
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
   appendChild(child) { this.children.push(child); return child; }
   replaceChildren(...children) { this.children = children; this.content = ''; }
-  setAttribute() {}
+  setAttribute(key, value) { this.attributes[key] = String(value); }
   addEventListener(name, callback) { this.listeners[name] = callback; }
 }
 function ui(overrides = {}) {
@@ -92,6 +92,18 @@ test('logout invalidates pending enable and stale controls', async () => {
   button.listeners.click();
   assert.deepEqual(view.calls, []);
   assert.equal(view.root.hidden, true);
+});
+
+test('offline-help controls expose polite status and busy lifecycle to assistive technology', async () => {
+  let finish;
+  const view = ui({ getRegistration: () => new Promise(resolve => { finish = resolve; }) });
+  const status = () => view.root.children.find(child => child.attributes.role === 'status');
+  assert.equal(status().attributes['aria-live'], 'polite');
+  assert.equal(status().attributes['aria-atomic'], 'true');
+  const pending = view.api.enable();
+  assert.equal(view.root.attributes['aria-busy'], 'true');
+  finish(undefined); await pending;
+  assert.equal(view.root.attributes['aria-busy'], 'false');
 });
 
 test('stale registration completion cannot unregister a newer session service or delete its cache', async () => {

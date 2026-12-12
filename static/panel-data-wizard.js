@@ -224,7 +224,7 @@
     else if (lines.every(line => /^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line))) kinds.add('url');
     else if (/^[{[]/.test(first)) {
       try { JSON.parse(text); kinds.add('json'); } catch { }
-    } else if (/^(?:proxies|proxy-groups|rules|outbounds|inbounds):\s*(?:\n|$)/m.test(text)) kinds.add('yaml');
+    } else if (/^(?:proxies|proxy-groups|proxy-providers|rules|outbounds|inbounds|listeners|route|dns|tun|experimental|mixed-port|socks-port|port|allow-lan|mode|log-level):(?:[ \t]*.*)?\s*$/m.test(text)) kinds.add('yaml');
     // A long, alphabet-only token may be Base64, but is never decoded here.
     else if (lines.length === 1 && text.length >= 32 && /^[A-Za-z0-9+/=_-]+$/.test(text)) kinds.add('base64?');
     if (!kinds.size) {

@@ -75,10 +75,17 @@
       const option = create('option', label); option.value = value; sort.appendChild(option);
     }
     sort.setAttribute('aria-label', text('地区排序', 'Sort regions'));
-    sort.value = order; sortLabel.appendChild(sort); controls.append(searchLabel, sortLabel); body.appendChild(controls);
+    sort.value = order; sortLabel.appendChild(sort);
+    const reset = create('button', text('重置地区视图', 'Reset region view'), 'btn btn-ghost panel-node-map-reset'); reset.type = 'button';
+    reset.setAttribute('aria-label', text('清除地区搜索并恢复默认排序', 'Clear region search and restore default sorting'));
+    controls.append(searchLabel, sortLabel, reset); body.appendChild(controls);
     search.addEventListener('input', () => { if (current()) { regionQuery = search.value.trim().slice(0, 12).toLowerCase(); render(data, 'search'); } });
     sort.addEventListener('change', () => { if (current()) { order = ['quality', 'coverage', 'code'].includes(sort.value) ? sort.value : 'nodes'; render(data, 'sort'); } });
-    if (focus === 'search') search.focus?.(); else if (focus === 'sort') sort.focus?.();
+    reset.addEventListener('click', () => {
+      if (!current()) return;
+      regionQuery = ''; order = 'nodes'; render(data, 'reset');
+    });
+    if (focus === 'search' || focus === 'reset') search.focus?.(); else if (focus === 'sort') sort.focus?.();
     const result = create('p', text('显示地区 ', 'Regions shown: ') + regions.length + ' / ' + data.regions.length + text('；图例与上方计数保留完整快照口径，筛选和排序不发起请求。', '; the legend and totals above describe the full snapshot. Filtering and sorting make no requests.'));
     result.setAttribute('role', 'status'); body.appendChild(result);
     if (!regions.length) { body.appendChild(create('p', text('没有匹配地区。清空地区搜索以恢复全部标签。', 'No matching region. Clear the region search to restore all labels.'))); return data; }

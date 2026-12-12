@@ -147,6 +147,8 @@ test('optional import recognition classifies formats without exposing sample con
   assert.match(description.children.at(-1).textContent, /JSON/);
   input.value = 'proxies:\n  - name: sample'; recognize.events.click();
   assert.match(description.children.at(-1).textContent, /YAML/);
+  input.value = 'mixed-port: 7890\nmode: rule'; recognize.events.click();
+  assert.match(description.children.at(-1).textContent, /YAML/);
   input.value = 'Q'.repeat(40); recognize.events.click();
   assert.match(description.children.at(-1).textContent, /可能是 Base64/);
   assert.match(description.children.at(-1).textContent, /未解码/);

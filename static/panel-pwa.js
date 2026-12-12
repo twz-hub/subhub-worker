@@ -56,6 +56,7 @@
     if (!root) return;
     if (!authorized() || owner !== dependencies.epoch?.()) { clear(); return; }
     root.replaceChildren(); root.hidden = false;
+    root.setAttribute('aria-busy', String(busy));
     root.appendChild(create('h3', text('安全离线说明（可选）', 'Safe offline help (optional)')));
     root.appendChild(create('p', text('仅缓存公开离线说明、样式和图标；不缓存登录面板、API、节点、订阅或凭证。离线不能管理，也不会重放操作。', 'Caches only public offline help, styles and an icon. No signed-in panel, API, node, subscription or credential data is cached. Offline management and operation replay are unavailable.')));
     root.appendChild(create('p', text('启用仅安装本地离线服务，不保证浏览器支持应用安装；无需接管当前页面，重新打开后生效。', 'Enabling installs an offline service only; app installation depends on your browser. It does not take over this page; reopen to activate.')));
@@ -67,7 +68,7 @@
     }
     root.appendChild(actions);
     const status = create('p', supported() ? message : text('此环境不支持安全离线服务。请保持联网使用面板。', 'Secure offline services are unavailable here. Keep the panel online.'));
-    status.setAttribute('role', 'status'); root.appendChild(status);
+    status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true'); root.appendChild(status);
   }
   function update() {
     if (!authorized()) { clear(); return; }

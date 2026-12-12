@@ -106,7 +106,14 @@
     }
     root.appendChild(controls);
     const paletteChoices = create('div'); paletteChoices.className = 'theme-editor-palette-choices';
-    paletteChoices.setAttribute('role', 'group'); paletteChoices.setAttribute('aria-label', text('快速预览配色', 'Quick palette preview'));
+    paletteChoices.setAttribute('role', 'toolbar'); paletteChoices.setAttribute('aria-label', text('快速预览配色', 'Quick palette preview'));
+    paletteChoices.addEventListener('keydown', event => {
+      if (!current(captured, version) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      const choices = [...paletteChoices.children]; const index = choices.indexOf(document.activeElement);
+      if (index < 0 || !choices.length) return;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
+      event.preventDefault(); choices[next].focus();
+    });
     for (const [value, title, color] of [
       ['default', text('默认配色', 'Default palette'), '#347b50'],
       ['ocean', text('海蓝配色', 'Ocean palette'), '#075985'],
@@ -115,6 +122,7 @@
     ]) {
       const choice = create('button', title); choice.type = 'button'; choice.className = 'theme-editor-palette-choice';
       choice.dataset.themeField = 'palette-choice'; choice.dataset.palette = value; choice.setAttribute('aria-pressed', String(draft.palette === value));
+      choice.tabIndex = draft.palette === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
       choice.setAttribute('aria-label', title + text('，只更新本地预览', ', updates local preview only'));
       choice.style.setProperty('--theme-choice-color', color);
       if (focusField === 'palette-choice' && document.activeElement?.dataset?.palette === value) focusTarget = choice;
@@ -123,7 +131,14 @@
     }
     root.appendChild(paletteChoices);
     const cornerChoices = create('div'); cornerChoices.className = 'theme-editor-corner-choices';
-    cornerChoices.setAttribute('role', 'group'); cornerChoices.setAttribute('aria-label', text('快速预览圆角', 'Quick corner preview'));
+    cornerChoices.setAttribute('role', 'toolbar'); cornerChoices.setAttribute('aria-label', text('快速预览圆角', 'Quick corner preview'));
+    cornerChoices.addEventListener('keydown', event => {
+      if (!current(captured, version) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      const choices = [...cornerChoices.children]; const index = choices.indexOf(document.activeElement);
+      if (index < 0 || !choices.length) return;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
+      event.preventDefault(); choices[next].focus();
+    });
     for (const [value, title] of [
       ['default', text('默认圆角', 'Default corners')],
       ['square', text('小圆角', 'Small corners')],
@@ -131,6 +146,7 @@
     ]) {
       const choice = create('button', title); choice.type = 'button'; choice.className = 'theme-editor-corner-choice';
       choice.dataset.themeField = 'corner-choice'; choice.dataset.corners = value;
+      choice.tabIndex = draft.corners === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
       choice.setAttribute('aria-pressed', String(draft.corners === value));
       choice.addEventListener('click', () => { if (current(captured, version)) preview({ ...draft, corners: value }); });
       if (focusField === 'corner-choice' && document.activeElement?.dataset?.corners === value) focusTarget = choice;

@@ -176,6 +176,29 @@ test('quick corner choices update only the draft, preserve focus and expose the 
   assert.equal(view.document.body.dataset.panelCorners, 'round');
 });
 
+test('palette and corner toolbars use roving focus and retain activation for Enter or Space', () => {
+  const view = fixture();
+  for (const [className, selectedIndex] of [['theme-editor-palette-choices', 0], ['theme-editor-corner-choices', 0]]) {
+    const toolbar = descendants(view.root).find(node => node.className === className);
+    assert.equal(toolbar.attributes.role, 'toolbar');
+    assert.equal(toolbar.children.filter(node => node.tabIndex === 0).length, 1);
+    const first = toolbar.children[0]; first.focus();
+    let prevented = false;
+    toolbar.events.keydown({ key: 'ArrowRight', preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(view.document.activeElement, toolbar.children[1]);
+    toolbar.events.keydown({ key: 'End', preventDefault() { prevented = true; } });
+    assert.equal(view.document.activeElement, toolbar.children.at(-1));
+    toolbar.events.keydown({ key: 'Home', preventDefault() { prevented = true; } });
+    assert.equal(view.document.activeElement, first);
+    assert.equal(toolbar.children[selectedIndex].attributes['aria-pressed'], 'true');
+  }
+  const palette = descendants(view.root).find(node => node.className === 'theme-editor-palette-choices');
+  palette.children[1].focus(); palette.children[1].events.click();
+  assert.equal(view.document.activeElement, descendants(view.root).find(node => node.dataset.palette === 'ocean'));
+  assert.equal(view.document.activeElement.tabIndex, 0);
+});
+
 test('default palette samples have contrast evidence and responsive comparison remains bounded', () => {
   assert.ok(contrast('#88cf9c', '#0a0e16') >= 4.5);
   assert.ok(contrast('#2f7547', '#ffffff') >= 4.5);
