@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-accessibility.js', import.meta.url), 'utf8');
 function fixture() {
-  const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, dataset: {}, textContent: '',
+  const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, dataset: {}, textContent: '', id: '',
     setAttribute(key, value) { this.attributes[key] = value; }, closest() { return this.ancestorHidden ? {} : null; },
     replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); }, prepend(child) { this.children.unshift(child); },
     addEventListener(key, callback) { this.events[key] = callback; }, focus() { document.activeElement = this; }, remove() { this.isConnected = false; } });
@@ -72,6 +72,8 @@ test('skip control has visible focus, touch dimensions and reduced-motion suppor
 test('high contrast preference toggles, persists locally and exposes pressed state', () => {
   const view = fixture(), root = view.body.children[0], contrast = root.children[2];
   assert.equal(contrast.attributes['aria-pressed'], 'false');
+  assert.equal(contrast.attributes['aria-describedby'], root.children[3].id);
+  assert.match(root.children[3].textContent, /仅保存在此浏览器/);
   contrast.events.click();
   assert.equal(view.body.dataset.panelContrast, 'high');
   assert.equal(contrast.attributes['aria-pressed'], 'true');
@@ -79,6 +81,7 @@ test('high contrast preference toggles, persists locally and exposes pressed sta
   view.setLanguage('en'); view.api.update();
   assert.equal(view.document.activeElement, null);
   assert.match(contrast.textContent, /Turn off high contrast/);
+  assert.match(root.children[3].textContent, /saved only in this browser/);
 });
 
 test('saved accessibility preferences restore and stale controls cannot change a later session', () => {

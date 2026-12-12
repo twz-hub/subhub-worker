@@ -142,6 +142,36 @@ test('quality explanations expose bilingual, bounded TCP evidence and preserve s
   assert.deepEqual(Object.keys(result).sort(), ['deductions', 'grade', 'label', 'reasons', 'samples', 'score']);
 });
 
+test('each deduction has a bilingual, code-specific manual next step without changing score output', () => {
+  const context: any = {};
+  runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
+  const engine = context.SubHubNodeQuality;
+  const clock = Date.parse('2026-12-12T12:00:00Z');
+  const old = Date.parse('2026-12-01T12:00:00Z');
+  const rows = [
+    { code: 'unavailable', node: { status: 'dead', latency_ms: 0, last_check: new Date(clock).toISOString() } },
+    { code: 'status', node: { status: 'unknown', latency_ms: 0, last_check: new Date(clock).toISOString() } },
+    { code: 'latency_missing', node: { status: 'alive', latency_ms: null, last_check: new Date(clock).toISOString() } },
+    { code: 'latency', node: { status: 'alive', latency_ms: 600, last_check: new Date(clock).toISOString() } },
+    { code: 'samples', node: { status: 'alive', latency_ms: 0, last_check: new Date(clock).toISOString(), history: [{ t: new Date(clock).toISOString(), ok: 1 }] } },
+    { code: 'stability', node: { status: 'alive', latency_ms: 0, last_check: new Date(clock).toISOString(), history: [{ t: new Date(clock).toISOString(), ok: 0 }] } },
+    { code: 'fail_streak', node: { status: 'alive', latency_ms: 0, fail_streak: 2, last_check: new Date(clock).toISOString() } },
+    { code: 'freshness_missing', node: { status: 'alive', latency_ms: 0, last_check: 'invalid' } },
+    { code: 'freshness', node: { status: 'alive', latency_ms: 0, last_check: new Date(old).toISOString() } },
+  ];
+  for (const { code, node } of rows) {
+    const result = engine.scoreNodeQuality(node, clock);
+    assert.ok(result.deductions.some((item: any) => item.code === code), code);
+    const zh = engine.explainQuality(result, 'zh-CN').reasons.find((item: any) => item.code === code);
+    const en = engine.explainQuality(result, 'en').reasons.find((item: any) => item.code === code);
+    assert.ok(zh?.nextStep.includes('手动'), code);
+    assert.ok(en?.nextStep.toLowerCase().includes('manually'), code);
+    assert.notEqual(zh.nextStep, en.nextStep, code);
+  }
+  assert.deepEqual(Object.keys(engine.scoreNodeQuality({ status: 'alive', latency_ms: 0, last_check: new Date(clock).toISOString() })).sort(),
+    ['deductions', 'grade', 'label', 'reasons', 'samples', 'score']);
+});
+
 test('quality explanations keep absent evidence unrated and ignore malformed deduction details', () => {
   const context: any = {};
   runInNewContext(quality, context);

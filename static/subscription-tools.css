@@ -4,6 +4,11 @@
 .source-export-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(9rem, 1fr) auto auto; gap: 9px; align-items: end; }
 .source-export-field { display: grid; gap: 6px; min-width: 0; color: var(--text-dim); font-size: 12px; }
 .source-export-status { margin: 8px 0 0; }
+.source-export-row :is(select, .btn, .icon-btn) { min-height: 44px; }
+.source-export-row .source-export-field select { width: 100%; min-width: 0; }
+.source-export-row :is(button, select):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.source-export-copy[aria-busy="true"] { cursor: progress; }
+.source-export-status { overflow-wrap: anywhere; }
 
 @media (max-width: 700px) {
   .source-export-row { grid-template-columns: minmax(0, 1fr); }

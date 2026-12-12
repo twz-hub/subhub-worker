@@ -17,6 +17,7 @@ function fixture() {
   const downloads = [];
   const objectUrls = [];
   const requests = [];
+  const clipboardCalls = [];
   const signedOut = [];
   const copied = [];
   const windowEvents = new Map();
@@ -53,6 +54,7 @@ function fixture() {
   runInNewContext(script, {
     window, AbortController, URLSearchParams,
     navigator: { clipboard: { async writeText(text) {
+      clipboardCalls.push(text);
       if (clipboardGate) await clipboardGate.promise;
       if (clipboardError) throw new Error('Clipboard denied');
       copied.push(text);
@@ -81,7 +83,7 @@ function fixture() {
   });
   const selects = elements.filter(item => item.tag === 'select');
   const buttons = elements.filter(item => item.tag === 'button');
-  return { tools, requests, downloads, objectUrls, signedOut, copied, panel: section.panel, page, observer,
+  return { tools, requests, downloads, objectUrls, signedOut, copied, clipboardCalls, panel: section.panel, page, observer,
     forget: buttons[4], windowEvents,
     set clipboardError(value) { clipboardError = value; },
     source: selects[0], target: selects[1], download: buttons[0], copy: buttons[1], refresh: buttons[2], retry: buttons[3],
@@ -211,6 +213,41 @@ test('clipboard rejection clears generated text and gives a safe recovery instru
   assert.match(view.status.textContent, /复制失败.*重新下载/);
   assert.equal(view.downloads.length, 1);
   assert.equal(view.requests.length, requestCount + 1);
+});
+
+test('copy disables during a pending clipboard write and duplicate activation is ignored', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'one generated config' }) });
+  await exporting;
+  const gate = deferred(); view.clipboardGate = gate;
+  const firstCopy = view.copy.click();
+  assert.equal(view.copy.disabled, true);
+  assert.equal(view.copy['aria-busy'], 'true');
+  assert.match(view.copy.textContent, /正在复制/);
+  assert.match(view.status.textContent, /正在复制配置正文/);
+  await view.copy.click();
+  assert.equal(view.clipboardCalls.length, 1);
+  gate.resolve(); await firstCopy;
+  assert.deepEqual(view.copied, ['one generated config']);
+  assert.equal(view.copy.disabled, false);
+  assert.equal(view.copy['aria-busy'], 'false');
+  assert.equal(view.copy.textContent, '复制刚生成配置');
+});
+
+test('clearing or changing session while copy is pending does not repaint stale feedback', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'temporary config' }) });
+  await exporting;
+  const gate = deferred(); view.clipboardGate = gate;
+  const copying = view.copy.click();
+  view.tools.clear();
+  gate.resolve(); await copying;
+  assert.equal(view.panel.hidden, true);
+  assert.equal(view.status.textContent, '');
 });
 
 test('a delayed clipboard failure cannot clear a newer generated config', async () => {

@@ -130,6 +130,24 @@ test('filtered results remain keyboard navigable and stale click targets cannot 
   assert.deepEqual(view.calls, [['node', 'one']]);
 });
 
+test('Home and End move the active result to the first or last option without moving focus', () => {
+  const view = fixture();
+  view.setNodes(Array.from({ length: 30 }, (_, index) => ({ id: 'node-' + index, name: 'Tokyo ' + index })));
+  view.api.open(); view.search('Tokyo');
+  const focused = view.input; view.document.activeElement = focused;
+  view.key('End');
+  assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-19');
+  assert.equal(view.results.children[19].attributes['aria-selected'], 'true');
+  assert.equal(view.document.activeElement, focused);
+  view.key('Home');
+  assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-0');
+  assert.equal(view.results.children[0].attributes['aria-selected'], 'true');
+  assert.equal(view.document.activeElement, focused);
+  view.search('no-match');
+  view.key('End');
+  assert.equal(view.input.attributes['aria-activedescendant'], undefined);
+});
+
 test('composition, repeat, modifiers, other dialogs and unauthorized sessions suppress opening', () => {
   const view = fixture();
   for (const options of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { altKey: true }, { shiftKey: true }, { defaultPrevented: true }]) {

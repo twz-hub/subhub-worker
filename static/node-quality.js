@@ -34,6 +34,17 @@
       freshness_missing: ['没有可用测活时间，不用入库时间推断新鲜度。', 'No usable probe time exists; insertion time is not used as a freshness proxy.'],
       freshness: ['新鲜度只依据可验证的测活时间。', 'Freshness uses only a verifiable probe timestamp.'],
     },
+    nextSteps: {
+      unavailable: ['确认节点仍应保留后，再手动复测。', 'Confirm the node should remain, then retest it manually.'],
+      status: ['手动测活以确认当前可用状态。', 'Probe manually to confirm current availability.'],
+      latency_missing: ['手动测活以获取有效 TCP 延迟证据。', 'Probe manually to obtain valid TCP latency evidence.'],
+      latency: ['检查网络路径并手动复测；延迟不代表带宽。', 'Check the network path and retest manually; latency is not throughput.'],
+      samples: ['如需稳定性证据，可在不同时段手动测活。', 'For stability evidence, probe manually at different times.'],
+      stability: ['检查近期失败时段与网络路径，再手动复测。', 'Review recent failure times and network path, then retest manually.'],
+      fail_streak: ['核对连续失败是否仍存在，再手动复测确认。', 'Check whether consecutive failures persist, then retest manually.'],
+      freshness_missing: ['手动测活以产生带可信时间的最新证据。', 'Probe manually to produce current evidence with a trustworthy timestamp.'],
+      freshness: ['手动测活以更新过期的测活证据。', 'Probe manually to refresh stale probe evidence.'],
+    },
     coverage: { limited: ['有限', 'Limited'], developing: ['初步', 'Developing'], broader: ['较广', 'Broader'], unknown: ['未知', 'Unknown'] },
   };
 
@@ -97,9 +108,7 @@
       Object.hasOwn(explanationText.reasons, item.code) && Number.isSafeInteger(item.points) && item.points >= 0 && item.points <= 100) : [];
     const reasons = deductions.map(item => ({ code: item.code, points: item.points,
       title: choose(explanationText.reasons[item.code]), detail: choose(explanationText.details[item.code]),
-      nextStep: choose(item.code === 'samples' ? ['如需稳定性证据，可在不同时段手动测活。', 'For stability evidence, probe manually at different times.'] :
-        item.code === 'latency' ? ['检查网络路径，再手动复测延迟。', 'Check the network path, then retest latency manually.'] :
-          ['核对目标状态后手动测活，以更新证据。', 'Check the target, then probe manually to refresh evidence.']) }));
+      nextStep: choose(explanationText.nextSteps[item.code]) }));
     const samples = Number.isSafeInteger(result?.samples) && result.samples >= 0 && result.samples <= 14 ? result.samples : null;
     if (!rated) reasons.push({ code: 'unrated', points: null,
       title: choose(['暂无足够证据评分', 'Not enough evidence to score']),

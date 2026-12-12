@@ -88,6 +88,7 @@
   let sources = [];
   let retryAction = null;
   let generated = null;
+  let copying = null;
   const MAX_COPY_LENGTH = 2 * 1024 * 1024;
   const selected = () => sources.find(item => item.id === source.value);
 
@@ -109,7 +110,7 @@
     const allowed = sameSession(session, currentSession());
     refresh.disabled = source.disabled = target.disabled = retry.disabled = !allowed || !!active;
     download.disabled = !allowed || !!active || !selected() || selected().node_count < 1;
-    copy.disabled = !allowed || !!active || !generated || !sameSession(generated?.session, currentSession());
+    copy.disabled = !allowed || !!active || !generated || !!copying || !sameSession(generated?.session, currentSession());
     forget.hidden = !generated;
     forget.disabled = !allowed || !!active || !generated;
   }
@@ -129,6 +130,9 @@
     retry.hidden = true;
     retryAction = null;
     generated = null;
+    copying = null;
+    copy.setAttribute('aria-busy', 'false');
+    copy.textContent = '复制刚生成配置';
     copy.hidden = true;
     panel.hidden = true;
     controls();
@@ -244,6 +248,7 @@
   source.addEventListener('change', updateSelection);
   target.addEventListener('change', updateSelection);
   copy.addEventListener('click', async () => {
+    if (copying) return;
     if (!synchronize() || !generated || !sameSession(generated.session, session)) {
       generated = null;
       copy.hidden = true;
@@ -255,16 +260,28 @@
       return;
     }
     const owner = generated;
+    const attempt = { generated: owner, session };
+    copying = attempt;
+    copy.disabled = true;
+    copy.setAttribute('aria-busy', 'true');
+    copy.textContent = '正在复制…';
+    status.textContent = '正在复制配置正文；内容含敏感连接信息。';
     try {
       await navigator.clipboard.writeText(owner.text);
-      if (generated !== owner || !sameSession(owner.session, currentSession())) return;
+      if (copying !== attempt || generated !== owner || !sameSession(owner.session, currentSession())) return;
       status.textContent = '配置正文已复制到剪贴板。剪贴板内容包含敏感连接信息，请勿粘贴到不可信位置。';
     } catch {
-      if (generated !== owner || !sameSession(owner.session, currentSession())) return;
+      if (copying !== attempt || generated !== owner || !sameSession(owner.session, currentSession())) return;
       generated = null;
       copy.hidden = true;
       status.textContent = '复制失败；为避免保留配置正文，请重新下载后从文件中复制。';
-      controls();
+    } finally {
+      if (copying === attempt) {
+        copying = null;
+        copy.setAttribute('aria-busy', 'false');
+        copy.textContent = '复制刚生成配置';
+        controls();
+      }
     }
   });
   download.addEventListener('click', async () => {

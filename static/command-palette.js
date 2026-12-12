@@ -206,6 +206,12 @@
       if (!current()) { close(false); return; }
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation?.(); close(); }
+      else if (event.key === 'Home' || event.key === 'End') {
+        if (!matches.length) return;
+        event.preventDefault();
+        active = event.key === 'Home' ? 0 : matches.length - 1;
+        highlight();
+      }
       else if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
         event.preventDefault();
         active = matches.length ? (active + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length : 0;
