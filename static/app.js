@@ -1325,6 +1325,7 @@ function renderNodeRow(n) {
   const qualityDetails = qualityExplanation
     ? qualityExplanation.reasons.map(reason => reason.title + (reason.points === null ? '' : (qualityEnglish ? ' (−' + reason.points + ')' : '（−' + reason.points + '）')) +
       (qualityEnglish ? ': ' : '：') + reason.detail).join(qualityEnglish ? '; ' : '；') + (qualityEnglish ? ' · ' : ' · ') +
+      (qualityExplanation.calculation?.note || '') + (qualityEnglish ? ' ' : ' ') +
       (qualityExplanation.evidence.samples === null ? (qualityEnglish ? 'Samples unknown' : '样本未知') : qualityExplanation.evidence.samples + ' / ' + qualityExplanation.evidence.maximumSamples +
       (qualityEnglish ? ' valid TCP samples' : ' 个有效TCP样本')) + ' · ' + qualityExplanation.evidence.skipped
     : (quality.reasons.join('；') || '当前未扣分');

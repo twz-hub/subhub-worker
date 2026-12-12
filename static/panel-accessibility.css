@@ -2,3 +2,4 @@
 html body[data-panel-motion="reduced"] *,html body[data-panel-motion="reduced"] *::before,html body[data-panel-motion="reduced"] *::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 @media(max-width:560px){.panel-accessibility-setting{min-height:48px;width:100%;white-space:normal}}
 @media(prefers-reduced-motion:reduce){html body *,html body *::before,html body *::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+@media(forced-colors:active){.panel-accessibility-skip,.panel-accessibility-setting{border:1px solid ButtonText}.panel-accessibility-skip:focus,.panel-accessibility-setting:focus-visible,:focus-visible{outline:2px solid Highlight;outline-offset:3px}.panel-accessibility-setting[aria-pressed="true"]{border:2px solid Highlight;outline:2px solid Highlight}}

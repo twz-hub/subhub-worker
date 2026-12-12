@@ -56,6 +56,7 @@ test('quality explanation is produced from the pure scorer and escaped before HT
   assert.match(renderer, /Recent TCP evidence only/);
   assert.match(renderer, /基于近期 TCP 测活/);
   assert.match(renderer, /evidence\.maximumSamples/);
+  assert.match(renderer, /qualityExplanation\.calculation\?\.note/);
   assert.match(renderer, /evidence\.skipped/);
   assert.match(renderer, /qualityEnglish \? 'Samples unknown'/);
   assert.match(renderer, /qualityEnglish \? ' valid TCP samples'/);

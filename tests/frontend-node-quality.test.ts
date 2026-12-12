@@ -135,6 +135,10 @@ test('quality explanations expose bilingual, bounded TCP evidence and preserve s
   assert.equal(english.evidence.samples, 4);
   assert.equal(english.evidence.maximumSamples, 14);
   assert.equal(english.evidence.coverage, 'developing');
+  assert.deepEqual(JSON.parse(JSON.stringify(english.calculation)), {
+    startingScore: 100, deductionPoints: 98, floorApplied: false, displayedScore: 2,
+    note: 'Listed deductions are subtracted from 100, floored at 0; unrated nodes are not calculated.',
+  });
   assert.match(english.evidence.coverageNote, /final 14 history entries/);
   assert.ok(english.reasons.some((reason: any) => reason.code === 'stability' && reason.points === 8));
   assert.ok(english.reasons.every((reason: any) => typeof reason.nextStep === 'string' && reason.nextStep.length > 0));
@@ -181,6 +185,8 @@ test('quality explanations keep absent evidence unrated and ignore malformed ded
   assert.equal(unknown.gradeLabel, 'Unrated');
   assert.equal(unknown.evidence.samples, 0);
   assert.equal(unknown.reasons[0].code, 'unrated');
+  assert.equal(unknown.calculation.displayedScore, null);
+  assert.equal(unknown.calculation.floorApplied, false);
   const malformed = engine.explainQuality({ score: 101, grade: 'bogus', samples: 99,
     deductions: [{ code: 'latency', points: Number.MAX_SAFE_INTEGER, reason: 123 }, { code: 'secret', points: 90 }] });
   assert.equal(malformed.score, null);
@@ -189,7 +195,25 @@ test('quality explanations keep absent evidence unrated and ignore malformed ded
   assert.equal(malformed.reasons.length, 1);
   assert.equal(malformed.reasons[0].code, 'unrated');
   assert.equal(malformed.evidence.coverage, 'unknown');
+  assert.equal(malformed.calculation.deductionPoints, 0);
+  assert.equal(malformed.calculation.displayedScore, null);
   assert.match(malformed.reasons[0].nextStep, /手动测活/);
+});
+
+test('quality explanation makes the zero-score floor explicit when deductions exceed the base score', () => {
+  const context: any = {};
+  runInNewContext(quality, context);
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const result = context.SubHubNodeQuality.scoreNodeQuality({
+    status: 'dead', latency_ms: null, fail_streak: 20,
+    last_check: new Date(now - 8 * 24 * 3600000).toISOString(),
+  }, now);
+  const explanation = context.SubHubNodeQuality.explainQuality(result);
+  assert.equal(result.score, 0);
+  assert.ok(explanation.calculation.deductionPoints > 100);
+  assert.equal(explanation.calculation.floorApplied, true);
+  assert.equal(explanation.calculation.displayedScore, 0);
+  assert.match(explanation.calculation.note, /最低为 0/);
 });
 
 test('quality explanation describes the implemented history slice and sample-count tiers', () => {

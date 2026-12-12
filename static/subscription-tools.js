@@ -98,6 +98,14 @@
   const MAX_COPY_LENGTH = 2 * 1024 * 1024;
   const selected = () => sources.find(item => item.id === source.value);
 
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '';
+    if (bytes < 1024) return bytes + ' B';
+    const kibibytes = bytes / 1024;
+    if (kibibytes < 1024) return kibibytes.toFixed(kibibytes < 10 ? 1 : 0) + ' KiB';
+    return (kibibytes / 1024).toFixed(1) + ' MiB';
+  }
+
   function currentSession() {
     const value = deps?.getSession();
     return value?.admin && typeof value.id === 'string' && value.id
@@ -336,8 +344,10 @@
         }
       } catch { generated = null; copy.hidden = true; }
       if (!ownsRequest(owner)) return;
+      const size = formatBytes(blob.size);
       status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已下载为 ' +
         (format === 'clash' ? 'Clash / Mihomo YAML' : format === 'singbox' ? 'sing-box JSON' : 'Base64 链接文本') +
+        (size ? '，文件大小 ' + size : '') +
         (generated ? '。可复制刚生成的配置正文；内容含敏感连接信息，可随时清除页面暂存。' : tooLarge ? '；配置超过 2 MiB 暂存上限，不在页面保留正文，请从下载文件中复制。' : '；此浏览器暂不能读取已下载正文，仍可从下载文件中复制。');
     } catch (error) {
       if (ownsRequest(owner)) {

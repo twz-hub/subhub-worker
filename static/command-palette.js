@@ -77,7 +77,7 @@
     }
     if (!mask) return;
     if (!mask.hidden && !current()) close(false);
-    input.placeholder = label('搜索页面或节点（空格分词；type:/region:/status:）', 'Search pages or nodes (terms; type:/region:/status:)');
+    input.placeholder = label('搜索页面或节点（引号短语；type:/region:/status:）', 'Search pages or nodes ("phrases"; type:/region:/status:)');
     input.setAttribute('aria-label', label('搜索页面或节点名称，可按类型、地区、状态筛选', 'Search pages or nodes; filter by type, region, or status'));
     heading.textContent = label('搜索与跳转', 'Search and navigate');
     closeButton.textContent = label('关闭', 'Close');
@@ -87,7 +87,18 @@
   function parseQuery(value) {
     const terms = [];
     const filters = {};
-    const tokens = value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const tokens = [];
+    let token = '';
+    let quoted = false;
+    for (const character of value.trim().toLocaleLowerCase()) {
+      if (character === '"') { quoted = !quoted; continue; }
+      if (/\s/.test(character) && !quoted) {
+        if (token) tokens.push(token);
+        token = '';
+      } else token += character;
+    }
+    if (quoted) return { error: label('引号中的短语尚未闭合。', 'Close the quoted phrase before searching.') };
+    if (token) tokens.push(token);
     if (tokens.length > 12) return { error: label('最多输入 12 个关键词。', 'Use at most 12 query terms.') };
     for (const token of tokens) {
       const match = /^(type|region|status):(.*)$/.exec(token);
@@ -189,7 +200,7 @@
     mask.hidden = false;
     trigger?.setAttribute('aria-expanded', 'true');
     input.value = '';
-    input.placeholder = label('搜索页面或节点（空格分词；type:/region:/status:）', 'Search pages or nodes (terms; type:/region:/status:)');
+    input.placeholder = label('搜索页面或节点（引号短语；type:/region:/status:）', 'Search pages or nodes ("phrases"; type:/region:/status:)');
     input.setAttribute('aria-label', label('搜索页面或节点名称，可按类型、地区、状态筛选', 'Search pages or nodes; filter by type, region, or status'));
     heading.textContent = label('搜索与跳转', 'Search and navigate');
     trigger.textContent = label('搜索跳转 Ctrl+K', 'Search Ctrl+K');

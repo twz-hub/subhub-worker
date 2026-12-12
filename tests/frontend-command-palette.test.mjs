@@ -103,6 +103,21 @@ test('multiword search and explicit type, region, and health filters use safe lo
   assert.equal(view.results.children.length, 0);
 });
 
+test('quoted phrases stay together and unclosed quotes fail closed', () => {
+  const view = fixture();
+  view.setNodes([
+    { id: 'phrase', name: 'Tokyo edge backup', type: 'vless', country: 'jp', status: 'alive' },
+    { id: 'split', name: 'Tokyo northern edge', type: 'vless', country: 'jp', status: 'alive' },
+  ]);
+  view.api.open();
+  view.search('"Tokyo edge" status:alive');
+  assert.equal(view.results.children.length, 1);
+  assert.match(view.results.textContent, /Tokyo edge backup/);
+  view.search('"Tokyo edge');
+  assert.equal(view.results.children.length, 0);
+  assert.match(view.status.textContent, /引号中的短语尚未闭合/);
+});
+
 test('query relevance ranks exact node names ahead of earlier partial matches', () => {
   const view = fixture();
   view.setNodes([

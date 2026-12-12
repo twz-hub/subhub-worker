@@ -131,12 +131,13 @@ test('source tools load and download the selected format in the current session'
   view.target.value = 'singbox';
   const exporting = view.download.click();
   assert.match(view.requests.at(-1).url, /target=singbox/);
-  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, text: async () => 'sensitive singbox config' }) });
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, size: 1536, text: async () => 'sensitive singbox config' }) });
   await exporting;
   assert.equal(view.downloads.length, 1);
   assert.equal(view.downloads[0].name, 'subhub-source.json');
   assert.match(view.status.textContent, /已下载/);
   assert.match(view.status.textContent, /sing-box JSON/);
+  assert.match(view.status.textContent, /文件大小 1\.5 KiB/);
   assert.match(view.status.textContent, /可复制刚生成的配置正文/);
   assert.equal(view.copy.hidden, false);
   const requestCount = view.requests.length;

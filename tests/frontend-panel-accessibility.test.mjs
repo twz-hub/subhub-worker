@@ -120,4 +120,6 @@ test('high contrast preference and touch-sized control have style support', () =
   assert.match(css, /--panel-strong:#101010/);
   assert.match(css, /panel-accessibility-setting\{[^}]*min-height:44px/);
   assert.match(css, /max-width:560px\)\{\.panel-accessibility-setting\{min-height:48px/);
+  assert.match(css, /forced-colors:active/);
+  assert.match(css, /outline:2px solid Highlight/);
 });
