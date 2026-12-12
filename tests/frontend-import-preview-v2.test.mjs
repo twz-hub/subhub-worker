@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8');
 const componentSource = readFileSync(new URL('../static/panel-components.js', import.meta.url), 'utf8');
-class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } click() { this.events.click?.(); } }
+class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
 function createApi(withComponents = false) { const document = { createElement: tag => new Element(tag, document) }; const window = {}; const context = { document, window, globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document }; }
 const flatten = node => node.textContent;
 test('normalize bounds fields, flags partial API item lists and does not invent rename or removal data', () => { const { api } = createApi(); const value = api.normalize({ kind: 'x', count: 132, new_count: 132, dup_count: 0, errors: ['bad', '<img>'], items: [{ name: '<x>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }] }); assert.equal(value.countsKnown, true); assert.equal(value.truncated, true); assert.equal(value.items[0].name, '<x>'); assert.equal(value.items[0].duplicate, true); assert.equal('renamed' in value, false); assert.equal('removed' in value, false); });
@@ -92,7 +92,7 @@ test('stale preview controls and destroy cannot alter a later render', () => {
   assert.equal(parent.children.length, 0);
 });
 
-test('reset recovers an empty filtered preview and hides explicitly revealed addresses', () => {
+test('reset recovers an empty filtered preview, hides addresses and returns focus to search', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const payload = { count: 2, items: [
     { name: 'edge-a', type: 'ss', server: 'secret.invalid', dup: true },
@@ -107,6 +107,7 @@ test('reset recovers an empty filtered preview and hides explicitly revealed add
   assert.match(view.list.textContent, /没有可展示/);
   reset.click();
   assert.equal(search.value, ''); assert.equal(toggle.attributes['aria-pressed'], 'false');
+  assert.equal(document.activeElement, search);
   assert.match(view.list.textContent, /edge-a/); assert.match(view.list.textContent, /edge-b/);
   assert.doesNotMatch(view.list.textContent, /secret\.invalid/);
   const filters = controls.children.filter(child => child.className === 'btn btn-ghost');

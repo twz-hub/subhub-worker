@@ -102,7 +102,7 @@
       if (!current()) return;
       search.value = ''; active = 'all'; showAddresses = false;
       buttons.forEach((button, key) => button.setAttribute('aria-pressed', String(key === active)));
-      updateAddressToggle(); draw();
+      updateAddressToggle(); draw(); search.focus?.();
     });
     controls.appendChild(reset);
     parent.append(controls, count, list); draw();

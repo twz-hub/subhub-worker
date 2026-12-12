@@ -82,6 +82,6 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .node-actions { justify-content: flex-start; }
 }
 @media (orientation: landscape) and (max-height: 480px) {
-  .modal { max-height: calc(100dvh - 16px); }
+  .modal { max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
   .connection-notice { padding-block: 6px; }
 }

@@ -149,3 +149,8 @@ test('latency series preserves missing observations and never merges them with s
   assert.deepEqual({ ...result[1] }, { day: '2026-12-02', latency: null, samples: 4, successes: 2 });
   assert.equal(result[0].latency, 20);
 });
+
+test('latency point descriptions do not mislabel success counts as latency sample counts', () => {
+  const point = { day: '2026-12-04', latency: 25, samples: 8, successes: 6 };
+  assert.equal(view().latencyPointDescription(point), '2026-12-04 · 25 ms');
+});

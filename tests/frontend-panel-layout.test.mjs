@@ -97,9 +97,11 @@ test('layout order controls remain usable after rendering', () => {
 
 test('Alt+Arrow keys reorder a focused item and retain keyboard focus', () => {
   const view = fixture(); view.enable();
+  const list = view.root.children[3];
+  assert.equal(list.attributes['aria-label'], '总览工具排序列表');
   const first = view.root.children[3].children[0];
   assert.equal(first.tabIndex, 0);
-  assert.equal(first.attributes['aria-keyshortcuts'], 'Alt+ArrowUp Alt+ArrowDown');
+  assert.equal(first.attributes['aria-keyshortcuts'], 'Home End Alt+ArrowUp Alt+ArrowDown');
   let prevented = false;
   first.events.keydown({ target: first, altKey: true, key: 'ArrowDown', preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
@@ -107,6 +109,20 @@ test('Alt+Arrow keys reorder a focused item and retain keyboard focus', () => {
   assert.equal(view.document.activeElement.tag, 'li');
   assert.equal(view.document.activeElement.children[0].textContent, '地区分布');
   assert.match(view.root.children.at(-1).textContent, /布局顺序已更新/);
+});
+
+test('Home and End focus the first and last enabled layout items without reordering', () => {
+  const view = fixture(); view.enable();
+  const list = view.root.children[3], source = list.children[3];
+  const before = view.dashboard.children.map(node => node.id);
+  for (const [key, expected] of [['Home', list.children[0]], ['End', list.children.at(-1)]]) {
+    let prevented = false;
+    source.events.keydown({ target: source, key, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(view.document.activeElement, expected);
+  }
+  assert.deepEqual(view.dashboard.children.map(node => node.id), before);
+  assert.equal(view.storage.size, 0);
 });
 
 test('keyboard layout movement requires opt-in, ignores ordinary arrows and rejects stale items', () => {

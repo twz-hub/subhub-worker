@@ -163,11 +163,15 @@
       samples: bucket.samples, successes: bucket.successes }));
   }
 
+  function latencyPointDescription(point) {
+    return `${point.day} · ${point.latency} ms`;
+  }
+
   function renderLatency(data) {
     const series = latencySeries(data).filter(point => point.latency !== null);
     const heading = create('h4', label('成功样本延迟中位数', 'Median latency of successful observations'));
-    const note = create('p', label('与成功率分图展示，单位毫秒；仅包含成功且记录了有效延迟的样本。中位数不可跨日简单平均，也不代表代理端到端速度。',
-      'Shown separately from success rate, in milliseconds. Includes only successful observations with valid latency. Daily medians are not averaged across days and do not represent end-to-end proxy speed.'));
+    const note = create('p', label('与成功率分图展示，单位毫秒；仅包含成功且记录了有效延迟的样本，接口未提供这些延迟样本的单独数量。中位数不可跨日简单平均，也不代表代理端到端速度。',
+      'Shown separately from success rate, in milliseconds. Includes only successful observations with valid latency; the endpoint does not provide a separate count for those latency samples. Daily medians are not averaged across days and do not represent end-to-end proxy speed.'));
     if (!series.length) return [heading, note, create('p', label('当前窗口没有可用的成功延迟观测。', 'No successful latency observations are available in this window.'))];
     const svg = document.createElementNS(namespace, 'svg');
     svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
@@ -187,7 +191,7 @@
       const circle = document.createElementNS(namespace, 'circle');
       circle.setAttribute('cx', String(x)); circle.setAttribute('cy', String(y)); circle.setAttribute('r', '4');
       const title = document.createElementNS(namespace, 'title');
-      title.textContent = `${bucket.day} · ${bucket.latency} ms · ${bucket.successes}${label(' 个成功样本', ' successful samples')}`;
+      title.textContent = latencyPointDescription(bucket);
       circle.appendChild(title); svg.appendChild(circle);
     });
     const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', points.join(' ')); svg.appendChild(path);
@@ -324,7 +328,7 @@
     content = create('div', undefined, 'health-trends-content'); controls.append(field, button); root.append(heading, controls, status, content); parent.appendChild(root); root.hidden = !authorized(); return root;
   }
 
-  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, dailyExtremes, coverage, latencySeries,
+  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, dailyExtremes, coverage, latencySeries, latencyPointDescription,
     sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); else if (cache) render(cache.data); if (root) root.hidden = !authorized(); },
   });
 })();

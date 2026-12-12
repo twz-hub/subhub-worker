@@ -77,19 +77,26 @@
     const renderVersion = ++generation;
     root.replaceChildren();
     root.appendChild(create('h3', text('总览布局', 'Overview layout')));
-    root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目、使用上移下移按钮，或聚焦项目按 Alt+↑/↓ 调整。', 'Reorder these overview tools locally in this browser. Enable editing to drag items, use the move buttons, or focus an item and press Alt+Up/Down.')));
+    root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目、使用上移下移按钮，或聚焦项目按 Alt+↑/↓ 调整；Home/End 聚焦首尾项目。', 'Reorder these overview tools locally in this browser. Enable editing to drag items, use the move buttons, or press Alt+Up/Down on an item to reorder. Home/End focus the first or last item.')));
     const label = create('label', text('启用布局编辑 ', 'Enable layout editing ')), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
     const valid = () => current() && renderVersion === generation;
     checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; dragged = null; if (!enabled) history = []; render('toggle'); });
     label.appendChild(checkbox); root.appendChild(label);
     const list = create('ol'); list.className = 'panel-layout-list';
+    list.setAttribute('aria-label', text('总览工具排序列表', 'Overview tools reorder list'));
     let focus = null;
     for (const [index, id] of order.entries()) {
       const item = create('li'); item.draggable = enabled; item.tabIndex = enabled ? 0 : -1;
-      item.setAttribute('aria-keyshortcuts', enabled ? 'Alt+ArrowUp Alt+ArrowDown' : '');
+      item.setAttribute('aria-keyshortcuts', enabled ? 'Home End Alt+ArrowUp Alt+ArrowDown' : '');
       item.appendChild(create('span', moduleLabel(id)));
       item.addEventListener('keydown', event => {
         if (!valid() || !enabled || event.target !== item || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+        if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && ['Home', 'End'].includes(event.key)) {
+          const destination = event.key === 'Home' ? 0 : list.children.length - 1;
+          const target = list.children[destination];
+          if (target && target !== item) { event.preventDefault(); target.focus?.(); }
+          return;
+        }
         if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
         event.preventDefault();
         move(id, index + (event.key === 'ArrowUp' ? -1 : 1), 'keyboard:' + id);

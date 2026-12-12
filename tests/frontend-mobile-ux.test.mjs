@@ -184,4 +184,5 @@ test('language synchronization localizes notices, gesture guidance and boundary 
   assert.match(view.actions.children[2].textContent, /page boundary/);
   assert.equal(view.actions.children[2].attributes.role, 'status');
   assert.match(css, /orientation: landscape/);
+  assert.match(css, /@media \(orientation: landscape\) and \(max-height: 480px\) \{\s*\.modal \{ max-height: calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\)\); \}/);
 });
