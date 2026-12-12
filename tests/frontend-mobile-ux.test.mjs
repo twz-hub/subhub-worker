@@ -82,6 +82,7 @@ test('weak-network and data-saver notices use only supported browser signals', (
 });
 
 test('touch and narrow-screen rules retain visible focus, 44px controls and wrapping instead of clipping the page', () => {
+  assert.match(css, /@media \(max-width: 760px\) \{\s*:focus-visible \{ scroll-margin-block: 5rem; \}/);
   assert.match(css, /\.node-actions \.icon-btn[^}]*min-height: 44px/s);
   assert.match(css, /\.icon-btn[^}]*width: 44px; height: 44px/s);
   assert.match(css, /summary:focus-visible[^}]*outline: 2px/s);

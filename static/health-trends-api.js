@@ -72,6 +72,15 @@
     return { from: first.day, through: last.day, delta: Math.round((last.rate - first.rate) * 10) / 10, days: observed.length };
   }
 
+  function dailyExtremes(data) {
+    const currentUtcDay = typeof data.generatedAt === 'string' ? data.generatedAt.slice(0, 10) : null;
+    const observed = data.buckets.filter(bucket => bucket.day !== currentUtcDay && bucket.samples >= 3 && bucket.rate !== null);
+    if (observed.length < 2) return { days: observed.length, best: null, worst: null };
+    return { days: observed.length,
+      best: observed.reduce((winner, bucket) => bucket.rate > winner.rate ? bucket : winner),
+      worst: observed.reduce((winner, bucket) => bucket.rate < winner.rate ? bucket : winner) };
+  }
+
   function coverage(data) {
     const complete = data.buckets.slice(0, -1);
     let sparse = 0, missing = 0, streak = 0, gap = null;
@@ -165,12 +174,18 @@
         (signal.delta > 0 ? '+' : '') + signal.delta + label(' 个百分点（至少 3 个样本/日）', ' percentage points (at least 3 samples/day)');
     const signalSummary = create('p', signalText, 'health-trends-daily-signal');
     signalSummary.setAttribute('role', 'note');
+    const extremes = dailyExtremes(data);
+    const extremesSummary = create('p', extremes.best && extremes.worst
+      ? label(`完整日中表现范围：${extremes.worst.rate}%（${extremes.worst.day}，${extremes.worst.samples} 个样本）至 ${extremes.best.rate}%（${extremes.best.day}，${extremes.best.samples} 个样本）；按达到 3 个样本的完整 UTC 日比较。`,
+        `Complete-day observed range: ${extremes.worst.rate}% (${extremes.worst.day}, ${extremes.worst.samples} samples) to ${extremes.best.rate}% (${extremes.best.day}, ${extremes.best.samples} samples); complete UTC days with at least 3 samples only.`)
+      : label('达到 3 个样本的完整 UTC 日不足 2 天，暂不比较每日表现范围。', 'Fewer than two complete UTC days have at least 3 samples; daily range is unavailable.'), 'health-trends-daily-extremes');
+    extremesSummary.setAttribute('role', 'note');
     content.append(heading, note, totals, time);
     if (!data.summary.samples) {
       content.appendChild(create('p', label('范围内暂无有效 TCP 样本。可在测活后手动重新读取；不会自动测活。', 'No valid TCP samples in this scope. Load again after probing; this panel never starts probes automatically.')));
       return;
     }
-    if (data.days > 1) content.append(renderCoverage(data), signalSummary);
+    if (data.days > 1) content.append(renderCoverage(data), signalSummary, extremesSummary);
     content.append(renderComparison(data), create('h4', label('每日 TCP 成功率', 'Daily TCP success rate')));
     const svg = document.createElementNS(namespace, 'svg');
     svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
@@ -272,7 +287,7 @@
     content = create('div', undefined, 'health-trends-content'); controls.append(field, button); root.append(heading, controls, status, content); parent.appendChild(root); root.hidden = !authorized(); return root;
   }
 
-  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, coverage,
+  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, dailyExtremes, coverage,
     sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); else if (cache) render(cache.data); if (root) root.hidden = !authorized(); },
   });
 })();

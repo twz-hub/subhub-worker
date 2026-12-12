@@ -115,8 +115,14 @@
     reset.addEventListener('click', () => { if (!valid() || !enabled || activePreset === 'overview') return; const previous = order, previousPreset = activePreset; order = ids.slice(); activePreset = 'overview'; if (arrange()) { remember(previous, previousPreset); save(); render('reset'); } else { order = previous; activePreset = previousPreset; } }); root.appendChild(reset);
     const undoButton = create('button', text(`撤销布局调整 (${history.length})`, `Undo layout change (${history.length})`)); undoButton.type = 'button'; undoButton.className = 'btn btn-ghost'; undoButton.disabled = !enabled || !history.length;
     undoButton.addEventListener('click', () => { if (valid()) undo(); }); root.appendChild(undoButton);
-    const status = create('p', persisted ? text('布局顺序只保存在此浏览器；拖动不触发请求。', 'Layout order is saved only in this browser. Dragging does not send requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.')); status.setAttribute('role', 'status'); root.appendChild(status);
-    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : focusId === 'undo' ? checkbox : presetFocus || focus)?.focus?.();
+    const operation = focusId === 'undo' ? text('已撤销布局调整。当前顺序：', 'Layout change undone. Current order: ')
+      : focusId === 'reset' ? text('已恢复默认顺序。', 'Default order restored. ')
+        : typeof focusId === 'string' && focusId.startsWith('preset:') ? text('已应用布局预设。', 'Layout preset applied. ')
+          : ids.includes(focusId) ? text('布局顺序已更新。当前顺序：', 'Layout order updated. Current order: ') : '';
+    const orderSummary = operation ? order.map(moduleLabel).join(text('、', ', ')) : '';
+    const storageNote = persisted ? text('顺序只保存在此浏览器；拖动不触发请求。', 'Order is saved only in this browser; dragging sends no requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.');
+    const status = create('p', [operation, orderSummary, storageNote].filter(Boolean).join(' ')); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
+    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : focusId === 'undo' ? undoButton : presetFocus || focus)?.focus?.();
   }
   function clear() { generation++; enabled = false; dragged = null; history = []; owner = null; root?.remove(); root = null; }
   function mount(parent) {

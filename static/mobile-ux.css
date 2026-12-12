@@ -38,6 +38,7 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .cb-label { min-height: 44px; }
 }
 @media (max-width: 760px) {
+  :focus-visible { scroll-margin-block: 5rem; }
   main.container { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
   .topbar { padding-top: env(safe-area-inset-top); }
   .page-head-actions { min-width: 0; max-width: 100%; flex-wrap: wrap; }

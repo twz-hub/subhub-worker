@@ -35,7 +35,7 @@ test('local name and protocol search composes with status filters without changi
   const count = parent.children.find(child => child.className === 'import-preview-v2-result-count');
   assert.equal(search.type, 'search');
   assert.equal(search.maxLength, 80);
-  assert.equal(search.attributes['aria-label'], '按名称或协议查找预览节点');
+  assert.equal(search.attributes['aria-label'], '按名称、协议或地区查找预览节点');
   const filterButtons = controls.children.filter(child => child.tagName === 'button' && !child.className.includes('address-toggle'));
   assert.deepEqual(filterButtons.map(button => button.textContent), ['全部 (3)', '新增 (2)', '重复 (1)']);
   assert.equal(filterButtons[2].textContent, '重复 (1)');
@@ -50,6 +50,18 @@ test('local name and protocol search composes with status filters without changi
   search.value = 'Osaka'; search.events.input();
   assert.match(flatten(view.list), /当前筛选没有可展示的节点/);
   assert.match(count.textContent, /显示 0 \/ 3 个预览节点/);
+});
+test('local import preview search includes normalized region without revealing hidden addresses', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 2, items: [
+    { name: 'edge-a', type: 'vless', country: 'JP', server: 'secret-a.invalid', port: 443 },
+    { name: 'edge-b', type: 'ss', country: 'US', server: 'secret-b.invalid', port: 443 },
+  ] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
+  search.value = 'jp'; search.events.input();
+  assert.match(flatten(view.list), /edge-a/);
+  assert.doesNotMatch(flatten(view.list), /edge-b|secret-a/);
 });
 test('local search never searches or reveals server-address data', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);

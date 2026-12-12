@@ -120,7 +120,22 @@ test('one-step layout undo restores order and preset without changing storage sc
   assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 2, preset: 'overview', order: ids });
   assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), ids);
   assert.equal(view.root.children[6].disabled, true);
-  assert.equal(view.document.activeElement, view.root.children[2].children[0]);
+  assert.equal(view.document.activeElement, view.root.children[6]);
+});
+
+test('layout actions announce the resulting order and retain focus on reset and undo', () => {
+  const view = fixture(); view.enable();
+  view.api.move(ids[0], 7);
+  assert.equal(view.root.children[7].attributes['aria-live'], 'polite');
+  assert.match(view.root.children[7].textContent, /布局顺序已更新/);
+  assert.ok(view.root.children[7].textContent.indexOf('健康周报') < view.root.children[7].textContent.indexOf('地区分布'));
+  view.root.children[6].events.click();
+  assert.equal(view.document.activeElement, view.root.children[6]);
+  assert.match(view.root.children[7].textContent, /已撤销布局调整/);
+  view.api.move(ids[0], 7);
+  view.root.children[5].events.click();
+  assert.equal(view.document.activeElement, view.root.children[5]);
+  assert.match(view.root.children[7].textContent, /已恢复默认顺序/);
 });
 
 test('layout undo keeps a bounded stack across preset and reorder changes', () => {

@@ -119,3 +119,24 @@ test('daily signal with fewer than two sampled days reports unknown', () => {
   for (const bucket of value.buckets) { bucket.samples = 2; bucket.rate = 100; }
   assert.deepEqual({ ...view().dailySignal(value) }, { from: null, through: null, delta: null, days: 0 });
 });
+
+test('daily extremes compare only complete days with enough samples and retain earliest ties', () => {
+  const value = data();
+  value.buckets[0].rate = 50;
+  value.buckets[1].rate = 100;
+  value.buckets[2].rate = 100;
+  value.buckets[3].samples = 2; value.buckets[3].rate = 0;
+  value.buckets[6].rate = 0;
+  const result = view().dailyExtremes(value);
+  assert.equal(result.days, 5);
+  assert.equal(result.best.day, '2026-12-02');
+  assert.equal(result.worst.day, '2026-12-01');
+});
+
+test('daily extremes remain unavailable with fewer than two adequately sampled complete days', () => {
+  const value = data();
+  for (const bucket of value.buckets) { bucket.samples = 0; bucket.rate = null; }
+  value.buckets[0].samples = 4; value.buckets[0].rate = 100;
+  value.buckets[6].samples = 40; value.buckets[6].rate = 0;
+  assert.deepEqual({ ...view().dailyExtremes(value) }, { days: 1, best: null, worst: null });
+});
