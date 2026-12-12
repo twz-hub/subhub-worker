@@ -35,6 +35,23 @@ test('forecast reports time remaining until stale evidence without changing risk
   assert.equal(futureError.lastErrorAgeMs, null);
 });
 
+test('forecast reports time remaining to severe stale evidence without changing risk', () => {
+  const now = 1_800_000_000_000;
+  const before = forecastSourceHealth('before', { attempts: 3, successes: 3,
+    lastSyncAt: now - 10 * 86_400_000 }, now);
+  const boundary = forecastSourceHealth('boundary', { attempts: 3, successes: 3,
+    lastSyncAt: now - SOURCE_HEALTH_FORECAST_LIMITS.severeStaleAfterMs }, now);
+  const beyond = forecastSourceHealth('beyond', { attempts: 3, successes: 3,
+    lastSyncAt: now - SOURCE_HEALTH_FORECAST_LIMITS.severeStaleAfterMs - 1 }, now);
+  const missing = forecastSourceHealth('missing', { attempts: 3, successes: 0 }, now);
+  assert.equal(before.severeStaleInMs, 4 * 86_400_000);
+  assert.equal(boundary.severeStaleInMs, 0);
+  assert.equal(boundary.risk, 'moderate');
+  assert.equal(beyond.severeStaleInMs, 0);
+  assert.equal(beyond.risk, 'high');
+  assert.equal(missing.severeStaleInMs, null);
+});
+
 test('forecast bounds sources, contains hostile observation shapes and reveals no provider details', () => {
   const now = 1_800_000_000_000;
   const result = sourceHealthForecastReport([

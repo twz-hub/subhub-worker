@@ -116,3 +116,8 @@ per-owner limit, when the coordinator count has crossed the fairness-reserve
 start. The count is zero before that point and for classes without a reserve.
 It exposes neither owner identities nor per-owner counters, and is diagnostic
 only; admission decisions and persisted state are unchanged.
+
+Phase 10 adds `ownerCappedOwners`, the number of normalized active owners whose
+current window for that class has reached its per-owner limit. It is zero when
+no active owner is capped and exposes no owner identities or individual
+counters; it does not change admission, retry, or persistence behavior.

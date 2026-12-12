@@ -128,6 +128,19 @@ test('rate limit view counts owners currently subject to the fairness reserve wi
   assert.doesNotMatch(JSON.stringify(view), /[a-d]{64}/);
 });
 
+test('rate limit view counts owners at their class caps without disclosing per-owner activity', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'e'.repeat(64), windows: { heavy: { at: current, count: API_RATE_LIMITS.heavy.owner } } },
+    { key: 'f'.repeat(64), windows: { heavy: { at: current, count: API_RATE_LIMITS.heavy.owner - 1 } } },
+    { key: '1'.repeat(64), windows: { read: { at: current, count: API_RATE_LIMITS.read.owner } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.classes.find(entry => entry.category === 'heavy')?.ownerCappedOwners, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'read')?.ownerCappedOwners, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'write')?.ownerCappedOwners, 0);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}/);
+});
+
 function fixture(denied = false) {
   let admissions = 0, identityReads = 0;
   const secret = 'synthetic-api-rate-secret-at-least-32-characters';

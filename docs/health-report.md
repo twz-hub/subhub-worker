@@ -8,6 +8,13 @@
 
 `coverage.measurementAgeHours` reports the newest, median, and oldest valid TCP measurement ages on the selected page, rounded to one decimal hour. All are `null` when that page has no measured nodes. The median is the middle age, or the mean of the two middle ages for an even-sized page. These are evidence recency summaries, not a freshness threshold or health decision; text reports render the same summary.
 
+Phase 10 adds `coverage.measurementAgeBands`, a fixed aggregate count of measured
+nodes with latest TCP evidence younger than one hour, from one to under 24 hours,
+at least 24 hours old, or with an unusable evidence timestamp. Band boundaries
+are exclusive at one and 24 hours respectively. The counts cover only the
+selected page and do not affect status, recommendations, or health decisions;
+the text report renders the same aggregate.
+
 稳定字段包括 `version:1`、`scope:selected_nodes_retained_tcp_health_report`、`generatedAt`、`window`、`status`、`coverage`、`statistics`、`forecast`、`dailyCoverage`、`dailyChange`、`buckets`、`recommendations`、`nextCursor` 和 `limits`。报告不返回节点列表、名称、端点、来源地址、连接详情或凭据。仅分页游标可能包含一个节点 ID。`coverage.completeInventory` 始终为 false，避免把选定页当成完整库存。`coverage.invalidSamplePercent` 是无效历史条目占有效、跳过与无效条目总数的百分比，保留一位小数；没有已分类条目时为 `null`。超大历史单独统计，不作为逐条无效样本计入分母。`statistics.medianLatencyMs` 仅使用成功样本中有效的延迟。
 
 `forecast` 对当前所选页的逐节点 24 小时阻尼趋势预测做只读汇总，返回状态计数、按`none/low/medium/high`分组的confidence数量、可用预测数和等权平均预测成功率。置信档位仅由样本数确定，不是校准概率；数据不足、时间跨度不足或新鲜度门槛不满足的节点只计入`unknown`且通常confidence为`none`，不进入平均值。它不构成全库存预测或 SLA，仅用于辅助人工排查，不触发调度或自动处置。

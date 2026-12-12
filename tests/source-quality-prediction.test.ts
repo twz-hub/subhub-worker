@@ -145,9 +145,13 @@ test('phase ten exposes attempts remaining to the next confidence tier without c
   const medium = predictSourceQuality('medium', { attempts: 3, successes: 2, lastSyncAt: now }, now);
   const high = predictSourceQuality('high', { attempts: 10, successes: 9, lastSyncAt: now }, now);
   assert.equal(none.attemptsToNextConfidence, 3);
+  assert.equal(none.attemptsToHighConfidence, 10);
   assert.equal(low.attemptsToNextConfidence, 2);
+  assert.equal(low.attemptsToHighConfidence, 9);
   assert.equal(medium.attemptsToNextConfidence, 7);
+  assert.equal(medium.attemptsToHighConfidence, 7);
   assert.equal(high.attemptsToNextConfidence, null);
+  assert.equal(high.attemptsToHighConfidence, 0);
   assert.equal(low.score, 100);
   assert.equal(medium.score, 67);
   assert.equal(high.score, 90);

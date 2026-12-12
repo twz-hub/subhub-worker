@@ -26,6 +26,12 @@ attempts needed to reach the next confidence tier (3 for medium, 10 for high),
 or null when confidence is already high. With no attempts it reports 3. This
 is a sample-count distance only; it does not promise that future observations
 will be successful and does not alter confidence, scores, status, or scheduling.
+
+Phase 11 adds `attemptsToHighConfidence`, the non-negative attempt-count gap to
+the existing 10-attempt high-confidence threshold. It is 10 when there are no
+observations and zero once that threshold is met. This progress diagnostic does
+not represent sample independence or outcome quality and does not alter the
+existing confidence tier or any score/status decision.
 # API 接入
 
 `GET /api/subs/quality` 为管理员只读接口，最多读取 100 个现存来源 ID；响应 `{ok:true,version:1,generatedAt,scope,sources}`，每来源字段遵循 `SourceQualityPrediction`，不含地址、名称或凭据。依据 DO 当前观测作确定性启发式评分，无训练模型；少量或缺失观测必须结合 confidence 判断。不发出探测，也不自动停用来源。

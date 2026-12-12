@@ -120,6 +120,26 @@ test('health report summarizes newest and oldest valid TCP measurement ages for 
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(fresh|old)/);
 });
 
+test('health report groups selected-page TCP evidence into fixed age bands', () => {
+  const history = (ageHours: number) => Array.from({ length: 3 }, (_, index) => ({
+    t: new Date(now - ageHours * 3_600_000 - (2 - index) * 60_000).toISOString(), ok: 1, ms: 42,
+  }));
+  const report = buildHealthReport(buildHealthTrends([
+    { id: 'private-recent', history: history(0.5) },
+    { id: 'private-day', history: history(1) },
+    { id: 'private-old', history: history(24) },
+  ], 7, now));
+  assert.deepEqual(report.coverage.measurementAgeBands, {
+    underOneHour: 1, oneToTwentyFourHours: 1, atLeastTwentyFourHours: 1, unknown: 0,
+  });
+  assert.match(healthReportText(report), /TCP evidence age bands: <1h=1; 1-24h=1; >=24h=1; unknown=0/);
+  const empty = buildHealthReport(buildHealthTrends([], 1, now));
+  assert.deepEqual(empty.coverage.measurementAgeBands, {
+    underOneHour: 0, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0, unknown: 0,
+  });
+  assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(recent|day|old)/);
+});
+
 test('coverage reports invalid sample share separately from skipped and oversized evidence', () => {
   const history = [sample(1), { ...sample(0), reason: 'udp_unsupported' }, { t: 'bad-time', ok: 1 }, sample(0)];
   const report = buildHealthReport(buildHealthTrends([{ id: 'private-quality-node', history, history_oversized: 1 }], 1, now));

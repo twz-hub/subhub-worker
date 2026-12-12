@@ -126,6 +126,7 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
             const ownerCount = owner.windows[category]?.count || 0;
             return ownerCount >= Math.ceil(limits.owner / 2) && ownerCount < limits.owner;
           }).length
-          : 0 };
+          : 0,
+        ownerCappedOwners: state.owners.filter(owner => (owner.windows[category]?.count || 0) >= limits.owner).length };
     }) };
 }
