@@ -197,7 +197,7 @@ export async function commitPreparedSubscription(env: Env, sub: Record<string, a
     return { added: 0, removed: 0, skipped: oldIds.length, retained: true, preflight };
   }
   const [old, otherSubs] = await env.DB.batch<any>([
-    env.DB.prepare('SELECT id,fingerprint,source,name,country FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
+    env.DB.prepare('SELECT id,fingerprint,source,name,country,pinned FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
     env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id!=?').bind(sub.id),
   ]);
   const sharedIds = new Set(otherSubs.results.flatMap(row => parseJSON<string[]>(row.node_ids, [])));
@@ -218,7 +218,7 @@ export async function commitPreparedSubscription(env: Env, sub: Record<string, a
   const updates: Array<{ id: string; name: string; country: string }> = [];
   for (const [index, node] of nodes.entries()) {
     const previous = oldByFingerprint.get(fingerprints[index]);
-    if (previous && canRenameSourceNode(mergePolicy, str(previous.source), source, sharedIds.has(str(previous.id))) &&
+    if (previous && canRenameSourceNode(mergePolicy, str(previous.source), source, sharedIds.has(str(previous.id)), !!previous.pinned) &&
         previous.name !== node.name && !renamed.has(str(previous.id))) {
       updates.push({ id: str(previous.id), name: node.name,
         country: mergePolicy.countryConflict === 'preserve-existing' ? str(previous.country) : detectCountry(node.name) });

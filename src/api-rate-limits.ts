@@ -21,6 +21,7 @@ const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/r
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/nodes/import', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
   '/api/nodes/dedup-preview',
+  '/api/nodes/history/replay', '/api/health/report', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
   '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
@@ -84,9 +85,26 @@ export function admitApiRequest(input: unknown, method: string, path: string, ow
     }
     const current = local?.windows[category];
     if (current && current.count >= limits.owner) return { state, retrySeconds: retry(current.at) };
+    if ((category === 'heavy' || category === 'write') && global.count >= Math.floor(limits.global * 0.8) &&
+        (current?.count || 0) >= Math.ceil(limits.owner / 2)) {
+      return { state, retrySeconds: retry(global.at) };
+    }
     if (!local) { local = { key: owner, windows: {} }; state.owners.push(local); }
     local.windows[category] = { at: current?.at ?? nowMs, count: (current?.count || 0) + 1 };
   }
   state.global[category] = { at: global.at, count: global.count + 1 };
   return { state, retrySeconds: 0 };
+}
+
+export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
+  const state = normalizeApiRateLimits(input, nowMs);
+  return { version: 1, scope: 'coordinator_api_admission', windowMs: API_RATE_WINDOW_MS,
+    activeOwners: state.owners.length, maxOwners: API_RATE_OWNER_LIMIT,
+    classes: Object.entries(API_RATE_LIMITS).map(([category, limits]) => {
+      const window = state.global[category as ManagedClass];
+      const count = window?.count || 0;
+      return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
+        remaining: Math.max(0, limits.global - count), resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
+        fairnessReserved: category === 'heavy' || category === 'write' ? Math.ceil(limits.global * 0.2) : 0 };
+    }) };
 }

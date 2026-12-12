@@ -16,6 +16,11 @@
 
 | Method | Path | 权限 | 用途 |
 | --- | --- | --- | --- |
+| GET | /api/subs/conflicts/preview | admin | 来源共享归属及同步字段策略只读预览 |
+| GET | /api/health/report | admin | 有界脱敏健康报告 JSON 或文本 |
+| GET | /api/subs/anomalies | admin | 保留同步观测的异常检测 |
+| GET | /api/nodes/history/replay | admin | 有界测活历史时间点回放 |
+| GET | /api/rate-limits | admin | 限流类别使用量及公平保留容量 |
 | GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
 | GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
 | GET | /api/distribution/template | admin | 查询声明式导出模板 |

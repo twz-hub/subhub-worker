@@ -18,7 +18,7 @@ import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageR
 import { StagedSync } from './staged-sync';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
-import { admitApiRequest, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
+import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
 import { captureScoreSnapshots, normalizeScoreSnapshots, scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
@@ -175,6 +175,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           this.rateLimits = result.state;
           return result.retrySeconds;
         },
+        rateLimitStatus: () => apiRateLimitView(this.rateLimits),
         registerDeviceSession: async entry => registerSession(this.deviceSessionState, entry),
         checkDeviceSession: async (userId, version, sid) => checkSession(this.deviceSessionState, userId, version, sid),
         deviceSessions: async (userId, version, sid) => listSessions(this.deviceSessionState, userId, version, sid),

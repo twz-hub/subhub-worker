@@ -1,5 +1,13 @@
 # Independent backup and recovery
 
+## Verify and rotate an encrypted archive
+
+`node scripts/backup-archive.mjs verify --input FILE` authenticates and validates an existing `SUBHUB01` archive without writing plaintext. Supply the existing passphrase through `SUBHUB_BACKUP_PASSPHRASE`; the command returns only fixed metadata and `verified:true`. It does not prove that the backup can be restored against a future schema; continue to run the isolated recovery drill.
+
+`node scripts/backup-archive.mjs rekey --input FILE --output NEW_FILE` decrypts in memory and creates a fresh v01 archive with a new salt and IV. Supply the old passphrase through `SUBHUB_BACKUP_PASSPHRASE` and the distinct new passphrase through `SUBHUB_BACKUP_NEW_PASSPHRASE`, each 32–4096 UTF-8 bytes. Both values belong in a local private environment supplied by a password manager, never command arguments or committed files. Remove them from the environment after use. The original archive remains unchanged and existing destinations are rejected. Verify the new archive with its new passphrase and retain the original until recovery and independent storage checks pass.
+
+All file-producing operations now write a private 0600 temporary file beside the destination, flush it, and publish the complete file using an exclusive hard link. The destination is never partially visible or overwritten; filesystems without hard-link support fail closed. Ordinary failures remove temporary files. A process or machine crash can leave a private temporary file (including plaintext for an explicit decrypt operation), so use a private directory and inspect stale `.subhub-archive-*.tmp` files after a crash. Verification and rekey do not create plaintext temporary files. JavaScript strings and crypto-internal allocations cannot be guaranteed erased; the tool clears its directly held plaintext and derived-key buffers where possible. Worker backups and Cloudflare secrets are unchanged.
+
 ## Existing backup scope
 
 SubHub already keeps the latest seven daily automatic business backups in the

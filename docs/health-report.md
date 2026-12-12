@@ -1,0 +1,13 @@
+# 健康报告生成
+
+管理员通过 `GET /api/health/report` 获取 JSON，或 `GET /api/health/report?format=text` 下载固定文件名 `subhub-health-report.txt` 的文本。支持 `/api/v1/health/report` 别名、统一鉴权及重型读限流；没有公开报告地址或自动通知。JSON 成功响应为 `{ok:true,...report}`。
+
+查询 `days` 可为 1、7、14、30，默认 7；`limit` 为 1–100，默认 50；可用 `after` 继续分页，或 `ids` 精确选择最多 100 个节点。`ids` 不能与 `limit`、`after` 混用。重复或未知参数、无效格式均拒绝。JSON 的 `nextCursor` 是继续分页的节点 ID，不是完整库存统计。文本只含聚合结果；需更多分页时使用 JSON 契约。
+
+报告复用健康趋势读取及 60 秒 DO 缓存，不发出探测或额外写库。每节点最多处理既有保留的 40 条样本，每条历史正文最多 65,536 字符，每页最多 100 节点，每报告最多 30 日桶。数据缺失、过期清理、重启前未记录等不能由报告补回。日桶使用 UTC。
+
+稳定字段包括 `version:1`、`scope:selected_nodes_retained_tcp_health_report`、`generatedAt`、`window`、`status`、`coverage`、`statistics`、`buckets`、`recommendations`、`nextCursor` 和 `limits`。报告不返回节点列表、名称、端点、来源地址、连接详情或凭据。仅分页游标可能包含一个节点 ID。`coverage.completeInventory` 始终为 false，避免把选定页当成完整库存。`statistics.medianLatencyMs` 仅使用成功样本中有效的延迟。
+
+每节点至少三个有效 TCP 测量才视为 measured；一页没有 measured 节点时 `status:unknown`，不能因为没有失败样本而声称健康。平台限制与 UDP 不支持样本计入 skipped，不视为测量成功。至少存在 measured 节点且页面总测量成功率低于 50% 时状态为 degraded；否则存在下降趋势为 notice，其余为 healthy。此状态只描述所选保留 TCP 证据，不保证协议握手、UDP 或实际客户端可用。
+
+建议仅为固定代码：`COLLECT_MORE_OBSERVATIONS`、`REVIEW_FAILED_TCP_CHECKS`、`REVIEW_DECLINING_NODES`、`REVIEW_UNSUPPORTED_PROBES`、`REVIEW_HISTORY_COVERAGE`。不会自动禁用、修改节点或触发远程通知。

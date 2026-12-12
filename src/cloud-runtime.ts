@@ -18,6 +18,7 @@ import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { usageRollupView } from './usage-rollup';
+import type { apiRateLimitView } from './api-rate-limits';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -199,6 +200,7 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  rateLimitStatus?(): ReturnType<typeof apiRateLimitView>;
   exportTemplate?(): ExportTemplatePolicy;
   setExportTemplate?(policy: ExportTemplatePolicy): void;
   configHistory?(): ReturnType<typeof configHistoryView>;

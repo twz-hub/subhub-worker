@@ -1,0 +1,64 @@
+import type { Env } from './types';
+import { healthTrends, type buildHealthTrends } from './health-trends';
+import { PublicError } from './util';
+
+type Trends = ReturnType<typeof buildHealthTrends>;
+
+export function buildHealthReport(trends: Trends) {
+  const measuredNodes = trends.nodes.filter(node => node.coverage.state === 'measured').length;
+  const decliningNodes = trends.nodes.filter(node => node.trend.direction === 'declining').length;
+  const improvingNodes = trends.nodes.filter(node => node.trend.direction === 'improving').length;
+  const recommendations: string[] = [];
+  const sufficient = measuredNodes > 0;
+  const degraded = sufficient && trends.summary.successRatePercent !== null && trends.summary.successRatePercent < 50;
+  if (!sufficient) recommendations.push('COLLECT_MORE_OBSERVATIONS');
+  if (degraded) recommendations.push('REVIEW_FAILED_TCP_CHECKS');
+  if (decliningNodes) recommendations.push('REVIEW_DECLINING_NODES');
+  if (trends.summary.skippedSamples) recommendations.push('REVIEW_UNSUPPORTED_PROBES');
+  if (trends.summary.invalidSamples || trends.summary.oversizedHistories) recommendations.push('REVIEW_HISTORY_COVERAGE');
+  return {
+    version: 1,
+    scope: 'selected_nodes_retained_tcp_health_report',
+    generatedAt: trends.generatedAt,
+    window: { days: trends.window.days, from: trends.window.from, through: trends.window.through, timezone: 'UTC' },
+    status: !sufficient ? 'unknown' : degraded ? 'degraded' : decliningNodes ? 'notice' : 'healthy',
+    coverage: { selectedNodes: trends.summary.nodeCount, measuredNodes,
+      insufficientNodes: trends.summary.nodeCount - measuredNodes, maxRetainedSamplesPerNode: 40,
+      skippedSamples: trends.summary.skippedSamples, invalidSamples: trends.summary.invalidSamples,
+      oversizedHistories: trends.summary.oversizedHistories, completeInventory: false,
+      probe: 'retained_tcp_only', minimumSamplesPerMeasuredNode: 3 },
+    statistics: { samples: trends.summary.samples, successes: trends.summary.successes, failures: trends.summary.failures,
+      successRatePercent: trends.summary.successRatePercent, medianLatencyMs: trends.summary.medianLatencyMs,
+      decliningNodes, improvingNodes },
+    buckets: trends.buckets.slice(0, 30).map(bucket => ({ day: bucket.day, samples: bucket.samples,
+      successes: bucket.successes, failures: bucket.failures, successRatePercent: bucket.successRatePercent,
+      medianLatencyMs: bucket.medianLatencyMs })),
+    recommendations,
+  };
+}
+
+export async function healthReport(env: Env, url: URL, nowMs = Date.now()) {
+  const format = url.searchParams.get('format') ?? 'json';
+  if (!['json', 'text'].includes(format) || url.searchParams.getAll('format').length > 1) throw new PublicError('健康报告格式无效');
+  const selection = new URL(url);
+  selection.searchParams.delete('format');
+  const trends = await healthTrends(env, selection, nowMs);
+  return { format: format as 'json' | 'text', report: { ...buildHealthReport(trends), nextCursor: trends.nextCursor,
+    limits: { ...trends.limits } } };
+}
+
+export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
+  return [
+    `SubHub health report ${report.generatedAt}`,
+    `Status: ${report.status}`,
+    `Window UTC: ${report.window.from} through ${report.window.through}`,
+    `Coverage: ${report.coverage.selectedNodes} selected nodes; ${report.coverage.measuredNodes} measured; ${report.coverage.insufficientNodes} insufficient`,
+    `Retained TCP only: at most ${report.coverage.maxRetainedSamplesPerNode} samples per node; this is a selected page, not complete inventory coverage`,
+    `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
+    `Success rate: ${report.statistics.successRatePercent === null ? 'unknown' : report.statistics.successRatePercent + '%'}`,
+    `Median successful latency: ${report.statistics.medianLatencyMs === null ? 'unknown' : report.statistics.medianLatencyMs + ' ms'}`,
+    `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
+    `Recommendations: ${report.recommendations.join(', ') || 'none'}`,
+    ...report.buckets.map(bucket => `${bucket.day}: samples=${bucket.samples}; success-rate=${bucket.successRatePercent === null ? 'unknown' : bucket.successRatePercent + '%'}`),
+  ].join('\n') + '\n';
+}

@@ -1,13 +1,13 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
-import { closeSync, fstatSync, fsyncSync, openSync, readSync, unlinkSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { closeSync, fstatSync, fsyncSync, linkSync, openSync, readSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const MAX_BACKUP_BYTES = 32 * 1024 * 1024;
 const MAGIC = Buffer.from('SUBHUB01');
 const HEADER_BYTES = 52;
 const ROOT_KEYS = new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings', 'metadata']);
-const USAGE = 'Usage: node scripts/backup-archive.mjs encrypt|decrypt --input FILE --output NEW_FILE';
+const USAGE = 'Usage: node scripts/backup-archive.mjs encrypt|decrypt|rekey --input FILE --output NEW_FILE; verify --input FILE';
 
 function validatePassword(password) {
   if (typeof password !== 'string' || Buffer.byteLength(password) < 32 || Buffer.byteLength(password) > 4096) {
@@ -95,37 +95,60 @@ function readBoundedFile(path, maximum) {
   }
 }
 
-export function archiveBackup({ operation, input, output, password }) {
-  if (!['encrypt', 'decrypt'].includes(operation) || typeof input !== 'string' || !input.trim() ||
-      typeof output !== 'string' || !output.trim()) throw new Error(USAGE);
-  const inputPath = resolve(input), outputPath = resolve(output);
+export function archiveBackup({ operation, input, output, password, newPassword }) {
+  if (!['encrypt', 'decrypt', 'verify', 'rekey'].includes(operation) || typeof input !== 'string' || !input.trim() ||
+      (operation === 'verify' ? output !== undefined : typeof output !== 'string' || !output.trim())) throw new Error(USAGE);
+  const inputPath = resolve(input), outputPath = operation === 'verify' ? null : resolve(output);
   const normalize = path => process.platform === 'win32' ? path.toLowerCase() : path;
-  if (normalize(inputPath) === normalize(outputPath)) throw new Error('Input and output must be different files.');
+  if (outputPath && normalize(inputPath) === normalize(outputPath)) throw new Error('Input and output must be different files.');
   validatePassword(password);
-  const source = readBoundedFile(inputPath, MAX_BACKUP_BYTES + (operation === 'decrypt' ? HEADER_BYTES : 0));
-  const result = operation === 'encrypt' ? encryptBackup(source, password) : decryptBackup(source, password);
-  let descriptor;
+  if (operation === 'rekey') {
+    validatePassword(newPassword);
+    if (password === newPassword) throw new Error('New passphrase must differ from the existing passphrase.');
+  }
+  const source = readBoundedFile(inputPath, MAX_BACKUP_BYTES + (operation === 'encrypt' ? 0 : HEADER_BYTES));
+  let plaintext, result;
   try {
-    descriptor = openSync(outputPath, 'wx', 0o600);
+    if (operation === 'encrypt') result = encryptBackup(source, password);
+    else {
+      plaintext = decryptBackup(source, password);
+      if (operation === 'verify') return { operation, format: 'SUBHUB01', inputBytes: source.length, verified: true };
+      result = operation === 'rekey' ? encryptBackup(plaintext, newPassword) : plaintext;
+    }
+    writeNewFile(outputPath, result);
+    return { operation, format: 'SUBHUB01', inputBytes: source.length, outputBytes: result.length };
+  } finally {
+    plaintext?.fill(0);
+    if (operation === 'encrypt') source.fill(0);
+  }
+}
+
+function writeNewFile(outputPath, result) {
+  const temporary = join(dirname(outputPath), '.subhub-archive-' + randomBytes(16).toString('hex') + '.tmp');
+  let descriptor;
+  let created = false;
+  try {
+    descriptor = openSync(temporary, 'wx', 0o600);
+    created = true;
     writeFileSync(descriptor, result);
     fsyncSync(descriptor);
+    closeSync(descriptor);
+    descriptor = undefined;
+    linkSync(temporary, outputPath);
   } catch (error) {
-    if (descriptor !== undefined) {
-      closeSync(descriptor);
-      descriptor = undefined;
-      try { unlinkSync(outputPath); } catch { /* Preserve the original input on a failed write. */ }
-    }
     if (error.code === 'EEXIST') throw new Error('Output exists; refusing to overwrite.');
     throw new Error('Unable to create a complete output file.');
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
+    if (created) {
+      try { unlinkSync(temporary); } catch {}
+    }
   }
-  return { operation, format: 'SUBHUB01', inputBytes: source.length, outputBytes: result.length };
 }
 
 export function parseArchiveArgs(args) {
   const [operation, ...flags] = args;
-  if (!['encrypt', 'decrypt'].includes(operation) || flags.length !== 4) throw new Error(USAGE);
+  if (!['encrypt', 'decrypt', 'verify', 'rekey'].includes(operation) || flags.length !== (operation === 'verify' ? 2 : 4)) throw new Error(USAGE);
   const values = {};
   for (let index = 0; index < flags.length; index += 2) {
     const name = flags[index], value = flags[index + 1];
@@ -133,14 +156,15 @@ export function parseArchiveArgs(args) {
         typeof value !== 'string' || !value.trim() || value.startsWith('--')) throw new Error(USAGE);
     values[name] = value;
   }
-  if (!values['--input'] || !values['--output']) throw new Error(USAGE);
-  return { operation, input: values['--input'], output: values['--output'] };
+  if (!values['--input'] || (operation === 'verify' ? values['--output'] : !values['--output'])) throw new Error(USAGE);
+  return { operation, input: values['--input'], ...(operation === 'verify' ? {} : { output: values['--output'] }) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const options = parseArchiveArgs(process.argv.slice(2));
-    console.log(JSON.stringify(archiveBackup({ ...options, password: process.env.SUBHUB_BACKUP_PASSPHRASE })));
+    console.log(JSON.stringify(archiveBackup({ ...options, password: process.env.SUBHUB_BACKUP_PASSPHRASE,
+      newPassword: process.env.SUBHUB_BACKUP_NEW_PASSPHRASE })));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

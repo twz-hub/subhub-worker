@@ -31,6 +31,10 @@ import { createImportSource, importSourceLabel } from './source-groups';
 import { predictSourceQuality } from './source-quality-prediction';
 import { buildDedupPreview } from './dedup-preview';
 import { applyExportTemplate, validateExportTemplatePolicy, type ExportTemplateTarget } from './export-templates';
+import { subscriptionAnomalyReport } from './subscription-anomalies';
+import { nodeHistoryReplay } from './node-history-replay';
+import { previewSyncConflicts } from './sync-conflicts';
+import { healthReport, healthReportText } from './health-report';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -101,6 +105,28 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/subs/conflicts/preview': async ctx => ok(await previewSyncConflicts(ctx.env, ctx.url)),
+  'GET /api/health/report': async ctx => {
+    const result = await healthReport(ctx.env, ctx.url);
+    if (result.format === 'json') return ok(result.report);
+    const response = textResponse(ctx, healthReportText(result.report), 'text/plain', 'subhub-health-report.txt');
+    response.headers.set('Content-Disposition', 'attachment; filename="subhub-health-report.txt"');
+    return response;
+  },
+  'GET /api/subs/anomalies': async ctx => {
+    if (ctx.url.search) throw new PublicError('订阅异常查询参数无效');
+    const [rows, settings] = await Promise.all([
+      ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>(), getSettings(ctx.env),
+    ]);
+    const autoSyncEnabled = ctx.env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
+    return ok({ ...subscriptionAnomalyReport(rows.results.map(row => ({ id: row.id,
+      observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id), autoSyncEnabled }))) });
+  },
+  'GET /api/nodes/history/replay': async ctx => ok(await nodeHistoryReplay(ctx.env, ctx.url)),
+  'GET /api/rate-limits': async ctx => {
+    if (ctx.url.search) throw new PublicError('限流状态查询参数无效');
+    return ctx.env.CLOUD?.rateLimitStatus ? ok(ctx.env.CLOUD.rateLimitStatus()) : fail('限流状态需要云端协调器', 503);
+  },
   'GET /api/subs/quality': async ctx => {
     const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
     const generatedAt = Date.now();

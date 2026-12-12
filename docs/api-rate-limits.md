@@ -1,5 +1,7 @@
 # API rate limit matrix
 
+`GET /api/rate-limits` is an administrator-only read endpoint with no query parameters. It returns `{ok:true,version:1,scope,windowMs,activeOwners,maxOwners,classes}` using the summary below; `/api/v1/rate-limits` shares authorization and counters. A missing coordinator returns 503. Reading this endpoint itself consumes the normal read allowance.
+
 The coordinator persists sixty-second admission windows in DO storage. These
 limits introduce no D1 writes. Authorization runs before admission; rejected
 admission stops before identity migration, large body buffering or handlers.
@@ -41,3 +43,28 @@ limits and existing authentication controls remain necessary. Standalone local
 environments without the coordinator hook retain their existing behavior.
 `POST /api/me/sessions/revoke` now uses the same 8 KiB body limit as the other
 account-security mutations.
+
+## Phase 2 fairness and inspection
+
+Heavy and write classes reserve the final 20% of each coordinator window for
+accounts that have used less than half their per-account allowance. Once that
+reserve is reached, an account at or above half receives 429 even when its own
+full allowance has not been consumed. A new or lightly used account can still
+enter until the coordinator cap is reached. Denials neither consume counts nor
+extend windows. Recovery and external authentication are unchanged. This is a
+bounded fairness safeguard, not guaranteed service under a flood of accounts.
+
+History replay, generated health reports and synchronization conflict previews
+are heavy operations, including their API v1 aliases. `apiRateLimitView` exposes
+only fixed class counters, remaining coordinator allowance, reset timestamps,
+per-account limits, reserved capacity and the active-owner count. It never
+returns owner hashes. The remaining field is coordinator capacity, not a
+promise that the requesting account can consume it. Normalization across a DO
+restart retains admission counts and strips expired state without D1 writes.
+
+Windows begin at the first admitted request and expire after sixty seconds;
+this is not a sliding window. Traffic on both sides of an expiry boundary can
+consume two allowances in a short interval. Existing body, concurrency and
+password-work controls still apply independently. The fairness reserve reduces
+contention near the global cap without changing these established window or
+retry semantics.

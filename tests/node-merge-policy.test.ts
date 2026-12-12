@@ -52,7 +52,7 @@ function source(database: MemoryD1, id: string) {
 }
 
 test('merge policy rejects ambiguous input and safely defaults persisted invalid values', () => {
-  for (const nameConflict of ['source-owned', 'preserve-existing', 'unshared-source-owned']) {
+  for (const nameConflict of ['source-owned', 'preserve-existing', 'unshared-source-owned', 'preserve-pinned']) {
     assert.deepEqual(normalizeNodeMergePolicy({ nameConflict }), { nameConflict, countryConflict: 'follow-name' });
   }
   for (const value of [null, [], {}, { nameConflict: 'endpoint' }, { nameConflict: 'source-owned', credentials: 'incoming' }]) {
@@ -148,4 +148,39 @@ test('removing a shared member preserves its node until the final source removes
   await syncSubscriptionContent(env, second(), body('replacement', { ...connection, password: 'new-second' }));
   assert.equal(database.sqlite.prepare('SELECT id FROM nodes WHERE id=?').get(oldId), undefined);
   assert.equal(database.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 2);
+});
+
+test('preserve-pinned protects source-owned pinned labels and countries but allows unpinned owner changes', async t => {
+  const database = new MemoryD1();
+  t.after(() => database.sqlite.close());
+  const env = { DB: database } as unknown as Env;
+  const first = source(database, 'first');
+  await setSettings(env, { node_merge_policy: { nameConflict: 'preserve-pinned', countryConflict: 'follow-name' } });
+  await syncSubscriptionContent(env, first(), body('US original'));
+  database.sqlite.exec("UPDATE nodes SET pinned=1,country='DE'");
+  const original = database.sqlite.prepare('SELECT * FROM nodes').get()!;
+  await syncSubscriptionContent(env, first(), body('JP incoming'));
+  const preserved = database.sqlite.prepare('SELECT * FROM nodes').get()!;
+  assert.deepEqual(preserved, original);
+  database.sqlite.exec('UPDATE nodes SET pinned=0');
+  await syncSubscriptionContent(env, first(), body('JP next'));
+  const renamed = database.sqlite.prepare('SELECT * FROM nodes').get()!;
+  assert.equal(renamed.name, 'JP next');
+  assert.equal(renamed.country, 'JP');
+  assert.equal(renamed.detail, original.detail);
+  assert.equal(renamed.fingerprint, original.fingerprint);
+});
+
+test('preserve-pinned cannot replace manual ownership even with an unpinned node', async t => {
+  const database = new MemoryD1();
+  t.after(() => database.sqlite.close());
+  const env = { DB: database } as unknown as Env;
+  const first = source(database, 'first');
+  const plan = await prepareNodeInsert(env, [{ detail: connection, name: 'manual-label' }], 'manual');
+  await database.batch(plan.statements());
+  await setSettings(env, { node_merge_policy: { nameConflict: 'preserve-pinned' } });
+  await syncSubscriptionContent(env, first(), body('incoming'));
+  const node = database.sqlite.prepare('SELECT * FROM nodes').get()!;
+  assert.equal(node.name, 'manual-label');
+  assert.equal(node.source, 'manual');
 });
