@@ -69,20 +69,22 @@
     const authorized = () => typeof options.authorized === 'function' ? options.authorized() === true : options.authorized === true;
     const current = () => owners.get(container) === owner && (typeof options.current !== 'function' || options.current(owner.nodeId) === true);
     const section = element(documentRef, 'section', 'node-detail-content');
-    const heading = element(documentRef, 'h3', '', '节点概况');
+    const business = value => globalThis.SubHubI18n?.business(value) ?? value;
+    const heading = element(documentRef, 'h3', '', business('节点概况'));
     const metadata = element(documentRef, 'dl', 'detail-metadata');
     const origin = typeof node.source === 'string' && node.source.startsWith('sub:') ? '订阅来源'
       : typeof node.source === 'string' && /^batch:\d{4}-\d{2}-\d{2}T[\d:.]+Z:[a-f0-9]{16}$/.test(node.source) ? '粘贴导入'
         : Object.hasOwn(sourceLabels, node.source) ? sourceLabels[node.source] : '来源未提供或已脱敏';
     const safeGroup = text(node.group).slice(0, 128).replace(/https?:\/\/\S+/gi, '[来源地址已隐藏]');
     for (const [name, value] of [['协议', text(node.type) || '未知'], ['地址', text(node.server) + ':' + String(node.port ?? '—')], ['来源类型', origin], ['自定义分组', safeGroup || '未设置']]) {
-      metadata.append(element(documentRef, 'dt', '', name), element(documentRef, 'dd', '', value));
+      metadata.append(element(documentRef, 'dt', '', business(name)), element(documentRef, 'dd', '', value));
     }
     section.append(heading, metadata);
-    const quality = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
+    const rawQuality = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
+    const quality = globalThis.SubHubI18n?.translateQuality(rawQuality) || rawQuality;
     if (quality) section.appendChild(element(documentRef, 'p', 'detail-quality', '质量：' + (quality.score ?? '待评估') + ' · ' + quality.label + '。' + quality.reasons.join('；')));
     const history = samples(node.history);
-    section.appendChild(element(documentRef, 'h3', '', '近期 TCP 健康记录'));
+    section.appendChild(element(documentRef, 'h3', '', business('近期 TCP 健康记录')));
     section.appendChild(element(documentRef, 'p', 'detail-history-note', history.length ? '最近 ' + history.length + ' 条有效记录，' + history.filter(item => item.ok === 1).length + ' 次存活；跳过项不计失败，不代表长期可用率或代理网速。' : '暂无有效测活历史，运行测活后可查看曲线。'));
     if (history.length) {
       section.appendChild(buildHistorySvg(history));
@@ -94,7 +96,7 @@
     if (authorized()) {
       const link = typeof options.linkResult === 'string' ? options.linkResult : text(options.linkResult?.link);
       const exports = element(documentRef, 'section', 'detail-export-preview');
-      exports.appendChild(element(documentRef, 'h3', '', '单节点导出预览'));
+      exports.appendChild(element(documentRef, 'h3', '', business('单节点导出预览')));
       const feedback = element(documentRef, 'p', 'detail-export-feedback', link ? '分享链接包含连接凭证，请勿泄露。' : '此节点当前没有可用分享链接；可使用订阅导出。');
       feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
       if (link) {

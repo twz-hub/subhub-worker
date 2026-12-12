@@ -1,0 +1,14 @@
+.command-palette-mask { position: fixed; inset: 0; z-index: 130; display: grid; align-items: start; justify-items: center; padding: min(12vh, 80px) 12px 24px; background: #0009; overflow: auto; }
+.command-palette-mask[hidden] { display: none; }
+.command-palette { width: min(100%, 620px); min-width: 0; padding: 20px; border: 1px solid var(--border); border-radius: 16px; background: var(--panel); color: var(--text); box-shadow: 0 20px 80px #0006; }
+.command-palette h2 { font-size: 1.1rem; margin-bottom: 12px; }
+.command-palette input { width: 100%; min-height: 44px; }
+.command-results { list-style: none; padding: 0; margin: 12px 0; max-height: 48vh; overflow: auto; }
+.command-result { border: 1px solid transparent; border-radius: 8px; }
+.command-result[aria-selected="true"] { border-color: var(--accent); background: var(--panel); }
+.command-result button { width: 100%; min-height: 44px; text-align: start; padding: 10px; background: transparent; border: 0; color: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.command-result-kind { display: block; font-size: .75rem; color: var(--text-dim); margin-top: 3px; }
+.command-status { font-size: .8rem; color: var(--text-dim); margin: 10px 0; overflow-wrap: anywhere; }
+.command-palette :is(button, input):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.command-palette > button { min-height: 44px; }
+@media (max-width: 480px) { .command-palette { padding: 14px; } .command-palette-mask { padding-top: 16px; } }

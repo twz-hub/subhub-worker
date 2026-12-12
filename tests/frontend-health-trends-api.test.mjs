@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const script = readFileSync(new URL('../static/health-trends-api.js', import.meta.url), 'utf8');
+class Element {
+  children = []; attributes = {}; events = {}; hidden = false; value = ''; _text = '';
+  constructor(tag) { this.tag = tag; }
+  set textContent(value) { this._text = String(value); this.children = []; }
+  get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
+  append(...children) { this.children.push(...children); }
+  appendChild(child) { this.children.push(child); return child; }
+  replaceChildren(...children) { this.children = children; this._text = ''; }
+  setAttribute(key, value) { this.attributes[key] = String(value); }
+  addEventListener(key, callback) { this.events[key] = callback; }
+  remove() {}
+}
+function payload(empty = false) {
+  const now = new Date();
+  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - 6 * 86400000;
+  const zero = { samples: 0, successes: 0, failures: 0, successRatePercent: null, medianLatencyMs: null };
+  const stats = empty ? zero : { samples: 1, successes: 1, failures: 0, successRatePercent: 100, medianLatencyMs: 25 };
+  return { version: 1, scope: 'selected_nodes_retained_tcp_observations', generatedAt: now.toISOString(),
+    window: { days: 7, from: new Date(start).toISOString(), through: now.toISOString(), timezone: 'UTC' },
+    scoring: { method: 'retained_tcp_success_percentage', minimumSamples: 3 },
+    summary: { ...stats, nodeCount: empty ? 0 : 1, skippedSamples: 0, invalidSamples: 0, oversizedHistories: 0 },
+    nodes: [{ id: 'PRIVATE_NODE', server: 'PRIVATE_SERVER' }], nextCursor: 'PRIVATE_CURSOR',
+    buckets: Array.from({ length: 7 }, (_, index) => ({ day: new Date(start + index * 86400000).toISOString().slice(0, 10), ...(index === 0 ? stats : zero) })) };
+}
+function fixture(response = payload(), getNodes) {
+  let admin = true, epoch = 1, handler = async () => response;
+  let clock = Date.now();
+  const Clock = class extends Date { static now() { return clock; } };
+  const requests = [], window = {};
+  runInNewContext(script, { window, document: { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag) },
+    Date: Clock, encodeURIComponent, setInterval: () => assert.fail('no polling') });
+  const api = window.SubHubHealthTrends;
+  api.bind({ authorized: () => admin, epoch: () => epoch, getNodes, api: path => { requests.push(path); return handler(); } });
+  const root = api.mount(new Element('main'));
+  return { api, root, requests, setHandler(next) { handler = next; }, changeAccount() { epoch++; admin = false; }, login() { epoch++; admin = true; }, advance(milliseconds) { clock += milliseconds; } };
+}
+
+test('trends load on demand, cache for the scope and expose only bounded aggregates', async () => {
+  const view = fixture();
+  assert.equal(view.requests.length, 0);
+  assert.equal(await view.api.refresh(), true);
+  assert.deepEqual(view.requests, ['/api/health/trends?days=7&limit=50']);
+  assert.match(view.root.textContent, /非全库总计|不是全库统计/);
+  assert.match(view.root.textContent, /评分口径不同/);
+  assert.doesNotMatch(view.root.textContent, /PRIVATE/);
+  assert.equal(await view.api.refresh(), true);
+  assert.equal(view.requests.length, 1);
+  assert.ok(view.root.children[3].children.some(node => node.tag === 'svg'));
+  assert.match(view.root.textContent, /无样本日不代表故障/);
+});
+
+test('invalid and contradictory contracts degrade without leaking payload fields', async () => {
+  for (const modify of [value => { value.summary.failures = 4; }, value => { value.buckets[0].samples = Infinity; },
+    value => { value.window.timezone = 'PRIVATE'; }, value => { value.buckets[0].successRatePercent = 0; },
+    value => { value.buckets[1].day = 'PRIVATE'; }, value => { value.summary.medianLatencyMs = -1; }]) {
+    const response = payload(); modify(response); const view = fixture(response);
+    assert.equal(await view.api.refresh(), false);
+    assert.match(view.root.textContent, /暂不可用/);
+    assert.doesNotMatch(view.root.textContent, /PRIVATE/);
+  }
+});
+
+test('missing endpoints and stale sessions cannot expose errors or repaint', async () => {
+  const view = fixture();
+  view.setHandler(async () => { throw new Error('404 PRIVATE upstream'); });
+  assert.equal(await view.api.refresh(), false);
+  assert.match(view.root.textContent, /现有本地健康分析仍可使用/);
+  assert.doesNotMatch(view.root.textContent, /PRIVATE/);
+  let resolve; view.setHandler(() => new Promise(done => { resolve = done; }));
+  const pending = view.api.refresh();
+  assert.equal(await view.api.refresh(), false);
+  view.changeAccount(); view.api.clear(); resolve(payload());
+  assert.equal(await pending, false);
+  assert.equal(view.root.hidden, true);
+  assert.equal(view.root.children[3].textContent, '');
+});
+
+test('zero evidence is empty rather than zero availability and selection is capped', async () => {
+  const view = fixture(payload(true));
+  assert.equal(await view.api.refresh(), true);
+  assert.match(view.root.textContent, /暂无有效 TCP 样本/);
+  assert.doesNotMatch(view.root.textContent, /成功率 0%/);
+  const selected = fixture(payload(), () => Array.from({ length: 150 }, (_, index) => ({ id: 'node-' + index })));
+  await selected.api.refresh();
+  const query = new URL(selected.requests[0], 'https://panel.invalid');
+  assert.equal(query.searchParams.get('ids').split(',').length, 100);
+  assert.equal(query.searchParams.has('limit'), false);
+  assert.equal(query.searchParams.has('after'), false);
+});
+
+test('role synchronization reveals controls after login without starting a request', () => {
+  const view = fixture();
+  view.changeAccount(); view.api.sync();
+  assert.equal(view.root.hidden, true);
+  view.login(); view.api.sync();
+  assert.equal(view.root.hidden, false);
+  assert.equal(view.requests.length, 0);
+});
+
+test('expired request cache refreshes only after the user asks again', async () => {
+  const view = fixture(); await view.api.refresh();
+  view.advance(60001);
+  assert.equal(view.requests.length, 1);
+  assert.equal(await view.api.refresh(), true);
+  assert.equal(view.requests.length, 2);
+});

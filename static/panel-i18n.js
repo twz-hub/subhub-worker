@@ -78,6 +78,7 @@
 
   function apply(root = document) {
     if (!root) return;
+    window.SubHubBusinessCopy?.apply(root, language);
     for (const [selector, key] of Object.entries(selectors)) {
       for (const node of root.querySelectorAll?.(selector) || []) node.textContent = t(key);
     }
@@ -137,6 +138,8 @@
   window.SubHubI18n = Object.freeze({
     bind(value) { dependencies = value || {}; render(); }, getLang: () => language, setLang,
     toggleLang: () => setLang(language === 'zh-CN' ? 'en' : 'zh-CN'), t, apply, mount, dict,
+    business: value => window.SubHubBusinessCopy?.text(value, language) ?? value,
+    translateQuality: result => window.SubHubBusinessCopy?.translateQuality(result, language) ?? result,
   });
   render();
 })();

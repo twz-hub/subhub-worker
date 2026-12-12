@@ -1,0 +1,16 @@
+.health-trends-api { margin-top: 16px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow-wrap: anywhere; min-width: 0; }
+.health-trends-api h2, .health-trends-api h3 { margin: 0 0 10px; }
+.health-trends-api p { margin: 10px 0; line-height: 1.6; }
+.health-trends-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+.health-trends-controls label { display: grid; gap: 6px; }
+.health-trends-controls select, .health-trends-api button, .health-trends-api summary { min-height: 44px; }
+.health-trends-api :is(button, select, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.health-trends-content svg { display: block; width: 100%; height: auto; color: var(--ok); }
+.health-trends-content circle { fill: currentColor; }
+.health-trends-content path { fill: none; stroke: currentColor; stroke-width: 2; }
+.health-trends-api details { overflow-x: auto; }
+.health-trends-api summary { display: flex; align-items: center; cursor: pointer; }
+.health-trends-api table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+.health-trends-api th, .health-trends-api td { text-align: start; padding: 8px; border-bottom: 1px solid var(--border); }
+.health-trends-api caption { text-align: start; padding: 8px; color: var(--text-dim); }
+@media (max-width: 480px) { .health-trends-api { padding: 12px; } .health-trends-controls { align-items: stretch; flex-direction: column; } }

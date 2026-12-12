@@ -102,6 +102,9 @@ function showAuthMask(setup = false) {
   globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
   globalThis.SubHubSubLinksUX?.clear();
   globalThis.SubHubPanelOffline?.clear();
+  globalThis.SubHubHealthTrends?.clear();
+  globalThis.SubHubCommandPalette?.clear();
+  globalThis.SubHubNodeCompare?.clear();
   setupRequired = setup;
   state.authMode = 'login';
   $('#authNotice').hidden = true;
@@ -417,9 +420,9 @@ function modalCore(title, body, okText, input, isInput, okClass) {
   if (cancelActiveModal) cancelActiveModal();
   return new Promise(resolve => {
     const prevFocus = document.activeElement;   // 关闭后归还焦点（键盘/读屏）
-    $('#modalTitle').textContent = title;
-    $('#modalBody').textContent = body;
-    $('#modalOk').textContent = okText;
+    $('#modalTitle').textContent = globalThis.SubHubI18n?.business(title) ?? title;
+    $('#modalBody').textContent = globalThis.SubHubI18n?.business(body) ?? body;
+    $('#modalOk').textContent = globalThis.SubHubI18n?.business(okText) ?? okText;
     $('#modalOk').className = 'btn ' + (isInput ? 'btn-primary' : 'btn-danger');
     const row = $('#modalInputRow');
     const inputEl = $('#modalInput');
@@ -546,8 +549,9 @@ function btnBusy(btn, busy, busyText) {
     feedback.busy = true;
     btn.disabled = true;
     btn.setAttribute?.('aria-busy', 'true');
-    btn.setAttribute?.('aria-label', busyText || '处理中…');
-    btn.innerHTML = '<span class="spin" aria-hidden="true"></span>' + buttonFeedbackLabel(btn, busyText || '处理中…');
+    const caption = globalThis.SubHubI18n?.business(busyText || '处理中…') ?? (busyText || '处理中…');
+    btn.setAttribute?.('aria-label', caption);
+    btn.innerHTML = '<span class="spin" aria-hidden="true"></span>' + buttonFeedbackLabel(btn, caption);
   } else {
     resetButtonFeedback(btn, feedback);
     feedback.busy = false;
@@ -763,6 +767,13 @@ function renderSummary(d) {
       (d.checking ? ' · ' + d.checking + ' 检测中' : '') +
       (d.disabled ? ' · ' + d.disabled + ' 已禁用' : '')
     : '节点库为空';
+  if (globalThis.SubHubI18n?.getLang() === 'en') {
+    $('#stAlivePct').textContent = checkedCount ? 'Alive · ' + Math.round(d.alive / checkedCount * 100) + '%' : 'Alive';
+    $('#overviewStatus').textContent = d.total
+      ? `${d.total} nodes · ${d.alive} alive · ${d.dead} unavailable · ${d.unknown} untested` +
+        (d.checking ? ` · ${d.checking} probing` : '') + (d.disabled ? ` · ${d.disabled} disabled` : '')
+      : 'Node inventory is empty';
+  }
   $('#dbNodes').textContent = d.total;
   $('#dbSubs').textContent = d.subs;
   $('#dbTokens').textContent = d.tokens;
@@ -1097,7 +1108,7 @@ function statusBadge(n) {
   if (n.clash_delay_ms != null) {
     clash = '<span class="latency clash-lat" title="Clash 客户端真实延迟">真 ' + n.clash_delay_ms + 'ms</span>';
   }
-  return '<span class="status-badge ' + cls + '"><span class="status-dot"></span>' + label + '</span>' + lat + clash;
+  return '<span class="status-badge ' + cls + '"><span class="status-dot"></span>' + (globalThis.SubHubI18n?.business(label) ?? label) + '</span>' + lat + clash;
 }
 
 let sortedNodeCache = { source: null, mode: null, quality: null, nodes: [] };
@@ -1249,7 +1260,8 @@ function trendBars(node) {
 }
 
 function renderNodeRow(n) {
-  const quality = nodeQuality(n);
+  const rawQuality = nodeQuality(n);
+  const quality = globalThis.SubHubI18n?.translateQuality(rawQuality) || rawQuality;
   const qualityLabel = globalThis.SubHubI18n?.t('quality.' + quality.grade) || quality.label;
   return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
     '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
@@ -1261,7 +1273,7 @@ function renderNodeRow(n) {
     '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.group ? 'group:' + n.group : (n.country || 'OTHER')) + '" aria-label="' + esc(n.group ? '筛选分组：' + n.group : '筛选地区：' + countryLabel(n.country || 'OTHER')) + '">' +
     (n.group ? iconHTML('tag') + ' ' + esc(n.group) : flagSVG(n.country || 'OTHER') + ' ' + esc(countryLabel(n.country || 'OTHER'))) + '</button></div>' +
     '<div class="node-status-cell">' + statusBadge(n) + '</div>' +
-    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="质量评分：' + esc(qualityLabel) + '，展开评分依据">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(qualityLabel) + '</summary><div class="quality-tooltip">' + esc(quality.reasons.join('；') || '当前未扣分') + '<br>基于近期 TCP 测活，不代表代理连通或实际网速。</div></details></div>' +
+    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(globalThis.SubHubI18n?.getLang() === 'en' ? 'Quality: ' + qualityLabel + ', expand evidence' : '质量评分：' + qualityLabel + '，展开评分依据') + '">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(qualityLabel) + '</summary><div class="quality-tooltip">' + esc(quality.reasons.join('；') || '当前未扣分') + '<br>' + (globalThis.SubHubI18n?.getLang() === 'en' ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
     '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
@@ -1391,11 +1403,11 @@ function updateBatchBar() {
   $('#btnPinSelected').setAttribute('aria-label', pinAction ? '将所选节点设为置顶' : '取消所选节点置顶');
   $('#btnDelSelected').disabled = !sel.size;
   $('#btnClearSelection').disabled = !sel.size;
-  $('#selInfo').textContent = sel.size ? ('已选 ' + sel.size + ' 个节点') : '';
-  $('#nodeSelectionCount').textContent = sel.size ? ('已选 ' + sel.size + ' 个') : '';
+  $('#selInfo').textContent = sel.size ? (globalThis.SubHubI18n?.t('nodes.selectedCount', { count: sel.size }) ?? ('已选 ' + sel.size + ' 个节点')) : '';
+  $('#nodeSelectionCount').textContent = $('#selInfo').textContent;
   const resultNodes = sortedNodes();
   globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), resultNodes);
-  $('#nodeResultCount').textContent = '当前结果 ' + resultNodes.length + ' 个';
+  $('#nodeResultCount').textContent = globalThis.SubHubI18n?.t('overview.count', { count: resultNodes.length }) ?? ('当前结果 ' + resultNodes.length + ' 个');
   $('#btnTestVisible').disabled = !resultNodes.length || !!state.runtime?.checking;
   const cbAll = $('#cbAll');
   if (cbAll) {
@@ -1404,6 +1416,7 @@ function updateBatchBar() {
     cbAll.indeterminate = state.selected.size > 0 && !cbAll.checked;
   }
   window.SubHubNodeBatch?.update();
+  globalThis.SubHubNodeCompare?.update();
 }
 
 /* 节点列表事件（事件委托） */
@@ -2959,7 +2972,7 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
 
 /* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
-  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen()) return;
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen() || globalThis.SubHubCommandPalette?.isOpen()) return;
   if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
   const map = { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' };
   if (!map[e.key] || !$('#authMask').hidden) return;
@@ -3021,6 +3034,8 @@ async function loadMe() {
 
 function applyRole() {
   const admin = isAdmin();
+  globalThis.SubHubHealthTrends?.sync();
+  globalThis.SubHubCommandPalette?.sync();
   globalThis.SubHubSubscriptionTools?.sync();
   globalThis.SubHubNodeSavedViews?.sync();
   if (!admin) {
@@ -3029,6 +3044,9 @@ function applyRole() {
     globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
     globalThis.SubHubSubLinksUX?.clear();
     globalThis.SubHubPanelOffline?.clear();
+    globalThis.SubHubHealthTrends?.clear();
+    globalThis.SubHubCommandPalette?.clear();
+    globalThis.SubHubNodeCompare?.clear();
   }
   document.body.classList.toggle('role-user', !admin);
   const chip = $('#topUserChip');
@@ -3220,8 +3238,29 @@ globalThis.SubHubSubLinksUX?.bind({
 globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
 globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelOffline?.mount($('#panelOfflineMount'));
+globalThis.SubHubHealthTrends?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
+globalThis.SubHubHealthTrends?.mount($('#healthTrendsMount'));
+globalThis.SubHubCommandPalette?.bind({
+  authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes, goto,
+  onNode: id => openDetail(id), openDialogFocus, closeDialogFocus,
+});
+globalThis.SubHubCommandPalette?.mount($('.topbar-inner'));
+globalThis.SubHubNodeCompare?.bind({
+  authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes,
+  getSelected: () => state.selected, countryLabel, openDialogFocus, closeDialogFocus,
+});
+globalThis.SubHubNodeCompare?.mount($('#nodeBatch'));
 globalThis.SubHubI18n?.bind({ onChange: () => {
   if (state.nodeQueryKey !== null) renderNodes();
+  if (state.summary) {
+    const summary = state.summary;
+    $('#stAlivePct').textContent = globalThis.SubHubI18n?.getLang() === 'en'
+      ? 'Alive' + (summary.alive + summary.dead ? ' · ' + Math.round(summary.alive / (summary.alive + summary.dead) * 100) + '%' : '')
+      : '存活' + (summary.alive + summary.dead ? ' · ' + Math.round(summary.alive / (summary.alive + summary.dead) * 100) + '%' : '');
+  }
+  globalThis.SubHubNodeCompare?.update();
+  globalThis.SubHubCommandPalette?.sync();
+  globalThis.SubHubHealthTrends?.sync();
 } });
 globalThis.SubHubI18n?.mount($('#panelLanguageMount'));
 init();

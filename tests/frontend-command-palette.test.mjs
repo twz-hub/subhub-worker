@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const script = readFileSync(new URL('../static/command-palette.js', import.meta.url), 'utf8');
+function fixture(useFocusHelpers = false) {
+  let authorized = true, epoch = 1, modal = false, lang = 'zh-CN';
+  let nodes = [];
+  const calls = [], listeners = new Map();
+  const document = { activeElement: null };
+  class Element {
+    children = []; events = {}; attributes = {}; hidden = false; value = ''; _text = ''; isConnected = true;
+    set textContent(value) { this._text = String(value); this.children = []; }
+    get textContent() { return this._text + this.children.map(node => node.textContent).join(' '); }
+    append(...nodes) { this.children.push(...nodes); for (const node of nodes) node.parent = this; }
+    appendChild(node) { this.append(node); }
+    replaceChildren(...nodes) { this._text = ''; this.children = []; this.append(...nodes); }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    removeAttribute(name) { delete this.attributes[name]; }
+    addEventListener(name, callback) { this.events[name] = callback; }
+    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+    closest() { let node = this; while (node) { if (node.hidden || node.inert) return node; node = node.parent; } return null; }
+    getClientRects() { return this.closest() ? [] : [1]; }
+    focus() { document.activeElement = this; }
+    click() { return this.events.click?.({ target: this }); }
+  }
+  Object.assign(document, { body: new Element(), createElement: () => new Element(),
+    querySelectorAll: () => modal ? [new Element()] : [], addEventListener: (name, callback) => listeners.set(name, callback) });
+  const context = { window: {}, document, SubHubI18n: { getLang: () => lang }, fetch() { assert.fail('palette must not request'); } };
+  runInNewContext(script, context);
+  const api = context.window.SubHubCommandPalette;
+  const dependencies = { authorized: () => authorized, epoch: () => epoch, getNodes: () => nodes,
+    goto: id => calls.push(['goto', id]), onNode: id => calls.push(['node', id]) };
+  if (useFocusHelpers) {
+    let focusOrigin;
+    dependencies.openDialogFocus = (mask, input, origin) => { calls.push(['open']); focusOrigin = origin; input.focus(); };
+    dependencies.closeDialogFocus = () => { calls.push(['close']); if (focusOrigin?.isConnected) focusOrigin.focus(); };
+  }
+  api.bind(dependencies);
+  const parent = new Element(); api.mount(parent);
+  const mask = document.body.children[0], dialog = mask.children[0];
+  const [, input, results, status, close] = dialog.children;
+  const key = (key, extra = {}) => {
+    const event = { key, target: document.activeElement, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra };
+    listeners.get('keydown')(event); return event;
+  };
+  return { api, parent, mask, dialog, input, results, status, close, document, calls, key,
+    setNodes(value) { nodes = value; }, setSession(value, nextEpoch = epoch + 1) { authorized = value; epoch = nextEpoch; },
+    setModal(value) { modal = value; }, setLang(value) { lang = value; },
+    search(value) { input.value = value; input.events.input(); } };
+}
+
+test('global Ctrl+K and Meta+K open local navigation and keyboard execution', () => {
+  const view = fixture();
+  view.parent.focus();
+  assert.equal(view.key('k', { ctrlKey: true }).defaultPrevented, true);
+  assert.equal(view.api.isOpen(), true); assert.equal(view.document.activeElement, view.input);
+  view.search('settings'); assert.equal(view.results.children.length, 1);
+  view.key('Enter'); assert.deepEqual(view.calls, [['goto', 'settings']]);
+  assert.equal(view.api.isOpen(), false);
+  assert.equal(view.document.activeElement, view.parent);
+  view.key('K', { metaKey: true }); assert.equal(view.api.isOpen(), true);
+  view.key('Tab'); assert.equal(view.document.activeElement, view.close);
+  view.key('Tab', { shiftKey: true }); assert.equal(view.document.activeElement, view.input);
+  view.key('Escape'); assert.equal(view.mask.hidden, true);
+});
+
+test('search only reads names, bounds results and scans, and renders hostile text safely', () => {
+  const view = fixture();
+  view.setNodes(Array.from({ length: 5001 }, (_, index) => ({ id: 'n' + index,
+    name: index === 5000 ? 'beyond-window' : index === 0 ? '<img onerror=alert(1)> match' : 'match ' + index,
+    server: 'secret-server', source: 'secret-provider', detail: { password: 'secret-password' } })));
+  view.api.open(); view.search('match'); assert.equal(view.results.children.length, 20);
+  assert.match(view.results.textContent, /<img onerror/);
+  assert.doesNotMatch(view.results.textContent, /secret-server|secret-provider|secret-password/);
+  view.key('ArrowDown'); view.key('Enter'); assert.deepEqual(view.calls, [['node', 'n1']]);
+  view.api.open(); view.search('secret-server'); assert.equal(view.results.children.length, 0);
+  view.search('beyond-window'); assert.equal(view.results.children.length, 0);
+});
+
+test('composition, repeat, modifiers, other dialogs and unauthorized sessions suppress opening', () => {
+  const view = fixture();
+  for (const options of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { altKey: true }, { shiftKey: true }, { defaultPrevented: true }]) {
+    view.key('k', { ctrlKey: true, ...options }); assert.equal(view.api.isOpen(), false);
+  }
+  view.setModal(true); assert.equal(view.api.open(), false);
+  view.setModal(false); view.setSession(false); assert.equal(view.api.open(), false);
+});
+
+test('session invalidation clears names and query without invoking stale actions', () => {
+  const view = fixture(); view.setNodes([{ id: 'one', name: 'private-node' }]);
+  view.api.open(); view.search('private');
+  const stale = view.results.children[0].children[0];
+  view.setSession(true, 2); stale.click();
+  assert.equal(view.api.isOpen(), false); assert.equal(view.results.textContent, ''); assert.equal(view.input.value, '');
+  assert.deepEqual(view.calls, []);
+  view.api.open(); view.search('private'); view.api.clear(); assert.equal(view.results.textContent, '');
+});
+
+test('focus helpers integrate with app dialogs and English navigation still searches Chinese', () => {
+  const view = fixture(true); view.setLang('en'); view.api.open();
+  assert.deepEqual(view.calls, [['open']]); assert.match(view.input.placeholder, /Search pages/);
+  view.search('导入'); assert.match(view.results.textContent, /Import nodes/);
+  view.results.children[0].children[0].click();
+  assert.deepEqual(view.calls, [['open'], ['close'], ['goto', 'import']]);
+});
+
+test('focus helper cannot restore a captured origin after clear or role loss', () => {
+  const view = fixture(true); view.parent.focus(); view.api.open();
+  view.setSession(false); view.api.clear();
+  assert.notEqual(view.document.activeElement, view.parent);
+  view.setSession(true); view.parent.focus(); view.api.open(); view.api.clear();
+  assert.notEqual(view.document.activeElement, view.parent);
+});
+
+test('lifecycle sync hides unauthorized triggers and refreshes translated controls before opening', () => {
+  const view = fixture();
+  const trigger = view.parent.children[0];
+  assert.equal(trigger.hidden, false);
+  view.setSession(false); view.api.sync();
+  assert.equal(trigger.hidden, true);
+  assert.equal(view.api.open(), false);
+  view.setLang('en'); view.api.sync();
+  assert.equal(trigger.textContent, 'Search Ctrl+K');
+  assert.equal(view.dialog.children[0].textContent, 'Search and navigate');
+  assert.match(view.input.placeholder, /Search pages/);
+  view.setSession(true); view.api.sync();
+  assert.equal(trigger.hidden, false);
+  view.api.open(); view.search('节点');
+  view.setLang('zh-CN'); view.api.sync();
+  assert.match(view.results.textContent, /节点管理/);
+  view.setSession(false); view.api.clear();
+  assert.equal(trigger.hidden, true);
+  assert.equal(view.results.textContent, '');
+  assert.equal(view.api.isOpen(), false);
+});
