@@ -72,12 +72,16 @@ test('search only reads safe node fields, bounds results and scans, and renders 
     name: index === 5000 ? 'beyond-window' : index === 0 ? '<img onerror=alert(1)> match' : 'match ' + index,
     server: 'secret-server', source: 'secret-provider', detail: { password: 'secret-password' } })));
   view.api.open(); view.search('<img'); assert.equal(view.results.children.length, 1);
+  assert.match(view.status.textContent, /本次仅扫描前 5000 个；结果可能不完整/);
   assert.match(view.results.textContent, /<img onerror/);
   assert.doesNotMatch(view.results.textContent, /secret-server|secret-provider|secret-password/);
   view.search('match'); assert.equal(view.results.children.length, 20);
   view.key('ArrowDown'); view.key('Enter'); assert.deepEqual(view.calls, [['node', 'n2']]);
   view.api.open(); view.search('secret-server'); assert.equal(view.results.children.length, 0);
+  assert.match(view.status.textContent, /结果可能不完整/);
   view.search('beyond-window'); assert.equal(view.results.children.length, 0);
+  view.setNodes([{ id: 'ordinary', name: 'ordinary' }]); view.search('ordinary');
+  assert.doesNotMatch(view.status.textContent, /结果可能不完整/);
 });
 
 test('multiword search and explicit type, region, and health filters use safe loaded fields', () => {

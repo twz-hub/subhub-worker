@@ -142,6 +142,8 @@ test('quality explanations expose bilingual, bounded TCP evidence and preserve s
   assert.match(english.evidence.coverageNote, /final 14 history entries/);
   assert.ok(english.reasons.some((reason: any) => reason.code === 'stability' && reason.points === 8));
   assert.ok(english.reasons.every((reason: any) => typeof reason.nextStep === 'string' && reason.nextStep.length > 0));
+  assert.ok(english.reasons.every((reason: any) => reason.detail.includes(reason.nextStep) && reason.detail.length < 400));
+  assert.match(app, /qualityExplanation\.reasons\.map\(reason =>[\s\S]*reason\.detail/);
   assert.ok(chinese.reasons.every((reason: any) => typeof reason.title === 'string' && reason.title.length > 0));
   assert.deepEqual(Object.keys(result).sort(), ['deductions', 'grade', 'label', 'reasons', 'samples', 'score']);
 });

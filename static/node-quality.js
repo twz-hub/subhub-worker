@@ -124,9 +124,12 @@
       }
       return choose(explanationText.details[item.code]);
     };
-    const reasons = deductions.map(item => ({ code: item.code, points: item.points,
-      title: choose(explanationText.reasons[item.code]), detail: thresholdDetail(item),
-      nextStep: choose(explanationText.nextSteps[item.code]) }));
+    const reasons = deductions.map(item => {
+      const nextStep = choose(explanationText.nextSteps[item.code]);
+      return { code: item.code, points: item.points,
+        title: choose(explanationText.reasons[item.code]),
+        detail: thresholdDetail(item) + choose([' 建议：' + nextStep, ' Next step: ' + nextStep]), nextStep };
+    });
     const deductionPoints = deductions.reduce((total, item) => total + item.points, 0);
     const rawScore = 100 - deductionPoints;
     const samples = Number.isSafeInteger(result?.samples) && result.samples >= 0 && result.samples <= 14 ? result.samples : null;

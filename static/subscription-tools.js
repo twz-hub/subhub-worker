@@ -198,7 +198,10 @@
     controls();
     retry.hidden = true;
     retryAction = null;
-    if (current) status.textContent = current.node_count + ' 个已关联节点可导出；未关联来源的节点不会包含在导出中。格式可选 Clash / Mihomo YAML、sing-box JSON 或 Base64 链接文本。';
+    if (current) {
+      const format = target.value === 'singbox' ? 'sing-box JSON' : target.value === 'base64' ? 'Base64 链接文本' : 'Clash / Mihomo YAML';
+      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。格式可选 Clash / Mihomo YAML、sing-box JSON 或 Base64 链接文本。';
+    }
     else if (!sources.length) status.textContent = '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。';
     else status.textContent = '选择来源后查看关联节点数和可导出状态。';
   }

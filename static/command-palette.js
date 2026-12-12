@@ -190,9 +190,13 @@
       button.addEventListener('click', () => choose(index, generation));
       row.appendChild(button); results.appendChild(row);
     }
-    status.textContent = parsed.error || (matches.length ? label('找到 ', 'Found ') + matches.length + (hasQuery ? label(' 项，最多显示 20 项。仅搜索页面及当前已加载的前 5000 个节点名称、协议、地区、状态和分组。', ' results; up to 20 shown. Searches pages and name, type, region, status, and group of the first 5000 loaded nodes only.') : label(' 项；最近打开记录仅保存在本次登录会话中。', ' results; recent selections stay in this sign-in session only.'))
+    const message = parsed.error || (matches.length ? label('找到 ', 'Found ') + matches.length + (hasQuery ? label(' 项，最多显示 20 项。仅搜索页面及当前已加载的前 5000 个节点名称、协议、地区、状态和分组。', ' results; up to 20 shown. Searches pages and name, type, region, status, and group of the first 5000 loaded nodes only.') : label(' 项；最近打开记录仅保存在本次登录会话中。', ' results; recent selections stay in this sign-in session only.'))
       : queryText ? label('没有匹配项。可输入关键词，或使用 type:、region:、status:、group: 筛选。', 'No matches. Try terms or type:, region:, status:, or group: filters.')
         : label('输入关键词搜索页面和当前已加载节点。支持 type:、region:、status:、group:；最多扫描 5000 个节点。', 'Search pages and currently loaded nodes. Supports type:, region:, status:, group:; scans at most 5000 nodes.'));
+    const truncated = !parsed.error && hasQuery && Array.isArray(nodes) && nodes.length > 5000;
+    status.textContent = message + (truncated
+      ? label(' 当前已加载 ' + nodes.length + ' 个节点，本次仅扫描前 5000 个；结果可能不完整。', ' ' + nodes.length + ' nodes are loaded; only the first 5000 were searched, so results may be incomplete.')
+      : '');
     highlight();
   }
 

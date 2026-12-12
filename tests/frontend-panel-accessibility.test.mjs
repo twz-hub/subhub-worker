@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-accessibility.js', import.meta.url), 'utf8');
-function fixture() {
+function fixture(options = {}) {
   const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, dataset: {}, textContent: '', id: '',
     setAttribute(key, value) { this.attributes[key] = value; }, closest() { return this.ancestorHidden ? {} : null; }, getClientRects() { return this.cssHidden ? [] : [1]; },
     replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); }, prepend(child) { this.children.unshift(child); },
@@ -15,7 +15,7 @@ function fixture() {
   const storage = new Map();
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
   const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
-  const context = { document, window: {}, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
+  const context = { document, window: { matchMedia: query => ({ matches: query === '(prefers-reduced-motion: reduce)' && options.reduceMotion === true }) }, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
   runInNewContext(source, context);
   const api = context.window.SubHubPanelAccessibility;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getPage: () => page }); api.mount(body);
@@ -109,6 +109,16 @@ test('reduced-motion preference is locally persisted, described and system reduc
   const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
   assert.match(css, /data-panel-motion="reduced"/);
   assert.match(css, /prefers-reduced-motion:reduce\)\{html body/);
+});
+
+test('reduced-motion control reflects the system default until the user chooses an override', () => {
+  const view = fixture({ reduceMotion: true }), root = view.body.children[0], motion = root.children[4];
+  assert.equal(motion.attributes['aria-pressed'], 'true');
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  assert.equal(view.storage.has('subhub_a11y_motion_v1'), false);
+  motion.events.click();
+  assert.equal(motion.attributes['aria-pressed'], 'false');
+  assert.equal(view.storage.get('subhub_a11y_motion_v1'), 'false');
 });
 
 test('saved accessibility preferences restore and stale controls cannot change a later session', () => {

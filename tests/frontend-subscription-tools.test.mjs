@@ -129,7 +129,10 @@ test('source tools load and download the selected format in the current session'
   assert.equal(view.target['aria-describedby'], 'sourceExportFormatHint');
   assert.equal(view.source.children[0].textContent, 'Safe <source> · 2 节点');
   assert.equal(view.download.disabled, false);
+  assert.match(view.status.textContent, /当前格式：Clash \/ Mihomo YAML/);
   view.target.value = 'singbox';
+  await view.target.dispatch('change');
+  assert.match(view.status.textContent, /当前格式：sing-box JSON/);
   const exporting = view.download.click();
   assert.match(view.requests.at(-1).url, /target=singbox/);
   view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, size: 1536, text: async () => 'sensitive singbox config' }) });

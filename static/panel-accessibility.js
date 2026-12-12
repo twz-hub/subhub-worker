@@ -10,6 +10,10 @@
   const allowed = () => dependencies.authorized?.() === true;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const text = (chinese, translated) => english() ? translated : chinese;
+  const systemPrefersReducedMotion = () => {
+    try { return window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true; }
+    catch { return false; }
+  };
   const page = () => Object.hasOwn(pages, dependencies.getPage?.()) ? dependencies.getPage() : null;
   const visible = element => !!element && element.isConnected !== false && !element.hidden && !element.closest?.('[hidden], [inert]') &&
     (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
@@ -18,8 +22,9 @@
   function readPreferences() {
     try {
       highContrast = JSON.parse(localStorage.getItem(preferenceKey) || 'false') === true;
-      reduceMotion = JSON.parse(localStorage.getItem(motionPreferenceKey) || 'false') === true;
-    } catch { highContrast = false; reduceMotion = false; }
+      const savedMotion = localStorage.getItem(motionPreferenceKey);
+      reduceMotion = savedMotion === null ? systemPrefersReducedMotion() : JSON.parse(savedMotion) === true;
+    } catch { highContrast = false; reduceMotion = systemPrefersReducedMotion(); }
   }
 
   function applyPreferences() {
