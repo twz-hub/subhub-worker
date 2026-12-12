@@ -22,6 +22,10 @@
 <link rel="stylesheet" href="/health-trends-api.css">
 <link rel="stylesheet" href="/command-palette.css">
 <link rel="stylesheet" href="/node-compare.css">
+<link rel="stylesheet" href="/panel-observations.css">
+<link rel="stylesheet" href="/signed-links.css">
+<link rel="stylesheet" href="/health-alert-rules.css">
+<link rel="stylesheet" href="/node-window.css">
 </head>
 <body>
 
@@ -376,6 +380,7 @@
     <div id="panelOnboardingMount"></div>
     <div id="healthAnalyticsMount"></div>
     <div id="healthTrendsMount"></div>
+    <div id="panelObservationsMount"></div>
   </section>
 
   <!-- ============ 节点管理 ============ -->
@@ -575,6 +580,7 @@
       </div>
       <div id="tokenList" class="token-list"></div>
       <div id="subLinksUxMount"></div>
+      <div id="signedLinksMount"></div>
     </div>
 
     <div class="card" id="exportGroupDetails">
@@ -595,6 +601,7 @@
     <div class="page-head"><h2>设置</h2></div>
     <div class="card" id="panelLanguageMount"></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
+    <div id="healthAlertRulesMount" data-settings-section="runtime"></div>
     <div class="choice-strip settings-filter" id="settingsFilter" role="group" aria-label="设置分类">
       <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
       <button class="chip" type="button" data-category="runtime" aria-pressed="false">运行与调度</button>
@@ -953,6 +960,10 @@
 <script defer src="/health-trends-api.js"></script>
 <script defer src="/command-palette.js"></script>
 <script defer src="/node-compare.js"></script>
+<script defer src="/panel-observations.js"></script>
+<script defer src="/signed-links.js"></script>
+<script defer src="/health-alert-rules.js"></script>
+<script defer src="/node-window.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>
 <script defer src="/mobile-ux.js"></script>

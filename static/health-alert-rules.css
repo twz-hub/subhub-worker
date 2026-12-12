@@ -1,0 +1,12 @@
+.health-alert-rules { margin: 16px 0; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); min-width: 0; overflow-wrap: anywhere; }
+.health-alert-rules h2 { margin: 0 0 10px; }
+.health-alert-rules p { margin: 10px 0; line-height: 1.6; }
+.health-alert-rules fieldset { min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+.health-alert-rules label { display: grid; gap: 6px; min-width: 0; }
+.health-alert-rules .health-alert-enabled { display: flex; align-items: center; gap: 10px; }
+.health-alert-rules .input { width: 100%; min-width: 0; }
+.health-alert-rules :is(button, input, select) { min-height: 44px; }
+.health-alert-rules :is(button, input, select, pre):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.health-alert-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.health-alert-rules pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 300px; overflow: auto; font-size: .85rem; }
+@media (max-width: 560px) { .health-alert-rules { padding: 12px; } .health-alert-rules fieldset { grid-template-columns: minmax(0, 1fr); } }

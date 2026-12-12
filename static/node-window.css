@@ -1,0 +1,5 @@
+.node-window-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px; border-top: 1px solid var(--border); }
+.node-window-controls button { min-height: 44px; min-width: 88px; }
+.node-window-controls button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.node-window-status { flex: 1 1 260px; margin: 0; color: var(--text-dim); font-size: .85rem; line-height: 1.5; overflow-wrap: anywhere; }
+@media (max-width: 480px) { .node-window-controls button { flex: 1 1 100px; } .node-window-status { flex-basis: 100%; } }

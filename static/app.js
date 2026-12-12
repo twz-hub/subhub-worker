@@ -19,6 +19,7 @@ const state = {
   protocolFilter: '',
   sourceFilter: '',
   renderLimit: 200,
+  nodeOffset: 0,
   selected: new Set(),
   countries: [],
   tokens: [],
@@ -105,6 +106,9 @@ function showAuthMask(setup = false) {
   globalThis.SubHubHealthTrends?.clear();
   globalThis.SubHubCommandPalette?.clear();
   globalThis.SubHubNodeCompare?.clear();
+  globalThis.SubHubPanelObservations?.clear();
+  globalThis.SubHubSignedLinks?.clear();
+  globalThis.SubHubHealthAlertRules?.clear();
   setupRequired = setup;
   state.authMode = 'login';
   $('#authNotice').hidden = true;
@@ -961,6 +965,7 @@ function setNodeFilters(next) {
   if ($('#protocolFilter')) $('#protocolFilter').value = '';
   if ($('#sourceFilter')) $('#sourceFilter').value = '';
   state.renderLimit = 200;
+  state.nodeOffset = 0;
   state.selected.clear();
   if ($('#nodeSearch').value.trim() !== next.q || !next.q) $('#nodeSearch').value = next.q;
   $('#countryFilter').value = next.country;
@@ -1114,6 +1119,7 @@ function statusBadge(n) {
 let sortedNodeCache = { source: null, mode: null, quality: null, nodes: [] };
 let nodeQualityCache = new WeakMap();
 function clearSortedNodeCache() {
+  state.nodeOffset = 0;
   sortedNodeCache = { source: null, mode: null, quality: null, nodes: [] };
   nodeQualityCache = new WeakMap();
 }
@@ -1360,6 +1366,8 @@ function restoreNodeListFocus(list, focus) {
 function renderNodes() {
   const list = $('#nodeList');
   const focus = captureNodeListFocus(list);
+  const pagingFocus = !!document.activeElement?.closest?.('#nodeWindowControls');
+  globalThis.SubHubNodeWindow?.clear?.($('#nodeWindowControls'));
   const nodes = sortedNodes();
   if (!nodes.length) {
     const filtered = !!(state.filters.q || state.filters.status || state.filters.country || state.qualityFilter || state.protocolFilter || state.sourceFilter);
@@ -1378,6 +1386,19 @@ function renderNodes() {
     return;
   }
   const visible = Math.min(state.renderLimit, nodes.length);
+  if (globalThis.SubHubNodeWindow) {
+    const page = globalThis.SubHubNodeWindow.plan(nodes.length, state.nodeOffset, 100);
+    state.nodeOffset = page.offset;
+    list.innerHTML = renderNodeRows(nodes.slice(page.offset, page.end)) + '<div id="nodeWindowControls"></div>';
+    const controls = $('#nodeWindowControls');
+    globalThis.SubHubNodeWindow.renderControls(controls, { total: nodes.length, offset: page.offset, size: 100,
+      onPage: offset => { state.nodeOffset = offset; renderNodes(); } });
+    updateBatchBar();
+    restoreNodeListFocus(list, focus);
+    if (pagingFocus) controls.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+    globalThis.SubHubPanelOnboarding?.update();
+    return;
+  }
   const footer = visible < nodes.length
     ? '<div id="nodeRenderFooter" style="text-align:center;padding:12px"><button class="btn btn-ghost btn-sm" id="btnRenderMore">显示更多（已显示 ' +
       visible + ' / ' + nodes.length + '）</button></div>' : '';
@@ -1560,6 +1581,7 @@ $('#nodeReset').addEventListener('click', () => {
   $('#protocolFilter').value = $('#sourceFilter').value = '';
   state.selected.clear();
   state.renderLimit = 200;
+  state.nodeOffset = 0;
   $('#nodeReset').hidden = true;
   applyNodeFilters({ q: '', status: '', country: '' });
   if (state.nodeQueryKey !== null) renderNodes();
@@ -1593,6 +1615,7 @@ function applyLocalNodeFacet(field, value) {
   if (!['protocolFilter', 'sourceFilter'].includes(field) || typeof value !== 'string' || value.length > 128 || /[^a-zA-Z0-9:_-]/.test(value)) return;
   state[field] = value;
   state.renderLimit = 200;
+  state.nodeOffset = 0;
   state.selected.clear();
   $('#nodeReset').hidden = !(state.qualityFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
   if (state.nodeQueryKey !== null) renderNodes();
@@ -1602,6 +1625,7 @@ $('#sourceFilter').addEventListener('change', e => applyLocalNodeFacet('sourceFi
 $('#qualityFilter').addEventListener('change', e => {
   state.qualityFilter = e.target.value;
   state.renderLimit = 200;
+  state.nodeOffset = 0;
   state.selected.clear();
   $('#nodeReset').hidden = !(state.qualityFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
   if (state.nodeQueryKey !== null) renderNodes();
@@ -1691,6 +1715,7 @@ $('#btnTestVisible').addEventListener('click', async () => {
 /* 排序 */
 $('#sortMode').addEventListener('change', e => {
   state.sortMode = e.target.value;
+  state.nodeOffset = 0;
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
@@ -2602,6 +2627,7 @@ async function loadTokens() {
 
 function renderTokens() {
   const box = $('#tokenList');
+  globalThis.SubHubSignedLinks?.update();
   if (!state.tokens.length) {
     box.innerHTML = '<div class="empty-mini">还没有密钥，点击上方「生成新密钥」创建第一条订阅链接</div>';
     globalThis.SubHubSubLinksUX?.update(state.tokens);
@@ -3036,6 +3062,9 @@ function applyRole() {
   const admin = isAdmin();
   globalThis.SubHubHealthTrends?.sync();
   globalThis.SubHubCommandPalette?.sync();
+  globalThis.SubHubPanelObservations?.sync();
+  globalThis.SubHubSignedLinks?.sync();
+  globalThis.SubHubHealthAlertRules?.sync();
   globalThis.SubHubSubscriptionTools?.sync();
   globalThis.SubHubNodeSavedViews?.sync();
   if (!admin) {
@@ -3047,6 +3076,9 @@ function applyRole() {
     globalThis.SubHubHealthTrends?.clear();
     globalThis.SubHubCommandPalette?.clear();
     globalThis.SubHubNodeCompare?.clear();
+    globalThis.SubHubPanelObservations?.clear();
+    globalThis.SubHubSignedLinks?.clear();
+    globalThis.SubHubHealthAlertRules?.clear();
   }
   document.body.classList.toggle('role-user', !admin);
   const chip = $('#topUserChip');
@@ -3250,6 +3282,12 @@ globalThis.SubHubNodeCompare?.bind({
   getSelected: () => state.selected, countryLabel, openDialogFocus, closeDialogFocus,
 });
 globalThis.SubHubNodeCompare?.mount($('#nodeBatch'));
+globalThis.SubHubPanelObservations?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
+globalThis.SubHubPanelObservations?.mount($('#panelObservationsMount'));
+globalThis.SubHubSignedLinks?.bind({ post, authorized: isAdmin, epoch: () => authEpoch, getTokens: () => state.tokens, copyText });
+globalThis.SubHubSignedLinks?.mount($('#signedLinksMount'));
+globalThis.SubHubHealthAlertRules?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, copyText });
+globalThis.SubHubHealthAlertRules?.mount($('#healthAlertRulesMount'));
 globalThis.SubHubI18n?.bind({ onChange: () => {
   if (state.nodeQueryKey !== null) renderNodes();
   if (state.summary) {

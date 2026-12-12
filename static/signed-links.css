@@ -1,0 +1,13 @@
+.signed-links { margin-top: 18px; padding: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; min-width: 0; overflow-wrap: anywhere; }
+.signed-links h3, .signed-links h4 { margin: 0 0 10px; }
+.signed-links p { margin: 10px 0; line-height: 1.6; }
+.signed-link-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+.signed-link-controls label { display: grid; gap: 6px; flex: 1 1 150px; min-width: 0; }
+.signed-links :is(button, input, select, summary) { min-height: 44px; }
+.signed-link-controls :is(input, select) { width: 100%; }
+.signed-links :is(button, input, select, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.signed-link-list { display: grid; gap: 12px; margin-top: 12px; }
+.signed-link-card { padding: 12px; border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
+.signed-link-card pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; max-height: 180px; overflow: auto; padding: 10px; }
+.signed-link-card summary { display: flex; align-items: center; cursor: pointer; }
+@media (max-width: 480px) { .signed-links { padding: 12px; } .signed-link-controls { flex-direction: column; align-items: stretch; } .signed-link-controls label { flex: auto; } }

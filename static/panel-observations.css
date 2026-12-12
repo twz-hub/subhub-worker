@@ -1,0 +1,11 @@
+.panel-observations { margin-top: 16px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); min-width: 0; overflow-wrap: anywhere; }
+.panel-observations h2 { margin: 0 0 12px; }
+.panel-observations-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+.panel-observations-controls label { display: grid; gap: 6px; }
+.panel-observations :is(button, select) { min-height: 44px; }
+.panel-observations :is(button, select):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.panel-observations p { margin: 12px 0; line-height: 1.6; }
+.panel-observations-table { overflow-x: auto; }
+.panel-observations table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+.panel-observations caption, .panel-observations th, .panel-observations td { text-align: start; padding: 8px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+@media (max-width: 480px) { .panel-observations { padding: 12px; } .panel-observations-controls { align-items: stretch; flex-direction: column; } }
