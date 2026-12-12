@@ -41,6 +41,10 @@ import { buildNodeExportManifest, pageExportManifest } from './export-incrementa
 import { validateAuditAlertPolicy } from './audit-alerts';
 import { sourceHealthForecastReport } from './source-health-forecast';
 import { planNodePoolBatch } from './node-pool-optimizer';
+import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
+import { buildDedupPolicyV2 } from './dedup-policy-v2';
+import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, type ExportCompatibilityFormat } from './export-compatibility-v2';
+import { routeAlertChannels } from './alert-channels-v2';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -200,6 +204,13 @@ const routes: Record<string, Handler> = {
     return ok(sourceHealthForecastReport(rows.results.map(row => ({ id: row.id,
       observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id) }))));
   },
+  'POST /api/subs/failover/preview': async ctx => {
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('来源故障转移参数无效');
+    const policy = validateSourceFailoverPolicy(ctx.data.policy);
+    const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
+    const observations = { sources: Object.fromEntries(rows.results.map(row => [row.id, ctx.env.CLOUD?.sourceSyncStatus?.(row.id)])) };
+    return ok({ ...planSourceFailover(policy, observations, undefined, Date.now()) });
+  },
   'GET /api/nodes/dedup-preview': async ctx => {
     const rows = await ctx.env.DB.prepare('SELECT id,fingerprint,source,created,pinned,type,server,port FROM nodes ORDER BY id LIMIT 5001').all<any>();
     if (rows.results.length > 5000) throw new PublicError('去重节点数量超过限制');
@@ -207,6 +218,70 @@ const routes: Record<string, Handler> = {
       source: row.source, created: row.created, pinned: !!row.pinned,
       endpointFingerprint: await sha256(JSON.stringify([row.type, String(row.server).toLowerCase(), row.port])) })));
     return ok({ ...buildDedupPreview(nodes) });
+  },
+  'GET /api/nodes/dedup-plan-v2': async ctx => {
+    if (ctx.url.search) throw new PublicError('去重计划不接受查询参数');
+    const rows = await ctx.env.DB.prepare('SELECT id,name,source,created,pinned,country,node_group,type,server,port,fingerprint FROM nodes ORDER BY id LIMIT 5001').all<any>();
+    if (rows.results.length > 5000) throw new PublicError('节点库存超过去重计划上限');
+    const memberships = await ctx.env.DB.prepare('SELECT id,node_ids FROM subscriptions ORDER BY created,id LIMIT 100').all<any>();
+    const sourceByNode = new Map<string, string[]>();
+    for (const subscription of memberships.results) {
+      if (!/^[\w-]{1,128}$/.test(str(subscription.id))) continue;
+      const ids = parseJSON<unknown>(subscription.node_ids, []);
+      if (!Array.isArray(ids)) continue;
+      for (const nodeId of ids) if (typeof nodeId === 'string') {
+        const sources = sourceByNode.get(nodeId) || [];
+        sources.push(subscription.id);
+        sourceByNode.set(nodeId, sources);
+      }
+    }
+    const nodes = await Promise.all(rows.results.map(async row => {
+      const rawSource = str(row.source), mappedSources = sourceByNode.get(str(row.id)) || [];
+      const directSubscription = /^sub:([\w-]{1,128})$/.exec(rawSource)?.[1];
+      const manualOwned = /^(?:manual|text)$/.test(rawSource) || rawSource.startsWith('batch:');
+      const sourceIds = [...new Set([...mappedSources, ...(directSubscription ? [directSubscription] : []),
+        ...(manualOwned ? ['manual'] : []), ...(!mappedSources.length && !directSubscription && !manualOwned ? ['legacy'] : [])])];
+      return { id: row.id, fingerprint: row.fingerprint, sourceIds,
+      created: row.created, pinned: !!row.pinned, name: row.name, country: row.country, node_group: row.node_group,
+      type: row.type, server: row.server, port: row.port,
+      endpointFingerprint: await sha256(JSON.stringify([row.type, String(row.server).toLowerCase(), row.port])) };
+    }));
+    const plan = buildDedupPolicyV2(nodes);
+    return ok({ ...plan, scope: 'complete_bounded_inventory_dedup_plan', metrics: { inventoryNodeCount: rows.results.length } });
+  },
+  'GET /api/export/compatibility': async ctx => {
+    const format = ctx.url.searchParams.get('format');
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (!['format', 'limit'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
+    const limit = ctx.url.searchParams.get('limit') ?? '500';
+    if (invalid || (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
+        !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limit)) throw new PublicError('导出兼容性查询参数无效');
+    const formats = format ? [format as ExportCompatibilityFormat] : EXPORT_COMPATIBILITY_FORMATS;
+    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
+    const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
+    const plans = formats.map(target => {
+      const templateTarget = target === 'mihomo' ? 'clash' : target;
+      const templated = template ? applyExportTemplate(inventory, template, templateTarget as ExportTemplateTarget) : inventory;
+      const grouped = smartGroups ? applySmartGroups(templated, smartGroups) : templated;
+      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
+        !!node.detail?.server && !!node.detail?.port).slice(0, Number(limit)).map(node => ({ id: node.id, detail: node.detail }));
+      return buildExportCompatibilityPlan(selected, [target as ExportCompatibilityFormat]);
+    });
+    const nodesById = new Map<string, { id: string; diagnostics: unknown[] }>();
+    const summary = { lossless: 0, partial: 0, unsupported: 0 };
+    for (const plan of plans) for (const node of plan.nodes) {
+      const current = nodesById.get(node.id) || { id: node.id, diagnostics: [] };
+      current.diagnostics.push(...node.diagnostics);
+      nodesById.set(node.id, current);
+    }
+    for (const plan of plans) Object.assign(summary, { lossless: summary.lossless + plan.summary.lossless,
+      partial: summary.partial + plan.summary.partial, unsupported: summary.unsupported + plan.summary.unsupported });
+    return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], nodes: [...nodesById.values()], summary,
+      limits: { perFormatNodes: Number(limit), truncated: inventory.length > Number(limit) } });
+  },
+  'POST /api/alerts/channels/preview': async ctx => {
+    if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'policy') || !Object.hasOwn(ctx.data, 'events')) throw new PublicError('告警渠道预览参数无效');
+    return ok({ ...routeAlertChannels(ctx.data.policy, ctx.data.events) });
   },
   'GET /api/distribution/template': async ctx => ctx.env.CLOUD?.exportTemplate
     ? ok({ policy: ctx.env.CLOUD.exportTemplate() }) : fail('导出模板需要云端协调器', 503),
@@ -779,6 +854,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',

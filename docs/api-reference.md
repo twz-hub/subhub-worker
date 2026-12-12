@@ -17,6 +17,8 @@
 | Method | Path | 权限 | 用途 |
 | --- | --- | --- | --- |
 | GET | /api/subs/forecast | admin | 保留同步观测风险展望 |
+| POST | /api/subs/failover/preview | admin | 来源故障转移只读建议 |
+| POST | /api/alerts/channels/preview | admin | 告警渠道路由只读预览，不投递 |
 | GET | /api/nodes/pool-plan | admin | 只读有界节点池批次规划 |
 | GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |
 | GET | /api/nodes/tag-rules | admin | 查询默认关闭的节点标签规则 |
@@ -34,6 +36,8 @@
 | GET | /api/rate-limits | admin | 限流类别使用量及公平保留容量 |
 | GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
 | GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
+| GET | /api/nodes/dedup-plan-v2 | admin | 跨来源去重字段冲突只读计划 |
+| GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览 |
 | GET | /api/distribution/template | admin | 查询声明式导出模板 |
 | POST | /api/distribution/template | admin | 更新声明式导出模板 |
 | GET | /api/config/history | admin | 非密钥策略版本摘要 |
@@ -138,4 +142,4 @@
 
 ## 专项契约
 
-同步见 `source-sync-api.md`、`sync-queue.md`；导出见 `export-compatibility.md`；分发/ETag 见 `subscription-distribution.md`；签名见 `signed-subscriptions.md`；健康趋势/规则/评分解释见 `health-trends-api.md`、`health-alerts-api.md`、`score-explanations-api.md`；来源预检见 `source-preflight.md`；元数据与审计见 `source-labels-api.md`、`regional-probes-api.md`、`audit-log-api.md`；可选备份段见 `metadata-backup.md`；本人设备会话与登录限流审计见 `device-sessions.md`。错误映射见 `api-errors.md`。
+同步见 `source-sync-api.md`、`sync-queue.md`、`source-failover-v2.md`；导出见 `export-compatibility.md`、`export-compatibility-v2.md`；分发/ETag 见 `subscription-distribution.md`；签名见 `signed-subscriptions.md`；节点去重见 `dedup-policy-v2.md`；告警渠道见 `alert-channels-v2.md`；健康趋势/规则/评分解释见 `health-trends-api.md`、`health-alerts-api.md`、`score-explanations-api.md`；来源预检见 `source-preflight.md`；元数据与审计见 `source-labels-api.md`、`regional-probes-api.md`、`audit-log-api.md`；可选备份段见 `metadata-backup.md`；本人设备会话与登录限流审计见 `device-sessions.md`。错误映射见 `api-errors.md`。

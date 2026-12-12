@@ -1,0 +1,185 @@
+import { normalizeSyncObservations, type SourceSyncObservation, type SyncObservationsState } from './sync-observations';
+import { PublicError } from './util';
+
+export const SOURCE_FAILOVER_LIMITS = Object.freeze({
+  groups: 100, backupsPerGroup: 8, sourceIdLength: 128,
+  minAttempts: 1, maxAttempts: 1000, minStaleSeconds: 60, maxStaleSeconds: 30 * 86_400,
+  minCooldownSeconds: 60, maxCooldownSeconds: 86_400,
+});
+
+type SourceFailoverReason = 'PRIMARY_HEALTHY' | 'PRIMARY_UNKNOWN' | 'PRIMARY_QUOTA_LIMITED' |
+  'PRIMARY_PARSE_FAILED' | 'PRIMARY_DEGRADED' | 'PRIMARY_STALE' | 'BACKUP_NOT_ELIGIBLE' | 'FAILOVER_RECOMMENDED' | 'FAILOVER_COOLDOWN';
+export type SourceFailoverStatus = 'disabled' | 'primary_healthy' | 'unknown' | 'held' | 'failover_recommended' | 'cooldown' | 'no_eligible_backup';
+
+export interface SourceFailoverGroup {
+  id: string;
+  primarySourceId: string;
+  backupSourceIds: string[];
+}
+
+export interface SourceFailoverPolicy {
+  version: 1;
+  enabled: boolean;
+  groups: SourceFailoverGroup[];
+  minAttempts: number;
+  maxFailureRate: number;
+  maxStaleSeconds: number;
+  cooldownSeconds: number;
+}
+
+export interface SourceFailoverStateEntry {
+  lastRecommendedSourceId: string | null;
+  lastRecommendedAt: number | null;
+}
+
+export interface SourceFailoverState {
+  version: 1;
+  groups: Record<string, SourceFailoverStateEntry>;
+}
+
+export interface SourceFailoverDecision {
+  groupId: string;
+  primarySourceId: string;
+  status: SourceFailoverStatus;
+  reason: SourceFailoverReason;
+  selectedSourceId: string | null;
+  primary: SourceFailoverHealth;
+  backups: SourceFailoverHealth[];
+  notification: boolean;
+}
+
+export interface SourceFailoverHealth {
+  sourceId: string;
+  attempts: number;
+  successes: number;
+  failureRate: number | null;
+  lastSuccessAt: number | null;
+  successAgeMs: number | null;
+  eligible: boolean;
+  activeError: 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed' | null;
+}
+
+export interface SourceFailoverPlan {
+  version: 1;
+  scope: 'advisory_source_failover_plan';
+  generatedAt: number;
+  automaticSwitching: false;
+  decisions: SourceFailoverDecision[];
+  state: SourceFailoverState;
+}
+
+const MAX_TIMESTAMP = 8_640_000_000_000_000;
+const sourceId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const finiteTimestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= MAX_TIMESTAMP;
+const integerIn = (value: unknown, minimum: number, maximum: number): value is number => Number.isInteger(value) && Number(value) >= minimum && Number(value) <= maximum;
+const invalid = (message = '来源故障转移配置无效') => new PublicError(message);
+
+function exactKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(value).sort().join(',') === [...keys].sort().join(',');
+}
+
+export function validateSourceFailoverPolicy(input: unknown): SourceFailoverPolicy {
+  if (!record(input) || !exactKeys(input, ['version', 'enabled', 'groups', 'minAttempts', 'maxFailureRate', 'maxStaleSeconds', 'cooldownSeconds']) ||
+      input.version !== 1 || typeof input.enabled !== 'boolean' || !Array.isArray(input.groups) || input.groups.length > SOURCE_FAILOVER_LIMITS.groups ||
+      !integerIn(input.minAttempts, SOURCE_FAILOVER_LIMITS.minAttempts, SOURCE_FAILOVER_LIMITS.maxAttempts) ||
+      typeof input.maxFailureRate !== 'number' || !Number.isFinite(input.maxFailureRate) || input.maxFailureRate < 0 || input.maxFailureRate > 1 ||
+      !integerIn(input.maxStaleSeconds, SOURCE_FAILOVER_LIMITS.minStaleSeconds, SOURCE_FAILOVER_LIMITS.maxStaleSeconds) ||
+      !integerIn(input.cooldownSeconds, SOURCE_FAILOVER_LIMITS.minCooldownSeconds, SOURCE_FAILOVER_LIMITS.maxCooldownSeconds)) throw invalid();
+  const enabled = input.enabled as boolean;
+  const minAttempts = input.minAttempts as number;
+  const maxFailureRate = input.maxFailureRate as number;
+  const maxStaleSeconds = input.maxStaleSeconds as number;
+  const cooldownSeconds = input.cooldownSeconds as number;
+  const ids = new Set<string>();
+  const groups = input.groups.map(value => {
+    if (!record(value) || !exactKeys(value, ['id', 'primarySourceId', 'backupSourceIds']) || !sourceId(value.id) || ids.has(value.id) ||
+        !sourceId(value.primarySourceId) || !Array.isArray(value.backupSourceIds) || value.backupSourceIds.length > SOURCE_FAILOVER_LIMITS.backupsPerGroup) throw invalid();
+    const groupId = value.id as string, primarySourceId = value.primarySourceId as string;
+    const backupSourceIds = value.backupSourceIds as unknown[];
+    if (backupSourceIds.some(item => !sourceId(item) || item === primarySourceId) || new Set(backupSourceIds).size !== backupSourceIds.length) throw invalid();
+    ids.add(groupId);
+    return { id: groupId, primarySourceId, backupSourceIds: backupSourceIds as string[] };
+  });
+  return { version: 1, enabled, groups, minAttempts, maxFailureRate, maxStaleSeconds, cooldownSeconds };
+}
+
+export function normalizeSourceFailoverState(input: unknown, nowMs = Date.now()): SourceFailoverState {
+  const groups: Record<string, SourceFailoverStateEntry> = Object.create(null);
+  if (!record(input) || input.version !== 1 || !record(input.groups) || !finiteTimestamp(nowMs)) return { version: 1, groups };
+  for (const id of Object.keys(input.groups).sort().slice(0, SOURCE_FAILOVER_LIMITS.groups)) {
+    if (!sourceId(id) || !record(input.groups[id])) continue;
+    const entry = input.groups[id];
+    if (!exactKeys(entry, ['lastRecommendedSourceId', 'lastRecommendedAt']) ||
+        (entry.lastRecommendedSourceId === null) !== (entry.lastRecommendedAt === null) ||
+        (entry.lastRecommendedSourceId !== null && !sourceId(entry.lastRecommendedSourceId)) ||
+        (entry.lastRecommendedAt !== null && (!finiteTimestamp(entry.lastRecommendedAt) || entry.lastRecommendedAt > nowMs))) continue;
+    Object.defineProperty(groups, id, { value: { lastRecommendedSourceId: entry.lastRecommendedSourceId, lastRecommendedAt: entry.lastRecommendedAt }, enumerable: true, writable: true, configurable: true });
+  }
+  return { version: 1, groups };
+}
+
+function sourceObservation(input: unknown): SyncObservationsState {
+  if (record(input) && record(input.sources)) return normalizeSyncObservations(input);
+  return normalizeSyncObservations({ sources: input });
+}
+
+function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
+  const attempts = observation.attempts, successes = observation.successes;
+  const failureRate = attempts ? Math.max(0, attempts - successes) / attempts : null;
+  const lastSuccessAt = finiteTimestamp(observation.lastSyncAt) && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
+  const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+  const activeError = observation.lastError && (lastSuccessAt === null || observation.lastError.at > lastSuccessAt) ? observation.lastError.code : null;
+  const eligible = attempts >= policy.minAttempts && successes > 0 && failureRate !== null && failureRate <= policy.maxFailureRate &&
+    successAgeMs !== null && successAgeMs <= policy.maxStaleSeconds * 1000 && activeError === null;
+  return { sourceId: id, attempts, successes, failureRate, lastSuccessAt, successAgeMs, eligible, activeError };
+}
+
+function primaryReason(primary: SourceFailoverHealth): SourceFailoverReason {
+  if (primary.eligible) return 'PRIMARY_HEALTHY';
+  if (primary.attempts < 1) return 'PRIMARY_UNKNOWN';
+  if (primary.activeError === 'quota_limited') return 'PRIMARY_QUOTA_LIMITED';
+  if (primary.activeError === 'parse_failed') return 'PRIMARY_PARSE_FAILED';
+  if (primary.attempts === 0 || primary.successes === 0) return 'PRIMARY_UNKNOWN';
+  if (primary.failureRate !== null && primary.failureRate > 0) return 'PRIMARY_DEGRADED';
+  return 'PRIMARY_STALE';
+}
+
+export function planSourceFailover(policyInput: unknown, observationsInput: unknown, stateInput: unknown = undefined, nowMs = Date.now()): SourceFailoverPlan {
+  if (!finiteTimestamp(nowMs)) throw invalid('来源故障转移时间无效');
+  const policy = validateSourceFailoverPolicy(policyInput);
+  const state = normalizeSourceFailoverState(stateInput, nowMs);
+  const observations = sourceObservation(observationsInput);
+  const nextState = normalizeSourceFailoverState(state, nowMs);
+  const decisions: SourceFailoverDecision[] = [];
+  for (const group of policy.groups) {
+    const primary = health(group.primarySourceId, observations.sources[group.primarySourceId] ?? {
+      attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null, lastHashHitAt: null, observedSince: null, lastError: null,
+    }, nowMs, policy);
+    const backups = group.backupSourceIds.map(id => health(id, observations.sources[id] ?? {
+      attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null, lastHashHitAt: null, observedSince: null, lastError: null,
+    }, nowMs, policy));
+    const previous = nextState.groups[group.id];
+    let status: SourceFailoverStatus = 'unknown', reason: SourceFailoverReason = primaryReason(primary);
+    let selectedSourceId: string | null = primary.eligible ? primary.sourceId : null;
+    let notification = false;
+    if (!policy.enabled) { status = 'disabled'; reason = 'PRIMARY_UNKNOWN'; }
+    else if (primary.eligible) status = 'primary_healthy';
+    else if (reason === 'PRIMARY_UNKNOWN' || reason === 'PRIMARY_QUOTA_LIMITED' || reason === 'PRIMARY_PARSE_FAILED') status = 'held';
+    else {
+      const candidate = backups.find(item => item.eligible);
+      if (!candidate) { status = 'no_eligible_backup'; reason = 'BACKUP_NOT_ELIGIBLE'; }
+      else {
+        selectedSourceId = candidate.sourceId;
+        const cooling = previous?.lastRecommendedSourceId === candidate.sourceId && previous.lastRecommendedAt !== null && nowMs - previous.lastRecommendedAt < policy.cooldownSeconds * 1000;
+        if (cooling) { status = 'cooldown'; reason = 'FAILOVER_COOLDOWN'; }
+        else {
+          status = 'failover_recommended'; reason = 'FAILOVER_RECOMMENDED'; notification = true;
+          Object.defineProperty(nextState.groups, group.id, { value: { lastRecommendedSourceId: candidate.sourceId, lastRecommendedAt: nowMs }, enumerable: true, writable: true, configurable: true });
+        }
+      }
+    }
+    decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, selectedSourceId, primary, backups, notification });
+  }
+  return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
+}

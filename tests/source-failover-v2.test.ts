@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { normalizeSourceFailoverState, planSourceFailover, validateSourceFailoverPolicy } from '../src/source-failover-v2';
+
+const now = 1_800_000_000_000;
+const policy = { version: 1 as const, enabled: true, groups: [{ id: 'main', primarySourceId: 'primary', backupSourceIds: ['backup-a', 'backup-b'] }], minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 600 };
+const obs = (attempts: number, successes: number, at = now - 1000, error?: string) => ({ attempts, successes, lastSyncAt: at, lastAttemptAt: at, lastError: error ? { code: error, at: now } : null });
+
+test('failover plan recommends the first eligible backup without switching or leaking details', () => {
+  const result = planSourceFailover(policy, { sources: { primary: obs(5, 1), 'backup-a': obs(4, 4), 'backup-b': obs(4, 3) } }, undefined, now);
+  assert.equal(result.automaticSwitching, false);
+  assert.equal(result.decisions[0].status, 'failover_recommended');
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
+  assert.equal(result.decisions[0].notification, true);
+  assert.doesNotMatch(JSON.stringify(result), /https?:\/\/|password|token/);
+});
+
+test('healthy primary, unknown, quota and parse failures are held conservatively', () => {
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 4) } }, undefined, now).decisions[0].status, 'primary_healthy');
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(1, 0), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].status, 'held');
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 2, now - 1000, 'quota_limited'), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].reason, 'PRIMARY_QUOTA_LIMITED');
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 2, now - 1000, 'parse_failed'), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].reason, 'PRIMARY_PARSE_FAILED');
+});
+
+test('cooldown suppresses duplicate recommendation and state is bounded', () => {
+  const first = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, undefined, now);
+  const second = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 1000);
+  assert.equal(second.decisions[0].status, 'cooldown');
+  assert.equal(second.decisions[0].notification, false);
+  const hostile = JSON.parse('{"version":1,"groups":{"__proto__":{"lastRecommendedSourceId":"x","lastRecommendedAt":1800000000000}}}');
+  assert.equal(normalizeSourceFailoverState(hostile, now).groups['__proto__'].lastRecommendedSourceId, 'x');
+});
+
+test('strict policy validation rejects duplicate or unsafe groups and disabled policy stays advisory', () => {
+  assert.throws(() => validateSourceFailoverPolicy({ ...policy, groups: [{ ...policy.groups[0], backupSourceIds: ['backup-a', 'backup-a'] }] }));
+  assert.throws(() => validateSourceFailoverPolicy({ ...policy, maxFailureRate: 2 }));
+  const disabled = planSourceFailover({ ...policy, enabled: false }, { sources: {} }, undefined, now);
+  assert.equal(disabled.decisions[0].status, 'disabled');
+});

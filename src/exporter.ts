@@ -145,7 +145,7 @@ function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null
   return { bytes, mbps: bytes % 125000n === 0n ? Number(bytes / 125000n) : null };
 }
 
-function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link'): boolean {
+export function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link'): boolean {
   if (d.type === 'anytls') return supportedAnyTlsFields(d);
   const fields = CONNECTION_FIELDS[d.type];
   if (!fields) return false;

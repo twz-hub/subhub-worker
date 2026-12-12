@@ -1,0 +1,7 @@
+# Export compatibility phase 2
+
+`src/export-compatibility-v2.ts` provides a bounded, read-only compatibility preview for Clash/Mihomo, sing-box, URI links, and Base64 link subscriptions. It reports `lossless`, `partial`, or `unsupported` per node and format, with stable reason codes and field names only.
+
+The preview is advisory: it does not export credentials, servers, URLs, or raw option values, and it does not mutate nodes. Clash/Mihomo preserve the structured node fields; sing-box and URI formats report protocol or field limitations before export. Base64 uses the same compatibility rules as links. XHTTP VLESS links and Hysteria2 `pinSHA256` links are called out explicitly.
+
+The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, disabled/dead filtering, and endpoint selection before analyzing each target; `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.

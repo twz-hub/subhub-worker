@@ -1,0 +1,78 @@
+import { PublicError } from './util';
+import { supportedConnectionFields } from './exporter';
+import { hasValidTlsFlags } from './parser';
+
+export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 80 });
+export const EXPORT_COMPATIBILITY_FORMATS = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
+export type ExportCompatibilityFormat = typeof EXPORT_COMPATIBILITY_FORMATS[number];
+export type ExportCompatibilityStatus = 'lossless' | 'partial' | 'unsupported';
+
+export interface ExportCompatibilityNode { id: string; detail: Record<string, unknown> }
+export interface ExportCompatibilityDiagnostic {
+  format: ExportCompatibilityFormat;
+  status: ExportCompatibilityStatus;
+  preservedFields: string[];
+  droppedFields: string[];
+  codes: string[];
+}
+export interface ExportCompatibilityPlan {
+  version: 1;
+  scope: 'bounded_export_compatibility_preview';
+  formats: ExportCompatibilityFormat[];
+  nodes: Array<{ id: string; diagnostics: ExportCompatibilityDiagnostic[] }>;
+  summary: Record<ExportCompatibilityStatus, number>;
+}
+
+const sort = (values: Iterable<string>) => [...new Set(values)].sort((left, right) => left.localeCompare(right));
+const linkProtocols = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
+const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+
+function validateNode(value: unknown): ExportCompatibilityNode {
+  if (!record(value) || !validId(value.id) || !record(value.detail) || Object.keys(value.detail).length > EXPORT_COMPATIBILITY_LIMITS.fields) {
+    throw new PublicError('导出兼容性输入无效');
+  }
+  return { id: value.id, detail: value.detail };
+}
+
+function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, unknown>): ExportCompatibilityDiagnostic {
+  const fields = Object.keys(detail);
+  const type = typeof detail.type === 'string' ? detail.type : '';
+  const protocolFieldSet = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'http', 'socks5']);
+  if (!type || !protocolFieldSet.has(type) || !detail.server || !detail.port || !hasValidTlsFlags(detail)) {
+    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['NODE_UNEXPORTABLE'] };
+  }
+  if (format === 'clash' || format === 'mihomo') {
+    const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
+    return { format, status: dropped.length ? 'partial' : 'lossless', preservedFields: sort(fields.filter(field => !dropped.includes(field))),
+      droppedFields: sort(dropped), codes: dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [] };
+  }
+  const target = format === 'singbox' ? 'singbox' : 'link';
+  if (target === 'link' && !linkProtocols.has(type)) return { format, status: 'unsupported', preservedFields: [],
+    droppedFields: sort(fields), codes: ['PROTOCOL_UNSUPPORTED'] };
+  if (!supportedConnectionFields(detail, target)) return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields),
+    codes: [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE'] };
+  const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
+  const codes = dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [];
+  if (type === 'vless' && detail.network === 'xhttp') codes.push('XHTTP_LINK_SUPPORTED');
+  if (type === 'hysteria2' && detail.fingerprint != null) codes.push('PIN_SHA256_SUPPORTED');
+  return { format, status: dropped.length ? 'partial' : 'lossless', preservedFields: sort(fields.filter(field => !dropped.includes(field))),
+    droppedFields: sort(dropped), codes: sort(codes) };
+}
+
+export function diagnoseExportCompatibility(input: unknown, format: ExportCompatibilityFormat): ExportCompatibilityDiagnostic {
+  if (!EXPORT_COMPATIBILITY_FORMATS.includes(format)) throw new PublicError('导出格式无效');
+  return diagnostic(format, validateNode(input).detail);
+}
+
+export function buildExportCompatibilityPlan(input: unknown, formats: readonly ExportCompatibilityFormat[] = EXPORT_COMPATIBILITY_FORMATS): ExportCompatibilityPlan {
+  if (!Array.isArray(input) || input.length > EXPORT_COMPATIBILITY_LIMITS.nodes || !Array.isArray(formats) || !formats.length || formats.length > EXPORT_COMPATIBILITY_FORMATS.length) {
+    throw new PublicError('导出兼容性范围无效');
+  }
+  if (formats.some(format => !EXPORT_COMPATIBILITY_FORMATS.includes(format)) || new Set(formats).size !== formats.length) throw new PublicError('导出格式无效');
+  const selected = sort(formats) as ExportCompatibilityFormat[];
+  const nodes = input.map(validateNode).map(node => ({ id: node.id, diagnostics: selected.map(format => diagnostic(format, node.detail)) }));
+  const summary = { lossless: 0, partial: 0, unsupported: 0 } as Record<ExportCompatibilityStatus, number>;
+  nodes.forEach(node => node.diagnostics.forEach(item => { summary[item.status]++; }));
+  return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary };
+}

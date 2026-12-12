@@ -18,7 +18,8 @@ register('data:text/javascript,' + encodeURIComponent(`
 const { SubHubCoordinator } = await import('../src/coordinator');
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
-const paths = ['/subs/quality', '/nodes/dedup-preview', '/distribution/template', '/config/history', '/usage'];
+const paths = ['/subs/quality', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
+  '/distribution/template', '/config/history', '/usage'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -79,10 +80,38 @@ test('backend policy APIs authorize legacy and v1 aliases before reading invento
   for (const prefix of ['/api', '/api/v1']) for (const path of paths) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(prefix + path, account)).status, account ? 403 : 401);
   }
-  for (const path of ['/api/distribution/template', '/api/config/rollback']) {
+  for (const path of ['/api/distribution/template', '/api/config/rollback', '/api/alerts/channels/preview']) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, {})).status, account ? 403 : 401);
   }
+  for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/subs/failover/preview', account, { policy: {} })).status, account ? 403 : 401);
   assert.ok(view.queries.every(query => !/FROM (nodes|subscriptions)/.test(query)));
+  assert.equal(view.changes(), before);
+});
+
+test('new second-phase preview routes remain administrator-only, bounded and non-mutating', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const path of ['/api/subs/failover/preview', '/api/alerts/channels/preview']) {
+    assert.equal((await view.call(path, undefined, path.endsWith('failover/preview') ? { policy: {
+      version: 1, enabled: false, groups: [], minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 600,
+    } } : { policy: { version: 1, enabled: false, channels: [] }, events: [] })).status, 401);
+    assert.equal((await view.call(path, 'reader', path.endsWith('failover/preview') ? { policy: {
+      version: 1, enabled: false, groups: [], minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 600,
+    } } : { policy: { version: 1, enabled: false, channels: [] }, events: [] })).status, 403);
+  }
+  const failover = await view.call('/api/v1/subs/failover/preview', 'admin', { policy: {
+    version: 1, enabled: true, groups: [{ id: 'main', primarySourceId: 'source-a', backupSourceIds: ['source-b'] }],
+    minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 600,
+  } });
+  assert.equal(failover.status, 200);
+  assert.equal((await failover.json() as any).automaticSwitching, false);
+  const alert = await view.call('/api/alerts/channels/preview', 'admin', { policy: { version: 1, enabled: true, channels: [{
+    id: 'ops', kind: 'webhook', enabled: true, priority: 1, codes: ['WORKER_UNAVAILABLE'], dedupeSeconds: 60,
+    suppressSeconds: 300, endpoint: 'https://hooks.invalid/private-token',
+  }] }, events: [{ code: 'WORKER_UNAVAILABLE', fingerprint: 'a'.repeat(64) }] });
+  const alertBody = await alert.json() as any;
+  assert.equal(alert.status, 200);
+  assert.equal(alertBody.notifications, 1);
+  assert.doesNotMatch(JSON.stringify(alertBody), /hooks\.invalid|private-token|a{64}/);
   assert.equal(view.changes(), before);
 });
 
@@ -120,9 +149,9 @@ test('export template changes invalidate format cache and rollback survives rest
   assert.equal(view.changes(), before);
 });
 
-test('source prediction, dedup conflicts and usage reports expose bounded observations without credentials', async context => {
+test('source prediction, dedup plans, export diagnostics and usage reports expose bounded data without credentials', async context => {
   const view = fixture(context), before = view.changes();
-  for (const path of ['/api/v1/subs/quality', '/api/v1/nodes/dedup-preview', '/api/v1/usage']) {
+  for (const path of ['/api/v1/subs/quality', '/api/v1/nodes/dedup-preview', '/api/v1/nodes/dedup-plan-v2', '/api/v1/export/compatibility', '/api/v1/usage']) {
     const response = await view.call(path, 'admin');
     assert.equal(response.status, 200, path);
     assert.equal(response.headers.get('X-Subhub-API-Version'), '1');
@@ -134,6 +163,12 @@ test('source prediction, dedup conflicts and usage reports expose bounded observ
   assert.equal(preview.counts.nodes, 2);
   assert.equal(preview.conflicts.length, 1);
   assert.deepEqual(preview.conflicts[0].ids, ['node-jp', 'node-us']);
+  const dedupPlan = await (await view.call('/api/nodes/dedup-plan-v2', 'admin')).json() as any;
+  assert.equal(dedupPlan.metrics.inventoryNodeCount, 2);
+  assert.equal(dedupPlan.scope, 'complete_bounded_inventory_dedup_plan');
+  const compatibility = await (await view.call('/api/export/compatibility', 'admin')).json() as any;
+  assert.equal(compatibility.nodes.length, 2);
+  assert.deepEqual(compatibility.formats, ['clash', 'mihomo', 'singbox', 'links', 'base64']);
   const quality = await (await view.call('/api/subs/quality', 'admin')).json() as any;
   assert.deepEqual(quality.sources.map((source: any) => source.sourceId), ['source-a']);
   assert.equal(quality.sources[0].status, 'unknown');
@@ -148,5 +183,29 @@ test('source prediction, dedup conflicts and usage reports expose bounded observ
   for (const query of ['days=0', 'days=31', 'days=1&days=2', 'token=PRIVATE']) {
     assert.equal((await view.call('/api/usage?' + query, 'admin')).status, 400);
   }
+  assert.equal(view.changes(), before);
+});
+
+
+test('phase 12 advisory APIs are authenticated, bounded and read-only', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const path of ['/api/nodes/dedup-plan-v2', '/api/export/compatibility']) {
+    const response = await view.call(path, 'admin');
+    assert.equal(response.status, 200, path);
+    const payload = await response.json() as any;
+    assert.equal(payload.ok, true);
+    assert.doesNotMatch(JSON.stringify(payload), /PRIVATE|private\.invalid|PRIVATE_PASSWORD|endpointFingerprint|fingerprint/);
+  }
+  const policy = { version: 1, enabled: true, groups: [{ id: 'primary', primarySourceId: 'source-a', backupSourceIds: [] }],
+    minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 300 };
+  const failover = await view.call('/api/subs/failover/preview', 'admin', { policy });
+  assert.equal(failover.status, 200);
+  const report = await failover.json() as any;
+  assert.equal(report.automaticSwitching, false);
+  assert.equal(report.decisions[0].status, 'held');
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|private\.invalid|https?:\/\//);
+  assert.equal((await view.call('/api/nodes/dedup-plan-v2?limit=501', 'admin')).status, 400);
+  assert.equal((await view.call('/api/export/compatibility?format=surge', 'admin')).status, 400);
+  assert.equal((await view.call('/api/subs/failover/preview', 'admin', { policy: { ...policy, secret: 'PRIVATE' } })).status, 400);
   assert.equal(view.changes(), before);
 });
