@@ -200,6 +200,17 @@ export async function runMonitor(options) {
       report.alerts.push('SYNC_STATUS_UNAVAILABLE');
     }
   }
+  if (options.cookie && options.healthAlerts) {
+    try {
+      const result = await requestJSON(fetcher, `${origin}/api/health/alerts`, options.cookie);
+      const allowed = ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING'];
+      if (typeof result.enabled !== 'boolean' || !Array.isArray(result.notifications) ||
+          result.notifications.length > 8 || result.notifications.some(code => !allowed.includes(code)) ||
+          !Number.isSafeInteger(result.nodeCount) || result.nodeCount < 0 || result.nodeCount > 100) throw new Error('API_SHAPE');
+      report.healthRules = { enabled: result.enabled, nodeCount: result.nodeCount, notifications: result.notifications };
+      report.alerts.push(...result.notifications);
+    } catch { report.alerts.push('HEALTH_RULES_UNAVAILABLE'); }
+  }
   report.healthy = report.healthy && report.alerts.length === 0;
   return report;
 }
@@ -240,7 +251,8 @@ export async function main(args = process.argv.slice(2), options = {}) {
     let exitCode = 0;
     for (let run = 0; parsed.runs === 0 || run < parsed.runs; run++) {
       if (options.signal?.aborted) break;
-      const report = await runMonitor({ ...parsed, cookie: env.SUBHUB_MONITOR_COOKIE, fetch: options.fetch });
+      const report = await runMonitor({ ...parsed, cookie: env.SUBHUB_MONITOR_COOKIE,
+        healthAlerts: env.SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED === 'true', fetch: options.fetch });
       report.notification = await notifyWebhook(report, { enabled: env.SUBHUB_MONITOR_WEBHOOK_ENABLED,
         url: env.SUBHUB_MONITOR_WEBHOOK_URL, fetch: options.fetch });
       if (!report.healthy || report.notification === 'failed') exitCode = 1;

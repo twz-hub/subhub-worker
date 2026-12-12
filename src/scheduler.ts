@@ -102,7 +102,7 @@ const productionDependencies: SchedulerDependencies = {
     let changed = false;
     await withDataLock(env, async () => {
       const result = await syncSubscription(env, due);
-      changed = !('unchanged' in result);
+      changed = !('unchanged' in result) && !('retained' in result);
     }, true);
     // Selection is ordered by last attempt; give the next subscription its turn.
     return { nextAt: nowMs + MINUTE, changed };

@@ -1,6 +1,8 @@
 import { parseDocument } from 'yaml';
 import type { ParsedNode } from './types';
 import { base64Decode, PublicError, sha256, str } from './util';
+import { checkImportTextBounds, invalidBase64Utf8, invalidImportDocument, MAX_IMPORT_LINE_LENGTH } from './parser-input';
+export { MAX_IMPORT_LINES, MAX_IMPORT_LINE_LENGTH } from './parser-input';
 
 const regions: Array<[string, string, string]> = [
   ['HK', '香港', '香港|Hong\\s*Kong|HKG'], ['TW', '台湾', '台湾|臺灣|台北|臺北|新北|彰化|台中|Taiwan|TWN'],
@@ -26,9 +28,6 @@ export function countryLabel(code: string): [string, string] {
 }
 
 const types = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'socks5', 'http', 'snell']);
-export const MAX_IMPORT_LINES = 200_000;
-export const MAX_IMPORT_LINE_LENGTH = 256 * 1024;
-const MAX_BASE64_ENVELOPE_LENGTH = 8 * 1024 * 1024;
 const MAX_IMPORT_NODES = 5000;
 const decode = (s: string) => decodeURIComponent(s);
 
@@ -198,16 +197,7 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
   if (!text) return { nodes: [], errors: ['内容为空'], kind: 'empty' };
   const base64Envelope = !text.includes('://') && /^[A-Za-z0-9+/_=\s-]+$/.test(text);
   checkImportTextBounds(text, base64Envelope);
-  const invalidDocument = (raw: string) => {
-    if (/^\s*<(?:!doctype\s+html\b|\/?(?:html|head|body|title|meta|script|style|div|pre|p|a|form|table)\b)/im.test(raw)) {
-      return { nodes: [] as ParsedNode[], errors: ['内容为 HTML 页面，请粘贴订阅正文'], kind: 'html' };
-    }
-    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) {
-      return { nodes: [] as ParsedNode[], errors: ['订阅正文包含无效控制字符，请检查文本编码'], kind: 'unknown' };
-    }
-    return null;
-  };
-  const invalid = invalidDocument(str(input));
+  const invalid = invalidImportDocument(str(input));
   if (invalid) return invalid;
   function clash(raw: string, kind: string) {
     try {
@@ -267,40 +257,15 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
   const decoded = base64Decode(text);
   if (decoded) {
     checkImportTextBounds(decoded);
-    const invalid = invalidDocument(decoded);
+    const invalid = invalidImportDocument(decoded);
     if (invalid) return invalid;
-    if (decoded.includes('\ufffd')) {
-      try {
-        const normalized = text.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
-        const padded = normalized + '='.repeat((-normalized.length % 4 + 4) % 4);
-        new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(padded), character => character.charCodeAt(0)));
-      } catch { return { nodes: [], errors: ['Base64 正文不是有效 UTF-8 文本'], kind: 'unknown' }; }
-    }
+    if (invalidBase64Utf8(text, decoded)) return { nodes: [], errors: ['Base64 正文不是有效 UTF-8 文本'], kind: 'unknown' };
     const yaml = clash(decoded, 'clash-base64');
     if (yaml) return yaml;
     const links = lines(decoded, 'base64');
     if (links.nodes.length || (base64Envelope && links.errors.length)) return links;
   }
   return { nodes: [], errors: direct.errors.length ? direct.errors : ['无法识别的内容格式'], kind: 'unknown' };
-}
-
-function checkImportTextBounds(text: string, base64Envelope = false): void {
-  let lines = 1, lineLength = 0;
-  const maxLineLength = base64Envelope ? MAX_BASE64_ENVELOPE_LENGTH : MAX_IMPORT_LINE_LENGTH;
-  for (let index = 0; index < text.length; index++) {
-    const code = text.charCodeAt(index);
-    if (code === 10) {
-      lines++;
-      lineLength = 0;
-      if (lines > MAX_IMPORT_LINES) throw new PublicError(`导入内容超过 ${MAX_IMPORT_LINES} 行限制`);
-    } else if (code !== 13) {
-      lineLength++;
-      if (lineLength > maxLineLength) {
-        const label = base64Envelope ? 'Base64 内容' : '单行导入内容';
-        throw new PublicError(`${label}超过 ${maxLineLength} 字符限制`);
-      }
-    }
-  }
 }
 
 export function parseSubscriptionResponse(text: string) {

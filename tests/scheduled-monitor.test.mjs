@@ -43,6 +43,18 @@ function fixture(overrides = {}) {
   return { calls, fetch };
 }
 
+test('health rules are opt-in, use fixed codes and omit backend metadata', async () => {
+  const view = fixture({ '/api/health/alerts': { ok: true, enabled: true, nodeCount: 3,
+    notifications: ['HEALTH_SUCCESS_RATE_LOW'], private: privateValue } });
+  const report = await runMonitor({ url, cookie: privateValue, healthAlerts: true, fetch: view.fetch });
+  assert.ok(report.alerts.includes('HEALTH_SUCCESS_RATE_LOW'));
+  assert.doesNotMatch(JSON.stringify(report), /SENTINEL_PRIVATE/);
+  const invalid = await runMonitor({ url, cookie: privateValue, healthAlerts: true,
+    fetch: fixture({ '/api/health/alerts': { ok: true, enabled: true, nodeCount: 1, notifications: [privateValue] } }).fetch });
+  assert.ok(invalid.alerts.includes('HEALTH_RULES_UNAVAILABLE'));
+  assert.doesNotMatch(JSON.stringify(invalid), /SENTINEL_PRIVATE/);
+});
+
 test('scheduled monitor defaults to one anonymous healthz request and no notification', async () => {
   const view = fixture();
   const messages = [];

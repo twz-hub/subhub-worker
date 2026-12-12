@@ -1,0 +1,21 @@
+# 健康异常规则契约
+
+管理员设置字段 `health_alert_rules` 默认 `{"enabled":false,"rules":[]}`。规则不开启时不产生异常通知，不改变测活频率或 D1 写入策略。规则基于 `/api/health/trends` 的有界 TCP 保留历史，不代表完整协议连通性或供应商 SLA。
+
+配置示例：
+
+```json
+{"health_alert_rules":{"enabled":true,"rules":[{"id":"low-rate","metric":"success-rate-below","threshold":70,"minSamples":6,"suppressSeconds":900}]}}
+```
+
+最多 8 条规则，ID 为小写字母开头、至多 32 位字母数字/下划线/连字符且不可重复。对象仅接受已知字段。`minSamples` 为 3–40 的整数；`suppressSeconds` 为 60–86400 的整数。三个 metric：
+
+| metric | 比较 | threshold |
+| --- | --- | --- |
+| `success-rate-below` | 有效历史成功百分比严格小于阈值 | 0–100 |
+| `latency-above` | 成功测量的中位延迟严格大于阈值；成功样本数也须达到 minSamples | 0–120000 ms |
+| `decline-at-least` | 历史后半组比前半组成功率下降至少阈值百分点 | 大于 0、至多 100；minSamples 至少 6 |
+
+UDP 不支持、平台限制和无效历史不参与测量；样本不足不触发规则。每次评估至多 100 个所选节点；仅返回规则 ID、固定告警码、匹配数量与抑制标志，不返回节点 ID、名称、端点或凭证。抑制状态最多 8 项，按规则 ID 保存配置签名与上次通知时间；规则修改后窗口重新计时。状态通过 Durable Object 存储跨重启恢复，只有状态改变时才应持久化，不新增 D1 行写。webhook/外部通知仍默认关闭，告警评估本身不发送消息。
+
+管理员 `GET /api/health/alerts` 复用健康趋势的 days/limit/after/ids 有界选择，返回 enabled/evaluatedAt/nodeCount/active/notifications。规则开启时需要正式 DO 协调器，避免无持久状态时反复通知；规则按需评估，不另建后台扫描。默认选择前 50 节点，并非全库覆盖；同一规则的抑制窗口跨节点选择共享。监控只有显式 `SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED=true` 且提供管理员会话时才调用该 API，只转发固定通知码。轮询消费抑制窗口，不代表 webhook 已投递；投递失败不会撤销已消费窗口。

@@ -327,6 +327,8 @@ npx wrangler secret delete SETUP_TOKEN
 
 订阅条件请求在每次鉴权后按格式校验 ETag，匹配时返回无正文的 304；DO 另聚合正文 UTF-8 字节与 304 次数。管理员可读取有界脱敏的 [健康趋势 API](docs/health-trends-api.md)，评分表示保留的 TCP 历史成功率，样本不足不评分。`npm run load:budget` 运行无生产目标的隔离合成链路并输出实测与每日额度模型，见 [压测与额度报告](docs/load-budget-report.md)。
 
+可选 [签名订阅包装](docs/signed-subscriptions.md) 支持限定格式、到期与 DO nonce 撤销；不替代底层 bearer 密钥撤销。[健康规则引擎](docs/health-alerts-api.md) 与 [来源骤减预检](docs/source-preflight.md) 默认关闭，前者按需评估并抑制重复通知，后者可保留上次有效节点；均不打开出站抓取。解析模块职责拆分的行为回归与行数量化见 [代码质量说明](docs/code-quality-refactor.md)。
+
 来源同步保留完整连接指纹作为去重身份，名称冲突可配置为保留已有名称或限制共享节点改名；不会因同端点而合并凭证或 TLS 不同的节点，详见 [节点合并策略](docs/node-merge-policy.md)。导入错误页与编码/畸形边界见 [解析鲁棒性](docs/import-robustness.md)，闹钟修复和公平性见 [调度可靠性](docs/scheduler-reliability.md)。
 
 导出字段及客户端兼容边界见 [导出格式契约](docs/export-compatibility.md)，测活写入量对比见 [测活额度审计](docs/health-write-budget.md)，鉴权、导入限流与错误脱敏回归见 [API 安全审查](docs/api-security-review.md)。

@@ -2,6 +2,9 @@ import type { Settings } from './types';
 import { nextUtcDay, utcDay } from './free-policy';
 import { AppSignal } from './util';
 import type { SourceSyncOutcome, SourceSyncObservation } from './sync-observations';
+import type { SignedSubscriptionClaims } from './signed-subscriptions';
+import type { evaluateHealthAlerts } from './health-alerts';
+import type { buildHealthTrends } from './health-trends';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -183,6 +186,10 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  registerSignedLink?(claims: SignedSubscriptionClaims): void;
+  revokeSignedLink?(nonce: string): void;
+  isSignedLinkActive?(claims: SignedSubscriptionClaims): boolean;
+  evaluateHealthAlerts?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): ReturnType<typeof evaluateHealthAlerts>['report'];
   dataWriteSerialized?: true;
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;
   invalidate(key?: string): void;

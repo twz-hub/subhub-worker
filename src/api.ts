@@ -6,6 +6,9 @@ import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, readVerifiedBackup, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { healthTrends } from './health-trends';
+import { evaluateHealthAlerts, normalizeHealthAlertRules } from './health-alerts';
+import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
+import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { clashStatus, syncClash } from './clash';
 import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, textEncoder, timestamp } from './util';
 import { nodeView } from './node-view';
@@ -85,6 +88,43 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'POST /api/subscriptions/signed-link': async ctx => {
+    if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
+    const { token, target, ttlSeconds } = ctx.data;
+    if (typeof token !== 'string' || typeof target !== 'string' || typeof ttlSeconds !== 'number') throw new PublicError('签名订阅参数无效');
+    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as 'clash', ttlSeconds);
+    const allowed = token.startsWith('uk-')
+      ? await ctx.env.DB.prepare("SELECT s.user_id FROM user_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.status='approved' AND u.role='user'").bind(token).first()
+      : await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first();
+    if (!allowed) return fail('无效的订阅密钥', 403);
+    ctx.env.CLOUD.registerSignedLink(signed);
+    return ok({ ...signed });
+  },
+  'POST /api/subscriptions/signed-link/revoke': async ctx => {
+    if (!ctx.env.CLOUD?.revokeSignedLink) return fail('签名订阅需要云端协调器', 503);
+    if (typeof ctx.data.nonce !== 'string') throw new PublicError('签名订阅标识无效');
+    ctx.env.CLOUD.revokeSignedLink(ctx.data.nonce);
+    return ok({ revoked: true });
+  },
+  'GET /api/health/alerts': async ctx => {
+    const settings = await getSettings(ctx.env);
+    const config = normalizeHealthAlertRules(settings.health_alert_rules);
+    if (config.enabled && !ctx.env.CLOUD?.evaluateHealthAlerts) return fail('健康告警需要云端协调器', 503);
+    const trends = await healthTrends(ctx.env, ctx.url);
+    return ok(ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report);
+  },
+  'POST /api/subs/preflight': async ctx => {
+    const retry = ctx.env.CLOUD?.admitSourceMutation?.();
+    if (retry) return sourceMutationLimited(retry);
+    if (typeof ctx.data.value !== 'string' || typeof ctx.data.id !== 'string') throw new PublicError('预检参数无效');
+    const sub = await ctx.env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id=?').bind(ctx.data.id).first<{ node_ids: string }>();
+    if (!sub) return fail('订阅不存在', 404);
+    const parsed = parsePayload(ctx.data.value);
+    const fingerprints = await Promise.all(parsed.nodes.map(node => fingerprint(node.detail)));
+    return ok(evaluateSourcePreflight({ errors: parsed.errors, nodeCount: new Set(fingerprints).size,
+      previousCount: parseJSON<string[]>(sub.node_ids, []).length, kind: parsed.kind },
+    readSourcePreflightPolicy((await getSettings(ctx.env)).source_preflight_policy)));
+  },
   'GET /api/health/trends': async ctx => ok(await healthTrends(ctx.env, ctx.url)),
   'GET /api/summary': summary,
   'GET /api/runtime': async ctx => ok({ runtime: await runtime(ctx.env) }),
@@ -382,6 +422,12 @@ export async function subscriptionResponse(ctx: Context) {
   const token = ctx.url.pathname.slice(5);
   const denied = await ctx.env.CLOUD?.subscriptionDownload?.('request:' + token, false);
   if (denied) return denied;
+  if (isSignedSubscriptionRequest(ctx.url)) {
+    const claims = await verifySignedSubscription(ctx.env.SESSION_SECRET, token, ctx.url);
+    if (!claims || !ctx.env.CLOUD?.isSignedLinkActive?.(claims)) {
+      record?.('denied'); return fail('签名订阅无效或已过期', 403);
+    }
+  }
   if (!/^uk-[a-f0-9]{48}$/.test(token) && !/^sk-[\w-]{16,128}$/.test(token)) {
     record?.('denied'); return fail('无效的订阅密钥', 403);
   }
@@ -413,6 +459,7 @@ export async function subscriptionResponse(ctx: Context) {
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
-const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance']);
+const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

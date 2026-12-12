@@ -4,6 +4,8 @@ import { detectCountry, fingerprint } from './parser';
 import { groupNodesBySource } from './source-groups';
 import { isQuotaError } from './scheduler';
 import { canRenameSourceNode, DEFAULT_NODE_MERGE_POLICY, readNodeMergePolicy } from './node-merge-policy';
+import { normalizeHealthAlertRules } from './health-alerts';
+import { DEFAULT_SOURCE_PREFLIGHT_POLICY, evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
@@ -11,6 +13,7 @@ export const defaults: Settings = {
   clash_api_url: '', clash_api_secret: '', clash_sync_min: 0, check_concurrency: 3,
   last_summary: null, last_check: '', last_backup_date: '', last_clash_sync: '',
   node_merge_policy: { ...DEFAULT_NODE_MERGE_POLICY },
+  source_preflight_policy: { ...DEFAULT_SOURCE_PREFLIGHT_POLICY },
 };
 
 export async function getSettings(env: Env): Promise<Settings> {
@@ -18,6 +21,9 @@ export async function getSettings(env: Env): Promise<Settings> {
     const rows = (await env.DB.prepare('SELECT key, value FROM settings').all()).results;
     const settings = Object.assign({ ...defaults }, Object.fromEntries(rows.map(r => [str(r.key), parseJSON(r.value, null)]))) as Settings;
     settings.node_merge_policy = readNodeMergePolicy(settings.node_merge_policy);
+    try { settings.health_alert_rules = normalizeHealthAlertRules(settings.health_alert_rules); }
+    catch { settings.health_alert_rules = normalizeHealthAlertRules(); }
+    settings.source_preflight_policy = readSourcePreflightPolicy(settings.source_preflight_policy);
     return settings;
   };
   return env.CLOUD ? env.CLOUD.memo('settings', 900_000, load) : load();
@@ -160,12 +166,20 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
   }
   const source = 'sub:' + sub.id;
   const oldIds = parseJSON<string[]>(sub.node_ids, []);
+  const fingerprints = await Promise.all(nodes.map(node => fingerprint(node.detail)));
+  const settings = await getSettings(env);
+  const preflight = evaluateSourcePreflight({ errors: [], nodeCount: new Set(fingerprints).size,
+    previousCount: new Set(oldIds).size, kind }, readSourcePreflightPolicy(settings.source_preflight_policy));
+  if (preflight.decision !== 'accept') {
+    if (preflight.decision === 'reject') throw new PublicError('订阅源健康预检失败，已保留上次有效节点');
+    env.CLOUD?.recordSourceSync?.(str(sub.id), 'parse_failed');
+    return { added: 0, removed: 0, skipped: oldIds.length, retained: true, preflight };
+  }
   const [old, otherSubs] = await env.DB.batch<any>([
     env.DB.prepare('SELECT id,fingerprint,source,name,country FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
     env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id!=?').bind(sub.id),
   ]);
   const sharedIds = new Set(otherSubs.results.flatMap(row => parseJSON<string[]>(row.node_ids, [])));
-  const fingerprints = await Promise.all(nodes.map(node => fingerprint(node.detail)));
   const newFPs = new Set(fingerprints);
   const removed = old.results.filter(n => !newFPs.has(str(n.fingerprint)) && str(n.source).startsWith('sub:') && !sharedIds.has(str(n.id))).map(n => str(n.id));
   const result = await prepareNodeInsert(env, nodes, source, removed.length);
@@ -178,7 +192,7 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
     return previous?.source === source && previous.name !== node.name;
   });
   const mergePolicy = hasNameConflict
-    ? readNodeMergePolicy((await getSettings(env)).node_merge_policy) : DEFAULT_NODE_MERGE_POLICY;
+    ? readNodeMergePolicy(settings.node_merge_policy) : DEFAULT_NODE_MERGE_POLICY;
   const renamed = new Set<string>();
   const updates: Array<{ id: string; name: string; country: string }> = [];
   for (const [index, node] of nodes.entries()) {

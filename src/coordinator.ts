@@ -3,6 +3,8 @@ import type { Env, Settings } from './types';
 import { applicationFetch, cancelledRequestResponse, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
+import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
+import { evaluateHealthAlerts, normalizeHealthAlertState, type HealthAlertState } from './health-alerts';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
@@ -41,6 +43,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private downloads!: SubscriptionDownloads;
   private savedDownloadBudget = '';
   private savedSyncObservations = '';
+  private signedLinks!: SignedLinksState;
+  private healthAlerts!: HealthAlertState;
+  private savedSignedLinks = '';
+  private savedHealthAlerts = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -48,7 +54,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState>(['usage', 'scheduler', 'download-budget', 'sync-observations']);
+      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts']);
+      this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
+      this.healthAlerts = normalizeHealthAlertState(stored.get('health-alerts'));
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined);
@@ -68,6 +76,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        registerSignedLink: claims => { this.signedLinks = registerSignedLink(this.signedLinks, claims); },
+        revokeSignedLink: nonce => { this.signedLinks = revokeSignedLink(this.signedLinks, nonce); },
+        isSignedLinkActive: claims => isSignedLinkActive(this.signedLinks, claims),
+        evaluateHealthAlerts: (config, trends) => {
+          const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
+          this.healthAlerts = result.state;
+          return result.report;
+        },
         dataWriteSerialized: true,
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
@@ -126,7 +142,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const scheduler = JSON.stringify(this.scheduler), usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
     const syncObservations = JSON.stringify(this.syncObservations);
-    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState> = {};
+    const signedLinks = JSON.stringify(this.signedLinks), healthAlerts = JSON.stringify(this.healthAlerts);
+    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState> = {};
+    if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
+    if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
     if (scheduler !== this.savedScheduler) update.scheduler = this.scheduler;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
@@ -135,6 +154,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedScheduler = scheduler; this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
     this.savedSyncObservations = syncObservations;
+    this.savedSignedLinks = signedLinks;
+    this.savedHealthAlerts = healthAlerts;
   }
 
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {

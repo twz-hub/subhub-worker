@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildHealthTrends } from '../src/health-trends.ts';
+import { evaluateHealthAlerts, normalizeHealthAlertRules, normalizeHealthAlertState } from '../src/health-alerts.ts';
+
+const now = Date.parse('2026-12-12T12:00:00Z');
+const rule = { id: 'low-rate', metric: 'success-rate-below', threshold: 80, minSamples: 3, suppressSeconds: 300 };
+const config = { enabled: true, rules: [rule] };
+function report(values = [0, 0, 0, 1, 1, 1]) {
+  return buildHealthTrends([{ id: 'PRIVATE_NODE', history: values.map((ok, index) => ({
+    t: new Date(now - (values.length - index) * 60_000).toISOString(), ok, ms: 200,
+  })) }], 7, now);
+}
+
+test('health rules are disabled by default and enforce bounded strict configuration', () => {
+  assert.deepEqual(normalizeHealthAlertRules(), { enabled: false, rules: [] });
+  for (const input of [null, {}, { enabled: 'true', rules: [] }, { ...config, extra: true },
+    { ...config, rules: Array.from({ length: 9 }, () => rule) }, { ...config, rules: [rule, rule] },
+    ...[{ threshold: 101 }, { suppressSeconds: 0 }, { minSamples: 2 }, { metric: 'arbitrary' }, { extra: 1 },
+      { metric: 'decline-at-least', minSamples: 3 }, { metric: 'decline-at-least', threshold: 0, minSamples: 6 }]
+      .map(patch => ({ ...config, rules: [{ ...rule, ...patch }] }))]) {
+    assert.throws(() => normalizeHealthAlertRules(input), /health_alert_rules/);
+  }
+  assert.equal(evaluateHealthAlerts(undefined, report(), undefined, now).report.active.length, 0);
+});
+
+test('suppression persists across restarts, is bounded and resets only on changed rule policy', () => {
+  const first = evaluateHealthAlerts(config, report(), undefined, now);
+  assert.deepEqual(first.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.equal(first.report.active[0].matchedNodes, 1);
+  const restarted = JSON.parse(JSON.stringify(first.state));
+  const second = evaluateHealthAlerts(config, report(), restarted, now + 299_999);
+  assert.equal(second.report.active[0].suppressed, true);
+  assert.deepEqual(second.report.notifications, []);
+  assert.deepEqual(second.state, first.state);
+  const boundary = evaluateHealthAlerts(config, report(), second.state, now + 300_000);
+  assert.equal(boundary.report.active[0].notify, true);
+  const changed = evaluateHealthAlerts({ ...config, rules: [{ ...rule, threshold: 90 }] }, report(), second.state, now + 1000);
+  assert.equal(changed.report.active[0].suppressed, false);
+  assert.doesNotMatch(JSON.stringify(first), /PRIVATE_NODE|password|server/);
+  assert.deepEqual(evaluateHealthAlerts({ enabled: false, rules: [] }, report(), first.state, now).state.rules, []);
+});
+
+test('engine requires measured sample coverage and successful latency observations', () => {
+  const latency = { ...rule, id: 'latency', metric: 'latency-above', threshold: 150 };
+  const declining = { ...rule, id: 'decline', metric: 'decline-at-least', threshold: 10, minSamples: 6 };
+  assert.equal(evaluateHealthAlerts(config, report([0, 0]), undefined, now).report.active.length, 0);
+  assert.equal(evaluateHealthAlerts({ enabled: true, rules: [latency] }, report([0, 0, 0]), undefined, now).report.active.length, 0);
+  assert.equal(evaluateHealthAlerts({ enabled: true, rules: [latency] }, report(), undefined, now).report.active[0].code, 'HEALTH_LATENCY_HIGH');
+  assert.equal(evaluateHealthAlerts({ enabled: true, rules: [declining] }, report([1, 1, 1, 0, 0, 0]), undefined, now).report.active[0].code, 'HEALTH_SUCCESS_RATE_DECLINING');
+  const skipped = buildHealthTrends([{ id: 'skip', history: Array.from({ length: 10 }, () => ({
+    t: new Date(now).toISOString(), ok: 0, ms: 1000, reason: 'udp_unsupported',
+  })) }], 7, now);
+  assert.equal(evaluateHealthAlerts(config, skipped, undefined, now).report.active.length, 0);
+});
+
+test('state normalization discards raw messages, duplicate rules and future suppression timestamps', () => {
+  const state = evaluateHealthAlerts(config, report(), undefined, now).state;
+  const normalized = normalizeHealthAlertState({ version: 1, rules: [
+    { ...state.rules[0], private: 'PRIVATE_SECRET' }, state.rules[0],
+    { id: 'future', signature: state.rules[0].signature, lastNotifiedAt: now + 1 },
+    { id: 'bad', signature: 'PRIVATE_SECRET', lastNotifiedAt: now },
+  ] }, now);
+  assert.deepEqual(normalized, state);
+  assert.doesNotMatch(JSON.stringify(normalized), /PRIVATE_SECRET|private/);
+});
