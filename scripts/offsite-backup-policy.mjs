@@ -49,12 +49,16 @@ function isoWeek(date) {
   return `${value.getUTCFullYear()}-${String(Math.ceil((((value - yearStart) / 86400000) + 1) / 7)).padStart(2, '0')}`;
 }
 
+function compareNewest(left, right) {
+  return right.created - left.created || (left.archiveId < right.archiveId ? -1 : left.archiveId > right.archiveId ? 1 : 0);
+}
+
 function selectBuckets(archives, bucket, count) {
   const byTarget = new Map();
   for (const archive of archives) {
     const key = archive.targetId + ':' + bucket(new Date(archive.created));
     const current = byTarget.get(key);
-    if (!current || archive.created > current.created) byTarget.set(key, archive);
+    if (!current || compareNewest(archive, current) < 0) byTarget.set(key, archive);
   }
   const datesByTarget = new Map();
   for (const [key, archive] of byTarget) {
@@ -91,7 +95,7 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
   const selected = selectBuckets(archives, date => date.toISOString().slice(0, 10), retention.daily);
   for (const archiveId of selectBuckets(archives, isoWeek, retention.weekly)) selected.add(archiveId);
   for (const archiveId of selectBuckets(archives, date => date.toISOString().slice(0, 7), retention.monthly)) selected.add(archiveId);
-  const latest = [...archives].sort((left, right) => right.created - left.created)[0] || null;
+  const latest = [...archives].sort(compareNewest)[0] || null;
   const latestReplicas = latest ? archives.filter(item => item.snapshotId === latest.snapshotId) : [];
   const targetCoverage = policy.targets.map(target => {
     const newest = archives.filter(item => item.targetId === target.id).reduce((current, item) =>

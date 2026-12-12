@@ -52,6 +52,13 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const attempts = observation.attempts, successes = observation.successes, failures = attempts - successes;
     const failureRate = attempts ? failures / attempts : null;
     const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
+    const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
+      ? observation.lastAttemptAt : null;
+    const lastError = observation.lastError && observation.lastError.at <= nowMs ? observation.lastError : null;
+    const latestAttempt = lastAttemptAt === null ? { at: null, outcome: 'unknown' as const, errorCode: null }
+      : lastSuccessAt === lastAttemptAt ? { at: lastAttemptAt, outcome: 'success' as const, errorCode: null }
+        : lastError?.at === lastAttemptAt ? { at: lastAttemptAt, outcome: 'failure' as const, errorCode: lastError.code }
+          : { at: lastAttemptAt, outcome: 'unknown' as const, errorCode: null };
     const dataQuality = observation.successes > 0 && lastSuccessAt === null ? 'missing_success_timestamp' : 'complete';
     const staleMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
     const enabled = row.enabled === true;
@@ -64,7 +71,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     }
     const status = findings.length ? 'breached'
       : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
-    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
+    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate, latestAttempt,
       lastSuccessAt, staleMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,

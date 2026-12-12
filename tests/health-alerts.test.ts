@@ -46,9 +46,38 @@ test('recovery closes an incident and a later recurrence alerts immediately', ()
   const recovered = evaluateHealthAlerts(config, report([1, 1, 1, 1, 1, 1]), opened.state, now + 10_000);
   assert.deepEqual(recovered.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovered.state.rules[0].active, false);
+  assert.deepEqual(recovered.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 0, complete: true }]);
   const recurred = evaluateHealthAlerts(config, report(), recovered.state, now + 11_000);
   assert.deepEqual(recurred.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(recurred.report.active[0].suppressed, false);
+});
+
+test('incomplete or empty evidence does not falsely close an active alert', () => {
+  const opened = evaluateHealthAlerts(config, report(), undefined, now);
+  const insufficient = evaluateHealthAlerts(config, report([1, 1]), opened.state, now + 10_000);
+  assert.deepEqual(insufficient.report.notifications, []);
+  assert.equal(insufficient.state.rules[0].active, true);
+  assert.equal(insufficient.state.rules[0].lastNotifiedAt, opened.state.rules[0].lastNotifiedAt);
+  assert.deepEqual(insufficient.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, complete: false }]);
+
+  const empty = evaluateHealthAlerts(config, buildHealthTrends([], 7, now), opened.state, now + 20_000);
+  assert.deepEqual(empty.report.notifications, []);
+  assert.equal(empty.state.rules[0].active, true);
+  assert.deepEqual(empty.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 0, complete: false }]);
+});
+
+test('recovery requires sufficient evidence for every node in the selected page', () => {
+  const opened = evaluateHealthAlerts(config, report(), undefined, now);
+  const mixed = buildHealthTrends([
+    { id: 'healthy', history: [1, 1, 1, 1, 1, 1].map((ok, index) => ({
+      t: new Date(now - (6 - index) * 60_000).toISOString(), ok, ms: 200,
+    })) },
+    { id: 'not-enough', history: [{ t: new Date(now).toISOString(), ok: 1, ms: 200 }] },
+  ], 7, now);
+  const result = evaluateHealthAlerts(config, mixed, opened.state, now + 10_000);
+  assert.deepEqual(result.report.notifications, []);
+  assert.equal(result.state.rules[0].active, true);
+  assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 1, complete: false }]);
 });
 
 test('engine requires measured sample coverage and successful latency observations', () => {

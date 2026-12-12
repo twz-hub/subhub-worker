@@ -11,7 +11,7 @@ export interface NodePoolCandidate {
 export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
-  candidates: NodePoolCandidate[];
+  candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check' }>;
   nextCursorId: string | null;
   metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number };
 }
@@ -87,7 +87,8 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     if (heap.length < limit) heapPush(heap, row, cursor);
     else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
   }
-  const candidates = heap.sort((left, right) => compare(left, right, cursor));
+  const candidates = heap.sort((left, right) => compare(left, right, cursor)).map(row => ({ ...row,
+    selectionReason: row.lastCheckAt === null ? 'never_checked' as const : row.pinned ? 'pinned' as const : 'oldest_check' as const }));
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', candidates,
     nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit } };

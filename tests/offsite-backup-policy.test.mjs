@@ -61,6 +61,20 @@ test('retention selects daily weekly monthly representatives and only proposes r
   assert.equal(JSON.stringify(result).includes('sha256'), false);
 });
 
+test('identical archive timestamps use a stable archive ID tie break', () => {
+  const sameTime = '2026-12-12T11:00:00Z';
+  const entries = [archive('z-secondary', 'secondary-snapshot', 'offline', sameTime),
+    archive('b-primary', 'later-primary-snapshot', 'primary', sameTime),
+    archive('a-primary', 'first-primary-snapshot', 'primary', sameTime)];
+  const forward = planOffsiteBackups({ ...policy, enabled: true }, { version: 1, archives: entries }, now);
+  const reversed = planOffsiteBackups({ ...policy, enabled: true }, { version: 1, archives: [...entries].reverse() }, now);
+  assert.equal(forward.requirements.latestSnapshotId, 'first-primary-snapshot');
+  assert.equal(forward.status, 'degraded');
+  assert.deepEqual(forward, reversed);
+  assert.ok(forward.retention.retainedArchiveIds.includes('a-primary'));
+  assert.ok(!forward.retention.retainedArchiveIds.includes('b-primary'));
+});
+
 test('invalid, unverified, unencrypted, future, oversized and duplicate inventory entries fail closed', () => {
   const valid = archive('a1', 'snap1', 'primary', '2026-12-12T11:00:00Z');
   for (const entry of [{ ...valid, encrypted: false }, { ...valid, verified: false }, { ...valid, sha256: 'bad' },

@@ -86,18 +86,32 @@ function matches(rule: HealthAlertRule, node: TrendReport['nodes'][number]): boo
     node.trend.deltaPercentagePoints <= -rule.threshold;
 }
 
+function hasEvidence(rule: HealthAlertRule, node: TrendReport['nodes'][number]): boolean {
+  if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) return false;
+  if (rule.metric === 'success-rate-below') return typeof node.successRatePercent === 'number' && Number.isFinite(node.successRatePercent);
+  if (rule.metric === 'latency-above') return node.successes >= rule.minSamples &&
+    typeof node.medianLatencyMs === 'number' && Number.isFinite(node.medianLatencyMs);
+  return typeof node.trend.deltaPercentagePoints === 'number' && Number.isFinite(node.trend.deltaPercentagePoints);
+}
+
 export function evaluateHealthAlerts(config: unknown, trends: TrendReport, inputState?: unknown, nowMs = Date.now()) {
   const settings = normalizeHealthAlertRules(config);
   const now = timestamp(nowMs) ? nowMs : Date.now();
   const previous = normalizeHealthAlertState(inputState, now);
   const state: HealthAlertState = { version: 2, rules: [] };
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean; notify: boolean }> = [];
+  const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
     const retained = previous.rules.find(entry => entry.id === rule.id && entry.signature === policySignature);
     if (!settings.enabled) continue;
-    const matchedNodes = trends.nodes.slice(0, 100).filter(node => matches(rule, node)).length;
+    const nodes = trends.nodes.slice(0, 100);
+    const eligibleNodes = nodes.filter(node => hasEvidence(rule, node)).length;
+    const unknownNodes = nodes.length - eligibleNodes;
+    const complete = nodes.length > 0 && unknownNodes === 0;
+    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, complete });
+    const matchedNodes = nodes.filter(node => matches(rule, node)).length;
     if (matchedNodes) {
       const ongoing = retained?.active === true;
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;
@@ -105,6 +119,8 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       const lastNotifiedAt = suppressed ? retained.lastNotifiedAt : now;
       state.rules.push({ id: rule.id, signature: policySignature, lastNotifiedAt, active: true });
       if (!suppressed && !notifications.includes(CODES[rule.metric])) notifications.push(CODES[rule.metric]);
+    } else if (retained && retained.active && !complete) {
+      state.rules.push(retained);
     } else if (retained) {
       if (retained.active) {
         const code = recoveryCode(rule.metric);
@@ -114,5 +130,5 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     }
   }
   return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(),
-    scope: 'selected_nodes_retained_tcp_observations', nodeCount: Math.min(100, trends.nodes.length), active, notifications } };
+    scope: 'selected_nodes_retained_tcp_observations', nodeCount: Math.min(100, trends.nodes.length), evaluations, active, notifications } };
 }

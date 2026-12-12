@@ -8,6 +8,8 @@ The default version-1 policy requires at least five observed attempts, allows a 
 
 If retained observations report successes but have no usable `lastSyncAt` (including a timestamp later than report generation), the source is also `unknown` with `dataQuality: "missing_success_timestamp"`; it is not silently counted as within SLA. Independently observable failure-rate breaches still take precedence and remain `breached`. This is a conservative compatibility rule for incomplete/legacy telemetry; it does not rewrite observation state.
 
+Each source also reports additive `latestAttempt: { at, outcome, errorCode }` evidence. `outcome` is `success` only when the retained latest attempt and latest successful sync timestamps agree, and `failure` only when a supported fixed error code is timestamped at the latest attempt; inconsistent, missing, or future attempt evidence is `unknown` (with `at: null` for a future/missing attempt). The optional error code is limited to the existing fixed sync error codes. This field is diagnostic only: a recent failed attempt does not bypass the minimum-attempt threshold or change cumulative SLA status/findings.
+
 The underlying counters are cumulative over retained DO observations, not a reconstructed rolling SLA window. This is an operational summary for triage, not a contractual uptime guarantee or platform availability measurement. Alerts never imply automatic remediation.
 # API 接入
 

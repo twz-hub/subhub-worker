@@ -20,6 +20,19 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.deepEqual(plan.candidates.map(node => node.id), ['never-a', 'never-z', 'recent-pin']);
   assert.deepEqual(plan, planNodePoolBatch([...nodes].reverse(), 3));
   assert.equal(plan.nextCursorId, 'recent-pin');
+  assert.deepEqual(plan.candidates.map(node => node.selectionReason), ['never_checked', 'never_checked', 'pinned']);
+});
+
+test('pool plan gives fixed bounded reasons without exposing candidate input fields', () => {
+  const plan = planNodePoolBatch([
+    { id: 'never', lastCheckAt: null, pinned: false, server: 'private.invalid' },
+    { id: 'pinned', lastCheckAt: 20, pinned: true, password: 'PRIVATE_PASSWORD' },
+    { id: 'oldest', lastCheckAt: 10, pinned: false, detail: 'PRIVATE_DETAIL' },
+  ], 3);
+  assert.deepEqual(plan.candidates.map(row => [row.id, row.selectionReason]), [
+    ['never', 'never_checked'], ['pinned', 'pinned'], ['oldest', 'oldest_check'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(plan), /private\.invalid|PRIVATE_PASSWORD|PRIVATE_DETAIL|server|password|detail/);
 });
 
 test('cursor continues after the selected ID, wraps deterministically and preserves base order', () => {

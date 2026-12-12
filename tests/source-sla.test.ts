@@ -49,3 +49,21 @@ test('source SLA does not label success history with unusable timestamps healthy
   assert.equal(result.sources.find(row => row.sourceId === 'future-time')?.status, 'unknown');
   assert.equal(result.sources.find(row => row.sourceId === 'failure-still-breaches')?.status, 'breached');
 });
+
+test('source SLA reports the latest observed attempt without changing cumulative SLA status', () => {
+  const result = evaluateSourceSla([
+    { id: 'last-success', enabled: true, observation: success(3, 3) },
+    { id: 'last-failure', enabled: true, observation: { ...success(3, 2, now - 1000), lastAttemptAt: now,
+      lastError: { code: 'fetch_failed', at: now } } },
+    { id: 'unknown-attempt', enabled: true, observation: { attempts: 3, successes: 2, lastAttemptAt: now - 10 } },
+    { id: 'future-attempt', enabled: true, observation: { ...success(3, 3), lastAttemptAt: now + 1 } },
+  ], { version: 1, staleAfterMs: 7 * 86_400_000, minimumAttempts: 5, maximumFailureRate: 0.5 }, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.deepEqual(byId.get('last-success')?.latestAttempt, { at: now, outcome: 'success', errorCode: null });
+  assert.deepEqual(byId.get('last-failure')?.latestAttempt, { at: now, outcome: 'failure', errorCode: 'fetch_failed' });
+  assert.deepEqual(byId.get('unknown-attempt')?.latestAttempt, { at: now - 10, outcome: 'unknown', errorCode: null });
+  assert.deepEqual(byId.get('future-attempt')?.latestAttempt, { at: null, outcome: 'unknown', errorCode: null });
+  assert.equal(byId.get('last-failure')?.status, 'unknown');
+  assert.equal(byId.get('last-success')?.status, 'unknown');
+  assert.doesNotMatch(JSON.stringify(result), /fetch_failed.*private|lastError|url/);
+});
