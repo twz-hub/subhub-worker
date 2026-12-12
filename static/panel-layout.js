@@ -43,7 +43,7 @@
     try { localStorage.setItem(storageKey, JSON.stringify({ version: 2, preset: activePreset, order })); persisted = true; }
     catch { persisted = false; }
   }
-  function move(id, target) {
+  function move(id, target, focusTarget = id) {
     if (!current() || !enabled || !ids.includes(id) || !Number.isInteger(target) || target < 0 || target >= ids.length) return false;
     const previous = order.slice(), index = order.indexOf(id);
     if (index === target) return false;
@@ -52,7 +52,7 @@
     if (!arrange()) { order = previous; return false; }
     activePreset = 'custom';
     remember(previous, previousPreset);
-    save(); render(id); return true;
+    save(); render(focusTarget); return true;
   }
   function applyPreset(name) {
     if (!current() || !enabled || !Object.hasOwn(presets, name)) return false;
@@ -77,7 +77,7 @@
     const renderVersion = ++generation;
     root.replaceChildren();
     root.appendChild(create('h3', text('总览布局', 'Overview layout')));
-    root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目，或使用上移、下移按钮。', 'Reorder these overview tools locally in this browser. Enable editing to drag items or use the move up and move down buttons.')));
+    root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目、使用上移下移按钮，或聚焦项目按 Alt+↑/↓ 调整。', 'Reorder these overview tools locally in this browser. Enable editing to drag items, use the move buttons, or focus an item and press Alt+Up/Down.')));
     const label = create('label', text('启用布局编辑 ', 'Enable layout editing ')), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
     const valid = () => current() && renderVersion === generation;
     checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; dragged = null; if (!enabled) history = []; render('toggle'); });
@@ -85,7 +85,15 @@
     const list = create('ol'); list.className = 'panel-layout-list';
     let focus = null;
     for (const [index, id] of order.entries()) {
-      const item = create('li'); item.draggable = enabled; item.appendChild(create('span', moduleLabel(id)));
+      const item = create('li'); item.draggable = enabled; item.tabIndex = enabled ? 0 : -1;
+      item.setAttribute('aria-keyshortcuts', enabled ? 'Alt+ArrowUp Alt+ArrowDown' : '');
+      item.appendChild(create('span', moduleLabel(id)));
+      item.addEventListener('keydown', event => {
+        if (!valid() || !enabled || event.target !== item || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+        if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+        event.preventDefault();
+        move(id, index + (event.key === 'ArrowUp' ? -1 : 1), 'keyboard:' + id);
+      });
       item.addEventListener('dragstart', event => { if (!valid() || !enabled) { event.preventDefault(); return; } dragged = id; event.dataTransfer?.setData('text/plain', id); });
       item.addEventListener('dragover', event => { if (valid() && enabled && dragged) event.preventDefault(); });
       item.addEventListener('drop', event => { if (!valid() || !enabled || !dragged) return; event.preventDefault(); const source = dragged; dragged = null; move(source, index); });
@@ -96,6 +104,7 @@
         button.addEventListener('click', () => { if (valid()) move(id, index + delta); });
         item.appendChild(button); if (id === focusId && !button.disabled && !focus) focus = button;
       }
+      if (focusId === 'keyboard:' + id) focus = item;
       list.appendChild(item);
     }
     root.appendChild(list);
@@ -118,7 +127,7 @@
     const operation = focusId === 'undo' ? text('已撤销布局调整。当前顺序：', 'Layout change undone. Current order: ')
       : focusId === 'reset' ? text('已恢复默认顺序。', 'Default order restored. ')
         : typeof focusId === 'string' && focusId.startsWith('preset:') ? text('已应用布局预设。', 'Layout preset applied. ')
-          : ids.includes(focusId) ? text('布局顺序已更新。当前顺序：', 'Layout order updated. Current order: ') : '';
+          : ids.includes(focusId) || typeof focusId === 'string' && focusId.startsWith('keyboard:') ? text('布局顺序已更新。当前顺序：', 'Layout order updated. Current order: ') : '';
     const orderSummary = operation ? order.map(moduleLabel).join(text('、', ', ')) : '';
     const storageNote = persisted ? text('顺序只保存在此浏览器；拖动不触发请求。', 'Order is saved only in this browser; dragging sends no requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.');
     const status = create('p', [operation, orderSummary, storageNote].filter(Boolean).join(' ')); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);

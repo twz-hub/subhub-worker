@@ -74,6 +74,21 @@ test('invalid and contradictory contracts degrade without leaking payload fields
   }
 });
 
+test('latency chart keeps gaps, zero latency and millisecond ticks separate from success rates', async () => {
+  const response = payload();
+  response.buckets[2] = { ...response.buckets[2], samples: 1, successes: 1, successRatePercent: 100, medianLatencyMs: 0 };
+  response.summary = { ...response.summary, samples: 2, successes: 2 };
+  const view = fixture(response);
+  assert.equal(await view.api.refresh(), true);
+  const chart = view.root.children[3].children.find(node => node.tag === 'svg' && /延迟中位数趋势/.test(node.attributes['aria-label'] || ''));
+  assert.ok(chart);
+  assert.deepEqual(chart.children.filter(node => node.tag === 'text').map(node => node.textContent), ['25 ms', '0 ms']);
+  const path = chart.children.find(node => node.tag === 'path').attributes.d;
+  assert.equal((path.match(/M/g) || []).length, 2);
+  assert.equal(path.includes('L'), false);
+  assert.equal(chart.children.filter(node => node.tag === 'circle').length, 2);
+});
+
 test('missing endpoints and stale sessions cannot expose errors or repaint', async () => {
   const view = fixture();
   view.setHandler(async () => { throw new Error('404 PRIVATE upstream'); });

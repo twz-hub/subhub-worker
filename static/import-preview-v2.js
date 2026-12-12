@@ -96,6 +96,15 @@
     search.addEventListener('input', draw);
     controls.appendChild(searchLabel);
     updateAddressToggle(); controls.appendChild(addressToggle);
+    const reset = doc.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-ghost import-preview-v2-reset';
+    reset.textContent = words('重置预览筛选并隐藏地址', 'Reset preview filters and hide addresses', lang);
+    reset.addEventListener('click', () => {
+      if (!current()) return;
+      search.value = ''; active = 'all'; showAddresses = false;
+      buttons.forEach((button, key) => button.setAttribute('aria-pressed', String(key === active)));
+      updateAddressToggle(); draw();
+    });
+    controls.appendChild(reset);
     parent.append(controls, count, list); draw();
     if (data.errors.length) { const errors = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = words('跳过原因（最多 50 项）', 'Skip reasons (up to 50)', lang); const errorList = doc.createElement('ul'); data.errors.forEach(value => { const item = doc.createElement('li'); item.textContent = value; errorList.appendChild(item); }); errors.append(summary, errorList); parent.appendChild(errors); }
     return { data, list, setFilter(value) { if (current() && buttons.has(value)) buttons.get(value).click(); }, destroy() { if (current()) { owners.delete(parent); parent.replaceChildren(); } } };

@@ -140,3 +140,12 @@ test('daily extremes remain unavailable with fewer than two adequately sampled c
   value.buckets[6].samples = 40; value.buckets[6].rate = 0;
   assert.deepEqual({ ...view().dailyExtremes(value) }, { days: 1, best: null, worst: null });
 });
+
+test('latency series preserves missing observations and never merges them with success rate', () => {
+  const value = data();
+  value.buckets[1].latency = null;
+  const result = view().latencySeries(value);
+  assert.equal(result.length, value.buckets.length);
+  assert.deepEqual({ ...result[1] }, { day: '2026-12-02', latency: null, samples: 4, successes: 2 });
+  assert.equal(result[0].latency, 20);
+});

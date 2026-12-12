@@ -95,6 +95,41 @@ test('layout order controls remain usable after rendering', () => {
   list.children[0].children[2].events.click();
 });
 
+test('Alt+Arrow keys reorder a focused item and retain keyboard focus', () => {
+  const view = fixture(); view.enable();
+  const first = view.root.children[3].children[0];
+  assert.equal(first.tabIndex, 0);
+  assert.equal(first.attributes['aria-keyshortcuts'], 'Alt+ArrowUp Alt+ArrowDown');
+  let prevented = false;
+  first.events.keydown({ target: first, altKey: true, key: 'ArrowDown', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), [ids[1], ids[0], ...ids.slice(2)]);
+  assert.equal(view.document.activeElement.tag, 'li');
+  assert.equal(view.document.activeElement.children[0].textContent, '地区分布');
+  assert.match(view.root.children.at(-1).textContent, /布局顺序已更新/);
+});
+
+test('keyboard layout movement requires opt-in, ignores ordinary arrows and rejects stale items', () => {
+  const view = fixture();
+  const disabledItem = view.root.children[3].children[0];
+  assert.equal(disabledItem.tabIndex, -1);
+  const event = { altKey: true, key: 'ArrowDown', preventDefault() { throw new Error('must not handle inactive event'); } };
+  disabledItem.events.keydown({ ...event, target: disabledItem });
+  view.enable();
+  const item = view.root.children[3].children[0];
+  event.target = item;
+  item.events.keydown({ ...event, altKey: false });
+  item.events.keydown({ ...event, ctrlKey: true });
+  item.events.keydown({ ...event, isComposing: true });
+  item.events.keydown({ ...event, keyCode: 229 });
+  item.events.keydown({ ...event, target: item.children[2] });
+  assert.equal(view.storage.size, 0);
+  view.api.move(ids[0], 1);
+  const saved = [...view.storage.values()][0];
+  item.events.keydown(event);
+  assert.equal([...view.storage.values()][0], saved);
+});
+
 test('language updates preserve opt-in editing state and refresh labels', () => {
   const view = fixture(false, 'en'); view.enable();
   view.setLanguage('zh-CN'); view.api.mount(view.parent);

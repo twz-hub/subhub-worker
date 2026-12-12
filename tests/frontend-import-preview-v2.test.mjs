@@ -36,7 +36,7 @@ test('local name and protocol search composes with status filters without changi
   assert.equal(search.type, 'search');
   assert.equal(search.maxLength, 80);
   assert.equal(search.attributes['aria-label'], '按名称、协议或地区查找预览节点');
-  const filterButtons = controls.children.filter(child => child.tagName === 'button' && !child.className.includes('address-toggle'));
+  const filterButtons = controls.children.filter(child => child.tagName === 'button' && child.className === 'btn btn-ghost');
   assert.deepEqual(filterButtons.map(button => button.textContent), ['全部 (3)', '新增 (2)', '重复 (1)']);
   assert.equal(filterButtons[2].textContent, '重复 (1)');
   search.value = 'VLESS'; search.events.input();
@@ -90,4 +90,29 @@ test('stale preview controls and destroy cannot alter a later render', () => {
   newView.destroy();
   oldSearch.events.input();
   assert.equal(parent.children.length, 0);
+});
+
+test('reset recovers an empty filtered preview and hides explicitly revealed addresses', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { count: 2, items: [
+    { name: 'edge-a', type: 'ss', server: 'secret.invalid', dup: true },
+    { name: 'edge-b', type: 'vless' },
+  ] };
+  const view = api.render(parent, payload);
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
+  const toggle = controls.children.find(child => child.className?.includes('address-toggle'));
+  const reset = controls.children.find(child => child.className?.includes('preview-v2-reset'));
+  toggle.click(); view.setFilter('duplicate'); search.value = 'missing'; search.events.input();
+  assert.match(view.list.textContent, /没有可展示/);
+  reset.click();
+  assert.equal(search.value, ''); assert.equal(toggle.attributes['aria-pressed'], 'false');
+  assert.match(view.list.textContent, /edge-a/); assert.match(view.list.textContent, /edge-b/);
+  assert.doesNotMatch(view.list.textContent, /secret\.invalid/);
+  const filters = controls.children.filter(child => child.className === 'btn btn-ghost');
+  assert.deepEqual(filters.map(button => button.attributes['aria-pressed']), ['true', 'false', 'false']);
+  const next = api.render(parent, { count: 1, items: [{ name: 'replacement', type: 'ss' }] });
+  reset.click();
+  assert.match(next.list.textContent, /replacement/);
+  assert.doesNotMatch(next.list.textContent, /edge-a/);
 });

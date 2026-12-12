@@ -158,6 +158,42 @@
       'Solid bars show all valid samples; dashed bars show failures within them. Days without samples have no bar. Volume provides context for the daily success-rate line.')), svg];
   }
 
+  function latencySeries(data) {
+    return data.buckets.map(bucket => ({ day: bucket.day, latency: bucket.latency,
+      samples: bucket.samples, successes: bucket.successes }));
+  }
+
+  function renderLatency(data) {
+    const series = latencySeries(data).filter(point => point.latency !== null);
+    const heading = create('h4', label('成功样本延迟中位数', 'Median latency of successful observations'));
+    const note = create('p', label('与成功率分图展示，单位毫秒；仅包含成功且记录了有效延迟的样本。中位数不可跨日简单平均，也不代表代理端到端速度。',
+      'Shown separately from success rate, in milliseconds. Includes only successful observations with valid latency. Daily medians are not averaged across days and do not represent end-to-end proxy speed.'));
+    if (!series.length) return [heading, note, create('p', label('当前窗口没有可用的成功延迟观测。', 'No successful latency observations are available in this window.'))];
+    const svg = document.createElementNS(namespace, 'svg');
+    svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', label('成功 TCP 样本延迟中位数趋势，详细值见每日统计表', 'Median latency trend for successful TCP observations; details are in the daily statistics table'));
+    const maximum = Math.max(1, ...series.map(point => point.latency));
+    for (const [value, y] of [[maximum, 16], [0, 156]]) {
+      const tick = document.createElementNS(namespace, 'text');
+      tick.setAttribute('x', '20'); tick.setAttribute('y', String(y));
+      tick.setAttribute('class', 'health-trends-rate-tick'); tick.textContent = `${value} ms`; svg.appendChild(tick);
+    }
+    const points = [];
+    data.buckets.forEach((bucket, index) => {
+      if (bucket.latency === null) return;
+      const x = data.buckets.length === 1 ? 300 : 20 + index * 560 / (data.buckets.length - 1);
+      const y = 140 - bucket.latency * 120 / maximum;
+      points.push(`${points.length && data.buckets[index - 1]?.latency !== null ? 'L' : 'M'}${x} ${y}`);
+      const circle = document.createElementNS(namespace, 'circle');
+      circle.setAttribute('cx', String(x)); circle.setAttribute('cy', String(y)); circle.setAttribute('r', '4');
+      const title = document.createElementNS(namespace, 'title');
+      title.textContent = `${bucket.day} · ${bucket.latency} ms · ${bucket.successes}${label(' 个成功样本', ' successful samples')}`;
+      circle.appendChild(title); svg.appendChild(circle);
+    });
+    const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', points.join(' ')); svg.appendChild(path);
+    return [heading, note, svg];
+  }
+
   function render(data) {
     content.replaceChildren();
     const heading = create('h3', label('保留历史 TCP 成功率', 'Retained TCP observation success rate'));
@@ -209,6 +245,7 @@
     }
     const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', segment); svg.appendChild(path); content.appendChild(svg);
     content.append(...renderVolume(data));
+    content.append(...renderLatency(data));
     const details = create('details'), summary = create('summary', label('查看每日样本与成功延迟中位数', 'View daily samples and median successful latency'));
     const table = create('table'), caption = create('caption', label('当前范围 UTC 日统计；延迟仅含成功且提供有效延迟的样本', 'UTC daily statistics for this scope; latency uses successful samples with valid latency only'));
     const head = create('tr');
@@ -287,7 +324,7 @@
     content = create('div', undefined, 'health-trends-content'); controls.append(field, button); root.append(heading, controls, status, content); parent.appendChild(root); root.hidden = !authorized(); return root;
   }
 
-  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, dailyExtremes, coverage,
+  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, dailyExtremes, coverage, latencySeries,
     sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); else if (cache) render(cache.data); if (root) root.hidden = !authorized(); },
   });
 })();

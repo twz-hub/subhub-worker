@@ -57,7 +57,9 @@
   const nav = document.querySelector?.('#nav');
   nav?.addEventListener('keydown', event => {
     if (window.innerWidth > 760 || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-    const buttons = [...nav.querySelectorAll('.nav-item:not([hidden]):not(:disabled)')];
+    const buttons = [...nav.querySelectorAll('.nav-item:not([hidden]):not(:disabled)')].filter(button =>
+      button.isConnected !== false && !button.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+      (typeof button.getClientRects !== 'function' || button.getClientRects().length > 0));
     let index = buttons.indexOf(document.activeElement), key = event.key;
     if (index < 0) return;
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(key)) return;

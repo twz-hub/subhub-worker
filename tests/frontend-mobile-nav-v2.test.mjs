@@ -25,7 +25,9 @@ test('narrow navigation wraps labels and retains separate user-role layout', () 
 test('narrow navigation wraps arrow focus without activating routes', () => {
   const source = readFileSync(new URL('../static/mobile-ux.js', import.meta.url), 'utf8');
   const listeners = {};
-  const buttons = Array.from({ length: 4 }, (_, index) => ({ hidden: index === 1, disabled: false, isConnected: true,
+  const buttons = Array.from({ length: 6 }, (_, index) => ({ hidden: index === 1, disabled: false, isConnected: true,
+    getClientRects() { return index === 4 ? [] : [{}]; },
+    closest(selector) { return index === 5 && selector.includes('[inert]') ? {} : null; },
     focus() { document.activeElement = this; } }));
   const nav = { addEventListener: (name, handler) => { listeners[name] = handler; }, querySelectorAll: () => buttons.filter(button => !button.hidden && !button.disabled) };
   const document = { activeElement: buttons[0], body: { prepend() {} }, createElement: () => ({ hidden: false, dataset: {}, append() {}, setAttribute() {}, addEventListener() {} }),
@@ -43,6 +45,13 @@ test('narrow navigation wraps arrow focus without activating routes', () => {
   assert.equal(action.prevented, true); assert.equal(document.activeElement, buttons[3]);
   action = event('Home'); listeners.keydown(action);
   assert.equal(action.prevented, true); assert.equal(document.activeElement, buttons[0]);
+  for (const unavailable of [buttons[4], buttons[5]]) {
+    document.activeElement = unavailable;
+    action = event('ArrowRight'); listeners.keydown(action);
+    assert.equal(action.prevented, false);
+    assert.equal(document.activeElement, unavailable);
+  }
+  document.activeElement = buttons[0];
   for (const extra of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { defaultPrevented: true }]) {
     action = { ...event('End'), ...extra }; listeners.keydown(action);
     assert.equal(action.prevented, false);
