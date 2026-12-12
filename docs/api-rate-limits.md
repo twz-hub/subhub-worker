@@ -83,3 +83,12 @@ threshold is `ceil(perOwnerLimit / 2)`; both values are `null` when the class ha
 no reserve. This makes the fixed admission policy observable without exposing
 owner identity or changing admission decisions, counters, retry timing, or
 persistence.
+
+## Phase 6 window diagnostics
+
+Each class also returns `windowStartedAt`, the coordinator-wide fixed-window
+anchor, alongside `resetAt`. Both fields are epoch milliseconds and are `null`
+until that class receives its first admitted request in the current window.
+`resetAt` remains the start plus 60 seconds; per-account window anchors are not
+exposed. This makes the documented first-request window semantics explicit to
+read-only consumers without revealing account-level activity.

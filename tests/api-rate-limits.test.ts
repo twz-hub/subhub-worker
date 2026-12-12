@@ -81,6 +81,16 @@ test('rate limit view explains fixed fairness eligibility thresholds without own
   assert.doesNotMatch(JSON.stringify(classes), /owner hash|[a-f0-9]{64}/);
 });
 
+test('rate limit view exposes the fixed window start and expiry without exposing owner windows', () => {
+  const state = { version: 1, global: { heavy: { at: current - 12_000, count: 7 } },
+    owners: [{ key: owner, windows: { heavy: { at: current - 5_000, count: 2 } } }] };
+  const heavy = apiRateLimitView(state, current).classes.find(entry => entry.category === 'heavy');
+  assert.equal(heavy?.windowStartedAt, current - 12_000);
+  assert.equal(heavy?.resetAt, current + 48_000);
+  assert.equal(apiRateLimitView(undefined, current).classes.find(entry => entry.category === 'heavy')?.windowStartedAt, null);
+  assert.doesNotMatch(JSON.stringify(heavy), new RegExp(owner));
+});
+
 function fixture(denied = false) {
   let admissions = 0, identityReads = 0;
   const secret = 'synthetic-api-rate-secret-at-least-32-characters';

@@ -6,7 +6,8 @@ export const SOURCE_QUALITY_LIMITS = Object.freeze({ maxSources: 100, staleAfter
 export type SourceQualityStatus = 'healthy' | 'degraded' | 'unknown';
 type QualityReason = 'no_observations' | 'limited_observations' | 'stale_success' | 'missing_success_time' |
   'attempt_after_last_success' | 'observed_failures' | 'active_sync_error' | 'inconsistent_counters' | 'inconsistent_timestamps';
-type SourceDataQuality = 'successes_exceed_attempts' | 'hash_hits_exceed_successes' | 'attempt_before_success';
+type SourceDataQuality = 'successes_exceed_attempts' | 'hash_hits_exceed_successes' | 'attempt_before_success' |
+  'success_before_observation_start' | 'error_after_last_attempt';
 export interface SourceQualityPrediction {
   sourceId: string;
   status: SourceQualityStatus;
@@ -51,10 +52,13 @@ function observation(value: unknown, nowMs: number): { value: SourceSyncObservat
   const attempts = rawAttempts, successes = Math.min(attempts, rawSuccesses);
   const lastSyncAt = time(raw.lastSyncAt, nowMs), lastAttemptAt = time(raw.lastAttemptAt, nowMs);
   if (lastAttemptAt !== null && lastSyncAt !== null && lastAttemptAt < lastSyncAt) dataQuality.push('attempt_before_success');
+  const observedSince = time(raw.observedSince, nowMs);
+  if (observedSince !== null && lastSyncAt !== null && lastSyncAt < observedSince) dataQuality.push('success_before_observation_start');
+  if (lastAttemptAt !== null && lastError !== null && lastError.at > lastAttemptAt) dataQuality.push('error_after_last_attempt');
   return { value: {
     attempts, successes, lastHashHit: Math.min(successes, rawHashHits),
     lastSyncAt, lastAttemptAt,
-    lastHashHitAt: time(raw.lastHashHitAt, nowMs), observedSince: time(raw.observedSince, nowMs), lastError,
+    lastHashHitAt: time(raw.lastHashHitAt, nowMs), observedSince, lastError,
   }, dataQuality };
 }
 
@@ -70,7 +74,8 @@ function assessment(value: SourceSyncObservation, freshness: SourceQualityPredic
   if (value.lastAttemptAt !== null && value.lastSyncAt !== null && value.lastAttemptAt > value.lastSyncAt) reasons.push('attempt_after_last_success');
   if (activeSyncError !== null) reasons.push('active_sync_error');
   if (dataQuality.includes('successes_exceed_attempts') || dataQuality.includes('hash_hits_exceed_successes')) reasons.push('inconsistent_counters');
-  if (dataQuality.includes('attempt_before_success')) reasons.push('inconsistent_timestamps');
+  if (dataQuality.some(code => code === 'attempt_before_success' || code === 'success_before_observation_start' ||
+    code === 'error_after_last_attempt')) reasons.push('inconsistent_timestamps');
   const recencyMultiplier = freshness === 'fresh' ? 1 : freshness === 'stale' ? 0.35 : 0.5;
   const unresolvedFailureMultiplier = activeSyncError === null ? 1 : 0.5;
   const attempts = value.attempts, proportion = attempts ? value.successes / attempts : 0;

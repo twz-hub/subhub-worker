@@ -81,6 +81,7 @@ test('health report compares adjacent sampled UTC days without inventing missing
   ];
   const trends = buildHealthTrends([{ id: 'private-daily-node', history }], 7, now);
   const report = buildHealthReport(trends);
+  assert.deepEqual(report.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false });
   assert.deepEqual(report.dailyChange, { previousDay: '2026-12-10', latestDay: '2026-12-11',
     successRateDeltaPercentagePoints: 33.3, sampleDelta: 0, reportOnly: true });
   assert.match(healthReportText(report), /Daily change: 2026-12-10 to 2026-12-11/);
@@ -89,7 +90,19 @@ test('health report compares adjacent sampled UTC days without inventing missing
   const withGap = buildHealthTrends([{ id: 'private-gap-node', history: [
     ...history.slice(0, 3), ...[1, 1, 1].map((ok, index) => ({ t: new Date(Date.parse('2026-12-12T12:00:00Z') + index * 60_000).toISOString(), ok, ms: 42 })),
   ] }], 7, now);
-  assert.equal(buildHealthReport(withGap).dailyChange, null);
+  const gapReport = buildHealthReport(withGap);
+  assert.equal(gapReport.dailyChange, null);
+  assert.deepEqual(gapReport.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false });
+});
+
+test('daily coverage identifies complete sampled windows without exposing node identities', () => {
+  const history = [1, 0, 1].map((ok, index) => ({
+    t: new Date(Date.parse('2026-12-12T01:00:00Z') + index * 60_000).toISOString(), ok, ms: 42,
+  }));
+  const report = buildHealthReport(buildHealthTrends([{ id: 'private-coverage-node', history }], 1, now));
+  assert.deepEqual(report.dailyCoverage, { windowDays: 1, sampledDays: 1, emptyDays: 0, complete: true });
+  assert.match(healthReportText(report), /Daily coverage: 1\/1 UTC days sampled; 0 empty; complete=true/);
+  assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-coverage-node/);
 });
 
 test('health report delegates bounded trend selection, shares cached read and validates format before D1', async () => {

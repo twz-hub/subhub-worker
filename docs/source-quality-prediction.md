@@ -73,3 +73,14 @@ its fixed `reasons` list. Valid observations return an empty array. This does
 not change legacy score/status or the conservative score calculation, and it
 does not imply source failure or change synchronization behavior.
 
+## Phase 7 timestamp consistency
+
+The additive `assessment.dataQuality` array also reports
+`success_before_observation_start` when the latest successful sync predates the
+observation window, and `error_after_last_attempt` when the stored latest error
+is newer than the latest attempt. Both are included in the fixed
+`inconsistent_timestamps` reason. Missing or invalid timestamps remain unknown
+and are not treated as contradictions. These diagnostics do not alter either
+score, status, confidence, or synchronization behavior, and expose no raw error
+content.
+

@@ -22,6 +22,8 @@ export function buildHealthReport(trends: Trends) {
       usablePredictions.length * 10) / 10 : null;
   const dailyBuckets = trends.buckets.slice(0, 30);
   const sampledDays = dailyBuckets.filter(bucket => bucket.samples > 0);
+  const dailyCoverage = { windowDays: dailyBuckets.length, sampledDays: sampledDays.length,
+    emptyDays: dailyBuckets.length - sampledDays.length, complete: dailyBuckets.length > 0 && sampledDays.length === dailyBuckets.length };
   const latestDay = sampledDays.at(-1);
   const previousDay = sampledDays.at(-2);
   const consecutiveDays = latestDay && previousDay &&
@@ -58,6 +60,7 @@ export function buildHealthReport(trends: Trends) {
       confidenceBasis: 'per_node_sample_count', projectedNodes: usablePredictions.length, staleEvidenceNodes,
       states: forecastStates, confidence: forecastConfidence,
       meanProjectedSuccessRatePercent: projectedSuccessRatePercent, reportOnly: true },
+    dailyCoverage,
     dailyChange,
     buckets: dailyBuckets.map(bucket => ({ day: bucket.day, samples: bucket.samples,
       successes: bucket.successes, failures: bucket.failures, successRatePercent: bucket.successRatePercent,
@@ -90,6 +93,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Forecast stale evidence: ${report.forecast.staleEvidenceNodes}`,
     `Forecast states: unknown=${report.forecast.states.unknown}; stable=${report.forecast.states.stable}; improving=${report.forecast.states.improving}; declining=${report.forecast.states.declining}`,
     `Forecast confidence: none=${report.forecast.confidence.none}; low=${report.forecast.confidence.low}; medium=${report.forecast.confidence.medium}; high=${report.forecast.confidence.high}`,
+    `Daily coverage: ${report.dailyCoverage.sampledDays}/${report.dailyCoverage.windowDays} UTC days sampled; ${report.dailyCoverage.emptyDays} empty; complete=${report.dailyCoverage.complete}`,
     `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Recommendations: ${report.recommendations.join(', ') || 'none'}`,

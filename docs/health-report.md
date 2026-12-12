@@ -6,11 +6,13 @@
 
 报告复用健康趋势读取及 60 秒 DO 缓存，不发出探测或额外写库。每节点最多处理既有保留的 40 条样本，每条历史正文最多 65,536 字符，每页最多 100 节点，每报告最多 30 日桶。数据缺失、过期清理、重启前未记录等不能由报告补回。日桶使用 UTC。
 
-稳定字段包括 `version:1`、`scope:selected_nodes_retained_tcp_health_report`、`generatedAt`、`window`、`status`、`coverage`、`statistics`、`forecast`、`dailyChange`、`buckets`、`recommendations`、`nextCursor` 和 `limits`。报告不返回节点列表、名称、端点、来源地址、连接详情或凭据。仅分页游标可能包含一个节点 ID。`coverage.completeInventory` 始终为 false，避免把选定页当成完整库存。`statistics.medianLatencyMs` 仅使用成功样本中有效的延迟。
+稳定字段包括 `version:1`、`scope:selected_nodes_retained_tcp_health_report`、`generatedAt`、`window`、`status`、`coverage`、`statistics`、`forecast`、`dailyCoverage`、`dailyChange`、`buckets`、`recommendations`、`nextCursor` 和 `limits`。报告不返回节点列表、名称、端点、来源地址、连接详情或凭据。仅分页游标可能包含一个节点 ID。`coverage.completeInventory` 始终为 false，避免把选定页当成完整库存。`statistics.medianLatencyMs` 仅使用成功样本中有效的延迟。
 
 `forecast` 对当前所选页的逐节点 24 小时阻尼趋势预测做只读汇总，返回状态计数、按`none/low/medium/high`分组的confidence数量、可用预测数和等权平均预测成功率。置信档位仅由样本数确定，不是校准概率；数据不足、时间跨度不足或新鲜度门槛不满足的节点只计入`unknown`且通常confidence为`none`，不进入平均值。它不构成全库存预测或 SLA，仅用于辅助人工排查，不触发调度或自动处置。
 
 `dailyChange` 仅在最近两个 UTC 日相邻且各自至少有一个有效样本与成功率时返回，包含日成功率百分点差和样本数差；否则为 `null`。它只比较保留历史，不插补缺失日、不表示全库存变化，也不触发自动处置。
+
+`dailyCoverage` 在所选窗口中统计有样本的 UTC 日与空日，并报告所有窗口日是否均有样本。它基于当前页的保留证据，不代表全库存覆盖；空日不会被插补或判定为失败。
 
 每节点至少三个有效 TCP 测量才视为 measured；一页没有 measured 节点时 `status:unknown`，不能因为没有失败样本而声称健康。平台限制与 UDP 不支持样本计入 skipped，不视为测量成功。至少存在 measured 节点且页面总测量成功率低于 50% 时状态为 degraded；否则存在下降趋势为 notice，其余为 healthy。此状态只描述所选保留 TCP 证据，不保证协议握手、UDP 或实际客户端可用。
 

@@ -99,3 +99,17 @@ test('phase five leaves valid observation scores and quality flags unchanged', (
   assert.ok(!result.assessment.reasons.includes('inconsistent_counters'));
   assert.ok(!result.assessment.reasons.includes('inconsistent_timestamps'));
 });
+
+test('phase seven flags contradictions against observation start and latest error ordering', () => {
+  const now = 1_800_000_000_000;
+  const result = predictSourceQuality('source', { attempts: 4, successes: 3,
+    observedSince: now - 100, lastSyncAt: now - 200, lastAttemptAt: now - 300,
+    lastError: { code: 'fetch_failed', at: now - 250 } }, now);
+  assert.deepEqual(result.assessment.dataQuality, [
+    'attempt_before_success', 'success_before_observation_start', 'error_after_last_attempt',
+  ]);
+  assert.ok(result.assessment.reasons.includes('inconsistent_timestamps'));
+  assert.equal(result.score, 75);
+  assert.equal(result.assessment.conservativeScore !== null, true);
+  assert.doesNotMatch(JSON.stringify(result), /password|token|url|PRIVATE/i);
+});
