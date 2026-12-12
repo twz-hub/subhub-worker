@@ -2,7 +2,9 @@
 
 (() => {
   const pages = Object.freeze({ dashboard: ['总览', 'Overview'], nodes: ['节点工作区', 'Node workspace'], import: ['导入', 'Import'], sub: ['订阅', 'Subscriptions'], settings: ['设置', 'Settings'], 'my-subscription': ['我的订阅', 'My subscription'] });
-  let dependencies = {}, root = null, button = null, status = null, owner = null, revision = 0;
+  const preferenceKey = 'subhub_a11y_display_v1';
+  let dependencies = {}, root = null, button = null, status = null, contrastButton = null, owner = null, revision = 0;
+  let highContrast = false;
   const allowed = () => dependencies.authorized?.() === true;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const text = (chinese, translated) => english() ? translated : chinese;
@@ -10,8 +12,35 @@
   const visible = element => !!element && element.isConnected !== false && !element.hidden && !element.closest?.('[hidden], [inert]');
   const create = (tag, className) => { const element = document.createElement(tag); element.className = className; return element; };
 
+  function readPreferences() {
+    try {
+      highContrast = JSON.parse(localStorage.getItem(preferenceKey) || 'false') === true;
+    } catch { highContrast = false; }
+  }
+
+  function applyPreferences() {
+    if (!document.body) return;
+    if (document.body.dataset) {
+      if (highContrast) document.body.dataset.panelContrast = 'high'; else delete document.body.dataset.panelContrast;
+    }
+  }
+
+  function savePreferences() {
+    applyPreferences();
+    try { localStorage.setItem(preferenceKey, JSON.stringify(highContrast)); } catch { }
+    updateLabels();
+  }
+
+  function updateLabels() {
+    if (contrastButton) {
+      contrastButton.textContent = highContrast
+        ? text('关闭高对比度', 'Turn off high contrast') : text('开启高对比度', 'Turn on high contrast');
+      contrastButton.setAttribute('aria-pressed', String(highContrast));
+    }
+  }
+
   function clear() {
-    revision++; owner = null; button = status = null;
+    revision++; owner = null; button = status = contrastButton = null;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
 
@@ -41,6 +70,12 @@
       status = create('p', 'panel-accessibility-context');
       status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
       root.append(button, status);
+      contrastButton = create('button', 'btn btn-ghost btn-sm panel-accessibility-setting'); contrastButton.type = 'button';
+      contrastButton.addEventListener('click', () => {
+        if (version !== revision || captured !== dependencies.epoch?.()) return;
+        highContrast = !highContrast; savePreferences();
+      });
+      root.append(contrastButton);
     }
     const currentPage = page();
     root.hidden = !currentPage;
@@ -49,6 +84,8 @@
     button.setAttribute('aria-controls', currentPage ? 'page-' + currentPage : '');
     const message = currentPage ? text('当前页面：', 'Current page: ') + pages[currentPage][english() ? 1 : 0] : '';
     if (status.textContent !== message) status.textContent = message;
+    applyPreferences();
+    updateLabels();
     return !!currentPage;
   }
 
@@ -58,5 +95,6 @@
     parent.prepend(root); update(); return root;
   }
 
+  readPreferences(); applyPreferences();
   window.SubHubPanelAccessibility = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, jump });
 })();

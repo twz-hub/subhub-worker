@@ -12,6 +12,7 @@
   let origin = null;
   let owner = null;
   let matches = [];
+  let recent = [];
   let active = 0;
   let searchGeneration = 0;
   const pages = [
@@ -36,6 +37,7 @@
     if (!mask) return;
     const sameSession = current();
     if (!restore || !sameSession) origin = null;
+    if (!restore || !sameSession) recent = [];
     mask.hidden = true;
     if (typeof dependencies.closeDialogFocus === 'function') dependencies.closeDialogFocus(mask);
     else if (restore && sameSession && visible(origin)) origin.focus();
@@ -55,6 +57,7 @@
     if (!current()) { close(false); return; }
     const item = matches[index];
     if (!item) return;
+    recent = [{ kind: item.kind, id: item.id, name: item.name }, ...recent.filter(entry => entry.kind !== item.kind || entry.id !== item.id)].slice(0, 8);
     close();
     if (item.kind === 'page') dependencies.goto?.(item.id);
     else dependencies.onNode?.(item.id);
@@ -125,12 +128,28 @@
     const queryText = input.value.trim().slice(0, 128);
     const parsed = parseQuery(queryText);
     matches = [];
+    const nodes = dependencies.getNodes?.();
+    const hasQuery = queryText.length > 0;
+    let currentRecent = [];
+    if (!parsed.error && !hasQuery) {
+      currentRecent = recent.flatMap(item => {
+        if (item.kind === 'page') {
+          const page = pages.find(candidate => candidate[0] === item.id);
+          return page ? [{ ...item, name: label(page[1], page[2]) }] : [];
+        }
+        const node = Array.isArray(nodes) ? nodes.find(candidate => candidate?.id === item.id && typeof candidate.name === 'string') : null;
+        return node ? [{ ...item, name: node.name.slice(0, 256) }] : [];
+      });
+    }
+    const recentPageIds = new Set(currentRecent.filter(item => item.kind === 'page').map(item => item.id));
     if (!parsed.error && !Object.keys(parsed.filters).length) {
       matches = pages.filter(item => parsed.terms.every(term => item.join(' ').toLocaleLowerCase().includes(term))).map(item => ({
         kind: 'page', id: item[0], name: label(item[1], item[2]),
-      }));
+      })).filter(item => hasQuery || !recentPageIds.has(item.id));
     }
-    const nodes = dependencies.getNodes?.();
+    if (!parsed.error && !hasQuery) {
+      matches = [...currentRecent.map(item => ({ ...item, recent: true })), ...matches];
+    }
     if (!parsed.error && (parsed.terms.length || Object.keys(parsed.filters).length) && Array.isArray(nodes)) {
       for (const node of nodes.slice(0, 5000)) {
         if (matches.length >= 20) break;
@@ -146,11 +165,11 @@
       row.setAttribute('role', 'option');
       const button = create('button', '', item.name);
       button.type = 'button'; button.tabIndex = -1;
-      button.appendChild(create('span', 'command-result-kind', item.kind === 'page' ? label('页面', 'Page') : label('节点详情', 'Node details')));
+      button.appendChild(create('span', 'command-result-kind', item.recent ? label('最近打开', 'Recent') : item.kind === 'page' ? label('页面', 'Page') : label('节点详情', 'Node details')));
       button.addEventListener('click', () => choose(index, generation));
       row.appendChild(button); results.appendChild(row);
     }
-    status.textContent = parsed.error || (matches.length ? label('找到 ', 'Found ') + matches.length + label(' 项，最多显示 20 项。仅搜索页面及当前已加载的前 5000 个节点名称、协议、地区和状态。', ' results; up to 20 shown. Searches pages and name, type, region, and status of the first 5000 loaded nodes only.')
+    status.textContent = parsed.error || (matches.length ? label('找到 ', 'Found ') + matches.length + (hasQuery ? label(' 项，最多显示 20 项。仅搜索页面及当前已加载的前 5000 个节点名称、协议、地区和状态。', ' results; up to 20 shown. Searches pages and name, type, region, and status of the first 5000 loaded nodes only.') : label(' 项；最近打开记录仅保存在本次登录会话中。', ' results; recent selections stay in this sign-in session only.'))
       : queryText ? label('没有匹配项。可输入关键词，或使用 type:、region:、status: 筛选。', 'No matches. Try terms or type:, region:, or status: filters.')
         : label('输入关键词搜索页面和当前已加载节点。支持 type:、region:、status:；最多扫描 5000 个节点。', 'Search pages and currently loaded nodes. Supports type:, region:, status:; scans at most 5000 nodes.'));
     highlight();
@@ -226,7 +245,7 @@
   }
 
   window.SubHubCommandPalette = Object.freeze({
-    bind(value) { close(false); dependencies = value || {}; sync(); }, mount, open, sync,
-    clear() { close(false); sync(); }, isOpen: () => !!mask && !mask.hidden,
+    bind(value) { close(false); recent = []; dependencies = value || {}; sync(); }, mount, open, sync,
+    clear() { close(false); recent = []; sync(); }, isOpen: () => !!mask && !mask.hidden,
   });
 })();

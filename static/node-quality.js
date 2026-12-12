@@ -28,12 +28,13 @@
       status: ['当前状态未知或未确认；缺失状态按证据不足处理。', 'Current status is unknown or unconfirmed; missing status is treated as limited evidence.'],
       latency_missing: ['没有有效 TCP 延迟样本，不能把缺失值当作零延迟。', 'No valid TCP latency sample is available; a missing value is not zero latency.'],
       latency: ['根据当前 TCP 延迟与固定评分阈值扣分；不使用 Clash 延迟。', 'Deducted using current TCP latency and fixed scoring thresholds; Clash latency is excluded.'],
-      samples: ['最多使用最近 14 条有效 TCP 历史；DNS、UDP 与平台跳过记录不参与。', 'Uses up to 14 recent valid TCP observations; DNS, UDP and platform-skipped records are excluded.'],
+      samples: ['最多检查历史队列末尾 14 条记录；DNS、UDP 与平台跳过记录不计入有效样本，实际样本可能更少。', 'Inspects at most the final 14 history entries; DNS, UDP and platform-skipped entries are excluded, so the valid sample count may be lower.'],
       stability: ['失败比例来自上述有效 TCP 历史样本，不代表长期 SLA。', 'Failure ratio uses the valid TCP history above and is not a long-term SLA.'],
       fail_streak: ['连续失败次数使用节点现有字段；不额外测活。', 'Consecutive failures use the existing node field; no probe is started.'],
       freshness_missing: ['没有可用测活时间，不用入库时间推断新鲜度。', 'No usable probe time exists; insertion time is not used as a freshness proxy.'],
       freshness: ['新鲜度只依据可验证的测活时间。', 'Freshness uses only a verifiable probe timestamp.'],
     },
+    coverage: { limited: ['有限', 'Limited'], developing: ['初步', 'Developing'], broader: ['较广', 'Broader'], unknown: ['未知', 'Unknown'] },
   };
 
   function scoreNodeQuality(input, now = Date.now()) {
@@ -95,17 +96,25 @@
     const deductions = Array.isArray(result?.deductions) ? result.deductions.filter(item => item &&
       Object.hasOwn(explanationText.reasons, item.code) && Number.isSafeInteger(item.points) && item.points >= 0 && item.points <= 100) : [];
     const reasons = deductions.map(item => ({ code: item.code, points: item.points,
-      title: choose(explanationText.reasons[item.code]), detail: choose(explanationText.details[item.code]) }));
+      title: choose(explanationText.reasons[item.code]), detail: choose(explanationText.details[item.code]),
+      nextStep: choose(item.code === 'samples' ? ['如需稳定性证据，可在不同时段手动测活。', 'For stability evidence, probe manually at different times.'] :
+        item.code === 'latency' ? ['检查网络路径，再手动复测延迟。', 'Check the network path, then retest latency manually.'] :
+          ['核对目标状态后手动测活，以更新证据。', 'Check the target, then probe manually to refresh evidence.']) }));
     const samples = Number.isSafeInteger(result?.samples) && result.samples >= 0 && result.samples <= 14 ? result.samples : null;
     if (!rated) reasons.push({ code: 'unrated', points: null,
       title: choose(['暂无足够证据评分', 'Not enough evidence to score']),
-      detail: choose(['没有可信测活记录时显示待评估，不将缺失数据当作零分。', 'Missing probe evidence is shown as unrated, not as a zero score.']) });
+      detail: choose(['没有可信测活记录时显示待评估，不将缺失数据当作零分。', 'Missing probe evidence is shown as unrated, not as a zero score.']),
+      nextStep: choose(['手动测活后再查看评分；缺少证据不补零。', 'Probe manually before reviewing; missing evidence is not scored as zero.']) });
     else if (!reasons.length) reasons.push({ code: 'no-deductions', points: 0,
       title: choose(['当前证据没有触发扣分', 'Current evidence triggered no deductions']),
-      detail: choose(['这不代表代理带宽或用户侧连通性保证。', 'This does not guarantee proxy throughput or client-side connectivity.']) });
+      detail: choose(['这不代表代理带宽或用户侧连通性保证。', 'This does not guarantee proxy throughput or client-side connectivity.']),
+        nextStep: choose(['无需为此评分操作；客户端体验请单独验证。', 'No action needed for this score; verify client experience separately.']) });
+    const coverage = samples === null ? 'unknown' : samples < 3 ? 'limited' : samples < 8 ? 'developing' : 'broader';
     return { score: rated ? result.score : null, grade, gradeLabel: choose(explanationText.grades[grade]),
       assessed: rated, evidence: { type: choose(['近期 TCP 测活', 'Recent TCP probes']), samples,
-        maximumSamples: 14, skipped: choose(['DNS、UDP 与平台跳过记录不参与评分。', 'DNS, UDP and platform-skipped observations are excluded.']) },
+        maximumSamples: 14, coverage, coverageLabel: choose(explanationText.coverage[coverage]),
+        coverageNote: choose(['覆盖级别仅描述样本数量，不是统计置信度；窗口限于历史队列末尾最多 14 条记录。', 'Coverage describes sample count only, not statistical confidence; the window is limited to the final 14 history entries.']),
+        skipped: choose(['DNS、UDP 与平台跳过记录不参与评分。', 'DNS, UDP and platform-skipped observations are excluded.']) },
       reasons };
   }
 

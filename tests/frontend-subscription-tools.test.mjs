@@ -19,6 +19,7 @@ function fixture() {
   const requests = [];
   const signedOut = [];
   const copied = [];
+  const windowEvents = new Map();
   let clipboardError = false;
   let clipboardGate = null;
   let session = { epoch: 1, id: 'admin-a', admin: true };
@@ -48,7 +49,7 @@ function fixture() {
   const section = { before(panel) { this.panel = panel; } };
   const sourceList = { closest: () => section };
   const body = new Element('body');
-  const window = {};
+  const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
   runInNewContext(script, {
     window, AbortController, URLSearchParams,
     navigator: { clipboard: { async writeText(text) {
@@ -81,6 +82,7 @@ function fixture() {
   const selects = elements.filter(item => item.tag === 'select');
   const buttons = elements.filter(item => item.tag === 'button');
   return { tools, requests, downloads, objectUrls, signedOut, copied, panel: section.panel, page, observer,
+    forget: buttons[4], windowEvents,
     set clipboardError(value) { clipboardError = value; },
     source: selects[0], target: selects[1], download: buttons[0], copy: buttons[1], refresh: buttons[2], retry: buttons[3],
     hint: elements.find(item => item.className === 'source-export-format-hint'),
@@ -241,6 +243,39 @@ test('a delayed clipboard failure cannot clear a newer generated config', async 
 
   await view.copy.click();
   assert.equal(view.copied.at(-1), 'new config');
+});
+
+test('operator can clear the in-page sensitive export and pagehide clears it too', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'private config' }) });
+  await exporting;
+  assert.equal(view.copy.hidden, false);
+  assert.equal(view.forget.hidden, false);
+  view.forget.click();
+  assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /暂存配置正文已从当前页面清除/);
+  assert.equal(view.download.disabled, false);
+
+  const second = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'second config' }) });
+  await second;
+  view.windowEvents.get('pagehide')();
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.panel.hidden, true);
+});
+
+test('exports over the local copy cap still download without retaining their body', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ size: 2 * 1024 * 1024 + 1, text: async () => { assert.fail('oversized export must not be read into page memory'); } }) });
+  await exporting;
+  assert.equal(view.downloads.length, 1);
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.forget.hidden, true);
+  assert.match(view.status.textContent, /超过 2 MiB 暂存上限/);
 });
 
 test('logout aborts a pending source list and ignores its delayed JSON', async () => {

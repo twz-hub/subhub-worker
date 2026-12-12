@@ -186,3 +186,24 @@ test('lifecycle sync hides unauthorized triggers and refreshes translated contro
   assert.equal(view.results.textContent, '');
   assert.equal(view.api.isOpen(), false);
 });
+
+test('empty search exposes recent page and node selections without leaking fields', () => {
+  const view = fixture();
+  view.setNodes([{ id: 'one', name: 'Tokyo edge', type: 'vless', server: 'secret.example' }]);
+  view.api.open(); view.search('Tokyo'); view.key('Enter');
+  view.api.open();
+  assert.match(view.results.textContent, /Tokyo edge/);
+  assert.match(view.results.textContent, /最近打开/);
+  view.search('secret.example'); assert.equal(view.results.children.length, 0);
+  view.api.clear(); view.api.open(); assert.doesNotMatch(view.results.textContent, /最近打开/);
+});
+
+test('empty search shows a recent page once before other destinations', () => {
+  const view = fixture();
+  view.api.open(); view.search('settings'); view.key('Enter');
+  view.api.open();
+  const settings = view.results.children.filter(row => row.textContent.includes('设置'));
+  assert.equal(settings.length, 1);
+  assert.match(settings[0].textContent, /最近打开/);
+  assert.equal(view.results.children[0], settings[0]);
+});

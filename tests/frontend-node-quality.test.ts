@@ -134,7 +134,10 @@ test('quality explanations expose bilingual, bounded TCP evidence and preserve s
   assert.equal(english.evidence.type, 'Recent TCP probes');
   assert.equal(english.evidence.samples, 4);
   assert.equal(english.evidence.maximumSamples, 14);
+  assert.equal(english.evidence.coverage, 'developing');
+  assert.match(english.evidence.coverageNote, /final 14 history entries/);
   assert.ok(english.reasons.some((reason: any) => reason.code === 'stability' && reason.points === 8));
+  assert.ok(english.reasons.every((reason: any) => typeof reason.nextStep === 'string' && reason.nextStep.length > 0));
   assert.ok(chinese.reasons.every((reason: any) => typeof reason.title === 'string' && reason.title.length > 0));
   assert.deepEqual(Object.keys(result).sort(), ['deductions', 'grade', 'label', 'reasons', 'samples', 'score']);
 });
@@ -155,4 +158,24 @@ test('quality explanations keep absent evidence unrated and ignore malformed ded
   assert.equal(malformed.evidence.samples, null);
   assert.equal(malformed.reasons.length, 1);
   assert.equal(malformed.reasons[0].code, 'unrated');
+  assert.equal(malformed.evidence.coverage, 'unknown');
+  assert.match(malformed.reasons[0].nextStep, /手动测活/);
+});
+
+test('quality explanation describes the implemented history slice and sample-count tiers', () => {
+  const context: any = {};
+  runInNewContext(quality, context);
+  const engine = context.SubHubNodeQuality;
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const records = Array.from({ length: 14 }, (_, index) => ({
+    t: new Date(now - index * 60000).toISOString(), ok: 1,
+    reason: index < 13 ? 'udp_unsupported' : undefined,
+  }));
+  records.push({ t: new Date(now).toISOString(), ok: 1, reason: undefined });
+  const result = engine.scoreNodeQuality({ status: 'alive', last_check: new Date(now).toISOString(), latency_ms: 10, history: records }, now);
+  const explanation = engine.explainQuality(result);
+  assert.equal(result.samples, 2);
+  assert.equal(explanation.evidence.coverage, 'limited');
+  assert.match(explanation.reasons.find((reason: any) => reason.code === 'samples').detail, /历史队列末尾 14 条/);
+  assert.match(explanation.reasons.find((reason: any) => reason.code === 'samples').nextStep, /不同时段手动测活/);
 });

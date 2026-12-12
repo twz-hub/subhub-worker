@@ -67,7 +67,12 @@
   retry.type = 'button';
   retry.textContent = '重试';
   retry.hidden = true;
-  form.append(sourceLabel, targetLabel, download, copy, refresh, retry);
+  const forget = document.createElement('button');
+  forget.className = 'btn btn-ghost source-export-forget';
+  forget.type = 'button';
+  forget.textContent = '清除暂存正文';
+  forget.hidden = true;
+  form.append(sourceLabel, targetLabel, download, copy, refresh, retry, forget);
 
   const status = document.createElement('p');
   status.className = 'hint source-export-status';
@@ -83,6 +88,7 @@
   let sources = [];
   let retryAction = null;
   let generated = null;
+  const MAX_COPY_LENGTH = 2 * 1024 * 1024;
   const selected = () => sources.find(item => item.id === source.value);
 
   function currentSession() {
@@ -104,6 +110,8 @@
     refresh.disabled = source.disabled = target.disabled = retry.disabled = !allowed || !!active;
     download.disabled = !allowed || !!active || !selected() || selected().node_count < 1;
     copy.disabled = !allowed || !!active || !generated || !sameSession(generated?.session, currentSession());
+    forget.hidden = !generated;
+    forget.disabled = !allowed || !!active || !generated;
   }
 
   function clear() {
@@ -224,6 +232,15 @@
 
   refresh.addEventListener('click', loadSources);
   retry.addEventListener('click', () => retryAction?.());
+  forget.addEventListener('click', () => {
+    if (!synchronize() || active || !generated) return;
+    generated = null;
+    copy.hidden = true;
+    status.textContent = '暂存配置正文已从当前页面清除；下载文件和系统剪贴板不会被删除。需要再次复制时请重新下载。';
+    controls();
+    download.focus?.();
+  });
+  window.addEventListener?.('pagehide', clear);
   source.addEventListener('change', updateSelection);
   target.addEventListener('change', updateSelection);
   copy.addEventListener('click', async () => {
@@ -247,6 +264,7 @@
       generated = null;
       copy.hidden = true;
       status.textContent = '复制失败；为避免保留配置正文，请重新下载后从文件中复制。';
+      controls();
     }
   });
   download.addEventListener('click', async () => {
@@ -285,9 +303,11 @@
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+      let tooLarge = Number.isFinite(blob.size) && blob.size > MAX_COPY_LENGTH;
       try {
-        const text = typeof blob.text === 'function' ? await blob.text() : null;
-        if (typeof text === 'string' && ownsRequest(owner)) {
+        const text = !tooLarge && typeof blob.text === 'function' ? await blob.text() : null;
+        if (typeof text === 'string' && text.length > MAX_COPY_LENGTH) tooLarge = true;
+        if (typeof text === 'string' && !tooLarge && ownsRequest(owner)) {
           generated = { text, sourceId: current.id, format, session: owner.session };
           copy.hidden = false;
         }
@@ -295,7 +315,7 @@
       if (!ownsRequest(owner)) return;
       status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已下载为 ' +
         (format === 'clash' ? 'Clash / Mihomo YAML' : format === 'singbox' ? 'sing-box JSON' : 'Base64 链接文本') +
-        (generated ? '。可复制刚生成的配置正文；内容含敏感连接信息。' : '；此浏览器暂不能读取已下载正文，仍可从下载文件中复制。');
+        (generated ? '。可复制刚生成的配置正文；内容含敏感连接信息，可随时清除页面暂存。' : tooLarge ? '；配置超过 2 MiB 暂存上限，不在页面保留正文，请从下载文件中复制。' : '；此浏览器暂不能读取已下载正文，仍可从下载文件中复制。');
     } catch (error) {
       if (ownsRequest(owner)) {
         status.textContent = (error instanceof Error ? error.message : '来源配置导出失败') + ' 请检查来源仍可用、确认有已关联节点后重试，或刷新来源列表。';

@@ -5,18 +5,21 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-accessibility.js', import.meta.url), 'utf8');
 function fixture() {
-  const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, textContent: '',
+  const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, dataset: {}, textContent: '',
     setAttribute(key, value) { this.attributes[key] = value; }, closest() { return this.ancestorHidden ? {} : null; },
     replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); }, prepend(child) { this.children.unshift(child); },
     addEventListener(key, callback) { this.events[key] = callback; }, focus() { document.activeElement = this; }, remove() { this.isConnected = false; } });
   const heading = element(), section = element(), body = element(); section.querySelector = () => heading;
   let authorized = true, epoch = 1, page = 'nodes', language = 'zh-CN'; const dialogs = [];
-  const document = { body, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
-  const context = { document, window: {}, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
+  const html = element();
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
+  const context = { document, window: {}, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
   runInNewContext(source, context);
   const api = context.window.SubHubPanelAccessibility;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getPage: () => page }); api.mount(body);
-  return { api, body, section, heading, document, dialogs, element, setAllowed(value) { authorized = value; }, setEpoch(value) { epoch = value; }, setPage(value) { page = value; }, setLanguage(value) { language = value; } };
+  return { api, body, section, heading, document, dialogs, element, storage, setAllowed(value) { authorized = value; }, setEpoch(value) { epoch = value; }, setPage(value) { page = value; }, setLanguage(value) { language = value; } };
 }
 
 test('skip navigation focuses visible current heading only on explicit action', () => {
@@ -64,4 +67,35 @@ test('language update announces translated page without moving focus or replacin
 test('skip control has visible focus, touch dimensions and reduced-motion support', () => {
   const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
   assert.match(css, /min-height:44px/); assert.match(css, /:focus\{transform:none/); assert.match(css, /prefers-reduced-motion/);
+});
+
+test('high contrast preference toggles, persists locally and exposes pressed state', () => {
+  const view = fixture(), root = view.body.children[0], contrast = root.children[2];
+  assert.equal(contrast.attributes['aria-pressed'], 'false');
+  contrast.events.click();
+  assert.equal(view.body.dataset.panelContrast, 'high');
+  assert.equal(contrast.attributes['aria-pressed'], 'true');
+  assert.equal([...view.storage.values()][0], 'true');
+  view.setLanguage('en'); view.api.update();
+  assert.equal(view.document.activeElement, null);
+  assert.match(contrast.textContent, /Turn off high contrast/);
+});
+
+test('saved accessibility preferences restore and stale controls cannot change a later session', () => {
+  const view = fixture(), stale = view.body.children[0].children[2];
+  stale.events.click();
+  assert.equal(view.body.dataset.panelContrast, 'high');
+  view.setEpoch(2); stale.events.click();
+  assert.equal(view.body.dataset.panelContrast, 'high');
+  view.api.update();
+  const fresh = view.body.children[0].children[2];
+  assert.equal(fresh.attributes['aria-pressed'], 'true');
+  view.setAllowed(false); view.api.clear();
+  assert.equal(view.body.children[0].hidden, true);
+});
+
+test('high contrast preference and touch-sized control have style support', () => {
+  const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
+  assert.match(css, /data-panel-contrast="high"/);
+  assert.match(css, /panel-accessibility-setting\{[^}]*min-height:44px/);
 });
