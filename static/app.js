@@ -97,6 +97,9 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelRegions?.clear();
   globalThis.SubHubPanelWeeklyReport?.clear();
   globalThis.SubHubPanelDataWizard?.clear();
+  globalThis.SubHubPanelHealthCalendar?.clear();
+  globalThis.SubHubPanelSubscriptionTraffic?.clear();
+  globalThis.SubHubPanelSettingsBackup?.clear();
   globalThis.SubHubAccountSecurity?.clear();
   globalThis.SubHubSelfSecurity?.clear();
   globalThis.SubHubSubscriptionTools?.clear();
@@ -1068,6 +1071,7 @@ async function loadNodes(showLoading) {
     globalThis.SubHubI18n?.apply(document);
     globalThis.SubHubHealthAnalytics?.updateNodes(state.nodes);
     globalThis.SubHubPanelRegions?.update();
+    globalThis.SubHubPanelHealthCalendar?.update();
     globalThis.SubHubPanelWeeklyReport?.update();
     globalThis.SubHubPanelOnboarding?.update();
     const visibleIds = new Set((state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).map(n => n.id));
@@ -2241,6 +2245,7 @@ function renderSubs() {
   const box = $('#subSourceList');
   $('#subSourceCount').textContent = state.subs.length;
   globalThis.SubHubPanelWeeklyReport?.update();
+  globalThis.SubHubPanelSubscriptionTraffic?.update();
   if (!state.subs.length) {
     box.innerHTML = '<div class="empty-mini">暂无已保存的订阅源</div>';
     globalThis.SubHubSourceSyncStatus?.update(state.subs);
@@ -3079,6 +3084,9 @@ function applyRole() {
     globalThis.SubHubPanelRegions?.clear();
     globalThis.SubHubPanelWeeklyReport?.clear();
     globalThis.SubHubPanelDataWizard?.clear();
+    globalThis.SubHubPanelHealthCalendar?.clear();
+    globalThis.SubHubPanelSubscriptionTraffic?.clear();
+    globalThis.SubHubPanelSettingsBackup?.clear();
     globalThis.SubHubAccountSecurity?.clear();
     globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
     globalThis.SubHubSubLinksUX?.clear();
@@ -3346,6 +3354,18 @@ function openDataWizardTarget(target) {
 globalThis.SubHubPanelDeferredAssets?.register('dataWizard', parent => {
   globalThis.SubHubPanelDataWizard?.bind({ authorized: isAdmin, epoch: () => authEpoch, goto, onTarget: openDataWizardTarget });
   globalThis.SubHubPanelDataWizard?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('healthCalendar', parent => {
+  globalThis.SubHubPanelHealthCalendar?.bind({ getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubPanelHealthCalendar?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('subscriptionTraffic', parent => {
+  globalThis.SubHubPanelSubscriptionTraffic?.bind({ getSubs: () => state.subs, authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubPanelSubscriptionTraffic?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('settingsBackup', parent => {
+  globalThis.SubHubPanelSettingsBackup?.bind({ authorized: isAdmin, epoch: () => authEpoch, copyText });
+  globalThis.SubHubPanelSettingsBackup?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
   globalThis.SubHubPanelPreferences?.applyTheme();

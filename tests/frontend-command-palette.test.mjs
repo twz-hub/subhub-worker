@@ -66,7 +66,7 @@ test('global Ctrl+K and Meta+K open local navigation and keyboard execution', ()
   view.key('Escape'); assert.equal(view.mask.hidden, true);
 });
 
-test('search only reads names, bounds results and scans, and renders hostile text safely', () => {
+test('search only reads safe node fields, bounds results and scans, and renders hostile text safely', () => {
   const view = fixture();
   view.setNodes(Array.from({ length: 5001 }, (_, index) => ({ id: 'n' + index,
     name: index === 5000 ? 'beyond-window' : index === 0 ? '<img onerror=alert(1)> match' : 'match ' + index,
@@ -77,6 +77,57 @@ test('search only reads names, bounds results and scans, and renders hostile tex
   view.key('ArrowDown'); view.key('Enter'); assert.deepEqual(view.calls, [['node', 'n1']]);
   view.api.open(); view.search('secret-server'); assert.equal(view.results.children.length, 0);
   view.search('beyond-window'); assert.equal(view.results.children.length, 0);
+});
+
+test('multiword search and explicit type, region, and health filters use safe loaded fields', () => {
+  const view = fixture();
+  view.setNodes([
+    { id: 'tokyo-vless', name: 'Tokyo edge', type: 'vless', country: 'JP', status: 'alive', server: 'hidden-server', source: 'hidden-source' },
+    { id: 'osaka-vmess', name: 'Osaka edge', type: 'vmess', country: 'jp', status: 'alive' },
+    { id: 'tokyo-dead', name: 'Tokyo backup', type: 'vless', country: 'us', status: 'dead' },
+  ]);
+  view.api.open();
+  view.search('tokyo vless region:jp status:alive');
+  assert.equal(view.results.children.length, 1);
+  assert.match(view.results.textContent, /Tokyo edge/);
+  view.search('type:vmess region:jp');
+  assert.match(view.results.textContent, /Osaka edge/);
+  assert.doesNotMatch(view.results.textContent, /Tokyo/);
+  view.search('tokyo dead');
+  assert.match(view.results.textContent, /Tokyo backup/);
+  assert.doesNotMatch(view.results.textContent, /Tokyo edge/);
+  view.search('hidden-server');
+  assert.equal(view.results.children.length, 0);
+  view.search('hidden-source');
+  assert.equal(view.results.children.length, 0);
+});
+
+test('invalid or unknown query filters explain errors and do not search broadly', () => {
+  const view = fixture();
+  view.setNodes([{ id: 'one', name: 'ordinary node', type: 'vless', country: 'jp', status: 'alive' }]);
+  view.api.open();
+  for (const [query, feedback] of [['type:', /type:.*填写筛选值/], ['status:bad', /无效的 status/], ['owner:admin', /未知筛选条件：owner/], ['type:vless type:vmess', /只能指定一个值/]]) {
+    view.search(query);
+    assert.equal(view.results.children.length, 0, query);
+    assert.match(view.status.textContent, feedback, query);
+    assert.equal(view.input.attributes['aria-activedescendant'], undefined, query);
+  }
+});
+
+test('filtered results remain keyboard navigable and stale click targets cannot execute', () => {
+  const view = fixture();
+  view.setNodes([{ id: 'one', name: 'Tokyo edge', type: 'vless', country: 'jp', status: 'alive' }]);
+  view.api.open(); view.search('region:jp status:alive');
+  const stale = view.results.children[0].children[0];
+  view.key('Enter');
+  assert.deepEqual(view.calls, [['node', 'one']]);
+  view.api.open(); view.search('region:jp');
+  const oldTarget = view.results.children[0].children[0];
+  view.search('region:us');
+  oldTarget.click();
+  assert.deepEqual(view.calls, [['node', 'one']]);
+  stale.click();
+  assert.deepEqual(view.calls, [['node', 'one']]);
 });
 
 test('composition, repeat, modifiers, other dialogs and unauthorized sessions suppress opening', () => {

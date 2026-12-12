@@ -13,6 +13,7 @@
   let owner = null;
   let matches = [];
   let active = 0;
+  let searchGeneration = 0;
   const pages = [
     ['dashboard', '总览', 'Overview'], ['nodes', '节点管理', 'Nodes'], ['import', '导入节点', 'Import nodes'],
     ['sub', '订阅与导出', 'Subscriptions and export'], ['settings', '设置', 'Settings'],
@@ -40,6 +41,7 @@
     else if (restore && sameSession && visible(origin)) origin.focus();
     owner = null;
     origin = null;
+    searchGeneration++;
     matches = [];
     input.value = '';
     results.replaceChildren();
@@ -48,7 +50,8 @@
     trigger?.setAttribute('aria-expanded', 'false');
   }
 
-  function choose(index) {
+  function choose(index, generation = searchGeneration) {
+    if (generation !== searchGeneration) return;
     if (!current()) { close(false); return; }
     const item = matches[index];
     if (!item) return;
@@ -71,25 +74,67 @@
     }
     if (!mask) return;
     if (!mask.hidden && !current()) close(false);
-    input.placeholder = label('搜索页面或已加载节点名称', 'Search pages or loaded node names');
-    input.setAttribute('aria-label', label('搜索页面或节点名称', 'Search page or node names'));
+    input.placeholder = label('搜索页面或节点（空格分词；type:/region:/status:）', 'Search pages or nodes (terms; type:/region:/status:)');
+    input.setAttribute('aria-label', label('搜索页面或节点名称，可按类型、地区、状态筛选', 'Search pages or nodes; filter by type, region, or status'));
     heading.textContent = label('搜索与跳转', 'Search and navigate');
     closeButton.textContent = label('关闭', 'Close');
     if (!mask.hidden) search();
   }
 
+  function parseQuery(value) {
+    const terms = [];
+    const filters = {};
+    const tokens = value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length > 12) return { error: label('最多输入 12 个关键词。', 'Use at most 12 query terms.') };
+    for (const token of tokens) {
+      const match = /^(type|region|status):(.*)$/.exec(token);
+      if (match) {
+        const [, key, raw] = match;
+        if (!raw) return { error: label(key + ': 后需要填写筛选值。', 'Add a value after ' + key + ':') };
+        if (raw.length > 64) return { error: label(key + ' 筛选值过长。', key + ' filter value is too long.') };
+        const value = raw;
+        const valid = key === 'type' ? /^[a-z0-9_-]+$/.test(value)
+          : key === 'region' ? /^(?:[a-z]{2}|other)$/.test(value)
+            : ['alive', 'dead', 'unknown', 'checking'].includes(value);
+        if (!valid) return { error: label('无效的 ' + key + ' 筛选值。', 'Invalid ' + key + ' filter value.') };
+        if (filters[key] && filters[key] !== value) return { error: label('同一筛选条件只能指定一个值。', 'Use only one value per filter.') };
+        filters[key] = value;
+      } else if (/^[a-z][a-z0-9_-]*:/.test(token)) {
+        return { error: label('未知筛选条件：' + token.split(':')[0] + '。支持 type、region、status。', 'Unknown filter: ' + token.split(':')[0] + '. Use type, region, or status.') };
+      } else terms.push(token);
+    }
+    return { terms, filters };
+  }
+
+  function nodeMatches(node, query) {
+    if (!node || typeof node.id !== 'string' || typeof node.name !== 'string') return false;
+    const type = typeof node.type === 'string' ? node.type.toLocaleLowerCase() : '';
+    const region = typeof node.country === 'string' ? node.country.toLocaleLowerCase() : '';
+    const state = typeof node.status === 'string' ? node.status.toLocaleLowerCase() : '';
+    const filters = query.filters;
+    if (filters.type && type !== filters.type) return false;
+    if (filters.region && region !== filters.region) return false;
+    if (filters.status && state !== filters.status) return false;
+    const fields = [node.name, type, region, state].map(value => String(value).toLocaleLowerCase());
+    return query.terms.every(term => fields.some(value => value.includes(term)));
+  }
+
   function search() {
     if (!current()) { close(false); return; }
-    const query = input.value.trim().slice(0, 128).toLocaleLowerCase();
-    matches = pages.filter(item => item.join(' ').toLocaleLowerCase().includes(query)).map(item => ({
-      kind: 'page', id: item[0], name: label(item[1], item[2]),
-    }));
+    const generation = ++searchGeneration;
+    const queryText = input.value.trim().slice(0, 128);
+    const parsed = parseQuery(queryText);
+    matches = [];
+    if (!parsed.error && !Object.keys(parsed.filters).length) {
+      matches = pages.filter(item => parsed.terms.every(term => item.join(' ').toLocaleLowerCase().includes(term))).map(item => ({
+        kind: 'page', id: item[0], name: label(item[1], item[2]),
+      }));
+    }
     const nodes = dependencies.getNodes?.();
-    if (query && Array.isArray(nodes)) {
+    if (!parsed.error && (parsed.terms.length || Object.keys(parsed.filters).length) && Array.isArray(nodes)) {
       for (const node of nodes.slice(0, 5000)) {
         if (matches.length >= 20) break;
-        if (!node || typeof node.id !== 'string' || typeof node.name !== 'string') continue;
-        if (node.name.toLocaleLowerCase().includes(query)) matches.push({ kind: 'node', id: node.id, name: node.name.slice(0, 256) });
+        if (nodeMatches(node, parsed)) matches.push({ kind: 'node', id: node.id, name: node.name.slice(0, 256) });
       }
     }
     matches = matches.slice(0, 20);
@@ -102,11 +147,12 @@
       const button = create('button', '', item.name);
       button.type = 'button'; button.tabIndex = -1;
       button.appendChild(create('span', 'command-result-kind', item.kind === 'page' ? label('页面', 'Page') : label('节点详情', 'Node details')));
-      button.addEventListener('click', () => choose(index));
+      button.addEventListener('click', () => choose(index, generation));
       row.appendChild(button); results.appendChild(row);
     }
-    status.textContent = matches.length ? label('找到 ', 'Found ') + matches.length + label(' 项，最多显示 20 项。仅搜索已加载节点名称。', ' results; up to 20 shown. Searches loaded node names only.')
-      : label('没有匹配项。尝试页面名称或已加载节点名称。', 'No matches. Try a page name or a loaded node name.');
+    status.textContent = parsed.error || (matches.length ? label('找到 ', 'Found ') + matches.length + label(' 项，最多显示 20 项。仅搜索页面及当前已加载的前 5000 个节点名称、协议、地区和状态。', ' results; up to 20 shown. Searches pages and name, type, region, and status of the first 5000 loaded nodes only.')
+      : queryText ? label('没有匹配项。可输入关键词，或使用 type:、region:、status: 筛选。', 'No matches. Try terms or type:, region:, or status: filters.')
+        : label('输入关键词搜索页面和当前已加载节点。支持 type:、region:、status:；最多扫描 5000 个节点。', 'Search pages and currently loaded nodes. Supports type:, region:, status:; scans at most 5000 nodes.'));
     highlight();
   }
 
@@ -117,8 +163,8 @@
     mask.hidden = false;
     trigger?.setAttribute('aria-expanded', 'true');
     input.value = '';
-    input.placeholder = label('搜索页面或已加载节点名称', 'Search pages or loaded node names');
-    input.setAttribute('aria-label', label('搜索页面或节点名称', 'Search page or node names'));
+    input.placeholder = label('搜索页面或节点（空格分词；type:/region:/status:）', 'Search pages or nodes (terms; type:/region:/status:)');
+    input.setAttribute('aria-label', label('搜索页面或节点名称，可按类型、地区、状态筛选', 'Search pages or nodes; filter by type, region, or status'));
     heading.textContent = label('搜索与跳转', 'Search and navigate');
     trigger.textContent = label('搜索跳转 Ctrl+K', 'Search Ctrl+K');
     closeButton.textContent = label('关闭', 'Close');

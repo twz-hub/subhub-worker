@@ -1,0 +1,8 @@
+.panel-settings-backup { margin-block: 1rem; min-width: 0; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; }
+.panel-settings-backup label { display: grid; gap: .5rem; }
+.panel-settings-backup textarea { box-sizing: border-box; width: 100%; min-width: 0; resize: vertical; }
+.panel-settings-backup-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; }
+.panel-settings-backup-actions button { min-height: 44px; white-space: normal; }
+.panel-settings-backup pre { max-height: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.panel-settings-backup :is(button, textarea, pre):focus-visible { outline: 3px solid var(--accent, #729bff); outline-offset: 3px; }
+@media (max-width: 480px) { .panel-settings-backup { padding: .75rem; } .panel-settings-backup-actions button { flex: 1 1 100%; } }

@@ -10,6 +10,9 @@
     regions: { mount: 'panelRegionsMount', button: 'panelRegionsLoad', label: '查看地区分布', script: 'panel-regions', style: 'panel-regions' },
     weeklyReport: { mount: 'panelWeeklyReportMount', button: 'panelWeeklyReportLoad', label: '生成本地健康周报', script: 'panel-weekly-report', style: 'panel-weekly-report' },
     dataWizard: { mount: 'panelDataWizardMount', button: 'panelDataWizardLoad', label: '打开数据导入导出向导', script: 'panel-data-wizard', style: 'panel-data-wizard' },
+    healthCalendar: { mount: 'panelHealthCalendarMount', button: 'panelHealthCalendarLoad', label: '查看健康日历', script: 'panel-health-calendar', style: 'panel-health-calendar' },
+    subscriptionTraffic: { mount: 'panelSubscriptionTrafficMount', button: 'panelSubscriptionTrafficLoad', label: '查看订阅流量图表', script: 'panel-subscription-traffic', style: 'panel-subscription-traffic' },
+    settingsBackup: { mount: 'panelSettingsBackupMount', button: 'panelSettingsBackupLoad', label: '打开设置本地备份', script: 'panel-settings-backup', style: 'panel-settings-backup' },
   });
   const records = new Map();
 
