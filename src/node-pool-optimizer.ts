@@ -12,7 +12,7 @@ export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
-  candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check' }>;
+  candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
   nextCursorId: string | null;
   metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number;
     priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
@@ -94,7 +94,8 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
   }
   const candidates = heap.sort((left, right) => compare(left, right, cursor)).map(row => ({ ...row,
-    selectionReason: row.lastCheckAt === null ? 'never_checked' as const : row.pinned ? 'pinned' as const : 'oldest_check' as const }));
+    selectionReason: row.lastCheckAt === null ? 'never_checked' as const : row.pinned ? 'pinned' as const : 'oldest_check' as const,
+    cursorWrapped: cursor !== null && compareBase(row, cursor) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
   for (const row of candidates) selected[row.selectionReason]++;
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id',

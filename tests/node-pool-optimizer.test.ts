@@ -22,6 +22,7 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.equal(plan.nextCursorId, 'recent-pin');
   assert.equal(plan.cursorStatus, 'initial');
   assert.deepEqual(plan.candidates.map(node => node.selectionReason), ['never_checked', 'never_checked', 'pinned']);
+  assert.deepEqual(plan.candidates.map(node => node.cursorWrapped), [false, false, false]);
 });
 
 test('pool plan gives fixed bounded reasons without exposing candidate input fields', () => {
@@ -71,7 +72,9 @@ test('cursor continues after the selected ID, wraps deterministically and preser
   assert.equal(second.nextCursorId, 'd');
   assert.equal(second.cursorStatus, 'continued');
   assert.throws(() => planNodePoolBatch(nodes, 2, '../bad'), /节点池/);
-  assert.deepEqual(planNodePoolBatch(nodes, 2, 'd').candidates.map(node => node.id), ['z-stale', 'a']);
+  const wrapped = planNodePoolBatch(nodes, 2, 'd').candidates;
+  assert.deepEqual(wrapped.map(node => node.id), ['z-stale', 'a']);
+  assert.deepEqual(wrapped.map(node => node.cursorWrapped), [false, true]);
   assert.equal(planNodePoolBatch(nodes, 2, 'removed-node').cursorStatus, 'stale_restart');
 });
 

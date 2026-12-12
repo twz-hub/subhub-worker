@@ -13,6 +13,8 @@ Each source also reports additive `latestAttempt: { at, ageMs, outcome, errorCod
 The underlying counters are cumulative over retained DO observations, not a reconstructed rolling SLA window. Each source reports additive `observationWindowMs`, the elapsed time from a valid non-future `observedSince` to report generation; missing or future start evidence yields `null`. It describes the age of retained cumulative evidence, not a rolling measurement window, and does not affect eligibility or findings. This is an operational summary for triage, not a contractual uptime guarantee or platform availability measurement. Alerts never imply automatic remediation.
 
 Each source also reports `attemptsBelowMinimum`, the non-negative gap between its retained attempts and the policy's `minimumAttempts`. A value of zero means only that the attempt-count gate is met; it does not imply that the source is enabled, has usable timestamps, or meets the SLA. The field is diagnostic and does not change status or findings.
+
+Each source also reports `staleInMs`, the non-negative time remaining before its last successful sync crosses the configured stale threshold. It is `null` when no usable success timestamp exists and zero both at the exact boundary and after it; consumers must use the finding/status to distinguish those cases. The stale breach remains strict (`staleMs > staleAfterMs`), and this countdown does not change evaluation or scheduling.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

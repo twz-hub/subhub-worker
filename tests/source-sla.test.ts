@@ -97,3 +97,20 @@ test('source SLA reports a bounded cumulative observation age without changing e
   assert.equal(byId.get('future-window')?.observationWindowMs, null);
   assert.ok(result.sources.every(row => row.status === 'within_sla'));
 });
+
+test('source SLA reports time remaining to the stale threshold without changing findings', () => {
+  const policy = { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 1 };
+  const result = evaluateSourceSla([
+    { id: 'fresh', enabled: true, observation: success(1, 1, now - 10_000) },
+    { id: 'at-boundary', enabled: true, observation: success(1, 1, now - 60_000) },
+    { id: 'stale', enabled: true, observation: success(1, 1, now - 60_001) },
+    { id: 'no-success-time', enabled: true, observation: { attempts: 1, successes: 0 } },
+  ], policy, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('fresh')?.staleInMs, 50_000);
+  assert.equal(byId.get('at-boundary')?.staleInMs, 0);
+  assert.equal(byId.get('at-boundary')?.status, 'within_sla');
+  assert.equal(byId.get('stale')?.staleInMs, 0);
+  assert.equal(byId.get('stale')?.status, 'breached');
+  assert.equal(byId.get('no-success-time')?.staleInMs, null);
+});

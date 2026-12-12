@@ -102,8 +102,9 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
     const newest = archives.filter(item => item.targetId === target.id).reduce((current, item) =>
       !current || item.created > current.created ? item : current, null);
     const ageDays = newest ? Math.floor((nowMs - newest.created) / 86_400_000) : null;
+    const ageHours = newest ? Math.floor((nowMs - newest.created) / 3_600_000) : null;
     return { targetId: target.id, status: newest ? 'present' : 'missing', latestArchiveAt: newest?.createdAt ?? null,
-      ageDays, freshness: !newest ? 'unknown' : ageDays > ARCHIVE_FRESHNESS_WARNING_DAYS ? 'stale' : 'current' };
+      ageDays, ageHours, freshness: !newest ? 'unknown' : ageDays > ARCHIVE_FRESHNESS_WARNING_DAYS ? 'stale' : 'current' };
   });
   const domains = new Set(latestReplicas.map(item => targets.get(item.targetId).failureDomain));
   const missingDomains = policy.enabled ? Math.max(0, policy.minimumFailureDomains - domains.size) : 0;
