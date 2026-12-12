@@ -64,10 +64,24 @@ export const normalizeNode = normalize;
 
 function netOptions(q: URLSearchParams, d: Record<string, any>) {
   const network = (q.get('type') || 'tcp').toLowerCase();
-  if (!['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network)) {
-    throw new PublicError(network === 'xhttp'
-      ? '暂不支持 XHTTP 分享链接导入，请改用包含完整 xhttp-opts 的 Clash YAML 配置'
-      : '暂不支持此分享链接的传输方式，请改用包含完整连接参数的 Clash YAML 配置');
+  if (!['tcp', 'ws', 'grpc', 'h2', 'http', 'xhttp'].includes(network)) {
+    throw new PublicError('暂不支持此分享链接的传输方式，请改用包含完整连接参数的 Clash YAML 配置');
+  }
+  if (network === 'xhttp') {
+    if (d.type !== 'vless') throw new PublicError('XHTTP 分享链接当前仅支持 VLESS，请改用 Clash YAML 配置');
+    if (!d.uuid) throw new PublicError('XHTTP 分享链接缺少 UUID');
+    for (const key of ['type', 'path', 'host', 'mode', 'extra']) {
+      if (q.getAll(key).length > 1) throw new PublicError('XHTTP 分享链接包含重复参数');
+    }
+    const mode = q.get('mode') || 'auto';
+    if (!['auto', 'packet-up', 'stream-up', 'stream-one'].includes(mode)) throw new PublicError('XHTTP mode 无效');
+    let extra: unknown;
+    if (q.has('extra')) {
+      try { extra = JSON.parse(q.get('extra') || ''); } catch { throw new PublicError('XHTTP extra 必须为 JSON 对象'); }
+      if (!extra || typeof extra !== 'object' || Array.isArray(extra)) throw new PublicError('XHTTP extra 必须为 JSON 对象');
+    }
+    d['xhttp-opts'] = { path: q.get('path') || '/', mode, ...(q.get('host') ? { host: q.get('host') } : {}),
+      ...(extra ? { extra } : {}) };
   }
   d.network = network;
   if (network === 'ws') d['ws-opts'] = { path: q.get('path') || '/', ...(q.get('host') ? { headers: { Host: q.get('host') } } : {}) };
@@ -140,10 +154,14 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
     }
     if (!['vless', 'trojan', 'hysteria', 'hysteria2', 'hy2', 'tuic', 'anytls'].includes(scheme)) return null;
     const u = new URL(uri), q = u.searchParams, type = scheme === 'hy2' ? 'hysteria2' : scheme;
-    if (type === 'hysteria2' && q.has('pinSHA256')) {
-      throw new PublicError('暂不支持含 pinSHA256 的 Hysteria2 分享链接，已拒绝导入，避免丢失证书校验约束');
-    }
     const d: Record<string, any> = { type, server: u.hostname, port: Number(u.port || 443), udp: true };
+    if (type === 'hysteria2' && q.has('pinSHA256')) {
+      const pins = q.getAll('pinSHA256');
+      if (pins.length !== 1 || !/^(?:[a-f\d]{64}|(?:[a-f\d]{2}:){31}[a-f\d]{2})$/i.test(pins[0])) {
+        throw new PublicError('Hysteria2 pinSHA256 必须为单个 SHA-256 十六进制指纹');
+      }
+      d.fingerprint = pins[0].replace(/:/g, '').toLowerCase();
+    }
     const user = decode(u.username), password = decode(u.password);
     if (type === 'vless') {
       d.uuid = user;
@@ -159,6 +177,7 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       d['auth-str'] = q.get('auth') || user;
       for (const [from, to] of [['upmbps', 'up'], ['downmbps', 'down']]) if (q.get(from)) d[to] = Number(q.get(from));
     } else d.password = (password ? `${user}:${password}` : user) || q.get('auth') || '';
+    if (type === 'hysteria2' && d.fingerprint && !d.password) throw new PublicError('Hysteria2 分享链接缺少密码');
     if (type === 'trojan' || type === 'anytls') d.tls = true;
     if (q.get('type')) netOptions(q, d);
     if (q.get('sni') || q.get('peer')) d[type === 'vless' ? 'servername' : 'sni'] = q.get('sni') || q.get('peer');

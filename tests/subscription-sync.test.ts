@@ -129,12 +129,12 @@ test('an unknown line in a Base64 feed cannot silently remove a previous node', 
 
 test('unsupported XHTTP links abort source synchronization before planning removals', async t => {
   const xhttp = 'vless://11111111-1111-4111-8111-111111111111@edge.example.invalid:443?' +
-    'security=tls&type=xhttp&path=%2Frequired&mode=packet-up';
+    'security=tls&type=xhttp&path=%2Frequired&mode=unsupported-mode';
   await assertRejectedWithoutWrites(t, `${uri('a')}\n${xhttp}`);
 });
 
 test('pinned Hysteria2 links abort source synchronization without altering the previous inventory', async t => {
-  const pinned = `hy2://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=${'ab'.repeat(32)}`;
+  const pinned = 'hy2://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=invalid';
   const mixed = `${uri('a')}\n${pinned}`;
   await assertRejectedWithoutWrites(t, mixed);
   await assertRejectedWithoutWrites(t, Buffer.from(mixed).toString('base64'));

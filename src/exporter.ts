@@ -157,7 +157,20 @@ function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | '
   const hasTransport = ['vmess', 'vless', 'trojan'].includes(d.type);
   const hasTls = !['ss', 'ssr', 'socks5'].includes(d.type);
   const network = d.network || 'tcp';
-  if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network))) return false;
+  const xhttp = format === 'link' && d.type === 'vless' && network === 'xhttp';
+  if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network) && !xhttp)) return false;
+  if (d.type === 'hysteria2' && format === 'link') {
+    allowed.add('fingerprint');
+    if (d.fingerprint != null && !/^(?:[a-f\d]{64}|(?:[a-f\d]{2}:){31}[a-f\d]{2})$/i.test(d.fingerprint)) return false;
+  }
+  if (xhttp) {
+    allowed.add('xhttp-opts');
+    const options = d['xhttp-opts'];
+    if (!onlyKeys(options, ['path', 'host', 'mode', 'extra'])) return false;
+    if (options?.path != null && typeof options.path !== 'string' || options?.host != null && typeof options.host !== 'string') return false;
+    if (options?.mode != null && !['auto', 'packet-up', 'stream-up', 'stream-one'].includes(options.mode)) return false;
+    if (options?.extra != null && !record(options.extra)) return false;
+  }
   if (!hasTls && d.tls) return false;
   // These encoders cannot represent TLS for SS/SSR/SOCKS5. An explicit false
   // override is still the default; enabled TLS options must not be discarded.
@@ -312,14 +325,11 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
 
 export function toLink(d: Record<string, any>, name: string): string | null {
   if (!hasValidTlsFlags(d) || !supportedConnectionFields(d, 'link')) return null;
-  // xhttp carries mode/extra settings which the share-link encoder cannot
-  // preserve. Keep those nodes in Clash YAML instead of emitting a broken URI.
-  if (d.type === 'vless' && d.network === 'xhttp') return null;
   const host = str(d.server).includes(':') ? `[${str(d.server).replace(/^\[|\]$/g, '')}]` : d.server;
   if (!host || !d.port) return null;
   const fragment = '#' + encodeURIComponent(name), addr = `${host}:${d.port}`, q = new URLSearchParams();
   const put = (key: string, value: any) => { if (value != null && value !== '') q.set(key, String(value)); };
-  const http = d.network === 'h2' ? d['h2-opts'] : d.network === 'http' ? d['http-opts'] : null;
+  const http = d.network === 'xhttp' ? d['xhttp-opts'] : d.network === 'h2' ? d['h2-opts'] : d.network === 'http' ? d['http-opts'] : null;
   const path = http?.path, hosts = http?.host || http?.headers?.Host;
   const transportPath = d['ws-opts']?.path || d['grpc-opts']?.['grpc-service-name'] || (Array.isArray(path) ? path[0] : path) || '';
   const transportHost = d['ws-opts']?.headers?.Host || (Array.isArray(hosts) ? hosts.join(',') : hosts) || '';
@@ -363,6 +373,11 @@ export function toLink(d: Record<string, any>, name: string): string | null {
   if (d.network && d.network !== 'tcp') put('type', d.network);
   if (d.network !== 'grpc') put('path', transportPath);
   put('host', transportHost);
+  if (d.network === 'xhttp') {
+    put('mode', d['xhttp-opts']?.mode || 'auto');
+    if (d['xhttp-opts']?.extra != null) put('extra', JSON.stringify(d['xhttp-opts'].extra));
+  }
+  if (d.type === 'hysteria2') put('pinSHA256', d.fingerprint);
   put('serviceName', d['grpc-opts']?.['grpc-service-name']);
   let auth = '';
   if (d.type === 'vless') {

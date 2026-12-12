@@ -60,7 +60,7 @@ test('package preview reports format-specific losses for the same enabled invent
   const db = new MemoryD1();
   db.addNode('ech-anytls', { type: 'anytls', server: 'anytls.example.test', port: 443, password: 'synthetic-password',
     sni: 'tls.example.test', 'ech-opts': { enable: true, config: 'c3ludGhldGljLWVjaC1jb25maWc=' } });
-  db.addNode('xhttp-vless', { type: 'vless', server: 'vless.example.test', port: 443, uuid: 'synthetic-uuid', network: 'xhttp' });
+  db.addNode('xhttp-vless', { type: 'vless', server: 'vless.example.test', port: 443, uuid: 'synthetic-uuid', network: 'httpupgrade' });
   db.addNode('disabled-anytls', { type: 'anytls', server: 'disabled.example.test', port: 443, password: 'synthetic-password' }, { disabled: 1 });
   const ctx = { env: { DB: db } as unknown as Env, url: new URL('http://local/api/preview'),
     request: new Request('http://local/api/preview'), data: {} } as Context;
@@ -89,7 +89,7 @@ test('client previews match downloaded groups and share one cached inventory sna
       cipher: 'aes-128-gcm', password: 'synthetic-password' }, patch);
   }
   db.addNode('unsupported', { type: 'vless', server: 'unsupported.example.invalid', port: 443,
-    uuid: '11111111-1111-4111-8111-111111111111', network: 'xhttp' }, { node_group: 'Clash only' });
+    uuid: '11111111-1111-4111-8111-111111111111', network: 'httpupgrade' }, { node_group: 'Clash only' });
   db.addSubscription('source-a', 'Provider A', ['hong-kong-a', 'hong-kong-b', 'unsupported']);
   const cache = new ApplicationCache();
   let previewLoads = 0;
