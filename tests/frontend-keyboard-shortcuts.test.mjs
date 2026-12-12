@@ -222,8 +222,14 @@ test('typing, composition, modifiers, modals and other pages suppress shortcuts'
 
 test('help traps focus, closes with Escape and avoids restoring another account focus', () => {
   const view = fixture();
+  const trigger = view.parent.children[0], dialog = view.mask.children[0];
+  assert.equal(trigger.attributes['aria-haspopup'], 'dialog');
+  assert.equal(trigger.attributes['aria-controls'], dialog.id);
+  assert.equal(trigger.attributes['aria-keyshortcuts'], '?');
+  assert.equal(trigger.attributes['aria-expanded'], 'false');
   assert.equal(view.api.isOpen(), false);
   view.search.focus(); view.key('?'); assert.equal(view.mask.hidden, false);
+  assert.equal(trigger.attributes['aria-expanded'], 'true');
   assert.equal(view.api.isOpen(), true);
   const close = view.document.activeElement;
   assert.equal(view.key('Tab').prevented, true); assert.equal(view.document.activeElement, close);

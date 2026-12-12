@@ -243,12 +243,12 @@
     trigger = document.createElement('button');
     trigger.type = 'button'; trigger.className = 'btn btn-ghost btn-sm';
     trigger.textContent = '快捷键 ?'; trigger.setAttribute('aria-haspopup', 'dialog');
-    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', 'keyboardHelpDialog'); trigger.setAttribute('aria-keyshortcuts', '?');
     trigger.addEventListener('click', open);
     parent.appendChild(trigger);
     mask = document.createElement('div'); mask.hidden = true; mask.className = 'keyboard-help-mask';
     const dialog = document.createElement('section'); dialog.className = 'keyboard-help';
-    dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'keyboardHelpTitle');
+    dialog.id = 'keyboardHelpDialog'; dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'keyboardHelpTitle');
     const title = document.createElement('h2'); title.id = 'keyboardHelpTitle'; title.textContent = '键盘快捷键';
     const body = document.createElement('p'); helpBody = body; renderPreferences();
     actionStatus = document.createElement('p'); actionStatus.className = 'keyboard-action-status';

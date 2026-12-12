@@ -55,6 +55,10 @@ test('UTF-8 size accounting matches browser encoding for ASCII, Unicode, emoji a
 
 test('json format is explicit anonymous metadata and quota is opt-in', () => {
   const view = fixture();
+  const checkbox = view.root.children[0].children[2].children[1].children[0];
+  const privacy = view.root.children[0].children[6];
+  assert.equal(checkbox.attributes['aria-describedby'], privacy.id);
+  assert.match(privacy.textContent, /无法撤回|cannot be revoked/);
   const data = view.api.aggregate([{ node_count: 2, traffic: { total: 100, upload: 4, download: 5 } }]);
   const hidden = JSON.parse(view.api.serialize(data, 'json', false));
   assert.equal(hidden.quotaIncluded, false);

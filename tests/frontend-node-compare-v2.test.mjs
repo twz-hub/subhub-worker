@@ -151,6 +151,19 @@ test('difference-only view explains when there are no differing metrics', () => 
   assert.ok(message);
 });
 
+test('difference-only view keeps metrics that are unknown for every compared node', () => {
+  const view = fixture();
+  const first = { id: 'unknown-a', name: 'Unknown A', status: 'unknown', history: [] };
+  const second = { id: 'unknown-b', name: 'Unknown B', status: 'unknown', history: [] };
+  const parent = view.document.createElement('div');
+  view.api.render(parent, [first, second], { onlyChanges: true });
+  const table = descendants(parent).find(node => node.tagName === 'table');
+  assert.match(table.textContent, /质量评分/);
+  assert.match(table.textContent, /历史成功率/);
+  assert.match(table.textContent, /TCP 延迟/);
+  assert.equal(descendants(parent).some(node => node.attributes.role === 'status' && /指标相同/.test(node.textContent)), false);
+});
+
 test('clear retains controls and later update re-enables the mounted trigger after auth returns', () => {
   const view = fixture();
   const nodes = view.nodes;

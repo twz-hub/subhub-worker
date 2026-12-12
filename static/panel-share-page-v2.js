@@ -89,6 +89,8 @@
     output.setAttribute('aria-label', text('匿名快照导出预览', 'Anonymous snapshot export preview'));
     previewInfo = create('p', undefined, 'panel-share-v2-preview-info');
     const privacy = create('p', text('隐私边界：始终移除来源名称、地址和凭证；来源节点数量仍可能透露库存规模。导出的文件或剪贴板内容无法撤回，也不会自动过期。', 'Privacy boundary: source names, addresses and credentials are always removed; source node counts can still reveal inventory size. Exported files and clipboard contents cannot be revoked and do not expire automatically.'), 'panel-share-v2-privacy');
+    privacy.id = 'panelShareV2Privacy';
+    checkbox.setAttribute('aria-describedby', privacy.id);
     const reviewLabel = create('label', undefined, 'panel-share-v2-review');
     const reviewed = create('input'); reviewed.type = 'checkbox'; reviewed.disabled = true;
     reviewLabel.append(reviewed, create('span', text('我已检查当前预览，确认可以分享。', 'I reviewed the current preview and confirm it is safe to share.')));

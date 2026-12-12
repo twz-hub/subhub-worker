@@ -171,7 +171,7 @@
     const body = create('tbody'); const onlyChanges = options.onlyChanges === true;
     for (const [key, label] of metricRows()) {
       const raw = values.map(item => item[key]);
-      if (onlyChanges && raw.every(value => value === raw[0])) continue;
+      if (onlyChanges && raw.every(value => value !== null && value === raw[0])) continue;
       const row = create('tr'); const rowHeader = create('th', '', label); rowHeader.scope = 'row'; row.appendChild(rowHeader);
       const best = bestIndices(values, key);
       raw.forEach((value, index) => {
