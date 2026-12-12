@@ -13,6 +13,7 @@ test('health report retains evidence scope and never claims healthy for missing 
   assert.equal(report.statistics.successRatePercent, null);
   assert.equal(report.coverage.skippedSamples, 1);
   assert.equal(report.coverage.completeInventory, false);
+  assert.deepEqual(report.coverage.measurementAgeHours, { newest: null, oldest: null });
   assert.equal(report.forecast.projectedNodes, 0);
   assert.equal(report.forecast.states.unknown, 1);
   assert.deepEqual(report.forecast.confidence, { none: 1, low: 0, medium: 0, high: 0 });
@@ -26,6 +27,7 @@ test('health report summarizes retained failures, trends and daily observations 
   const report = buildHealthReport(trends);
   assert.equal(report.status, 'degraded');
   assert.equal(report.coverage.measuredNodes, 1);
+  assert.deepEqual(report.coverage.measurementAgeHours, { newest: 0, oldest: 0 });
   assert.equal(report.statistics.samples, 7);
   assert.equal(report.statistics.decliningNodes, 1);
   assert.equal(report.forecast.projectedNodes, 1);
@@ -103,6 +105,19 @@ test('daily coverage identifies complete sampled windows without exposing node i
   assert.deepEqual(report.dailyCoverage, { windowDays: 1, sampledDays: 1, emptyDays: 0, complete: true });
   assert.match(healthReportText(report), /Daily coverage: 1\/1 UTC days sampled; 0 empty; complete=true/);
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-coverage-node/);
+});
+
+test('health report summarizes newest and oldest valid TCP measurement ages for the selected page', () => {
+  const history = (ageHours: number) => Array.from({ length: 3 }, (_, index) => ({
+    t: new Date(now - ageHours * 3_600_000 - (2 - index) * 60_000).toISOString(), ok: 1, ms: 42,
+  }));
+  const report = buildHealthReport(buildHealthTrends([
+    { id: 'private-fresh', history: history(1) },
+    { id: 'private-old', history: history(5) },
+  ], 7, now));
+  assert.deepEqual(report.coverage.measurementAgeHours, { newest: 1, oldest: 5 });
+  assert.match(healthReportText(report), /Latest TCP evidence age: newest=1h; oldest=5h/);
+  assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(fresh|old)/);
 });
 
 test('coverage reports invalid sample share separately from skipped and oversized evidence', () => {

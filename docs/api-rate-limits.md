@@ -100,3 +100,10 @@ free entries in the bounded active-owner registry (`maxOwners - activeOwners`).
 This helps diagnose when normal requests from new accounts may be held at the
 registry cap; it reveals no owner identity and changes neither admission nor
 eviction behavior.
+
+## Phase 8 utilization summary
+
+Each class now reports `utilizationPercent`, the rounded-to-one-decimal percentage
+of its coordinator-wide fixed-window limit consumed (`count / limit * 100`).
+It summarizes global traffic only; account windows remain private, and the
+field does not alter admission, fairness, or retry decisions.

@@ -18,7 +18,9 @@ export interface SourceQualityPrediction {
   failureRate: number | null;
   hashHitRate: number | null;
   lastAttemptAt: number | null;
+  attemptAgeMs: number | null;
   lastSuccessAt: number | null;
+  successAgeMs: number | null;
   freshness: 'fresh' | 'stale' | 'unknown';
   assessment: {
     method: 'wilson_95_lower_bound_with_recency';
@@ -97,15 +99,17 @@ export function predictSourceQuality(sourceId: string, input: unknown, nowMs = D
   const failureRate = attempts ? failures / attempts : null;
   const hashHitRate = successes ? value.lastHashHit / successes : null;
   const lastSuccessAt = value.lastSyncAt;
+  const attemptAgeMs = value.lastAttemptAt === null ? null : nowMs - value.lastAttemptAt;
+  const successAgeMs = lastSuccessAt === null ? null : nowMs - lastSuccessAt;
   const freshness = lastSuccessAt === null ? 'unknown' : nowMs - lastSuccessAt <= SOURCE_QUALITY_LIMITS.staleAfterMs ? 'fresh' : 'stale';
   const evidence = assessment(value, freshness, normalized.dataQuality);
   if (!attempts) return { sourceId, status: 'unknown', score: null, confidence: 'none', attempts, successes,
-    failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, lastSuccessAt, freshness, assessment: evidence };
+    failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, attemptAgeMs, lastSuccessAt, successAgeMs, freshness, assessment: evidence };
   const recency = freshness === 'fresh' ? 1 : freshness === 'stale' ? 0.35 : 0.5;
   const score = Math.max(0, Math.min(100, Math.round((1 - (failureRate || 0)) * 100 * recency)));
   const confidence = attempts >= 10 ? 'high' : attempts >= 3 ? 'medium' : 'low';
   return { sourceId, status: score >= 80 ? 'healthy' : 'degraded', score, confidence, attempts, successes,
-    failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, lastSuccessAt, freshness, assessment: evidence };
+    failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, attemptAgeMs, lastSuccessAt, successAgeMs, freshness, assessment: evidence };
 }
 
 export function sourceQualityReport(input: SyncObservationsState | unknown, nowMs = Date.now()) {

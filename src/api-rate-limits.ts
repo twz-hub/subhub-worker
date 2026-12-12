@@ -115,7 +115,8 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
       const count = window?.count || 0;
       const reserved = fairnessReserve(category);
       return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
-        remaining: Math.max(0, limits.global - count), resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
+        remaining: Math.max(0, limits.global - count), utilizationPercent: Math.round(count * 1000 / limits.global) / 10,
+        resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
         windowStartedAt: window?.at ?? null,
         fairnessReserved: reserved,
         fairnessStartsAtGlobalCount: reserved ? limits.global - reserved : null,

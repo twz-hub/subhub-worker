@@ -6,6 +6,10 @@ type Trends = ReturnType<typeof buildHealthTrends>;
 
 export function buildHealthReport(trends: Trends) {
   const measuredNodes = trends.nodes.filter(node => node.coverage.state === 'measured').length;
+  const measurementAges = trends.nodes.filter(node => node.coverage.state === 'measured')
+    .map(node => typeof node.coverage.lastMeasuredAt === 'string' ? Date.parse(node.coverage.lastMeasuredAt) : NaN)
+    .filter(at => Number.isFinite(at) && at <= Date.parse(trends.generatedAt))
+    .map(at => Math.max(0, Date.parse(trends.generatedAt) - at) / 3_600_000);
   const decliningNodes = trends.nodes.filter(node => node.trend.direction === 'declining').length;
   const improvingNodes = trends.nodes.filter(node => node.trend.direction === 'improving').length;
   const predictions = trends.nodes.map(node => node.prediction);
@@ -37,6 +41,10 @@ export function buildHealthReport(trends: Trends) {
       successRateDeltaPercentagePoints: Math.round((latestDay.successRatePercent - previousDay.successRatePercent) * 10) / 10,
       sampleDelta: latestDay.samples - previousDay.samples, reportOnly: true }
     : null;
+  const measurementAgeHours = measurementAges.length ? {
+    newest: Math.round(Math.min(...measurementAges) * 10) / 10,
+    oldest: Math.round(Math.max(...measurementAges) * 10) / 10,
+  } : { newest: null, oldest: null };
   const recommendations: string[] = [];
   const sufficient = measuredNodes > 0;
   const degraded = sufficient && trends.summary.successRatePercent !== null && trends.summary.successRatePercent < 50;
@@ -53,6 +61,7 @@ export function buildHealthReport(trends: Trends) {
     status: !sufficient ? 'unknown' : degraded ? 'degraded' : decliningNodes ? 'notice' : 'healthy',
     coverage: { selectedNodes: trends.summary.nodeCount, measuredNodes,
       insufficientNodes: trends.summary.nodeCount - measuredNodes, maxRetainedSamplesPerNode: 40,
+      measurementAgeHours,
       skippedSamples: trends.summary.skippedSamples, invalidSamples: trends.summary.invalidSamples,
       invalidSamplePercent,
       oversizedHistories: trends.summary.oversizedHistories, completeInventory: false,
@@ -89,6 +98,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Status: ${report.status}`,
     `Window UTC: ${report.window.from} through ${report.window.through}`,
     `Coverage: ${report.coverage.selectedNodes} selected nodes; ${report.coverage.measuredNodes} measured; ${report.coverage.insufficientNodes} insufficient`,
+    `Latest TCP evidence age: newest=${report.coverage.measurementAgeHours.newest === null ? 'unknown' : report.coverage.measurementAgeHours.newest + 'h'}; oldest=${report.coverage.measurementAgeHours.oldest === null ? 'unknown' : report.coverage.measurementAgeHours.oldest + 'h'}`,
     `Retained TCP only: at most ${report.coverage.maxRetainedSamplesPerNode} samples per node; this is a selected page, not complete inventory coverage`,
     `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
     `Success rate: ${report.statistics.successRatePercent === null ? 'unknown' : report.statistics.successRatePercent + '%'}`,

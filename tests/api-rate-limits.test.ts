@@ -103,6 +103,16 @@ test('rate limit view summarizes remaining bounded owner-registry slots without 
   assert.doesNotMatch(JSON.stringify(full), /[a-f0-9]{64}/);
 });
 
+test('rate limit view reports rounded global-window utilization without owner activity', () => {
+  const state = { version: 1, global: { heavy: { at: current, count: 1 } },
+    owners: [{ key: owner, windows: { heavy: { at: current, count: 19 } } }] };
+  const view = apiRateLimitView(state, current);
+  const heavy = view.classes.find(entry => entry.category === 'heavy');
+  assert.equal(heavy?.utilizationPercent, 1);
+  assert.equal(apiRateLimitView(undefined, current).classes.find(entry => entry.category === 'heavy')?.utilizationPercent, 0);
+  assert.doesNotMatch(JSON.stringify(view), new RegExp(owner));
+});
+
 function fixture(denied = false) {
   let admissions = 0, identityReads = 0;
   const secret = 'synthetic-api-rate-secret-at-least-32-characters';

@@ -123,3 +123,17 @@ test('phase eight flags hash-hit timestamps newer than all recorded attempts wit
   assert.equal(result.score, 80);
   assert.doesNotMatch(JSON.stringify(result), /password|token|url|PRIVATE/i);
 });
+
+test('phase nine exposes bounded attempt and success ages while preserving unknown timestamps', () => {
+  const now = 1_800_000_000_000;
+  const result = predictSourceQuality('source', { attempts: 4, successes: 3,
+    lastAttemptAt: now - 250, lastSyncAt: now - 1000 }, now);
+  assert.equal(result.attemptAgeMs, 250);
+  assert.equal(result.successAgeMs, 1000);
+  const missing = predictSourceQuality('unknown', { attempts: 1, successes: 0,
+    lastAttemptAt: now + 1, lastSyncAt: now + 1 }, now);
+  assert.equal(missing.attemptAgeMs, null);
+  assert.equal(missing.successAgeMs, null);
+  assert.equal(missing.lastAttemptAt, null);
+  assert.equal(missing.lastSuccessAt, null);
+});

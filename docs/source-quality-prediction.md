@@ -14,6 +14,12 @@ The score is a planning signal only: healthy is at least 80, degraded is below
 Source identifiers are the only source identity exposed; URLs, names, hashes,
 traffic headers and error text are excluded. Persistence, API routing and any
 alert threshold remain owned by the coordinator/application layer.
+
+Phase 9 adds `attemptAgeMs` and `successAgeMs` alongside their existing
+timestamps. They are elapsed milliseconds relative to `generatedAt` and are
+null when the corresponding timestamp is absent, invalid, or in the future.
+These convenience diagnostics do not change freshness classification,
+confidence, scores, or synchronization behavior.
 # API 接入
 
 `GET /api/subs/quality` 为管理员只读接口，最多读取 100 个现存来源 ID；响应 `{ok:true,version:1,generatedAt,scope,sources}`，每来源字段遵循 `SourceQualityPrediction`，不含地址、名称或凭据。依据 DO 当前观测作确定性启发式评分，无训练模型；少量或缺失观测必须结合 confidence 判断。不发出探测，也不自动停用来源。

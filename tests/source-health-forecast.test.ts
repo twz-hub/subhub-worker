@@ -10,11 +10,24 @@ test('forecast remains unknown below minimum evidence and derives conservative r
   assert.equal(low.trend, 'stable');
   const moderate = forecastSourceHealth('aging', { attempts: 4, successes: 4, lastSyncAt: now - 8 * 86_400_000 }, now);
   assert.equal(moderate.risk, 'moderate');
+  assert.equal(moderate.staleInMs, 0);
   const failed = forecastSourceHealth('recent-fail', { attempts: 8, successes: 6, lastSyncAt: now - 100_000,
     lastAttemptAt: now - 50_000, lastError: { code: 'fetch_failed', at: now - 50_000 } }, now);
   assert.equal(failed.risk, 'high');
   assert.equal(failed.trend, 'deteriorating');
   assert.deepEqual(failed.findings, ['SYNC_FAILURE_RATE_ELEVATED', 'SYNC_FAILURE_AFTER_LAST_SUCCESS']);
+});
+
+test('forecast reports time remaining until stale evidence without changing risk thresholds', () => {
+  const now = 1_800_000_000_000;
+  const fresh = forecastSourceHealth('fresh', { attempts: 3, successes: 3, lastSyncAt: now - 6 * 86_400_000 }, now);
+  const boundary = forecastSourceHealth('boundary', { attempts: 3, successes: 3,
+    lastSyncAt: now - SOURCE_HEALTH_FORECAST_LIMITS.staleAfterMs }, now);
+  const missing = forecastSourceHealth('missing', { attempts: 3, successes: 0 }, now);
+  assert.equal(fresh.staleInMs, 86_400_000);
+  assert.equal(boundary.staleInMs, 0);
+  assert.equal(boundary.risk, 'low');
+  assert.equal(missing.staleInMs, null);
 });
 
 test('forecast bounds sources, contains hostile observation shapes and reveals no provider details', () => {
