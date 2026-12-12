@@ -28,6 +28,7 @@ test('phase three assessment distinguishes sparse perfection from sustained evid
   assert.equal(sustained.score, 100);
   assert.equal(sparse.assessment.conservativeScore, 20);
   assert.equal(sustained.assessment.conservativeScore, 96);
+  assert.ok(sparse.assessment.sampleUncertaintyPoints! > sustained.assessment.sampleUncertaintyPoints!);
   assert.deepEqual(sparse.assessment.reasons, ['limited_observations']);
   assert.deepEqual(sustained.assessment.reasons, []);
   const stale = predictSourceQuality('stale', { attempts: 100, successes: 100, lastSyncAt: now - 8 * 86_400_000 }, now);
@@ -40,6 +41,7 @@ test('phase three evidence normalizes malformed counters and never exposes raw e
   const unknown = predictSourceQuality('empty', null, now);
   assert.equal(unknown.assessment.conservativeScore, null);
   assert.equal(unknown.assessment.reliabilityLowerBoundPercent, null);
+  assert.equal(unknown.assessment.sampleUncertaintyPoints, null);
   assert.deepEqual(unknown.assessment.reasons, ['no_observations']);
   const failed = predictSourceQuality('failed', { attempts: 20, successes: 10, lastSyncAt: now - 1000,
     lastAttemptAt: now, lastError: 'PRIVATE_PASSWORD' }, now);

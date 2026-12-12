@@ -8,6 +8,7 @@ export type HealthPrediction = {
   state: 'unknown' | 'stable' | 'improving' | 'declining';
   confidence: 'none' | 'low' | 'medium' | 'high';
   horizonHours: 24;
+  evidenceSpanHours: number | null;
   projectedSuccessRatePercent: number | null;
   basis: 'insufficient_samples' | 'insufficient_time_span' | 'stale_evidence' | 'damped_recent_trend';
 };
@@ -76,26 +77,29 @@ function stats(samples: Sample[]) {
 }
 
 export function predictNodeHealth(samples: Sample[], trendDelta: number | null, nowMs = Date.now()): HealthPrediction {
-  const latestAt = samples.length ? Math.max(...samples.map(sample => sample.at)) : null;
+  const timestamps = samples.map(sample => sample.at).filter(Number.isFinite);
+  const latestAt = timestamps.length ? Math.max(...timestamps) : null;
+  const earliestAt = timestamps.length ? Math.min(...timestamps) : null;
+  const evidenceSpanHours = earliestAt !== null && latestAt !== null
+    ? Math.round((latestAt - earliestAt) / 3_600_000 * 10) / 10 : null;
   if (latestAt !== null && nowMs - latestAt > PREDICTION_MAX_AGE_MS) {
     return { state: 'unknown', confidence: 'none', horizonHours: 24,
-      projectedSuccessRatePercent: null, basis: 'stale_evidence' };
+      evidenceSpanHours, projectedSuccessRatePercent: null, basis: 'stale_evidence' };
   }
-  const earliestAt = samples.length ? Math.min(...samples.map(sample => sample.at)) : null;
   if (samples.length >= MIN_SAMPLES * 2 && earliestAt !== null && latestAt !== null && latestAt - earliestAt < PREDICTION_MIN_SPAN_MS) {
     return { state: 'unknown', confidence: 'none', horizonHours: 24,
-      projectedSuccessRatePercent: null, basis: 'insufficient_time_span' };
+      evidenceSpanHours, projectedSuccessRatePercent: null, basis: 'insufficient_time_span' };
   }
   if (samples.length < MIN_SAMPLES * 2 || trendDelta === null) {
     return { state: 'unknown', confidence: 'none', horizonHours: 24,
-      projectedSuccessRatePercent: null, basis: 'insufficient_samples' };
+      evidenceSpanHours, projectedSuccessRatePercent: null, basis: 'insufficient_samples' };
   }
   const recent = rate(samples.slice(Math.floor(samples.length / 2)))!;
   const dampedDelta = Math.max(-15, Math.min(15, trendDelta * 0.25));
   const projectedSuccessRatePercent = Math.max(0, Math.min(100, Math.round(recent + dampedDelta)));
   const state = trendDelta >= 10 ? 'improving' : trendDelta <= -10 ? 'declining' : 'stable';
   const confidence = samples.length >= 20 ? 'high' : samples.length >= 10 ? 'medium' : 'low';
-  return { state, confidence, horizonHours: 24, projectedSuccessRatePercent, basis: 'damped_recent_trend' };
+  return { state, confidence, horizonHours: 24, evidenceSpanHours, projectedSuccessRatePercent, basis: 'damped_recent_trend' };
 }
 
 export function buildHealthTrends(rows: TrendRow[], days = 7, nowMs = Date.now()) {

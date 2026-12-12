@@ -15,6 +15,7 @@ test('health report retains evidence scope and never claims healthy for missing 
   assert.equal(report.coverage.completeInventory, false);
   assert.equal(report.forecast.projectedNodes, 0);
   assert.equal(report.forecast.states.unknown, 1);
+  assert.deepEqual(report.forecast.confidence, { none: 1, low: 0, medium: 0, high: 0 });
   assert.deepEqual(report.recommendations, ['COLLECT_MORE_OBSERVATIONS', 'REVIEW_UNSUPPORTED_PROBES']);
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /SECRET_ID|password|server/);
   assert.match(healthReportText(report), /Success rate: unknown/);
@@ -43,7 +44,8 @@ test('health report forecast aggregates only usable per-node projections and sta
   const report = buildHealthReport(trends);
   assert.deepEqual(report.forecast, { scope: 'measured_nodes_in_selected_page', horizonHours: 24,
     method: 'damped_recent_trend', confidenceBasis: 'per_node_sample_count', projectedNodes: 1,
-    staleEvidenceNodes: 0, states: { unknown: 1, stable: 0, improving: 0, declining: 1 }, meanProjectedSuccessRatePercent: 0, reportOnly: true });
+    staleEvidenceNodes: 0, states: { unknown: 1, stable: 0, improving: 0, declining: 1 },
+    confidence: { none: 1, low: 1, medium: 0, high: 0 }, meanProjectedSuccessRatePercent: 0, reportOnly: true });
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-[ab]/);
 });
 
@@ -55,6 +57,21 @@ test('health report identifies stale prediction evidence separately from insuffi
   assert.equal(report.forecast.states.unknown, 1);
   assert.equal(report.forecast.staleEvidenceNodes, 1);
   assert.equal(report.forecast.projectedNodes, 0);
+  assert.deepEqual(report.forecast.confidence, { none: 1, low: 0, medium: 0, high: 0 });
+});
+
+test('health report aggregates confidence tiers without implying calibrated probability', () => {
+  const spacedHistory = (count: number, value: (index: number) => number) => Array.from({ length: count }, (_, index) => ({
+    t: new Date(now - 62 * 60_000 + index * 60 * 60_000 / (count - 1)).toISOString(), ok: value(index), ms: 42,
+  }));
+  const trends = buildHealthTrends([
+    { id: 'low-confidence', history: [1, 1, 1, 0, 0, 0].map(sample) },
+    { id: 'medium-confidence', history: spacedHistory(10, index => index < 5 ? 1 : 0) },
+    { id: 'high-confidence', history: spacedHistory(20, index => index % 2) },
+  ], 1, now);
+  const report = buildHealthReport(trends);
+  assert.deepEqual(report.forecast.confidence, { none: 0, low: 1, medium: 1, high: 1 });
+  assert.match(healthReportText(report), /Forecast confidence: none=0; low=1; medium=1; high=1/);
 });
 
 test('health report compares adjacent sampled UTC days without inventing missing-day changes', () => {

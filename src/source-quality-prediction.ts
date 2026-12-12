@@ -23,6 +23,7 @@ export interface SourceQualityPrediction {
     method: 'wilson_95_lower_bound_with_recency';
     conservativeScore: number | null;
     reliabilityLowerBoundPercent: number | null;
+    sampleUncertaintyPoints: number | null;
     recencyMultiplier: number;
     activeSyncError: SourceSyncErrorCode | null;
     unresolvedFailureMultiplier: number;
@@ -79,6 +80,7 @@ function assessment(value: SourceSyncObservation, freshness: SourceQualityPredic
   return { method: 'wilson_95_lower_bound_with_recency' as const,
     conservativeScore: lower === null ? null : Math.floor(lower * 100 * recencyMultiplier * unresolvedFailureMultiplier),
     reliabilityLowerBoundPercent: lower === null ? null : Math.floor(lower * 1000) / 10,
+    sampleUncertaintyPoints: lower === null ? null : Math.round((proportion * 100 - lower * 100) * 10) / 10,
     recencyMultiplier, activeSyncError, unresolvedFailureMultiplier, dataQuality, reasons };
 }
 

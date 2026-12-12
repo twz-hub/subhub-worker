@@ -32,6 +32,13 @@ has legacy score 100 but conservative score 20; 100 successful attempts yield
 96. Unchanged successful bodies count as successes, without awarding extra
 quality for a high hash hit rate.
 
+Phase 6 adds `sampleUncertaintyPoints`, the observed cumulative success
+percentage minus the unadjusted Wilson lower bound, rounded to one decimal
+place. It estimates how much the finite sample widens the conservative
+evidence gap; it is null without attempts. It is not a calibrated confidence
+interval, does not include recency/error multipliers, and does not change any
+score or status.
+
 `reasons` contains only fixed codes: `no_observations`, `limited_observations`
 (1–9 attempts), `stale_success`, `missing_success_time`, `observed_failures`,
 and `attempt_after_last_success`. The last code means a newer attempt exists;

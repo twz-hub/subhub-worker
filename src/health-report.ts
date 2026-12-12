@@ -11,8 +11,12 @@ export function buildHealthReport(trends: Trends) {
   const predictions = trends.nodes.map(node => node.prediction);
   const usablePredictions = predictions.filter(prediction => prediction.projectedSuccessRatePercent !== null);
   const forecastStates = { unknown: 0, stable: 0, improving: 0, declining: 0 };
+  const forecastConfidence = { none: 0, low: 0, medium: 0, high: 0 };
   const staleEvidenceNodes = predictions.filter(prediction => prediction.basis === 'stale_evidence').length;
-  for (const prediction of predictions) forecastStates[prediction.state]++;
+  for (const prediction of predictions) {
+    forecastStates[prediction.state]++;
+    forecastConfidence[prediction.confidence]++;
+  }
   const projectedSuccessRatePercent = usablePredictions.length
     ? Math.round(usablePredictions.reduce((sum, prediction) => sum + prediction.projectedSuccessRatePercent!, 0) /
       usablePredictions.length * 10) / 10 : null;
@@ -51,7 +55,8 @@ export function buildHealthReport(trends: Trends) {
       successRatePercent: trends.summary.successRatePercent, medianLatencyMs: trends.summary.medianLatencyMs,
       decliningNodes, improvingNodes },
     forecast: { scope: 'measured_nodes_in_selected_page', horizonHours: 24, method: 'damped_recent_trend',
-      confidenceBasis: 'per_node_sample_count', projectedNodes: usablePredictions.length, staleEvidenceNodes, states: forecastStates,
+      confidenceBasis: 'per_node_sample_count', projectedNodes: usablePredictions.length, staleEvidenceNodes,
+      states: forecastStates, confidence: forecastConfidence,
       meanProjectedSuccessRatePercent: projectedSuccessRatePercent, reportOnly: true },
     dailyChange,
     buckets: dailyBuckets.map(bucket => ({ day: bucket.day, samples: bucket.samples,
@@ -84,6 +89,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `24-hour forecast: ${report.forecast.projectedNodes} projected nodes; mean success rate=${report.forecast.meanProjectedSuccessRatePercent === null ? 'unknown' : report.forecast.meanProjectedSuccessRatePercent + '%'}`,
     `Forecast stale evidence: ${report.forecast.staleEvidenceNodes}`,
     `Forecast states: unknown=${report.forecast.states.unknown}; stable=${report.forecast.states.stable}; improving=${report.forecast.states.improving}; declining=${report.forecast.states.declining}`,
+    `Forecast confidence: none=${report.forecast.confidence.none}; low=${report.forecast.confidence.low}; medium=${report.forecast.confidence.medium}; high=${report.forecast.confidence.high}`,
     `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Recommendations: ${report.recommendations.join(', ') || 'none'}`,
