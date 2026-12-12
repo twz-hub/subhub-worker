@@ -18,7 +18,7 @@ const current = 1_800_000_000_000;
 const owner = 'a'.repeat(64);
 
 test('matrix classifies every composed route with a bounded default for future routes', () => {
-  for (const module of ['api', 'auth', 'account-security', 'subscription-access', 'subscription-tools', 'health-analytics']) {
+  for (const module of ['api', 'auth', 'account-security', 'subscription-access', 'subscription-tools', 'health-analytics', 'user-portal']) {
     const source = readFileSync(new URL('../src/' + module + '.ts', import.meta.url), 'utf8');
     for (const match of source.matchAll(/^  '(GET|POST) (\/api\/[^']+)':/gm)) {
       const category = apiRateLimitClass(match[1], match[2]);
@@ -31,6 +31,8 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('GET', '/api/subs/sync/staged'), 'read');
   assert.equal(apiRateLimitClass('POST', '/api/subs/sync/staged'), 'heavy');
   assert.equal(apiRateLimitClass('POST', '/api/subs/sync/staged/cancel'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/my/subscription/check'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/v1/my/subscription/check'), 'heavy');
   assert.equal(apiRateLimitClass('POST', '/api/future'), 'write');
 });
 

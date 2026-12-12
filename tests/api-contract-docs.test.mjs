@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const read = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8');
-const modules = ['api', 'auth', 'subscription-access', 'account-security', 'health-analytics', 'subscription-tools'];
+const modules = ['api', 'auth', 'subscription-access', 'account-security', 'health-analytics', 'subscription-tools', 'user-portal'];
 
 test('API documentation inventories every composed route exactly once with its access class', () => {
   const routes = modules.flatMap(name => [...read('src/' + name + '.ts').matchAll(/^  '(GET|POST) (\/api\/[^']+)':/gm)]
@@ -15,13 +15,14 @@ test('API documentation inventories every composed route exactly once with its a
   assert.deepEqual(keys.sort(), routes.sort());
   const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
   const sessionPaths = new Set(['/api/logout', '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions', '/api/me/sessions/revoke']);
-  const userPaths = new Set(['/api/my/subscription', '/api/my/subscription/request']);
+  const userPaths = new Set(['/api/my/subscription', '/api/my/subscription/request', '/api/my/overview', '/api/my/nodes',
+    '/api/my/subscription/check', '/api/my/subscription/rotate']);
   for (const match of documented) {
     const access = publicPaths.has(match[2]) ? 'public' : sessionPaths.has(match[2]) ? 'session' : userPaths.has(match[2]) ? 'user' : 'admin';
     assert.equal(match[3], access, match[2]);
   }
   const application = read('src/application.ts');
-  for (const source of ['apiRoutes', 'authRoutes', 'subscriptionAccessRoutes', 'accountSecurityRoutes', 'healthAnalyticsRoutes', 'subscriptionToolRoutes']) {
+  for (const source of ['apiRoutes', 'authRoutes', 'subscriptionAccessRoutes', 'accountSecurityRoutes', 'healthAnalyticsRoutes', 'subscriptionToolRoutes', 'userPortalRoutes']) {
     assert.ok(application.includes('...' + source));
   }
 });

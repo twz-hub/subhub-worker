@@ -1,6 +1,6 @@
 # API 路由与权限清单
 
-此表对应 `application.ts` 实际合并的六个路由表，不是未来计划。`tests/api-contract-docs.test.mjs` 对完整方法/路径集合及权限分类做静态回归；功能语义、权限与脱敏仍由各模块的运行时测试保障。
+此表对应 `application.ts` 实际合并的七个路由表，不是未来计划。`tests/api-contract-docs.test.mjs` 对完整方法/路径集合及权限分类做静态回归；功能语义、权限与脱敏仍由各模块的运行时测试保障。
 
 ## 通用契约
 
@@ -55,6 +55,10 @@
 | POST | /api/me/sessions/revoke | session | 撤销本人单设备会话 |
 | GET | /api/my/subscription | user | 个人订阅状态 |
 | POST | /api/my/subscription/request | user | 申请个人订阅 |
+| GET | /api/my/overview | user | 本人申请状态与获批后的发布汇总 |
+| GET | /api/my/nodes | user | 获批用户的有界线路目录 |
+| GET | /api/my/subscription/check | user | 获批用户的实际格式兼容检查 |
+| POST | /api/my/subscription/rotate | user | 使用旧密钥校验并重置本人订阅链接 |
 | GET | /api/users | admin | 账号列表 |
 | POST | /api/users/create | admin | 新建账号 |
 | POST | /api/users/password | admin | 重设账号密码 |

@@ -29,6 +29,7 @@ interface PublishedNode {
 
 const statuses = new Set(['unknown', 'checking', 'alive', 'dead']);
 const formats = new Set(['clash', 'singbox', 'base64']);
+export const USER_PORTAL_MAX_NODES = 5_000;
 const subscriptionRequired = () => fail('订阅尚未开通或已停用，请先申请并等待管理员审核', 403,
   { code: 'SUBSCRIPTION_REQUIRED' });
 
@@ -76,8 +77,9 @@ async function inventory(ctx: Context) {
   const load = async () => {
     const settings = await getSettings(ctx.env);
     const rows = await ctx.env.DB.prepare(`SELECT id,name,type,country,status,latency_ms,last_check FROM nodes
-      WHERE disabled=0 AND (?=0 OR status<>'dead') ORDER BY pinned DESC,created,id`)
-      .bind(settings.exclude_dead_in_sub ? 1 : 0).all<PublishedNode>();
+      WHERE disabled=0 AND (?=0 OR status<>'dead') ORDER BY pinned DESC,created,id LIMIT ?`)
+      .bind(settings.exclude_dead_in_sub ? 1 : 0, USER_PORTAL_MAX_NODES + 1).all<PublishedNode>();
+    if (rows.results.length > USER_PORTAL_MAX_NODES) return null;
     const nodes = rows.results.map(row => ({
       id: String(row.id), name: String(row.name), type: String(row.type), country: String(row.country),
       status: statuses.has(row.status) ? row.status : 'unknown',
@@ -116,7 +118,14 @@ function nodeFilters(params: URLSearchParams) {
 
 async function compatibility(ctx: Context, target: string) {
   const load = async () => {
-    const settings = await getSettings(ctx.env), nodes = await exportNodes(ctx.env);
+    const settings = await getSettings(ctx.env);
+    let nodes;
+    try { nodes = await exportNodes(ctx.env, USER_PORTAL_MAX_NODES); }
+    catch (error) {
+      if (!(error instanceof PublicError) || !['节点数量超过导出处理上限', '节点详情超过导出处理上限'].includes(error.message)) throw error;
+      return { target, eligible: 0, exported: 0, skipped: 0, groups: 0, ready: false,
+        checked_at: now(), issues: ['线路目录超过个人工作台处理上限，请联系管理员。'] };
+    }
     const eligible = nodes.filter(node => !node.disabled && (!settings.exclude_dead_in_sub || node.status !== 'dead')).length;
     let exported = 0, groups = 0;
     const issues: string[] = [];
@@ -150,11 +159,13 @@ export const userPortalRoutes: Record<string, Handler> = {
   'GET /api/my/overview': async ctx => {
     const owner = await account(ctx);
     if (owner instanceof Response) return owner;
+    const published = owner.status === 'approved' ? await inventory(ctx) : undefined;
+    if (owner.status === 'approved' && published === null) return fail('线路目录超过个人工作台处理上限，请联系管理员。', 503);
     const { id, username, role, created } = owner;
     return ok({ profile: { id, username, role, created }, subscription: {
       status: owner.status || 'none', request_note: owner.request_note || '', review_note: owner.review_note || '',
       created: owner.requested_at, updated: owner.updated, reviewed_at: owner.reviewed_at,
-    }, inventory: owner.status === 'approved' ? (await inventory(ctx)).summary : null });
+    }, inventory: published?.summary || null });
   },
   'GET /api/my/nodes': async ctx => {
     const owner = await account(ctx, true);
@@ -162,6 +173,7 @@ export const userPortalRoutes: Record<string, Handler> = {
     const filters = nodeFilters(ctx.url.searchParams);
     if (!filters) return fail('线路筛选参数无效，分页每次最多 100 条，收藏最多 100 条');
     const published = await inventory(ctx);
+    if (!published) return fail('线路目录超过个人工作台处理上限，请联系管理员。', 503);
     const matches = published.nodes.filter(node =>
       (!filters.ids || filters.ids.has(node.id)) && (!filters.country || node.country === filters.country) &&
       (!filters.status || node.status === filters.status) && (!filters.q ||
@@ -176,7 +188,9 @@ export const userPortalRoutes: Record<string, Handler> = {
     const owner = await account(ctx, true);
     if (owner instanceof Response) return owner;
     const target = ctx.url.searchParams.get('target') ?? 'clash';
-    if (!formats.has(target) || ctx.url.searchParams.getAll('target').length > 1) return fail('订阅格式无效');
+    let invalidParameter = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'target' || ctx.url.searchParams.getAll(key).length !== 1) invalidParameter = true; });
+    if (invalidParameter || !formats.has(target)) return fail('订阅格式无效');
     return ok({ check: await compatibility(ctx, target) });
   },
   'POST /api/my/subscription/rotate': async ctx => {

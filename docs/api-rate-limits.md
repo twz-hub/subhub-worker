@@ -14,7 +14,7 @@ routes and include a conservative default for future routes.
 | public_read | — | 600 | GET `/api/me`, `/api/panel/status` |
 | read | 240 | 1200 | Remaining GET APIs, including staged-sync status |
 | write | 60 | 300 | Remaining POST APIs |
-| heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, test/advance/snapshot, restore, backup/download, preview/export, sample load, Clash sync |
+| heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, personal subscription compatibility check, test/advance/snapshot, restore, backup/download, preview/export, sample load, Clash sync |
 | recovery | 30 | 120 | Logout, device list/revoke/revoke-all, security summary/revoke-sessions, token deletion, staged-sync cancellation |
 | external_auth | Existing limits | Existing limits | Login/register/setup, password changes/resets, account creation |
 
@@ -47,11 +47,10 @@ account-security mutations.
 ## Phase 2 fairness and inspection
 
 Heavy and write classes reserve the final 20% of each coordinator window for
-accounts that have used less than half their per-account allowance. Read and
-read classes reserve the final 10% using the same rule. Public-read remains a
+accounts that have used less than half their per-account allowance. Read
+classes reserve the final 10% using the same rule. Public-read remains a
 coordinator-wide 600-request cap because its routes do not resolve an account
-owner before admission. Once that
-reserve is reached, an account at or above half receives 429 even when its own
+owner before admission. Once a reserve is reached, an account at or above half receives 429 even when its own
 full allowance has not been consumed. A new or lightly used account can still
 enter until the coordinator cap is reached. Denials neither consume counts nor
 extend windows. Recovery and external authentication are unchanged. This is a

@@ -48,9 +48,23 @@ export async function allNodes(env: Env): Promise<NodeRecord[]> {
   return rows.map(parseNode);
 }
 
-export async function exportNodes(env: Env): Promise<NodeRecord[]> {
+export async function exportNodes(env: Env, maxNodes?: number): Promise<NodeRecord[]> {
+  if (maxNodes !== undefined && (!Number.isSafeInteger(maxNodes) || maxNodes < 1 || maxNodes > 10_000)) {
+    throw new PublicError('导出节点数量限制无效');
+  }
   const [nodes, subscriptions] = await Promise.all([
-    allNodes(env),
+    maxNodes === undefined ? allNodes(env) : env.DB.prepare(`SELECT id,name,
+      CASE WHEN SUM(length(CAST(detail AS BLOB))) OVER (ORDER BY pinned DESC,created,id ROWS UNBOUNDED PRECEDING)<=? THEN detail ELSE '{}' END AS detail,
+      type,server,port,fingerprint,country,status,disabled,pinned,node_group,source,created,
+      SUM(length(CAST(detail AS BLOB))) OVER (ORDER BY pinned DESC,created,id ROWS UNBOUNDED PRECEDING) AS accumulated_detail_bytes
+      FROM nodes ORDER BY pinned DESC,created,id LIMIT ?`)
+      .bind(2 * 1024 * 1024, maxNodes + 1).all().then(result => {
+        if (result.results.length > maxNodes) throw new PublicError('节点数量超过导出处理上限');
+        if (Number(result.results.at(-1)?.accumulated_detail_bytes || 0) > 2 * 1024 * 1024) {
+          throw new PublicError('节点详情超过导出处理上限');
+        }
+        return result.results.map(parseNode);
+      }),
     env.DB.prepare('SELECT id,name,node_ids FROM subscriptions ORDER BY created,id')
       .all<{ id: string; name: string; node_ids: string }>(),
   ]);
