@@ -9,13 +9,14 @@ class Element {
   children = []; textContent = ''; events = {}; hidden = false;
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.children.push(child); }
+  replaceChildren(...children) { this.children = children; }
   setAttribute() {}
   addEventListener(name, callback) { this.events[name] = callback; }
   remove() {}
 }
-function fixture() {
+function fixture(language = 'zh-CN') {
   let admin = true, epoch = 1, copy = async () => true, reads = 0;
-  const context = { window: {}, document: { createElement: () => new Element() },
+  const context = { window: {}, SubHubI18n: { getLang: () => language }, document: { createElement: () => new Element(), createElementNS: () => new Element() },
     fetch() { assert.fail('local reports cannot fetch'); } };
   runInNewContext(quality, context); runInNewContext(script, context);
   const api = context.window.SubHubPanelWeeklyReport;
@@ -82,6 +83,13 @@ test('input caps, invalid clock and malformed history degrade without unbounded 
   }
 });
 
+test('fractional traffic counters do not become valid byte evidence when their sum is an integer', () => {
+  const { api } = fixture();
+  const value = api.analyze([], [{ traffic: { total: 100, upload: 0.5, download: 0.5 } }], now);
+  assert.equal(value.trafficKnown, 0);
+  assert.equal(value.trafficRemaining, null);
+});
+
 test('copy failure remains actionable and late clipboard work cannot repaint another login', async () => {
   const view = fixture(); view.api.generate();
   view.copy(async () => false); assert.equal(await view.api.copy(), false);
@@ -98,4 +106,28 @@ test('unavailable downloads suggest copying and logout cannot export retained da
   assert.equal(view.api.download(), false);
   assert.match(view.root.children[3].textContent, /复制下方/);
   view.logout(); assert.equal(view.api.download(), false);
+});
+
+test('weekly visualizations provide daily text equivalents and preserve unknown sample days', () => {
+  const view = fixture('en');
+  const value = view.api.analyze([{ status: 'unknown', history: [history('2026-12-11T12:00:00Z', 1)] }, {}], [], now);
+  assert.equal(value.nodesWithSamples, 1);
+  assert.equal(value.quality.unknown, 1);
+  assert.match(view.api.format(value), /Nodes with window evidence: 1 \/ 2/);
+  assert.match(view.api.format(value), /no samples does not mean zero availability/);
+  view.api.generate();
+  const visuals = view.root.children[5];
+  assert.ok(visuals.children.some(child => child.textContent === 'Seven-day TCP evidence trend'));
+  assert.ok(visuals.children.some(child => child.className === 'weekly-table-scroll'));
+  view.api.clear(); assert.equal(visuals.children.length, 0);
+});
+
+test('detached report controls cannot read data after update or logout', () => {
+  const view = fixture();
+  const stale = view.root.children[2].children[0];
+  view.api.update(); stale.events.click();
+  assert.equal(view.reads, 0);
+  const active = view.root.children[2].children[0];
+  active.events.click(); assert.equal(view.reads, 1);
+  view.logout(); active.events.click(); assert.equal(view.reads, 1);
 });

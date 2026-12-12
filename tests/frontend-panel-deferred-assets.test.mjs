@@ -142,3 +142,46 @@ test('failed resource loads are silent, retryable only by user, and do not expos
   assert.equal(mounts, 1);
   assert.equal(view.document.resources.length, 3);
 });
+
+test('anonymous snapshots track deduplicated loading and successful retries without exposing resources', async () => {
+  const view = fixture({ failOnce: true });
+  const snapshot = () => JSON.parse(JSON.stringify(view.api.snapshot()));
+  assert.deepEqual(snapshot(), { registered: 0, loaded: 0, loading: 0, failed: 0 });
+  view.api.register('signedLinks', () => {});
+  view.api.register('healthTrends', () => {});
+  assert.equal(view.api.register('signedLinks', () => {}), false);
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 0, failed: 0 });
+  const first = view.api.ensure('signedLinks'), duplicate = view.api.ensure('signedLinks');
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 1, failed: 0 });
+  assert.equal(await first, false);
+  assert.equal(await duplicate, false);
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 0, failed: 1 });
+  const failed = view.api.snapshot();
+  assert.equal(Object.isFrozen(failed), true);
+  const retry = view.api.ensure('signedLinks');
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 1, failed: 0 });
+  assert.equal(await retry, true);
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 1, loading: 0, failed: 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(failed)), { registered: 2, loaded: 0, loading: 0, failed: 1 });
+  assert.equal(view.document.resources.length, 3);
+});
+
+test('unauthorized and invalidated loads never count as failures or successful mounts', async () => {
+  const view = fixture();
+  let allowed = false, epoch = 1;
+  view.api.register('healthTrends', () => {}, { authorized: () => allowed, epoch: () => epoch });
+  assert.equal(await view.api.ensure('healthTrends'), false);
+  assert.equal(view.api.snapshot().loading, 0);
+  assert.equal(view.document.resources.length, 0);
+  allowed = true;
+  const pending = view.api.ensure('healthTrends');
+  assert.equal(view.api.snapshot().loading, 1);
+  epoch++;
+  assert.equal(await pending, false);
+  assert.equal(view.api.snapshot().loaded, 0);
+  assert.equal(view.api.snapshot().failed, 0);
+  assert.equal(view.api.snapshot().loading, 0);
+  assert.equal(await view.api.ensure('healthTrends'), true);
+  assert.equal(view.api.snapshot().loaded, 1);
+  assert.equal(view.document.resources.length, 2);
+});

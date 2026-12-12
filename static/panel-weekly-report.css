@@ -6,3 +6,11 @@
 .panel-weekly-report pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; padding: 12px; border: 1px solid var(--border); line-height: 1.7; }
 .panel-weekly-report :is(button, pre):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 480px) { .panel-weekly-report { padding: 12px; } .panel-weekly-actions button { flex: 1 1 130px; } }
+.weekly-visuals svg { display: block; width: 100%; max-width: 640px; height: auto; }
+.weekly-visuals svg text { fill: var(--text-dim); font: 11px sans-serif; }
+.weekly-samples { fill: var(--accent); }
+.weekly-failures { fill: var(--bad); }
+.weekly-table-scroll { max-width: 100%; overflow-x: auto; }
+.weekly-table-scroll table { width: 100%; border-collapse: collapse; }
+.weekly-table-scroll th, .weekly-table-scroll td { padding: 8px; border-bottom: 1px solid var(--border); text-align: start; }
+.weekly-table-scroll:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }

@@ -2,6 +2,8 @@
 
 (() => {
   const definitions = Object.freeze({
+    subTemplates: { mount: 'panelSubTemplatesMount', button: 'panelSubTemplatesLoad', label: '打开订阅模板库', script: 'panel-sub-templates', style: 'panel-sub-templates' },
+    performanceBudget: { mount: 'panelPerformanceBudgetMount', button: 'panelPerformanceBudgetLoad', label: '查看本地性能预算', script: 'panel-performance-budget', style: 'panel-performance-budget' },
     subCalendar: { mount: 'panelSubCalendarMount', button: 'panelSubCalendarLoad', label: '查看订阅事件日历', script: 'panel-sub-calendar', style: 'panel-sub-calendar' },
     batchExport: { mount: 'panelBatchExportMount', button: 'panelBatchExportLoad', label: '打开批量导出向导', script: 'panel-batch-export', style: 'panel-batch-export' },
     themeEditor: { mount: 'panelThemeEditorMount', button: 'panelThemeEditorLoad', label: '编辑本地主题', script: 'panel-theme-editor', style: 'panel-theme-editor' },
@@ -93,6 +95,7 @@
     if (record.request) return record.request;
     const button = record.button;
     if (!button || !record.parent || typeof record.mount !== 'function') return false;
+    record.failed = false;
     button.setAttribute('aria-disabled', 'true');
     button.setAttribute('aria-busy', 'true');
     const transferFocus = document.activeElement === button;
@@ -119,6 +122,7 @@
         record.loaded = true;
         return true;
       } catch {
+        record.failed = true;
         if (!button.isConnected && record.parent.isConnected) record.parent.appendChild(button);
         if (record.status && !record.status.isConnected && record.parent.isConnected) record.parent.appendChild(record.status);
         button.disabled = false;
@@ -142,11 +146,21 @@
     const parent = document.getElementById(definition.mount);
     if (!button || !parent) return false;
     const record = { name, definition, button, parent, status: document.getElementById(definition.button + 'Status'), mount, guard,
-      loaded: false, request: null, styleLoaded: false, styleRequest: null, scriptLoaded: false, scriptRequest: null };
+      loaded: false, failed: false, request: null, styleLoaded: false, styleRequest: null, scriptLoaded: false, scriptRequest: null };
     records.set(name, record);
     button.addEventListener('click', () => { void ensure(name); });
     return true;
   }
 
-  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, names: Object.freeze(Object.keys(definitions)) });
+  function snapshot() {
+    const counts = { registered: records.size, loaded: 0, loading: 0, failed: 0 };
+    for (const record of records.values()) {
+      if (record.loaded) counts.loaded++;
+      else if (record.request) counts.loading++;
+      else if (record.failed) counts.failed++;
+    }
+    return Object.freeze(counts);
+  }
+
+  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, snapshot, names: Object.freeze(Object.keys(definitions)) });
 })();

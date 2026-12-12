@@ -232,3 +232,89 @@ test('batch actions cannot submit or apply feedback after administrator login ch
   assert.equal(pendingWrite.refreshed, 0);
   assert.equal([...pendingWrite.buttons.values()].every(button => button.disabled), true);
 });
+
+test('uniform group changes can be restored only after confirmation and exact inventory verification', async () => {
+  const view = fixture();
+  Object.assign(view.state.nodes[0], { group: 'Old' });
+  Object.assign(view.state.nodes[1], { group: 'Old' });
+  const pending = view.buttons.get('btnGroupSelected')!.click!();
+  view.prompt.resolve('New'); await view.posted.promise;
+  view.request.resolve({ updated: 2 }); await pending;
+  const batch = view.context.window.SubHubNodeBatch as unknown as { undoAvailable(): boolean; undoGroup(): Promise<boolean> };
+  assert.equal(batch.undoAvailable(), true);
+  let reads = 0;
+  Object.assign(view.context, { api: async (path: string) => {
+    assert.equal(path, '/api/nodes'); reads++;
+    return { nodes: [{ id: 'node-a', group: 'New' }, { id: 'node-b', group: 'New' }] };
+  } });
+  view.confirmation.resolve(true);
+  assert.equal(await batch.undoGroup(), true);
+  assert.equal(reads, 1);
+  assert.deepEqual(view.calls[1], { path: '/api/nodes/batch-group', payload: { ids: ['node-a', 'node-b'], group: 'Old' } });
+  assert.equal(batch.undoAvailable(), false);
+  assert.match(view.dialogBodies.at(-1) || '', /没有条件写入/);
+  assert.match(view.dialogBodies.at(-1) || '', /缓存最多5分钟/);
+  assert.match(view.dialogBodies.at(-1) || '', /不保证最新/);
+});
+
+test('inventory changes while the grouping prompt is open prevent an inaccurate restoration record', async () => {
+  for (const change of ['group', 'missing']) {
+    const view = fixture();
+    Object.assign(view.state.nodes[0], { group: 'Old' });
+    Object.assign(view.state.nodes[1], { group: 'Old' });
+    const pending = view.buttons.get('btnGroupSelected')!.click!();
+    if (change === 'group') Object.assign(view.state.nodes[0], { group: 'External' });
+    else view.state.nodes.splice(0, 1);
+    view.prompt.resolve('New'); await view.posted.promise;
+    view.request.resolve({ updated: 2 }); await pending;
+    assert.equal((view.context.window.SubHubNodeBatch as unknown as { undoAvailable(): boolean }).undoAvailable(), false);
+    assert.equal(view.calls.length, 1);
+  }
+});
+
+test('mixed, partial and unchanged batch groups never offer misleading restoration', async () => {
+  for (const scenario of ['mixed', 'partial', 'unchanged']) {
+    const view = fixture();
+    if (scenario === 'mixed') Object.assign(view.state.nodes[1], { group: 'Other' });
+    const pending = view.buttons.get('btnGroupSelected')!.click!();
+    view.prompt.resolve(scenario === 'unchanged' ? '' : 'New'); await view.posted.promise;
+    view.request.resolve({ updated: scenario === 'partial' ? 1 : 2 }); await pending;
+    assert.equal((view.context.window.SubHubNodeBatch as unknown as { undoAvailable(): boolean }).undoAvailable(), false);
+  }
+});
+
+test('restoration rejects changed or missing nodes and never automatically retries uncertain writes', async () => {
+  for (const failure of ['changed', 'missing', 'write']) {
+    const view = fixture();
+    const pending = view.buttons.get('btnGroupSelected')!.click!();
+    view.prompt.resolve('New'); await view.posted.promise; view.request.resolve({ updated: 2 }); await pending;
+    Object.assign(view.context, { api: async () => ({ nodes: failure === 'missing' ? [] : [
+      { id: 'node-a', group: failure === 'changed' ? 'External' : 'New' }, { id: 'node-b', group: 'New' },
+    ] }) });
+    if (failure === 'write') Object.assign(view.context, { post: async () => { throw new Error('uncertain'); } });
+    const batch = view.context.window.SubHubNodeBatch as unknown as { undoGroup(): Promise<boolean>; undoAvailable(): boolean };
+    view.confirmation.resolve(true);
+    assert.equal(await batch.undoGroup(), false);
+    assert.equal(batch.undoAvailable(), false);
+    assert.equal(await batch.undoGroup(), false);
+    assert.equal(view.calls.length, 1);
+    assert.match(view.messages.at(-1) || '', /刷新核对/);
+  }
+});
+
+test('restoration expires and cannot cross an authentication epoch or run an old dialog', async () => {
+  for (const stale of ['expired', 'epoch', 'dialog']) {
+    const view = fixture();
+    const pending = view.buttons.get('btnGroupSelected')!.click!();
+    view.prompt.resolve('New'); await view.posted.promise; view.request.resolve({ updated: 2 }); await pending;
+    const batch = view.context.window.SubHubNodeBatch as unknown as { undoGroup(): Promise<boolean>; undoAvailable(): boolean };
+    if (stale === 'expired') Object.assign(view.context, { Date: { now: () => Date.now() + 121000 } });
+    if (stale === 'epoch') view.context.authEpoch++;
+    const undo = batch.undoGroup();
+    if (stale === 'dialog') view.context.authEpoch++;
+    view.confirmation.resolve(true);
+    assert.equal(await undo, false);
+    assert.equal(batch.undoAvailable(), false);
+    assert.equal(view.calls.length, 1);
+  }
+});

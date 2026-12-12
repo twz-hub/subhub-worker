@@ -381,6 +381,10 @@
       <button id="panelNodeMapLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelNodeMapMount" aria-describedby="panelNodeMapLoadStatus">查看节点标签地图</button>
       <span id="panelNodeMapLoadStatus" role="status">基于已加载地区标签，不代表真实定位，不请求外部地图。</span>
     </div>
+    <div id="panelSubTemplatesMount">
+      <button id="panelSubTemplatesLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSubTemplatesMount" aria-describedby="panelSubTemplatesLoadStatus">打开订阅模板库</button>
+      <span id="panelSubTemplatesLoadStatus" role="status">按客户端选择现有导出格式，仅导航，不生成凭证或覆盖云端配置。</span>
+    </div>
     <div id="panelSubCalendarMount">
       <button id="panelSubCalendarLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSubCalendarMount" aria-describedby="panelSubCalendarLoadStatus">查看订阅事件日历</button>
       <span id="panelSubCalendarLoadStatus" role="status">仅显示已加载来源的最后同步、尝试和配额到期快照，不新增请求。</span>
@@ -674,6 +678,10 @@
     <div id="panelSettingsBackupMount" data-settings-section="all">
       <button id="panelSettingsBackupLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSettingsBackupMount" aria-describedby="panelSettingsBackupLoadStatus">打开设置本地备份</button>
       <span id="panelSettingsBackupLoadStatus" role="status">仅本浏览器外观与快捷键，不包含账号、节点或云端配置。</span>
+    </div>
+    <div id="panelPerformanceBudgetMount" data-settings-section="all">
+      <button id="panelPerformanceBudgetLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelPerformanceBudgetMount" aria-describedby="panelPerformanceBudgetLoadStatus">查看本地性能预算</button>
+      <span id="panelPerformanceBudgetLoadStatus" role="status">读取此页面已有性能条目与列表规模，不测速、不请求服务器、不上传。</span>
     </div>
     <div id="panelThemeEditorMount" data-settings-section="all">
       <button id="panelThemeEditorLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelThemeEditorMount" aria-describedby="panelThemeEditorLoadStatus">编辑本地主题</button>

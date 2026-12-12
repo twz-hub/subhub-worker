@@ -5,6 +5,83 @@
   const controls = ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected', 'btnExportSelected'];
   const csvFields = ['name', 'type', 'server', 'port', 'country', 'status', 'latency_ms', 'fail_streak', 'node_group'];
   let busy = false;
+  let undoRecord = null, undoButton = null, undoStatus = null;
+  const undoWindow = 120000;
+  const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
+  const groupValue = node => String(node.node_group ?? node.group ?? '').trim();
+  function clearUndo() {
+    undoRecord = null;
+    if (undoButton) undoButton.disabled = true;
+    if (undoStatus) undoStatus.textContent = '';
+  }
+  function undoAvailable() {
+    if (undoRecord && (!isAdmin() || undoRecord.epoch !== authEpoch || Date.now() > undoRecord.expires)) clearUndo();
+    return !!undoRecord;
+  }
+  function renderUndo() {
+    const toolbar = document.getElementById('nodeBatch');
+    if (!undoButton && toolbar?.appendChild && document.createElement) {
+      undoButton = document.createElement('button');
+      undoButton.type = 'button'; undoButton.className = 'btn btn-ghost';
+      undoButton.setAttribute('aria-describedby', 'nodeBatchUndoStatus');
+      undoButton.addEventListener('click', () => undoGroup());
+      undoStatus = document.createElement('p'); undoStatus.id = 'nodeBatchUndoStatus';
+      undoStatus.setAttribute('role', 'status');
+      toolbar.appendChild(undoButton); toolbar.appendChild(undoStatus);
+    }
+    const available = undoAvailable();
+    if (undoButton) {
+      undoButton.textContent = text('恢复上次分组', 'Restore previous group');
+      undoButton.disabled = busy || !available;
+      undoStatus.textContent = available
+        ? text('2分钟内可手动恢复上次统一分组；核对数据可能缓存最多5分钟，不是事务撤销，无法恢复删除、测活或失败次数。', 'Restore the last uniform group within 2 minutes. Verification data may be cached for up to 5 minutes. This is not transactional undo; deletion, probes and failure counts cannot be restored.')
+        : text('没有可恢复的分组操作。删除和测活不可撤销。', 'No group change can be restored. Deletion and probes cannot be undone.');
+    }
+  }
+  async function undoGroup() {
+    if (busy || !undoAvailable()) return false;
+    const record = undoRecord;
+    const current = () => isAdmin() && record === undoRecord && record.epoch === authEpoch && Date.now() <= record.expires;
+    busy = true; update();
+    try {
+      const yes = await confirmModal(text('恢复上次统一分组', 'Restore previous uniform group'),
+        text('将为 ', 'Restore the previous group for ') + record.ids.length + text(' 个节点提交恢复原分组的补偿操作。确认后会读取节点核对，但数据可能缓存最多5分钟，不保证最新；服务器没有条件写入，可能覆盖其他会话的修改。请避免并发编辑。', ' nodes by submitting a compensating group change. Confirmation rereads nodes, but data may be cached for up to 5 minutes and is not guaranteed current. The server has no conditional write, so changes from another session could be overwritten. Avoid concurrent edits.'),
+        text('核对并恢复', 'Verify and restore'));
+      if (!yes || !current()) return false;
+      const inventory = await api('/api/nodes');
+      if (!current()) return false;
+      const rows = inventory?.nodes;
+      const indexed = new Map(), duplicateIds = new Set();
+      for (const node of Array.isArray(rows) ? rows.slice(0, 5000) : []) {
+        if (!node || typeof node.id !== 'string') continue;
+        if (indexed.has(node.id)) duplicateIds.add(node.id);
+        indexed.set(node.id, node);
+      }
+      const exact = Array.isArray(rows) && rows.length <= 5000 && record.ids.every(id => {
+        const node = indexed.get(id), group = node?.node_group ?? node?.group;
+        return !duplicateIds.has(id) && typeof group === 'string' && group.trim() === record.after;
+      });
+      if (!exact) {
+        clearUndo();
+        toast(text('节点已变化或缺失，已取消恢复。请刷新核对后手动调整。', 'Nodes changed or are missing. Restore cancelled; refresh and adjust manually.'), 'warn');
+        return false;
+      }
+      clearUndo();
+      const result = await post('/api/nodes/batch-group', { ids: record.ids, group: record.before });
+      if (!isAdmin() || record.epoch !== authEpoch) return false;
+      const complete = result?.updated === record.ids.length;
+      toast(complete ? text('已恢复原分组；请核对节点结果。', 'Previous group restored. Check the resulting nodes.')
+        : text('恢复结果不完整，无法再次自动恢复。请刷新核对并手动调整。', 'Restore result is incomplete. Refresh and adjust manually; no automatic retry is available.'), complete ? 'ok' : 'warn');
+      await Promise.allSettled([loadNodes(true), loadCountries(), refreshSummary(), refreshPreview()]);
+      return complete;
+    } catch {
+      if (isAdmin() && record.epoch === authEpoch) {
+        clearUndo();
+        toast(text('恢复未确认完成；不会自动重试。请刷新核对后手动调整。', 'Restore completion is unconfirmed. No automatic retry. Refresh and adjust manually.'), 'warn');
+      }
+      return false;
+    } finally { busy = false; update(); }
+  }
   const selectedIds = () => [...new Set(state.nodes.filter(node => state.selected.has(node.id)).map(node => node.id))].slice(0, 5000);
   const nodesFor = ids => {
     const wanted = new Set(ids);
@@ -54,6 +131,7 @@
     return true;
   }
   function update() {
+    renderUndo();
     const count = selectedIds().length;
     for (const id of controls) {
       const button = document.getElementById(id);
@@ -92,7 +170,7 @@
     busy = true;
     update();
     try {
-      let path, payload, message;
+      let path, payload, message, previousGroup = null;
       if (action === 'export') {
         const csv = toCsv(ids);
         const count = nodesFor(ids).length;
@@ -103,11 +181,13 @@
       }
       if (action === 'group') {
         const group = groupState(ids);
+        if (!group.mixed && group.value.length <= 40) previousGroup = group.value;
         const body = preview(ids) + (group.mixed
           ? ' 当前选中节点分布在 ' + group.count + ' 个自定义分组中；提交后会统一覆盖，可留空清除自定义分组。'
           : ' 留空可清除自定义分组，恢复按订阅来源或导入批次分组。');
         const input = await promptModal('批量设置分组', body, '分组名称（最多 40 个字符）', group.value);
         if (input === null || !current()) return;
+        if (nodesFor(ids).length !== ids.length || nodesFor(ids).some(node => groupValue(node) !== previousGroup)) previousGroup = null;
         if (input.trim().length > 40) { toast('分组名称不能超过 40 个字符', 'warn'); return; }
         path = '/api/nodes/batch-group';
         payload = { ids, group: input.trim() };
@@ -123,10 +203,14 @@
         payload = { ids, disabled };
         message = disabled ? '已禁用 ' : '已启用 ';
       }
+      clearUndo();
       const result = await post(path, payload);
       if (!current()) return;
       const updated = Number.isSafeInteger(result?.updated) && result.updated >= 0 && result.updated <= ids.length ? result.updated : null;
       if (updated === null) throw new Error('操作结果格式无效，请刷新节点确认状态');
+      if (action === 'group' && previousGroup !== null && previousGroup !== payload.group && updated === ids.length) {
+        undoRecord = { ids: ids.slice(), before: previousGroup, after: payload.group, epoch, expires: Date.now() + undoWindow };
+      }
       toast(updated === ids.length ? message + updated + ' 个节点' : '仅更新 ' + updated + ' / ' + ids.length + ' 个节点；部分节点可能已删除或不再可用，请刷新核对', updated === ids.length ? 'ok' : 'warn');
       await Promise.allSettled([loadNodes(true), loadCountries(), refreshSummary(), refreshPreview()]);
     } catch (error) {
@@ -141,6 +225,6 @@
     const button = document.getElementById(id);
     if (button) button.addEventListener('click', () => run(action));
   }
-  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, downloadCsv, groupState, exportPreview, csvFields: [...csvFields] });
+  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, downloadCsv, groupState, exportPreview, clearUndo, undoGroup, undoAvailable, csvFields: [...csvFields] });
   update();
 })();

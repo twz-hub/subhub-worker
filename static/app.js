@@ -88,6 +88,9 @@ async function api(path, opts) {
 
 let setupRequired = false;
 function showAuthMask(setup = false) {
+  globalThis.SubHubNodeBatch?.clearUndo();
+  globalThis.SubHubPanelSubTemplates?.clear();
+  globalThis.SubHubPanelPerformanceBudget?.clear();
   globalThis.SubHubPanelAccessibility?.clear();
   globalThis.SubHubMobileUX?.cancel();
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
@@ -3111,6 +3114,9 @@ function applyRole() {
   globalThis.SubHubSubscriptionTools?.sync();
   globalThis.SubHubNodeSavedViews?.sync();
   if (!admin) {
+    globalThis.SubHubNodeBatch?.clearUndo();
+    globalThis.SubHubPanelSubTemplates?.clear();
+    globalThis.SubHubPanelPerformanceBudget?.clear();
     globalThis.SubHubHealthAnalytics?.clear();
     globalThis.SubHubPanelRegions?.clear();
     globalThis.SubHubPanelWeeklyReport?.clear();
@@ -3386,6 +3392,17 @@ globalThis.SubHubPanelDeferredAssets?.register('subCalendar', parent => {
   globalThis.SubHubPanelSubCalendar?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs });
   globalThis.SubHubPanelSubCalendar?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('subTemplates', parent => {
+  globalThis.SubHubPanelSubTemplates?.bind({ authorized: isAdmin, epoch: () => authEpoch, onChoose: choice => {
+    if (!isAdmin() || !Object.hasOwn(EXPORT_FORMATS, choice?.format)) return false;
+    state.exportTarget = choice.format;
+    updateExportControls();
+    goto('sub');
+    $('#exportTarget').focus();
+    return true;
+  } });
+  globalThis.SubHubPanelSubTemplates?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('batchExport', parent => {
   globalThis.SubHubPanelBatchExport?.bind({ authorized: isAdmin, epoch: () => authEpoch,
     getNodes: () => state.nodes, getSelected: () => state.selected, onExport: request => {
@@ -3399,6 +3416,10 @@ globalThis.SubHubPanelDeferredAssets?.register('batchExport', parent => {
 globalThis.SubHubPanelDeferredAssets?.register('themeEditor', parent => {
   globalThis.SubHubPanelThemeEditor?.bind({ authorized: isAdmin, epoch: () => authEpoch });
   globalThis.SubHubPanelThemeEditor?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('performanceBudget', parent => {
+  globalThis.SubHubPanelPerformanceBudget?.bind({ authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
+  globalThis.SubHubPanelPerformanceBudget?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('subHealth', parent => {
   globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs });
@@ -3511,6 +3532,10 @@ globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
+  globalThis.SubHubNodeBatch?.update();
+  globalThis.SubHubPanelWeeklyReport?.update();
+  globalThis.SubHubPanelSubTemplates?.update();
+  globalThis.SubHubPanelPerformanceBudget?.update();
   globalThis.SubHubPanelAccessibility?.update();
   globalThis.SubHubMobileUX?.sync();
   globalThis.SubHubPanelSubCalendar?.update();
