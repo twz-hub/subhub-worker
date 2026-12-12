@@ -88,6 +88,8 @@ async function api(path, opts) {
 
 let setupRequired = false;
 function showAuthMask(setup = false) {
+  globalThis.SubHubPanelAccessibility?.clear();
+  globalThis.SubHubMobileUX?.cancel();
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
   // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
@@ -112,6 +114,9 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelSubHealth?.clear();
   globalThis.SubHubPanelNodeTags?.clear();
   globalThis.SubHubPanelPwa?.clear();
+  globalThis.SubHubPanelSubCalendar?.clear();
+  globalThis.SubHubPanelBatchExport?.clear();
+  globalThis.SubHubPanelThemeEditor?.clear();
   globalThis.SubHubAccountSecurity?.clear();
   globalThis.SubHubSelfSecurity?.clear();
   globalThis.SubHubSubscriptionTools?.clear();
@@ -660,6 +665,7 @@ function pageFromLocation() {
 }
 
 function goto(page, options) {
+  globalThis.SubHubMobileUX?.cancel();
   const push = !options || options.push !== false;
   if (!VALID_PAGES.has(page)) page = isAdmin() ? 'dashboard' : 'my-subscription';
   if (ADMIN_PAGES.has(page) && !isAdmin()) {
@@ -679,6 +685,7 @@ function goto(page, options) {
     else b.removeAttribute('aria-current');
   });
   $$('.page').forEach(p => { p.hidden = p.id !== 'page-' + page; });
+  globalThis.SubHubPanelAccessibility?.update();
   if (state.runtime) window.SubHubRuntimeStatus?.render(state.runtime, { authorized: isAdmin });
   window.scrollTo({ top: 0 });
   if (!state.me.authenticated) return;
@@ -1464,6 +1471,7 @@ function updateBatchBar() {
   globalThis.SubHubNodeFavorites?.update();
   globalThis.SubHubPanelBatchSpeed?.update();
   globalThis.SubHubPanelNodeTags?.update();
+  globalThis.SubHubPanelBatchExport?.update();
 }
 
 /* 节点列表事件（事件委托） */
@@ -2259,6 +2267,7 @@ function trafficBar(t) {
 }
 
 function renderSubs() {
+  globalThis.SubHubPanelSubCalendar?.update();
   globalThis.SubHubPanelSubHealth?.update();
   globalThis.SubHubPanelShareCard?.update();
   const box = $('#subSourceList');
@@ -3090,6 +3099,8 @@ async function loadMe() {
 
 function applyRole() {
   const admin = isAdmin();
+  globalThis.SubHubPanelAccessibility?.update();
+  globalThis.SubHubPanelThemeEditor?.update();
   globalThis.SubHubPanelPwa?.update();
   globalThis.SubHubPanelDataWizard?.update();
   globalThis.SubHubHealthTrends?.sync();
@@ -3118,6 +3129,9 @@ function applyRole() {
     globalThis.SubHubPanelSubHealth?.clear();
     globalThis.SubHubPanelNodeTags?.clear();
     globalThis.SubHubPanelPwa?.clear();
+    globalThis.SubHubPanelSubCalendar?.clear();
+    globalThis.SubHubPanelBatchExport?.clear();
+    globalThis.SubHubPanelThemeEditor?.clear();
     globalThis.SubHubAccountSecurity?.clear();
     globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
     globalThis.SubHubSubLinksUX?.clear();
@@ -3368,6 +3382,24 @@ globalThis.SubHubPanelDeferredAssets?.register('nodeMap', parent => {
     getNodes: () => state.nodes, onCountry: country => showNodeResults('', country) });
   globalThis.SubHubPanelNodeMap?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('subCalendar', parent => {
+  globalThis.SubHubPanelSubCalendar?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs });
+  globalThis.SubHubPanelSubCalendar?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('batchExport', parent => {
+  globalThis.SubHubPanelBatchExport?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    getNodes: () => state.nodes, getSelected: () => state.selected, onExport: request => {
+      if (!isAdmin() || request?.format !== 'csv' || !Array.isArray(request.ids) || !request.ids.length) return false;
+      const current = globalThis.SubHubNodeBatch?.selectedIds();
+      if (!current || current.length !== request.ids.length || new Set(request.ids).size !== current.length || !current.every(id => request.ids.includes(id))) return false;
+      return globalThis.SubHubNodeBatch?.downloadCsv(globalThis.SubHubNodeBatch.toCsv(request.ids), request.ids.length) === true;
+    } });
+  globalThis.SubHubPanelBatchExport?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('themeEditor', parent => {
+  globalThis.SubHubPanelThemeEditor?.bind({ authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubPanelThemeEditor?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('subHealth', parent => {
   globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs });
   globalThis.SubHubPanelSubHealth?.mount(parent);
@@ -3479,6 +3511,11 @@ globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
+  globalThis.SubHubPanelAccessibility?.update();
+  globalThis.SubHubMobileUX?.sync();
+  globalThis.SubHubPanelSubCalendar?.update();
+  globalThis.SubHubPanelBatchExport?.update();
+  globalThis.SubHubPanelThemeEditor?.update();
   if (state.me.authenticated) globalThis.SubHubPanelAccountSwitch?.mount($('#topUserChip'));
   if (isAdmin()) {
     globalThis.SubHubPanelLayout?.mount($('#panelLayoutMount'));
@@ -3503,4 +3540,7 @@ globalThis.SubHubI18n?.bind({ onChange: () => {
   globalThis.SubHubHealthTrends?.sync();
 } });
 globalThis.SubHubI18n?.mount($('#panelLanguageMount'));
+globalThis.SubHubPanelAccessibility?.bind({ getPage: () => state.page,
+  authorized: () => state.me.authenticated === true, epoch: () => authEpoch });
+globalThis.SubHubPanelAccessibility?.mount(document.body);
 init();

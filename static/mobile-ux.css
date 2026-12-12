@@ -16,6 +16,8 @@
 .connection-notice[data-state="restored"] { border-color: var(--ok); }
 .mobile-page-gesture-toggle { min-height: 44px; }
 .mobile-page-gesture-hint { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
+.mobile-page-gesture-status { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
+.mobile-page-gesture-toggle { max-width: 100%; white-space: normal; }
 #nodeWindowControls { touch-action: pan-y; }
 button:focus-visible, a:focus-visible, input:focus-visible,
 select:focus-visible, textarea:focus-visible, summary:focus-visible {
@@ -62,6 +64,11 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .node-row, .node-window-controls, .mobile-page-gesture-toggle { scroll-behavior: auto; transition: none; animation: none; }
 }
 @media (max-width: 380px) {
+  .mobile-page-gesture-toggle { flex: 1 1 100%; }
   .node-row { grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "check name" "check type" "check address" "check status" "check quality" "check country" "check actions"; }
   .node-actions { justify-content: flex-start; }
+}
+@media (orientation: landscape) and (max-height: 480px) {
+  .modal { max-height: calc(100dvh - 16px); }
+  .connection-notice { padding-block: 6px; }
 }

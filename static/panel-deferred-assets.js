@@ -2,6 +2,9 @@
 
 (() => {
   const definitions = Object.freeze({
+    subCalendar: { mount: 'panelSubCalendarMount', button: 'panelSubCalendarLoad', label: '查看订阅事件日历', script: 'panel-sub-calendar', style: 'panel-sub-calendar' },
+    batchExport: { mount: 'panelBatchExportMount', button: 'panelBatchExportLoad', label: '打开批量导出向导', script: 'panel-batch-export', style: 'panel-batch-export' },
+    themeEditor: { mount: 'panelThemeEditorMount', button: 'panelThemeEditorLoad', label: '编辑本地主题', script: 'panel-theme-editor', style: 'panel-theme-editor' },
     nodeMap: { mount: 'panelNodeMapMount', button: 'panelNodeMapLoad', label: '查看节点标签地图', script: 'panel-node-map', style: 'panel-node-map' },
     subHealth: { mount: 'panelSubHealthMount', button: 'panelSubHealthLoad', label: '查看订阅证据评分卡', script: 'panel-sub-health', style: 'panel-sub-health' },
     nodeTags: { mount: 'panelNodeTagsMount', button: 'panelNodeTagsLoad', label: '编辑本地节点标签', script: 'panel-node-tags', style: 'panel-node-tags' },

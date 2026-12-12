@@ -19,20 +19,24 @@ function fixture(options = {}) {
   const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; } } };
   const controls = { isConnected: true, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
   const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
+  const dialogs = [];
   const document = { visibilityState: 'visible', createElement: makeElement, body: { prepend(element) { banner = element; } },
-    querySelector: () => actions, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
+    querySelector: () => actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
   const navigator = { onLine: true, ...options };
   if (navigator.connection) navigator.connection.addEventListener = (name, callback) => networkListeners.set(name, callback);
+  const window = { addEventListener: (name, callback) => listeners.set(name, callback) };
+  let language = 'zh-CN';
   runInNewContext(source, {
     document,
-    navigator, window: { addEventListener: (name, callback) => listeners.set(name, callback) },
+    navigator, window, SubHubI18n: { getLang: () => language },
     fetch() { assert.fail('network notices must not fetch'); },
     setInterval() { assert.fail('network notices must not poll'); },
   });
   const touch = (x, y = 0, identifier = 1) => ({ clientX: x, clientY: y, identifier });
   const fire = (name, touches, changedTouches = [], startTarget = target) => documentListeners.get(name).callback({ touches, changedTouches, target: startTarget,
     preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
-  return { banner, navigator, listeners, networkListeners, actions, pageButtons, controls, documentListeners, document, touch, fire };
+  return { banner, navigator, listeners, networkListeners, actions, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
+    sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; } };
 }
 
 test('unsupported connection API leaves healthy online users without speculative weak-network warnings', () => {
@@ -121,4 +125,55 @@ test('cancel, visibility changes and gesture toggle reset pending swipes', () =>
   assert.match(css, /env\(safe-area-inset-bottom\)/);
   assert.match(css, /prefers-reduced-motion: reduce/);
   assert.match(css, /#nodeWindowControls \{ touch-action: pan-y; \}/);
+});
+
+test('modal and focused editing block gestures both before start and before completion', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  const swipe = () => { view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]); };
+  view.dialogs.push({ isConnected: true }); swipe();
+  view.dialogs.length = 0;
+  view.document.activeElement = { closest: () => ({}) }; swipe();
+  view.document.activeElement = null;
+  view.fire('touchstart', [view.touch(100)]);
+  view.dialogs.push({ isConnected: true }); view.fire('touchend', [], [view.touch(0)]);
+  assert.equal(view.pageButtons.next.clicks, 0);
+  view.dialogs[0] = { closest: () => ({ hidden: true }) };
+  swipe();
+  assert.equal(view.pageButtons.next.clicks, 1);
+});
+
+test('scroll, page changes, focus and orientation cancel pending pagination without preventing default', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  const interruptions = [
+    () => view.documentListeners.get('scroll').callback(),
+    () => view.documentListeners.get('focusin').callback(),
+    () => view.listeners.get('orientationchange')(),
+    () => view.listeners.get('resize')(),
+    () => view.listeners.get('blur')(),
+    () => view.listeners.get('pagehide')(),
+    view.cancel,
+    () => { view.controls.textContent = 'Page 2 of 4'; },
+  ];
+  for (const interrupt of interruptions) {
+    view.fire('touchstart', [view.touch(100)]); interrupt(); view.fire('touchend', [], [view.touch(0)]);
+  }
+  assert.equal(view.pageButtons.next.clicks, 0);
+  assert.equal(view.documentListeners.get('scroll').options.passive, true);
+  assert.equal(view.documentListeners.get('scroll').options.capture, true);
+});
+
+test('language synchronization localizes notices, gesture guidance and boundary feedback without requests', () => {
+  const view = fixture({ onLine: false }); view.language('en'); view.sync();
+  assert.match(view.banner.children[0].textContent, /device is offline/);
+  assert.equal(view.banner.children[1].textContent, 'Dismiss notice');
+  const toggle = view.actions.children[0];
+  assert.equal(toggle.textContent, 'Page gestures: off');
+  toggle.events.click();
+  assert.equal(toggle.textContent, 'Page gestures: on');
+  assert.match(view.actions.children[1].textContent, /Previous \/ Next/);
+  view.pageButtons.next.disabled = true;
+  view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]);
+  assert.match(view.actions.children[2].textContent, /page boundary/);
+  assert.equal(view.actions.children[2].attributes.role, 'status');
+  assert.match(css, /orientation: landscape/);
 });

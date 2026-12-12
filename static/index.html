@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="/subscription-tools.css">
 <link rel="stylesheet" href="/account-security.css">
 <link rel="stylesheet" href="/mobile-ux.css">
+<link rel="stylesheet" href="/panel-accessibility.css">
 <link rel="stylesheet" href="/keyboard-shortcuts.css">
 <link rel="stylesheet" href="/panel-preferences.css">
 <link rel="stylesheet" href="/panel-onboarding.css">
@@ -380,6 +381,10 @@
       <button id="panelNodeMapLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelNodeMapMount" aria-describedby="panelNodeMapLoadStatus">查看节点标签地图</button>
       <span id="panelNodeMapLoadStatus" role="status">基于已加载地区标签，不代表真实定位，不请求外部地图。</span>
     </div>
+    <div id="panelSubCalendarMount">
+      <button id="panelSubCalendarLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSubCalendarMount" aria-describedby="panelSubCalendarLoadStatus">查看订阅事件日历</button>
+      <span id="panelSubCalendarLoadStatus" role="status">仅显示已加载来源的最后同步、尝试和配额到期快照，不新增请求。</span>
+    </div>
     <div id="panelSubHealthMount">
       <button id="panelSubHealthLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSubHealthMount" aria-describedby="panelSubHealthLoadStatus">查看订阅证据评分卡</button>
       <span id="panelSubHealthLoadStatus" role="status">评估同步与配额证据完整性，不推断节点健康。</span>
@@ -482,6 +487,10 @@
       <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnDelSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>删除所选</button>
       <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
       <span class="muted" id="selInfo"></span>
+    </div>
+    <div id="panelBatchExportMount">
+      <button id="panelBatchExportLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelBatchExportMount" aria-describedby="panelBatchExportLoadStatus">打开批量导出向导</button>
+      <span id="panelBatchExportLoadStatus" role="status">导出选中节点 CSV 清单，含服务器地址，不含连接密钥；不是客户端配置。</span>
     </div>
     <div id="panelNodeTagsMount">
       <button id="panelNodeTagsLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelNodeTagsMount" aria-describedby="panelNodeTagsLoadStatus">编辑本地节点标签</button>
@@ -665,6 +674,10 @@
     <div id="panelSettingsBackupMount" data-settings-section="all">
       <button id="panelSettingsBackupLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSettingsBackupMount" aria-describedby="panelSettingsBackupLoadStatus">打开设置本地备份</button>
       <span id="panelSettingsBackupLoadStatus" role="status">仅本浏览器外观与快捷键，不包含账号、节点或云端配置。</span>
+    </div>
+    <div id="panelThemeEditorMount" data-settings-section="all">
+      <button id="panelThemeEditorLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelThemeEditorMount" aria-describedby="panelThemeEditorLoadStatus">编辑本地主题</button>
+      <span id="panelThemeEditorLoadStatus" role="status">本地预览并明确应用配色，不修改云端设置。</span>
     </div>
     <div id="panelPwaMount" data-settings-section="data">
       <button id="panelPwaLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelPwaMount" aria-describedby="panelPwaLoadStatus">配置安全离线说明</button>
@@ -1039,6 +1052,7 @@
 <script defer src="/panel-layout.js"></script>
 <script defer src="/panel-keyboard-macros.js"></script>
 <script defer src="/panel-deferred-assets.js"></script>
+<script defer src="/panel-accessibility.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>
 <script defer src="/mobile-ux.js"></script>

@@ -29,6 +29,53 @@
     (sample.ok === 0 || sample.ok === 1) && !['udp_unsupported', 'platform_restricted', 'dns'].includes(sample.reason) &&
     Number.isFinite(timestamp(sample.t)) && timestamp(sample.t) <= Date.now() + 300000);
 
+  function radarData(input) {
+    const node = input && typeof input === 'object' ? input : {};
+    const samples = history(node);
+    const latency = typeof node.latency_ms === 'number' && Number.isFinite(node.latency_ms) && node.latency_ms >= 0 ? node.latency_ms : null;
+    return [
+      { key: 'latency', value: latency === null ? null : Math.max(0, 100 - Math.min(1000, latency) / 10), raw: latency },
+      { key: 'success', value: samples.length ? samples.filter(sample => sample.ok === 1).length / samples.length * 100 : null, raw: samples.length },
+      { key: 'coverage', value: samples.length ? samples.length / 14 * 100 : null, raw: samples.length },
+    ];
+  }
+
+  function renderRadar(node) {
+    const axes = radarData(node);
+    const labels = [copy('低延迟指数', 'Low-latency index'), copy('样本成功率', 'Sample success'), copy('历史覆盖', 'History coverage')];
+    const figure = create('figure', 'node-compare-radar');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 240 210');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', copy('三维 TCP 证据雷达图，等价数据见下方说明；缺失维度不绘制多边形', 'Three-axis TCP evidence radar; equivalent values follow. Missing axes prevent a polygon.'));
+    const vectors = [[0, -68], [59, 34], [-59, 34]];
+    const point = (index, value) => [120 + vectors[index][0] * value / 100, 92 + vectors[index][1] * value / 100];
+    const element = (tag, attributes) => {
+      const item = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, String(value));
+      return item;
+    };
+    for (const level of [25, 50, 75, 100]) svg.appendChild(element('polygon', { points: vectors.map((vector, index) => point(index, level).join(',')).join(' '), class: 'node-radar-grid' }));
+    axes.forEach((axis, index) => {
+      const endpoint = point(index, 100);
+      svg.appendChild(element('line', { x1: 120, y1: 92, x2: endpoint[0], y2: endpoint[1], class: 'node-radar-grid' }));
+      const label = element('text', { x: index === 0 ? 120 : index === 1 ? 190 : 50, y: index === 0 ? 12 : 150, 'text-anchor': 'middle', class: 'node-radar-label' });
+      label.textContent = labels[index]; svg.appendChild(label);
+    });
+    if (axes.every(axis => axis.value !== null)) svg.appendChild(element('polygon', { points: axes.map((axis, index) => point(index, axis.value).join(',')).join(' '), class: 'node-radar-area' }));
+    axes.forEach((axis, index) => {
+      if (axis.value === null) return;
+      const position = point(index, axis.value);
+      svg.appendChild(element('circle', { cx: position[0], cy: position[1], r: 4, class: 'node-radar-point' }));
+    });
+    figure.appendChild(svg);
+    const values = create('ul', 'node-radar-values');
+    axes.forEach((axis, index) => values.appendChild(create('li', '', labels[index] + ': ' + (axis.value === null ? copy('未知', 'Unknown') : Math.round(axis.value) + '%'))));
+    figure.appendChild(values);
+    figure.appendChild(create('figcaption', '', copy('延迟指数 = max(0, 100 − TCP毫秒/10)，1000ms及以上为0；成功率仅有效样本；覆盖率为有效样本/14。缺失不作0，不绘制完整面。均为保留证据，不代表带宽或长期可用率。', 'Latency index = max(0, 100 − TCP ms/10), reaching 0 at 1000 ms. Success uses valid samples; coverage is valid samples/14. Missing data is unknown and prevents a filled shape. Retained evidence does not measure bandwidth or long-term availability.')));
+    return figure;
+  }
+
   function selection() {
     const selected = dependencies.getSelected?.();
     const ids = selected instanceof Set || Array.isArray(selected) ? new Set(selected) : new Set();
@@ -73,6 +120,7 @@
       const metadata = create('dl', 'node-compare-values');
       for (const [label, value] of values) metadata.append(create('dt', '', label), create('dd', '', value));
       card.appendChild(metadata);
+      card.appendChild(renderRadar(node));
       const reasons = create('ul', 'node-compare-reasons');
       for (const reason of quality?.reasons || [copy('评分不可用', 'Scoring unavailable')]) reasons.appendChild(create('li', '', reason));
       card.appendChild(reasons);
@@ -133,5 +181,5 @@
     return trigger;
   }
 
-  window.SubHubNodeCompare = Object.freeze({ bind(value) { close(false); dependencies = value || {}; }, mount, update, open, clear() { close(false); update(); } });
+  window.SubHubNodeCompare = Object.freeze({ bind(value) { close(false); dependencies = value || {}; }, mount, update, open, radarData, clear() { close(false); update(); } });
 })();

@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../static/panel-theme-editor.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/panel-theme-editor.css', import.meta.url), 'utf8');
+function fixture(blocked = false, initial = null) {
+  class Element {
+    children = []; dataset = {}; events = {}; attributes = {}; text = '';
+    constructor(tag) { this.tag = tag; }
+    set textContent(value) { this.text = String(value); this.children = []; }
+    get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
+    appendChild(child) { child.parent = this; this.children.push(child); return child; }
+    replaceChildren() { this.children = []; this.text = ''; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(key, value) { this.events[key] = value; }
+    focus() { document.activeElement = this; }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
+  }
+  const storage = new Map(initial ? [['subhub_theme_editor_v1', initial]] : []);
+  const document = { body: new Element('body'), createElement: tag => new Element(tag) };
+  let epoch = 1, authorized = true, lang = 'zh-CN';
+  const context = { document, SubHubI18n: { getLang: () => lang }, localStorage: {
+    getItem(key) { if (blocked) throw Error('blocked'); return storage.get(key) || null; },
+    setItem(key, value) { if (blocked) throw Error('blocked'); storage.set(key, value); },
+    removeItem(key) { if (blocked) throw Error('blocked'); storage.delete(key); },
+  } };
+  runInNewContext(source, context);
+  const api = context.SubHubPanelThemeEditor;
+  api.bind({ authorized: () => authorized, epoch: () => epoch });
+  const root = api.mount(new Element('main'));
+  return { api, root, document, storage, logout() { epoch++; authorized = false; api.update(); }, english() { lang = 'en'; api.update(); } };
+}
+const descendants = node => [node, ...node.children.flatMap(descendants)];
+test('theme schema accepts only bounded presets and preview is local until explicit application', () => {
+  const view = fixture();
+  for (const bad of [null, [], { version: 1, palette: 'url(x)', corners: 'default' }, { version: 1, palette: 'ocean', corners: 'default', css: 'x' }, { version: 2, palette: 'ocean', corners: 'round' }]) assert.equal(view.api.normalize(bad), null);
+  assert.equal(view.api.preview({ version: 1, palette: 'ocean', corners: 'round' }), true);
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  assert.equal(view.storage.size, 0);
+  assert.equal(view.api.apply(), true);
+  assert.equal(view.document.body.dataset.panelPalette, 'ocean');
+  assert.equal(view.document.body.dataset.panelCorners, 'round');
+  assert.equal(view.storage.size, 1);
+  assert.equal(view.api.reset(), true);
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  assert.equal(view.storage.size, 0);
+});
+test('stored presets restore, stale buttons cannot cross logout and failed storage remains visible', () => {
+  const view = fixture(false, JSON.stringify({ version: 1, palette: 'forest', corners: 'square' }));
+  assert.equal(view.document.body.dataset.panelPalette, 'forest');
+  view.api.preview({ version: 1, palette: 'violet', corners: 'round' });
+  const button = descendants(view.root).find(node => node.textContent === '应用主题');
+  view.logout(); button.events.click();
+  assert.equal(view.document.body.dataset.panelPalette, 'forest');
+  assert.equal(view.root.hidden, true);
+  const failed = fixture(true);
+  failed.api.preview({ version: 1, palette: 'ocean', corners: 'round' }); failed.api.apply();
+  assert.match(failed.root.textContent, /存储不可用/);
+  failed.english(); assert.match(failed.root.textContent, /Local theme editor/);
+});
+test('keyboard select focus survives preview redraw and old controls become inert', () => {
+  const view = fixture();
+  const select = descendants(view.root).find(node => node.dataset.themeField === 'palette');
+  select.focus(); select.value = 'violet'; select.events.change();
+  assert.equal(view.document.activeElement.dataset.themeField, 'palette');
+  assert.notEqual(view.document.activeElement, select);
+  select.value = 'forest'; select.events.change(); view.api.apply();
+  assert.equal(view.document.body.dataset.panelPalette, 'violet');
+});
+function luminance(hex) {
+  const channels = hex.slice(1).match(/../g).map(value => parseInt(value, 16) / 255).map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
+  return channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
+}
+function contrast(first, second) { const values = [luminance(first), luminance(second)].sort((first, second) => second - first); return (values[0] + .05) / (values[1] + .05); }
+test('preset accent text and solid white button labels meet contrast in both themes', () => {
+  for (const [dark, light] of [['#75c9ff', '#075985'], ['#c4b5fd', '#6d28d9'], ['#6ee7b7', '#065f46']]) {
+    assert.ok(contrast(dark, '#0a0e16') >= 4.5);
+    for (const background of ['#eef2f9', '#ffffff']) assert.ok(contrast(light, background) >= 4.5);
+    assert.ok(contrast('#ffffff', light) >= 4.5);
+    assert.ok(css.includes(dark)); assert.ok(css.includes(light));
+  }
+  assert.doesNotMatch(css, /url\(|@import/);
+  assert.match(css, /theme-editor-sample\[data-panel-palette="default"\]/);
+  assert.match(css, /theme-editor-sample\[data-panel-corners="default"\]/);
+  assert.match(css, /body\.light\[data-panel-palette\] \.btn-primary:hover/);
+});
+
+test('apply and reset keep keyboard focus on their replacement controls', () => {
+  const view = fixture();
+  for (const field of ['apply', 'reset']) {
+    const button = descendants(view.root).find(node => node.dataset.themeField === field);
+    button.focus(); button.events.click();
+    assert.equal(view.document.activeElement.dataset.themeField, field);
+    assert.notEqual(view.document.activeElement, button);
+  }
+});

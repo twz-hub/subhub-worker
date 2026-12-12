@@ -16,18 +16,18 @@ test('deferred panel modules mount only through guarded callbacks', () => {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); }, update(values) { updates.push(values); } };
   }
   const source = app.slice(app.indexOf("globalThis.SubHubPanelDeferredAssets?.register('observations'"), app.indexOf('globalThis.SubHubI18n?.bind({ onChange:'));
-  for (const name of ['SubHubPanelNodeMap', 'SubHubPanelSubHealth', 'SubHubPanelNodeTags', 'SubHubPanelPwa']) {
+  for (const name of ['SubHubPanelNodeMap', 'SubHubPanelSubHealth', 'SubHubPanelNodeTags', 'SubHubPanelPwa', 'SubHubPanelSubCalendar', 'SubHubPanelBatchExport', 'SubHubPanelThemeEditor']) {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); } };
   }
   runInNewContext(source, context);
   assert.equal(mounted.length, 0);
-  assert.equal(callbacks.size, 20);
+  assert.equal(callbacks.size, 23);
   for (const [name, entry] of callbacks) {
     assert.equal(entry.guard.authorized(), true);
     assert.equal(entry.guard.epoch(), 7);
     entry.mount(name);
   }
-  assert.equal(mounted.length, 20);
+  assert.equal(mounted.length, 23);
   assert.deepEqual(updates, [context.state.subs]);
   assert.deepEqual(bound.get('SubHubPanelHealthCalendar').getNodes(), []);
   assert.deepEqual(bound.get('SubHubPanelSubscriptionTraffic').getSubs(), ['source']);

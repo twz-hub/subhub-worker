@@ -20,7 +20,7 @@ function fixture() {
     closest() { return this.hidden ? this : this.parent?.closest() || null; }
     focus() { document.activeElement = this; }
   }
-  const document = { createElement: tag => new Element(tag), body: new Element('body'), activeElement: new Element('button'), querySelectorAll: () => [] };
+  const document = { createElement: tag => new Element(tag), createElementNS: (namespace, tag) => new Element(tag), body: new Element('body'), activeElement: new Element('button'), querySelectorAll: () => [] };
   const parent = new Element('div');
   let admin = true, epoch = 1, selected = ['one', 'two'], language = 'zh-CN';
   const now = new Date().toISOString();
@@ -77,4 +77,39 @@ test('comparison delegates dialog focus lifecycle and suppresses competing dialo
   view.mask.events.keydown({ key: 'Escape', preventDefault() {} }); assert.equal(closed, 1);
   view.document.querySelectorAll = () => [{ closest: () => null }];
   assert.equal(view.api.open(), false);
+});
+
+test('radar preserves unknown axes and bounds latency and retained TCP evidence', () => {
+  const view = fixture();
+  const empty = view.api.radarData({ latency_ms: NaN, history: [] });
+  assert.deepEqual(Array.from(empty, axis => axis.value), [null, null, null]);
+  const now = new Date().toISOString();
+  const sample = { ok: 1, t: now };
+  const extreme = view.api.radarData({ latency_ms: Number.MAX_VALUE, history: Array(20).fill(sample) });
+  assert.deepEqual(Array.from(extreme, axis => axis.value), [0, 100, 100]);
+  const skipped = view.api.radarData({ latency_ms: -1, history: [{ ok: 0, reason: 'dns', t: now }, { ok: 1, t: 'invalid' }, { ok: 1, t: '2099-01-01T00:00:00Z' }] });
+  assert.deepEqual(Array.from(skipped, axis => axis.value), [null, null, null]);
+  const mixed = view.api.radarData(view.nodes[0]);
+  assert.equal(mixed[0].value, 96.8);
+  assert.equal(mixed[1].value, 50);
+  assert.equal(mixed[2].value, 2 / 14 * 100);
+});
+
+test('radar never draws a complete evidence polygon for missing dimensions and provides text equivalents', () => {
+  const view = fixture();
+  for (const node of view.nodes) { delete node.latency_ms; node.history = []; node.status = 'unknown'; }
+  view.language('en'); view.api.open();
+  const descendants = node => [node, ...node.children.flatMap(descendants)];
+  const elements = descendants(view.mask);
+  assert.equal(elements.filter(node => node.tag === 'svg').length, 2);
+  assert.equal(elements.some(node => node.attributes.class === 'node-radar-area'), false);
+  assert.equal(elements.some(node => node.attributes.class === 'node-radar-point'), false);
+  assert.match(view.mask.textContent, /Low-latency index: Unknown/);
+  assert.match(view.mask.textContent, /Missing data is unknown/);
+  view.nodes[0].latency_ms = 0;
+  view.api.update();
+  assert.equal(descendants(view.mask).filter(node => node.attributes.class === 'node-radar-point').length, 1);
+  assert.equal(descendants(view.mask).some(node => node.attributes.class === 'node-radar-area'), false);
+  view.auth(false); view.api.update();
+  assert.equal(descendants(view.mask).some(node => node.tag === 'svg'), false);
 });

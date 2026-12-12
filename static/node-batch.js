@@ -141,6 +141,6 @@
     const button = document.getElementById(id);
     if (button) button.addEventListener('click', () => run(action));
   }
-  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, groupState, exportPreview, csvFields: [...csvFields] });
+  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, downloadCsv, groupState, exportPreview, csvFields: [...csvFields] });
   update();
 })();
