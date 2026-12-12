@@ -19,7 +19,9 @@ function fixture(values = new Map(), blocked = false) {
   const classes = new Set();
   const body = { dataset: {}, classList: { toggle(name, on) { on ? classes.add(name) : classes.delete(name); } } };
   const document = { body, documentElement: { style: {} }, querySelectorAll: () => buttons, createElement: makeElement };
-  const window = { addEventListener(key, handler) { listeners.set(key, handler); } };
+  let language = 'zh-CN';
+  const window = { addEventListener(key, handler) { listeners.set(key, handler); },
+    SubHubI18n: { getLang: () => language, setLang(value) { language = value; } } };
   const localStorage = {
     getItem(key) { if (blocked) throw new Error('blocked'); return values.get(key); },
     setItem(key, value) { if (blocked) throw new Error('blocked'); values.set(key, value); },
@@ -82,7 +84,55 @@ test('the module mounts into a caller-selected settings location without duplica
   const next = view.api.mount(view.parent);
   assert.notEqual(previous, next);
   assert.equal(view.parent.children.length, 1);
-  assert.equal(next.children[0].textContent, '外观与列表密度');
+  assert.equal(next.children[0].textContent, '面板偏好中心');
+});
+
+test('preference JSON permits only a bounded versioned appearance schema', () => {
+  const view = fixture();
+  const valid = { version: 1, preferences: { theme: 'light', density: 'compact', language: 'en' } };
+  for (const invalid of [null, [], { ...valid, token: 'secret' }, { version: 2, preferences: valid.preferences },
+    { version: 1, preferences: { ...valid.preferences, api: 'secret' } },
+    { version: 1, preferences: { ...valid.preferences, theme: '<img>' } }]) {
+    assert.equal(view.api.normalize(invalid), null);
+  }
+  assert.equal(view.api.previewImport('x'.repeat(4097)), null);
+  assert.equal(view.api.previewImport('{bad json'), null);
+  assert.equal(view.api.applyImport(), false);
+  assert.equal(view.classes.has('light'), false);
+  assert.ok(view.api.previewImport(JSON.stringify(valid)));
+  assert.equal(view.classes.has('light'), false);
+  assert.equal(view.api.applyImport(), true);
+  assert.equal(view.classes.has('light'), true);
+  assert.equal(view.body.dataset.density, 'compact');
+  assert.deepEqual(JSON.parse(view.api.exportSettings()), valid);
+  assert.deepEqual([...view.values.keys()].sort(), ['subhub_density', 'subhub_theme']);
+  assert.equal(view.api.applyImport(), false);
+});
+
+test('editing import JSON invalidates the captured preview before applying', () => {
+  const view = fixture();
+  const json = JSON.stringify({ version: 1, preferences: { theme: 'light', density: 'compact', language: 'en' } });
+  view.api.previewImport(json);
+  const input = view.root.children[3].children[1].children[1];
+  input.events.input();
+  assert.equal(view.api.applyImport(), false);
+  assert.equal(view.classes.has('light'), false);
+});
+
+test('export copy failure keeps a manual preview and stale clipboard completion cannot override new work', async () => {
+  const view = fixture();
+  view.api.bind({ copyText: async () => false });
+  assert.equal(await view.api.copySettings(), false);
+  const tools = view.root.children[3];
+  assert.match(tools.children[3].textContent, /手动复制/);
+  assert.match(tools.children[4].textContent, /"version": 1/);
+  let finish;
+  view.api.bind({ copyText: () => new Promise(resolve => { finish = resolve; }) });
+  const copying = view.api.copySettings();
+  view.api.previewImport('invalid');
+  finish(true);
+  await copying;
+  assert.match(tools.children[3].textContent, /无法预览/);
 });
 
 test('density styling preserves 44px touch controls and labeled preference controls', () => {

@@ -4,6 +4,13 @@
 .panel-preferences-fields label { display: grid; gap: 6px; flex: 1 1 180px; min-width: 0; }
 .panel-preferences-fields select { min-height: 44px; width: 100%; }
 .panel-preferences p { margin-top: 10px; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
+.panel-preferences-transfer { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); min-width: 0; }
+.panel-preferences-transfer label { display: grid; gap: 8px; }
+.panel-preferences-transfer textarea { width: 100%; min-height: 120px; resize: vertical; font-family: monospace; }
+.panel-preferences-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.panel-preferences-actions button { min-height: 44px; }
+.panel-preferences-transfer pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.panel-preferences :is(button, select, textarea, pre):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 body[data-density="compact"] .node-row { padding-block: 4px; row-gap: 2px; }
 body[data-density="comfortable"] .node-row { padding-block: 10px; }
 body[data-density="compact"] .node-filters { padding-block: 10px; gap: 8px 12px; }

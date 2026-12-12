@@ -94,6 +94,8 @@ function showAuthMask(setup = false) {
   window.SubHubRuntimeStatus?.clear();
   window.SubHubSubscriptionAccess?.clear();
   globalThis.SubHubHealthAnalytics?.clear();
+  globalThis.SubHubPanelRegions?.clear();
+  globalThis.SubHubPanelWeeklyReport?.clear();
   globalThis.SubHubAccountSecurity?.clear();
   globalThis.SubHubSelfSecurity?.clear();
   globalThis.SubHubSubscriptionTools?.clear();
@@ -1064,6 +1066,8 @@ async function loadNodes(showLoading) {
     refreshNodeFacets();
     globalThis.SubHubI18n?.apply(document);
     globalThis.SubHubHealthAnalytics?.updateNodes(state.nodes);
+    globalThis.SubHubPanelRegions?.update();
+    globalThis.SubHubPanelWeeklyReport?.update();
     globalThis.SubHubPanelOnboarding?.update();
     const visibleIds = new Set((state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).map(n => n.id));
     state.selected = new Set(Array.from(state.selected).filter(id => visibleIds.has(id)));
@@ -2235,6 +2239,7 @@ function trafficBar(t) {
 function renderSubs() {
   const box = $('#subSourceList');
   $('#subSourceCount').textContent = state.subs.length;
+  globalThis.SubHubPanelWeeklyReport?.update();
   if (!state.subs.length) {
     box.innerHTML = '<div class="empty-mini">暂无已保存的订阅源</div>';
     globalThis.SubHubSourceSyncStatus?.update(state.subs);
@@ -3069,6 +3074,8 @@ function applyRole() {
   globalThis.SubHubNodeSavedViews?.sync();
   if (!admin) {
     globalThis.SubHubHealthAnalytics?.clear();
+    globalThis.SubHubPanelRegions?.clear();
+    globalThis.SubHubPanelWeeklyReport?.clear();
     globalThis.SubHubAccountSecurity?.clear();
     globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
     globalThis.SubHubSubLinksUX?.clear();
@@ -3238,7 +3245,7 @@ globalThis.SubHubSubscriptionTools?.bind({
   signedOut: setup => showAuthMask(setup),
 });
 globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
-globalThis.SubHubPanelPreferences?.bind({ iconHTML });
+globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
 globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes', openDialogFocus, closeDialogFocus });
 globalThis.SubHubKeyboardShortcuts?.mount($('#page-nodes .page-head-actions'));
@@ -3299,7 +3306,18 @@ globalThis.SubHubPanelDeferredAssets?.register('healthTrends', parent => {
   globalThis.SubHubHealthTrends?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
   globalThis.SubHubHealthTrends?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('regions', parent => {
+  globalThis.SubHubPanelRegions?.bind({ getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch,
+    countryLabel, onCountry: country => showNodeResults('', country) });
+  globalThis.SubHubPanelRegions?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('weeklyReport', parent => {
+  globalThis.SubHubPanelWeeklyReport?.bind({ getNodes: () => state.nodes, getSubs: () => state.subs,
+    authorized: isAdmin, epoch: () => authEpoch, copyText });
+  globalThis.SubHubPanelWeeklyReport?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
+  globalThis.SubHubPanelPreferences?.applyTheme();
   if (state.nodeQueryKey !== null) renderNodes();
   if (state.summary) {
     const summary = state.summary;

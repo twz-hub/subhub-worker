@@ -9,20 +9,30 @@ const css = readFileSync(new URL('../static/mobile-ux.css', import.meta.url), 'u
 function fixture(options = {}) {
   const listeners = new Map();
   const networkListeners = new Map();
+  const documentListeners = new Map();
   const makeElement = () => ({ hidden: false, attributes: {}, dataset: {}, children: [], events: {}, textContent: '',
     setAttribute(name, value) { this.attributes[name] = value; },
     append(...children) { this.children.push(...children); },
     addEventListener(name, callback) { this.events[name] = callback; } });
   let banner;
+  const actions = makeElement();
+  const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; } } };
+  const controls = { isConnected: true, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
+  const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
+  const document = { visibilityState: 'visible', createElement: makeElement, body: { prepend(element) { banner = element; } },
+    querySelector: () => actions, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
   const navigator = { onLine: true, ...options };
   if (navigator.connection) navigator.connection.addEventListener = (name, callback) => networkListeners.set(name, callback);
   runInNewContext(source, {
-    document: { createElement: makeElement, body: { prepend(element) { banner = element; } } },
+    document,
     navigator, window: { addEventListener: (name, callback) => listeners.set(name, callback) },
     fetch() { assert.fail('network notices must not fetch'); },
     setInterval() { assert.fail('network notices must not poll'); },
   });
-  return { banner, navigator, listeners, networkListeners };
+  const touch = (x, y = 0, identifier = 1) => ({ clientX: x, clientY: y, identifier });
+  const fire = (name, touches, changedTouches = [], startTarget = target) => documentListeners.get(name).callback({ touches, changedTouches, target: startTarget,
+    preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
+  return { banner, navigator, listeners, networkListeners, actions, pageButtons, controls, documentListeners, document, touch, fire };
 }
 
 test('unsupported connection API leaves healthy online users without speculative weak-network warnings', () => {
@@ -70,4 +80,45 @@ test('touch and narrow-screen rules retain visible focus, 44px controls and wrap
   assert.match(css, /\.toolbar-batch \{ position: static; flex-wrap: wrap; \}/);
   assert.match(css, /@media \(max-width: 380px\)/);
   assert.doesNotMatch(css, /body[^}]*overflow-x:\s*hidden/s);
+});
+
+test('opt-in swipe on pagination text invokes local page buttons with passive listeners', () => {
+  const view = fixture();
+  const swipe = () => { view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]); };
+  swipe();
+  assert.equal(view.pageButtons.next.clicks, 0);
+  const toggle = view.actions.children[0];
+  assert.equal(toggle.attributes['aria-pressed'], 'false');
+  toggle.events.click(); swipe();
+  assert.equal(view.pageButtons.next.clicks, 1);
+  view.fire('touchstart', [view.touch(0)]); view.fire('touchend', [], [view.touch(90)]);
+  assert.equal(view.pageButtons.previous.clicks, 1);
+  for (const event of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) assert.equal(view.documentListeners.get(event).options.passive, true);
+});
+
+test('vertical movement, multitouch, interactive starts and disabled or detached pages never navigate', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  view.fire('touchstart', [view.touch(100)]);
+  view.fire('touchmove', [view.touch(90, 40)]);
+  view.fire('touchend', [], [view.touch(0)]);
+  view.fire('touchstart', [view.touch(100), view.touch(101, 0, 2)]);
+  view.fire('touchend', [], [view.touch(0)]);
+  view.fire('touchstart', [view.touch(100)], [], { closest: selector => selector === '#nodeWindowControls' ? view.controls : {} });
+  view.fire('touchend', [], [view.touch(0)]);
+  view.pageButtons.next.disabled = true;
+  view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]);
+  view.pageButtons.next.disabled = false;
+  view.fire('touchstart', [view.touch(100)]); view.controls.isConnected = false; view.fire('touchend', [], [view.touch(0)]);
+  assert.equal(view.pageButtons.next.clicks, 0);
+});
+
+test('cancel, visibility changes and gesture toggle reset pending swipes', () => {
+  const view = fixture(); const toggle = view.actions.children[0]; toggle.events.click();
+  for (const action of [() => view.fire('touchcancel', []), () => view.documentListeners.get('visibilitychange').callback(), () => { toggle.events.click(); toggle.events.click(); }]) {
+    view.fire('touchstart', [view.touch(100)]); action(); view.fire('touchend', [], [view.touch(0)]);
+  }
+  assert.equal(view.pageButtons.next.clicks, 0);
+  assert.match(css, /env\(safe-area-inset-bottom\)/);
+  assert.match(css, /prefers-reduced-motion: reduce/);
+  assert.match(css, /#nodeWindowControls \{ touch-action: pan-y; \}/);
 });

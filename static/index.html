@@ -372,6 +372,14 @@
       </div>
       <div id="distList" class="dist-list"><div class="empty-mini">暂无数据，先去导入节点吧</div></div>
     </div>
+    <div id="panelRegionsMount">
+      <button id="panelRegionsLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelRegionsMount" aria-describedby="panelRegionsLoadStatus">查看地区分布</button>
+      <span id="panelRegionsLoadStatus" role="status">按已加载节点的地区标签聚合，不请求定位或测活。</span>
+    </div>
+    <div id="panelWeeklyReportMount">
+      <button id="panelWeeklyReportLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelWeeklyReportMount" aria-describedby="panelWeeklyReportLoadStatus">生成本地健康周报</button>
+      <span id="panelWeeklyReportLoadStatus" role="status">基于当前已加载节点及来源生成，不额外请求或发送报告。</span>
+    </div>
     <div id="panelOnboardingMount"></div>
     <div id="healthAnalyticsMount"></div>
     <div id="healthTrendsMount">
@@ -606,7 +614,7 @@
   <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
-    <div class="card" id="panelLanguageMount"></div>
+    <div class="card" id="panelLanguageMount" hidden></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
     <div id="healthAlertRulesMount" data-settings-section="runtime">
       <button id="healthAlertRulesLoad" class="btn btn-ghost panel-deferred-trigger" type="button" data-panel-deferred="healthAlertRules" aria-controls="healthAlertRulesMount" aria-describedby="healthAlertRulesLoadStatus">按需加载健康告警规则</button>

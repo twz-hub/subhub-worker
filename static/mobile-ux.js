@@ -50,4 +50,59 @@
   window.addEventListener('offline', changed);
   connection?.addEventListener?.('change', changed);
   update();
+
+  const gestureParent = document.querySelector?.('#page-nodes .page-head-actions');
+  if (!gestureParent || typeof document.addEventListener !== 'function') return;
+  const gestureToggle = document.createElement('button');
+  gestureToggle.type = 'button';
+  gestureToggle.className = 'btn btn-ghost mobile-page-gesture-toggle';
+  gestureToggle.textContent = '分页手势：关闭';
+  gestureToggle.setAttribute('aria-pressed', 'false');
+  gestureToggle.setAttribute('aria-describedby', 'mobilePageGestureHint');
+  const gestureHint = document.createElement('p');
+  gestureHint.id = 'mobilePageGestureHint';
+  gestureHint.className = 'mobile-page-gesture-hint';
+  gestureHint.textContent = '可选：在列表底部分页说明上左右滑动翻页。上下滚动不受影响，也可使用上一页 / 下一页按钮。';
+  gestureParent.append(gestureToggle, gestureHint);
+  let enabled = false;
+  let start = null;
+  const visible = node => !!node && node.isConnected !== false && !node.closest?.('[hidden], [inert]') &&
+    (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
+  const cancel = () => { start = null; };
+  gestureToggle.addEventListener('click', () => {
+    enabled = !enabled;
+    cancel();
+    gestureToggle.textContent = '分页手势：' + (enabled ? '开启' : '关闭');
+    gestureToggle.setAttribute('aria-pressed', String(enabled));
+  });
+  document.addEventListener('touchstart', event => {
+    cancel();
+    if (!enabled || event.touches?.length !== 1 || document.visibilityState === 'hidden') return;
+    const target = event.target;
+    if (target?.closest?.('button, a, input, select, textarea, summary, [contenteditable], [role="button"]')) return;
+    const controls = target?.closest?.('#nodeWindowControls');
+    if (!visible(controls)) return;
+    const touch = event.touches[0];
+    start = { controls, identifier: touch.identifier, x: touch.clientX, y: touch.clientY, at: Date.now() };
+  }, { passive: true });
+  document.addEventListener('touchmove', event => {
+    if (!start) return;
+    if (event.touches?.length !== 1 || event.touches[0].identifier !== start.identifier ||
+      Math.abs(event.touches[0].clientY - start.y) > 30) cancel();
+  }, { passive: true });
+  document.addEventListener('touchend', event => {
+    const gesture = start;
+    cancel();
+    if (!enabled || !gesture || event.touches?.length !== 0 || event.changedTouches?.length !== 1 ||
+      !visible(gesture.controls) || document.visibilityState === 'hidden') return;
+    const touch = event.changedTouches[0];
+    const horizontal = touch.clientX - gesture.x;
+    const vertical = Math.abs(touch.clientY - gesture.y);
+    if (touch.identifier !== gesture.identifier || Date.now() - gesture.at > 1000 || vertical > 30 ||
+      Math.abs(horizontal) < 60 || Math.abs(horizontal) < vertical * 2) return;
+    const button = gesture.controls.querySelector('[data-node-window="' + (horizontal < 0 ? 'next' : 'previous') + '"]');
+    if (visible(button) && !button.disabled) button.click();
+  }, { passive: true });
+  document.addEventListener('touchcancel', cancel, { passive: true });
+  document.addEventListener('visibilitychange', cancel);
 })();
