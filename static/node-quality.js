@@ -10,6 +10,31 @@
     return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text) ? text : text + '+08:00');
   };
   const skipped = new Set(['udp_unsupported', 'platform_restricted', 'dns']);
+  const explanationText = {
+    grades: { excellent: ['优秀', 'Excellent'], good: ['良好', 'Good'], fair: ['一般', 'Fair'], poor: ['较差', 'Poor'], unknown: ['待评估', 'Unrated'] },
+    reasons: {
+      unavailable: ['最近一次测活未成功', 'The most recent probe was unsuccessful'],
+      status: ['当前可用状态尚未确认', 'Current availability is unconfirmed'],
+      latency_missing: ['缺少有效 TCP 延迟证据', 'Valid TCP latency evidence is missing'],
+      latency: ['TCP 延迟超过评分阈值', 'TCP latency exceeded a scoring threshold'],
+      samples: ['有效历史样本不足 3 次，稳定性证据有限', 'Fewer than three valid history samples; stability evidence is limited'],
+      stability: ['近期有效历史中存在测活失败', 'Recent valid history includes failed probes'],
+      fail_streak: ['记录了连续测活失败', 'A consecutive probe-failure streak is recorded'],
+      freshness_missing: ['缺少可信测活时间', 'A trustworthy probe timestamp is missing'],
+      freshness: ['测活证据已超过新鲜度阈值', 'Probe evidence exceeded a freshness threshold'],
+    },
+    details: {
+      unavailable: ['最新一次测活没有成功；该分数反映节点侧 TCP 探测，不代表客户端代理连接。', 'The latest probe did not succeed. This is node-side TCP evidence, not a client proxy connection test.'],
+      status: ['当前状态未知或未确认；缺失状态按证据不足处理。', 'Current status is unknown or unconfirmed; missing status is treated as limited evidence.'],
+      latency_missing: ['没有有效 TCP 延迟样本，不能把缺失值当作零延迟。', 'No valid TCP latency sample is available; a missing value is not zero latency.'],
+      latency: ['根据当前 TCP 延迟与固定评分阈值扣分；不使用 Clash 延迟。', 'Deducted using current TCP latency and fixed scoring thresholds; Clash latency is excluded.'],
+      samples: ['最多使用最近 14 条有效 TCP 历史；DNS、UDP 与平台跳过记录不参与。', 'Uses up to 14 recent valid TCP observations; DNS, UDP and platform-skipped records are excluded.'],
+      stability: ['失败比例来自上述有效 TCP 历史样本，不代表长期 SLA。', 'Failure ratio uses the valid TCP history above and is not a long-term SLA.'],
+      fail_streak: ['连续失败次数使用节点现有字段；不额外测活。', 'Consecutive failures use the existing node field; no probe is started.'],
+      freshness_missing: ['没有可用测活时间，不用入库时间推断新鲜度。', 'No usable probe time exists; insertion time is not used as a freshness proxy.'],
+      freshness: ['新鲜度只依据可验证的测活时间。', 'Freshness uses only a verifiable probe timestamp.'],
+    },
+  };
 
   function scoreNodeQuality(input, now = Date.now()) {
     const node = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
@@ -61,5 +86,28 @@
       deductions, samples: history.length };
   }
 
-  globalThis.SubHubNodeQuality = Object.freeze({ scoreNodeQuality });
+  function explainQuality(result, language = 'zh-CN') {
+    const english = language === 'en' || language === 'en-US';
+    const choose = pair => pair[english ? 1 : 0];
+    const grades = Object.keys(explanationText.grades);
+    const grade = result && grades.includes(result.grade) ? result.grade : 'unknown';
+    const rated = typeof result?.score === 'number' && Number.isFinite(result.score) && result.score >= 0 && result.score <= 100;
+    const deductions = Array.isArray(result?.deductions) ? result.deductions.filter(item => item &&
+      Object.hasOwn(explanationText.reasons, item.code) && Number.isSafeInteger(item.points) && item.points >= 0 && item.points <= 100) : [];
+    const reasons = deductions.map(item => ({ code: item.code, points: item.points,
+      title: choose(explanationText.reasons[item.code]), detail: choose(explanationText.details[item.code]) }));
+    const samples = Number.isSafeInteger(result?.samples) && result.samples >= 0 && result.samples <= 14 ? result.samples : null;
+    if (!rated) reasons.push({ code: 'unrated', points: null,
+      title: choose(['暂无足够证据评分', 'Not enough evidence to score']),
+      detail: choose(['没有可信测活记录时显示待评估，不将缺失数据当作零分。', 'Missing probe evidence is shown as unrated, not as a zero score.']) });
+    else if (!reasons.length) reasons.push({ code: 'no-deductions', points: 0,
+      title: choose(['当前证据没有触发扣分', 'Current evidence triggered no deductions']),
+      detail: choose(['这不代表代理带宽或用户侧连通性保证。', 'This does not guarantee proxy throughput or client-side connectivity.']) });
+    return { score: rated ? result.score : null, grade, gradeLabel: choose(explanationText.grades[grade]),
+      assessed: rated, evidence: { type: choose(['近期 TCP 测活', 'Recent TCP probes']), samples,
+        maximumSamples: 14, skipped: choose(['DNS、UDP 与平台跳过记录不参与评分。', 'DNS, UDP and platform-skipped observations are excluded.']) },
+      reasons };
+  }
+
+  globalThis.SubHubNodeQuality = Object.freeze({ scoreNodeQuality, explainQuality });
 })();

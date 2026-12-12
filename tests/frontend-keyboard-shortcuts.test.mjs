@@ -15,7 +15,7 @@ function fixture(focusHelpers = {}, storage = new Map()) {
       setAttribute(name, value) { this.attributes[name] = value; },
       append(...nodes) { this.children.push(...nodes); }, appendChild(node) { this.children.push(node); },
       addEventListener(name, callback) { this.events[name] = callback; },
-      focus() { document.activeElement = this; }, click() { this.checked = !this.checked; this.events.click?.({ target: this }); },
+      focus() { document.activeElement = this; listeners.get('focusin')?.({ target: this }); }, click() { this.checked = !this.checked; this.events.click?.({ target: this }); },
     };
   }
   const list = Array.from({ length: 3 }, () => {
@@ -89,6 +89,67 @@ test('settings mount supports disabling, default restoration and browser-only pe
   const persisted = JSON.parse(view.storage.get('subhub_shortcuts_v1'));
   assert.deepEqual(Object.keys(persisted).sort(), ['enabled', 'keys']);
   assert.equal(fixture({}, view.storage).api.snapshot().keys.search, '/');
+});
+
+test('explicit shortcut recording accepts only a unique safe single key and saves only on apply', () => {
+  const view = fixture();
+  const panel = view.api.mountSettings(view.parent);
+  const fields = panel.children[3];
+  const searchField = fields.children[0];
+  const input = searchField.children[0].children[0].children[0];
+  const record = searchField.children[0].children[1];
+  record.click();
+  assert.equal(record.attributes['aria-pressed'], 'true');
+  assert.equal(view.key('a').prevented, true);
+  assert.equal(input.value, '/');
+  assert.equal(record.attributes['aria-pressed'], 'true');
+  assert.match(panel.children[6].textContent, /已分配/);
+  assert.equal(view.key('q').prevented, true);
+  assert.equal(input.value, 'q');
+  assert.equal(view.api.snapshot().keys.search, '/');
+  assert.equal(view.storage.size, 0);
+  panel.children[4].click();
+  assert.equal(view.api.snapshot().keys.search, 'q');
+  assert.equal(JSON.parse(view.storage.get('subhub_shortcuts_v1')).keys.search, 'q');
+});
+
+test('recording cancels on Escape, Tab, focus drift and session clear without capturing text input', () => {
+  const view = fixture();
+  const panel = view.api.mountSettings(view.parent);
+  const field = panel.children[3].children[0];
+  const input = field.children[0].children[0].children[0];
+  const record = field.children[0].children[1];
+  record.click();
+  assert.equal(view.key('Escape').prevented, true);
+  assert.equal(record.attributes['aria-pressed'], 'false');
+  record.click();
+  assert.equal(view.key('Tab').prevented, undefined);
+  assert.equal(record.attributes['aria-pressed'], 'false');
+  record.click();
+  input.focus();
+  assert.equal(record.attributes['aria-pressed'], 'false');
+  assert.equal(view.key('q').prevented, undefined);
+  assert.equal(input.value, '/');
+  assert.equal(record.attributes['aria-pressed'], 'false');
+  record.click(); view.api.clear();
+  assert.equal(record.attributes['aria-pressed'], 'false');
+  assert.equal(view.api.configure({ enabled: true, keys: { search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' } }), true);
+});
+
+test('recording never consumes browser modifier shortcuts or persists before apply', () => {
+  const view = fixture();
+  const panel = view.api.mountSettings(view.parent);
+  const field = panel.children[3].children[0];
+  const input = field.children[0].children[0].children[0], record = field.children[0].children[1];
+  record.click();
+  const modified = view.key('r', { ctrlKey: true });
+  assert.equal(modified.prevented, undefined);
+  assert.equal(record.attributes['aria-pressed'], 'true');
+  assert.equal(input.value, '/');
+  assert.equal(view.storage.size, 0);
+  view.listeners.get('focusin')({ target: input });
+  assert.equal(record.attributes['aria-pressed'], 'false');
+  assert.equal(view.storage.size, 0);
 });
 
 test('storage changes validate payloads and blocked storage keeps current-page customization usable', () => {

@@ -5,15 +5,25 @@
   const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'];
   const labels = ['地区分布', '健康周报', '健康日历', '健康分析', '健康趋势', '运维观察', '同步时间线', 'PNG 导出'];
   const englishLabels = ['Regions', 'Health weekly report', 'Health calendar', 'Health analytics', 'Health trends', 'Operations observations', 'Sync timeline', 'PNG export'];
+  const presets = Object.freeze({
+    overview: ids.slice(),
+    health: ['panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelWeeklyReportMount', 'panelRegionsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'],
+    operations: ['panelObservationsMount', 'panelSyncTimelineMount', 'panelWeeklyReportMount', 'healthTrendsMount', 'panelHealthCalendarMount', 'panelRegionsMount', 'healthAnalyticsMount', 'panelChartPngMount'],
+  });
+  const presetNames = { overview: ['总览', 'Overview'], health: ['健康分析', 'Health'], operations: ['运维', 'Operations'], custom: ['自定义', 'Custom'] };
   const moduleLabel = id => text(labels[ids.indexOf(id)], englishLabels[ids.indexOf(id)]);
   const storageKey = 'subhub_panel_layout_v1';
-  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, dragged = null, order = ids.slice(), persisted = true;
+  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, dragged = null, order = ids.slice(), activePreset = 'overview', persisted = true;
   const authorized = () => dependencies.authorized?.() === true;
   const current = () => authorized() && owner === dependencies.epoch?.();
   const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
   function normalize(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'order') || value.version !== 1 || !Array.isArray(value.order) || value.order.length !== ids.length || new Set(value.order).size !== ids.length || !value.order.every(id => ids.includes(id))) return null;
-    return { version: 1, order: value.order.slice() };
+    if (!value || typeof value !== 'object' || Array.isArray(value) || ![1, 2].includes(value.version) || !Object.hasOwn(value, 'order') || !Array.isArray(value.order) || value.order.length !== ids.length || new Set(value.order).size !== ids.length || !value.order.every(id => ids.includes(id))) return null;
+    if (value.version === 1 && Object.keys(value).length === 2) return { version: 2, preset: 'custom', order: value.order.slice() };
+    if (value.version !== 2 || Object.keys(value).length !== 3 || !['overview', 'health', 'operations', 'custom'].includes(value.preset)) return null;
+    const order = value.order.slice();
+    if (value.preset !== 'custom' && order.some((id, index) => id !== presets[value.preset][index])) return null;
+    return { version: 2, preset: value.preset, order };
   }
   function arrange() {
     if (!current()) return false;
@@ -29,7 +39,7 @@
     return true;
   }
   function save() {
-    try { localStorage.setItem(storageKey, JSON.stringify({ version: 1, order })); persisted = true; }
+    try { localStorage.setItem(storageKey, JSON.stringify({ version: 2, preset: activePreset, order })); persisted = true; }
     catch { persisted = false; }
   }
   function move(id, target) {
@@ -37,7 +47,15 @@
     const previous = order.slice(), index = order.indexOf(id);
     order.splice(index, 1); order.splice(target, 0, id);
     if (!arrange()) { order = previous; return false; }
+    activePreset = 'custom';
     save(); render(id); return true;
+  }
+  function applyPreset(name) {
+    if (!current() || !enabled || !Object.hasOwn(presets, name)) return false;
+    const previousOrder = order, previousPreset = activePreset;
+    order = presets[name].slice(); activePreset = name;
+    if (!arrange()) { order = previousOrder; activePreset = previousPreset; return false; }
+    save(); render('preset:' + name); return true;
   }
   function render(focusId) {
     if (!root || !current()) return;
@@ -66,16 +84,36 @@
       list.appendChild(item);
     }
     root.appendChild(list);
+    const presetGroup = create('div'); presetGroup.className = 'panel-layout-presets';
+    presetGroup.setAttribute('role', 'group'); presetGroup.setAttribute('aria-label', text('布局预设', 'Layout presets'));
+    let presetFocus = null;
+    for (const name of ['overview', 'health', 'operations']) {
+      const button = create('button', text(...presetNames[name])); button.type = 'button'; button.className = 'btn btn-ghost';
+      button.disabled = !enabled; button.setAttribute('aria-pressed', String(activePreset === name));
+      button.addEventListener('click', () => { if (valid()) applyPreset(name); });
+      presetGroup.appendChild(button);
+      if (focusId === 'preset:' + name) presetFocus = button;
+    }
+    const custom = create('span', text(...presetNames[activePreset])); custom.className = 'panel-layout-current-preset';
+    custom.setAttribute('aria-live', 'polite'); presetGroup.appendChild(custom); root.appendChild(presetGroup);
     const reset = create('button', text('恢复默认顺序', 'Restore default order')); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled;
-    reset.addEventListener('click', () => { if (!valid() || !enabled) return; const previous = order; order = ids.slice(); if (arrange()) { save(); render('reset'); } else order = previous; }); root.appendChild(reset);
+    reset.addEventListener('click', () => { if (!valid() || !enabled) return; const previous = order, previousPreset = activePreset; order = ids.slice(); activePreset = 'overview'; if (arrange()) { save(); render('reset'); } else { order = previous; activePreset = previousPreset; } }); root.appendChild(reset);
     const status = create('p', persisted ? text('布局顺序只保存在此浏览器；拖动不触发请求。', 'Layout order is saved only in this browser. Dragging does not send requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.')); status.setAttribute('role', 'status'); root.appendChild(status);
-    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : focus)?.focus?.();
+    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : presetFocus || focus)?.focus?.();
   }
   function clear() { generation++; enabled = false; dragged = null; owner = null; root?.remove(); root = null; }
   function mount(parent) {
     clear(); if (!parent || !authorized()) return null; owner = dependencies.epoch?.(); order = ids.slice(); persisted = true;
-    try { const stored = localStorage.getItem(storageKey); if (stored && stored.length <= 2048) { const value = normalize(JSON.parse(stored)); if (value) order = value.order; } } catch { persisted = false; }
+    activePreset = 'overview';
+    try {
+      const stored = localStorage.getItem(storageKey);
+      if (stored && stored.length <= 2048) {
+        const value = normalize(JSON.parse(stored));
+        if (value) { order = value.order; activePreset = value.preset; }
+      }
+    } catch { persisted = false; }
     arrange(); root = create('section'); root.className = 'panel-layout'; parent.appendChild(root); render(); return root;
   }
-  globalThis.SubHubPanelLayout = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, normalize, move });
+  globalThis.SubHubPanelLayout = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, normalize, move, applyPreset,
+    presets: Object.freeze(Object.keys(presets)) });
 })();

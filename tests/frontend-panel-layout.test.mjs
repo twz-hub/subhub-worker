@@ -36,7 +36,7 @@ test('opt-in reorder preserves unrelated dashboard slots and persists only IDs',
   const after = view.dashboard.children.map(node => node.id);
   for (const id of ['fixed-before', 'fixed-between', 'fixed-after']) assert.equal(after.indexOf(id), before.indexOf(id));
   assert.deepEqual(after.filter(id => ids.includes(id)), [...ids.slice(1), ids[0]]);
-  assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 1, order: [...ids.slice(1), ids[0]] });
+  assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 2, preset: 'custom', order: [...ids.slice(1), ids[0]] });
 });
 test('stale buttons and old sessions cannot reorder or store settings', () => {
   const view = fixture(); view.enable(); const old = view.root.children[3].children[0].children[2];
@@ -70,4 +70,29 @@ test('English layout provides localized accessible move controls and preserves s
   first.children[2].events.click();
   assert.deepEqual(JSON.parse([...view.storage.values()][0]).order, [ids[1], ids[0], ...ids.slice(2)]);
   assert.match(view.root.children.at(-1).textContent, /saved only in this browser/);
+});
+
+test('health and operations presets reorder only the eight fixed slots and require opt-in', () => {
+  const view = fixture(), before = view.dashboard.children.map(node => node.id);
+  assert.deepEqual(Array.from(view.api.presets), ['overview', 'health', 'operations']);
+  assert.equal(view.api.applyPreset('health'), false);
+  view.enable();
+  const presetButtons = view.root.children[4].children;
+  assert.equal(presetButtons[1].attributes['aria-pressed'], 'false');
+  presetButtons[1].events.click();
+  assert.deepEqual(view.dashboard.children.map(node => node.id).filter(id => ids.includes(id)), [
+    'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelWeeklyReportMount',
+    'panelRegionsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount',
+  ]);
+  for (const id of ['fixed-before', 'fixed-between', 'fixed-after']) assert.equal(view.dashboard.children.findIndex(node => node.id === id), before.indexOf(id));
+  assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 2, preset: 'health', order: ['panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelWeeklyReportMount', 'panelRegionsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'] });
+});
+
+test('version one order migrates as custom and version two preset claims are validated', () => {
+  const custom = [...ids.slice(2), ...ids.slice(0, 2)];
+  const migrated = fixture().api.normalize({ version: 1, order: custom });
+  assert.deepEqual(JSON.parse(JSON.stringify(migrated)), { version: 2, preset: 'custom', order: custom });
+  assert.equal(fixture().api.normalize({ version: 2, preset: 'health', order: ids }), null);
+  assert.equal(fixture().api.normalize({ version: 2, preset: 'unknown', order: ids }), null);
+  assert.equal(fixture().api.normalize({ version: 2, preset: 'custom', order: ids, token: 'secret' }), null);
 });

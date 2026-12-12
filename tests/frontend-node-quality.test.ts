@@ -118,3 +118,41 @@ test('select all and current-list checks only target the visible quality grade',
   handlers.get('#cbAll')!({ target: { checked: false } });
   assert.equal(state.selected.size, 0);
 });
+
+test('quality explanations expose bilingual, bounded TCP evidence and preserve scoring shape', () => {
+  const checked = new Date().toISOString();
+  const input = { status: 'dead', latency_ms: 1800, fail_streak: 2, last_check: checked,
+    history: Array.from({ length: 4 }, (_, index) => ({ t: checked, ok: index ? 1 : 0, ms: 20 })) };
+  const context: any = {};
+  runInNewContext(quality, context);
+  const result = context.SubHubNodeQuality.scoreNodeQuality(input);
+  const english = context.SubHubNodeQuality.explainQuality(result, 'en');
+  const chinese = context.SubHubNodeQuality.explainQuality(result, 'zh-CN');
+  assert.equal(result.score, 2);
+  assert.equal(english.score, result.score);
+  assert.equal(english.gradeLabel, 'Poor');
+  assert.equal(english.evidence.type, 'Recent TCP probes');
+  assert.equal(english.evidence.samples, 4);
+  assert.equal(english.evidence.maximumSamples, 14);
+  assert.ok(english.reasons.some((reason: any) => reason.code === 'stability' && reason.points === 8));
+  assert.ok(chinese.reasons.every((reason: any) => typeof reason.title === 'string' && reason.title.length > 0));
+  assert.deepEqual(Object.keys(result).sort(), ['deductions', 'grade', 'label', 'reasons', 'samples', 'score']);
+});
+
+test('quality explanations keep absent evidence unrated and ignore malformed deduction details', () => {
+  const context: any = {};
+  runInNewContext(quality, context);
+  const engine = context.SubHubNodeQuality;
+  const unknown = engine.explainQuality(engine.scoreNodeQuality({ status: 'unknown' }), 'en');
+  assert.equal(unknown.score, null);
+  assert.equal(unknown.gradeLabel, 'Unrated');
+  assert.equal(unknown.evidence.samples, 0);
+  assert.equal(unknown.reasons[0].code, 'unrated');
+  const malformed = engine.explainQuality({ score: 101, grade: 'bogus', samples: 99,
+    deductions: [{ code: 'latency', points: Number.MAX_SAFE_INTEGER, reason: 123 }, { code: 'secret', points: 90 }] });
+  assert.equal(malformed.score, null);
+  assert.equal(malformed.grade, 'unknown');
+  assert.equal(malformed.evidence.samples, null);
+  assert.equal(malformed.reasons.length, 1);
+  assert.equal(malformed.reasons[0].code, 'unrated');
+});

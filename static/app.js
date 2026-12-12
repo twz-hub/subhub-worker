@@ -113,6 +113,7 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelKeyboardMacros?.clear();
   globalThis.SubHubPanelBatchSpeed?.clear();
   globalThis.SubHubPanelShareCard?.clear();
+  globalThis.SubHubPanelSharePage?.clear();
   globalThis.SubHubPanelNodeMap?.clear();
   globalThis.SubHubPanelSubHealth?.clear();
   globalThis.SubHubPanelNodeTags?.clear();
@@ -1302,6 +1303,14 @@ function renderNodeRow(n) {
   const rawQuality = nodeQuality(n);
   const quality = globalThis.SubHubI18n?.translateQuality(rawQuality) || rawQuality;
   const qualityLabel = globalThis.SubHubI18n?.t('quality.' + quality.grade) || quality.label;
+  const qualityEnglish = globalThis.SubHubI18n?.getLang?.() === 'en';
+  const qualityExplanation = globalThis.SubHubNodeQuality?.explainQuality?.(rawQuality, globalThis.SubHubI18n?.getLang?.()) || null;
+  const qualityDetails = qualityExplanation
+    ? qualityExplanation.reasons.map(reason => reason.title + (reason.points === null ? '' : (qualityEnglish ? ' (−' + reason.points + ')' : '（−' + reason.points + '）')) +
+      (qualityEnglish ? ': ' : '：') + reason.detail).join(qualityEnglish ? '; ' : '；') + (qualityEnglish ? ' · ' : ' · ') +
+      (qualityExplanation.evidence.samples === null ? (qualityEnglish ? 'Samples unknown' : '样本未知') : qualityExplanation.evidence.samples + ' / ' + qualityExplanation.evidence.maximumSamples +
+      (qualityEnglish ? ' valid TCP samples' : ' 个有效TCP样本')) + ' · ' + qualityExplanation.evidence.skipped
+    : (quality.reasons.join('；') || '当前未扣分');
   return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
     '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
     '<button class="node-name" type="button" aria-label="' + esc(globalThis.SubHubI18n?.t('nodes.details', { name: n.name }) || '查看节点详情：' + n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
@@ -1312,7 +1321,7 @@ function renderNodeRow(n) {
     '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.group ? 'group:' + n.group : (n.country || 'OTHER')) + '" aria-label="' + esc(n.group ? '筛选分组：' + n.group : '筛选地区：' + countryLabel(n.country || 'OTHER')) + '">' +
     (n.group ? iconHTML('tag') + ' ' + esc(n.group) : flagSVG(n.country || 'OTHER') + ' ' + esc(countryLabel(n.country || 'OTHER'))) + '</button></div>' +
     '<div class="node-status-cell">' + statusBadge(n) + '</div>' +
-    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(globalThis.SubHubI18n?.getLang() === 'en' ? 'Quality: ' + qualityLabel + ', expand evidence' : '质量评分：' + qualityLabel + '，展开评分依据') + '">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(qualityLabel) + '</summary><div class="quality-tooltip">' + esc(quality.reasons.join('；') || '当前未扣分') + '<br>' + (globalThis.SubHubI18n?.getLang() === 'en' ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
+    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(globalThis.SubHubI18n?.getLang() === 'en' ? 'Quality: ' + qualityLabel + ', expand evidence' : '质量评分：' + qualityLabel + '，展开评分依据') + '">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(qualityLabel) + '</summary><div class="quality-tooltip">' + esc(qualityDetails) + '<br>' + (globalThis.SubHubI18n?.getLang() === 'en' ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
     '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
@@ -2273,6 +2282,7 @@ function renderSubs() {
   globalThis.SubHubPanelSubCalendar?.update();
   globalThis.SubHubPanelSubHealth?.update();
   globalThis.SubHubPanelShareCard?.update();
+  globalThis.SubHubPanelSharePage?.update();
   const box = $('#subSourceList');
   $('#subSourceCount').textContent = state.subs.length;
   globalThis.SubHubPanelWeeklyReport?.update();
@@ -3131,6 +3141,7 @@ function applyRole() {
     globalThis.SubHubPanelKeyboardMacros?.clear();
     globalThis.SubHubPanelBatchSpeed?.clear();
     globalThis.SubHubPanelShareCard?.clear();
+    globalThis.SubHubPanelSharePage?.clear();
     globalThis.SubHubPanelNodeMap?.clear();
     globalThis.SubHubPanelSubHealth?.clear();
     globalThis.SubHubPanelNodeTags?.clear();
@@ -3505,6 +3516,11 @@ globalThis.SubHubPanelDeferredAssets?.register('shareCard', parent => {
   globalThis.SubHubPanelShareCard?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs, copyText });
   globalThis.SubHubPanelShareCard?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('sharePage', parent => {
+  globalThis.SubHubPanelSharePage?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    getSubs: () => state.subs, copyText });
+  globalThis.SubHubPanelSharePage?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.bind({ authorized: isAdmin, epoch: () => authEpoch, getCharts: () => {
     const charts = [];
@@ -3532,6 +3548,7 @@ globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
+  globalThis.SubHubPanelSharePage?.update();
   globalThis.SubHubNodeBatch?.update();
   globalThis.SubHubPanelWeeklyReport?.update();
   globalThis.SubHubPanelSubTemplates?.update();

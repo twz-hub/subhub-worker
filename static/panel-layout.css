@@ -4,5 +4,8 @@
 .panel-layout-list li span { flex: 1 1 8rem; overflow-wrap: anywhere; }
 .panel-layout-list li[draggable="true"] { cursor: grab; }
 .panel-layout button, .panel-layout label { min-height: 44px; }
+.panel-layout-presets { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; align-items: center; }
+.panel-layout-presets [aria-pressed="true"] { border-color: var(--accent); color: var(--text); }
+.panel-layout-current-preset { padding: .45rem .7rem; border: 1px solid var(--border); border-radius: 999px; color: var(--text-dim); }
 .panel-layout :is(button,input):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 480px) { .panel-layout { padding: .75rem; } .panel-layout-list { padding-inline-start: 0; } }

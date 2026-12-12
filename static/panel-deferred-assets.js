@@ -2,6 +2,7 @@
 
 (() => {
   const definitions = Object.freeze({
+    sharePage: { mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '打开匿名分享摘要页', script: 'panel-share-page', style: 'panel-share-page' },
     subTemplates: { mount: 'panelSubTemplatesMount', button: 'panelSubTemplatesLoad', label: '打开订阅模板库', script: 'panel-sub-templates', style: 'panel-sub-templates' },
     performanceBudget: { mount: 'panelPerformanceBudgetMount', button: 'panelPerformanceBudgetLoad', label: '查看本地性能预算', script: 'panel-performance-budget', style: 'panel-performance-budget' },
     subCalendar: { mount: 'panelSubCalendarMount', button: 'panelSubCalendarLoad', label: '查看订阅事件日历', script: 'panel-sub-calendar', style: 'panel-sub-calendar' },

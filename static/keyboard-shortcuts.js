@@ -12,6 +12,8 @@
   const names = { search: '聚焦搜索', next: '下一个节点', previous: '上一个节点', select: '切换当前选择', all: '全选已渲染节点' };
   const storageKey = 'subhub_shortcuts_v1';
   let preferences = { enabled: true, keys: { ...defaults } }, persisted = true, settings = null, helpBody = null;
+  let recording = null;
+  const copy = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   function normalize(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, 'enabled') || !Object.hasOwn(value, 'keys') || typeof value.enabled !== 'boolean' ||
       !value.keys || typeof value.keys !== 'object' || Array.isArray(value.keys) || Object.keys(value.keys).length !== 5 ||
@@ -32,9 +34,29 @@
     if (!settings) return;
     settings.enabled.checked = preferences.enabled;
     for (const action of Object.keys(defaults)) settings.inputs[action].value = preferences.keys[action];
-    settings.feedback.textContent = persisted ? '快捷键偏好仅保存在当前浏览器，不包含账号或节点数据。' : '浏览器无法保存快捷键；本页仍可使用，刷新后可能恢复默认。';
+    for (const action of Object.keys(defaults)) {
+      settings.recordButtons[action].setAttribute('aria-pressed', String(recording?.action === action));
+      settings.recordButtons[action].textContent = recording?.action === action
+        ? copy('按 Esc 取消；输入单键', 'Press Esc to cancel; type one key')
+        : copy('录制按键', 'Record key');
+    }
+    settings.title.textContent = copy('自定义节点快捷键', 'Customize keyboard shortcuts');
+    settings.note.textContent = copy('只支持五个不同的小写字母或 /；? 帮助、方向键、数字页面导航、Esc、Tab 和 Ctrl/Meta+K 保留。录制按键需显式开始，只捕获单键。', 'Use five distinct lowercase letters or /. ?, arrows, number navigation, Esc, Tab and Ctrl/Meta+K are reserved. Explicitly start recording; only one key is captured.');
+    settings.enabledText.textContent = copy('启用节点操作快捷键', 'Enable node shortcuts');
+    settings.labels.forEach(([action, caption]) => {
+      const translated = copy(names[action], ({ '聚焦搜索': 'Focus search', '下一个节点': 'Next node', '上一个节点': 'Previous node', '切换当前选择': 'Toggle selection', '全选已渲染节点': 'Select rendered nodes' })[names[action]]);
+      caption.firstChild && (caption.firstChild.textContent = translated);
+      settings.inputs[action].setAttribute('aria-label', translated);
+      settings.recordButtons[action].setAttribute('aria-label', copy('录制“' + names[action] + '”快捷键', 'Record shortcut for ' + translated));
+    });
+    settings.save.textContent = copy('应用快捷键', 'Apply shortcuts'); settings.reset.textContent = copy('恢复默认快捷键', 'Restore defaults');
+    settings.feedback.textContent = recording
+      ? copy('录制仅在显式点击后进行；仅支持未组合的小写字母或 /。不会记录输入框内容。', 'Recording starts only after an explicit click. Unmodified lowercase letters or / only; text-field input is never recorded.')
+      : persisted ? copy('快捷键偏好仅保存在当前浏览器，不包含账号或节点数据。', 'Shortcut preferences are stored only in this browser; no account or node data is included.')
+        : copy('浏览器无法保存快捷键；本页仍可使用，刷新后可能恢复默认。', 'Shortcuts work on this page, but storage is unavailable and settings may reset after reload.');
   }
   function configure(value) {
+    cancelRecording();
     const clean = normalize(value);
     if (!clean) {
       if (settings) settings.feedback.textContent = '未应用：请为五个操作设置不同的小写字母或 /。数字、方向键、?、Tab、Esc 和组合键保留。';
@@ -93,6 +115,37 @@
   }
 
   function keydown(event) {
+    if (recording) {
+      if (!allowed() || recording.owner !== session().epoch) { cancelRecording(); return; }
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.(); cancelRecording();
+        if (settings) settings.feedback.textContent = copy('已取消录制，原快捷键未变。', 'Recording cancelled; the existing shortcut is unchanged.');
+        return;
+      }
+      if (event.key === 'Tab') { cancelRecording(); return; }
+      if (event.target !== recording.button || document.activeElement !== recording.button || editing(event.target)) {
+        cancelRecording(); return;
+      }
+      if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+        if (settings) settings.feedback.textContent = copy('组合键不会被录制；当前录制保持开启。', 'Modified shortcuts are not recorded; recording remains active.');
+        return;
+      }
+      event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.();
+      if (event.repeat || !/^[a-z/]$/.test(event.key)) {
+        if (settings) settings.feedback.textContent = copy('未录制：只接受未组合的小写字母或 /；Esc 取消。', 'Not recorded: use an unmodified lowercase letter or /; Esc cancels.');
+        return;
+      }
+      const conflict = Object.entries(preferences.keys).find(([action, key]) => action !== recording.action && key === event.key);
+      if (conflict) {
+        if (settings) settings.feedback.textContent = copy('此按键已分配给“' + names[conflict[0]] + '”；请录制其他按键。', 'This key is already assigned to “' + conflict[0] + '”; record a different key.');
+        return;
+      }
+      settings.inputs[recording.action].value = event.key;
+      const action = recording.action;
+      cancelRecording();
+      if (settings) settings.feedback.textContent = copy('已录入“' + names[action] + '”按键草稿；点击“应用快捷键”保存。', 'Shortcut draft recorded for “' + action + '”. Select Apply shortcuts to save.');
+      return;
+    }
     if (mask && !mask.hidden) {
       if (!allowed() || owner !== session().epoch) { close(false); return; }
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
@@ -127,27 +180,48 @@
     }
   }
 
+  function cancelRecording() {
+    if (!recording) return;
+    const previous = recording;
+    recording = null;
+    previous.button?.setAttribute('aria-pressed', 'false');
+    if (settings) settings.recordButtons[previous.action].textContent = copy('录制按键', 'Record key');
+  }
+
   function mountSettings(parent) {
     if (!parent || settings) return null;
     const root = document.createElement('section'); root.className = 'keyboard-settings';
-    const title = document.createElement('h3'); title.textContent = '自定义节点快捷键';
-    const note = document.createElement('p'); note.textContent = '只支持五个不同的小写字母或 /；? 帮助、方向键、数字页面导航、Esc、Tab 和 Ctrl/Meta+K 保留。';
+    const title = document.createElement('h3'); title.textContent = copy('自定义节点快捷键', 'Customize keyboard shortcuts');
+    const note = document.createElement('p'); note.textContent = copy('只支持五个不同的小写字母或 /；? 帮助、方向键、数字页面导航、Esc、Tab 和 Ctrl/Meta+K 保留。录制按键需显式开始，只捕获单键。', 'Use five distinct lowercase letters or /. ?, arrows, number navigation, Esc, Tab and Ctrl/Meta+K are reserved. Explicitly start recording; only one key is captured.');
     const enabledLabel = document.createElement('label'), enabled = document.createElement('input'); enabled.type = 'checkbox';
-    const enabledText = document.createElement('span'); enabledText.textContent = '启用节点操作快捷键'; enabledLabel.append(enabled, enabledText);
+    const enabledText = document.createElement('span'); enabledText.textContent = copy('启用节点操作快捷键', 'Enable node shortcuts'); enabledLabel.append(enabled, enabledText);
     const fields = document.createElement('div'); fields.className = 'keyboard-settings-fields';
-    const inputs = {};
+    const inputs = {}, recordButtons = {}, labels = [];
     for (const [action, name] of Object.entries(names)) {
-      const label = document.createElement('label'), caption = document.createElement('span'), input = document.createElement('input');
-      caption.textContent = name; input.type = 'text'; input.maxLength = 1; input.className = 'input'; input.autocomplete = 'off'; input.spellcheck = false;
-      label.append(caption, input); fields.appendChild(label); inputs[action] = input;
+      const field = document.createElement('div'), caption = document.createElement('label'), input = document.createElement('input');
+      field.className = 'keyboard-shortcut-setting'; caption.textContent = copy(name, ({ '聚焦搜索': 'Focus search', '下一个节点': 'Next node', '上一个节点': 'Previous node', '切换当前选择': 'Toggle selection', '全选已渲染节点': 'Select rendered nodes' })[name]);
+      input.type = 'text'; input.maxLength = 1; input.className = 'input'; input.autocomplete = 'off'; input.spellcheck = false; input.setAttribute('aria-label', copy(name, caption.textContent));
+      caption.appendChild(input);
+      labels.push([action, caption]);
+      const recordButton = document.createElement('button'); recordButton.type = 'button'; recordButton.className = 'btn btn-ghost'; recordButton.textContent = copy('录制按键', 'Record key'); recordButton.setAttribute('aria-pressed', 'false');
+      recordButton.setAttribute('aria-label', copy('录制“' + name + '”快捷键', 'Record shortcut for ' + caption.textContent));
+      recordButton.addEventListener('click', () => {
+        if (!allowed()) return;
+        cancelRecording(); recording = { action, button: recordButton, owner: session().epoch };
+        recordButton.setAttribute('aria-pressed', 'true'); recordButton.focus();
+        if (settings) settings.feedback.textContent = copy('请按一个未组合的小写字母或 /；Esc 取消，不会自动保存。', 'Press one unmodified lowercase letter or /. Esc cancels. Nothing is saved automatically.');
+        renderPreferences();
+      });
+      const controls = document.createElement('div'); controls.className = 'keyboard-shortcut-controls'; controls.append(caption, recordButton); field.appendChild(controls); fields.appendChild(field);
+      inputs[action] = input; recordButtons[action] = recordButton;
     }
-    const save = document.createElement('button'); save.type = 'button'; save.className = 'btn btn-primary'; save.textContent = '应用快捷键';
+    const save = document.createElement('button'); save.type = 'button'; save.className = 'btn btn-primary'; save.textContent = copy('应用快捷键', 'Apply shortcuts');
     save.addEventListener('click', () => configure({ enabled: enabled.checked, keys: Object.fromEntries(Object.keys(defaults).map(action => [action, inputs[action].value])) }));
-    const reset = document.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.textContent = '恢复默认快捷键';
-    reset.addEventListener('click', () => configure({ enabled: true, keys: { ...defaults } }));
+    const reset = document.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.textContent = copy('恢复默认快捷键', 'Restore defaults');
+    reset.addEventListener('click', () => { cancelRecording(); configure({ enabled: true, keys: { ...defaults } }); });
     const feedback = document.createElement('p'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
     root.append(title, note, enabledLabel, fields, save, reset, feedback); parent.appendChild(root);
-    settings = { root, enabled, inputs, feedback }; renderPreferences(); return root;
+    settings = { root, title, note, enabled, enabledText, inputs, recordButtons, labels, save, reset, feedback }; renderPreferences(); return root;
   }
 
   function mount(parent) {
@@ -168,6 +242,7 @@
     mask.addEventListener('click', event => { if (event.target === mask) close(); });
     document.addEventListener('keydown', keydown);
     document.addEventListener('focusin', event => {
+      if (recording && event.target !== recording.button) cancelRecording();
       if (!mask || mask.hidden) return;
       if (!allowed() || owner !== session().epoch) { close(false); return; }
       if (!mask.contains(event.target)) closeButton.focus();
@@ -175,6 +250,7 @@
   }
 
   readPreferences();
+  globalThis.addEventListener?.('blur', cancelRecording);
   globalThis.addEventListener?.('storage', event => { if (event.key === null || event.key === storageKey) { readPreferences(); renderPreferences(); } });
-  globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, mountSettings, normalize, configure, snapshot, clear() { close(false); }, open, isOpen: () => !!mask && !mask.hidden });
+  globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, mountSettings, normalize, configure, snapshot, clear() { cancelRecording(); close(false); }, open, isOpen: () => !!mask && !mask.hidden });
 })();

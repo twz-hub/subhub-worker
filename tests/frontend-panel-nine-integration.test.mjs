@@ -16,7 +16,7 @@ test('deferred panel modules mount only through guarded callbacks', () => {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); }, update(values) { updates.push(values); } };
   }
   const source = app.slice(app.indexOf("globalThis.SubHubPanelDeferredAssets?.register('observations'"), app.indexOf('globalThis.SubHubI18n?.bind({ onChange:'));
-  for (const name of ['SubHubPanelSubTemplates', 'SubHubPanelPerformanceBudget']) {
+  for (const name of ['SubHubPanelSubTemplates', 'SubHubPanelPerformanceBudget', 'SubHubPanelSharePage']) {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); } };
   }
   for (const name of ['SubHubPanelNodeMap', 'SubHubPanelSubHealth', 'SubHubPanelNodeTags', 'SubHubPanelPwa', 'SubHubPanelSubCalendar', 'SubHubPanelBatchExport', 'SubHubPanelThemeEditor']) {
@@ -24,13 +24,13 @@ test('deferred panel modules mount only through guarded callbacks', () => {
   }
   runInNewContext(source, context);
   assert.equal(mounted.length, 0);
-  assert.equal(callbacks.size, 25);
+  assert.equal(callbacks.size, 26);
   for (const [name, entry] of callbacks) {
     assert.equal(entry.guard.authorized(), true);
     assert.equal(entry.guard.epoch(), 7);
     entry.mount(name);
   }
-  assert.equal(mounted.length, 25);
+  assert.equal(mounted.length, 26);
   assert.deepEqual(updates, [context.state.subs]);
   assert.deepEqual(bound.get('SubHubPanelHealthCalendar').getNodes(), []);
   assert.deepEqual(bound.get('SubHubPanelSubscriptionTraffic').getSubs(), ['source']);
