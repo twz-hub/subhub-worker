@@ -216,6 +216,23 @@ test('quality explanation makes the zero-score floor explicit when deductions ex
   assert.match(explanation.calculation.note, /最低为 0/);
 });
 
+test('quality explanations prioritize largest actionable deductions while preserving score and tied rule order', () => {
+  const context: any = {};
+  runInNewContext(quality, context);
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const checked = new Date(now - 48 * 3600000).toISOString();
+  const result = context.SubHubNodeQuality.scoreNodeQuality({ status: 'dead', latency_ms: 1200, fail_streak: 2,
+    last_check: checked, history: [{ t: checked, ok: 0 }, { t: checked, ok: 1 }] }, now);
+  const explanation = context.SubHubNodeQuality.explainQuality(result, 'en');
+  assert.deepEqual(JSON.parse(JSON.stringify(explanation.reasons.map((reason: any) => reason.code))), [
+    'unavailable', 'latency', 'stability', 'samples', 'fail_streak', 'freshness',
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(explanation.reasons.map((reason: any) => reason.points))), [55, 25, 15, 10, 10, 5]);
+  assert.equal(explanation.reasons[0].nextStep, 'Confirm the node should remain, then retest it manually.');
+  assert.equal(explanation.score, result.score);
+  assert.equal(result.score, 0);
+});
+
 test('quality explanation describes the implemented history slice and sample-count tiers', () => {
   const context: any = {};
   runInNewContext(quality, context);

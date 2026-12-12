@@ -138,6 +138,7 @@
       title: choose(['当前证据没有触发扣分', 'Current evidence triggered no deductions']),
       detail: choose(['这不代表代理带宽或用户侧连通性保证。', 'This does not guarantee proxy throughput or client-side connectivity.']),
         nextStep: choose(['无需为此评分操作；客户端体验请单独验证。', 'No action needed for this score; verify client experience separately.']) });
+    reasons.sort((left, right) => (right.points ?? 0) - (left.points ?? 0));
     const coverage = samples === null ? 'unknown' : samples < 3 ? 'limited' : samples < 8 ? 'developing' : 'broader';
     return { score: rated ? result.score : null, grade, gradeLabel: choose(explanationText.grades[grade]),
       calculation: { startingScore: 100, deductionPoints, floorApplied: rated && rawScore < 0,

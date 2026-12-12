@@ -43,7 +43,7 @@
   const formatHint = document.createElement('span');
   formatHint.className = 'source-export-format-hint';
   formatHint.id = 'sourceExportFormatHint';
-  formatHint.textContent = 'Clash / Mihomo：YAML；sing-box：JSON 配置；Base64：节点链接文本。';
+  formatHint.textContent = 'Clash / Mihomo：YAML；sing-box：JSON 配置；Base64：节点链接文本。复制正文暂存上限 2 MiB；超限时仍可下载，需从文件复制。';
   target.setAttribute('aria-describedby', 'sourceExportFormatHint');
   targetLabel.append(formatHint);
 

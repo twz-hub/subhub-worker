@@ -103,6 +103,23 @@ test('multiword search and explicit type, region, and health filters use safe lo
   assert.equal(view.results.children.length, 0);
 });
 
+test('group filters support quoted multiword group names using the loaded group field only', () => {
+  const view = fixture();
+  view.setNodes([
+    { id: 'work', name: 'Berlin backup', group: 'Work VPN', server: 'hidden-server' },
+    { id: 'home', name: 'Berlin backup', group: 'Home VPN' },
+  ]);
+  view.api.open();
+  view.search('group:"Work VPN" "Berlin backup"');
+  assert.equal(view.results.children.length, 1);
+  assert.match(view.results.textContent, /Berlin backup/);
+  view.search('group:"Missing VPN"');
+  assert.equal(view.results.children.length, 0);
+  view.search('hidden-server');
+  assert.equal(view.results.children.length, 0);
+  assert.match(view.input.attributes['aria-label'], /分组筛选/);
+});
+
 test('quoted phrases stay together and unclosed quotes fail closed', () => {
   const view = fixture();
   view.setNodes([

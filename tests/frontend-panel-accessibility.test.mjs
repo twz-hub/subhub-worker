@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-accessibility.js', import.meta.url), 'utf8');
 function fixture() {
   const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, dataset: {}, textContent: '', id: '',
-    setAttribute(key, value) { this.attributes[key] = value; }, closest() { return this.ancestorHidden ? {} : null; },
+    setAttribute(key, value) { this.attributes[key] = value; }, closest() { return this.ancestorHidden ? {} : null; }, getClientRects() { return this.cssHidden ? [] : [1]; },
     replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); }, prepend(child) { this.children.unshift(child); },
     addEventListener(key, callback) { this.events[key] = callback; }, focus() { document.activeElement = this; }, remove() { this.isConnected = false; } });
   const heading = element(), section = element(), body = element(); section.querySelector = () => heading;
@@ -62,6 +62,17 @@ test('language update announces translated page without moving focus or replacin
   assert.match(button.textContent, /Skip navigation/);
   assert.equal(root.children[1].textContent, 'Current page: Node workspace');
   view.heading.hidden = true; view.api.jump(); assert.equal(view.document.activeElement, view.section);
+});
+
+test('skip navigation rejects CSS-hidden targets and falls back only to a visible page container', () => {
+  const view = fixture();
+  view.heading.cssHidden = true;
+  assert.equal(view.api.jump(), true);
+  assert.equal(view.document.activeElement, view.section);
+  view.document.activeElement = null;
+  view.section.cssHidden = true;
+  assert.equal(view.api.jump(), false);
+  assert.equal(view.document.activeElement, null);
 });
 
 test('skip control has visible focus, touch dimensions and reduced-motion support', () => {

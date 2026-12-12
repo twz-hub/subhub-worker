@@ -125,6 +125,7 @@ test('source tools load and download the selected format in the current session'
   assert.equal(view.copy['aria-describedby'], 'sourceExportSafety');
   await load(view, 'Safe <source>');
   assert.match(view.hint.textContent, /Clash \/ Mihomo：YAML；sing-box：JSON 配置；Base64：节点链接文本/);
+  assert.match(view.hint.textContent, /暂存上限 2 MiB；超限时仍可下载/);
   assert.equal(view.target['aria-describedby'], 'sourceExportFormatHint');
   assert.equal(view.source.children[0].textContent, 'Safe <source> · 2 节点');
   assert.equal(view.download.disabled, false);

@@ -11,7 +11,8 @@
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const text = (chinese, translated) => english() ? translated : chinese;
   const page = () => Object.hasOwn(pages, dependencies.getPage?.()) ? dependencies.getPage() : null;
-  const visible = element => !!element && element.isConnected !== false && !element.hidden && !element.closest?.('[hidden], [inert]');
+  const visible = element => !!element && element.isConnected !== false && !element.hidden && !element.closest?.('[hidden], [inert]') &&
+    (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
   const create = (tag, className) => { const element = document.createElement(tag); element.className = className; return element; };
 
   function readPreferences() {
