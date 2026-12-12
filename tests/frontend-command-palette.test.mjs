@@ -66,6 +66,20 @@ test('global Ctrl+K and Meta+K open local navigation and keyboard execution', ()
   view.key('Escape'); assert.equal(view.mask.hidden, true);
 });
 
+test('Escape clears an active search before closing the palette', () => {
+  const view = fixture();
+  view.setNodes([{ id: 'tokyo', name: 'Tokyo edge' }]);
+  view.api.open(); view.search('Tokyo');
+  assert.equal(view.results.children.length, 1);
+  view.key('Escape');
+  assert.equal(view.api.isOpen(), true);
+  assert.equal(view.input.value, '');
+  assert.ok(view.results.children.length > 0);
+  assert.equal(view.document.activeElement, view.input);
+  view.key('Escape');
+  assert.equal(view.api.isOpen(), false);
+});
+
 test('search only reads safe node fields, bounds results and scans, and renders hostile text safely', () => {
   const view = fixture();
   view.setNodes(Array.from({ length: 5001 }, (_, index) => ({ id: 'n' + index,

@@ -230,7 +230,11 @@
     if (mask && !mask.hidden) {
       if (!current()) { close(false); return; }
       if (event.defaultPrevented) return;
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation?.(); close(); }
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation?.();
+        if (input.value) { input.value = ''; search(); }
+        else close();
+      }
       else if (event.key === 'Home' || event.key === 'End') {
         if (!matches.length) return;
         event.preventDefault();

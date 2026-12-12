@@ -92,6 +92,7 @@
   let session = null;
   let active = null;
   let sources = [];
+  let sourcesTruncated = false;
   let retryAction = null;
   let generated = null;
   let copying = null;
@@ -137,6 +138,7 @@
     active = null;
     session = null;
     sources = [];
+    sourcesTruncated = false;
     source.replaceChildren();
     source.value = '';
     target.value = 'clash';
@@ -200,10 +202,10 @@
     retryAction = null;
     if (current) {
       const format = target.value === 'singbox' ? 'sing-box JSON' : target.value === 'base64' ? 'Base64 链接文本' : 'Clash / Mihomo YAML';
-      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。格式可选 Clash / Mihomo YAML、sing-box JSON 或 Base64 链接文本。';
+      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。格式可选 Clash / Mihomo YAML、sing-box JSON 或 Base64 链接文本。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
     }
-    else if (!sources.length) status.textContent = '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。';
-    else status.textContent = '选择来源后查看关联节点数和可导出状态。';
+    else if (!sources.length) status.textContent = '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
+    else status.textContent = '选择来源后查看关联节点数和可导出状态。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
   }
 
   async function loadSources() {
@@ -222,6 +224,7 @@
         throw new Error(data?.error || '订阅来源加载失败');
       }
       const previous = source.value;
+      sourcesTruncated = data.sources.length > 100;
       sources = data.sources.slice(0, 100).filter(item => typeof item?.id === 'string' &&
         typeof item?.name === 'string' && Number.isSafeInteger(item?.node_count) && item.node_count >= 0);
       const options = sources.map(item => {

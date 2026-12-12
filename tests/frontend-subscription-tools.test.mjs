@@ -177,6 +177,19 @@ test('load and export failures offer safe retry actions with useful guidance', a
   assert.equal(view.downloads.length, 1);
 });
 
+test('source picker discloses when its bounded list omits additional sources', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  const sources = Array.from({ length: 101 }, (_, index) => ({ id: 'source-' + index, name: 'Source ' + index, node_count: 1 }));
+  view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources }) });
+  await loading;
+  assert.equal(view.source.children.length, 100);
+  assert.equal(view.source.children[99].value, 'source-99');
+  assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+  await view.source.dispatch('change');
+  assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+});
+
 test('generated config copy clears on source and format change and does not survive logout', async () => {
   const view = fixture();
   await load(view);

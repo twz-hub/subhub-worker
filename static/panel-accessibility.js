@@ -115,7 +115,8 @@
     root.hidden = !currentPage;
     root.setAttribute('aria-label', text('页面辅助导航', 'Page accessibility navigation'));
     button.textContent = text('跳过导航，前往当前页面内容', 'Skip navigation to current page content');
-    button.setAttribute('aria-controls', currentPage ? 'page-' + currentPage : '');
+    if (currentPage) button.setAttribute('aria-controls', 'page-' + currentPage);
+    else button.removeAttribute('aria-controls');
     const message = currentPage ? text('当前页面：', 'Current page: ') + pages[currentPage][english() ? 1 : 0] : '';
     if (status.textContent !== message) status.textContent = message;
     applyPreferences();

@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-accessibility.js', import.meta.url), 'utf8');
 function fixture(options = {}) {
   const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, dataset: {}, textContent: '', id: '',
-    setAttribute(key, value) { this.attributes[key] = value; }, closest() { return this.ancestorHidden ? {} : null; }, getClientRects() { return this.cssHidden ? [] : [1]; },
+    setAttribute(key, value) { this.attributes[key] = value; }, removeAttribute(key) { delete this.attributes[key]; }, closest() { return this.ancestorHidden ? {} : null; }, getClientRects() { return this.cssHidden ? [] : [1]; },
     replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); }, prepend(child) { this.children.unshift(child); },
     addEventListener(key, callback) { this.events[key] = callback; }, focus() { document.activeElement = this; }, remove() { this.isConnected = false; } });
   const heading = element(), section = element(), body = element(); section.querySelector = () => heading;
@@ -43,6 +43,7 @@ test('hidden pages, invalid routes and visible dialogs block skip focus', () => 
   assert.equal(view.api.jump(), false);
   assert.equal(view.document.activeElement, null);
   assert.equal(view.body.children[0].hidden, true);
+  assert.equal(view.body.children[0].children[0].attributes['aria-controls'], undefined);
 });
 
 test('session loss clears context and stale skip handlers cannot focus new account', () => {
