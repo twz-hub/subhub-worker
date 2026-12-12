@@ -63,6 +63,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        dataWriteSerialized: true,
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),

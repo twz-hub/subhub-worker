@@ -1,5 +1,5 @@
 import { Env, NodeRecord, ParsedNode, Settings } from './types';
-import { id, int, jsonBatches, now, parseJSON, PublicError, str } from './util';
+import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str } from './util';
 import { detectCountry, fingerprint } from './parser';
 import { groupNodesBySource } from './source-groups';
 
@@ -119,27 +119,48 @@ export async function backupPayload(env: Env) {
 }
 
 export async function syncSubscription(env: Env, sub: Record<string, any>) {
-  const { fetchSubscription, parseTraffic } = await import('./fetch');
-  const { parseSubscriptionResponse } = await import('./parser');
+  const { fetchSubscription } = await import('./fetch');
   const response = await fetchSubscription(env, sub.url);
-  const traffic = parseTraffic(response.headers.get('subscription-userinfo'));
-  const { nodes, errors, kind } = await parseSubscriptionResponse(response.text);
+  return syncSubscriptionContent(env, sub, response.text, response.headers.get('subscription-userinfo'));
+}
+
+export async function syncSubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null = null) {
+  const { parseTraffic } = await import('./fetch');
+  const { parseSubscriptionResponse } = await import('./parser');
+  const contentHash = await sha256(text);
+  if (sub.content_hash === contentHash) return { added: 0, removed: 0, skipped: parseJSON<string[]>(sub.node_ids, []).length, unchanged: true };
+  const traffic = parseTraffic(userinfo);
+  const { nodes, errors, kind } = await parseSubscriptionResponse(text);
   // A partial parse is not an authoritative list of removals or subscription references.
   if (errors.length) throw new PublicError(`订阅内容未能完整解析，已取消同步并保留现有节点：${errors[0]}`);
   const source = 'sub:' + sub.id;
   const oldIds = parseJSON<string[]>(sub.node_ids, []);
   const [old, otherSubs] = await env.DB.batch<any>([
-    env.DB.prepare('SELECT id,fingerprint,source FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
+    env.DB.prepare('SELECT id,fingerprint,source,name FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
     env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id!=?').bind(sub.id),
   ]);
   const sharedIds = new Set(otherSubs.results.flatMap(row => parseJSON<string[]>(row.node_ids, [])));
-  const newFPs = new Set(await Promise.all(nodes.map(n => fingerprint(n.detail))));
+  const fingerprints = await Promise.all(nodes.map(node => fingerprint(node.detail)));
+  const newFPs = new Set(fingerprints);
   const removed = old.results.filter(n => !newFPs.has(str(n.fingerprint)) && str(n.source).startsWith('sub:') && !sharedIds.has(str(n.id))).map(n => str(n.id));
   const result = await prepareNodeInsert(env, nodes, source, removed.length);
   const statements: D1PreparedStatement[] = [env.DB.prepare(
-    'UPDATE subscriptions SET node_ids=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=? WHERE id=?')
-    .bind(JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(traffic || parseJSON(sub.traffic, {})), traffic ? now() : sub.traffic_updated || null, sub.id)];
-  // The caller holds the data-write lease, so the shared reference snapshot stays valid.
+    'UPDATE subscriptions SET node_ids=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=?,content_hash=? WHERE id=?')
+    .bind(JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(traffic || parseJSON(sub.traffic, {})), traffic ? now() : sub.traffic_updated || null, contentHash, sub.id)];
+  const oldByFingerprint = new Map(old.results.map(row => [str(row.fingerprint), row]));
+  const renamed = new Set<string>();
+  const updates: Array<{ id: string; name: string; country: string }> = [];
+  for (const [index, node] of nodes.entries()) {
+    const previous = oldByFingerprint.get(fingerprints[index]);
+    if (previous && previous.source === source && previous.name !== node.name && !renamed.has(str(previous.id))) {
+      updates.push({ id: str(previous.id), name: node.name, country: detectCountry(node.name) });
+      renamed.add(str(previous.id));
+    }
+  }
+  for (const batch of jsonBatches(updates, 1000)) statements.push(env.DB.prepare(`UPDATE nodes SET
+    name=json_extract(changes.value,'$.name'),country=json_extract(changes.value,'$.country')
+    FROM json_each(?) AS changes WHERE nodes.id=json_extract(changes.value,'$.id')`).bind(batch));
+  // The caller serializes writes through the coordinator or a data-write lease.
   if (removed.length) statements.push(env.DB.prepare(`DELETE FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND source LIKE 'sub:%'`)
     .bind(JSON.stringify(removed)));
   statements.push(...result.statements());

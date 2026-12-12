@@ -1,12 +1,12 @@
 import type { Context, Env, Handler } from './types';
-import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, updateNode } from './store';
+import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, syncSubscriptionContent, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { clashStatus, syncClash } from './clash';
-import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, str } from './util';
+import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str } from './util';
 import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
@@ -58,12 +58,17 @@ async function parsedImport(ctx: Context, allowEmpty = false) {
   if (ctx.data.mode === 'sub') {
     const url = publicURL(str(ctx.data.value)).href;
     const response = await fetchSubscription(ctx.env, url);
-    return { ...parse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url };
+    return { ...parse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url, contentHash: await sha256(response.text) };
   }
-  return { ...parse(str(ctx.data.value)), traffic: null, url: '' };
+  if (ctx.data.source_url !== undefined && typeof ctx.data.source_url !== 'string') throw new PublicError('订阅来源地址需为文本');
+  if (ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') throw new PublicError('订阅流量头需为文本');
+  const text = str(ctx.data.value);
+  return { ...parse(text), traffic: parseTraffic(ctx.data.subscription_userinfo || null),
+    url: ctx.data.source_url ? publicURL(ctx.data.source_url).href : '', contentHash: await sha256(text) };
 }
 
-export async function withDataLock<T>(env: Env, fn: () => Promise<T>): Promise<T> {
+export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSerialized = false): Promise<T> {
+  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn();
   const lease = await acquireLease(env, 'data-write', 180);
   if (!lease) throw new AppSignal('BUSY_DATA_WRITE');
   try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
@@ -114,6 +119,9 @@ const routes: Record<string, Handler> = {
       return fail('分组名称需为不超过 40 个字符的文本');
     }
     const parsed = await parsedImport(ctx);
+    if (parsed.url && parsed.errors.length) {
+      throw new PublicError(`订阅内容未能完整解析，已取消导入：${parsed.errors[0]}`);
+    }
     let sub = parsed.url ? await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE url=?').bind(parsed.url).first<any>() : null;
     if (sub) return fail('此订阅源已存在，请使用同步操作', 409);
     if (parsed.url && Number((await ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM subscriptions').first<any>())!.n) >= 100) return fail('订阅源上限为 100 条');
@@ -123,8 +131,8 @@ const routes: Record<string, Handler> = {
     const statements = result.statements();
     if (parsed.url) {
       const name = str(ctx.data.name).trim().slice(0, 128) || new URL(parsed.url).hostname;
-      statements.push(ctx.env.DB.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,last_sync,traffic,traffic_updated) VALUES(?,?,?,?,?,?,?,?)')
-        .bind(subId, name, parsed.url, JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(parsed.traffic || {}), parsed.traffic ? now() : null));
+      statements.push(ctx.env.DB.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,last_sync,traffic,traffic_updated,content_hash) VALUES(?,?,?,?,?,?,?,?,?)')
+        .bind(subId, name, parsed.url, JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(parsed.traffic || {}), parsed.traffic ? now() : null, parsed.contentHash));
       sub = { id: subId, name };
     }
     if (statements.length) await ctx.env.DB.batch(statements);
@@ -133,12 +141,15 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/nodes/delete': async ctx => {
     const ids = cleanIds(ctx.data.ids); if (!ids.length) return fail('未选择节点');
-    const result = await ctx.env.DB.prepare('DELETE FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)).run();
-    return ok({ deleted: result.meta.changes });
+    const result = await ctx.env.DB.batch([
+      ctx.env.DB.prepare('DELETE FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)),
+      ctx.env.DB.prepare('UPDATE subscriptions SET content_hash=NULL WHERE EXISTS (SELECT 1 FROM json_each(node_ids) WHERE value IN (SELECT value FROM json_each(?)))').bind(JSON.stringify(ids)),
+    ]);
+    return ok({ deleted: result[0].meta.changes });
   },
   'POST /api/nodes/clear': async ctx => {
     const result = await ctx.env.DB.batch([ctx.env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
-      ctx.env.DB.prepare('DELETE FROM nodes'), ctx.env.DB.prepare("UPDATE subscriptions SET node_ids='[]'")]);
+      ctx.env.DB.prepare('DELETE FROM nodes'), ctx.env.DB.prepare("UPDATE subscriptions SET node_ids='[]',content_hash=NULL")]);
     return ok({ deleted: result[1].meta.changes });
   },
   'POST /api/nodes/test': async ctx => {
@@ -185,14 +196,19 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/subs/sync': async ctx => {
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first();
-    return sub ? ok(await syncSubscription(ctx.env, sub)) : fail('订阅源不存在', 404);
+    if (!sub) return fail('订阅源不存在', 404);
+    if ('value' in ctx.data) {
+      if (typeof ctx.data.value !== 'string' || ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') return fail('订阅正文与流量头需为文本');
+      return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+    }
+    return ok(await syncSubscription(ctx.env, sub));
   },
   'POST /api/subs/update': async ctx => {
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<any>();
     if (!sub) return fail('订阅源不存在', 404);
     const name = str(ctx.data.name).trim().slice(0, 128) || sub.name, url = ctx.data.url ? publicURL(str(ctx.data.url)).href : sub.url;
     if (await ctx.env.DB.prepare('SELECT id FROM subscriptions WHERE url=? AND id!=?').bind(url, sub.id).first()) return fail('订阅地址已存在', 409);
-    await ctx.env.DB.prepare('UPDATE subscriptions SET name=?,url=? WHERE id=?').bind(name, url, sub.id).run();
+    await ctx.env.DB.prepare('UPDATE subscriptions SET name=?,url=?,content_hash=NULL WHERE id=?').bind(name, url, sub.id).run();
     return ok({ name, url });
   },
   'POST /api/subs/delete': async ctx => {
@@ -323,4 +339,4 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
-  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx)) : handler]));
+  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

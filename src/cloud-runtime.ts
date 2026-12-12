@@ -175,6 +175,7 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  dataWriteSerialized?: true;
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;
   invalidate(key?: string): void;
   status(settings: Settings): Record<string, unknown>;

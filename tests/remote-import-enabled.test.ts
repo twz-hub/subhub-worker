@@ -4,6 +4,8 @@ import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import type { Env } from '../src/types.ts';
+import { ApplicationCache } from '../src/cloud-runtime.ts';
+import { createSchedulerState, runScheduledStep } from '../src/scheduler.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -22,11 +24,74 @@ const CONTENT = 'trojan://synthetic-a@alpha.example.invalid:443#alpha\n' +
   'trojan://synthetic-b@beta.example.invalid:443#beta';
 const TRAFFIC = { upload: 20, download: 30, total: 1000 };
 
+function serializedRuntime(env: Env) {
+  const cache = new ApplicationCache();
+  env.CLOUD = {
+    dataWriteSerialized: true,
+    memo: (key, ttl, load) => cache.memo(key, ttl, load),
+    invalidate: key => key ? cache.delete(key) : cache.clear(),
+    status: () => ({}), reserveHealthQueue: async () => {},
+  };
+}
+
+test('manual source imports save traffic and identical body syncs perform zero D1 writes in the coordinator', async t => {
+  const view = await fixture(t);
+  view.env.REMOTE_HTTP_ENABLED = 'false';
+  serializedRuntime(view.env);
+  const imported = await view.request('/api/nodes/import', { mode: 'text', value: CONTENT, source_url: FEED,
+    subscription_userinfo: 'upload=20;download=30;total=1000' });
+  assert.equal(imported.status, 200);
+  const subId = imported.data.sub_id;
+  assert.ok(subId);
+  const source = view.database.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(subId)!;
+  assert.deepEqual(JSON.parse(String(source.traffic)), TRAFFIC);
+  const before = view.database.db.prepare('SELECT total_changes() AS n').get()!.n;
+  const synced = await view.request('/api/subs/sync', { id: subId, value: CONTENT, subscription_userinfo: 'upload=30;download=40;total=1000' });
+  assert.equal(synced.status, 200);
+  assert.equal(synced.data.unchanged, true);
+  assert.equal(view.database.db.prepare('SELECT total_changes() AS n').get()!.n, before);
+  assert.deepEqual(view.calls(), { dns: 0, upstream: 0 });
+  const renamed = await view.request('/api/subs/sync', { id: subId, value: CONTENT.replace('#alpha', '#renamed-alpha') });
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.data.added, 0);
+  assert.equal(view.database.db.prepare("SELECT COUNT(*) AS n FROM nodes WHERE name='renamed-alpha'").get()!.n, 1);
+  await view.request('/api/nodes/clear', {});
+  const reimported = await view.request('/api/subs/sync', { id: subId, value: CONTENT });
+  assert.equal(reimported.data.added, 2, 'clear must invalidate the old content digest');
+});
+
+test('scheduler persists source cooldowns without D1 writes and rotates after unchanged and failed fetches', async t => {
+  const view = await fixture(t);
+  serializedRuntime(view.env);
+  const imported = await view.request('/api/nodes/import', { mode: 'text', value: CONTENT, source_url: FEED });
+  const firstId = imported.data.sub_id;
+  const second = await view.request('/api/nodes/import', { mode: 'text', value: CONTENT, source_url: 'https://other.example.invalid/feed' });
+  const secondId = '__proto__';
+  view.database.db.prepare('UPDATE subscriptions SET id=? WHERE id=?').run(secondId, second.data.sub_id);
+  view.database.db.prepare("UPDATE subscriptions SET last_sync='2020-01-01'").run();
+  view.database.db.prepare("INSERT INTO settings(key,value) VALUES('auto_sync_min','60')").run();
+  view.env.CLOUD!.invalidate();
+  const start = Date.now();
+  let state = createSchedulerState(start);
+  for (const phase of Object.keys(state.due) as Array<keyof typeof state.due>) state.due[phase] = start + 86_400_000;
+  state.due.sync = start;
+  const before = view.database.db.prepare('SELECT total_changes() AS n').get()!.n;
+  const first = await runScheduledStep(view.env, state, { nowMs: start });
+  const attemptedId = Object.keys(first.state.syncAttempts!)[0];
+  assert.ok([firstId, secondId].includes(attemptedId));
+  state = JSON.parse(JSON.stringify(first.state));
+  state.due.sync = start + 60_000;
+  const next = await runScheduledStep(view.env, state, { nowMs: start + 60_000 });
+  assert.deepEqual(new Set(Object.keys(next.state.syncAttempts!)), new Set([firstId, secondId]));
+  assert.equal(next.state.syncAttempts![attemptedId], start);
+  assert.equal(view.database.db.prepare('SELECT total_changes() AS n').get()!.n, before);
+});
+
 class MemoryD1 {
   readonly db = new DatabaseSync(':memory:');
 
   constructor() {
-    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access']) {
+    for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash']) {
       this.db.exec(readFileSync(new URL('../migrations/' + migration + '.sql', import.meta.url), 'utf8'));
     }
     this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', '2');
@@ -163,6 +228,34 @@ test('enabled URL preview reports an invalid feed and confirmation preserves inv
   assert.equal(imported.data.ok, false);
   assert.deepEqual(view.database.inventory(), before);
   assert.deepEqual(view.calls(), { dns: 4, upstream: 2 });
+});
+
+for (const remote of [false, true]) test(`partial source import is rejected before saving a body hash (${remote ? 'remote URL' : 'manual body with remote HTTP disabled'})`, async t => {
+  const content = CONTENT + '\ntrojan://synthetic@invalid.example.invalid:invalid#invalid';
+  const view = await fixture(t, content);
+  serializedRuntime(view.env);
+  view.env.REMOTE_HTTP_ENABLED = remote ? 'true' : 'false';
+  const payload = remote ? { mode: 'sub', value: FEED }
+    : { mode: 'text', value: content, source_url: FEED, subscription_userinfo: 'upload=20;download=30;total=1000' };
+  const before = view.database.inventory();
+  const writes = view.database.db.prepare('SELECT total_changes() AS n').get()!.n;
+  const preview = await view.request('/api/nodes/preview-import', payload);
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.count, 2);
+  assert.equal(preview.data.errors.length, 1);
+  const imported = await view.request('/api/nodes/import', payload);
+  assert.equal(imported.status, 400);
+  assert.match(imported.data.error, /未能完整解析.*取消导入/);
+  assert.deepEqual(view.database.inventory(), before);
+  assert.equal(view.database.db.prepare('SELECT total_changes() AS n').get()!.n, writes);
+  assert.deepEqual(view.calls(), remote ? { dns: 4, upstream: 2 } : { dns: 0, upstream: 0 });
+  if (!remote) {
+    const batch = await view.request('/api/nodes/import', { mode: 'text', value: content });
+    assert.equal(batch.status, 200);
+    assert.equal(batch.data.added, 2);
+    assert.equal(batch.data.errors.length, 1);
+    assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM subscriptions').get()!.n, 0);
+  }
 });
 
 test('enabled remote HTTP remains administrator-only before DNS or upstream requests', async t => {

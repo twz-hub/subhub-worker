@@ -11,7 +11,8 @@ import type { Env, NodeRecord } from '../src/types.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
-const schema = readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8');
+const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql']
+  .map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n');
 
 class MemoryStatement {
   values: any[] = [];

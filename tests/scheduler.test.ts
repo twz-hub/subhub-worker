@@ -61,6 +61,15 @@ test('manual queue reserves indexed-write allowance without mutating its input',
   assert.equal(blocked.nextAvailableMs, nextUtcDay(START));
 });
 
+test('persisted subscription attempt clocks are bounded and copied independently', () => {
+  const state = createSchedulerState(START);
+  state.syncAttempts = { 'valid-source': START, bad: -1, invalid: Infinity };
+  const repaired = normalizeSchedulerState(JSON.parse(JSON.stringify(state)), START);
+  assert.deepEqual(repaired.syncAttempts, { 'valid-source': START });
+  repaired.syncAttempts!['valid-source']++;
+  assert.equal(state.syncAttempts['valid-source'], START);
+});
+
 test('health allowance resets at the UTC day boundary and retains progress state', () => {
   const state = createSchedulerState(START);
   state.healthWrites = FREE_HEALTH_DAILY_WRITES;

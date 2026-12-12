@@ -20,6 +20,7 @@ class MemoryD1 {
 
   constructor() {
     this.db.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
+    this.db.exec(readFileSync(new URL('../migrations/0004_subscription_content_hash.sql', import.meta.url), 'utf8'));
     this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', '2');
   }
 
