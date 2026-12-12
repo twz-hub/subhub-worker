@@ -39,8 +39,22 @@ test('audit export summary follows since filter and remains bounded and determin
   assert.ok(result.summary.byAction.length <= 200);
 });
 
+test('audit export applies exact fixed action and outcome filters to entries and summaries', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 2000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now);
+  const result = JSON.parse(auditExport(state, new URL(
+    'https://panel.invalid/api/audit/export?action=POST%20%2Fapi%2Fsettings&outcome=rejected'), now).text);
+  assert.equal(result.count, 1);
+  assert.deepEqual(result.filters, { since: null, action: 'POST /api/settings', outcome: 'rejected' });
+  assert.deepEqual(result.summary.byOutcome, { success: 0, rejected: 1, failed: 0 });
+  assert.deepEqual(result.summary.byAction, [{ action: 'POST /api/settings', count: 1 }]);
+});
+
 test('audit export rejects invalid filters without reflecting values', () => {
-  for (const query of ['format=csv', 'format=json&format=ndjson', 'since=private', 'since=2026-02-30T00:00:00.000Z', 'token=secret']) {
+  for (const query of ['format=csv', 'format=json&format=ndjson', 'since=private', 'since=2026-02-30T00:00:00.000Z',
+    'action=POST%20%2Fapi%2Flogin', 'outcome=unknown', 'token=secret']) {
     assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?' + query)), /^PublicError: 审计导出参数无效$/);
   }
 });

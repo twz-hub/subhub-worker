@@ -4,6 +4,7 @@ export const DEDUP_POLICY_V2_LIMITS = Object.freeze({ nodes: 5000, groups: 100, 
   sourcesPerNode: 16, sourcePriority: 100, fieldValueLength: 512 });
 
 export type DedupKeeperPriority = 'manual-first' | 'pinned-first';
+export type DedupKeeperReason = 'manual_priority' | 'pinned_priority' | 'configured_source_priority' | 'created_order' | 'stable_id';
 export interface DedupPolicyV2 {
   version: 1;
   keeperPriority: DedupKeeperPriority;
@@ -35,6 +36,7 @@ export interface DedupPolicyV2Plan {
     memberCount: number;
     sourceIds: string[];
     keeperPinned: boolean;
+    keeperReason: DedupKeeperReason;
     fieldConflicts: Array<{ field: string; nodeIds: string[] }>;
   }>;
   conflicts: Array<{ ids: string[]; reason: 'same-endpoint-different-identity' }>;
@@ -104,6 +106,10 @@ function fieldKey(value: unknown): string {
 }
 
 function keeperRank(node: Node, policy: DedupPolicyV2): [number, number, number, string, string] {
+  return keeperRankValue(node, policy);
+}
+
+function keeperRankValue(node: Node, policy: DedupPolicyV2): [number, number, number, string, string] {
   const manual = node.sourceIds.includes('manual') || node.sourceIds.length === 0;
   const priority = node.sourceIds.reduce((best, source) => {
     const index = policy.sourcePriority.indexOf(source);
@@ -124,6 +130,16 @@ function compareNode(left: Node, right: Node, policy: DedupPolicyV2): number {
       ? leftValue - rightValue : compareText(String(leftValue), String(rightValue));
   }
   return 0;
+}
+
+function keeperReason(keeper: Node, runnerUp: Node, policy: DedupPolicyV2): DedupKeeperReason {
+  const keeperRank = keeperRankValue(keeper, policy), runnerUpRank = keeperRankValue(runnerUp, policy);
+  const firstDifference = keeperRank.findIndex((value, index) => value !== runnerUpRank[index]);
+  if (firstDifference === 0) return policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority';
+  if (firstDifference === 1) return policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority';
+  if (firstDifference === 2) return 'configured_source_priority';
+  if (firstDifference === 3) return 'created_order';
+  return 'stable_id';
 }
 
 export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): DedupPolicyV2Plan {
@@ -157,7 +173,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       if (values.size > 1) fieldConflicts.push({ field, nodeIds: present.map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
-      keeperPinned: !!keeper.pinned, fieldConflicts });
+      keeperPinned: !!keeper.pinned, keeperReason: keeperReason(keeper, ordered[1], policy), fieldConflicts });
   }
   const conflicts: DedupPolicyV2Plan['conflicts'] = [];
   for (const members of endpoints.values()) {

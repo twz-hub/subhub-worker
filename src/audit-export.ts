@@ -1,17 +1,22 @@
-import { normalizeAuditLog } from './audit-log';
+import { isAuditedAction, normalizeAuditLog } from './audit-log';
 import { PublicError } from './util';
 
 export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
   url.searchParams.forEach((_value, key) => {
-    if (!['format', 'since'].includes(key) || url.searchParams.getAll(key).length !== 1) throw new PublicError('审计导出参数无效');
+    if (!['format', 'since', 'action', 'outcome'].includes(key) || url.searchParams.getAll(key).length !== 1) throw new PublicError('审计导出参数无效');
   });
   const format = url.searchParams.get('format') || 'json';
   const since = url.searchParams.get('since');
+  const action = url.searchParams.get('action'), outcome = url.searchParams.get('outcome');
   if (!['json', 'ndjson'].includes(format) || since !== null &&
       (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(since) || !Number.isFinite(Date.parse(since)) ||
-      new Date(since).toISOString() !== since || Date.parse(since) > nowMs)) throw new PublicError('审计导出参数无效');
+      new Date(since).toISOString() !== since || Date.parse(since) > nowMs) ||
+      action !== null && !isAuditedAction(action) || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome)) {
+    throw new PublicError('审计导出参数无效');
+  }
   const state = normalizeAuditLog(input, nowMs);
-  const entries = state.entries.filter(entry => since === null || Date.parse(entry.at) >= Date.parse(since));
+  const entries = state.entries.filter(entry => (since === null || Date.parse(entry.at) >= Date.parse(since)) &&
+    (action === null || entry.action === action) && (outcome === null || entry.outcome === outcome));
   const byAction = new Map<string, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
   for (const entry of entries) {
@@ -24,7 +29,8 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     byOutcome,
   };
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
-    maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false, summary };
+    maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false,
+    filters: { since, action, outcome }, summary };
   return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries }) :
     [JSON.stringify({ type: 'metadata', ...metadata }), ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',
     contentType: format === 'json' ? 'application/json' : 'application/x-ndjson' };

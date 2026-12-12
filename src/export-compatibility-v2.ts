@@ -1,5 +1,5 @@
 import { PublicError } from './util';
-import { supportedConnectionFields } from './exporter';
+import { supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
 import { hasValidTlsFlags } from './parser';
 
 export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 80 });
@@ -52,6 +52,29 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
     droppedFields: sort(fields), codes: ['PROTOCOL_UNSUPPORTED'] };
   if (!supportedConnectionFields(detail, target)) return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields),
     codes: [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE'] };
+  if (target === 'link' && toLink(detail, 'compatibility-preview') === null) {
+    const codes: string[] = [];
+    if (type === 'anytls') {
+      if (detail['ech-opts'] && (detail['ech-opts'] as Record<string, unknown>).enable) codes.push('LINK_ECH_UNSUPPORTED');
+      if (detail['client-fingerprint']) codes.push('LINK_CLIENT_FINGERPRINT_UNSUPPORTED');
+      if (Array.isArray(detail.alpn) && detail.alpn.length) codes.push('LINK_ALPN_UNSUPPORTED');
+    }
+    if (type === 'vmess') {
+      if (detail['skip-cert-verify'] === true) codes.push('LINK_INSECURE_TLS_UNSUPPORTED');
+      if (detail['client-fingerprint']) codes.push('LINK_CLIENT_FINGERPRINT_UNSUPPORTED');
+    }
+    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields),
+      codes: sort(codes.length ? codes : ['LINK_EXPORTER_SKIPS_NODE']) };
+  }
+  if (target === 'singbox' && type === 'anytls' && detail['ech-opts'] != null) {
+    const probe = { id: 'compatibility-preview', name: 'compatibility-preview', detail, type, server: String(detail.server),
+      port: Number(detail.port), fingerprint: '', country: '', status: 'unknown' as const, latency_ms: null, fail_reason: null,
+      last_check: null, history: [], fail_streak: 0, disabled: false, pinned: false, node_group: '',
+      clash_delay_ms: null, clash_delay_at: null, source: '', created: '' };
+    if (toSingboxConfig([probe]).info.proxy_count === 0) {
+      return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['SINGBOX_ECH_CONFIG_INVALID'] };
+    }
+  }
   const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
   const codes = dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [];
   if (type === 'vless' && detail.network === 'xhttp') codes.push('XHTTP_LINK_SUPPORTED');

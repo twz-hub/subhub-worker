@@ -60,14 +60,20 @@ export function appendAuditLog(input: unknown, event: AdminAuditEvent, nowMs = D
 
 export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   url.searchParams.forEach((_value, key) => {
-    if (!['limit', 'before'].includes(key) || url.searchParams.getAll(key).length !== 1) throw new PublicError('审计查询参数无效');
+    if (!['limit', 'before', 'action', 'outcome'].includes(key) || url.searchParams.getAll(key).length !== 1) throw new PublicError('审计查询参数无效');
   });
   const limitText = url.searchParams.get('limit') ?? '50', beforeText = url.searchParams.get('before');
-  if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) || beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText)) throw new PublicError('审计查询参数无效');
+  const action = url.searchParams.get('action'), selectedOutcome = url.searchParams.get('outcome');
+  if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) || beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) ||
+      action !== null && !actions.has(action) || selectedOutcome !== null && !['success', 'rejected', 'failed'].includes(selectedOutcome)) {
+    throw new PublicError('审计查询参数无效');
+  }
   const before = beforeText === null ? Number.MAX_SAFE_INTEGER : Number(beforeText);
   if (!Number.isSafeInteger(before)) throw new PublicError('审计查询参数无效');
-  const selected = normalizeAuditLog(input, nowMs).entries.filter(entry => entry.id < before).reverse();
+  const selected = normalizeAuditLog(input, nowMs).entries.filter(entry => entry.id < before &&
+    (action === null || entry.action === action) && (selectedOutcome === null || entry.outcome === selectedOutcome)).reverse();
   const entries = selected.slice(0, Number(limitText));
   return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7 },
+    filters: { action, outcome: selectedOutcome },
     entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };
 }

@@ -22,6 +22,19 @@ test('healthy primary, unknown, quota and parse failures are held conservatively
   assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 2, now - 1000, 'parse_failed'), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].reason, 'PRIMARY_PARSE_FAILED');
 });
 
+test('eligibility diagnostics explain bounded backup blockers using fixed codes only', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': { attempts: 1, successes: 0, lastSyncAt: null, lastAttemptAt: now, lastError: { code: 'parse_failed', at: now, message: 'PRIVATE_URL' } },
+    'backup-b': obs(4, 4, now - 7_200_000),
+  } }, undefined, now);
+  assert.deepEqual(result.decisions[0].backups.map(backup => backup.eligibilityReasons), [
+    ['INSUFFICIENT_ATTEMPTS', 'NO_SUCCESS', 'FAILURE_RATE_EXCEEDED', 'ACTIVE_SYNC_ERROR'],
+    ['SUCCESS_STALE'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_URL|message|password|token/);
+});
+
 test('cooldown suppresses duplicate recommendation and state is bounded', () => {
   const first = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, undefined, now);
   const second = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 1000);

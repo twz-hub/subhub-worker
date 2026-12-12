@@ -56,8 +56,12 @@ export interface SourceFailoverHealth {
   lastSuccessAt: number | null;
   successAgeMs: number | null;
   eligible: boolean;
+  eligibilityReasons: SourceFailoverEligibilityReason[];
   activeError: 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed' | null;
 }
+
+export type SourceFailoverEligibilityReason = 'INSUFFICIENT_ATTEMPTS' | 'NO_SUCCESS' | 'FAILURE_RATE_EXCEEDED' |
+  'SUCCESS_TIME_UNKNOWN' | 'SUCCESS_STALE' | 'ACTIVE_SYNC_ERROR';
 
 export interface SourceFailoverPlan {
   version: 1;
@@ -130,9 +134,15 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   const lastSuccessAt = finiteTimestamp(observation.lastSyncAt) && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
   const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
   const activeError = observation.lastError && (lastSuccessAt === null || observation.lastError.at > lastSuccessAt) ? observation.lastError.code : null;
-  const eligible = attempts >= policy.minAttempts && successes > 0 && failureRate !== null && failureRate <= policy.maxFailureRate &&
-    successAgeMs !== null && successAgeMs <= policy.maxStaleSeconds * 1000 && activeError === null;
-  return { sourceId: id, attempts, successes, failureRate, lastSuccessAt, successAgeMs, eligible, activeError };
+  const eligibilityReasons: SourceFailoverEligibilityReason[] = [];
+  if (attempts < policy.minAttempts) eligibilityReasons.push('INSUFFICIENT_ATTEMPTS');
+  if (successes === 0) eligibilityReasons.push('NO_SUCCESS');
+  if (failureRate !== null && failureRate > policy.maxFailureRate) eligibilityReasons.push('FAILURE_RATE_EXCEEDED');
+  if (successes > 0 && lastSuccessAt === null) eligibilityReasons.push('SUCCESS_TIME_UNKNOWN');
+  if (successAgeMs !== null && successAgeMs > policy.maxStaleSeconds * 1000) eligibilityReasons.push('SUCCESS_STALE');
+  if (activeError !== null) eligibilityReasons.push('ACTIVE_SYNC_ERROR');
+  return { sourceId: id, attempts, successes, failureRate, lastSuccessAt, successAgeMs,
+    eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
 }
 
 function primaryReason(primary: SourceFailoverHealth): SourceFailoverReason {

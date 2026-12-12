@@ -6,6 +6,6 @@
 
 状态存于当前 coordinator 的 DO，最多保留 200 条且最长 7 天，过期在读取/追加时清理，不为清理单独调度。新增 D1 写入为零；备份不包含 DO 审计记录。GET 不产生审计记录。DO 状态必须由 owning coordinator 持久化以支持跨重启；不同实例或对象不是集中审计系统。
 
-管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）和 `before=<递增ID>`，未知或重复参数拒绝。响应为 `scope:this_coordinator_admin_operations`、`retention:{maxEntries:200,maxAgeDays:7}`、最新优先 `entries`、`nextCursor`。分页游标之前被保留策略删除的记录不会恢复，序列号允许有缺口。普通用户和匿名请求不能读取。无 coordinator 时应返回 503 而不是虚构空日志。
+管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`，未知、重复或不在审计白名单中的参数拒绝。过滤先于最新优先分页，游标仍为匹配项的递增 ID；响应额外回显非敏感且已校验的 `filters`。继续分页时必须沿用相同 `action`/`outcome` 过滤条件；更换过滤条件后旧游标不再代表同一结果集。分页游标之前被保留策略删除的记录不会恢复，序列号允许有缺口。普通用户和匿名请求不能读取。无 coordinator 时应返回 503 而不是虚构空日志。
 
 这是有界运维留痕，不是不可篡改、不可抵赖或完整安全审计。记录处理异常只输出固定 `audit_record_deferred`，不得使已完成业务变成失败响应；DO 持久化整体失败仍沿用既有失败行为。原始错误不进入审计；异常响应沿应用已有错误脱敏逻辑处理。

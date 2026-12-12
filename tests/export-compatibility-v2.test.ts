@@ -29,6 +29,27 @@ test('uses the real exporter allowlist for protocol-specific Reality and transpo
   assert.equal(diagnoseExportCompatibility(unrelatedTransport, 'singbox').status, 'unsupported');
 });
 
+test('uses concrete export outcomes for value-level VMess, AnyTLS and ECH failures', () => {
+  const vmess = { id: 'vmess-fp', detail: { type: 'vmess', server: 'edge', port: 443, uuid: 'private',
+    tls: true, 'client-fingerprint': 'chrome' } };
+  const anytls = { id: 'anytls-alpn', detail: { type: 'anytls', server: 'edge', port: 443, password: 'private',
+    tls: true, alpn: ['h2'] } };
+  const brokenEch = { id: 'anytls-ech', detail: { type: 'anytls', server: 'edge', port: 443, password: 'private',
+    tls: true, 'ech-opts': { enable: true, config: 'invalid!' } } };
+
+  const vmessLink = diagnoseExportCompatibility(vmess, 'links');
+  assert.equal(vmessLink.status, 'unsupported');
+  assert.ok(vmessLink.codes.includes('LINK_CLIENT_FINGERPRINT_UNSUPPORTED'));
+  assert.equal(diagnoseExportCompatibility(anytls, 'base64').status, 'unsupported');
+  assert.ok(diagnoseExportCompatibility(anytls, 'links').codes.includes('LINK_ALPN_UNSUPPORTED'));
+  const echSingbox = diagnoseExportCompatibility(brokenEch, 'singbox');
+  assert.equal(echSingbox.status, 'unsupported');
+  assert.deepEqual(echSingbox.codes, ['SINGBOX_ECH_CONFIG_INVALID']);
+  for (const result of [vmessLink, diagnoseExportCompatibility(anytls, 'links'), echSingbox]) {
+    assert.doesNotMatch(JSON.stringify(result), /private|edge|chrome|h2|ECH data/i);
+  }
+});
+
 test('rejects duplicate formats, oversized input and malformed ids', () => {
   assert.throws(() => buildExportCompatibilityPlan([{ id: 'bad id', detail: { type: 'ss' } }]), /输入无效/);
   assert.throws(() => buildExportCompatibilityPlan([], ['links', 'links']), /格式无效/);

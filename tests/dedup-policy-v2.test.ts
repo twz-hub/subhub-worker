@@ -32,6 +32,32 @@ test('pinned-first and configured source priority are explicit and cross-source 
   for (const secret of ['edge.example', endpointFingerprint, fingerprint]) assert.ok(!output.includes(secret));
 });
 
+test('dedup keeper reason identifies the first stable tie-break without exposing field values', () => {
+  const scenarios = [
+    { nodes: [{ id: 'feed', fingerprint, source: 'sub:feed' }, { id: 'manual', fingerprint, source: 'manual' }],
+      policy: undefined, keeper: 'manual', reason: 'manual_priority' },
+    { nodes: [{ id: 'unpinned', fingerprint, source: 'sub:feed' }, { id: 'pinned', fingerprint, source: 'sub:feed', pinned: true }],
+      policy: undefined, keeper: 'pinned', reason: 'pinned_priority' },
+    { nodes: [{ id: 'first', fingerprint, source: 'sub:feed-a' }, { id: 'priority', fingerprint, source: 'sub:feed-b' }],
+      policy: { sourcePriority: ['feed-b'] }, keeper: 'priority', reason: 'configured_source_priority' },
+    { nodes: [{ id: 'later', fingerprint, source: 'sub:feed', created: '2024-02-01' }, { id: 'earlier', fingerprint, source: 'sub:feed', created: '2024-01-01' }],
+      policy: undefined, keeper: 'earlier', reason: 'created_order' },
+    { nodes: [{ id: 'b', fingerprint, source: 'sub:feed', created: '2024-01-01' }, { id: 'a', fingerprint, source: 'sub:feed', created: '2024-01-01' }],
+      policy: undefined, keeper: 'a', reason: 'stable_id' },
+  ] as const;
+  for (const scenario of scenarios) {
+    const result = buildDedupPolicyV2(scenario.nodes, scenario.policy);
+    assert.equal(result.groups[0].keeperId, scenario.keeper);
+    assert.equal(result.groups[0].keeperReason, scenario.reason);
+  }
+  const pinnedPolicy = buildDedupPolicyV2([
+    { id: 'manual', fingerprint, source: 'manual' }, { id: 'pinned-feed', fingerprint, source: 'sub:feed', pinned: true },
+  ], { keeperPriority: 'pinned-first' });
+  assert.equal(pinnedPolicy.groups[0].keeperReason, 'pinned_priority');
+  const json = JSON.stringify(scenarios.map(scenario => buildDedupPolicyV2(scenario.nodes, scenario.policy)));
+  assert.ok(!json.includes(fingerprint));
+});
+
 test('dedup v2 rejects hostile, oversized, and ambiguous inputs', () => {
   for (const value of [null, {}, [{ id: '../bad', fingerprint }], [{ id: 'a', fingerprint: 'bad' }],
     [{ id: 'a', fingerprint, sourceIds: ['bad/id'] }], [{ id: 'a', fingerprint, name: { secret: true } }],

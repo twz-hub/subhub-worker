@@ -6,6 +6,11 @@ Administrators can download the retained, redacted operation log with
 `entries` array. `?format=ndjson` emits one metadata record followed by one
 entry per line for streaming consumers. `?since=<UTC ISO millisecond>` filters
 entries at or after the supplied timestamp.
+Optional `action=<fixed audited action>` and `outcome=success|rejected|failed`
+filters compose with `since`; all filters are validated against fixed allowlists
+and are included in the export metadata. The summary reflects exactly the
+filtered entry set. Filtered exports remain a view over the same retained log,
+not a completeness guarantee.
 
 The export is deliberately bounded to the existing 200-entry and seven-day
 retention policy. It is not a complete audit archive. Metadata also contains a

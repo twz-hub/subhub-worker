@@ -32,3 +32,19 @@ test('audit normalization strips arbitrary payload and only retains fixed action
     assert.throws(() => auditLogPage(state, new URL('https://panel.invalid/api/audit?' + query), now), /审计/);
   }
 });
+
+test('audit pagination filters by fixed action and outcome before applying its cursor', () => {
+  let state = normalizeAuditLog(undefined, now);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now + 1);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now + 2);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now + 3);
+  const page = auditLogPage(state, new URL('https://panel.invalid/api/audit?limit=1&action=POST%20%2Fapi%2Fsettings&outcome=rejected'), now + 4);
+  assert.deepEqual(page.entries.map(entry => entry.id), [4]);
+  assert.deepEqual(page.filters, { action: 'POST /api/settings', outcome: 'rejected' });
+  const next = auditLogPage(state, new URL('https://panel.invalid/api/audit?limit=1&before=4&action=POST%20%2Fapi%2Fsettings&outcome=rejected'), now + 4);
+  assert.deepEqual(next.entries.map(entry => entry.id), [3]);
+  for (const query of ['action=POST%20%2Fapi%2Flogin', 'outcome=unknown', 'action=POST%20%2Fapi%2Fsettings&action=POST%20%2Fapi%2Frestore']) {
+    assert.throws(() => auditLogPage(state, new URL('https://panel.invalid/api/audit?' + query), now + 3), /审计/);
+  }
+});
