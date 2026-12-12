@@ -55,14 +55,16 @@
     feedback.textContent = persisted ? text('宏仅在本浏览器保存，最多 3 个，每个最多 5 步。', 'Macros are saved only in this browser: up to 3 macros with 5 steps each.') : text('浏览器无法保存，本页仍可使用；刷新后可能丢失。', 'Browser storage is unavailable. Macros work on this page but may be lost after refresh.');
   }
   function clear() {
-    generation++; owner = null; macros = []; root?.remove(); root = feedback = editor = nameInput = selector = null;
+    generation++; owner = null; macros = []; root?.replaceChildren(); if (root) root.hidden = true; feedback = editor = nameInput = selector = null;
   }
   function mount(parent) {
-    clear();
     if (!parent || !allowed()) return null;
+    const existing = root;
+    if (existing) { clear(); root = existing; root.hidden = false; }
+    else root = create('section');
     owner = epoch(); read(); const render = generation;
     const current = () => allowed() && owner === epoch() && render === generation;
-    root = create('section'); root.className = 'panel-keyboard-macros';
+    root.className = 'panel-keyboard-macros';
     root.append(create('h3', text('导航宏', 'Navigation macros')), create('p', text('仅串联固定导航动作，不记录键盘输入或执行脚本。请勿在名称中填写账号或敏感信息。执行后停留在最后一步；搜索动作聚焦节点搜索框。', 'Chain fixed navigation actions without recording keystrokes or running scripts. Keep account details and sensitive information out of names. Execution ends at the last step; search focuses the node search field.')));
     const nameLabel = create('label', text('宏名称', 'Macro name')); nameInput = create('input'); nameInput.className = 'input'; nameInput.maxLength = 32; nameInput.autocomplete = 'off'; nameLabel.appendChild(nameInput);
     const stepsLabel = create('label', text('步骤（用英文逗号分隔）', 'Steps (comma-separated)')); editor = create('input'); editor.className = 'input'; editor.maxLength = 128; editor.placeholder = 'nodes,search'; editor.setAttribute('aria-describedby', 'panelMacroActions'); stepsLabel.appendChild(editor);
@@ -78,7 +80,7 @@
     button(text('执行所选导航宏', 'Run selected navigation macro'), () => run(Number(selector.value)));
     button(text('删除所选宏', 'Delete selected macro'), () => { const index = Number(selector.value); if (!Number.isInteger(index) || !macros[index]) return; macros.splice(index, 1); save(); update(); });
     feedback = create('p'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
-    root.append(nameLabel, stepsLabel, note, choice, buttons, feedback); parent.appendChild(root); update(); return root;
+    root.append(nameLabel, stepsLabel, note, choice, buttons, feedback); if (!existing) parent.appendChild(root); update(); return root;
   }
   globalThis.SubHubPanelKeyboardMacros = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, normalize, run });
 })();

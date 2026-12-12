@@ -2,7 +2,11 @@
 
 (() => {
   const definitions = Object.freeze({
-    sharePage: { mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '打开匿名分享摘要页', script: 'panel-share-page', style: 'panel-share-page' },
+    sharePage: { mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '订阅分享页二期', script: 'panel-share-page-v2', style: 'panel-share-page-v2' },
+    panelKeyboardMacros: { mount: 'panelKeyboardMacrosMount', button: 'panelKeyboardMacrosLoad', label: '打开导航宏', script: 'panel-keyboard-macros', style: 'panel-keyboard-macros' },
+    dashboardV2: { mount: 'panelDashboardV2Mount', button: 'panelDashboardV2Load', label: '查看仪表盘二期', script: 'panel-dashboard-v2', style: 'panel-dashboard-v2' },
+    nodeCompareV2: { mount: 'nodeCompareV2Mount', button: 'nodeCompareV2Load', label: '加载对比二期', script: 'node-compare-v2', style: 'node-compare-v2' },
+    shortcutsV2: { mount: 'panelShortcutsV2Mount', button: 'panelShortcutsV2Load', label: '快捷键参考与练习', script: 'panel-shortcuts-v2', style: 'panel-shortcuts-v2' },
     subTemplates: { mount: 'panelSubTemplatesMount', button: 'panelSubTemplatesLoad', label: '打开订阅模板库', script: 'panel-sub-templates', style: 'panel-sub-templates' },
     performanceBudget: { mount: 'panelPerformanceBudgetMount', button: 'panelPerformanceBudgetLoad', label: '查看本地性能预算', script: 'panel-performance-budget', style: 'panel-performance-budget' },
     subCalendar: { mount: 'panelSubCalendarMount', button: 'panelSubCalendarLoad', label: '查看订阅事件日历', script: 'panel-sub-calendar', style: 'panel-sub-calendar' },

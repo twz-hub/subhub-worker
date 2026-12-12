@@ -1,0 +1,18 @@
+.node-compare-v2-dialog { width: min(1100px, calc(100vw - 32px)); max-height: min(88vh, 820px); overflow: auto; }
+.node-compare-v2-content { min-width: 0; overflow-x: auto; }
+.node-compare-v2-content:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.node-compare-v2-filter { display: inline-flex; align-items: center; gap: .5rem; min-height: 44px; cursor: pointer; }
+.node-compare-v2-filter input { width: 20px; height: 20px; accent-color: var(--accent); }
+.node-compare-v2-table { width: 100%; min-width: 560px; border-collapse: collapse; }
+.node-compare-v2-table caption { text-align: left; color: var(--muted); padding: .35rem 0 .7rem; }
+.node-compare-v2-table th, .node-compare-v2-table td { border-bottom: 1px solid var(--border); padding: .55rem .65rem; text-align: left; vertical-align: top; }
+.node-compare-v2-table thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+.node-compare-v2-table tbody th { white-space: nowrap; color: var(--muted); font-weight: 600; }
+.node-compare-v2-table td.is-best { color: var(--accent-strong, var(--accent)); font-weight: 700; }
+.node-compare-v2-node { max-width: 18rem; overflow-wrap: anywhere; }
+.node-compare-v2-note, .node-compare-v2-status { color: var(--muted); line-height: 1.5; }
+.node-compare-v2-empty { padding: 1rem; border: 1px dashed var(--border); border-radius: .5rem; }
+@media (max-width: 640px) {
+  .node-compare-v2-dialog { width: calc(100vw - 16px); }
+  .node-compare-v2-table th, .node-compare-v2-table td { padding: .45rem .4rem; }
+}

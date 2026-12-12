@@ -113,7 +113,10 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelKeyboardMacros?.clear();
   globalThis.SubHubPanelBatchSpeed?.clear();
   globalThis.SubHubPanelShareCard?.clear();
-  globalThis.SubHubPanelSharePage?.clear();
+  globalThis.SubHubPanelSharePageV2?.clear();
+  globalThis.SubHubPanelDashboardV2?.clear();
+  globalThis.SubHubNodeCompareV2?.clear();
+  globalThis.SubHubPanelShortcutsV2?.clear();
   globalThis.SubHubPanelNodeMap?.clear();
   globalThis.SubHubPanelSubHealth?.clear();
   globalThis.SubHubPanelNodeTags?.clear();
@@ -567,6 +570,15 @@ async function copyText(text, btn) {
   }
   toast('已复制到剪贴板');
   return true;
+}
+
+function downloadPanelText(value, filename, mime) {
+  try {
+    if (typeof value !== 'string' || !['subscription-snapshot.txt', 'subscription-snapshot.json'].includes(filename) || !['text/plain', 'application/json'].includes(mime)) return false;
+    const url = URL.createObjectURL(new Blob([value], { type: mime + ';charset=utf-8' }));
+    const link = document.createElement('a'); link.href = url; link.download = filename; link.hidden = true;
+    document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 0); return true;
+  } catch { return false; }
 }
 
 function btnBusy(btn, busy, busyText) {
@@ -1480,6 +1492,7 @@ function updateBatchBar() {
   }
   window.SubHubNodeBatch?.update();
   globalThis.SubHubNodeCompare?.update();
+  globalThis.SubHubNodeCompareV2?.update();
   globalThis.SubHubNodeFavorites?.update();
   globalThis.SubHubPanelBatchSpeed?.update();
   globalThis.SubHubPanelNodeTags?.update();
@@ -2315,7 +2328,7 @@ function renderSubs() {
   globalThis.SubHubPanelSubCalendar?.update();
   globalThis.SubHubPanelSubHealth?.update();
   globalThis.SubHubPanelShareCard?.update();
-  globalThis.SubHubPanelSharePage?.update();
+  globalThis.SubHubPanelSharePageV2?.update();
   const box = $('#subSourceList');
   $('#subSourceCount').textContent = state.subs.length;
   globalThis.SubHubPanelWeeklyReport?.update();
@@ -3174,7 +3187,10 @@ function applyRole() {
     globalThis.SubHubPanelKeyboardMacros?.clear();
     globalThis.SubHubPanelBatchSpeed?.clear();
     globalThis.SubHubPanelShareCard?.clear();
-    globalThis.SubHubPanelSharePage?.clear();
+    globalThis.SubHubPanelSharePageV2?.clear();
+    globalThis.SubHubPanelDashboardV2?.clear();
+    globalThis.SubHubNodeCompareV2?.clear();
+    globalThis.SubHubPanelShortcutsV2?.clear();
     globalThis.SubHubPanelNodeMap?.clear();
     globalThis.SubHubPanelSubHealth?.clear();
     globalThis.SubHubPanelNodeTags?.clear();
@@ -3208,6 +3224,10 @@ function applyRole() {
   if (admin) {
     globalThis.SubHubPanelLayout?.mount($('#panelLayoutMount'));
     globalThis.SubHubPanelKeyboardMacros?.mount($('#panelKeyboardMacrosMount'));
+    globalThis.SubHubPanelDashboardV2?.update();
+    globalThis.SubHubPanelSharePageV2?.update();
+    globalThis.SubHubNodeCompareV2?.update();
+    globalThis.SubHubPanelShortcutsV2?.update();
   }
   $$('.role-admin-only').forEach(el => { el.hidden = !admin; });
   $$('.role-user-only').forEach(el => { el.hidden = admin || !state.me.authenticated; });
@@ -3550,9 +3570,34 @@ globalThis.SubHubPanelDeferredAssets?.register('shareCard', parent => {
   globalThis.SubHubPanelShareCard?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('sharePage', parent => {
-  globalThis.SubHubPanelSharePage?.bind({ authorized: isAdmin, epoch: () => authEpoch,
-    getSubs: () => state.subs, copyText });
-  globalThis.SubHubPanelSharePage?.mount(parent);
+  globalThis.SubHubPanelSharePageV2?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    getSubs: () => state.subs, copyText: value => copyText(value), downloadText: downloadPanelText });
+  globalThis.SubHubPanelSharePageV2?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('dashboardV2', parent => {
+  globalThis.SubHubPanelDashboardV2?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    getNodes: () => state.nodes, getSubs: () => state.subs });
+  globalThis.SubHubPanelDashboardV2?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('nodeCompareV2', parent => {
+  globalThis.SubHubNodeCompareV2?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    getNodes: () => state.nodes, getSelected: () => state.selected, countryLabel, openDialogFocus, closeDialogFocus });
+  globalThis.SubHubNodeCompareV2?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('shortcutsV2', parent => {
+  globalThis.SubHubPanelShortcutsV2?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    getPreferences: () => globalThis.SubHubKeyboardShortcuts?.snapshot?.() });
+  globalThis.SubHubPanelShortcutsV2?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('panelKeyboardMacros', parent => {
+  globalThis.SubHubPanelKeyboardMacros?.bind({ authorized: isAdmin, epoch: () => authEpoch, runAction: action => {
+    const pages = { overview: 'dashboard', nodes: 'nodes', search: 'nodes', subscriptions: 'sub', settings: 'settings' };
+    if (!isAdmin() || !Object.hasOwn(pages, action)) return false;
+    goto(pages[action]);
+    if (action === 'search') $('#nodeSearch').focus();
+    return true;
+  } });
+  globalThis.SubHubPanelKeyboardMacros?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.bind({ authorized: isAdmin, epoch: () => authEpoch, getCharts: () => {
@@ -3582,6 +3627,9 @@ globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
   globalThis.SubHubPanelSharePage?.update();
+  globalThis.SubHubPanelSharePageV2?.update();
+  globalThis.SubHubPanelDashboardV2?.update();
+  globalThis.SubHubPanelShortcutsV2?.update();
   globalThis.SubHubNodeBatch?.update();
   globalThis.SubHubPanelWeeklyReport?.update();
   globalThis.SubHubPanelSubTemplates?.update();
@@ -3611,6 +3659,7 @@ globalThis.SubHubI18n?.bind({ onChange: () => {
       : '存活' + (summary.alive + summary.dead ? ' · ' + Math.round(summary.alive / (summary.alive + summary.dead) * 100) + '%' : '');
   }
   globalThis.SubHubNodeCompare?.update();
+  globalThis.SubHubNodeCompareV2?.update();
   globalThis.SubHubCommandPalette?.sync();
   globalThis.SubHubHealthTrends?.sync();
 } });

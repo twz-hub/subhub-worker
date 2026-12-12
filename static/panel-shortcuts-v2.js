@@ -1,0 +1,70 @@
+'use strict';
+
+(() => {
+  const defaults = { search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' };
+  const names = { search: ['聚焦搜索', 'Focus search'], next: ['下一个节点', 'Next node'], previous: ['上一个节点', 'Previous node'], select: ['切换当前选择', 'Toggle selection'], all: ['全选已渲染节点', 'Select rendered nodes'] };
+  let dependencies = {}, root = null, revision = 0;
+  const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
+  const allowed = () => dependencies.authorized?.() === true;
+  const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
+
+  function catalog(preferences) {
+    const keys = preferences?.keys;
+    const valid = keys && Object.keys(defaults).every(action => typeof keys[action] === 'string' && /^[a-z/]$/.test(keys[action])) && new Set(Object.keys(defaults).map(action => keys[action])).size === 5;
+    const entries = Object.keys(defaults).map(action => ({ key: valid ? keys[action] : defaults[action], action, label: text(...names[action]), scope: 'nodes', enabled: preferences?.enabled !== false }));
+    return [...entries,
+      { key: '↑ / ↓', action: 'arrows', label: text('移动节点焦点', 'Move node focus'), scope: 'nodes', enabled: preferences?.enabled !== false },
+      { key: '1–5', action: 'pages', label: text('切换管理页面', 'Switch admin pages'), scope: 'global', enabled: true },
+      { key: 'Ctrl/Meta+K', action: 'commands', label: text('打开命令面板', 'Open command palette'), scope: 'global', enabled: true },
+      { key: '?', action: 'help', label: text('打开快捷键帮助', 'Open shortcut help'), scope: 'global', enabled: true },
+      { key: 'Esc', action: 'escape', label: text('关闭当前弹窗', 'Close current dialog'), scope: 'global', enabled: true }];
+  }
+
+  function matchPractice(event, preferences) {
+    if (!event || event.isComposing || event.keyCode === 229 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return null;
+    const entries = catalog(preferences);
+    if (['ArrowUp', 'ArrowDown'].includes(event.key)) return entries.find(item => item.action === 'arrows');
+    if (/^[1-5]$/.test(event.key)) return entries.find(item => item.action === 'pages');
+    return entries.find(item => item.key === event.key) || null;
+  }
+
+  function clear() { revision++; if (root) { root.hidden = true; root.replaceChildren(); } }
+  function update() {
+    if (!root) return;
+    if (!allowed()) { clear(); return; }
+    const owner = dependencies.epoch?.(), version = ++revision;
+    const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
+    root.hidden = false; root.replaceChildren();
+    const entries = catalog(dependencies.getPreferences?.());
+    const heading = create('h3', text('快捷键参考与安全练习', 'Shortcut reference and safe practice'));
+    const note = create('p', text('参考当前节点快捷键偏好。输入框、组合输入、其他弹窗中暂停；练习只解释按键，不执行操作。', 'Uses current node shortcut preferences. Shortcuts pause in editable fields, composition and other dialogs. Practice explains keys without executing actions.'));
+    const label = create('label', text('筛选快捷键 ', 'Filter shortcuts ')); const search = create('input'); search.type = 'search'; search.maxLength = 80; search.autocomplete = 'off'; label.appendChild(search);
+    const table = create('table'); const caption = create('caption', text('当前浏览器快捷键参考', 'Shortcut reference for this browser')); table.appendChild(caption);
+    const head = create('thead'), row = create('tr');
+    for (const title of [text('按键', 'Key'), text('操作', 'Action'), text('范围', 'Scope')]) { const cell = create('th', title); cell.scope = 'col'; row.appendChild(cell); }
+    head.appendChild(row); table.appendChild(head); const body = create('tbody'); table.appendChild(body);
+    const status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    const renderRows = () => {
+      body.replaceChildren(); const query = search.value.trim().slice(0, 80).toLowerCase();
+      const filtered = entries.filter(item => (item.key + ' ' + item.label + ' ' + item.scope).toLowerCase().includes(query));
+      for (const item of filtered) {
+        const line = create('tr'); const key = create('th', item.key); key.scope = 'row';
+        line.append(key, create('td', item.label), create('td', (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages')) + (item.enabled ? '' : text(' · 已停用', ' · Disabled')))); body.appendChild(line);
+      }
+      status.textContent = filtered.length ? text('显示 ', 'Showing ') + filtered.length + text(' 项快捷键。', ' shortcuts.') : text('没有匹配项。可清空搜索，或到快捷键设置修改映射。', 'No matches. Clear the search or edit mappings in shortcut settings.');
+    };
+    search.addEventListener('input', () => { if (current()) renderRows(); });
+    const practice = create('button', text('聚焦此处练习按键（不执行操作）', 'Focus here to practice keys (no actions)')); practice.type = 'button'; practice.className = 'btn btn-ghost';
+    practice.addEventListener('keydown', event => {
+      if (!current() || document.activeElement !== practice || ['Tab', 'Escape'].includes(event.key)) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      const entry = matchPractice(event, dependencies.getPreferences?.());
+      if (!entry || ['commands', 'escape'].includes(entry.action)) return;
+      event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.();
+      status.textContent = entry.label + (entry.enabled ? text('：仅练习，未执行。', ': practice only; no action executed.') : text('：当前已停用，未执行。', ': currently disabled; no action executed.'));
+    });
+    root.append(heading, note, label, table, practice, status); renderRows();
+  }
+  function mount(parent) { clear(); root?.remove(); if (!parent) return null; root = create('section'); root.className = 'panel-shortcuts-v2'; root.setAttribute('aria-label', text('快捷键学习工具', 'Shortcut learning tool')); parent.appendChild(root); update(); return root; }
+  globalThis.SubHubPanelShortcutsV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, catalog, matchPractice, mount, update, clear });
+})();

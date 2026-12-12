@@ -47,7 +47,8 @@ test('session loss stops the remainder of a macro and stale controls cannot exec
   const view = fixture({ onAction(action, invalidate) { if (action === 'nodes') invalidate(); } }); save(view);
   assert.equal(view.api.run(0), false); assert.deepEqual(view.calls, ['nodes']);
   const button = view.root.children[6].children[1]; view.api.clear(); button.events.click(); assert.deepEqual(view.calls, ['nodes']);
-  assert.equal(view.parent.children.length, 0);
+  assert.equal(view.parent.children.length, 1);
+  assert.equal(view.root.hidden, true);
 });
 test('blocked storage leaves the explicit current-page macro usable with a notice', () => {
   const view = fixture({ blocked: true }); save(view);

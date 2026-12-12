@@ -1,0 +1,8 @@
+.panel-share-v2 { min-width: 0; margin-block: 16px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius, 12px); }
+.panel-share-v2-controls, .panel-share-v2-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-block: 12px; }
+.panel-share-v2-controls label { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 44px; }
+.panel-share-v2-controls select { min-height: 44px; max-width: 100%; }
+.panel-share-v2-controls input { min-width: 24px; min-height: 24px; }
+.panel-share-v2-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; padding: 12px; background: var(--bg); border-radius: 8px; }
+.panel-share-v2 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 640px) { .panel-share-v2 { padding: 12px; } .panel-share-v2-actions .btn { flex: 1 1 150px; min-height: 48px; } }

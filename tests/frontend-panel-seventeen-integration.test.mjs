@@ -7,24 +7,25 @@ const read = file => readFileSync(new URL('../static/' + file, import.meta.url),
 const app = read('app.js'), html = read('index.html'), loader = read('panel-deferred-assets.js');
 
 test('share summary stays explicitly deferred and clears across authorization boundaries', () => {
-  assert.match(loader, /sharePage:\s*\{ mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '[^']+', script: 'panel-share-page', style: 'panel-share-page' \}/);
+  assert.match(loader, /sharePage:\s*\{ mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '[^']+', script: 'panel-share-page-v2', style: 'panel-share-page-v2' \}/);
   assert.match(html, /id="panelSharePageLoad"[^>]+aria-controls="panelSharePageMount"/);
-  assert.doesNotMatch(html, /(?:src|href)="\/panel-share-page\.(?:js|css)"/);
+  assert.doesNotMatch(html, /(?:src|href)="\/panel-share-page(?:-v2)?\.(?:js|css)"/);
   const logout = app.slice(app.indexOf('function showAuthMask('), app.indexOf('function setAuthPasswordVisible('));
   const role = app.slice(app.indexOf('function applyRole('), app.indexOf('function renderMe('));
-  assert.match(logout, /SubHubPanelSharePage\?\.clear\(\)/);
-  assert.match(role, /SubHubPanelSharePage\?\.clear\(\)/);
+  assert.match(logout, /SubHubPanelSharePageV2\?\.clear\(\)/);
+  assert.match(role, /SubHubPanelSharePageV2\?\.clear\(\)/);
 
   let registered, binding, mounted;
   const parent = { id: 'panelSharePageMount' };
   const state = { subs: [{ id: 'source-a' }] };
   let epoch = 3, admin = true;
   const module = { bind(value) { binding = value; }, mount(target) { mounted = target; } };
-  const context = { state, authEpoch: epoch, isAdmin: () => admin, copyText() {},
+  const copyText = () => true, downloadPanelText = () => true;
+  const context = { state, authEpoch: epoch, isAdmin: () => admin, copyText, downloadPanelText,
     SubHubPanelDeferredAssets: { register(name, callback, guard) { registered = { name, callback, guard }; } },
-    SubHubPanelSharePage: module };
+    SubHubPanelSharePageV2: module };
   const start = app.indexOf("globalThis.SubHubPanelDeferredAssets?.register('sharePage'");
-  const end = app.indexOf("globalThis.SubHubPanelDeferredAssets?.register('chartPng'", start);
+  const end = app.indexOf("globalThis.SubHubPanelDeferredAssets?.register('dashboardV2'", start);
   runInNewContext(app.slice(start, end), context);
   assert.equal(registered.name, 'sharePage');
   assert.equal(registered.guard.authorized(), true);
@@ -34,6 +35,9 @@ test('share summary stays explicitly deferred and clears across authorization bo
   assert.equal(binding.authorized(), true);
   assert.equal(binding.epoch(), 3);
   assert.equal(binding.getSubs(), state.subs);
+  assert.notEqual(binding.copyText, copyText);
+  assert.equal(binding.copyText('snapshot'), true);
+  assert.equal(binding.downloadText, downloadPanelText);
   state.subs = [{ id: 'source-b' }];
   assert.equal(binding.getSubs(), state.subs);
   admin = false; epoch++; context.authEpoch = epoch;

@@ -7,16 +7,16 @@ const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 
 test('deferred panel modules mount only through guarded callbacks', () => {
   const callbacks = new Map(), mounted = [], updates = [], bound = new Map();
-  const context = { state: { nodes: [], tokens: [], subs: ['source'] }, authEpoch: 7,
-    api() {}, post() {}, copyText() {}, countryLabel: value => value, isAdmin: () => true,
+  const context = { state: { nodes: [], selected: new Set(), tokens: [], subs: ['source'] }, authEpoch: 7,
+    api() {}, post() {}, copyText() {}, downloadPanelText() {}, openDialogFocus() {}, closeDialogFocus() {}, countryLabel: value => value, isAdmin: () => true,
     goto() {},
     SubHubPanelDeferredAssets: { register(name, mount, guard) { callbacks.set(name, { mount, guard }); } },
   };
-  for (const name of ['SubHubPanelObservations', 'SubHubSignedLinks', 'SubHubHealthAlertRules', 'SubHubSourceSyncStatus', 'SubHubHealthTrends', 'SubHubPanelRegions', 'SubHubPanelWeeklyReport', 'SubHubPanelDataWizard', 'SubHubPanelHealthCalendar', 'SubHubPanelSubscriptionTraffic', 'SubHubPanelSettingsBackup', 'SubHubNodeFavorites', 'SubHubPanelSyncTimeline', 'SubHubPanelChartPng', 'SubHubPanelBatchSpeed', 'SubHubPanelShareCard']) {
+  for (const name of ['SubHubPanelObservations', 'SubHubSignedLinks', 'SubHubHealthAlertRules', 'SubHubSourceSyncStatus', 'SubHubHealthTrends', 'SubHubPanelRegions', 'SubHubPanelWeeklyReport', 'SubHubPanelDataWizard', 'SubHubPanelHealthCalendar', 'SubHubPanelSubscriptionTraffic', 'SubHubPanelSettingsBackup', 'SubHubNodeFavorites', 'SubHubPanelSyncTimeline', 'SubHubPanelChartPng', 'SubHubPanelBatchSpeed', 'SubHubPanelShareCard', 'SubHubPanelKeyboardMacros']) {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); }, update(values) { updates.push(values); } };
   }
   const source = app.slice(app.indexOf("globalThis.SubHubPanelDeferredAssets?.register('observations'"), app.indexOf('globalThis.SubHubI18n?.bind({ onChange:'));
-  for (const name of ['SubHubPanelSubTemplates', 'SubHubPanelPerformanceBudget', 'SubHubPanelSharePage']) {
+  for (const name of ['SubHubPanelSubTemplates', 'SubHubPanelPerformanceBudget', 'SubHubPanelSharePageV2', 'SubHubPanelDashboardV2', 'SubHubNodeCompareV2', 'SubHubPanelShortcutsV2']) {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); } };
   }
   for (const name of ['SubHubPanelNodeMap', 'SubHubPanelSubHealth', 'SubHubPanelNodeTags', 'SubHubPanelPwa', 'SubHubPanelSubCalendar', 'SubHubPanelBatchExport', 'SubHubPanelThemeEditor']) {
@@ -24,13 +24,13 @@ test('deferred panel modules mount only through guarded callbacks', () => {
   }
   runInNewContext(source, context);
   assert.equal(mounted.length, 0);
-  assert.equal(callbacks.size, 26);
+  assert.equal(callbacks.size, 30);
   for (const [name, entry] of callbacks) {
     assert.equal(entry.guard.authorized(), true);
     assert.equal(entry.guard.epoch(), 7);
     entry.mount(name);
   }
-  assert.equal(mounted.length, 26);
+  assert.equal(mounted.length, 30);
   assert.deepEqual(updates, [context.state.subs]);
   assert.deepEqual(bound.get('SubHubPanelHealthCalendar').getNodes(), []);
   assert.deepEqual(bound.get('SubHubPanelSubscriptionTraffic').getSubs(), ['source']);

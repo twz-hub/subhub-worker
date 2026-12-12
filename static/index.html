@@ -24,7 +24,6 @@
 <link rel="stylesheet" href="/node-window.css">
 <link rel="stylesheet" href="/panel-account-switch.css">
 <link rel="stylesheet" href="/panel-layout.css">
-<link rel="stylesheet" href="/panel-keyboard-macros.css">
 </head>
 <body>
 
@@ -339,6 +338,7 @@
         <div class="stat-label">订阅密钥</div>
       </button>
     </div>
+    <div id="panelDashboardV2Mount"><button id="panelDashboardV2Load" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelDashboardV2Mount" aria-describedby="panelDashboardV2LoadStatus">查看仪表盘二期</button><span id="panelDashboardV2LoadStatus" role="status">汇总当前已加载数据，不额外请求。</span></div>
 
     <div class="dashboard-grid">
       <div class="dashboard-panel">
@@ -424,8 +424,8 @@
       <span id="panelChartPngLoadStatus" role="status">导出当前已渲染的图表，不新增请求或保存数据。</span>
     </div>
     <div id="panelSharePageMount">
-      <button id="panelSharePageLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSharePageMount" aria-describedby="panelSharePageLoadStatus">打开匿名分享摘要页</button>
-      <span id="panelSharePageLoadStatus" role="status">仅生成可复制的匿名摘要，不是公开订阅分享链接。</span>
+      <button id="panelSharePageLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSharePageMount" aria-describedby="panelSharePageLoadStatus">订阅分享页二期</button>
+      <span id="panelSharePageLoadStatus" role="status">预览匿名文本或 JSON；不生成公开链接，不含凭证。</span>
     </div>
     <div id="panelShareCardMount">
       <button id="panelShareCardLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelShareCardMount" aria-describedby="panelShareCardLoadStatus">生成订阅分享摘要</button>
@@ -494,6 +494,7 @@
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnDisableSelected" disabled>禁用所选</button>
       <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnDelSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>删除所选</button>
       <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
+      <span id="nodeCompareV2Mount" class="role-admin-only"><button id="nodeCompareV2Load" class="btn btn-ghost btn-sm panel-deferred-trigger" type="button" aria-controls="nodeCompareV2Mount" aria-describedby="nodeCompareV2LoadStatus">加载对比二期</button><span id="nodeCompareV2LoadStatus" role="status">对比 2–4 个已选节点；只用当前已加载数据。</span></span>
       <span class="muted" id="selInfo"></span>
     </div>
     <div id="panelBatchExportMount">
@@ -678,7 +679,8 @@
     <div class="card" id="panelLanguageMount" hidden></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
     <div class="card" data-settings-section="all" id="panelShortcutSettingsMount"></div>
-    <div id="panelKeyboardMacrosMount" data-settings-section="all"></div>
+    <div id="panelShortcutsV2Mount" data-settings-section="all"><button id="panelShortcutsV2Load" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelShortcutsV2Mount" aria-describedby="panelShortcutsV2LoadStatus">快捷键参考与练习</button><span id="panelShortcutsV2LoadStatus" role="status">练习只解释按键，不执行面板操作。</span></div>
+    <div id="panelKeyboardMacrosMount" data-settings-section="all"><button id="panelKeyboardMacrosLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelKeyboardMacrosMount" aria-describedby="panelKeyboardMacrosLoadStatus">打开导航宏</button><span id="panelKeyboardMacrosLoadStatus" role="status">仅运行固定导航步骤，不执行测活、删除或提交操作。</span></div>
     <div id="panelSettingsBackupMount" data-settings-section="all">
       <button id="panelSettingsBackupLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSettingsBackupMount" aria-describedby="panelSettingsBackupLoadStatus">打开设置本地备份</button>
       <span id="panelSettingsBackupLoadStatus" role="status">仅本浏览器外观与快捷键，不包含账号、节点或云端配置。</span>
@@ -1062,7 +1064,6 @@
 <script defer src="/node-window.js"></script>
 <script defer src="/panel-account-switch.js"></script>
 <script defer src="/panel-layout.js"></script>
-<script defer src="/panel-keyboard-macros.js"></script>
 <script defer src="/panel-deferred-assets.js"></script>
 <script defer src="/panel-accessibility.js"></script>
 <script defer src="/app.js"></script>
