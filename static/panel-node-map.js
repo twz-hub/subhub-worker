@@ -3,6 +3,7 @@
 (() => {
   const anchors = { US: [85, 94], CA: [85, 60], MX: [77, 126], BR: [140, 175], AR: [130, 218], CL: [115, 207], GB: [238, 67], FR: [243, 83], DE: [257, 76], NL: [250, 70], ES: [232, 95], IT: [259, 94], CH: [251, 88], SE: [268, 45], NO: [253, 43], FI: [282, 42], PL: [273, 75], UA: [292, 83], RU: [365, 51], TR: [294, 101], IL: [294, 118], AE: [324, 129], IN: [357, 133], SG: [390, 158], MY: [389, 150], TH: [386, 132], VN: [399, 133], ID: [411, 176], PH: [424, 142], CN: [402, 97], HK: [408, 121], TW: [424, 116], JP: [450, 98], KR: [431, 99], AU: [443, 207], NZ: [485, 235], ZA: [280, 211], EG: [289, 125], NG: [249, 153], KE: [303, 167], PT: [223, 96], IE: [229, 66], RO: [283, 88], CZ: [265, 82], AT: [263, 88], BE: [246, 77], DK: [256, 60] };
   let dependencies = {}, root = null, body = null, heading = null, generation = 0;
+  let regionQuery = '', order = 'nodes';
   const authorized = () => dependencies.authorized?.() === true;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const create = (tag, value, className) => {
@@ -36,20 +37,28 @@
     }
     const regions = [...groups.values()].map(row => ({ ...row, averageScore: row.scored ? Math.round(row.scoreTotal / row.scored) : null, coverage: Math.round(100 * row.scored / row.total) })).sort((first, second) => second.total - first.total || first.code.localeCompare(second.code));
     const mapped = regions.filter(row => Object.hasOwn(anchors, row.code));
-    return { count, regions, bands, visible: mapped.slice(0, 20), omitted: mapped.slice(20).reduce((sum, row) => sum + row.total, 0), unmapped: regions.filter(row => row.code !== 'OTHER' && !Object.hasOwn(anchors, row.code)).reduce((sum, row) => sum + row.total, 0), unknown: groups.get('OTHER')?.total || 0 };
+    return { count, regions, bands, truncated: Array.isArray(nodes) && nodes.length > 5000, visible: mapped.slice(0, 20), omitted: mapped.slice(20).reduce((sum, row) => sum + row.total, 0), unmapped: regions.filter(row => row.code !== 'OTHER' && !Object.hasOwn(anchors, row.code)).reduce((sum, row) => sum + row.total, 0), unknown: groups.get('OTHER')?.total || 0 };
   }
 
-  function clear() { generation++; body?.replaceChildren(); if (root) root.hidden = true; }
+  function clear() { generation++; regionQuery = ''; order = 'nodes'; body?.replaceChildren(); if (root) root.hidden = true; }
 
   function update() {
     if (!body || !root) return null;
     if (!authorized()) { clear(); return null; }
+    return render(aggregate(dependencies.getNodes?.()));
+  }
+
+  function render(data, focus) {
     const owner = dependencies.epoch?.(), revision = ++generation;
-    const data = aggregate(dependencies.getNodes?.());
+    const current = () => authorized() && owner === dependencies.epoch?.() && revision === generation;
+    const regions = data.regions.filter(row => (row.code + (row.code === 'OTHER' ? ' 未知 unknown' : '')).toLowerCase().includes(regionQuery));
+    regions.sort((first, second) => order === 'quality' ? (first.averageScore ?? Infinity) - (second.averageScore ?? Infinity) || second.total - first.total || first.code.localeCompare(second.code) : order === 'code' ? first.code.localeCompare(second.code) : second.total - first.total || first.code.localeCompare(second.code));
+    const visible = regions.filter(row => Object.hasOwn(anchors, row.code)).slice(0, 20);
     heading.textContent = text('节点地区示意地图', 'Schematic node region map');
     body.replaceChildren(); root.hidden = false;
     body.appendChild(create('p', text('示意地图仅表示节点地区标签的固定锚点，不是实际定位或地区探测结果；最多处理当前已加载的 5000 个节点。', 'Schematic map uses fixed anchors for node region labels, not physical locations or regional measurements. Up to 5,000 loaded nodes.'), 'panel-node-map-note'));
     body.appendChild(create('p', text('节点总数 ', 'Total nodes ') + data.count + text(' · 未知标签 ', ' · Unknown labels ') + data.unknown + text(' · 无地图锚点 ', ' · Unmapped labels ') + data.unmapped + text(' · 其余已知地区节点 ', ' · Other mapped nodes ') + data.omitted));
+    if (data.truncated) body.appendChild(create('p', text('已截断：仅汇总前 5,000 个已加载节点。', 'Truncated: only the first 5,000 loaded nodes are summarized.'), 'panel-node-map-note'));
     const legend = create('div', undefined, 'panel-node-map-legend');
     legend.setAttribute('role', 'list');
     for (const [band, label, value] of [['excellent', text('优质 ≥80', 'Strong ≥80'), data.bands.excellent], ['good', text('可用 60–79', 'Usable 60–79'), data.bands.good], ['watch', text('关注 <60', 'Watch <60'), data.bands.watch], ['unknown', text('待评估', 'Unevaluated'), data.bands.unknown]]) {
@@ -58,23 +67,40 @@
     }
     body.appendChild(legend);
     if (!data.count) { body.appendChild(create('p', text('暂无节点。导入或刷新后查看地区标签示意图。', 'No nodes. Import or refresh to view region labels.'))); return data; }
-    const map = svgElement('svg', { viewBox: '0 0 520 260', class: 'panel-node-map-svg', role: 'img', 'aria-label': text('节点地区标签示意图；完整数据见后方表格', 'Schematic node region labels; equivalent data follows in the table'), focusable: 'false' });
+    const controls = create('div', undefined, 'panel-node-map-controls');
+    const searchLabel = create('label', text('查找地区标签 ', 'Find region label ')), search = create('input');
+    search.type = 'search'; search.maxLength = 12; search.value = regionQuery; search.placeholder = text('例如 JP / 未知', 'e.g. JP / unknown'); search.setAttribute('aria-label', text('查找地区标签', 'Find region label')); searchLabel.appendChild(search);
+    const sortLabel = create('label', text('排序 ', 'Sort ')), sort = create('select');
+    for (const [value, label] of [['nodes', text('节点数最多', 'Most nodes')], ['quality', text('已知质量从低到高', 'Known quality: low to high')], ['code', text('地区代码', 'Region code')]]) {
+      const option = create('option', label); option.value = value; sort.appendChild(option);
+    }
+    sort.setAttribute('aria-label', text('地区排序', 'Sort regions'));
+    sort.value = order; sortLabel.appendChild(sort); controls.append(searchLabel, sortLabel); body.appendChild(controls);
+    search.addEventListener('input', () => { if (current()) { regionQuery = search.value.trim().slice(0, 12).toLowerCase(); render(data, 'search'); } });
+    sort.addEventListener('change', () => { if (current()) { order = ['quality', 'code'].includes(sort.value) ? sort.value : 'nodes'; render(data, 'sort'); } });
+    if (focus === 'search') search.focus?.(); else if (focus === 'sort') sort.focus?.();
+    const result = create('p', text('显示地区 ', 'Regions shown: ') + regions.length + ' / ' + data.regions.length + text('；图例与上方计数保留完整快照口径，筛选和排序不发起请求。', '; the legend and totals above describe the full snapshot. Filtering and sorting make no requests.'));
+    result.setAttribute('role', 'status'); body.appendChild(result);
+    if (!regions.length) { body.appendChild(create('p', text('没有匹配地区。清空地区搜索以恢复全部标签。', 'No matching region. Clear the region search to restore all labels.'))); return data; }
+    const map = svgElement('svg', { viewBox: '0 0 520 260', class: 'panel-node-map-svg', role: 'img', 'aria-label': text('节点地区标签示意图；匹配数据见后方表格', 'Schematic node region labels; matching data follows in the table'), focusable: 'false' });
     for (const latitude of [65, 130, 195]) map.appendChild(svgElement('path', { d: 'M 10 ' + latitude + ' H 510', class: 'panel-node-map-grid' }));
     for (const longitude of [130, 260, 390]) map.appendChild(svgElement('path', { d: 'M ' + longitude + ' 10 V 250', class: 'panel-node-map-grid' }));
-    for (const row of data.visible) {
+    const largestVisible = Math.max(1, ...visible.map(row => row.total));
+    for (const row of visible) {
       const [horizontal, vertical] = anchors[row.code];
       const band = row.averageScore === null ? 'unknown' : row.averageScore >= 80 ? 'excellent' : row.averageScore >= 60 ? 'good' : 'watch';
-      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / data.visible[0].total), class: 'panel-node-map-point quality-' + band });
+      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / largestVisible), class: 'panel-node-map-point quality-' + band });
       const title = svgElement('title', {}); title.textContent = row.code + ': ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
       const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label' }); label.textContent = row.code; map.appendChild(label);
     }
     body.appendChild(map);
-    body.appendChild(create('p', text('圆点大小表示节点数量。图中最多展示 20 个有锚点的地区，表格保留全部标签；质量分使用近期最多 14 条有效 TCP 历史，待评估不算零分。', 'Dot size represents node count. The map shows up to 20 anchored regions; the table retains all labels. Quality uses up to 14 recent valid TCP observations; unevaluated nodes are not zero scores.'), 'panel-node-map-note'));
-    const table = create('table'), caption = create('caption', text('全部地区标签与质量（地区按钮可筛选节点）', 'All region labels and quality (region buttons filter nodes)')), head = create('thead'), headings = create('tr');
+    body.appendChild(create('p', text('圆点大小表示筛选后地区的相对节点数量。图中最多展示 20 个有锚点的匹配地区，表格展示匹配标签；质量分使用近期最多 14 条有效 TCP 历史，待评估不算零分。', 'Dot size compares matching regions by node count. The map shows up to 20 anchored matches and the table shows matching labels. Quality uses up to 14 recent valid TCP observations; unevaluated nodes are not zero scores.'), 'panel-node-map-note'));
+    if (!visible.length) body.appendChild(create('p', text('匹配标签没有地图锚点；表格仍提供完整的筛选结果。', 'Matching labels have no map anchors; the table still provides the filtered results.'), 'panel-node-map-note'));
+    const table = create('table'), caption = create('caption', text('匹配地区标签与质量（地区按钮可筛选节点）', 'Matching region labels and quality (region buttons filter nodes)')), head = create('thead'), headings = create('tr');
     for (const title of [text('地区标签', 'Region label'), text('节点数', 'Nodes'), text('存活 / 失效 / 待检测', 'Alive / dead / untested'), text('平均质量', 'Average quality'), text('评分覆盖', 'Score coverage')]) { const cell = create('th', title); cell.setAttribute('scope', 'col'); headings.appendChild(cell); }
     head.appendChild(headings);
     const entries = create('tbody');
-    for (const row of data.regions) {
+    for (const row of regions) {
       const line = create('tr'), cell = create('td'), button = create('button', row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code, 'btn btn-ghost btn-sm');
       button.type = 'button'; button.setAttribute('aria-label', text('筛选地区：', 'Filter region: ') + (row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code));
       button.addEventListener('click', () => { if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code); });

@@ -18,7 +18,6 @@
 <link rel="stylesheet" href="/panel-i18n.css">
 <link rel="stylesheet" href="/node-detail.css">
 <link rel="stylesheet" href="/sub-links-ux.css">
-<link rel="stylesheet" href="/panel-offline.css">
 <link rel="stylesheet" href="/command-palette.css">
 <link rel="stylesheet" href="/node-compare.css">
 <link rel="stylesheet" href="/node-window.css">
@@ -303,7 +302,10 @@
         <button class="icon-btn" id="btnRefreshSummary" title="刷新运行状态" aria-label="刷新运行状态"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
       </div>
     </div>
-    <div id="panelOfflineMount"></div>
+    <div id="panelOfflineMount">
+      <button id="panelOfflineLoad" class="btn btn-ghost btn-sm" type="button" aria-describedby="panelOfflineLoadStatus">加载离线参考状态</button>
+      <p id="panelOfflineLoadStatus" class="hint" role="status" aria-live="polite">将在总览数据加载后按需初始化；不发出额外数据请求。</p>
+    </div>
     <div id="panelLayoutMount"></div>
 
     <div class="stat-grid">
@@ -1058,7 +1060,6 @@
 <script defer src="/panel-i18n.js"></script>
 <script defer src="/node-detail.js"></script>
 <script defer src="/sub-links-ux.js"></script>
-<script defer src="/panel-offline.js"></script>
 <script defer src="/command-palette.js"></script>
 <script defer src="/node-compare.js"></script>
 <script defer src="/node-window.js"></script>

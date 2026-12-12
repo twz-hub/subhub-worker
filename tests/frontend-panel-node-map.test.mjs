@@ -13,6 +13,7 @@ class Element {
   replaceChildren(...children) { this.children = children; this.content = ''; }
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(key, value) { this.events[key] = value; }
+  focus() { this.focused = true; }
   remove() {}
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
@@ -97,4 +98,43 @@ test('empty and unscored map states remain usable and CSS supports touch/focus',
   assert.ok(descendants(root).some(element => element.attributes.role === 'list'));
   const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
   assert.match(css, /min-height:44px/); assert.match(css, /:focus-visible/); assert.match(css, /overflow-x:auto/);
+});
+
+test('region search and sorting are local, bounded, accessible and preserve control focus', () => {
+  const api = fixture(), parent = new Element('main');
+  const nodes = [
+    ...Array.from({ length: 3 }, (_, index) => ({ country: 'JP', score: 90 - index, status: 'alive' })),
+    { country: 'US', score: 40, status: 'dead' },
+    { country: 'ZZ', score: 70 },
+    { score: 80 },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes, onCountry() { assert.fail('filtering and sorting do not select a region'); } });
+  const root = api.mount(parent);
+  const find = () => descendants(root);
+  let search = find().find(element => element.tag === 'input');
+  assert.equal(search.type, 'search');
+  assert.match(search.attributes['aria-label'], /查找地区标签/);
+  assert.match(find().find(element => element.tag === 'select').attributes['aria-label'], /地区排序/);
+  search.value = 'unknown'; search.events.input();
+  assert.equal(find().find(element => element.tag === 'input').focused, true);
+  assert.match(root.textContent, /未知地区|Unknown region/);
+  assert.match(root.textContent, /1 \/ 4/);
+  assert.doesNotMatch(root.textContent, /JP/);
+  const sort = find().find(element => element.tag === 'select');
+  sort.value = 'quality'; sort.events.change(); assert.equal(find().find(element => element.tag === 'select').focused, true);
+  const tableButtons = find().filter(element => element.tag === 'button');
+  assert.equal(tableButtons.length, 1);
+  assert.equal(tableButtons[0].textContent, '未知地区');
+  search = find().find(element => element.tag === 'input'); search.value = 'not-a-region'; search.events.input();
+  assert.match(root.textContent, /没有匹配地区|No matching region/);
+  assert.match(root.textContent, /0 \/ 4/);
+});
+
+test('map reports truncated input without fabricating geographical meaning', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => Array.from({ length: 5001 }, () => ({ country: 'US' })) });
+  const root = api.mount(parent);
+  assert.match(root.textContent, /仅汇总前 5,000|only the first 5,000/);
+  assert.match(root.textContent, /不是实际定位|not physical locations/);
+  assert.match(root.textContent, /最多展示 20|up to 20/);
 });

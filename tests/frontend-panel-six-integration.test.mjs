@@ -8,11 +8,15 @@ const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf
 
 test('sixth-block modules load before application and mount once in the intended surfaces', () => {
   for (const [file, mount] of [['panel-i18n', 'panelLanguageMount'], ['node-detail', 'nodeDetailMount'],
-    ['sub-links-ux', 'subLinksUxMount'], ['panel-offline', 'panelOfflineMount']]) {
+    ['sub-links-ux', 'subLinksUxMount']]) {
     assert.ok(html.indexOf(`src="/${file}.js"`) < html.indexOf('src="/app.js"'));
     assert.equal(html.split(`id="${mount}"`).length - 1, 1);
     assert.match(html, new RegExp(`href="/${file}\\.css"`));
   }
+  assert.doesNotMatch(html, /(?:src|href)="\/panel-offline\.(?:js|css)"/);
+  assert.match(html, /id="panelOfflineLoad"/);
+  assert.match(app, /register\('offlinePanel'/);
+  assert.match(app, /ensure\('offlinePanel'\)/);
   const cleanup = app.slice(app.indexOf('function showAuthMask('), app.indexOf('function setAuthPasswordVisible('));
   for (const module of ['SubHubNodeDetail', 'SubHubSubLinksUX', 'SubHubPanelOffline']) assert.ok(cleanup.includes(`${module}?.clear(`));
 });

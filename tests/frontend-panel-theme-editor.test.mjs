@@ -120,3 +120,35 @@ test('discard and undo controls are disabled when there is nothing to change', (
   view.api.discard();
   assert.equal(descendants(view.root).find(node => node.dataset.themeField === 'discard').disabled, true);
 });
+
+test('theme comparison previews both modes without painting the browser or changing the saved schema', () => {
+  const view = fixture();
+  view.api.preview({ version: 1, palette: 'ocean', corners: 'round' });
+  const samples = descendants(view.root).filter(node => node.className === 'theme-editor-sample');
+  assert.equal(samples.length, 2);
+  assert.deepEqual(samples.map(node => node.dataset.previewMode), ['dark', 'light']);
+  for (const sample of samples) {
+    assert.equal(sample.dataset.panelPalette, 'ocean');
+    assert.equal(sample.dataset.panelCorners, 'round');
+    assert.ok(sample.attributes['aria-label']);
+  }
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  assert.equal(view.storage.size, 0);
+  assert.match(view.root.textContent, /已应用：默认.*当前预览：海蓝/);
+  view.api.apply();
+  assert.deepEqual(JSON.parse(view.storage.get('subhub_theme_editor_v1')), { version: 1, palette: 'ocean', corners: 'round' });
+  view.english();
+  assert.match(view.root.textContent, /Dark sample/);
+  assert.match(view.root.textContent, /Applied: Ocean/);
+});
+
+test('default palette samples have contrast evidence and responsive comparison remains bounded', () => {
+  assert.ok(contrast('#88cf9c', '#0a0e16') >= 4.5);
+  assert.ok(contrast('#2f7547', '#ffffff') >= 4.5);
+  assert.ok(contrast('#ffffff', '#347b50') >= 4.5);
+  assert.ok(contrast('#ffffff', '#317449') >= 4.5);
+  assert.match(css, /repeat\(auto-fit,minmax\(min\(100%,17rem\),1fr\)\)/);
+  assert.match(css, /data-preview-mode="dark"/);
+  assert.match(css, /data-preview-mode="light"/);
+  assert.doesNotMatch(source, /fetch\s*\(|\.innerHTML\s*=/);
+});

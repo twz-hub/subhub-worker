@@ -92,19 +92,56 @@
       const label = create('label', words('可选：在此本地识别格式（内容只留在此页面内）', 'Optional: identify the format locally (text stays in this page)'));
       label.htmlFor = 'dataWizardSample';
       sampleInput = create('textarea'); sampleInput.id = 'dataWizardSample';
-      sampleInput.rows = 4; sampleInput.maxLength = 200000;
+      sampleInput.value = ''; sampleInput.rows = 4; sampleInput.maxLength = 200000;
       sampleInput.setAttribute('autocomplete', 'off');
       sampleInput.setAttribute('spellcheck', 'false');
       sampleInput.setAttribute('aria-label', words('粘贴样例内容，仅本地识别', 'Paste sample text for local recognition only'));
       const recognize = create('button', words('识别格式', 'Identify format'), 'btn btn-ghost');
       recognize.type = 'button';
+      const clearSample = create('button', words('清除样例', 'Clear sample'), 'btn btn-ghost');
+      clearSample.type = 'button'; clearSample.disabled = true;
+      const sampleActions = create('div', undefined, 'data-wizard-sample-actions');
       recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
+      const sampleCount = create('p'); sampleCount.setAttribute('aria-live', 'polite'); sampleCount.className = 'data-wizard-sample-count';
+      const updateCount = () => {
+        const length = sampleInput?.value.length || 0;
+        sampleCount.textContent = words(length + ' / 200000 个字符。样例仅在此页内存。', length + ' / 200000 characters. Sample stays in this page memory.');
+        clearSample.disabled = length === 0;
+      };
+      sampleInput.addEventListener('input', () => {
+        if (!current(capturedEpoch) || capturedRevision !== revision) return;
+        if (recognition.textContent) recognition.textContent = words('内容已变化；旧识别结论已清除，请重新识别。', 'Text changed; the previous result was cleared. Identify it again.');
+        updateCount();
+      });
       const captured = ownerEpoch, capturedRevision = revision;
       recognize.addEventListener('click', () => {
         if (!current(captured) || capturedRevision !== revision || !sampleInput) return;
         recognition.textContent = identify(sampleInput.value);
       });
-      description.append(label, sampleInput, recognize, recognition);
+      clearSample.addEventListener('click', () => {
+        if (!current(captured) || capturedRevision !== revision || !sampleInput) return;
+        sampleInput.value = ''; recognition.textContent = words('样例已清除。', 'Sample cleared.'); updateCount(); sampleInput.focus?.();
+      });
+      sampleActions.append(recognize, clearSample);
+      description.append(label, sampleInput, sampleCount, sampleActions, recognition);
+      updateCount();
+    }
+    if (selected === 'export') {
+      const formats = create('section', undefined, 'data-wizard-export-guide');
+      const formatTitle = create('h4', words('客户端格式速览', 'Client format guide'));
+      const formatNote = create('p', words('选择格式需在订阅页完成；此向导不会向导出页传入选择或发起下载。', 'Choose the format on the subscriptions page; this guide does not pass a selection or start a download.'));
+      const formatList = create('ul');
+      const entries = [
+        ['Clash / Mihomo YAML', words('完整配置；适合兼容 Clash/Mihomo 的客户端，可能包含分组。', 'Full config for Clash/Mihomo-compatible clients; may include groups.')],
+        ['sing-box JSON', words('完整配置；仅包含可转换的节点与规则结构。', 'Full config with supported nodes and rule structure.')],
+        ['Base64 节点列表', words('分享链接列表；不包含客户端分组。', 'Share-link list; client groups are not included.')],
+      ];
+      for (const [name, descriptionText] of entries) {
+        const entry = create('li'); entry.append(create('strong', name), create('span', ' · ' + descriptionText)); formatList.appendChild(entry);
+      }
+      const csvNote = create('p', words('需要导出所选节点清单时，请使用节点批量导出入口：CSV 可能包含名称、服务器和端口等资产信息；它不是客户端配置。', 'For selected-node inventory, use the node batch export. CSV may contain names, servers and ports; it is not a client configuration.'), 'data-wizard-export-scope');
+      formats.append(formatTitle, formatNote, formatList, csvNote);
+      description.appendChild(formats);
     }
     const back = create('button', words('返回选择', 'Back to choices'), 'btn btn-ghost');
     back.type = 'button';

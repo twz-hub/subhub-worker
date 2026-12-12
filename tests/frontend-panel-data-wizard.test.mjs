@@ -19,6 +19,7 @@ class Element {
     return null;
   }
 }
+function descendants(root) { return [root, ...root.children.flatMap(descendants)]; }
 function fixture(language = 'zh') {
   let admin = true, epoch = 4, navigation = [], actions = [];
   const context = { window: {}, document: { createElement: () => new Element() },
@@ -136,7 +137,7 @@ test('optional import recognition classifies formats without exposing sample con
   const description = view.details().children[1];
   const input = description.children.find(child => child.tagName === 'textarea' || child.id === 'dataWizardSample');
   assert.ok(input);
-  const recognize = description.children.find(child => child.textContent === '识别格式');
+  const recognize = descendants(description).find(child => child.textContent === '识别格式');
   input.value = 'https://example.invalid/sub?token=secret'; recognize.events.click();
   assert.match(description.children.at(-1).textContent, /不是订阅正文/);
   assert.doesNotMatch(description.children.at(-1).textContent, /secret|example/);
@@ -159,7 +160,7 @@ test('recognized text never changes the existing import destination', () => {
   view.api.choose('paste'); view.api.showConfirmation();
   const description = view.details().children[1];
   const input = description.children.find(child => child.id === 'dataWizardSample');
-  input.value = 'vmess://sensitive'; description.children.find(child => child.textContent === '识别格式').events.click();
+  input.value = 'vmess://sensitive'; descendants(description).find(child => child.textContent === '识别格式').events.click();
   view.details().children.at(-1).events.click();
   assert.deepEqual(view.actions, ['paste']);
   assert.deepEqual(view.navigation, []);
@@ -172,7 +173,7 @@ test('English format feedback and session cleanup do not reveal sample text', ()
   const description = view.details().children[1];
   const input = description.children.find(child => child.id === 'dataWizardSample');
   input.value = 'https://example.invalid/private';
-  const button = description.children.find(child => child.textContent === 'Identify format');
+  const button = descendants(description).find(child => child.textContent === 'Identify format');
   button.events.click();
   const feedback = description.children.at(-1);
   assert.match(feedback.textContent, /will not be fetched/);
@@ -190,4 +191,36 @@ test('mobile wizard buttons retain touch targets, visible focus and wrap safely'
   assert.match(css, /:focus-visible/);
   assert.match(css, /max-width: 480px/);
   assert.match(css, /overflow-wrap: anywhere/);
+});
+
+test('sample edits invalidate old recognition and clear removes local text accessibly', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const description = view.details().children[1], descendantsList = descendants(description);
+  const input = descendantsList.find(child => child.id === 'dataWizardSample');
+  const recognize = descendantsList.find(child => child.textContent === '识别格式');
+  const clear = descendantsList.find(child => child.textContent === '清除样例');
+  const feedback = description.children.at(-1), counter = descendantsList.find(child => child.className === 'data-wizard-sample-count');
+  input.value = 'vless://sample'; input.events.input();
+  assert.match(counter.textContent, /14 \/ 200000/);
+  recognize.events.click(); assert.match(feedback.textContent, /分享链接类型/);
+  input.value = 'plain changed'; input.events.input();
+  assert.match(feedback.textContent, /旧识别结论已清除/);
+  assert.equal(clear.disabled, false);
+  clear.events.click();
+  assert.equal(input.value, ''); assert.equal(clear.disabled, true); assert.equal(input.focused, true);
+  assert.match(feedback.textContent, /样例已清除/);
+  assert.match(counter.textContent, /0 \/ 200000/);
+});
+
+test('export guide explains existing formats and scopes without passing a selection or exporting', () => {
+  const view = fixture(); view.api.choose('export'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const guide = descendants(description).map(node => node.textContent).join(' ');
+  assert.match(guide, /Clash \/ Mihomo YAML/);
+  assert.match(guide, /sing-box JSON/);
+  assert.match(guide, /Base64 节点列表/);
+  assert.match(guide, /CSV.*不是客户端配置/);
+  assert.match(guide, /不会向导出页传入选择/);
+  view.details().children.at(-1).events.click();
+  assert.deepEqual(view.actions, ['export']); assert.deepEqual(view.navigation, []);
 });

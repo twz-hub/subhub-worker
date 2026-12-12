@@ -11,6 +11,7 @@
     ? { version: 1, palette: value.palette, corners: value.corners } : null;
   const create = (tag, value) => { const node = document.createElement(tag); if (value !== undefined) node.textContent = value; return node; };
   const same = (first, second) => first.palette === second.palette && first.corners === second.corners;
+  const describe = value => ({ default: text('默认', 'Default'), ocean: text('海蓝', 'Ocean'), violet: text('紫罗兰', 'Violet'), forest: text('森林', 'Forest') })[value.palette] + ' · ' + ({ default: text('默认圆角', 'Default corners'), square: text('小圆角', 'Small corners'), round: text('大圆角', 'Large corners') })[value.corners];
   function save() {
     try {
       if (same(applied, defaults())) localStorage.removeItem(key);
@@ -82,10 +83,18 @@
       wrapper.appendChild(select); controls.appendChild(wrapper);
     }
     root.appendChild(controls);
-    const sample = create('div'); sample.className = 'theme-editor-sample'; sample.dataset.panelPalette = draft.palette; sample.dataset.panelCorners = draft.corners;
-    sample.appendChild(create('p', text('主题预览 · 普通文本与强调文本', 'Theme preview · Normal and accent text')));
-    const accent = create('strong', text('强调文字', 'Accent text')); accent.className = 'theme-editor-accent'; sample.appendChild(accent);
-    const demo = create('button', text('样例按钮（无操作）', 'Sample button (no action)')); demo.type = 'button'; demo.className = 'btn btn-primary'; sample.appendChild(demo); root.appendChild(sample);
+    const comparison = create('div'); comparison.className = 'theme-editor-comparison';
+    for (const mode of ['dark', 'light']) {
+      const sample = create('section'); sample.className = 'theme-editor-sample'; sample.dataset.panelPalette = draft.palette; sample.dataset.panelCorners = draft.corners; sample.dataset.previewMode = mode;
+      sample.setAttribute('aria-label', mode === 'dark' ? text('深色主题样例', 'Dark theme sample') : text('浅色主题样例', 'Light theme sample'));
+      sample.appendChild(create('h3', mode === 'dark' ? text('深色样例', 'Dark sample') : text('浅色样例', 'Light sample')));
+      sample.appendChild(create('p', text('普通文本 · ', 'Normal text · ') + describe(draft)));
+      const accent = create('strong', text('强调文字', 'Accent text')); accent.className = 'theme-editor-accent'; sample.appendChild(accent);
+      const demo = create('button', text('样例按钮（无操作）', 'Sample button (no action)')); demo.type = 'button'; demo.className = 'btn btn-primary'; sample.appendChild(demo); comparison.appendChild(sample);
+    }
+    root.appendChild(comparison);
+    root.appendChild(create('p', text('两种明暗样例仅供比较，不切换页面主题。预设强调文字与白字按钮在样例背景上的对比度至少为 4.5:1；不代表所有设备或自定义浏览器样式的验收。', 'Both mode samples are for comparison and do not switch the page theme. Preset accent text and white button labels have at least 4.5:1 contrast on sample backgrounds; this does not verify every device or browser customization.')));
+    const summary = create('p', text('已应用：', 'Applied: ') + describe(applied) + text('；当前预览：', '; Preview: ') + describe(draft)); summary.className = 'theme-editor-summary'; root.appendChild(summary);
     const actions = create('div'); actions.className = 'theme-editor-controls';
     for (const [field, label, action] of [['apply', text('应用主题', 'Apply theme'), apply], ['discard', text('放弃预览', 'Discard preview'), discard], ['undo', text('撤销上次操作', 'Undo last action'), undo], ['reset', text('恢复默认', 'Restore defaults'), reset]]) {
       const button = create('button', label); button.type = 'button'; button.className = 'btn btn-ghost';

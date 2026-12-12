@@ -10,10 +10,12 @@ function fixture() {
   const timers = new Map();
   let timerId = 0;
   class Element {
-    children = []; hidden = false; dataset = {}; attributes = {}; textContent = '';
+    children = []; hidden = false; dataset = {}; attributes = {}; textContent = ''; className = '';
     appendChild(child) { this.children.push(child); return child; }
     replaceChildren() { this.children = []; }
     setAttribute(key, value) { this.attributes[key] = value; }
+    querySelector(selector) { return this.children.find(child => child.className.includes(selector.slice(1))) || null; }
+    focus() { document.activeElement = this; }
     remove() {}
   }
   const window = { addEventListener(name, callback) { events.set(name, callback); },
@@ -22,14 +24,15 @@ function fixture() {
   const navigator = { onLine: true };
   const FakeDate = class extends Date { static now() { return now; } };
   const forbidden = () => assert.fail('snapshots must not use requests, storage or polling');
+  const document = { activeElement: null, createElement: () => new Element() };
   runInNewContext(source, { window, navigator, Date: FakeDate,
-    document: { createElement: () => new Element() }, fetch: forbidden, setInterval: forbidden,
+    document, fetch: forbidden, setInterval: forbidden,
     localStorage: { getItem: forbidden, setItem: forbidden }, sessionStorage: { getItem: forbidden, setItem: forbidden } });
   const api = window.SubHubPanelOffline;
   api.bind({ authorized: () => admin, epoch: () => epoch });
   const root = api.mount(new Element());
   const text = () => root.children.map(node => node.textContent).join(' ');
-  return { api, root, text, navigator, events, timers, setAuth(nextAdmin, nextEpoch) { admin = nextAdmin; epoch = nextEpoch; }, advance(ms) { now += ms; } };
+  return { api, root, text, navigator, events, timers, document, setAuth(nextAdmin, nextEpoch) { admin = nextAdmin; epoch = nextEpoch; }, advance(ms) { now += ms; } };
 }
 const summary = { total: 10, alive: 5, dead: 2, unknown: 3 };
 
@@ -109,4 +112,70 @@ test('server failures expose a manual retry without queuing a request', async ()
   await retry.onclick();
   assert.equal(attempts, 1);
   assert.doesNotMatch(text(), /暂时无法连接服务/);
+});
+
+test('retry reports pending and failed states, can be retried, and returns focus', async () => {
+  const view = fixture();
+  let attempts = 0;
+  let finishFirst;
+  view.api.bind({ authorized: () => true, epoch: () => 1, refresh: () => {
+    view.api.update(summary);
+    if (++attempts === 1) { view.api.markUnavailable(); return new Promise(resolve => { finishFirst = resolve; }); }
+    return Promise.resolve(true);
+  } });
+  const root = view.api.mount(new view.root.constructor());
+  view.api.markUnavailable();
+  const retry = () => root.children.find(node => node.className.includes('offline-retry'));
+  retry().focus();
+  const failed = retry().onclick();
+  assert.equal(root.attributes['aria-busy'], 'true');
+  assert.equal(root.querySelector('.offline-retry'), view.document.activeElement);
+  assert.match(root.children.map(node => node.textContent).join(' '), /正在手动读取最新总览/);
+  finishFirst(false);
+  await failed;
+  assert.equal(root.attributes['aria-busy'], 'false');
+  assert.match(root.children.map(node => node.textContent).join(' '), /重试未能读取最新总览/);
+  assert.equal(root.querySelector('.offline-retry'), retry());
+  assert.equal(view.document.activeElement, retry());
+  const succeeded = retry().onclick();
+  await succeeded;
+  assert.equal(attempts, 2);
+  assert.equal(root.querySelector('.offline-retry'), null);
+  assert.equal(root.dataset.state, 'online');
+});
+
+test('cleared same-epoch controls cannot start work and pending retries cannot repaint after clear', async () => {
+  const view = fixture();
+  let attempts = 0, finish;
+  const bind = () => view.api.bind({ authorized: () => true, epoch: () => 1, refresh: () => { attempts++; return new Promise(resolve => { finish = resolve; }); } });
+  bind();
+  const root = view.api.mount(new view.root.constructor());
+  view.api.markUnavailable();
+  const staleButton = root.querySelector('.offline-retry');
+  view.api.clear();
+  bind(); view.api.mount(new view.root.constructor());
+  await staleButton.onclick();
+  assert.equal(attempts, 0);
+  view.api.markUnavailable();
+  const pendingRoot = view.api.mount(new view.root.constructor());
+  view.api.markUnavailable();
+  const pending = pendingRoot.querySelector('.offline-retry').onclick();
+  view.api.clear();
+  finish(true);
+  await pending;
+  assert.equal(pendingRoot.hidden, true);
+  assert.equal(pendingRoot.children.length, 0);
+});
+
+test('retry does not steal focus if the user moves elsewhere while it is pending', async () => {
+  const view = fixture();
+  let finish;
+  view.api.bind({ authorized: () => true, epoch: () => 1, refresh: () => new Promise(resolve => { finish = resolve; }) });
+  const root = view.api.mount(new view.root.constructor()); view.api.markUnavailable();
+  const button = root.querySelector('.offline-retry'); button.focus();
+  const pending = button.onclick();
+  const otherControl = {};
+  view.document.activeElement = otherControl;
+  finish(false); await pending;
+  assert.equal(view.document.activeElement, otherControl);
 });

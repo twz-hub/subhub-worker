@@ -32,6 +32,7 @@
     chartPng: { mount: 'panelChartPngMount', button: 'panelChartPngLoad', label: '导出图表 PNG', script: 'panel-chart-png', style: 'panel-chart-png' },
     batchSpeed: { mount: 'panelBatchSpeedMount', button: 'panelBatchSpeedLoad', label: '预览批量测速', script: 'panel-batch-speed', style: 'panel-batch-speed' },
     shareCard: { mount: 'panelShareCardMount', button: 'panelShareCardLoad', label: '生成订阅分享摘要', script: 'panel-share-card', style: 'panel-share-card' },
+    offlinePanel: { mount: 'panelOfflineMount', button: 'panelOfflineLoad', label: '加载离线参考状态', script: 'panel-offline', style: 'panel-offline' },
   });
   const records = new Map();
 

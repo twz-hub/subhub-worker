@@ -775,7 +775,10 @@ async function refreshSummary(showError) {
       return true;
     } catch (e) {
       if (!current()) return false;
-      globalThis.SubHubPanelOffline?.markUnavailable?.();
+      if (globalThis.SubHubPanelOffline) globalThis.SubHubPanelOffline.markUnavailable?.();
+      else void globalThis.SubHubPanelDeferredAssets?.ensure('offlinePanel')?.then(loaded => {
+        if (loaded && current()) globalThis.SubHubPanelOffline?.markUnavailable?.();
+      });
       $('#overviewStatus').textContent = state.summary
         ? '连接中断，当前显示上次获取的数据' : '暂时无法读取运行状态，请刷新重试';
       if (showError) toast('刷新失败：' + e.message, 'err');
@@ -827,7 +830,8 @@ function renderSummary(d) {
   renderChips(d);
   renderTraffic(d.traffic);
   renderDist();
-  globalThis.SubHubPanelOffline?.update(d);
+  if (globalThis.SubHubPanelOffline) globalThis.SubHubPanelOffline.update(d);
+  else void globalThis.SubHubPanelDeferredAssets?.ensure('offlinePanel');
   globalThis.SubHubPanelOnboarding?.update();
 }
 
@@ -3428,10 +3432,13 @@ globalThis.SubHubSubLinksUX?.bind({
   copyText: text => copyText(text),
 });
 globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
-globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch,
-  refresh: () => refreshSummary(), getLanguage: () => globalThis.SubHubI18n?.getLang?.(),
-});
-globalThis.SubHubPanelOffline?.mount($('#panelOfflineMount'));
+globalThis.SubHubPanelDeferredAssets?.register('offlinePanel', parent => {
+  globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    refresh: () => refreshSummary(), getLanguage: () => globalThis.SubHubI18n?.getLang?.(),
+  });
+  globalThis.SubHubPanelOffline?.mount(parent);
+  if (state.summary) globalThis.SubHubPanelOffline?.update(state.summary);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubCommandPalette?.bind({
   authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes, goto,
   onNode: id => openDetail(id), openDialogFocus, closeDialogFocus,

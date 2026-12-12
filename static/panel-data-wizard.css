@@ -10,4 +10,12 @@
 .panel-data-wizard-confirmation label { display: block; margin: 8px 0; }
 .panel-data-wizard-confirmation textarea { display: block; width: 100%; max-width: 100%; box-sizing: border-box; min-height: 96px; padding: 10px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; resize: vertical; }
 .panel-data-wizard-confirmation textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.data-wizard-sample-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.data-wizard-sample-count { color: var(--text-dim); font-size: .9rem; }
+.data-wizard-export-guide { flex: 1 1 100%; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.data-wizard-export-guide h4 { margin: 0 0 6px; }
+.data-wizard-export-guide ul { display: grid; gap: 8px; padding-inline-start: 1.25rem; }
+.data-wizard-export-guide li { overflow-wrap: anywhere; }
+.data-wizard-export-scope { padding: 10px; border-inline-start: 3px solid var(--warn, #c28b28); }
+.panel-data-wizard :is(button, textarea):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 480px) { .panel-data-wizard { padding: 12px; } .panel-data-wizard-choices button { flex: 1 1 100%; } .panel-data-wizard-confirmation button { flex: 1 1 120px; } }

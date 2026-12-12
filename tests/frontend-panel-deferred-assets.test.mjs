@@ -33,6 +33,7 @@ function fixture({ failOnce = false } = {}) {
     ['healthAlertRules', 'healthAlertRulesLoad', 'healthAlertRulesLoadStatus', 'healthAlertRulesMount'],
     ['sourceSyncStatus', 'sourceSyncStatusLoad', 'sourceSyncStatusLoadStatus', 'sourceSyncStatusMount'],
     ['healthTrends', 'healthTrendsLoad', 'healthTrendsLoadStatus', 'healthTrendsMount'],
+    ['offlinePanel', 'panelOfflineLoad', 'panelOfflineLoadStatus', 'panelOfflineMount'],
   ]) {
     const parent = new Element(), button = new Element(), status = new Element();
     button.id = buttonId; status.id = statusId; parent.id = parentId;
@@ -58,12 +59,12 @@ function fixture({ failOnce = false } = {}) {
 }
 
 test('new feature assets are absent from eager HTML and exposed as accessible explicit actions', () => {
-  for (const file of ['panel-observations', 'signed-links', 'health-alert-rules', 'source-sync-status', 'health-trends-api', 'panel-dashboard-v2', 'node-compare-v2', 'panel-share-page-v2', 'panel-shortcuts-v2', 'panel-keyboard-macros']) {
+  for (const file of ['panel-observations', 'signed-links', 'health-alert-rules', 'source-sync-status', 'health-trends-api', 'panel-dashboard-v2', 'node-compare-v2', 'panel-share-page-v2', 'panel-shortcuts-v2', 'panel-keyboard-macros', 'panel-offline']) {
     assert.doesNotMatch(html, new RegExp(`<script[^>]+src="/${file}\\.js"`));
     assert.doesNotMatch(html, new RegExp(`<link[^>]+href="/${file}\\.css"`));
   }
   assert.ok(html.indexOf('/panel-deferred-assets.js') < html.indexOf('/app.js'));
-  for (const [id, label] of [['panelObservationsLoad', '运维观察'], ['signedLinksLoad', '签名链接'], ['healthAlertRulesLoad', '健康告警规则'], ['sourceSyncStatusLoad', '同步状态'], ['healthTrendsLoad', '健康趋势'], ['panelDashboardV2Load', '仪表盘二期'], ['nodeCompareV2Load', '对比二期'], ['panelSharePageLoad', '分享页二期'], ['panelShortcutsV2Load', '快捷键参考'], ['panelKeyboardMacrosLoad', '导航宏']]) {
+  for (const [id, label] of [['panelObservationsLoad', '运维观察'], ['signedLinksLoad', '签名链接'], ['healthAlertRulesLoad', '健康告警规则'], ['sourceSyncStatusLoad', '同步状态'], ['healthTrendsLoad', '健康趋势'], ['panelDashboardV2Load', '仪表盘二期'], ['nodeCompareV2Load', '对比二期'], ['panelSharePageLoad', '分享页二期'], ['panelShortcutsV2Load', '快捷键参考'], ['panelKeyboardMacrosLoad', '导航宏'], ['panelOfflineLoad', '加载离线参考状态']]) {
     assert.ok(html.includes(`id="${id}"`));
     assert.ok(html.includes(`aria-describedby="${id}Status"`));
     assert.ok(html.includes(label));
