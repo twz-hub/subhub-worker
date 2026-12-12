@@ -1,0 +1,79 @@
+# Single-source synchronization across alarms
+
+An administrator can opt into staged synchronization for one manually supplied
+subscription body. It never enables HTTP fetching. The ordinary synchronous
+import/sync path remains available; staging does not change that API's response
+semantics or publish partial source memberships.
+
+The coordinator owns one job globally. The optional API is
+`POST /api/subs/sync/staged` with `{id,value,subscription_userinfo?}` and
+`GET /api/subs/sync/staged` for the current/last job. Cancellation is exposed by
+`POST /api/subs/sync/staged/cancel` with an empty object. These routes require an
+administrator and the coordinator. The stage engine accepts a source already
+loaded and checked by the API. Duplicate submissions while any job is active
+are rejected; clients should poll the existing job instead of resubmitting.
+
+The status contains only `active` and a `job` projection: `id`, `sourceId`,
+`phase`, `processed`, `total`, `createdAt`, `expiresAt`, `nextAt`, optional fixed
+`error` and a result containing added/removed/skipped/unchanged/retained counts.
+The internal fingerprinting phase is projected as `processing` so the status
+cannot disclose fingerprint or credential-related implementation details.
+Times are Unix milliseconds. It excludes source URLs, node names, hosts,
+credentials, raw subscription bodies, traffic headers and fingerprints.
+
+## Durable phases
+
+1. Enqueue accepts at most 8 MiB UTF-8 and a traffic header of at most 4096
+   characters. It writes 16,000-character raw pieces, in batches of 64 storage
+   keys. A durable `receiving` header comes first. A crash before all pieces
+   arrive fails closed on the next alarm rather than parsing a partial body.
+2. The first alarm joins the pieces, hashes the exact original body, and checks
+   the current source hash. A hit finishes without parsing or D1 writes. A
+   changed body is parsed and fully validated once. All existing formats are
+   supported, including YAML/JSON and Base64 envelopes. This full-document
+   decoding/parse phase is still bounded by existing parser limits; it is not a
+   streaming YAML parser.
+3. Validated nodes are persisted in pages of at most 100 nodes and 96 KiB
+   including reserved fingerprint space. Every later alarm fingerprints only
+   one page, persists its result and advances a durable cursor. The source is
+   still unchanged. A single node whose staged representation exceeds a page
+   is rejected before publication. All individual DO values remain below the
+   platform's 128 KiB limit. Input is at most 5000 nodes, and the job expires
+   after 48 hours; there is no user-controlled lifetime extension.
+4. The final alarm joins the validated, fingerprinted pages and uses the
+   existing complete-membership differential planner. It reuses fingerprints,
+   so it does not reparse or re-fingerprint the whole body. Preflight policy,
+   shared-node protection, configurable rename/country merge policy, the
+   inventory cap and subscription-userinfo handling remain in the same store
+   implementation. One transactional D1 batch atomically publishes inserts,
+   renames, removals and source metadata. This final database transaction is
+   intentionally not split across alarms.
+
+The source's initial content hash, URL and membership are represented by a
+fixed-size version digest. If they changed while the job was being prepared,
+the final alarm reports `STAGED_SYNC_SOURCE_CHANGED` and preserves the newer
+version. A deleted source similarly cannot be recreated. The only exception is
+the exact staged body hash already being committed: it is recognized as an
+idempotent completion, including a process interruption between D1 commit and
+DO completion persistence. No source details enter status or error messages.
+
+Before commit, estimated writes `max(1000,totalNodes*8)+64` must fit the
+coordinator's observed remaining budget. Insufficient budget defers until the
+next UTC reset; an estimate above the total allowance fails as
+`STAGED_SYNC_OVERSIZED`. The estimate is an admission heuristic, not a write
+reservation or a Cloudflare billing guarantee. Actual metered D1 checks remain
+authoritative. Quota errors defer without dropping prepared pages.
+
+On success, failure, cancellation or expiry, raw pieces and prepared pages are
+deleted in bounded storage batches. The last projected result is retained as a
+small header; it is replaced by the next job and is excluded from backups.
+DO storage failures propagate and terminal cleanup is retried on subsequent
+alarms. D1 and DO storage do not share a transaction, so consumers must check
+status after interruption. There are no new D1 writes before final commit,
+and no partial nodes or references are visible between fingerprinting alarms.
+
+The coordinator must serialize submissions, cancellation, alarms and ordinary
+source mutations, schedule the next stage opportunity, run ordinary scheduler
+phases fairly, invalidate data/inventory caches after a changed commit, and
+resume the persisted job on startup. No deployment, production migration or
+outbound policy change is part of this feature.

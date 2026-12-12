@@ -13,6 +13,8 @@ import { normalizeSourceLabelsValue } from './source-labels';
 import { parseRegionalProbeBatch } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
 import { explainHealthScores } from './score-explanations';
+import { parseDistributionOrderHints, orderDistributionNodes, validateDistributionOrderPolicy } from './distribution-order';
+import { normalizeRetentionPolicy, retentionLimits } from './retention-policy';
 import { clashStatus, syncClash } from './clash';
 import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, textEncoder, timestamp } from './util';
 import { nodeView } from './node-view';
@@ -92,6 +94,49 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/subs/sync/staged': async ctx => {
+    if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.stagedSyncStatus());
+  },
+  'POST /api/subs/sync/staged': async ctx => {
+    if (!ctx.env.CLOUD?.enqueueStagedSync) return fail('分片同步需要云端协调器', 503);
+    if (Object.keys(ctx.data).some(key => !['id', 'value', 'subscription_userinfo'].includes(key)) ||
+        typeof ctx.data.id !== 'string' || !/^[\w-]{1,128}$/.test(ctx.data.id) || typeof ctx.data.value !== 'string' ||
+        !ctx.data.value.trim() || ctx.data.subscription_userinfo !== undefined &&
+        (typeof ctx.data.subscription_userinfo !== 'string' || ctx.data.subscription_userinfo.length > 4096)) throw new PublicError('分片同步参数无效');
+    const retry = ctx.env.CLOUD.admitSourceMutation?.() || 0;
+    if (retry) return fail('导入请求过于频繁，请稍后重试', 429, { retry_after: retry });
+    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(ctx.data.id).first<Record<string, any>>();
+    if (!sub) return fail('订阅源不存在', 404);
+    return ok(await ctx.env.CLOUD.enqueueStagedSync(sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+  },
+  'POST /api/subs/sync/staged/cancel': async ctx => {
+    if (Object.keys(ctx.data).length) throw new PublicError('取消正文需为空对象');
+    if (!ctx.env.CLOUD?.cancelStagedSync) return fail('分片同步需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.cancelStagedSync());
+  },
+  'GET /api/distribution/order': async ctx => {
+    if (!ctx.env.CLOUD?.distributionOrder) return fail('分发排序需要云端协调器', 503);
+    return ok({ policy: ctx.env.CLOUD.distributionOrder() });
+  },
+  'POST /api/distribution/order': async ctx => {
+    if (!ctx.env.CLOUD?.setDistributionOrder) return fail('分发排序需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1) throw new PublicError('分发排序配置无效');
+    const policy = validateDistributionOrderPolicy(ctx.data.policy);
+    const ids = new Set((await ctx.env.DB.prepare('SELECT id FROM nodes').all<{id: string}>()).results.map(row => row.id));
+    if (Object.keys(policy.nodeAffinities).some(id => !ids.has(id))) throw new PublicError('分发排序节点不存在');
+    ctx.env.CLOUD.setDistributionOrder(policy);
+    return ok({ policy });
+  },
+  'GET /api/retention': async ctx => ok({ policy: ctx.env.CLOUD?.retentionPolicy?.() || { mode: 'standard' },
+    limits: retentionLimits(ctx.env.CLOUD?.retentionPolicy?.()) }),
+  'POST /api/retention': async ctx => {
+    if (!ctx.env.CLOUD?.setRetentionPolicy) return fail('数据保留策略需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1) throw new PublicError('数据保留策略无效');
+    const policy = normalizeRetentionPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setRetentionPolicy(policy);
+    return ok({ policy, limits: retentionLimits(policy) });
+  },
   'GET /api/health/scores': async ctx => {
     const trends = await healthTrends(ctx.env, ctx.url);
     return ok({ ...explainHealthScores(trends), history: ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null });
@@ -472,14 +517,18 @@ const routes: Record<string, Handler> = {
 
 export async function exportResponse(ctx: Context, target: string, conditional = false) {
   target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
+  const hints = conditional ? parseDistributionOrderHints(ctx.url) : { region: null, carrier: null };
+  const hinted = Boolean(hints.region || hints.carrier);
   const load = async () => {
-  const st = await getSettings(ctx.env), nodes = await exportNodes(ctx.env);
+  const st = await getSettings(ctx.env), inventory = await exportNodes(ctx.env);
+  const policy = ctx.env.CLOUD?.distributionOrder?.();
+  const nodes = policy && hinted ? orderDistributionNodes(inventory, policy, hints) : inventory;
   const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
     : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
     : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
   return { text, etag: '"' + await sha256(target + '\n' + text) + '"', bytes: textEncoder.encode(text).byteLength };
   };
-  const representation = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
+  const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
     ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
   const response = textResponse(ctx, representation.text, kind[0], kind[1]);
@@ -538,6 +587,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke']);

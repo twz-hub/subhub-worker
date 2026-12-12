@@ -69,6 +69,9 @@
 | POST | /api/subs/labels | admin | 更新 DO 来源元数据 |
 | POST | /api/subs/preflight | admin | 手动正文预检 |
 | POST | /api/subs/sync | admin | 正文/受开关保护的远程同步 |
+| GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
+| POST | /api/subs/sync/staged | admin | 创建分片正文同步任务 |
+| POST | /api/subs/sync/staged/cancel | admin | 取消分片正文同步 |
 | POST | /api/subs/update | admin | 更新来源名称/URL |
 | POST | /api/subs/delete | admin | 删除来源 |
 | GET | /api/subs/tools | admin | 来源分组工具投影 |
@@ -77,6 +80,10 @@
 | POST | /api/subscriptions/signed-link/revoke | admin | 撤销包装 nonce |
 | GET | /api/settings | admin | 设置与密钥是否已配置标记 |
 | POST | /api/settings | admin | 校验并保存设置 |
+| GET | /api/distribution/order | admin | 地区/运营商排序策略 |
+| POST | /api/distribution/order | admin | 更新地区/运营商排序策略 |
+| GET | /api/retention | admin | 数据保留策略与 TTL |
+| POST | /api/retention | admin | 更新数据保留策略 |
 | GET | /api/tokens | admin | 管理员分发密钥，敏感 |
 | POST | /api/tokens/create | admin | 新建分发密钥 |
 | POST | /api/tokens/delete | admin | 撤销分发密钥 |

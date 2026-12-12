@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import { register } from 'node:module';
+import test from 'node:test';
+import { admitApiRequest, apiRateLimitClass, API_RATE_LIMITS, API_RATE_OWNER_LIMIT, normalizeApiRateLimits } from '../src/api-rate-limits';
+import { FINGERPRINT_VERSION } from '../src/parser';
+import type { Env } from '../src/types';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:sockets') return { url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch, preauthorizeApplicationRequest } = await import('../src/application');
+const current = 1_800_000_000_000;
+const owner = 'a'.repeat(64);
+
+test('matrix classifies every composed route with a bounded default for future routes', () => {
+  for (const module of ['api', 'auth', 'account-security', 'subscription-access', 'subscription-tools', 'health-analytics']) {
+    const source = readFileSync(new URL('../src/' + module + '.ts', import.meta.url), 'utf8');
+    for (const match of source.matchAll(/^  '(GET|POST) (\/api\/[^']+)':/gm)) {
+      const category = apiRateLimitClass(match[1], match[2]);
+      assert.ok(category === 'external_auth' || Object.hasOwn(API_RATE_LIMITS, category));
+    }
+  }
+  assert.equal(apiRateLimitClass('POST', '/api/login'), 'external_auth');
+  assert.equal(apiRateLimitClass('POST', '/api/me/sessions/revoke'), 'recovery');
+  assert.equal(apiRateLimitClass('GET', '/api/export/links'), 'heavy');
+  assert.equal(apiRateLimitClass('GET', '/api/subs/sync/staged'), 'read');
+  assert.equal(apiRateLimitClass('POST', '/api/subs/sync/staged'), 'heavy');
+  assert.equal(apiRateLimitClass('POST', '/api/subs/sync/staged/cancel'), 'recovery');
+  assert.equal(apiRateLimitClass('POST', '/api/future'), 'write');
+});
+
+test('persisted owner/global budgets are isolated by class, bounded and reset by time', () => {
+  let state = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.heavy.owner; index++) {
+    const result = admitApiRequest(state, 'POST', '/api/subs/sync', owner, current);
+    assert.equal(result.retrySeconds, 0);
+    state = JSON.parse(JSON.stringify(result.state));
+  }
+  assert.equal(admitApiRequest(state, 'GET', '/api/backup', owner, current + 1000).retrySeconds, 59);
+  assert.equal(admitApiRequest(state, 'POST', '/api/me/sessions/revoke', owner, current).retrySeconds, 0);
+  assert.equal(admitApiRequest(state, 'POST', '/api/login', owner, current).retrySeconds, 0);
+  assert.equal(admitApiRequest(state, 'POST', '/api/subs/sync', owner, current + 60_000).retrySeconds, 0);
+  assert.equal(normalizeApiRateLimits(state, current - 1).owners.length, 0);
+  let saturated = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_OWNER_LIMIT; index++) saturated = admitApiRequest(saturated, 'GET', '/api/nodes', index.toString(16).padStart(64, '0'), current).state;
+  assert.equal(admitApiRequest(saturated, 'GET', '/api/nodes', owner, current).retrySeconds, 60);
+  assert.equal(admitApiRequest(saturated, 'POST', '/api/me/sessions/revoke', owner, current).retrySeconds, 0);
+  assert.equal(saturated.owners.length, API_RATE_OWNER_LIMIT);
+  const fullyPopulated = { version: 1, global: {}, owners: Array.from({ length: API_RATE_OWNER_LIMIT }, (_, index) => ({
+    key: index.toString(16).padStart(64, '0'), windows: Object.fromEntries(Object.keys(API_RATE_LIMITS).map(category => [category, { at: current, count: 1200 }])),
+  })) };
+  assert.ok(Buffer.byteLength(JSON.stringify(normalizeApiRateLimits(fullyPopulated, current))) < 128 * 1024);
+  assert.doesNotMatch(JSON.stringify(saturated), /\/api\/|cookie|password|username/);
+  let global = normalizeApiRateLimits(undefined, current);
+  for (let index = 0; index < API_RATE_LIMITS.public_read.global; index++) global = admitApiRequest(global, 'GET', '/api/me', '', current).state;
+  assert.equal(admitApiRequest(global, 'GET', '/api/me', '', current).retrySeconds, 60);
+  assert.equal(admitApiRequest(global, 'POST', '/api/login', '', current).retrySeconds, 0);
+});
+
+function fixture(denied = false) {
+  let admissions = 0, identityReads = 0;
+  const secret = 'synthetic-api-rate-secret-at-least-32-characters';
+  const env = { SESSION_SECRET: secret, CLOUD: { admitApiRequest(method: string, path: string, account: string) {
+    admissions++;
+    assert.equal(method, 'GET'); assert.equal(path, '/api/me/sessions'); assert.match(account, /^[a-f0-9]{64}$/);
+    return denied ? 17 : 0;
+  }, deviceSessions: async () => [] }, DB: { prepare(sql: string) { return { bind() { return this; }, async first() {
+    if (sql.startsWith('SELECT id,username,role,session_version FROM users')) return { id: 'private-owner', username: 'private-user', role: 'user', session_version: 'v1' };
+    if (sql === 'SELECT value FROM settings WHERE key=?') { identityReads++; return { value: JSON.stringify(FINGERPRINT_VERSION) }; }
+    throw new Error('UNEXPECTED_DATABASE_QUERY');
+  } }; } } } as unknown as Env;
+  const payload = Buffer.from(JSON.stringify({ id: 'private-owner', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+  const cookie = '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex');
+  const request = () => new Request('https://panel.invalid/api/me/sessions', { headers: { Cookie: cookie } });
+  return { env, request, admissions: () => admissions, identityReads: () => identityReads };
+}
+
+test('preauthorization and dispatch charge once but independent requests cannot bypass limits', async () => {
+  const view = fixture(), request = view.request();
+  assert.equal(await preauthorizeApplicationRequest(request, view.env), null);
+  assert.equal((await applicationFetch(request, view.env)).status, 200);
+  assert.equal(view.admissions(), 1);
+  assert.equal((await applicationFetch(view.request(), view.env)).status, 200);
+  assert.equal(view.admissions(), 2);
+});
+
+test('denied admission occurs before identity reads and returns retry without identifying fields', async () => {
+  const view = fixture(true), response = await applicationFetch(view.request(), view.env);
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('Retry-After'), '17');
+  assert.equal(view.identityReads(), 0);
+  assert.doesNotMatch(await response.text(), /private|cookie|[a-f0-9]{64}/);
+});

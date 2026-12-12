@@ -74,12 +74,15 @@ export async function findNode(env: Env, nodeId: string): Promise<NodeRecord | n
   return row ? parseNode(row) : null;
 }
 
-export async function prepareNodeInsert(env: Env, pairs: ParsedNode[], source: string, removing = 0) {
+export async function prepareNodeInsert(env: Env, pairs: ParsedNode[], source: string, removing = 0, preparedFingerprints?: string[]) {
+  if (preparedFingerprints && (preparedFingerprints.length !== pairs.length || preparedFingerprints.some(value => !/^[a-f0-9]{64}$/.test(value)))) {
+    throw new PublicError('预处理节点指纹无效');
+  }
   const existing = new Map((await env.DB.prepare('SELECT id,fingerprint FROM nodes').all()).results.map(r => [str(r.fingerprint), str(r.id)]));
   const inserted: NodeRecord[] = [];
   const matchedIds = new Set<string>();
-  for (const p of pairs) {
-    const fp = await fingerprint(p.detail);
+  for (const [index, p] of pairs.entries()) {
+    const fp = preparedFingerprints?.[index] ?? await fingerprint(p.detail);
     const match = existing.get(fp);
     if (match) { matchedIds.add(match); continue; }
     const node: NodeRecord = {
@@ -151,22 +154,40 @@ export async function syncSubscriptionContent(env: Env, sub: Record<string, any>
 }
 
 async function applySubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null) {
-  const { parseTraffic } = await import('./fetch');
   const { parseSubscriptionResponse } = await import('./parser');
   const contentHash = await sha256(text);
   if (sub.content_hash === contentHash) {
     env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
     return { added: 0, removed: 0, skipped: parseJSON<string[]>(sub.node_ids, []).length, unchanged: true };
   }
-  const traffic = parseTraffic(userinfo);
   const { nodes, errors, kind } = await parseSubscriptionResponse(text);
   // A partial parse is not an authoritative list of removals or subscription references.
   if (errors.length) {
     throw new PublicError(`订阅内容未能完整解析，已取消同步并保留现有节点：${errors[0]}`);
   }
+  const fingerprints = await Promise.all(nodes.map(node => fingerprint(node.detail)));
+  return commitPreparedSubscription(env, sub, { nodes, fingerprints, contentHash, kind }, userinfo);
+}
+
+export interface PreparedSubscription {
+  nodes: ParsedNode[];
+  fingerprints: string[];
+  contentHash: string;
+  kind: string;
+}
+
+export async function commitPreparedSubscription(env: Env, sub: Record<string, any>, prepared: PreparedSubscription, userinfo: string | null = null) {
+  const { nodes, fingerprints, contentHash, kind } = prepared;
+  if (!/^[a-f0-9]{64}$/.test(contentHash) || !nodes.length || nodes.length > 5000 || fingerprints.length !== nodes.length ||
+      fingerprints.some(value => !/^[a-f0-9]{64}$/.test(value))) throw new PublicError('预处理订阅无效');
+  if (sub.content_hash === contentHash) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
+    return { added: 0, removed: 0, skipped: nodes.length, unchanged: true };
+  }
+  const { parseTraffic } = await import('./fetch');
+  const traffic = parseTraffic(userinfo);
   const source = 'sub:' + sub.id;
   const oldIds = parseJSON<string[]>(sub.node_ids, []);
-  const fingerprints = await Promise.all(nodes.map(node => fingerprint(node.detail)));
   const settings = await getSettings(env);
   const preflight = evaluateSourcePreflight({ errors: [], nodeCount: new Set(fingerprints).size,
     previousCount: new Set(oldIds).size, kind }, readSourcePreflightPolicy(settings.source_preflight_policy));
@@ -182,7 +203,7 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
   const sharedIds = new Set(otherSubs.results.flatMap(row => parseJSON<string[]>(row.node_ids, [])));
   const newFPs = new Set(fingerprints);
   const removed = old.results.filter(n => !newFPs.has(str(n.fingerprint)) && str(n.source).startsWith('sub:') && !sharedIds.has(str(n.id))).map(n => str(n.id));
-  const result = await prepareNodeInsert(env, nodes, source, removed.length);
+  const result = await prepareNodeInsert(env, nodes, source, removed.length, fingerprints);
   const statements: D1PreparedStatement[] = [env.DB.prepare(
     'UPDATE subscriptions SET node_ids=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=?,content_hash=? WHERE id=?')
     .bind(JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(traffic || parseJSON(sub.traffic, {})), traffic ? now() : sub.traffic_updated || null, contentHash, sub.id)];
@@ -213,7 +234,7 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
   statements.push(...result.statements());
   await env.DB.batch(statements);
   env.CLOUD?.recordSourceSync?.(str(sub.id), 'changed');
-  return { added: result.added, removed: removed.length, skipped: nodes.length - result.added, errors, kind };
+  return { added: result.added, removed: removed.length, skipped: nodes.length - result.added, errors: [], kind };
 }
 
 export function nodeInsertStatements(env: Env, nodes: NodeRecord[]): D1PreparedStatement[] {

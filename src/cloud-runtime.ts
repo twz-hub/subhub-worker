@@ -10,6 +10,9 @@ import type { sourceLabelsView } from './source-labels';
 import type { MetadataBackup } from './metadata-backup';
 import type { captureScoreSnapshots, scoreSnapshotReport } from './score-explanations';
 import type { DeviceSession, DeviceSessionView } from './device-sessions';
+import type { StagedSync } from './staged-sync';
+import type { DistributionOrderPolicy } from './distribution-order';
+import type { RetentionPolicy } from './retention-policy';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -191,6 +194,14 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  stagedSyncStatus?(): ReturnType<StagedSync['status']>;
+  enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
+  cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
+  distributionOrder?(): DistributionOrderPolicy;
+  setDistributionOrder?(policy: DistributionOrderPolicy): void;
+  retentionPolicy?(): RetentionPolicy;
+  setRetentionPolicy?(policy: RetentionPolicy): void;
+  admitApiRequest?(method: string, path: string, owner: string): number;
   exportMetadataBackup?(): MetadataBackup;
   registerDeviceSession?(entry: DeviceSession): Promise<boolean>;
   checkDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;

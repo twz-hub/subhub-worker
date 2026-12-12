@@ -5,7 +5,7 @@ import { subscriptionAccessRoutes } from './subscription-access';
 import { accountSecurityRoutes } from './account-security';
 import { healthAnalyticsRoutes } from './health-analytics';
 import { subscriptionToolRoutes } from './subscription-tools';
-import { AppSignal, fail, PublicError, secureHeaders } from './util';
+import { AppSignal, fail, PublicError, secureHeaders, sha256 } from './util';
 import { errorResponse } from './error-response';
 import { INBOUND_BODY_TIMEOUT_MS, MAX_BODY, readLimited } from './fetch';
 import { BACKUP_MAX_BODY, parseBackup } from './backup-format';
@@ -22,6 +22,7 @@ for (const route of Object.keys(routes)) {
 }
 
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
+const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
 
 async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Context; route: Handler } | Response> {
   const url = new URL(request.url);
@@ -35,6 +36,19 @@ async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Co
   }
   const authError = await authorize(ctx);
   if (authError) return authError;
+  if (env.CLOUD?.admitApiRequest) {
+    const owner = ctx.session ? await sha256('api-owner:' + ctx.session.id) : '';
+    const admitted = admittedRequests.get(request);
+    if (!admitted || admitted.env !== env || admitted.owner !== owner) {
+      const retry = env.CLOUD.admitApiRequest(request.method, url.pathname, owner);
+      if (retry > 0) {
+        const response = fail('接口请求过于频繁，请稍后重试', 429, { retry_after: retry });
+        response.headers.set('Retry-After', String(retry));
+        return response;
+      }
+      admittedRequests.set(request, { env, owner });
+    }
+  }
   return { ctx, route };
 }
 

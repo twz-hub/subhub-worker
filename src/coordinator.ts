@@ -9,6 +9,10 @@ import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } f
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
+import { StagedSync } from './staged-sync';
+import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
+import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
+import { admitApiRequest, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
 import { captureScoreSnapshots, normalizeScoreSnapshots, scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
@@ -64,6 +68,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedScoreSnapshots = '';
   private deviceSessionState: DeviceSession[] = [];
   private savedDeviceSessions = '';
+  private staged!: StagedSync;
+  private orderPolicy!: DistributionOrderPolicy;
+  private retention: RetentionPolicy = { mode: 'standard' };
+  private cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 };
+  private rateLimits!: ApiRateLimitState;
+  private savedExtra = '';
+  private savedRateLimits = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -71,10 +82,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState | ScoreSnapshotsState | DeviceSession[]>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits']);
       this.scoreSnapshots = normalizeScoreSnapshots(stored.get('score-snapshots'));
       this.deviceSessionState = normalizeDeviceSessions(stored.get('device-sessions'));
       this.savedDeviceSessions = JSON.stringify(this.deviceSessionState);
+      const extra = stored.get('backend-policies') as Record<string, unknown> | undefined;
+      this.orderPolicy = normalizeDistributionOrderPolicy(extra?.distributionOrder);
+      try { this.retention = normalizeRetentionPolicy(extra?.retention); } catch {}
+      const cleanup = extra?.cleanup as typeof this.cleanupState | undefined;
+      if (cleanup && Number.isSafeInteger(cleanup.nextAt) && cleanup.nextAt >= 0 && Number.isSafeInteger(cleanup.metadataAt) &&
+          cleanup.metadataAt >= 0 && typeof cleanup.cursor === 'string' && /^[\w-]{0,128}$/.test(cleanup.cursor)) this.cleanupState = cleanup;
+      this.rateLimits = normalizeApiRateLimits(stored.get('api-rate-limits'));
+      this.savedRateLimits = JSON.stringify(this.rateLimits);
+      this.staged = new StagedSync({
+        get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+        put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
+      });
       this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
       this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
       this.auditLog = normalizeAuditLog(stored.get('audit-log'));
@@ -93,12 +116,35 @@ export class SubHubCoordinator extends DurableObject<Env> {
         const repaired = schedulerAlarmRepairAt(this.scheduler, alarm);
         if (repaired !== null) await ctx.storage.setAlarm(repaired);
       }
+      const stagedStatus = await this.staged.status();
+      const startupAlarm = stagedStatus.active && stagedStatus.job?.nextAt
+        ? stagedStatus.job.nextAt : this.cleanupState.nextAt > 0 ? this.cleanupState.nextAt : null;
+      if (startupAlarm !== null) {
+        const alarm = await ctx.storage.getAlarm();
+        if (alarm === null || alarm > startupAlarm) await ctx.storage.setAlarm(safeAlarmTimestamp(startupAlarm));
+      }
       const database = meteredDatabase(env.DB, this.guard);
       this.downloads = new SubscriptionDownloads(async (id, count, at) => {
         await database.prepare('UPDATE tokens SET hits=hits+?,last_hit=? WHERE id=?').bind(count, at, id).run();
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        stagedSyncStatus: () => this.staged.status(),
+        enqueueStagedSync: async (sub, value, userinfo) => {
+          const result = await this.staged.enqueue(sub, value, userinfo);
+          await this.ensureAlarm(Date.now() + 1000, true);
+          return result;
+        },
+        cancelStagedSync: () => this.staged.cancel(),
+        distributionOrder: () => structuredClone(this.orderPolicy),
+        setDistributionOrder: policy => { this.orderPolicy = policy; this.cache.clear(); },
+        retentionPolicy: () => ({ ...this.retention }),
+        setRetentionPolicy: policy => { this.retention = policy; this.cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 }; },
+        admitApiRequest: (method, path, owner) => {
+          const result = admitApiRequest(this.rateLimits, method, path, owner);
+          this.rateLimits = result.state;
+          return result.retrySeconds;
+        },
         registerDeviceSession: async entry => registerSession(this.deviceSessionState, entry),
         checkDeviceSession: async (userId, version, sid) => checkSession(this.deviceSessionState, userId, version, sid),
         deviceSessions: async (userId, version, sid) => listSessions(this.deviceSessionState, userId, version, sid),
@@ -188,6 +234,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
   }
 
   private async saveState() {
+    const extra = { distributionOrder: this.orderPolicy, retention: this.retention, cleanup: this.cleanupState };
+    const serializedExtra = JSON.stringify(extra);
+    if (serializedExtra !== this.savedExtra) {
+      await this.ctx.storage.put({ 'backend-policies': extra });
+      this.savedExtra = serializedExtra;
+    }
+    const serializedLimits = JSON.stringify(this.rateLimits);
+    if (serializedLimits !== this.savedRateLimits) {
+      await this.ctx.storage.put({ 'api-rate-limits': this.rateLimits });
+      this.savedRateLimits = serializedLimits;
+    }
     const scheduler = JSON.stringify(this.scheduler), usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
     const syncObservations = JSON.stringify(this.syncObservations);
@@ -321,8 +378,33 @@ export class SubHubCoordinator extends DurableObject<Env> {
       // save and schedule the next alarm after the phase completes below.
       let next = Date.now() + 60_000;
       try {
+        const staged = await this.staged.advance(this.application);
+        if (staged.changed) {
+          this.cache.clear();
+          this.scheduler = invalidateSchedulerInventory(this.scheduler);
+        }
+        const current = Date.now();
+        if (this.cleanupState.metadataAt <= current) {
+          const pruned = pruneRetainedMetadata({ auditLog: this.auditLog, regionalProbes: this.regionalState,
+            scoreSnapshots: this.scoreSnapshots, signedLinks: this.signedLinks, deviceSessions: this.deviceSessionState }, this.retention, current);
+          this.auditLog = pruned.auditLog; this.regionalState = pruned.regionalProbes; this.scoreSnapshots = pruned.scoreSnapshots;
+          this.signedLinks = pruned.signedLinks; this.deviceSessionState = pruned.deviceSessions;
+          this.cleanupState.metadataAt = current + RETENTION_SCAN_INTERVAL_MS;
+        }
+        const allowance = this.guard.view();
+        if (this.cleanupState.nextAt <= current && allowance.rows_written < WRITE_SOFT_LIMIT - 1000 &&
+            allowance.rows_read < allowance.read_soft_limit - 1000) {
+          try {
+            const cleaned = await cleanupNodeHistoryBatch(this.application, this.cleanupState.cursor, this.retention, current);
+            this.cleanupState.cursor = cleaned.nextCursor;
+            this.cleanupState.nextAt = current + (cleaned.complete ? RETENTION_SCAN_INTERVAL_MS : 60_000);
+            if (cleaned.changed) this.cache.clear();
+          } catch { this.cleanupState.nextAt = current + 3600_000; }
+        }
         const result = await runScheduledStep(this.application, this.scheduler);
         this.scheduler = result.state; next = result.nextAlarmMs;
+        if (staged.active && staged.nextAt !== null) next = Math.min(next, staged.nextAt);
+        if (this.cleanupState.nextAt > 0) next = Math.min(next, this.cleanupState.nextAt);
         if (result.changed || result.error) {
           if (result.phase === 'health' && result.state.due.health <= Date.now() + 2000) {
             invalidateHealthViews(this.cache);

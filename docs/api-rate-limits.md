@@ -1,0 +1,43 @@
+# API rate limit matrix
+
+The coordinator persists sixty-second admission windows in DO storage. These
+limits introduce no D1 writes. Authorization runs before admission; rejected
+admission stops before identity migration, large body buffering or handlers.
+Preauthorization and dispatch of the same Request share one admission, while
+authorization is still checked again. Limits apply to all composed known API
+routes and include a conservative default for future routes.
+
+| Class | Per account/minute | Coordinator/minute | Routes |
+| --- | --- | --- | --- |
+| public_read | — | 600 | GET `/api/me`, `/api/panel/status` |
+| read | 240 | 1200 | Remaining GET APIs, including staged-sync status |
+| write | 60 | 300 | Remaining POST APIs |
+| heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, test/advance/snapshot, restore, backup/download, preview/export, sample load, Clash sync |
+| recovery | 30 | 120 | Logout, device list/revoke/revoke-all, security summary/revoke-sessions, token deletion, staged-sync cancellation |
+| external_auth | Existing limits | Existing limits | Login/register/setup, password changes/resets, account creation |
+
+`external_auth` keeps the existing concurrency and password-work/IP/account
+reservations. The generic limiter does not consume their recovery budget.
+`GET /api/me` remains public at dispatch, so its generic budget is coordinator
+wide even when the handler later verifies its cookie. Subscription bearer URLs
+retain the separate subscription-download limiter (60/token/minute and
+600/coordinator/minute); `/healthz` remains an unmetered lightweight probe.
+Unknown routes and wrong methods return 404/405 without entering this matrix.
+
+Owner keys are hashes of the authoritative account ID, so changing device sid or
+password version does not reset that account's generic allowance. State keeps
+at most 128 active accounts and fixed class names, timestamps and counters;
+it contains no raw account ID, IP, path, query, Cookie or token. At capacity,
+new accounts receive 429 for normal APIs until windows expire. Recovery for an
+untracked account continues under its separate global cap, avoiding a normal
+traffic flood exhausting the recovery registry. Recovery floods can still
+exhaust the recovery cap itself. Denials include a bounded `Retry-After` and
+`retry_after`, with no identifying values. Window expiry and restart normalization
+strip stale, malformed and unknown fields.
+
+The generic gate runs after cookie verification and therefore does not prevent
+all authentication reads or unauthenticated network floods. Worker/body queue
+limits and existing authentication controls remain necessary. Standalone local
+environments without the coordinator hook retain their existing behavior.
+`POST /api/me/sessions/revoke` now uses the same 8 KiB body limit as the other
+account-security mutations.
