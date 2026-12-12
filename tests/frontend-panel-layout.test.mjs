@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../static/panel-layout.js', import.meta.url), 'utf8');
+const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'];
+function fixture(blocked = false) {
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.parentNode = null; this.events = {}; this.attributes = {}; }
+    appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
+    insertBefore(child, before) { child.remove(); child.parentNode = this; this.children.splice(this.children.indexOf(before), 0, child); }
+    remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
+    replaceChildren() { this.children = []; }
+    addEventListener(name, fn) { this.events[name] = fn; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    focus() {}
+  }
+  const nodes = new Map(), storage = new Map(); let authorized = true, epoch = 1;
+  const dashboard = new Element('main'); dashboard.id = 'page-dashboard'; nodes.set(dashboard.id, dashboard);
+  for (const id of ['fixed-before', ...ids.slice(0, 2), 'fixed-between', ...ids.slice(2), 'fixed-after']) { const node = new Element('div'); node.id = id; nodes.set(id, node); dashboard.appendChild(node); }
+  const document = { createElement: tag => new Element(tag), createComment: () => new Element('comment'), getElementById: id => nodes.get(id) };
+  const localStorage = { getItem: key => storage.get(key), setItem(key, value) { if (blocked) throw new Error('blocked'); storage.set(key, value); } };
+  const context = { document, localStorage }; runInNewContext(source, context); const api = context.SubHubPanelLayout;
+  api.bind({ authorized: () => authorized, epoch: () => epoch }); const parent = new Element('div'), root = api.mount(parent);
+  const enable = () => { const checkbox = root.children[2].children[0]; checkbox.checked = true; checkbox.events.change(); };
+  return { api, root, dashboard, storage, enable, setEpoch: value => { epoch = value; }, setAuth: value => { authorized = value; } };
+}
+test('layout only accepts complete unique fixed-ID permutations', () => {
+  const view = fixture(); assert.ok(view.api.normalize({ version: 1, order: ids }));
+  for (const value of [{ version: 1, order: ids.slice(1) }, { version: 1, order: Array(8).fill(ids[0]) }, { version: 1, order: [...ids.slice(1), 'secret'] }, { version: 1, order: ids, token: 'x' }]) assert.equal(view.api.normalize(value), null);
+});
+test('opt-in reorder preserves unrelated dashboard slots and persists only IDs', () => {
+  const view = fixture(), before = view.dashboard.children.map(node => node.id);
+  assert.equal(view.api.move(ids[0], 7), false); view.enable(); assert.equal(view.api.move(ids[0], 7), true);
+  const after = view.dashboard.children.map(node => node.id);
+  for (const id of ['fixed-before', 'fixed-between', 'fixed-after']) assert.equal(after.indexOf(id), before.indexOf(id));
+  assert.deepEqual(after.filter(id => ids.includes(id)), [...ids.slice(1), ids[0]]);
+  assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 1, order: [...ids.slice(1), ids[0]] });
+});
+test('stale buttons and old sessions cannot reorder or store settings', () => {
+  const view = fixture(); view.enable(); const old = view.root.children[3].children[0].children[2];
+  view.api.move(ids[0], 1); const saved = [...view.storage.values()][0]; old.events.click(); assert.equal([...view.storage.values()][0], saved);
+  view.setEpoch(2); assert.equal(view.api.move(ids[0], 2), false); view.setAuth(false); view.api.clear(); assert.equal(view.root.parentNode, null);
+});
+test('storage failure leaves current-page ordering usable and drag targets bounded', () => {
+  const view = fixture(true); view.enable(); const list = view.root.children[3];
+  list.children[0].events.dragstart({ dataTransfer: { setData() {} } });
+  list.children[2].events.drop({ preventDefault() {} });
+  assert.equal(view.storage.size, 0); assert.match(view.root.children.at(-1).textContent, /无法保存/);
+  assert.equal(view.api.move('outside', 1), false); assert.equal(view.api.move(ids[0], 99), false);
+});
+test('detached drag callbacks cannot cancel a new rendered drag operation', () => {
+  const view = fixture(); view.enable();
+  const detached = view.root.children[3].children[0];
+  view.api.move(ids[0], 1);
+  const current = view.root.children[3].children;
+  current[0].events.dragstart({ dataTransfer: { setData() {} } });
+  detached.events.dragend();
+  current[2].events.drop({ preventDefault() {} });
+  assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), [ids[0], ids[2], ids[1], ...ids.slice(3)]);
+});

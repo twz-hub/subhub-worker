@@ -12,19 +12,19 @@ test('deferred panel modules mount only through guarded callbacks', () => {
     goto() {},
     SubHubPanelDeferredAssets: { register(name, mount, guard) { callbacks.set(name, { mount, guard }); } },
   };
-  for (const name of ['SubHubPanelObservations', 'SubHubSignedLinks', 'SubHubHealthAlertRules', 'SubHubSourceSyncStatus', 'SubHubHealthTrends', 'SubHubPanelRegions', 'SubHubPanelWeeklyReport', 'SubHubPanelDataWizard', 'SubHubPanelHealthCalendar', 'SubHubPanelSubscriptionTraffic', 'SubHubPanelSettingsBackup']) {
+  for (const name of ['SubHubPanelObservations', 'SubHubSignedLinks', 'SubHubHealthAlertRules', 'SubHubSourceSyncStatus', 'SubHubHealthTrends', 'SubHubPanelRegions', 'SubHubPanelWeeklyReport', 'SubHubPanelDataWizard', 'SubHubPanelHealthCalendar', 'SubHubPanelSubscriptionTraffic', 'SubHubPanelSettingsBackup', 'SubHubNodeFavorites', 'SubHubPanelSyncTimeline', 'SubHubPanelChartPng', 'SubHubPanelBatchSpeed', 'SubHubPanelShareCard']) {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); }, update(values) { updates.push(values); } };
   }
   const source = app.slice(app.indexOf("globalThis.SubHubPanelDeferredAssets?.register('observations'"), app.indexOf('globalThis.SubHubI18n?.bind({ onChange:'));
   runInNewContext(source, context);
   assert.equal(mounted.length, 0);
-  assert.equal(callbacks.size, 11);
+  assert.equal(callbacks.size, 16);
   for (const [name, entry] of callbacks) {
     assert.equal(entry.guard.authorized(), true);
     assert.equal(entry.guard.epoch(), 7);
     entry.mount(name);
   }
-  assert.equal(mounted.length, 11);
+  assert.equal(mounted.length, 16);
   assert.deepEqual(updates, [context.state.subs]);
   assert.deepEqual(bound.get('SubHubPanelHealthCalendar').getNodes(), []);
   assert.deepEqual(bound.get('SubHubPanelSubscriptionTraffic').getSubs(), ['source']);

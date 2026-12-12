@@ -100,6 +100,14 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelHealthCalendar?.clear();
   globalThis.SubHubPanelSubscriptionTraffic?.clear();
   globalThis.SubHubPanelSettingsBackup?.clear();
+  globalThis.SubHubPanelAccountSwitch?.clear();
+  globalThis.SubHubNodeFavorites?.clear();
+  globalThis.SubHubPanelSyncTimeline?.clear();
+  globalThis.SubHubPanelChartPng?.clear();
+  globalThis.SubHubPanelLayout?.clear();
+  globalThis.SubHubPanelKeyboardMacros?.clear();
+  globalThis.SubHubPanelBatchSpeed?.clear();
+  globalThis.SubHubPanelShareCard?.clear();
   globalThis.SubHubAccountSecurity?.clear();
   globalThis.SubHubSelfSecurity?.clear();
   globalThis.SubHubSubscriptionTools?.clear();
@@ -1070,6 +1078,7 @@ async function loadNodes(showLoading) {
     refreshNodeFacets();
     globalThis.SubHubI18n?.apply(document);
     globalThis.SubHubHealthAnalytics?.updateNodes(state.nodes);
+    globalThis.SubHubNodeFavorites?.update();
     globalThis.SubHubPanelRegions?.update();
     globalThis.SubHubPanelHealthCalendar?.update();
     globalThis.SubHubPanelWeeklyReport?.update();
@@ -1447,6 +1456,8 @@ function updateBatchBar() {
   }
   window.SubHubNodeBatch?.update();
   globalThis.SubHubNodeCompare?.update();
+  globalThis.SubHubNodeFavorites?.update();
+  globalThis.SubHubPanelBatchSpeed?.update();
 }
 
 /* 节点列表事件（事件委托） */
@@ -2242,6 +2253,7 @@ function trafficBar(t) {
 }
 
 function renderSubs() {
+  globalThis.SubHubPanelShareCard?.update();
   const box = $('#subSourceList');
   $('#subSourceCount').textContent = state.subs.length;
   globalThis.SubHubPanelWeeklyReport?.update();
@@ -3087,6 +3099,13 @@ function applyRole() {
     globalThis.SubHubPanelHealthCalendar?.clear();
     globalThis.SubHubPanelSubscriptionTraffic?.clear();
     globalThis.SubHubPanelSettingsBackup?.clear();
+    globalThis.SubHubNodeFavorites?.clear();
+    globalThis.SubHubPanelSyncTimeline?.clear();
+    globalThis.SubHubPanelChartPng?.clear();
+    globalThis.SubHubPanelLayout?.clear();
+    globalThis.SubHubPanelKeyboardMacros?.clear();
+    globalThis.SubHubPanelBatchSpeed?.clear();
+    globalThis.SubHubPanelShareCard?.clear();
     globalThis.SubHubAccountSecurity?.clear();
     globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
     globalThis.SubHubSubLinksUX?.clear();
@@ -3108,6 +3127,11 @@ function applyRole() {
   } else {
     chip.hidden = true;
     $('#topUserName').title = '';
+  }
+  if (state.me.authenticated) globalThis.SubHubPanelAccountSwitch?.mount(chip);
+  if (admin) {
+    globalThis.SubHubPanelLayout?.mount($('#panelLayoutMount'));
+    globalThis.SubHubPanelKeyboardMacros?.mount($('#panelKeyboardMacrosMount'));
   }
   $$('.role-admin-only').forEach(el => { el.hidden = !admin; });
   $$('.role-user-only').forEach(el => { el.hidden = admin || !state.me.authenticated; });
@@ -3261,6 +3285,19 @@ globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
 globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes', openDialogFocus, closeDialogFocus });
 globalThis.SubHubKeyboardShortcuts?.mount($('#page-nodes .page-head-actions'));
 globalThis.SubHubKeyboardShortcuts?.mountSettings?.($('#panelShortcutSettingsMount'));
+globalThis.SubHubPanelAccountSwitch?.bind({
+  authorized: () => state.me.authenticated === true,
+  epoch: () => authEpoch,
+  getAccount: () => state.me,
+  onSwitch: () => { $('#authUsername').value = ''; $('#topLogout').click(); return true; },
+});
+globalThis.SubHubPanelLayout?.bind({ authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelKeyboardMacros?.bind({ authorized: isAdmin, epoch: () => authEpoch, runAction: action => {
+  const pages = { overview: 'dashboard', nodes: 'nodes', search: 'nodes', subscriptions: 'sub', settings: 'settings' };
+  if (!isAdmin() || !Object.hasOwn(pages, action)) return;
+  goto(pages[action]);
+  if (action === 'search') $('#nodeSearch').focus();
+}});
 globalThis.SubHubPanelOnboarding?.bind({
   authorized: isAdmin,
   epoch: () => authEpoch,
@@ -3366,6 +3403,50 @@ globalThis.SubHubPanelDeferredAssets?.register('subscriptionTraffic', parent => 
 globalThis.SubHubPanelDeferredAssets?.register('settingsBackup', parent => {
   globalThis.SubHubPanelSettingsBackup?.bind({ authorized: isAdmin, epoch: () => authEpoch, copyText });
   globalThis.SubHubPanelSettingsBackup?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('nodeFavorites', parent => {
+  globalThis.SubHubNodeFavorites?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id,
+    getNodes: () => state.nodes, getSelected: () => state.selected, onNode: id => openDetail(id) });
+  globalThis.SubHubNodeFavorites?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('syncTimeline', parent => {
+  globalThis.SubHubPanelSyncTimeline?.bind({ api, authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubPanelSyncTimeline?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('batchSpeed', parent => {
+  globalThis.SubHubPanelBatchSpeed?.bind({ authorized: isAdmin, epoch: () => authEpoch,
+    getSelected: () => state.selected, getNodes: () => state.nodes, start: () => $('#btnTestSelected').click() });
+  globalThis.SubHubPanelBatchSpeed?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('shareCard', parent => {
+  globalThis.SubHubPanelShareCard?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs, copyText });
+  globalThis.SubHubPanelShareCard?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
+  globalThis.SubHubPanelChartPng?.bind({ authorized: isAdmin, epoch: () => authEpoch, getCharts: () => {
+    const charts = [];
+    for (const [selector, label, filename] of [
+      ['#healthAnalyticsMount svg', '健康分析', 'health-analytics'],
+      ['#healthTrendsMount svg', '健康趋势', 'health-trends'],
+    ]) {
+      const svg = $(selector);
+      if (svg?.cloneNode) {
+        const copy = svg.cloneNode(true);
+        const originals = [svg, ...svg.querySelectorAll('*')];
+        const copies = [copy, ...copy.querySelectorAll('*')];
+        for (let index = 0; index < originals.length; index++) {
+          const style = getComputedStyle(originals[index]);
+          for (const property of ['fill', 'stroke', 'stroke-width', 'font-size', 'font-family']) {
+            const value = style.getPropertyValue(property);
+            if (value && !/url\s*\(/i.test(value)) copies[index].setAttribute(property, value);
+          }
+        }
+        charts.push({ svg: copy.outerHTML, label, filename });
+      }
+    }
+    return charts;
+  }});
+  globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
   globalThis.SubHubPanelPreferences?.applyTheme();

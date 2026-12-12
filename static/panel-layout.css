@@ -1,0 +1,8 @@
+.panel-layout { margin-block: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; min-width: 0; }
+.panel-layout-list { display: grid; gap: .5rem; padding-inline-start: 1.5rem; }
+.panel-layout-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.panel-layout-list li span { flex: 1 1 8rem; overflow-wrap: anywhere; }
+.panel-layout-list li[draggable="true"] { cursor: grab; }
+.panel-layout button, .panel-layout label { min-height: 44px; }
+.panel-layout :is(button,input):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 480px) { .panel-layout { padding: .75rem; } .panel-layout-list { padding-inline-start: 0; } }

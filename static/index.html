@@ -21,6 +21,9 @@
 <link rel="stylesheet" href="/command-palette.css">
 <link rel="stylesheet" href="/node-compare.css">
 <link rel="stylesheet" href="/node-window.css">
+<link rel="stylesheet" href="/panel-account-switch.css">
+<link rel="stylesheet" href="/panel-layout.css">
+<link rel="stylesheet" href="/panel-keyboard-macros.css">
 </head>
 <body>
 
@@ -301,6 +304,7 @@
       </div>
     </div>
     <div id="panelOfflineMount"></div>
+    <div id="panelLayoutMount"></div>
 
     <div class="stat-grid">
       <button class="stat-card" type="button" data-node-status="" title="查看全部节点">
@@ -394,6 +398,18 @@
       <button id="panelObservationsLoad" class="btn btn-ghost panel-deferred-trigger" type="button" data-panel-deferred="observations" aria-controls="panelObservationsMount" aria-describedby="panelObservationsLoadStatus">按需加载运维观察</button>
       <span id="panelObservationsLoadStatus" class="panel-deferred-status" role="status" aria-live="polite">点击后读取审计、来源标签或地区观测视图；不会自动请求。</span>
     </div>
+    <div id="panelSyncTimelineMount">
+      <button id="panelSyncTimelineLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSyncTimelineMount" aria-describedby="panelSyncTimelineLoadStatus">查看同步日志时间线</button>
+      <span id="panelSyncTimelineLoadStatus" role="status">仅手动读取当前协调器保留的订阅同步审计项，不自动轮询。</span>
+    </div>
+    <div id="panelChartPngMount">
+      <button id="panelChartPngLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelChartPngMount" aria-describedby="panelChartPngLoadStatus">导出图表 PNG</button>
+      <span id="panelChartPngLoadStatus" role="status">导出当前已渲染的图表，不新增请求或保存数据。</span>
+    </div>
+    <div id="panelShareCardMount">
+      <button id="panelShareCardLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelShareCardMount" aria-describedby="panelShareCardLoadStatus">生成订阅分享摘要</button>
+      <span id="panelShareCardLoadStatus" role="status">仅生成匿名配额摘要，不包含订阅链接或凭证。</span>
+    </div>
   </section>
 
   <!-- ============ 节点管理 ============ -->
@@ -442,6 +458,10 @@
       </div>
       </div>
     </details>
+    <div id="nodeFavoritesMount">
+      <button id="nodeFavoritesLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="nodeFavoritesMount" aria-describedby="nodeFavoritesLoadStatus">打开节点收藏夹</button>
+      <span id="nodeFavoritesLoadStatus" role="status">仅在本浏览器按账号保存节点标识，不保存地址或凭证。</span>
+    </div>
 
     <div class="toolbar toolbar-batch" id="nodeBatch" data-selected="false" role="group" aria-label="当前结果的选择与批量操作">
       <label class="cb-label"><input type="checkbox" id="cbAll" aria-label="全选当前筛选结果"> 全选当前结果</label>
@@ -454,6 +474,10 @@
       <button class="btn btn-danger-ghost btn-sm role-admin-only" id="btnDelSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg>删除所选</button>
       <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
       <span class="muted" id="selInfo"></span>
+    </div>
+    <div id="panelBatchSpeedMount">
+      <button id="panelBatchSpeedLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelBatchSpeedMount" aria-describedby="panelBatchSpeedLoadStatus">预览批量测速</button>
+      <span id="panelBatchSpeedLoadStatus" role="status">仅预览已选节点并交给现有 TCP 测活流程。</span>
     </div>
 
     <div class="node-list-meta" aria-live="polite">
@@ -625,6 +649,7 @@
     <div class="card" id="panelLanguageMount" hidden></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
     <div class="card" data-settings-section="all" id="panelShortcutSettingsMount"></div>
+    <div id="panelKeyboardMacrosMount" data-settings-section="all"></div>
     <div id="panelSettingsBackupMount" data-settings-section="all">
       <button id="panelSettingsBackupLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelSettingsBackupMount" aria-describedby="panelSettingsBackupLoadStatus">打开设置本地备份</button>
       <span id="panelSettingsBackupLoadStatus" role="status">仅本浏览器外观与快捷键，不包含账号、节点或云端配置。</span>
@@ -994,6 +1019,9 @@
 <script defer src="/command-palette.js"></script>
 <script defer src="/node-compare.js"></script>
 <script defer src="/node-window.js"></script>
+<script defer src="/panel-account-switch.js"></script>
+<script defer src="/panel-layout.js"></script>
+<script defer src="/panel-keyboard-macros.js"></script>
 <script defer src="/panel-deferred-assets.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>

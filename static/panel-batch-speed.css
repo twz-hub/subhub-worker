@@ -1,0 +1,6 @@
+.panel-batch-speed { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; min-width: 0; overflow-wrap: anywhere; }
+.panel-batch-speed-controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+.panel-batch-speed button { min-height: 44px; }
+.panel-batch-speed-list { margin: .75rem 0; padding-left: 1.25rem; max-height: 15rem; overflow: auto; }
+.panel-batch-speed-note { color: var(--muted); }
+.panel-batch-speed :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }

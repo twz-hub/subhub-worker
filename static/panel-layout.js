@@ -1,0 +1,78 @@
+'use strict';
+
+(() => {
+  const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'];
+  const labels = ['地区分布', '健康周报', '健康日历', '健康分析', '健康趋势', '运维观察', '同步时间线', 'PNG 导出'];
+  const storageKey = 'subhub_panel_layout_v1';
+  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, dragged = null, order = ids.slice(), persisted = true;
+  const authorized = () => dependencies.authorized?.() === true;
+  const current = () => authorized() && owner === dependencies.epoch?.();
+  const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
+  function normalize(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'order') || value.version !== 1 || !Array.isArray(value.order) || value.order.length !== ids.length || new Set(value.order).size !== ids.length || !value.order.every(id => ids.includes(id))) return null;
+    return { version: 1, order: value.order.slice() };
+  }
+  function arrange() {
+    if (!current()) return false;
+    const dashboard = document.getElementById('page-dashboard');
+    const nodes = ids.map(id => document.getElementById(id));
+    if (!dashboard || nodes.some(node => !node || node.parentNode !== dashboard)) return false;
+    const positions = Array.from(dashboard.children).filter(node => ids.includes(node.id));
+    const markers = positions.map(node => {
+      const marker = document.createComment('panel-layout-slot'); dashboard.insertBefore(marker, node); return marker;
+    });
+    for (const [index, id] of order.entries()) dashboard.insertBefore(nodes[ids.indexOf(id)], markers[index]);
+    for (const marker of markers) marker.remove();
+    return true;
+  }
+  function save() {
+    try { localStorage.setItem(storageKey, JSON.stringify({ version: 1, order })); persisted = true; }
+    catch { persisted = false; }
+  }
+  function move(id, target) {
+    if (!current() || !enabled || !ids.includes(id) || !Number.isInteger(target) || target < 0 || target >= ids.length) return false;
+    const previous = order.slice(), index = order.indexOf(id);
+    order.splice(index, 1); order.splice(target, 0, id);
+    if (!arrange()) { order = previous; return false; }
+    save(); render(id); return true;
+  }
+  function render(focusId) {
+    if (!root || !current()) return;
+    const renderVersion = ++generation;
+    root.replaceChildren();
+    root.appendChild(create('h3', '总览布局'));
+    root.appendChild(create('p', '只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目，或使用上移、下移按钮。'));
+    const label = create('label', '启用布局编辑 '), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
+    const valid = () => current() && renderVersion === generation;
+    checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; dragged = null; render('toggle'); });
+    label.appendChild(checkbox); root.appendChild(label);
+    const list = create('ol'); list.className = 'panel-layout-list';
+    let focus = null;
+    for (const [index, id] of order.entries()) {
+      const item = create('li'); item.draggable = enabled; item.appendChild(create('span', labels[ids.indexOf(id)]));
+      item.addEventListener('dragstart', event => { if (!valid() || !enabled) { event.preventDefault(); return; } dragged = id; event.dataTransfer?.setData('text/plain', id); });
+      item.addEventListener('dragover', event => { if (valid() && enabled && dragged) event.preventDefault(); });
+      item.addEventListener('drop', event => { if (!valid() || !enabled || !dragged) return; event.preventDefault(); const source = dragged; dragged = null; move(source, index); });
+      item.addEventListener('dragend', () => { if (valid()) dragged = null; });
+      for (const [caption, delta] of [['上移', -1], ['下移', 1]]) {
+        const button = create('button', caption); button.type = 'button'; button.className = 'btn btn-ghost'; button.disabled = !enabled || index + delta < 0 || index + delta >= ids.length;
+        button.setAttribute('aria-label', caption + labels[ids.indexOf(id)]);
+        button.addEventListener('click', () => { if (valid()) move(id, index + delta); });
+        item.appendChild(button); if (id === focusId && !button.disabled && !focus) focus = button;
+      }
+      list.appendChild(item);
+    }
+    root.appendChild(list);
+    const reset = create('button', '恢复默认顺序'); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled;
+    reset.addEventListener('click', () => { if (!valid() || !enabled) return; const previous = order; order = ids.slice(); if (arrange()) { save(); render('reset'); } else order = previous; }); root.appendChild(reset);
+    const status = create('p', persisted ? '布局顺序只保存在此浏览器；拖动不触发请求。' : '浏览器无法保存布局，本页仍可调整；刷新后可能丢失。'); status.setAttribute('role', 'status'); root.appendChild(status);
+    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : focus)?.focus?.();
+  }
+  function clear() { generation++; enabled = false; dragged = null; owner = null; root?.remove(); root = null; }
+  function mount(parent) {
+    clear(); if (!parent || !authorized()) return null; owner = dependencies.epoch?.(); order = ids.slice(); persisted = true;
+    try { const stored = localStorage.getItem(storageKey); if (stored && stored.length <= 2048) { const value = normalize(JSON.parse(stored)); if (value) order = value.order; } } catch { persisted = false; }
+    arrange(); root = create('section'); root.className = 'panel-layout'; parent.appendChild(root); render(); return root;
+  }
+  globalThis.SubHubPanelLayout = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, normalize, move });
+})();

@@ -13,6 +13,11 @@
     healthCalendar: { mount: 'panelHealthCalendarMount', button: 'panelHealthCalendarLoad', label: '查看健康日历', script: 'panel-health-calendar', style: 'panel-health-calendar' },
     subscriptionTraffic: { mount: 'panelSubscriptionTrafficMount', button: 'panelSubscriptionTrafficLoad', label: '查看订阅流量图表', script: 'panel-subscription-traffic', style: 'panel-subscription-traffic' },
     settingsBackup: { mount: 'panelSettingsBackupMount', button: 'panelSettingsBackupLoad', label: '打开设置本地备份', script: 'panel-settings-backup', style: 'panel-settings-backup' },
+    nodeFavorites: { mount: 'nodeFavoritesMount', button: 'nodeFavoritesLoad', label: '打开节点收藏夹', script: 'node-favorites', style: 'node-favorites' },
+    syncTimeline: { mount: 'panelSyncTimelineMount', button: 'panelSyncTimelineLoad', label: '查看同步日志时间线', script: 'panel-sync-timeline', style: 'panel-sync-timeline' },
+    chartPng: { mount: 'panelChartPngMount', button: 'panelChartPngLoad', label: '导出图表 PNG', script: 'panel-chart-png', style: 'panel-chart-png' },
+    batchSpeed: { mount: 'panelBatchSpeedMount', button: 'panelBatchSpeedLoad', label: '预览批量测速', script: 'panel-batch-speed', style: 'panel-batch-speed' },
+    shareCard: { mount: 'panelShareCardMount', button: 'panelShareCardLoad', label: '生成订阅分享摘要', script: 'panel-share-card', style: 'panel-share-card' },
   });
   const records = new Map();
 

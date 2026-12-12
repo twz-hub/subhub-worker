@@ -1,0 +1,18 @@
+.panel-sync-timeline { min-width: 0; margin-block: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow-wrap: anywhere; }
+.panel-sync-timeline h3 { margin: 0 0 .6rem; }
+.panel-sync-timeline p { line-height: 1.55; }
+.panel-sync-timeline button { min-height: 44px; white-space: normal; }
+.panel-sync-timeline :is(button, a, [tabindex]):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.panel-sync-timeline-list { display: grid; gap: .75rem; margin: .75rem 0; padding-inline-start: 1.6rem; }
+.panel-sync-timeline-item { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(7rem, .8fr) auto; align-items: center; gap: .5rem 1rem; min-width: 0; padding: .75rem; border: 1px solid var(--border); border-inline-start: 4px solid var(--muted); border-radius: 8px; }
+.panel-sync-timeline-completed { border-inline-start-color: var(--ok, #168557); }
+.panel-sync-timeline-rejected { border-inline-start-color: var(--warning, #b67c0b); }
+.panel-sync-timeline-failed { border-inline-start-color: var(--danger, #c2413a); }
+.panel-sync-timeline-time, .panel-sync-timeline-status { font-variant-numeric: tabular-nums; }
+.panel-sync-timeline-outcome { font-weight: 600; }
+.panel-sync-timeline-status { color: var(--muted); }
+@media (max-width: 560px) {
+  .panel-sync-timeline { padding: .75rem; }
+  .panel-sync-timeline-item { grid-template-columns: minmax(0, 1fr) auto; }
+  .panel-sync-timeline-time { grid-column: 1 / -1; }
+}
