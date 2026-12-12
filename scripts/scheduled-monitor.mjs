@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { normalizeTarget, runPublicSmoke } from './public-smoke.mjs';
+import { deliverQueuedWebhook } from './webhook-retry-queue.mjs';
 
 const usage = 'Usage: node scripts/scheduled-monitor.mjs --url https://host [--interval-seconds 900] [--runs 1] [--format json|text] [--full-smoke true]';
 
@@ -235,7 +236,7 @@ export async function notifyWebhook(report, options = {}) {
     const signal = AbortSignal.timeout(10000);
     const response = await Promise.race([
       (options.fetch ?? globalThis.fetch)(target.href, { method: 'POST', redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ report, text: textReport(report) }), signal }),
+        headers: { 'Content-Type': 'application/json', ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}) }, body: JSON.stringify({ report, text: textReport(report) }), signal }),
       new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('TIMEOUT')), { once: true })),
     ]);
     if (response.body) Promise.resolve(response.body.cancel()).catch(() => {});
@@ -253,9 +254,12 @@ export async function main(args = process.argv.slice(2), options = {}) {
       if (options.signal?.aborted) break;
       const report = await runMonitor({ ...parsed, cookie: env.SUBHUB_MONITOR_COOKIE,
         healthAlerts: env.SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED === 'true', fetch: options.fetch });
-      report.notification = await notifyWebhook(report, { enabled: env.SUBHUB_MONITOR_WEBHOOK_ENABLED,
-        url: env.SUBHUB_MONITOR_WEBHOOK_URL, fetch: options.fetch });
-      if (!report.healthy || report.notification === 'failed') exitCode = 1;
+      const webhook = { enabled: env.SUBHUB_MONITOR_WEBHOOK_ENABLED, url: env.SUBHUB_MONITOR_WEBHOOK_URL, fetch: options.fetch };
+      report.notification = env.SUBHUB_MONITOR_WEBHOOK_QUEUE_FILE
+        ? await deliverQueuedWebhook(report, { ...webhook, path: env.SUBHUB_MONITOR_WEBHOOK_QUEUE_FILE,
+          send: (summary, delivery) => notifyWebhook(summary, { ...webhook, ...delivery }) })
+        : await notifyWebhook(report, webhook);
+      if (!report.healthy || ['failed', 'queued'].includes(report.notification)) exitCode = 1;
       log.log(parsed.format === 'json' ? JSON.stringify(report) : textReport(report));
       if (parsed.runs !== 0 && run + 1 >= parsed.runs) break;
       try { await (options.wait ?? delay)(parsed.intervalSeconds * 1000, undefined, { signal: options.signal }); }

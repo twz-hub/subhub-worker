@@ -16,6 +16,13 @@
 
 | Method | Path | 权限 | 用途 |
 | --- | --- | --- | --- |
+| GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
+| GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
+| GET | /api/distribution/template | admin | 查询声明式导出模板 |
+| POST | /api/distribution/template | admin | 更新声明式导出模板 |
+| GET | /api/config/history | admin | 非密钥策略版本摘要 |
+| POST | /api/config/rollback | admin | 乐观版本校验回滚策略 |
+| GET | /api/usage | admin | 应用观测的有界每日用量 |
 | GET | /api/panel/status | public | 初始化状态 |
 | GET | /api/me | public | 当前会话，无会话 401 |
 | POST | /api/setup | public | 初始化管理员 |

@@ -28,6 +28,9 @@ import { ensureIdentity } from './identity';
 import { matchesSubscriptionETag, subscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
+import { predictSourceQuality } from './source-quality-prediction';
+import { buildDedupPreview } from './dedup-preview';
+import { applyExportTemplate, validateExportTemplatePolicy, type ExportTemplateTarget } from './export-templates';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -98,6 +101,43 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/subs/quality': async ctx => {
+    const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
+    const generatedAt = Date.now();
+    return ok({ version: 1, generatedAt, scope: 'bounded_source_sync_quality_prediction', sources: rows.results.map(row =>
+      predictSourceQuality(row.id, ctx.env.CLOUD?.sourceSyncStatus?.(row.id), generatedAt)) });
+  },
+  'GET /api/nodes/dedup-preview': async ctx => {
+    const rows = await ctx.env.DB.prepare('SELECT id,fingerprint,source,created,pinned,type,server,port FROM nodes ORDER BY id LIMIT 5001').all<any>();
+    if (rows.results.length > 5000) throw new PublicError('去重节点数量超过限制');
+    const nodes = await Promise.all(rows.results.map(async row => ({ id: row.id, fingerprint: row.fingerprint,
+      source: row.source, created: row.created, pinned: !!row.pinned,
+      endpointFingerprint: await sha256(JSON.stringify([row.type, String(row.server).toLowerCase(), row.port])) })));
+    return ok({ ...buildDedupPreview(nodes) });
+  },
+  'GET /api/distribution/template': async ctx => ctx.env.CLOUD?.exportTemplate
+    ? ok({ policy: ctx.env.CLOUD.exportTemplate() }) : fail('导出模板需要云端协调器', 503),
+  'POST /api/distribution/template': async ctx => {
+    if (!ctx.env.CLOUD?.setExportTemplate) return fail('导出模板需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('导出模板策略无效');
+    const policy = validateExportTemplatePolicy(ctx.data.policy);
+    ctx.env.CLOUD.setExportTemplate(policy);
+    return ok({ policy });
+  },
+  'GET /api/config/history': async ctx => ctx.env.CLOUD?.configHistory
+    ? ok(ctx.env.CLOUD.configHistory()) : fail('配置历史需要云端协调器', 503),
+  'POST /api/config/rollback': async ctx => {
+    if (!ctx.env.CLOUD?.rollbackConfig) return fail('配置回滚需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'targetRevision') || !Object.hasOwn(ctx.data, 'expectedRevision')) throw new PublicError('配置回滚参数无效');
+    return ok(ctx.env.CLOUD.rollbackConfig(ctx.data.targetRevision, ctx.data.expectedRevision));
+  },
+  'GET /api/usage': async ctx => {
+    const days = ctx.url.searchParams.get('days') || '7';
+    let unknown = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'days') unknown = true; });
+    if (!/^(?:[1-9]|[12][0-9]|30)$/.test(days) || unknown || ctx.url.searchParams.getAll('days').length > 1) throw new PublicError('用量查询参数无效');
+    return ctx.env.CLOUD?.usageReport ? ok(ctx.env.CLOUD.usageReport(Number(days))) : fail('用量统计需要云端协调器', 503);
+  },
   'GET /api/distribution/groups': async ctx => ctx.env.CLOUD?.smartGroups
     ? ok({ policy: ctx.env.CLOUD.smartGroups() }) : fail('智能分组需要云端协调器', 503),
   'POST /api/distribution/groups': async ctx => {
@@ -555,7 +595,9 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const st = await getSettings(ctx.env), inventory = await exportNodes(ctx.env);
   const policy = ctx.env.CLOUD?.distributionOrder?.();
   const groups = ctx.env.CLOUD?.smartGroups?.();
-  const grouped = groups ? applySmartGroups(inventory, groups) : inventory;
+  const template = ctx.env.CLOUD?.exportTemplate?.();
+  const templated = template ? applyExportTemplate(inventory, template, target as ExportTemplateTarget) : inventory;
+  const grouped = groups ? applySmartGroups(templated, groups) : templated;
   const nodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
   const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
     : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
@@ -620,7 +662,7 @@ export async function subscriptionResponse(ctx: Context) {
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
-const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+const unlockedPosts = new Set(['POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',

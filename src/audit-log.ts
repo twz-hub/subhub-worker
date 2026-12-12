@@ -3,6 +3,7 @@ import { PublicError } from './util';
 export const AUDIT_MAX_ENTRIES = 200;
 export const AUDIT_RETENTION_MS = 7 * 86_400_000;
 const actions = new Set([
+  'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/distribution/groups',
   'POST /api/nodes/import', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',
   'POST /api/nodes/rename', 'POST /api/nodes/set-group', 'POST /api/nodes/batch-group', 'POST /api/nodes/batch-disable',

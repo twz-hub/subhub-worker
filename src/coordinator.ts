@@ -12,6 +12,9 @@ import { validateMetadataBackup } from './metadata-backup';
 import { auditExport } from './audit-export';
 import { canonicalApiRequest } from './api-version';
 import { normalizeSmartGroupsPolicy, type SmartGroupsPolicy } from './smart-groups';
+import { normalizeExportTemplatePolicy, type ExportTemplatePolicy } from './export-templates';
+import { normalizeConfigHistory, recordConfigChange, rollbackConfig, configHistoryView, type ConfigHistory, type ConfigPolicyBundle } from './config-history';
+import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { StagedSync } from './staged-sync';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
@@ -78,6 +81,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private rateLimits!: ApiRateLimitState;
   private savedExtra = '';
   private groupPolicy!: SmartGroupsPolicy;
+  private templatePolicy!: ExportTemplatePolicy;
+  private policyHistory!: ConfigHistory;
+  private usageHistory!: UsageRollup;
+  private savedHistory = '';
+  private savedUsageHistory = '';
   private savedRateLimits = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
@@ -86,13 +94,18 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history']);
+      this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
+      this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
+      this.savedHistory = JSON.stringify(this.policyHistory);
+      this.savedUsageHistory = JSON.stringify(this.usageHistory);
       this.scoreSnapshots = normalizeScoreSnapshots(stored.get('score-snapshots'));
       this.deviceSessionState = normalizeDeviceSessions(stored.get('device-sessions'));
       this.savedDeviceSessions = JSON.stringify(this.deviceSessionState);
       const extra = stored.get('backend-policies') as Record<string, unknown> | undefined;
       this.orderPolicy = normalizeDistributionOrderPolicy(extra?.distributionOrder);
       this.groupPolicy = normalizeSmartGroupsPolicy(extra?.smartGroups);
+      this.templatePolicy = normalizeExportTemplatePolicy(extra?.exportTemplate);
       try { this.retention = normalizeRetentionPolicy(extra?.retention); } catch {}
       const cleanup = extra?.cleanup as typeof this.cleanupState | undefined;
       if (cleanup && Number.isSafeInteger(cleanup.nextAt) && cleanup.nextAt >= 0 && Number.isSafeInteger(cleanup.metadataAt) &&
@@ -142,11 +155,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         cancelStagedSync: () => this.staged.cancel(),
         distributionOrder: () => structuredClone(this.orderPolicy),
+        exportTemplate: () => structuredClone(this.templatePolicy),
+        setExportTemplate: policy => this.changePolicies({ ...this.policyBundle(), exportTemplate: policy }),
+        configHistory: () => configHistoryView(this.policyHistory),
+        rollbackConfig: (target, expected) => {
+          const result = rollbackConfig(this.policyHistory, target, expected, this.policyBundle());
+          this.policyHistory = result.state;
+          this.applyPolicies(result.policies);
+          return configHistoryView(this.policyHistory);
+        },
+        usageReport: days => usageRollupView(recordUsageSnapshot(this.usageHistory, this.guard.view()), days),
         smartGroups: () => ({ ...this.groupPolicy }),
-        setSmartGroups: policy => { this.groupPolicy = policy; this.cache.clear(); },
-        setDistributionOrder: policy => { this.orderPolicy = policy; this.cache.clear(); },
+        setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
+        setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
         retentionPolicy: () => ({ ...this.retention }),
-        setRetentionPolicy: policy => { this.retention = policy; this.cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 }; },
+        setRetentionPolicy: policy => this.changePolicies({ ...this.policyBundle(), retention: policy }),
         admitApiRequest: (method, path, owner) => {
           const result = admitApiRequest(this.rateLimits, method, path, owner);
           this.rateLimits = result.state;
@@ -241,12 +264,41 @@ export class SubHubCoordinator extends DurableObject<Env> {
     };
   }
 
+  private policyBundle(): ConfigPolicyBundle {
+    return structuredClone({ distributionOrder: this.orderPolicy, smartGroups: this.groupPolicy, retention: this.retention, exportTemplate: this.templatePolicy });
+  }
+
+  private applyPolicies(policies: ConfigPolicyBundle) {
+    const retentionChanged = JSON.stringify(this.retention) !== JSON.stringify(policies.retention);
+    this.orderPolicy = structuredClone(policies.distributionOrder);
+    this.groupPolicy = structuredClone(policies.smartGroups);
+    this.retention = structuredClone(policies.retention);
+    this.templatePolicy = structuredClone(policies.exportTemplate);
+    this.cache.clear();
+    if (retentionChanged) this.cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 };
+  }
+
+  private changePolicies(policies: ConfigPolicyBundle) {
+    this.policyHistory = recordConfigChange(this.policyHistory, this.policyBundle(), policies);
+    this.applyPolicies(policies);
+  }
+
   private async saveState() {
-    const extra = { distributionOrder: this.orderPolicy, smartGroups: this.groupPolicy, retention: this.retention, cleanup: this.cleanupState };
+    this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view());
+    const history = JSON.stringify(this.policyHistory), usageHistory = JSON.stringify(this.usageHistory);
+    const extra = { ...this.policyBundle(), cleanup: this.cleanupState };
     const serializedExtra = JSON.stringify(extra);
-    if (serializedExtra !== this.savedExtra) {
-      await this.ctx.storage.put({ 'backend-policies': extra });
+    if (serializedExtra !== this.savedExtra || history !== this.savedHistory || usageHistory !== this.savedUsageHistory) {
+      const update: Record<string, unknown> = {};
+      if (serializedExtra !== this.savedExtra || history !== this.savedHistory) {
+        update['backend-policies'] = extra;
+        update['config-history'] = this.policyHistory;
+      }
+      if (usageHistory !== this.savedUsageHistory) update['usage-history'] = this.usageHistory;
+      await this.ctx.storage.put(update);
       this.savedExtra = serializedExtra;
+      this.savedHistory = history;
+      this.savedUsageHistory = usageHistory;
     }
     const serializedLimits = JSON.stringify(this.rateLimits);
     if (serializedLimits !== this.savedRateLimits) {
@@ -356,6 +408,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           // Recovery mutations still pass normal administrator authorization.
           this.guard.essential = essentialPaths.has(path);
           try {
+            this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view(), 1);
             const response = await applicationFetch(request, this.application);
             return response;
           } finally {

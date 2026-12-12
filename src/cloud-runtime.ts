@@ -15,6 +15,9 @@ import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
 import type { SmartGroupsPolicy } from './smart-groups';
+import type { ExportTemplatePolicy } from './export-templates';
+import type { configHistoryView } from './config-history';
+import type { usageRollupView } from './usage-rollup';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -196,6 +199,11 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  exportTemplate?(): ExportTemplatePolicy;
+  setExportTemplate?(policy: ExportTemplatePolicy): void;
+  configHistory?(): ReturnType<typeof configHistoryView>;
+  rollbackConfig?(target: unknown, expected: unknown): ReturnType<typeof configHistoryView>;
+  usageReport?(days: number): ReturnType<typeof usageRollupView>;
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;

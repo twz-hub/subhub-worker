@@ -20,6 +20,7 @@ const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/nodes/import', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
+  '/api/nodes/dedup-preview',
   '/api/subs/preflight', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
   '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
