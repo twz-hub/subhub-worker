@@ -109,6 +109,7 @@ function showAuthMask(setup = false) {
   for (const id of ['previewMask', 'backupMask']) $('#' + id).hidden = true;
   state.me = { id: '', authenticated: false, username: '', role: 'user' };
   state.nodes = []; state.tokens = []; state.subs = []; state.users = [];
+  globalThis.SubHubSourceFeedback?.clear();
   clearSortedNodeCache();
   globalThis.SubHubNodeWorkspace?.clearCache();
   globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), []);
@@ -1788,6 +1789,75 @@ function startCheckPolling() {
 
 let importPreviewOpen = false;
 let importPreviewOwner = null;
+function importCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
+
+function classifyPasteContent(value) {
+  const text = typeof value === 'string' ? value.trim().slice(0, 65536) : '';
+  let kind = 'unknown', label = '暂未识别格式';
+  if (!text) { kind = 'empty'; label = '等待粘贴配置正文或节点链接'; }
+  else if (/^https?:\/\/\S+$/i.test(text)) { kind = 'url'; label = '这是订阅 URL，请先在本地获取正文再粘贴；不会自动远程抓取'; }
+  else if (/^(?:ss|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|socks5?):\/\//im.test(text)) { kind = 'links'; label = '可能是节点分享链接列表'; }
+  else if (/^(?:proxies|proxy-groups|mixed-port|port|socks-port):/m.test(text)) { kind = 'clash'; label = '可能是 Clash YAML 配置'; }
+  else if (/^[{[]/.test(text)) { kind = 'json'; label = '可能是 JSON 配置，支持情况以预览结果为准'; }
+  else if (text.length >= 16 && /^[A-Za-z0-9+/_=\s-]+$/.test(text)) { kind = 'base64'; label = '可能是 Base64 编码订阅'; }
+  return { kind, message: label + (kind === 'empty' || kind === 'url' ? '' : '；本地识别仅作提示，最终以服务端预览为准。') };
+}
+
+$('#pasteBox').addEventListener('input', debounce(() => {
+  $('#pasteResult').textContent = classifyPasteContent($('#pasteBox').value).message;
+}, 250));
+
+function renderImportDiff(data, skippedErrors) {
+  const summary = $('#previewSummary');
+  const documentRef = summary.ownerDocument;
+  const count = importCount(data.count);
+  const added = importCount(data.new_count);
+  const duplicates = importCount(data.dup_count);
+  const skipped = skippedErrors.length;
+  const metrics = documentRef.createElement('div'); metrics.className = 'import-diff-metrics'; metrics.setAttribute('aria-label', '导入预览计数');
+  for (const [label, value, kind] of [['解析成功', count, 'parsed'], ['新增', added, 'added'], ['重复', duplicates, 'duplicate'], ['跳过', skipped, 'skipped']]) {
+    const item = documentRef.createElement('div'); item.className = 'import-diff-metric';
+    const number = documentRef.createElement('strong'); number.textContent = skipped >= 50 && kind === 'skipped' ? '≥50' : value === null ? '未提供' : String(value);
+    const caption = documentRef.createElement('span'); caption.textContent = label;
+    item.append(number, caption);
+    const track = documentRef.createElement('span'); track.className = 'import-diff-track'; track.setAttribute('aria-hidden', 'true');
+    const fill = documentRef.createElement('span'); fill.className = 'import-diff-fill is-' + kind;
+    fill.style.width = count ? Math.min(100, Math.max(0, value / count * 100)) + '%' : '0%';
+    track.appendChild(fill); item.appendChild(track); metrics.appendChild(item);
+  }
+  const note = documentRef.createElement('p'); note.className = 'import-diff-note';
+  note.textContent = '仅展示新增、重复及解析跳过；当前 API 不提供更名或删除差异。确认后会保留现有节点。';
+  summary.replaceChildren(metrics, note);
+  summary.setAttribute('role', 'status'); summary.setAttribute('aria-live', 'polite');
+  return { count, added, duplicates, skipped };
+}
+
+function renderImportErrors(box, errors, parsedCount) {
+  const documentRef = box.ownerDocument;
+  box.replaceChildren();
+  if (errors.length) {
+    const title = documentRef.createElement('strong'); title.textContent = '跳过项详情'; box.appendChild(title);
+    const list = documentRef.createElement('ul'); list.className = 'import-error-list';
+    for (const error of errors) {
+      const item = documentRef.createElement('li');
+      item.textContent = typeof error === 'string' && error.trim() ? error : '内容格式无法识别';
+      list.appendChild(item);
+    }
+    box.appendChild(list);
+    if (errors.length >= 50) {
+      const more = documentRef.createElement('p'); more.className = 'muted';
+      more.textContent = '错误详情最多返回 50 项，实际跳过数量可能更多。请修正上方格式问题后重新预览。';
+      box.appendChild(more);
+    }
+  } else if (!parsedCount) {
+    const title = documentRef.createElement('strong'); title.textContent = '未能解析出节点';
+    const hint = documentRef.createElement('p'); hint.textContent = '请确认粘贴的是配置正文或节点链接列表，而不是订阅 URL；修正内容后可重新预览。';
+    box.append(title, hint);
+  }
+  box.hidden = box.childElementCount === 0;
+  box.setAttribute('role', 'alert'); box.setAttribute('aria-live', 'assertive');
+}
+
 async function previewImport(payload, origin) {
   if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
   if (importPreviewOpen || !isAdmin()) return null;
@@ -1811,31 +1881,40 @@ async function previewImport(payload, origin) {
     const d = await post('/api/nodes/preview-import', payload);
       if (!current()) return null;
       const errors = Array.isArray(d.errors) ? d.errors : [];
-      const skipped = errors.length;
       const count = Number.isSafeInteger(d.count) && d.count >= 0 ? d.count : 0;
-      const newCount = Number.isSafeInteger(d.new_count) && d.new_count >= 0 ? d.new_count : 0;
-      const duplicateCount = Number.isSafeInteger(d.dup_count) && d.dup_count >= 0 ? d.dup_count : 0;
-      const skippedLabel = skipped >= 50 ? '至少 50' : String(skipped);
       $('#previewTitle').textContent = '导入预览（' + kindName(d.kind) + '）';
-      $('#previewSummary').innerHTML = '解析成功 <b>' + count + '</b> 项，跳过 <b class="bad-text">' + skippedLabel + '</b> 项；新增 <b class="ok-text">' +
-        newCount + '</b>，重复 <b class="bad-text">' + duplicateCount + '</b>';
+      renderImportDiff(d, errors);
+      const traffic = d.traffic && typeof d.traffic === 'object' && !Array.isArray(d.traffic) ? d.traffic : null;
+      if (traffic && ['total', 'upload', 'download'].some(key => Number.isFinite(traffic[key]) && traffic[key] >= 0)) {
+        const trafficNote = document.createElement('p'); trafficNote.className = 'import-traffic-note';
+        const total = Number.isFinite(traffic.total) && traffic.total >= 0 ? traffic.total : 0;
+        const used = (Number.isFinite(traffic.upload) && traffic.upload >= 0 ? traffic.upload : 0) +
+          (Number.isFinite(traffic.download) && traffic.download >= 0 ? traffic.download : 0);
+        trafficNote.textContent = total ? '订阅流量信息（供应商响应头）：已用 ' + fmtBytes(used) + ' / ' + fmtBytes(total) +
+          (Number.isFinite(traffic.expire) && traffic.expire > 0 && traffic.expire <= 8640000000000 ? ' · 到期 ' + new Date(traffic.expire * 1000).toLocaleDateString('zh-CN') : '') :
+          '已读取供应商流量字段；供应商未提供总额度，无法计算剩余流量。';
+        $('#previewSummary').appendChild(trafficNote);
+      }
       const errorBox = $('#previewErrors');
-      errorBox.innerHTML = errors.length
-        ? '<strong>跳过项详情</strong><br>' + errors.map(error => esc(error)).join('<br>') +
-          (skipped >= 50 ? '<br><span class="muted">错误列表已达 50 项上限，实际跳过项可能更多。</span>' : '')
-        : (count ? '' : '<strong>未能解析出节点</strong><br>未返回具体错误原因。');
-      errorBox.hidden = errors.length === 0 && count > 0;
-      const items = Array.isArray(d.items) ? d.items : [];
+      renderImportErrors(errorBox, errors, count);
+      const items = Array.isArray(d.items) ? d.items.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
       const list = $('#previewList');
       list.hidden = items.length === 0;
-      list.innerHTML = items.map(it =>
-        '<div class="pv-row' + (it.dup ? ' pv-dup' : '') + '">' +
-        '<span class="type-badge type-' + esc(it.type) + '">' + esc(it.type) + '</span>' +
-        '<span class="pv-name">' + esc(it.name) + '</span>' +
-        '<span class="pv-addr mono">' + esc(it.server + ':' + it.port) + '</span>' +
-        '<span class="pv-tag">' + (it.dup ? '重复' : '新增') + '</span></div>'
-      ).join('') + (count > items.length
-        ? '<div class="muted" style="padding:8px 4px">…其余 ' + (count - items.length) + ' 个省略</div>' : '');
+      const rows = items.slice(0, 60).map(it => {
+        const row = document.createElement('div'); row.className = 'pv-row' + (it.dup ? ' pv-dup' : '');
+        const type = document.createElement('span'); type.className = 'type-badge'; type.textContent = typeof it.type === 'string' ? it.type : '未知';
+        const name = document.createElement('span'); name.className = 'pv-name'; name.textContent = typeof it.name === 'string' ? it.name : '未命名节点';
+        const address = document.createElement('span'); address.className = 'pv-addr mono';
+        address.textContent = [it.server, it.port].filter(value => value !== null && value !== undefined).join(':');
+        const tag = document.createElement('span'); tag.className = 'pv-tag'; tag.textContent = it.dup ? '重复' : '新增';
+        row.append(type, name, address, tag); return row;
+      });
+      if (count > rows.length) {
+        const more = document.createElement('div'); more.className = 'muted import-preview-more';
+        more.textContent = '其余 ' + (count - rows.length) + ' 项未展开'; rows.push(more);
+      }
+      list.replaceChildren(...rows); list.setAttribute('aria-label', '预览节点列表');
+      list.setAttribute('aria-busy', 'false');
       const mask = $('#previewMask');
       const previousFocus = origin || document.activeElement;
       const confirm = $('#previewConfirm');
@@ -1880,15 +1959,24 @@ async function previewImport(payload, origin) {
             const grp = group.value.trim();
             const r = await post('/api/nodes/import', { ...payload, group: grp });
             if (!current() || settled) return;
-            let msg = '导入成功：新增 ' + r.added + ' 个节点';
-            if (r.skipped) msg += '，跳过重复 ' + r.skipped + ' 个';
+            const added = importCount(r.added), skipped = importCount(r.skipped);
+            let msg = '导入完成：新增 ' + (added === null ? '计数未提供' : added + ' 个节点');
+            if (skipped !== 0) msg += '，跳过重复 ' + (skipped === null ? '计数未提供' : skipped + ' 个');
             if ((r.group || grp) && r.added) msg += '，已归入分组「' + (r.group || grp) + '」';
             toast(msg, 'ok', 5000);
             loadSubs(); loadCountries(); refreshSummary();
             finish(r);
             if (r.added > 0) showNodeResults('');
           } catch (err) {
-            if (current() && !settled) toast(err.message, 'err', 5200);
+            if (current() && !settled) {
+              const error = $('#previewErrors');
+              error.replaceChildren();
+              const title = document.createElement('strong'); title.textContent = '未能确认导入结果';
+              const detail = document.createElement('p'); detail.textContent = err?.message || '请求失败，请检查网络后重试。';
+              const hint = document.createElement('p'); hint.textContent = '预览内容仍保留。请先刷新节点核对，再重试；已有指纹重复会跳过。';
+              error.append(title, detail, hint); error.hidden = false;
+              confirm.focus();
+            }
           } finally {
             importing = false;
             if (ownsPreview() && owner.epoch === authEpoch && isAdmin()) {
@@ -2066,8 +2154,10 @@ function renderSubs() {
     '<div class="sub-source" data-id="' + esc(s.id) + '">' +
     '<div class="sub-source-info"><div class="sub-source-name">' + esc(s.name) + '</div>' +
     '<div class="sub-source-url" title="' + esc(s.url) + '">' + esc(s.url) + '</div>' +
-    '<div class="sub-source-meta">' + s.node_count + ' 节点 · ' + (s.last_sync ? '上次同步 ' + esc(s.last_sync) : '尚未同步') +
+    '<div class="sub-source-meta">' + s.node_count + ' 节点 · ' + (s.last_sync ? '上次同步 ' + esc(s.last_sync) : '上次同步：未提供') +
       '<span data-source-policy' + (remoteHttpAvailable() ? ' hidden' : '') + '> · 远程同步已暂停</span></div>' +
+    '<div class="sub-source-meta">最近尝试：' + (s.last_attempt ? esc(s.last_attempt) : '未提供') + ' · 流量更新：' + (s.traffic_updated ? esc(s.traffic_updated) : '未提供') + '</div>' +
+    '<div class="source-sync-feedback" data-source-feedback role="status" aria-live="polite" hidden></div>' +
     trafficBar(s.traffic) + '</div>' +
     '<div class="sub-source-actions">' +
     '<button class="icon-btn" data-editsub="' + esc(s.id) + '" title="编辑订阅源" aria-label="编辑订阅源 ' + esc(s.name) + '">' + iconHTML('edit') + '</button>' +
@@ -2076,6 +2166,27 @@ function renderSubs() {
     '<button class="icon-btn danger" data-delsub="' + esc(s.id) + '" title="删除订阅源" aria-label="删除订阅源 ' + esc(s.name) + '">' + iconHTML('trash') + '</button>' +
     '</div></div>'
   ).join('');
+  for (const sub of state.subs) {
+    const feedback = sourceSyncFeedback.get(sub.id);
+    if (feedback?.epoch === authEpoch) showSourceFeedback(sub.id, feedback.kind, feedback.message);
+  }
+}
+
+const sourceSyncFeedback = new Map();
+globalThis.SubHubSourceFeedback = Object.freeze({ clear: () => sourceSyncFeedback.clear() });
+function formatSyncResult(data) {
+  return [['新增', data?.added], ['移除', data?.removed], ['跳过', data?.skipped], ['更名', data?.renamed]]
+    .map(([label, value]) => label + ' ' + (importCount(value) === null ? '未提供' : String(value))).join(' · ');
+}
+
+function showSourceFeedback(id, kind, message) {
+  sourceSyncFeedback.set(id, { epoch: authEpoch, kind, message });
+  if (sourceSyncFeedback.size > 100) sourceSyncFeedback.delete(sourceSyncFeedback.keys().next().value);
+  const card = Array.from($$('#subSourceList .sub-source')).find(row => row.dataset.id === id);
+  const feedback = card?.querySelector('[data-source-feedback]');
+  if (!feedback) return;
+  feedback.hidden = false; feedback.dataset.kind = kind; feedback.textContent = message;
+  card.setAttribute('aria-busy', kind === 'pending' ? 'true' : 'false');
 }
 
 $('#subSourceList').addEventListener('click', async e => {
@@ -2105,9 +2216,13 @@ $('#subSourceList').addEventListener('click', async e => {
     } else if (btn.hasAttribute('data-sync')) {
       btnBusy(btn, true, '同步中...');
       busy = true;
+      showSourceFeedback(sub.id, 'pending', '正在同步此来源；仅表示本次请求进行中，请勿重复提交。');
       const d = await post('/api/subs/sync', { id: sub.id });
       if (!current()) return;
-      toast('同步完成：新增 ' + d.added + '，移除 ' + d.removed + '，跳过 ' + d.skipped, 'ok', 5000);
+      const result = formatSyncResult(d);
+      const reasons = Array.isArray(d.errors) ? d.errors.filter(reason => typeof reason === 'string' && reason.trim()).slice(0, 50) : [];
+      showSourceFeedback(sub.id, 'success', '同步结果：' + result + (reasons.length ? '。跳过原因：' + reasons.join('；') + '。可修正来源内容后重试。' : ''));
+      toast('同步完成：' + result, 'ok', 5000);
       changed = true;
       loadNodes(true); loadCountries(); refreshPreview();
     } else {
@@ -2120,7 +2235,12 @@ $('#subSourceList').addEventListener('click', async e => {
       toast('订阅源已删除');
       changed = true;
     }
-  } catch (err) { if (current()) toast(err.message, 'err', 5200); }
+  } catch (err) {
+    if (current()) {
+      if (btn.hasAttribute('data-sync')) showSourceFeedback(sub.id, 'error', '未能确认本次同步结果：' + (err?.message || '请求失败') + '。来源记录已保留；先刷新来源与节点核对，再重试。');
+      toast(err.message, 'err', 5200);
+    }
+  }
   finally {
     if (current()) {
       if (busy) btnBusy(btn, false);

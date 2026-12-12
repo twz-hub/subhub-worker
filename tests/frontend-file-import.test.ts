@@ -16,16 +16,25 @@ function section(from: string, to: string) {
 
 function harness() {
   const elements = new Map<string, any>();
-  const document = { activeElement: null as any, addEventListener() {}, removeEventListener() {} };
+  const document: any = { activeElement: null as any, addEventListener() {}, removeEventListener() {},
+    createElement(tag: string) { return makeNode(tag, tag); } };
+  function makeNode(id: string, tagName = 'div') {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, (event: any) => unknown>();
+    return { id, tagName: tagName.toUpperCase(), ownerDocument: document, dataset: {}, value: '', textContent: '', innerHTML: '',
+      hidden: false, disabled: false, files: [], style: {}, children: [], listeners, clicks: 0,
+      classList: { toggle() {} }, getClientRects: () => [1], contains: () => false,
+      get childElementCount() { return this.children.length; },
+      append(...children: any[]) { this.children.push(...children); },
+      appendChild(child: any) { this.children.push(child); return child; },
+      replaceChildren(...children: any[]) { this.children = children; },
+      focus() { document.activeElement = this; }, click() { this.clicks++; return listeners.get('click')?.({ target: this, currentTarget: this }); },
+      getAttribute: (key: string) => attrs.get(key), setAttribute: (key: string, value: string) => attrs.set(key, value),
+      addEventListener: (key: string, fn: (event: any) => unknown) => listeners.set(key, fn) };
+  }
   function el(selector: string) {
     if (!elements.has(selector)) {
-      const attrs = new Map<string, string>();
-      const listeners = new Map<string, (event: any) => unknown>();
-      elements.set(selector, { id: selector.slice(1), dataset: {}, value: '', textContent: '', innerHTML: '', hidden: false, disabled: false,
-        files: [], listeners, clicks: 0, classList: { toggle() {} }, getClientRects: () => [1], contains: () => false,
-        focus() { document.activeElement = this; }, click() { this.clicks++; return listeners.get('click')?.({ target: this, currentTarget: this }); },
-        getAttribute: (key: string) => attrs.get(key), setAttribute: (key: string, value: string) => attrs.set(key, value),
-        addEventListener: (key: string, fn: (event: any) => unknown) => listeners.set(key, fn) });
+      elements.set(selector, makeNode(selector.slice(1)));
     }
     return elements.get(selector);
   }
@@ -42,7 +51,7 @@ function harness() {
     ${section('let importPreviewOpen = false;', '\nfunction kindName(')}
     return { activateImportMode, expire() { authEpoch++; cancelImportPreview?.(); } };
   })()`, {
-    state, document, TextDecoder, TextEncoder, Blob, $: el, $$: () => modes,
+    state, document, TextDecoder, TextEncoder, Blob, $: el, $$: () => modes, debounce: (fn: () => unknown) => fn,
     isAdmin: () => state.role === 'admin', remoteHttpAvailable: () => false, requireRemoteHttp: () => false,
     post: async (path: string, data: unknown) => {
       requests.push({ path, data: JSON.parse(JSON.stringify(data)) });

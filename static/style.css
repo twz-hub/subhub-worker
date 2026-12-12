@@ -642,6 +642,31 @@ body.light .detail-pre { background: var(--panel-strong); }
   color: var(--text-dim); background: rgba(248, 113, 113, .06);
   font-size: 12px; line-height: 1.55; white-space: pre-wrap;
 }
+.import-diff-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.import-diff-metric { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 4px 8px; min-width: 0; padding: 9px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
+.import-diff-metric strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.import-diff-metric > span:not(.import-diff-track) { color: var(--text-dim); font-size: 12px; }
+.import-diff-track { grid-column: 1 / -1; display: block; height: 6px; overflow: hidden; border-radius: 4px; background: var(--panel-strong); }
+.import-diff-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.import-diff-fill.is-added { background: var(--ok); }
+.import-diff-fill.is-duplicate, .import-diff-fill.is-skipped { background: var(--warn); }
+.import-diff-note { margin: 0 0 10px; color: var(--text-dim); font-size: 12px; line-height: 1.6; }
+.import-traffic-note { margin: 8px 0 0; padding: 9px 11px; border-inline-start: 3px solid var(--accent); background: var(--panel); color: var(--text-dim); font-size: 12px; }
+.import-error-list { margin: 6px 0; padding-left: 22px; }
+.import-error-list li { margin: 3px 0; }
+.import-preview-more { padding: 8px 12px; }
+.source-sync-feedback { margin-top: 9px; padding: 8px 10px; border: 1px solid var(--border); border-inline-start: 3px solid var(--accent); border-radius: 5px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.source-sync-feedback[data-kind="pending"] { color: var(--accent); }
+.source-sync-feedback[data-kind="error"] { border-inline-start-color: var(--warn); color: var(--text-dim); }
+.source-sync-feedback[data-kind="success"] { border-inline-start-color: var(--ok); }
+.sub-source[aria-busy="true"] .sub-source-name::after { content: ' · 同步中'; color: var(--accent); font-size: 12px; }
+#pasteResult { line-height: 1.6; overflow-wrap: anywhere; }
+.preview-list:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 560px) {
+  .import-diff-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pv-row { align-items: flex-start; flex-wrap: wrap; }
+  .pv-addr { margin-left: 0; overflow-wrap: anywhere; }
+}
 .pv-row {
   display: flex; align-items: center; gap: 10px;
   padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,.05);
