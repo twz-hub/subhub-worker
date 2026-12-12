@@ -53,3 +53,23 @@ test('phase three evidence normalizes malformed counters and never exposes raw e
       (Number.isFinite(result.assessment.conservativeScore) && result.assessment.conservativeScore >= 0 && result.assessment.conservativeScore <= 100));
   }
 });
+
+test('phase four exposes an unresolved fixed sync error and discounts only the conservative score', () => {
+  const now = 1_800_000_000_000;
+  const active = predictSourceQuality('source', { attempts: 20, successes: 18, lastSyncAt: now - 1000,
+    lastAttemptAt: now, lastError: { code: 'fetch_failed', at: now } }, now);
+  const cleared = predictSourceQuality('source', { attempts: 21, successes: 19, lastSyncAt: now,
+    lastAttemptAt: now, lastError: null }, now);
+  assert.equal(active.assessment.activeSyncError, 'fetch_failed');
+  assert.equal(active.assessment.unresolvedFailureMultiplier, 0.5);
+  assert.ok(active.assessment.reasons.includes('active_sync_error'));
+  assert.equal(active.score, 90);
+  assert.equal(active.assessment.conservativeScore, 34);
+  assert.equal(cleared.assessment.activeSyncError, null);
+  assert.equal(cleared.assessment.unresolvedFailureMultiplier, 1);
+  assert.ok(!cleared.assessment.reasons.includes('active_sync_error'));
+  const invalid = predictSourceQuality('source', { attempts: 1, successes: 1, lastSyncAt: now,
+    lastError: { code: 'PRIVATE_TOKEN', at: now } }, now);
+  assert.equal(invalid.assessment.activeSyncError, null);
+  assert.doesNotMatch(JSON.stringify([active, invalid]), /PRIVATE_TOKEN|lastError/);
+});

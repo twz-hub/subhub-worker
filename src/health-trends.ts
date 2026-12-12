@@ -9,10 +9,11 @@ export type HealthPrediction = {
   confidence: 'none' | 'low' | 'medium' | 'high';
   horizonHours: 24;
   projectedSuccessRatePercent: number | null;
-  basis: 'insufficient_samples' | 'damped_recent_trend';
+  basis: 'insufficient_samples' | 'stale_evidence' | 'damped_recent_trend';
 };
 const DAY_MS = 86_400_000;
 const MIN_SAMPLES = 3;
+const PREDICTION_MAX_AGE_MS = DAY_MS;
 const SKIPPED_REASONS = new Set(['udp_unsupported', 'platform_restricted']);
 
 function options(url: URL): Options {
@@ -73,7 +74,12 @@ function stats(samples: Sample[]) {
     successRatePercent: rate(samples), medianLatencyMs: latencies.length ? Math.round(latencies[Math.floor((latencies.length - 1) / 2)]) : null };
 }
 
-export function predictNodeHealth(samples: Sample[], trendDelta: number | null): HealthPrediction {
+export function predictNodeHealth(samples: Sample[], trendDelta: number | null, nowMs = Date.now()): HealthPrediction {
+  const latestAt = samples.length ? Math.max(...samples.map(sample => sample.at)) : null;
+  if (latestAt !== null && nowMs - latestAt > PREDICTION_MAX_AGE_MS) {
+    return { state: 'unknown', confidence: 'none', horizonHours: 24,
+      projectedSuccessRatePercent: null, basis: 'stale_evidence' };
+  }
   if (samples.length < MIN_SAMPLES * 2 || trendDelta === null) {
     return { state: 'unknown', confidence: 'none', horizonHours: 24,
       projectedSuccessRatePercent: null, basis: 'insufficient_samples' };
@@ -107,13 +113,13 @@ export function buildHealthTrends(rows: TrendRow[], days = 7, nowMs = Date.now()
         firstMeasuredAt: samples.length ? new Date(samples[0].at).toISOString() : null,
         lastMeasuredAt: samples.length ? new Date(samples[samples.length - 1].at).toISOString() : null },
       trend: { direction: delta === null ? 'insufficient' : delta >= 10 ? 'improving' : delta <= -10 ? 'declining' : 'stable', deltaPercentagePoints: delta },
-      prediction: predictNodeHealth(samples, delta) };
+      prediction: predictNodeHealth(samples, delta, nowMs) };
   });
   return { version: 1, scope: 'selected_nodes_retained_tcp_observations', generatedAt: new Date(nowMs).toISOString(),
     window: { days: boundedDays, from: new Date(cutoff).toISOString(), through: new Date(nowMs).toISOString(), timezone: 'UTC' },
     scoring: { method: 'retained_tcp_success_percentage', minimumSamples: MIN_SAMPLES, trendMinimumSamples: MIN_SAMPLES * 2, trendThresholdPercentagePoints: 10,
       prediction: { method: 'damped_recent_trend', horizonHours: 24, minimumSamples: MIN_SAMPLES * 2, maxDeltaPercentagePoints: 15,
-        confidence: 'sample-count only', reportOnly: true } },
+        maxEvidenceAgeHours: 24, confidence: 'sample-count only; freshness is a separate hard eligibility gate', reportOnly: true } },
     nodes, summary: { nodeCount: nodes.length, ...stats(allSamples), skippedSamples: skippedTotal, invalidSamples: invalidTotal, oversizedHistories: oversizedTotal },
     buckets: buckets.map(bucket => ({ day: bucket.day, ...stats(bucket.samples) })) };
 }

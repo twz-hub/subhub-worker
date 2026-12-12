@@ -42,3 +42,15 @@ ranking heuristic: synchronization outcomes may be correlated, so it is not
 a calibrated uptime confidence guarantee. Assessment performs no reads,
 writes, scheduling changes, automatic failover or outbound requests.
 
+## Phase 4 unresolved failures
+
+The additive assessment exposes `activeSyncError` only as one of the existing
+fixed synchronization codes (`parse_failed`, `fetch_failed`, `quota_limited`,
+or `sync_failed`). It is active only when the valid error timestamp is newer
+than the latest successful sync, and a later success clears it. Invalid or
+future errors are ignored. Active errors add the fixed `active_sync_error`
+reason and apply an additional `unresolvedFailureMultiplier` of `0.5` to the
+conservative score; otherwise the multiplier is `1`. The legacy `score`,
+`status`, `confidence`, and version remain unchanged. This is a triage signal,
+not an automatic source disablement or proof that the provider is unavailable.
+

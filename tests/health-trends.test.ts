@@ -32,6 +32,11 @@ test('health prediction is bounded, damped and conservative', () => {
   const conservative = predictNodeHealth(samples, -1000);
   assert.equal(conservative.projectedSuccessRatePercent, 85);
   assert.equal(predictNodeHealth(samples.slice(0, 5), 100).state, 'unknown');
+  const staleSamples = samples.map(sample => ({ ...sample, at: now - 25 * 60 * 60 * 1000 }));
+  assert.deepEqual(predictNodeHealth(staleSamples, 100, now), { state: 'unknown', confidence: 'none', horizonHours: 24,
+    projectedSuccessRatePercent: null, basis: 'stale_evidence' });
+  const freshBoundary = samples.map(sample => ({ ...sample, at: now - 24 * 60 * 60 * 1000 }));
+  assert.equal(predictNodeHealth(freshBoundary, 100, now).basis, 'damped_recent_trend');
   const report = buildHealthTrends([{ id: 'forecast', history: [0, 0, 0, 1, 1, 1].map((ok, index) => observation(ok, index + 1)) }], 7, now);
   assert.equal(report.nodes[0].prediction.state, 'improving');
   assert.equal(report.scoring.prediction.reportOnly, true);

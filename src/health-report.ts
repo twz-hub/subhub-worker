@@ -8,6 +8,14 @@ export function buildHealthReport(trends: Trends) {
   const measuredNodes = trends.nodes.filter(node => node.coverage.state === 'measured').length;
   const decliningNodes = trends.nodes.filter(node => node.trend.direction === 'declining').length;
   const improvingNodes = trends.nodes.filter(node => node.trend.direction === 'improving').length;
+  const predictions = trends.nodes.map(node => node.prediction);
+  const usablePredictions = predictions.filter(prediction => prediction.projectedSuccessRatePercent !== null);
+  const forecastStates = { unknown: 0, stable: 0, improving: 0, declining: 0 };
+  const staleEvidenceNodes = predictions.filter(prediction => prediction.basis === 'stale_evidence').length;
+  for (const prediction of predictions) forecastStates[prediction.state]++;
+  const projectedSuccessRatePercent = usablePredictions.length
+    ? Math.round(usablePredictions.reduce((sum, prediction) => sum + prediction.projectedSuccessRatePercent!, 0) /
+      usablePredictions.length * 10) / 10 : null;
   const recommendations: string[] = [];
   const sufficient = measuredNodes > 0;
   const degraded = sufficient && trends.summary.successRatePercent !== null && trends.summary.successRatePercent < 50;
@@ -30,6 +38,9 @@ export function buildHealthReport(trends: Trends) {
     statistics: { samples: trends.summary.samples, successes: trends.summary.successes, failures: trends.summary.failures,
       successRatePercent: trends.summary.successRatePercent, medianLatencyMs: trends.summary.medianLatencyMs,
       decliningNodes, improvingNodes },
+    forecast: { scope: 'measured_nodes_in_selected_page', horizonHours: 24, method: 'damped_recent_trend',
+      confidenceBasis: 'per_node_sample_count', projectedNodes: usablePredictions.length, staleEvidenceNodes, states: forecastStates,
+      meanProjectedSuccessRatePercent: projectedSuccessRatePercent, reportOnly: true },
     buckets: trends.buckets.slice(0, 30).map(bucket => ({ day: bucket.day, samples: bucket.samples,
       successes: bucket.successes, failures: bucket.failures, successRatePercent: bucket.successRatePercent,
       medianLatencyMs: bucket.medianLatencyMs })),
@@ -57,6 +68,9 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
     `Success rate: ${report.statistics.successRatePercent === null ? 'unknown' : report.statistics.successRatePercent + '%'}`,
     `Median successful latency: ${report.statistics.medianLatencyMs === null ? 'unknown' : report.statistics.medianLatencyMs + ' ms'}`,
+    `24-hour forecast: ${report.forecast.projectedNodes} projected nodes; mean success rate=${report.forecast.meanProjectedSuccessRatePercent === null ? 'unknown' : report.forecast.meanProjectedSuccessRatePercent + '%'}`,
+    `Forecast stale evidence: ${report.forecast.staleEvidenceNodes}`,
+    `Forecast states: unknown=${report.forecast.states.unknown}; stable=${report.forecast.states.stable}; improving=${report.forecast.states.improving}; declining=${report.forecast.states.declining}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Recommendations: ${report.recommendations.join(', ') || 'none'}`,
     ...report.buckets.map(bucket => `${bucket.day}: samples=${bucket.samples}; success-rate=${bucket.successRatePercent === null ? 'unknown' : bucket.successRatePercent + '%'}`),
