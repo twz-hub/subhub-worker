@@ -15,11 +15,28 @@ test('source SLA keeps insufficient and disabled sources unknown and reports thr
     { id: 'stale', enabled: true, observation: success(10, 9, now - 8 * 86_400_000) },
   ], undefined, now);
   assert.equal(result.sources.find(row => row.sourceId === 'few')?.status, 'unknown');
+  assert.equal(result.sources.find(row => row.sourceId === 'few')?.attemptsBelowMinimum, 3);
   assert.equal(result.sources.find(row => row.sourceId === 'disabled')?.status, 'unknown');
   assert.equal(result.sources.find(row => row.sourceId === 'met')?.status, 'within_sla');
   assert.deepEqual(result.sources.find(row => row.sourceId === 'failed')?.findings.map(row => row.code), ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
   assert.deepEqual(result.sources.find(row => row.sourceId === 'stale')?.findings.map(row => row.code), ['SLA_SYNC_SUCCESS_STALE']);
   assert.equal(result.summary.breached, 2);
+  assert.equal(result.sources.find(row => row.sourceId === 'met')?.attemptsBelowMinimum, 0);
+});
+
+test('source SLA exposes only the minimum-attempt gap without affecting disabled or breach state', () => {
+  const result = evaluateSourceSla([
+    { id: 'sparse-failure', enabled: true, observation: { attempts: 2, successes: 0 } },
+    { id: 'disabled-sparse', enabled: false, observation: { attempts: 1, successes: 1 } },
+    { id: 'eligible-failure', enabled: true, observation: { attempts: 5, successes: 0 } },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('sparse-failure')?.attemptsBelowMinimum, 3);
+  assert.equal(byId.get('disabled-sparse')?.attemptsBelowMinimum, 4);
+  assert.equal(byId.get('eligible-failure')?.attemptsBelowMinimum, 0);
+  assert.equal(byId.get('sparse-failure')?.status, 'unknown');
+  assert.equal(byId.get('disabled-sparse')?.status, 'unknown');
+  assert.equal(byId.get('eligible-failure')?.status, 'breached');
 });
 
 test('source SLA bounds policy, rows, timestamps and exposes no source metadata', () => {

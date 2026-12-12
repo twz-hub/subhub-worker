@@ -75,7 +75,8 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     }
     const status = findings.length ? 'breached'
       : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
-    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate, latestAttempt, observationWindowMs,
+    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
+      attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
       lastSuccessAt, staleMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,

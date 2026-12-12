@@ -16,7 +16,7 @@ test('health rules are disabled by default and enforce bounded strict configurat
   assert.deepEqual(normalizeHealthAlertRules(), { enabled: false, rules: [] });
   for (const input of [null, {}, { enabled: 'true', rules: [] }, { ...config, extra: true },
     { ...config, rules: Array.from({ length: 9 }, () => rule) }, { ...config, rules: [rule, rule] },
-    ...[{ threshold: 101 }, { suppressSeconds: 0 }, { minSamples: 2 }, { metric: 'arbitrary' }, { extra: 1 },
+    ...[{ threshold: 101 }, { suppressSeconds: 0 }, { minSamples: 2 }, { metric: 'arbitrary' }, { metric: [rule.metric] }, { extra: 1 },
       { metric: 'decline-at-least', minSamples: 3 }, { metric: 'decline-at-least', threshold: 0, minSamples: 6 }]
       .map(patch => ({ ...config, rules: [{ ...rule, ...patch }] }))]) {
     assert.throws(() => normalizeHealthAlertRules(input), /health_alert_rules/);
@@ -28,9 +28,11 @@ test('suppression persists across restarts, is bounded and resets only on change
   const first = evaluateHealthAlerts(config, report(), undefined, now);
   assert.deepEqual(first.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(first.report.active[0].matchedNodes, 1);
+  assert.equal(first.report.evaluations[0].matchedNodes, 1);
   const restarted = JSON.parse(JSON.stringify(first.state));
   const second = evaluateHealthAlerts(config, report(), restarted, now + 299_999);
   assert.equal(second.report.active[0].suppressed, true);
+  assert.equal(second.report.evaluations[0].matchedNodes, 1);
   assert.deepEqual(second.report.notifications, []);
   assert.deepEqual(second.state, first.state);
   const boundary = evaluateHealthAlerts(config, report(), second.state, now + 300_000);
@@ -46,7 +48,7 @@ test('recovery closes an incident and a later recurrence alerts immediately', ()
   const recovered = evaluateHealthAlerts(config, report([1, 1, 1, 1, 1, 1]), opened.state, now + 10_000);
   assert.deepEqual(recovered.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovered.state.rules[0].active, false);
-  assert.deepEqual(recovered.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 0, eligiblePercent: 100, complete: true }]);
+  assert.deepEqual(recovered.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 0, matchedNodes: 0, eligiblePercent: 100, complete: true }]);
   const recurred = evaluateHealthAlerts(config, report(), recovered.state, now + 11_000);
   assert.deepEqual(recurred.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(recurred.report.active[0].suppressed, false);
@@ -58,12 +60,12 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
   assert.deepEqual(insufficient.report.notifications, []);
   assert.equal(insufficient.state.rules[0].active, true);
   assert.equal(insufficient.state.rules[0].lastNotifiedAt, opened.state.rules[0].lastNotifiedAt);
-  assert.deepEqual(insufficient.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, eligiblePercent: 0, complete: false }]);
+  assert.deepEqual(insufficient.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0, eligiblePercent: 0, complete: false }]);
 
   const empty = evaluateHealthAlerts(config, buildHealthTrends([], 7, now), opened.state, now + 20_000);
   assert.deepEqual(empty.report.notifications, []);
   assert.equal(empty.state.rules[0].active, true);
-  assert.deepEqual(empty.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 0, eligiblePercent: null, complete: false }]);
+  assert.deepEqual(empty.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 0, matchedNodes: 0, eligiblePercent: null, complete: false }]);
 });
 
 test('recovery requires sufficient evidence for every node in the selected page', () => {
@@ -77,7 +79,7 @@ test('recovery requires sufficient evidence for every node in the selected page'
   const result = evaluateHealthAlerts(config, mixed, opened.state, now + 10_000);
   assert.deepEqual(result.report.notifications, []);
   assert.equal(result.state.rules[0].active, true);
-  assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 1, eligiblePercent: 50, complete: false }]);
+  assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 1, matchedNodes: 0, eligiblePercent: 50, complete: false }]);
 });
 
 test('stale or future measurements neither trigger nor falsely recover an alert', () => {
@@ -89,14 +91,14 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   assert.deepEqual(staleResult.report.notifications, []);
   assert.equal(staleResult.report.active.length, 0);
   assert.equal(staleResult.state.rules[0].active, true);
-  assert.deepEqual(staleResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, eligiblePercent: 0, complete: false }]);
+  assert.deepEqual(staleResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0, eligiblePercent: 0, complete: false }]);
 
   const future = buildHealthTrends([{ id: 'future', history: Array.from({ length: 6 }, (_, index) => ({
     t: new Date(now + 20 * 60_000 + index * 60_000).toISOString(), ok: 0, ms: 200,
   })) }], 7, now + 10 * 60_000);
   const futureResult = evaluateHealthAlerts(config, future, undefined, now + 10 * 60_000);
   assert.deepEqual(futureResult.report.notifications, []);
-  assert.deepEqual(futureResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, eligiblePercent: 0, complete: false }]);
+  assert.deepEqual(futureResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0, eligiblePercent: 0, complete: false }]);
 });
 
 test('engine requires measured sample coverage and successful latency observations', () => {
@@ -118,6 +120,7 @@ test('state normalization discards raw messages, duplicate rules and future supp
     { ...state.rules[0], private: 'PRIVATE_SECRET' }, state.rules[0],
     { id: 'future', signature: state.rules[0].signature, lastNotifiedAt: now + 1 },
     { id: 'bad', signature: 'PRIVATE_SECRET', lastNotifiedAt: now },
+    { id: 'array', signature: JSON.stringify([[rule.metric], 80, 3, 300]), lastNotifiedAt: now },
   ] }, now);
   assert.deepEqual(normalized, state);
   assert.doesNotMatch(JSON.stringify(normalized), /PRIVATE_SECRET|private/);

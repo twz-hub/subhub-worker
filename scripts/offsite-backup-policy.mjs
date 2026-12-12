@@ -112,8 +112,10 @@ export function planOffsiteBackups(policyInput, inventoryInput, nowMs = Date.now
   const reviewCandidates = archives.filter(item => !selected.has(item.archiveId)).map(item => item.archiveId).sort();
   const retentionByTarget = policy.targets.map(target => {
     const targetArchives = archives.filter(item => item.targetId === target.id);
+    const retainedArchives = targetArchives.filter(item => selected.has(item.archiveId));
     return { targetId: target.id,
-      retainedArchives: targetArchives.filter(item => selected.has(item.archiveId)).length,
+      retainedArchives: retainedArchives.length,
+      retainedSnapshots: new Set(retainedArchives.map(item => item.snapshotId)).size,
       reviewCandidates: targetArchives.filter(item => !selected.has(item.archiveId)).length };
   });
   return { version: 1, enabled: policy.enabled, scope: 'local_offsite_backup_retention_advisory', generatedAt: new Date(nowMs).toISOString(),

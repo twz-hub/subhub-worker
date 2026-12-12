@@ -63,9 +63,23 @@ test('retention selects daily weekly monthly representatives and only proposes r
   assert.equal(result.retention.neverDeleteAutomatically, true);
   assert.equal(JSON.stringify(result).includes('sha256'), false);
   assert.deepEqual(result.retention.byTarget, [
-    { targetId: 'primary', retainedArchives: result.retention.retainedArchiveIds.length, reviewCandidates: result.retention.reviewCandidates.length },
-    { targetId: 'offline', retainedArchives: 0, reviewCandidates: 0 },
+    { targetId: 'primary', retainedArchives: result.retention.retainedArchiveIds.length,
+      retainedSnapshots: result.retention.retainedArchiveIds.length, reviewCandidates: result.retention.reviewCandidates.length },
+    { targetId: 'offline', retainedArchives: 0, retainedSnapshots: 0, reviewCandidates: 0 },
   ]);
+});
+
+test('retention snapshot coverage counts duplicate archives once per target', () => {
+  const entries = [archive('primary-new', 'same-snapshot', 'primary', '2026-12-12T11:00:00Z'),
+    archive('primary-old', 'same-snapshot', 'primary', '2026-12-11T11:00:00Z'),
+    archive('offline-copy', 'same-snapshot', 'offline', '2026-12-12T10:00:00Z')];
+  const result = planOffsiteBackups(policy, { version: 1, archives: entries }, now);
+  assert.deepEqual(result.retention.byTarget, [
+    { targetId: 'primary', retainedArchives: 2, retainedSnapshots: 1, reviewCandidates: 0 },
+    { targetId: 'offline', retainedArchives: 1, retainedSnapshots: 1, reviewCandidates: 0 },
+  ]);
+  assert.deepEqual(result.retention.retainedArchiveIds, ['offline-copy', 'primary-new', 'primary-old']);
+  assert.deepEqual(result, planOffsiteBackups(policy, { version: 1, archives: [...entries].reverse() }, now));
 });
 
 test('identical archive timestamps use a stable archive ID tie break', () => {
