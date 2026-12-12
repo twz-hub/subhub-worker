@@ -15,6 +15,7 @@ test('forecast remains unknown below minimum evidence and derives conservative r
     lastAttemptAt: now - 50_000, lastError: { code: 'fetch_failed', at: now - 50_000 } }, now);
   assert.equal(failed.risk, 'high');
   assert.equal(failed.trend, 'deteriorating');
+  assert.equal(failed.lastErrorAgeMs, 50_000);
   assert.deepEqual(failed.findings, ['SYNC_FAILURE_RATE_ELEVATED', 'SYNC_FAILURE_AFTER_LAST_SUCCESS']);
 });
 
@@ -24,10 +25,14 @@ test('forecast reports time remaining until stale evidence without changing risk
   const boundary = forecastSourceHealth('boundary', { attempts: 3, successes: 3,
     lastSyncAt: now - SOURCE_HEALTH_FORECAST_LIMITS.staleAfterMs }, now);
   const missing = forecastSourceHealth('missing', { attempts: 3, successes: 0 }, now);
+  const futureError = forecastSourceHealth('future-error', { attempts: 3, successes: 0,
+    lastError: { code: 'fetch_failed', at: now + 1 } }, now);
   assert.equal(fresh.staleInMs, 86_400_000);
   assert.equal(boundary.staleInMs, 0);
   assert.equal(boundary.risk, 'low');
   assert.equal(missing.staleInMs, null);
+  assert.equal(missing.lastErrorAgeMs, null);
+  assert.equal(futureError.lastErrorAgeMs, null);
 });
 
 test('forecast bounds sources, contains hostile observation shapes and reveals no provider details', () => {
@@ -38,7 +43,8 @@ test('forecast bounds sources, contains hostile observation shapes and reveals n
   ], now);
   assert.equal(result.sources.length, 2);
   assert.equal(result.sources[0].sourceId, '__proto__');
-  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|secret\.invalid|token|lastError/);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|secret\.invalid|token/);
+  assert.equal(result.sources[0].lastErrorAgeMs, 0);
   assert.throws(() => sourceHealthForecastReport(Array.from({ length: SOURCE_HEALTH_FORECAST_LIMITS.sources + 1 }, (_, index) => ({ id: 's' + index }))));
   assert.throws(() => sourceHealthForecastReport([{ id: 'x' }, { id: 'x' }]));
 });

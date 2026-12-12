@@ -13,6 +13,7 @@ export interface SourceQualityPrediction {
   status: SourceQualityStatus;
   score: number | null;
   confidence: 'high' | 'medium' | 'low' | 'none';
+  attemptsToNextConfidence: number | null;
   attempts: number;
   successes: number;
   failureRate: number | null;
@@ -103,12 +104,13 @@ export function predictSourceQuality(sourceId: string, input: unknown, nowMs = D
   const successAgeMs = lastSuccessAt === null ? null : nowMs - lastSuccessAt;
   const freshness = lastSuccessAt === null ? 'unknown' : nowMs - lastSuccessAt <= SOURCE_QUALITY_LIMITS.staleAfterMs ? 'fresh' : 'stale';
   const evidence = assessment(value, freshness, normalized.dataQuality);
-  if (!attempts) return { sourceId, status: 'unknown', score: null, confidence: 'none', attempts, successes,
+  if (!attempts) return { sourceId, status: 'unknown', score: null, confidence: 'none', attemptsToNextConfidence: 3, attempts, successes,
     failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, attemptAgeMs, lastSuccessAt, successAgeMs, freshness, assessment: evidence };
   const recency = freshness === 'fresh' ? 1 : freshness === 'stale' ? 0.35 : 0.5;
   const score = Math.max(0, Math.min(100, Math.round((1 - (failureRate || 0)) * 100 * recency)));
   const confidence = attempts >= 10 ? 'high' : attempts >= 3 ? 'medium' : 'low';
-  return { sourceId, status: score >= 80 ? 'healthy' : 'degraded', score, confidence, attempts, successes,
+  const attemptsToNextConfidence = attempts >= 10 ? null : attempts < 3 ? 3 - attempts : 10 - attempts;
+  return { sourceId, status: score >= 80 ? 'healthy' : 'degraded', score, confidence, attemptsToNextConfidence, attempts, successes,
     failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, attemptAgeMs, lastSuccessAt, successAgeMs, freshness, assessment: evidence };
 }
 

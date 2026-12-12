@@ -107,3 +107,12 @@ Each class now reports `utilizationPercent`, the rounded-to-one-decimal percenta
 of its coordinator-wide fixed-window limit consumed (`count / limit * 100`).
 It summarizes global traffic only; account windows remain private, and the
 field does not alter admission, fairness, or retry decisions.
+
+## Phase 9 fairness impact summary
+
+Each class reports `fairnessGatedOwners`, a count of active owner windows that
+meet the class's half-limit fairness threshold while still below their full
+per-owner limit, when the coordinator count has crossed the fairness-reserve
+start. The count is zero before that point and for classes without a reserve.
+It exposes neither owner identities nor per-owner counters, and is diagnostic
+only; admission decisions and persisted state are unchanged.

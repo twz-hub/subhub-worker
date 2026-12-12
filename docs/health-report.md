@@ -6,7 +6,7 @@
 
 报告复用健康趋势读取及 60 秒 DO 缓存，不发出探测或额外写库。每节点最多处理既有保留的 40 条样本，每条历史正文最多 65,536 字符，每页最多 100 节点，每报告最多 30 日桶。数据缺失、过期清理、重启前未记录等不能由报告补回。日桶使用 UTC。
 
-`coverage.measurementAgeHours` reports the newest and oldest valid TCP measurement ages on the selected page, rounded to one decimal hour. Both are `null` when that page has no measured nodes. This is evidence recency, not a freshness threshold or a health decision; text reports render the same summary.
+`coverage.measurementAgeHours` reports the newest, median, and oldest valid TCP measurement ages on the selected page, rounded to one decimal hour. All are `null` when that page has no measured nodes. The median is the middle age, or the mean of the two middle ages for an even-sized page. These are evidence recency summaries, not a freshness threshold or health decision; text reports render the same summary.
 
 稳定字段包括 `version:1`、`scope:selected_nodes_retained_tcp_health_report`、`generatedAt`、`window`、`status`、`coverage`、`statistics`、`forecast`、`dailyCoverage`、`dailyChange`、`buckets`、`recommendations`、`nextCursor` 和 `limits`。报告不返回节点列表、名称、端点、来源地址、连接详情或凭据。仅分页游标可能包含一个节点 ID。`coverage.completeInventory` 始终为 false，避免把选定页当成完整库存。`coverage.invalidSamplePercent` 是无效历史条目占有效、跳过与无效条目总数的百分比，保留一位小数；没有已分类条目时为 `null`。超大历史单独统计，不作为逐条无效样本计入分母。`statistics.medianLatencyMs` 仅使用成功样本中有效的延迟。
 

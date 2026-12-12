@@ -41,10 +41,16 @@ export function buildHealthReport(trends: Trends) {
       successRateDeltaPercentagePoints: Math.round((latestDay.successRatePercent - previousDay.successRatePercent) * 10) / 10,
       sampleDelta: latestDay.samples - previousDay.samples, reportOnly: true }
     : null;
+  const sortedMeasurementAges = measurementAges.slice().sort((left, right) => left - right);
+  const middle = Math.floor(sortedMeasurementAges.length / 2);
+  const medianMeasurementAge = sortedMeasurementAges.length
+    ? sortedMeasurementAges.length % 2 ? sortedMeasurementAges[middle] : (sortedMeasurementAges[middle - 1] + sortedMeasurementAges[middle]) / 2
+    : null;
   const measurementAgeHours = measurementAges.length ? {
-    newest: Math.round(Math.min(...measurementAges) * 10) / 10,
-    oldest: Math.round(Math.max(...measurementAges) * 10) / 10,
-  } : { newest: null, oldest: null };
+    newest: Math.round(sortedMeasurementAges[0] * 10) / 10,
+    oldest: Math.round(sortedMeasurementAges.at(-1)! * 10) / 10,
+    median: Math.round(medianMeasurementAge! * 10) / 10,
+  } : { newest: null, oldest: null, median: null };
   const recommendations: string[] = [];
   const sufficient = measuredNodes > 0;
   const degraded = sufficient && trends.summary.successRatePercent !== null && trends.summary.successRatePercent < 50;
@@ -98,7 +104,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Status: ${report.status}`,
     `Window UTC: ${report.window.from} through ${report.window.through}`,
     `Coverage: ${report.coverage.selectedNodes} selected nodes; ${report.coverage.measuredNodes} measured; ${report.coverage.insufficientNodes} insufficient`,
-    `Latest TCP evidence age: newest=${report.coverage.measurementAgeHours.newest === null ? 'unknown' : report.coverage.measurementAgeHours.newest + 'h'}; oldest=${report.coverage.measurementAgeHours.oldest === null ? 'unknown' : report.coverage.measurementAgeHours.oldest + 'h'}`,
+    `TCP evidence age: newest=${report.coverage.measurementAgeHours.newest === null ? 'unknown' : report.coverage.measurementAgeHours.newest + 'h'}; median=${report.coverage.measurementAgeHours.median === null ? 'unknown' : report.coverage.measurementAgeHours.median + 'h'}; oldest=${report.coverage.measurementAgeHours.oldest === null ? 'unknown' : report.coverage.measurementAgeHours.oldest + 'h'}`,
     `Retained TCP only: at most ${report.coverage.maxRetainedSamplesPerNode} samples per node; this is a selected page, not complete inventory coverage`,
     `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
     `Success rate: ${report.statistics.successRatePercent === null ? 'unknown' : report.statistics.successRatePercent + '%'}`,

@@ -120,6 +120,12 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
         windowStartedAt: window?.at ?? null,
         fairnessReserved: reserved,
         fairnessStartsAtGlobalCount: reserved ? limits.global - reserved : null,
-        fairnessPerOwnerThreshold: reserved ? Math.ceil(limits.owner / 2) : null };
+        fairnessPerOwnerThreshold: reserved ? Math.ceil(limits.owner / 2) : null,
+        fairnessGatedOwners: reserved && count >= limits.global - reserved
+          ? state.owners.filter(owner => {
+            const ownerCount = owner.windows[category]?.count || 0;
+            return ownerCount >= Math.ceil(limits.owner / 2) && ownerCount < limits.owner;
+          }).length
+          : 0 };
     }) };
 }

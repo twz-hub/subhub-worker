@@ -137,3 +137,18 @@ test('phase nine exposes bounded attempt and success ages while preserving unkno
   assert.equal(missing.lastAttemptAt, null);
   assert.equal(missing.lastSuccessAt, null);
 });
+
+test('phase ten exposes attempts remaining to the next confidence tier without changing score', () => {
+  const now = 1_800_000_000_000;
+  const none = predictSourceQuality('none', {}, now);
+  const low = predictSourceQuality('low', { attempts: 1, successes: 1, lastSyncAt: now }, now);
+  const medium = predictSourceQuality('medium', { attempts: 3, successes: 2, lastSyncAt: now }, now);
+  const high = predictSourceQuality('high', { attempts: 10, successes: 9, lastSyncAt: now }, now);
+  assert.equal(none.attemptsToNextConfidence, 3);
+  assert.equal(low.attemptsToNextConfidence, 2);
+  assert.equal(medium.attemptsToNextConfidence, 7);
+  assert.equal(high.attemptsToNextConfidence, null);
+  assert.equal(low.score, 100);
+  assert.equal(medium.score, 67);
+  assert.equal(high.score, 90);
+});

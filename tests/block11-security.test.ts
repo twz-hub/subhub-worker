@@ -12,7 +12,8 @@ test('source outlook ignores future evidence and never returns arbitrary observa
   assert.equal(report.lastAttemptAt, null);
   assert.equal(report.successAgeMs, null);
   assert.equal(report.findings.length, 0);
-  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|private\.invalid|SECRET|lastError|url/);
+  assert.equal(report.lastErrorAgeMs, null);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|private\.invalid|SECRET|fetch_failed|url/);
   for (const input of [null, 1, 'bad', [], { attempts: Infinity, successes: -1 }]) {
     assert.equal(forecastSourceHealth('constructor', input, now).risk, 'unknown');
   }
