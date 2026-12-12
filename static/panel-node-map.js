@@ -97,7 +97,7 @@
     body.appendChild(create('p', text('圆点大小表示筛选后地区的相对节点数量。图中最多展示 20 个有锚点的匹配地区，表格展示匹配标签；质量分使用近期最多 14 条有效 TCP 历史，待评估不算零分。', 'Dot size compares matching regions by node count. The map shows up to 20 anchored matches and the table shows matching labels. Quality uses up to 14 recent valid TCP observations; unevaluated nodes are not zero scores.'), 'panel-node-map-note'));
     if (!visible.length) body.appendChild(create('p', text('匹配标签没有地图锚点；表格仍提供完整的筛选结果。', 'Matching labels have no map anchors; the table still provides the filtered results.'), 'panel-node-map-note'));
     const table = create('table'), caption = create('caption', text('匹配地区标签与质量（地区按钮可筛选节点）', 'Matching region labels and quality (region buttons filter nodes)')), head = create('thead'), headings = create('tr');
-    for (const title of [text('地区标签', 'Region label'), text('节点数', 'Nodes'), text('存活 / 失效 / 待检测', 'Alive / dead / untested'), text('平均质量', 'Average quality'), text('评分覆盖', 'Score coverage')]) { const cell = create('th', title); cell.setAttribute('scope', 'col'); headings.appendChild(cell); }
+    for (const title of [text('地区标签', 'Region label'), text('节点数', 'Nodes'), text('存活 / 失效 / 待检测', 'Alive / dead / untested'), text('测活可用率', 'Probe availability'), text('平均质量', 'Average quality'), text('评分覆盖', 'Score coverage')]) { const cell = create('th', title); cell.setAttribute('scope', 'col'); headings.appendChild(cell); }
     head.appendChild(headings);
     const entries = create('tbody');
     for (const row of regions) {
@@ -105,7 +105,9 @@
       button.type = 'button'; button.setAttribute('aria-label', text('筛选地区：', 'Filter region: ') + (row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code));
       button.addEventListener('click', () => { if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code); });
       cell.appendChild(button); line.appendChild(cell);
-      for (const value of [row.total, row.alive + ' / ' + row.dead + ' / ' + row.unknown, row.averageScore === null ? '—' : row.averageScore, row.coverage + '%']) line.appendChild(create('td', value));
+      const checked = row.alive + row.dead;
+      const availability = checked ? Math.round(row.alive * 100 / checked) + '%' : '—';
+      for (const value of [row.total, row.alive + ' / ' + row.dead + ' / ' + row.unknown, availability, row.averageScore === null ? '—' : row.averageScore, row.coverage + '%']) line.appendChild(create('td', value));
       entries.appendChild(line);
     }
     table.append(caption, head, entries);

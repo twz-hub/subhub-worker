@@ -100,6 +100,21 @@
       paletteChoices.appendChild(choice);
     }
     root.appendChild(paletteChoices);
+    const cornerChoices = create('div'); cornerChoices.className = 'theme-editor-corner-choices';
+    cornerChoices.setAttribute('role', 'group'); cornerChoices.setAttribute('aria-label', text('快速预览圆角', 'Quick corner preview'));
+    for (const [value, title] of [
+      ['default', text('默认圆角', 'Default corners')],
+      ['square', text('小圆角', 'Small corners')],
+      ['round', text('大圆角', 'Large corners')],
+    ]) {
+      const choice = create('button', title); choice.type = 'button'; choice.className = 'theme-editor-corner-choice';
+      choice.dataset.themeField = 'corner-choice'; choice.dataset.corners = value;
+      choice.setAttribute('aria-pressed', String(draft.corners === value));
+      choice.addEventListener('click', () => { if (current(captured, version)) preview({ ...draft, corners: value }); });
+      if (focusField === 'corner-choice' && document.activeElement?.dataset?.corners === value) focusTarget = choice;
+      cornerChoices.appendChild(choice);
+    }
+    root.appendChild(cornerChoices);
     const comparison = create('div'); comparison.className = 'theme-editor-comparison';
     for (const mode of ['dark', 'light']) {
       const sample = create('section'); sample.className = 'theme-editor-sample'; sample.dataset.panelPalette = draft.palette; sample.dataset.panelCorners = draft.corners; sample.dataset.previewMode = mode;

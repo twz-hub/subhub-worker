@@ -3,6 +3,7 @@
 (() => {
   const MAX_AGE = 24 * 60 * 60 * 1000;
   const STALE_AGE = 5 * 60 * 1000;
+  const VERY_STALE_AGE = 60 * 60 * 1000;
   let dependencies = {};
   let root = null;
   let snapshot = null;
@@ -69,10 +70,15 @@
         ? text('本机参考快照已清除；联网后可手动刷新总览重新读取。', 'Local reference snapshot cleared. Connect and manually refresh the overview to load a new one.')
         : text('暂无可用快照，或快照已超过 24 小时。请联网后手动刷新总览。', 'No usable snapshot is available, or it is older than 24 hours. Connect and manually refresh the overview.')));
     } else {
-      const stale = Date.now() - snapshot.at >= STALE_AGE;
+      const age = Date.now() - snapshot.at;
+      const stale = age >= STALE_AGE;
+      const freshness = age < STALE_AGE
+        ? text('最近更新', 'Recently updated')
+        : age < VERY_STALE_AGE ? text('超过 5 分钟', 'Older than 5 minutes') : text('超过 1 小时', 'Older than 1 hour');
       root.appendChild(create('p', 'offline-snapshot-counts', text('节点 ', 'Nodes ') + snapshot.total + text(' · 存活 ', ' · Alive ') + snapshot.alive + text(' · 失效 ', ' · Unavailable ') + snapshot.dead + text(' · 未检测 ', ' · Untested ') + snapshot.unknown));
       const stamp = new Date(snapshot.at).toLocaleString(dependencies.getLanguage?.() === 'en' ? 'en' : 'zh-CN', { hour12: false });
-      const time = create('time', 'offline-snapshot-time', text('本机保存时间：', 'Saved locally: ') + stamp + (stale ? text(' · 超过 5 分钟，请刷新核对', ' · Older than 5 minutes; refresh to verify') : text(' · 仅供参考', ' · Reference only')));
+      const time = create('time', 'offline-snapshot-time', text('本机保存时间：', 'Saved locally: ') + stamp + ' · ' + freshness + (stale ? text('，请刷新核对', ', refresh to verify') : text('，仅供参考', ', reference only')));
+      time.setAttribute('data-freshness', age < STALE_AGE ? 'recent' : age < VERY_STALE_AGE ? 'stale' : 'very-stale');
       time.setAttribute('datetime', new Date(snapshot.at).toISOString());
       root.appendChild(time);
       const forget = create('button', 'btn btn-ghost btn-sm offline-forget', text('清除本机快照', 'Forget local snapshot'));
@@ -131,7 +137,7 @@
     }
     if (snapshot && typeof window.setTimeout === 'function') {
       const age = Date.now() - snapshot.at;
-      const deadline = age < STALE_AGE ? STALE_AGE : MAX_AGE + 1;
+      const deadline = age < STALE_AGE ? STALE_AGE : age < VERY_STALE_AGE ? VERY_STALE_AGE : MAX_AGE + 1;
       freshnessTimer = window.setTimeout(render, Math.max(1, deadline - age));
     }
   }

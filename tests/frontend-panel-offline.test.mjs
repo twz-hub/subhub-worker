@@ -94,7 +94,14 @@ test('freshness deadlines update idle pages locally and clear cancels timers', (
   assert.equal(first.delay, 5 * 60 * 1000);
   view.advance(first.delay); first.callback();
   assert.match(view.text(), /超过 5 分钟/);
+  assert.equal(view.root.children.find(node => node.className.includes('offline-snapshot-time')).attributes['data-freshness'], 'stale');
   assert.equal(view.timers.size, 1);
+  const second = [...view.timers.values()][0];
+  assert.equal(second.delay, 55 * 60 * 1000);
+  view.advance(second.delay); second.callback();
+  assert.match(view.text(), /超过 1 小时/);
+  assert.equal(view.root.children.find(node => node.className.includes('offline-snapshot-time')).attributes['data-freshness'], 'very-stale');
+  assert.equal([...view.timers.values()][0].delay, (24 * 60 - 60) * 60 * 1000 + 1);
   view.api.clear();
   assert.equal(view.timers.size, 0);
 });

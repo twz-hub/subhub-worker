@@ -149,6 +149,17 @@ test('coverage sorting surfaces regions with the least rated evidence first', ()
   assert.match(rows[3].textContent, /JP/);
 });
 
+test('regional probe availability excludes untested nodes and remains unknown without checks', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [
+    { country: 'JP', status: 'alive' }, { country: 'JP', status: 'dead' }, { country: 'JP' },
+    { country: 'US' },
+  ] });
+  const root = api.mount(parent), tables = descendants(root).filter(element => element.tag === 'tr');
+  assert.match(tables[0].textContent, /测活可用率/);
+  assert.deepEqual(tables.slice(1).map(row => row.children[3].textContent), ['50%', '—']);
+});
+
 test('map reports truncated input without fabricating geographical meaning', () => {
   const api = fixture(), parent = new Element('main');
   api.bind({ authorized: () => true, getNodes: () => Array.from({ length: 5001 }, () => ({ country: 'US' })) });

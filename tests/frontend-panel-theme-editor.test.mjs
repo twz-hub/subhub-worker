@@ -160,6 +160,22 @@ test('quick palette choices update only the draft and expose the selected preset
   assert.deepEqual(JSON.parse(view.storage.get('subhub_theme_editor_v1')), { version: 1, palette: 'ocean', corners: 'default' });
 });
 
+test('quick corner choices update only the draft, preserve focus and expose the selected preset', () => {
+  const view = fixture();
+  const choices = descendants(view.root).filter(node => node.className === 'theme-editor-corner-choice');
+  assert.equal(choices.length, 3);
+  assert.equal(choices[0].attributes['aria-pressed'], 'true');
+  choices[2].focus(); choices[2].events.click();
+  assert.equal(view.document.body.dataset.panelCorners, undefined);
+  assert.equal(view.storage.size, 0);
+  const updated = descendants(view.root).filter(node => node.className === 'theme-editor-corner-choice');
+  assert.equal(updated[2].attributes['aria-pressed'], 'true');
+  assert.equal(view.document.activeElement, updated[2]);
+  assert.match(view.root.textContent, /Large corners|大圆角/);
+  view.api.apply();
+  assert.equal(view.document.body.dataset.panelCorners, 'round');
+});
+
 test('default palette samples have contrast evidence and responsive comparison remains bounded', () => {
   assert.ok(contrast('#88cf9c', '#0a0e16') >= 4.5);
   assert.ok(contrast('#2f7547', '#ffffff') >= 4.5);
