@@ -94,3 +94,19 @@ test('freshness deadlines update idle pages locally and clear cancels timers', (
   view.api.clear();
   assert.equal(view.timers.size, 0);
 });
+
+test('server failures expose a manual retry without queuing a request', async () => {
+  const view = fixture();
+  let attempts = 0;
+  view.api.bind({ authorized: () => true, epoch: () => 1, refresh: async () => { attempts += 1; view.api.update(summary); } });
+  const root = view.api.mount(new view.root.constructor());
+  view.api.update(summary);
+  view.api.markUnavailable();
+  const text = () => root.children.map(node => node.textContent).join(' ');
+  assert.match(text(), /暂时无法连接服务/);
+  const retry = root.children.find(node => node.className === 'btn btn-ghost btn-sm offline-retry');
+  assert.ok(retry, 'retry control should be keyboard reachable');
+  await retry.onclick();
+  assert.equal(attempts, 1);
+  assert.doesNotMatch(text(), /暂时无法连接服务/);
+});

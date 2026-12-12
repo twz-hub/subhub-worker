@@ -19,6 +19,7 @@
 
   function aggregate(nodes, now = Date.now()) {
     const groups = new Map();
+    const bands = { excellent: 0, good: 0, watch: 0, unknown: 0 };
     let count = 0;
     for (const node of Array.isArray(nodes) ? nodes.slice(0, 5000) : []) {
       if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
@@ -28,11 +29,14 @@
       row.total++; count++;
       row[node.status === 'alive' || node.status === 'dead' ? node.status : 'unknown']++;
       const score = globalThis.SubHubNodeQuality?.scoreNodeQuality(node, now)?.score;
-      if (typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 100) { row.scored++; row.scoreTotal += score; }
+      if (typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 100) {
+        row.scored++; row.scoreTotal += score;
+        if (score >= 80) bands.excellent++; else if (score >= 60) bands.good++; else bands.watch++;
+      } else bands.unknown++;
     }
     const regions = [...groups.values()].map(row => ({ ...row, averageScore: row.scored ? Math.round(row.scoreTotal / row.scored) : null, coverage: Math.round(100 * row.scored / row.total) })).sort((first, second) => second.total - first.total || first.code.localeCompare(second.code));
     const mapped = regions.filter(row => Object.hasOwn(anchors, row.code));
-    return { count, regions, visible: mapped.slice(0, 20), omitted: mapped.slice(20).reduce((sum, row) => sum + row.total, 0), unmapped: regions.filter(row => row.code !== 'OTHER' && !Object.hasOwn(anchors, row.code)).reduce((sum, row) => sum + row.total, 0), unknown: groups.get('OTHER')?.total || 0 };
+    return { count, regions, bands, visible: mapped.slice(0, 20), omitted: mapped.slice(20).reduce((sum, row) => sum + row.total, 0), unmapped: regions.filter(row => row.code !== 'OTHER' && !Object.hasOwn(anchors, row.code)).reduce((sum, row) => sum + row.total, 0), unknown: groups.get('OTHER')?.total || 0 };
   }
 
   function clear() { generation++; body?.replaceChildren(); if (root) root.hidden = true; }
@@ -46,14 +50,22 @@
     body.replaceChildren(); root.hidden = false;
     body.appendChild(create('p', text('示意地图仅表示节点地区标签的固定锚点，不是实际定位或地区探测结果；最多处理当前已加载的 5000 个节点。', 'Schematic map uses fixed anchors for node region labels, not physical locations or regional measurements. Up to 5,000 loaded nodes.'), 'panel-node-map-note'));
     body.appendChild(create('p', text('节点总数 ', 'Total nodes ') + data.count + text(' · 未知标签 ', ' · Unknown labels ') + data.unknown + text(' · 无地图锚点 ', ' · Unmapped labels ') + data.unmapped + text(' · 其余已知地区节点 ', ' · Other mapped nodes ') + data.omitted));
+    const legend = create('div', undefined, 'panel-node-map-legend');
+    legend.setAttribute('role', 'list');
+    for (const [band, label, value] of [['excellent', text('优质 ≥80', 'Strong ≥80'), data.bands.excellent], ['good', text('可用 60–79', 'Usable 60–79'), data.bands.good], ['watch', text('关注 <60', 'Watch <60'), data.bands.watch], ['unknown', text('待评估', 'Unevaluated'), data.bands.unknown]]) {
+      const item = create('span', label + ' · ' + value, 'panel-node-map-legend-item quality-' + band);
+      item.setAttribute('role', 'listitem'); legend.appendChild(item);
+    }
+    body.appendChild(legend);
     if (!data.count) { body.appendChild(create('p', text('暂无节点。导入或刷新后查看地区标签示意图。', 'No nodes. Import or refresh to view region labels.'))); return data; }
     const map = svgElement('svg', { viewBox: '0 0 520 260', class: 'panel-node-map-svg', role: 'img', 'aria-label': text('节点地区标签示意图；完整数据见后方表格', 'Schematic node region labels; equivalent data follows in the table'), focusable: 'false' });
     for (const latitude of [65, 130, 195]) map.appendChild(svgElement('path', { d: 'M 10 ' + latitude + ' H 510', class: 'panel-node-map-grid' }));
     for (const longitude of [130, 260, 390]) map.appendChild(svgElement('path', { d: 'M ' + longitude + ' 10 V 250', class: 'panel-node-map-grid' }));
     for (const row of data.visible) {
       const [horizontal, vertical] = anchors[row.code];
-      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / data.visible[0].total), class: 'panel-node-map-point' });
-      const title = svgElement('title', {}); title.textContent = row.code + ': ' + row.total; point.appendChild(title); map.appendChild(point);
+      const band = row.averageScore === null ? 'unknown' : row.averageScore >= 80 ? 'excellent' : row.averageScore >= 60 ? 'good' : 'watch';
+      const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / data.visible[0].total), class: 'panel-node-map-point quality-' + band });
+      const title = svgElement('title', {}); title.textContent = row.code + ': ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
       const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label' }); label.textContent = row.code; map.appendChild(label);
     }
     body.appendChild(map);

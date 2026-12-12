@@ -8,6 +8,7 @@
   let snapshot = null;
   let owner = null;
   let restored = false;
+  let unavailable = false;
   let freshnessTimer = null;
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -26,6 +27,7 @@
     snapshot = null;
     owner = null;
     restored = false;
+    unavailable = false;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
 
@@ -51,8 +53,19 @@
     }
     root.appendChild(create('p', 'offline-snapshot-status', offline()
       ? '设备离线。快照不代表当前云端状态；未确认的操作请联网后先刷新核对，再手动重试。'
+      : unavailable ? '暂时无法连接服务。当前内容仅供参考，请确认网络后手动重试。'
       : restored ? '设备网络恢复，不代表服务器可用。请手动刷新核对；不会自动重放操作。'
         : '快照只保存在当前页面内存，刷新页面或退出登录后清除；不包含节点或订阅凭证。'));
+    if (unavailable && !offline() && typeof dependencies.refresh === 'function') {
+      const retry = create('button', 'btn btn-ghost btn-sm offline-retry', '重试读取总览');
+      retry.type = 'button';
+      retry.setAttribute('aria-label', '重试读取总览');
+      retry.onclick = async () => {
+        retry.disabled = true;
+        try { await dependencies.refresh(); } finally { retry.disabled = false; render(); }
+      };
+      root.appendChild(retry);
+    }
     if (snapshot && typeof window.setTimeout === 'function') {
       const age = Date.now() - snapshot.at;
       const deadline = age < STALE_AGE ? STALE_AGE : MAX_AGE + 1;
@@ -71,6 +84,7 @@
     }
     snapshot = { total: summary.total, alive: summary.alive, dead: summary.dead, unknown: summary.unknown, at: Date.now() };
     restored = false;
+    unavailable = false;
     render();
     return true;
   }
@@ -96,5 +110,7 @@
   window.SubHubPanelOffline = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; },
     mount, update, clear,
+    markUnavailable() { if (authorized()) { unavailable = true; render(); } },
+    sync() { render(); },
   });
 })();

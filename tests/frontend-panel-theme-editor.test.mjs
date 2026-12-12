@@ -96,3 +96,27 @@ test('apply and reset keep keyboard focus on their replacement controls', () => 
     assert.notEqual(view.document.activeElement, button);
   }
 });
+test('preview can be discarded and applied theme can be undone locally', () => {
+  const view = fixture();
+  assert.equal(view.api.preview({ version: 1, palette: 'ocean', corners: 'round' }), true);
+  assert.match(view.root.textContent, /尚未应用|unapplied/i);
+  assert.equal(view.api.discard(), true);
+  assert.equal(view.root.textContent.includes('尚未应用'), false);
+  view.api.preview({ version: 1, palette: 'violet', corners: 'round' });
+  assert.equal(view.api.apply(), true);
+  assert.equal(view.document.body.dataset.panelPalette, 'violet');
+  assert.equal(view.api.undo(), true);
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  assert.equal(view.document.body.dataset.panelCorners, undefined);
+  assert.equal(view.api.undo(), false);
+});
+test('discard and undo controls are disabled when there is nothing to change', () => {
+  const view = fixture();
+  const nodes = descendants(view.root);
+  assert.equal(nodes.find(node => node.dataset.themeField === 'discard').disabled, true);
+  assert.equal(nodes.find(node => node.dataset.themeField === 'undo').disabled, true);
+  view.api.preview({ version: 1, palette: 'ocean', corners: 'default' });
+  assert.equal(descendants(view.root).find(node => node.dataset.themeField === 'discard').disabled, false);
+  view.api.discard();
+  assert.equal(descendants(view.root).find(node => node.dataset.themeField === 'discard').disabled, true);
+});

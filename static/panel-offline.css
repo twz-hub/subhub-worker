@@ -3,4 +3,5 @@
 .offline-snapshot p { margin: 6px 0; }
 .offline-snapshot-time, .offline-snapshot-status { color: var(--text-dim); font-size: .85rem; }
 .offline-snapshot[data-state="offline"] { border-style: dashed; }
+.offline-retry { margin-top: 4px; }
 @media (max-width: 560px) { .offline-snapshot { padding: 12px; } }

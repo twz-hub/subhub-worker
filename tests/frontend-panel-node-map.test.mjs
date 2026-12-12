@@ -35,6 +35,8 @@ test('map aggregates loaded labels, preserves zero quality and separates unknown
   assert.equal(result.visible[0].coverage, 50);
   assert.equal(result.visible[0].alive, 1);
   assert.equal(result.visible[0].unknown, 1);
+  assert.equal(result.bands.excellent, 1); assert.equal(result.bands.good, 0);
+  assert.equal(result.bands.watch, 1); assert.equal(result.bands.unknown, 2);
   assert.equal(api.aggregate(Array.from({ length: 6000 }, () => ({ country: 'US' }))).count, 5000);
 });
 
@@ -92,6 +94,7 @@ test('empty and unscored map states remain usable and CSS supports touch/focus',
   assert.match(root.textContent, /—/);
   assert.ok(descendants(root).some(element => element.attributes.role === 'img'));
   assert.ok(descendants(root).some(element => element.tag === 'caption'));
+  assert.ok(descendants(root).some(element => element.attributes.role === 'list'));
   const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
   assert.match(css, /min-height:44px/); assert.match(css, /:focus-visible/); assert.match(css, /overflow-x:auto/);
 });

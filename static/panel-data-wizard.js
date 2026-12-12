@@ -145,15 +145,11 @@
   }
 
   function identify(value) {
-    const text = String(value || '').trim();
-    if (text.length > 200000) return words('内容过长；请直接使用现有文件导入入口。', 'Text is too long. Use the existing file import instead.');
+    const report = inspect(value);
+    const { text, kind } = report;
+    if (report.tooLong) return words('内容过长；请直接使用现有文件导入入口。', 'Text is too long. Use the existing file import instead.');
     if (!text) return words('未输入内容；没有识别任何数据。', 'No text entered; nothing was identified.');
-    let kind = 'unknown';
-    if (/^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(text)) kind = 'share';
-    else if (/^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(text)) kind = 'url';
-    else if (/^[{[]/.test(text)) {
-      try { JSON.parse(text); kind = 'json'; } catch { kind = 'unknown'; }
-    } else if (/^(?:proxies|proxy-groups|rules|outbounds|inbounds):\s*(?:\n|$)/m.test(text)) kind = 'yaml';
+    if (kind === 'mixed') return words('检测到混合内容（' + report.kinds.join('、') + '）；不会自动拆分或上传，请在现有导入预览中确认。', 'Mixed content detected (' + report.kinds.join(', ') + '); it will not be split or uploaded. Review it in the existing import preview.');
     const labels = {
       url: ['检测到 URL：它不是订阅正文，不会被抓取。请在现有页面按需处理。', 'URL detected. It is not subscription content and will not be fetched. Handle it in the existing page if needed.'],
       share: ['检测到节点分享链接类型；未解析链接内容。请继续到现有导入预览。', 'Node share-link format detected; its content was not parsed. Continue to the existing import preview.'],
@@ -161,7 +157,36 @@
       yaml: ['看起来是 YAML 配置；未解析或校验节点。请继续到现有导入预览。', 'Looks like YAML config; nodes were not parsed or validated. Continue to the existing import preview.'],
       unknown: ['格式无法识别；内容未上传、保存或显示。可继续在现有导入页处理。', 'Format not recognized; text was not uploaded, saved, or displayed. Continue in the existing import page if appropriate.'],
     };
-    return words(...labels[kind]);
+    const label = labels[kind] || labels.unknown;
+    const size = words('本地检查：' + report.lines + ' 行，' + report.chars + ' 个字符。', 'Local check: ' + report.lines + ' lines, ' + report.chars + ' characters.');
+    return words(label[0] + ' ' + size, label[1] + ' ' + size);
+  }
+
+  function inspect(value) {
+    const text = String(value || '').trim();
+    const tooLong = text.length > 200000;
+    if (tooLong || !text) return Object.freeze({ text, kind: tooLong ? 'unknown' : 'empty', kinds: [], lines: text ? 1 : 0, chars: text.length, tooLong });
+    const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const kinds = new Set();
+    const first = lines[0] || text;
+    if (lines.every(line => /^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(line))) kinds.add('share');
+    else if (lines.every(line => /^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line))) kinds.add('url');
+    else if (/^[{[]/.test(first)) {
+      try { JSON.parse(text); kinds.add('json'); } catch { }
+    } else if (/^(?:proxies|proxy-groups|rules|outbounds|inbounds):\s*(?:\n|$)/m.test(text)) kinds.add('yaml');
+    // A long, alphabet-only token may be Base64, but is never decoded here.
+    else if (lines.length === 1 && text.length >= 32 && /^[A-Za-z0-9+/=_-]+$/.test(text)) kinds.add('base64?');
+    if (!kinds.size) {
+      const lineKinds = lines.map(line => {
+        if (/^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(line)) return 'share';
+        if (/^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line)) return 'url';
+        return 'text';
+      });
+      for (const kind of lineKinds) kinds.add(kind);
+    }
+    const values = [...kinds];
+    const kind = values.length > 1 ? 'mixed' : values[0] || 'unknown';
+    return Object.freeze({ text, kind, kinds: values, lines: lines.length, chars: text.length, tooLong: false });
   }
 
   function mount(parent) {
@@ -195,7 +220,7 @@
   window.SubHubPanelDataWizard = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; ownerEpoch = epoch(); },
     mount, update, clear, choose, showConfirmation,
-    getState: () => ({ selected, step, revision, hasSample: !!sampleInput?.value }), identify,
+    getState: () => ({ selected, step, revision, hasSample: !!sampleInput?.value }), identify, inspect,
     choices: Object.freeze(Object.keys(choices)),
   });
 })();

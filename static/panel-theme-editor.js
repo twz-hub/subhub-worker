@@ -3,13 +3,21 @@
 (() => {
   const key = 'subhub_theme_editor_v1';
   const defaults = () => ({ version: 1, palette: 'default', corners: 'default' });
-  let dependencies = {}, root = null, owner = null, revision = 0, draft = defaults(), applied = defaults(), message = '', persisted = true;
+  let dependencies = {}, root = null, owner = null, revision = 0, draft = defaults(), applied = defaults(), previous = null, message = '', persisted = true;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const allowed = () => dependencies.authorized?.() === true;
   const normalize = value => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 3 &&
     value.version === 1 && ['default', 'ocean', 'violet', 'forest'].includes(value.palette) && ['default', 'square', 'round'].includes(value.corners)
     ? { version: 1, palette: value.palette, corners: value.corners } : null;
   const create = (tag, value) => { const node = document.createElement(tag); if (value !== undefined) node.textContent = value; return node; };
+  const same = (first, second) => first.palette === second.palette && first.corners === second.corners;
+  function save() {
+    try {
+      if (same(applied, defaults())) localStorage.removeItem(key);
+      else localStorage.setItem(key, JSON.stringify(applied));
+      persisted = true;
+    } catch { persisted = false; }
+  }
   function paint(value) {
     if (!document.body) return;
     if (value.palette === 'default') delete document.body.dataset.panelPalette;
@@ -18,7 +26,7 @@
     else document.body.dataset.panelCorners = value.corners;
   }
   function clear() {
-    revision++; owner = null; draft = { ...applied }; message = '';
+    revision++; owner = null; draft = { ...applied }; previous = null; message = '';
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
   function current(captured, version) { return allowed() && owner === captured && dependencies.epoch?.() === captured && revision === version; }
@@ -29,14 +37,26 @@
   }
   function apply() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
+    if (!same(applied, draft)) previous = { ...applied };
     applied = { ...draft }; paint(applied);
-    try { localStorage.setItem(key, JSON.stringify(applied)); persisted = true; } catch { persisted = false; }
+    save();
     message = text('已应用本地主题。', 'Local theme applied.'); render(); return true;
+  }
+  function discard() {
+    if (!allowed() || owner !== dependencies.epoch?.()) return false;
+    draft = { ...applied };
+    message = text('已放弃未应用的预览。', 'Unapplied preview discarded.'); render(); return true;
+  }
+  function undo() {
+    if (!allowed() || owner !== dependencies.epoch?.() || !previous) return false;
+    applied = { ...previous }; draft = { ...applied }; previous = null; paint(applied); save();
+    message = text('已撤销上一次本地主题操作。', 'Last local theme action undone.'); render(); return true;
   }
   function reset() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
+    if (!same(applied, defaults())) previous = { ...applied };
     draft = defaults(); applied = defaults(); paint(applied);
-    try { localStorage.removeItem(key); persisted = true; } catch { persisted = false; }
+    save();
     message = text('已恢复默认外观。', 'Default appearance restored.'); render(); return true;
   }
   function render() {
@@ -67,14 +87,16 @@
     const accent = create('strong', text('强调文字', 'Accent text')); accent.className = 'theme-editor-accent'; sample.appendChild(accent);
     const demo = create('button', text('样例按钮（无操作）', 'Sample button (no action)')); demo.type = 'button'; demo.className = 'btn btn-primary'; sample.appendChild(demo); root.appendChild(sample);
     const actions = create('div'); actions.className = 'theme-editor-controls';
-    for (const [field, label, action] of [['apply', text('应用主题', 'Apply theme'), apply], ['reset', text('恢复默认', 'Restore defaults'), reset]]) {
+    for (const [field, label, action] of [['apply', text('应用主题', 'Apply theme'), apply], ['discard', text('放弃预览', 'Discard preview'), discard], ['undo', text('撤销上次操作', 'Undo last action'), undo], ['reset', text('恢复默认', 'Restore defaults'), reset]]) {
       const button = create('button', label); button.type = 'button'; button.className = 'btn btn-ghost';
+      button.disabled = field === 'undo' ? !previous : field === 'discard' && same(draft, applied);
       button.dataset.themeField = field;
       if (focusField === field) focusTarget = button;
       button.addEventListener('click', () => { if (current(captured, version)) action(); }); actions.appendChild(button);
     }
     root.appendChild(actions);
-    const status = create('p', message + (persisted ? '' : text(' 浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', ' Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')));
+    const pending = same(draft, applied) ? text('预览与已应用主题一致。', 'Preview matches the applied theme.') : text('有尚未应用的主题预览；页面外观未改变。', 'Theme preview has unapplied changes; page appearance is unchanged.');
+    const status = create('p', [message, pending, persisted ? '' : text('浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', 'Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')].filter(Boolean).join(' '));
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
     focusTarget?.focus?.({ preventScroll: true });
   }
@@ -92,5 +114,5 @@
     if (saved && saved.length <= 512) applied = normalize(JSON.parse(saved)) || defaults();
   } catch { persisted = false; }
   draft = { ...applied }; paint(applied);
-  globalThis.SubHubPanelThemeEditor = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, normalize, preview, apply, reset });
+  globalThis.SubHubPanelThemeEditor = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, normalize, preview, apply, reset, discard, undo });
 })();
