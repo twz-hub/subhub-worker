@@ -8,6 +8,12 @@ It is null when no node has eligible evidence. Eligibility still uses the
 existing 24-hour freshness boundary; this aggregate does not alter rule matches,
 recovery, suppression, or notifications and reveals no node identity.
 
+Phase 11 adds `medianEligibleEvidenceAgeMs`, the median age in milliseconds of
+eligible selected nodes' latest TCP evidence (the arithmetic mean of the two
+middle ages is rounded to the nearest millisecond for even counts). It is null
+when no node is eligible. This bounded summary describes only the selected page
+and does not affect alert decisions or notification behavior.
+
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
 
 管理员设置字段 `health_alert_rules` 默认 `{"enabled":false,"rules":[]}`。规则不开启时不产生异常通知，不改变测活频率或 D1 写入策略。规则基于 `/api/health/trends` 的有界 TCP 保留历史，不代表完整协议连通性或供应商 SLA。

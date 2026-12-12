@@ -24,6 +24,7 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.deepEqual(plan.candidates.map(node => node.selectionReason), ['never_checked', 'never_checked', 'pinned']);
   assert.deepEqual(plan.candidates.map(node => node.cursorWrapped), [false, false, false]);
   assert.equal(plan.metrics.cursorWrappedSelected, 0);
+  assert.equal(plan.metrics.selectedInventoryPercent, 75);
 });
 
 test('pool plan gives fixed bounded reasons without exposing candidate input fields', () => {
@@ -63,6 +64,16 @@ test('empty priority buckets use null coverage rather than a fabricated percenta
   ]);
 });
 
+test('selected inventory coverage is rounded and unknown for an empty inventory', () => {
+  const partial = planNodePoolBatch([
+    { id: 'a', lastCheckAt: null, pinned: false },
+    { id: 'b', lastCheckAt: 1, pinned: false },
+    { id: 'c', lastCheckAt: 2, pinned: false },
+  ], 1);
+  assert.equal(partial.metrics.selectedInventoryPercent, 33.3);
+  assert.equal(planNodePoolBatch([], 1).metrics.selectedInventoryPercent, null);
+});
+
 test('cursor continues after the selected ID, wraps deterministically and preserves base order', () => {
   const nodes = ['a', 'b', 'c', 'd'].map(id => ({ id, lastCheckAt: 100, pinned: false }))
     .concat([{ id: 'z-stale', lastCheckAt: 100, pinned: false }]);
@@ -94,6 +105,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
   assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3, cursorWrappedSelected: 0,
+    selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null,
     priorityBuckets: [
       { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1 },

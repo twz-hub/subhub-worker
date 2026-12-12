@@ -54,6 +54,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const failureRateMarginPercentagePoints = failureRate === null ? null
       : Math.round((policy.maximumFailureRate - failureRate) * 1000) / 10;
     const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
+    const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
     const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
       ? observation.lastAttemptAt : null;
     const lastHashHitAt = typeof observation.lastHashHitAt === 'number' && observation.lastHashHitAt <= nowMs
@@ -84,7 +85,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
       failureRateMarginPercentagePoints,
       attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
-      lastSuccessAt, staleMs, staleInMs, lastHashHitAgeMs, dataQuality, findings };
+      lastSuccessAt, successAgeMs, staleMs, staleInMs, lastHashHitAgeMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',

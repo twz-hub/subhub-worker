@@ -9,12 +9,16 @@ export const BACKUP_JSON_LIMITS: JsonLimits = {
   rootKeys: new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings', 'metadata']),
 };
 
+function assertBackupRoot(payload: unknown): asserts payload is Record<string, any> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Array.isArray((payload as Record<string, unknown>).nodes)) {
+    throw new PublicError('备份格式无效');
+  }
+}
+
 export function parseBackup(text: string): Record<string, any> {
   assertJsonTextLimits(text, BACKUP_JSON_LIMITS);
   const payload = JSON.parse(text);
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Array.isArray(payload.nodes)) {
-    throw new PublicError('备份格式无效');
-  }
+  assertBackupRoot(payload);
   if (Object.hasOwn(payload, 'metadata')) validateMetadataBackup(payload.metadata);
   return payload;
 }
@@ -34,6 +38,7 @@ function withinByteLimit(text: string): boolean {
 }
 
 export function serializeBackup(payload: Record<string, unknown>): string {
+  assertBackupRoot(payload);
   assertJsonValueLimits(payload, BACKUP_JSON_LIMITS);
   if (Object.hasOwn(payload, 'metadata')) validateMetadataBackup(payload.metadata);
   const serialized = JSON.stringify(payload);

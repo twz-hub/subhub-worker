@@ -98,7 +98,8 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
     suppressionRemainingMs: number | null; notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
-    eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null; complete: boolean }> = [];
+    eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
+    medianEligibleEvidenceAgeMs: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
@@ -121,8 +122,14 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const eligiblePercent = nodes.length ? Math.round(eligibleNodes * 1000 / nodes.length) / 10 : null;
     const matchedPercent = eligibleNodes ? Math.round(matchedNodes * 1000 / eligibleNodes) / 10 : null;
     const oldestEligibleEvidenceAgeMs = eligibleEvidenceAges.length ? Math.max(...eligibleEvidenceAges) : null;
+    const sortedEvidenceAges = eligibleEvidenceAges.slice().sort((first, second) => first - second);
+    const middleEvidenceAge = Math.floor(sortedEvidenceAges.length / 2);
+    const medianEligibleEvidenceAgeMs = sortedEvidenceAges.length
+      ? Math.round(sortedEvidenceAges.length % 2 ? sortedEvidenceAges[middleEvidenceAge]
+        : (sortedEvidenceAges[middleEvidenceAge - 1] + sortedEvidenceAges[middleEvidenceAge]) / 2)
+      : null;
     evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent,
-      oldestEligibleEvidenceAgeMs, complete });
+      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, complete });
     if (matchedNodes) {
       const ongoing = retained?.active === true;
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;

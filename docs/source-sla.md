@@ -24,6 +24,11 @@ and rounded to one decimal place. A negative value means the observed rate is
 above the policy threshold; exactly zero remains within SLA because the breach
 comparison is strict. It is `null` when there are no attempts. The margin is a
 diagnostic only and does not change the SLA decision.
+
+Phase 11 adds `successAgeMs`, the elapsed age of a valid latest-success timestamp
+at report generation. It is `null` when no usable non-future success timestamp
+exists. This mirrors existing freshness evidence in a direct numeric form and
+does not alter stale findings or status.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

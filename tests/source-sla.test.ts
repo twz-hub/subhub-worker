@@ -130,6 +130,8 @@ test('source SLA reports time remaining to the stale threshold without changing 
   assert.equal(byId.get('stale')?.staleInMs, 0);
   assert.equal(byId.get('stale')?.status, 'breached');
   assert.equal(byId.get('no-success-time')?.staleInMs, null);
+  assert.equal(byId.get('fresh')?.successAgeMs, 10_000);
+  assert.equal(byId.get('no-success-time')?.successAgeMs, null);
 });
 
 test('source SLA reports age of the latest hash hit without changing SLA findings', () => {

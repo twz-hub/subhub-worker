@@ -16,3 +16,8 @@ and at-or-before it in base priority order, respectively. Both are `null` when
 the request has no cursor or the cursor is stale. Counts describe the current
 bounded planning snapshot, not durable scheduler queue progress; selection and
 probe behavior remain unchanged.
+
+Phase 11 adds `metrics.selectedInventoryPercent`, the selected candidate count
+as a percentage of the supplied bounded inventory, rounded to one decimal place.
+It is `null` for an empty inventory and does not imply scheduler execution or
+probe coverage beyond the current planner response.
