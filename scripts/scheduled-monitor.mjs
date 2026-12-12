@@ -153,15 +153,24 @@ export async function runMonitor(options) {
         .filter(value => value && Date.parse(value) <= Date.now() + 300000).sort();
       const latestAt = dates.at(-1) ?? null;
       const stale = !latestAt || Date.now() - Date.parse(latestAt) > 48 * 3600000;
+      const backupStatus = summary.runtime?.cloud?.backup;
+      let backupFailure = null;
+      if (backupStatus?.lastError) {
+        const failure = backupStatus.lastError;
+        if (!Number.isSafeInteger(failure.at) || failure.at < 0 || typeof failure.code !== 'string' ||
+            !/^[a-z0-9_]{1,48}$/.test(failure.code)) throw new Error('API_SHAPE');
+        backupFailure = { at: new Date(failure.at).toISOString(), code: 'backup_failed' };
+      }
       report.metrics = { status: 'ok', nodes: { total, alive, dead,
         alivePercent: alive + dead ? Math.round(alive * 1000 / (alive + dead)) / 10 : null },
         usage: { scope: usage.scope, rowsRead, rowsWritten, readLimit, writeLimit,
           readPercent: Math.round(rowsRead * 1000 / readLimit) / 10,
           writePercent: Math.round(rowsWritten * 1000 / writeLimit) / 10 },
-        backups: { count: backups.backups.length, latestAt, stale } };
+        backups: { count: backups.backups.length, latestAt, stale, lastFailure: backupFailure } };
       if (alive + dead > 0 && alive / (alive + dead) < 0.5) report.alerts.push('NODE_ALIVE_BELOW_50_PERCENT');
       if (rowsRead >= readLimit * 0.8 || rowsWritten >= writeLimit * 0.8) report.alerts.push('APPLICATION_BUDGET_ABOVE_80_PERCENT');
       if (stale) report.alerts.push('BACKUP_MISSING_OR_OLDER_THAN_48_HOURS');
+      if (backupFailure) report.alerts.push('BACKUP_LAST_ATTEMPT_FAILED');
     } catch {
       report.metrics = { status: 'unavailable' };
       report.alerts.push('METRICS_UNAVAILABLE');
@@ -186,7 +195,7 @@ export function textReport(report) {
   return [`SubHub ${report.healthy ? 'OK' : 'ALERT'} ${report.checkedAt}`, `Worker: ${report.worker.status}`,
     metrics.status === 'ok' ? `Nodes: ${metrics.nodes.alive}/${metrics.nodes.total} alive; tested alive rate ${metrics.nodes.alivePercent ?? 'unknown'}%` : `Metrics: ${metrics.status}`,
     ...(metrics.status === 'ok' ? [`D1 observed: read ${metrics.usage.readPercent}%, write ${metrics.usage.writePercent}% of application soft budget`,
-      `Backup: ${metrics.backups.latestAt ?? 'missing'}; stale=${metrics.backups.stale}`] : []),
+      `Backup: ${metrics.backups.latestAt ?? 'missing'}; stale=${metrics.backups.stale}; last-failure=${metrics.backups.lastFailure?.at ?? 'none'}`] : []),
     ...(report.sync?.status === 'ok' ? [`Sync: ${report.sync.sourceCount} sources; stale=${report.sync.staleSources}; unknown=${report.sync.unknownSources}; hash-hit-rate=${report.sync.hashHitRate === null ? 'unknown' : (report.sync.hashHitRate * 100).toFixed(1) + '%'}`] : []),
     ...(report.notices?.length ? [`Notices: ${report.notices.join(', ')}`] : []),
     `Alerts: ${report.alerts.join(', ') || 'none'}`, `Notification: ${report.notification ?? 'pending'}`].join('\n');

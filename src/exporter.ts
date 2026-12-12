@@ -149,6 +149,13 @@ function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | '
   if (d.type === 'anytls') return supportedAnyTlsFields(d);
   const fields = CONNECTION_FIELDS[d.type];
   if (!fields) return false;
+  if (d.type === 'ss') {
+    if (d.plugin != null && (typeof d.plugin !== 'string' || !d.plugin || /[;=]/.test(d.plugin))) return false;
+    if (d['plugin-opts'] != null && (!d.plugin || !record(d['plugin-opts']) ||
+        Object.entries(d['plugin-opts']).some(([key, value]) => !key || /[;=]/.test(key) ||
+          !['string', 'boolean', 'number'].includes(typeof value) ||
+          typeof value === 'number' && !Number.isFinite(value) || /;/.test(String(value))))) return false;
+  }
   if (d.type === 'hysteria' && [d.up, d.down].some(value => {
     const bandwidth = hysteriaBandwidth(value);
     return bandwidth === null || (format === 'link' && bandwidth !== undefined && bandwidth.mbps === null);
@@ -156,6 +163,8 @@ function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | '
   const allowed = new Set(['name', 'type', 'server', 'port', 'udp', 'network', 'tls', ...fields]);
   const hasTransport = ['vmess', 'vless', 'trojan'].includes(d.type);
   const hasTls = !['ss', 'ssr', 'socks5'].includes(d.type);
+  if (format === 'singbox' && !d.tls && !['trojan', 'hysteria', 'hysteria2', 'tuic'].includes(d.type) &&
+      (d.sni || d.servername || d['skip-cert-verify'] || d.alpn?.length || d['client-fingerprint'])) return false;
   const network = d.network || 'tcp';
   const xhttp = format === 'link' && d.type === 'vless' && network === 'xhttp';
   if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network) && !xhttp)) return false;
@@ -240,7 +249,7 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
       break;
     }
     case 'tuic': ob = { ...ob, type: 'tuic', uuid: d.uuid, password: str(d.password), ...(d['congestion-controller'] ? { congestion_control: d['congestion-controller'] } : {}), ...(d['udp-relay-mode'] ? { udp_relay_mode: d['udp-relay-mode'] } : {}) }; break;
-    case 'http': case 'socks5': ob = { ...ob, type: d.type === 'http' ? 'http' : 'socks', ...(d.type === 'socks5' ? { version: '5' } : {}), ...(d.username ? { username: d.username, password: str(d.password) } : {}) }; break;
+    case 'http': case 'socks5': ob = { ...ob, type: d.type === 'http' ? 'http' : 'socks', ...(d.type === 'socks5' ? { version: '5' } : {}), ...(d.username != null || d.password != null ? { username: str(d.username), password: str(d.password) } : {}) }; break;
     default: return null;
   }
   if (d.tls || ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(d.type)) {
@@ -264,7 +273,8 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
     else if (d.network === 'grpc') ob.transport = { type: 'grpc', service_name: d['grpc-opts']?.['grpc-service-name'] || '' };
     else if (d.network === 'h2' || d.network === 'http') {
       const opts = d[d.network === 'h2' ? 'h2-opts' : 'http-opts'] || {};
-      ob.transport = { type: 'http', path: Array.isArray(opts.path) ? opts.path[0] : opts.path || '/', host: opts.host || opts.headers?.Host || [] };
+      const hosts = opts.host || opts.headers?.Host || [];
+      ob.transport = { type: 'http', path: Array.isArray(opts.path) ? opts.path[0] : opts.path || '/', host: typeof hosts === 'string' ? [hosts] : hosts };
     } else if (d.network && d.network !== 'tcp') return null;
   }
   return ob;

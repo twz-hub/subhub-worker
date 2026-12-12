@@ -29,6 +29,16 @@ Webhook delivery is disabled by default. To enable it, inject both `SUBHUB_MONIT
 
 ## Full anonymous readiness probe
 
+Authenticated reports also inspect the dedicated automatic-backup outcome in
+`runtime.cloud.backup`. A pending `lastError` emits `BACKUP_LAST_ATTEMPT_FAILED`
+even if a recent backup exists. The report retains only its timestamp and the
+fixed code `backup_failed`; success clears the pending failure. This state lives
+in the coordinator Durable Object and survives unrelated scheduler phases,
+without D1 writes. Legacy instances without the field still use backup age.
+Neither this outcome nor backup age proves restore integrity. Run the isolated
+`npm run backup:drill` separately and let the external scheduler alert on its
+nonzero exit status. Webhooks remain disabled unless explicitly configured.
+
 ```powershell
 node scripts/public-smoke.mjs --url https://proxy.tangwz.cn --assets-from ./static --output ./public-smoke-report.json
 ```

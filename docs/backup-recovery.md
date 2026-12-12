@@ -9,6 +9,19 @@ and retain a separate encrypted copy on storage with an independent failure
 boundary. This document and the local tool do not configure automatic exports,
 external storage, retention, or a production backup schedule.
 
+Migration `0005_backup_integrity.sql` adds a nullable SHA-256 digest to automatic
+backup metadata. New backups store the digest in the same transaction as their
+UTF-8 size and ordered chunks. Download checks consecutive chunk indexes, size,
+valid bounded backup JSON and the digest before releasing the body. A damaged
+backup is rejected with a fixed validation error; its content is never returned.
+`X-Backup-Integrity: sha256` identifies full digest verification. Older records
+with no digest remain readable with `X-Backup-Integrity: legacy-size`; their
+size, chunk sequence and JSON are checked, but same-size valid JSON tampering
+cannot be detected. The digest detects corruption, not malicious database edits
+that also replace the digest. No migration is run by the archive or drill tools.
+An existing backup for today's date is verified before automatic backup reports
+success; corruption is reported as failure rather than silently accepted.
+
 Business JSON backups include nodes, provider sources, administrator subscription
 tokens and supported settings. They can contain provider URLs, node passwords,
 and other credentials. They do not include login accounts, password hashes,
@@ -85,10 +98,14 @@ according to the storage owner's policy after verification.
 ## Repeatable synthetic recovery drill
 
 ```powershell
-node --import tsx --test tests/backup-archive.test.mjs tests/backup-recovery-drill.test.ts
+npm run backup:drill
 ```
 
-The drill applies the actual `0001` through `0003` migrations to two separate
+The command prints one redacted JSON report with `healthy`, timestamps, scope,
+check names and a fixed error code. It returns nonzero on failure or timeout;
+child test output is excluded. It accepts no backup path, deployment URL or
+credentials and does not inherit application secrets into the test process.
+The drill applies the actual `0001` through `0005` migrations to two separate
 in-memory SQLite databases, exports synthetic business data with `backupPayload`,
 encrypts/decrypts temporary files, and restores with the real `restoreBackup`.
 It checks nodes, grouping, health history, provider references, business tokens
@@ -96,3 +113,9 @@ and settings, plus retention of target users, session versions, personal
 authorizations and the deployment's disabled remote-HTTP policy. It does not
 open Wrangler state, read real backups or secrets, contact production, perform
 a production restore, or prove a real independent backup exists.
+
+Archive tests reject wrong passwords, tampering and truncation. Integrity tests
+reject missing/reordered chunks, size mismatches and digest corruption. A
+transaction failure injected during restore verifies that the previous business
+inventory survives rollback. For detailed local test diagnostics, run
+`node --import tsx --test tests/backup-archive.test.mjs tests/backup-integrity.test.ts tests/backup-recovery-drill.test.ts`.

@@ -428,3 +428,26 @@ test('backup scheduling retains the existing Shanghai calendar independently of 
   assert.equal(backups, 0);
   assert.equal(result.state.due.backup, Date.parse('2026-11-20T16:01:00Z'));
 });
+
+test('backup-specific failures survive unrelated phase errors and clear only after a successful backup', async () => {
+  const failed = await runScheduledStep(env, only('backup'), { nowMs: START, dependencies: dependencies({
+    backup: async () => { throw new Error('synthetic-secret-provider-url'); },
+  }) });
+  assert.deepEqual(failed.state.backupStatus, { lastError: { code: 'task_failed', at: START } });
+  assert.equal(JSON.stringify(failed.state).includes('synthetic-secret-provider-url'), false);
+  const restarted = normalizeSchedulerState(JSON.parse(JSON.stringify(failed.state)), START + 1000);
+  const other = await runScheduledStep(env, only('clash', { ...restarted, due: only('clash').due }), {
+    nowMs: START + 1000, dependencies: dependencies({
+      settings: async () => ({ ...defaults, clash_api_url: 'https://synthetic.example.invalid', clash_sync_min: 60 }),
+      clash: async () => { throw new Error('unrelated_failure'); },
+    }),
+  });
+  assert.deepEqual(other.state.backupStatus, failed.state.backupStatus);
+  const succeeded = await runScheduledStep(env, only('backup', { ...other.state, due: only('backup').due }), {
+    nowMs: START + 2000, dependencies: dependencies(),
+  });
+  assert.deepEqual(succeeded.state.backupStatus, { lastSuccessAt: START + 2000 });
+  const repaired = normalizeSchedulerState({ ...succeeded.state,
+    backupStatus: { lastSuccessAt: Infinity, lastError: { code: 'raw-secret', at: START } } }, START);
+  assert.equal(repaired.backupStatus, undefined);
+});

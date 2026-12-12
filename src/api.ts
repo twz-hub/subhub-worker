@@ -3,7 +3,7 @@ import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettin
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { normalizeSettings, restoreBackup } from './backups';
+import { normalizeSettings, readVerifiedBackup, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { clashStatus, syncClash } from './clash';
 import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, timestamp } from './util';
@@ -61,6 +61,8 @@ async function parsedImport(ctx: Context, allowEmpty = false) {
   // Previews need the parser's full error list even if no nodes were valid.
   // Confirmed imports still require at least one node before planning writes.
   const parse = allowEmpty ? parsePayload : parseSubscriptionResponse;
+  if (ctx.data.mode !== undefined && !['text', 'sub'].includes(ctx.data.mode)) throw new PublicError('导入模式需为 text 或 sub');
+  if (typeof ctx.data.value !== 'string') throw new PublicError('导入内容需为文本');
   if (ctx.data.mode === 'sub') {
     const url = publicURL(str(ctx.data.value)).href;
     const response = await fetchSubscription(ctx.env, url);
@@ -111,6 +113,8 @@ const routes: Record<string, Handler> = {
     return ok(ctx.env.CLOUD ? await ctx.env.CLOUD.memo('countries', 300_000, load) : await load());
   },
   'POST /api/nodes/preview-import': async ctx => {
+    const retry = ctx.env.CLOUD?.admitSourceMutation?.();
+    if (retry) return sourceMutationLimited(retry);
     const parsed = await parsedImport(ctx, true);
     const seen = new Set((await ctx.env.DB.prepare('SELECT fingerprint FROM nodes').all()).results.map(r => r.fingerprint));
     const items: any[] = []; let duplicates = 0;
@@ -124,7 +128,7 @@ const routes: Record<string, Handler> = {
     if (ctx.data.group !== undefined && (typeof ctx.data.group !== 'string' || ctx.data.group.trim().length > 40)) {
       return fail('分组名称需为不超过 40 个字符的文本');
     }
-    if (ctx.data.source_url && ctx.env.CLOUD?.admitSourceMutation) {
+    if (ctx.env.CLOUD?.admitSourceMutation) {
       const retry = ctx.env.CLOUD.admitSourceMutation();
       if (retry) return sourceMutationLimited(retry);
     }
@@ -324,10 +328,12 @@ const routes: Record<string, Handler> = {
   'GET /api/backups/download': async ctx => {
     const name = ctx.url.searchParams.get('name') || '';
     if (!/^subhub-[\w-]+\.json$/.test(name)) return fail('备份名称无效');
-    const rows = (await ctx.env.DB.prepare('SELECT body FROM backup_chunks WHERE name=? ORDER BY part').bind(name).all()).results;
-    if (!rows.length) return fail('备份不存在', 404);
+    const backup = await readVerifiedBackup(ctx.env, name);
+    if (!backup) return fail('备份不存在', 404);
     ctx.url.searchParams.set('download', '1');
-    return textResponse(ctx, rows.map(r => r.body).join(''), 'application/json', name);
+    const response = textResponse(ctx, backup.body, 'application/json', name);
+    response.headers.set('X-Backup-Integrity', backup.integrity);
+    return response;
   },
   'POST /api/backups/delete': async ctx => {
     const name = str(ctx.data.name);

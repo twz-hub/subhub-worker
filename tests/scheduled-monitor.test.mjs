@@ -93,6 +93,19 @@ test('zero tested nodes have an unknown alive rate and quota thresholds trigger 
   assert.ok(!report.alerts.includes('NODE_ALIVE_BELOW_50_PERCENT'));
 });
 
+test('backup failure remains an alert even when recent backup exists and failure messages stay redacted', async () => {
+  const summary = { ok: true, total: 0, alive: 0, dead: 0, runtime: { cloud: {
+    usage: { scope: 'this_application_observed_d1', rows_read: 1, rows_written: 1, read_soft_limit: 4000000, write_soft_limit: 45000 },
+    backup: { lastSuccessAt: Date.now() - 1000, lastError: { code: 'unexpected_error', at: Date.now(), message: privateValue } },
+  } } };
+  const report = await runMonitor({ url, cookie: privateValue, fetch: fixture({ '/api/summary': summary }).fetch });
+  assert.ok(report.alerts.includes('BACKUP_LAST_ATTEMPT_FAILED'));
+  assert.equal(report.metrics.backups.lastFailure.code, 'backup_failed');
+  assert.doesNotMatch(JSON.stringify(report) + textReport(report), /SENTINEL_PRIVATE/);
+  delete summary.runtime.cloud.backup.lastError;
+  assert.equal((await runMonitor({ url, cookie: privateValue, fetch: fixture({ '/api/summary': summary }).fetch })).healthy, true);
+});
+
 test('sync status alerts only scheduled work stale over 48 hours and leaves unknown observation alone', async () => {
   const old = new Date(Date.now() - 49 * 3600000).toISOString();
   const source = (patch = {}) => ({ id: privateValue, lastSyncAt: null, lastContentChangedAt: null,

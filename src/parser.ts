@@ -147,7 +147,7 @@ function parseURIWithErrors(input: string, errors?: string[]): ParsedNode | null
       const numericPort = Number(j.port ?? 443);
       const d: Record<string, any> = { type: 'vmess', server: j.add, port: numericPort, uuid: str(j.id), alterId: Number(j.aid || 0), cipher: j.scy || 'auto', udp: true };
       if (['tls', 'true', true, 1].includes(j.tls)) d.tls = true;
-      if (j.sni || (j.tls && j.host)) d.servername = j.sni || j.host;
+      if (j.sni || (j.sni == null && d.tls && j.host)) d.servername = j.sni || j.host;
       if (j.net && str(j.net).toLowerCase() !== 'tcp') netOptions(new URLSearchParams({ type: str(j.net), path: j.path || '/', host: j.host || '', serviceName: j.path || '' }), d);
       if (j.alpn) d.alpn = str(j.alpn).split(',');
       return normalize(d, str(j.ps));

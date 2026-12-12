@@ -115,6 +115,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       health_budget_remaining: Math.max(0, FREE_HEALTH_DAILY_WRITES - this.scheduler.healthWrites),
       health_paused_until: paused > Date.now() ? paused : null,
       usage: this.guard.view(), cache_ttl_s: CACHE_TTL_MS / 1000,
+      backup: this.scheduler.backupStatus || null,
       scheduler: { next_health_at: this.scheduler.due.health, last_phase: this.scheduler.lastPhase,
         last_error: this.scheduler.lastError || null },
     };

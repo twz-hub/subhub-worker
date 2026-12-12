@@ -321,6 +321,10 @@ npx wrangler secret delete SETUP_TOKEN
 
 自动备份保存在同一个 D1，保留最近 7 份，不能替代独立备份。定期从设置页「导出备份」或登录后访问 `/api/backup?download=1` 下载并另存。删除本地 `.wrangler` 不会删除远端数据；删除 DO 命名空间或远端 D1 则可能造成不可恢复的数据损失。
 
+自动备份新增 SHA-256、分块序号与 UTF-8 长度校验，下载前拒绝损坏内容；旧备份仍使用长度与结构校验，响应头 `X-Backup-Integrity` 标记校验强度。升级前需审核 `0005_backup_integrity.sql`，本轮未执行生产迁移。隔离恢复演练与故障报告见 [备份恢复说明](docs/backup-recovery.md)。
+
+导出字段及客户端兼容边界见 [导出格式契约](docs/export-compatibility.md)，测活写入量对比见 [测活额度审计](docs/health-write-budget.md)，鉴权、导入限流与错误脱敏回归见 [API 安全审查](docs/api-security-review.md)。
+
 ## 官方依据
 
 额度和产品能力可能调整，上线时再次核对：

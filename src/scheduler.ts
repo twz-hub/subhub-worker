@@ -48,6 +48,7 @@ export interface SchedulerState {
   lastPhase?: SchedulerPhase;
   lastError?: { phase: SchedulerPhase; code: string; at: number };
   syncAttempts?: Record<string, number>;
+  backupStatus?: { lastSuccessAt?: number; lastError?: { code: string; at: number } };
 }
 
 export interface SchedulerDependencies {
@@ -192,11 +193,19 @@ export function normalizeSchedulerState(input: unknown, nowMs = Date.now()): Sch
   const lastError = errorPhase && typeof errorRecord?.code === 'string' && errorCodes.includes(errorRecord.code)
     ? { phase: errorPhase, code: errorRecord.code, at: isSchedulerTimestamp(errorRecord.at) ? errorRecord.at : now }
     : undefined;
+  const rawBackup = isRecord(raw.backupStatus) ? raw.backupStatus : {};
+  const backupError = isRecord(rawBackup.lastError) ? rawBackup.lastError : {};
+  const backupStatus: NonNullable<SchedulerState['backupStatus']> = {};
+  if (isSchedulerTimestamp(rawBackup.lastSuccessAt)) backupStatus.lastSuccessAt = rawBackup.lastSuccessAt;
+  if (typeof backupError.code === 'string' && errorCodes.includes(backupError.code) && isSchedulerTimestamp(backupError.at)) {
+    backupStatus.lastError = { code: backupError.code, at: backupError.at };
+  }
 
   return {
     version: 1, cursor, due, nodeCount, inventoryRefreshedAt, day, healthWrites,
     healthPausedUntil: pause(raw.healthPausedUntil), quotaPausedUntil: pause(raw.quotaPausedUntil),
     failures, syncAttempts, ...(lastPhase ? { lastPhase } : {}), ...(lastError ? { lastError } : {}),
+    ...(Object.keys(backupStatus).length ? { backupStatus } : {}),
   };
 }
 
@@ -379,6 +388,7 @@ export async function runScheduledStep(
       } else if (phase === 'backup') {
         if (settings.auto_backup && str(settings.last_backup_date) !== backupDate(nowMs)) {
           await deps.backup(env); changed = true;
+          state.backupStatus = { lastSuccessAt: nowMs };
         }
         state.due.backup = nextBackupDay(nowMs);
       } else if (phase === 'clash') {
@@ -405,6 +415,7 @@ export async function runScheduledStep(
     }
     // Never retain an upstream URL, authorization value or raw exception text.
     state.lastError = { phase, code, at: nowMs };
+    if (phase === 'backup') state.backupStatus = { ...state.backupStatus, lastError: { code, at: nowMs } };
     return { state, nextAlarmMs: nextAlarm(state, nowMs), changed, phase, error: code };
   }
   return { state, nextAlarmMs: nextAlarm(state, nowMs), changed, phase };
