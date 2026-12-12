@@ -116,3 +116,40 @@ test('local aggregation bounds history work for five thousand nodes and does not
   assert.equal(report.trend.reduce((total: number, point: any) => total + point.checks, 0), 15000);
   assert.equal(JSON.stringify(nodes[0]), original);
 });
+
+test('source comparison keeps quality coverage separate from checked-node availability', () => {
+  const { analytics, root } = fixture();
+  const nodes = [healthy, { ...healthy, name: 'Unchecked', status: 'unknown', latency_ms: null, last_check: null, history: [] },
+    { ...healthy, source: 'manual', status: 'dead' }];
+  const report = analytics.analyze(nodes);
+  const subscription = report.sourceHealth.find((entry: any) => entry.key === '订阅来源');
+  assert.equal(subscription.count, 2);
+  assert.equal(subscription.checked, 1);
+  assert.equal(subscription.alive, 1);
+  assert.equal(subscription.scored, 1);
+  assert.equal(subscription.quality.unknown, 1);
+  analytics.updateNodes(nodes);
+  assert.match(root.textContent, /来源类型健康对比/);
+  assert.match(root.textContent, /有效评分覆盖 50%/);
+  assert.match(root.textContent, /当前已检测存活率 100%（1\/1）/);
+  assert.match(root.textContent, /非供应商排名/);
+});
+
+test('source comparison anonymizes arbitrary legacy origins and includes empty quality evidence', () => {
+  const { analytics, root } = fixture();
+  analytics.updateNodes([{ source: 'https://private.invalid/secret', status: 'unknown', type: 'vless' }]);
+  assert.match(root.textContent, /其他来源 · 1 个节点/);
+  assert.match(root.textContent, /有效评分覆盖 0%/);
+  assert.match(root.textContent, /尚无已检测节点/);
+  assert.doesNotMatch(root.textContent, /private.invalid|secret|NaN|Infinity/);
+});
+
+test('failure trend includes accessible sample totals and decorative sample-volume bars', () => {
+  const { analytics, root } = fixture();
+  analytics.updateNodes([healthy]);
+  assert.match(root.textContent, /窗口内 3 次有效记录，0 次失败/);
+  assert.match(root.textContent, /不代表完整每日可用率/);
+  const volume = find(root, node => node.className === 'health-analytics-volumes');
+  assert.equal(volume?.attributes.get('aria-hidden'), 'true');
+  assert.equal(volume?.children.length, 1);
+});

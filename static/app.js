@@ -97,6 +97,8 @@ function showAuthMask(setup = false) {
   globalThis.SubHubSelfSecurity?.clear();
   globalThis.SubHubSubscriptionTools?.clear();
   globalThis.SubHubNodeSavedViews?.clear();
+  globalThis.SubHubKeyboardShortcuts?.clear();
+  globalThis.SubHubPanelOnboarding?.clear();
   setupRequired = setup;
   state.authMode = 'login';
   $('#authNotice').hidden = true;
@@ -109,6 +111,7 @@ function showAuthMask(setup = false) {
   for (const id of ['previewMask', 'backupMask']) $('#' + id).hidden = true;
   state.me = { id: '', authenticated: false, username: '', role: 'user' };
   state.nodes = []; state.tokens = []; state.subs = []; state.users = [];
+  subsLoaded = false;
   globalThis.SubHubSourceFeedback?.clear();
   globalThis.SubHubSourceSyncStatus?.clear();
   clearSortedNodeCache();
@@ -764,6 +767,7 @@ function renderSummary(d) {
   renderChips(d);
   renderTraffic(d.traffic);
   renderDist();
+  globalThis.SubHubPanelOnboarding?.update();
 }
 
 /* 总览：订阅流量聚合卡（后端 summary.traffic） */
@@ -1038,6 +1042,7 @@ async function loadNodes(showLoading) {
     globalThis.SubHubNodeWorkspace?.clearCache();
     refreshNodeFacets();
     globalThis.SubHubHealthAnalytics?.updateNodes(state.nodes);
+    globalThis.SubHubPanelOnboarding?.update();
     const visibleIds = new Set((state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).map(n => n.id));
     state.selected = new Set(Array.from(state.selected).filter(id => visibleIds.has(id)));
     state.runtime = d.runtime;
@@ -1354,6 +1359,7 @@ function renderNodes() {
     state.selected.clear();
     updateBatchBar();
     restoreNodeListFocus(list, focus);
+    globalThis.SubHubPanelOnboarding?.update();
     return;
   }
   const visible = Math.min(state.renderLimit, nodes.length);
@@ -1364,6 +1370,7 @@ function renderNodes() {
   bindRenderMoreButton($('#btnRenderMore'), list, nodes);
   updateBatchBar();
   restoreNodeListFocus(list, focus);
+  globalThis.SubHubPanelOnboarding?.update();
 }
 
 function hasAnyNode() {
@@ -2123,6 +2130,7 @@ $('#btnSample').addEventListener('click', loadSample);
 /* 订阅源列表 */
 let subLoadRequest = 0;
 let subActionBusy = null;
+let subsLoaded = false;
 async function loadSubs(showError) {
   if (!isAdmin() || subActionBusy?.epoch === authEpoch) return false;
   const requestId = ++subLoadRequest;
@@ -2133,6 +2141,7 @@ async function loadSubs(showError) {
     const d = await api('/api/subs');
     if (!current()) return false;
     state.subs = d.subs;
+    subsLoaded = true;
     renderSubs();
     return true;
   } catch (e) {
@@ -2188,6 +2197,7 @@ function renderSubs() {
   if (!state.subs.length) {
     box.innerHTML = '<div class="empty-mini">暂无已保存的订阅源</div>';
     globalThis.SubHubSourceSyncStatus?.update(state.subs);
+    globalThis.SubHubPanelOnboarding?.update();
     return;
   }
   box.innerHTML = state.subs.map(s =>
@@ -2211,6 +2221,7 @@ function renderSubs() {
     if (feedback?.epoch === authEpoch) showSourceFeedback(sub.id, feedback.kind, feedback.message);
   }
   globalThis.SubHubSourceSyncStatus?.update(state.subs);
+  globalThis.SubHubPanelOnboarding?.update();
 }
 
 const sourceSyncFeedback = new Map();
@@ -2918,6 +2929,10 @@ $('#restoreFile').addEventListener('change', async e => {
 
 /* 主题切换 */
 function applyTheme() {
+  if (globalThis.SubHubPanelPreferences) {
+    globalThis.SubHubPanelPreferences.applyTheme();
+    return;
+  }
   const t = localStorage.getItem('subhub_theme') || 'dark';
   document.body.classList.toggle('light', t === 'light');
   for (const button of $$('#btnTheme, #btnAuthTheme')) {
@@ -2927,6 +2942,10 @@ function applyTheme() {
 
 for (const button of $$('#btnTheme, #btnAuthTheme')) {
   button.addEventListener('click', () => {
+    if (globalThis.SubHubPanelPreferences) {
+      globalThis.SubHubPanelPreferences.toggleTheme();
+      return;
+    }
     const cur = localStorage.getItem('subhub_theme') || 'dark';
     localStorage.setItem('subhub_theme', cur === 'light' ? 'dark' : 'light');
     applyTheme();
@@ -2935,7 +2954,8 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
 
 /* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
-  if (e.target.matches('input, textarea, select')) return;
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen()) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
   const map = { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' };
   if (!map[e.key] || !$('#authMask').hidden) return;
   if (!isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
@@ -3162,4 +3182,24 @@ globalThis.SubHubSubscriptionTools?.bind({
 globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
 globalThis.SubHubSourceSyncStatus?.bind({ api, authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubSourceSyncStatus?.mount($('#sourceSyncStatusMount'));
+globalThis.SubHubPanelPreferences?.bind({ iconHTML });
+globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
+globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes' });
+globalThis.SubHubKeyboardShortcuts?.mount($('#page-nodes .page-head-actions'));
+globalThis.SubHubPanelOnboarding?.bind({
+  authorized: isAdmin,
+  epoch: () => authEpoch,
+  goto: page => goto(page),
+  getState: () => ({
+    summaryLoaded: state.summary !== null,
+    nodesLoaded: state.nodeQueryKey !== null,
+    subsLoaded,
+    totalNodes: state.summary?.total ?? state.nodeTotal,
+    loadedNodes: state.nodes.length,
+    visibleNodes: sortedNodes().length,
+    hasFilters: !!(state.filters.q || state.filters.status || state.filters.country || state.qualityFilter || state.protocolFilter || state.sourceFilter),
+    subsCount: state.subs.length,
+  }),
+});
+globalThis.SubHubPanelOnboarding?.mount($('#panelOnboardingMount'));
 init();

@@ -1,0 +1,17 @@
+.panel-preferences { margin: 14px 0; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
+.panel-preferences h3 { margin-bottom: 10px; font-size: 1rem; }
+.panel-preferences-fields { display: flex; gap: 12px; flex-wrap: wrap; }
+.panel-preferences-fields label { display: grid; gap: 6px; flex: 1 1 180px; min-width: 0; }
+.panel-preferences-fields select { min-height: 44px; width: 100%; }
+.panel-preferences p { margin-top: 10px; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
+body[data-density="compact"] .node-row { padding-block: 4px; row-gap: 2px; }
+body[data-density="comfortable"] .node-row { padding-block: 10px; }
+body[data-density="compact"] .node-filters { padding-block: 10px; gap: 8px 12px; }
+body[data-density="compact"] .node-list-meta { margin-block: 6px; }
+@media (max-width: 760px), (pointer: coarse) {
+  body[data-density] .node-actions .icon-btn,
+  body[data-density] .node-name,
+  body[data-density] .quality-badge > summary,
+  body[data-density] .node-check { min-height: 44px; min-width: 44px; }
+  body[data-density] .node-actions .icon-btn { width: 44px; height: 44px; }
+}

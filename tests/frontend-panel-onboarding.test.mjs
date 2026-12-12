@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const script = readFileSync(new URL('../static/panel-onboarding.js', import.meta.url), 'utf8');
+
+class ElementStub {
+  children = [];
+  listeners = new Map();
+  parentNode = null;
+  className = '';
+  hidden = false;
+  disabled = false;
+  id = '';
+  type = '';
+  dataset = {};
+  attributes = new Map();
+  _text = '';
+  constructor(tag) { this.tagName = tag; }
+  set textContent(value) { this.replaceChildren(); this._text = String(value ?? ''); }
+  get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+  append(...children) { for (const child of children) { child.parentNode = this; this.children.push(child); } }
+  appendChild(child) { this.append(child); return child; }
+  replaceChildren(...children) { this.children = []; this._text = ''; this.append(...children); }
+  setAttribute(key, value) { this.attributes.set(key, String(value)); }
+  getAttribute(key) { return this.attributes.get(key) ?? null; }
+  addEventListener(type, callback) { this.listeners.set(type, callback); }
+  click() { return this.listeners.get('click')?.({ target: this }); }
+  removeChild(child) { this.children = this.children.filter(item => item !== child); child.parentNode = null; }
+  insertBefore(child, before) { const index = this.children.indexOf(before); this.children.splice(index < 0 ? this.children.length : index, 0, child); child.parentNode = this; }
+}
+
+function fixture({ admin = true, snapshot = {} } = {}) {
+  const parent = new ElementStub('main');
+  const window = {};
+  const navigated = [];
+  let allowed = admin;
+  let epoch = 1;
+  let stateSnapshot = { ...snapshot };
+  runInNewContext(script, {
+    window,
+    document: { createElement: tag => new ElementStub(tag) },
+    fetch() { assert.fail('onboarding must not call fetch'); },
+  });
+  const onboarding = window.SubHubPanelOnboarding;
+  onboarding.bind({
+    authorized: () => allowed,
+    epoch: () => epoch,
+    getState: () => stateSnapshot,
+    goto: page => navigated.push(page),
+  });
+  const root = onboarding.mount(parent);
+  return {
+    onboarding,
+    root,
+    navigated,
+    setState(next) { stateSnapshot = { ...next }; },
+    setAuth(nextAllowed, nextEpoch = epoch + 1) { allowed = nextAllowed; epoch = nextEpoch; },
+  };
+}
+
+test('distinguishes unloaded data, empty filtered query, empty inventory, and empty sources', () => {
+  const view = fixture({ snapshot: { summaryLoaded: false, nodesLoaded: false, subsLoaded: false } });
+  assert.equal(view.root.dataset.kind, 'unloaded');
+  assert.match(view.root.textContent, /等待数据加载/);
+  assert.doesNotMatch(view.root.textContent, /首次使用引导/);
+
+  view.setState({ summaryLoaded: true, totalNodes: 12, loadedNodes: 0, visibleNodes: 0, hasFilters: true, subsLoaded: true, subsCount: 1 });
+  view.onboarding.update();
+  assert.equal(view.root.dataset.kind, 'empty_query');
+  assert.match(view.root.textContent, /并非为空/);
+
+  view.setState({ summaryLoaded: true, totalNodes: 0, loadedNodes: 0, visibleNodes: 0, hasFilters: false, subsLoaded: true, subsCount: 0 });
+  view.onboarding.update();
+  assert.equal(view.root.dataset.kind, 'empty_inventory_and_sources');
+  assert.match(view.root.textContent, /单独粘贴或上传正文不会自动建立订阅源记录/);
+
+  view.setState({ summaryLoaded: true, totalNodes: 5, loadedNodes: 5, visibleNodes: 5, hasFilters: false, subsLoaded: true, subsCount: 0 });
+  view.onboarding.update();
+  assert.equal(view.root.dataset.kind, 'empty_sources');
+  assert.match(view.root.textContent, /单独正文导入不保证建立订阅源记录/);
+
+  view.setState({ summaryLoaded: true, totalNodes: 5, loadedNodes: 5, visibleNodes: 5, hasFilters: false, subsLoaded: true, subsCount: 2 });
+  view.onboarding.update();
+  assert.equal(view.root.dataset.kind, 'ready');
+  assert.equal(view.root.hidden, true);
+});
+
+test('does not show empty-inventory guidance until all three inventories finish loading', () => {
+  const view = fixture({ snapshot: { summaryLoaded: true, nodesLoaded: true, totalNodes: 0, loadedNodes: 0,
+    visibleNodes: 0, subsLoaded: false, subsCount: 0, hasFilters: true } });
+  assert.equal(view.root.dataset.kind, 'unloaded');
+  assert.match(view.root.textContent, /尚未完成库存、节点列表或订阅源读取/);
+  view.setState({ summaryLoaded: true, nodesLoaded: true, totalNodes: 0, loadedNodes: 0,
+    visibleNodes: 0, subsLoaded: true, subsCount: 0, hasFilters: true });
+  view.onboarding.update();
+  assert.equal(view.root.dataset.kind, 'empty_inventory_and_sources');
+});
+
+test('local sample preview stays read-only, keyboard-accessible, and routes navigation via bind goto', () => {
+  const view = fixture({ snapshot: { summaryLoaded: true, totalNodes: 0, subsLoaded: true, subsCount: 0 } });
+  const actions = view.root.children[3];
+  const buttons = actions.children;
+  assert.equal(buttons[0].textContent, '前往导入节点');
+  assert.equal(buttons[1].textContent, '打开节点管理');
+  assert.equal(buttons[2].textContent, '查看订阅导出');
+  const sampleToggle = buttons[3];
+  assert.equal(sampleToggle.tagName, 'button');
+  assert.equal(sampleToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(sampleToggle.getAttribute('aria-controls'), 'panelOnboardingSample');
+
+  sampleToggle.click();
+  assert.equal(sampleToggle.getAttribute('aria-expanded'), 'true');
+  const samplePanel = view.root.children[4];
+  assert.equal(samplePanel.hidden, false);
+  assert.match(samplePanel.textContent, /不会写入数据库/);
+  assert.match(samplePanel.textContent, /东京节点/);
+
+  buttons[0].click();
+  buttons[1].click();
+  buttons[2].click();
+  assert.deepEqual(view.navigated, ['import', 'nodes', 'sub']);
+});
+
+test('unauthorized and logged-out sessions clear sample preview and ignore stale clicks', () => {
+  const guest = fixture({ admin: false, snapshot: { summaryLoaded: true, totalNodes: 0, subsLoaded: true, subsCount: 0 } });
+  assert.equal(guest.root.hidden, true);
+  assert.equal(guest.root.dataset.kind, 'cleared');
+
+  const view = fixture({ snapshot: { summaryLoaded: true, totalNodes: 0, subsLoaded: true, subsCount: 0 } });
+  const importBtn = view.root.children[3].children[0];
+  const sampleBtn = view.root.children[3].children[3];
+  sampleBtn.click();
+  assert.equal(view.root.children[4].hidden, false);
+
+  view.setAuth(false);
+  view.onboarding.clear();
+  assert.equal(view.root.hidden, true);
+  assert.equal(view.root.children[4].hidden, true);
+  assert.equal(sampleBtn.getAttribute('aria-expanded'), 'false');
+
+  importBtn.click();
+  assert.deepEqual(view.navigated, []);
+});

@@ -12,6 +12,9 @@
 <link rel="stylesheet" href="/account-security.css">
 <link rel="stylesheet" href="/source-sync-status.css">
 <link rel="stylesheet" href="/mobile-ux.css">
+<link rel="stylesheet" href="/keyboard-shortcuts.css">
+<link rel="stylesheet" href="/panel-preferences.css">
+<link rel="stylesheet" href="/panel-onboarding.css">
 </head>
 <body>
 
@@ -362,6 +365,7 @@
       </div>
       <div id="distList" class="dist-list"><div class="empty-mini">暂无数据，先去导入节点吧</div></div>
     </div>
+    <div id="panelOnboardingMount"></div>
     <div id="healthAnalyticsMount"></div>
   </section>
 
@@ -579,6 +583,7 @@
   <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
+    <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
     <div class="choice-strip settings-filter" id="settingsFilter" role="group" aria-label="设置分类">
       <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
       <button class="chip" type="button" data-category="runtime" aria-pressed="false">运行与调度</button>
@@ -925,6 +930,9 @@
 <script defer src="/subscription-tools.js"></script>
 <script defer src="/node-workspace.js"></script>
 <script defer src="/source-sync-status.js"></script>
+<script defer src="/keyboard-shortcuts.js"></script>
+<script defer src="/panel-preferences.js"></script>
+<script defer src="/panel-onboarding.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>
 <script defer src="/mobile-ux.js"></script>
