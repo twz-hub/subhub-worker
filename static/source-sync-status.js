@@ -5,6 +5,9 @@
   const STALE_AFTER_MS = 48 * 60 * 60 * 1000;
   const HIGH_HASH_RATE = 0.8;
   const LOW_HASH_RATE = 0.2;
+  const POLL_INTERVAL_MS = 60000;
+  const MAX_POLL_DELAY_MS = 900000;
+  const MAX_FAILURES = 5;
   const SCHEDULES = {
     remote_disabled: '部署策略已暂停远程同步',
     auto_sync_disabled: '自动同步未启用',
@@ -31,6 +34,60 @@
   let lastLoadedAt = 0;
   let loadError = false;
   let hasLoaded = false;
+  let timer = null;
+  let failures = 0;
+  let autoEnabled = true;
+  let pollMessage = null;
+  let pause = null;
+  let visibilityObserver = null;
+
+  function visible() {
+    return !!root && document.visibilityState !== 'hidden' &&
+      (typeof root.getClientRects !== 'function' || root.getClientRects().length > 0);
+  }
+
+  function ready() {
+    return authorized() && ownerEpoch === epoch() && visible() && globalThis.navigator?.onLine !== false;
+  }
+
+  function cancelTimer() {
+    if (timer !== null) window.clearTimeout?.(timer);
+    timer = null;
+  }
+
+  function pollDelay() {
+    return Math.min(MAX_POLL_DELAY_MS, POLL_INTERVAL_MS * 2 ** Math.min(failures, MAX_FAILURES));
+  }
+
+  function schedule() {
+    cancelTimer();
+    if (pause) {
+      pause.textContent = autoEnabled ? '暂停自动更新' : '恢复自动更新';
+      pause.setAttribute('aria-pressed', String(autoEnabled));
+    }
+    let message = '自动更新已暂停；仅在此面板可见、在线且管理员登录时读取。';
+    if (failures >= MAX_FAILURES) message = '连续 5 次读取失败，自动更新已停止；请检查网络后手动重试。';
+    else if (ready() && sources.length && autoEnabled) {
+      const delay = pollDelay();
+      message = failures ? '读取失败，指数退避后重试；最多间隔 15 分钟，连续 5 次失败后停止。' : '可见时每 60 秒只读更新；隐藏、离线或退出时暂停，不会触发来源同步。';
+      if (!request && typeof window.setTimeout === 'function') {
+        const sequence = requestSequence;
+        const scheduled = window.setTimeout(() => {
+          if (timer !== scheduled || sequence !== requestSequence) return;
+          timer = null;
+          if (ready() && autoEnabled && failures < MAX_FAILURES) refresh(true);
+          else schedule();
+        }, delay);
+        timer = scheduled;
+      }
+    }
+    if (pollMessage) pollMessage.textContent = message;
+  }
+
+  function resume() {
+    if (!authorized() || ownerEpoch !== epoch()) { clear(); return; }
+    schedule();
+  }
 
   const element = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -152,8 +209,10 @@
       clear();
       ownerEpoch = nextEpoch;
     }
+    if (!ready()) { schedule(); return false; }
     if (request) return request.promise;
-    if (!force && hasLoaded && Date.now() - lastLoadedAt < 30000) { render(); return !loadError; }
+    if (!force && hasLoaded && Date.now() - lastLoadedAt >= 0 && Date.now() - lastLoadedAt < 30000) { render(); schedule(); return !loadError; }
+    cancelTimer();
     const id = ++requestSequence;
     const owner = { id, epoch: nextEpoch, promise: null };
     request = owner;
@@ -165,22 +224,27 @@
       try {
         const response = await dependencies.api('/api/subs/status');
         if (request !== owner || epoch() !== owner.epoch || !authorized()) return false;
+        if (!Array.isArray(response?.sources)) throw new Error('invalid_status');
         const rows = Array.isArray(response?.sources) ? response.sources.slice(0, MAX_SOURCES) : [];
         observations = new Map(rows.filter(row => row && typeof row === 'object' && typeof row.id === 'string' && row.id.length <= 256)
           .map(row => [row.id, row]));
         lastLoadedAt = Date.now();
         hasLoaded = true;
+        failures = 0;
         return true;
       } catch {
         if (request !== owner || epoch() !== owner.epoch || !authorized()) return false;
         observations = new Map();
         hasLoaded = false;
         loadError = true;
+        failures = Math.min(MAX_FAILURES, failures + 1);
         retry.hidden = false;
         return false;
       } finally {
-        if (request === owner) request = null;
-        if (epoch() === owner.epoch && authorized()) render();
+        if (request === owner) {
+          request = null;
+          if (epoch() === owner.epoch && authorized()) { render(); schedule(); }
+        }
       }
     })();
     return owner.promise;
@@ -199,6 +263,9 @@
   }
 
   function clear() {
+    cancelTimer();
+    failures = 0;
+    autoEnabled = true;
     requestSequence++;
     request = null;
     observations = new Map();
@@ -210,10 +277,17 @@
     if (list) list.replaceChildren();
     if (status) status.textContent = authorized() ? '同步状态已清除。' : '需要管理员登录以查看同步状态。';
     if (retry) retry.hidden = true;
+    if (pause) {
+      pause.textContent = '暂停自动更新';
+      pause.setAttribute('aria-pressed', 'true');
+    }
+    if (pollMessage) pollMessage.textContent = '自动更新已停止，等待读取当前会话的来源。';
   }
 
   function mount(parent, before = null) {
     if (!parent || typeof parent.appendChild !== 'function') return null;
+    cancelTimer();
+    visibilityObserver?.disconnect();
     if (root?.parentNode) root.parentNode.removeChild(root);
     root = element('section', 'source-sync-status');
     root.setAttribute('aria-labelledby', 'sourceSyncStatusTitle');
@@ -224,20 +298,34 @@
     retry.type = 'button';
     retry.hidden = true;
     retry.addEventListener('click', () => refresh(true));
-    heading.append(title, retry);
+    pause = element('button', 'btn btn-ghost btn-sm', '暂停自动更新');
+    pause.type = 'button';
+    pause.addEventListener('click', () => { autoEnabled = !autoEnabled; schedule(); });
+    heading.append(title, retry, pause);
     status = element('p', 'source-sync-status-message', '等待读取状态…');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     list = element('ul', 'source-sync-status-list');
-    root.append(heading, status, list);
+    pollMessage = element('p', 'source-sync-status-message');
+    pollMessage.setAttribute('role', 'status');
+    root.append(heading, status, list, pollMessage);
     if (before && before.parentNode === parent && typeof parent.insertBefore === 'function') parent.insertBefore(root, before);
     else parent.appendChild(root);
+    const page = root.closest?.('.page');
+    if (page && typeof MutationObserver === 'function') {
+      visibilityObserver = new MutationObserver(resume);
+      visibilityObserver.observe(page, { attributes: true, attributeFilter: ['hidden'] });
+    }
     if (authorized()) refresh(); else clear();
     return root;
   }
 
+  document.addEventListener?.('visibilitychange', resume);
+  window.addEventListener?.('online', resume);
+  window.addEventListener?.('offline', resume);
+
   window.SubHubSourceSyncStatus = Object.freeze({
-    bind(value) { dependencies = value && typeof value === 'object' ? value : {}; },
+    bind(value) { clear(); dependencies = value && typeof value === 'object' ? value : {}; },
     mount,
     update,
     refresh,

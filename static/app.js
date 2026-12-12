@@ -367,7 +367,7 @@ function openDialogFocus(mask, initial, origin = document.activeElement, close =
   const epoch = authEpoch;
   const entry = { mask, initial, origin, epoch, close, zIndex: mask.style?.zIndex, focus: null };
   dialogFocusStack.push(entry);
-  const focusable = () => $$('button, input, select, textarea, a[href], [tabindex]', mask)
+  const focusable = () => $$('button, input, select, textarea, summary, a[href], [tabindex]', mask)
     .filter(el => (el.tabIndex == null || el.tabIndex >= 0) && !el.disabled && !el.hidden && !el.inert &&
       !el.matches?.(':disabled') && !el.closest?.('[hidden], [inert]') && el.getClientRects().length);
   entry.focus = () => {
@@ -3238,11 +3238,9 @@ globalThis.SubHubSubscriptionTools?.bind({
   signedOut: setup => showAuthMask(setup),
 });
 globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
-globalThis.SubHubSourceSyncStatus?.bind({ api, authorized: isAdmin, epoch: () => authEpoch });
-globalThis.SubHubSourceSyncStatus?.mount($('#sourceSyncStatusMount'));
 globalThis.SubHubPanelPreferences?.bind({ iconHTML });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
-globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes' });
+globalThis.SubHubKeyboardShortcuts?.bind({ getSession: () => ({ admin: isAdmin(), epoch: authEpoch }), isNodePage: () => state.page === 'nodes', openDialogFocus, closeDialogFocus });
 globalThis.SubHubKeyboardShortcuts?.mount($('#page-nodes .page-head-actions'));
 globalThis.SubHubPanelOnboarding?.bind({
   authorized: isAdmin,
@@ -3270,8 +3268,6 @@ globalThis.SubHubSubLinksUX?.bind({
 globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
 globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelOffline?.mount($('#panelOfflineMount'));
-globalThis.SubHubHealthTrends?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
-globalThis.SubHubHealthTrends?.mount($('#healthTrendsMount'));
 globalThis.SubHubCommandPalette?.bind({
   authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes, goto,
   onNode: id => openDetail(id), openDialogFocus, closeDialogFocus,
@@ -3282,12 +3278,27 @@ globalThis.SubHubNodeCompare?.bind({
   getSelected: () => state.selected, countryLabel, openDialogFocus, closeDialogFocus,
 });
 globalThis.SubHubNodeCompare?.mount($('#nodeBatch'));
-globalThis.SubHubPanelObservations?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
-globalThis.SubHubPanelObservations?.mount($('#panelObservationsMount'));
-globalThis.SubHubSignedLinks?.bind({ post, authorized: isAdmin, epoch: () => authEpoch, getTokens: () => state.tokens, copyText });
-globalThis.SubHubSignedLinks?.mount($('#signedLinksMount'));
-globalThis.SubHubHealthAlertRules?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, copyText });
-globalThis.SubHubHealthAlertRules?.mount($('#healthAlertRulesMount'));
+globalThis.SubHubPanelDeferredAssets?.register('observations', parent => {
+  globalThis.SubHubPanelObservations?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
+  globalThis.SubHubPanelObservations?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('signedLinks', parent => {
+  globalThis.SubHubSignedLinks?.bind({ post, authorized: isAdmin, epoch: () => authEpoch, getTokens: () => state.tokens, copyText });
+  globalThis.SubHubSignedLinks?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('healthAlertRules', parent => {
+  globalThis.SubHubHealthAlertRules?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, copyText });
+  globalThis.SubHubHealthAlertRules?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('sourceSyncStatus', parent => {
+  globalThis.SubHubSourceSyncStatus?.bind({ api, authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubSourceSyncStatus?.mount(parent);
+  globalThis.SubHubSourceSyncStatus?.update(state.subs);
+}, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('healthTrends', parent => {
+  globalThis.SubHubHealthTrends?.bind({ api, authorized: isAdmin, epoch: () => authEpoch, getNodes: () => state.nodes });
+  globalThis.SubHubHealthTrends?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {
   if (state.nodeQueryKey !== null) renderNodes();
   if (state.summary) {

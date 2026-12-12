@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/keyboard-shortcuts.js', import.meta.url), 'utf8');
-function fixture() {
+function fixture(focusHelpers = {}) {
   let identity = { admin: true, epoch: 1 }, page = true, modal = false;
   const listeners = new Map();
   const document = { activeElement: null };
@@ -34,12 +34,12 @@ function fixture() {
   const context = { document };
   runInNewContext(script, context);
   const api = context.SubHubKeyboardShortcuts;
-  api.bind({ getSession: () => identity, isNodePage: () => page }); api.mount(parent);
+  api.bind({ getSession: () => identity, isNodePage: () => page, ...focusHelpers }); api.mount(parent);
   function key(key, options = {}) {
     const event = { key, target: document.activeElement, preventDefault() { this.prevented = true; }, stopPropagation() {}, ...options };
     listeners.get('keydown')(event); return event;
   }
-  return { api, list, search, document, parent, key, mask: document.body.children[0],
+  return { api, list, search, document, parent, key, listeners, mask: document.body.children[0],
     setSession(value) { identity = value; }, setPage(value) { page = value; }, setModal(value) { modal = value; } };
 }
 
@@ -53,6 +53,36 @@ test('list navigation and selection only use rendered visible nodes and no write
   assert.equal(view.list[2].checkbox.checked, false);
   view.key('a'); assert.equal(view.list[0].checkbox.checked, false);
   view.key('/'); assert.equal(view.document.activeElement, view.search);
+});
+
+test('help fallback makes the background inert and returns escaped programmatic focus', () => {
+  const view = fixture();
+  const background = { inert: false };
+  view.document.body.children.unshift(background);
+  view.search.focus(); view.api.open();
+  const close = view.document.activeElement;
+  assert.equal(background.inert, true);
+  view.search.focus(); view.listeners.get('focusin')({ target: view.search });
+  assert.equal(view.document.activeElement, close);
+  view.key('Escape');
+  assert.equal(background.inert, false);
+  assert.equal(view.document.activeElement, view.search);
+});
+
+test('help uses the shared focus stack and invalidation cannot restore old account focus', () => {
+  let captured, closed = 0;
+  const view = fixture({
+    openDialogFocus(mask, initial, origin, close) { captured = { mask, initial, origin, close }; initial.focus(); },
+    closeDialogFocus() { closed++; if (captured.origin.isConnected) captured.origin.focus(); },
+  });
+  view.search.focus(); view.api.open();
+  assert.equal(captured.mask, view.mask);
+  assert.equal(captured.origin.isConnected, true);
+  view.setSession({ admin: true, epoch: 2 });
+  view.api.clear();
+  assert.equal(closed, 1);
+  assert.notEqual(view.document.activeElement, view.search);
+  assert.equal(captured.origin.isConnected, false);
 });
 
 test('typing, composition, modifiers, modals and other pages suppress shortcuts', () => {

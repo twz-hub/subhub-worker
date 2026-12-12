@@ -1,0 +1,134 @@
+'use strict';
+
+(() => {
+  const definitions = Object.freeze({
+    observations: { mount: 'panelObservationsMount', button: 'panelObservationsLoad', label: '按需加载运维观察', script: 'panel-observations', style: 'panel-observations' },
+    signedLinks: { mount: 'signedLinksMount', button: 'signedLinksLoad', label: '按需加载签名链接管理', script: 'signed-links', style: 'signed-links' },
+    healthAlertRules: { mount: 'healthAlertRulesMount', button: 'healthAlertRulesLoad', label: '按需加载健康告警规则', script: 'health-alert-rules', style: 'health-alert-rules' },
+    sourceSyncStatus: { mount: 'sourceSyncStatusMount', button: 'sourceSyncStatusLoad', label: '加载云端同步状态', script: 'source-sync-status', style: 'source-sync-status' },
+    healthTrends: { mount: 'healthTrendsMount', button: 'healthTrendsLoad', label: '加载保留健康趋势', script: 'health-trends-api', style: 'health-trends-api' },
+  });
+  const records = new Map();
+
+  function setFeedback(record, message) {
+    if (record.status) record.status.textContent = message;
+  }
+
+  function loadStyle(record) {
+    if (record.styleLoaded) return Promise.resolve();
+    if (record.styleRequest) return record.styleRequest;
+    record.styleRequest = new Promise((resolve, reject) => {
+      const existing = document.querySelector('link[data-panel-deferred-asset="' + record.name + '"]');
+      if (existing?.dataset.loaded === 'true') {
+        record.styleLoaded = true;
+        resolve();
+        return;
+      }
+      const link = existing || document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = '/' + record.definition.style + '.css';
+      link.dataset.panelDeferredAsset = record.name;
+      link.onload = () => {
+        link.dataset.loaded = 'true';
+        record.styleLoaded = true;
+        record.styleRequest = null;
+        resolve();
+      };
+      link.onerror = () => {
+        link.remove();
+        record.styleRequest = null;
+        reject(new Error('style_unavailable'));
+      };
+      if (!existing) document.head.appendChild(link);
+    });
+    return record.styleRequest;
+  }
+
+  function loadScript(record) {
+    if (record.scriptLoaded) return Promise.resolve();
+    if (record.scriptRequest) return record.scriptRequest;
+    record.scriptRequest = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = '/' + record.definition.script + '.js';
+      script.async = true;
+      script.dataset.panelDeferredAsset = record.name;
+      script.onload = () => {
+        record.scriptLoaded = true;
+        record.scriptRequest = null;
+        resolve();
+      };
+      script.onerror = () => {
+        script.remove();
+        record.scriptRequest = null;
+        reject(new Error('script_unavailable'));
+      };
+      document.head.appendChild(script);
+    });
+    return record.scriptRequest;
+  }
+
+  async function ensure(name) {
+    const record = records.get(name);
+    if (!record) return false;
+    if (record.guard.authorized?.() === false) return false;
+    if (record.loaded) return true;
+    if (record.request) return record.request;
+    const button = record.button;
+    if (!button || !record.parent || typeof record.mount !== 'function') return false;
+    button.setAttribute('aria-disabled', 'true');
+    button.setAttribute('aria-busy', 'true');
+    const transferFocus = document.activeElement === button;
+    const owner = record.guard.epoch?.();
+    const current = () => record.guard.authorized?.() !== false && record.guard.epoch?.() === owner;
+    setFeedback(record, '正在按需加载；尚未发出 API 请求。');
+    const request = (async () => {
+      try {
+        await loadStyle(record);
+        await loadScript(record);
+        if (!record.parent.isConnected) return false;
+        if (!current()) {
+          button.disabled = false;
+          button.setAttribute('aria-disabled', 'false');
+          button.setAttribute('aria-busy', 'false');
+          setFeedback(record, '会话已变化，请在登录后重新点击加载。');
+          return false;
+        }
+        const focusRemains = transferFocus && document.activeElement === button;
+        button.remove();
+        record.status?.remove();
+        record.mount(record.parent);
+        if (focusRemains) record.parent.querySelector?.('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus?.({ preventScroll: true });
+        record.loaded = true;
+        return true;
+      } catch {
+        if (!button.isConnected && record.parent.isConnected) record.parent.appendChild(button);
+        if (record.status && !record.status.isConnected && record.parent.isConnected) record.parent.appendChild(record.status);
+        button.disabled = false;
+        button.setAttribute('aria-disabled', 'false');
+        button.setAttribute('aria-busy', 'false');
+        button.textContent = record.definition.label + '（重试）';
+        setFeedback(record, '加载失败；检查网络后可手动重试。不会自动重试，也没有发出 API 请求。');
+        return false;
+      } finally {
+        if (record.request === request) record.request = null;
+      }
+    })();
+    record.request = request;
+    return request;
+  }
+
+  function register(name, mount, guard = {}) {
+    const definition = definitions[name];
+    if (!definition || typeof mount !== 'function' || records.has(name)) return false;
+    const button = document.getElementById(definition.button);
+    const parent = document.getElementById(definition.mount);
+    if (!button || !parent) return false;
+    const record = { name, definition, button, parent, status: document.getElementById(definition.button + 'Status'), mount, guard,
+      loaded: false, request: null, styleLoaded: false, styleRequest: null, scriptLoaded: false, scriptRequest: null };
+    records.set(name, record);
+    button.addEventListener('click', () => { void ensure(name); });
+    return true;
+  }
+
+  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, names: Object.freeze(Object.keys(definitions)) });
+})();

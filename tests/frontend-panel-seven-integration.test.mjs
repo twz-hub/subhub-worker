@@ -8,10 +8,13 @@ const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf
 test('seventh block preserves static copy capture and module dependency order', () => {
   const position = file => html.indexOf(`src="/${file}.js"`);
   assert.ok(position('panel-business-copy') < position('panel-i18n'));
-  for (const file of ['health-trends-api', 'command-palette', 'node-compare']) {
+  for (const file of ['command-palette', 'node-compare']) {
     assert.ok(position(file) >= 0 && position(file) < position('app'));
     assert.ok(html.includes(`href="/${file}.css"`));
   }
+  assert.equal(position('health-trends-api'), -1);
+  assert.ok(html.includes('id="healthTrendsLoad"'));
+  assert.ok(app.includes("SubHubPanelDeferredAssets?.register('healthTrends'"));
 });
 
 test('new modules are cleared on authentication loss and read-only trends are never auto-refreshed', () => {

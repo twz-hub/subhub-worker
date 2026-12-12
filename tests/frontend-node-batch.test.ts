@@ -12,8 +12,9 @@ function deferred<T>() {
 }
 function fixture() {
   const buttons = new Map<string, { disabled: boolean; click?: () => Promise<void>; addEventListener: (event: string, callback: () => Promise<void>) => void }>();
-  for (const id of ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected']) {
-    const button = { disabled: false, click: undefined as (() => Promise<void>) | undefined,
+  for (const id of ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected', 'btnExportSelected']) {
+    const button = { disabled: false, attributes: {} as Record<string, string>, click: undefined as (() => Promise<void>) | undefined,
+      setAttribute(name: string, value: string) { this.attributes[name] = value; },
       addEventListener(_event: string, callback: () => Promise<void>) { this.click = callback; } };
     buttons.set(id, button);
   }
@@ -23,13 +24,14 @@ function fixture() {
   const posted = deferred<void>();
   const calls: Array<{ path: string; payload: unknown }> = [];
   const messages: string[] = [];
+  const promptArguments: unknown[][] = [];
   const state = { nodes: [{ id: 'node-a', name: 'Alpha' }, { id: 'node-b', name: 'Beta' }, { id: 'node-c', name: 'Gamma' }], selected: new Set(['node-a', 'node-b', 'ghost-id']) };
   const dialogBodies: string[] = [];
   const context = {
     window: {} as { SubHubNodeBatch?: { update: () => void; selectedIds: () => string[]; preview: (ids: string[], limit?: number) => string; confirmAction: (action: string, ids?: string[]) => Promise<boolean | null>; toCsv: (ids?: string[]) => string } },
     document: { getElementById: (id: string) => buttons.get(id) },
     state, authEpoch: 0, isAdmin: () => admin,
-    promptModal: () => { prompts++; return prompt.promise; },
+    promptModal: (...args: unknown[]) => { prompts++; promptArguments.push(args); return prompt.promise; },
     confirmModal: (_title: string, body: string) => { confirmations++; dialogBodies.push(body); return confirmation.promise; },
     post: (path: string, payload: unknown) => { calls.push({ path, payload: JSON.parse(JSON.stringify(payload)) }); posted.resolve(); return request.promise; },
     toast: (message: string) => { messages.push(message); },
@@ -37,7 +39,7 @@ function fixture() {
     refreshSummary: async () => { refreshed++; }, refreshPreview: async () => { refreshed++; },
   };
   runInNewContext(source, context);
-  return { buttons, context, state, calls, messages, prompt, confirmation, request, posted, dialogBodies,
+  return { buttons, context, state, calls, messages, prompt, promptArguments, confirmation, request, posted, dialogBodies,
     get prompts() { return prompts; }, get confirmations() { return confirmations; }, get refreshed() { return refreshed; },
     setAdmin(value: boolean) { admin = value; context.window.SubHubNodeBatch!.update(); } };
 }
@@ -48,6 +50,7 @@ test('batch grouping uses a captured visible selection, allows clearing, and pre
   const duplicate = view.buttons.get('btnGroupSelected')!.click!();
   await duplicate;
   assert.equal(view.prompts, 1);
+  assert.equal(view.promptArguments[0][3], '');
   assert.equal([...view.buttons.values()].every(button => button.disabled), true);
   view.state.selected.clear(); view.state.selected.add('node-c');
   view.prompt.resolve('  ');
@@ -58,6 +61,20 @@ test('batch grouping uses a captured visible selection, allows clearing, and pre
   assert.equal(view.refreshed, 4);
   assert.deepEqual(view.messages, ['已清除自定义分组：2 个节点']);
   assert.equal([...view.buttons.values()].every(button => !button.disabled), true);
+});
+
+test('batch grouping preselects a shared group and warns before replacing mixed groups', () => {
+  const view = fixture();
+  Object.assign(view.state.nodes[0], { node_group: 'Japan' });
+  Object.assign(view.state.nodes[1], { node_group: 'Japan' });
+  const batch = view.context.window.SubHubNodeBatch!;
+  assert.equal(batch.groupState(['node-a', 'node-b']).value, 'Japan');
+  assert.equal(batch.groupState(['node-a', 'node-b']).mixed, false);
+  assert.equal(batch.groupState(['node-a', 'node-b']).count, 1);
+  Object.assign(view.state.nodes[1], { node_group: 'Korea' });
+  assert.equal(batch.groupState(['node-a', 'node-b']).value, '');
+  assert.equal(batch.groupState(['node-a', 'node-b']).mixed, true);
+  assert.equal(batch.groupState(['node-a', 'node-b']).count, 2);
 });
 
 test('batch actions cancel cleanly and reject excessive group names before writing', async () => {
@@ -104,8 +121,8 @@ test('batch selection preview strips control characters and limits names', () =>
   const view = fixture();
   view.state.nodes[0].name = ' Alpha\n\u0000';
   assert.equal(view.context.window.SubHubNodeBatch!.preview(['node-a', 'node-b', 'missing']),
-    '操作范围：3 个节点（Alpha、Beta 等另 1 个）');
-  assert.deepEqual(view.context.window.SubHubNodeBatch!.selectedIds(), ['node-a', 'node-b']);
+    '操作范围：2 个节点（Alpha、Beta） 另有 1 个所选 ID 不在当前加载列表中，未计入预览。');
+  assert.deepEqual(Array.from(view.context.window.SubHubNodeBatch!.selectedIds()), ['node-a', 'node-b']);
 });
 
 test('delete and test previews explain irreversible impact and quota before confirmation', async () => {
@@ -125,11 +142,77 @@ test('delete and test previews explain irreversible impact and quota before conf
 
 test('local CSV export contains only safe inventory fields and neutralizes formulas', () => {
   const view = fixture();
-  Object.assign(view.state.nodes[0], { name: '=HYPERLINK("https://bad.invalid")', type: 'vless', server: 'safe.invalid', port: 443, country: 'US', status: 'alive', source: 'secret-source' });
+  Object.assign(view.state.nodes[0], { name: ' \t=HYPERLINK("https://bad.invalid")', type: 'vless', server: 'safe.invalid', port: 443, country: 'US', status: 'alive', source: 'secret-source', node_group: 'Asia', latency_ms: 42, fail_streak: 2 });
   const csv = view.context.window.SubHubNodeBatch!.toCsv(['node-a']);
-  assert.match(csv, /name,type,server,port,country,status/);
+  assert.match(csv, /name,type,server,port,country,status,latency_ms,fail_streak,node_group/);
   assert.match(csv, /"'=HYPERLINK\(""https:\/\/bad\.invalid""\)"/);
+  assert.match(csv, /"42","2","Asia"/);
   assert.doesNotMatch(csv, /secret-source|node-a/);
+});
+
+test('export preview explains the exact selection and only the safe CSV inventory columns', () => {
+  const view = fixture();
+  const batch = view.context.window.SubHubNodeBatch!;
+  assert.match(batch.exportPreview(['node-a', 'node-b', 'missing']), /操作范围：2 个节点（Alpha、Beta）/);
+  assert.match(batch.exportPreview(['node-a']), /TCP 延迟（毫秒）/);
+  assert.match(batch.exportPreview(['node-a']), /不含内部 ID、来源、连接密钥或 Clash 延迟/);
+  const pending = view.buttons.get('btnExportSelected')!.click!();
+  assert.match(view.dialogBodies.at(-1) || '', /CSV 列：/);
+  view.confirmation.resolve(null);
+  return pending;
+});
+
+test('export downloads the exact metadata snapshot shown before confirmation', async () => {
+  const view = fixture();
+  const files: Blob[] = [];
+  Object.assign(view.context, { Blob, setTimeout(callback: () => void) { callback(); } });
+  Object.assign(view.context.window, { URL: { createObjectURL(blob: Blob) { files.push(blob); return 'blob:local'; }, revokeObjectURL() {} } });
+  Object.assign(view.context.document, { createElement() { return { click() {} }; } });
+  const pending = view.buttons.get('btnExportSelected')!.click!();
+  view.state.nodes[0].name = 'Changed after preview';
+  view.state.nodes = [];
+  view.state.selected.clear();
+  view.confirmation.resolve(true);
+  await pending;
+  assert.equal(files.length, 1);
+  const csv = await files[0].text();
+  assert.match(csv, /Alpha/);
+  assert.match(csv, /Beta/);
+  assert.doesNotMatch(csv, /Changed after preview/);
+  assert.match(view.messages[0], /已导出 2 个节点/);
+});
+
+test('export never downloads its captured snapshot after an account changes', async () => {
+  const view = fixture();
+  let downloads = 0;
+  Object.assign(view.context, { Blob });
+  Object.assign(view.context.window, { URL: { createObjectURL() { downloads++; return 'blob:local'; } } });
+  Object.assign(view.context.document, { createElement() { return { click() {} }; } });
+  const pending = view.buttons.get('btnExportSelected')!.click!();
+  view.context.authEpoch++;
+  view.confirmation.resolve(true);
+  await pending;
+  assert.equal(downloads, 0);
+  assert.deepEqual(view.messages, []);
+});
+
+test('CSV strips invisible controls before neutralizing spreadsheet formulas', () => {
+  const view = fixture();
+  view.state.nodes[0].name = '\u202e\u200b=SUM(1,2)\u0000';
+  const csv = view.context.window.SubHubNodeBatch!.toCsv(['node-a']);
+  assert.match(csv, /"'=SUM\(1,2\)"/);
+  assert.doesNotMatch(csv, /[\u0000\u202e\u200b]/);
+});
+
+test('contradictory update counts do not announce a partial success', async () => {
+  const view = fixture();
+  const pending = view.buttons.get('btnEnableSelected')!.click!();
+  view.confirmation.resolve(true);
+  await view.posted.promise;
+  view.request.resolve({ updated: 3 });
+  await pending;
+  assert.match(view.messages[0], /操作结果格式无效/);
+  assert.equal(view.refreshed, 0);
 });
 
 test('batch actions cannot submit or apply feedback after administrator login changes', async () => {

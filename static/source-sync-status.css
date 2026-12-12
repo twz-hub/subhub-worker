@@ -13,6 +13,10 @@
   gap: 12px;
 }
 
+.source-sync-status-heading .btn { min-height: 44px; }
+.source-sync-status-heading .btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.source-sync-status-message[role="status"] { line-height: 1.5; }
+
 .source-sync-status-message {
   margin: 6px 0 12px;
   color: var(--muted);

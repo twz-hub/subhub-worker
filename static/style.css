@@ -11,7 +11,7 @@
   --border-strong: rgba(255, 255, 255, 0.14);
   --text: #e8ecf4;
   --text-dim: #9aa4b5;
-  --text-faint: #6b7688;
+  --text-faint: #9aa4b5;
   --accent: #5b8cff;
   --accent-2: #22d3ee;
   --grad: linear-gradient(135deg, #4f7cff 0%, #22d3ee 100%);
@@ -35,7 +35,7 @@ body.light {
   --border-strong: rgba(15, 23, 42, 0.18);
   --text: #17203a;
   --text-dim: #4a5570;
-  --text-faint: #8590a8;
+  --text-faint: #637171;
 }
 body.light .bg-glow {
   background:
@@ -900,7 +900,7 @@ body.light {
   --border-strong: #bac6c6;
   --text: #202929;
   --text-dim: #526161;
-  --text-faint: #6e7c7c;
+  --text-faint: #637171;
   --accent: #2f7547;
   --accent-2: #217a83;
 }

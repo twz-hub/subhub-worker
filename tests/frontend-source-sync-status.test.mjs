@@ -38,10 +38,34 @@ function fixture({ admin = true } = {}) {
   const nodes = [];
   const parent = new ElementStub('main');
   const requests = [];
-  const window = {};
+  const windowListeners = new Map();
+  const documentListeners = new Map();
+  const timers = new Map();
+  let nextTimer = 1;
+  let panelVisible = true;
+  let routeObserver = null;
+  const navigator = { onLine: true };
+  const window = { addEventListener(type, callback) { windowListeners.set(type, callback); },
+    clearTimeout(id) { timers.delete(id); },
+    setTimeout(callback, delay) { const id = nextTimer++; timers.set(id, { callback, delay }); return id; } };
+  const document = { visibilityState: 'visible', createElement: tag => { const node = new ElementStub(tag); nodes.push(node); return node; },
+    addEventListener(type, callback) { documentListeners.set(type, callback); } };
   let epoch = 3;
   let allowed = admin;
-  runInNewContext(script, { window, document: { createElement: tag => { const node = new ElementStub(tag); nodes.push(node); return node; } }, Date });
+  class MutationObserverStub {
+    constructor(callback) { routeObserver = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  const page = new ElementStub('section');
+  const originalCreate = document.createElement;
+  document.createElement = tag => {
+    const node = originalCreate(tag);
+    node.getClientRects = () => panelVisible ? [{}] : [];
+    node.closest = () => page;
+    return node;
+  };
+  runInNewContext(script, { window, document, Date, navigator, MutationObserver: MutationObserverStub });
   const panel = window.SubHubSourceSyncStatus;
   panel.bind({
     authorized: () => allowed,
@@ -49,11 +73,13 @@ function fixture({ admin = true } = {}) {
     api(path) { const task = deferred(); requests.push({ path, ...task }); return task.promise; },
   });
   const root = panel.mount(parent);
-  // debug
-  // console.error('mounted', root?.children.length, root?.textContent, requests.length);
   return {
-    panel, parent, root, nodes, requests,
+    panel, parent, root, nodes, requests, timers, document, windowListeners, documentListeners,
     setAuth(value, nextEpoch = epoch + 1) { allowed = value; epoch = nextEpoch; },
+    setOnline(value) { navigator.onLine = value; windowListeners.get(value ? 'online' : 'offline')?.(); },
+    setVisibility(value) { document.visibilityState = value; documentListeners.get('visibilitychange')?.(); },
+    setPanelVisible(value) { panelVisible = value; routeObserver?.(); },
+    async tick(id) { const item = timers.get(id); timers.delete(id); item?.callback(); await Promise.resolve(); },
   };
 }
 
@@ -147,4 +173,99 @@ test('unauthorized users make no status request and logout invalidates late resp
   view.requests[0].resolve({ sources: [source()] });
   assert.equal(await loading, false);
   assert.doesNotMatch(view.root.textContent, /相同正文命中率/);
+});
+
+test('automatic polling is bounded by exponential backoff and stops after five failures', async () => {
+  const view = fixture();
+  const first = view.panel.update([{ id: 'opaque-source-id' }]);
+  view.requests[0].resolve({ sources: [source()] });
+  await first;
+  let timer = [...view.timers.entries()][0];
+  assert.equal(timer[1].delay, 60000);
+  await view.tick(timer[0]);
+  assert.equal(view.requests.length, 2);
+  view.requests[1].reject(new Error('temporary failure'));
+  await Promise.resolve(); await Promise.resolve();
+  timer = [...view.timers.entries()][0];
+  assert.equal(timer[1].delay, 120000);
+  for (let failure = 1; failure < 4; failure++) {
+    await view.tick(timer[0]);
+    const request = view.requests.at(-1);
+    request.reject(new Error('temporary failure'));
+    await Promise.resolve(); await Promise.resolve();
+    timer = [...view.timers.entries()][0];
+    assert.equal(timer[1].delay, Math.min(900000, 60000 * 2 ** (failure + 1)));
+  }
+  assert.equal(timer[1].delay, 900000);
+  await view.tick(timer[0]);
+  view.requests.at(-1).reject(new Error('temporary failure'));
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(view.timers.size, 0);
+  assert.match(view.root.textContent, /自动更新已停止/);
+});
+
+test('hidden/offline panels pause timers; visibility and connectivity restore polling', async () => {
+  const view = fixture();
+  const initial = view.panel.update([{ id: 'opaque-source-id' }]);
+  view.requests[0].resolve({ sources: [source()] }); await initial;
+  assert.equal(view.timers.size, 1);
+  view.setVisibility('hidden');
+  assert.equal(view.timers.size, 0);
+  view.setVisibility('visible');
+  assert.equal(view.timers.size, 1);
+  view.setOnline(false);
+  assert.equal(view.timers.size, 0);
+  view.setOnline(true);
+  assert.equal(view.timers.size, 1);
+});
+
+test('pause control, manual retry and logout clear pending automatic reads', async () => {
+  const view = fixture();
+  const loading = view.panel.update([{ id: 'opaque-source-id' }]);
+  view.requests[0].resolve({ sources: [source()] }); await loading;
+  const pause = view.nodes.find(node => node.tagName === 'button' && node.textContent.includes('暂停自动更新'));
+  pause.click();
+  assert.equal(view.timers.size, 0);
+  assert.equal(pause.attributes.get('aria-pressed'), 'false');
+  pause.click();
+  assert.equal(view.timers.size, 1);
+  view.setAuth(false);
+  view.panel.clear();
+  assert.equal(view.timers.size, 0);
+  assert.match(view.root.textContent, /已停止/);
+});
+
+test('route-hidden panels pause reads and resume with one bounded timer', async () => {
+  const view = fixture();
+  const loading = view.panel.update([{ id: 'opaque-source-id' }]);
+  view.requests[0].resolve({ sources: [source()] }); await loading;
+  view.setPanelVisible(false);
+  assert.equal(view.timers.size, 0);
+  assert.equal(await view.panel.refresh(true), false);
+  assert.equal(view.requests.length, 1);
+  view.setPanelVisible(true);
+  assert.equal(view.timers.size, 1);
+  assert.equal([...view.timers.values()][0].delay, 60000);
+  view.setPanelVisible(true);
+  assert.equal(view.timers.size, 1);
+});
+
+test('cancelled timer and old same-session request cannot interfere after clear', async () => {
+  const view = fixture();
+  const initial = view.panel.update([{ id: 'opaque-source-id' }]);
+  view.requests[0].resolve({ sources: [source()] }); await initial;
+  const cancelled = [...view.timers.values()][0];
+  view.panel.clear();
+  const current = view.panel.update([{ id: 'new-source' }]);
+  cancelled.callback();
+  assert.equal(view.requests.length, 2);
+  view.requests[1].resolve({ sources: [] }); await current;
+  const previous = view.panel.refresh(true);
+  view.panel.clear();
+  const next = view.panel.update([{ id: 'new-source' }]);
+  view.requests[2].resolve({ sources: [source()] }); await previous;
+  assert.match(view.root.textContent, /正在读取/);
+  assert.equal(view.timers.size, 0);
+  view.requests[3].resolve({ sources: [] }); await next;
+  assert.equal(view.timers.size, 1);
 });

@@ -10,7 +10,6 @@
 <link rel="stylesheet" href="/health-analytics.css">
 <link rel="stylesheet" href="/subscription-tools.css">
 <link rel="stylesheet" href="/account-security.css">
-<link rel="stylesheet" href="/source-sync-status.css">
 <link rel="stylesheet" href="/mobile-ux.css">
 <link rel="stylesheet" href="/keyboard-shortcuts.css">
 <link rel="stylesheet" href="/panel-preferences.css">
@@ -19,12 +18,8 @@
 <link rel="stylesheet" href="/node-detail.css">
 <link rel="stylesheet" href="/sub-links-ux.css">
 <link rel="stylesheet" href="/panel-offline.css">
-<link rel="stylesheet" href="/health-trends-api.css">
 <link rel="stylesheet" href="/command-palette.css">
 <link rel="stylesheet" href="/node-compare.css">
-<link rel="stylesheet" href="/panel-observations.css">
-<link rel="stylesheet" href="/signed-links.css">
-<link rel="stylesheet" href="/health-alert-rules.css">
 <link rel="stylesheet" href="/node-window.css">
 </head>
 <body>
@@ -379,8 +374,14 @@
     </div>
     <div id="panelOnboardingMount"></div>
     <div id="healthAnalyticsMount"></div>
-    <div id="healthTrendsMount"></div>
-    <div id="panelObservationsMount"></div>
+    <div id="healthTrendsMount">
+      <button id="healthTrendsLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="healthTrendsMount" aria-describedby="healthTrendsLoadStatus">加载保留健康趋势</button>
+      <span id="healthTrendsLoadStatus" role="status" aria-live="polite">点击后加载趋势工具，再选择范围读取；不会自动请求。</span>
+    </div>
+    <div id="panelObservationsMount">
+      <button id="panelObservationsLoad" class="btn btn-ghost panel-deferred-trigger" type="button" data-panel-deferred="observations" aria-controls="panelObservationsMount" aria-describedby="panelObservationsLoadStatus">按需加载运维观察</button>
+      <span id="panelObservationsLoadStatus" class="panel-deferred-status" role="status" aria-live="polite">点击后读取审计、来源标签或地区观测视图；不会自动请求。</span>
+    </div>
   </section>
 
   <!-- ============ 节点管理 ============ -->
@@ -516,7 +517,10 @@
         <button class="icon-btn" id="btnRefreshSubs" type="button" title="刷新订阅源列表" aria-label="刷新订阅源列表"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
       </div>
       <div id="subSourceList" class="sub-source-list" aria-live="polite"><div class="empty-mini">正在加载订阅源...</div></div>
-      <div id="sourceSyncStatusMount"></div>
+      <div id="sourceSyncStatusMount">
+        <button id="sourceSyncStatusLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="sourceSyncStatusMount" aria-describedby="sourceSyncStatusLoadStatus">加载云端同步状态</button>
+        <span id="sourceSyncStatusLoadStatus" role="status" aria-live="polite">点击后读取状态；可见且在线时每 60 秒更新，可暂停，不会触发来源同步。</span>
+      </div>
     </div>
   </section>
 
@@ -580,7 +584,10 @@
       </div>
       <div id="tokenList" class="token-list"></div>
       <div id="subLinksUxMount"></div>
-      <div id="signedLinksMount"></div>
+      <div id="signedLinksMount">
+        <button id="signedLinksLoad" class="btn btn-ghost panel-deferred-trigger" type="button" data-panel-deferred="signedLinks" aria-controls="signedLinksMount" aria-describedby="signedLinksLoadStatus">按需加载签名链接管理</button>
+        <span id="signedLinksLoadStatus" class="panel-deferred-status" role="status" aria-live="polite">点击后加载签名链接工具；不会自动生成链接。</span>
+      </div>
     </div>
 
     <div class="card" id="exportGroupDetails">
@@ -601,7 +608,10 @@
     <div class="page-head"><h2>设置</h2></div>
     <div class="card" id="panelLanguageMount"></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
-    <div id="healthAlertRulesMount" data-settings-section="runtime"></div>
+    <div id="healthAlertRulesMount" data-settings-section="runtime">
+      <button id="healthAlertRulesLoad" class="btn btn-ghost panel-deferred-trigger" type="button" data-panel-deferred="healthAlertRules" aria-controls="healthAlertRulesMount" aria-describedby="healthAlertRulesLoadStatus">按需加载健康告警规则</button>
+      <span id="healthAlertRulesLoadStatus" class="panel-deferred-status" role="status" aria-live="polite">点击后加载本地草稿工具；不会自动读取告警报告。</span>
+    </div>
     <div class="choice-strip settings-filter" id="settingsFilter" role="group" aria-label="设置分类">
       <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
       <button class="chip" type="button" data-category="runtime" aria-pressed="false">运行与调度</button>
@@ -948,7 +958,6 @@
 <script defer src="/node-saved-views.js"></script>
 <script defer src="/subscription-tools.js"></script>
 <script defer src="/node-workspace.js"></script>
-<script defer src="/source-sync-status.js"></script>
 <script defer src="/keyboard-shortcuts.js"></script>
 <script defer src="/panel-preferences.js"></script>
 <script defer src="/panel-onboarding.js"></script>
@@ -957,13 +966,10 @@
 <script defer src="/node-detail.js"></script>
 <script defer src="/sub-links-ux.js"></script>
 <script defer src="/panel-offline.js"></script>
-<script defer src="/health-trends-api.js"></script>
 <script defer src="/command-palette.js"></script>
 <script defer src="/node-compare.js"></script>
-<script defer src="/panel-observations.js"></script>
-<script defer src="/signed-links.js"></script>
-<script defer src="/health-alert-rules.js"></script>
 <script defer src="/node-window.js"></script>
+<script defer src="/panel-deferred-assets.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>
 <script defer src="/mobile-ux.js"></script>

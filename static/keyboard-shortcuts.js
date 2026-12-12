@@ -7,6 +7,8 @@
   let trigger = null;
   let origin = null;
   let owner = null;
+  let managed = false;
+  const background = new Map();
   const session = () => dependencies.getSession?.() || {};
   const allowed = () => session().admin === true;
   const visible = node => !!node && !node.hidden && !node.closest?.('[hidden]') && node.getClientRects().length > 0;
@@ -18,17 +20,40 @@
     if (!mask) return;
     const sameOwner = owner === session().epoch && allowed();
     mask.hidden = true;
+    if (!restore || !sameOwner) owner = null;
+    if (managed) dependencies.closeDialogFocus?.(mask);
+    for (const [node, inert] of background) node.inert = inert;
+    background.clear();
+    trigger?.setAttribute('aria-expanded', 'false');
+    if (!managed && restore && sameOwner && visible(origin)) origin.focus();
+    managed = false;
     owner = null;
-    if (restore && sameOwner && visible(origin)) origin.focus();
     origin = null;
   }
 
   function open() {
-    if (!allowed() || blocked() || !mask) return;
+    if (!allowed() || blocked() || !mask || !mask.hidden) return;
     origin = document.activeElement;
     owner = session().epoch;
     mask.hidden = false;
-    closeButton.focus();
+    trigger?.setAttribute('aria-expanded', 'true');
+    managed = typeof dependencies.openDialogFocus === 'function' && typeof dependencies.closeDialogFocus === 'function';
+    if (managed) {
+      const previous = origin, capturedOwner = owner;
+      const safeOrigin = {
+        get isConnected() { return allowed() && owner === capturedOwner && session().epoch === capturedOwner && visible(previous); },
+        closest: selector => previous?.closest?.(selector),
+        focus: () => previous?.focus(),
+      };
+      dependencies.openDialogFocus(mask, closeButton, safeOrigin, () => close());
+    } else {
+      for (const node of document.body.children) {
+        if (node === mask) continue;
+        background.set(node, node.inert);
+        node.inert = true;
+      }
+      closeButton.focus();
+    }
   }
 
   function keydown(event) {
@@ -71,6 +96,7 @@
     trigger = document.createElement('button');
     trigger.type = 'button'; trigger.className = 'btn btn-ghost btn-sm';
     trigger.textContent = '快捷键 ?'; trigger.setAttribute('aria-haspopup', 'dialog');
+    trigger.setAttribute('aria-expanded', 'false');
     trigger.addEventListener('click', open);
     parent.appendChild(trigger);
     mask = document.createElement('div'); mask.hidden = true; mask.className = 'keyboard-help-mask';
@@ -82,6 +108,11 @@
     dialog.append(title, body, closeButton); mask.appendChild(dialog); document.body.appendChild(mask);
     mask.addEventListener('click', event => { if (event.target === mask) close(); });
     document.addEventListener('keydown', keydown);
+    document.addEventListener('focusin', event => {
+      if (!mask || mask.hidden) return;
+      if (!allowed() || owner !== session().epoch) { close(false); return; }
+      if (!mask.contains(event.target)) closeButton.focus();
+    });
   }
 
   globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, clear() { close(false); }, open, isOpen: () => !!mask && !mask.hidden });

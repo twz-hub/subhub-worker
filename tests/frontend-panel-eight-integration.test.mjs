@@ -5,12 +5,21 @@ import { runInNewContext } from 'node:vm';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
-test('eighth-block modules load before app and clear private state on logout', () => {
+test('eighth-block modules load only after an accessible explicit action', () => {
   const cleanup = app.slice(app.indexOf('function showAuthMask('), app.indexOf('function setAuthPasswordVisible('));
   for (const [file, name] of [['panel-observations', 'SubHubPanelObservations'], ['signed-links', 'SubHubSignedLinks'], ['health-alert-rules', 'SubHubHealthAlertRules']]) {
-    assert.ok(html.indexOf(`src="/${file}.js"`) < html.indexOf('src="/app.js"'));
+    assert.doesNotMatch(html, new RegExp(`<script[^>]+src="/${file}\\.js"`));
+    assert.doesNotMatch(html, new RegExp(`<link[^>]+href="/${file}\\.css"`));
     assert.ok(cleanup.includes(`${name}?.clear()`));
     assert.ok(!app.includes(`${name}?.refresh(`));
+  }
+  assert.ok(html.indexOf('src="/panel-deferred-assets.js"') < html.indexOf('src="/app.js"'));
+  assert.ok(app.includes("SubHubPanelDeferredAssets?.register('observations'"));
+  assert.ok(app.includes("SubHubPanelDeferredAssets?.register('signedLinks'"));
+  assert.ok(app.includes("SubHubPanelDeferredAssets?.register('healthAlertRules'"));
+  for (const id of ['panelObservationsLoad', 'signedLinksLoad', 'healthAlertRulesLoad']) {
+    assert.ok(html.includes(`id="${id}"`));
+    assert.ok(html.includes(`aria-describedby="${id}Status"`));
   }
   assert.ok(html.includes('/node-window.js'));
 });
