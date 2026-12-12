@@ -47,6 +47,15 @@
     return lines.join('\n');
   }
 
+  function utf8Bytes(value) {
+    let bytes = 0;
+    for (const character of value) {
+      const point = character.codePointAt(0);
+      bytes += point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
+    }
+    return bytes;
+  }
+
   function clear() {
     revision++; includeQuota = false; format = 'text'; content?.replaceChildren();
     if (status) status.textContent = '';
@@ -117,8 +126,8 @@
       operation++;
       const data = aggregate(dependencies.getSubs?.());
       preview = serialize(data, format, includeQuota); output.textContent = preview;
-      previewInfo.textContent = text('预览范围：' + data.rows.length + ' 个已加载来源' + (data.truncated ? '（已截断）' : '') + '；' + preview.length + ' 个字符。计数只代表当前预览。',
-        'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters. Counts describe this preview only.');
+      previewInfo.textContent = text('预览范围：' + data.rows.length + ' 个已加载来源' + (data.truncated ? '（已截断）' : '') + '；' + preview.length + ' 个字符，UTF-8 ' + utf8Bytes(preview) + ' 字节。计数只代表当前预览。',
+        'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters, ' + utf8Bytes(preview) + ' UTF-8 bytes. Counts describe this preview only.');
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
       status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
     });
@@ -154,5 +163,5 @@
     root.append(content, status); parent.appendChild(root); update(); return root;
   }
 
-  window.SubHubPanelSharePageV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, aggregate, serialize });
+  window.SubHubPanelSharePageV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, aggregate, serialize, utf8Bytes });
 })();

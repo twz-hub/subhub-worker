@@ -84,6 +84,15 @@
     return { count: ids.size, nodes: found, valid: ids.size >= 2 && ids.size <= 4 && found.length === ids.size };
   }
 
+  function medianLatency(nodes) {
+    const values = nodes.map(node => node?.latency_ms).filter(value => typeof value === 'number' && Number.isFinite(value) && value >= 0).sort((left, right) => left - right);
+    if (!values.length) return null;
+    const middle = Math.floor(values.length / 2);
+    return values.length % 2 ? values[middle] : values[middle - 1] / 2 + values[middle] / 2;
+  }
+
+  const latencyText = value => Number.isInteger(value) ? String(value) : value.toFixed(1);
+
   function close(restore = true) {
     if (!mask) return;
     const canRestore = restore && authorized() && owner === epoch();
@@ -100,6 +109,7 @@
     content.replaceChildren();
     heading.textContent = copy('节点对比', 'Node comparison');
     closeButton.textContent = copy('关闭对比', 'Close comparison');
+    const baselineLatency = medianLatency(nodes);
     const scores = nodes.map(node => {
       const result = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
       return result && Number.isFinite(result.score) ? result.score : null;
@@ -114,12 +124,18 @@
       const samples = history(node);
       const successes = samples.filter(sample => sample.ok === 1).length;
       const latency = typeof node.latency_ms === 'number' && Number.isFinite(node.latency_ms) && node.latency_ms >= 0 ? node.latency_ms + ' ms' : '—';
+      const latencyDelta = baselineLatency === null || !Number.isFinite(node.latency_ms) || node.latency_ms < 0
+        ? copy('未知', 'Unknown')
+        : node.latency_ms === baselineLatency ? copy('与中位数相同', 'At selected median')
+          : copy(`较所选中位数${node.latency_ms < baselineLatency ? '快' : '慢'} ${latencyText(Math.abs(node.latency_ms - baselineLatency))} ms`,
+            `${node.latency_ms < baselineLatency ? 'Faster' : 'Slower'} than selected median by ${latencyText(Math.abs(node.latency_ms - baselineLatency))} ms`);
       const labels = { alive: copy('存活', 'Alive'), dead: copy('失效', 'Unavailable'), unknown: copy('未检测', 'Untested'), checking: copy('检测中', 'Probing') };
       const values = [
         [copy('质量评分', 'Quality score'), quality?.score == null ? copy('待评估', 'Unrated') : quality.score + ' / 100 · ' + quality.label],
         [copy('所选中评分位置', 'Selected-set score position'), rank],
         [copy('检测状态', 'Probe status'), Object.hasOwn(labels, node.status) ? labels[node.status] : labels.unknown],
         [copy('TCP 延迟', 'TCP latency'), latency],
+        [copy('相对所选节点中位数', 'Vs. selected-node median'), latencyDelta],
         [copy('协议', 'Protocol'), typeof node.type === 'string' ? node.type : '—'],
         [copy('地区', 'Region'), dependencies.countryLabel?.(node.country || 'OTHER') || node.country || '—'],
         [copy('有效历史', 'Retained evidence'), samples.length ? copy(`${successes} 存活 / ${samples.length} 次`, `${successes} successful / ${samples.length} samples`) : copy('暂无有效样本', 'No valid samples')],
@@ -133,7 +149,7 @@
       card.appendChild(reasons);
       content.appendChild(card);
     }
-    status.textContent = copy('仅比较已加载节点；历史为最近最多 14 条有效 TCP 记录，不代表代理网速或长期可用率。', 'Only loaded nodes are compared. History covers at most 14 retained valid TCP observations, not proxy throughput or long-term availability.');
+    status.textContent = copy('延迟基准仅取当前所选且有有效延迟值的节点中位数；仅比较已加载节点，历史为最近最多 14 条有效 TCP 记录，不代表代理网速或长期可用率。', 'The latency baseline is the median among selected nodes with valid latency values. Only loaded nodes are compared; history covers at most 14 retained valid TCP observations, not proxy throughput or long-term availability.');
   }
 
   function update() {
@@ -188,5 +204,5 @@
     return trigger;
   }
 
-  window.SubHubNodeCompare = Object.freeze({ bind(value) { close(false); dependencies = value || {}; }, mount, update, open, radarData, clear() { close(false); update(); } });
+  window.SubHubNodeCompare = Object.freeze({ bind(value) { close(false); dependencies = value || {}; }, mount, update, open, radarData, medianLatency, clear() { close(false); update(); } });
 })();

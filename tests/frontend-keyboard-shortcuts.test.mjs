@@ -59,6 +59,14 @@ test('list navigation and selection only use rendered visible nodes and no write
   assert.match(view.mask.children[0].children[2].textContent, /已聚焦节点搜索/);
 });
 
+test('Home and End jump to the first and last currently rendered node', () => {
+  const view = fixture();
+  view.key('End'); assert.equal(view.document.activeElement, view.list[1].name);
+  assert.match(view.mask.children[0].children[2].textContent, /已聚焦第 2 个当前显示节点/);
+  view.key('Home'); assert.equal(view.document.activeElement, view.list[0].name);
+  assert.match(view.mask.children[0].children[1].textContent, /Home \/ End/);
+});
+
 test('custom mappings reject duplicate or reserved keys and leave the previous mapping intact', () => {
   const view = fixture();
   const value = { enabled: true, keys: { search: 's', next: 'n', previous: 'p', select: 't', all: 'z' } };

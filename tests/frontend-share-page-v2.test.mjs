@@ -46,6 +46,13 @@ test('aggregate and text serialization are bounded and redact source identity', 
   assert.doesNotMatch(output, /secret|https|token/);
 });
 
+test('UTF-8 size accounting matches browser encoding for ASCII, Unicode, emoji and malformed surrogates', () => {
+  const view = fixture();
+  for (const value of ['', 'ASCII', '节点', '🛡️', '\ud800']) {
+    assert.equal(view.api.utf8Bytes(value), new TextEncoder().encode(value).byteLength);
+  }
+});
+
 test('json format is explicit anonymous metadata and quota is opt-in', () => {
   const view = fixture();
   const data = view.api.aggregate([{ node_count: 2, traffic: { total: 100, upload: 4, download: 5 } }]);
@@ -64,8 +71,10 @@ test('preview must be generated before copy and copy failure is actionable', asy
   await actions[1].events.click();
   assert.equal(view.copied.length, 0);
   actions[0].events.click();
-  assert.match(content.children[5].textContent, /1 个已加载来源.*个字符。计数只代表当前预览/);
+  assert.match(content.children[5].textContent, /1 个已加载来源.*个字符，UTF-8 \d+ 字节。计数只代表当前预览/);
   assert.equal(content.children[4].textContent.length, Number(content.children[5].textContent.match(/；(\d+) 个字符/)[1]));
+  assert.equal(new TextEncoder().encode(content.children[4].textContent).byteLength,
+    Number(content.children[5].textContent.match(/UTF-8 (\d+) 字节/)[1]));
   confirm(view);
   await actions[1].events.click();
   assert.equal(view.copied.length, 1);

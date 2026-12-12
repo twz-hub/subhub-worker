@@ -96,6 +96,23 @@ test('radar preserves unknown axes and bounds latency and retained TCP evidence'
   assert.equal(mixed[2].value, 2 / 14 * 100);
 });
 
+test('comparison explains latency against a bounded selected-set median without inventing missing values', () => {
+  const view = fixture();
+  view.nodes[0].latency_ms = 20;
+  view.nodes[1].latency_ms = 40;
+  view.nodes[2].latency_ms = 100;
+  assert.equal(view.api.medianLatency([view.nodes[0], view.nodes[1], view.nodes[2]]), 40);
+  assert.equal(view.api.medianLatency([{ latency_ms: NaN }, { latency_ms: -1 }]), null);
+  view.select(['one', 'two', 'three']); view.api.open();
+  assert.match(view.mask.textContent, /较所选中位数快 20 ms/);
+  assert.match(view.mask.textContent, /与中位数相同/);
+  assert.match(view.mask.textContent, /较所选中位数慢 60 ms/);
+  assert.match(view.mask.textContent, /延迟基准仅取当前所选/);
+  view.nodes[1].latency_ms = NaN;
+  view.api.update();
+  assert.match(view.mask.textContent, /相对所选节点中位数 未知/);
+});
+
 test('radar never draws a complete evidence polygon for missing dimensions and provides text equivalents', () => {
   const view = fixture();
   for (const node of view.nodes) { delete node.latency_ms; node.history = []; node.status = 'unknown'; }

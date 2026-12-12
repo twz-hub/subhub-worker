@@ -31,7 +31,9 @@
   }
   function snapshot() { return normalize(preferences); }
   function renderPreferences() {
-    if (helpBody) helpBody.textContent = (preferences.enabled ? '节点工作区：' + Object.entries(names).map(([action, name]) => preferences.keys[action] + ' ' + name).join('；') + '；↑ / ↓ 也可移动。' : '节点操作快捷键已关闭。') + ' ? 显示帮助；Esc 关闭帮助。全选仅包含当前已渲染节点。输入框、组合输入、修饰键与其他弹窗中暂停。不会删除、测活或提交变更。';
+    if (helpBody) helpBody.textContent = copy(
+      (preferences.enabled ? '节点工作区：' + Object.entries(names).map(([action, name]) => preferences.keys[action] + ' ' + name).join('；') + '；↑ / ↓ 移动，Home / End 跳到首尾。' : '节点操作快捷键已关闭。') + ' ? 显示帮助；Esc 关闭帮助。全选仅包含当前已渲染节点。输入框、组合输入、修饰键与其他弹窗中暂停。不会删除、测活或提交变更。',
+      (preferences.enabled ? 'Node workspace: ' + Object.entries(names).map(([action, name]) => preferences.keys[action] + ' ' + ({ '聚焦搜索': 'Focus search', '下一个节点': 'Next node', '上一个节点': 'Previous node', '切换当前选择': 'Toggle selection', '全选已渲染节点': 'Select rendered nodes' })[name]).join('; ') + '; ↑ / ↓ move, Home / End jump to the first or last item.' : 'Node shortcuts are disabled.') + ' ? opens help; Esc closes it. Select-all is limited to rendered nodes. Pauses in editable fields, composition, modifiers and other dialogs. Never deletes, probes or submits changes.');
     if (!settings) return;
     settings.enabled.checked = preferences.enabled;
     for (const action of Object.keys(defaults)) settings.inputs[action].value = preferences.keys[action];
@@ -165,6 +167,12 @@
     if (!list.length) return;
     const current = document.activeElement?.closest?.('.node-row');
     const index = list.indexOf(current);
+    if (event.key === 'Home' || event.key === 'End') {
+      const next = event.key === 'Home' ? 0 : list.length - 1;
+      const button = list[next].querySelector('.node-name');
+      if (button) { event.preventDefault(); button.focus(); announce('已聚焦第 ' + (next + 1) + ' 个当前显示节点。', 'Focused visible node ' + (next + 1) + '.'); }
+      return;
+    }
     if (['ArrowDown', 'ArrowUp', preferences.keys.next, preferences.keys.previous].includes(event.key)) {
       const step = ['ArrowDown', preferences.keys.next].includes(event.key) ? 1 : -1;
       const next = index < 0 ? (step > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, index + step));

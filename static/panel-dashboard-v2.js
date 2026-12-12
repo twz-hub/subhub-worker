@@ -159,7 +159,7 @@
     }
     const metrics = create('div', undefined, 'panel-dashboard-v2-metrics');
     metrics.append(metric(text('节点总数', 'Nodes'), data.total, text('当前已加载节点', 'Currently loaded nodes')),
-      metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : data.availability + '%', data.alive + text(' 存活 · ', ' alive · ') + data.dead + text(' 失效', ' unavailable'), data.availability === null ? 'unknown' : data.availability >= 90 ? 'good' : 'warn'),
+      metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : data.availability + '%', data.alive + text(' 存活 / ', ' alive / ') + (data.alive + data.dead) + text(' 个已测活 · ', ' probed · ') + data.unknown + text(' 个待检测', ' unprobed'), data.availability === null ? 'unknown' : data.availability >= 90 ? 'good' : 'warn'),
       metric(text('平均评分', 'Average score'), data.averageScore === null ? text('待评估', 'Unrated') : data.averageScore + ' / 100', data.scored + text(' 个节点有评分', ' nodes rated')),
       metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : data.recentEvidence.failureRate + '%', data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failureRate > 0 ? 'warn' : 'good'),
       metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('评分检测到超过 24 小时或缺少可信时间', 'Scoring detects evidence older than 24 hours or missing a trusted timestamp'), data.stale ? 'warn' : 'good'),
