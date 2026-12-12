@@ -13,7 +13,7 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map()) {
   if (initial !== null) values.set(key(initialUser), initial);
   const elements = new Map();
   for (const id of ['savedNodeViews', 'savedNodeViewName', 'savedNodeViewStatus', 'btnSaveNodeView',
-    'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter']) {
+    'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter', 'protocolFilter', 'sourceFilter']) {
     const handlers = new Map();
     elements.set(id, { value: '', disabled: false, textContent: '', children: [], dataset: {},
       replaceChildren(...children) { this.children = children; },
@@ -64,7 +64,7 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   elements.get('sortMode').value = 'latency';
   elements.get('btnSaveNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a'))), [
-    { name: 'Fast Japan', status: 'alive', country: 'JP', sort: 'latency', quality: '' },
+    { name: 'Fast Japan', status: 'alive', country: 'JP', sort: 'latency', quality: '', protocol: '', source: '' },
   ]);
   assert.equal(elements.get('savedNodeViewStatus').textContent, '已保存（搜索关键词不保存）');
 
@@ -79,7 +79,7 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   elements.get('sortMode').value = 'name';
   elements.get('btnUpdateNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a')))[0], {
-    name: 'Fast Japan', status: 'dead', country: 'SG', sort: 'name', quality: '',
+    name: 'Fast Japan', status: 'dead', country: 'SG', sort: 'name', quality: '', protocol: '', source: '',
   });
 
   elements.get('btnDeleteNodeView').click();
@@ -94,7 +94,7 @@ test('quality grades and ordering survive save, apply, and update', () => {
   elements.get('sortMode').value = 'quality';
   elements.get('btnSaveNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a')))[0], {
-    name: 'Best nodes', status: '', country: '', sort: 'quality', quality: 'excellent',
+    name: 'Best nodes', status: '', country: '', sort: 'quality', quality: 'excellent', protocol: '', source: '',
   });
   elements.get('btnApplyNodeView').click();
   assert.equal(events[0].detail.quality, 'excellent');
@@ -121,6 +121,54 @@ test('legacy views default to all grades while invalid stored and current grades
   elements.get('btnSaveNodeView').click();
   assert.equal(elements.get('savedNodeViewStatus').textContent, '当前筛选无效');
   assert.equal(values.get(key('admin-a')), before);
+});
+
+test('protocol and source facets survive save, apply, and update without losing other filters', () => {
+  const { elements, values, events } = fixture();
+  elements.get('savedNodeViewName').value = 'Provider protocol';
+  elements.get('protocolFilter').value = 'hysteria2';
+  elements.get('sourceFilter').value = 'subscription';
+  elements.get('qualityFilter').value = 'good';
+  elements.get('btnSaveNodeView').click();
+  const saved = JSON.parse(values.get(key('admin-a')))[0];
+  assert.equal(saved.protocol, 'hysteria2');
+  assert.equal(saved.source, 'subscription');
+  assert.equal(saved.quality, 'good');
+  elements.get('btnApplyNodeView').click();
+  assert.equal(events[0].detail.protocol, 'hysteria2');
+  assert.equal(events[0].detail.source, 'subscription');
+  elements.get('protocolFilter').value = 'ss';
+  elements.get('sourceFilter').value = '';
+  elements.get('btnUpdateNodeView').click();
+  const updated = JSON.parse(values.get(key('admin-a')))[0];
+  assert.equal(updated.protocol, 'ss');
+  assert.equal(updated.source, '');
+  assert.equal(updated.quality, 'good');
+});
+
+test('legacy facet fields default to all while malformed facet tokens cannot be stored or applied', () => {
+  const { elements, values, events } = fixture(JSON.stringify([
+    { name: 'Legacy', status: '', country: '', sort: 'default' },
+    { name: 'URL', status: '', country: '', sort: 'default', source: 'https://private.invalid' },
+    { name: 'Null', status: '', country: '', sort: 'default', protocol: null },
+    { name: 'Long', status: '', country: '', sort: 'default', protocol: 'a'.repeat(129) },
+    { name: 'Newline', status: '', country: '', sort: 'default', protocol: 'ss\n' },
+  ]));
+  assert.equal(elements.get('savedNodeViews').children.length, 2);
+  elements.get('savedNodeViews').value = '0';
+  elements.get('savedNodeViews').dispatch('change');
+  elements.get('btnApplyNodeView').click();
+  assert.equal(events[0].detail.protocol, '');
+  assert.equal(events[0].detail.source, '');
+  const before = values.get(key('admin-a'));
+  for (const [field, value] of [['protocolFilter', 'ss<script>'], ['sourceFilter', 'https://private.invalid'], ['protocolFilter', 'ss\n'], ['sourceFilter', 'text\n']]) {
+    elements.get('savedNodeViewName').value = 'Rejected';
+    elements.get(field).value = value;
+    elements.get('btnSaveNodeView').click();
+    assert.equal(elements.get('savedNodeViewStatus').textContent, '当前筛选无效');
+    assert.equal(values.get(key('admin-a')), before);
+    elements.get(field).value = '';
+  }
 });
 
 test('malformed storage is filtered, names are unique, and saved views are capped', () => {

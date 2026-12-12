@@ -365,21 +365,20 @@
   <!-- ============ 节点管理 ============ -->
   <section class="page" id="page-nodes" hidden>
     <div class="page-head">
-      <h2>节点管理</h2>
+      <div><h2>节点工作区</h2><p class="node-workspace-summary" id="nodeWorkspaceSummary" role="status" aria-live="polite">筛选节点，查看质量并管理当前结果。</p></div>
       <div class="page-head-actions">
-        <button class="btn btn-primary btn-sm" id="btnTestVisible"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活当前列表</button>
+        <button class="btn btn-primary btn-sm" id="btnTestVisible" aria-describedby="nodeResultCount"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活当前列表</button>
         <button class="btn btn-ghost btn-sm" id="btnRefreshNodes"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg>刷新</button>
       </div>
     </div>
 
     <div class="node-filters" role="group" aria-label="筛选节点">
-      <label class="filter-field filter-search"><span>搜索节点</span><input class="input" id="nodeSearch" type="search" placeholder="名称、地址、地区或分组"></label>
-      <label class="filter-field"><span>地区或分组</span><select class="input" id="countryFilter"><option value="">不限地区或分组</option></select></label>
-      <label class="filter-field"><span>质量等级</span><select class="input" id="qualityFilter">
+      <label class="filter-field filter-search"><span>搜索节点</span><input class="input" id="nodeSearch" type="search" placeholder="名称、地址、地区或分组" aria-controls="nodeList"></label>
+      <label class="filter-field"><span>地区或分组</span><select class="input" id="countryFilter" aria-controls="nodeList"><option value="">不限地区或分组</option></select></label>
+      <label class="filter-field"><span>协议</span><select class="input" id="protocolFilter" aria-controls="nodeList"><option value="">全部协议</option></select></label>
+      <label class="filter-field"><span>来源</span><select class="input" id="sourceFilter" aria-controls="nodeList"><option value="">全部来源</option></select></label>
+      <label class="filter-field"><span>质量等级</span><select class="input" id="qualityFilter" aria-controls="nodeList">
         <option value="">全部质量等级</option><option value="excellent">优秀</option><option value="good">良好</option><option value="fair">一般</option><option value="poor">较差</option><option value="unknown">待评估</option>
-      </select></label>
-      <label class="filter-field"><span>排序方式</span><select class="input" id="sortMode">
-        <option value="default">默认排序</option><option value="quality">质量评分优先</option><option value="latency">延迟优先</option><option value="name">名称 A-Z</option>
       </select></label>
       <div class="node-filter-footer">
         <div class="chip-row choice-strip" id="statusChips" role="group" aria-label="检测状态">
@@ -388,11 +387,16 @@
           <button class="chip" data-status="dead" aria-pressed="false">失效</button>
           <button class="chip" data-status="unknown" aria-pressed="false">未检测</button>
         </div>
+        <label class="filter-field filter-sort"><span>排序</span><select class="input" id="sortMode" aria-controls="nodeList">
+          <option value="default">默认排序</option><option value="quality">质量评分优先</option><option value="latency">延迟优先</option><option value="name">名称 A-Z</option>
+        </select></label>
         <button type="button" class="link-btn" id="nodeReset" hidden>清除筛选</button>
       </div>
     </div>
 
-    <div class="node-saved-views" aria-label="保存的筛选视图">
+    <details class="node-view-library">
+      <summary>保存与复用筛选视图<span>将常用筛选保存在当前浏览器</span></summary>
+      <div class="node-saved-views" aria-label="保存的筛选视图">
       <label class="filter-field"><span>筛选视图</span><select class="input" id="savedNodeViews" aria-label="选择筛选视图"><option value="">选择已保存视图</option></select></label>
       <label class="filter-field"><span>视图名称</span><input class="input" id="savedNodeViewName" type="text" maxlength="40" autocomplete="off" placeholder="输入名称"></label>
       <div class="node-saved-actions">
@@ -402,9 +406,10 @@
         <button class="icon-btn" id="btnDeleteNodeView" type="button" title="删除筛选视图" aria-label="删除筛选视图" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg></button>
         <span class="muted" id="savedNodeViewStatus" role="status" aria-live="polite"></span>
       </div>
-    </div>
+      </div>
+    </details>
 
-    <div class="toolbar toolbar-batch" id="nodeBatch" data-selected="false">
+    <div class="toolbar toolbar-batch" id="nodeBatch" data-selected="false" role="group" aria-label="当前结果的选择与批量操作">
       <label class="cb-label"><input type="checkbox" id="cbAll" aria-label="全选当前筛选结果"> 全选当前结果</label>
       <button class="btn btn-ghost btn-sm" id="btnTestSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活所选</button>
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnPinSelected" aria-label="置顶所选节点" disabled><svg class="ic" aria-hidden="true"><use href="#t-bookmark"/></svg>置顶所选</button>
@@ -421,7 +426,7 @@
       <span id="nodeSelectionCount"></span>
     </div>
 
-    <div class="card card-list" id="nodeList">
+    <div class="card card-list" id="nodeList" tabindex="-1" role="region" aria-label="筛选后的节点列表">
       <div class="empty">
         <div class="empty-emoji"><svg class="ic ic-xl" aria-hidden="true"><use href="#t-stack-2"/></svg></div>
         <div class="empty-title">还没有节点</div>
@@ -907,12 +912,13 @@
 <script src="/icons.js"></script>
 <script src="/runtime-status.js"></script>
 <script src="/subscription-access.js"></script>
+<script src="/node-quality.js"></script>
 <script src="/health-analytics.js"></script>
 <script src="/account-security.js"></script>
 <script src="/self-security.js"></script>
 <script src="/node-saved-views.js"></script>
 <script src="/subscription-tools.js"></script>
-<script src="/node-quality.js"></script>
+<script src="/node-workspace.js"></script>
 <script src="/app.js"></script>
 <script src="/node-batch.js"></script>
 </body>

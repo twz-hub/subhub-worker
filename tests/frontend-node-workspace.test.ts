@@ -81,7 +81,7 @@ test('sort changes preserve loading and retry states and take effect when the re
     'loadNodes',
   ].join('\n'), {
     state, list, URLSearchParams, $:(key: string) => controls.get(key), updateBatchBar() {}, toast() {},
-    clearSortedNodeCache() {},
+    clearSortedNodeCache() {}, refreshNodeFacets() {},
     api:() => new Promise((ok, fail) => { resolve = ok; reject = fail; }),
   });
   const loading = load(true);
@@ -99,12 +99,12 @@ test('sort changes preserve loading and retry states and take effect when the re
   assert.equal(list.innerHTML, 'Z,A');
 });
 
-test('show more appends only the next rows and reuses the sorted snapshot', () => {
+test('5000 node inventory renders in bounded batches and reuses the sorted snapshot', () => {
   let sortCalls = 0;
   class MeasuredArray<T> extends Array<T> {
     sort(compare?: (a: T, b: T) => number) { sortCalls++; return super.sort(compare); }
   }
-  const nodes = MeasuredArray.from(Array.from({ length: 650 }, (_, index) => ({
+  const nodes = MeasuredArray.from(Array.from({ length: 5000 }, (_, index) => ({
     id: 'node-' + index, name: 'Node ' + index, type: 'vless', server: 'node.example.invalid', port: 443,
     country: 'US', status: 'unknown', disabled: false, pinned: false, history: [],
   })));
@@ -152,10 +152,11 @@ test('show more appends only the next rows and reuses the sorted snapshot', () =
   assert.equal(renderedRows, 500);
   assert.deepEqual(batches, [300]);
   assert.equal(sortCalls, 1);
-  assert.match(button.textContent, /500 \/ 650/);
-  button.onclick();
-  assert.equal(renderedRows, 650);
-  assert.deepEqual(batches, [300, 150]);
+  assert.match(button.textContent, /500 \/ 5000/);
+  while (footerVisible) button.onclick();
+  assert.equal(renderedRows, 5000);
+  assert.equal(batches.length, 16);
+  assert.ok(batches.every(count => count <= 300));
   assert.equal(sortCalls, 1);
   assert.equal(footerVisible, false);
   assert.equal(focused, lastName);

@@ -87,3 +87,32 @@
   .health-analytics-row { align-items: flex-start; flex-direction: column; gap: 2px; }
   .health-analytics-actions { justify-content: flex-start; }
 }
+.health-analytics-content { min-width: 0; }
+.health-analytics-content > .health-analytics-section { margin-block: 22px; }
+.health-analytics-section > svg { display: block; width: 100%; height: auto; }
+.health-analytics-svg-label { fill: var(--text-dim); font: 12px var(--font); }
+.health-analytics-failure-line { fill: none; stroke: var(--bad); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+.health-analytics-failure-point { fill: var(--bad); stroke: var(--bg); stroke-width: 1.5; }
+.health-analytics-bars { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.health-analytics-bar-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; font-size: 13px; }
+.health-analytics-bar-row > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.health-analytics-bar-track { grid-column: 1 / -1; height: 7px; border-radius: 4px; overflow: hidden; background: var(--panel-strong); }
+.health-analytics-bar-fill { display: block; height: 100%; min-width: 0; background: currentColor; color: var(--accent); border-radius: inherit; }
+.health-analytics-bar-fill.quality-excellent { color: var(--ok); }
+.health-analytics-bar-fill.quality-fair { color: var(--warn); }
+.health-analytics-bar-fill.quality-poor { color: var(--bad); }
+.health-analytics-bar-fill.quality-unknown { color: var(--text-dim); }
+.health-analytics-note { color: var(--text-dim); font-size: 12px; line-height: 1.6; margin-top: 10px; }
+.health-analytics-trend-dates { display: flex; justify-content: space-between; gap: 12px; color: var(--text-dim); font-size: 12px; margin-top: -12px; }
+.health-analytics-history-details { margin-top: 12px; }
+.health-analytics-history-details > summary { min-height: 40px; display: flex; align-items: center; cursor: pointer; color: var(--text-dim); }
+.health-analytics-history-details > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.health-analytics-history-details .health-analytics-trend-list { padding-left: 20px; }
+.health-analytics-action, .health-analytics-actions button, .health-analytics-actions select { min-height: 40px; }
+@media (min-width: 1000px) {
+  .health-analytics-content > .health-analytics-grid:first-of-type { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .health-analytics-actions { justify-content: flex-start; }
+  .health-analytics-period-label { flex-wrap: wrap; }
+}

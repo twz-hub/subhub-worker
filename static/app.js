@@ -16,6 +16,8 @@ const state = {
   filters: { q: '', status: '', country: '' },
   sortMode: 'default',
   qualityFilter: '',
+  protocolFilter: '',
+  sourceFilter: '',
   renderLimit: 200,
   selected: new Set(),
   countries: [],
@@ -108,6 +110,8 @@ function showAuthMask(setup = false) {
   state.me = { id: '', authenticated: false, username: '', role: 'user' };
   state.nodes = []; state.tokens = []; state.subs = []; state.users = [];
   clearSortedNodeCache();
+  globalThis.SubHubNodeWorkspace?.clearCache();
+  globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), []);
   state.summary = null; state.runtime = null; state.settings = null;
   resetScheduleForm();
   state.countries = [];
@@ -897,7 +901,7 @@ function renderRuntime(rt) {
   const empty = !state.summary || !state.summary.total;
   $('#btnQuickTest').disabled = rt.checking || empty;
   $('#btnTestAll').disabled = rt.checking || empty;
-  $('#btnTestVisible').disabled = rt.checking || !(state.qualityFilter ? sortedNodes() : state.nodes).length;
+  $('#btnTestVisible').disabled = rt.checking || !(state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).length;
   updateBatchBar();
 }
 
@@ -932,6 +936,9 @@ function setNodeFilters(next) {
   state.filters = next;
   state.qualityFilter = '';
   $('#qualityFilter').value = '';
+  state.protocolFilter = state.sourceFilter = '';
+  if ($('#protocolFilter')) $('#protocolFilter').value = '';
+  if ($('#sourceFilter')) $('#sourceFilter').value = '';
   state.renderLimit = 200;
   state.selected.clear();
   if ($('#nodeSearch').value.trim() !== next.q || !next.q) $('#nodeSearch').value = next.q;
@@ -947,10 +954,14 @@ function setNodeFilters(next) {
 function applyNodeFilters(patch) {
   if (Object.entries(patch).every(([key, value]) => state.filters[key] === value)) return;
   const quality = state.qualityFilter;
+  const protocol = state.protocolFilter, source = state.sourceFilter;
   setNodeFilters({ ...state.filters, ...patch });
   state.qualityFilter = quality;
+  state.protocolFilter = protocol; state.sourceFilter = source;
   $('#qualityFilter').value = quality || '';
-  $('#nodeReset').hidden = !(quality || state.filters.q || state.filters.status || state.filters.country);
+  if ($('#protocolFilter')) $('#protocolFilter').value = protocol || '';
+  if ($('#sourceFilter')) $('#sourceFilter').value = source || '';
+  $('#nodeReset').hidden = !(quality || protocol || source || state.filters.q || state.filters.status || state.filters.country);
   loadNodes(true);
 }
 
@@ -1009,6 +1020,7 @@ async function loadNodes(showLoading) {
       state.nodeQueryKey = null;
       state.nodes = []; state.selected.clear();
       clearSortedNodeCache();
+      globalThis.SubHubHealthAnalytics?.updateNodes([]);
       updateBatchBar();
       $('#btnTestVisible').disabled = true;
       list.innerHTML = '<div class="empty" role="status">正在读取节点…</div>';
@@ -1021,7 +1033,10 @@ async function loadNodes(showLoading) {
     state.nodeTotal = d.total;
     state.nodes = d.nodes;
     clearSortedNodeCache();
-    const visibleIds = new Set((state.qualityFilter ? sortedNodes() : state.nodes).map(n => n.id));
+    globalThis.SubHubNodeWorkspace?.clearCache();
+    refreshNodeFacets();
+    globalThis.SubHubHealthAnalytics?.updateNodes(state.nodes);
+    const visibleIds = new Set((state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).map(n => n.id));
     state.selected = new Set(Array.from(state.selected).filter(id => visibleIds.has(id)));
     state.runtime = d.runtime;
     renderNodes();
@@ -1087,11 +1102,12 @@ function nodeQuality(node) {
 }
 
 function sortedNodes() {
-  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter) {
+  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter && sortedNodeCache.protocol === state.protocolFilter && sortedNodeCache.origin === state.sourceFilter) {
     return sortedNodeCache.nodes;
   }
   const latency = n => n.status === 'alive' && n.latency_ms != null ? n.latency_ms : Infinity;
-  const nodes = (state.qualityFilter ? state.nodes.filter(n => nodeQuality(n).grade === state.qualityFilter) : state.nodes.slice()).sort((a, b) => {
+  const nodes = state.nodes.filter(n => (!state.qualityFilter || nodeQuality(n).grade === state.qualityFilter) &&
+    (!state.protocolFilter || n.type === state.protocolFilter) && (!state.sourceFilter || n.source === state.sourceFilter)).sort((a, b) => {
     const pinOrder = Number(!!b.pinned) - Number(!!a.pinned);
     if (pinOrder) return pinOrder;
     if (state.sortMode === 'name') return a.name.localeCompare(b.name, 'zh-Hans-CN');
@@ -1099,7 +1115,7 @@ function sortedNodes() {
     if (state.sortMode === 'quality') return (nodeQuality(b).score ?? -1) - (nodeQuality(a).score ?? -1);
     return 0;
   });
-  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, nodes };
+  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, protocol: state.protocolFilter, origin: state.sourceFilter, nodes };
   return nodes;
 }
 
@@ -1276,7 +1292,7 @@ function captureNodeListFocus(list) {
   if (!row || row.dataset.id == null) return null;
   const selector = ['.node-name', '[data-check]', '[data-country]', '[data-test]',
     '[data-rename]', '[data-toggle]', '[data-del]', '.quality-badge > summary'].find(item => active.matches(item));
-  return selector ? { id: row.dataset.id, selector } : null;
+  return selector ? { id: row.dataset.id, selector, expanded: selector === '.quality-badge > summary' && active.parentElement?.open } : null;
 }
 
 function restoreNodeListFocus(list, focus) {
@@ -1287,6 +1303,7 @@ function restoreNodeListFocus(list, focus) {
     return;
   }
   const target = row.querySelector(focus.selector);
+  if (target && focus.expanded) target.parentElement.open = true;
   const fallback = row.querySelector('.node-name');
   (target && !target.disabled ? target : fallback && !fallback.disabled ? fallback : null)
     ?.focus({ preventScroll: true });
@@ -1297,7 +1314,7 @@ function renderNodes() {
   const focus = captureNodeListFocus(list);
   const nodes = sortedNodes();
   if (!nodes.length) {
-    const filtered = !!(state.filters.q || state.filters.status || state.filters.country || state.qualityFilter);
+    const filtered = !!(state.filters.q || state.filters.status || state.filters.country || state.qualityFilter || state.protocolFilter || state.sourceFilter);
     list.innerHTML = '<div class="empty">' +
       '<div class="empty-emoji">' + iconHTML('layers', 'ic-xl') + '</div>' +
       '<div class="empty-title">' + (filtered ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
@@ -1339,6 +1356,7 @@ function updateBatchBar() {
   $('#selInfo').textContent = sel.size ? ('已选 ' + sel.size + ' 个节点') : '';
   $('#nodeSelectionCount').textContent = sel.size ? ('已选 ' + sel.size + ' 个') : '';
   const resultNodes = sortedNodes();
+  globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), resultNodes);
   $('#nodeResultCount').textContent = '当前结果 ' + resultNodes.length + ' 个';
   $('#btnTestVisible').disabled = !resultNodes.length || !!state.runtime?.checking;
   const cbAll = $('#cbAll');
@@ -1469,19 +1487,26 @@ document.addEventListener('subhub:apply-node-view', e => {
   const statuses = new Set(['', 'alive', 'dead', 'unknown']);
   const sorts = new Set(['default', 'latency', 'name', 'quality']);
   const quality = view?.quality ?? '';
-  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128 || !['', 'excellent', 'good', 'fair', 'poor', 'unknown'].includes(quality)) return;
+  const protocol = view?.protocol ?? '', source = view?.source ?? '';
+  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128 || !['', 'excellent', 'good', 'fair', 'poor', 'unknown'].includes(quality) ||
+    typeof protocol !== 'string' || protocol.length > 128 || /[^a-zA-Z0-9:_-]/.test(protocol) || typeof source !== 'string' || source.length > 128 || /[^a-zA-Z0-9:_-]/.test(source)) return;
   const country = state.countries.some(item => item[0] === view.country) ? view.country : '';
   state.sortMode = view.sort;
   $('#sortMode').value = view.sort;
   setNodeFilters({ q: '', status: view.status, country });
   state.qualityFilter = quality;
+  state.protocolFilter = protocol; state.sourceFilter = source;
+  if ($('#protocolFilter')) $('#protocolFilter').value = protocol;
+  if ($('#sourceFilter')) $('#sourceFilter').value = source;
   $('#qualityFilter').value = quality;
-  $('#nodeReset').hidden = !(quality || country || view.status);
+  $('#nodeReset').hidden = !(quality || protocol || source || country || view.status);
   loadNodes(true);
 });
 $('#nodeReset').addEventListener('click', () => {
   state.qualityFilter = '';
   $('#qualityFilter').value = '';
+  state.protocolFilter = state.sourceFilter = '';
+  $('#protocolFilter').value = $('#sourceFilter').value = '';
   state.selected.clear();
   state.renderLimit = 200;
   $('#nodeReset').hidden = true;
@@ -1490,11 +1515,44 @@ $('#nodeReset').addEventListener('click', () => {
   $('#nodeSearch').focus();
 });
 $('#btnRefreshNodes').addEventListener('click', () => { loadNodes(true); loadCountries(); });
+function refreshNodeFacets() {
+  const facets = globalThis.SubHubNodeWorkspace?.facets(state.nodes);
+  if (!facets) return;
+  for (const [id, field, rows, label] of [
+    ['protocolFilter', 'protocolFilter', facets.protocols, '全部协议'],
+    ['sourceFilter', 'sourceFilter', facets.sources, '全部来源'],
+  ]) {
+    const select = $('#' + id);
+    const option = document.createElement('option');
+    option.value = ''; option.textContent = label;
+    const options = rows.filter(row => row.value).map(row => {
+      const item = document.createElement('option');
+      item.value = row.value; item.textContent = row.label + ' · ' + row.count;
+      return item;
+    });
+    if (state[field] && !rows.some(row => row.value === state[field])) {
+      const stale = document.createElement('option');
+      stale.value = state[field]; stale.textContent = state[field] + ' · 0'; options.push(stale);
+    }
+    select.replaceChildren(option, ...options);
+    select.value = state[field] || '';
+  }
+}
+function applyLocalNodeFacet(field, value) {
+  if (!['protocolFilter', 'sourceFilter'].includes(field) || typeof value !== 'string' || value.length > 128 || /[^a-zA-Z0-9:_-]/.test(value)) return;
+  state[field] = value;
+  state.renderLimit = 200;
+  state.selected.clear();
+  $('#nodeReset').hidden = !(state.qualityFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
+  if (state.nodeQueryKey !== null) renderNodes();
+}
+$('#protocolFilter').addEventListener('change', e => applyLocalNodeFacet('protocolFilter', e.target.value));
+$('#sourceFilter').addEventListener('change', e => applyLocalNodeFacet('sourceFilter', e.target.value));
 $('#qualityFilter').addEventListener('change', e => {
   state.qualityFilter = e.target.value;
   state.renderLimit = 200;
   state.selected.clear();
-  $('#nodeReset').hidden = !(state.qualityFilter || state.filters.q || state.filters.status || state.filters.country);
+  $('#nodeReset').hidden = !(state.qualityFilter || state.protocolFilter || state.sourceFilter || state.filters.q || state.filters.status || state.filters.country);
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
@@ -2922,7 +2980,7 @@ window.SubHubSubscriptionAccess?.bind({
   getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
 });
 globalThis.SubHubHealthAnalytics?.bind({
-  api, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
+  getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
   onCountry: country => showNodeResults('', country),
   onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
 });

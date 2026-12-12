@@ -7,6 +7,7 @@
   const validStatuses = new Set(['', 'alive', 'dead', 'unknown']);
   const validSorts = new Set(['default', 'latency', 'name', 'quality']);
   const validQualities = new Set(['', 'excellent', 'good', 'fair', 'poor', 'unknown']);
+  const validFacet = value => typeof value === 'string' && value.length <= 128 && !/[^a-zA-Z0-9:_-]/.test(value);
   const $ = id => document.getElementById(id);
   const controls = {
     list: $('savedNodeViews'), name: $('savedNodeViewName'), status: $('savedNodeViewStatus'),
@@ -51,11 +52,13 @@
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const name = typeof item.name === 'string' ? item.name.trim() : '';
       const quality = item.quality === undefined ? '' : item.quality;
+      const protocol = item.protocol === undefined ? '' : item.protocol;
+      const source = item.source === undefined ? '' : item.source;
       if (!name || name.length > 40 || names.has(name.toLowerCase()) ||
           !validStatuses.has(item.status) || !validSorts.has(item.sort) || !validQualities.has(quality) ||
-          typeof item.country !== 'string' || item.country.length > 128) continue;
+          typeof item.country !== 'string' || item.country.length > 128 || !validFacet(protocol) || !validFacet(source)) continue;
       names.add(name.toLocaleLowerCase());
-      views.push({ name, status: item.status, country: item.country, sort: item.sort, quality });
+      views.push({ name, status: item.status, country: item.country, sort: item.sort, quality, protocol, source });
       if (views.length === MAX_VIEWS) break;
     }
     return views;
@@ -107,9 +110,11 @@
     const sort = $('sortMode').value;
     const country = $('countryFilter').value;
     const quality = $('qualityFilter').value;
+    const protocol = $('protocolFilter').value;
+    const source = $('sourceFilter').value;
     if (!validStatuses.has(status) || !validSorts.has(sort) || !validQualities.has(quality) ||
-        typeof country !== 'string' || country.length > 128) return null;
-    return { status, country, sort, quality };
+        typeof country !== 'string' || country.length > 128 || !validFacet(protocol) || !validFacet(source)) return null;
+    return { status, country, sort, quality, protocol, source };
   }
 
   controls.list.addEventListener('change', () => { if (sync()) render(controls.list.value); });
