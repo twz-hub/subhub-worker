@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { scoreNodeQuality } from '../src/node-quality.ts';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 function section(start: string, end: string) {
@@ -139,7 +140,7 @@ test('show more appends only the next rows and reuses the sorted snapshot', () =
     section('function trendBars(node)', 'function hasAnyNode()'),
     ';renderNodes',
   ].join('\n'),
-    { state, document, updateBatchBar() {}, isAdmin:() => false,
+    { state, document, SubHubNodeQuality: { scoreNodeQuality }, updateBatchBar() {}, isAdmin:() => false,
       esc:String, flagSVG:() => '', iconHTML:() => '', countryLabel:() => 'US',
       statusBadge:() => '', trendBars:() => '', $:element });
 

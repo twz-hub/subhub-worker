@@ -13,7 +13,7 @@ function fixture(initial = '[]', initialUser = 'admin-a', values = new Map()) {
   if (initial !== null) values.set(key(initialUser), initial);
   const elements = new Map();
   for (const id of ['savedNodeViews', 'savedNodeViewName', 'savedNodeViewStatus', 'btnSaveNodeView',
-    'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter']) {
+    'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView', 'sortMode', 'countryFilter', 'qualityFilter']) {
     const handlers = new Map();
     elements.set(id, { value: '', disabled: false, textContent: '', children: [], dataset: {},
       replaceChildren(...children) { this.children = children; },
@@ -64,7 +64,7 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   elements.get('sortMode').value = 'latency';
   elements.get('btnSaveNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a'))), [
-    { name: 'Fast Japan', status: 'alive', country: 'JP', sort: 'latency' },
+    { name: 'Fast Japan', status: 'alive', country: 'JP', sort: 'latency', quality: '' },
   ]);
   assert.equal(elements.get('savedNodeViewStatus').textContent, '已保存（搜索关键词不保存）');
 
@@ -79,12 +79,48 @@ test('views create, apply, update, and delete only bounded non-secret filters', 
   elements.get('sortMode').value = 'name';
   elements.get('btnUpdateNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a')))[0], {
-    name: 'Fast Japan', status: 'dead', country: 'SG', sort: 'name',
+    name: 'Fast Japan', status: 'dead', country: 'SG', sort: 'name', quality: '',
   });
 
   elements.get('btnDeleteNodeView').click();
   assert.deepEqual(JSON.parse(values.get(key('admin-a'))), []);
   assert.equal(elements.get('btnApplyNodeView').disabled, true);
+});
+
+test('quality grades and ordering survive save, apply, and update', () => {
+  const { elements, values, events } = fixture();
+  elements.get('savedNodeViewName').value = 'Best nodes';
+  elements.get('qualityFilter').value = 'excellent';
+  elements.get('sortMode').value = 'quality';
+  elements.get('btnSaveNodeView').click();
+  assert.deepEqual(JSON.parse(values.get(key('admin-a')))[0], {
+    name: 'Best nodes', status: '', country: '', sort: 'quality', quality: 'excellent',
+  });
+  elements.get('btnApplyNodeView').click();
+  assert.equal(events[0].detail.quality, 'excellent');
+  assert.equal(events[0].detail.sort, 'quality');
+  elements.get('qualityFilter').value = 'unknown';
+  elements.get('btnUpdateNodeView').click();
+  assert.equal(JSON.parse(values.get(key('admin-a')))[0].quality, 'unknown');
+});
+
+test('legacy views default to all grades while invalid stored and current grades are rejected', () => {
+  const { elements, values, events } = fixture(JSON.stringify([
+    { name: 'Legacy', status: '', country: '', sort: 'name' },
+    { name: 'Invalid', status: '', country: '', sort: 'quality', quality: 'admin' },
+    { name: 'Null', status: '', country: '', sort: 'quality', quality: null },
+  ]));
+  assert.equal(elements.get('savedNodeViews').children.length, 2);
+  elements.get('savedNodeViews').value = '0';
+  elements.get('savedNodeViews').dispatch('change');
+  elements.get('btnApplyNodeView').click();
+  assert.equal(events[0].detail.quality, '');
+  elements.get('savedNodeViewName').value = 'Bad grade';
+  elements.get('qualityFilter').value = 'admin';
+  const before = values.get(key('admin-a'));
+  elements.get('btnSaveNodeView').click();
+  assert.equal(elements.get('savedNodeViewStatus').textContent, '当前筛选无效');
+  assert.equal(values.get(key('admin-a')), before);
 });
 
 test('malformed storage is filtered, names are unique, and saved views are capped', () => {
@@ -191,6 +227,8 @@ test('loading the authenticated subject preserves its stable ID before applying 
 test('app applies validated view filters, drops stale countries, and rejects invalid shapes', () => {
   const handlers = new Map();
   const sort = { value: 'default' };
+  const quality = { value: '' };
+  const reset = { hidden: true };
   const state = { countries: [['JP'], ['group:lab']] };
   const applied = [];
   let loads = 0;
@@ -200,7 +238,7 @@ test('app applies validated view filters, drops stale countries, and rejects inv
   runInNewContext(app.slice(start, end), {
     document: { addEventListener: (type, callback) => handlers.set(type, callback) },
     isAdmin: () => true, state,
-    $: selector => selector === '#sortMode' ? sort : {},
+    $: selector => selector === '#sortMode' ? sort : selector === '#qualityFilter' ? quality : reset,
     setNodeFilters: filters => applied.push(filters), loadNodes: () => { loads++; },
   });
   const apply = detail => handlers.get('subhub:apply-node-view')({ detail });
@@ -209,7 +247,17 @@ test('app applies validated view filters, drops stale countries, and rejects inv
   assert.equal(sort.value, 'latency');
   apply({ status: 'dead', country: 'removed', sort: 'name' });
   assert.equal(applied[1].country, '');
+  assert.equal(quality.value, '');
+  apply({ status: '', country: '', sort: 'quality', quality: 'excellent' });
+  assert.equal(sort.value, 'quality');
+  assert.equal(quality.value, 'excellent');
+  assert.equal(state.qualityFilter, 'excellent');
+  assert.equal(reset.hidden, false);
   apply({ status: 'admin', country: '', sort: 'name' });
-  assert.equal(applied.length, 2);
-  assert.equal(loads, 2);
+  apply({ status: '', country: '', sort: 'quality', quality: 'invalid' });
+  apply({ status: '', country: '', sort: 'quality', quality: 90 });
+  apply({ status: '', country: '', sort: 'arbitrary', quality: 'good' });
+  assert.equal(applied.length, 3);
+  assert.equal(loads, 3);
+  assert.equal(quality.value, 'excellent');
 });

@@ -15,6 +15,7 @@ const state = {
   runtime: null,
   filters: { q: '', status: '', country: '' },
   sortMode: 'default',
+  qualityFilter: '',
   renderLimit: 200,
   selected: new Set(),
   countries: [],
@@ -896,7 +897,7 @@ function renderRuntime(rt) {
   const empty = !state.summary || !state.summary.total;
   $('#btnQuickTest').disabled = rt.checking || empty;
   $('#btnTestAll').disabled = rt.checking || empty;
-  $('#btnTestVisible').disabled = rt.checking || !state.nodes.length;
+  $('#btnTestVisible').disabled = rt.checking || !(state.qualityFilter ? sortedNodes() : state.nodes).length;
   updateBatchBar();
 }
 
@@ -929,6 +930,8 @@ $('#distList').addEventListener('click', e => {
 
 function setNodeFilters(next) {
   state.filters = next;
+  state.qualityFilter = '';
+  $('#qualityFilter').value = '';
   state.renderLimit = 200;
   state.selected.clear();
   if ($('#nodeSearch').value.trim() !== next.q || !next.q) $('#nodeSearch').value = next.q;
@@ -943,7 +946,11 @@ function setNodeFilters(next) {
 
 function applyNodeFilters(patch) {
   if (Object.entries(patch).every(([key, value]) => state.filters[key] === value)) return;
+  const quality = state.qualityFilter;
   setNodeFilters({ ...state.filters, ...patch });
+  state.qualityFilter = quality;
+  $('#qualityFilter').value = quality || '';
+  $('#nodeReset').hidden = !(quality || state.filters.q || state.filters.status || state.filters.country);
   loadNodes(true);
 }
 
@@ -1013,7 +1020,8 @@ async function loadNodes(showLoading) {
     state.nodeQueryKey = key;
     state.nodeTotal = d.total;
     state.nodes = d.nodes;
-    const visibleIds = new Set(state.nodes.map(n => n.id));
+    clearSortedNodeCache();
+    const visibleIds = new Set((state.qualityFilter ? sortedNodes() : state.nodes).map(n => n.id));
     state.selected = new Set(Array.from(state.selected).filter(id => visibleIds.has(id)));
     state.runtime = d.runtime;
     renderNodes();
@@ -1064,24 +1072,34 @@ function statusBadge(n) {
   return '<span class="status-badge ' + cls + '"><span class="status-dot"></span>' + label + '</span>' + lat + clash;
 }
 
-let sortedNodeCache = { source: null, mode: null, nodes: [] };
+let sortedNodeCache = { source: null, mode: null, quality: null, nodes: [] };
+let nodeQualityCache = new WeakMap();
 function clearSortedNodeCache() {
-  sortedNodeCache = { source: null, mode: null, nodes: [] };
+  sortedNodeCache = { source: null, mode: null, quality: null, nodes: [] };
+  nodeQualityCache = new WeakMap();
+}
+
+function nodeQuality(node) {
+  if (!nodeQualityCache.has(node)) {
+    nodeQualityCache.set(node, globalThis.SubHubNodeQuality.scoreNodeQuality(node));
+  }
+  return nodeQualityCache.get(node);
 }
 
 function sortedNodes() {
-  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode) {
+  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter) {
     return sortedNodeCache.nodes;
   }
   const latency = n => n.status === 'alive' && n.latency_ms != null ? n.latency_ms : Infinity;
-  const nodes = state.nodes.slice().sort((a, b) => {
+  const nodes = (state.qualityFilter ? state.nodes.filter(n => nodeQuality(n).grade === state.qualityFilter) : state.nodes.slice()).sort((a, b) => {
     const pinOrder = Number(!!b.pinned) - Number(!!a.pinned);
     if (pinOrder) return pinOrder;
     if (state.sortMode === 'name') return a.name.localeCompare(b.name, 'zh-Hans-CN');
     if (state.sortMode === 'latency') return (latency(a) - latency(b)) || 0;
+    if (state.sortMode === 'quality') return (nodeQuality(b).score ?? -1) - (nodeQuality(a).score ?? -1);
     return 0;
   });
-  sortedNodeCache = { source: state.nodes, mode: state.sortMode, nodes };
+  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, nodes };
   return nodes;
 }
 
@@ -1206,6 +1224,7 @@ function trendBars(node) {
 }
 
 function renderNodeRow(n) {
+  const quality = nodeQuality(n);
   return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
     '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
     '<button class="node-name" type="button" aria-label="查看节点详情：' + esc(n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
@@ -1216,6 +1235,7 @@ function renderNodeRow(n) {
     '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.group ? 'group:' + n.group : (n.country || 'OTHER')) + '" aria-label="' + esc(n.group ? '筛选分组：' + n.group : '筛选地区：' + countryLabel(n.country || 'OTHER')) + '">' +
     (n.group ? iconHTML('tag') + ' ' + esc(n.group) : flagSVG(n.country || 'OTHER') + ' ' + esc(countryLabel(n.country || 'OTHER'))) + '</button></div>' +
     '<div class="node-status-cell">' + statusBadge(n) + '</div>' +
+    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="质量评分：' + esc(quality.label) + '，展开评分依据">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(quality.label) + '</summary><div class="quality-tooltip">' + esc(quality.reasons.join('；') || '当前未扣分') + '<br>基于近期 TCP 测活，不代表代理连通或实际网速。</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
     '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
@@ -1255,7 +1275,7 @@ function captureNodeListFocus(list) {
   const row = active.closest('.node-row');
   if (!row || row.dataset.id == null) return null;
   const selector = ['.node-name', '[data-check]', '[data-country]', '[data-test]',
-    '[data-rename]', '[data-toggle]', '[data-del]'].find(item => active.matches(item));
+    '[data-rename]', '[data-toggle]', '[data-del]', '.quality-badge > summary'].find(item => active.matches(item));
   return selector ? { id: row.dataset.id, selector } : null;
 }
 
@@ -1275,8 +1295,9 @@ function restoreNodeListFocus(list, focus) {
 function renderNodes() {
   const list = $('#nodeList');
   const focus = captureNodeListFocus(list);
-  if (!state.nodes.length) {
-    const filtered = !!(state.filters.q || state.filters.status || state.filters.country);
+  const nodes = sortedNodes();
+  if (!nodes.length) {
+    const filtered = !!(state.filters.q || state.filters.status || state.filters.country || state.qualityFilter);
     list.innerHTML = '<div class="empty">' +
       '<div class="empty-emoji">' + iconHTML('layers', 'ic-xl') + '</div>' +
       '<div class="empty-title">' + (filtered ? '没有符合筛选条件的节点' : '还没有节点') + '</div>' +
@@ -1290,7 +1311,6 @@ function renderNodes() {
     restoreNodeListFocus(list, focus);
     return;
   }
-  const nodes = sortedNodes();
   const visible = Math.min(state.renderLimit, nodes.length);
   const footer = visible < nodes.length
     ? '<div id="nodeRenderFooter" style="text-align:center;padding:12px"><button class="btn btn-ghost btn-sm" id="btnRenderMore">显示更多（已显示 ' +
@@ -1318,11 +1338,13 @@ function updateBatchBar() {
   $('#btnClearSelection').disabled = !sel.size;
   $('#selInfo').textContent = sel.size ? ('已选 ' + sel.size + ' 个节点') : '';
   $('#nodeSelectionCount').textContent = sel.size ? ('已选 ' + sel.size + ' 个') : '';
-  $('#nodeResultCount').textContent = '当前结果 ' + state.nodes.length + ' 个';
+  const resultNodes = sortedNodes();
+  $('#nodeResultCount').textContent = '当前结果 ' + resultNodes.length + ' 个';
+  $('#btnTestVisible').disabled = !resultNodes.length || !!state.runtime?.checking;
   const cbAll = $('#cbAll');
   if (cbAll) {
-    cbAll.disabled = !state.nodes.length;
-    cbAll.checked = state.nodes.length > 0 && state.selected.size === state.nodes.length;
+    cbAll.disabled = !resultNodes.length;
+    cbAll.checked = resultNodes.length > 0 && resultNodes.every(n => sel.has(n.id));
     cbAll.indeterminate = state.selected.size > 0 && !cbAll.checked;
   }
   window.SubHubNodeBatch?.update();
@@ -1412,7 +1434,7 @@ $('#nodeList').addEventListener('change', e => {
 });
 
 $('#cbAll').addEventListener('change', e => {
-  if (e.target.checked) state.nodes.forEach(n => state.selected.add(n.id));
+  if (e.target.checked) sortedNodes().forEach(n => state.selected.add(n.id));
   else state.selected.clear();
   $$('#nodeList [data-check]').forEach(cb => {
     cb.checked = state.selected.has(cb.dataset.check);
@@ -1445,19 +1467,36 @@ document.addEventListener('subhub:apply-node-view', e => {
   if (!isAdmin()) return;
   const view = e.detail;
   const statuses = new Set(['', 'alive', 'dead', 'unknown']);
-  const sorts = new Set(['default', 'latency', 'name']);
-  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128) return;
+  const sorts = new Set(['default', 'latency', 'name', 'quality']);
+  const quality = view?.quality ?? '';
+  if (!view || !statuses.has(view.status) || !sorts.has(view.sort) || typeof view.country !== 'string' || view.country.length > 128 || !['', 'excellent', 'good', 'fair', 'poor', 'unknown'].includes(quality)) return;
   const country = state.countries.some(item => item[0] === view.country) ? view.country : '';
   state.sortMode = view.sort;
   $('#sortMode').value = view.sort;
   setNodeFilters({ q: '', status: view.status, country });
+  state.qualityFilter = quality;
+  $('#qualityFilter').value = quality;
+  $('#nodeReset').hidden = !(quality || country || view.status);
   loadNodes(true);
 });
 $('#nodeReset').addEventListener('click', () => {
+  state.qualityFilter = '';
+  $('#qualityFilter').value = '';
+  state.selected.clear();
+  state.renderLimit = 200;
+  $('#nodeReset').hidden = true;
   applyNodeFilters({ q: '', status: '', country: '' });
+  if (state.nodeQueryKey !== null) renderNodes();
   $('#nodeSearch').focus();
 });
 $('#btnRefreshNodes').addEventListener('click', () => { loadNodes(true); loadCountries(); });
+$('#qualityFilter').addEventListener('change', e => {
+  state.qualityFilter = e.target.value;
+  state.renderLimit = 200;
+  state.selected.clear();
+  $('#nodeReset').hidden = !(state.qualityFilter || state.filters.q || state.filters.status || state.filters.country);
+  if (state.nodeQueryKey !== null) renderNodes();
+});
 
 /* 批量操作 */
 $('#btnTestSelected').addEventListener('click', async () => {
@@ -1522,9 +1561,10 @@ $('#btnTestVisible').addEventListener('click', async () => {
   if (!isAdmin()) return;
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
-  if (!state.nodes.length) { toast('当前列表没有节点', 'warn'); return; }
+  const nodes = sortedNodes();
+  if (!nodes.length) { toast('当前列表没有节点', 'warn'); return; }
   try {
-    await post('/api/nodes/test', { ids: state.nodes.map(n => n.id) });
+    await post('/api/nodes/test', { ids: nodes.map(n => n.id) });
     if (!current()) return;
     startCheckPolling();
   } catch (err) { if (current()) toast(err.message, 'err'); }

@@ -951,7 +951,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent); outline
 .toolbar-batch { background: transparent; border: 1px solid var(--border); border-radius: 5px; }
 .node-row {
   grid-template-columns: 30px minmax(190px, 1.2fr) 78px minmax(145px, .95fr)
-    minmax(145px, .9fr) 142px minmax(100px, .7fr) 116px;
+    minmax(145px, .9fr) 142px 90px minmax(100px, .7fr) 116px;
   gap: 9px; min-height: 58px; padding: 8px 14px; border-color: var(--border);
 }
 .node-name {
@@ -1056,19 +1056,20 @@ body.light .stat-card, body.light .card { box-shadow: none; }
 @media (max-width: 1440px) {
   .node-row {
     grid-template-columns: 28px minmax(120px, 1.15fr) 82px minmax(100px, 1fr)
-      minmax(82px, .85fr) 112px 124px;
+      minmax(82px, .85fr) 112px 90px 124px;
     column-gap: 8px;
   }
   .node-trend-cell { display: none; }
 }
 
-@media (min-width: 761px) and (max-width: 980px) {
+@media (min-width: 761px) and (max-width: 1280px) {
   .node-row {
     grid-template-columns: 28px minmax(0, 1fr) auto;
     grid-template-areas:
       "check name type"
       "check address address"
       "check status status"
+      "check quality quality"
       "check country actions";
     gap: 3px 8px; min-height: 76px; padding: 8px 10px;
   }
@@ -1079,6 +1080,7 @@ body.light .stat-card, body.light .card { box-shadow: none; }
   .node-country-cell { grid-area: country; min-width: 0; display: block; }
   .node-country-cell .country-chip { display: inline-flex; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; }
   .node-status-cell { grid-area: status; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 10.5px; overflow-wrap: anywhere; }
+  .node-quality-cell { grid-area: quality; }
   .node-actions { grid-area: actions; }
   .node-actions .icon-btn { width: 27px; height: 27px; }
 }
@@ -1120,6 +1122,7 @@ body.light .stat-card, body.light .card { box-shadow: none; }
       "check name type"
       "check address address"
       "check status status"
+      "check quality quality"
       "check country actions";
     gap: 3px 8px; min-height: 76px; padding: 8px 10px;
   }
@@ -1130,6 +1133,7 @@ body.light .stat-card, body.light .card { box-shadow: none; }
   .node-country-cell { grid-area: country; min-width: 0; }
   .node-country-cell .country-chip { display: inline-flex; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; }
   .node-status-cell { grid-area: status; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 10.5px; overflow-wrap: anywhere; }
+  .node-quality-cell { grid-area: quality; }
   .node-actions { grid-area: actions; }
   .node-actions .icon-btn { width: 27px; height: 27px; }
   .node-trend-cell { display: none; }
@@ -1287,7 +1291,7 @@ button.chip:not(:disabled):active {
 }
 
 /* Node inventory: keep query controls together and reveal bulk tools on selection. */
-.node-filters { display: grid; grid-template-columns: minmax(12rem, 2fr) minmax(9rem, 1fr) minmax(8rem, .75fr); gap: 14px 16px; padding: 16px; margin-bottom: 12px; border: 1px solid var(--border); border-inline-start: 3px solid var(--accent-2); border-radius: var(--radius); background: var(--panel); }
+.node-filters { display: grid; grid-template-columns: minmax(12rem, 2fr) minmax(9rem, 1fr) minmax(8rem, .75fr) minmax(8rem, .75fr); gap: 14px 16px; padding: 16px; margin-bottom: 12px; border: 1px solid var(--border); border-inline-start: 3px solid var(--accent-2); border-radius: var(--radius); background: var(--panel); }
 .node-saved-views { display: grid; grid-template-columns: minmax(10rem, .7fr) minmax(10rem, .7fr) minmax(0, 2fr); align-items: end; gap: 10px 14px; margin: 0 0 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 .node-saved-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .node-saved-actions .muted { flex: 1 1 100%; min-height: 1em; }
@@ -1311,6 +1315,10 @@ button.chip:not(:disabled):active {
 .inventory-maintenance summary { cursor: pointer; width: fit-content; padding: 6px 0; }
 .inventory-maintenance p { margin: 8px 0; }
 #nodeBatch[data-selected="true"] { border-color: var(--accent); }
+@media (max-width: 900px) {
+  .node-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .filter-search { grid-column: 1 / -1; }
+}
 @media (max-width: 700px) {
   .node-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 12px; gap: 10px; }
   .node-saved-views { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding-inline: 12px; }
@@ -1327,3 +1335,30 @@ body.light .s-alive .status-dot { box-shadow: none; }
 
 #importPanelPaste .import-panel-head { margin-bottom: 4px; }
 .import-input-hint { max-width: 52ch; margin: 0 0 12px; line-height: 1.6; color: var(--text-dim); }
+
+#nodeList { overflow: visible; }
+.node-quality-cell { min-width: 0; }
+.quality-badge { position: relative; width: fit-content; max-width: 100%; font-size: 11px; color: var(--text-dim); }
+.quality-badge > summary {
+  display: inline-flex; align-items: center; gap: 4px; min-height: 30px;
+  padding: 3px 7px; border: 1px solid currentColor; border-radius: 4px;
+  cursor: pointer; font-weight: 600; white-space: nowrap; list-style: none;
+}
+.quality-badge > summary::-webkit-details-marker { display: none; }
+.quality-badge > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.quality-badge[open] > summary { background: var(--panel-strong); }
+.quality-excellent { color: var(--ok); }
+.quality-good { color: var(--accent); }
+.quality-fair { color: var(--warn); }
+.quality-poor { color: var(--bad); }
+.quality-unknown { color: var(--text-dim); }
+.quality-tooltip {
+  position: absolute; z-index: 5; inset-block-start: calc(100% + 6px); inset-inline-end: 0;
+  width: min(300px, 70vw); padding: 12px 14px; border: 1px solid var(--border-strong);
+  border-radius: 5px; background: var(--panel); color: var(--text); box-shadow: var(--shadow);
+  font-size: 12px; font-weight: 400; line-height: 1.7; white-space: normal; overflow-wrap: anywhere;
+}
+@media (max-width: 1280px) {
+  .quality-tooltip { inset-inline-start: 0; inset-inline-end: auto; }
+  .quality-badge > summary { min-height: 36px; }
+}

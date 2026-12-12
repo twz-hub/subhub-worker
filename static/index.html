@@ -375,8 +375,11 @@
     <div class="node-filters" role="group" aria-label="筛选节点">
       <label class="filter-field filter-search"><span>搜索节点</span><input class="input" id="nodeSearch" type="search" placeholder="名称、地址、地区或分组"></label>
       <label class="filter-field"><span>地区或分组</span><select class="input" id="countryFilter"><option value="">不限地区或分组</option></select></label>
+      <label class="filter-field"><span>质量等级</span><select class="input" id="qualityFilter">
+        <option value="">全部质量等级</option><option value="excellent">优秀</option><option value="good">良好</option><option value="fair">一般</option><option value="poor">较差</option><option value="unknown">待评估</option>
+      </select></label>
       <label class="filter-field"><span>排序方式</span><select class="input" id="sortMode">
-        <option value="default">默认排序</option><option value="latency">延迟优先</option><option value="name">名称 A-Z</option>
+        <option value="default">默认排序</option><option value="quality">质量评分优先</option><option value="latency">延迟优先</option><option value="name">名称 A-Z</option>
       </select></label>
       <div class="node-filter-footer">
         <div class="chip-row choice-strip" id="statusChips" role="group" aria-label="检测状态">
@@ -909,6 +912,7 @@
 <script src="/self-security.js"></script>
 <script src="/node-saved-views.js"></script>
 <script src="/subscription-tools.js"></script>
+<script src="/node-quality.js"></script>
 <script src="/app.js"></script>
 <script src="/node-batch.js"></script>
 </body>
