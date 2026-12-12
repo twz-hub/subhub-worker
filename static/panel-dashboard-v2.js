@@ -69,7 +69,16 @@
       }
     }
     const availability = alive + dead ? Math.round(alive / (alive + dead) * 1000) / 10 : null;
-    return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution, recentTrend,
+    const recentEvidence = {
+      days: recentTrend.length,
+      completeDays: recentTrend.slice(0, -1).filter(day => day.samples > 0).length,
+      sampledDays: recentTrend.filter(day => day.samples > 0).length,
+      samples: recentTrend.reduce((total, day) => total + day.samples, 0),
+      failures: recentTrend.reduce((total, day) => total + day.failures, 0),
+      partialSamples: recentTrend.at(-1)?.samples || 0,
+      partialFailures: recentTrend.at(-1)?.failures || 0,
+    };
+    return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution, recentTrend, recentEvidence,
       nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
       scored, averageScore: scored ? Math.round(scoreTotal / scored) : null,
       origins: [...originCounts].map(([key, count]) => ({ key, label: Object.hasOwn(origins, key) ? origins[key] : ['其他来源', 'Other'], count })).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)),
@@ -108,6 +117,11 @@
     const section = create('section', undefined, 'panel-dashboard-v2-details');
     section.appendChild(create('h3', text('最近 7 个 UTC 日的测活证据', 'Probe evidence over the last 7 UTC days')));
     section.appendChild(create('p', text('每节点最多取末尾 14 条 TCP 历史；排除 DNS、UDP、平台跳过及未来记录。柱条为失败样本占比，非 SLA；今天尚未结束。', 'Uses at most the last 14 TCP history entries per node; excludes DNS, UDP, platform skips and future records. Bars show the failed sample share, not SLA; today is incomplete.')));
+    const evidence = data.recentEvidence;
+    section.appendChild(create('p', text(
+      '完整 UTC 日有样本：' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · 7 日有效样本：' + evidence.samples + ' · 失败：' + evidence.failures + ' · 今日部分日：' + evidence.partialSamples + ' 个样本（失败 ' + evidence.partialFailures + '）',
+      'Complete UTC days with samples: ' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · Valid samples over 7 days: ' + evidence.samples + ' · Failures: ' + evidence.failures + ' · Today partial day: ' + evidence.partialSamples + ' samples (' + evidence.partialFailures + ' failures)'
+    ), 'panel-dashboard-v2-evidence-summary'));
     const list = create('ul', undefined, 'panel-dashboard-v2-trend');
     for (const day of data.recentTrend) {
       const item = create('li');

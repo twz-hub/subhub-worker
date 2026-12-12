@@ -135,6 +135,23 @@
     referenceLabel.appendChild(reference); controls.append(filterLabel, referenceLabel); wrapper.appendChild(controls);
     const comparisonNote = create('p', 'node-compare-v2-summary', text(`以「${values[baselineIndex].name}」为基准；差值仅计算双方均已知的指标。`, `Reference: ${values[baselineIndex].name}. Deltas require known values for both nodes.`));
     comparisonNote.setAttribute('role', 'status'); wrapper.appendChild(comparisonNote);
+    const coverage = create('section', 'node-compare-v2-coverage');
+    coverage.setAttribute('aria-label', text('比较证据覆盖', 'Comparison evidence coverage'));
+    coverage.appendChild(create('h3', '', text('比较证据覆盖', 'Comparison evidence coverage')));
+    coverage.appendChild(create('p', '', text('仅统计质量、历史成功率和 TCP 延迟的可用字段，不是新评分；历史成功率至少需要 3 个有效样本。', 'Counts available quality, history success and TCP latency fields only, not a new score. History success requires at least 3 valid samples.')));
+    const coverageList = create('ul');
+    const comparableMetrics = metricRows().slice(0, 3);
+    for (const [index, item] of values.entries()) {
+      const missing = comparableMetrics.filter(([key]) => item[key] === null || values[baselineIndex][key] === null).map(([, label]) => label);
+      const summary = index === baselineIndex
+        ? text(`已知指标 ${3 - missing.length}/3`, `Known metrics ${3 - missing.length}/3`)
+        : text(`与基准可比 ${3 - missing.length}/3`, `Comparable with reference ${3 - missing.length}/3`);
+      const entry = create('li');
+      entry.append(create('strong', '', item.name), create('span', '', summary));
+      if (missing.length) entry.appendChild(create('span', '', text('证据不足：', 'Insufficient evidence: ') + missing.join('、')));
+      coverageList.appendChild(entry);
+    }
+    coverage.appendChild(coverageList); wrapper.appendChild(coverage);
     const table = create('table', 'node-compare-v2-table');
     table.setAttribute('aria-label', text('节点并排比较', 'Side-by-side node comparison'));
     const caption = create('caption', '', text('仅展示现有节点字段；未知值不会被当作零。', 'Existing node fields only; unknown values are not treated as zero.'));

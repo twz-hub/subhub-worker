@@ -115,3 +115,34 @@ test('clear removes the local preview and restores keyboard focus', () => {
   assert.equal(actions[0].document.activeElement, actions[0]);
   assert.match(view.root.children[1].textContent, /不会被撤回|not revoked/);
 });
+
+test('copy and download share a busy lock and announce progress until completion', async () => {
+  let resolve;
+  const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
+  const content = view.root.children[0], actionGroup = content.children[3], actions = actionGroup.children;
+  actions[0].events.click(); confirm(view);
+  const pending = actions[1].events.click();
+  assert.equal(actions[1].disabled, true);
+  assert.equal(actions[2].disabled, true);
+  assert.equal(actions[3].disabled, false);
+  assert.equal(actionGroup.attributes['aria-busy'], 'true');
+  assert.match(view.root.children[1].textContent, /正在复制|Copying/);
+  resolve(true); await pending;
+  assert.equal(actionGroup.attributes['aria-busy'], 'false');
+  assert.equal(actions[1].disabled, false);
+  assert.match(view.root.children[1].textContent, /已复制|copied/);
+});
+
+test('an old completion cannot repaint after a new preview invalidates the operation', async () => {
+  let resolve;
+  const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
+  const content = view.root.children[0], actionGroup = content.children[3], actions = actionGroup.children;
+  actions[0].events.click(); confirm(view);
+  const pending = actions[1].events.click();
+  const format = content.children[2].children[0].children[0];
+  format.value = 'json'; format.events.change();
+  assert.equal(actions[1].disabled, true);
+  assert.match(view.root.children[1].textContent, /重新生成|generate/);
+  resolve(true); await pending;
+  assert.doesNotMatch(view.root.children[1].textContent, /已复制|copied/);
+});

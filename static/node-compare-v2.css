@@ -9,6 +9,11 @@
 .node-compare-v2-controls :is(input, select):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .node-compare-v2-reference-badge { display: block; width: fit-content; margin-top: .35rem; font-size: .75rem; font-weight: 500; color: var(--muted); border: 1px solid var(--border); padding: .1rem .35rem; border-radius: .3rem; }
 .node-compare-v2-summary { color: var(--muted); overflow-wrap: anywhere; line-height: 1.5; }
+.node-compare-v2-coverage { border: 1px solid var(--border); border-radius: .5rem; padding: .75rem; margin-bottom: 1rem; }
+.node-compare-v2-coverage h3, .node-compare-v2-coverage p { margin: 0 0 .5rem; }
+.node-compare-v2-coverage p, .node-compare-v2-coverage li span { color: var(--muted); font-size: .85rem; }
+.node-compare-v2-coverage ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; margin: 0; padding: 0; list-style: none; }
+.node-compare-v2-coverage li { display: grid; align-content: start; gap: .25rem; min-width: 0; overflow-wrap: anywhere; }
 .node-compare-v2-delta { display: block; margin-top: .3rem; color: var(--muted); font-size: .8rem; font-weight: 400; }
 .node-compare-v2-table { width: 100%; min-width: 560px; border-collapse: collapse; }
 .node-compare-v2-table caption { text-align: left; color: var(--muted); padding: .35rem 0 .7rem; }

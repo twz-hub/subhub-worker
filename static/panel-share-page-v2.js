@@ -83,12 +83,23 @@
     const reviewed = create('input'); reviewed.type = 'checkbox'; reviewed.disabled = true;
     reviewLabel.append(reviewed, create('span', text('我已检查当前预览，确认可以分享。', 'I reviewed the current preview and confirm it is safe to share.')));
     const clearPreview = create('button', text('清除预览', 'Clear preview'), 'btn btn-ghost'); clearPreview.type = 'button'; clearPreview.disabled = true;
+    let busy = false, operation = 0;
     const enableActions = () => {
-      copy.disabled = !preview || !reviewed.checked;
-      download.disabled = copy.disabled || typeof dependencies.downloadText !== 'function';
+      copy.disabled = busy || !preview || !reviewed.checked;
+      download.disabled = busy || copy.disabled || typeof dependencies.downloadText !== 'function';
+    };
+    const setBusy = value => {
+      busy = value;
+      generate.disabled = value;
+      actions.setAttribute('aria-busy', String(value));
+      if (value) copy.disabled = download.disabled = true;
+      else enableActions();
     };
     const invalidate = () => {
+      operation++;
+      busy = false;
       preview = null; output.textContent = ''; copy.disabled = download.disabled = true;
+      generate.disabled = false; actions.setAttribute('aria-busy', 'false');
       reviewed.checked = false; reviewed.disabled = clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
     };
@@ -101,26 +112,28 @@
     select.addEventListener('change', () => { if (current()) { format = select.value === 'json' ? 'json' : 'text'; invalidate(); } });
     checkbox.addEventListener('change', () => { if (current()) { includeQuota = checkbox.checked; invalidate(); } });
     generate.addEventListener('click', () => {
-      if (!current()) return;
+      if (!current() || busy) return;
+      operation++;
       preview = serialize(aggregate(dependencies.getSubs?.()), format, includeQuota); output.textContent = preview;
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
       status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
     });
     const run = async (kind, button) => {
-      if (!current() || !preview || !reviewed.checked || button.disabled) return;
+      if (!current() || busy || !preview || !reviewed.checked || button.disabled) return;
       const age = now() - generatedAt;
       if (!Number.isFinite(age) || age < 0 || age >= reviewWindow || preview !== serialize(aggregate(dependencies.getSubs?.()), format, includeQuota)) {
         invalidate(); status.textContent = text('审核窗口已过期或来源数据已变化。请重新生成、检查并确认预览；尚未执行复制或下载。', 'The review window expired or source data changed. Regenerate, review and confirm the preview; nothing was copied or downloaded.');
         return;
       }
-      const captured = preview, selectedFormat = format; button.disabled = true;
+      const captured = preview, selectedFormat = format, token = ++operation; setBusy(true);
+      status.textContent = kind === 'copy' ? text('正在复制匿名快照…', 'Copying anonymous snapshot…') : text('正在准备匿名快照下载…', 'Preparing anonymous snapshot download…');
       try {
         const callback = kind === 'copy' ? dependencies.copyText : dependencies.downloadText;
         if (typeof callback !== 'function' || await callback(captured, selectedFormat === 'json' ? 'subscription-snapshot.json' : 'subscription-snapshot.txt', selectedFormat === 'json' ? 'application/json' : 'text/plain') === false) throw new Error('unavailable');
-        if (current() && captured === preview) status.textContent = kind === 'copy' ? text('匿名快照已复制。', 'Anonymous snapshot copied.') : text('匿名快照已交给浏览器下载。', 'Anonymous snapshot sent to the browser for download.');
+        if (current() && token === operation && captured === preview) status.textContent = kind === 'copy' ? text('匿名快照已复制。', 'Anonymous snapshot copied.') : text('匿名快照已交给浏览器下载。', 'Anonymous snapshot sent to the browser for download.');
       } catch {
-        if (current()) status.textContent = text('操作未完成；可选中预览手动复制，或检查浏览器下载/剪贴板权限后重试。', 'Action failed. Select the preview to copy manually, or check browser download/clipboard permissions and retry.');
-      } finally { if (current() && captured === preview) enableActions(); }
+        if (current() && token === operation && captured === preview) status.textContent = text('操作未完成；可选中预览手动复制，或检查浏览器下载/剪贴板权限后重试。', 'Action failed. Select the preview to copy manually, or check browser download/clipboard permissions and retry.');
+      } finally { if (current() && token === operation && captured === preview) setBusy(false); }
     };
     copy.addEventListener('click', () => run('copy', copy)); download.addEventListener('click', () => run('download', download));
     controls.append(formatLabel, quotaLabel); actions.append(generate, copy, download);

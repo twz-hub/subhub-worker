@@ -53,6 +53,20 @@ test('practice preserves modifiers, IME, repeated keys and Tab without cancellin
   assert.equal(blocked, 0);
   assert.equal(status.textContent, originalStatus);
 });
+test('practice can focus one node action and reports mismatches without executing them', () => {
+  const view = fixture(), target = view.root.children[2].children[1].children[0];
+  const practice = view.root.children[4], status = view.root.children[5];
+  target.value = 'next'; target.events.change();
+  view.document.activeElement = practice;
+  let prevented = 0;
+  practice.events.keydown({ key: 'x', preventDefault() { prevented++; }, stopPropagation() {}, stopImmediatePropagation() {} });
+  assert.equal(prevented, 1);
+  assert.match(status.textContent, /本次目标是“下一个节点”/);
+  assert.match(status.textContent, /未执行操作/);
+  practice.events.keydown({ key: 'n', preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+  assert.match(status.textContent, /下一个节点：仅练习/);
+  assert.match(view.root.children[6].textContent, /1\/5/);
+});
 test('practice consumes only listed unmodified keys and never runs actions', () => {
   const view = fixture(); const practice = view.root.children[4]; view.document.activeElement = practice;
   const status = view.root.children[5], originalStatus = status.textContent; let blocked = 0;
@@ -76,7 +90,7 @@ test('reference filtering displays an actionable empty state and source has no g
   assert.doesNotMatch(source, /fetch\s*\(|localStorage|sessionStorage|document\.addEventListener/);
 });
 test('scope and text filtering combine, and clearing restores reference without actions', () => {
-  const view = fixture(), filters = view.root.children[2], controls = filters.children[1];
+  const view = fixture(), filters = view.root.children[2], controls = filters.children.find(child => child.className === 'shortcut-discovery-controls');
   const scope = controls.children[0].children[0], reset = controls.children[1];
   scope.value = 'global'; scope.events.change();
   assert.match(view.root.children[5].textContent, /4/);

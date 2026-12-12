@@ -39,11 +39,17 @@
     const heading = create('h3', text('快捷键参考与安全练习', 'Shortcut reference and safe practice'));
     const note = create('p', text('参考当前节点快捷键偏好。输入框、组合输入、其他弹窗中暂停；练习只解释按键，不执行操作。', 'Uses current node shortcut preferences. Shortcuts pause in editable fields, composition and other dialogs. Practice explains keys without executing actions.'));
     const label = create('div'); label.className = 'shortcut-discovery-controls'; const search = create('input'); search.type = 'search'; search.maxLength = 80; search.autocomplete = 'off'; search.setAttribute('aria-label', text('筛选快捷键', 'Filter shortcuts')); search.placeholder = text('筛选快捷键', 'Filter shortcuts'); label.appendChild(search);
+    const targetLabel = create('label', text('练习目标 ', 'Practice target ')), target = create('select');
+    for (const [value, caption] of [['all', text('全部节点快捷键', 'All node shortcuts')], ...Object.keys(defaults).map(action => [action, text(...names[action])])]) {
+      const option = create('option', caption); option.value = value; target.appendChild(option);
+    }
+    target.value = 'all'; target.setAttribute('aria-label', text('选择安全练习目标', 'Choose a safe practice target')); targetLabel.appendChild(target); label.appendChild(targetLabel);
     const table = create('table'); const caption = create('caption', text('当前浏览器快捷键参考', 'Shortcut reference for this browser')); table.appendChild(caption);
     const head = create('thead'), row = create('tr');
     for (const title of [text('按键', 'Key'), text('操作', 'Action'), text('范围', 'Scope')]) { const cell = create('th', title); cell.scope = 'col'; row.appendChild(cell); }
     head.appendChild(row); table.appendChild(head); const body = create('tbody'); table.appendChild(body);
     const status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    target.addEventListener('change', () => { if (current()) status.textContent = text('练习目标已更新；请聚焦练习按钮输入对应按键。不会执行节点操作。', 'Practice target updated. Focus the practice button and enter the matching key. No node action will run.'); });
     const controls = create('div'); controls.className = 'shortcut-discovery-controls';
     const scopeLabel = create('label', text('快捷键范围 ', 'Shortcut scope ')), scope = create('select');
     for (const [value, title] of [['all', text('所有范围', 'All scopes')], ['nodes', text('节点列表', 'Node list')], ['global', text('管理页面', 'Admin pages')]]) {
@@ -77,6 +83,11 @@
       const entry = matchPractice(event, dependencies.getPreferences?.());
       if (!entry || ['commands', 'escape'].includes(entry.action)) return;
       event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.();
+      if (entry.scope === 'nodes' && target.value !== 'all' && target.value !== entry.action) {
+        const expected = entries.find(item => item.action === target.value);
+        status.textContent = text('按键对应“' + entry.label + '”，但本次目标是“' + (expected?.label || '') + '”；未完成练习，也未执行操作。', 'That key maps to “' + entry.label + '”, not the selected “' + (expected?.label || '') + '” target. Practice was not completed; no action ran.');
+        return;
+      }
       status.textContent = entry.label + (entry.enabled ? text('：仅练习，未执行。', ': practice only; no action executed.') : text('：当前已停用，未执行。', ': currently disabled; no action executed.'));
       if (entry.enabled && Object.hasOwn(defaults, entry.action)) { practiced.add(entry.action); showProgress(); }
     });

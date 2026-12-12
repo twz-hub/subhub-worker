@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/node-compare-v2.js', import.meta.url), 'utf8');
-function fixture() {
+function fixture(language = 'zh-CN') {
   class Element {
     constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.hidden = false; this.disabled = false; this.parent = null; this.text = ''; this.isConnected = true; }
     set textContent(value) { this.text = String(value); this.children = []; }
@@ -25,7 +25,7 @@ function fixture() {
     { id: 'b', name: 'Beta', type: 'trojan', country: 'US', status: 'dead', latency_ms: 800, history: [{ ok: 0, t: now }, { ok: 1, t: now }] },
     { id: 'c', name: 'Gamma', type: 'ss', country: 'DE', status: 'unknown', history: [] },
   ];
-  const context = { document, globalThis: null, SubHubI18n: { getLang: () => 'zh-CN' }, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.id === 'a' ? 95 : node.id === 'b' ? 42 : null }) }, Set, Date, Math };
+  const context = { document, globalThis: null, SubHubI18n: { getLang: () => language }, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.id === 'a' ? 95 : node.id === 'b' ? 42 : null }) }, Set, Date, Math };
   context.globalThis = context;
   runInNewContext(source, context);
   return { api: context.SubHubNodeCompareV2, nodes, document };
@@ -97,8 +97,9 @@ test('onlyChanges option hides equal metric rows while retaining differing evide
   const view = fixture();
   const parent = view.document.createElement('div');
   view.api.render(parent, [view.nodes[0], { ...view.nodes[0], id: 'copy', name: 'Copy' }], { onlyChanges: true });
-  assert.doesNotMatch(parent.textContent, /有效样本/);
-  assert.match(parent.textContent, /节点并排比较|指标/);
+  const table = descendants(parent).find(node => node.tagName === 'table');
+  assert.doesNotMatch(table.textContent, /有效样本/);
+  assert.match(table.textContent, /节点并排比较|指标/);
 });
 
 test('visible difference filter rerenders only differing metrics and table scroll region is keyboard-focusable', () => {
@@ -110,8 +111,9 @@ test('visible difference filter rerenders only differing metrics and table scrol
   assert.equal(checkbox.attributes['aria-label'], '只显示不同项');
   checkbox.checked = true;
   checkbox.events.change();
-  assert.doesNotMatch(parent.textContent, /质量评分|历史成功率|有效样本|测活状态|协议|地区/);
-  assert.match(parent.textContent, /TCP 延迟/);
+  const table = descendants(parent).find(node => node.tagName === 'table');
+  assert.doesNotMatch(table.textContent, /质量评分|历史成功率|有效样本|测活状态|协议|地区/);
+  assert.match(table.textContent, /TCP 延迟/);
 
   view.api.bind({ authorized: () => true, getSelected: () => ['a', 'b'], getNodes: () => view.nodes });
   const mount = view.document.createElement('div');
@@ -162,4 +164,44 @@ test('clear retains controls and later update re-enables the mounted trigger aft
   view.api.update();
   assert.equal(trigger.hidden, false);
   assert.equal(trigger.disabled, false);
+});
+
+test('comparison coverage distinguishes available fields from evidence shared with reference', () => {
+  const view = fixture();
+  const parent = view.document.createElement('div');
+  view.api.render(parent, view.nodes);
+  const coverage = descendants(parent).find(node => node.className === 'node-compare-v2-coverage');
+  assert.equal(coverage.attributes['aria-label'], '比较证据覆盖');
+  const entries = descendants(coverage).filter(node => node.tagName === 'li');
+  assert.equal(entries.length, 3);
+  assert.match(entries[0].textContent, /已知指标 3\/3/);
+  assert.match(entries[1].textContent, /与基准可比 2\/3/);
+  assert.match(entries[1].textContent, /证据不足：历史成功率/);
+  assert.match(entries[2].textContent, /与基准可比 0\/3/);
+  assert.match(coverage.textContent, /不是新评分/);
+});
+
+test('a reference with unknown fields cannot create comparable evidence or hide missing values', () => {
+  const view = fixture();
+  const parent = view.document.createElement('div');
+  view.api.render(parent, view.nodes, { baselineIndex: 2, onlyChanges: true });
+  const entries = descendants(parent).filter(node => node.tagName === 'li');
+  assert.match(entries[0].textContent, /与基准可比 0\/3/);
+  assert.match(entries[1].textContent, /与基准可比 0\/3/);
+  assert.match(entries[2].textContent, /已知指标 0\/3/);
+  assert.match(parent.textContent, /未知/);
+  assert.equal(descendants(parent).filter(node => node.className === 'node-compare-v2-delta').length, 0);
+});
+
+test('comparison evidence coverage is localized without changing summary data', () => {
+  const view = fixture('en');
+  const parent = view.document.createElement('div');
+  const before = JSON.stringify(view.api.summarize(view.nodes));
+  view.api.render(parent, view.nodes.slice(0, 2));
+  const coverage = descendants(parent).find(node => node.className === 'node-compare-v2-coverage');
+  assert.equal(coverage.attributes['aria-label'], 'Comparison evidence coverage');
+  assert.match(coverage.textContent, /Known metrics 3\/3/);
+  assert.match(coverage.textContent, /Comparable with reference 2\/3/);
+  assert.match(coverage.textContent, /Insufficient evidence: History success/);
+  assert.equal(JSON.stringify(view.api.summarize(view.nodes)), before);
 });
