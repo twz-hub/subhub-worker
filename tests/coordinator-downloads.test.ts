@@ -249,9 +249,12 @@ test('the daily statistics write budget survives coordinator recreation', async 
   const { db, coordinator, stored, restart } = fixture(t, 0, 499);
   assert.equal((await download(coordinator)).status, 200);
   assert.equal(db.counterWrites(), 1);
-  assert.deepEqual(stored.get('download-budget'), { day: utcDay(Date.now()), updates: 500 });
+  assert.equal(stored.get('download-budget')?.day, utcDay(Date.now()));
+  assert.equal(stored.get('download-budget')?.updates, 500);
   const restarted = restart();
   assert.equal((await download(restarted)).status, 200);
   assert.equal(db.counterWrites(), 1);
-  assert.deepEqual(stored.get('download-budget'), { day: utcDay(Date.now()), updates: 500 });
+  assert.equal(stored.get('download-budget')?.day, utcDay(Date.now()));
+  assert.equal(stored.get('download-budget')?.updates, 500);
+  assert.equal(stored.get('download-budget')?.activity?.served, 2);
 });

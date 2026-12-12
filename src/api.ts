@@ -11,6 +11,7 @@ import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
+import { subscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
 export { nodeView } from './node-view';
@@ -366,10 +367,14 @@ export async function exportResponse(ctx: Context, target: string) {
 }
 
 export async function subscriptionResponse(ctx: Context) {
+  const record = ctx.env.CLOUD?.recordDistributionOutcome;
+  try {
   const token = ctx.url.pathname.slice(5);
-  if (!/^uk-[a-f0-9]{48}$/.test(token) && !/^sk-[\w-]{16,128}$/.test(token)) return fail('无效的订阅密钥', 403);
   const denied = await ctx.env.CLOUD?.subscriptionDownload?.('request:' + token, false);
   if (denied) return denied;
+  if (!/^uk-[a-f0-9]{48}$/.test(token) && !/^sk-[\w-]{16,128}$/.test(token)) {
+    record?.('denied'); return fail('无效的订阅密钥', 403);
+  }
   let row: unknown;
   if (/^uk-[a-f0-9]{48}$/.test(token)) {
     // Authorization must be checked before serving any shared export cache.
@@ -385,9 +390,14 @@ export async function subscriptionResponse(ctx: Context) {
     row = await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first<{ id: string }>();
     if (row) await ctx.env.CLOUD?.recordSubscriptionDownload?.((row as { id: string }).id);
   }
-  if (!row) return fail('无效的订阅密钥', 403);
+  if (!row) { record?.('denied'); return fail('无效的订阅密钥', 403); }
   await ensureIdentity(ctx.env);
-  return exportResponse(ctx, ctx.url.searchParams.get('target') || 'clash');
+  const target = subscriptionTarget(ctx.url, ctx.request.headers.get('User-Agent'));
+  const response = await exportResponse(ctx, target);
+  response.headers.set('Vary', 'User-Agent');
+  record?.('served', target);
+  return response;
+  } catch (error) { record?.('failed'); throw error; }
 }
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.

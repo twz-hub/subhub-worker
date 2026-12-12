@@ -8,8 +8,32 @@ const COUNTER_INTERVAL_MS = 10 * 60_000;
 const COUNTER_UPDATES_PER_DAY = 500;
 const MAX_TOKENS = 2048;
 
-export interface DownloadBudget { day: string; updates: number }
+type DistributionFormat = 'clash' | 'singbox' | 'base64' | 'links';
+interface DownloadActivity {
+  requests: number; served: number; denied: number; failed: number; throttled: number;
+  formats: Record<DistributionFormat, number>;
+  windowAt: number; windowRequests: number; windowDenied: number; windowThrottled: number;
+}
+export interface DownloadBudget { day: string; updates: number; activity?: DownloadActivity }
 interface Entry { window: number; requests: number; pending: number; lastHit: number; persisted: number }
+
+function count(value: unknown): number {
+  return Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
+}
+
+function activity(input: DownloadActivity | undefined, current: number): DownloadActivity {
+  const validWindow = count(input?.windowAt) <= current && current - count(input?.windowAt) < WINDOW_MS;
+  return { requests: count(input?.requests), served: count(input?.served), denied: count(input?.denied),
+    failed: count(input?.failed), throttled: count(input?.throttled),
+    formats: { clash: count(input?.formats?.clash), singbox: count(input?.formats?.singbox),
+      base64: count(input?.formats?.base64), links: count(input?.formats?.links) },
+    windowAt: validWindow ? count(input?.windowAt) : current,
+    windowRequests: validWindow ? count(input?.windowRequests) : 0,
+    windowDenied: validWindow ? count(input?.windowDenied) : 0,
+    windowThrottled: validWindow ? count(input?.windowThrottled) : 0 };
+}
+
+function increment(value: number): number { return Math.min(Number.MAX_SAFE_INTEGER, value + 1); }
 
 export class SubscriptionDownloads {
   private entries = new Map<string, Entry>();
@@ -23,6 +47,38 @@ export class SubscriptionDownloads {
     const day = utcDay(clock());
     this.budget = { day, updates: budget?.day === day && Number.isSafeInteger(budget.updates)
       ? Math.max(0, Math.min(COUNTER_UPDATES_PER_DAY, budget.updates)) : 0 };
+    this.budget.activity = activity(budget?.day === day ? budget.activity : undefined, clock());
+  }
+
+  private currentActivity(current = this.clock()): DownloadActivity {
+    const day = utcDay(current);
+    if (this.budget.day !== day) this.budget = { day, updates: 0 };
+    if (!this.budget.activity) this.budget.activity = activity(undefined, current);
+    const currentActivity = this.budget.activity;
+    if (current < currentActivity.windowAt || current - currentActivity.windowAt >= WINDOW_MS) {
+      currentActivity.windowAt = current;
+      currentActivity.windowRequests = currentActivity.windowDenied = currentActivity.windowThrottled = 0;
+    }
+    return currentActivity;
+  }
+
+  recordOutcome(outcome: 'served' | 'denied' | 'failed', format?: DistributionFormat): void {
+    const current = this.currentActivity();
+    current[outcome] = increment(current[outcome]);
+    if (outcome === 'denied') current.windowDenied = increment(current.windowDenied);
+    if (outcome === 'served' && format && Object.hasOwn(current.formats, format)) current.formats[format] = increment(current.formats[format]);
+  }
+
+  view() {
+    const current = this.currentActivity();
+    const alerts: string[] = [];
+    if (current.windowThrottled >= 30) alerts.push('DISTRIBUTION_RATE_LIMIT_BURST');
+    if (current.windowDenied >= 20 && current.windowDenied >= current.windowRequests / 2) alerts.push('DISTRIBUTION_INVALID_ACCESS_BURST');
+    return { scope: 'this_coordinator_observed_subscription_requests', day: this.budget.day,
+      requests: current.requests, served: current.served, denied: current.denied, failed: current.failed,
+      throttled: current.throttled, formats: { ...current.formats },
+      window: { startedAt: new Date(current.windowAt).toISOString(), requests: current.windowRequests,
+        denied: current.windowDenied, throttled: current.windowThrottled }, alerts };
   }
 
   private createEntry(id: string, current: number): Entry | undefined {
@@ -41,6 +97,9 @@ export class SubscriptionDownloads {
   }
 
   private throttled(): Response {
+    const current = this.currentActivity();
+    current.throttled = increment(current.throttled);
+    current.windowThrottled = increment(current.windowThrottled);
     const response = fail('订阅下载过于频繁，请稍后重试', 429);
     response.headers.set('Retry-After', '60');
     return response;
@@ -64,8 +123,7 @@ export class SubscriptionDownloads {
 
   async recordDownload(id: string): Promise<void> {
     const current = this.clock();
-    const day = utcDay(current);
-    if (this.budget.day !== day) this.budget = { day, updates: 0 };
+    this.currentActivity(current);
     const entry = this.entries.get(id) || this.createEntry(id, current);
     if (!entry) return;
     await this.record(id, entry, current);
@@ -73,8 +131,11 @@ export class SubscriptionDownloads {
 
   async admit(id: string, recordStatistics = true, countGlobal = true): Promise<Response | null> {
     const current = this.clock();
-    const day = utcDay(current);
-    if (this.budget.day !== day) this.budget = { day, updates: 0 };
+    const observation = this.currentActivity(current);
+    if (countGlobal) {
+      observation.requests = increment(observation.requests);
+      observation.windowRequests = increment(observation.windowRequests);
+    }
     if (current - this.window >= WINDOW_MS) { this.window = current; this.requests = 0; }
     let entry = this.entries.get(id);
     if (entry && current - entry.window >= WINDOW_MS) { entry.window = current; entry.requests = 0; }

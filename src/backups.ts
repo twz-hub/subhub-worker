@@ -5,6 +5,7 @@ import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEnc
 import { publicURL } from './fetch';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from './backup-format';
 import { isImportSource } from './source-groups';
+import { normalizeNodeMergePolicy } from './node-merge-policy';
 
 function observationOrder(value: string | null): string {
   if (!value) return '';
@@ -37,6 +38,7 @@ function latestHistory(group: NodeRecord[]): NodeRecord['history'] {
 
 export function normalizeSettings(data: Record<string, any>) {
   const patch: Record<string, unknown> = {};
+  if ('node_merge_policy' in data) patch.node_merge_policy = normalizeNodeMergePolicy(data.node_merge_policy);
   const limits: Record<string, [number, number]> = { check_interval_min: [0, 1440], check_timeout_s: [1, 10],
     auto_disable_n: [0, 99], auto_sync_min: [0, 1440], clash_sync_min: [0, 1440], check_concurrency: [1, 3] };
   for (const [key, [min, max]] of Object.entries(limits)) if (key in data) {

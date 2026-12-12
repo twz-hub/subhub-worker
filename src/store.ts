@@ -3,18 +3,22 @@ import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str } from '
 import { detectCountry, fingerprint } from './parser';
 import { groupNodesBySource } from './source-groups';
 import { isQuotaError } from './scheduler';
+import { canRenameSourceNode, DEFAULT_NODE_MERGE_POLICY, readNodeMergePolicy } from './node-merge-policy';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
   auto_disable_n: 0, clash_dns: false, auto_backup: true, auto_sync_min: 0,
   clash_api_url: '', clash_api_secret: '', clash_sync_min: 0, check_concurrency: 3,
   last_summary: null, last_check: '', last_backup_date: '', last_clash_sync: '',
+  node_merge_policy: { ...DEFAULT_NODE_MERGE_POLICY },
 };
 
 export async function getSettings(env: Env): Promise<Settings> {
   const load = async () => {
     const rows = (await env.DB.prepare('SELECT key, value FROM settings').all()).results;
-    return Object.assign({ ...defaults }, Object.fromEntries(rows.map(r => [str(r.key), parseJSON(r.value, null)]))) as Settings;
+    const settings = Object.assign({ ...defaults }, Object.fromEntries(rows.map(r => [str(r.key), parseJSON(r.value, null)]))) as Settings;
+    settings.node_merge_policy = readNodeMergePolicy(settings.node_merge_policy);
+    return settings;
   };
   return env.CLOUD ? env.CLOUD.memo('settings', 900_000, load) : load();
 }
@@ -169,11 +173,18 @@ async function applySubscriptionContent(env: Env, sub: Record<string, any>, text
     'UPDATE subscriptions SET node_ids=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=?,content_hash=? WHERE id=?')
     .bind(JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(traffic || parseJSON(sub.traffic, {})), traffic ? now() : sub.traffic_updated || null, contentHash, sub.id)];
   const oldByFingerprint = new Map(old.results.map(row => [str(row.fingerprint), row]));
+  const hasNameConflict = nodes.some((node, index) => {
+    const previous = oldByFingerprint.get(fingerprints[index]);
+    return previous?.source === source && previous.name !== node.name;
+  });
+  const mergePolicy = hasNameConflict
+    ? readNodeMergePolicy((await getSettings(env)).node_merge_policy) : DEFAULT_NODE_MERGE_POLICY;
   const renamed = new Set<string>();
   const updates: Array<{ id: string; name: string; country: string }> = [];
   for (const [index, node] of nodes.entries()) {
     const previous = oldByFingerprint.get(fingerprints[index]);
-    if (previous && previous.source === source && previous.name !== node.name && !renamed.has(str(previous.id))) {
+    if (previous && canRenameSourceNode(mergePolicy, str(previous.source), source, sharedIds.has(str(previous.id))) &&
+        previous.name !== node.name && !renamed.has(str(previous.id))) {
       updates.push({ id: str(previous.id), name: node.name, country: detectCountry(node.name) });
       renamed.add(str(previous.id));
     }

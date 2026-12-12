@@ -234,6 +234,11 @@ export function schedulerRecoveryAlarmAt(input: unknown, nowMs = Date.now()): nu
   return safeAlarmTimestamp(Math.min(...due), now);
 }
 
+export function schedulerAlarmRepairAt(input: unknown, currentAlarm: unknown, nowMs = Date.now()): number | null {
+  const expected = schedulerRecoveryAlarmAt(input, nowMs);
+  return !isSchedulerTimestamp(currentAlarm) || currentAlarm > expected ? expected : null;
+}
+
 function copyState(input: SchedulerState, nowMs: number): SchedulerState {
   const normalized = normalizeSchedulerState(input, nowMs);
   const state: SchedulerState = {

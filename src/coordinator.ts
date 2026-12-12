@@ -5,7 +5,7 @@ import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, me
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
-  extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerRecoveryAlarmAt,
+  extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
   type SchedulerState } from './scheduler';
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
 import { AppSignal, json } from './util';
@@ -57,11 +57,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
       if (stored.has('usage')) this.savedUsage = JSON.stringify(stored.get('usage'));
       if (stored.has('download-budget')) this.savedDownloadBudget = JSON.stringify(stored.get('download-budget'));
       if (stored.has('sync-observations')) this.savedSyncObservations = JSON.stringify(stored.get('sync-observations'));
-      // Recover a lost alarm after a restart, but preserve any alarm already
-      // persisted by the Durable Object.
       if (stored.has('scheduler')) {
         const alarm = await ctx.storage.getAlarm();
-        if (alarm === null) await ctx.storage.setAlarm(schedulerRecoveryAlarmAt(this.scheduler));
+        const repaired = schedulerAlarmRepairAt(this.scheduler, alarm);
+        if (repaired !== null) await ctx.storage.setAlarm(repaired);
       }
       const database = meteredDatabase(env.DB, this.guard);
       this.downloads = new SubscriptionDownloads(async (id, count, at) => {
@@ -90,6 +89,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         subscriptionDownload: (id, recordStatistics = true, countGlobal = true) => this.downloads.admit(id, recordStatistics, countGlobal),
         recordSubscriptionDownload: id => this.downloads.recordDownload(id),
+        recordDistributionOutcome: (outcome, format) => this.downloads.recordOutcome(outcome, format),
         reserveHealthQueue: async count => {
           const reservation = reserveHealthQueue(this.scheduler, count);
           this.scheduler = reservation.state;
@@ -116,6 +116,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       health_paused_until: paused > Date.now() ? paused : null,
       usage: this.guard.view(), cache_ttl_s: CACHE_TTL_MS / 1000,
       backup: this.scheduler.backupStatus || null,
+      distribution: this.downloads.view(),
       scheduler: { next_health_at: this.scheduler.due.health, last_phase: this.scheduler.lastPhase,
         last_error: this.scheduler.lastError || null },
     };
@@ -139,8 +140,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {
     const alarm = await this.ctx.storage.getAlarm();
     const safeAt = safeAlarmTimestamp(at);
-    if (alarm === null || expedite && alarm > safeAt) {
-      await this.ctx.storage.setAlarm(safeAt);
+    const repaired = schedulerAlarmRepairAt(this.scheduler, alarm);
+    if (repaired !== null || expedite && alarm !== null && alarm > safeAt) {
+      await this.ctx.storage.setAlarm(expedite ? Math.min(repaired ?? safeAt, safeAt) : repaired!);
     }
   }
 

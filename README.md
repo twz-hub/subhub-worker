@@ -323,6 +323,10 @@ npx wrangler secret delete SETUP_TOKEN
 
 自动备份新增 SHA-256、分块序号与 UTF-8 长度校验，下载前拒绝损坏内容；旧备份仍使用长度与结构校验，响应头 `X-Backup-Integrity` 标记校验强度。升级前需审核 `0005_backup_integrity.sql`，本轮未执行生产迁移。隔离恢复演练与故障报告见 [备份恢复说明](docs/backup-recovery.md)。
 
+订阅分发可按客户端 User-Agent 选择 Clash、sing-box 或通用 Base64，也可通过显式 `target` 固定输出；管理员汇总只显示无密钥/IP/原始 UA 的 DO 聚合计数与异常告警，D1 写策略不变。详见 [分发契约](docs/subscription-distribution.md)。
+
+来源同步保留完整连接指纹作为去重身份，名称冲突可配置为保留已有名称或限制共享节点改名；不会因同端点而合并凭证或 TLS 不同的节点，详见 [节点合并策略](docs/node-merge-policy.md)。导入错误页与编码/畸形边界见 [解析鲁棒性](docs/import-robustness.md)，闹钟修复和公平性见 [调度可靠性](docs/scheduler-reliability.md)。
+
 导出字段及客户端兼容边界见 [导出格式契约](docs/export-compatibility.md)，测活写入量对比见 [测活额度审计](docs/health-write-budget.md)，鉴权、导入限流与错误脱敏回归见 [API 安全审查](docs/api-security-review.md)。
 
 ## 官方依据

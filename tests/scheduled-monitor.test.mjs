@@ -106,6 +106,24 @@ test('backup failure remains an alert even when recent backup exists and failure
   assert.equal((await runMonitor({ url, cookie: privateValue, fetch: fixture({ '/api/summary': summary }).fetch })).healthy, true);
 });
 
+test('distribution reports only aggregate counters and fixed alert codes', async () => {
+  const summary = { ok: true, total: 0, alive: 0, dead: 0, runtime: { cloud: {
+    usage: { scope: 'this_application_observed_d1', rows_read: 1, rows_written: 1, read_soft_limit: 4000000, write_soft_limit: 45000 },
+    distribution: { scope: 'this_coordinator_observed_subscription_requests', requests: 40, served: 10,
+      denied: 20, failed: 1, throttled: 30, alerts: ['DISTRIBUTION_RATE_LIMIT_BURST', 'DISTRIBUTION_INVALID_ACCESS_BURST'],
+      secret: privateValue },
+  } } };
+  const report = await runMonitor({ url, cookie: privateValue, fetch: fixture({ '/api/summary': summary }).fetch });
+  assert.equal(report.metrics.distribution.requests, 40);
+  assert.ok(report.alerts.includes('DISTRIBUTION_RATE_LIMIT_BURST'));
+  assert.ok(report.alerts.includes('DISTRIBUTION_INVALID_ACCESS_BURST'));
+  assert.doesNotMatch(JSON.stringify(report) + textReport(report), /SENTINEL_PRIVATE|secret/);
+  summary.runtime.cloud.distribution.alerts = ['UNTRUSTED'];
+  const invalid = await runMonitor({ url, cookie: privateValue, fetch: fixture({ '/api/summary': summary }).fetch });
+  assert.ok(invalid.alerts.includes('METRICS_UNAVAILABLE'));
+  assert.doesNotMatch(JSON.stringify(invalid), /UNTRUSTED|SENTINEL_PRIVATE/);
+});
+
 test('sync status alerts only scheduled work stale over 48 hours and leaves unknown observation alone', async () => {
   const old = new Date(Date.now() - 49 * 3600000).toISOString();
   const source = (patch = {}) => ({ id: privateValue, lastSyncAt: null, lastContentChangedAt: null,

@@ -161,16 +161,29 @@ export async function runMonitor(options) {
             !/^[a-z0-9_]{1,48}$/.test(failure.code)) throw new Error('API_SHAPE');
         backupFailure = { at: new Date(failure.at).toISOString(), code: 'backup_failed' };
       }
+      const distribution = summary.runtime?.cloud?.distribution;
+      let distributionMetrics = null;
+      if (distribution !== undefined) {
+        const counters = ['requests', 'served', 'denied', 'failed', 'throttled'];
+        if (!distribution || distribution.scope !== 'this_coordinator_observed_subscription_requests' ||
+            counters.some(key => !Number.isSafeInteger(distribution[key]) || distribution[key] < 0) ||
+            !Array.isArray(distribution.alerts) || distribution.alerts.some(alert =>
+              !['DISTRIBUTION_RATE_LIMIT_BURST', 'DISTRIBUTION_INVALID_ACCESS_BURST'].includes(alert))) throw new Error('API_SHAPE');
+        distributionMetrics = { requests: distribution.requests, served: distribution.served,
+          denied: distribution.denied, failed: distribution.failed, throttled: distribution.throttled,
+          alerts: distribution.alerts };
+      }
       report.metrics = { status: 'ok', nodes: { total, alive, dead,
         alivePercent: alive + dead ? Math.round(alive * 1000 / (alive + dead)) / 10 : null },
         usage: { scope: usage.scope, rowsRead, rowsWritten, readLimit, writeLimit,
           readPercent: Math.round(rowsRead * 1000 / readLimit) / 10,
           writePercent: Math.round(rowsWritten * 1000 / writeLimit) / 10 },
-        backups: { count: backups.backups.length, latestAt, stale, lastFailure: backupFailure } };
+        backups: { count: backups.backups.length, latestAt, stale, lastFailure: backupFailure }, distribution: distributionMetrics };
       if (alive + dead > 0 && alive / (alive + dead) < 0.5) report.alerts.push('NODE_ALIVE_BELOW_50_PERCENT');
       if (rowsRead >= readLimit * 0.8 || rowsWritten >= writeLimit * 0.8) report.alerts.push('APPLICATION_BUDGET_ABOVE_80_PERCENT');
       if (stale) report.alerts.push('BACKUP_MISSING_OR_OLDER_THAN_48_HOURS');
       if (backupFailure) report.alerts.push('BACKUP_LAST_ATTEMPT_FAILED');
+      for (const alert of distributionMetrics?.alerts || []) report.alerts.push(alert);
     } catch {
       report.metrics = { status: 'unavailable' };
       report.alerts.push('METRICS_UNAVAILABLE');
@@ -196,6 +209,7 @@ export function textReport(report) {
     metrics.status === 'ok' ? `Nodes: ${metrics.nodes.alive}/${metrics.nodes.total} alive; tested alive rate ${metrics.nodes.alivePercent ?? 'unknown'}%` : `Metrics: ${metrics.status}`,
     ...(metrics.status === 'ok' ? [`D1 observed: read ${metrics.usage.readPercent}%, write ${metrics.usage.writePercent}% of application soft budget`,
       `Backup: ${metrics.backups.latestAt ?? 'missing'}; stale=${metrics.backups.stale}; last-failure=${metrics.backups.lastFailure?.at ?? 'none'}`] : []),
+    ...(metrics.status === 'ok' && metrics.distribution ? [`Distribution: ${metrics.distribution.served}/${metrics.distribution.requests} served; denied=${metrics.distribution.denied}; throttled=${metrics.distribution.throttled}`] : []),
     ...(report.sync?.status === 'ok' ? [`Sync: ${report.sync.sourceCount} sources; stale=${report.sync.staleSources}; unknown=${report.sync.unknownSources}; hash-hit-rate=${report.sync.hashHitRate === null ? 'unknown' : (report.sync.hashHitRate * 100).toFixed(1) + '%'}`] : []),
     ...(report.notices?.length ? [`Notices: ${report.notices.join(', ')}`] : []),
     `Alerts: ${report.alerts.join(', ') || 'none'}`, `Notification: ${report.notification ?? 'pending'}`].join('\n');

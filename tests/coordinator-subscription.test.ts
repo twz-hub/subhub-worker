@@ -81,7 +81,7 @@ async function fixture(t: TestContext) {
   const scheduler = normalizeSchedulerState(undefined);
   for (const phase of Object.keys(scheduler.due) as Array<keyof typeof scheduler.due>) scheduler.due[phase] = Date.now() + 600_000;
   const stored = new Map<string, any>([['scheduler', structuredClone(scheduler)]]);
-  let alarm = Date.now() + 600_000;
+  let alarm = scheduler.due.inventory;
   const originalAlarm = alarm;
   const state = {
     blockConcurrencyWhile: (work: () => Promise<void>) => work(),

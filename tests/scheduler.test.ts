@@ -7,7 +7,7 @@ import {
 } from '../src/free-policy.ts';
 import {
   createSchedulerState, invalidateSchedulerInventory, isQuotaError, normalizeSchedulerState,
-  extendQuotaPause, reserveHealthQueue, runScheduledStep, safeAlarmTimestamp, schedulerRecoveryAlarmAt,
+  extendQuotaPause, reserveHealthQueue, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt, schedulerRecoveryAlarmAt,
   type SchedulerDependencies, type SchedulerPhase, type SchedulerState,
 } from '../src/scheduler.ts';
 import { AppSignal } from '../src/util.ts';
@@ -337,6 +337,62 @@ test('alarm timestamps are bounded, finite and at least one second ahead', () =>
   assert.equal(safeAlarmTimestamp(1e100, START), START + 60_000);
   assert.equal(safeAlarmTimestamp(START - 1, START), START + 1_000);
   assert.equal(safeAlarmTimestamp(START + 5_000, START), START + 5_000);
+});
+
+test('lost or late alarms recover from persisted due times without shortening retry or quota pauses', () => {
+  const persisted = only('inventory');
+  persisted.due.inventory = START + 60_000;
+  assert.equal(schedulerAlarmRepairAt(persisted, null, START), START + 60_000);
+  assert.equal(schedulerAlarmRepairAt(persisted, START + 3600_000, START), START + 60_000);
+  assert.equal(schedulerAlarmRepairAt(persisted, START + 30_000, START), null);
+  assert.equal(schedulerAlarmRepairAt(persisted, START + 60_000, START), null);
+  assert.equal(schedulerAlarmRepairAt(persisted, Infinity, START), START + 60_000);
+  persisted.quotaPausedUntil = nextUtcDay(START);
+  assert.equal(schedulerAlarmRepairAt(persisted, null, START), nextUtcDay(START));
+  assert.equal(schedulerAlarmRepairAt(persisted, START + 30_000, START), null);
+});
+
+test('round-robin cursor survives every restart while health stays continuously due', async () => {
+  const phases: Array<SchedulerPhase | null> = [];
+  let state = { ...createSchedulerState(START), nodeCount: 100 };
+  const deps = dependencies({
+    settings: async () => ({ ...defaults, auto_sync_min: 1, clash_sync_min: 1, clash_api_url: 'https://synthetic.example.invalid' }),
+    runningHealth: async () => ({ total: 100, done: 0 }),
+    sync: async (_env, _interval, now) => ({ nextAt: now + 60_000, changed: false }),
+  });
+  for (let step = 0; step < 12; step++) {
+    const now = START + step * 1000;
+    state = normalizeSchedulerState(JSON.parse(JSON.stringify(state)), now);
+    const result = await runScheduledStep(env, state, { nowMs: now, dependencies: deps });
+    phases.push(result.phase);
+    state = result.state;
+  }
+  assert.deepEqual(phases.slice(0, 6), ['inventory', 'health', 'sync', 'backup', 'clash', 'cleanup']);
+  assert.ok(phases.slice(6).every(phase => phase === 'health'));
+  assert.equal(state.healthWrites, 7 * 32);
+});
+
+test('a failing phase preserves backoff across restarts and cannot starve due peers', async () => {
+  let state = createSchedulerState(START);
+  const phases: Array<SchedulerPhase | null> = [];
+  const deps = dependencies({ inventory: async () => { throw new Error('synthetic-private-failure'); } });
+  for (let step = 0; step < 6; step++) {
+    const now = START + step * 1000;
+    const result = await runScheduledStep(env, normalizeSchedulerState(JSON.parse(JSON.stringify(state)), now), {
+      nowMs: now, dependencies: deps,
+    });
+    phases.push(result.phase);
+    state = result.state;
+  }
+  assert.deepEqual(phases, ['inventory', 'health', 'sync', 'backup', 'clash', 'cleanup']);
+  assert.equal(state.due.inventory, START + 60_000);
+  assert.equal(state.failures.inventory, 1);
+  const restarted = normalizeSchedulerState(JSON.parse(JSON.stringify(state)), START + 60_000);
+  const second = await runScheduledStep(env, restarted, { nowMs: START + 60_000, dependencies: deps });
+  assert.equal(second.phase, 'inventory');
+  assert.equal(second.state.failures.inventory, 2);
+  assert.equal(second.state.due.inventory, START + 180_000);
+  assert.doesNotMatch(JSON.stringify(second.state), /synthetic-private-failure/);
 });
 
 test('invalid persisted pauses fail closed and read-limit pauses never shorten a later pause', async () => {

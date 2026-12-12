@@ -187,4 +187,5 @@ export interface CloudRuntime {
   reserveHealthQueue(count: number): Promise<void>;
   subscriptionDownload?(id: string, recordStatistics?: boolean, countGlobal?: boolean): Promise<Response | null>;
   recordSubscriptionDownload?(id: string): Promise<void>;
+  recordDistributionOutcome?(outcome: 'served' | 'denied' | 'failed', format?: 'clash' | 'singbox' | 'base64' | 'links'): void;
 }

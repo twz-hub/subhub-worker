@@ -198,6 +198,17 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
   if (!text) return { nodes: [], errors: ['内容为空'], kind: 'empty' };
   const base64Envelope = !text.includes('://') && /^[A-Za-z0-9+/_=\s-]+$/.test(text);
   checkImportTextBounds(text, base64Envelope);
+  const invalidDocument = (raw: string) => {
+    if (/^\s*<(?:!doctype\s+html\b|\/?(?:html|head|body|title|meta|script|style|div|pre|p|a|form|table)\b)/im.test(raw)) {
+      return { nodes: [] as ParsedNode[], errors: ['内容为 HTML 页面，请粘贴订阅正文'], kind: 'html' };
+    }
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) {
+      return { nodes: [] as ParsedNode[], errors: ['订阅正文包含无效控制字符，请检查文本编码'], kind: 'unknown' };
+    }
+    return null;
+  };
+  const invalid = invalidDocument(str(input));
+  if (invalid) return invalid;
   function clash(raw: string, kind: string) {
     try {
       const doc = parseDocument(raw, { uniqueKeys: true, customTags: [] });
@@ -256,6 +267,15 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
   const decoded = base64Decode(text);
   if (decoded) {
     checkImportTextBounds(decoded);
+    const invalid = invalidDocument(decoded);
+    if (invalid) return invalid;
+    if (decoded.includes('\ufffd')) {
+      try {
+        const normalized = text.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        const padded = normalized + '='.repeat((-normalized.length % 4 + 4) % 4);
+        new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(padded), character => character.charCodeAt(0)));
+      } catch { return { nodes: [], errors: ['Base64 正文不是有效 UTF-8 文本'], kind: 'unknown' }; }
+    }
     const yaml = clash(decoded, 'clash-base64');
     if (yaml) return yaml;
     const links = lines(decoded, 'base64');
