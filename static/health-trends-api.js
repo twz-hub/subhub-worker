@@ -64,6 +64,14 @@
     return { width, previous, recent, delta: previous.rate === null || recent.rate === null ? null : Math.round((recent.rate - previous.rate) * 10) / 10 };
   }
 
+  function dailySignal(data) {
+    const currentUtcDay = typeof data.generatedAt === 'string' ? data.generatedAt.slice(0, 10) : null;
+    const observed = data.buckets.filter(bucket => bucket.day !== currentUtcDay && bucket.samples >= 3 && bucket.rate !== null);
+    if (observed.length < 2) return { from: observed[0]?.day || null, through: observed.at(-1)?.day || null, delta: null, days: observed.length };
+    const first = observed[0], last = observed.at(-1);
+    return { from: first.day, through: last.day, delta: Math.round((last.rate - first.rate) * 10) / 10, days: observed.length };
+  }
+
   function renderComparison(data) {
     const result = comparison(data);
     const box = create('section', undefined, 'health-trends-comparison');
@@ -123,7 +131,14 @@
       label(' · 成功率 ', ' · Success rate ') + (data.summary.rate === null ? '—' : data.summary.rate + '%') +
       label(' · 跳过/无效/超大历史 ', ' · Skipped/invalid/oversized histories ') + data.skipped + '/' + data.invalid + '/' + data.oversized);
     const time = create('p', label('服务端采样时间：', 'Server snapshot: ') + data.generatedAt + (data.more ? label(' · 仅当前页，未自动读取后续页', ' · Current page only; later pages are not fetched automatically') : ''));
-    content.append(heading, note, totals, time, renderComparison(data));
+    const signal = dailySignal(data);
+    const signalText = signal.delta === null
+      ? label('有效日不足 2 天，无法描述首末变化。', 'Fewer than two measured days; first-to-last change is unavailable.')
+      : label(signal.from + ' 至 ' + signal.through + ' 首末有效日变化：', 'First-to-last measured-day change, ' + signal.from + ' to ' + signal.through + ': ') +
+        (signal.delta > 0 ? '+' : '') + signal.delta + label(' 个百分点（至少 3 个样本/日）', ' percentage points (at least 3 samples/day)');
+    const signalSummary = create('p', signalText, 'health-trends-daily-signal');
+    signalSummary.setAttribute('role', 'note');
+    content.append(heading, note, totals, time, signalSummary, renderComparison(data));
     if (!data.summary.samples) content.appendChild(create('p', label('范围内暂无有效 TCP 样本。可在测活后手动重新读取；不会自动测活。', 'No valid TCP samples in this scope. Load again after probing; this panel never starts probes automatically.')));
     const svg = document.createElementNS(namespace, 'svg');
     svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
@@ -216,7 +231,7 @@
     content = create('div', undefined, 'health-trends-content'); controls.append(field, button); root.append(heading, controls, status, content); parent.appendChild(root); root.hidden = !authorized(); return root;
   }
 
-  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison,
+  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal,
     sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); else if (cache) render(cache.data); if (root) root.hidden = !authorized(); },
   });
 })();

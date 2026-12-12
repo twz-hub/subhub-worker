@@ -10,21 +10,25 @@ function fixture(options = {}) {
   const listeners = new Map();
   const networkListeners = new Map();
   const documentListeners = new Map();
-  const makeElement = () => ({ hidden: false, attributes: {}, dataset: {}, children: [], events: {}, textContent: '',
+  const makeElement = () => ({ hidden: false, disabled: false, isConnected: true, attributes: {}, dataset: {}, children: [], events: {}, textContent: '',
     setAttribute(name, value) { this.attributes[name] = value; },
     append(...children) { this.children.push(...children); },
-    addEventListener(name, callback) { this.events[name] = callback; } });
+    addEventListener(name, callback) { this.events[name] = callback; },
+    focus() { document.activeElement = this; } });
   let banner;
   const actions = makeElement();
+  const nav = makeElement();
+  nav.buttons = Array.from({ length: 5 }, () => makeElement());
+  nav.querySelectorAll = () => nav.buttons;
   const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; } } };
   const controls = { isConnected: true, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
   const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
   const dialogs = [];
-  const document = { visibilityState: 'visible', createElement: makeElement, body: { prepend(element) { banner = element; } },
-    querySelector: () => actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
+  const document = { visibilityState: 'visible', activeElement: null, createElement: makeElement, body: { prepend(element) { banner = element; } },
+    querySelector: selector => selector === '#nav' ? nav : actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
   const navigator = { onLine: true, ...options };
   if (navigator.connection) navigator.connection.addEventListener = (name, callback) => networkListeners.set(name, callback);
-  const window = { addEventListener: (name, callback) => listeners.set(name, callback) };
+  const window = { innerWidth: options.wide ? 1200 : 390, matchMedia: () => ({ matches: options.wide !== true }), addEventListener: (name, callback) => listeners.set(name, callback) };
   let language = 'zh-CN';
   runInNewContext(source, {
     document,
@@ -35,7 +39,7 @@ function fixture(options = {}) {
   const touch = (x, y = 0, identifier = 1) => ({ clientX: x, clientY: y, identifier });
   const fire = (name, touches, changedTouches = [], startTarget = target) => documentListeners.get(name).callback({ touches, changedTouches, target: startTarget,
     preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
-  return { banner, navigator, listeners, networkListeners, actions, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
+  return { banner, navigator, listeners, networkListeners, actions, nav, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
     sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; } };
 }
 

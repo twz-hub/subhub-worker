@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 const css = readFileSync(new URL('../static/mobile-ux.css', import.meta.url), 'utf8');
 const baseCss = readFileSync(new URL('../static/style.css', import.meta.url), 'utf8');
@@ -19,4 +20,35 @@ test('narrow navigation wraps labels and retains separate user-role layout', () 
   assert.match(css, /\.nav-item \.nav-label \{ display: block; max-width: 100%; line-height: 1\.15; text-align: center; \}/);
   assert.match(css, /body\.role-user \.nav \{ grid-template-columns: minmax\(0, 1fr\);/);
   assert.match(css, /@media \(max-width: 380px\)/);
+});
+
+test('narrow navigation wraps arrow focus without activating routes', () => {
+  const source = readFileSync(new URL('../static/mobile-ux.js', import.meta.url), 'utf8');
+  const listeners = {};
+  const buttons = Array.from({ length: 4 }, (_, index) => ({ hidden: index === 1, disabled: false, isConnected: true,
+    focus() { document.activeElement = this; } }));
+  const nav = { addEventListener: (name, handler) => { listeners[name] = handler; }, querySelectorAll: () => buttons.filter(button => !button.hidden && !button.disabled) };
+  const document = { activeElement: buttons[0], body: { prepend() {} }, createElement: () => ({ hidden: false, dataset: {}, append() {}, setAttribute() {}, addEventListener() {} }),
+    querySelector: selector => selector === '#nav' ? nav : null, addEventListener() {} };
+  const window = { innerWidth: 400, addEventListener() {} };
+  runInNewContext(source, { document, window, navigator: { onLine: true }, SubHubI18n: { getLang: () => 'en' } });
+  const event = key => ({ key, prevented: false, preventDefault() { this.prevented = true; } });
+  let action = event('ArrowRight'); listeners.keydown(action);
+  assert.equal(action.prevented, true); assert.equal(document.activeElement === buttons[2], true);
+  action = event('ArrowRight'); listeners.keydown(action);
+  assert.equal(document.activeElement === buttons[3], true);
+  action = event('ArrowRight'); listeners.keydown(action);
+  assert.equal(document.activeElement === buttons[0], true);
+});
+
+test('desktop navigation leaves arrow key behavior to the browser', () => {
+  const source = readFileSync(new URL('../static/mobile-ux.js', import.meta.url), 'utf8');
+  let handler, prevented = false;
+  const nav = { addEventListener: (_name, value) => { handler = value; }, querySelectorAll: () => [] };
+  const document = { body: { prepend() {} }, createElement: () => ({ hidden: false, dataset: {}, append() {}, setAttribute() {}, addEventListener() {} }),
+    querySelector: selector => selector === '#nav' ? nav : null, addEventListener() {} };
+  runInNewContext(source, { document, window: { innerWidth: 1024, addEventListener() {} },
+    navigator: { onLine: true }, SubHubI18n: { getLang: () => 'zh-CN' } });
+  handler({ key: 'ArrowRight', preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
 });

@@ -103,6 +103,7 @@
   }
   function clear() { generation++; enabled = false; dragged = null; owner = null; root?.remove(); root = null; }
   function mount(parent) {
+    if (root && root.parentNode === parent && current()) { render(); return root; }
     clear(); if (!parent || !authorized()) return null; owner = dependencies.epoch?.(); order = ids.slice(); persisted = true;
     activePreset = 'overview';
     try {

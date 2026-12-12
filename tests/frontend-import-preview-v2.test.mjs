@@ -11,3 +11,15 @@ test('normalize bounds fields, flags partial API item lists and does not invent 
 test('render uses text nodes, reports unknown counts, protocol sample and filters duplicates', () => { const { api, document } = createApi(); const parent = new Element('main', document); const view = api.render(parent, { count: null, errors: ['<img onerror=x>'], items: [{ name: '<script>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }, { name: 'new', type: 'ss', server: 'new.invalid', port: 8443, dup: false }] }); assert.match(flatten(parent), /部分计数未由接口提供/); assert.match(flatten(parent), /已列跳过原因/); assert.match(flatten(parent), /不是跳过总数/); assert.match(flatten(parent), /协议构成（仅当前最多 60 项预览）/); assert.match(flatten(parent), /vless: 1/); assert.match(flatten(parent), /<script>/); assert.equal(parent.querySelector, undefined); view.setFilter('duplicate'); assert.match(flatten(view.list), /<script>/); assert.doesNotMatch(flatten(view.list), /new/); });
 test('invalid payload is inert', () => { const { api, document } = createApi(); const parent = new Element('main', document); assert.equal(api.render(parent, null), null); assert.equal(parent.children.length, 0); });
 test('render reuses the shared bounded metric components when available', () => { const { api, document } = createApi(true); const parent = new Element('main', document); api.render(parent, { count: 1, new_count: 1, dup_count: 0, errors: [], items: [] }); const metrics = parent.children.find(child => child.className === 'panel-ui-metrics'); assert.ok(metrics); assert.equal(metrics.children.length, 4); assert.match(flatten(metrics), /不是跳过总数/); });
+test('server addresses are hidden by default and revealed only by explicit accessible toggle', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 1, new_count: 1, dup_count: 0, items: [{ name: 'edge', type: 'vless', server: 'private.example', port: 443 }] });
+  assert.doesNotMatch(flatten(view.list), /private\.example/);
+  const toggle = parent.children.flatMap(node => node.children).find(child => child.textContent.includes('服务器地址'));
+  assert.equal(toggle.attributes['aria-pressed'], 'false');
+  toggle.click();
+  assert.equal(toggle.attributes['aria-pressed'], 'true');
+  assert.match(flatten(view.list), /private\.example:443/);
+  toggle.click();
+  assert.doesNotMatch(flatten(view.list), /private\.example/);
+});

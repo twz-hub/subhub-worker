@@ -23,7 +23,7 @@ function view() {
 }
 function data(days = 7) {
   const buckets = Array.from({ length: days }, (_, index) => ({ day: `2026-12-${String(index + 1).padStart(2, '0')}`, samples: 4, successes: index < Math.floor(days / 2) ? 2 : 4, failures: index < Math.floor(days / 2) ? 2 : 0, rate: index < Math.floor(days / 2) ? 50 : 100, latency: 20 }));
-  return { buckets };
+  return { buckets, generatedAt: `2026-12-${String(days).padStart(2, '0')}T18:00:00.000Z` };
 }
 
 test('comparison uses complete equal windows and weighted rates', () => {
@@ -71,4 +71,36 @@ test('14- and 30-day windows omit the partial day and report compared dates acro
     assert.equal(result.recent.through, value.buckets[width * 2].day);
     assert.equal(result.previous.samples, (width - 1) * 4);
   }
+});
+
+test('daily signal compares first and last adequately sampled day only', () => {
+  const value = data();
+  value.buckets[0].rate = null; value.buckets[0].samples = 2;
+  value.buckets[1].rate = 25; value.buckets[1].samples = 4;
+  value.buckets[2].rate = null; value.buckets[2].samples = 0;
+  value.buckets[3].rate = 75; value.buckets[3].samples = 4;
+  for (const bucket of value.buckets.slice(4, 6)) { bucket.rate = null; bucket.samples = 2; }
+  value.buckets[6].rate = 100; value.buckets[6].samples = 4;
+  const result = view().dailySignal(value);
+  assert.equal(result.from, '2026-12-02');
+  assert.equal(result.through, '2026-12-04');
+  assert.equal(result.delta, 50);
+  assert.equal(result.days, 2);
+});
+
+test('daily signal excludes generatedAt UTC day even when it has sufficient samples', () => {
+  const value = data();
+  value.buckets[0].rate = 20; value.buckets[0].samples = 4;
+  for (const bucket of value.buckets.slice(1, 5)) { bucket.rate = null; bucket.samples = 2; }
+  value.buckets[5].rate = 100; value.buckets[5].samples = 4;
+  value.buckets[6].rate = 100; value.buckets[6].samples = 20;
+  const result = view().dailySignal(value);
+  assert.equal(result.through, '2026-12-06');
+  assert.equal(result.delta, 80);
+});
+
+test('daily signal with fewer than two sampled days reports unknown', () => {
+  const value = data();
+  for (const bucket of value.buckets) { bucket.samples = 2; bucket.rate = 100; }
+  assert.deepEqual({ ...view().dailySignal(value) }, { from: null, through: null, delta: null, days: 0 });
 });

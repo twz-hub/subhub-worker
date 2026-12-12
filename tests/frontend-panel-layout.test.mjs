@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-layout.js', import.meta.url), 'utf8');
 const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'];
 function fixture(blocked = false, lang = 'zh') {
+  let language = lang;
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.parentNode = null; this.events = {}; this.attributes = {}; }
     appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
@@ -21,10 +22,10 @@ function fixture(blocked = false, lang = 'zh') {
   for (const id of ['fixed-before', ...ids.slice(0, 2), 'fixed-between', ...ids.slice(2), 'fixed-after']) { const node = new Element('div'); node.id = id; nodes.set(id, node); dashboard.appendChild(node); }
   const document = { createElement: tag => new Element(tag), createComment: () => new Element('comment'), getElementById: id => nodes.get(id) };
   const localStorage = { getItem: key => storage.get(key), setItem(key, value) { if (blocked) throw new Error('blocked'); storage.set(key, value); } };
-  const context = { document, localStorage, SubHubI18n: { getLang: () => lang } }; runInNewContext(source, context); const api = context.SubHubPanelLayout;
+  const context = { document, localStorage, SubHubI18n: { getLang: () => language } }; runInNewContext(source, context); const api = context.SubHubPanelLayout;
   api.bind({ authorized: () => authorized, epoch: () => epoch }); const parent = new Element('div'), root = api.mount(parent);
   const enable = () => { const checkbox = root.children[2].children[0]; checkbox.checked = true; checkbox.events.change(); };
-  return { api, root, dashboard, storage, enable, setEpoch: value => { epoch = value; }, setAuth: value => { authorized = value; } };
+  return { api, root, parent, dashboard, storage, enable, setEpoch: value => { epoch = value; }, setAuth: value => { authorized = value; }, setLanguage: value => { language = value; } };
 }
 test('layout only accepts complete unique fixed-ID permutations', () => {
   const view = fixture(); assert.ok(view.api.normalize({ version: 1, order: ids }));
@@ -86,6 +87,19 @@ test('health and operations presets reorder only the eight fixed slots and requi
   ]);
   for (const id of ['fixed-before', 'fixed-between', 'fixed-after']) assert.equal(view.dashboard.children.findIndex(node => node.id === id), before.indexOf(id));
   assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 2, preset: 'health', order: ['panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelWeeklyReportMount', 'panelRegionsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'] });
+});
+
+test('layout order controls remain usable after rendering', () => {
+  const view = fixture(); view.enable();
+  const list = view.root.children[3];
+  list.children[0].children[2].events.click();
+});
+
+test('language updates preserve opt-in editing state and refresh labels', () => {
+  const view = fixture(false, 'en'); view.enable();
+  view.setLanguage('zh-CN'); view.api.mount(view.parent);
+  assert.equal(view.root.children[2].children[0].checked, true);
+  assert.match(view.root.children[1].textContent, /本浏览器保存/);
 });
 
 test('version one order migrates as custom and version two preset claims are validated', () => {

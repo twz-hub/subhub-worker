@@ -54,6 +54,18 @@
   connection?.addEventListener?.('change', changed);
   update();
 
+  const nav = document.querySelector?.('#nav');
+  nav.addEventListener('keydown', event => {
+    if (window.innerWidth > 760) return;
+    const buttons = [...nav.querySelectorAll('.nav-item:not([hidden]):not(:disabled)')];
+    let index = buttons.indexOf(document.activeElement), key = event.key;
+    if (index < 0) return;
+    if (key !== 'ArrowLeft' && key !== 'ArrowRight') return;
+    index = (index + (key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+    event.preventDefault();
+    buttons[index].focus();
+  });
+
   const gestureParent = document.querySelector?.('#page-nodes .page-head-actions');
   if (!gestureParent || typeof document.addEventListener !== 'function') return;
   const gestureToggle = document.createElement('button');
