@@ -55,6 +55,7 @@ export interface SourceFailoverDecision {
 export interface SourceFailoverHealth {
   sourceId: string;
   attempts: number;
+  attemptsBelowMinimum: number;
   successes: number;
   failureRate: number | null;
   lastAttemptAt: number | null;
@@ -156,7 +157,8 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   if (successes > 0 && lastSuccessAt === null) eligibilityReasons.push('SUCCESS_TIME_UNKNOWN');
   if (successAgeMs !== null && successAgeMs > policy.maxStaleSeconds * 1000) eligibilityReasons.push('SUCCESS_STALE');
   if (activeError !== null) eligibilityReasons.push('ACTIVE_SYNC_ERROR');
-  return { sourceId: id, attempts, successes, failureRate, lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, lastErrorAgeMs,
+  return { sourceId: id, attempts, attemptsBelowMinimum: Math.max(0, policy.minAttempts - attempts), successes, failureRate,
+    lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, lastErrorAgeMs,
     eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
 }
 

@@ -28,6 +28,10 @@ missing during a gap.
 `generatedAt` into `underOneHour`, `oneToTwentyFourHours`, and
 `atLeastTwentyFourHours` counts. Empty results return zero counts. The buckets
 are descriptive only and do not affect retention or alerting.
+Phase 10 adds `medianAgeMs`, the median age of those same filtered entries,
+rounded to the nearest millisecond; it is null when no entry matches. Like the
+age buckets, this measures only the exported retained evidence and makes no
+claim about events outside that bounded set.
 
 The export is deliberately bounded to the existing 200-entry and seven-day
 retention policy. It is not a complete audit archive. Metadata also contains a

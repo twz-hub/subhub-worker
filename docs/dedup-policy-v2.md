@@ -7,3 +7,8 @@
 输入最多 5,000 个节点，每个身份/端点候选组最多 100 个成员，候选组总数最多 100。来源仅接受安全 ID；`sub:<id>` 会投影为 `<id>`，其他带凭据的来源文本不会进入输出。规划结果供人工审核或后续面板消费，当前不接入生产同步或测活队列。
 
 `GET /api/nodes/dedup-plan-v2` 先对完整的至多 5,000 节点库存规划，不按节点 ID 截取样本；超出上限拒绝。来源 ID 从订阅成员关系表和规范 `sub:<id>` 节点来源字段推导，不从任意来源 URL 解析。旧来源无法映射时归入 `legacy`，不会错误提升为手动优先。管理员鉴权与重型限流由 API 层执行。
+
+Phase 10 adds `membersWithConfiguredSourcePriority` to each candidate group. It
+counts members that reference at least one source in the configured priority
+list, without exposing the list through this field. It is diagnostic only and
+does not change keeper ranking or source membership.

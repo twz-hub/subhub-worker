@@ -38,6 +38,7 @@ export interface DedupPolicyV2Plan {
     sourceCoverage: { distinctSources: number; sourceLinks: number; singleSourceMembers: number;
       multiSourceMembers: number; unattributedMembers: number };
     keeperSourceCount: number;
+    membersWithConfiguredSourcePriority: number;
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
     fieldConflicts: Array<{ field: string; nodeIds: string[] }>;
@@ -176,6 +177,8 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const singleSourceMembers = members.filter(node => node.sourceIds.length === 1).length;
     const multiSourceMembers = members.filter(node => node.sourceIds.length > 1).length;
     const unattributedMembers = members.filter(node => node.sourceIds.length === 0).length;
+    const membersWithConfiguredSourcePriority = members.filter(node =>
+      node.sourceIds.some(sourceId => policy.sourcePriority.includes(sourceId))).length;
     const fieldConflicts: Array<{ field: typeof fields[number]; nodeIds: string[] }> = [];
     const fieldGaps: DedupPolicyV2Plan['groups'][number]['fieldGaps'] = [];
     const fieldCoverage: DedupPolicyV2Plan['groups'][number]['fieldCoverage'] = [];
@@ -193,7 +196,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
       sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers, multiSourceMembers, unattributedMembers },
-      keeperSourceCount: keeper.sourceIds.length, keeperPinned: !!keeper.pinned,
+      keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy), fieldConflicts, fieldGaps, fieldCoverage });
   }
   const conflicts: DedupPolicyV2Plan['conflicts'] = [];

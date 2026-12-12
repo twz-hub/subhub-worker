@@ -14,6 +14,7 @@ export interface ExportCompatibilityDiagnostic {
   preservedFields: string[];
   droppedFields: string[];
   fieldCoveragePercent: number | null;
+  fieldCounts: { provided: number; preserved: number; dropped: number };
   codes: string[];
 }
 export interface ExportCompatibilityPlan {
@@ -26,8 +27,10 @@ export interface ExportCompatibilityPlan {
 
 const sort = (values: Iterable<string>) => [...new Set(values)].sort((left, right) => left.localeCompare(right));
 function result(format: ExportCompatibilityFormat, status: ExportCompatibilityStatus, fields: string[], preserved: string[], codes: string[]): ExportCompatibilityDiagnostic {
-  return { format, status, preservedFields: sort(preserved), droppedFields: sort(fields.filter(field => !preserved.includes(field))),
-    fieldCoveragePercent: fields.length ? Math.round(preserved.length * 1000 / fields.length) / 10 : null, codes: sort(codes) };
+  const dropped = fields.filter(field => !preserved.includes(field));
+  return { format, status, preservedFields: sort(preserved), droppedFields: sort(dropped),
+    fieldCoveragePercent: fields.length ? Math.round(preserved.length * 1000 / fields.length) / 10 : null,
+    fieldCounts: { provided: fields.length, preserved: preserved.length, dropped: dropped.length }, codes: sort(codes) };
 }
 const linkProtocols = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);

@@ -49,6 +49,11 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     else if (ageMs < 24 * 3_600_000) ageDistribution.oneToTwentyFourHours++;
     else ageDistribution.atLeastTwentyFourHours++;
   }
+  const entryAges = entries.map(entry => nowMs - Date.parse(entry.at)).sort((first, second) => first - second);
+  const middleAge = Math.floor(entryAges.length / 2);
+  const medianAgeMs = entryAges.length
+    ? entryAges.length % 2 ? entryAges[middleAge] : Math.round((entryAges[middleAge - 1] + entryAges[middleAge]) / 2)
+    : null;
   let largestGapMs: number | null = null;
   if (timestamps.length > 1) {
     largestGapMs = 0;
@@ -63,6 +68,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
       newest: timeRange.through === null ? null : nowMs - Date.parse(timeRange.through) },
     largestGapMs,
     ageDistribution,
+    medianAgeMs,
     filters: { since, action, outcome }, summary };
   return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries }) :
     [JSON.stringify({ type: 'metadata', ...metadata }), ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',

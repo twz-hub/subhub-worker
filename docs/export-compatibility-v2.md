@@ -8,6 +8,12 @@ Diagnostic field names are limited to 64 ASCII letters, digits, underscores, or 
 
 Each node/format diagnostic includes `fieldCoveragePercent`: the percentage of that node's supplied detail keys that the target exporter is expected to preserve, rounded to one decimal place. It is `null` if there are no detail keys. Unsupported nodes report zero when fields are present. This key-count summary supplements the explicit field lists; it is not a semantic-equivalence or client-compatibility guarantee.
 
+Phase 10 adds `fieldCounts: { provided, preserved, dropped }` alongside the
+field lists. These bounded counts correspond exactly to the diagnostic's
+top-level detail-key lists and let clients summarize coverage without
+recounting them. They do not imply that nested values or runtime semantics are
+equivalent across targets.
+
 The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, disabled/dead filtering, and endpoint selection before analyzing each target; `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
 
 ## Phase 4 endpoint validation

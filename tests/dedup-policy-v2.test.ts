@@ -39,6 +39,7 @@ test('pinned-first and configured source priority are explicit and cross-source 
     { id: 'c', fingerprint: 'c'.repeat(64), source: 'sub:feed-a', endpointFingerprint },
   ], { version: 1, keeperPriority: 'pinned-first', sourcePriority: ['feed-b', 'feed-a'] });
   assert.equal(result.groups[0].keeperId, 'b');
+  assert.equal(result.groups[0].membersWithConfiguredSourcePriority, 2);
   assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2,
     reason: 'same-endpoint-different-identity' }]);
   const output = JSON.stringify(result);
@@ -69,6 +70,20 @@ test('dedup keeper reason identifies the first stable tie-break without exposing
   assert.equal(pinnedPolicy.groups[0].keeperReason, 'pinned_priority');
   const json = JSON.stringify(scenarios.map(scenario => buildDedupPolicyV2(scenario.nodes, scenario.policy)));
   assert.ok(!json.includes(fingerprint));
+});
+
+test('configured source priority coverage is aggregate-only and does not change keeper selection', () => {
+  const nodes = [
+    { id: 'remote-priority', fingerprint, sourceId: 'preferred' },
+    { id: 'manual', fingerprint, source: 'manual' },
+    { id: 'other', fingerprint, sourceId: 'other' },
+  ];
+  const baseline = buildDedupPolicyV2(nodes);
+  const prioritized = buildDedupPolicyV2(nodes, { sourcePriority: ['preferred'] });
+  assert.equal(baseline.groups[0].keeperId, 'manual');
+  assert.equal(prioritized.groups[0].keeperId, baseline.groups[0].keeperId);
+  assert.equal(baseline.groups[0].membersWithConfiguredSourcePriority, 0);
+  assert.equal(prioritized.groups[0].membersWithConfiguredSourcePriority, 1);
 });
 
 test('dedup source coverage counts cross-source links without exposing source payloads', () => {

@@ -15,6 +15,7 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   assert.deepEqual(json.timeRangeAgeMs, { oldest: 1000, newest: 0 });
   assert.equal(json.largestGapMs, 1000);
   assert.deepEqual(json.ageDistribution, { underOneHour: 2, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0 });
+  assert.equal(json.medianAgeMs, 500);
   assert.deepEqual(json.summary.byOutcome, { success: 1, rejected: 1, failed: 0 });
   assert.deepEqual(json.summary.byStatus, [{ status: 200, count: 1 }, { status: 403, count: 1 }]);
   assert.deepEqual(json.summary.byUtcDay, [{ day: '2026-12-12', count: 2, byOutcome: { success: 1, rejected: 1, failed: 0 } }]);
@@ -93,6 +94,18 @@ test('audit export uses a null time range when filters select no retained entrie
   assert.deepEqual(result.timeRangeAgeMs, { oldest: null, newest: null });
   assert.equal(result.largestGapMs, null);
   assert.deepEqual(result.ageDistribution, { underOneHour: 0, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0 });
+  assert.equal(result.medianAgeMs, null);
+});
+
+test('audit export reports the median age of only filtered retained entries', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/restore', status: 403 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 500 }, now - 300);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 100);
+  const result = JSON.parse(auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?action=POST%20%2Fapi%2Fsettings'), now).text);
+  assert.equal(result.count, 2);
+  assert.equal(result.medianAgeMs, 200);
 });
 
 test('audit export summarizes entry ages in fixed buckets over filtered retained evidence', () => {

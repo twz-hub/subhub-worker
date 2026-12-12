@@ -24,6 +24,7 @@ test('Clash diagnostics match fields emitted by the actual config builder', () =
   assert.deepEqual(report.preservedFields, Object.keys(output).filter(key => key !== 'name').sort((left, right) => left.localeCompare(right)));
   assert.deepEqual(report.droppedFields, ['empty-option', 'missing-option']);
   assert.equal(report.fieldCoveragePercent, 75);
+  assert.deepEqual(report.fieldCounts, { provided: 8, preserved: 6, dropped: 2 });
   assert.equal(output.password, '');
   assert.equal(output['client-fingerprint'], 'chrome');
 });
@@ -124,7 +125,9 @@ test('reports a rounded field coverage percentage with null for empty detail', (
     type: 'vless', server: 'edge', port: 443, uuid: 'private', 'empty-option': '',
   } }, 'clash');
   assert.equal(partial.fieldCoveragePercent, 80);
+  assert.deepEqual(partial.fieldCounts, { provided: 5, preserved: 4, dropped: 1 });
   const empty = diagnoseExportCompatibility({ id: 'node', detail: {} }, 'clash');
   assert.equal(empty.fieldCoveragePercent, null);
+  assert.deepEqual(empty.fieldCounts, { provided: 0, preserved: 0, dropped: 0 });
   assert.equal(empty.status, 'unsupported');
 });

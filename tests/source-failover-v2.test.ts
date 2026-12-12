@@ -80,6 +80,19 @@ test('eligibility diagnostics explain bounded backup blockers using fixed codes 
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_URL|message|password|token/);
 });
 
+test('attempt gap quantifies the configured eligibility gate without changing selection', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(2, 1),
+    'backup-a': obs(1, 1),
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.attemptsBelowMinimum, 1);
+  assert.equal(result.decisions[0].backups[0].attemptsBelowMinimum, 2);
+  assert.equal(result.decisions[0].backups[0].eligible, false);
+  assert.equal(result.decisions[0].backups[1].attemptsBelowMinimum, 0);
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-b');
+});
+
 test('backup priority index identifies which ordered fallback was selected', () => {
   const result = planSourceFailover(policy, { sources: {
     primary: obs(4, 1),
