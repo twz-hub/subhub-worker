@@ -17,6 +17,14 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
   assert.deepEqual(result.groups[0].sourceIds, ['feed', 'manual']);
   assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
   assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
+  assert.deepEqual(result.groups[0].fieldCoverage, [
+    { field: 'name', presentNodes: 3, missingNodes: 0, state: 'complete' },
+    { field: 'country', presentNodes: 0, missingNodes: 3, state: 'absent' },
+    { field: 'node_group', presentNodes: 1, missingNodes: 2, state: 'partial' },
+    { field: 'server', presentNodes: 3, missingNodes: 0, state: 'complete' },
+    { field: 'port', presentNodes: 0, missingNodes: 3, state: 'absent' },
+    { field: 'type', presentNodes: 0, missingNodes: 3, state: 'absent' },
+  ]);
   assert.deepEqual(result, buildDedupPolicyV2([...nodes].reverse()));
   assert.deepEqual(nodes, snapshot);
 });

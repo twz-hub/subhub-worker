@@ -12,7 +12,23 @@ test('failover plan recommends the first eligible backup without switching or le
   assert.equal(result.decisions[0].status, 'failover_recommended');
   assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
   assert.equal(result.decisions[0].notification, true);
+  assert.equal(result.decisions[0].primary.attemptAgeMs, 1000);
+  assert.equal(result.decisions[0].backups[0].attemptAgeMs, 1000);
   assert.doesNotMatch(JSON.stringify(result), /https?:\/\/|password|token/);
+});
+
+test('attempt ages expose only valid non-future timestamps and do not affect eligibility', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: { ...obs(4, 2), lastAttemptAt: now - 12_345 },
+    'backup-a': { ...obs(4, 4), lastAttemptAt: now + 1 },
+    'backup-b': { ...obs(4, 4), lastAttemptAt: 'PRIVATE_TIMESTAMP' },
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.attemptAgeMs, 12_345);
+  assert.equal(result.decisions[0].backups[0].lastAttemptAt, null);
+  assert.equal(result.decisions[0].backups[0].attemptAgeMs, null);
+  assert.equal(result.decisions[0].backups[1].lastAttemptAt, null);
+  assert.equal(result.decisions[0].backups[1].attemptAgeMs, null);
+  assert.equal(result.decisions[0].backups[0].eligible, true);
 });
 
 test('healthy primary, unknown, quota and parse failures are held conservatively', () => {

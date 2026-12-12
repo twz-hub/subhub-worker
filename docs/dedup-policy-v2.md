@@ -1,6 +1,6 @@
 # 节点跨来源去重策略二期
 
-`buildDedupPolicyV2` 是一个有界、确定性的只读规划器。它按节点身份指纹生成候选保留者，报告字段冲突、字段缺口与同端点不同身份的冲突，但不会删除、改写、转移节点，也不会改变来源归属。每个候选组附带固定 `keeperReason` 码，指出决定保留者的首个排序条件：`manual_priority`、`pinned_priority`、`configured_source_priority`、`created_order` 或最终确定性 `stable_id`。`fieldGaps` 仅返回字段名及缺失/存在节点 ID，帮助人工判断合并时不能从保留节点盲目覆盖空值；不包含实际字段值。该解释不包含端点、指纹或实际字段值，便于面板解释计划但不授予自动合并语义。
+`buildDedupPolicyV2` 是一个有界、确定性的只读规划器。它按节点身份指纹生成候选保留者，报告字段冲突、字段缺口与同端点不同身份的冲突，但不会删除、改写、转移节点，也不会改变来源归属。每个候选组附带固定 `keeperReason` 码，指出决定保留者的首个排序条件：`manual_priority`、`pinned_priority`、`configured_source_priority`、`created_order` 或最终确定性 `stable_id`。`fieldGaps` 仅返回字段名及缺失/存在节点 ID；新增 `fieldCoverage` 为六个固定字段分别汇总存在数、缺失数及 `complete`/`partial`/`absent` 状态，不包含实际字段值。该解释不包含端点、指纹或实际字段值，便于面板解释计划但不授予自动合并语义。
 
 默认保留优先级为手动节点、非订阅节点、置顶节点、来源优先级、创建时间和节点 ID。`pinned-first` 可显式将置顶置于手动归属之前；`sourcePriority` 只接受安全来源 ID。字段冲突仅返回字段名和节点 ID，不返回服务器、密码、来源 URL 或指纹。
 

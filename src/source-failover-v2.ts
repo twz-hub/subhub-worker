@@ -55,6 +55,8 @@ export interface SourceFailoverHealth {
   attempts: number;
   successes: number;
   failureRate: number | null;
+  lastAttemptAt: number | null;
+  attemptAgeMs: number | null;
   lastSuccessAt: number | null;
   successAgeMs: number | null;
   eligible: boolean;
@@ -133,6 +135,8 @@ function sourceObservation(input: unknown): SyncObservationsState {
 function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
   const attempts = observation.attempts, successes = observation.successes;
   const failureRate = attempts ? Math.max(0, attempts - successes) / attempts : null;
+  const lastAttemptAt = finiteTimestamp(observation.lastAttemptAt) && observation.lastAttemptAt <= nowMs ? observation.lastAttemptAt : null;
+  const attemptAgeMs = lastAttemptAt === null ? null : Math.max(0, nowMs - lastAttemptAt);
   const lastSuccessAt = finiteTimestamp(observation.lastSyncAt) && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
   const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
   const activeError = observation.lastError && (lastSuccessAt === null || observation.lastError.at > lastSuccessAt) ? observation.lastError.code : null;
@@ -143,7 +147,7 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   if (successes > 0 && lastSuccessAt === null) eligibilityReasons.push('SUCCESS_TIME_UNKNOWN');
   if (successAgeMs !== null && successAgeMs > policy.maxStaleSeconds * 1000) eligibilityReasons.push('SUCCESS_STALE');
   if (activeError !== null) eligibilityReasons.push('ACTIVE_SYNC_ERROR');
-  return { sourceId: id, attempts, successes, failureRate, lastSuccessAt, successAgeMs,
+  return { sourceId: id, attempts, successes, failureRate, lastAttemptAt, attemptAgeMs, lastSuccessAt, successAgeMs,
     eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
 }
 

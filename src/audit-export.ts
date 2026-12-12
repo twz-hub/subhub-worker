@@ -18,10 +18,12 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
   const entries = state.entries.filter(entry => (since === null || Date.parse(entry.at) >= Date.parse(since)) &&
     (action === null || entry.action === action) && (outcome === null || entry.outcome === outcome));
   const byAction = new Map<string, number>();
+  const byStatus = new Map<number, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
   const byUtcDay = new Map<string, { count: number; byOutcome: { success: number; rejected: number; failed: number } }>();
   for (const entry of entries) {
     byAction.set(entry.action, (byAction.get(entry.action) || 0) + 1);
+    byStatus.set(entry.status, (byStatus.get(entry.status) || 0) + 1);
     byOutcome[entry.outcome]++;
     const day = entry.at.slice(0, 10);
     const daily = byUtcDay.get(day) || { count: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } };
@@ -32,6 +34,8 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
   const summary = {
     byAction: [...byAction.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([action, count]) => ({ action, count })),
+    byStatus: [...byStatus.entries()].sort(([first], [second]) => first - second)
+      .map(([status, count]) => ({ status, count })),
     byOutcome,
     byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([day, totals]) => ({ day, ...totals })),

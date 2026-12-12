@@ -20,6 +20,22 @@ test('covers pinSHA256 and unsupported native link protocols', () => {
   assert.equal(diagnoseExportCompatibility(http, 'links').status, 'unsupported');
 });
 
+test('reports fixed endpoint diagnostics aligned with actual exporter validation', () => {
+  const base = { id: 'edge', detail: { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private' } };
+  for (const [detail, code] of [
+    [{ ...base.detail, server: '   ' }, 'HOST_INVALID'],
+    [{ ...base.detail, port: 0 }, 'PORT_INVALID'],
+    [{ ...base.detail, port: 65536 }, 'PORT_INVALID'],
+    [{ ...base.detail, port: 443.5 }, 'PORT_INVALID'],
+  ] as const) {
+    const result = diagnoseExportCompatibility({ id: base.id, detail }, 'clash');
+    assert.equal(result.status, 'unsupported');
+    assert.deepEqual(result.codes, [code]);
+    assert.doesNotMatch(JSON.stringify(result), /edge\.example|private|443/);
+  }
+  assert.equal(diagnoseExportCompatibility({ ...base, detail: { ...base.detail, port: '443' } }, 'links').status, 'lossless');
+});
+
 test('uses the real exporter allowlist for protocol-specific Reality and transport options', () => {
   const reality = { id: 'vmess', detail: { type: 'vmess', server: 'edge', port: 443, uuid: 'private', tls: true,
     'reality-opts': { 'public-key': 'private-key' } } };

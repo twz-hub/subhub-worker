@@ -1,5 +1,5 @@
 import { PublicError } from './util';
-import { supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
+import { normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
 import { hasValidTlsFlags } from './parser';
 
 export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 80 });
@@ -39,8 +39,14 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   const fields = Object.keys(detail);
   const type = typeof detail.type === 'string' ? detail.type : '';
   const protocolFieldSet = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'http', 'socks5']);
-  if (!type || !protocolFieldSet.has(type) || !detail.server || !detail.port || !hasValidTlsFlags(detail)) {
+  if (!type || !protocolFieldSet.has(type) || !hasValidTlsFlags(detail)) {
     return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['NODE_UNEXPORTABLE'] };
+  }
+  if (typeof detail.server !== 'string' || !detail.server.trim()) {
+    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['HOST_INVALID'] };
+  }
+  if (normalizeExportPort(detail.port) === null) {
+    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['PORT_INVALID'] };
   }
   if (format === 'clash' || format === 'mihomo') {
     const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');

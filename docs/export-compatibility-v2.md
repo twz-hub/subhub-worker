@@ -9,3 +9,7 @@ The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagno
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.
+
+## Phase 5 endpoint diagnostics
+
+The compatibility preview uses the same port validator as the exporter and returns fixed `HOST_INVALID` or `PORT_INVALID` codes for those failures. It includes no host or port value in the diagnostic. A decimal string remains compatible with persisted legacy data; invalid endpoints are `unsupported` for every selected format, matching the actual export skip.
