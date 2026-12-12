@@ -143,6 +143,18 @@
       formats.append(formatTitle, formatNote, formatList, csvNote);
       description.appendChild(formats);
     }
+    if (selected === 'file') {
+      const fileGuide = create('section', undefined, 'data-wizard-file-guide');
+      const fileTitle = create('h4', words('文件导入检查', 'File import checklist'));
+      const fileList = create('ul');
+      for (const item of [
+        words('选择 UTF-8 文本文件；单文件上限为 8 MiB，超出时请拆分后分别预览。', 'Choose a UTF-8 text file. The per-file limit is 8 MiB; split larger files and preview them separately.'),
+        words('支持 Clash YAML、Base64 与节点分享链接列表；格式是否有效以现有解析预览为准。', 'Clash YAML, Base64, and node share-link lists are supported; the existing parser preview determines validity.'),
+        words('此向导不会读取本地文件；进入现有导入页后，先检查预览与跳过原因，再确认写入。', 'This guide does not read local files. In the existing import page, review the preview and skip reasons before confirming changes.'),
+      ]) fileList.appendChild(create('li', item));
+      fileGuide.append(fileTitle, fileList);
+      description.appendChild(fileGuide);
+    }
     const back = create('button', words('返回选择', 'Back to choices'), 'btn btn-ghost');
     back.type = 'button';
     back.addEventListener('click', () => {

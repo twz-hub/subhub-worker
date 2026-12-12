@@ -224,3 +224,17 @@ test('export guide explains existing formats and scopes without passing a select
   view.details().children.at(-1).events.click();
   assert.deepEqual(view.actions, ['export']); assert.deepEqual(view.navigation, []);
 });
+
+test('file guide explains actual UTF-8 size and preview limits without reading or importing files', () => {
+  const view = fixture(); view.api.choose('file'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const guide = descendants(description).map(node => node.textContent).join(' ');
+  assert.match(guide, /UTF-8/);
+  assert.match(guide, /8 MiB/);
+  assert.match(guide, /Clash YAML、Base64 与节点分享链接列表/);
+  assert.match(guide, /此向导不会读取本地文件/);
+  assert.match(guide, /检查预览与跳过原因，再确认写入/);
+  assert.deepEqual(view.actions, []); assert.deepEqual(view.navigation, []);
+  view.details().children.at(-1).events.click();
+  assert.deepEqual(view.actions, ['file']); assert.deepEqual(view.navigation, []);
+});

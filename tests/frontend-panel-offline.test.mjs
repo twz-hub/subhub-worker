@@ -14,6 +14,7 @@ function fixture() {
     appendChild(child) { this.children.push(child); return child; }
     replaceChildren() { this.children = []; }
     setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(name, callback) { this.events ||= {}; this.events[name] = callback; }
     querySelector(selector) { return this.children.find(child => child.className.includes(selector.slice(1))) || null; }
     focus() { document.activeElement = this; }
     remove() {}
@@ -95,6 +96,23 @@ test('freshness deadlines update idle pages locally and clear cancels timers', (
   assert.match(view.text(), /超过 5 分钟/);
   assert.equal(view.timers.size, 1);
   view.api.clear();
+  assert.equal(view.timers.size, 0);
+});
+
+test('user can explicitly forget the in-memory snapshot and retain the manual retry path', () => {
+  const view = fixture();
+  view.api.bind({ authorized: () => true, epoch: () => 1, refresh: async () => false });
+  const root = view.api.mount(new view.root.constructor());
+  view.api.update(summary); view.api.markUnavailable();
+  const forget = root.children.find(node => node.className.includes('offline-forget'));
+  assert.ok(forget);
+  assert.match(forget.attributes['aria-label'], /内存/);
+  forget.onclick();
+  const rendered = root.children.map(node => node.textContent).join(' ');
+  assert.doesNotMatch(rendered, /节点 10/);
+  assert.match(rendered, /本机参考快照已清除/);
+  assert.equal(view.document.activeElement, root);
+  assert.ok(root.children.some(node => node.className.includes('offline-retry')));
   assert.equal(view.timers.size, 0);
 });
 

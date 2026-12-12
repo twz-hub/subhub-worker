@@ -130,6 +130,25 @@ test('region search and sorting are local, bounded, accessible and preserve cont
   assert.match(root.textContent, /0 \/ 4/);
 });
 
+test('coverage sorting surfaces regions with the least rated evidence first', () => {
+  const api = fixture(), parent = new Element('main');
+  const nodes = [
+    { country: 'JP', score: 90 }, { country: 'JP', score: 80 },
+    { country: 'US', score: 50 }, { country: 'US' }, { country: 'US' }, { country: 'US' },
+    { country: 'FR' }, { country: 'FR' },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(parent), find = () => descendants(root);
+  const sort = find().find(element => element.tag === 'select');
+  assert.ok(sort.children.some(option => option.value === 'coverage'));
+  sort.value = 'coverage'; sort.events.change();
+  assert.equal(find().find(element => element.tag === 'select').focused, true);
+  const rows = find().filter(element => element.tag === 'tr');
+  assert.match(rows[1].textContent, /FR/);
+  assert.match(rows[2].textContent, /US/);
+  assert.match(rows[3].textContent, /JP/);
+});
+
 test('map reports truncated input without fabricating geographical meaning', () => {
   const api = fixture(), parent = new Element('main');
   api.bind({ authorized: () => true, getNodes: () => Array.from({ length: 5001 }, () => ({ country: 'US' })) });

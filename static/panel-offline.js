@@ -9,6 +9,7 @@
   let owner = null;
   let restored = false;
   let unavailable = false;
+  let snapshotCleared = false;
   let retrying = false;
   let retryFailed = false;
   let freshnessTimer = null;
@@ -35,6 +36,7 @@
     owner = null;
     restored = false;
     unavailable = false;
+    snapshotCleared = false;
     retrying = false;
     retryFailed = false;
     if (root) { root.replaceChildren(); root.hidden = true; }
@@ -63,7 +65,9 @@
     root.dataset.state = offline() ? 'offline' : retrying ? 'retrying' : restored ? 'restored' : unavailable ? 'unavailable' : 'online';
     root.appendChild(create('h3', 'offline-snapshot-title', text('当前会话参考快照', 'Current-session reference snapshot')));
     if (!snapshot) {
-      root.appendChild(create('p', '', text('暂无可用快照，或快照已超过 24 小时。请联网后手动刷新总览。', 'No usable snapshot is available, or it is older than 24 hours. Connect and manually refresh the overview.')));
+      root.appendChild(create('p', '', snapshotCleared
+        ? text('本机参考快照已清除；联网后可手动刷新总览重新读取。', 'Local reference snapshot cleared. Connect and manually refresh the overview to load a new one.')
+        : text('暂无可用快照，或快照已超过 24 小时。请联网后手动刷新总览。', 'No usable snapshot is available, or it is older than 24 hours. Connect and manually refresh the overview.')));
     } else {
       const stale = Date.now() - snapshot.at >= STALE_AGE;
       root.appendChild(create('p', 'offline-snapshot-counts', text('节点 ', 'Nodes ') + snapshot.total + text(' · 存活 ', ' · Alive ') + snapshot.alive + text(' · 失效 ', ' · Unavailable ') + snapshot.dead + text(' · 未检测 ', ' · Untested ') + snapshot.unknown));
@@ -71,6 +75,15 @@
       const time = create('time', 'offline-snapshot-time', text('本机保存时间：', 'Saved locally: ') + stamp + (stale ? text(' · 超过 5 分钟，请刷新核对', ' · Older than 5 minutes; refresh to verify') : text(' · 仅供参考', ' · Reference only')));
       time.setAttribute('datetime', new Date(snapshot.at).toISOString());
       root.appendChild(time);
+      const forget = create('button', 'btn btn-ghost btn-sm offline-forget', text('清除本机快照', 'Forget local snapshot'));
+      forget.type = 'button';
+      forget.setAttribute('aria-label', text('清除当前页面内存中的本机参考快照', 'Forget the local reference snapshot held in this page'));
+      forget.onclick = () => {
+        if (!authorized() || owner !== epoch() || retrying || snapshot !== rootSnapshot) return;
+        snapshot = null; snapshotCleared = true; render(); root?.focus?.();
+      };
+      const rootSnapshot = snapshot;
+      root.appendChild(forget);
     }
     root.appendChild(create('p', 'offline-snapshot-status', offline()
       ? text('设备离线。快照不代表当前云端状态；未确认的操作请联网后先刷新核对，再手动重试。', 'Device is offline. This snapshot does not represent current server state; reconnect, refresh and verify before manually retrying unconfirmed actions.')
@@ -135,6 +148,7 @@
     snapshot = { total: summary.total, alive: summary.alive, dead: summary.dead, unknown: summary.unknown, at: Date.now() };
     restored = false;
     unavailable = false;
+    snapshotCleared = false;
     retryFailed = false;
     if (retrying) return true;
     render();

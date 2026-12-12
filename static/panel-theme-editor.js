@@ -83,6 +83,23 @@
       wrapper.appendChild(select); controls.appendChild(wrapper);
     }
     root.appendChild(controls);
+    const paletteChoices = create('div'); paletteChoices.className = 'theme-editor-palette-choices';
+    paletteChoices.setAttribute('role', 'group'); paletteChoices.setAttribute('aria-label', text('快速预览配色', 'Quick palette preview'));
+    for (const [value, title, color] of [
+      ['default', text('默认配色', 'Default palette'), '#347b50'],
+      ['ocean', text('海蓝配色', 'Ocean palette'), '#075985'],
+      ['violet', text('紫罗兰配色', 'Violet palette'), '#6d28d9'],
+      ['forest', text('森林配色', 'Forest palette'), '#065f46'],
+    ]) {
+      const choice = create('button', title); choice.type = 'button'; choice.className = 'theme-editor-palette-choice';
+      choice.dataset.themeField = 'palette-choice'; choice.dataset.palette = value; choice.setAttribute('aria-pressed', String(draft.palette === value));
+      choice.setAttribute('aria-label', title + text('，只更新本地预览', ', updates local preview only'));
+      choice.style.setProperty('--theme-choice-color', color);
+      if (focusField === 'palette-choice' && document.activeElement?.dataset?.palette === value) focusTarget = choice;
+      choice.addEventListener('click', () => { if (current(captured, version)) preview({ ...draft, palette: value }); });
+      paletteChoices.appendChild(choice);
+    }
+    root.appendChild(paletteChoices);
     const comparison = create('div'); comparison.className = 'theme-editor-comparison';
     for (const mode of ['dark', 'light']) {
       const sample = create('section'); sample.className = 'theme-editor-sample'; sample.dataset.panelPalette = draft.palette; sample.dataset.panelCorners = draft.corners; sample.dataset.previewMode = mode;

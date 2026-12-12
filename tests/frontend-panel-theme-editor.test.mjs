@@ -14,6 +14,7 @@ function fixture(blocked = false, initial = null) {
     appendChild(child) { child.parent = this; this.children.push(child); return child; }
     replaceChildren() { this.children = []; this.text = ''; }
     setAttribute(key, value) { this.attributes[key] = value; }
+    style = { values: {}, setProperty(key, value) { this.values[key] = value; } };
     addEventListener(key, value) { this.events[key] = value; }
     focus() { document.activeElement = this; }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
@@ -140,6 +141,23 @@ test('theme comparison previews both modes without painting the browser or chang
   view.english();
   assert.match(view.root.textContent, /Dark sample/);
   assert.match(view.root.textContent, /Applied: Ocean/);
+});
+
+test('quick palette choices update only the draft and expose the selected preset accessibly', () => {
+  const view = fixture();
+  const choices = descendants(view.root).filter(node => node.className === 'theme-editor-palette-choice');
+  assert.equal(choices.length, 4);
+  assert.equal(choices[0].attributes['aria-pressed'], 'true');
+  choices[1].focus(); choices[1].events.click();
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  assert.equal(view.storage.size, 0);
+  const updated = descendants(view.root).filter(node => node.className === 'theme-editor-palette-choice');
+  assert.equal(updated[1].attributes['aria-pressed'], 'true');
+  assert.equal(view.document.activeElement, updated[1]);
+  assert.match(view.root.textContent, /海蓝/);
+  view.api.apply();
+  assert.equal(view.document.body.dataset.panelPalette, 'ocean');
+  assert.deepEqual(JSON.parse(view.storage.get('subhub_theme_editor_v1')), { version: 1, palette: 'ocean', corners: 'default' });
 });
 
 test('default palette samples have contrast evidence and responsive comparison remains bounded', () => {

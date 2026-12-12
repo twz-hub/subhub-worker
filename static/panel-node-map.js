@@ -52,7 +52,7 @@
     const owner = dependencies.epoch?.(), revision = ++generation;
     const current = () => authorized() && owner === dependencies.epoch?.() && revision === generation;
     const regions = data.regions.filter(row => (row.code + (row.code === 'OTHER' ? ' 未知 unknown' : '')).toLowerCase().includes(regionQuery));
-    regions.sort((first, second) => order === 'quality' ? (first.averageScore ?? Infinity) - (second.averageScore ?? Infinity) || second.total - first.total || first.code.localeCompare(second.code) : order === 'code' ? first.code.localeCompare(second.code) : second.total - first.total || first.code.localeCompare(second.code));
+    regions.sort((first, second) => order === 'quality' ? (first.averageScore ?? Infinity) - (second.averageScore ?? Infinity) || second.total - first.total || first.code.localeCompare(second.code) : order === 'coverage' ? first.coverage - second.coverage || second.total - first.total || first.code.localeCompare(second.code) : order === 'code' ? first.code.localeCompare(second.code) : second.total - first.total || first.code.localeCompare(second.code));
     const visible = regions.filter(row => Object.hasOwn(anchors, row.code)).slice(0, 20);
     heading.textContent = text('节点地区示意地图', 'Schematic node region map');
     body.replaceChildren(); root.hidden = false;
@@ -71,13 +71,13 @@
     const searchLabel = create('label', text('查找地区标签 ', 'Find region label ')), search = create('input');
     search.type = 'search'; search.maxLength = 12; search.value = regionQuery; search.placeholder = text('例如 JP / 未知', 'e.g. JP / unknown'); search.setAttribute('aria-label', text('查找地区标签', 'Find region label')); searchLabel.appendChild(search);
     const sortLabel = create('label', text('排序 ', 'Sort ')), sort = create('select');
-    for (const [value, label] of [['nodes', text('节点数最多', 'Most nodes')], ['quality', text('已知质量从低到高', 'Known quality: low to high')], ['code', text('地区代码', 'Region code')]]) {
+    for (const [value, label] of [['nodes', text('节点数最多', 'Most nodes')], ['quality', text('已知质量从低到高', 'Known quality: low to high')], ['coverage', text('评分覆盖从低到高', 'Score coverage: low to high')], ['code', text('地区代码', 'Region code')]]) {
       const option = create('option', label); option.value = value; sort.appendChild(option);
     }
     sort.setAttribute('aria-label', text('地区排序', 'Sort regions'));
     sort.value = order; sortLabel.appendChild(sort); controls.append(searchLabel, sortLabel); body.appendChild(controls);
     search.addEventListener('input', () => { if (current()) { regionQuery = search.value.trim().slice(0, 12).toLowerCase(); render(data, 'search'); } });
-    sort.addEventListener('change', () => { if (current()) { order = ['quality', 'code'].includes(sort.value) ? sort.value : 'nodes'; render(data, 'sort'); } });
+    sort.addEventListener('change', () => { if (current()) { order = ['quality', 'coverage', 'code'].includes(sort.value) ? sort.value : 'nodes'; render(data, 'sort'); } });
     if (focus === 'search') search.focus?.(); else if (focus === 'sort') sort.focus?.();
     const result = create('p', text('显示地区 ', 'Regions shown: ') + regions.length + ' / ' + data.regions.length + text('；图例与上方计数保留完整快照口径，筛选和排序不发起请求。', '; the legend and totals above describe the full snapshot. Filtering and sorting make no requests.'));
     result.setAttribute('role', 'status'); body.appendChild(result);
