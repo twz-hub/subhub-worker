@@ -1,6 +1,31 @@
 # Public availability checks
 
-`scripts/public-smoke.mjs` is a reusable one-shot anonymous probe. It does not create a schedule, enable Workers logs, send a notification, log in, or write application data. The existing settings screen already displays background-task status and application-budget warnings. Those features and this probe have different coverage.
+`GET /healthz` (also `HEAD`) is a Worker liveness endpoint. It returns `{"ok":true,"service":"subhub-worker","scope":"worker"}` with security headers and `Cache-Control: no-store, private`. It does not access D1, Durable Objects, assets or the network. It confirms that the Worker can respond; database availability, inventory freshness and backup recovery need separate checks. Other methods receive 405 with `Allow: GET, HEAD`. Each probe still consumes a Worker request.
+
+`scripts/public-smoke.mjs` remains the full anonymous readiness probe. `scripts/scheduled-monitor.mjs` adds a one-shot or continuous low-frequency monitor, optional authenticated business summaries, and an opt-in webhook. No production schedule, credential, webhook address or Cloudflare configuration is installed by these scripts.
+
+## Scheduled monitor
+
+```sh
+# One low-cost request, JSON report to stdout; suitable for an external cron.
+node scripts/scheduled-monitor.mjs --url https://sub.example.invalid
+
+# Continuous process, 15 minutes between completed runs, text reports.
+node scripts/scheduled-monitor.mjs --url https://sub.example.invalid --runs 0 --interval-seconds 900 --format text
+
+# Optional full eight-path readiness check in addition to healthz.
+node scripts/scheduled-monitor.mjs --url https://sub.example.invalid --full-smoke true
+```
+
+The default is one run; `--runs 0` continues until SIGINT/SIGTERM. Intervals range from 300 to 86,400 seconds, default 900, and requests never overlap. Each response has a 10-second deadline and a 1 MiB body cap. Redirects are disabled. JSON uses one complete object per line. Text reports use the same summary. Exit 1 means at least one run had an alert, notification failure or configuration error; continuous runs keep checking after an alert. A trusted external scheduler can run the default one-shot command, for example every 15 minutes, and capture stdout in its own private log. This requires no Worker Cron changes. Do not run the continuous process inside a cron invocation.
+
+Without credentials, `metrics.status` is `not_configured`: a healthy report then covers Worker liveness only. To include the node pool, application-observed D1 budget and latest in-D1 backup, inject an existing administrator session cookie through the scheduler's secret store as `SUBHUB_MONITOR_COOKIE`. Do not pass a password, cookie, personal subscription URL or token in command arguments. The monitor does not log in or refresh cookies; an expired/revoked session produces `METRICS_UNAVAILABLE` and exit 1. This reuses an existing privileged session and is optional; protect the scheduler host accordingly.
+
+With a valid administrator cookie, the monitor makes two additional read-only requests, `/api/summary` and `/api/backups`. These existing endpoints return privileged business data; the monitor extracts only an allowlist of summary fields for its report. Existing authentication and application reads consume some D1 read budget; cached summary data can lag by up to five minutes. Reports retain only counts, the alive percentage among nodes measured alive or dead (`null` if none measured), observed D1 read/write counts and soft limits, backup count and latest timestamp. They exclude node names, connection details, provider URLs, cookies, backup names, raw exceptions and response bodies. Database backup timestamps without an explicit zone use the application's Shanghai time (`+08:00`), independent of the scheduler host timezone; reports normalize them to UTC. Alive rate below 50%, either application soft budget at or above 80%, or no backup in the last 48 hours produces an alert. Unknown/checking nodes are excluded from the alive-rate denominator. The D1 figures are this application's observed usage, **not** Cloudflare account quota or remaining platform allowance. Backup presence is not proof of a successful restore or an independent off-site archive.
+
+Webhook delivery is disabled by default. To enable it, inject both `SUBHUB_MONITOR_WEBHOOK_ENABLED=true` and `SUBHUB_MONITOR_WEBHOOK_URL` from the scheduler secret store. No real destination is supplied in this repository. The target must be HTTPS without URL userinfo or a fragment; provider secrets in its path/query never enter reports. Each completed run sends one POST with JSON `{ "report": ..., "text": ... }`, without redirects or retries and with a 10-second deadline. Duplicate/recovery routing and provider-specific formatting belong in the webhook receiver. Delivery failures are reported only as `notification: "failed"` and exit 1; raw errors and destination URLs are excluded. Leaving the enable flag unset guarantees no notification request, even if a URL is present.
+
+## Full anonymous readiness probe
 
 ```powershell
 node scripts/public-smoke.mjs --url https://proxy.tangwz.cn --assets-from ./static --output ./public-smoke-report.json
@@ -12,12 +37,13 @@ Every request is a GET with credentials omitted and redirects disabled. There is
 
 `--assets-from` accepts an explicitly selected local static directory and compares the three fixed asset files by SHA-256. The home page `/` is always compared to local `index.html`; an `index.html` HTTP 200 response is also compared, while a valid canonical redirect is not mistaken for HTML content. This means a successful canonical redirect cannot hide an incorrect home page. The tool refuses symlinked asset files and static directories whose own path or ancestor is a symlink or Windows junction. The report includes status codes, timings, safe error codes, header booleans and optional asset digests. It excludes response bodies, raw exceptions, cookies and secret response headers. Reports are created exclusively and existing output files are never overwritten. Without `--output`, JSON goes to standard output.
 
-Exit code 0 means all eight checks passed; exit code 1 means a failed check, invalid configuration or report-write error. A trusted external scheduler can later run this command and notify on nonzero exit. No continuous monitoring or notification destination has been configured by adding this tool. Keep any future notification credential in the scheduler's secret store, outside command arguments and reports. Do not use a personal subscription URL or token as the target: only a root HTTPS origin is accepted. Literal HTTP `127.0.0.1` and `[::1]` origins are allowed solely for isolated local tests.
+Exit code 0 means all eight checks passed; exit code 1 means a failed check, invalid configuration or report-write error. Keep notification credentials in the scheduler's secret store, outside command arguments and reports. Do not use a personal subscription URL or token as the target: only a root HTTPS origin is accepted. Literal HTTP `127.0.0.1` and `[::1]` origins are allowed solely for isolated local tests.
 
 The checked-in Workers configuration currently has observability disabled. Enabling a log sink or a notification integration is a separate production change and should account for redaction, retention and the project's free-resource constraints.
 
 Run the probe's synthetic tests without accessing production:
 
 ```powershell
-node --test tests/public-smoke.test.mjs
+node --test tests/public-smoke.test.mjs tests/scheduled-monitor.test.mjs
+node --import tsx --test tests/healthz.test.ts
 ```

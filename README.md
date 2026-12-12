@@ -193,7 +193,7 @@ npm run release:record -- check --record releases/20261206-auth-viewport.json
 - `verify:isolated` 用当前源码、新目录、合成部署标识与合成 secrets 执行完整 `deploy:check`，不读取原工作树的生产 secrets，保留审计和 Wrangler dry-run。详见 [隔离验证](docs/local-verification.md)。
 - `test:auth-viewport` 需要本机 ego-browser，会自行创建隔离 Worker 与测试库，运行 60 组布局和真实登录/注册/主题交互，随后停止预览。详见 [浏览器回归](docs/auth-viewport-regression.md)。
 - `test:recovery` 使用合成业务备份和内存 SQLite 验证加密、解密与真实恢复路径；本地归档工具支持显式文件输入。详见 [库外备份与恢复](docs/backup-recovery.md)。
-- `monitor:public` 是匿名只读的一次性探针，返回状态、安全头和可选资源哈希，不提交登录或业务数据。持续调度和通知尚未配置。详见 [探针说明](docs/monitoring.md)。
+- `monitor:public` 是匿名只读的一次性完整探针，返回状态、安全头和可选资源哈希。`npm run monitor:scheduled -- --url https://sub.example.invalid` 默认只调用零 D1/DO 访问的 `/healthz`；可由外部 cron 单次执行，或添加 `--runs 0 --interval-seconds 900 --format text` 持续运行。可选管理员会话读取节点存活率、应用观测额度和备份状态，webhook 默认关闭；本轮未安装生产调度或通知地址。详见 [探针说明](docs/monitoring.md)。
 - `release:record` 将指定 Git 提交的白名单源码哈希与人工提供的 Worker 发布标识对应，独立校验历史提交；工具本身不查询远端。详见 [发布归档](docs/release-records.md)。
 
 ## Cloudflare Free 部署方案

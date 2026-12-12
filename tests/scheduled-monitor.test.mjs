@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import test from 'node:test';
+import { main, notifyWebhook, parseArguments, runMonitor, textReport } from '../scripts/scheduled-monitor.mjs';
+
+const url = 'https://monitor.example.invalid';
+const privateValue = 'SENTINEL_PRIVATE_SECRET';
+
+test('backup timestamps preserve Shanghai wall time independently of scheduler timezone', () => {
+  const moduleURL = new URL('../scripts/scheduled-monitor.mjs', import.meta.url).href;
+  const source = `import { backupTimestamp } from ${JSON.stringify(moduleURL)};
+    console.log(JSON.stringify([
+      backupTimestamp('2026-12-12 08:30:45'),
+      backupTimestamp('2026-12-12T08:30:45'),
+      backupTimestamp('2026-12-12T00:30:45Z'),
+      backupTimestamp('2026-12-12T08:30:45+08:00'),
+      backupTimestamp('2026-12-12T02:30:45+02:00'),
+      backupTimestamp('2026-12-12'),
+      backupTimestamp('invalid')
+    ]));`;
+  for (const timezone of ['UTC', 'America/Los_Angeles', 'Asia/Shanghai']) {
+    const result = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '--eval', source], {
+      encoding: 'utf8', env: { ...process.env, TZ: timezone },
+    }));
+    assert.deepEqual(result, Array(5).fill('2026-12-12T00:30:45.000Z').concat(['2026-12-11T16:00:00.000Z', null]), timezone);
+  }
+});
+function fixture(overrides = {}) {
+  const calls = [];
+  const fetch = async (target, options) => {
+    calls.push({ target: String(target), options });
+    const path = new URL(target).pathname;
+    const data = {
+      '/healthz': { ok: true, service: 'subhub-worker', scope: 'worker' },
+      '/api/summary': { ok: true, total: 10, alive: 8, dead: 2, country_stats: privateValue,
+        runtime: { cloud: { usage: { scope: 'this_application_observed_d1', rows_read: 100, rows_written: 200,
+          read_soft_limit: 4000000, write_soft_limit: 45000 } } } },
+      '/api/backups': { ok: true, backups: [{ name: privateValue, mtime: new Date().toISOString(), size: 100 }] },
+    };
+    return Response.json(Object.hasOwn(overrides, path) ? overrides[path] : data[path]);
+  };
+  return { calls, fetch };
+}
+
+test('scheduled monitor defaults to one anonymous healthz request and no notification', async () => {
+  const view = fixture();
+  const messages = [];
+  assert.equal(await main(['--url', url], { fetch: view.fetch, env: {}, log: { log: value => messages.push(value) } }), 0);
+  const report = JSON.parse(messages[0]);
+  assert.equal(report.healthy, true);
+  assert.equal(report.metrics.status, 'not_configured');
+  assert.equal(report.notification, 'disabled');
+  assert.deepEqual(view.calls.map(call => call.target), [url + '/healthz']);
+  assert.equal(view.calls[0].options.headers.Cookie, undefined);
+});
+
+test('scheduled monitor reports only counts, measured alive rate, budget and backup timestamps', async () => {
+  const view = fixture();
+  const report = await runMonitor({ url, cookie: privateValue, fetch: view.fetch });
+  assert.equal(report.healthy, true);
+  assert.equal(report.metrics.nodes.alivePercent, 80);
+  assert.equal(report.metrics.backups.stale, false);
+  assert.equal(report.metrics.usage.scope, 'this_application_observed_d1');
+  assert.equal(view.calls[0].options.headers.Cookie, undefined);
+  assert.equal(view.calls[1].options.headers.Cookie, privateValue);
+  assert.ok(view.calls.every(call => call.options.redirect === 'manual' && call.options.method === 'GET'));
+  assert.doesNotMatch(JSON.stringify(report) + textReport(report), /SENTINEL_PRIVATE|country_stats/);
+});
+
+test('unknown health, expired auth, invalid usage and stale backups become bounded alerts', async () => {
+  for (const data of [{ '/healthz': { ok: true } }, { '/api/summary': { ok: false, error: privateValue } },
+    { '/api/summary': { ok: true, total: 0, alive: 0, dead: 0, runtime: { cloud: { usage: { rows_read: -1 } } } } }]) {
+    const report = await runMonitor({ url, cookie: privateValue, fetch: fixture(data).fetch });
+    assert.equal(report.healthy, false);
+    assert.doesNotMatch(JSON.stringify(report), /SENTINEL_PRIVATE/);
+  }
+  const view = fixture({ '/api/backups': { ok: true, backups: [] } });
+  const report = await runMonitor({ url, cookie: privateValue, fetch: view.fetch });
+  assert.ok(report.alerts.includes('BACKUP_MISSING_OR_OLDER_THAN_48_HOURS'));
+});
+
+test('zero tested nodes have an unknown alive rate and quota thresholds trigger an alert', async () => {
+  const view = fixture({ '/api/summary': { ok: true, total: 5, alive: 0, dead: 0,
+    runtime: { cloud: { usage: { scope: 'this_application_observed_d1', rows_read: 100, rows_written: 36000,
+      read_soft_limit: 4000000, write_soft_limit: 45000 } } } } });
+  const report = await runMonitor({ url, cookie: privateValue, fetch: view.fetch });
+  assert.equal(report.metrics.nodes.alivePercent, null);
+  assert.ok(report.alerts.includes('APPLICATION_BUDGET_ABOVE_80_PERCENT'));
+  assert.ok(!report.alerts.includes('NODE_ALIVE_BELOW_50_PERCENT'));
+});
+
+test('metrics response bodies are bounded and failures do not retain backend content', async () => {
+  const good = fixture();
+  const report = await runMonitor({ url, cookie: privateValue, fetch: async (target, options) => {
+    if (new URL(target).pathname === '/api/summary') return new Response(privateValue.repeat(80000));
+    return good.fetch(target, options);
+  } });
+  assert.equal(report.metrics.status, 'unavailable');
+  assert.deepEqual(report.alerts, ['METRICS_UNAVAILABLE']);
+  assert.doesNotMatch(JSON.stringify(report), /SENTINEL_PRIVATE/);
+});
+
+test('worker request deadline bounds a fetch that ignores its abort signal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = runMonitor({ url, fetch: async () => new Promise(() => {}) });
+  t.mock.timers.tick(10000);
+  const report = await pending;
+  assert.equal(report.healthy, false);
+  assert.deepEqual(report.alerts, ['WORKER_UNAVAILABLE']);
+});
+
+test('webhook requires explicit enablement, uses POST without redirects and redacts failures', async () => {
+  const calls = [];
+  const fetch = async (...args) => { calls.push(args); return new Response('', { status: 204 }); };
+  assert.equal(await notifyWebhook({}, { url: 'https://hooks.invalid/' + privateValue, fetch }), 'disabled');
+  assert.equal(calls.length, 0);
+  const report = await runMonitor({ url, fetch: fixture().fetch });
+  assert.equal(await notifyWebhook(report, { enabled: 'true', url: 'http://hooks.invalid', fetch }), 'failed');
+  assert.equal(calls.length, 0);
+  const sent = await notifyWebhook(report, { enabled: 'true', url: 'https://hooks.invalid/' + privateValue,
+    fetch: async (...args) => { calls.push(args); return new Response(null, { status: 204 }); } });
+  assert.equal(sent, 'sent');
+  assert.equal(calls[0][1].method, 'POST');
+  assert.equal(calls[0][1].redirect, 'manual');
+  assert.doesNotMatch(calls[0][1].body, /SENTINEL_PRIVATE/);
+  assert.equal(await notifyWebhook(report, { enabled: 'true', url: 'https://hooks.invalid/',
+    fetch: async () => { throw new Error(privateValue); } }), 'failed');
+});
+
+test('scheduler waits between completed runs and validates low-frequency configuration', async () => {
+  const waits = [], reports = [];
+  assert.equal(await main(['--url', url, '--runs', '3', '--interval-seconds', '300', '--format', 'text'], {
+    fetch: fixture().fetch, env: {}, wait: async milliseconds => waits.push(milliseconds),
+    log: { log: value => reports.push(value) },
+  }), 0);
+  assert.deepEqual(waits, [300000, 300000]);
+  assert.equal(reports.length, 3);
+  assert.ok(reports.every(value => value.startsWith('SubHub OK')));
+  for (const args of [['--url', url, '--interval-seconds', '10'], ['--url', url, '--format', 'html'],
+    ['--url', url, '--runs', '-1'], ['--url', url, '--cookie', privateValue], ['--url', url, '--full-smoke', 'yes']]) {
+    assert.throws(() => parseArguments(args));
+  }
+});
+
+test('schedule cancellation interrupts the wait and does not start another run', async () => {
+  const controller = new AbortController(), view = fixture();
+  assert.equal(await main(['--url', url, '--runs', '0'], { env: {}, fetch: view.fetch, signal: controller.signal,
+    wait: async () => { controller.abort(); throw new Error('AbortError'); }, log: { log() {} },
+  }), 0);
+  assert.equal(view.calls.length, 1);
+});
