@@ -62,6 +62,7 @@ export interface SourceFailoverHealth {
   timestampOrder: 'consistent' | 'attempt_before_success' | 'unknown';
   lastSuccessAt: number | null;
   successAgeMs: number | null;
+  lastErrorAgeMs: number | null;
   eligible: boolean;
   eligibilityReasons: SourceFailoverEligibilityReason[];
   activeError: 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed' | null;
@@ -142,6 +143,9 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   const attemptAgeMs = lastAttemptAt === null ? null : Math.max(0, nowMs - lastAttemptAt);
   const lastSuccessAt = finiteTimestamp(observation.lastSyncAt) && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
   const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+  const lastErrorAt = observation.lastError && finiteTimestamp(observation.lastError.at) && observation.lastError.at <= nowMs
+    ? observation.lastError.at : null;
+  const lastErrorAgeMs = lastErrorAt === null ? null : Math.max(0, nowMs - lastErrorAt);
   const timestampOrder = lastAttemptAt === null || lastSuccessAt === null ? 'unknown' :
     lastAttemptAt >= lastSuccessAt ? 'consistent' : 'attempt_before_success';
   const activeError = observation.lastError && (lastSuccessAt === null || observation.lastError.at > lastSuccessAt) ? observation.lastError.code : null;
@@ -152,7 +156,7 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   if (successes > 0 && lastSuccessAt === null) eligibilityReasons.push('SUCCESS_TIME_UNKNOWN');
   if (successAgeMs !== null && successAgeMs > policy.maxStaleSeconds * 1000) eligibilityReasons.push('SUCCESS_STALE');
   if (activeError !== null) eligibilityReasons.push('ACTIVE_SYNC_ERROR');
-  return { sourceId: id, attempts, successes, failureRate, lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs,
+  return { sourceId: id, attempts, successes, failureRate, lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, lastErrorAgeMs,
     eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
 }
 

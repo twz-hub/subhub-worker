@@ -24,6 +24,10 @@ completeness claim.
 filtered retained entries, or null with fewer than two entries. It is computed
 only over the bounded exported evidence and is not proof that an event was
 missing during a gap.
+`ageDistribution` classifies those same filtered entries relative to
+`generatedAt` into `underOneHour`, `oneToTwentyFourHours`, and
+`atLeastTwentyFourHours` counts. Empty results return zero counts. The buckets
+are descriptive only and do not affect retention or alerting.
 
 The export is deliberately bounded to the existing 200-entry and seven-day
 retention policy. It is not a complete audit archive. Metadata also contains a

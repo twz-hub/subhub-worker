@@ -96,6 +96,20 @@ test('backup priority index identifies which ordered fallback was selected', () 
   assert.equal(unavailable.decisions[0].backupPriorityIndex, null);
 });
 
+test('error ages expose only valid non-future timestamps and never change eligibility', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: { ...obs(4, 2), lastSyncAt: now - 4000, lastError: { code: 'fetch_failed', at: now - 3210 } },
+    'backup-a': { ...obs(4, 4), lastError: { code: 'sync_failed', at: now + 1 } },
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.lastErrorAgeMs, 3210);
+  assert.equal(result.decisions[0].primary.eligible, false);
+  assert.equal(result.decisions[0].backups[0].lastErrorAgeMs, null);
+  assert.equal(result.decisions[0].backups[0].eligible, false);
+  assert.equal(result.decisions[0].backups[1].lastErrorAgeMs, null);
+  assert.equal(result.decisions[0].backups[1].eligible, true);
+});
+
 test('cooldown suppresses duplicate recommendation and state is bounded', () => {
   const first = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, undefined, now);
   assert.equal(first.decisions[0].cooldownRemainingMs, null);

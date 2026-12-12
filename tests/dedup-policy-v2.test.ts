@@ -17,6 +17,7 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
   assert.deepEqual(result.groups[0].sourceIds, ['feed', 'manual']);
   assert.deepEqual(result.groups[0].sourceCoverage, { distinctSources: 2, sourceLinks: 2, singleSourceMembers: 2,
     multiSourceMembers: 0, unattributedMembers: 1 });
+  assert.equal(result.groups[0].keeperSourceCount, 1);
   assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
   assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
   assert.deepEqual(result.groups[0].fieldCoverage, [
@@ -38,7 +39,8 @@ test('pinned-first and configured source priority are explicit and cross-source 
     { id: 'c', fingerprint: 'c'.repeat(64), source: 'sub:feed-a', endpointFingerprint },
   ], { version: 1, keeperPriority: 'pinned-first', sourcePriority: ['feed-b', 'feed-a'] });
   assert.equal(result.groups[0].keeperId, 'b');
-  assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, reason: 'same-endpoint-different-identity' }]);
+  assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2,
+    reason: 'same-endpoint-different-identity' }]);
   const output = JSON.stringify(result);
   for (const secret of ['edge.example', endpointFingerprint, fingerprint]) assert.ok(!output.includes(secret));
 });
@@ -78,6 +80,12 @@ test('dedup source coverage counts cross-source links without exposing source pa
   assert.deepEqual(result.groups[0].sourceCoverage, {
     distinctSources: 2, sourceLinks: 3, singleSourceMembers: 1, multiSourceMembers: 1, unattributedMembers: 1,
   });
+  assert.equal(result.groups[0].keeperSourceCount, 0);
+  const attributed = buildDedupPolicyV2([
+    { id: 'multi', fingerprint: 'd'.repeat(64), sourceIds: ['feed-a', 'feed-b'], pinned: true },
+    { id: 'single', fingerprint: 'd'.repeat(64), sourceId: 'feed-a' },
+  ]);
+  assert.equal(attributed.groups[0].keeperSourceCount, 2);
   assert.doesNotMatch(JSON.stringify(result), /url|password|secret|endpointFingerprint/);
   assert.deepEqual(result, buildDedupPolicyV2([
     { id: 'none', fingerprint },

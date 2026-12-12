@@ -8,6 +8,8 @@ Each decision exposes a fixed `primaryReason` in addition to the overall `reason
 
 Each source health record also reports `lastAttemptAt` and `attemptAgeMs` when the latest attempt timestamp is a valid non-future millisecond timestamp. Missing, invalid, or future timestamps produce `null` for both fields. These are diagnostic values only; attempt recency does not change eligibility or recommendation behavior.
 
+Each source health record also reports `lastErrorAgeMs`, the elapsed time since its most recent valid non-future error timestamp, or `null` when no such timestamp exists. It does not expose error text or alter active-error handling, eligibility, or recommendation behavior.
+
 Each decision reports `cooldownRemainingMs` while a repeated recommendation is suppressed. It is `null` outside the active cooldown and otherwise counts down to zero based on the selected backup's prior recommendation timestamp. This is advisory timing only and does not extend or alter the configured cooldown.
 
 Each decision also reports `backupPriorityIndex`: the zero-based position of the selected backup in the configured ordered list, for both a new recommendation and an active cooldown. It is `null` when the primary is selected or no eligible backup exists. This exposes which fallback tier won without changing first-eligible selection.

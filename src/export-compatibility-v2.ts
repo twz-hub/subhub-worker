@@ -13,6 +13,7 @@ export interface ExportCompatibilityDiagnostic {
   status: ExportCompatibilityStatus;
   preservedFields: string[];
   droppedFields: string[];
+  fieldCoveragePercent: number | null;
   codes: string[];
 }
 export interface ExportCompatibilityPlan {
@@ -24,6 +25,10 @@ export interface ExportCompatibilityPlan {
 }
 
 const sort = (values: Iterable<string>) => [...new Set(values)].sort((left, right) => left.localeCompare(right));
+function result(format: ExportCompatibilityFormat, status: ExportCompatibilityStatus, fields: string[], preserved: string[], codes: string[]): ExportCompatibilityDiagnostic {
+  return { format, status, preservedFields: sort(preserved), droppedFields: sort(fields.filter(field => !preserved.includes(field))),
+    fieldCoveragePercent: fields.length ? Math.round(preserved.length * 1000 / fields.length) / 10 : null, codes: sort(codes) };
+}
 const linkProtocols = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -43,24 +48,23 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   const type = typeof detail.type === 'string' ? detail.type : '';
   const protocolFieldSet = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'http', 'socks5']);
   if (!type || !protocolFieldSet.has(type) || !hasValidTlsFlags(detail)) {
-    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['NODE_UNEXPORTABLE'] };
+    return result(format, 'unsupported', fields, [], ['NODE_UNEXPORTABLE']);
   }
   if (typeof detail.server !== 'string' || !detail.server.trim()) {
-    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['HOST_INVALID'] };
+    return result(format, 'unsupported', fields, [], ['HOST_INVALID']);
   }
   if (normalizeExportPort(detail.port) === null) {
-    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['PORT_INVALID'] };
+    return result(format, 'unsupported', fields, [], ['PORT_INVALID']);
   }
   if (format === 'clash' || format === 'mihomo') {
     const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
-    return { format, status: dropped.length ? 'partial' : 'lossless', preservedFields: sort(fields.filter(field => !dropped.includes(field))),
-      droppedFields: sort(dropped), codes: dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [] };
+    const preserved = fields.filter(field => !dropped.includes(field));
+    return result(format, dropped.length ? 'partial' : 'lossless', fields, preserved, dropped.length ? ['EMPTY_FIELDS_OMITTED'] : []);
   }
   const target = format === 'singbox' ? 'singbox' : 'link';
-  if (target === 'link' && !linkProtocols.has(type)) return { format, status: 'unsupported', preservedFields: [],
-    droppedFields: sort(fields), codes: ['PROTOCOL_UNSUPPORTED'] };
-  if (!supportedConnectionFields(detail, target)) return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields),
-    codes: [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE'] };
+  if (target === 'link' && !linkProtocols.has(type)) return result(format, 'unsupported', fields, [], ['PROTOCOL_UNSUPPORTED']);
+  if (!supportedConnectionFields(detail, target)) return result(format, 'unsupported', fields, [],
+    [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE']);
   if (target === 'link' && toLink(detail, 'compatibility-preview') === null) {
     const codes: string[] = [];
     if (type === 'anytls') {
@@ -72,8 +76,7 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
       if (detail['skip-cert-verify'] === true) codes.push('LINK_INSECURE_TLS_UNSUPPORTED');
       if (detail['client-fingerprint']) codes.push('LINK_CLIENT_FINGERPRINT_UNSUPPORTED');
     }
-    return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields),
-      codes: sort(codes.length ? codes : ['LINK_EXPORTER_SKIPS_NODE']) };
+    return result(format, 'unsupported', fields, [], codes.length ? codes : ['LINK_EXPORTER_SKIPS_NODE']);
   }
   if (target === 'singbox' && type === 'anytls' && detail['ech-opts'] != null) {
     const probe = { id: 'compatibility-preview', name: 'compatibility-preview', detail, type, server: String(detail.server),
@@ -81,15 +84,15 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
       last_check: null, history: [], fail_streak: 0, disabled: false, pinned: false, node_group: '',
       clash_delay_ms: null, clash_delay_at: null, source: '', created: '' };
     if (toSingboxConfig([probe]).info.proxy_count === 0) {
-      return { format, status: 'unsupported', preservedFields: [], droppedFields: sort(fields), codes: ['SINGBOX_ECH_CONFIG_INVALID'] };
+      return result(format, 'unsupported', fields, [], ['SINGBOX_ECH_CONFIG_INVALID']);
     }
   }
   const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
   const codes = dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [];
   if (type === 'vless' && detail.network === 'xhttp') codes.push('XHTTP_LINK_SUPPORTED');
   if (type === 'hysteria2' && detail.fingerprint != null) codes.push('PIN_SHA256_SUPPORTED');
-  return { format, status: dropped.length ? 'partial' : 'lossless', preservedFields: sort(fields.filter(field => !dropped.includes(field))),
-    droppedFields: sort(dropped), codes: sort(codes) };
+  const preserved = fields.filter(field => !dropped.includes(field));
+  return result(format, dropped.length ? 'partial' : 'lossless', fields, preserved, codes);
 }
 
 export function diagnoseExportCompatibility(input: unknown, format: ExportCompatibilityFormat): ExportCompatibilityDiagnostic {
