@@ -4,5 +4,8 @@
 .panel-share-v2-controls select { min-height: 44px; max-width: 100%; }
 .panel-share-v2-controls input { min-width: 24px; min-height: 24px; }
 .panel-share-v2-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; padding: 12px; background: var(--bg); border-radius: 8px; }
+.panel-share-v2-privacy { padding: 12px; border-inline-start: 3px solid var(--accent); overflow-wrap: anywhere; }
+.panel-share-v2-review { display: flex; align-items: center; gap: 12px; min-height: 44px; cursor: pointer; }
+.panel-share-v2-review input { flex: 0 0 24px; width: 24px; height: 24px; }
 .panel-share-v2 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 640px) { .panel-share-v2 { padding: 12px; } .panel-share-v2-actions .btn { flex: 1 1 150px; min-height: 48px; } }

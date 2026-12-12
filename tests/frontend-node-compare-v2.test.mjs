@@ -90,7 +90,7 @@ test('five selected loaded nodes disable comparison instead of silently taking t
   assert.equal(trigger.disabled, false);
   assert.equal(view.api.open(), true);
   const content = descendants(view.document.body).find(node => node.className === 'node-compare-v2-content');
-  assert.equal((content.textContent.match(/Delta|<alpha>|Beta|Gamma/g) || []).length, 4);
+  assert.equal(descendants(content).filter(node => node.className === 'node-compare-v2-node').length, 4);
 });
 
 test('onlyChanges option hides equal metric rows while retaining differing evidence', () => {
@@ -119,6 +119,32 @@ test('visible difference filter rerenders only differing metrics and table scrol
   const region = descendants(view.document.body).find(node => node.className === 'node-compare-v2-content');
   assert.equal(region.tabIndex, 0);
   assert.match(region.attributes['aria-label'], /横向滚动/);
+});
+
+test('reference node produces evidence-bounded metric deltas and can be switched', () => {
+  const view = fixture();
+  const parent = view.document.createElement('div');
+  view.api.render(parent, view.nodes.slice(0, 2), { baselineIndex: 1 });
+  assert.match(parent.textContent, /比较基准|Reference node/);
+  assert.match(parent.textContent, /较基准 -760 ms|-760 ms vs reference/);
+  assert.match(parent.textContent, /较基准 \+53 分|\+53 points vs reference/);
+  const reference = descendants(parent).find(node => node.tagName === 'select');
+  assert.equal(reference.attributes['aria-label'], '比较基准节点');
+  assert.equal(reference.value, '1');
+  const table = descendants(parent).find(node => node.tagName === 'table');
+  assert.equal(descendants(table).some(node => node.className === 'node-compare-v2-reference-badge'), true);
+  assert.equal(view.api.delta('latency', null, 40), null);
+  assert.equal(view.api.delta('quality', 200, 40), '较基准 +160 分');
+});
+
+test('difference-only view explains when there are no differing metrics', () => {
+  const view = fixture();
+  const copy = { ...view.nodes[0], name: 'Copy' };
+  const parent = view.document.createElement('div');
+  view.api.render(parent, [view.nodes[0], copy], { onlyChanges: true });
+  assert.match(parent.textContent, /指标相同|metrics match/);
+  const message = descendants(parent).find(node => node.attributes.role === 'status' && /指标相同/.test(node.textContent));
+  assert.ok(message);
 });
 
 test('clear retains controls and later update re-enables the mounted trigger after auth returns', () => {

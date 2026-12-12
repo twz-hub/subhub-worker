@@ -6,6 +6,8 @@
   const allowed = () => dependencies.authorized?.() === true;
   const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
   const count = value => Number.isSafeInteger(value) && value >= 0;
+  const reviewWindow = 10 * 60 * 1000;
+  const now = () => typeof dependencies.now === 'function' ? dependencies.now() : Date.now();
   const create = (tag, value, className) => {
     const element = document.createElement(tag);
     if (value !== undefined) element.textContent = String(value);
@@ -57,7 +59,7 @@
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
     root.hidden = false; content.replaceChildren();
-    let preview = null;
+    let preview = null, generatedAt = 0;
     const heading = create('h3', text('分享快照导出', 'Share snapshot export'));
     const note = create('p', text('先选择格式和隐私范围，再生成、检查和复制。不会创建公开分享地址，也不会保存快照。', 'Choose format and privacy scope, then generate, review and copy. No public share address is created and no snapshot is saved.'));
     const controls = create('div', undefined, 'panel-share-v2-controls');
@@ -76,20 +78,41 @@
     copy.disabled = download.disabled = true;
     const output = create('pre', undefined, 'panel-share-v2-output'); output.tabIndex = 0;
     output.setAttribute('aria-label', text('匿名快照导出预览', 'Anonymous snapshot export preview'));
+    const privacy = create('p', text('隐私边界：始终移除来源名称、地址和凭证；来源节点数量仍可能透露库存规模。导出的文件或剪贴板内容无法撤回，也不会自动过期。', 'Privacy boundary: source names, addresses and credentials are always removed; source node counts can still reveal inventory size. Exported files and clipboard contents cannot be revoked and do not expire automatically.'), 'panel-share-v2-privacy');
+    const reviewLabel = create('label', undefined, 'panel-share-v2-review');
+    const reviewed = create('input'); reviewed.type = 'checkbox'; reviewed.disabled = true;
+    reviewLabel.append(reviewed, create('span', text('我已检查当前预览，确认可以分享。', 'I reviewed the current preview and confirm it is safe to share.')));
+    const clearPreview = create('button', text('清除预览', 'Clear preview'), 'btn btn-ghost'); clearPreview.type = 'button'; clearPreview.disabled = true;
+    const enableActions = () => {
+      copy.disabled = !preview || !reviewed.checked;
+      download.disabled = copy.disabled || typeof dependencies.downloadText !== 'function';
+    };
     const invalidate = () => {
       preview = null; output.textContent = ''; copy.disabled = download.disabled = true;
+      reviewed.checked = false; reviewed.disabled = clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
     };
+    reviewed.addEventListener('change', () => { if (current()) enableActions(); });
+    clearPreview.addEventListener('click', () => {
+      if (!current()) return;
+      invalidate(); status.textContent = text('面板预览已清除；已复制或下载的内容不会被撤回。', 'Panel preview cleared; previously copied or downloaded content is not revoked.');
+      generate.focus();
+    });
     select.addEventListener('change', () => { if (current()) { format = select.value === 'json' ? 'json' : 'text'; invalidate(); } });
     checkbox.addEventListener('change', () => { if (current()) { includeQuota = checkbox.checked; invalidate(); } });
     generate.addEventListener('click', () => {
       if (!current()) return;
       preview = serialize(aggregate(dependencies.getSubs?.()), format, includeQuota); output.textContent = preview;
-      copy.disabled = false; download.disabled = typeof dependencies.downloadText !== 'function';
-      status.textContent = text('请检查预览后再复制或下载。未知值保持未知，节点数不按来源求和。', 'Review before copying or downloading. Unknown values stay unknown; source node counts are not summed.');
+      generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
+      status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
     });
     const run = async (kind, button) => {
-      if (!current() || !preview || button.disabled) return;
+      if (!current() || !preview || !reviewed.checked || button.disabled) return;
+      const age = now() - generatedAt;
+      if (!Number.isFinite(age) || age < 0 || age >= reviewWindow || preview !== serialize(aggregate(dependencies.getSubs?.()), format, includeQuota)) {
+        invalidate(); status.textContent = text('审核窗口已过期或来源数据已变化。请重新生成、检查并确认预览；尚未执行复制或下载。', 'The review window expired or source data changed. Regenerate, review and confirm the preview; nothing was copied or downloaded.');
+        return;
+      }
       const captured = preview, selectedFormat = format; button.disabled = true;
       try {
         const callback = kind === 'copy' ? dependencies.copyText : dependencies.downloadText;
@@ -97,11 +120,12 @@
         if (current() && captured === preview) status.textContent = kind === 'copy' ? text('匿名快照已复制。', 'Anonymous snapshot copied.') : text('匿名快照已交给浏览器下载。', 'Anonymous snapshot sent to the browser for download.');
       } catch {
         if (current()) status.textContent = text('操作未完成；可选中预览手动复制，或检查浏览器下载/剪贴板权限后重试。', 'Action failed. Select the preview to copy manually, or check browser download/clipboard permissions and retry.');
-      } finally { if (current() && captured === preview) button.disabled = false; }
+      } finally { if (current() && captured === preview) enableActions(); }
     };
     copy.addEventListener('click', () => run('copy', copy)); download.addEventListener('click', () => run('download', download));
     controls.append(formatLabel, quotaLabel); actions.append(generate, copy, download);
-    content.append(heading, note, controls, actions, output);
+    actions.append(clearPreview);
+    content.append(heading, note, controls, actions, output, privacy, reviewLabel);
     status.textContent = text('尚未生成快照；导出只读取当前已加载来源。', 'No snapshot generated; exports read only currently loaded sources.');
   }
 

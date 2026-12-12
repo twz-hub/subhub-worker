@@ -13,6 +13,7 @@
   let status = null;
   let owner = null;
   let origin = null;
+  let viewOptions = {};
 
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -42,7 +43,7 @@
       const history = samples(item);
       const successes = history.filter(entry => entry.ok === 1).length;
       const quality = globalThis.SubHubNodeQuality?.scoreNodeQuality?.(item);
-      const score = Number.isFinite(quality?.score) ? quality.score : null;
+      const score = Number.isFinite(quality?.score) && quality.score >= 0 && quality.score <= 100 ? quality.score : null;
       const latency = finite(item.latency_ms) ? item.latency_ms : null;
       return Object.freeze({
         id: typeof item.id === 'string' ? item.id.slice(0, 128) : String(index),
@@ -90,6 +91,16 @@
     return new Set(known.filter(item => item[0] === target).map(item => item[1]));
   }
 
+  function delta(key, value, baseline) {
+    if (!['quality', 'successRate', 'latency'].includes(key) || !finite(value) || !finite(baseline)) return null;
+    const difference = Math.round((value - baseline) * 10) / 10;
+    if (difference === 0) return text('与基准相同', 'Same as reference');
+    const amount = `${difference > 0 ? '+' : ''}${difference}`;
+    if (key === 'latency') return text(`较基准 ${amount} ms`, `${amount} ms vs reference`);
+    if (key === 'successRate') return text(`较基准 ${amount} 个百分点`, `${amount} percentage points vs reference`);
+    return text(`较基准 ${amount} 分`, `${amount} points vs reference`);
+  }
+
   function render(container, nodes, options = {}) {
     if (!container?.appendChild) return null;
     const values = summarize(nodes);
@@ -99,31 +110,63 @@
       empty.setAttribute('role', 'status'); container.appendChild(empty); return empty;
     }
     const wrapper = create('div', 'node-compare-v2-view');
+    const baselineIndex = Number.isInteger(options.baselineIndex) && options.baselineIndex >= 0 && options.baselineIndex < values.length ? options.baselineIndex : 0;
+    const controls = create('div', 'node-compare-v2-controls');
     const filterLabel = create('label', 'node-compare-v2-filter');
     const filter = create('input'); filter.type = 'checkbox'; filter.checked = options.onlyChanges === true;
     filter.setAttribute('aria-label', text('只显示不同项', 'Show differences only'));
-    filter.addEventListener('change', () => render(container, nodes, { ...options, onlyChanges: filter.checked }));
+    const rerender = (next, focusClass) => {
+      if (container === content) viewOptions = next;
+      const rendered = render(container, nodes, next);
+      const control = focusClass === 'filter' ? rendered?.querySelector?.('input') : rendered?.querySelector?.('select');
+      control?.focus();
+    };
+    filter.addEventListener('change', () => rerender({ ...options, baselineIndex, onlyChanges: filter.checked }, 'filter'));
     filterLabel.append(filter, create('span', '', text('只显示不同项', 'Show differences only')));
-    wrapper.appendChild(filterLabel);
+    const referenceLabel = create('label', 'node-compare-v2-reference');
+    referenceLabel.appendChild(create('span', '', text('比较基准', 'Reference node')));
+    const reference = create('select');
+    reference.setAttribute('aria-label', text('比较基准节点', 'Reference node'));
+    values.forEach((item, index) => {
+      const option = create('option', '', item.name); option.value = String(index); option.selected = index === baselineIndex; reference.appendChild(option);
+    });
+    reference.value = String(baselineIndex);
+    reference.addEventListener('change', () => rerender({ ...options, baselineIndex: Number(reference.value) }, 'reference'));
+    referenceLabel.appendChild(reference); controls.append(filterLabel, referenceLabel); wrapper.appendChild(controls);
+    const comparisonNote = create('p', 'node-compare-v2-summary', text(`以「${values[baselineIndex].name}」为基准；差值仅计算双方均已知的指标。`, `Reference: ${values[baselineIndex].name}. Deltas require known values for both nodes.`));
+    comparisonNote.setAttribute('role', 'status'); wrapper.appendChild(comparisonNote);
     const table = create('table', 'node-compare-v2-table');
     table.setAttribute('aria-label', text('节点并排比较', 'Side-by-side node comparison'));
     const caption = create('caption', '', text('仅展示现有节点字段；未知值不会被当作零。', 'Existing node fields only; unknown values are not treated as zero.'));
     table.appendChild(caption);
     const head = create('thead'); const headRow = create('tr'); headRow.appendChild(create('th', '', text('指标', 'Metric')));
-    for (const item of values) { const th = create('th', 'node-compare-v2-node', item.name); th.scope = 'col'; headRow.appendChild(th); }
+    for (const [index, item] of values.entries()) {
+      const th = create('th', 'node-compare-v2-node', item.name); th.scope = 'col';
+      if (index === baselineIndex) th.appendChild(create('span', 'node-compare-v2-reference-badge', text('基准', 'Reference')));
+      headRow.appendChild(th);
+    }
     head.appendChild(headRow); table.appendChild(head);
     const body = create('tbody'); const onlyChanges = options.onlyChanges === true;
     for (const [key, label] of metricRows()) {
       const raw = values.map(item => item[key]);
       if (onlyChanges && raw.every(value => value === raw[0])) continue;
-      const row = create('tr'); row.appendChild(create('th', '', label));
+      const row = create('tr'); const rowHeader = create('th', '', label); rowHeader.scope = 'row'; row.appendChild(rowHeader);
       const best = bestIndices(values, key);
       raw.forEach((value, index) => {
         const cell = create('td', best.has(index) ? 'is-best' : '', valueText(key, value));
         if (best.has(index)) cell.setAttribute('aria-label', valueText(key, value) + ' · ' + text('当前最佳', 'best available'));
+        const difference = index === baselineIndex ? null : delta(key, value, raw[baselineIndex]);
+        if (difference !== null) {
+          cell.appendChild(create('span', 'node-compare-v2-delta', difference));
+          if (best.has(index)) cell.setAttribute('aria-label', `${valueText(key, value)} · ${text('当前最佳', 'best available')} · ${difference}`);
+        }
         row.appendChild(cell);
       });
       body.appendChild(row);
+    }
+    if (!body.children.length) {
+      const emptyRow = create('tr'); const emptyCell = create('td', 'node-compare-v2-empty', text('所选节点的已展示指标相同；取消“只显示不同项”可查看全部证据。', 'All displayed metrics match. Turn off differences only to inspect all evidence.'));
+      emptyCell.colSpan = values.length + 1; emptyCell.setAttribute('role', 'status'); emptyRow.appendChild(emptyCell); body.appendChild(emptyRow);
     }
     table.appendChild(body); wrapper.appendChild(table);
     const note = create('p', 'node-compare-v2-note', text('最佳仅在本次所选节点的已知值中标记；历史指标只检查节点保留的最近最多 14 条记录，DNS、UDP 与平台跳过记录不参与。该证据不代表带宽或长期可用率。', 'Best marks only known values among this selection. History checks only the latest up to 14 records retained by each node; DNS, UDP and platform-skipped records are excluded. This is not throughput or long-term availability.'));
@@ -140,7 +183,7 @@
   function close(restore = true) {
     if (!panel) return;
     const canRestore = restore && authorized() && owner === epoch();
-    panel.hidden = true; owner = null; content?.replaceChildren(); status && (status.textContent = '');
+    panel.hidden = true; owner = null; viewOptions = {}; content?.replaceChildren(); status && (status.textContent = '');
     dependencies.closeDialogFocus?.(panel);
     if (canRestore && origin?.isConnected && !origin.closest?.('[hidden], [inert]')) origin.focus();
     origin = null;
@@ -150,13 +193,13 @@
     if (trigger) {
       const list = selected();
       trigger.hidden = !authorized(); trigger.disabled = !authorized() || list.length < 2 || list.length > MAX_NODES;
-      trigger.textContent = text('二期对比（2–4 个）', 'Compare (2–4)');
+      trigger.textContent = text('节点对比（2–4 个）', 'Compare (2–4)');
     }
     if (!panel || panel.hidden) return;
     if (!authorized() || owner !== epoch()) return close(false);
     const list = selected();
     if (list.length < 2 || list.length > MAX_NODES) return close();
-    render(content, list);
+    render(content, list, viewOptions);
     status.textContent = text('仅使用当前已加载节点字段，不发起请求。', 'Uses loaded node fields only; no request is made.');
   }
 
@@ -171,10 +214,10 @@
 
   function mount(parent) {
     if (!parent || trigger) return trigger;
-    trigger = create('button', 'btn btn-ghost btn-sm', text('二期对比（2–4 个）', 'Compare (2–4)')); trigger.type = 'button'; trigger.setAttribute('aria-haspopup', 'dialog'); trigger.addEventListener('click', open); parent.appendChild(trigger);
+    trigger = create('button', 'btn btn-ghost btn-sm', text('节点对比（2–4 个）', 'Compare (2–4)')); trigger.type = 'button'; trigger.setAttribute('aria-haspopup', 'dialog'); trigger.addEventListener('click', open); parent.appendChild(trigger);
     panel = create('div', 'modal-mask node-compare-v2-mask'); panel.hidden = true;
     const dialog = create('section', 'modal node-compare-v2-dialog'); dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true');
-    heading = create('h2', '', text('节点对比二期', 'Node comparison v2')); heading.id = 'nodeCompareV2Title'; dialog.setAttribute('aria-labelledby', heading.id);
+    heading = create('h2', '', text('节点对比', 'Node comparison')); heading.id = 'nodeCompareV2Title'; dialog.setAttribute('aria-labelledby', heading.id);
     content = create('div', 'node-compare-v2-content'); content.tabIndex = 0; content.setAttribute('aria-label', text('节点对比内容，可横向滚动', 'Node comparison content; horizontally scrollable'));
     status = create('p', 'node-compare-v2-status'); status.setAttribute('role', 'status'); closeButton = create('button', 'btn btn-primary', text('关闭', 'Close')); closeButton.type = 'button'; closeButton.addEventListener('click', () => close());
     dialog.append(heading, content, status, closeButton); panel.appendChild(dialog); document.body.appendChild(panel); panel.addEventListener('click', event => { if (event.target === panel) close(); }); update(); return trigger;
@@ -182,5 +225,5 @@
 
   function bind(value) { close(false); dependencies = value || {}; update(); }
   function clear() { close(false); update(); }
-  globalThis.SubHubNodeCompareV2 = Object.freeze({ bind, mount, update, open, close, clear, summarize, render });
+  globalThis.SubHubNodeCompareV2 = Object.freeze({ bind, mount, update, open, close, clear, summarize, render, delta });
 })();

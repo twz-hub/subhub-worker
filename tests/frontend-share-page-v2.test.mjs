@@ -21,13 +21,18 @@ function fixture(options = {}) {
   const context = { document, SubHubI18n: { getLang: () => options.language || 'zh-CN' } };
   context.window = context;
   runInNewContext(source, context);
-  let authorized = true, epoch = 1, subs = options.subs || [{ name: 'private', url: 'https://secret.invalid/token', node_count: 4, traffic: { total: 100, upload: 2, download: 3 } }];
+  let authorized = true, epoch = 1, clock = 1000, subs = options.subs || [{ name: 'private', url: 'https://secret.invalid/token', node_count: 4, traffic: { total: 100, upload: 2, download: 3 } }];
   const copied = [];
   context.SubHubPanelSharePageV2.bind({ authorized: () => authorized, epoch: () => epoch, getSubs: () => subs,
     copyText: options.copyText || (async value => { copied.push(value); return options.copyResult ?? true; }),
-    downloadText: options.downloadText || (async () => true) });
+    downloadText: options.downloadText || (async () => true), now: () => clock });
   const root = context.SubHubPanelSharePageV2.mount(new Element('main', document));
-  return { api: context.SubHubPanelSharePageV2, root, copied, setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; } };
+  return { api: context.SubHubPanelSharePageV2, root, copied, setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; }, setClock: value => { clock = value; }, setSubs: value => { subs = value; } };
+}
+
+function confirm(view) {
+  const checkbox = view.root.children[0].children[6].children[0];
+  checkbox.checked = true; checkbox.events.change();
 }
 
 test('aggregate and text serialization are bounded and redact source identity', () => {
@@ -59,6 +64,7 @@ test('preview must be generated before copy and copy failure is actionable', asy
   await actions[1].events.click();
   assert.equal(view.copied.length, 0);
   actions[0].events.click();
+  confirm(view);
   await actions[1].events.click();
   assert.equal(view.copied.length, 1);
   assert.match(view.root.children[1].textContent, /手动复制|manually/);
@@ -69,6 +75,7 @@ test('session changes hide the tool and do not leak stale copy completion', asyn
   const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
   const content = view.root.children[0];
   content.children[3].children[0].events.click();
+  confirm(view);
   const pending = content.children[3].children[1].events.click();
   view.setAuth(false); view.api.update(); resolve(true); await pending;
   assert.equal(view.root.hidden, true);
@@ -76,4 +83,35 @@ test('session changes hide the tool and do not leak stale copy completion', asyn
 
 test('source contains no network or persistent storage access', () => {
   assert.doesNotMatch(source, /fetch\s*\(|localStorage|sessionStorage|URL\s*\(/);
+});
+
+test('sharing requires review and changed options reset confirmation', async () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click();
+  assert.equal(actions[1].disabled, true);
+  confirm(view); assert.equal(actions[1].disabled, false);
+  const format = content.children[2].children[0].children[0];
+  format.value = 'json'; format.events.change();
+  assert.equal(actions[1].disabled, true);
+  assert.equal(content.children[6].children[0].checked, false);
+  assert.match(content.children[5].textContent, /无法撤回|cannot be revoked/);
+});
+
+test('expired or changed previews cannot be exported without renewed review', async () => {
+  for (const change of [view => view.setClock(601000), view => view.setSubs([{ node_count: 99 }]), view => view.setClock(0)]) {
+    const view = fixture(), actions = view.root.children[0].children[3].children;
+    actions[0].events.click(); confirm(view); change(view); await actions[1].events.click();
+    assert.equal(view.copied.length, 0);
+    assert.equal(actions[1].disabled, true);
+    assert.match(view.root.children[1].textContent, /重新生成|Regenerate/);
+  }
+});
+
+test('clear removes the local preview and restores keyboard focus', () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click(); confirm(view); actions[3].events.click();
+  assert.equal(content.children[4].textContent, '');
+  assert.equal(actions[1].disabled, true);
+  assert.equal(actions[0].document.activeElement, actions[0]);
+  assert.match(view.root.children[1].textContent, /不会被撤回|not revoked/);
 });

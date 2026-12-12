@@ -38,15 +38,23 @@
     const entries = catalog(dependencies.getPreferences?.());
     const heading = create('h3', text('快捷键参考与安全练习', 'Shortcut reference and safe practice'));
     const note = create('p', text('参考当前节点快捷键偏好。输入框、组合输入、其他弹窗中暂停；练习只解释按键，不执行操作。', 'Uses current node shortcut preferences. Shortcuts pause in editable fields, composition and other dialogs. Practice explains keys without executing actions.'));
-    const label = create('label', text('筛选快捷键 ', 'Filter shortcuts ')); const search = create('input'); search.type = 'search'; search.maxLength = 80; search.autocomplete = 'off'; label.appendChild(search);
+    const label = create('div'); label.className = 'shortcut-discovery-controls'; const search = create('input'); search.type = 'search'; search.maxLength = 80; search.autocomplete = 'off'; search.setAttribute('aria-label', text('筛选快捷键', 'Filter shortcuts')); search.placeholder = text('筛选快捷键', 'Filter shortcuts'); label.appendChild(search);
     const table = create('table'); const caption = create('caption', text('当前浏览器快捷键参考', 'Shortcut reference for this browser')); table.appendChild(caption);
     const head = create('thead'), row = create('tr');
     for (const title of [text('按键', 'Key'), text('操作', 'Action'), text('范围', 'Scope')]) { const cell = create('th', title); cell.scope = 'col'; row.appendChild(cell); }
     head.appendChild(row); table.appendChild(head); const body = create('tbody'); table.appendChild(body);
     const status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    const controls = create('div'); controls.className = 'shortcut-discovery-controls';
+    const scopeLabel = create('label', text('快捷键范围 ', 'Shortcut scope ')), scope = create('select');
+    for (const [value, title] of [['all', text('所有范围', 'All scopes')], ['nodes', text('节点列表', 'Node list')], ['global', text('管理页面', 'Admin pages')]]) {
+      const option = create('option', title); option.value = value; scope.appendChild(option);
+    }
+    scope.value = 'all'; scopeLabel.appendChild(scope);
+    const reset = create('button', text('清空筛选', 'Clear filters')); reset.type = 'button'; reset.className = 'btn btn-ghost';
+    controls.append(scopeLabel, reset);
     const renderRows = () => {
       body.replaceChildren(); const query = search.value.trim().slice(0, 80).toLowerCase();
-      const filtered = entries.filter(item => (item.key + ' ' + item.label + ' ' + item.scope).toLowerCase().includes(query));
+      const filtered = entries.filter(item => (scope.value === 'all' || item.scope === scope.value) && (item.key + ' ' + item.label + ' ' + item.scope + ' ' + (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages'))).toLowerCase().includes(query));
       for (const item of filtered) {
         const line = create('tr'); const key = create('th', item.key); key.scope = 'row';
         line.append(key, create('td', item.label), create('td', (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages')) + (item.enabled ? '' : text(' · 已停用', ' · Disabled')))); body.appendChild(line);
@@ -54,6 +62,14 @@
       status.textContent = filtered.length ? text('显示 ', 'Showing ') + filtered.length + text(' 项快捷键。', ' shortcuts.') : text('没有匹配项。可清空搜索，或到快捷键设置修改映射。', 'No matches. Clear the search or edit mappings in shortcut settings.');
     };
     search.addEventListener('input', () => { if (current()) renderRows(); });
+    scope.addEventListener('change', () => { if (current()) renderRows(); });
+    reset.addEventListener('click', () => { if (!current()) return; search.value = ''; scope.value = 'all'; renderRows(); search.focus?.(); });
+    const practiced = new Set();
+    const progress = create('p'); progress.className = 'shortcut-practice-progress'; progress.setAttribute('role', 'status'); progress.setAttribute('aria-live', 'polite');
+    const showProgress = () => { progress.textContent = text('本次已练习节点按键：', 'Node keys practiced this session: ') + practiced.size + '/5' + text('。仅当前页面内存；不执行实际操作。', '. Page memory only; no actual actions.'); };
+    showProgress();
+    const resetPractice = create('button', text('重新练习', 'Reset practice')); resetPractice.type = 'button'; resetPractice.className = 'btn btn-ghost';
+    resetPractice.addEventListener('click', () => { if (!current()) return; practiced.clear(); showProgress(); practice.focus?.(); });
     const practice = create('button', text('聚焦此处练习按键（不执行操作）', 'Focus here to practice keys (no actions)')); practice.type = 'button'; practice.className = 'btn btn-ghost';
     practice.addEventListener('keydown', event => {
       if (!current() || document.activeElement !== practice || ['Tab', 'Escape'].includes(event.key)) return;
@@ -62,8 +78,10 @@
       if (!entry || ['commands', 'escape'].includes(entry.action)) return;
       event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.();
       status.textContent = entry.label + (entry.enabled ? text('：仅练习，未执行。', ': practice only; no action executed.') : text('：当前已停用，未执行。', ': currently disabled; no action executed.'));
+      if (entry.enabled && Object.hasOwn(defaults, entry.action)) { practiced.add(entry.action); showProgress(); }
     });
-    root.append(heading, note, label, table, practice, status); renderRows();
+    label.appendChild(controls);
+    root.append(heading, note, label, table, practice, status, progress, resetPractice); renderRows();
   }
   function mount(parent) { clear(); root?.remove(); if (!parent) return null; root = create('section'); root.className = 'panel-shortcuts-v2'; root.setAttribute('aria-label', text('快捷键学习工具', 'Shortcut learning tool')); parent.appendChild(root); update(); return root; }
   globalThis.SubHubPanelShortcutsV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, catalog, matchPractice, mount, update, clear });

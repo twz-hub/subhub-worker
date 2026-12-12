@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-dashboard-v2.js', import.meta.url), 'utf8');
 const qualitySource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 class Element {
-  constructor(tag = 'div') { this.tagName = tag; this.children = []; this.dataset = {}; this.hidden = false; this.textContent = ''; this.attributes = {}; }
+  constructor(tag = 'div') { this.tagName = tag; this.children = []; this.dataset = {}; this.style = {}; this.hidden = false; this.textContent = ''; this.attributes = {}; }
   append(...items) { this.children.push(...items); }
   appendChild(item) { this.children.push(item); return item; }
   replaceChildren(...items) { this.children = items; }
@@ -59,4 +59,47 @@ test('mount and refresh remain local, bounded and accessible', () => {
   const parent = new Element(); const root = api.mount(parent); assert.equal(root.hidden, false); assert.equal(reads, 0);
   const data = api.refresh(); assert.equal(data.total, 0); assert.equal(reads, 1); assert.equal(root.children[3].getAttribute('aria-live'), 'polite');
   api.bind({ authorized: () => false, epoch: () => 2, getNodes: () => [], getSubs: () => [] }); api.update(); assert.equal(root.hidden, true);
+});
+
+test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-window history', () => {
+  const api = fixture();
+  const data = api.analyze([{ history: [
+    { t: '2026-12-06T00:00:00Z', ok: 1 },
+    { t: '2026-12-12T11:00:00Z', ok: 0 },
+    { t: '2026-12-12T11:30:00Z', ok: 1 },
+    { t: '2026-12-12T13:00:00Z', ok: 0 },
+    { t: '2026-12-05T23:59:59Z', ok: 0 },
+    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' },
+    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'udp_unsupported' },
+    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'platform_restricted' },
+    { t: 'bad', ok: 0 },
+    { t: '2026-12-12T11:00:00Z', ok: false },
+  ] }], [], now);
+  assert.equal(data.recentTrend.length, 7);
+  assert.equal(data.recentTrend[0].day, '2026-12-06');
+  assert.equal(data.recentTrend[0].samples, 1);
+  assert.equal(data.recentTrend[6].samples, 2);
+  assert.equal(data.recentTrend[6].failures, 1);
+  assert.equal(data.recentTrend[1].samples, 0);
+});
+
+test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {
+  const api = fixture();
+  const history = [{ t: '2026-12-12T11:00:00Z', ok: 0 }, ...Array.from({ length: 14 }, () => ({ t: '2026-12-12T11:00:00Z', ok: 1 }))];
+  const data = api.analyze([{ history }, ...Array.from({ length: 5000 }, () => ({}))], Array.from({ length: 101 }, () => ({})), now);
+  assert.equal(data.total, 5000); assert.equal(data.sources, 100);
+  assert.equal(data.nodesTruncated, true); assert.equal(data.sourcesTruncated, true);
+  assert.equal(data.recentTrend[6].samples, 14); assert.equal(data.recentTrend[6].failures, 0);
+});
+
+test('dashboard renders readable attention and trend evidence without leaking node or source secrets', () => {
+  const api = fixture(); const parent = new Element();
+  api.bind({ authorized: () => true, getNodes: () => [{ status: 'dead', name: 'PRIVATE_NODE', server: 'PRIVATE_HOST', history: [{ t: '2026-12-12T11:00:00Z', ok: 0 }] }], getSubs: () => [{ name: 'PRIVATE_SOURCE', url: 'https://private/token' }] });
+  const root = api.mount(parent); const data = api.analyze([{ status: 'dead', history: [{ t: '2026-12-12T11:00:00Z', ok: 0 }] }], [{}], now); api.render(data);
+  const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
+  const output = walk(root);
+  assert.match(output, /优先关注/); assert.match(output, /最近 7 个 UTC 日/); assert.match(output, /无样本/); assert.match(output, /1 \/ 1 · 100%/);
+  assert.doesNotMatch(output, /PRIVATE|private\/token/);
+  const content = root.children[3]; assert.equal(content.getAttribute('aria-busy'), 'false');
+  api.clear(); assert.equal(content.children.length, 0); assert.equal(root.hidden, true);
 });

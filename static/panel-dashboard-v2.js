@@ -33,6 +33,8 @@
   function analyze(nodes, sources, now = Date.now()) {
     const clock = finite(now) && now > 0 ? now : Date.now();
     const list = bounded(nodes, 5000), subscriptions = bounded(sources, 100);
+    const today = Math.floor(clock / DAY) * DAY;
+    const recentTrend = Array.from({ length: 7 }, (_, index) => ({ day: new Date(today - (6 - index) * DAY).toISOString().slice(0, 10), samples: 0, failures: 0 }));
     const distribution = Object.fromEntries(grades.map(grade => [grade, 0]));
     const originCounts = new Map();
     let alive = 0, dead = 0, stale = 0, scoreTotal = 0, scored = 0, sourceFresh = 0, sourceStale = 0, quotaKnown = 0, remaining = 0;
@@ -44,6 +46,14 @@
       if (finite(result.score) && result.score >= 0 && result.score <= 100) { scored++; scoreTotal += result.score; }
       const freshnessMissing = result.grade === 'unknown' || (Array.isArray(result.deductions) && result.deductions.some(item => item && (item.code === 'freshness' || item.code === 'freshness_missing')));
       if (freshnessMissing) stale++;
+      for (const entry of (Array.isArray(node.history) ? node.history : []).slice(-14)) {
+        if (!record(entry) || ![0, 1].includes(entry.ok) || ['dns', 'udp_unsupported', 'platform_restricted'].includes(entry.reason)) continue;
+        const timestamp = date(entry.t);
+        const index = Math.floor((timestamp - (today - 6 * DAY)) / DAY);
+        if (!Number.isFinite(timestamp) || timestamp > clock || index < 0 || index > 6) continue;
+        recentTrend[index].samples++;
+        if (entry.ok === 0) recentTrend[index].failures++;
+      }
       const source = Object.hasOwn(origins, node.source) ? node.source : 'other';
       originCounts.set(source, (originCounts.get(source) || 0) + 1);
     }
@@ -59,7 +69,8 @@
       }
     }
     const availability = alive + dead ? Math.round(alive / (alive + dead) * 1000) / 10 : null;
-    return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution,
+    return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution, recentTrend,
+      nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
       scored, averageScore: scored ? Math.round(scoreTotal / scored) : null,
       origins: [...originCounts].map(([key, count]) => ({ key, label: Object.hasOwn(origins, key) ? origins[key] : ['其他来源', 'Other'], count })).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)),
       sources: subscriptions.length, sourceFresh, sourceStale, quotaKnown, remaining: quotaKnown ? remaining : null, generatedAt: new Date(clock).toISOString() };
@@ -93,6 +104,35 @@
     return section;
   }
 
+  function renderEvidence(data) {
+    const section = create('section', undefined, 'panel-dashboard-v2-details');
+    section.appendChild(create('h3', text('最近 7 个 UTC 日的测活证据', 'Probe evidence over the last 7 UTC days')));
+    section.appendChild(create('p', text('每节点最多取末尾 14 条 TCP 历史；排除 DNS、UDP、平台跳过及未来记录。柱条为失败样本占比，非 SLA；今天尚未结束。', 'Uses at most the last 14 TCP history entries per node; excludes DNS, UDP, platform skips and future records. Bars show the failed sample share, not SLA; today is incomplete.')));
+    const list = create('ul', undefined, 'panel-dashboard-v2-trend');
+    for (const day of data.recentTrend) {
+      const item = create('li');
+      const ratio = day.samples ? Math.round(day.failures / day.samples * 1000) / 10 : null;
+      item.append(create('span', day.day), create('strong', ratio === null ? text('无样本', 'No samples') : day.failures + ' / ' + day.samples + ' · ' + ratio + '%'));
+      const track = create('div', undefined, 'panel-dashboard-v2-track'); track.setAttribute('aria-hidden', 'true');
+      const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (ratio ?? 0) + '%';
+      track.appendChild(bar); item.appendChild(track); list.appendChild(item);
+    }
+    section.appendChild(list);
+    return section;
+  }
+
+  function renderAttention(data) {
+    const section = create('section', undefined, 'panel-dashboard-v2-details');
+    section.appendChild(create('h3', text('优先关注', 'Needs attention')));
+    const list = create('ul');
+    if (data.dead) list.appendChild(create('li', text(data.dead + ' 个节点最近测活失败：在节点列表按失效状态筛选，检查后再手动复测。', data.dead + ' nodes failed their latest probe: filter unavailable nodes in the list, review them and retest manually.')));
+    if (data.stale) list.appendChild(create('li', text(data.stale + ' 个节点测活证据陈旧或缺失：按评分筛选后查看扣分解释，再决定是否更新证据。', data.stale + ' nodes have stale or missing probe evidence: filter by quality and review deductions before deciding to refresh evidence.')));
+    if (data.sourceStale) list.appendChild(create('li', text(data.sourceStale + ' 个来源缺少 7 天内同步证据：在来源列表核对同步状态与出站策略。', data.sourceStale + ' sources lack sync evidence within 7 days: review source sync status and outbound policy.')));
+    if (!list.children.length) list.appendChild(create('li', text('当前快照未发现上述问题；不代表客户端连通性或带宽保证。', 'This snapshot shows none of these issues; it does not guarantee client connectivity or bandwidth.')));
+    section.appendChild(list);
+    return section;
+  }
+
   function render(data) {
     if (!content) return;
     content.replaceChildren();
@@ -106,11 +146,14 @@
     metrics.append(metric(text('节点总数', 'Nodes'), data.total, text('当前已加载节点', 'Currently loaded nodes')),
       metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : data.availability + '%', data.alive + text(' 存活 · ', ' alive · ') + data.dead + text(' 失效', ' unavailable'), data.availability === null ? 'unknown' : data.availability >= 90 ? 'good' : 'warn'),
       metric(text('平均评分', 'Average score'), data.averageScore === null ? text('待评估', 'Unrated') : data.averageScore + ' / 100', data.scored + text(' 个节点有评分', ' nodes rated')),
-      metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('超过 7 天或缺少可信时间', 'older than 7 days or missing a trusted timestamp'), data.stale ? 'warn' : 'good'),
+      metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('评分检测到超过 24 小时或缺少可信时间', 'Scoring detects evidence older than 24 hours or missing a trusted timestamp'), data.stale ? 'warn' : 'good'),
       metric(text('来源状态', 'Source status'), data.sources ? data.sourceFresh + ' / ' + data.sources : text('无来源', 'No sources'), text('7 天内有同步证据', 'with sync evidence in 7 days')),
       metric(text('供应商配额快照名义合计', 'Nominal supplier quota snapshot total'), data.remaining === null ? text('未知', 'Unknown') : data.remaining + ' B', text(data.quotaKnown + ' 个来源字段完整；来源可能共用账户并重复计数，不代表可用总量或平台流量。', data.quotaKnown + ' complete source snapshots; shared accounts may be double-counted. Not total available or platform traffic.')));
     content.appendChild(metrics);
+    if (data.nodesTruncated || data.sourcesTruncated) content.appendChild(create('p', text('仅汇总前 5,000 个节点与前 100 个来源；超出部分未计入。', 'Summarizes only the first 5,000 nodes and 100 sources; additional records are excluded.'), 'panel-dashboard-v2-limit'));
+    content.appendChild(renderAttention(data));
     content.appendChild(renderChart(data));
+    content.appendChild(renderEvidence(data));
     const details = create('section', undefined, 'panel-dashboard-v2-details'); details.appendChild(create('h3', text('来源构成', 'Source composition')));
     const sourceList = create('ul');
     for (const item of data.origins) sourceList.appendChild(create('li', label(item.label) + ': ' + item.count));
@@ -128,7 +171,7 @@
   function update() { if (dependencies.authorized?.() !== true) clear(); else refresh(); }
   function mount(parent) {
     if (!parent) return null;
-    clear(); root?.remove(); root = create('section', undefined, 'panel-dashboard-v2'); root.setAttribute('aria-label', text('仪表盘二期', 'Dashboard overview'));
+    clear(); root?.remove(); root = create('section', undefined, 'panel-dashboard-v2'); root.setAttribute('aria-label', text('仪表盘总览', 'Dashboard overview'));
     const heading = create('h2', text('面板仪表盘', 'Panel dashboard')); const note = create('p', text('本地聚合已加载节点和来源，不会产生额外请求；点击刷新读取当前页面数据。', 'Local aggregation of loaded nodes and sources; no extra request. Refresh reads data already in this page.'));
     const button = create('button', text('刷新仪表盘', 'Refresh dashboard'), 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', () => refresh());
     content = create('div'); content.setAttribute('aria-live', 'polite'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, button, content); parent.appendChild(root); root.hidden = dependencies.authorized?.() !== true; return root;

@@ -75,3 +75,27 @@ test('reference filtering displays an actionable empty state and source has no g
   assert.match(view.root.children[5].textContent, /没有匹配项/);
   assert.doesNotMatch(source, /fetch\s*\(|localStorage|sessionStorage|document\.addEventListener/);
 });
+test('scope and text filtering combine, and clearing restores reference without actions', () => {
+  const view = fixture(), filters = view.root.children[2], controls = filters.children[1];
+  const scope = controls.children[0].children[0], reset = controls.children[1];
+  scope.value = 'global'; scope.events.change();
+  assert.match(view.root.children[5].textContent, /4/);
+  filters.children[0].value = '节点'; filters.children[0].events.input();
+  assert.match(view.root.children[5].textContent, /没有匹配项/);
+  reset.events.click();
+  assert.equal(scope.value, 'all'); assert.equal(filters.children[0].value, '');
+  assert.match(view.root.children[5].textContent, /10/);
+});
+test('practice tracks unique enabled node actions only and reset is session guarded', () => {
+  const view = fixture(), practice = view.root.children[4], progress = view.root.children[6], reset = view.root.children[7];
+  view.document.activeElement = practice;
+  const press = key => practice.events.keydown({ key, preventDefault() {}, stopPropagation() {} });
+  press('n'); press('n'); press('1');
+  assert.match(progress.textContent, /1\/5/);
+  view.preferences.enabled = false; press('p');
+  assert.match(progress.textContent, /1\/5/);
+  reset.events.click(); assert.match(progress.textContent, /0\/5/);
+  view.preferences.enabled = true; press('p'); view.expire(); reset.events.click();
+  assert.match(progress.textContent, /1\/5/);
+  view.api.clear(); assert.equal(view.root.children.length, 0);
+});
