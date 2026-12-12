@@ -13,6 +13,7 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   assert.equal(json.completeHistory, false);
   assert.deepEqual(json.timeRange, { from: new Date(now - 1000).toISOString(), through: new Date(now).toISOString() });
   assert.deepEqual(json.timeRangeAgeMs, { oldest: 1000, newest: 0 });
+  assert.equal(json.largestGapMs, 1000);
   assert.deepEqual(json.summary.byOutcome, { success: 1, rejected: 1, failed: 0 });
   assert.deepEqual(json.summary.byStatus, [{ status: 200, count: 1 }, { status: 403, count: 1 }]);
   assert.deepEqual(json.summary.byUtcDay, [{ day: '2026-12-12', count: 2, byOutcome: { success: 1, rejected: 1, failed: 0 } }]);
@@ -38,6 +39,7 @@ test('audit export summary follows since filter and remains bounded and determin
   assert.equal(result.count, 1);
   assert.deepEqual(result.timeRange, { from: new Date(now).toISOString(), through: new Date(now).toISOString() });
   assert.deepEqual(result.timeRangeAgeMs, { oldest: 0, newest: 0 });
+  assert.equal(result.largestGapMs, null);
   assert.deepEqual(result.summary, {
     byAction: [{ action: 'POST /api/restore', count: 1 }],
     byStatus: [{ status: 500, count: 1 }],
@@ -87,6 +89,19 @@ test('audit export uses a null time range when filters select no retained entrie
   assert.equal(result.count, 0);
   assert.deepEqual(result.timeRange, { from: null, through: null });
   assert.deepEqual(result.timeRangeAgeMs, { oldest: null, newest: null });
+  assert.equal(result.largestGapMs, null);
+});
+
+test('audit export reports the largest timestamp gap only within filtered retained evidence', () => {
+  const now = Date.parse('2026-12-12T12:00:10.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 10_000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 5_000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now);
+  const result = JSON.parse(auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?action=POST%20%2Fapi%2Fsettings'), now).text);
+  assert.equal(result.count, 2);
+  assert.equal(result.largestGapMs, 10_000);
+  assert.equal(result.entries.every((entry: { action: string }) => entry.action === 'POST /api/settings'), true);
 });
 
 test('audit export retains only the bounded seven-day evidence window', () => {

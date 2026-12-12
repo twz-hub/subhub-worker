@@ -4,6 +4,8 @@
 
 The preview is advisory: it does not export credentials, servers, URLs, or raw option values, and it does not mutate nodes. Clash/Mihomo preserve the structured node fields; sing-box and URI formats report protocol or field limitations before export. Base64 uses the same compatibility rules as links. XHTTP VLESS links and Hysteria2 `pinSHA256` links are called out explicitly.
 
+Diagnostic field names are limited to 64 ASCII letters, digits, underscores, or hyphens (starting with a letter). Malformed names are rejected with the fixed input error rather than reflected in the response; this bounds metadata and prevents values embedded in attacker-controlled object keys from appearing in diagnostics.
+
 The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, disabled/dead filtering, and endpoint selection before analyzing each target; `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
 
 ## Phase 4 endpoint validation

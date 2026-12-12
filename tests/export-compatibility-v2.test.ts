@@ -105,3 +105,15 @@ test('rejects duplicate formats, oversized input and malformed ids', () => {
   assert.throws(() => buildExportCompatibilityPlan([{ id: 'bad id', detail: { type: 'ss' } }]), /输入无效/);
   assert.throws(() => buildExportCompatibilityPlan([], ['links', 'links']), /格式无效/);
 });
+
+test('bounds and validates diagnostic field names before returning them', () => {
+  const base = { id: 'node', detail: { type: 'vless', server: 'edge', port: 443, uuid: 'private' } };
+  for (const field of ['x'.repeat(65), 'private credential', 'token\nvalue', '💥']) {
+    const detail = { ...base.detail, [field]: 'secret' };
+    assert.throws(() => diagnoseExportCompatibility({ ...base, detail }, 'links'), /输入无效/);
+    assert.throws(() => buildExportCompatibilityPlan([{ ...base, detail }]), /输入无效/);
+  }
+  const safeField = diagnoseExportCompatibility({ ...base, detail: { ...base.detail, 'custom-field_2': 'safe' } }, 'links');
+  assert.equal(safeField.status, 'unsupported');
+  assert.ok(safeField.droppedFields.includes('custom-field_2'));
+});

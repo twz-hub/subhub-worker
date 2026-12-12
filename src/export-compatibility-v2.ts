@@ -32,6 +32,9 @@ function validateNode(value: unknown): ExportCompatibilityNode {
   if (!record(value) || !validId(value.id) || !record(value.detail) || Object.keys(value.detail).length > EXPORT_COMPATIBILITY_LIMITS.fields) {
     throw new PublicError('导出兼容性输入无效');
   }
+  if (Object.keys(value.detail).some(field => !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(field))) {
+    throw new PublicError('导出兼容性输入无效');
+  }
   return { id: value.id, detail: value.detail };
 }
 

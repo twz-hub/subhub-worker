@@ -11,6 +11,7 @@ test('failover plan recommends the first eligible backup without switching or le
   assert.equal(result.automaticSwitching, false);
   assert.equal(result.decisions[0].status, 'failover_recommended');
   assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
+  assert.equal(result.decisions[0].backupPriorityIndex, 0);
   assert.equal(result.decisions[0].notification, true);
   assert.equal(result.decisions[0].primary.attemptAgeMs, 1000);
   assert.equal(result.decisions[0].backups[0].attemptAgeMs, 1000);
@@ -77,6 +78,22 @@ test('eligibility diagnostics explain bounded backup blockers using fixed codes 
     ['SUCCESS_STALE'],
   ]);
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_URL|message|password|token/);
+});
+
+test('backup priority index identifies which ordered fallback was selected', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': obs(4, 1),
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-b');
+  assert.equal(result.decisions[0].backupPriorityIndex, 1);
+
+  const healthy = planSourceFailover(policy, { sources: { primary: obs(4, 4) } }, undefined, now);
+  assert.equal(healthy.decisions[0].backupPriorityIndex, null);
+
+  const unavailable = planSourceFailover(policy, { sources: { primary: obs(1, 0) } }, undefined, now);
+  assert.equal(unavailable.decisions[0].backupPriorityIndex, null);
 });
 
 test('cooldown suppresses duplicate recommendation and state is bounded', () => {
