@@ -13,6 +13,8 @@ import type { DeviceSession, DeviceSessionView } from './device-sessions';
 import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
+import type { auditExport } from './audit-export';
+import type { SmartGroupsPolicy } from './smart-groups';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -194,6 +196,8 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  smartGroups?(): SmartGroupsPolicy;
+  setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
@@ -213,6 +217,7 @@ export interface CloudRuntime {
   syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
   adminAuditLog?(url: URL): Record<string, unknown>;
+  exportAdminAudit?(url: URL): ReturnType<typeof auditExport>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
   forgetSourceLabels?(id: string): void;

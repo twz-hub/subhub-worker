@@ -1,0 +1,16 @@
+# Audit export
+
+Administrators can download the retained, redacted operation log with
+`GET /api/audit/export`. The default JSON response is an object containing
+`version`, `generatedAt`, `scope`, `count`, `completeHistory:false`, and an
+`entries` array. `?format=ndjson` emits one metadata record followed by one
+entry per line for streaming consumers. `?since=<UTC ISO millisecond>` filters
+entries at or after the supplied timestamp.
+
+The export is deliberately bounded to the existing 200-entry and seven-day
+retention policy. It is not a complete audit archive. Entries contain only the
+fixed action, status, actor, outcome, sequence and timestamp fields; request
+bodies, credentials, cookies, IP addresses, usernames and internal errors are
+never exported. Invalid, duplicate, unknown or future query parameters return
+400 without echoing their values. The endpoint is authenticated as an admin,
+does not mutate D1, and is not a backup substitute.

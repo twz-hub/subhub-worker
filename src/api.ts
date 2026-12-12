@@ -15,6 +15,10 @@ import { validateMetadataBackup } from './metadata-backup';
 import { explainHealthScores } from './score-explanations';
 import { parseDistributionOrderHints, orderDistributionNodes, validateDistributionOrderPolicy } from './distribution-order';
 import { normalizeRetentionPolicy, retentionLimits } from './retention-policy';
+import { protocolCompatibilityMatrix } from './protocol-matrix';
+import { healthBudgetReport } from './health-budget-report';
+import { getFreePolicy } from './free-policy';
+import { applySmartGroups, validateSmartGroupsPolicy } from './smart-groups';
 import { clashStatus, syncClash } from './clash';
 import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, textEncoder, timestamp } from './util';
 import { nodeView } from './node-view';
@@ -94,6 +98,34 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/distribution/groups': async ctx => ctx.env.CLOUD?.smartGroups
+    ? ok({ policy: ctx.env.CLOUD.smartGroups() }) : fail('智能分组需要云端协调器', 503),
+  'POST /api/distribution/groups': async ctx => {
+    if (!ctx.env.CLOUD?.setSmartGroups) return fail('智能分组需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('智能分组策略无效');
+    const policy = validateSmartGroupsPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setSmartGroups(policy);
+    return ok({ policy });
+  },
+  'GET /api/version': async () => ok({ version: 1, current: 'v1', legacyAlias: '/api', versionedPrefix: '/api/v1',
+    supported: [1], responseHeader: 'X-Subhub-API-Version' }),
+  'GET /api/protocols/matrix': async () => ok(protocolCompatibilityMatrix()),
+  'GET /api/health/budget': async ctx => {
+    if (ctx.url.search) throw new PublicError('测活预算查询参数无效');
+    const [settings, row] = await Promise.all([getSettings(ctx.env),
+      ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM nodes').first<{n: number}>()]);
+    const policy = getFreePolicy(Number(row?.n || 0), settings.check_interval_min, settings.check_concurrency);
+    return ok({ scope: 'conservative_application_projection', policy,
+      projection: healthBudgetReport(policy.node_count, policy.effective_check_interval_min, settings.check_concurrency) });
+  },
+  'GET /api/audit/export': async ctx => {
+    if (!ctx.env.CLOUD?.exportAdminAudit) return fail('审计导出需要云端协调器', 503);
+    const result = ctx.env.CLOUD.exportAdminAudit(ctx.url);
+    const filename = 'subhub-audit.' + (result.format === 'json' ? 'json' : 'ndjson');
+    const response = textResponse(ctx, result.text, result.contentType, filename);
+    response.headers.set('Content-Disposition', 'attachment; filename="' + filename + '"');
+    return response;
+  },
   'GET /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.stagedSyncStatus());
@@ -522,7 +554,9 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const load = async () => {
   const st = await getSettings(ctx.env), inventory = await exportNodes(ctx.env);
   const policy = ctx.env.CLOUD?.distributionOrder?.();
-  const nodes = policy && hinted ? orderDistributionNodes(inventory, policy, hints) : inventory;
+  const groups = ctx.env.CLOUD?.smartGroups?.();
+  const grouped = groups ? applySmartGroups(inventory, groups) : inventory;
+  const nodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
   const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
     : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
     : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
@@ -587,6 +621,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',

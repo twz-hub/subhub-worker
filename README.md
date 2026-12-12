@@ -339,6 +339,8 @@ npx wrangler secret delete SETUP_TOKEN
 
 ## 官方依据
 
+后端提供 [协议兼容矩阵](docs/protocol-matrix.md)、[测活预算报告](docs/health-budget3.md)、[API v1 兼容别名](docs/api-versioning.md)、默认关闭的 [智能分组](docs/smart-groups.md) 与 [有界审计导出](docs/audit-export.md)。`npm run backup:drill:scheduled` 可定时运行隔离的合成恢复演练，见 [自动演练](docs/scheduled-backup-drill.md)；webhook 默认关闭，演练不访问生产备份。
+
 额度和产品能力可能调整，上线时再次核对：
 
 - [Durable Objects 限额与默认 CPU](https://developers.cloudflare.com/durable-objects/platform/limits/)

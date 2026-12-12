@@ -10,6 +10,7 @@
 - JSON 成功通常为 `{ok:true,...}`，失败通常为 `{ok:false,error:"可展示消息",...}`；没有统一公开 `code` 字段。导出、备份下载、订阅正文不是该 JSON envelope。
 - 面板/API 响应保持私有不存储。订阅按客户端 UA/显式 target 选择格式，每次检查原授权，再处理 ETag 和 304；304 无正文。ETag 并不授予访问权。
 - 新增 DO 功能在缺少协调器时可返回 503。只读 API 仍可能经统一身份入口执行旧数据迁移，不能把 HTTP GET 当作绝对零数据库写承诺。
+- 下表列出 canonical 路径；`/api/v1/*` 是同一路由的版本别名，在鉴权、限流与正文处理前规范化，API 响应带 `X-Subhub-API-Version: 1`。未知版本返回 404，不跳转；详见 `api-versioning.md`。
 
 ## 完整路由表
 
@@ -38,7 +39,11 @@
 | POST | /api/security/revoke-sessions | admin | 撤销账号会话 |
 | GET | /api/summary | admin | 库存/流量/运行汇总 |
 | GET | /api/runtime | admin | 用量与调度状态 |
+| GET | /api/version | admin | API 当前版本与兼容前缀 |
+| GET | /api/protocols/matrix | admin | 实际协议转换兼容矩阵 |
+| GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
+| GET | /api/audit/export | admin | JSON/NDJSON 保留审计导出 |
 | GET | /api/nodes | admin | 面板节点投影 |
 | GET | /api/nodes/full | admin | 完整节点详情，含敏感连接字段 |
 | GET | /api/nodes/link | admin | 单节点分享链接 |
@@ -82,6 +87,8 @@
 | POST | /api/settings | admin | 校验并保存设置 |
 | GET | /api/distribution/order | admin | 地区/运营商排序策略 |
 | POST | /api/distribution/order | admin | 更新地区/运营商排序策略 |
+| GET | /api/distribution/groups | admin | 智能分组策略 |
+| POST | /api/distribution/groups | admin | 更新智能分组策略 |
 | GET | /api/retention | admin | 数据保留策略与 TTL |
 | POST | /api/retention | admin | 更新数据保留策略 |
 | GET | /api/tokens | admin | 管理员分发密钥，敏感 |

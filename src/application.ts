@@ -13,6 +13,7 @@ import { API_JSON_LIMITS, assertJsonTextLimits } from './json-limits';
 import { ensureIdentity } from './identity';
 import { isSmallJsonPost, readSmallJsonBody } from './request-body';
 import { isAuditedAction } from './audit-log';
+import { API_VERSION, canonicalApiRequest } from './api-version';
 
 const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes, ...accountSecurityRoutes, ...healthAnalyticsRoutes, ...subscriptionToolRoutes };
 const methods = new Map<string, string[]>();
@@ -74,6 +75,9 @@ async function readRequestBody(request: Request, pathname: string): Promise<Reco
 
 export async function preauthorizeApplicationRequest(request: Request, env: Env): Promise<Response | null> {
   try {
+    const canonical = canonicalApiRequest(request);
+    if (canonical instanceof Response) return secureResponse(canonical, request.url);
+    request = canonical;
     const pathname = new URL(request.url).pathname;
     if (pathname.startsWith('/sub/')) return secureResponse(fail('方法不允许', 405), request.url);
     const dispatch = await prepareApiDispatch(request, env);
@@ -85,6 +89,9 @@ export async function preauthorizeApplicationRequest(request: Request, env: Env)
 
 export async function prepareApplicationRequestBody(request: Request): Promise<Response | null> {
   try {
+    const canonical = canonicalApiRequest(request);
+    if (canonical instanceof Response) return secureResponse(canonical, request.url);
+    request = canonical;
     const data = await readRequestBody(request, new URL(request.url).pathname);
     if (data instanceof Response) return secureResponse(data, request.url);
     preparedBodies.set(request, data);
@@ -130,6 +137,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
 export function secureResponse(response: Response, requestUrl?: string | URL): Response {
   const headers = secureHeaders(response.headers, requestUrl);
+  if (requestUrl && /^\/api(?:\/|$)/.test(new URL(requestUrl).pathname)) headers.set('X-Subhub-API-Version', API_VERSION);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
@@ -139,7 +147,10 @@ export function cancelledRequestResponse(request: Request): Response {
 
 export async function applicationFetch(request: Request, env: Env): Promise<Response> {
   let response: Response;
-  try { response = await handle(request, env); }
+  try {
+    const canonical = canonicalApiRequest(request);
+    response = canonical instanceof Response ? canonical : await handle(canonical, env);
+  }
   catch (error) { response = errorResponse(error); }
   return secureResponse(response, request.url);
 }

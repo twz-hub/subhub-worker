@@ -9,6 +9,9 @@ import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } f
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
+import { auditExport } from './audit-export';
+import { canonicalApiRequest } from './api-version';
+import { normalizeSmartGroupsPolicy, type SmartGroupsPolicy } from './smart-groups';
 import { StagedSync } from './staged-sync';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
@@ -74,6 +77,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 };
   private rateLimits!: ApiRateLimitState;
   private savedExtra = '';
+  private groupPolicy!: SmartGroupsPolicy;
   private savedRateLimits = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
@@ -88,6 +92,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.savedDeviceSessions = JSON.stringify(this.deviceSessionState);
       const extra = stored.get('backend-policies') as Record<string, unknown> | undefined;
       this.orderPolicy = normalizeDistributionOrderPolicy(extra?.distributionOrder);
+      this.groupPolicy = normalizeSmartGroupsPolicy(extra?.smartGroups);
       try { this.retention = normalizeRetentionPolicy(extra?.retention); } catch {}
       const cleanup = extra?.cleanup as typeof this.cleanupState | undefined;
       if (cleanup && Number.isSafeInteger(cleanup.nextAt) && cleanup.nextAt >= 0 && Number.isSafeInteger(cleanup.metadataAt) &&
@@ -137,6 +142,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         cancelStagedSync: () => this.staged.cancel(),
         distributionOrder: () => structuredClone(this.orderPolicy),
+        smartGroups: () => ({ ...this.groupPolicy }),
+        setSmartGroups: policy => { this.groupPolicy = policy; this.cache.clear(); },
         setDistributionOrder: policy => { this.orderPolicy = policy; this.cache.clear(); },
         retentionPolicy: () => ({ ...this.retention }),
         setRetentionPolicy: policy => { this.retention = policy; this.cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 }; },
@@ -164,6 +171,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         syncWriteBudget: () => ({ remaining: Math.max(0, WRITE_SOFT_LIMIT - this.guard.view().rows_written), limit: WRITE_SOFT_LIMIT }),
         recordAdminAudit: event => { this.auditLog = appendAuditLog(this.auditLog, event); },
         adminAuditLog: url => auditLogPage(this.auditLog, url),
+        exportAdminAudit: url => auditExport(this.auditLog, url),
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
         setSourceLabels: (id, value, existingIds) => {
           this.sourceLabelState = setSourceLabels(pruneSourceLabels(this.sourceLabelState, existingIds), id, value);
@@ -234,7 +242,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   }
 
   private async saveState() {
-    const extra = { distributionOrder: this.orderPolicy, retention: this.retention, cleanup: this.cleanupState };
+    const extra = { distributionOrder: this.orderPolicy, smartGroups: this.groupPolicy, retention: this.retention, cleanup: this.cleanupState };
     const serializedExtra = JSON.stringify(extra);
     if (serializedExtra !== this.savedExtra) {
       await this.ctx.storage.put({ 'backend-policies': extra });
@@ -288,6 +296,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const canonical = canonicalApiRequest(request);
+    if (canonical instanceof Response) return secureResponse(canonical, request.url);
+    request = canonical;
     const cancelled = () => cancelledRequestResponse(request);
     if (request.signal.aborted) return cancelled();
     const smallJson = isSmallJsonPost(request);

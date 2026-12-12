@@ -3,6 +3,7 @@ import { PublicError } from './util';
 export const AUDIT_MAX_ENTRIES = 200;
 export const AUDIT_RETENTION_MS = 7 * 86_400_000;
 const actions = new Set([
+  'POST /api/distribution/groups',
   'POST /api/nodes/import', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',
   'POST /api/nodes/rename', 'POST /api/nodes/set-group', 'POST /api/nodes/batch-group', 'POST /api/nodes/batch-disable',
   'POST /api/nodes/toggle-pin', 'POST /api/nodes/pin', 'POST /api/nodes/toggle-disable',
@@ -14,6 +15,8 @@ const actions = new Set([
   'POST /api/me/password', 'POST /api/me/sessions/revoke-all', 'GET /api/backup', 'GET /api/backups/download',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
+  'POST /api/distribution/order', 'POST /api/retention',
+  'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
 ]);
 
 export interface AdminAuditEvent { action: string; status: number }

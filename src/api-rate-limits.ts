@@ -1,3 +1,5 @@
+import { canonicalApiPath } from './api-version';
+
 export type ApiRateClass = 'read' | 'write' | 'heavy' | 'recovery' | 'public_read' | 'external_auth';
 type ManagedClass = Exclude<ApiRateClass, 'external_auth'>;
 interface RateWindow { at: number; count: number }
@@ -19,9 +21,10 @@ const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/r
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/nodes/import', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
   '/api/subs/preflight', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
-  '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync']);
+  '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
 export function apiRateLimitClass(method: string, path: string): ApiRateClass {
+  path = canonicalApiPath(path) || path;
   if (method === 'POST' && externalAuth.has(path)) return 'external_auth';
   if (recovery.has(path)) return 'recovery';
   if (method === 'GET' && ['/api/panel/status', '/api/me'].includes(path)) return 'public_read';

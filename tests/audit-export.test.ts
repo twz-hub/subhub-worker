@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { auditExport } from '../src/audit-export';
+import { appendAuditLog } from '../src/audit-log';
+
+test('audit export bounds evidence, strips secrets and emits parseable JSON and NDJSON', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 200 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/users/delete', status: 403 }, now);
+  const input = { ...state, entries: state.entries.map(entry => ({ ...entry, password: 'PRIVATE_PASSWORD' })) };
+  const json = JSON.parse(auditExport(input, new URL('https://panel.invalid/api/audit/export'), now).text);
+  assert.equal(json.count, 2);
+  assert.equal(json.completeHistory, false);
+  assert.doesNotMatch(JSON.stringify(json), /PRIVATE_PASSWORD|password/);
+  const lines = auditExport(input, new URL('https://panel.invalid/api/audit/export?format=ndjson&since=2026-12-12T12%3A00%3A00.000Z'), now)
+    .text.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].type, 'metadata');
+  assert.equal(lines[1].action, 'POST /api/users/delete');
+});
+
+test('audit export rejects invalid filters without reflecting values', () => {
+  for (const query of ['format=csv', 'format=json&format=ndjson', 'since=private', 'since=2026-02-30T00:00:00.000Z', 'token=secret']) {
+    assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?' + query)), /^PublicError: 审计导出参数无效$/);
+  }
+});
+
+test('audit export retains only the bounded seven-day evidence window', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 8 * 86400000);
+  for (let index = 0; index < 205; index++) state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 205 + index);
+  const exported = JSON.parse(auditExport(state, new URL('https://panel.invalid/api/audit/export'), now).text);
+  assert.equal(exported.entries.length, 200);
+  assert.equal(exported.count, 200);
+  assert.equal(exported.entries[0].id, 7);
+});
