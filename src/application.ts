@@ -5,6 +5,7 @@ import { subscriptionAccessRoutes } from './subscription-access';
 import { accountSecurityRoutes } from './account-security';
 import { healthAnalyticsRoutes } from './health-analytics';
 import { subscriptionToolRoutes } from './subscription-tools';
+import { userPortalRoutes } from './user-portal';
 import { AppSignal, fail, PublicError, secureHeaders, sha256 } from './util';
 import { errorResponse } from './error-response';
 import { INBOUND_BODY_TIMEOUT_MS, MAX_BODY, readLimited } from './fetch';
@@ -15,7 +16,7 @@ import { isSmallJsonPost, readSmallJsonBody } from './request-body';
 import { isAuditedAction } from './audit-log';
 import { API_VERSION, canonicalApiRequest } from './api-version';
 
-const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes, ...accountSecurityRoutes, ...healthAnalyticsRoutes, ...subscriptionToolRoutes };
+const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes, ...accountSecurityRoutes, ...healthAnalyticsRoutes, ...subscriptionToolRoutes, ...userPortalRoutes };
 const methods = new Map<string, string[]>();
 for (const route of Object.keys(routes)) {
   const [method, path] = route.split(' ');

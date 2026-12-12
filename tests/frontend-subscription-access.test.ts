@@ -31,11 +31,12 @@ function fixture(admin = false) {
   };
   const session = { epoch: 0, authenticated: true, admin };
   const calls: Array<{ path: string; body?: unknown; resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
-  const messages: string[] = [], copies: string[] = [];
+  const messages: string[] = [], copies: string[] = [], downloads: any[] = [];
   const window = {} as any;
-  runInNewContext(moduleSource, { window, location: { origin }, URLSearchParams });
+  runInNewContext(moduleSource, { window, location: { origin }, URLSearchParams, AbortController });
   const access = window.SubHubSubscriptionAccess;
   let prompt: string | null = '';
+  let confirmation: boolean | Promise<boolean> = true;
   access.bind({
     $: element, getSession: () => ({ ...session }), esc: escapeHtml,
     api: (path: string) => new Promise((resolve, reject) => calls.push({ path, resolve, reject })),
@@ -43,11 +44,16 @@ function fixture(admin = false) {
     iconHTML: (name: string) => '<svg data-icon="' + name + '"></svg>',
     toast: (message: string) => messages.push(message),
     promptModal: async () => prompt,
+    confirmModal: async () => confirmation,
     copyText: async (text: string) => { copies.push(text); return true; },
+    downloadFile: async (url: string, format: string, owner: any) => {
+      downloads.push({ url, format, owner }); return true;
+    },
   });
   return {
-    access, element, session, calls, messages, copies,
+    access, element, session, calls, messages, copies, downloads,
     setPrompt: (value: string | null) => { prompt = value; },
+    setConfirmation: (value: boolean | Promise<boolean>) => { confirmation = value; },
     expire() { session.epoch++; session.authenticated = false; access.clear(); },
     event: (selector: string, event = 'click', payload = {}) => element(selector).listeners[event](payload),
     respond(status: string, extra = {}) { calls.at(-1)!.resolve({ subscription: { status, ...extra } }); },
@@ -69,6 +75,98 @@ test('personal access renders every state and exposes URLs only after approval',
     assert.equal(view.element('#mySubscriptionRequestNote').textContent, '<img>');
     assert.equal(view.element('#mySubscriptionReviewNote').textContent, 'Review reason');
   }
+});
+
+test('link rotation requires confirmation, compares the current token and replaces all generated links', async () => {
+  const view = fixture();
+  const loading = view.access.loadMine();
+  view.respond('approved', { token, updated: 'before' });
+  await loading;
+  view.setConfirmation(false);
+  await view.event('#btnRotateMySubscription');
+  assert.equal(view.calls.length, 1);
+  view.setConfirmation(true);
+  const rotation = view.event('#btnRotateMySubscription');
+  await flush();
+  assert.equal(view.calls.at(-1)!.path, '/api/my/subscription/rotate');
+  assert.equal((view.calls.at(-1)!.body as any).expected_token, token);
+  assert.equal(view.element('#btnCopyMySubscription').disabled, true);
+  assert.equal(view.element('#btnRotateMySubscription').disabled, true);
+  assert.equal(view.access.getUrl('clash'), '');
+  await view.event('#btnRotateMySubscription');
+  assert.equal(view.calls.length, 2);
+  view.calls.at(-1)!.resolve({ token: 'uk-' + 'a'.repeat(48), updated: 'after' });
+  await rotation;
+  assert.match(view.element('#mySubscriptionUrl').value, /uk-a{48}$/);
+  assert.equal(view.element('#mySubscriptionUpdated').textContent, 'after');
+  assert.equal(view.element('#btnRotateMySubscription').disabled, false);
+  assert.equal(view.element('#btnCopyMySubscription').disabled, false);
+});
+
+test('pending rotation confirmation cannot mutate after an account change', async () => {
+  const view = fixture();
+  const loading = view.access.loadMine();
+  view.respond('approved', { token });
+  await loading;
+  let confirm!: (value: boolean) => void;
+  view.setConfirmation(new Promise(resolve => { confirm = resolve; }));
+  const rotation = view.event('#btnRotateMySubscription');
+  view.expire();
+  view.session.authenticated = true;
+  confirm(true);
+  await rotation;
+  assert.equal(view.calls.length, 1);
+  assert.equal(view.element('#mySubscriptionUrl').value, '');
+});
+
+test('failed or stale rotation clears uncertain links and preserves a newer session', async () => {
+  const view = fixture();
+  const loading = view.access.loadMine();
+  view.respond('approved', { token });
+  await loading;
+  const rotation = view.event('#btnRotateMySubscription');
+  await flush();
+  view.calls.at(-1)!.reject(new Error('network result unknown'));
+  await rotation;
+  assert.equal(view.element('#mySubscriptionUrl').value, '');
+  assert.equal(view.access.getUrl('clash'), '');
+  assert.equal(view.element('#mySubscriptionError').hidden, false);
+  const reloaded = view.access.loadMine();
+  view.respond('approved', { token });
+  await reloaded;
+  const oldRotation = view.event('#btnRotateMySubscription');
+  await flush();
+  const pending = view.calls.at(-1)!;
+  view.expire();
+  view.session.authenticated = true;
+  const newer = view.access.loadMine();
+  view.respond('approved', { token: 'new-session' });
+  await newer;
+  pending.resolve({ token: 'old-session', updated: 'old' });
+  await oldRotation;
+  assert.match(view.element('#mySubscriptionUrl').value, /new-session$/);
+  assert.equal(view.element('#btnRotateMySubscription').disabled, false);
+});
+
+test('tool bridge downloads only approved formats and links of the active session', async () => {
+  const view = fixture();
+  assert.equal(view.access.getUrl('clash'), '');
+  assert.equal(await view.access.download('clash'), false);
+  const loading = view.access.loadMine();
+  view.respond('approved', { token });
+  await loading;
+  assert.equal(view.access.getUrl('invalid'), '');
+  assert.equal(await view.access.download('invalid'), false);
+  assert.equal(await view.access.copy('singbox'), true);
+  assert.match(view.copies.at(-1)!, /target=singbox$/);
+  assert.equal(await view.access.download('base64'), true);
+  assert.equal(view.downloads.length, 1);
+  assert.match(view.downloads[0].url, /target=base64&download=1$/);
+  assert.equal(view.downloads[0].owner.current(), true);
+  view.expire();
+  assert.equal(view.downloads[0].owner.current(), false);
+  assert.equal(view.access.getUrl('clash'), '');
+  assert.equal(await view.access.copy('clash'), false);
 });
 
 test('personal links use the public origin and selected format for copy and download', async () => {
@@ -202,7 +300,7 @@ test('user cannot request administrator data and stale admin lists cannot repopu
   assert.doesNotMatch(admin.element('#subscriptionRequestList').innerHTML, /private-user/);
 });
 
-test('ordinary user routes resolve to personal subscription without administrator API actions', () => {
+test('ordinary users have five routes and administrator paths resolve to their overview', () => {
   const state = { page: 'dashboard', me: { authenticated: true }, runtime: null };
   const calls: string[] = [];
   const location = { hash: '#nodes' };
@@ -210,15 +308,46 @@ test('ordinary user routes resolve to personal subscription without administrato
     '; return { goto, pageFromLocation }; })()', {
     state, location, isAdmin: () => false, $$: () => [],
     history: { replaceState: (_state: unknown, _title: unknown, hash: string) => { location.hash = hash; } },
-    window: { scrollTo() {}, SubHubSubscriptionAccess: { loadMine: () => calls.push('mine') } },
+    window: { scrollTo() {}, SubHubSubscriptionAccess: { loadMine: () => calls.push('mine') },
+      SubHubUserWorkspace: { load: (page: string) => calls.push(page) } },
     loadNodes: () => calls.push('nodes'), refreshSummary: () => calls.push('summary'),
     refreshPreview: () => calls.push('preview'), loadTokens: () => calls.push('tokens'),
     loadSubs: () => calls.push('subs'), loadSettings: () => calls.push('settings'),
   });
   for (const page of ['dashboard', 'nodes', 'import', 'sub', 'settings', 'invalid']) navigation.goto(page, { push: false });
-  assert.equal(state.page, 'my-subscription');
-  assert.equal(location.hash, '#my-subscription');
-  assert.deepEqual(calls, Array(6).fill('mine'));
+  assert.equal(state.page, 'my-home');
+  assert.equal(location.hash, '#my-home');
+  assert.deepEqual(calls, Array(6).fill('my-home'));
+  for (const page of ['my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']) {
+    navigation.goto(page, { push: false });
+    assert.equal(state.page, page);
+    assert.ok(html.includes('data-page="' + page + '"'), page);
+  }
+  assert.deepEqual(calls.slice(-5), ['my-home', 'mine', 'my-nodes', 'my-tools', 'my-account']);
+});
+
+test('ordinary user role loading preserves a requested personal route without adding a history entry', () => {
+  for (const page of ['my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']) {
+    const location = { hash: '#' + page }, pushes: string[] = [], loads: string[] = [];
+    const element = () => ({ hidden: true, textContent: '', title: '' });
+    const run = runInNewContext('(() => {' +
+      section('const VALID_PAGES = ', '\nfunction navigateFromLocation()') +
+      section('function applyRole() {', "\n$('#topLogout').addEventListener") +
+      '; return applyRole; })()', {
+      state: { page: 'dashboard', runtime: null, me: { authenticated: true, username: 'member' } },
+      location, isAdmin: () => false, $: element, $$: () => [],
+      history: { replaceState: (_state: unknown, _title: unknown, hash: string) => { location.hash = hash; },
+        pushState: (_state: unknown, _title: unknown, hash: string) => { pushes.push(hash); location.hash = hash; } },
+      window: { scrollTo() {}, SubHubSubscriptionAccess: { loadMine: () => loads.push('mine') },
+        SubHubUserWorkspace: { load: (name: string) => loads.push(name) } },
+      document: { body: { classList: { toggle() {} } } },
+      renderNodes() {}, applyRemoteHttpPolicy() {},
+    });
+    run();
+    assert.equal(location.hash, '#' + page);
+    assert.deepEqual(pushes, []);
+    assert.deepEqual(loads, [page === 'my-subscription' ? 'mine' : page]);
+  }
 });
 
 test('ordinary user initialization skips all inventory, settings and preview requests', async () => {

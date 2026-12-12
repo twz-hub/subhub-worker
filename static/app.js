@@ -75,7 +75,10 @@ async function api(path, opts) {
     throw new Error(data.error || '需要登录');
   }
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.error || ('请求失败 (' + resp.status + ')'));
+    const error = new Error(data.error || ('请求失败 (' + resp.status + ')'));
+    error.status = resp.status;
+    error.code = data.code;
+    throw error;
   }
   return data;
 }
@@ -89,6 +92,7 @@ function showAuthMask(setup = false) {
   authEpoch++;
   window.SubHubRuntimeStatus?.clear();
   window.SubHubSubscriptionAccess?.clear();
+  window.SubHubUserWorkspace?.clear();
   globalThis.SubHubHealthAnalytics?.clear();
   globalThis.SubHubAccountSecurity?.clear();
   globalThis.SubHubSelfSecurity?.clear();
@@ -612,21 +616,23 @@ function applyRemoteHttpPolicy() {
 
 /* ---------------- 页面切换 ---------------- */
 
-const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings', 'my-subscription']);
+const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
+  'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
+const USER_PAGES = new Set([...VALID_PAGES].filter(page => !ADMIN_PAGES.has(page)));
 
 function pageFromLocation() {
   const page = (location.hash || '').replace(/^#\/?/, '').trim();
-  return VALID_PAGES.has(page) ? page : (isAdmin() ? 'dashboard' : 'my-subscription');
+  return VALID_PAGES.has(page) ? page : (isAdmin() ? 'dashboard' : 'my-home');
 }
 
 function goto(page, options) {
   const push = !options || options.push !== false;
-  if (!VALID_PAGES.has(page)) page = isAdmin() ? 'dashboard' : 'my-subscription';
+  if (!VALID_PAGES.has(page)) page = isAdmin() ? 'dashboard' : 'my-home';
   if (ADMIN_PAGES.has(page) && !isAdmin()) {
-    page = 'my-subscription';
+    page = 'my-home';
   }
-  if (page === 'my-subscription' && isAdmin()) page = 'dashboard';
+  if (USER_PAGES.has(page) && isAdmin()) page = 'dashboard';
   if (!push && location.hash !== '#' + page) history.replaceState({ page: page }, '', '#' + page);
   if (push && location.hash !== '#' + page) {
     history.pushState({ page: page }, '', '#' + page);
@@ -644,6 +650,7 @@ function goto(page, options) {
   window.scrollTo({ top: 0 });
   if (!state.me.authenticated) return;
   if (page === 'my-subscription') { window.SubHubSubscriptionAccess?.loadMine(); return; }
+  if (USER_PAGES.has(page)) { window.SubHubUserWorkspace?.load(page); return; }
   if (page === 'nodes') loadNodes(true);
   if (page === 'dashboard') refreshSummary();
   if (page === 'sub') { refreshPreview(); loadTokens(); }
@@ -2677,10 +2684,12 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
 /* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
   if (e.target.matches('input, textarea, select')) return;
-  const map = { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' };
+  const map = isAdmin()
+    ? { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' }
+    : { '1': 'my-home', '2': 'my-subscription', '3': 'my-nodes', '4': 'my-tools', '5': 'my-account' };
   if (!map[e.key] || !$('#authMask').hidden) return;
   if (!isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
-  for (const id of ['modalMask', 'detailMask', 'previewMask', 'backupMask']) {
+  for (const id of ['modalMask', 'detailMask', 'previewMask', 'backupMask', 'selfSecurityMask']) {
     const m = $('#' + id);
     if (m && !m.hidden) return;
   }
@@ -2696,7 +2705,11 @@ document.addEventListener('keydown', e => {
 
 setInterval(() => {
   if (document.hidden || !$('#authMask').hidden || checkPolling) return;
-  if (!isAdmin()) { window.SubHubSubscriptionAccess?.loadMine(); return; }
+  if (!isAdmin()) {
+    if (state.page === 'my-subscription') window.SubHubSubscriptionAccess?.loadMine();
+    else window.SubHubUserWorkspace?.refresh?.(state.page);
+    return;
+  }
   refreshSummary();
 }, 60000);
 
@@ -2707,7 +2720,11 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   if (!$('#authMask').hidden) return;
-  if (!isAdmin()) { window.SubHubSubscriptionAccess?.loadMine(); return; }
+  if (!isAdmin()) {
+    if (state.page === 'my-subscription') window.SubHubSubscriptionAccess?.loadMine();
+    else window.SubHubUserWorkspace?.refresh?.(state.page);
+    return;
+  }
   if (checkPolling) {
     if (!checkPollBusy) {
       clearTimeout(checkPollTimer);
@@ -2739,6 +2756,7 @@ function applyRole() {
   const admin = isAdmin();
   globalThis.SubHubSubscriptionTools?.sync();
   globalThis.SubHubNodeSavedViews?.sync();
+  window.SubHubUserWorkspace?.sync?.();
   if (!admin) {
     globalThis.SubHubHealthAnalytics?.clear();
     globalThis.SubHubAccountSecurity?.clear();
@@ -2757,7 +2775,7 @@ function applyRole() {
   $$('.role-admin-only').forEach(el => { el.hidden = !admin; });
   $$('.role-user-only').forEach(el => { el.hidden = admin || !state.me.authenticated; });
   $('#topStatus').hidden = !admin;
-  if (!admin && ADMIN_PAGES.has(state.page)) goto('my-subscription');
+  if (!admin && ADMIN_PAGES.has(state.page)) goto(pageFromLocation(), { push: false });
   renderNodes();
   applyRemoteHttpPolicy();
 }
@@ -2878,7 +2896,7 @@ async function init() {
 }
 
 window.SubHubSubscriptionAccess?.bind({
-  $, api, post, esc, iconHTML, toast, copyText, promptModal,
+  $, api, post, esc, iconHTML, toast, copyText, promptModal, confirmModal, downloadFile: downloadPersonalFile,
   getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
 });
 globalThis.SubHubHealthAnalytics?.bind({
@@ -2901,4 +2919,56 @@ globalThis.SubHubSubscriptionTools?.bind({
   signedOut: setup => showAuthMask(setup),
 });
 globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
+window.SubHubUserWorkspace?.bind({
+  $, $$, api, post, esc, iconHTML, toast, copyText, goto, countryLabel, timeAgo, confirmModal,
+  getSession: () => ({ epoch: authEpoch, id: state.me.id, username: state.me.username,
+    authenticated: state.me.authenticated, admin: isAdmin() }),
+  getPage: () => state.page,
+  openSecurity: () => globalThis.SubHubSelfSecurity?.open(),
+  subscription: {
+    load: () => window.SubHubSubscriptionAccess?.loadMine(),
+    getUrl: (target, download) => window.SubHubSubscriptionAccess?.getUrl(target, download) || '',
+    copy: target => window.SubHubSubscriptionAccess?.copy(target),
+    download: target => window.SubHubSubscriptionAccess?.download(target),
+  },
+});
 init();
+
+async function downloadPersonalFile(url, format, owner) {
+  if (!owner.current()) return false;
+  let response;
+  try {
+    response = await fetch(url, { signal: AbortSignal.any([owner.controller.signal, AbortSignal.timeout(30000)]) });
+  } catch (error) {
+    throw new Error(['AbortError', 'TimeoutError'].includes(error.name) ? '下载已取消或超时，请重试' : '网络连接失败，请重试');
+  }
+  if (!owner.current()) return false;
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    if (!owner.current()) return false;
+    if (response.status === 401 && data.auth) showAuthMask(!!data.setup_required);
+    const error = new Error(data.error || '订阅下载失败 (' + response.status + ')');
+    error.status = response.status;
+    throw error;
+  }
+  const expectedType = { clash: 'text/yaml', singbox: 'application/json', base64: 'text/plain' }[format];
+  if (!expectedType || response.headers.get('Content-Type')?.split(';')[0].trim() !== expectedType) {
+    throw new Error('下载响应格式异常，请刷新订阅状态后重试');
+  }
+  const blob = await response.blob();
+  if (!owner.current()) return false;
+  if (!blob.size) throw new Error('订阅中暂无可导出的节点');
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = { clash: 'wz-proxy-clash.yaml', singbox: 'wz-proxy-singbox.json', base64: 'wz-proxy-base64.txt' }[format];
+  anchor.hidden = true;
+  try {
+    document.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+  return true;
+}

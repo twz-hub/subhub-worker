@@ -1,0 +1,432 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../static/user-workspace.js', import.meta.url), 'utf8');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+class Element {
+  children = [];
+  attributes = new Map();
+  listeners = new Map();
+  id = '';
+  className = '';
+  hidden = false;
+  disabled = false;
+  checked = false;
+  value = '';
+  text = '';
+  dataset = {};
+  constructor(tagName = 'div') { this.tagName = tagName; }
+  set textContent(value) { this.text = String(value); this.children = []; }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join(''); }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.text = ''; this.children = children; }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  addEventListener(name, listener) { this.listeners.set(name, listener); }
+  async fire(name = 'click', values = {}) {
+    return this.listeners.get(name)?.({ target: this, preventDefault() {}, ...values });
+  }
+}
+
+function find(root, predicate) {
+  if (predicate(root)) return root;
+  for (const child of root.children) { const match = find(child, predicate); if (match) return match; }
+}
+
+function fixture(initial = {}, suppliedStorage = new Map()) {
+  const roots = new Map(['my-home', 'my-nodes', 'my-tools', 'my-account'].map(page => ['page-' + page, new Element('section')]));
+  const session = { epoch: 1, id: 'alice', username: 'alice', authenticated: true, admin: false, ...initial };
+  const calls = [], messages = [], navigations = [], actions = [], timers = new Map();
+  let timerNumber = 0, security = 0, storageFails = false, confirmation = async () => true, subscriptionLoad = async () => ({ status: 'approved' });
+  const element = id => roots.get(id) || [...roots.values()].map(root => find(root, item => item.id === id)).find(Boolean);
+  const localStorage = {
+    getItem(key) { if (storageFails) throw new Error('storage blocked'); return suppliedStorage.get(key) ?? null; },
+    setItem(key, value) { if (storageFails) throw new Error('storage blocked'); suppliedStorage.set(key, value); },
+  };
+  const window = {};
+  const context = { window, document: { getElementById: element, createElement: tag => new Element(tag) },
+    localStorage, URLSearchParams, Intl, Date,
+    setTimeout(fn) { const id = ++timerNumber; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  runInNewContext(source, context);
+  const workspace = window.SubHubUserWorkspace;
+  workspace.bind({
+    api: path => new Promise((resolve, reject) => calls.push({ path, resolve, reject })),
+    getSession: () => ({ ...session }), iconHTML: name => '<svg data-icon="' + name + '"></svg>',
+    goto: page => navigations.push(page), toast: (text, kind) => messages.push({ text, kind }),
+    countryLabel: country => ({ JP: '日本', US: '美国' }[country] || country || '其他'),
+    timeAgo: value => value ? '最近检测' : '未检测',
+    openSecurity: () => { security++; },
+    confirmModal: (...args) => confirmation(...args),
+    subscription: {
+      load: () => subscriptionLoad(),
+      copy: async target => { actions.push({ action: 'copy', target }); return true; },
+      download: async target => { actions.push({ action: 'download', target }); return true; },
+    },
+  });
+  return { workspace, roots, element, session, calls, messages, navigations, actions, suppliedStorage,
+    security: () => security,
+    setStorageFailure(value) { storageFails = value; },
+    setConfirmation(value) { confirmation = value; },
+    setSubscriptionLoad(value) { subscriptionLoad = value; },
+    respond(body) { calls.at(-1).resolve(body); },
+    async search(value) {
+      element('userNodeSearch').value = value;
+      await element('userNodeSearch').fire('input');
+      for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
+      await flush();
+    },
+  };
+}
+
+const summary = { total: 45, alive: 25, dead: 3, unknown: 16, checking: 1,
+  countries: [{ country: 'JP', count: 30 }, { country: 'US', count: 15 }], types: [{ type: 'ss', count: 45 }],
+  last_check: '2026-12-12 12:00:00' };
+const node = (id, name = id) => ({ id, name, type: 'ss', country: 'JP', status: 'alive', latency_ms: 26, last_check: '2026-12-12 12:00:00' });
+const overview = (status = 'approved', extra = {}) => ({ ok: true,
+  profile: { id: 'alice', username: 'alice', role: 'user', created: '2026-12-01 13:45:00' },
+  subscription: { status, request_note: '工作需要', review_note: '', updated: '2026-12-12 12:00:00' },
+  inventory: status === 'approved' ? summary : null, ...extra });
+const nodes = (items = [node('line-1')], extra = {}) => ({ ok: true, nodes: items, total: 45, filtered: 45, offset: 0, limit: 20, summary, ...extra });
+const check = (target = 'clash', extra = {}) => ({ ok: true, check: { target, eligible: 45, exported: 42, skipped: 3,
+  groups: 5, ready: true, checked_at: '2026-12-12T05:00:00Z', issues: ['3 个节点不支持此格式'], ...extra } });
+
+test('workspace makes no personal requests for an anonymous visitor or administrator', async () => {
+  for (const initial of [{ authenticated: false }, { admin: true }, { id: '' }]) {
+    const f = fixture(initial);
+    for (const page of ['my-home', 'my-nodes', 'my-tools', 'my-account']) await f.workspace.load(page);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('home renders actual account and published inventory and gates every unapproved state', async () => {
+  const f = fixture();
+  for (const status of ['none', 'pending', 'rejected', 'disabled', 'approved']) {
+    const loading = f.workspace.load('my-home');
+    assert.equal(f.calls.at(-1).path, '/api/my/overview');
+    f.respond(overview(status));
+    await loading;
+    assert.equal(f.element('userHomeBody').hidden, false);
+    assert.equal(f.element('userHomeInventory').hidden, status !== 'approved');
+    if (status === 'approved') {
+      assert.equal(f.element('userHomePublishedCount').textContent, '45');
+      assert.equal(f.element('userHomeAliveCount').textContent, '25');
+      assert.equal(f.element('userHomeCountriesCount').textContent, '2');
+    }
+  }
+  const country = find(f.roots.get('page-my-home'), item => item.attributes.get('data-country') === 'JP');
+  await country.fire();
+  assert.equal(f.navigations.at(-1), 'my-nodes');
+  assert.equal(f.element('userNodeCountry').value, 'JP');
+});
+
+test('home uses native text nodes for usernames and review notes', async () => {
+  const f = fixture();
+  const loading = f.workspace.load('my-home');
+  f.respond(overview('rejected', { profile: { id: 'alice', username: '<img src=x>', created: '2026-12-01' },
+    subscription: { status: 'rejected', review_note: '<script>bad()</script>' } }));
+  await loading;
+  assert.match(f.element('userHomeGreeting').textContent, /<img src=x>/);
+  assert.match(f.element('userHomeReview').textContent, /<script>bad\(\)<\/script>/);
+  assert.equal(find(f.roots.get('page-my-home'), item => item.tagName === 'script' || item.tagName === 'img'), undefined);
+});
+
+test('published regions have readable names without accessing the administrator country directory', async () => {
+  const f = fixture();
+  const loading = f.workspace.load('my-home');
+  f.respond(overview('approved', { inventory: { ...summary, countries: [{ country: 'FR', count: 2 }] } }));
+  await loading;
+  assert.match(f.element('userHomeCountryList').textContent, /法国/);
+  assert.deepEqual(f.calls.map(call => call.path), ['/api/my/overview']);
+});
+
+test('line search filters, sorting and pagination use server queries over the full published catalog', async () => {
+  const f = fixture();
+  const loading = f.workspace.load('my-nodes');
+  const initial = new URL('https://panel.invalid' + f.calls.at(-1).path);
+  assert.equal(initial.searchParams.get('limit'), '20');
+  f.respond(nodes()); await loading;
+  let changing = f.element('userNodeNext').fire();
+  assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('offset'), '20');
+  f.respond(nodes([node('line-21')], { offset: 20 })); await changing;
+  assert.match(f.element('userNodeCount').textContent, /21/);
+  f.element('userNodeCountry').value = 'JP';
+  changing = f.element('userNodeCountry').fire('change');
+  let query = new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams;
+  assert.equal(query.get('country'), 'JP'); assert.equal(query.get('offset'), '0');
+  f.respond(nodes()); await changing;
+  f.element('userNodeSort').value = 'latency';
+  changing = f.element('userNodeSort').fire('change');
+  assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('sort'), 'latency');
+  f.respond(nodes()); await changing;
+  await f.search(' Tokyo & work ');
+  query = new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams;
+  assert.equal(query.get('q'), 'Tokyo & work');
+  f.respond(nodes([node('line-5', '<svg onload=bad()>')], { filtered: 1 })); await flush();
+  assert.match(f.element('userNodeList').textContent, /<svg onload=bad\(\)>/);
+  assert.equal(f.element('userNodeNext').disabled, true);
+  assert.equal(find(f.element('userNodeList'), item => item.tagName === 'svg'), undefined);
+});
+
+test('home region shortcuts start a fresh line query rather than retain unrelated filters', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  f.element('userNodeStatus').value = 'dead';
+  loading = f.element('userNodeStatus').fire('change'); f.respond(nodes()); await loading;
+  await f.search('old-search'); f.respond(nodes()); await flush();
+  loading = f.workspace.load('my-home'); f.respond(overview()); await loading;
+  const country = find(f.roots.get('page-my-home'), item => item.attributes.get('data-country') === 'US');
+  await country.fire();
+  assert.equal(f.element('userNodeCountry').value, 'US');
+  assert.equal(f.element('userNodeStatus').value, '');
+  assert.equal(f.element('userNodeSearch').value, '');
+  loading = f.workspace.load('my-nodes');
+  const params = new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams;
+  assert.equal(params.get('country'), 'US');
+  assert.equal(params.has('q'), false); assert.equal(params.has('status'), false);
+  f.respond(nodes()); await loading;
+});
+
+test('favorites store only bounded opaque IDs and work beyond the currently displayed page', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes([node('line-1'), node('line-2')])); await loading;
+  let favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2');
+  await favorite.fire();
+  favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2');
+  assert.equal(favorite.attributes.get('aria-pressed'), 'true');
+  const [key, saved] = [...f.suppliedStorage][0];
+  assert.match(key, /alice/); assert.deepEqual(JSON.parse(saved), ['line-2']);
+  assert.doesNotMatch(saved, /last_check|country|token|server|password|name/);
+  f.element('userNodeFavorites').checked = true;
+  loading = f.element('userNodeFavorites').fire('change');
+  assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), 'line-2');
+  f.respond(nodes([node('line-2')], { filtered: 1 })); await loading;
+  favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-2');
+  loading = favorite.fire();
+  assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), '');
+  f.respond(nodes([], { filtered: 0 })); await loading;
+  assert.match(f.element('userNodeList').textContent, /暂无收藏/);
+});
+
+test('favorites are separated by account and reject invalid or oversized local records', async () => {
+  const storage = new Map([
+    ['subhub:user-favorites:v1:alice', JSON.stringify(['line-1', 'https://credential.invalid', { token: 'private' }])],
+    ['subhub:user-favorites:v1:bob', JSON.stringify(['line-b'])],
+  ]);
+  const f = fixture({}, storage);
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  f.element('userNodeFavorites').checked = true;
+  loading = f.element('userNodeFavorites').fire('change');
+  assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), 'line-1');
+  f.respond(nodes()); await loading;
+  f.session.epoch++; f.session.id = 'bob'; f.session.username = 'bob'; f.workspace.clear();
+  loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  f.element('userNodeFavorites').checked = true;
+  loading = f.element('userNodeFavorites').fire('change');
+  assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('ids'), 'line-b');
+  f.respond(nodes()); await loading;
+  assert.equal(storage.has('subhub:user-favorites:v1:alice'), true);
+});
+
+test('favorite capacity and unavailable browser storage produce actionable feedback', async () => {
+  const storage = new Map([['subhub:user-favorites:v1:alice', JSON.stringify(Array.from({ length: 100 }, (_, i) => 'saved-' + i))]]);
+  const f = fixture({}, storage);
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  await find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').fire();
+  assert.match(f.messages.at(-1).text, /100/);
+  assert.equal(JSON.parse(storage.get('subhub:user-favorites:v1:alice')).length, 100);
+  const g = fixture();
+  loading = g.workspace.load('my-nodes'); g.respond(nodes()); await loading;
+  g.setStorageFailure(true);
+  let favorite = find(g.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1');
+  await favorite.fire();
+  favorite = find(g.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1');
+  assert.equal(favorite.attributes.get('aria-pressed'), 'true');
+  assert.match(g.messages.at(-1).text, /当前页面|存储/);
+});
+
+test('stale line queries cannot repaint results or release newer request controls', async () => {
+  const f = fixture();
+  const oldLoading = f.workspace.load('my-nodes');
+  const oldCall = f.calls.at(-1);
+  await f.search('new');
+  const newCall = f.calls.at(-1);
+  oldCall.resolve(nodes([node('old-line')])); await oldLoading;
+  assert.doesNotMatch(f.element('userNodeList').textContent, /old-line/);
+  assert.equal(f.element('userNodeNext').disabled, true);
+  newCall.resolve(nodes([node('new-line')], { filtered: 1 })); await flush();
+  assert.match(f.element('userNodeList').textContent, /new-line/);
+});
+
+test('a retained favorite control from another account cannot modify the new account', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  const oldFavorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1');
+  f.session.epoch++; f.session.id = 'bob'; f.workspace.clear();
+  loading = f.workspace.load('my-nodes'); f.respond(nodes([node('line-b')])); await loading;
+  await oldFavorite.fire();
+  assert.equal(f.suppliedStorage.has('subhub:user-favorites:v1:bob'), false);
+  const favorite = find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-b');
+  await favorite.fire();
+  assert.deepEqual(JSON.parse(f.suppliedStorage.get('subhub:user-favorites:v1:bob')), ['line-b']);
+});
+
+test('node pagination recovers to the last real page after inventory shrinks', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  loading = f.element('userNodeNext').fire();
+  f.respond(nodes([], { filtered: 1, offset: 20 })); await flush();
+  assert.equal(new URL('https://panel.invalid' + f.calls.at(-1).path).searchParams.get('offset'), '0');
+  f.respond(nodes([node('remaining')], { filtered: 1, offset: 0 })); await loading;
+  assert.match(f.element('userNodeList').textContent, /remaining/);
+  assert.equal(f.element('userNodePrevious').disabled, true);
+  assert.equal(f.element('userNodeNext').disabled, true);
+});
+
+test('losing a session clears all personal content and discards every late response', async () => {
+  const f = fixture();
+  const home = f.workspace.load('my-home'), homeCall = f.calls.at(-1);
+  const lines = f.workspace.load('my-nodes'), linesCall = f.calls.at(-1);
+  const tools = f.workspace.load('my-tools'), toolsCall = f.calls.at(-1);
+  f.session.epoch++; f.session.authenticated = false; f.workspace.clear();
+  homeCall.resolve(overview()); linesCall.resolve(nodes()); toolsCall.resolve(check());
+  await Promise.all([home, lines, tools]);
+  assert.equal(f.element('userHomeBody').hidden, true);
+  assert.equal(f.element('userToolCopy').disabled, true);
+  assert.equal(f.element('userToolDownload').disabled, true);
+  assert.doesNotMatch(f.element('userNodeList').textContent, /line-1/);
+});
+
+test('connection tools use actual export checks and obtain a current subscription before copy or download', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-tools');
+  assert.equal(f.calls.at(-1).path, '/api/my/subscription/check?target=clash');
+  f.respond(check()); await loading;
+  assert.match(f.element('userToolResult').textContent, /42/);
+  assert.match(f.element('userToolResult').textContent, /3 个节点不支持此格式/);
+  await f.element('userToolCopy').fire();
+  assert.deepEqual(f.actions, [{ action: 'copy', target: 'clash' }]);
+  f.element('userToolTarget').value = 'singbox';
+  loading = f.element('userToolTarget').fire('change');
+  assert.equal(f.calls.at(-1).path, '/api/my/subscription/check?target=singbox');
+  assert.equal(f.element('userToolDownload').disabled, true);
+  f.respond(check('singbox', { exported: 45, skipped: 0, issues: [] })); await loading;
+  await f.element('userToolDownload').fire();
+  assert.deepEqual(f.actions.at(-1), { action: 'download', target: 'singbox' });
+});
+
+test('empty or failed compatibility checks disable config actions and clear earlier success', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-tools'); f.respond(check()); await loading;
+  loading = f.element('userToolCheck').fire();
+  f.calls.at(-1).reject(new Error('订阅未开通')); await loading;
+  assert.match(f.element('userToolMessage').textContent, /订阅未开通/);
+  assert.equal(f.element('userToolCopy').disabled, true);
+  assert.doesNotMatch(f.element('userToolResult').textContent, /42/);
+  loading = f.element('userToolCheck').fire();
+  f.respond(check('clash', { eligible: 0, exported: 0, skipped: 0, groups: 0, ready: false, issues: [] })); await loading;
+  await f.element('userToolDownload').fire();
+  assert.equal(f.actions.length, 0);
+});
+
+test('a changed format or session while obtaining the subscription cancels the old config action', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-tools'); f.respond(check()); await loading;
+  let finishLoad;
+  f.setSubscriptionLoad(() => new Promise(resolve => { finishLoad = resolve; }));
+  const copying = f.element('userToolCopy').fire();
+  f.element('userToolTarget').value = 'base64';
+  loading = f.element('userToolTarget').fire('change');
+  finishLoad(true); await copying;
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.element('userToolCopy').disabled, true);
+  f.respond(check('base64')); await loading;
+  const nextCopying = f.element('userToolCopy').fire();
+  f.session.epoch++; f.session.id = 'bob'; f.workspace.clear();
+  finishLoad(true); await nextCopying;
+  assert.equal(f.actions.length, 0);
+});
+
+test('tools discard a successful check when a fresh subscription read reports revoked access', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-home'); f.respond(overview()); await loading;
+  loading = f.workspace.load('my-tools'); f.respond(check()); await loading;
+  f.setSubscriptionLoad(async () => ({ status: 'disabled' }));
+  await f.element('userToolCopy').fire();
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.element('userToolCopy').disabled, true);
+  assert.equal(f.element('userToolDownload').disabled, true);
+  assert.equal(f.element('userHomeInventory').hidden, true);
+  assert.doesNotMatch(f.element('userToolResult').textContent, /42/);
+  assert.match(f.element('userToolMessage').textContent, /停用|开通|权限/);
+});
+
+test('tools do not start a queued copy after the user navigates to another page', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-tools'); f.respond(check()); await loading;
+  let finishLoad;
+  f.setSubscriptionLoad(() => new Promise(resolve => { finishLoad = resolve; }));
+  const copy = f.element('userToolCopy').fire();
+  loading = f.workspace.load('my-account');
+  finishLoad({ status: 'approved' }); await copy;
+  assert.equal(f.actions.length, 0);
+  f.respond(overview()); await loading;
+});
+
+test('permission denial clears published metadata and check results across workspace pages', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-home'); f.respond(overview()); await loading;
+  loading = f.workspace.load('my-tools'); f.respond(check()); await loading;
+  loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  loading = f.element('userNodesRefresh').fire();
+  const failure = new Error('订阅权限已变化'); failure.status = 403; failure.code = 'SUBSCRIPTION_REQUIRED';
+  f.calls.at(-1).reject(failure); await loading;
+  assert.equal(f.element('userHomeInventory').hidden, true);
+  assert.equal(f.element('userToolCopy').disabled, true);
+  assert.doesNotMatch(f.element('userToolResult').textContent, /42/);
+  assert.equal(f.element('userNodeList').children.length, 0);
+});
+
+test('line load failures remove old rows and permit retry', async () => {
+  const f = fixture();
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  loading = f.element('userNodesRefresh').fire();
+  f.calls.at(-1).reject(new Error('网络暂不可用')); await loading;
+  assert.doesNotMatch(f.element('userNodeList').textContent, /line-1/);
+  assert.match(f.element('userNodeMessage').textContent, /网络暂不可用/);
+  assert.equal(f.element('userNodesRefresh').disabled, false);
+  loading = f.element('userNodesRefresh').fire(); f.respond(nodes()); await loading;
+  assert.match(f.element('userNodeList').textContent, /line-1/);
+});
+
+test('account shows the current profile and opens the existing security flow', async () => {
+  const f = fixture();
+  const loading = f.workspace.load('my-account'); f.respond(overview()); await loading;
+  assert.equal(f.element('userAccountName').textContent, 'alice');
+  assert.match(f.element('userAccountCreated').textContent, /2026/);
+  await f.element('userAccountSecurity').fire();
+  assert.equal(f.security(), 1);
+  f.session.authenticated = false;
+  await f.element('userAccountSecurity').fire();
+  assert.equal(f.security(), 1);
+});
+
+test('clear favorites confirms the captured list and preserves additions made after confirmation opened', async () => {
+  const f = fixture({}, new Map([['subhub:user-favorites:v1:alice', JSON.stringify(['saved-1'])]]));
+  let loading = f.workspace.load('my-nodes'); f.respond(nodes()); await loading;
+  let confirm;
+  f.setConfirmation(() => new Promise(resolve => { confirm = resolve; }));
+  const clearing = f.element('userClearFavorites').fire();
+  await find(f.element('userNodeList'), item => item.attributes.get('data-favorite-id') === 'line-1').fire();
+  confirm(true); await clearing;
+  assert.deepEqual(JSON.parse(f.suppliedStorage.get('subhub:user-favorites:v1:alice')), ['line-1']);
+  const oldClear = f.element('userClearFavorites').fire();
+  f.session.epoch++; f.session.id = 'bob'; f.workspace.clear();
+  confirm(true); await oldClear;
+  assert.equal(f.suppliedStorage.has('subhub:user-favorites:v1:bob'), false);
+});
