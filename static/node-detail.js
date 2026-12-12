@@ -1,0 +1,131 @@
+'use strict';
+
+(() => {
+  const namespace = 'http://www.w3.org/2000/svg';
+  const owners = new WeakMap();
+  const sourceLabels = { text: '粘贴导入', manual: '手动添加', url: '链接导入', subscription: '订阅来源', restore: '备份恢复', sample: '示例', demo: '示例' };
+  const skipped = new Set(['udp_unsupported', 'platform_restricted', 'dns']);
+  const text = value => typeof value === 'string' ? value : '';
+  const stamp = value => {
+    if (typeof value !== 'string' || value.length > 64) return NaN;
+    const normalized = value.trim().replace(' ', 'T');
+    return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(normalized) ? normalized : normalized + '+08:00');
+  };
+  const samples = history => (Array.isArray(history) ? history : []).slice(-14).filter(item => item &&
+    (item.ok === 0 || item.ok === 1) && !skipped.has(item.reason) && Number.isFinite(stamp(item.t)) && stamp(item.t) <= Date.now() + 300000);
+  const latency = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+  const element = (documentRef, tag, className, value) => {
+    const result = documentRef.createElement(tag);
+    if (className) result.className = className;
+    if (value !== undefined) result.textContent = String(value);
+    return result;
+  };
+
+  function buildHistorySvg(history) {
+    const points = samples(history);
+    const svg = document.createElementNS(namespace, 'svg');
+    svg.setAttribute('viewBox', '0 0 560 160');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', '最近最多 14 条 TCP 测活：绿色为存活延迟，红色为失败；失败点不代表延迟为零');
+    const title = document.createElementNS(namespace, 'title');
+    title.textContent = points.length ? '近期 TCP 健康曲线（非代理网速）' : '暂无有效测活历史';
+    svg.appendChild(title);
+    const maximum = Math.max(1, ...points.filter(item => item.ok === 1).map(item => latency(item.ms) || 0));
+    let previous = false;
+    const segments = [];
+    for (const [index, item] of points.entries()) {
+      const horizontal = points.length === 1 ? 280 : 20 + index * 520 / (points.length - 1);
+      const delay = latency(item.ms);
+      const vertical = item.ok === 1 && delay !== null ? 120 - delay / maximum * 100 : 140;
+      if (item.ok === 1 && delay !== null) {
+        segments.push((previous ? 'L' : 'M') + horizontal.toFixed(1) + ' ' + vertical.toFixed(1));
+        previous = true;
+      } else previous = false;
+      const circle = document.createElementNS(namespace, 'circle');
+      circle.setAttribute('cx', String(horizontal)); circle.setAttribute('cy', String(vertical));
+      circle.setAttribute('r', '5'); circle.setAttribute('class', item.ok === 1 ? 'detail-history-alive' : 'detail-history-dead');
+      const label = document.createElementNS(namespace, 'title');
+      label.textContent = item.t + ' · ' + (item.ok === 1 ? '存活 ' + (delay === null ? '延迟未提供' : delay + ' ms') : '失败');
+      circle.appendChild(label); svg.appendChild(circle);
+    }
+    const path = document.createElementNS(namespace, 'path');
+    path.setAttribute('d', segments.join(' ')); path.setAttribute('class', 'detail-history-line');
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function clear(container) {
+    if (!container) return;
+    owners.delete(container);
+    container.replaceChildren();
+  }
+
+  function render(container, node, options = {}) {
+    if (!container || !node || typeof node !== 'object') return null;
+    clear(container);
+    const documentRef = container.ownerDocument || document;
+    const owner = { nodeId: node.id };
+    owners.set(container, owner);
+    const authorized = () => typeof options.authorized === 'function' ? options.authorized() === true : options.authorized === true;
+    const current = () => owners.get(container) === owner && (typeof options.current !== 'function' || options.current(owner.nodeId) === true);
+    const section = element(documentRef, 'section', 'node-detail-content');
+    const heading = element(documentRef, 'h3', '', '节点概况');
+    const metadata = element(documentRef, 'dl', 'detail-metadata');
+    const origin = typeof node.source === 'string' && node.source.startsWith('sub:') ? '订阅来源'
+      : typeof node.source === 'string' && /^batch:\d{4}-\d{2}-\d{2}T[\d:.]+Z:[a-f0-9]{16}$/.test(node.source) ? '粘贴导入'
+        : Object.hasOwn(sourceLabels, node.source) ? sourceLabels[node.source] : '来源未提供或已脱敏';
+    const safeGroup = text(node.group).slice(0, 128).replace(/https?:\/\/\S+/gi, '[来源地址已隐藏]');
+    for (const [name, value] of [['协议', text(node.type) || '未知'], ['地址', text(node.server) + ':' + String(node.port ?? '—')], ['来源类型', origin], ['自定义分组', safeGroup || '未设置']]) {
+      metadata.append(element(documentRef, 'dt', '', name), element(documentRef, 'dd', '', value));
+    }
+    section.append(heading, metadata);
+    const quality = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
+    if (quality) section.appendChild(element(documentRef, 'p', 'detail-quality', '质量：' + (quality.score ?? '待评估') + ' · ' + quality.label + '。' + quality.reasons.join('；')));
+    const history = samples(node.history);
+    section.appendChild(element(documentRef, 'h3', '', '近期 TCP 健康记录'));
+    section.appendChild(element(documentRef, 'p', 'detail-history-note', history.length ? '最近 ' + history.length + ' 条有效记录，' + history.filter(item => item.ok === 1).length + ' 次存活；跳过项不计失败，不代表长期可用率或代理网速。' : '暂无有效测活历史，运行测活后可查看曲线。'));
+    if (history.length) {
+      section.appendChild(buildHistorySvg(history));
+      const list = element(documentRef, 'ol', 'detail-history-list');
+      for (const item of history) list.appendChild(element(documentRef, 'li', '', item.t + ' · ' + (item.ok === 1 ? '存活 · ' + (latency(item.ms) === null ? '延迟未提供' : item.ms + ' ms') : '失败')));
+      const details = element(documentRef, 'details', 'detail-history-details');
+      details.append(element(documentRef, 'summary', '', '查看每次测活的时间与延迟'), list); section.appendChild(details);
+    }
+    if (authorized()) {
+      const link = typeof options.linkResult === 'string' ? options.linkResult : text(options.linkResult?.link);
+      const exports = element(documentRef, 'section', 'detail-export-preview');
+      exports.appendChild(element(documentRef, 'h3', '', '单节点导出预览'));
+      const feedback = element(documentRef, 'p', 'detail-export-feedback', link ? '分享链接包含连接凭证，请勿泄露。' : '此节点当前没有可用分享链接；可使用订阅导出。');
+      feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');
+      if (link) {
+        const details = element(documentRef, 'details', 'detail-link-preview');
+        const summary = element(documentRef, 'summary', '', '显示或隐藏分享链接');
+        const pre = element(documentRef, 'pre', '', link); pre.setAttribute('aria-label', '包含凭证的分享链接');
+        const copy = element(documentRef, 'button', 'btn btn-ghost', '复制分享链接'); copy.type = 'button';
+        copy.addEventListener('click', async () => {
+          if (!current() || !authorized()) return;
+          copy.disabled = true;
+          try {
+            const write = options.copyText || (typeof navigator !== 'undefined' ? navigator.clipboard?.writeText?.bind(navigator.clipboard) : null);
+            if (!write) throw new Error('clipboard_unavailable');
+            const result = await write(link);
+            if (result === false) throw new Error('clipboard_unavailable');
+            if (current() && authorized()) feedback.textContent = '分享链接已复制；包含连接凭证，请勿粘贴到不可信位置。';
+          } catch {
+            if (current() && authorized()) feedback.textContent = '复制未完成。请展开链接手动复制，或检查浏览器剪贴板权限。';
+          } finally { if (current() && authorized()) copy.disabled = false; }
+        });
+        details.append(summary, pre, copy); exports.appendChild(details);
+      }
+      const raw = element(documentRef, 'details', 'detail-raw-preview');
+      let serialized;
+      try { serialized = JSON.stringify(node.detail ?? {}, null, 2); } catch { serialized = '结构无法序列化，请刷新节点详情重试。'; }
+      raw.append(element(documentRef, 'summary', '', '查看原始连接参数（可能含凭证）'), element(documentRef, 'pre', '', serialized));
+      exports.append(raw, feedback); section.appendChild(exports);
+    }
+    container.appendChild(section);
+    return section;
+  }
+
+  window.SubHubNodeDetail = Object.freeze({ render, clear, buildHistorySvg });
+})();

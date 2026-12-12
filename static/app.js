@@ -99,6 +99,9 @@ function showAuthMask(setup = false) {
   globalThis.SubHubNodeSavedViews?.clear();
   globalThis.SubHubKeyboardShortcuts?.clear();
   globalThis.SubHubPanelOnboarding?.clear();
+  globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
+  globalThis.SubHubSubLinksUX?.clear();
+  globalThis.SubHubPanelOffline?.clear();
   setupRequired = setup;
   state.authMode = 'login';
   $('#authNotice').hidden = true;
@@ -767,6 +770,7 @@ function renderSummary(d) {
   renderChips(d);
   renderTraffic(d.traffic);
   renderDist();
+  globalThis.SubHubPanelOffline?.update(d);
   globalThis.SubHubPanelOnboarding?.update();
 }
 
@@ -1005,6 +1009,7 @@ async function loadCountries() {
       sel.innerHTML += '<option value="' + esc(cur) + '">' + esc(cur.replace(/^group:/, '')) + ' (0)</option>';
     }
     sel.value = cur;
+    globalThis.SubHubI18n?.apply(sel);
   } catch (e) { /* ignore */ }
 }
 
@@ -1041,6 +1046,7 @@ async function loadNodes(showLoading) {
     clearSortedNodeCache();
     globalThis.SubHubNodeWorkspace?.clearCache();
     refreshNodeFacets();
+    globalThis.SubHubI18n?.apply(document);
     globalThis.SubHubHealthAnalytics?.updateNodes(state.nodes);
     globalThis.SubHubPanelOnboarding?.update();
     const visibleIds = new Set((state.qualityFilter || state.protocolFilter || state.sourceFilter ? sortedNodes() : state.nodes).map(n => n.id));
@@ -1134,9 +1140,12 @@ let detailRequest = 0;
 function closeDetail() {
   detailRequest++;
   detailNodeId = null;
+  globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
   closeDialogFocus($('#detailMask'));
   $('#detailCopyJson').onclick = null;
   $('#detailCopy').onclick = null;
+  $('#detailPre').textContent = '';
+  $('#detailGroup').value = '';
 }
 
 async function openDetail(nodeId) {
@@ -1163,13 +1172,13 @@ async function openDetail(nodeId) {
   }
   if (!current()) return;
   detailNodeId = node.id;
+  globalThis.SubHubNodeDetail?.render($('#nodeDetailMount'), node, {
+    authorized: () => isAdmin() && epoch === authEpoch,
+    current: id => detailNodeId === id && requestId === detailRequest && epoch === authEpoch && state.me.authenticated,
+    linkResult: link,
+    copyText: text => copyText(text),
+  });
   $('#detailTitle').textContent = (node.pinned ? '[置顶] ' : '') + node.name;
-  const hist = node.history || [];
-  const oks = hist.filter(h => h.ok);
-  const rate = hist.length ? Math.round(oks.length / hist.length * 100) + '%' : '—';
-  const avgMs = oks.length
-    ? Math.round(oks.reduce((s, h) => s + (h.ms || 0), 0) / oks.length) + 'ms'
-    : '—';
   const failText = node.fail_reason && FAIL_REASON_LABELS[node.fail_reason]
     ? '（' + FAIL_REASON_LABELS[node.fail_reason] + '）' : '';
   const info = {
@@ -1183,16 +1192,9 @@ async function openDetail(nodeId) {
       + failText,
     TCP延迟: node.latency_ms != null ? node.latency_ms + 'ms' : '—',
     Clash真实延迟: node.clash_delay_ms != null ? node.clash_delay_ms + 'ms' : '（未同步）',
-    近期可用率: rate + '（' + oks.length + '/' + hist.length + ' 次）',
-    平均延迟: avgMs,
     连续失效: node.fail_streak || 0,
-    来源: node.source || '—',
     导入时间: node.created,
   };
-  if (admin) {
-    info.参数 = node.detail;
-    info.分享链接 = link || '（该类型不支持）';
-  }
   $('#detailPre').textContent = JSON.stringify(info, null, 2);
   $('#detailCopyJson').onclick = admin ? () => copyText(JSON.stringify(node.detail, null, 2)) : null;
   $('#detailGroup').value = node.group || '';
@@ -1248,9 +1250,10 @@ function trendBars(node) {
 
 function renderNodeRow(n) {
   const quality = nodeQuality(n);
+  const qualityLabel = globalThis.SubHubI18n?.t('quality.' + quality.grade) || quality.label;
   return '<div class="node-row' + (n.status === 'dead' ? ' is-dead' : '') + (n.disabled ? ' is-disabled' : '') + (state.selected.has(n.id) ? ' is-selected' : '') + '" data-id="' + n.id + '">' +
     '<div class="node-check"><input type="checkbox" aria-label="选择 ' + esc(n.name) + '" data-check="' + n.id + '"' + (state.selected.has(n.id) ? ' checked' : '') + '></div>' +
-    '<button class="node-name" type="button" aria-label="查看节点详情：' + esc(n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
+    '<button class="node-name" type="button" aria-label="' + esc(globalThis.SubHubI18n?.t('nodes.details', { name: n.name }) || '查看节点详情：' + n.name) + '">' + flagSVG(n.country || 'OTHER') + '<span title="' + esc(n.name) + '">' + esc(n.name) + '</span>' +
     (n.pinned ? '<span class="pin-tag" title="已置顶">' + iconHTML('bookmark') + '</span>' : '') +
     (n.disabled ? '<span class="disabled-tag">已禁用</span>' : '') + '</button>' +
     '<div class="node-type-cell"><span class="type-badge type-' + esc(n.type) + '">' + esc(n.type) + '</span></div>' +
@@ -1258,7 +1261,7 @@ function renderNodeRow(n) {
     '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.group ? 'group:' + n.group : (n.country || 'OTHER')) + '" aria-label="' + esc(n.group ? '筛选分组：' + n.group : '筛选地区：' + countryLabel(n.country || 'OTHER')) + '">' +
     (n.group ? iconHTML('tag') + ' ' + esc(n.group) : flagSVG(n.country || 'OTHER') + ' ' + esc(countryLabel(n.country || 'OTHER'))) + '</button></div>' +
     '<div class="node-status-cell">' + statusBadge(n) + '</div>' +
-    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="质量评分：' + esc(quality.label) + '，展开评分依据">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(quality.label) + '</summary><div class="quality-tooltip">' + esc(quality.reasons.join('；') || '当前未扣分') + '<br>基于近期 TCP 测活，不代表代理连通或实际网速。</div></details></div>' +
+    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="质量评分：' + esc(qualityLabel) + '，展开评分依据">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(qualityLabel) + '</summary><div class="quality-tooltip">' + esc(quality.reasons.join('；') || '当前未扣分') + '<br>基于近期 TCP 测活，不代表代理连通或实际网速。</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
     '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +
@@ -2588,6 +2591,7 @@ function renderTokens() {
   const box = $('#tokenList');
   if (!state.tokens.length) {
     box.innerHTML = '<div class="empty-mini">还没有密钥，点击上方「生成新密钥」创建第一条订阅链接</div>';
+    globalThis.SubHubSubLinksUX?.update(state.tokens);
     return;
   }
   const lanIp = state.summary && state.summary.lan_ip;
@@ -2610,6 +2614,7 @@ function renderTokens() {
       '<button class="btn btn-ghost btn-sm" data-copylan="' + esc(t.id) + '">复制</button></div>' : '') +
       '</div>';
   }).join('');
+  globalThis.SubHubSubLinksUX?.update(state.tokens);
 }
 
 $('#btnCreateToken').addEventListener('click', async () => {
@@ -3021,6 +3026,9 @@ function applyRole() {
   if (!admin) {
     globalThis.SubHubHealthAnalytics?.clear();
     globalThis.SubHubAccountSecurity?.clear();
+    globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
+    globalThis.SubHubSubLinksUX?.clear();
+    globalThis.SubHubPanelOffline?.clear();
   }
   document.body.classList.toggle('role-user', !admin);
   const chip = $('#topUserChip');
@@ -3202,4 +3210,18 @@ globalThis.SubHubPanelOnboarding?.bind({
   }),
 });
 globalThis.SubHubPanelOnboarding?.mount($('#panelOnboardingMount'));
+globalThis.SubHubNodeDetail?.clear($('#nodeDetailMount'));
+globalThis.SubHubSubLinksUX?.bind({
+  authorized: isAdmin,
+  epoch: () => authEpoch,
+  getOrigin: () => location.origin,
+  copyText: text => copyText(text),
+});
+globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
+globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelOffline?.mount($('#panelOfflineMount'));
+globalThis.SubHubI18n?.bind({ onChange: () => {
+  if (state.nodeQueryKey !== null) renderNodes();
+} });
+globalThis.SubHubI18n?.mount($('#panelLanguageMount'));
 init();

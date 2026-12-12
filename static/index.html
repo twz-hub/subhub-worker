@@ -15,6 +15,10 @@
 <link rel="stylesheet" href="/keyboard-shortcuts.css">
 <link rel="stylesheet" href="/panel-preferences.css">
 <link rel="stylesheet" href="/panel-onboarding.css">
+<link rel="stylesheet" href="/panel-i18n.css">
+<link rel="stylesheet" href="/node-detail.css">
+<link rel="stylesheet" href="/sub-links-ux.css">
+<link rel="stylesheet" href="/panel-offline.css">
 </head>
 <body>
 
@@ -229,13 +233,13 @@
         <div class="brand-sub">订阅管家</div>
       </div>
     </div>
-    <nav class="nav" id="nav" aria-label="主导航">
-      <button class="nav-item active role-admin-only" data-page="dashboard" aria-label="总览" title="总览" aria-current="page"><svg class="ic" aria-hidden="true"><use href="#t-layout-dashboard"/></svg><span class="nav-label">总览</span></button>
-      <button class="nav-item role-admin-only" data-page="nodes" aria-label="节点管理" title="节点管理"><svg class="ic" aria-hidden="true"><use href="#t-stack-2"/></svg><span class="nav-label">节点管理</span><span class="nav-badge" id="navNodeCount" hidden></span></button>
-      <button class="nav-item role-admin-only" data-page="import" aria-label="导入" title="导入"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg><span class="nav-label">导入</span></button>
-      <button class="nav-item role-admin-only" data-page="sub" aria-label="订阅" title="订阅"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label">订阅</span></button>
-      <button class="nav-item role-admin-only" data-page="settings" aria-label="设置" title="设置"><svg class="ic" aria-hidden="true"><use href="#t-adjustments-horizontal"/></svg><span class="nav-label">设置</span></button>
-      <button class="nav-item role-user-only" data-page="my-subscription" aria-label="我的订阅" title="我的订阅" hidden><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label">我的订阅</span></button>
+    <nav class="nav" id="nav" aria-label="主导航" data-i18n-attr="aria-label:nav.label">
+      <button class="nav-item active role-admin-only" data-page="dashboard" aria-label="总览" title="总览" aria-current="page" data-i18n-attr="aria-label:nav.overview;title:nav.overview"><svg class="ic" aria-hidden="true"><use href="#t-layout-dashboard"/></svg><span class="nav-label" data-i18n="nav.overview">总览</span></button>
+      <button class="nav-item role-admin-only" data-page="nodes" aria-label="节点管理" title="节点管理" data-i18n-attr="aria-label:nav.nodes;title:nav.nodes"><svg class="ic" aria-hidden="true"><use href="#t-stack-2"/></svg><span class="nav-label" data-i18n="nav.nodes">节点管理</span><span class="nav-badge" id="navNodeCount" hidden></span></button>
+      <button class="nav-item role-admin-only" data-page="import" aria-label="导入" title="导入" data-i18n-attr="aria-label:nav.import;title:nav.import"><svg class="ic" aria-hidden="true"><use href="#t-download"/></svg><span class="nav-label" data-i18n="nav.import">导入</span></button>
+      <button class="nav-item role-admin-only" data-page="sub" aria-label="订阅" title="订阅" data-i18n-attr="aria-label:nav.subscription;title:nav.subscription"><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label" data-i18n="nav.subscription">订阅</span></button>
+      <button class="nav-item role-admin-only" data-page="settings" aria-label="设置" title="设置" data-i18n-attr="aria-label:nav.settings;title:nav.settings"><svg class="ic" aria-hidden="true"><use href="#t-adjustments-horizontal"/></svg><span class="nav-label" data-i18n="nav.settings">设置</span></button>
+      <button class="nav-item role-user-only" data-page="my-subscription" aria-label="我的订阅" title="我的订阅" hidden><svg class="ic" aria-hidden="true"><use href="#t-link"/></svg><span class="nav-label" data-i18n="nav.mine">我的订阅</span></button>
     </nav>
     <div class="top-status" id="topStatus" title="定时测活状态" role="status" aria-live="polite">
       <span class="dot dot-idle" id="topStatusDot"></span>
@@ -294,6 +298,7 @@
         <button class="icon-btn" id="btnRefreshSummary" title="刷新运行状态" aria-label="刷新运行状态"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
       </div>
     </div>
+    <div id="panelOfflineMount"></div>
 
     <div class="stat-grid">
       <button class="stat-card" type="button" data-node-status="" title="查看全部节点">
@@ -372,32 +377,32 @@
   <!-- ============ 节点管理 ============ -->
   <section class="page" id="page-nodes" hidden>
     <div class="page-head">
-      <div><h2>节点工作区</h2><p class="node-workspace-summary" id="nodeWorkspaceSummary" role="status" aria-live="polite">筛选节点，查看质量并管理当前结果。</p></div>
+      <div><h2 data-i18n="nodes.title">节点工作区</h2><p class="node-workspace-summary" id="nodeWorkspaceSummary" role="status" aria-live="polite">筛选节点，查看质量并管理当前结果。</p></div>
       <div class="page-head-actions">
-        <button class="btn btn-primary btn-sm" id="btnTestVisible" aria-describedby="nodeResultCount"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活当前列表</button>
-        <button class="btn btn-ghost btn-sm" id="btnRefreshNodes"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg>刷新</button>
+        <button class="btn btn-primary btn-sm" id="btnTestVisible" aria-describedby="nodeResultCount"><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg><span data-i18n="nodes.testVisible">测活当前列表</span></button>
+        <button class="btn btn-ghost btn-sm" id="btnRefreshNodes"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg><span data-i18n="nodes.refresh">刷新</span></button>
       </div>
     </div>
 
     <div class="node-filters" role="group" aria-label="筛选节点">
-      <label class="filter-field filter-search"><span>搜索节点</span><input class="input" id="nodeSearch" type="search" placeholder="名称、地址、地区或分组" aria-controls="nodeList"></label>
-      <label class="filter-field"><span>地区或分组</span><select class="input" id="countryFilter" aria-controls="nodeList"><option value="">不限地区或分组</option></select></label>
-      <label class="filter-field"><span>协议</span><select class="input" id="protocolFilter" aria-controls="nodeList"><option value="">全部协议</option></select></label>
-      <label class="filter-field"><span>来源</span><select class="input" id="sourceFilter" aria-controls="nodeList"><option value="">全部来源</option></select></label>
-      <label class="filter-field"><span>质量等级</span><select class="input" id="qualityFilter" aria-controls="nodeList">
+      <label class="filter-field filter-search"><span data-i18n="nodes.search">搜索节点</span><input class="input" id="nodeSearch" type="search" placeholder="名称、地址、地区或分组" data-i18n-attr="placeholder:nodes.searchPlaceholder" aria-controls="nodeList"></label>
+      <label class="filter-field"><span data-i18n="nodes.region">地区或分组</span><select class="input" id="countryFilter" aria-controls="nodeList"><option value="" data-i18n="nodes.allRegions">不限地区或分组</option></select></label>
+      <label class="filter-field"><span data-i18n="nodes.protocol">协议</span><select class="input" id="protocolFilter" aria-controls="nodeList"><option value="" data-i18n="nodes.allProtocols">全部协议</option></select></label>
+      <label class="filter-field"><span data-i18n="nodes.source">来源</span><select class="input" id="sourceFilter" aria-controls="nodeList"><option value="" data-i18n="nodes.allSources">全部来源</option></select></label>
+      <label class="filter-field"><span data-i18n="nodes.quality">质量等级</span><select class="input" id="qualityFilter" aria-controls="nodeList">
         <option value="">全部质量等级</option><option value="excellent">优秀</option><option value="good">良好</option><option value="fair">一般</option><option value="poor">较差</option><option value="unknown">待评估</option>
       </select></label>
       <div class="node-filter-footer">
         <div class="chip-row choice-strip" id="statusChips" role="group" aria-label="检测状态">
-          <button class="chip chip-active" data-status="" aria-pressed="true">全部</button>
-          <button class="chip" data-status="alive" aria-pressed="false">存活</button>
-          <button class="chip" data-status="dead" aria-pressed="false">失效</button>
-          <button class="chip" data-status="unknown" aria-pressed="false">未检测</button>
+          <button class="chip chip-active" data-status="" aria-pressed="true" data-i18n="nodes.all">全部</button>
+          <button class="chip" data-status="alive" aria-pressed="false" data-i18n="overview.alive">存活</button>
+          <button class="chip" data-status="dead" aria-pressed="false" data-i18n="overview.dead">失效</button>
+          <button class="chip" data-status="unknown" aria-pressed="false" data-i18n="overview.unknown">未检测</button>
         </div>
-        <label class="filter-field filter-sort"><span>排序</span><select class="input" id="sortMode" aria-controls="nodeList">
+        <label class="filter-field filter-sort"><span data-i18n="nodes.sort">排序</span><select class="input" id="sortMode" aria-controls="nodeList">
           <option value="default">默认排序</option><option value="quality">质量评分优先</option><option value="latency">延迟优先</option><option value="name">名称 A-Z</option>
         </select></label>
-        <button type="button" class="link-btn" id="nodeReset" hidden>清除筛选</button>
+        <button type="button" class="link-btn" id="nodeReset" hidden data-i18n="nodes.reset">清除筛选</button>
       </div>
     </div>
 
@@ -565,6 +570,7 @@
         <button class="btn btn-primary" id="btnCreateToken"><svg class="ic" aria-hidden="true"><use href="#t-plus"/></svg>生成新密钥</button>
       </div>
       <div id="tokenList" class="token-list"></div>
+      <div id="subLinksUxMount"></div>
     </div>
 
     <div class="card" id="exportGroupDetails">
@@ -583,6 +589,7 @@
   <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
+    <div class="card" id="panelLanguageMount"></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
     <div class="choice-strip settings-filter" id="settingsFilter" role="group" aria-label="设置分类">
       <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
@@ -875,7 +882,8 @@
 <div class="modal-mask" id="detailMask" hidden>
   <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
     <div class="modal-title" id="detailTitle">节点详情</div>
-    <pre class="detail-pre" id="detailPre"></pre>
+    <div id="nodeDetailMount"></div>
+    <details class="detail-legacy"><summary>快速信息</summary><pre class="detail-pre" id="detailPre"></pre></details>
     <div class="form-row role-admin-only" style="margin-bottom:14px">
       <input class="input" id="detailGroup" type="text" aria-label="自定义分组名称" maxlength="40" placeholder="自定义分组（留空按来源或批次分组）" style="flex:1">
       <button class="btn btn-primary btn-sm" id="detailSaveGroup">保存分组</button>
@@ -933,6 +941,10 @@
 <script defer src="/keyboard-shortcuts.js"></script>
 <script defer src="/panel-preferences.js"></script>
 <script defer src="/panel-onboarding.js"></script>
+<script defer src="/panel-i18n.js"></script>
+<script defer src="/node-detail.js"></script>
+<script defer src="/sub-links-ux.js"></script>
+<script defer src="/panel-offline.js"></script>
 <script defer src="/app.js"></script>
 <script defer src="/node-batch.js"></script>
 <script defer src="/mobile-ux.js"></script>
