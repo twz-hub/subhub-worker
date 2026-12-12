@@ -58,7 +58,8 @@ test('trends load on demand, cache for the scope and expose only bounded aggrega
 test('invalid and contradictory contracts degrade without leaking payload fields', async () => {
   for (const modify of [value => { value.summary.failures = 4; }, value => { value.buckets[0].samples = Infinity; },
     value => { value.window.timezone = 'PRIVATE'; }, value => { value.buckets[0].successRatePercent = 0; },
-    value => { value.buckets[1].day = 'PRIVATE'; }, value => { value.summary.medianLatencyMs = -1; }]) {
+    value => { value.buckets[1].day = 'PRIVATE'; }, value => { value.summary.medianLatencyMs = -1; },
+    value => { value.window.from = new Date(Date.parse(value.generatedAt) - 5 * 86400000).toISOString().slice(0, 10) + 'T00:00:00.000Z'; }]) {
     const response = payload(); modify(response); const view = fixture(response);
     assert.equal(await view.api.refresh(), false);
     assert.match(view.root.textContent, /暂不可用/);

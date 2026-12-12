@@ -59,11 +59,20 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .modal, .auth-panel { width: 100%; min-width: 0; }
   .modal-foot .btn { flex: 1 1 120px; }
   .preview-list, .detail-pre { max-width: 100%; overflow-x: auto; }
+  .nav { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: stretch; min-height: 58px; padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right)); }
+  .nav-item, .nav-item.active { min-width: 48px; min-height: 48px; padding: 5px 3px; gap: 3px; overflow-wrap: anywhere; }
+  .nav-item .nav-label { display: block; max-width: 100%; line-height: 1.15; text-align: center; }
+  .nav-item:focus-visible { z-index: 1; outline: 3px solid var(--accent); outline-offset: -3px; }
+  .nav-badge { top: 1px; right: 12%; margin: 0; }
+  body.role-user .nav { grid-template-columns: minmax(0, 1fr); grid-auto-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .node-row, .node-window-controls, .mobile-page-gesture-toggle { scroll-behavior: auto; transition: none; animation: none; }
 }
 @media (max-width: 380px) {
+  .nav { gap: 1px; padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right)); }
+  .nav-item, .nav-item.active { padding-inline: 1px; font-size: 10px; }
+  .nav-item .nav-label { overflow-wrap: anywhere; }
   .mobile-page-gesture-toggle { flex: 1 1 100%; }
   .node-row { grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "check name" "check type" "check address" "check status" "check quality" "check country" "check actions"; }
   .node-actions { justify-content: flex-start; }

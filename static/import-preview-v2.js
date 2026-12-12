@@ -1,0 +1,86 @@
+'use strict';
+
+(() => {
+  const MAX_ITEMS = 60;
+  const MAX_TEXT = 256;
+  const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const text = (value, fallback = '') => typeof value === 'string' && value.length <= MAX_TEXT ? value : fallback;
+  const language = value => value === 'en' ? 'en' : 'zh';
+  const words = (zh, en, lang) => language(lang) === 'en' ? en : zh;
+
+  function normalize(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+    const count = number(input.count);
+    const added = number(input.new_count);
+    const duplicates = number(input.dup_count);
+    const errors = Array.isArray(input.errors) ? input.errors.slice(0, 50).map(value => text(value, '内容格式无法识别')) : [];
+    const rawItems = Array.isArray(input.items) ? input.items.slice(0, MAX_ITEMS) : [];
+    const items = rawItems.map(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+      return { name: text(item.name, '未命名节点'), type: text(item.type, '未知协议'), server: text(item.server),
+        port: number(item.port), country: text(item.country), duplicate: item.dup === true };
+    }).filter(Boolean);
+    const known = [count, added, duplicates].every(value => value !== null);
+    return { kind: text(input.kind, '未知格式'), count, added, duplicates, errors, items,
+      truncated: (Array.isArray(input.items) && input.items.length > MAX_ITEMS) || (count !== null && count > items.length),
+      countsKnown: known && added + duplicates <= count };
+  }
+
+  function render(parent, input, options = {}) {
+    if (!parent || typeof parent.appendChild !== 'function') return null;
+    const data = normalize(input);
+    if (!data) return null;
+    const doc = parent.ownerDocument || document;
+    const lang = language(options.language || globalThis.SubHubI18n?.getLang?.());
+    parent.replaceChildren();
+    parent.classList?.add('import-preview-v2');
+    parent.setAttribute?.('aria-label', words('导入节点预览（二期）', 'Import node preview', lang));
+    const heading = doc.createElement('div'); heading.className = 'import-preview-v2-head';
+    const title = doc.createElement('strong'); title.textContent = words('节点预览', 'Node preview', lang) + ' · ' + data.kind;
+    const hint = doc.createElement('span'); hint.className = 'muted';
+    hint.textContent = data.truncated ? words('仅展示前 ' + data.items.length + ' 项 · 解析 ' + (data.count === null ? '数量未知' : data.count + ' 项'), 'Showing ' + data.items.length + ' of ' + (data.count === null ? 'an unknown total' : data.count), lang) : words('预览列表', 'Preview list', lang);
+    heading.append(title, hint); parent.appendChild(heading);
+    const metricItems = [
+      { label: words('解析成功', 'Parsed', lang), value: data.count },
+      { label: words('新增', 'New', lang), value: data.added, tone: 'success' },
+      { label: words('重复', 'Duplicate', lang), value: data.duplicates, tone: 'neutral' },
+      { label: words('已列跳过原因', 'Skip reasons listed', lang), value: data.errors.length, note: words('最多展示 50 项；不是跳过总数', 'Up to 50 shown; not a total') },
+    ];
+    const sharedMetrics = globalThis.SubHubPanelComponents?.metrics?.(metricItems, words('导入解析计数', 'Import parse counts', lang));
+    if (sharedMetrics) parent.appendChild(sharedMetrics);
+    else {
+      const metrics = doc.createElement('div'); metrics.className = 'import-preview-v2-metrics';
+      metricItems.forEach(item => { const node = doc.createElement('div'); node.className = 'import-preview-v2-metric'; const n = doc.createElement('strong'); n.textContent = item.value === null ? '—' : String(item.value); const l = doc.createElement('span'); l.textContent = item.label; node.append(n, l); if (item.note) { const note = doc.createElement('span'); note.textContent = item.note; node.appendChild(note); } metrics.appendChild(node); });
+      parent.appendChild(metrics);
+    }
+    const note = doc.createElement('p'); note.className = 'import-preview-v2-note';
+    note.textContent = data.countsKnown ? words('新增和重复仅依据当前接口返回的指纹计数；此预览不提供更名或删除差异。', 'New and duplicate counts use the fingerprint counts returned by the current API; rename or removal diffs are not provided.', lang) : words('部分计数未由接口提供，显示为未知；此预览不提供更名或删除差异。', 'Some counts were not provided by the API and remain unknown; rename or removal diffs are not provided.', lang);
+    parent.appendChild(note);
+    if (data.items.length) {
+      const protocolCounts = new Map();
+      data.items.forEach(item => protocolCounts.set(item.type, (protocolCounts.get(item.type) || 0) + 1));
+      const breakdown = doc.createElement('details'); breakdown.className = 'import-preview-v2-protocols';
+      const breakdownTitle = doc.createElement('summary');
+      breakdownTitle.textContent = words('协议构成（仅当前最多 60 项预览）', 'Protocol mix (current preview, up to 60 items)', lang);
+      const breakdownList = doc.createElement('ul');
+      const orderedProtocols = [...protocolCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      const summarizedProtocols = orderedProtocols.slice(0, 7);
+      if (orderedProtocols.length > 7) summarizedProtocols.push([words('其他协议', 'Other protocols', lang), orderedProtocols.slice(7).reduce((total, entry) => total + entry[1], 0)]);
+      summarizedProtocols.forEach(([protocol, total]) => {
+        const row = doc.createElement('li'); row.textContent = protocol + ': ' + total; breakdownList.appendChild(row);
+      });
+      breakdown.append(breakdownTitle, breakdownList); parent.appendChild(breakdown);
+    }
+    const controls = doc.createElement('div'); controls.className = 'import-preview-v2-controls'; controls.setAttribute('role', 'group'); controls.setAttribute('aria-label', words('预览筛选', 'Preview filters', lang));
+    const list = doc.createElement('div'); list.className = 'import-preview-v2-list'; list.setAttribute('aria-live', 'polite');
+    const filters = [ ['all', words('全部', 'All', lang)], ['new', words('新增', 'New', lang)], ['duplicate', words('重复', 'Duplicate', lang)] ]; let active = 'all';
+    const buttons = new Map();
+    const draw = () => { list.replaceChildren(); const shown = data.items.filter(item => active === 'all' || active === (item.duplicate ? 'duplicate' : 'new')); if (!shown.length) { const empty = doc.createElement('p'); empty.className = 'empty-mini'; empty.textContent = words('当前筛选没有可展示的节点。', 'No nodes match this filter.', lang); list.appendChild(empty); } shown.forEach(item => { const row = doc.createElement('div'); row.className = 'import-preview-v2-row ' + (item.duplicate ? 'is-duplicate' : 'is-new'); const name = doc.createElement('span'); name.className = 'pv-name'; name.textContent = item.name; const address = doc.createElement('span'); address.className = 'mono'; address.textContent = [item.server, item.port].filter(value => value !== '' && value !== null).join(':') || '—'; const type = doc.createElement('span'); type.className = 'type-badge'; type.textContent = item.type; const tag = doc.createElement('span'); tag.className = 'pv-tag'; tag.textContent = item.duplicate ? words('重复', 'Duplicate', lang) : words('新增', 'New', lang); row.append(name, type, address, tag); list.appendChild(row); }); };
+    filters.forEach(([value, label]) => { const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label; button.setAttribute('aria-pressed', String(value === active)); button.addEventListener('click', () => { active = value; buttons.forEach((node, key) => node.setAttribute('aria-pressed', String(key === active))); draw(); }); buttons.set(value, button); controls.appendChild(button); });
+    parent.append(controls, list); draw();
+    if (data.errors.length) { const errors = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = words('跳过原因（最多 50 项）', 'Skip reasons (up to 50)', lang); const errorList = doc.createElement('ul'); data.errors.forEach(value => { const item = doc.createElement('li'); item.textContent = value; errorList.appendChild(item); }); errors.append(summary, errorList); parent.appendChild(errors); }
+    return { data, list, setFilter(value) { if (buttons.has(value)) buttons.get(value).click(); }, destroy() { parent.replaceChildren(); } };
+  }
+
+  globalThis.SubHubImportPreviewV2 = Object.freeze({ normalize, render, MAX_ITEMS });
+})();

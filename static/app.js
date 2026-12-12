@@ -1816,6 +1816,8 @@ $('#importUrlForm').addEventListener('submit', async e => {
   }
   btnBusy(btn, true, '抓取中…');
   try {
+    await loadImportPreviewEnhancements();
+    if (!current()) return;
     const r = await previewImport({ mode: 'sub', value: url, name: $('#subName').value.trim() }, btn);
     if (!current()) return;
     if (r) {
@@ -1920,6 +1922,29 @@ function startCheckPolling() {
 let importPreviewOpen = false;
 let importPreviewOwner = null;
 function importCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
+
+let importPreviewEnhancementsRequest = null;
+function loadImportPreviewEnhancements() {
+  if (globalThis.SubHubImportPreviewV2) return Promise.resolve(true);
+  if (importPreviewEnhancementsRequest) return importPreviewEnhancementsRequest;
+  const load = (tag, url, ready) => new Promise(resolve => {
+    let element = document.querySelector?.('[data-import-preview-asset="' + tag + '"]');
+    if (ready()) return resolve(true);
+    if (element?.dataset.loaded === 'true') return resolve(true);
+    if (element) { element.remove(); element = null; }
+    element = document.createElement(tag);
+    let settled = false;
+    const finish = ok => { if (settled) return; settled = true; clearTimeout(timer); element.onload = element.onerror = null; if (ok) element.dataset.loaded = 'true'; else element.remove(); resolve(ok); };
+    const timer = setTimeout(() => finish(false), 5000);
+    if (tag === 'link') { element.rel = 'stylesheet'; element.href = url; } else { element.src = url; element.async = true; }
+    element.dataset.importPreviewAsset = tag;
+    element.onload = () => finish(tag === 'link' ? true : ready()); element.onerror = () => finish(false);
+    document.head.appendChild(element);
+  });
+  const request = (async () => { try { return await load('link', '/import-preview-v2.css', () => false) && await load('script', '/import-preview-v2.js', () => Boolean(globalThis.SubHubImportPreviewV2)); } catch { return false; } })();
+  importPreviewEnhancementsRequest = request.finally(() => { importPreviewEnhancementsRequest = null; });
+  return importPreviewEnhancementsRequest;
+}
 
 function classifyPasteContent(value) {
   const text = typeof value === 'string' ? value.trim().slice(0, 65536) : '';
@@ -2044,6 +2069,10 @@ async function previewImport(payload, origin) {
         more.textContent = '其余 ' + (count - rows.length) + ' 项未展开'; rows.push(more);
       }
       list.replaceChildren(...rows); list.setAttribute('aria-label', '预览节点列表');
+      if (typeof globalThis.SubHubImportPreviewV2?.render === 'function') {
+        list.hidden = false;
+        globalThis.SubHubImportPreviewV2.render(list, d, { language: globalThis.SubHubI18n?.getLang?.() });
+      }
       list.setAttribute('aria-busy', 'false');
       const mask = $('#previewMask');
       const previousFocus = origin || document.activeElement;
@@ -2138,6 +2167,8 @@ $('#btnImportPaste').addEventListener('click', async () => {
   if (!text) { toast('请先粘贴节点内容', 'warn'); return; }
   btnBusy(btn, true, '解析中…');
   try {
+    await loadImportPreviewEnhancements();
+    if (!current()) return;
     const r = await previewImport({ mode: 'text', value: text }, btn);
     if (!current()) return;
     if (r) $('#pasteBox').value = '';   // 仅确认导入后清空
@@ -2191,6 +2222,8 @@ $('#importFile').addEventListener('change', async e => {
       throw new Error('文件编码后的导入请求超过 8 MiB，请拆分后导入');
     }
     btnBusy(btn, true, '解析中…');
+    await loadImportPreviewEnhancements();
+    if (!current()) return;
     await previewImport(payload, btn);
   } catch (error) { if (current()) toast(error.message, 'err', 5200); }
   finally { if (current()) btnBusy(btn, false); }

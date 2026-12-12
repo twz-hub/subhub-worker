@@ -62,7 +62,8 @@ function harness() {
     btnBusy: (btn: any, busy: boolean) => { btn.disabled = busy; }, toast: (msg: string) => messages.push(msg),
     openDialogFocus: (_mask: unknown, initial: any) => initial.focus(),
     closeDialogFocus: (mask: any) => { mask.hidden = true; },
-    kindName: () => 'text', esc: String, setTimeout() {}, loadSubs() {}, loadCountries() {}, refreshSummary() {}, showNodeResults() {},
+    kindName: () => 'text', esc: String, setTimeout() {}, loadImportPreviewEnhancements: async () => false,
+    loadSubs() {}, loadCountries() {}, refreshSummary() {}, showNodeResults() {},
   });
   el('#importTabUrl').disabled = true;
   el('#previewMask').hidden = true;

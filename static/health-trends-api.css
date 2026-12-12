@@ -13,4 +13,12 @@
 .health-trends-api table { border-collapse: collapse; width: 100%; font-size: .85rem; }
 .health-trends-api th, .health-trends-api td { text-align: start; padding: 8px; border-bottom: 1px solid var(--border); }
 .health-trends-api caption { text-align: start; padding: 8px; color: var(--text-dim); }
+.health-trends-api h4 { margin: 16px 0 8px; }
+.health-trends-comparison { padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.health-trends-periods { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.health-trends-period { min-width: 0; }
+.health-trends-period strong { font-size: .85rem; }
+.health-trends-volume-samples { fill: currentColor; opacity: .45; }
+.health-trends-volume-failures { fill: var(--panel); stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 4 2; }
+@media (max-width: 480px) { .health-trends-periods { grid-template-columns: 1fr; } }
 @media (max-width: 480px) { .health-trends-api { padding: 12px; } .health-trends-controls { align-items: stretch; flex-direction: column; } }

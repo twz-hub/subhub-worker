@@ -28,14 +28,15 @@
   }
 
   function normalize(input, days) {
-    if (!input || input.version !== 1 || input.scope !== 'selected_nodes_retained_tcp_observations' ||
+    if (!allowedDays.includes(days) || !input || input.version !== 1 || input.scope !== 'selected_nodes_retained_tcp_observations' ||
       input.window?.days !== days || input.window?.timezone !== 'UTC' || !date(input.generatedAt) ||
       !date(input.window.from) || !date(input.window.through) || Date.parse(input.generatedAt) > Date.now() + 300000 ||
       input.scoring?.method !== 'retained_tcp_success_percentage' || input.scoring.minimumSamples !== 3 ||
       !Array.isArray(input.buckets) || input.buckets.length !== days || !count(input.summary?.nodeCount, 100) ||
       !count(input.summary?.skippedSamples) || !count(input.summary?.invalidSamples) || !count(input.summary?.oversizedHistories, input.summary.nodeCount)) return null;
     const from = Date.parse(input.window.from), through = Date.parse(input.window.through);
-    if (from > through || through !== Date.parse(input.generatedAt) || through - from >= days * 86400000 || from % 86400000 !== 0) return null;
+    if (from > through || through !== Date.parse(input.generatedAt) || through - from < (days - 1) * 86400000 ||
+      through - from >= days * 86400000 || from % 86400000 !== 0) return null;
     const summary = statistics(input.summary);
     if (!summary || summary.samples + input.summary.skippedSamples + input.summary.invalidSamples > input.summary.nodeCount * 40) return null;
     const buckets = input.buckets.map((bucket, index) => {
@@ -49,6 +50,70 @@
       generatedAt: new Date(Date.parse(input.generatedAt)).toISOString(), days, more: typeof input.nextCursor === 'string' && input.nextCursor.length > 0 };
   }
 
+  function comparison(data) {
+    const width = Math.floor((data.buckets.length - 1) / 2);
+    const aggregate = buckets => {
+      const samples = buckets.reduce((total, bucket) => total + bucket.samples, 0);
+      const successes = buckets.reduce((total, bucket) => total + bucket.successes, 0);
+      return { samples, rate: samples >= 3 ? Math.round(successes * 1000 / samples) / 10 : null,
+        from: buckets[0]?.day || null, through: buckets.at(-1)?.day || null };
+    };
+    const complete = data.buckets.slice(0, -1);
+    const previous = aggregate(width ? complete.slice(-width * 2, -width) : []);
+    const recent = aggregate(width ? complete.slice(-width) : []);
+    return { width, previous, recent, delta: previous.rate === null || recent.rate === null ? null : Math.round((recent.rate - previous.rate) * 10) / 10 };
+  }
+
+  function renderComparison(data) {
+    const result = comparison(data);
+    const box = create('section', undefined, 'health-trends-comparison');
+    box.setAttribute('aria-label', label('完整 UTC 日对比', 'Complete UTC day comparison'));
+    box.appendChild(create('h4', label('相邻等长窗口对比', 'Adjacent equal-length windows')));
+    if (!result.width) {
+      box.appendChild(create('p', label('1 天窗口不足以比较两个完整 UTC 日区间。请选择 7、14 或 30 天窗口后手动读取。', 'A one-day window cannot compare two complete UTC day periods. Choose 7, 14 or 30 days and load manually.')));
+      return box;
+    }
+    const cards = create('div', undefined, 'health-trends-periods');
+    for (const [title, period] of [[label('前段', 'Earlier'), result.previous], [label('近段', 'Recent'), result.recent]]) {
+      const card = create('div', undefined, 'health-trends-period');
+      card.append(create('strong', title + ' · ' + period.from + ' — ' + period.through),
+        create('p', (period.rate === null ? label('证据不足', 'Insufficient evidence') : period.rate + '%') + label(' · 样本 ', ' · Samples ') + period.samples));
+      cards.appendChild(card);
+    }
+    box.append(cards, create('p', result.delta === null
+      ? label('每段至少需要 3 个有效 TCP 样本才显示变化。', 'At least 3 valid TCP samples per period are required to show a change.')
+      : label('近段相对前段：', 'Recent minus earlier: ') + (result.delta > 0 ? '+' : '') + result.delta + label(' 个百分点', ' percentage points')),
+    create('p', label('仅比较本次范围中最后两个等长完整 UTC 日区间，排除今天的部分日；成功率按样本加权。采样频率和节点覆盖可能不同，变化不代表故障归因或未来表现。',
+      'Compares the latest two equal-length complete UTC day periods in this response, excluding today’s partial day. Rates are weighted by sample count. Sampling frequency and node coverage may differ; changes do not establish causes or future performance.')));
+    return box;
+  }
+
+  function renderVolume(data) {
+    const heading = create('h4', label('每日样本量与失败样本', 'Daily sample volume and failures'));
+    const svg = document.createElementNS(namespace, 'svg');
+    svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', label('每日有效样本量，失败样本以虚线边框标记；数值见下方表格', 'Daily valid sample volume, with dashed outlines for failures; values follow in the table'));
+    const maximum = Math.max(1, ...data.buckets.map(bucket => bucket.samples));
+    const step = 560 / data.buckets.length;
+    data.buckets.forEach((bucket, index) => {
+      if (!bucket.samples) return;
+      const horizontal = 20 + index * step + step * .15;
+      for (const [kind, samples] of [['samples', bucket.samples], ['failures', bucket.failures]]) {
+        if (!samples) continue;
+        const height = samples * 120 / maximum;
+        const bar = document.createElementNS(namespace, 'rect');
+        bar.setAttribute('x', String(horizontal)); bar.setAttribute('y', String(140 - height));
+        bar.setAttribute('width', String(step * .7)); bar.setAttribute('height', String(height));
+        bar.setAttribute('class', 'health-trends-volume-' + kind);
+        const title = document.createElementNS(namespace, 'title');
+        title.textContent = bucket.day + label(' · 样本 ', ' · Samples ') + bucket.samples + label(' · 失败 ', ' · Failures ') + bucket.failures;
+        bar.appendChild(title); svg.appendChild(bar);
+      }
+    });
+    return [heading, create('p', label('实色柱为有效样本总数，虚线柱为其中失败数；零样本不画柱。每日成功率折线的权重可由样本量核对。',
+      'Solid bars show all valid samples; dashed bars show failures within them. Days without samples have no bar. Volume provides context for the daily success-rate line.')), svg];
+  }
+
   function render(data) {
     content.replaceChildren();
     const heading = create('h3', label('保留历史 TCP 成功率', 'Retained TCP observation success rate'));
@@ -58,7 +123,7 @@
       label(' · 成功率 ', ' · Success rate ') + (data.summary.rate === null ? '—' : data.summary.rate + '%') +
       label(' · 跳过/无效/超大历史 ', ' · Skipped/invalid/oversized histories ') + data.skipped + '/' + data.invalid + '/' + data.oversized);
     const time = create('p', label('服务端采样时间：', 'Server snapshot: ') + data.generatedAt + (data.more ? label(' · 仅当前页，未自动读取后续页', ' · Current page only; later pages are not fetched automatically') : ''));
-    content.append(heading, note, totals, time);
+    content.append(heading, note, totals, time, renderComparison(data));
     if (!data.summary.samples) content.appendChild(create('p', label('范围内暂无有效 TCP 样本。可在测活后手动重新读取；不会自动测活。', 'No valid TCP samples in this scope. Load again after probing; this panel never starts probes automatically.')));
     const svg = document.createElementNS(namespace, 'svg');
     svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
@@ -74,6 +139,7 @@
       segment += (index > 0 && data.buckets[index - 1].rate !== null ? 'L' : 'M') + horizontal + ' ' + vertical;
     }
     const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', segment); svg.appendChild(path); content.appendChild(svg);
+    content.append(...renderVolume(data));
     const details = create('details'), summary = create('summary', label('查看每日样本与成功延迟中位数', 'View daily samples and median successful latency'));
     const table = create('table'), caption = create('caption', label('当前范围 UTC 日统计；延迟仅含成功且提供有效延迟的样本', 'UTC daily statistics for this scope; latency uses successful samples with valid latency only'));
     const head = create('tr');
@@ -150,7 +216,7 @@
     content = create('div', undefined, 'health-trends-content'); controls.append(field, button); root.append(heading, controls, status, content); parent.appendChild(root); root.hidden = !authorized(); return root;
   }
 
-  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize,
-    sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); if (root) root.hidden = !authorized(); },
+  window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison,
+    sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); else if (cache) render(cache.data); if (root) root.hidden = !authorized(); },
   });
 })();
