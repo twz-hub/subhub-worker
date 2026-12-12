@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { evaluateSourceSla, validateSourceSlaPolicy } from '../src/source-sla';
+
+const now = Date.UTC(2026, 11, 12);
+const success = (attempts: number, successes: number, lastSyncAt = now) => ({ attempts, successes,
+  lastHashHit: 0, lastSyncAt, lastAttemptAt: now, lastHashHitAt: null, observedSince: now - 1000, lastError: null });
+
+test('source SLA keeps insufficient and disabled sources unknown and reports threshold breaches', () => {
+  const result = evaluateSourceSla([
+    { id: 'few', enabled: true, observation: success(2, 1) },
+    { id: 'disabled', enabled: false, observation: success(10, 0) },
+    { id: 'met', enabled: true, observation: success(10, 8) },
+    { id: 'failed', enabled: true, observation: success(10, 2) },
+    { id: 'stale', enabled: true, observation: success(10, 9, now - 8 * 86_400_000) },
+  ], undefined, now);
+  assert.equal(result.sources.find(row => row.sourceId === 'few')?.status, 'unknown');
+  assert.equal(result.sources.find(row => row.sourceId === 'disabled')?.status, 'unknown');
+  assert.equal(result.sources.find(row => row.sourceId === 'met')?.status, 'within_sla');
+  assert.deepEqual(result.sources.find(row => row.sourceId === 'failed')?.findings.map(row => row.code), ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
+  assert.deepEqual(result.sources.find(row => row.sourceId === 'stale')?.findings.map(row => row.code), ['SLA_SYNC_SUCCESS_STALE']);
+  assert.equal(result.summary.breached, 2);
+});
+
+test('source SLA bounds policy, rows, timestamps and exposes no source metadata', () => {
+  const policy = { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 0.25 };
+  assert.deepEqual(validateSourceSlaPolicy(policy), policy);
+  for (const invalid of [null, { ...policy, secret: 'x' }, { ...policy, staleAfterMs: 1 },
+    { ...policy, minimumAttempts: 101 }, { ...policy, maximumFailureRate: 2 }]) {
+    assert.throws(() => validateSourceSlaPolicy(invalid));
+  }
+  assert.throws(() => evaluateSourceSla(Array(101).fill({ id: 'x' }), undefined, now));
+  assert.throws(() => evaluateSourceSla([{ id: '__proto__' }, { id: '__proto__' }], undefined, now));
+  const result = evaluateSourceSla([{ id: 'source-1', enabled: true, observation: { attempts: 5, successes: 4,
+    lastSyncAt: now + 10_000, url: 'https://private/token', lastError: 'secret' } }], undefined, now);
+  const text = JSON.stringify(result);
+  assert.ok(!text.includes('private') && !text.includes('secret'));
+  assert.equal(result.sources[0].lastSuccessAt, null);
+});

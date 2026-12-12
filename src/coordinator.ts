@@ -15,6 +15,10 @@ import { normalizeSmartGroupsPolicy, type SmartGroupsPolicy } from './smart-grou
 import { normalizeExportTemplatePolicy, type ExportTemplatePolicy } from './export-templates';
 import { normalizeConfigHistory, recordConfigChange, rollbackConfig, configHistoryView, type ConfigHistory, type ConfigPolicyBundle } from './config-history';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
+import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
+import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
+  type AuditAlertPolicy, type AuditAlertSuppression } from './audit-alerts';
+import { compareConfigSnapshots } from './config-snapshot-diff';
 import { StagedSync } from './staged-sync';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
@@ -26,7 +30,7 @@ import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQue
   extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
   type SchedulerState } from './scheduler';
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
-import { AppSignal, json } from './util';
+import { AppSignal, json, PublicError } from './util';
 import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
   type SourceSyncOutcome, type SyncObservationsState } from './sync-observations';
 
@@ -86,6 +90,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private usageHistory!: UsageRollup;
   private savedHistory = '';
   private savedUsageHistory = '';
+  private nodeTagPolicy!: NodeTagPolicy;
+  private auditAlertPolicy!: AuditAlertPolicy;
+  private auditAlertSuppression!: AuditAlertSuppression;
+  private savedAuditAlertSuppression = '';
   private savedRateLimits = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
@@ -94,7 +102,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression']);
       this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
       this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
       this.savedHistory = JSON.stringify(this.policyHistory);
@@ -106,6 +114,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.orderPolicy = normalizeDistributionOrderPolicy(extra?.distributionOrder);
       this.groupPolicy = normalizeSmartGroupsPolicy(extra?.smartGroups);
       this.templatePolicy = normalizeExportTemplatePolicy(extra?.exportTemplate);
+      this.nodeTagPolicy = normalizeNodeTagPolicy(extra?.nodeTags);
+      this.auditAlertPolicy = validateAuditAlertPolicy(extra?.auditAlerts ?? auditAlertPolicyDefaults());
+      this.auditAlertSuppression = normalizeAuditAlertSuppression(stored.get('audit-alert-suppression'));
+      this.savedAuditAlertSuppression = JSON.stringify(this.auditAlertSuppression);
       try { this.retention = normalizeRetentionPolicy(extra?.retention); } catch {}
       const cleanup = extra?.cleanup as typeof this.cleanupState | undefined;
       if (cleanup && Number.isSafeInteger(cleanup.nextAt) && cleanup.nextAt >= 0 && Number.isSafeInteger(cleanup.metadataAt) &&
@@ -176,6 +188,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return result.retrySeconds;
         },
         rateLimitStatus: () => apiRateLimitView(this.rateLimits),
+        nodeTagPolicy: () => structuredClone(this.nodeTagPolicy),
+        setNodeTagPolicy: policy => { this.nodeTagPolicy = policy; this.cache.clear(); },
+        auditAlertPolicy: () => structuredClone(this.auditAlertPolicy),
+        updateAuditAlertPolicy: policy => { this.auditAlertPolicy = policy; },
+        setAuditAlertPolicy: policy => { this.auditAlertPolicy = policy; },
+        auditAlerts: () => {
+          const result = evaluateAuditAlerts(this.auditLog, this.auditAlertPolicy, this.auditAlertSuppression);
+          this.auditAlertSuppression = result.suppression;
+          return result;
+        },
+        compareConfigSnapshots: (fromRevision, toRevision) => {
+          const from = this.policyHistory.entries.find(entry => entry.revision === fromRevision);
+          const to = this.policyHistory.entries.find(entry => entry.revision === toRevision);
+          if (!from || !to) throw new PublicError('配置快照版本无效');
+          return compareConfigSnapshots(from, to);
+        },
         registerDeviceSession: async entry => registerSession(this.deviceSessionState, entry),
         checkDeviceSession: async (userId, version, sid) => checkSession(this.deviceSessionState, userId, version, sid),
         deviceSessions: async (userId, version, sid) => listSessions(this.deviceSessionState, userId, version, sid),
@@ -287,7 +315,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private async saveState() {
     this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view());
     const history = JSON.stringify(this.policyHistory), usageHistory = JSON.stringify(this.usageHistory);
-    const extra = { ...this.policyBundle(), cleanup: this.cleanupState };
+    const extra = { ...this.policyBundle(), nodeTags: this.nodeTagPolicy, auditAlerts: this.auditAlertPolicy, cleanup: this.cleanupState };
     const serializedExtra = JSON.stringify(extra);
     if (serializedExtra !== this.savedExtra || history !== this.savedHistory || usageHistory !== this.savedUsageHistory) {
       const update: Record<string, unknown> = {};
@@ -311,15 +339,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const syncObservations = JSON.stringify(this.syncObservations);
     const signedLinks = JSON.stringify(this.signedLinks), healthAlerts = JSON.stringify(this.healthAlerts);
     const auditLog = JSON.stringify(this.auditLog);
+    const auditSuppression = JSON.stringify(this.auditAlertSuppression);
     const sourceLabels = JSON.stringify(this.sourceLabelState), regionalProbes = JSON.stringify(this.regionalState);
     const scoreSnapshots = JSON.stringify(this.scoreSnapshots);
     const deviceSessions = JSON.stringify(this.deviceSessionState);
-    const update: Record<string, SchedulerState | Usage | DownloadBudget | SyncObservationsState | SignedLinksState | HealthAlertState | AuditLogState | SourceLabelsState | RegionalProbesState | ScoreSnapshotsState | DeviceSession[]> = {};
+    const update: Record<string, unknown> = {};
     if (deviceSessions !== this.savedDeviceSessions) update['device-sessions'] = this.deviceSessionState;
     if (scoreSnapshots !== this.savedScoreSnapshots) update['score-snapshots'] = this.scoreSnapshots;
     if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
     if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
     if (auditLog !== this.savedAuditLog) update['audit-log'] = this.auditLog;
+    if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
     if (scheduler !== this.savedScheduler) update.scheduler = this.scheduler;
@@ -333,6 +363,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
     this.savedAuditLog = auditLog;
+    this.savedAuditAlertSuppression = auditSuppression;
     this.savedSourceLabels = sourceLabels;
     this.savedRegionalProbes = regionalProbes;
     this.savedScoreSnapshots = scoreSnapshots;

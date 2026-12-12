@@ -16,6 +16,15 @@
 
 | Method | Path | 权限 | 用途 |
 | --- | --- | --- | --- |
+| GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |
+| GET | /api/nodes/tag-rules | admin | 查询默认关闭的节点标签规则 |
+| POST | /api/nodes/tag-rules | admin | 更新节点标签规则 |
+| GET | /api/nodes/tag-rules/preview | admin | 有界只读节点规则标签预览 |
+| GET | /api/export/manifest | admin | 有界分页导出增量清单 |
+| GET | /api/audit/alerts/policy | admin | 查询审计告警策略 |
+| POST | /api/audit/alerts/policy | admin | 更新审计告警策略 |
+| GET | /api/audit/alerts | admin | 查询审计告警及抑制状态 |
+| GET | /api/config/compare | admin | 比较非密钥配置快照策略 |
 | GET | /api/subs/conflicts/preview | admin | 来源共享归属及同步字段策略只读预览 |
 | GET | /api/health/report | admin | 有界脱敏健康报告 JSON 或文本 |
 | GET | /api/subs/anomalies | admin | 保留同步观测的异常检测 |

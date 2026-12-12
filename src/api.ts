@@ -35,6 +35,10 @@ import { subscriptionAnomalyReport } from './subscription-anomalies';
 import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
 import { healthReport, healthReportText } from './health-report';
+import { evaluateSourceSla } from './source-sla';
+import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
+import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
+import { validateAuditAlertPolicy } from './audit-alerts';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -105,6 +109,49 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/subs/sla': async ctx => {
+    if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
+    const [rows, settings] = await Promise.all([
+      ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>(), getSettings(ctx.env),
+    ]);
+    const enabled = ctx.env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
+    return ok(evaluateSourceSla(rows.results.map(row => ({ id: row.id, observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id), enabled }))));
+  },
+  'GET /api/nodes/tag-rules': async ctx => ctx.env.CLOUD?.nodeTagPolicy
+    ? ok({ policy: ctx.env.CLOUD.nodeTagPolicy() }) : fail('节点标签规则需要云端协调器', 503),
+  'POST /api/nodes/tag-rules': async ctx => {
+    if (!ctx.env.CLOUD?.setNodeTagPolicy) return fail('节点标签规则需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('节点标签规则无效');
+    const policy = validateNodeTagPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setNodeTagPolicy(policy);
+    return ok({ policy });
+  },
+  'GET /api/nodes/tag-rules/preview': async ctx => {
+    if (ctx.url.search) throw new PublicError('节点标签预览查询参数无效');
+    const policy = ctx.env.CLOUD?.nodeTagPolicy?.();
+    if (!policy) return fail('节点标签规则需要云端协调器', 503);
+    const nodes = await exportNodes(ctx.env);
+    return ok({ version: 1, scope: 'current_node_rule_tag_preview', nodeCount: nodes.length,
+      nodes: applyNodeTagRules(nodes, policy).map(node => ({ id: node.id, tags: node.rule_tags || [] })) });
+  },
+  'GET /api/export/manifest': async ctx => {
+    const target = ctx.url.searchParams.get('format') || 'clash';
+    if (!['clash', 'singbox', 'base64', 'links'].includes(target)) throw new PublicError('导出清单格式无效');
+    const after = ctx.url.searchParams.get('after') || '', limitText = ctx.url.searchParams.get('limit') || '100';
+    let unknown = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (!['format', 'after', 'limit'].includes(key)) unknown = true; });
+    if (ctx.url.searchParams.getAll('format').length > 1 || ctx.url.searchParams.getAll('after').length > 1 ||
+        ctx.url.searchParams.getAll('limit').length > 1 || unknown ||
+        !/^(?:[1-9]|[1-9][0-9]|100)$/.test(limitText)) throw new PublicError('导出清单查询参数无效');
+    const nodes = await exportNodes(ctx.env);
+    const template = ctx.env.CLOUD?.exportTemplate?.();
+    const templated = template ? applyExportTemplate(nodes, template, target as ExportTemplateTarget) : nodes;
+    const groups = ctx.env.CLOUD?.smartGroups?.();
+    const selected = groups ? applySmartGroups(templated, groups) : templated;
+    const policyVersion = await sha256(JSON.stringify({ groups, template, order: ctx.env.CLOUD?.distributionOrder?.() }));
+    const manifest = await buildNodeExportManifest(selected, target as 'clash' | 'singbox' | 'base64' | 'links', policyVersion);
+    return ok(pageExportManifest(manifest, after, Number(limitText)));
+  },
   'GET /api/subs/conflicts/preview': async ctx => ok(await previewSyncConflicts(ctx.env, ctx.url)),
   'GET /api/health/report': async ctx => {
     const result = await healthReport(ctx.env, ctx.url);
@@ -152,6 +199,16 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/config/history': async ctx => ctx.env.CLOUD?.configHistory
     ? ok(ctx.env.CLOUD.configHistory()) : fail('配置历史需要云端协调器', 503),
+  'GET /api/config/compare': async ctx => {
+    if (!ctx.env.CLOUD?.compareConfigSnapshots) return fail('配置快照比较需要云端协调器', 503);
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (!['fromRevision', 'toRevision'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
+    if (invalid || ctx.url.searchParams.getAll('fromRevision').length !== 1 || ctx.url.searchParams.getAll('toRevision').length !== 1) throw new PublicError('配置快照比较参数无效');
+    const parseRevision = (value: string) => /^(?:0|[1-9]\d{0,15})$/.test(value) ? Number(value) : NaN;
+    const from = parseRevision(ctx.url.searchParams.get('fromRevision')!), to = parseRevision(ctx.url.searchParams.get('toRevision')!);
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) throw new PublicError('配置快照版本无效');
+    return ok(ctx.env.CLOUD.compareConfigSnapshots(from, to));
+  },
   'POST /api/config/rollback': async ctx => {
     if (!ctx.env.CLOUD?.rollbackConfig) return fail('配置回滚需要云端协调器', 503);
     if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'targetRevision') || !Object.hasOwn(ctx.data, 'expectedRevision')) throw new PublicError('配置回滚参数无效');
@@ -281,6 +338,19 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+  'GET /api/audit/alerts/policy': async ctx => ctx.env.CLOUD?.auditAlertPolicy
+    ? ok({ policy: ctx.env.CLOUD.auditAlertPolicy() }) : fail('审计告警需要云端协调器', 503),
+  'POST /api/audit/alerts/policy': async ctx => {
+    if (!ctx.env.CLOUD?.setAuditAlertPolicy) return fail('审计告警需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('审计告警策略参数无效');
+    const policy = validateAuditAlertPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setAuditAlertPolicy(policy);
+    return ok({ policy });
+  },
+  'GET /api/audit/alerts': async ctx => {
+    if (ctx.url.search) throw new PublicError('审计告警查询参数无效');
+    return ctx.env.CLOUD?.auditAlerts ? ok(ctx.env.CLOUD.auditAlerts()) : fail('审计告警需要云端协调器', 503);
+  },
   'POST /api/subscriptions/signed-link': async ctx => {
     if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
     const { token, target, ttlSeconds } = ctx.data;
@@ -688,7 +758,7 @@ export async function subscriptionResponse(ctx: Context) {
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
-const unlockedPosts = new Set(['POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',

@@ -19,6 +19,10 @@ import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { usageRollupView } from './usage-rollup';
 import type { apiRateLimitView } from './api-rate-limits';
+import type { NodeTagPolicy } from './node-tag-rules';
+import type { AuditAlertPolicy } from './audit-alerts';
+import type { evaluateAuditAlerts } from './audit-alerts';
+import type { compareConfigSnapshots } from './config-snapshot-diff';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -200,6 +204,13 @@ export function invalidateHealthViews(cache: ApplicationCache): void {
 }
 
 export interface CloudRuntime {
+  auditAlertPolicy?(): AuditAlertPolicy;
+  setAuditAlertPolicy?(policy: AuditAlertPolicy): void;
+  auditAlerts?(): ReturnType<typeof evaluateAuditAlerts>;
+  updateAuditAlertPolicy?(policy: AuditAlertPolicy): void;
+  compareConfigSnapshots?(fromRevision: unknown, toRevision: unknown): ReturnType<typeof compareConfigSnapshots>;
+  nodeTagPolicy?(): NodeTagPolicy;
+  setNodeTagPolicy?(policy: NodeTagPolicy): void;
   rateLimitStatus?(): ReturnType<typeof apiRateLimitView>;
   exportTemplate?(): ExportTemplatePolicy;
   setExportTemplate?(policy: ExportTemplatePolicy): void;

@@ -97,6 +97,8 @@ Cloudflare 平台日额度在 **00:00 UTC（北京时间 08:00）**重置；本�
 
 ## 功能与兼容性
 
+后端新增[订阅源 SLA 报告](docs/source-sla.md)、默认关闭且只做投影的[节点标签规则](docs/node-tag-rules.md)、[导出增量清单](docs/export-incremental.md)、默认关闭的[审计告警](docs/audit-alerts.md)和[配置快照对比](docs/config-snapshot-diff.md)。SLA 基于保留累计观测，不是可用性承诺；增量清单需要读取现有库存，不能替代完整订阅正文。均不自动改节点数据或发起网络探测。
+
 新增管理员[订阅异常检测](docs/subscription-anomalies.md)、[节点历史时间点回放](docs/node-history-replay.md)、[同步冲突策略预览](docs/sync-conflicts.md)与 [JSON/文本健康报告](docs/health-report.md)。这些接口只使用已有观测，不触发远程探测；[限流二期](docs/api-rate-limits.md)为重型和写入请求保留部分低用量账户容量。离线[备份加密工具](docs/backup-recovery.md)支持不落明文的 `verify` 与 `rekey`，保持旧归档兼容；本轮源码提交不代表部署。
 
 管理员新增后端契约：来源[质量预测](docs/source-quality-prediction.md)、库存[去重预览](docs/dedup-preview.md)、默认关闭的[声明式导出模板](docs/export-templates.md)、非密钥策略[版本回滚](docs/config-history.md)和[每日观测用量](docs/usage-rollup.md)。去重只返回预览，预测不自动停用来源；策略和有界统计保存在 DO，不增加业务 D1 写入。监控支持显式启用的[本地 Webhook 重试队列](docs/webhook-retry-queue.md)，通知仍默认关闭，不改变 Worker 出站开关。

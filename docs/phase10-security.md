@@ -1,0 +1,3 @@
+# Backend policy feature security checks
+
+`tests/phase10-security.test.ts` exercises malformed cumulative SLA observations, safe fixed tag labels, export-manifest bounds and redaction, and policy-only snapshot comparison. The rule engine emits constrained labels but does not render HTML or alter user groups. Manifest hashes may identify a node by its ID and are not a replacement for authenticated subscription content. SLA and audit alert results are aggregate evidence, not enforcement actions. Configuration comparison returns only allowlisted policy-family names and revisions; it never returns policy values or secret settings.

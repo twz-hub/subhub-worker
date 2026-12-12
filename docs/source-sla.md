@@ -1,0 +1,12 @@
+# Source synchronization SLA
+
+`evaluateSourceSla(rows, policy?, nowMs?)` is a deterministic report-only evaluator over existing Durable Object sync observations. It performs no remote fetch, database write, source disablement, retry, or scheduling change. The application API layer owns authentication and selecting current source IDs.
+
+The default version-1 policy requires at least five observed attempts, allows a failure rate up to 50%, and marks the last successful sync stale after seven days. A failure rate strictly above the allowed threshold or a last successful sync strictly older than the stale bound is a breach. Policy bounds are 60 seconds through 30 days, one through 100 attempts, and a failure rate between zero and one. Unknown keys and malformed policies are rejected.
+
+`enabled:false` sources and sources below the minimum attempt count remain `unknown`; this avoids treating absent or sparse observations as healthy or failing. A source with no successful observation cannot be declared stale because there is no reliable retained start boundary for its service expectation. Hash-hit ratios do not affect SLA. Output contains source IDs, bounded counters, fixed finding codes, and policy; provider URLs, names, error text, traffic headers and credentials are omitted.
+
+The underlying counters are cumulative over retained DO observations, not a reconstructed rolling SLA window. This is an operational summary for triage, not a contractual uptime guarantee or platform availability measurement. Alerts never imply automatic remediation.
+# API 接入
+
+`GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。
