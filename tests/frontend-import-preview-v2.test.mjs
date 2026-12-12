@@ -36,12 +36,15 @@ test('local name and protocol search composes with status filters without changi
   assert.equal(search.type, 'search');
   assert.equal(search.maxLength, 80);
   assert.equal(search.attributes['aria-label'], '按名称或协议查找预览节点');
+  const filterButtons = controls.children.filter(child => child.tagName === 'button' && !child.className.includes('address-toggle'));
+  assert.deepEqual(filterButtons.map(button => button.textContent), ['全部 (3)', '新增 (2)', '重复 (1)']);
+  assert.equal(filterButtons[2].textContent, '重复 (1)');
   search.value = 'VLESS'; search.events.input();
   assert.match(flatten(view.list), /Tokyo edge/); assert.match(flatten(view.list), /Kyoto relay/);
   assert.doesNotMatch(flatten(view.list), /Osaka exit/);
   assert.match(count.textContent, /显示 2 \/ 3 个预览节点/);
   assert.match(count.textContent, /筛选不改变导入范围/);
-  controls.children.find(child => child.textContent === '重复').click();
+  controls.children.find(child => child.textContent.startsWith('重复')).click();
   assert.match(flatten(view.list), /Tokyo edge/); assert.doesNotMatch(flatten(view.list), /Kyoto relay/);
   assert.match(count.textContent, /显示 1 \/ 3 个预览节点/);
   search.value = 'Osaka'; search.events.input();

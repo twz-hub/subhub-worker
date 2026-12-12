@@ -174,7 +174,12 @@
     content.append(renderComparison(data), create('h4', label('每日 TCP 成功率', 'Daily TCP success rate')));
     const svg = document.createElementNS(namespace, 'svg');
     svg.setAttribute('viewBox', '0 0 600 160'); svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', label('每日 TCP 成功率，完整数据见下方表格', 'Daily TCP success rate; full data follows in the table'));
+    svg.setAttribute('aria-label', label('每日 TCP 成功率，纵轴百分比；完整数据见下方表格', 'Daily TCP success rate, vertical axis in percent; full data in the table'));
+    for (const [rate, vertical] of [[100, 20], [50, 80], [0, 140]]) {
+      const tick = document.createElementNS(namespace, 'text');
+      tick.setAttribute('x', '0'); tick.setAttribute('y', String(vertical + 4));
+      tick.setAttribute('class', 'health-trends-rate-tick'); tick.textContent = rate + '%'; svg.appendChild(tick);
+    }
     let segment = '';
     for (const [index, bucket] of data.buckets.entries()) {
       if (bucket.rate === null) { segment += ' '; continue; }
@@ -182,7 +187,9 @@
       const vertical = 140 - bucket.rate * 1.2;
       const point = document.createElementNS(namespace, 'circle');
       point.setAttribute('cx', String(horizontal)); point.setAttribute('cy', String(vertical)); point.setAttribute('r', '4');
-      const title = document.createElementNS(namespace, 'title'); title.textContent = bucket.day + ': ' + bucket.rate + '%'; point.appendChild(title); svg.appendChild(point);
+      const title = document.createElementNS(namespace, 'title');
+      title.textContent = bucket.day + ' · ' + bucket.rate + '% · ' + bucket.samples + label(' 个样本，失败 ', ' samples, failed ') + bucket.failures;
+      point.appendChild(title); svg.appendChild(point);
       segment += (index > 0 && data.buckets[index - 1].rate !== null ? 'L' : 'M') + horizontal + ' ' + vertical;
     }
     const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', segment); svg.appendChild(path); content.appendChild(svg);

@@ -22,7 +22,6 @@
 <link rel="stylesheet" href="/node-compare.css">
 <link rel="stylesheet" href="/node-window.css">
 <link rel="stylesheet" href="/panel-account-switch.css">
-<link rel="stylesheet" href="/panel-layout.css">
 </head>
 <body>
 
@@ -306,7 +305,10 @@
       <button id="panelOfflineLoad" class="btn btn-ghost btn-sm" type="button" aria-describedby="panelOfflineLoadStatus">加载离线参考状态</button>
       <p id="panelOfflineLoadStatus" class="hint" role="status" aria-live="polite">将在总览数据加载后按需初始化；不发出额外数据请求。</p>
     </div>
-    <div id="panelLayoutMount"></div>
+    <div id="panelLayoutMount">
+      <button id="panelLayoutLoad" class="btn btn-ghost btn-sm role-admin-only" type="button" aria-describedby="panelLayoutLoadStatus">加载布局设置</button>
+      <p id="panelLayoutLoadStatus" class="hint role-admin-only" role="status" aria-live="polite">按需加载本地布局编辑器；不会发出数据请求。</p>
+    </div>
 
     <div class="stat-grid">
       <button class="stat-card" type="button" data-node-status="" title="查看全部节点">
@@ -1064,7 +1066,6 @@
 <script defer src="/node-compare.js"></script>
 <script defer src="/node-window.js"></script>
 <script defer src="/panel-account-switch.js"></script>
-<script defer src="/panel-layout.js"></script>
 <script defer src="/panel-deferred-assets.js"></script>
 <script defer src="/panel-accessibility.js"></script>
 <script defer src="/app.js"></script>

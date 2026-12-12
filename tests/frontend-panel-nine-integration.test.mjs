@@ -22,15 +22,16 @@ test('deferred panel modules mount only through guarded callbacks', () => {
   for (const name of ['SubHubPanelNodeMap', 'SubHubPanelSubHealth', 'SubHubPanelNodeTags', 'SubHubPanelPwa', 'SubHubPanelSubCalendar', 'SubHubPanelBatchExport', 'SubHubPanelThemeEditor']) {
     context[name] = { bind(value) { bound.set(name, value); }, mount(parent) { mounted.push(parent); } };
   }
+  context.SubHubPanelLayout = { bind(value) { bound.set('SubHubPanelLayout', value); }, mount(parent) { mounted.push(parent); } };
   runInNewContext(source, context);
   assert.equal(mounted.length, 0);
-  assert.equal(callbacks.size, 30);
+  assert.equal(callbacks.size, 31);
   for (const [name, entry] of callbacks) {
     assert.equal(entry.guard.authorized(), true);
     assert.equal(entry.guard.epoch(), 7);
     entry.mount(name);
   }
-  assert.equal(mounted.length, 30);
+  assert.equal(mounted.length, 31);
   assert.deepEqual(updates, [context.state.subs]);
   assert.deepEqual(bound.get('SubHubPanelHealthCalendar').getNodes(), []);
   assert.deepEqual(bound.get('SubHubPanelSubscriptionTraffic').getSubs(), ['source']);

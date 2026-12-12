@@ -3609,6 +3609,10 @@ globalThis.SubHubPanelDeferredAssets?.register('panelKeyboardMacros', parent => 
   } });
   globalThis.SubHubPanelKeyboardMacros?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubPanelDeferredAssets?.register('panelLayout', parent => {
+  globalThis.SubHubPanelLayout?.bind({ authorized: isAdmin, epoch: () => authEpoch });
+  globalThis.SubHubPanelLayout?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
   globalThis.SubHubPanelChartPng?.bind({ authorized: isAdmin, epoch: () => authEpoch, getCharts: () => {
     const charts = [];

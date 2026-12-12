@@ -52,6 +52,10 @@ test('trends load on demand, cache for the scope and expose only bounded aggrega
   assert.equal(await view.api.refresh(), true);
   assert.equal(view.requests.length, 1);
   assert.ok(view.root.children[3].children.some(node => node.tag === 'svg'));
+  const rateChart = view.root.children[3].children.find(node => node.tag === 'svg' && node.children.some(child => child.tag === 'circle'));
+  assert.match(rateChart.attributes['aria-label'], /纵轴百分比/);
+  assert.deepEqual(rateChart.children.filter(child => child.tag === 'text').map(child => child.textContent), ['100%', '50%', '0%']);
+  assert.match(rateChart.children.find(child => child.tag === 'circle').children[0].textContent, /1 个样本，失败 0/);
   assert.match(view.root.textContent, /无样本日不代表故障/);
   assert.match(view.root.textContent, /完整 UTC 日采样：0\/6 天达到 3 个样本/);
   assert.match(view.root.textContent, /最长采样空白：5 天/);

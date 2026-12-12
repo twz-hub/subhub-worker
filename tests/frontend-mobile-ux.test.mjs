@@ -87,6 +87,9 @@ test('touch and narrow-screen rules retain visible focus, 44px controls and wrap
   assert.match(css, /summary:focus-visible[^}]*outline: 2px/s);
   assert.match(css, /\.toolbar-batch \{ position: static; flex-wrap: wrap; \}/);
   assert.match(css, /@media \(max-width: 380px\)/);
+  assert.match(css, /\.connection-notice > span \{ flex-basis: 100%; max-width: none; \}/);
+  assert.match(css, /\.connection-notice \{ justify-content: flex-start; \}/);
+  assert.match(css, /\.connection-notice \.btn \{ flex: 1 1 100%; \}/);
   assert.doesNotMatch(css, /body[^}]*overflow-x:\s*hidden/s);
 });
 

@@ -123,6 +123,20 @@ test('one-step layout undo restores order and preset without changing storage sc
   assert.equal(view.document.activeElement, view.root.children[2].children[0]);
 });
 
+test('layout undo keeps a bounded stack across preset and reorder changes', () => {
+  const view = fixture(); view.enable();
+  view.api.applyPreset('health');
+  const healthOrder = view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id);
+  view.api.move(ids[0], 7);
+  assert.equal(view.root.children[6].textContent, '撤销布局调整 (2)');
+  view.root.children[6].events.click();
+  assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), healthOrder);
+  assert.equal(view.root.children[6].textContent, '撤销布局调整 (1)');
+  view.root.children[6].events.click();
+  assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), ids);
+  assert.equal(view.root.children[6].disabled, true);
+});
+
 test('preset and reset can be undone while no-op changes preserve the previous edit', () => {
   const view = fixture(false, 'en'); view.enable();
   view.api.applyPreset('health');
@@ -136,7 +150,7 @@ test('preset and reset can be undone while no-op changes preserve the previous e
   view.root.children[5].events.click();
   assert.equal([...view.storage.values()][0], saved);
   assert.equal(view.api.move(ids[0], 0), false);
-  assert.equal(view.root.children[6].textContent, 'Undo last layout change');
+  assert.equal(view.root.children[6].textContent, 'Undo layout change (2)');
   view.root.children[6].events.click();
   assert.equal([...view.storage.values()][0], health);
 });

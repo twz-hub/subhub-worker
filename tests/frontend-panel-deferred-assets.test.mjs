@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 
 class Element {
   children = [];
@@ -28,6 +29,7 @@ class Element {
 function fixture({ failOnce = false } = {}) {
   const document = { head: new Element(), elements: new Map(), resources: [], failOnce };
   for (const [name, buttonId, statusId, parentId] of [
+    ['panelLayout', 'panelLayoutLoad', 'panelLayoutLoadStatus', 'panelLayoutMount'],
     ['observations', 'panelObservationsLoad', 'panelObservationsLoadStatus', 'panelObservationsMount'],
     ['signedLinks', 'signedLinksLoad', 'signedLinksLoadStatus', 'signedLinksMount'],
     ['healthAlertRules', 'healthAlertRulesLoad', 'healthAlertRulesLoadStatus', 'healthAlertRulesMount'],
@@ -122,6 +124,20 @@ test('no request before explicit action and shared loads deduplicate style and s
   assert.deepEqual(view.document.resources.map(resource => resource.href || resource.src), ['/signed-links.css', '/signed-links.js']);
   assert.equal(button.isConnected, false);
   assert.equal(await view.api.ensure('signedLinks'), true);
+});
+
+test('layout editor stays out of eager resources and loads only after the admin action', async () => {
+  const view = fixture(); let mounts = 0;
+  assert.doesNotMatch(html, /<script defer src="\/panel-layout\.js"/);
+  assert.doesNotMatch(html, /<link rel="stylesheet" href="\/panel-layout\.css"/);
+  assert.match(app, /register\('panelLayout',[\s\S]*?PanelLayout\?\.bind\([\s\S]*?PanelLayout\?\.mount\(parent\)/);
+  view.api.register('panelLayout', () => { mounts++; });
+  assert.equal(view.document.resources.length, 0);
+  view.document.getElementById('panelLayoutLoad').click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mounts, 1);
+  assert.deepEqual(view.document.resources.map(resource => resource.href || resource.src), ['/panel-layout.css', '/panel-layout.js']);
 });
 
 test('failed resource loads are silent, retryable only by user, and do not expose raw errors', async () => {

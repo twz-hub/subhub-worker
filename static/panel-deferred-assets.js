@@ -2,6 +2,7 @@
 
 (() => {
   const definitions = Object.freeze({
+    panelLayout: { mount: 'panelLayoutMount', button: 'panelLayoutLoad', label: '加载布局设置', script: 'panel-layout', style: 'panel-layout' },
     sharePage: { mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '订阅分享页二期', script: 'panel-share-page-v2', style: 'panel-share-page-v2' },
     panelKeyboardMacros: { mount: 'panelKeyboardMacrosMount', button: 'panelKeyboardMacrosLoad', label: '打开导航宏', script: 'panel-keyboard-macros', style: 'panel-keyboard-macros' },
     dashboardV2: { mount: 'panelDashboardV2Mount', button: 'panelDashboardV2Load', label: '查看仪表盘二期', script: 'panel-dashboard-v2', style: 'panel-dashboard-v2' },
