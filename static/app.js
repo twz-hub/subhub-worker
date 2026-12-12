@@ -110,6 +110,7 @@ function showAuthMask(setup = false) {
   state.me = { id: '', authenticated: false, username: '', role: 'user' };
   state.nodes = []; state.tokens = []; state.subs = []; state.users = [];
   globalThis.SubHubSourceFeedback?.clear();
+  globalThis.SubHubSourceSyncStatus?.clear();
   clearSortedNodeCache();
   globalThis.SubHubNodeWorkspace?.clearCache();
   globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), []);
@@ -1268,21 +1269,47 @@ function renderNodeRows(nodes) {
 
 function bindRenderMoreButton(button, list, nodes) {
   if (!button) return;
+  let rendering = false;
   button.onclick = () => {
+    if (rendering) return;
     const start = Math.min(state.renderLimit, nodes.length);
     if (start >= nodes.length) return;
-    const end = Math.min(start + 300, nodes.length);
     const footer = $('#nodeRenderFooter');
+    if (!footer) return;
+    const target = Math.min(start + 300, nodes.length);
     const keepFocus = document.activeElement === button;
-    footer.insertAdjacentHTML('beforebegin', renderNodeRows(nodes.slice(start, end)));
-    state.renderLimit = end;
-    if (end < nodes.length) {
-      button.textContent = '显示更多（已显示 ' + end + ' / ' + nodes.length + '）';
-    } else {
-      footer.remove();
-      if (keepFocus) list.querySelector('.node-row:last-of-type .node-name')?.focus();
-    }
-    updateBatchBar();
+    rendering = true;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    footer.setAttribute('aria-live', 'polite');
+    const appendFrame = () => {
+      if ($('#nodeRenderFooter') !== footer) return;
+      const end = Math.min(state.renderLimit + 50, target);
+      footer.insertAdjacentHTML('beforebegin', renderNodeRows(nodes.slice(state.renderLimit, end)));
+      state.renderLimit = end;
+      if (end < target) {
+        button.textContent = '显示更多（已显示 ' + end + ' / ' + nodes.length + '）';
+        const schedule = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+          ? window.requestAnimationFrame.bind(window)
+          : callback => setTimeout(callback, 0);
+        schedule(appendFrame);
+        return;
+      }
+      rendering = false;
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      updateBatchBar();
+      if (end >= nodes.length) {
+        footer.remove();
+        if (keepFocus) list.querySelector('.node-row:last-of-type .node-name')?.focus();
+      } else {
+        button.textContent = '显示更多（已显示 ' + end + ' / ' + nodes.length + '）';
+      }
+    };
+    const schedule = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame.bind(window)
+      : callback => setTimeout(callback, 0);
+    schedule(appendFrame);
   };
 }
 
@@ -1559,11 +1586,17 @@ $('#qualityFilter').addEventListener('change', e => {
 
 /* 批量操作 */
 $('#btnTestSelected').addEventListener('click', async () => {
-  if (!isAdmin() || !state.selected.size) return;
+  if (!isAdmin()) return;
+  const ids = globalThis.SubHubNodeBatch?.selectedIds?.() || Array.from(state.selected);
+  if (!ids.length) return;
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
+  const confirmed = globalThis.SubHubNodeBatch?.confirmAction
+    ? await globalThis.SubHubNodeBatch.confirmAction('test', ids)
+    : await confirmModal('批量测活预览', '将为选中的 ' + ids.length + ' 个节点创建测活任务并消耗测活额度；任务可能分批执行。', '加入测活队列');
+  if (!confirmed || !current()) return;
   try {
-    await post('/api/nodes/test', { ids: Array.from(state.selected) });
+    await post('/api/nodes/test', { ids });
     if (!current()) return;
     startCheckPolling();
   } catch (err) { if (current()) toast(err.message, 'err'); }
@@ -1585,11 +1618,14 @@ $('#btnPinSelected').addEventListener('click', async () => {
 });
 
 $('#btnDelSelected').addEventListener('click', async () => {
-  if (!isAdmin() || !state.selected.size) return;
+  if (!isAdmin()) return;
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
-  const ids = Array.from(state.selected);
-  const yes = await confirmModal('删除所选节点', '确定删除已选的 ' + ids.length + ' 个节点吗？该操作不可恢复。', '删除');
+  const ids = globalThis.SubHubNodeBatch?.selectedIds?.() || Array.from(state.selected);
+  if (!ids.length) return;
+  const yes = globalThis.SubHubNodeBatch?.confirmAction
+    ? await globalThis.SubHubNodeBatch.confirmAction('delete', ids)
+    : await confirmModal('删除所选节点', '确定删除已选的 ' + ids.length + ' 个节点吗？该操作不可恢复。', '删除');
   if (!yes || !current()) return;
   try {
     const d = await post('/api/nodes/delete', { ids });
@@ -2149,7 +2185,11 @@ function trafficBar(t) {
 function renderSubs() {
   const box = $('#subSourceList');
   $('#subSourceCount').textContent = state.subs.length;
-  if (!state.subs.length) { box.innerHTML = '<div class="empty-mini">暂无已保存的订阅源</div>'; return; }
+  if (!state.subs.length) {
+    box.innerHTML = '<div class="empty-mini">暂无已保存的订阅源</div>';
+    globalThis.SubHubSourceSyncStatus?.update(state.subs);
+    return;
+  }
   box.innerHTML = state.subs.map(s =>
     '<div class="sub-source" data-id="' + esc(s.id) + '">' +
     '<div class="sub-source-info"><div class="sub-source-name">' + esc(s.name) + '</div>' +
@@ -2170,6 +2210,7 @@ function renderSubs() {
     const feedback = sourceSyncFeedback.get(sub.id);
     if (feedback?.epoch === authEpoch) showSourceFeedback(sub.id, feedback.kind, feedback.message);
   }
+  globalThis.SubHubSourceSyncStatus?.update(state.subs);
 }
 
 const sourceSyncFeedback = new Map();
@@ -3119,4 +3160,6 @@ globalThis.SubHubSubscriptionTools?.bind({
   signedOut: setup => showAuthMask(setup),
 });
 globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
+globalThis.SubHubSourceSyncStatus?.bind({ api, authorized: isAdmin, epoch: () => authEpoch });
+globalThis.SubHubSourceSyncStatus?.mount($('#sourceSyncStatusMount'));
 init();

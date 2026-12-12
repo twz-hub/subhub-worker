@@ -6,9 +6,12 @@
 <title>WZ PROXY · 订阅管家</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234f7cff'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1.5' y='1.5' width='45' height='45' rx='13' fill='url(%23g)'/%3E%3Cpath d='M9 32.5c5.5 7 25 7 30-2' stroke='%23fff' stroke-opacity='.45' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='10.5' cy='16.5' r='2.6' fill='%23fff'/%3E%3Ccircle cx='38.5' cy='35' r='2.3' fill='%23fff' fill-opacity='.8'/%3E%3Cg stroke='%23fff' stroke-width='2.7' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M36.5 9.5L21.5 21.5'/%3E%3Cpath d='M36.5 9.5L28 32l-5.5-8.5-9.5-3.5z'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/node-batch.css">
 <link rel="stylesheet" href="/health-analytics.css">
 <link rel="stylesheet" href="/subscription-tools.css">
 <link rel="stylesheet" href="/account-security.css">
+<link rel="stylesheet" href="/source-sync-status.css">
+<link rel="stylesheet" href="/mobile-ux.css">
 </head>
 <body>
 
@@ -412,6 +415,7 @@
     <div class="toolbar toolbar-batch" id="nodeBatch" data-selected="false" role="group" aria-label="当前结果的选择与批量操作">
       <label class="cb-label"><input type="checkbox" id="cbAll" aria-label="全选当前筛选结果"> 全选当前结果</label>
       <button class="btn btn-ghost btn-sm" id="btnTestSelected" disabled><svg class="ic" aria-hidden="true"><use href="#t-bolt"/></svg>测活所选</button>
+      <button class="btn btn-ghost btn-sm" id="btnExportSelected" disabled>导出所选清单</button>
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnPinSelected" aria-label="置顶所选节点" disabled><svg class="ic" aria-hidden="true"><use href="#t-bookmark"/></svg>置顶所选</button>
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnGroupSelected" disabled>批量分组</button>
       <button class="btn btn-ghost btn-sm role-admin-only" id="btnEnableSelected" disabled>启用所选</button>
@@ -494,6 +498,7 @@
         <button class="icon-btn" id="btnRefreshSubs" type="button" title="刷新订阅源列表" aria-label="刷新订阅源列表"><svg class="ic" aria-hidden="true"><use href="#t-refresh"/></svg></button>
       </div>
       <div id="subSourceList" class="sub-source-list" aria-live="polite"><div class="empty-mini">正在加载订阅源...</div></div>
+      <div id="sourceSyncStatusMount"></div>
     </div>
   </section>
 
@@ -909,17 +914,19 @@
 </div>
 
 <!-- SVG 国旗 / 动态图标 -->
-<script src="/icons.js"></script>
-<script src="/runtime-status.js"></script>
-<script src="/subscription-access.js"></script>
-<script src="/node-quality.js"></script>
-<script src="/health-analytics.js"></script>
-<script src="/account-security.js"></script>
-<script src="/self-security.js"></script>
-<script src="/node-saved-views.js"></script>
-<script src="/subscription-tools.js"></script>
-<script src="/node-workspace.js"></script>
-<script src="/app.js"></script>
-<script src="/node-batch.js"></script>
+<script defer src="/icons.js"></script>
+<script defer src="/runtime-status.js"></script>
+<script defer src="/subscription-access.js"></script>
+<script defer src="/node-quality.js"></script>
+<script defer src="/health-analytics.js"></script>
+<script defer src="/account-security.js"></script>
+<script defer src="/self-security.js"></script>
+<script defer src="/node-saved-views.js"></script>
+<script defer src="/subscription-tools.js"></script>
+<script defer src="/node-workspace.js"></script>
+<script defer src="/source-sync-status.js"></script>
+<script defer src="/app.js"></script>
+<script defer src="/node-batch.js"></script>
+<script defer src="/mobile-ux.js"></script>
 </body>
 </html>

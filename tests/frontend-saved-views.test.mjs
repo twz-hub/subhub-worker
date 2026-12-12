@@ -52,7 +52,7 @@ test('saved node views expose labeled controls and load as a separate local modu
   for (const id of ['savedNodeViews', 'savedNodeViewName', 'btnSaveNodeView', 'btnApplyNodeView', 'btnUpdateNodeView', 'btnDeleteNodeView']) {
     assert.match(html, new RegExp('id="' + id + '"'));
   }
-  assert.match(html, /<script src="\/node-saved-views\.js"><\/script>/);
+  assert.match(html, /<script\b[^>]*\bsrc="\/node-saved-views\.js"[^>]*><\/script>/);
 });
 
 test('views create, apply, update, and delete only bounded non-secret filters', () => {

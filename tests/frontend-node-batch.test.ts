@@ -23,20 +23,21 @@ function fixture() {
   const posted = deferred<void>();
   const calls: Array<{ path: string; payload: unknown }> = [];
   const messages: string[] = [];
-  const state = { nodes: [{ id: 'node-a' }, { id: 'node-b' }, { id: 'node-c' }], selected: new Set(['node-a', 'node-b', 'ghost-id']) };
+  const state = { nodes: [{ id: 'node-a', name: 'Alpha' }, { id: 'node-b', name: 'Beta' }, { id: 'node-c', name: 'Gamma' }], selected: new Set(['node-a', 'node-b', 'ghost-id']) };
+  const dialogBodies: string[] = [];
   const context = {
-    window: {} as { SubHubNodeBatch?: { update: () => void } },
+    window: {} as { SubHubNodeBatch?: { update: () => void; selectedIds: () => string[]; preview: (ids: string[], limit?: number) => string; confirmAction: (action: string, ids?: string[]) => Promise<boolean | null>; toCsv: (ids?: string[]) => string } },
     document: { getElementById: (id: string) => buttons.get(id) },
     state, authEpoch: 0, isAdmin: () => admin,
     promptModal: () => { prompts++; return prompt.promise; },
-    confirmModal: () => { confirmations++; return confirmation.promise; },
+    confirmModal: (_title: string, body: string) => { confirmations++; dialogBodies.push(body); return confirmation.promise; },
     post: (path: string, payload: unknown) => { calls.push({ path, payload: JSON.parse(JSON.stringify(payload)) }); posted.resolve(); return request.promise; },
     toast: (message: string) => { messages.push(message); },
     loadNodes: async () => { refreshed++; }, loadCountries: async () => { refreshed++; },
     refreshSummary: async () => { refreshed++; }, refreshPreview: async () => { refreshed++; },
   };
   runInNewContext(source, context);
-  return { buttons, context, state, calls, messages, prompt, confirmation, request, posted,
+  return { buttons, context, state, calls, messages, prompt, confirmation, request, posted, dialogBodies,
     get prompts() { return prompts; }, get confirmations() { return confirmations; }, get refreshed() { return refreshed; },
     setAdmin(value: boolean) { admin = value; context.window.SubHubNodeBatch!.update(); } };
 }
@@ -80,6 +81,55 @@ test('batch enabling sends an explicit state and recovers buttons after failure'
   assert.deepEqual(view.messages, ['synthetic failure']);
   assert.equal(view.refreshed, 0);
   assert.equal([...view.buttons.values()].every(button => !button.disabled), true);
+});
+
+test('batch confirmations preview a bounded readable selection and explain reversible changes', async () => {
+  const view = fixture();
+  const pending = view.buttons.get('btnDisableSelected')!.click!();
+  assert.match(view.dialogBodies[0], /操作范围：2 个节点（Alpha、Beta）/);
+  assert.match(view.dialogBodies[0], /可通过批量启用恢复/);
+  view.confirmation.resolve(true); await view.posted.promise;
+  view.request.resolve({ updated: 2 }); await pending;
+
+  const many = fixture();
+  many.state.nodes = Array.from({ length: 8 }, (_, index) => ({ id: 'node-' + index, name: 'Node ' + index }));
+  many.state.selected = new Set(many.state.nodes.map(node => node.id));
+  const bulk = many.buttons.get('btnEnableSelected')!.click!();
+  assert.match(many.dialogBodies[0], /Node 0、Node 1、Node 2、Node 3、Node 4 等另 3 个/);
+  many.confirmation.resolve(null); await bulk;
+  assert.deepEqual(many.calls, []);
+});
+
+test('batch selection preview strips control characters and limits names', () => {
+  const view = fixture();
+  view.state.nodes[0].name = ' Alpha\n\u0000';
+  assert.equal(view.context.window.SubHubNodeBatch!.preview(['node-a', 'node-b', 'missing']),
+    '操作范围：3 个节点（Alpha、Beta 等另 1 个）');
+  assert.deepEqual(view.context.window.SubHubNodeBatch!.selectedIds(), ['node-a', 'node-b']);
+});
+
+test('delete and test previews explain irreversible impact and quota before confirmation', async () => {
+  const deletion = fixture();
+  const deletePrompt = deletion.context.window.SubHubNodeBatch!.confirmAction('delete');
+  assert.match(deletion.dialogBodies[0], /Alpha、Beta/);
+  assert.match(deletion.dialogBodies[0], /删除后无法撤销/);
+  deletion.confirmation.resolve(null);
+  assert.equal(await deletePrompt, null);
+
+  const testRun = fixture();
+  const testPrompt = testRun.context.window.SubHubNodeBatch!.confirmAction('test');
+  assert.match(testRun.dialogBodies[0], /消耗测活额度/);
+  testRun.confirmation.resolve(true);
+  assert.equal(await testPrompt, true);
+});
+
+test('local CSV export contains only safe inventory fields and neutralizes formulas', () => {
+  const view = fixture();
+  Object.assign(view.state.nodes[0], { name: '=HYPERLINK("https://bad.invalid")', type: 'vless', server: 'safe.invalid', port: 443, country: 'US', status: 'alive', source: 'secret-source' });
+  const csv = view.context.window.SubHubNodeBatch!.toCsv(['node-a']);
+  assert.match(csv, /name,type,server,port,country,status/);
+  assert.match(csv, /"'=HYPERLINK\(""https:\/\/bad\.invalid""\)"/);
+  assert.doesNotMatch(csv, /secret-source|node-a/);
 });
 
 test('batch actions cannot submit or apply feedback after administrator login changes', async () => {
