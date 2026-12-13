@@ -27,7 +27,7 @@ class Element {
   appendChild(item) { item.parentElement = this; this.children.push(item); return item; }
   replaceChildren(...items) { this.children = []; this.append(...items); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
-  addEventListener() {}
+  addEventListener(name, handler) { this['on' + name] = handler; }
   get childElementCount() { return this.children.length; }
   focus() { this.ownerDocument.activeElement = this; }
   getClientRects() { return [1]; }
@@ -68,6 +68,37 @@ function harness(replies, preview) {
 }
 
 const flatten = node => [node.textContent || '', ...(node.children || []).map(flatten)].join(' ');
+
+test('only confirmation submits resolved lines with the chosen group and failure keeps choices for retry', async () => {
+  const preview = runInNewContext(readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8') + '\nSubHubImportPreviewV2');
+  const lines = ['vless://example#First', 'vless://example#Replacement', 'vless://other#Skip'];
+  const payload = { mode: 'text', value: lines.join('\n') };
+  const data = { kind: 'links', count: 3, new_count: 1, dup_count: 2, errors: [], items: [
+    { name: 'First', dup: false }, { name: 'Replacement', dup: true }, { name: 'Skip', dup: true },
+  ] };
+  let rejectAttempt;
+  const view = harness([data, () => new Promise((resolve, reject) => { rejectAttempt = reject; }), { added: 1, skipped: 0 }], preview);
+  const pending = view.previewImport(payload);
+  await new Promise(resolve => setImmediate(resolve));
+  const list = view.elements.get('previewList');
+  const rows = list.children.find(node => node.className === 'import-preview-v2-list').children;
+  const replace = rows[1].children.at(-1), skip = rows[2].children.at(-1);
+  replace.value = 'overwrite'; replace.onchange(); skip.value = 'skip'; skip.onchange();
+  view.elements.get('previewGroup').value = ' New group ';
+  const confirm = view.elements.get('previewConfirm');
+  assert.equal(view.calls.length, 1);
+  const first = confirm.onclick();
+  assert.equal(list.inert, true);
+  assert.equal(view.calls[1].payload.value, lines[1]);
+  assert.equal(view.calls[1].payload.group, 'New group');
+  assert.equal(payload.value, lines.join('\n'));
+  rejectAttempt(new Error('try again')); await first;
+  assert.equal(list.inert, false);
+  await confirm.onclick();
+  assert.equal((await pending).added, 1);
+  assert.equal(view.calls[2].payload.value, lines[1]);
+  assert.equal(list.children.length, 0);
+});
 
 test('preview explains exact counts and unavailable rename/removal diff without inventing values', async () => {
   const view = harness([{ kind: 'clash', count: 4, new_count: 2, dup_count: 2,

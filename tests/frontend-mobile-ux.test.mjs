@@ -17,6 +17,16 @@ function fixture(options = {}) {
     focus() { document.activeElement = this; } });
   let banner;
   const actions = makeElement();
+  const batch = makeElement(), checkbox = makeElement();
+  batch.prepend = child => batch.children.unshift(child);
+  let observeBatch;
+  class MutationObserver {
+    constructor(callback) { observeBatch = callback; }
+    observe(node, options) {
+      assert.equal(node, batch);
+      assert.deepEqual([...options.attributeFilter], ['data-selected']);
+    }
+  }
   const nav = makeElement();
   nav.buttons = Array.from({ length: 5 }, () => makeElement());
   nav.querySelectorAll = () => nav.buttons;
@@ -24,14 +34,14 @@ function fixture(options = {}) {
   const controls = { isConnected: true, ariaHidden: false, closest(selector) { return this.ariaHidden && selector.includes('[aria-hidden="true"]') ? {} : null; }, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
   const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
   const dialogs = [];
-  const document = { visibilityState: 'visible', activeElement: null, createElement: makeElement, body: { prepend(element) { banner = element; } },
+  const document = { visibilityState: 'visible', activeElement: null, createElement: makeElement, getElementById: id => ({ nodeBatch: batch, cbAll: checkbox })[id], body: { prepend(element) { banner = element; } },
     querySelector: selector => selector === '#nav' ? nav : actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
   const navigator = { onLine: true, ...options };
   if (navigator.connection) navigator.connection.addEventListener = (name, callback) => networkListeners.set(name, callback);
   const window = { innerWidth: options.wide ? 1200 : 390, matchMedia: query => ({ matches: query.includes('pointer: coarse') ? options.coarse === true : options.wide !== true }), addEventListener: (name, callback) => listeners.set(name, callback) };
   let language = 'zh-CN';
   runInNewContext(source, {
-    document,
+    document, MutationObserver,
     navigator, window, SubHubI18n: { getLang: () => language },
     fetch() { assert.fail('network notices must not fetch'); },
     setInterval() { assert.fail('network notices must not poll'); },
@@ -40,6 +50,7 @@ function fixture(options = {}) {
   const fire = (name, touches, changedTouches = [], startTarget = target) => documentListeners.get(name).callback({ touches, changedTouches, target: startTarget,
     preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
   return { banner, navigator, listeners, networkListeners, actions, nav, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
+    batch, checkbox, select(value) { batch.dataset.selected = String(value); observeBatch(); },
     sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; }, window };
 }
 
@@ -194,6 +205,77 @@ test('cancel, visibility changes and gesture toggle reset pending swipes', () =>
   assert.match(css, /env\(safe-area-inset-bottom\)/);
   assert.match(css, /prefers-reduced-motion: reduce/);
   assert.match(css, /#nodeWindowControls \{ touch-action: pan-y; \}/);
+});
+
+test('selected node actions become a safe-area-aware mobile bottom bar without duplicating controls', () => {
+  assert.match(css, /main\.container:has\(#page-nodes:not\(\[hidden\]\) #nodeBatch\[data-selected="true"\]\) \{ padding-bottom: calc\(90px \+ env\(safe-area-inset-bottom\) \+ min\(38dvh, 300px\)\); \}/);
+  const bar = css.match(/#nodeBatch\[data-selected="true"\] \{([^}]*)\}/)[1];
+  for (const rule of ['position: fixed', 'bottom: calc(72px + env(safe-area-inset-bottom))', 'top: auto', 'max-height: min(38dvh, 300px)', 'overflow-y: auto']) assert.ok(bar.includes(rule));
+  assert.match(css, /#nodeBatch\[data-selected="true"\] \{[^}]*padding: 10px max\(12px, env\(safe-area-inset-left\)\) 10px max\(12px, env\(safe-area-inset-right\)\)/);
+  assert.match(css, /#nodeBatch\[data-selected="true"\] #selInfo \{ flex: 1 1 100%; \}/);
+  assert.match(css, /\.mobile-batch-handle:not\(\[hidden\]\) \{[^}]*touch-action: pan-x pinch-zoom/);
+  assert.match(css, /\[data-collapsed="true"\] > :not\(\.mobile-batch-handle\) \{ display: none/);
+});
+
+test('selected mobile action handle toggles by click or vertical swipe, never by unrelated touch', () => {
+  const view = fixture();
+  const handle = view.batch.children[0];
+  assert.equal(handle.hidden, true);
+  view.select(true);
+  assert.equal(handle.hidden, false);
+  assert.equal(handle.attributes['aria-expanded'], 'true');
+  view.document.activeElement = { type: 'checkbox', closest: () => ({}) };
+  handle.events.click({ detail: 0 });
+  assert.equal(handle.attributes['aria-expanded'], 'false');
+  handle.events.click({ detail: 0 });
+  assert.equal(handle.attributes['aria-expanded'], 'true');
+  const swipe = (start, end) => {
+    view.fire('touchstart', [view.touch(100, start)], [], handle);
+    view.fire('touchend', [], [view.touch(100, end)], handle);
+  };
+  view.document.activeElement = { type: 'checkbox', closest: () => ({}) };
+  swipe(0, 80);
+  assert.equal(handle.attributes['aria-expanded'], 'false');
+  view.fire('touchstart', [view.touch(100, 80)], [], handle);
+  view.fire('touchend', [], [view.touch(100, 0)], handle);
+  assert.equal(handle.attributes['aria-expanded'], 'true');
+  handle.events.click({ detail: 1 });
+  assert.equal(handle.attributes['aria-expanded'], 'true');
+  swipe(10, 10);
+  handle.events.click({ detail: 1 });
+  assert.equal(handle.attributes['aria-expanded'], 'false');
+  view.language('en'); view.sync();
+  assert.match(handle.textContent, /swipe up/);
+  assert.equal(view.document.activeElement, handle);
+  assert.equal(view.documentListeners.get('touchstart').options.passive, true);
+  assert.equal(view.documentListeners.get('touchend').options.passive, true);
+});
+
+test('batch handle ignores editing, multitouch, scrolling and modal states and resets selection focus', () => {
+  const view = fixture();
+  const handle = view.batch.children[0];
+  view.select(true);
+  const swipe = () => {
+    view.fire('touchstart', [view.touch(100, 0)], [], handle);
+    view.fire('touchend', [], [view.touch(100, 100)], handle);
+  };
+  view.dialogs.push({ isConnected: true }); swipe(); view.dialogs.length = 0;
+  view.document.activeElement = { closest: () => ({}) }; swipe(); view.document.activeElement = null;
+  view.fire('touchstart', [view.touch(100, 0), view.touch(100, 0, 2)], [], handle);
+  view.fire('touchend', [], [view.touch(100, 100)], handle);
+  view.fire('touchstart', [view.touch(100, 0)], [], handle);
+  view.documentListeners.get('scroll').callback();
+  view.fire('touchend', [], [view.touch(100, 100)], handle);
+  handle.events.click({ detail: 1 });
+  view.fire('touchstart', [view.touch(100, 0)], [], view.checkbox);
+  view.fire('touchend', [], [view.touch(100, 100)], view.checkbox);
+  assert.equal(handle.attributes['aria-expanded'], 'true');
+  handle.events.click({ detail: 0 });
+  view.document.activeElement = handle;
+  view.select(false);
+  assert.equal(handle.hidden, true);
+  assert.equal(view.document.activeElement, view.checkbox);
+  assert.equal(view.batch.dataset.collapsed, 'false');
 });
 
 test('modal and focused editing block gestures both before start and before completion', () => {

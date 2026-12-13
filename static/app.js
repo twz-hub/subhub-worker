@@ -2080,8 +2080,6 @@ async function previewImport(payload, origin) {
   let dismissDialog = null;
   const ownsPreview = () => importPreviewOwner === owner;
   const current = () => ownsPreview() && owner.epoch === authEpoch && isAdmin() && !dismissed;
-  // Register cancellation before the preview request starts, so a new login
-  // does not have to wait for the previous session's network request to end.
   const cancelPreview = () => {
     dismissed = true;
     if (dismissDialog) dismissDialog();
@@ -2110,9 +2108,11 @@ async function previewImport(payload, origin) {
       const errorBox = $('#previewErrors');
       renderImportErrors(errorBox, errors, count);
       const list = $('#previewList');
+      const confirm = $('#previewConfirm');
+      let preview;
       if (typeof globalThis.SubHubImportPreviewV2?.render === 'function') {
         list.hidden = false;
-        globalThis.SubHubImportPreviewV2.render(list, d, { language: globalThis.SubHubI18n?.getLang?.() });
+        preview = globalThis.SubHubImportPreviewV2.render(list, d, { confirm }, payload);
       } else {
         const items = Array.isArray(d.items) ? d.items.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
         list.hidden = items.length === 0;
@@ -2133,7 +2133,6 @@ async function previewImport(payload, origin) {
       list.setAttribute('aria-busy', 'false');
       const mask = $('#previewMask');
       const previousFocus = origin || document.activeElement;
-      const confirm = $('#previewConfirm');
       const cancel = $('#previewCancel');
       const group = $('#previewGroup');
       group.value = '';
@@ -2151,10 +2150,11 @@ async function previewImport(payload, origin) {
           if (cancelImportPreview === cancelPreview) cancelImportPreview = null;
           if (ownsPreview()) {
             closeDialogFocus(mask);
+            preview?.destroy?.();
+            list.inert = false;
             confirm.onclick = null;
             cancel.onclick = null;
             mask.onclick = null;
-            // Let the awaiting import handler restore its disabled trigger first.
             if (current()) setTimeout(() => {
               if (owner.epoch !== authEpoch || !isAdmin() || importPreviewOpen || cancelActiveModal || mask.inert || !mask.hidden) return;
               if (previousFocus && !previousFocus.disabled && previousFocus.getClientRects().length &&
@@ -2167,13 +2167,16 @@ async function previewImport(payload, origin) {
         confirm.onclick = async () => {
           if (importing || settled || !count || !current()) return;
           if (payload.mode === 'sub' && !requireRemoteHttp()) return;
-          importing = true;
+          const value = preview?.resolve?.(payload.value) ?? payload.value;
+          if (!value) return;
+          preview?.setBusy?.(true);
+          list.inert = importing = true;
           btnBusy(confirm, true, '导入中...');
           cancel.disabled = true;
           group.disabled = true;
           try {
             const grp = group.value.trim();
-            const r = await post('/api/nodes/import', { ...payload, group: grp });
+            const r = await post('/api/nodes/import', { ...payload, value, group: grp });
             if (!current() || settled) return;
             const added = importCount(r.added), skipped = importCount(r.skipped);
             let msg = '导入完成：新增 ' + (added === null ? '计数未提供' : added + ' 个节点');
@@ -2197,8 +2200,8 @@ async function previewImport(payload, origin) {
             importing = false;
             if (ownsPreview() && owner.epoch === authEpoch && isAdmin()) {
               btnBusy(confirm, false);
-              cancel.disabled = false;
-              group.disabled = false;
+              list.inert = cancel.disabled = group.disabled = false;
+              preview?.setBusy?.(false);
             }
           }
         };
@@ -3485,7 +3488,7 @@ globalThis.SubHubSubLinksUX?.bind({
 globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
 globalThis.SubHubPanelDeferredAssets?.register('offlinePanel', parent => {
   globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch,
-    refresh: () => refreshSummary(), getLanguage: () => globalThis.SubHubI18n?.getLang?.(),
+    refresh: () => refreshSummary(), sources: () => loadSubs(), getLanguage: () => globalThis.SubHubI18n?.getLang?.(),
   });
   globalThis.SubHubPanelOffline?.mount(parent);
   if (state.summary) globalThis.SubHubPanelOffline?.update(state.summary);

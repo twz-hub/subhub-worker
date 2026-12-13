@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-offline.js', import.meta.url), 'utf8');
 const stylesheet = readFileSync(new URL('../static/panel-offline.css', import.meta.url), 'utf8');
-function fixture(refresh) {
+function fixture(refresh, sources) {
   let admin = true, epoch = 1, now = Date.parse('2026-12-12T12:00:00Z');
   let language = 'zh';
   const events = new Map();
@@ -14,10 +14,11 @@ function fixture(refresh) {
   class Element {
     children = []; hidden = false; dataset = {}; attributes = {}; textContent = ''; className = '';
     appendChild(child) { this.children.push(child); return child; }
+    contains(child) { return descendants(this).includes(child); }
     replaceChildren() { this.children = []; }
     setAttribute(key, value) { this.attributes[key] = value; }
     addEventListener(name, callback) { this.events ||= {}; this.events[name] = callback; }
-    querySelector(selector) { return this.children.find(child => child.className.includes(selector.slice(1))) || null; }
+    querySelector(selector) { return descendants(this).find(child => child.className.includes(selector.slice(1))) || null; }
     focus() { document.activeElement = this; }
     remove() {}
   }
@@ -32,12 +33,13 @@ function fixture(refresh) {
     document, fetch: forbidden, setInterval: forbidden,
     localStorage: { getItem: forbidden, setItem: forbidden }, sessionStorage: { getItem: forbidden, setItem: forbidden } });
   const api = window.SubHubPanelOffline;
-  api.bind({ authorized: () => admin, epoch: () => epoch, getLanguage: () => language, refresh });
+  api.bind({ authorized: () => admin, epoch: () => epoch, getLanguage: () => language, refresh, sources });
   const root = api.mount(new Element());
-  const text = () => root.children.map(node => node.textContent).join(' ');
+  const text = () => descendants(root).map(node => node.textContent).join(' ');
   return { api, root, text, navigator, events, timers, document, setAuth(nextAdmin, nextEpoch) { admin = nextAdmin; epoch = nextEpoch; }, setLanguage(value) { language = value; }, advance(ms) { now += ms; } };
 }
 const summary = { total: 10, alive: 5, dead: 2, unknown: 3 };
+const descendants = node => [node, ...(node.children || []).flatMap(descendants)];
 
 test('snapshot retains only copied aggregate counters with local capture time', () => {
   const view = fixture();
@@ -282,4 +284,65 @@ test('retry does not steal focus if the user moves elsewhere while it is pending
   view.document.activeElement = otherControl;
   finish(false); await pending;
   assert.equal(view.document.activeElement, otherControl);
+});
+
+test('overview and source reads are deduplicated, wait for explicit retry and keep per-task focus', async () => {
+  let attempts = 0, finish;
+  const view = fixture(() => assert.fail('wrong task'), () => { attempts++; return new Promise(resolve => { finish = resolve; }); });
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  view.navigator.onLine = false; view.events.get('offline')();
+  const add = find('add', 'refresh');
+  add.onclick(); add.onclick();
+  find('add', 'sources').onclick();
+  assert.equal(find('add', 'refresh').disabled, true);
+  assert.equal(find('retry', 'sources').disabled, true);
+  assert.match(view.text(), /待手动读取 2 项/);
+  await find('retry', 'sources').onclick();
+  view.navigator.onLine = true; view.events.get('online')();
+  assert.equal(attempts, 0);
+  const retry = find('retry', 'sources'); retry.focus();
+  const pending = retry.onclick();
+  await retry.onclick();
+  assert.equal(attempts, 1);
+  assert.match(view.text(), /正在读取订阅来源列表/);
+  finish(true); await pending;
+  assert.equal(view.document.activeElement, find('add', 'sources'));
+  assert.match(view.text(), /待手动读取 1 项/);
+  const remove = find('remove', 'refresh'); remove.focus(); remove.onclick();
+  assert.equal(view.document.activeElement, find('add', 'refresh'));
+  assert.match(view.text(), /待手动读取 0 项/);
+});
+
+test('queued refresh runs only on explicit retry and retains a safe failure reason until success', async () => {
+  let attempts = 0;
+  const view = fixture(async () => {
+    attempts++;
+    if (attempts === 1) return false;
+    view.api.update(summary);
+    return true;
+  });
+  const all = node => [node, ...node.children.flatMap(all)];
+  const find = className => all(view.root).find(node => node.className.includes(className));
+  find('offline-queue-add').onclick();
+  assert.equal(attempts, 0);
+  await find('offline-queue-retry').onclick();
+  assert.equal(attempts, 1);
+  assert.match(view.text(), /上次手动尝试未成功/);
+  assert.doesNotMatch(view.text(), /secret|https:|password/i);
+  await find('offline-queue-retry').onclick();
+  assert.equal(attempts, 2);
+  assert.equal(all(view.root).some(node => node.className.includes('offline-queue-item')), false);
+});
+
+test('refresh reminders clear on account change and page hide without automatic requests', () => {
+  let attempts = 0;
+  const view = fixture(async () => { attempts++; return true; });
+  const all = node => [node, ...node.children.flatMap(all)];
+  view.root.querySelector('.offline-queue-add').onclick();
+  view.setAuth(true, 2); view.api.markUnavailable();
+  assert.equal(all(view.root).some(node => node.className.includes('offline-queue-item')), false);
+  view.root.querySelector('.offline-queue-add').onclick();
+  view.events.get('pagehide')();
+  assert.equal(view.text(), '');
+  assert.equal(attempts, 0);
 });

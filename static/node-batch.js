@@ -5,24 +5,48 @@
   const controls = ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected', 'btnExportSelected'];
   const csvFields = ['name', 'type', 'server', 'port', 'country', 'status', 'latency_ms', 'fail_streak', 'node_group'];
   let busy = false;
-  let undoRecord = null, undoButton = null, undoStatus = null;
+  let undoStack = [], undoButton = null, undoStatus = null, undoTimer = null;
   const undoWindow = 120000;
+  const undoLimit = 10;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const groupValue = node => String(node.node_group ?? node.group ?? '').trim();
+  const groupLabel = group => group ? '“' + group.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ') + '”' : text('未分组', 'Ungrouped');
+  function focusBatch() {
+    for (const button of [undoButton, document.getElementById('btnGroupSelected'), document.getElementById('cbAll')]) {
+      if (button && !button.disabled) { button.focus?.(); return; }
+    }
+  }
   function clearUndo() {
-    undoRecord = null;
+    undoStack = [];
+    if (undoTimer !== null) clearTimeout(undoTimer);
+    undoTimer = null;
+    const focused = undoButton && document.activeElement === undoButton;
     if (undoButton) undoButton.disabled = true;
     if (undoStatus) undoStatus.textContent = '';
+    if (focused && isAdmin()) focusBatch();
+  }
+  function scheduleUndoExpiry() {
+    if (undoTimer !== null) clearTimeout(undoTimer);
+    undoTimer = null;
+    if (!undoStack.length || typeof setTimeout !== 'function') return;
+    undoTimer = setTimeout(() => {
+      undoTimer = null;
+      renderUndo();
+    }, Math.max(1, Math.min(...undoStack.map(record => record.expires)) - Date.now()));
   }
   function undoAvailable() {
-    if (undoRecord && (!isAdmin() || undoRecord.epoch !== authEpoch || Date.now() > undoRecord.expires)) clearUndo();
-    return !!undoRecord;
+    if (!undoStack.length) return false;
+    const now = Date.now();
+    undoStack = undoStack.filter(record => record.expires > now && record.epoch === authEpoch);
+    if (!isAdmin() || !undoStack.length) clearUndo();
+    else if (undoTimer === null) scheduleUndoExpiry();
+    return undoStack.length > 0;
   }
   function renderUndo() {
     const toolbar = document.getElementById('nodeBatch');
     if (!undoButton && toolbar?.appendChild && document.createElement) {
       undoButton = document.createElement('button');
-      undoButton.type = 'button'; undoButton.className = 'btn btn-ghost';
+      undoButton.type = 'button'; undoButton.className = 'btn btn-ghost batch-undo';
       undoButton.setAttribute('aria-describedby', 'nodeBatchUndoStatus');
       undoButton.addEventListener('click', () => undoGroup());
       undoStatus = document.createElement('p'); undoStatus.id = 'nodeBatchUndoStatus';
@@ -34,18 +58,20 @@
       undoButton.textContent = text('恢复上次分组', 'Restore previous group');
       undoButton.disabled = busy || !available;
       undoStatus.textContent = available
-        ? text('2分钟内可手动恢复上次统一分组；核对数据可能缓存最多5分钟，不是事务撤销，无法恢复删除、测活或失败次数。', 'Restore the last uniform group within 2 minutes. Verification data may be cached for up to 5 minutes. This is not transactional undo; deletion, probes and failure counts cannot be restored.')
+        ? text(`可从最近一次开始恢复 ${undoStack.length} 项分组操作。每项保留 2 分钟，核对数据可能缓存最多 5 分钟。`, `${undoStack.length} group changes available, newest first. Each expires after 2 minutes. Verification data may be cached for up to 5 minutes.`)
         : text('没有可恢复的分组操作。删除和测活不可撤销。', 'No group change can be restored. Deletion and probes cannot be undone.');
     }
   }
   async function undoGroup() {
     if (busy || !undoAvailable()) return false;
-    const record = undoRecord;
-    const current = () => isAdmin() && record === undoRecord && record.epoch === authEpoch && Date.now() <= record.expires;
+    const record = undoStack.at(-1);
+    const current = () => isAdmin() && undoStack.at(-1) === record && record.epoch === authEpoch && Date.now() < record.expires;
+    const focused = undoButton && document.activeElement === undoButton;
     busy = true; update();
     try {
+      const from = groupLabel(record.after), to = groupLabel(record.before);
       const yes = await confirmModal(text('恢复上次统一分组', 'Restore previous uniform group'),
-        text('将为 ', 'Restore the previous group for ') + record.ids.length + text(' 个节点提交恢复原分组的补偿操作。确认后会读取节点核对，但数据可能缓存最多5分钟，不保证最新；服务器没有条件写入，可能覆盖其他会话的修改。请避免并发编辑。', ' nodes by submitting a compensating group change. Confirmation rereads nodes, but data may be cached for up to 5 minutes and is not guaranteed current. The server has no conditional write, so changes from another session could be overwritten. Avoid concurrent edits.'),
+        text(`将 ${record.ids.length} 个节点从 ${from} 恢复到 ${to}。确认后会读取节点核对，但数据可能缓存最多5分钟，不保证最新。服务器没有条件写入，可能覆盖其他会话的修改。请避免并发编辑。`, `Restore ${record.ids.length} nodes from ${from} to ${to}. Confirmation rereads nodes, but data may be cached for up to 5 minutes and is not guaranteed current. The server has no conditional write, so changes from another session could be overwritten. Avoid concurrent edits.`),
         text('核对并恢复', 'Verify and restore'));
       if (!yes || !current()) return false;
       const inventory = await api('/api/nodes');
@@ -66,10 +92,13 @@
         toast(text('节点已变化或缺失，已取消恢复。请刷新核对后手动调整。', 'Nodes changed or are missing. Restore cancelled; refresh and adjust manually.'), 'warn');
         return false;
       }
-      clearUndo();
       const result = await post('/api/nodes/batch-group', { ids: record.ids, group: record.before });
       if (!isAdmin() || record.epoch !== authEpoch) return false;
       const complete = result?.updated === record.ids.length;
+      if (complete && undoStack.at(-1) === record) {
+        undoStack.pop();
+        scheduleUndoExpiry();
+      } else clearUndo();
       toast(complete ? text('已恢复原分组；请核对节点结果。', 'Previous group restored. Check the resulting nodes.')
         : text('恢复结果不完整，无法再次自动恢复。请刷新核对并手动调整。', 'Restore result is incomplete. Refresh and adjust manually; no automatic retry is available.'), complete ? 'ok' : 'warn');
       await Promise.allSettled([loadNodes(true), loadCountries(), refreshSummary(), refreshPreview()]);
@@ -80,7 +109,10 @@
         toast(text('恢复未确认完成；不会自动重试。请刷新核对后手动调整。', 'Restore completion is unconfirmed. No automatic retry. Refresh and adjust manually.'), 'warn');
       }
       return false;
-    } finally { busy = false; update(); }
+    } finally {
+      busy = false; update();
+      if (focused && isAdmin() && record.epoch === authEpoch && (document.activeElement === document.body || document.activeElement === undoButton)) focusBatch();
+    }
   }
   const selectedIds = () => [...new Set(state.nodes.filter(node => state.selected.has(node.id)).map(node => node.id))].slice(0, 5000);
   const nodesFor = ids => {
@@ -203,17 +235,20 @@
         payload = { ids, disabled };
         message = disabled ? '已禁用 ' : '已启用 ';
       }
-      clearUndo();
+      if (action !== 'group') clearUndo();
       const result = await post(path, payload);
       if (!current()) return;
       const updated = Number.isSafeInteger(result?.updated) && result.updated >= 0 && result.updated <= ids.length ? result.updated : null;
       if (updated === null) throw new Error('操作结果格式无效，请刷新节点确认状态');
       if (action === 'group' && previousGroup !== null && previousGroup !== payload.group && updated === ids.length) {
-        undoRecord = { ids: ids.slice(), before: previousGroup, after: payload.group, epoch, expires: Date.now() + undoWindow };
-      }
+        undoStack.push({ ids: ids.slice(), before: previousGroup, after: payload.group, epoch, expires: Date.now() + undoWindow });
+        if (undoStack.length > undoLimit) undoStack.shift();
+        scheduleUndoExpiry();
+      } else if (action === 'group') clearUndo();
       toast(updated === ids.length ? message + updated + ' 个节点' : '仅更新 ' + updated + ' / ' + ids.length + ' 个节点；部分节点可能已删除或不再可用，请刷新核对', updated === ids.length ? 'ok' : 'warn');
       await Promise.allSettled([loadNodes(true), loadCountries(), refreshSummary(), refreshPreview()]);
     } catch (error) {
+      if (action === 'group') clearUndo();
       if (current()) toast(error.message, 'err');
     } finally {
       busy = false;

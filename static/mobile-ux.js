@@ -88,12 +88,42 @@
   const gestureAvailable = () => window.innerWidth <= 760 || window.matchMedia?.('(pointer: coarse)').matches === true;
   const visible = node => !!node && node.isConnected !== false && !node.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
     (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
-  const editing = node => !!node?.closest?.('input, select, textarea, [contenteditable="true"], [contenteditable=""]');
+  const editing = node => node?.type !== 'checkbox' && !!node?.closest?.('input, select, textarea, [contenteditable="true"], [contenteditable=""]');
   const blocked = () => document.visibilityState === 'hidden' || editing(document.activeElement) ||
     [...(document.querySelectorAll?.('[role="dialog"][aria-modal="true"], dialog[open]') || [])].some(visible);
-  const cancel = () => { start = null; };
+  const batch = document.getElementById?.('nodeBatch');
+  const handle = document.createElement('button');
+  const selected = () => window.innerWidth <= 760 && batch?.dataset.selected === 'true';
+  let ignoreClickUntil = 0;
+  const cancel = () => {
+    if (start?.controls === handle) ignoreClickUntil = Date.now() + 500;
+    start = null;
+  };
+  function renderBatch(collapsed = batch?.dataset.collapsed === 'true') {
+    if (!batch) return;
+    const active = selected();
+    if (!active && document.activeElement === handle) document.getElementById('cbAll')?.focus({ preventScroll: true });
+    handle.hidden = !active;
+    collapsed = active && collapsed;
+    batch.dataset.collapsed = String(collapsed);
+    handle.setAttribute('aria-expanded', String(!collapsed));
+    handle.textContent = collapsed ? words('点按或上滑展开批量操作', 'Tap or swipe up to show bulk actions')
+      : words('点按或下滑收起批量操作', 'Tap or swipe down to hide bulk actions');
+  }
+  if (batch && typeof MutationObserver === 'function') {
+    handle.type = 'button';
+    handle.className = 'btn btn-ghost mobile-batch-handle';
+    handle.setAttribute('aria-describedby', 'nodeSelectionCount');
+    handle.addEventListener('click', event => {
+      if (!selected() || blocked() || !visible(handle) || (event.detail && Date.now() < ignoreClickUntil)) return;
+      handle.focus({ preventScroll: true });
+      renderBatch(batch.dataset.collapsed !== 'true');
+    });
+    batch.prepend(handle);
+    new MutationObserver(() => { cancel(); renderBatch(); }).observe(batch, { attributes: true, attributeFilter: ['data-selected'] });
+  }
   const sync = () => {
-    update(); cancel();
+    update(); cancel(); renderBatch();
     const available = gestureAvailable();
     gestureToggle.hidden = gestureHint.hidden = gestureStatus.hidden = !available;
     if (!available) enabled = false;
@@ -108,10 +138,12 @@
   });
   document.addEventListener('touchstart', event => {
     cancel();
-    if (!enabled || event.touches?.length !== 1 || blocked()) return;
     const target = event.target;
-    if (target?.closest?.('button, a, input, select, textarea, summary, [contenteditable], [role="button"]')) return;
-    const controls = target?.closest?.('#nodeWindowControls');
+    const onHandle = target === handle;
+    if (onHandle) ignoreClickUntil = Date.now() + 500;
+    if ((onHandle ? !selected() : !enabled) || event.touches?.length !== 1 || blocked()) return;
+    if (!onHandle && target?.closest?.('button, a, input, select, textarea, summary, [contenteditable], [role="button"]')) return;
+    const controls = onHandle ? handle : target?.closest?.('#nodeWindowControls');
     if (!visible(controls)) return;
     const touch = event.touches[0];
     start = { controls, content: controls.textContent, identifier: touch.identifier, x: touch.clientX, y: touch.clientY, at: Date.now() };
@@ -119,18 +151,25 @@
   document.addEventListener('touchmove', event => {
     if (!start) return;
     if (event.touches?.length !== 1 || event.touches[0].identifier !== start.identifier ||
-      Math.abs(event.touches[0].clientY - start.y) > 30) cancel();
+      (start.controls === handle ? Math.abs(event.touches[0].clientX - start.x) : Math.abs(event.touches[0].clientY - start.y)) > 30) cancel();
   }, { passive: true });
   document.addEventListener('touchend', event => {
     const gesture = start;
     cancel();
-    if (!enabled || !gesture || event.touches?.length !== 0 || event.changedTouches?.length !== 1 ||
+    if (!gesture || event.touches?.length !== 0 || event.changedTouches?.length !== 1 ||
       !visible(gesture.controls) || blocked() || gesture.controls.textContent !== gesture.content) return;
     const touch = event.changedTouches[0];
     const horizontal = touch.clientX - gesture.x;
     const vertical = Math.abs(touch.clientY - gesture.y);
-    if (touch.identifier !== gesture.identifier || Date.now() - gesture.at > 1000 || vertical > 30 ||
-      Math.abs(horizontal) < 60 || Math.abs(horizontal) < vertical * 2) return;
+    if (touch.identifier !== gesture.identifier || Date.now() - gesture.at > 1000) return;
+    if (gesture.controls === handle) {
+      if (vertical < 12 && Math.abs(horizontal) < 12) ignoreClickUntil = 0;
+      if (!selected() || vertical < 60 || Math.abs(horizontal) > 30) return;
+      handle.focus({ preventScroll: true });
+      renderBatch(touch.clientY > gesture.y);
+      return;
+    }
+    if (!enabled || vertical > 30 || Math.abs(horizontal) < 60 || Math.abs(horizontal) < vertical * 2) return;
     const button = gesture.controls.querySelector('[data-node-window="' + (horizontal < 0 ? 'next' : 'previous') + '"]');
     if (visible(button) && !button.disabled) {
       button.click();

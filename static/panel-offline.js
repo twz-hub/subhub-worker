@@ -13,6 +13,8 @@
   let snapshotCleared = false;
   let retrying = false;
   let retryFailed = false;
+  const queue = new Map();
+  let pendingSource = false;
   let freshnessTimer = null;
   let lifecycle = 0;
   let renderRevision = 0;
@@ -40,6 +42,8 @@
     snapshotCleared = false;
     retrying = false;
     retryFailed = false;
+    queue.clear();
+    pendingSource = false;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
 
@@ -54,13 +58,15 @@
       const status = root.querySelector?.('.offline-snapshot-status');
       if (status) status.textContent = offline()
         ? text('设备离线；正在等待手动读取结束，不会重放操作。', 'Device is offline; waiting for the manual read to finish. No actions are replayed.')
-        : text('正在手动读取最新总览；不会排队或自动重放任何操作。', 'Manually checking the latest overview; no actions are queued or replayed.');
+        : pendingSource ? text('正在读取订阅来源列表…', 'Loading subscription sources…')
+        : text('正在手动读取最新总览。', 'Checking the latest overview.');
       return;
     }
     const currentRender = ++renderRevision;
     const renderedRoot = root, renderedLifecycle = lifecycle;
     const focused = document.activeElement;
     const focusSelector = focused && ['.offline-forget', '.offline-retry'].find(selector => root.querySelector?.(selector) === focused);
+    const queueFocus = focused?.dataset?.queueAction && root.contains(focused) ? focused.dataset : null;
     root.replaceChildren();
     if (snapshot && (Date.now() - snapshot.at > MAX_AGE || Date.now() < snapshot.at)) snapshot = null;
     root.hidden = false;
@@ -105,32 +111,31 @@
     status.setAttribute('aria-live', 'polite');
     status.setAttribute('aria-atomic', 'true');
     root.appendChild(status);
+    const active = () => authorized() && root === renderedRoot && lifecycle === renderedLifecycle && owner === epoch();
+    const currentRenderActive = () => active() && currentRender === renderRevision;
+    const run = async (button, task = 'refresh') => {
+      if (!currentRenderActive() || retrying || offline()) return;
+      pendingSource = task === 'sources';
+      retrying = true;
+      button.setAttribute('aria-disabled', 'true');
+      button.textContent = text('正在重试…', 'Retrying…');
+      button.setAttribute('aria-label', pendingSource ? text('正在重试读取来源', 'Retrying sources') : text('正在重试读取总览', 'Retrying overview'));
+      render();
+      let succeeded = false;
+      try { succeeded = (await dependencies[task]()) !== false; } catch {}
+      if (!active()) return;
+      if (!pendingSource) retryFailed = unavailable = !succeeded;
+      retrying = pendingSource = false;
+      if (succeeded) queue.delete(task);
+      else if (queue.has(task)) queue.set(task, offline() ? 'offline' : 'failed');
+      render();
+    };
+    const queueTarget = renderQueue(currentRenderActive, run, queueFocus);
     if (unavailable && !offline() && typeof dependencies.refresh === 'function') {
       const retry = create('button', 'btn btn-ghost btn-sm offline-retry', text('重试读取总览', 'Retry overview'));
       retry.type = 'button';
       retry.setAttribute('aria-label', retry.textContent);
-      retry.onclick = async () => {
-        if (retrying || !authorized() || currentRender !== renderRevision || root !== renderedRoot || lifecycle !== renderedLifecycle || owner !== epoch()) return;
-        const panelRoot = renderedRoot;
-        const requestOwner = epoch();
-        const requestLifecycle = lifecycle;
-        retrying = true; retryFailed = false;
-        retry.setAttribute('aria-disabled', 'true');
-        retry.textContent = text('正在重试…', 'Retrying…');
-        retry.setAttribute('aria-label', text('正在重试读取总览', 'Retrying overview'));
-        root.dataset.state = 'retrying';
-        root.setAttribute('aria-busy', 'true');
-        const status = root.querySelector?.('.offline-snapshot-status');
-        if (status) status.textContent = text('正在手动读取最新总览；不会排队或自动重放任何操作。', 'Manually checking the latest overview; no actions are queued or replayed.');
-        let succeeded = false;
-        try { succeeded = (await dependencies.refresh()) !== false; }
-        catch { succeeded = false; }
-        if (requestOwner !== epoch() || requestOwner !== owner || requestLifecycle !== lifecycle || panelRoot !== root || !authorized()) return;
-        retrying = false;
-        retryFailed = !succeeded;
-        unavailable = !succeeded;
-        render();
-      };
+      retry.onclick = () => run(retry);
       root.appendChild(retry);
     }
     if (snapshot && typeof window.setTimeout === 'function') {
@@ -138,7 +143,59 @@
       const deadline = age < STALE_AGE ? STALE_AGE : age < VERY_STALE_AGE ? VERY_STALE_AGE : MAX_AGE + 1;
       freshnessTimer = window.setTimeout(render, Math.max(1, deadline - age));
     }
-    if (focusSelector) (root.querySelector(focusSelector) || root).focus?.({ preventScroll: true });
+    if (queueFocus || focusSelector) (queueTarget || (focusSelector && root.querySelector(focusSelector)) || root).focus?.({ preventScroll: true });
+  }
+
+  function renderQueue(current, run, focus) {
+    if (typeof dependencies.refresh !== 'function') return;
+    const section = create('div', 'offline-queue', '');
+    const heading = create('h4', '', text(`待手动读取 ${queue.size} 项`, `Pending manual reads (${queue.size})`));
+    heading.setAttribute('role', 'status');
+    section.appendChild(heading);
+    const tasks = { refresh: text('总览', 'Overview'), sources: text('订阅来源列表', 'Subscription sources') };
+    let target, fallback;
+    const control = (task, action, caption, disabled = false) => {
+      const button = create('button', 'btn btn-ghost btn-sm offline-queue-' + action, caption);
+      button.type = 'button'; button.dataset.queueId = task; button.dataset.queueAction = action;
+      button.disabled = disabled || retrying;
+      button.setAttribute('aria-label', caption + ' · ' + tasks[task]);
+      const preferred = focus?.queueAction === 'add' ? 'retry' : focus?.queueAction === 'retry' ? 'remove' : focus?.queueAction;
+      if (focus?.queueId === task && !button.disabled && (!target || preferred === action)) target = button;
+      if (focus?.queueId === task && action === 'add' && !button.disabled) fallback = button;
+      return button;
+    };
+    for (const [task, title] of Object.entries(tasks)) {
+      if (typeof dependencies[task] !== 'function') continue;
+      const add = control(task, 'add', text('加入待办', 'Queue') + ' · ' + title, queue.has(task));
+      add.onclick = () => {
+        if (!current() || retrying || queue.has(task)) return;
+        queue.set(task, 'pending'); render();
+      };
+      section.appendChild(add);
+    }
+    const list = create('ul', 'offline-queue-list', '');
+    list.setAttribute('aria-label', heading.textContent);
+    for (const [task, state] of queue) {
+      const row = create('li', 'offline-queue-item', '');
+      row.appendChild(create('span', 'offline-queue-label', tasks[task]));
+      if (state !== 'pending') row.appendChild(create('span', 'offline-queue-error', state === 'offline'
+        ? text('上次读取时设备离线。', 'The device was offline during the last attempt.')
+        : text('上次手动尝试未成功，未取得最新数据。请检查连接后重试。', 'No updated data was received. Check the connection and retry.')));
+      const retry = control(task, 'retry', offline() ? text('等待联网', 'Waiting for network') : state === 'pending' ? text('立即读取', 'Refresh now') : text('重试', 'Retry'), offline());
+      retry.onclick = () => run(retry, task);
+      row.appendChild(retry);
+      const remove = control(task, 'remove', text('移除', 'Remove'));
+      remove.onclick = () => {
+        if (!current() || retrying) return;
+        queue.delete(task); render();
+      };
+      row.appendChild(remove);
+      list.appendChild(row);
+    }
+    section.appendChild(list);
+    section.appendChild(create('p', 'offline-queue-note', text('联网后请逐项手动读取。只在本页内存保留任务类型，退出或刷新后清空。不会同步远程订阅或重放写入操作。', 'Refresh each item manually after reconnecting. Only task types stay in page memory until logout or reload. No remote subscription sync or write replay.')));
+    root.appendChild(section);
+    return target || fallback;
   }
 
   function prepareSession() {

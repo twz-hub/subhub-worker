@@ -7,6 +7,90 @@ const componentSource = readFileSync(new URL('../static/panel-components.js', im
 class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
 function createApi(withComponents = false) { const document = { createElement: tag => new Element(tag, document) }; const window = {}; const context = { document, window, globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document }; }
 const flatten = node => node.textContent;
+const duplicatePreview = (duplicates, overrides = {}) => ({
+  count: duplicates.length, dup_count: duplicates.filter(Boolean).length, new_count: duplicates.filter(value => !value).length,
+  kind: 'links', errors: [], items: duplicates.slice(0, 60).map((dup, index) => ({ name: `Item-${index}`, type: 'ss', dup })), ...overrides,
+});
+const selectOption = (select, value) => { select.value = value; select.events.change(); };
+
+test('conflict choices follow original line numbers across filters and bulk changes affect visible duplicates only', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const confirm = document.createElement('button');
+  const lines = ['ss://private#First', 'ss://private#Second', 'ss://other#Unrelated', 'ss://private#Last'];
+  const payload = { mode: 'text', value: lines.join('\r\n') };
+  const view = api.render(parent, duplicatePreview([false, true, true, true]), { confirm }, payload);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const [, batch, apply, status] = section.children;
+  assert.doesNotMatch(parent.textContent, /private|Unrelated/);
+  assert.equal(view.resolve(payload.value), payload.value);
+  const second = view.list.children[1].children.at(-1);
+  const unrelated = view.list.children[2].children.at(-1);
+  assert.match(second.children.at(-1).textContent, /覆盖本批第 1 行/);
+  assert.equal(unrelated.children.at(-1).disabled, true);
+  selectOption(unrelated, 'overwrite'); assert.equal(unrelated.value, 'keep');
+  selectOption(second, 'overwrite');
+  assert.equal(view.resolve(payload.value), lines.slice(1).join('\r\n'));
+  selectOption(batch, 'overwrite'); assert.match(apply.textContent, /2 个重复项/); apply.click();
+  assert.match(status.textContent, /合并 2 行，将提交 2 行/);
+  assert.equal(view.resolve(payload.value).trim(), [lines[3], lines[2]].join('\n'));
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children).find(node => node.type === 'search');
+  search.value = 'Item-2'; search.events.input();
+  selectOption(batch, 'skip'); assert.match(apply.textContent, /1 个重复项/); apply.click();
+  assert.equal(view.resolve(payload.value), lines[3]);
+  selectOption(second, 'keep');
+  search.value = ''; search.events.input();
+  assert.equal(view.list.children[1].children.at(-1).value, 'overwrite');
+  assert.equal(view.list.children[2].children.at(-1).value, 'skip');
+  selectOption(batch, 'keep'); apply.click();
+  assert.equal(view.resolve(payload.value), payload.value);
+  view.destroy(); selectOption(batch, 'skip'); apply.click();
+  assert.equal(view.resolve(payload.value), '');
+  assert.equal(confirm.disabled, false);
+});
+
+test('skipping every duplicate blocks empty imports and keeps unlisted rows outside bulk scope', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  for (const total of [2, 61]) {
+    const lines = Array.from({ length: total }, (_, index) => `ss://same#${index}`);
+    const confirm = document.createElement('button');
+    const payload = { mode: 'text', value: lines.join('\n') };
+    const view = api.render(parent, duplicatePreview(lines.map(() => true)), { language: 'en', confirm }, payload);
+    const [, batch, apply] = parent.children.find(node => node.className === 'import-preview-conflicts').children;
+    assert.equal(batch.children.at(-1).disabled, true);
+    assert.match(batch.children.at(-1).textContent, /unsupported/);
+    selectOption(batch, 'skip'); apply.click();
+    assert.equal(view.resolve(payload.value), lines.slice(60).join('\n'));
+    assert.equal(confirm.disabled, total <= 60);
+    selectOption(view.list.children[0].children.at(-1), 'keep');
+    assert.equal(confirm.disabled, false);
+    assert.equal(view.resolve(payload.value), [lines[0], ...lines.slice(60)].join('\n'));
+  }
+});
+
+test('subscription inputs, encoded formats and unreliable preview mappings retain server deduplication', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const value = 'ss://example#one\nss://example#two';
+  for (const [input, payload] of [
+    [{ kind: 'base64' }, {}], [{ errors: ['invalid line'] }, {}], [{ dup_count: 0 }, {}],
+    [{ items: [{ dup: false }, null] }, {}], [{ items: [{ dup: false }, { dup: true }, { dup: false }] }, {}],
+    [{}, { mode: 'sub' }], [{}, { source_url: 'https://example.invalid' }], [{}, { value: 'ss://example' }],
+    [{}, { value: 'ss://example\n\nss://example' }], [{}, { value: 'ss://example\n# comment' }],
+  ]) {
+    const view = api.render(parent, duplicatePreview([false, true], input), {}, { mode: 'text', value, ...payload });
+    assert.equal(view.resolve, undefined);
+    assert.match(parent.textContent, /仅可处理预览中标为重复的本地链接/);
+  }
+});
+
+test('inventory duplicates stay non-overwritable without an earlier new item in this batch', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://existing#Old\nss://existing#New' };
+  const view = api.render(parent, duplicatePreview([true, true]), {}, payload);
+  assert.equal(view.list.children[0].children.at(-1).children.at(-1).disabled, true);
+  assert.equal(view.list.children[1].children.at(-1).children.at(-1).disabled, true);
+  assert.equal(view.resolve(payload.value), payload.value);
+});
 test('normalize bounds fields, flags partial API item lists and does not invent rename or removal data', () => { const { api } = createApi(); const value = api.normalize({ kind: 'x', count: 132, new_count: 132, dup_count: 0, errors: ['bad', '<img>'], items: [{ name: '<x>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }] }); assert.equal(value.countsKnown, true); assert.equal(value.truncated, true); assert.equal(value.items[0].name, '<x>'); assert.equal(value.items[0].duplicate, true); assert.equal('renamed' in value, false); assert.equal('removed' in value, false); });
 test('inconsistent parsed, new, and duplicate totals remain unknown', () => { const { api } = createApi(); const value = api.normalize({ count: 3, new_count: 1, dup_count: 1, items: [] }); assert.equal(value.countsKnown, false); });
 test('render uses text nodes, reports unknown counts, protocol sample and filters duplicates', () => { const { api, document } = createApi(); const parent = new Element('main', document); const view = api.render(parent, { count: null, errors: ['<img onerror=x>'], items: [{ name: '<script>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }, { name: 'new', type: 'ss', server: 'new.invalid', port: 8443, dup: false }] }); assert.match(flatten(parent), /计数缺失或新增与重复之和不一致/); assert.match(flatten(parent), /已列跳过原因/); assert.match(flatten(parent), /不是跳过总数/); assert.match(flatten(parent), /协议构成（仅当前最多 60 项预览）/); assert.match(flatten(parent), /vless: 1/); assert.match(flatten(parent), /<script>/); assert.equal(parent.querySelector, undefined); view.setFilter('duplicate'); assert.match(flatten(view.list), /<script>/); assert.doesNotMatch(flatten(view.list), /new/); });
