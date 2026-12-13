@@ -84,7 +84,8 @@ test('health report compares adjacent sampled UTC days without inventing missing
   const trends = buildHealthTrends([{ id: 'private-daily-node', history }], 7, now);
   const report = buildHealthReport(trends);
   assert.deepEqual(report.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false,
-    minimumSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
+    sampledDayPercent: 28.6, longestEmptyRunDays: 4,
+    minimumSamplesPerSampledDay: 3, medianSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
   assert.deepEqual(report.dailyChange, { previousDay: '2026-12-10', latestDay: '2026-12-11',
     successRateDeltaPercentagePoints: 33.3, sampleDelta: 0, reportOnly: true });
   assert.match(healthReportText(report), /Daily change: 2026-12-10 to 2026-12-11/);
@@ -96,7 +97,18 @@ test('health report compares adjacent sampled UTC days without inventing missing
   const gapReport = buildHealthReport(withGap);
   assert.equal(gapReport.dailyChange, null);
   assert.deepEqual(gapReport.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false,
-    minimumSamplesPerSampledDay: 1, maximumSamplesPerSampledDay: 3 });
+    sampledDayPercent: 28.6, longestEmptyRunDays: 4,
+    minimumSamplesPerSampledDay: 1, medianSamplesPerSampledDay: 2, maximumSamplesPerSampledDay: 3 });
+});
+
+test('daily coverage counts consecutive empty UTC days including partial and fully empty windows', () => {
+  const history = [6, 2].map(daysAgo => ({ t: new Date(now - daysAgo * 86_400_000).toISOString(), ok: 0 }));
+  const report = buildHealthReport(buildHealthTrends([{ id: 'gap', history }], 7, now));
+  assert.equal(report.dailyCoverage.longestEmptyRunDays, 3);
+  assert.match(healthReportText(report), /Longest run of empty UTC days: 3/);
+  const trailing = buildHealthReport(buildHealthTrends([{ id: 'gap', history: history.slice(0, 1) }], 7, now));
+  assert.equal(trailing.dailyCoverage.longestEmptyRunDays, 6);
+  assert.equal(buildHealthReport(buildHealthTrends([], 30, now)).dailyCoverage.longestEmptyRunDays, 30);
 });
 
 test('daily coverage identifies complete sampled windows without exposing node identities', () => {
@@ -105,8 +117,9 @@ test('daily coverage identifies complete sampled windows without exposing node i
   }));
   const report = buildHealthReport(buildHealthTrends([{ id: 'private-coverage-node', history }], 1, now));
   assert.deepEqual(report.dailyCoverage, { windowDays: 1, sampledDays: 1, emptyDays: 0, complete: true,
-    minimumSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
-  assert.match(healthReportText(report), /Daily coverage: 1\/1 UTC days sampled; 0 empty; complete=true; sample-count-range=3-3/);
+    sampledDayPercent: 100, longestEmptyRunDays: 0,
+    minimumSamplesPerSampledDay: 3, medianSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
+  assert.match(healthReportText(report), /Daily coverage: 1\/1 UTC days sampled \(100%\); 0 empty; complete=true; sample-count-min-median-max=3-3-3/);
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-coverage-node/);
 });
 
@@ -141,6 +154,22 @@ test('health report groups selected-page TCP evidence into fixed age bands', () 
     underOneHour: 0, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0, unknown: 0,
   });
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(recent|day|old)/);
+});
+
+test('health report summarizes retained sample-count spread across measured nodes', () => {
+  const history = (count: number) => Array.from({ length: count }, (_, index) => ({
+    t: new Date(now - (count - index) * 60_000).toISOString(), ok: 1, ms: 42,
+  }));
+  const report = buildHealthReport(buildHealthTrends([
+    { id: 'private-three', history: history(3) },
+    { id: 'private-four', history: history(4) },
+    { id: 'private-two', history: history(2) },
+  ], 1, now));
+  assert.deepEqual(report.coverage.samplesPerMeasuredNode, { minimum: 3, median: 3.5, maximum: 4 });
+  assert.match(healthReportText(report), /Samples per measured node: min=3; median=3.5; max=4/);
+  const empty = buildHealthReport(buildHealthTrends([], 1, now));
+  assert.deepEqual(empty.coverage.samplesPerMeasuredNode, { minimum: null, median: null, maximum: null });
+  assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(three|four|two)/);
 });
 
 test('coverage reports invalid sample share separately from skipped and oversized evidence', () => {

@@ -24,6 +24,32 @@ Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable`
 
 Diagnostic field names, reason codes, and selected formats use locale-independent code-point ordering. Identical reports therefore remain stable across runtimes with different default locale collation; compatibility decisions and export output are unchanged.
 
+## Phase 13 link-specific support codes
+
+`XHTTP_LINK_SUPPORTED` and `PIN_SHA256_SUPPORTED` appear only in URI-link and
+Base64-link diagnostics. These codes describe support in those link encoders,
+not generic preservation by Clash/Mihomo or sing-box; statuses and exports are
+unchanged.
+
+## Phase 14 credential presence diagnostic
+
+`AUTHENTICATION_FIELD_EMPTY` reports when a recognized protocol is missing a
+non-empty required credential field (for example, a VLESS/VMess UUID or a
+password for password-authenticated protocols). It is advisory only: the
+existing compatibility status and export behavior do not change, and no
+credential values are returned.
+
+Phase 15 adds `missingCredentialCount`, the count of empty required credential
+fields for recognized protocols (at most two). It is zero when credentials are
+complete or the protocol has no known credential requirements. The count does
+not identify fields or expose values, and does not change compatibility status
+or exporter behavior.
+
+Phase 16 adds `credentialCoveragePercent`, the percentage of known required
+credential fields that are non-empty (one decimal place). It is `null` for
+protocols without a defined credential requirement and does not affect status
+or export behavior.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

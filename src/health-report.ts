@@ -6,6 +6,13 @@ type Trends = ReturnType<typeof buildHealthTrends>;
 
 export function buildHealthReport(trends: Trends) {
   const measuredNodes = trends.nodes.filter(node => node.coverage.state === 'measured').length;
+  const measuredSampleCounts = trends.nodes.filter(node => node.coverage.state === 'measured')
+    .map(node => node.coverage.retainedSamples).sort((left, right) => left - right);
+  const middleSampleCount = Math.floor(measuredSampleCounts.length / 2);
+  const medianSamplesPerMeasuredNode = measuredSampleCounts.length
+    ? measuredSampleCounts.length % 2 ? measuredSampleCounts[middleSampleCount]
+      : (measuredSampleCounts[middleSampleCount - 1] + measuredSampleCounts[middleSampleCount]) / 2
+    : null;
   const measurementAges = trends.nodes.filter(node => node.coverage.state === 'measured')
     .map(node => typeof node.coverage.lastMeasuredAt === 'string' ? Date.parse(node.coverage.lastMeasuredAt) : NaN)
     .filter(at => Number.isFinite(at) && at <= Date.parse(trends.generatedAt))
@@ -25,11 +32,26 @@ export function buildHealthReport(trends: Trends) {
     ? Math.round(usablePredictions.reduce((sum, prediction) => sum + prediction.projectedSuccessRatePercent!, 0) /
       usablePredictions.length * 10) / 10 : null;
   const dailyBuckets = trends.buckets.slice(0, 30);
+  let consecutiveEmptyDays = 0;
+  let longestEmptyRunDays = 0;
+  for (const bucket of dailyBuckets) {
+    consecutiveEmptyDays = bucket.samples > 0 ? 0 : consecutiveEmptyDays + 1;
+    longestEmptyRunDays = Math.max(longestEmptyRunDays, consecutiveEmptyDays);
+  }
   const sampledDays = dailyBuckets.filter(bucket => bucket.samples > 0);
   const dailySampleCounts = sampledDays.map(bucket => bucket.samples);
+  const sortedDailySampleCounts = dailySampleCounts.slice().sort((left, right) => left - right);
+  const middleDailySampleCount = Math.floor(sortedDailySampleCounts.length / 2);
+  const medianSamplesPerSampledDay = sortedDailySampleCounts.length
+    ? sortedDailySampleCounts.length % 2 ? sortedDailySampleCounts[middleDailySampleCount]
+      : (sortedDailySampleCounts[middleDailySampleCount - 1] + sortedDailySampleCounts[middleDailySampleCount]) / 2
+    : null;
   const dailyCoverage = { windowDays: dailyBuckets.length, sampledDays: sampledDays.length,
+    longestEmptyRunDays,
     emptyDays: dailyBuckets.length - sampledDays.length, complete: dailyBuckets.length > 0 && sampledDays.length === dailyBuckets.length,
+    sampledDayPercent: dailyBuckets.length ? Math.round(sampledDays.length * 1000 / dailyBuckets.length) / 10 : null,
     minimumSamplesPerSampledDay: dailySampleCounts.length ? Math.min(...dailySampleCounts) : null,
+    medianSamplesPerSampledDay,
     maximumSamplesPerSampledDay: dailySampleCounts.length ? Math.max(...dailySampleCounts) : null };
   const classifiedSamples = trends.summary.samples + trends.summary.skippedSamples + trends.summary.invalidSamples;
   const invalidSamplePercent = classifiedSamples
@@ -79,6 +101,8 @@ export function buildHealthReport(trends: Trends) {
     coverage: { selectedNodes: trends.summary.nodeCount, measuredNodes,
       insufficientNodes: trends.summary.nodeCount - measuredNodes, maxRetainedSamplesPerNode: 40,
       measurementAgeHours, measurementAgeBands,
+      samplesPerMeasuredNode: { minimum: measuredSampleCounts[0] ?? null,
+        median: medianSamplesPerMeasuredNode, maximum: measuredSampleCounts.at(-1) ?? null },
       skippedSamples: trends.summary.skippedSamples, invalidSamples: trends.summary.invalidSamples,
       invalidSamplePercent,
       oversizedHistories: trends.summary.oversizedHistories, completeInventory: false,
@@ -117,6 +141,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Coverage: ${report.coverage.selectedNodes} selected nodes; ${report.coverage.measuredNodes} measured; ${report.coverage.insufficientNodes} insufficient`,
     `TCP evidence age: newest=${report.coverage.measurementAgeHours.newest === null ? 'unknown' : report.coverage.measurementAgeHours.newest + 'h'}; median=${report.coverage.measurementAgeHours.median === null ? 'unknown' : report.coverage.measurementAgeHours.median + 'h'}; p90=${report.coverage.measurementAgeHours.p90 === null ? 'unknown' : report.coverage.measurementAgeHours.p90 + 'h'}; oldest=${report.coverage.measurementAgeHours.oldest === null ? 'unknown' : report.coverage.measurementAgeHours.oldest + 'h'}`,
     `TCP evidence age bands: <1h=${report.coverage.measurementAgeBands.underOneHour}; 1-24h=${report.coverage.measurementAgeBands.oneToTwentyFourHours}; >=24h=${report.coverage.measurementAgeBands.atLeastTwentyFourHours}; unknown=${report.coverage.measurementAgeBands.unknown}`,
+    `Samples per measured node: min=${report.coverage.samplesPerMeasuredNode.minimum ?? 'unknown'}; median=${report.coverage.samplesPerMeasuredNode.median ?? 'unknown'}; max=${report.coverage.samplesPerMeasuredNode.maximum ?? 'unknown'}`,
     `Retained TCP only: at most ${report.coverage.maxRetainedSamplesPerNode} samples per node; this is a selected page, not complete inventory coverage`,
     `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
     `Success rate: ${report.statistics.successRatePercent === null ? 'unknown' : report.statistics.successRatePercent + '%'}`,
@@ -125,7 +150,8 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Forecast stale evidence: ${report.forecast.staleEvidenceNodes}`,
     `Forecast states: unknown=${report.forecast.states.unknown}; stable=${report.forecast.states.stable}; improving=${report.forecast.states.improving}; declining=${report.forecast.states.declining}`,
     `Forecast confidence: none=${report.forecast.confidence.none}; low=${report.forecast.confidence.low}; medium=${report.forecast.confidence.medium}; high=${report.forecast.confidence.high}`,
-    `Daily coverage: ${report.dailyCoverage.sampledDays}/${report.dailyCoverage.windowDays} UTC days sampled; ${report.dailyCoverage.emptyDays} empty; complete=${report.dailyCoverage.complete}; sample-count-range=${report.dailyCoverage.minimumSamplesPerSampledDay === null ? 'unknown' : report.dailyCoverage.minimumSamplesPerSampledDay + '-' + report.dailyCoverage.maximumSamplesPerSampledDay}`,
+    `Daily coverage: ${report.dailyCoverage.sampledDays}/${report.dailyCoverage.windowDays} UTC days sampled (${report.dailyCoverage.sampledDayPercent === null ? 'unknown' : report.dailyCoverage.sampledDayPercent + '%'}); ${report.dailyCoverage.emptyDays} empty; complete=${report.dailyCoverage.complete}; sample-count-min-median-max=${report.dailyCoverage.minimumSamplesPerSampledDay === null ? 'unknown' : `${report.dailyCoverage.minimumSamplesPerSampledDay}-${report.dailyCoverage.medianSamplesPerSampledDay}-${report.dailyCoverage.maximumSamplesPerSampledDay}`}`,
+    `Longest run of empty UTC days: ${report.dailyCoverage.longestEmptyRunDays}`,
     `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Invalid sample share: ${report.coverage.invalidSamplePercent === null ? 'unknown' : report.coverage.invalidSamplePercent + '%'}`,

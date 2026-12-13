@@ -51,8 +51,10 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const observation = cleanObservation(row.observation, row.id);
     const attempts = observation.attempts, successes = observation.successes, failures = attempts - successes;
     const failureRate = attempts ? failures / attempts : null;
+    const hashHitPercent = successes ? Math.round(observation.lastHashHit * 1000 / successes) / 10 : null;
     const failureRateMarginPercentagePoints = failureRate === null ? null
       : Math.round((policy.maximumFailureRate - failureRate) * 1000) / 10;
+    const failureCountHeadroom = attempts ? Math.floor(policy.maximumFailureRate * attempts) - failures : null;
     const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
     const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
     const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
@@ -73,6 +75,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const staleMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
     const staleInMs = staleMs === null ? null : Math.max(0, policy.staleAfterMs - staleMs);
     const staleOverdueMs = staleMs === null ? null : Math.max(0, staleMs - policy.staleAfterMs);
+    const staleThresholdAt = lastSuccessAt === null ? null : lastSuccessAt + policy.staleAfterMs;
     const enabled = row.enabled === true;
     const findings: Array<{ code: 'SLA_SYNC_FAILURE_RATE_EXCEEDED' | 'SLA_SYNC_SUCCESS_STALE'; severity: 'breach' }> = [];
     if (enabled && attempts >= policy.minimumAttempts && failureRate !== null && failureRate > policy.maximumFailureRate) {
@@ -83,10 +86,11 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     }
     const status = findings.length ? 'breached'
       : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
-    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
+    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate, hashHitPercent,
       failureRateMarginPercentagePoints,
+      failureCountHeadroom,
       attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
-      lastSuccessAt, successAgeMs, staleMs, staleInMs, staleOverdueMs, lastHashHitAgeMs, dataQuality, findings };
+      lastSuccessAt, successAgeMs, staleMs, staleInMs, staleOverdueMs, staleThresholdAt, lastHashHitAgeMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
@@ -94,5 +98,8 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       breached: sources.filter(row => row.status === 'breached').length,
-      unknown: sources.filter(row => row.status === 'unknown').length } };
+      unknown: sources.filter(row => row.status === 'unknown').length,
+      staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length,
+      failureRateBreaches: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_FAILURE_RATE_EXCEEDED')).length,
+      sourcesMissingSuccessTimestamp: sources.filter(row => row.dataQuality === 'missing_success_timestamp').length } };
 }

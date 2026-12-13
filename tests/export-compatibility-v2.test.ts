@@ -34,7 +34,37 @@ test('covers pinSHA256 and unsupported native link protocols', () => {
   const http = { id: 'http', detail: { type: 'http', server: 'edge', port: 80, username: 'u', password: 'secret' } };
   assert.equal(diagnoseExportCompatibility(pin, 'links').status, 'lossless');
   assert.ok(diagnoseExportCompatibility(pin, 'links').codes.includes('PIN_SHA256_SUPPORTED'));
+  assert.equal(diagnoseExportCompatibility(pin, 'clash').codes.includes('PIN_SHA256_SUPPORTED'), false);
+  assert.equal(diagnoseExportCompatibility(pin, 'singbox').codes.includes('PIN_SHA256_SUPPORTED'), false);
   assert.equal(diagnoseExportCompatibility(http, 'links').status, 'unsupported');
+});
+
+test('reports transport support codes only for link formats', () => {
+  const xhttp = { id: 'xhttp', detail: { type: 'vless', server: 'edge', port: 443, uuid: 'private', network: 'xhttp',
+    'xhttp-opts': { path: '/' } } };
+  assert.ok(diagnoseExportCompatibility(xhttp, 'links').codes.includes('XHTTP_LINK_SUPPORTED'));
+  assert.ok(diagnoseExportCompatibility(xhttp, 'base64').codes.includes('XHTTP_LINK_SUPPORTED'));
+  assert.equal(diagnoseExportCompatibility(xhttp, 'clash').codes.includes('XHTTP_LINK_SUPPORTED'), false);
+  assert.equal(diagnoseExportCompatibility(xhttp, 'mihomo').codes.includes('XHTTP_LINK_SUPPORTED'), false);
+});
+
+test('reports absent required credentials without changing compatibility status or exposing values', () => {
+  const missing = { id: 'missing', detail: { type: 'vless', server: 'edge', port: 443 } };
+  const complete = { id: 'complete', detail: { ...missing.detail, uuid: 'secret' } };
+  const missingReport = diagnoseExportCompatibility(missing, 'links');
+  assert.equal(missingReport.status, 'lossless');
+  assert.ok(missingReport.codes.includes('AUTHENTICATION_FIELD_EMPTY'));
+  assert.equal(missingReport.missingCredentialCount, 1);
+  assert.equal(missingReport.credentialCoveragePercent, 0);
+  const missingTuic = diagnoseExportCompatibility({ id: 'tuic', detail: { type: 'tuic', server: 'edge', port: 443, uuid: '', password: '' } }, 'links');
+  assert.equal(missingTuic.missingCredentialCount, 2);
+  assert.equal(missingTuic.credentialCoveragePercent, 0);
+  const completeReport = diagnoseExportCompatibility(complete, 'links');
+  assert.equal(completeReport.missingCredentialCount, 0);
+  assert.equal(completeReport.credentialCoveragePercent, 100);
+  assert.equal(diagnoseExportCompatibility({ id: 'http', detail: { type: 'http', server: 'edge', port: 443 } }, 'links').credentialCoveragePercent, null);
+  assert.equal(diagnoseExportCompatibility(complete, 'links').codes.includes('AUTHENTICATION_FIELD_EMPTY'), false);
+  assert.doesNotMatch(JSON.stringify(missingReport), /secret|uuid|edge/);
 });
 
 test('reports fixed endpoint diagnostics aligned with actual exporter validation', () => {

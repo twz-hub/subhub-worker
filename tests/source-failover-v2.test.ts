@@ -32,6 +32,44 @@ test('attempt ages expose only valid non-future timestamps and do not affect eli
   assert.equal(result.decisions[0].backups[0].eligible, true);
 });
 
+test('failure headroom summarizes policy tolerance without changing eligibility or recommendation', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': obs(4, 2),
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.failureCountHeadroom, -1);
+  assert.equal(result.decisions[0].primary.failureRateMarginPercentagePoints, -25);
+  assert.equal(result.decisions[0].backups[0].failureCountHeadroom, 0);
+  assert.equal(result.decisions[0].backups[0].failureRateMarginPercentagePoints, 0);
+  assert.equal(result.decisions[0].backups[1].failureCountHeadroom, 2);
+  assert.equal(result.decisions[0].backups[1].failureRateMarginPercentagePoints, 50);
+  assert.equal(result.decisions[0].status, 'failover_recommended');
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
+
+  const unknown = planSourceFailover(policy, { sources: {} }, undefined, now);
+  assert.equal(unknown.decisions[0].primary.failureCountHeadroom, null);
+  assert.equal(unknown.decisions[0].primary.failureRateMarginPercentagePoints, null);
+});
+
+test('backup availability summary is bounded and does not change first-eligible selection', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': obs(4, 4),
+    'backup-b': obs(4, 1),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].eligibleBackupCount, 1);
+  assert.equal(result.decisions[0].eligibleBackupPercent, 50);
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
+  assert.equal(result.decisions[0].status, 'failover_recommended');
+
+  const noneConfigured = planSourceFailover({ ...policy,
+    groups: [{ id: 'main', primarySourceId: 'primary', backupSourceIds: [] }],
+  }, { sources: { primary: obs(4, 1) } }, undefined, now);
+  assert.equal(noneConfigured.decisions[0].eligibleBackupCount, 0);
+  assert.equal(noneConfigured.decisions[0].eligibleBackupPercent, null);
+});
+
 test('success stale countdown is bounded and remains diagnostic only', () => {
   const result = planSourceFailover(policy, { sources: {
     primary: obs(4, 4, now - 1_000),
@@ -40,7 +78,9 @@ test('success stale countdown is bounded and remains diagnostic only', () => {
   } }, undefined, now);
   assert.equal(result.decisions[0].primary.successStaleRemainingMs, 3_599_000);
   assert.equal(result.decisions[0].primary.successStaleOverdueMs, 0);
+  assert.equal(result.decisions[0].primary.successStaleAt, now + 3_599_000);
   assert.equal(result.decisions[0].backups[0].successStaleRemainingMs, 1_000);
+  assert.equal(result.decisions[0].backups[0].successStaleAt, now + 1_000);
   assert.equal(result.decisions[0].backups[0].successStaleOverdueMs, 0);
   assert.equal(result.decisions[0].backups[0].eligible, true);
   assert.equal(result.decisions[0].backups[1].successStaleRemainingMs, 0);
@@ -50,6 +90,7 @@ test('success stale countdown is bounded and remains diagnostic only', () => {
   const unknown = planSourceFailover(policy, { sources: {
     primary: { ...obs(4, 1), lastSyncAt: now + 1 },
   } }, undefined, now);
+  assert.equal(unknown.decisions[0].primary.successStaleAt, null);
   assert.equal(unknown.decisions[0].primary.successStaleRemainingMs, null);
   assert.equal(unknown.decisions[0].primary.successStaleOverdueMs, null);
 });

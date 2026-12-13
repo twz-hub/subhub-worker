@@ -16,6 +16,7 @@ test('forecast remains unknown below minimum evidence and derives conservative r
   assert.equal(failed.risk, 'high');
   assert.equal(failed.trend, 'deteriorating');
   assert.equal(failed.lastErrorAgeMs, 50_000);
+  assert.equal(failed.lastAttemptAgeMs, 50_000);
   assert.deepEqual(failed.findings, ['SYNC_FAILURE_RATE_ELEVATED', 'SYNC_FAILURE_AFTER_LAST_SUCCESS']);
 });
 
@@ -33,8 +34,37 @@ test('forecast reports time remaining until stale evidence without changing risk
   assert.equal(boundary.risk, 'low');
   assert.equal(missing.staleInMs, null);
   assert.equal(missing.lastErrorAgeMs, null);
+  assert.equal(missing.lastAttemptAgeMs, null);
   assert.equal(futureError.lastErrorAgeMs, null);
   assert.equal(futureError.confidenceSamplesToNext, 2);
+});
+
+test('forecast reports age of the most recent valid attempt independently of success age', () => {
+  const now = 1_800_000_000_000;
+  const failed = forecastSourceHealth('recent', { attempts: 5, successes: 4,
+    lastSyncAt: now - 60_000, lastAttemptAt: now - 5_000 }, now);
+  const future = forecastSourceHealth('future', { attempts: 4, successes: 3,
+    lastAttemptAt: now + 1 }, now);
+  assert.equal(failed.successAgeMs, 60_000);
+  assert.equal(failed.lastAttemptAgeMs, 5_000);
+  assert.equal(failed.risk, 'low');
+  assert.equal(future.lastAttemptAgeMs, null);
+});
+
+test('forecast reports the bounded age of its cumulative observation window', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(forecastSourceHealth('observed', { attempts: 3, observedSince: now - 86_400_000 }, now).observationSpanMs, 86_400_000);
+  assert.equal(forecastSourceHealth('now', { attempts: 1, observedSince: now + 1 }, now).observationSpanMs, null);
+  assert.equal(forecastSourceHealth('missing', { attempts: 0 }, now).observationSpanMs, null);
+});
+
+test('forecast summarizes cumulative attempt cadence only when the observation span is measurable', () => {
+  const now = 1_800_000_000_000;
+  const observed = forecastSourceHealth('observed', { attempts: 4, observedSince: now - 2 * 86_400_000 }, now);
+  assert.equal(observed.attemptsPerObservedDay, 2);
+  assert.equal(forecastSourceHealth('zero-span', { attempts: 4, observedSince: now }, now).attemptsPerObservedDay, null);
+  assert.equal(forecastSourceHealth('future', { attempts: 4, observedSince: now + 1 }, now).attemptsPerObservedDay, null);
+  assert.equal(forecastSourceHealth('missing', { attempts: 0 }, now).attemptsPerObservedDay, null);
 });
 
 test('forecast reports the bounded sample gap to the next confidence tier', () => {
@@ -58,6 +88,26 @@ test('forecast reports distance to the high failure-rate boundary without changi
   assert.equal(at.risk, 'high');
   assert.equal(above.failureRateToHighRiskMarginPoints, -16.7);
   assert.equal(above.risk, 'high');
+});
+
+test('forecast reports counterfactual failures to the elevated rate boundary', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(forecastSourceHealth('empty', {}, now).consecutiveFailuresToElevatedRisk, null);
+  assert.equal(forecastSourceHealth('healthy', { attempts: 4, successes: 4 }, now).consecutiveFailuresToElevatedRisk, 2);
+  assert.equal(forecastSourceHealth('at', { attempts: 4, successes: 3 }, now).consecutiveFailuresToElevatedRisk, 0);
+  assert.equal(forecastSourceHealth('above', { attempts: 4, successes: 2 }, now).consecutiveFailuresToElevatedRisk, 0);
+});
+
+test('forecast explains consecutive failures to the boundary without changing risk', () => {
+  const now = 1_800_000_000_000;
+  const empty = forecastSourceHealth('empty', {}, now);
+  const below = forecastSourceHealth('below', { attempts: 5, successes: 4 }, now);
+  const at = forecastSourceHealth('at', { attempts: 4, successes: 2 }, now);
+  assert.equal(empty.consecutiveFailuresToHighRisk, null);
+  assert.equal(below.consecutiveFailuresToHighRisk, 3);
+  assert.equal(below.risk, 'low');
+  assert.equal(at.consecutiveFailuresToHighRisk, 0);
+  assert.equal(at.risk, 'high');
 });
 
 test('forecast reports time remaining to severe stale evidence without changing risk', () => {

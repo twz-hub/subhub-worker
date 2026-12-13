@@ -35,6 +35,41 @@ configured stale threshold. It is zero before or exactly at the boundary and
 positive only after the strict stale breach; it is `null` without a usable
 success timestamp. Use the finding/status to distinguish a zero from a breach;
 this diagnostic does not change evaluation or scheduling.
+
+Phase 13 adds `failureCountHeadroom`, the integer difference between failures
+allowed at the current attempt count (`floor(maximumFailureRate × attempts)`)
+and observed failures. It is `null` with no attempts and negative when current
+observations exceed the allowance. It does not project future attempts or alter
+SLA evaluation.
+
+Phase 14 adds `hashHitPercent`, the percentage of successful syncs that matched
+an unchanged body, rounded to one decimal place. It is `null` when there are no
+successful syncs and is bounded to 0–100% by the normalized observation counts.
+It is diagnostic only and does not affect failure-rate calculation, SLA status,
+or findings.
+
+Phase 15 adds `staleThresholdAt`, the absolute timestamp at which the latest
+usable successful sync reaches the configured stale threshold. It is `null`
+when no usable non-future success timestamp exists. The existing breach remains
+strictly after this instant; the timestamp is display/planning context only and
+does not change findings, scheduling, or SLA status.
+
+Phase 16 adds `summary.staleSuccesses`, the count of sources with the fixed
+`SLA_SYNC_SUCCESS_STALE` finding. It is a bounded subset of `summary.breached`
+and separates freshness breaches from failure-rate breaches without exposing
+additional source data or changing per-source evaluation.
+
+Phase 17 adds `summary.failureRateBreaches`, the count of sources with the
+fixed `SLA_SYNC_FAILURE_RATE_EXCEEDED` finding. A source may be counted in both
+breach summaries when both findings apply; the fields are diagnostic and do
+not change per-source evaluation.
+
+Phase 18 adds `summary.sourcesMissingSuccessTimestamp`. It counts sources
+with at least one retained success and no usable non-future `lastSyncAt`.
+The count includes disabled sources and sources below the minimum attempt
+count. It can overlap with `failureRateBreaches` and does not change
+per-source status or findings.
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

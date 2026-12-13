@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readVerifiedBackup } from '../src/backups.ts';
-import { parseBackup, serializeBackup } from '../src/backup-format.ts';
+import { BACKUP_MAX_BODY, backupUtf8ByteLength, parseBackup, serializeBackup } from '../src/backup-format.ts';
 import { sha256, textEncoder } from '../src/util.ts';
 import type { Env } from '../src/types.ts';
 
@@ -35,6 +35,11 @@ test('backup integrity validates digest, UTF8 length, contiguous chunks and lega
     () => db.prepare('UPDATE backup_chunks SET body=?').run(body.replace('完整', '损坏')),
     () => db.exec('UPDATE backup_chunks SET part=1'),
     () => db.exec('DELETE FROM backup_chunks'),
+    () => db.prepare('UPDATE backup_chunks SET body=?').run('x'.repeat(100_001)),
+    () => {
+      const insert = db.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)');
+      for (let part = 1; part <= Math.ceil(BACKUP_MAX_BODY / 100_000); part++) insert.run(name, part, 'x');
+    },
     () => db.exec('UPDATE backups SET size=size+1'),
     () => db.prepare('UPDATE backups SET sha256=?').run('not-a-digest'),
     () => {
@@ -55,6 +60,33 @@ test('backup parser rejects valid JSON roots that cannot represent a backup', ()
   assert.deepEqual(parseBackup('{"version":3,"nodes":[]}'), { version: 3, nodes: [] });
 });
 
+test('backup parser preserves legacy and supported versions but rejects malformed or future versions', () => {
+  for (const version of [1, 2, 3]) {
+    assert.equal(parseBackup(JSON.stringify({ version, nodes: [] })).version, version);
+  }
+  assert.deepEqual(parseBackup('{"nodes":[]}'), { nodes: [] });
+  for (const version of [0, -1, 3.5, 4, '3', null]) {
+    assert.throws(() => parseBackup(JSON.stringify({ version, nodes: [] })), /备份格式无效/);
+  }
+  assert.throws(() => serializeBackup({ version: 4, nodes: [] }), /备份格式无效/);
+});
+
+test('backup UTF-8 byte measurement matches TextEncoder without allocating a second encoded buffer', () => {
+  for (const value of ['', 'ascii', '完整', '🌏', '\ud800', 'a🌏中\udfff']) {
+    assert.equal(backupUtf8ByteLength(value), textEncoder.encode(value).byteLength);
+  }
+  assert.equal(backupUtf8ByteLength('🌏', 3), null);
+  assert.equal(backupUtf8ByteLength('🌏', 4), 4);
+  assert.equal(backupUtf8ByteLength('ascii', -1), null);
+  assert.equal(backupUtf8ByteLength('ascii', 1.5), null);
+  assert.equal(backupUtf8ByteLength('ascii', Number.NaN), null);
+});
+
+test('backup parser enforces the UTF-8 byte limit before parsing oversized content', () => {
+  const oversized = '{"version":3,"nodes":[],"settings":"' + 'x'.repeat(BACKUP_MAX_BODY) + '"}';
+  assert.throws(() => parseBackup(oversized), /32 MiB/);
+});
+
 test('backup serializer rejects malformed roots before producing a downloadable artifact', () => {
   for (const value of [null, [], {}, { nodes: {} }]) {
     assert.throws(() => serializeBackup(value as any), /备份格式无效/);
@@ -65,6 +97,8 @@ test('backup serializer rejects malformed roots before producing a downloadable 
 test('backup serializer validates the emitted JSON after custom serialization hooks', () => {
   const malformedRoot = Object.assign(Object.create({ toJSON: () => ({ version: 3, nodes: {} }) }), { nodes: [] });
   const omittedRoot = Object.assign(Object.create({ toJSON: () => undefined }), { nodes: [] });
+  const throwingHook = Object.assign(Object.create({ toJSON: () => { throw new Error('private serialization detail'); } }), { nodes: [] });
   assert.throws(() => serializeBackup(malformedRoot), /备份格式无效/);
   assert.throws(() => serializeBackup(omittedRoot), /备份格式无效/);
+  assert.throws(() => serializeBackup(throwingHook), error => error instanceof Error && error.message === '备份格式无效');
 });

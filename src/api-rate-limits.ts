@@ -106,20 +106,37 @@ export function admitApiRequest(input: unknown, method: string, path: string, ow
 
 export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
   const state = normalizeApiRateLimits(input, nowMs);
+  const ownersWithMultipleActiveClasses = state.owners.filter(owner =>
+    Object.values(owner.windows).filter(window => (window?.count || 0) > 0).length > 1).length;
+  const ownersCappedInAnyClass = state.owners.filter(owner =>
+    (Object.keys(API_RATE_LIMITS) as ManagedClass[]).some(category =>
+      (owner.windows[category]?.count || 0) >= API_RATE_LIMITS[category].owner)).length;
   return { version: 1, scope: 'coordinator_api_admission', windowMs: API_RATE_WINDOW_MS,
     activeOwners: state.owners.length, maxOwners: API_RATE_OWNER_LIMIT,
+    ownersWithMultipleActiveClasses, ownersCappedInAnyClass,
     ownerSlotsRemaining: Math.max(0, API_RATE_OWNER_LIMIT - state.owners.length),
     classes: Object.entries(API_RATE_LIMITS).map(([rawCategory, limits]) => {
       const category = rawCategory as ManagedClass;
       const window = state.global[category];
       const count = window?.count || 0;
       const activeOwners = state.owners.filter(owner => (owner.windows[category]?.count || 0) > 0).length;
+      const ownersAtHalfLimit = state.owners.filter(owner =>
+        (owner.windows[category]?.count || 0) >= Math.ceil(limits.owner / 2)).length;
+      const ownersAtThreeQuarterLimit = state.owners.filter(owner =>
+        (owner.windows[category]?.count || 0) >= Math.ceil(limits.owner * 3 / 4)).length;
+      const ownerRemainingRequests = state.owners.reduce((total, owner) => {
+        const ownerCount = owner.windows[category]?.count || 0;
+        return total + (ownerCount > 0 ? Math.max(0, limits.owner - ownerCount) : 0);
+      }, 0);
       const maxOwnerCount = state.owners.reduce((maximum, owner) =>
         Math.max(maximum, owner.windows[category]?.count || 0), 0);
       const reserved = fairnessReserve(category);
       return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
         remaining: Math.max(0, limits.global - count), utilizationPercent: Math.round(count * 1000 / limits.global) / 10,
         activeOwners,
+        ownersAtHalfLimit,
+        ownersAtThreeQuarterLimit,
+        ownerRemainingRequests,
         maxOwnerUtilizationPercent: maxOwnerCount ? Math.round(maxOwnerCount * 1000 / limits.owner) / 10 : null,
         resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
         windowStartedAt: window?.at ?? null,

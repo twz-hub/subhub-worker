@@ -133,3 +133,32 @@ Phase 12 adds a per-class `activeOwners` count for owners with a positive
 current-window counter in that class. Owners with no request in the class are
 excluded; the count is zero when none are active. It discloses only a bounded
 aggregate over the registry and does not change admission, retry, or persistence.
+
+Phase 13 adds `ownersWithMultipleActiveClasses` to the top-level view. It counts
+normalized owners with positive counters in more than one class during the
+current window. This bounded aggregate can show cross-class traffic overlap but
+does not expose identities or counters, and does not change admission, retry,
+or persistence.
+
+Phase 14 adds the top-level `ownersCappedInAnyClass` union count. An owner is
+counted once if any normalized class window has reached that class's per-owner
+limit; using the union avoids double-counting an owner capped in several
+classes. It is diagnostic only and exposes no account identity or counter.
+
+Phase 15 adds per-class `ownersAtHalfLimit`, the count of normalized owner
+windows at or above `ceil(perOwnerLimit / 2)`. It is zero below the threshold
+and exposes neither identities nor individual counters; admission behavior
+continues to use the existing class-specific fairness policy.
+
+Phase 16 adds per-class `ownersAtThreeQuarterLimit`, counting normalized owner
+windows at or above `ceil(perOwnerLimit * 3 / 4)`. The aggregate is zero when no
+owner reaches the threshold and reveals neither identities nor counters. It is
+diagnostic only; admission, fairness, retry, and persistence are unchanged.
+
+Phase 17 adds per-class `ownerRemainingRequests`, the sum of remaining
+per-owner request slots across owners with a positive counter in that class's
+current window. Each owner contributes `max(0, perOwnerLimit - count)`; owners
+without activity contribute zero, and over-limit stored counts cannot make the
+sum negative. This bounded aggregate describes tracked owner headroom only; it
+does not include global or fairness capacity and changes no admission,
+fairness, retry, or persistence behavior.

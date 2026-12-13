@@ -27,11 +27,22 @@ export function forecastSourceHealth(sourceId: string, input: unknown, nowMs = D
   const failureRate = attempts ? failures / attempts : null;
   const failureRateToHighRiskMarginPoints = failureRate === null ? null
     : Math.round((SOURCE_HEALTH_FORECAST_LIMITS.highFailureRate - failureRate) * 1000) / 10;
+  const consecutiveFailuresToElevatedRisk = attempts === 0 ? null : Math.max(0,
+    Math.ceil((SOURCE_HEALTH_FORECAST_LIMITS.elevatedFailureRate * attempts - failures) /
+      (1 - SOURCE_HEALTH_FORECAST_LIMITS.elevatedFailureRate)));
+  const consecutiveFailuresToHighRisk = attempts === 0 ? null : Math.max(0,
+    Math.ceil((SOURCE_HEALTH_FORECAST_LIMITS.highFailureRate * attempts - failures) /
+      (1 - SOURCE_HEALTH_FORECAST_LIMITS.highFailureRate)));
   const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
   const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs ? observation.lastAttemptAt : null;
   const lastErrorAt = observation.lastError?.at != null && observation.lastError.at <= nowMs ? observation.lastError.at : null;
   const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+  const lastAttemptAgeMs = lastAttemptAt === null ? null : Math.max(0, nowMs - lastAttemptAt);
   const lastErrorAgeMs = lastErrorAt === null ? null : Math.max(0, nowMs - lastErrorAt);
+  const observationSpanMs = attempts > 0 && typeof observation.observedSince === 'number' && observation.observedSince <= nowMs
+    ? Math.max(0, nowMs - observation.observedSince) : null;
+  const attemptsPerObservedDay = observationSpanMs !== null && observationSpanMs > 0
+    ? Math.round(attempts * 86_400_000 / observationSpanMs * 100) / 100 : null;
   const recentFailure = lastErrorAt !== null && (lastSuccessAt === null || lastErrorAt > lastSuccessAt);
   const trend: SourceForecastTrend = attempts < SOURCE_HEALTH_FORECAST_LIMITS.minAttempts
     ? 'insufficient' : recentFailure ? 'deteriorating' : 'stable';
@@ -52,7 +63,10 @@ export function forecastSourceHealth(sourceId: string, input: unknown, nowMs = D
   if (stale) findings.push('SYNC_SUCCESS_STALE');
   if (recentFailure) findings.push('SYNC_FAILURE_AFTER_LAST_SUCCESS');
   return { sourceId, risk, trend, confidence: attempts === 0 ? 'none' : attempts < 5 ? 'low' : attempts < 10 ? 'medium' : 'high',
-    attempts, successes, failures, failureRate, failureRateToHighRiskMarginPoints, confidenceSamplesToNext, lastSuccessAt, lastAttemptAt, successAgeMs, lastErrorAgeMs, staleInMs,
+    attempts, successes, failures, failureRate, failureRateToHighRiskMarginPoints, consecutiveFailuresToElevatedRisk,
+    consecutiveFailuresToHighRisk,
+    confidenceSamplesToNext, lastSuccessAt, lastAttemptAt, lastAttemptAgeMs, observationSpanMs, attemptsPerObservedDay,
+    successAgeMs, lastErrorAgeMs, staleInMs,
     severeStaleInMs, findings };
 }
 

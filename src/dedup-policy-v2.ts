@@ -36,17 +36,20 @@ export interface DedupPolicyV2Plan {
     memberCount: number;
     sourceIds: string[];
     sourceCoverage: { distinctSources: number; sourceLinks: number; singleSourceMembers: number;
-      multiSourceMembers: number; unattributedMembers: number };
+      multiSourceMembers: number; multiSourceMemberPercent: number; unattributedMembers: number };
     keeperSourceCount: number;
     membersWithConfiguredSourcePriority: number;
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
+    keeperMissingFieldCount: number;
+    keeperConflictingFieldCount: number;
     fullyPopulatedConflictFields: number;
     fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number }>;
     fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
     fieldCoverage: Array<{ field: string; presentNodes: number; missingNodes: number; state: 'complete' | 'partial' | 'absent' }>;
   }>;
-  conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number;
+  conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
+    identitiesWithMultipleSources: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; redundantNodes: number; conflictGroups: number };
 }
@@ -196,9 +199,18 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
           .map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
-      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers, multiSourceMembers, unattributedMembers },
+      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers,
+        multiSourceMembers, multiSourceMemberPercent: Math.round(multiSourceMembers * 1000 / members.length) / 10,
+        unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy),
+      keeperMissingFieldCount: fields.filter(field => (keeper as unknown as Record<string, unknown>)[field] === undefined).length,
+      keeperConflictingFieldCount: fieldConflicts.filter(conflict => {
+        const keeperValue = (keeper as unknown as Record<string, unknown>)[conflict.field];
+        return keeperValue !== undefined && members.some(node => node.id !== keeper.id &&
+          (node as unknown as Record<string, unknown>)[conflict.field] !== undefined &&
+          fieldKey((node as unknown as Record<string, unknown>)[conflict.field]) !== fieldKey(keeperValue));
+      }).length,
       fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
         fieldCoverage.find(coverage => coverage.field === conflict.field)?.state === 'complete').length,
       fieldConflicts, fieldGaps, fieldCoverage });
@@ -208,7 +220,18 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const identityCount = new Set(members.map(node => node.fingerprint)).size;
     if (identityCount < 2) continue;
     const distinctSources = new Set(members.flatMap(node => node.sourceIds)).size;
-    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources,
+    const sourcesByIdentity = new Map<string, Set<string>>();
+    for (const member of members) {
+      const sources = sourcesByIdentity.get(member.fingerprint) || new Set<string>();
+      for (const sourceId of member.sourceIds) sources.add(sourceId);
+      sourcesByIdentity.set(member.fingerprint, sources);
+    }
+    const identitySources = [...sourcesByIdentity.values()];
+    const sharedSourceCount = new Set(identitySources.flatMap((sources, index) => [...sources].filter(sourceId =>
+      identitySources.some((other, otherIndex) => otherIndex !== index && other.has(sourceId))))).size;
+    const identitiesWithMultipleSources = identitySources.filter(sources => sources.size > 1).length;
+    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources, sharedSourceCount,
+      identitiesWithMultipleSources,
       reason: 'same-endpoint-different-identity' });
   }
   if (groups.length + conflicts.length > DEDUP_POLICY_V2_LIMITS.groups) throw invalid('去重候选组超过数量上限');

@@ -47,6 +47,8 @@ export interface SourceFailoverDecision {
   selectedSourceId: string | null;
   backupPriorityIndex: number | null;
   cooldownRemainingMs: number | null;
+  eligibleBackupCount: number;
+  eligibleBackupPercent: number | null;
   primary: SourceFailoverHealth;
   backups: SourceFailoverHealth[];
   notification: boolean;
@@ -58,11 +60,14 @@ export interface SourceFailoverHealth {
   attemptsBelowMinimum: number;
   successes: number;
   failureRate: number | null;
+  failureRateMarginPercentagePoints: number | null;
+  failureCountHeadroom: number | null;
   lastAttemptAt: number | null;
   attemptAgeMs: number | null;
   timestampOrder: 'consistent' | 'attempt_before_success' | 'unknown';
   lastSuccessAt: number | null;
   successAgeMs: number | null;
+  successStaleAt: number | null;
   successStaleRemainingMs: number | null;
   successStaleOverdueMs: number | null;
   lastErrorAgeMs: number | null;
@@ -142,10 +147,14 @@ function sourceObservation(input: unknown): SyncObservationsState {
 function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
   const attempts = observation.attempts, successes = observation.successes;
   const failureRate = attempts ? Math.max(0, attempts - successes) / attempts : null;
+  const failureRateMarginPercentagePoints = failureRate === null ? null
+    : Math.round((policy.maxFailureRate - failureRate) * 10_000) / 100;
+  const failureCountHeadroom = attempts ? Math.floor(policy.maxFailureRate * attempts) - Math.max(0, attempts - successes) : null;
   const lastAttemptAt = finiteTimestamp(observation.lastAttemptAt) && observation.lastAttemptAt <= nowMs ? observation.lastAttemptAt : null;
   const attemptAgeMs = lastAttemptAt === null ? null : Math.max(0, nowMs - lastAttemptAt);
   const lastSuccessAt = finiteTimestamp(observation.lastSyncAt) && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
   const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+  const successStaleAt = lastSuccessAt === null ? null : lastSuccessAt + policy.maxStaleSeconds * 1000;
   const successStaleRemainingMs = successAgeMs === null ? null : Math.max(0, policy.maxStaleSeconds * 1000 - successAgeMs);
   const successStaleOverdueMs = successAgeMs === null ? null : Math.max(0, successAgeMs - policy.maxStaleSeconds * 1000);
   const lastErrorAt = observation.lastError && finiteTimestamp(observation.lastError.at) && observation.lastError.at <= nowMs
@@ -162,7 +171,9 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   if (successAgeMs !== null && successAgeMs > policy.maxStaleSeconds * 1000) eligibilityReasons.push('SUCCESS_STALE');
   if (activeError !== null) eligibilityReasons.push('ACTIVE_SYNC_ERROR');
   return { sourceId: id, attempts, attemptsBelowMinimum: Math.max(0, policy.minAttempts - attempts), successes, failureRate,
-    lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleRemainingMs,
+    failureRateMarginPercentagePoints,
+    failureCountHeadroom,
+    lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleAt, successStaleRemainingMs,
     successStaleOverdueMs, lastErrorAgeMs,
     eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
 }
@@ -193,6 +204,9 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const backups = group.backupSourceIds.map(id => health(id, observations.sources[id] ?? {
       attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null, lastHashHitAt: null, observedSince: null, lastError: null,
     }, nowMs, policy));
+    const eligibleBackupCount = backups.filter(backup => backup.eligible).length;
+    const eligibleBackupPercent = backups.length
+      ? Math.round(eligibleBackupCount * 1000 / backups.length) / 10 : null;
     const previous = nextState.groups[group.id];
     let status: SourceFailoverStatus = 'unknown', reason: SourceFailoverReason = primaryReason(primary);
     let selectedSourceId: string | null = primary.eligible ? primary.sourceId : null;
@@ -220,7 +234,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       }
     }
     decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary),
-      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, primary, backups, notification });
+      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, eligibleBackupCount, eligibleBackupPercent, primary, backups, notification });
   }
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
 }

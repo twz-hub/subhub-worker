@@ -33,6 +33,33 @@ sync evidence has exceeded the configured freshness limit. It is zero at or
 before the boundary and `null` when the success timestamp is unavailable or
 invalid. It does not change eligibility or recommendation behavior.
 
+Phase 13 adds `failureCountHeadroom` to each primary and backup health record.
+It is the integer difference between the failures allowed at the current
+attempt count (`floor(maxFailureRate × attempts)`) and observed failures. It is
+`null` with no attempts and negative when observations exceed that allowance.
+It is diagnostic only and does not change eligibility or recommendation
+behavior.
+
+Phase 14 adds `eligibleBackupCount` and `eligibleBackupPercent` to each group
+decision. They summarize the configured backup list that currently passes all
+existing eligibility checks; the percentage is rounded to one decimal place
+and is `null` when no backups are configured. These bounded group-level
+diagnostics do not change first-eligible selection, recommendation, or
+scheduling behavior.
+
 Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.
 
 Policy and state are strict, bounded, and sanitized. IDs are opaque safe identifiers; raw source URLs, credentials, error text, and node data are not accepted or emitted. The feature remains compatible with the remote-fetch safety gate: it consumes only existing observations and does not enable outbound fetching.
+
+Phase 15 adds `failureRateMarginPercentagePoints` to each primary and backup
+health record. It is the configured maximum failure rate minus the observed
+failure rate, expressed in percentage points and rounded to two decimal places.
+It is `null` when no attempts are available and may be negative when the
+observed rate exceeds policy. This diagnostic does not alter eligibility or
+recommendation behavior.
+
+Phase 16 adds `successStaleAt` to each primary and backup health record. It is
+the absolute millisecond timestamp at which the configured successful-sync
+freshness boundary is reached, or `null` when no valid past success timestamp is
+available. The existing stale rule remains strictly greater-than this boundary;
+this field is explanatory only.

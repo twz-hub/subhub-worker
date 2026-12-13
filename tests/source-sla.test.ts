@@ -35,10 +35,28 @@ test('source SLA exposes failure-rate margin as diagnostic headroom only', () =>
   ], { version: 1, staleAfterMs: 7 * 86_400_000, minimumAttempts: 1, maximumFailureRate: 0.5 }, now);
   const byId = new Map(result.sources.map(row => [row.sourceId, row]));
   assert.equal(byId.get('no-attempts')?.failureRateMarginPercentagePoints, null);
+  assert.equal(byId.get('no-attempts')?.failureCountHeadroom, null);
   assert.equal(byId.get('exact-boundary')?.failureRateMarginPercentagePoints, 0);
+  assert.equal(byId.get('exact-boundary')?.failureCountHeadroom, 0);
   assert.equal(byId.get('exact-boundary')?.status, 'within_sla');
   assert.equal(byId.get('over-boundary')?.failureRateMarginPercentagePoints, -25);
+  assert.equal(byId.get('over-boundary')?.failureCountHeadroom, -1);
   assert.equal(byId.get('over-boundary')?.status, 'breached');
+});
+
+test('source SLA reports the bounded share of successful syncs that were hash hits', () => {
+  const result = evaluateSourceSla([
+    { id: 'no-successes', enabled: true, observation: { attempts: 2, successes: 0, lastHashHit: 1 } },
+    { id: 'half-hits', enabled: true, observation: { attempts: 10, successes: 8, lastHashHit: 4 } },
+    { id: 'all-hits', enabled: true, observation: { attempts: 5, successes: 5, lastHashHit: 5 } },
+    { id: 'invalid-hit-count', enabled: true, observation: { attempts: 5, successes: 2, lastHashHit: 9 } },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('no-successes')?.hashHitPercent, null);
+  assert.equal(byId.get('half-hits')?.hashHitPercent, 50);
+  assert.equal(byId.get('all-hits')?.hashHitPercent, 100);
+  assert.equal(byId.get('invalid-hit-count')?.hashHitPercent, 100);
+  assert.ok(result.sources.every(row => row.hashHitPercent === null || row.hashHitPercent >= 0 && row.hashHitPercent <= 100));
 });
 
 test('source SLA exposes only the minimum-attempt gap without affecting disabled or breach state', () => {
@@ -126,14 +144,18 @@ test('source SLA reports time remaining to the stale threshold without changing 
   const byId = new Map(result.sources.map(row => [row.sourceId, row]));
   assert.equal(byId.get('fresh')?.staleInMs, 50_000);
   assert.equal(byId.get('fresh')?.staleOverdueMs, 0);
+  assert.equal(byId.get('fresh')?.staleThresholdAt, now + 50_000);
   assert.equal(byId.get('at-boundary')?.staleInMs, 0);
   assert.equal(byId.get('at-boundary')?.staleOverdueMs, 0);
+  assert.equal(byId.get('at-boundary')?.staleThresholdAt, now);
   assert.equal(byId.get('at-boundary')?.status, 'within_sla');
   assert.equal(byId.get('stale')?.staleInMs, 0);
   assert.equal(byId.get('stale')?.staleOverdueMs, 1);
   assert.equal(byId.get('stale')?.status, 'breached');
+  assert.equal(result.summary.staleSuccesses, 1);
   assert.equal(byId.get('no-success-time')?.staleInMs, null);
   assert.equal(byId.get('no-success-time')?.staleOverdueMs, null);
+  assert.equal(byId.get('no-success-time')?.staleThresholdAt, null);
   assert.equal(byId.get('fresh')?.successAgeMs, 10_000);
   assert.equal(byId.get('no-success-time')?.successAgeMs, null);
 });
@@ -151,4 +173,38 @@ test('source SLA reports age of the latest hash hit without changing SLA finding
   assert.equal(byId.get('recent-hit')?.status, 'within_sla');
   assert.equal(byId.get('missing-hit-time')?.status, 'unknown');
   assert.equal(byId.get('future-hit-time')?.status, 'within_sla');
+});
+
+test('source SLA summary counts stale-success breaches separately from other breaches', () => {
+  const result = evaluateSourceSla([
+    { id: 'stale', enabled: true, observation: success(1, 1, now - 60_001) },
+    { id: 'failure-rate', enabled: true, observation: { attempts: 2, successes: 0 } },
+    { id: 'healthy', enabled: true, observation: success(5, 5, now - 1000) },
+  ], { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 0.5 }, now);
+  assert.equal(result.summary.breached, 2);
+  assert.equal(result.summary.staleSuccesses, 1);
+  assert.equal(result.summary.failureRateBreaches, 1);
+});
+
+test('source SLA summary counts unusable success timestamps without changing findings or status', () => {
+  const result = evaluateSourceSla([
+    { id: 'complete', enabled: true, observation: success(5, 4) },
+    { id: 'missing', enabled: true, observation: { attempts: 5, successes: 4, lastSyncAt: null } },
+    { id: 'future', enabled: true, observation: success(5, 4, now + 1) },
+    { id: 'disabled', enabled: false, observation: { attempts: 5, successes: 3 } },
+    { id: 'sparse', enabled: true, observation: { attempts: 1, successes: 1 } },
+    { id: 'breach', enabled: true, observation: { attempts: 5, successes: 1 } },
+    { id: 'failed', enabled: true, observation: { attempts: 5, successes: 0, lastSyncAt: null } },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(result.summary.sourcesMissingSuccessTimestamp, 5);
+  assert.equal(result.summary.failureRateBreaches, 2);
+  assert.equal(byId.get('complete')?.status, 'within_sla');
+  assert.equal(byId.get('missing')?.status, 'unknown');
+  assert.equal(byId.get('future')?.status, 'unknown');
+  assert.equal(byId.get('disabled')?.status, 'unknown');
+  assert.equal(byId.get('sparse')?.status, 'unknown');
+  assert.equal(byId.get('breach')?.status, 'breached');
+  assert.equal(byId.get('failed')?.status, 'breached');
+  assert.deepEqual(byId.get('failed')?.findings.map(finding => finding.code), ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
 });

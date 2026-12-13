@@ -13,14 +13,50 @@ test('explanations exactly describe current score evidence without treating late
   const trends = report();
   const output = explainHealthScores(trends);
   assert.equal(output.nodes[0].score, 67);
+  assert.equal(output.nodes[0].samplesUntilScored, 0);
+  assert.equal(output.nodes[0].samplesUntilTrend, 3);
   assert.equal(output.nodes[0].evidence.successes, 2);
   assert.equal(output.nodes[0].explanation, 'RETAINED_TCP_SUCCESS_PERCENTAGE');
   assert.equal(output.nodes[1].score, null);
+  assert.equal(output.nodes[1].samplesUntilScored, 3);
+  assert.equal(output.nodes[1].samplesUntilTrend, 6);
   assert.equal(output.nodes[1].explanation, 'INSUFFICIENT_MEASURED_SAMPLES');
   assert.equal(output.nodes[0].trend.explanation, 'INSUFFICIENT_TREND_SAMPLES');
   assert.equal(output.method.regionalObservationsAffectScore, false);
   assert.equal(output.method.latencyAffectsScore, false);
   assert.doesNotMatch(JSON.stringify(output), /password|server|endpoint/);
+});
+
+test('trend sample guidance reaches zero at the existing comparison minimum', () => {
+  const history = Array.from({ length: 6 }, (_, index) => ({
+    t: new Date(now - (5 - index) * 60_000).toISOString(), ok: index < 3 ? 0 : 1, ms: 10,
+  }));
+  const output = explainHealthScores(buildHealthTrends([{ id: 'six-samples', history }], 7, now));
+  assert.equal(output.nodes[0].samplesUntilTrend, 0);
+  assert.notEqual(output.nodes[0].trend.deltaPercentagePoints, null);
+});
+
+test('measured sample share excludes skipped and invalid retained entries and is unknown for oversized history', () => {
+  const mixed = buildHealthTrends([{ id: 'mixed', history: [
+    { t: new Date(now - 3000).toISOString(), ok: 1, ms: 10 },
+    { t: new Date(now - 2000).toISOString(), ok: 1, reason: 'udp_unsupported' },
+    { t: new Date(now - 1000).toISOString(), ok: 'invalid', ms: 10 },
+  ] }], 7, now);
+  assert.equal(explainHealthScores(mixed).nodes[0].measuredSampleSharePercent, 33.3);
+  assert.equal(explainHealthScores(mixed).nodes[0].invalidSampleSharePercent, 33.3);
+  assert.equal(explainHealthScores(mixed).nodes[0].skippedSampleSharePercent, 33.3);
+  const oversized = buildHealthTrends([{ id: 'large', history: [], history_oversized: 1 }], 7, now);
+  assert.equal(explainHealthScores(oversized).nodes[0].measuredSampleSharePercent, null);
+  assert.equal(explainHealthScores(oversized).nodes[0].invalidSampleSharePercent, null);
+  assert.equal(explainHealthScores(oversized).nodes[0].skippedSampleSharePercent, null);
+});
+
+test('skipped sample share distinguishes measured, skipped and empty histories', () => {
+  const [measured, skipped] = explainHealthScores(report()).nodes;
+  assert.equal(measured.skippedSampleSharePercent, 0);
+  assert.equal(skipped.skippedSampleSharePercent, 100);
+  const empty = buildHealthTrends([{ id: 'empty', history: [] }], 7, now);
+  assert.equal(explainHealthScores(empty).nodes[0].skippedSampleSharePercent, null);
 });
 
 test('explicit snapshots persist across JSON restart and enforce hourly capture without read mutation', () => {

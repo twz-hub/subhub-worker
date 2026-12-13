@@ -24,8 +24,12 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.deepEqual(plan.candidates.map(node => node.selectionReason), ['never_checked', 'never_checked', 'pinned']);
   assert.deepEqual(plan.candidates.map(node => node.cursorWrapped), [false, false, false]);
   assert.equal(plan.metrics.cursorWrappedSelected, 0);
+  assert.equal(plan.metrics.cursorWrappedPercent, 0);
   assert.equal(plan.metrics.selectedInventoryPercent, 75);
+  assert.equal(plan.metrics.deferredCount, 1);
+  assert.equal(plan.metrics.deferredInventoryPercent, 25);
   assert.equal(plan.metrics.limitReached, true);
+  assert.equal(plan.metrics.nextDeferredPriority, 'oldest_check');
 });
 
 test('pool plan gives fixed bounded reasons without exposing candidate input fields', () => {
@@ -50,18 +54,19 @@ test('pool plan reports selected and deferred priority coverage without changing
   ], 3);
   assert.deepEqual(plan.candidates.map(row => row.id), ['never-b', 'never-a', 'pin']);
   assert.deepEqual(plan.metrics.priorityBuckets, [
-    { reason: 'never_checked', eligible: 2, selected: 2, deferred: 0, selectedPercent: 100 },
-    { reason: 'pinned', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100 },
-    { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2, selectedPercent: 0 },
+    { reason: 'never_checked', eligible: 2, selected: 2, deferred: 0, selectedPercent: 100, deferredPercent: 0 },
+    { reason: 'pinned', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0 },
+    { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2, selectedPercent: 0, deferredPercent: 100 },
   ]);
+  assert.equal(plan.metrics.deferredPriorityBuckets, 1);
 });
 
 test('empty priority buckets use null coverage rather than a fabricated percentage', () => {
   const plan = planNodePoolBatch([{ id: 'never', lastCheckAt: null, pinned: false }], 1);
   assert.deepEqual(plan.metrics.priorityBuckets, [
-    { reason: 'never_checked', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100 },
-    { reason: 'pinned', eligible: 0, selected: 0, deferred: 0, selectedPercent: null },
-    { reason: 'oldest_check', eligible: 0, selected: 0, deferred: 0, selectedPercent: null },
+    { reason: 'never_checked', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0 },
+    { reason: 'pinned', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null },
+    { reason: 'oldest_check', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null },
   ]);
 });
 
@@ -72,10 +77,19 @@ test('selected inventory coverage is rounded and unknown for an empty inventory'
     { id: 'c', lastCheckAt: 2, pinned: false },
   ], 1);
   assert.equal(partial.metrics.selectedInventoryPercent, 33.3);
+  assert.equal(partial.metrics.deferredCount, 2);
+  assert.equal(partial.metrics.deferredInventoryPercent, 66.7);
+  assert.equal(partial.metrics.deferredPriorityBuckets, 1);
   assert.equal(partial.metrics.limitReached, true);
   assert.equal(planNodePoolBatch([], 1).metrics.selectedInventoryPercent, null);
+  assert.equal(planNodePoolBatch([], 1).metrics.deferredCount, 0);
+  assert.equal(planNodePoolBatch([], 1).metrics.deferredInventoryPercent, null);
+  assert.equal(planNodePoolBatch([], 1).metrics.deferredPriorityBuckets, 0);
   assert.equal(planNodePoolBatch([], 1).metrics.limitReached, false);
+  assert.equal(planNodePoolBatch([], 1).metrics.nextDeferredPriority, null);
+  assert.equal(planNodePoolBatch([], 1).metrics.cursorWrappedPercent, null);
   assert.equal(planNodePoolBatch([{ id: 'a', lastCheckAt: null, pinned: false }], 3).metrics.limitReached, false);
+  assert.equal(planNodePoolBatch([{ id: 'a', lastCheckAt: null, pinned: false }], 3).metrics.nextDeferredPriority, null);
 });
 
 test('cursor continues after the selected ID, wraps deterministically and preserves base order', () => {
@@ -94,6 +108,7 @@ test('cursor continues after the selected ID, wraps deterministically and preser
   assert.deepEqual(wrapped.map(node => node.id), ['z-stale', 'a']);
   assert.deepEqual(wrapped.map(node => node.cursorWrapped), [false, true]);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorWrappedSelected, 1);
+  assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorWrappedPercent, 50);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorEligibleAfter, 1);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorEligibleBefore, 4);
   const initial = planNodePoolBatch(nodes, 2);
@@ -108,14 +123,35 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
   const expected = [...nodes].sort(compare).slice(0, 3).map(node => node.id);
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
-  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
+  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, deferredCount: 4997, deferredInventoryPercent: 99.9,
+    maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
+    cursorWrappedPercent: 0,
     selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null,
+    nextDeferredPriority: 'never_checked',
+    deferredPriorityBuckets: 3,
     priorityBuckets: [
-      { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1 },
-      { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0 },
-      { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577, selectedPercent: 0 },
+      { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1, deferredPercent: 99 },
+      { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0, deferredPercent: 100 },
+      { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577, selectedPercent: 0, deferredPercent: 100 },
     ] });
+});
+
+test('next deferred priority describes the first omitted candidate without changing selection', () => {
+  const nodes = [
+    { id: 'never', lastCheckAt: null, pinned: false },
+    { id: 'pinned', lastCheckAt: 20, pinned: true },
+    { id: 'deferred-old', lastCheckAt: 10, pinned: false },
+    { id: 'later-recent', lastCheckAt: 30, pinned: false },
+  ];
+  const plan = planNodePoolBatch(nodes, 2);
+  assert.deepEqual(plan.candidates.map(row => row.id), ['never', 'pinned']);
+  assert.equal(plan.metrics.nextDeferredPriority, 'oldest_check');
+  assert.doesNotMatch(JSON.stringify(plan), /deferred-old|later-recent/);
+  assert.equal(planNodePoolBatch(nodes, 2, 'pinned').metrics.nextDeferredPriority, 'never_checked');
+  assert.equal(planNodePoolBatch(nodes, 2, 'deferred-old').metrics.nextDeferredPriority, 'pinned');
+  assert.equal(planNodePoolBatch(nodes, 2, 'removed').metrics.nextDeferredPriority, 'oldest_check');
+  assert.equal(planNodePoolBatch(nodes, nodes.length, 'pinned').metrics.nextDeferredPriority, null);
 });
 
 test('input and batch limits reject invalid, duplicate, future and oversized candidates', () => {
