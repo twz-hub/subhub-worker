@@ -27,19 +27,24 @@ test('per-format counts partition status and count each diagnostic code independ
       losslessPercent: 33.3, partialPercent: 33.3, unsupportedPercent: 33.3, coverageBand: 'mostly_exportable', issueNodes: 2, missingCredentialNodes: 1,
       readyNodes: 1, degradedNodes: 1, blockedNodes: 1,
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
-      issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }] },
+      issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
+      blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
+      degradedIssueCounts: [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }] },
     { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
       losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
       readyNodes: 0, degradedNodes: 0, blockedNodes: 3,
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
-      issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }] },
+      issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
+      blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 },
+        { code: 'PROTOCOL_UNSUPPORTED', count: 2 }], degradedIssueCounts: [] },
   ]);
   assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
   assert.deepEqual(buildExportCompatibilityPlan([], ['base64']).byFormat, [
     { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
       losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0,
-      readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [] },
+      readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [],
+      blockedIssueCounts: [], degradedIssueCounts: [] },
   ]);
 });
 
@@ -92,6 +97,26 @@ test('actionability counts partition the sample without treating missing credent
   assert.equal(plan.readyNodes + plan.degradedNodes + plan.blockedNodes, plan.evaluatedNodes);
   assert.equal(plan.issueNodes, 3);
   assert.equal(plan.missingCredentialNodes, 1);
+  assert.deepEqual(plan.blockedIssueCounts, [
+    { code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'NODE_UNEXPORTABLE', count: 1 },
+  ]);
+  assert.deepEqual(plan.degradedIssueCounts, [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }]);
+});
+
+test('readiness issue counts partition actionable reasons by blocked and degraded state', () => {
+  const result = buildExportCompatibilityPlan([
+    { id: 'blocked', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } },
+    { id: 'blocked-missing', detail: { type: 'trojan', server: 'edge.invalid', port: 443, password: '' } },
+    { id: 'degraded', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } },
+    { id: 'ready', detail: { type: 'http', server: 'edge.invalid', port: 443, username: 'user', password: 'secret' } },
+  ], ['clash']).byFormat[0];
+  assert.deepEqual([result.readyNodes, result.degradedNodes, result.blockedNodes], [1, 1, 2]);
+  assert.deepEqual(result.blockedIssueCounts, [
+    { code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'NODE_UNEXPORTABLE', count: 1 },
+  ]);
+  assert.deepEqual(result.degradedIssueCounts, [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }]);
+  assert.deepEqual(result.issueCounts, [...result.blockedIssueCounts, ...result.degradedIssueCounts]
+    .sort((left, right) => left.code < right.code ? -1 : left.code > right.code ? 1 : 0));
 });
 
 test('protocol coverage rejects unrecognized names and reports missing Snell keys without changing output', () => {

@@ -60,6 +60,7 @@ test('audit query exposes inclusive since and matching counts only to administra
     assert.deepEqual(body.filters, { since, until: since, action: null, outcome: null });
     assert.equal(body.matchingEntries, 1);
     assert.equal(body.retention.retainedEntries, 2);
+    assert.deepEqual(body.retention.sequenceGaps, { adjacentGapCount: 0, omittedIdCount: 0, largestGap: null });
     assert.deepEqual(body.retention.recentActivity, { since: '2026-12-11T12:00:00.000Z', until: since,
       entries: 2, byOutcome: { success: 2, rejected: 0, failed: 0 },
       byAction: [{ action: 'POST /api/settings', count: 2 }] });

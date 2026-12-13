@@ -60,6 +60,8 @@ export interface DedupPolicyV2Plan {
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
     groupsWithKeeperOnlyFields: number; groupsWithDuplicateOnlyFields: number; groupsWithComplementaryFields: number;
+    fieldComplementarity: Array<{ field: typeof fields[number]; keeperMissingGroups: number;
+      duplicateAvailableGroups: number; fillableKeeperGaps: number }>;
     redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number;
     keeperReasons: Record<DedupKeeperReason, number> };
 }
@@ -289,6 +291,16 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0,
   };
   for (const group of groups) keeperReasons[group.keeperReason]++;
+  const fieldComplementarity = fields.map(field => {
+    let keeperMissingGroups = 0, duplicateAvailableGroups = 0, fillableKeeperGaps = 0;
+    for (const group of groups) {
+      const availability = group.fieldAvailability.find(item => item.field === field)!;
+      if (!availability.keeperPresent) keeperMissingGroups++;
+      if (availability.duplicatePresent > 0) duplicateAvailableGroups++;
+      if (!availability.keeperPresent && availability.duplicatePresent > 0) fillableKeeperGaps++;
+    }
+    return { field, keeperMissingGroups, duplicateAvailableGroups, fillableKeeperGaps };
+  });
   return { version: 2, scope: 'non_destructive_cross_source_dedup_plan', policy, groups, conflicts,
     counts: { nodes: input.length, candidateGroups: groups.length,
       groupsWithDuplicateOnlySources: groups.filter(group => group.sourceCoverage.duplicateOnlySources > 0).length,
@@ -296,6 +308,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       groupsWithDuplicateOnlyFields: groups.filter(group => group.fieldAvailability.some(field => field.duplicateOnly)).length,
       groupsWithComplementaryFields: groups.filter(group => group.fieldAvailability.some(field => field.keeperOnly) &&
         group.fieldAvailability.some(field => field.duplicateOnly)).length,
+      fieldComplementarity,
       redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
       conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
       conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length, keeperReasons } };

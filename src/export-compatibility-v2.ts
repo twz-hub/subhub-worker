@@ -41,6 +41,8 @@ export interface ExportCompatibilityPlan {
     blockedNodes: number;
     codeCounts: Array<{ code: string; count: number }>;
     issueCounts: Array<{ code: string; count: number }>;
+    blockedIssueCounts: Array<{ code: string; count: number }>;
+    degradedIssueCounts: Array<{ code: string; count: number }>;
   }>;
 }
 
@@ -183,6 +185,8 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     const codes = new Map<string, number>();
     let issueNodes = 0, missingCredentialNodes = 0, readyNodes = 0, degradedNodes = 0, blockedNodes = 0;
     const issueCodes = new Map<string, number>();
+    const blockedIssueCodes = new Map<string, number>();
+    const degradedIssueCodes = new Map<string, number>();
     for (const node of nodes) {
       const item = node.diagnostics[index];
       summary[item.status]++;
@@ -193,15 +197,23 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
       else if (item.status === 'partial') degradedNodes++;
       else readyNodes++;
       for (const code of item.codes) codes.set(code, (codes.get(code) ?? 0) + 1);
-      if (hasExportIssue(item)) for (const { code } of item.issues) issueCodes.set(code, (issueCodes.get(code) ?? 0) + 1);
+      if (hasExportIssue(item)) for (const { code } of item.issues) {
+        issueCodes.set(code, (issueCodes.get(code) ?? 0) + 1);
+        if (item.status === 'unsupported' || item.missingCredentialCount > 0) {
+          blockedIssueCodes.set(code, (blockedIssueCodes.get(code) ?? 0) + 1);
+        } else if (item.status === 'partial') degradedIssueCodes.set(code, (degradedIssueCodes.get(code) ?? 0) + 1);
+      }
     }
     const codeCounts = [...codes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
     const issueCounts = [...issueCodes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
+    const blockedIssueCounts = [...blockedIssueCodes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
+    const degradedIssueCounts = [...degradedIssueCodes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
     const percentage = (count: number) => nodes.length ? Math.round(count * 1000 / nodes.length) / 10 : null;
     return { format, evaluatedNodes: nodes.length, ...counts,
       losslessPercent: percentage(counts.lossless), partialPercent: percentage(counts.partial),
       unsupportedPercent: percentage(counts.unsupported), coverageBand: coverageBand(counts.lossless, counts.partial, counts.unsupported),
-      issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes, codeCounts, issueCounts };
+      issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes, codeCounts, issueCounts,
+      blockedIssueCounts, degradedIssueCounts };
   });
   return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
 }

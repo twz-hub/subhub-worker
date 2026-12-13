@@ -288,6 +288,27 @@ test('field availability identifies complementary information without exposing v
   assert.equal(buildDedupPolicyV2(nodes, { keeperPriority: 'pinned-first' }).groups[0].keeperId, 'manual');
 });
 
+test('field complementarity summarizes fixed keeper gaps fillable from duplicates and treats null as present', () => {
+  const plan = buildDedupPolicyV2([
+    { id: 'manual-a', fingerprint, source: 'manual' },
+    { id: 'feed-a', fingerprint, sourceId: 'feed-a', country: 'PRIVATE_COUNTRY' },
+    { id: 'manual-b', fingerprint: 'c'.repeat(64), source: 'manual', country: null },
+    { id: 'feed-b', fingerprint: 'c'.repeat(64), sourceId: 'feed-b', country: 'PRIVATE_OTHER_COUNTRY' },
+    { id: 'manual-c', fingerprint: 'd'.repeat(64), source: 'manual' },
+    { id: 'feed-c', fingerprint: 'd'.repeat(64), sourceId: 'feed-c' },
+  ]);
+  assert.deepEqual(plan.counts.fieldComplementarity, [
+    { field: 'name', keeperMissingGroups: 3, duplicateAvailableGroups: 0, fillableKeeperGaps: 0 },
+    { field: 'country', keeperMissingGroups: 2, duplicateAvailableGroups: 2, fillableKeeperGaps: 1 },
+    { field: 'node_group', keeperMissingGroups: 3, duplicateAvailableGroups: 0, fillableKeeperGaps: 0 },
+    { field: 'server', keeperMissingGroups: 3, duplicateAvailableGroups: 0, fillableKeeperGaps: 0 },
+    { field: 'port', keeperMissingGroups: 3, duplicateAvailableGroups: 0, fillableKeeperGaps: 0 },
+    { field: 'type', keeperMissingGroups: 3, duplicateAvailableGroups: 0, fillableKeeperGaps: 0 },
+  ]);
+  assert.equal(plan.groups[1].fieldAvailability.find(item => item.field === 'country')?.keeperPresent, true);
+  assert.doesNotMatch(JSON.stringify(plan.counts.fieldComplementarity), /PRIVATE/);
+});
+
 test('dedup source coverage counts cross-source links without exposing source payloads', () => {
   const result = buildDedupPolicyV2([
     { id: 'multi', fingerprint, sourceIds: ['feed-a', 'feed-b'] },

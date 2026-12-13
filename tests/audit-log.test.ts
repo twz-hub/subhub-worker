@@ -13,6 +13,7 @@ test('audit retention is bounded, ordered, paginated and expiry removes old entr
   assert.equal(state.entries[0].id, 6);
   const first = auditLogPage(JSON.parse(JSON.stringify(state)), new URL('https://panel.invalid/api/audit?limit=2'), now + 205);
   assert.deepEqual(first.retention, { maxEntries: 200, maxAgeDays: 7, retainedEntries: 200, capacityPercent: 100,
+    sequenceGaps: { adjacentGapCount: 0, omittedIdCount: 0, largestGap: null },
     expiringWithin24Hours: 0, expiringByOutcome: { success: 0, rejected: 0, failed: 0 }, expiringByAction: [],
     recentActivity: { since: '2026-12-11T12:00:00.205Z', until: '2026-12-12T12:00:00.205Z',
       entries: 200, byOutcome: { success: 200, rejected: 0, failed: 0 },
@@ -121,6 +122,27 @@ test('recent audit activity covers the inclusive 24-hour window independently of
   assert.deepEqual(page.entries.map(entry => entry.id), [2]);
   assert.deepEqual(page.retention.recentActivity, { ...recentWindow, entries: 3, byOutcome: { success: 1, rejected: 1, failed: 1 },
     byAction: [{ action: 'POST /api/restore', count: 1 }, { action: 'POST /api/settings', count: 2 }] });
+});
+
+test('retained sequence gaps use audit ID order, ignore the unobserved prefix, and stay exact at safe integer limits', () => {
+  const state = { version: 1, sequence: Number.MAX_SAFE_INTEGER, entries: [
+    { id: 10, at: new Date(now - 3).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: Number.MAX_SAFE_INTEGER, at: new Date(now - 1).toISOString(), action: 'POST /api/restore', status: 500 },
+    { id: 12, at: new Date(now - 2).toISOString(), action: 'POST /api/settings', status: 200 },
+  ] };
+  const page = auditLogPage(state, new URL('https://panel.invalid/api/audit?limit=1&action=POST%20%2Fapi%2Frestore'), now);
+  assert.deepEqual(page.entries.map(entry => entry.id), [Number.MAX_SAFE_INTEGER]);
+  assert.deepEqual(page.retention.sequenceGaps, {
+    adjacentGapCount: 2,
+    omittedIdCount: Number.MAX_SAFE_INTEGER - 12,
+    largestGap: Number.MAX_SAFE_INTEGER - 12,
+  });
+  const first = auditLogPage({ version: 1, entries: [
+    { id: 3, at: new Date(now).toISOString(), action: 'POST /api/settings', status: 200 },
+  ] }, new URL('https://panel.invalid/api/audit'), now);
+  assert.deepEqual(first.retention.sequenceGaps, { adjacentGapCount: 0, omittedIdCount: 0, largestGap: null });
+  const empty = auditLogPage(undefined, new URL('https://panel.invalid/api/audit'), now);
+  assert.deepEqual(empty.retention.sequenceGaps, { adjacentGapCount: 0, omittedIdCount: 0, largestGap: null });
 });
 
 test('audit normalization strips arbitrary payload and only retains fixed actions and result metadata', () => {

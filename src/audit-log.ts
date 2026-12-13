@@ -133,8 +133,17 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   const nextExpiryAt = oldestAt !== null && expiring.length ? new Date(oldestAt + AUDIT_RETENTION_MS).toJSON() : null;
   const expiringThrough = latestExpiringAt === null ? null : new Date(latestExpiringAt).toISOString();
   const oldestEntryAgeMs = oldestAt === null ? null : Math.max(0, nowMs - oldestAt);
+  let adjacentGapCount = 0, omittedIdCount = 0, largestGap: number | null = null;
+  for (let index = 1; index < retained.length; index++) {
+    const gap = retained[index].id - retained[index - 1].id;
+    if (gap <= 1) continue;
+    adjacentGapCount++;
+    omittedIdCount += gap - 1;
+    largestGap = largestGap === null ? gap : Math.max(largestGap, gap);
+  }
   return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
     retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10,
+    sequenceGaps: { adjacentGapCount, omittedIdCount, largestGap },
     expiringWithin24Hours: expiring.length, expiringByOutcome, expiringByAction: auditActionCounts(expiring),
     recentActivity: { since: new Date(recentActivityStart).toISOString(), until: new Date(nowMs).toISOString(),
       entries: recentActivityEntries.length, byOutcome: recentActivityByOutcome,

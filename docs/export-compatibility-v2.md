@@ -146,6 +146,18 @@ their format status is unsupported. These counts summarize the current
 filtered, bounded sample only; they do not inspect credential validity or
 guarantee client acceptance. They do not alter exporter output.
 
+## Phase 21 readiness issue breakdown
+
+Each format summary adds `blockedIssueCounts` and `degradedIssueCounts`.
+They partition actionable `issueCounts` by the mutually exclusive readiness
+class of the affected node-format diagnostic: blocked means unsupported or
+missing a required credential; degraded means partial with known credentials
+present. Each row is a fixed diagnostic code and its node-format occurrence
+count, sorted by code. One diagnostic may contribute multiple codes, so sums
+may exceed `blockedNodes` or `degradedNodes`. Their combined code counts equal
+`issueCounts`; support notices remain excluded. These counts expose no field
+values and do not alter status or export behavior.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

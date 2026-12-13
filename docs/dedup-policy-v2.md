@@ -81,3 +81,5 @@ is an aggregate only and does not alter keeper selection.
 每个重复组新增 `fieldAvailability`，对六个固定字段报告保留者是否有值、其他重复成员中有值的成员数，以及信息是 `keeperOnly`（仅保留者有值）、`duplicateOnly`（仅重复成员有值）还是 `shared`（双方都有值）。未定义字段不算有值；`null` 按现有字段覆盖规则视为已定义。输出不包含字段内容或具体缺失成员 ID。
 
 全局 `groupsWithKeeperOnlyFields`、`groupsWithDuplicateOnlyFields` 分别统计至少有一个相应字段的候选组；`groupsWithComplementaryFields` 统计同一组同时包含保留者独有字段和重复成员独有字段的情况。这样可快速发现候选合并会丢失互补信息的组，再结合现有 `fieldGaps`、`fieldCoverage` 进行人工复核。此为只读提示，不改变保留者排序，也不表示系统会合并或迁移字段。
+
+二十一期在 `counts.fieldComplementarity` 中，按六个固定字段汇总 `keeperMissingGroups`（保留者缺失字段的候选组数）、`duplicateAvailableGroups`（至少一个重复成员有值的组数）以及 `fillableKeeperGaps`（两种情况同时成立的组数）。三项均以候选组为单位计数，不统计成员或输出字段值；`null` 按已定义字段计算，因此不会被误报为空缺。该摘要限定于当前最多 100 个候选组，不改变保留者选择或字段数据。

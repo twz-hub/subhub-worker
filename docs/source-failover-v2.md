@@ -129,3 +129,16 @@ A selected backup needs at least one other eligible backup. The list sorts by
 groups without alternatives descending, then by total selections descending,
 then by source ID in ascending ASCII order. These counts describe the current
 preview. They do not measure traffic or change selection or notification state.
+
+## Phase 22 selection concentration
+
+`selectionConcentration` summarizes how concentrated current primary and
+backup selections are. `selectedGroups` counts enabled groups with a selected
+source, counting each group once. `distinctSelectedSources` is the number of
+selected sources. `largestSourceSharePercent` is the share of groups assigned
+to the most-used source, rounded to one decimal place. `herfindahlIndex` is the
+Herfindahl concentration index on a 0–10,000 scale, rounded to one decimal;
+it sums the squared source shares. No selected groups returns zero counts and
+`null` percentages/index. This supplements per-source dependency detail with
+one bounded concentration signal. It does not measure traffic or change
+selection, cooldown, notifications, or state.

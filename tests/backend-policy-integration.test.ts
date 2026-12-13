@@ -148,6 +148,9 @@ test('failover previews project the same backup freshness after restart without 
     assert.deepEqual(body.selectionDependencies, [
       { sourceId: 'source-c', selectedAsPrimary: 0, selectedAsBackup: 1, groupsWithoutAlternative: 0 },
     ]);
+    assert.deepEqual(body.selectionConcentration, {
+      selectedGroups: 1, distinctSelectedSources: 1, largestSourceSharePercent: 100, herfindahlIndex: 10_000,
+    });
     assert.equal(decision.eligibleBackupAlternativesAfterSelection, 1);
     assert.equal(decision.primary.consecutiveSuccessesToEligibility, 3);
     assert.equal(decision.primary.eligibilityRecoveryUnavailableReason, null);
@@ -444,6 +447,17 @@ test('source prediction, dedup plans, export diagnostics and usage reports expos
     assert.equal(response.headers.get('X-Subhub-API-Version'), '1');
     const payload = await response.json() as any;
     assert.equal(payload.ok, true);
+    if (path.endsWith('/nodes/dedup-plan-v2')) {
+      assert.equal(payload.counts.fieldComplementarity.length, 6);
+      assert.deepEqual(payload.counts.fieldComplementarity.map((item: any) => item.fillableKeeperGaps), [0, 0, 0, 0, 0, 0]);
+    }
+    if (path.endsWith('/export/compatibility')) {
+      for (const format of payload.byFormat) {
+        const partition = [...format.blockedIssueCounts, ...format.degradedIssueCounts]
+          .sort((first: any, second: any) => first.code < second.code ? -1 : first.code > second.code ? 1 : 0);
+        assert.deepEqual(partition, format.issueCounts);
+      }
+    }
     assert.doesNotMatch(JSON.stringify(payload), /PRIVATE|private\.invalid|session_version|fingerprint|endpointFingerprint/);
   }
   const preview = await (await view.call('/api/nodes/dedup-preview', 'admin')).json() as any;

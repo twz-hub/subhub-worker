@@ -91,6 +91,8 @@ export interface SourceFailoverPlan {
   automaticSwitching: false;
   decisions: SourceFailoverDecision[];
   selectionDependencies: Array<{ sourceId: string; selectedAsPrimary: number; selectedAsBackup: number; groupsWithoutAlternative: number }>;
+  selectionConcentration: { selectedGroups: number; distinctSelectedSources: number; largestSourceSharePercent: number | null;
+    herfindahlIndex: number | null };
   recoverySummary: { alreadyEligible: number; oneSuccess: number; multipleSuccesses: number;
     failureRateZero: number; counterLimit: number };
   state: SourceFailoverState;
@@ -313,6 +315,16 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     right.groupsWithoutAlternative - left.groupsWithoutAlternative ||
     (right.selectedAsPrimary + right.selectedAsBackup) - (left.selectedAsPrimary + left.selectedAsBackup) ||
     (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
+  const selectedGroups = selectionDependencies.reduce((sum, entry) => sum + entry.selectedAsPrimary + entry.selectedAsBackup, 0);
+  const largestSelectionCount = selectionDependencies.reduce((largest, entry) =>
+    Math.max(largest, entry.selectedAsPrimary + entry.selectedAsBackup), 0);
+  const herfindahlIndex = selectedGroups ? Math.round(selectionDependencies.reduce((sum, entry) => {
+    const count = entry.selectedAsPrimary + entry.selectedAsBackup;
+    return sum + count * count;
+  }, 0) * 100_000 / (selectedGroups * selectedGroups)) / 10 : null;
+  const selectionConcentration = { selectedGroups, distinctSelectedSources: selectionDependencies.length,
+    largestSourceSharePercent: selectedGroups ? Math.round(largestSelectionCount * 1000 / selectedGroups) / 10 : null,
+    herfindahlIndex };
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false,
-    decisions, selectionDependencies, recoverySummary: recovery, state: nextState };
+    decisions, selectionDependencies, selectionConcentration, recoverySummary: recovery, state: nextState };
 }

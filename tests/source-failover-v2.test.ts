@@ -392,12 +392,18 @@ test('shared selections count both roles and isolate groups losing their last op
     { sourceId: 'shared', selectedAsPrimary: 1, selectedAsBackup: 2, groupsWithoutAlternative: 2 },
     { sourceId: 'other', selectedAsPrimary: 1, selectedAsBackup: 0, groupsWithoutAlternative: 0 },
   ]);
+  assert.deepEqual(report.selectionConcentration, {
+    selectedGroups: 4, distinctSelectedSources: 2, largestSourceSharePercent: 75, herfindahlIndex: 6250,
+  });
   const cooling = planSourceFailover({ ...policy, groups }, observations, report.state, now + 1);
   assert.equal(cooling.decisions[1].status, 'cooldown');
   assert.deepEqual(cooling.selectionDependencies, report.selectionDependencies);
   assert.deepEqual(cooling.state, report.state);
   const disabled = planSourceFailover({ ...policy, groups, enabled: false }, observations, undefined, now);
   assert.deepEqual(disabled.selectionDependencies, []);
+  assert.deepEqual(disabled.selectionConcentration, {
+    selectedGroups: 0, distinctSelectedSources: 0, largestSourceSharePercent: null, herfindahlIndex: null,
+  });
 });
 
 test('selection dependency order prioritizes last options then frequency and ASCII ID across 100 groups', () => {
@@ -414,4 +420,7 @@ test('selection dependency order prioritizes last options then frequency and ASC
     { sourceId: 'shared', selectedAsPrimary: 96, selectedAsBackup: 0, groupsWithoutAlternative: 0 },
     { sourceId: 'other', selectedAsPrimary: 1, selectedAsBackup: 0, groupsWithoutAlternative: 0 },
   ]);
+  assert.deepEqual(report.selectionConcentration, {
+    selectedGroups: 100, distinctSelectedSources: 5, largestSourceSharePercent: 96, herfindahlIndex: 9220,
+  });
 });
