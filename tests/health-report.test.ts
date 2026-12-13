@@ -13,7 +13,7 @@ test('health report retains evidence scope and never claims healthy for missing 
   assert.equal(report.statistics.successRatePercent, null);
   assert.equal(report.coverage.skippedSamples, 1);
   assert.equal(report.coverage.completeInventory, false);
-  assert.deepEqual(report.coverage.measurementAgeHours, { newest: null, oldest: null, median: null });
+  assert.deepEqual(report.coverage.measurementAgeHours, { newest: null, oldest: null, median: null, p90: null });
   assert.equal(report.forecast.projectedNodes, 0);
   assert.equal(report.forecast.states.unknown, 1);
   assert.deepEqual(report.forecast.confidence, { none: 1, low: 0, medium: 0, high: 0 });
@@ -27,7 +27,7 @@ test('health report summarizes retained failures, trends and daily observations 
   const report = buildHealthReport(trends);
   assert.equal(report.status, 'degraded');
   assert.equal(report.coverage.measuredNodes, 1);
-  assert.deepEqual(report.coverage.measurementAgeHours, { newest: 0, oldest: 0, median: 0 });
+  assert.deepEqual(report.coverage.measurementAgeHours, { newest: 0, oldest: 0, median: 0, p90: 0 });
   assert.equal(report.statistics.samples, 7);
   assert.equal(report.statistics.decliningNodes, 1);
   assert.equal(report.forecast.projectedNodes, 1);
@@ -115,8 +115,8 @@ test('health report summarizes newest and oldest valid TCP measurement ages for 
     { id: 'private-fresh', history: history(1) },
     { id: 'private-old', history: history(5) },
   ], 7, now));
-  assert.deepEqual(report.coverage.measurementAgeHours, { newest: 1, oldest: 5, median: 3 });
-  assert.match(healthReportText(report), /TCP evidence age: newest=1h; median=3h; oldest=5h/);
+  assert.deepEqual(report.coverage.measurementAgeHours, { newest: 1, oldest: 5, median: 3, p90: 5 });
+  assert.match(healthReportText(report), /TCP evidence age: newest=1h; median=3h; p90=5h; oldest=5h/);
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(fresh|old)/);
 });
 

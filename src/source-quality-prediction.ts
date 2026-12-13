@@ -27,6 +27,7 @@ export interface SourceQualityPrediction {
   assessment: {
     method: 'wilson_95_lower_bound_with_recency';
     conservativeScore: number | null;
+    conservativeHealthyMarginPoints: number | null;
     reliabilityLowerBoundPercent: number | null;
     sampleUncertaintyPoints: number | null;
     recencyMultiplier: number;
@@ -88,8 +89,9 @@ function assessment(value: SourceSyncObservation, freshness: SourceQualityPredic
   const zSquared = 1.96 ** 2;
   const lower = attempts ? Math.max(0, (proportion + zSquared / (2 * attempts) -
     1.96 * Math.sqrt(proportion * (1 - proportion) / attempts + zSquared / (4 * attempts ** 2))) / (1 + zSquared / attempts)) : null;
+  const conservativeScore = lower === null ? null : Math.floor(lower * 100 * recencyMultiplier * unresolvedFailureMultiplier);
   return { method: 'wilson_95_lower_bound_with_recency' as const,
-    conservativeScore: lower === null ? null : Math.floor(lower * 100 * recencyMultiplier * unresolvedFailureMultiplier),
+    conservativeScore, conservativeHealthyMarginPoints: conservativeScore === null ? null : conservativeScore - 80,
     reliabilityLowerBoundPercent: lower === null ? null : Math.floor(lower * 1000) / 10,
     sampleUncertaintyPoints: lower === null ? null : Math.round((proportion * 100 - lower * 100) * 10) / 10,
     recencyMultiplier, activeSyncError, unresolvedFailureMultiplier, dataQuality, reasons };

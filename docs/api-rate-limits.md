@@ -121,3 +121,10 @@ Phase 10 adds `ownerCappedOwners`, the number of normalized active owners whose
 current window for that class has reached its per-owner limit. It is zero when
 no active owner is capped and exposes no owner identities or individual
 counters; it does not change admission, retry, or persistence behavior.
+
+Phase 11 adds `maxOwnerUtilizationPercent`, the highest active per-owner window
+usage as a rounded-to-one-decimal percentage of that class's per-owner limit.
+It is `null` when no owner has a positive count for the class. This aggregate
+helps distinguish global traffic pressure from one account approaching its
+limit without exposing account keys or individual request counts; it does not
+change admission, retry, or persistence behavior.

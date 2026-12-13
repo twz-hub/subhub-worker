@@ -32,6 +32,12 @@ the existing 10-attempt high-confidence threshold. It is 10 when there are no
 observations and zero once that threshold is met. This progress diagnostic does
 not represent sample independence or outcome quality and does not alter the
 existing confidence tier or any score/status decision.
+
+Phase 12 adds `assessment.conservativeHealthyMarginPoints`, the conservative
+score minus the existing healthy threshold of 80. Negative values are the
+point gap below that threshold; positive values are the point margin above it.
+It is null when there are no attempts. This comparison does not alter status,
+which continues to use the legacy score, and is not an alert or control signal.
 # API 接入
 
 `GET /api/subs/quality` 为管理员只读接口，最多读取 100 个现存来源 ID；响应 `{ok:true,version:1,generatedAt,scope,sources}`，每来源字段遵循 `SourceQualityPrediction`，不含地址、名称或凭据。依据 DO 当前观测作确定性启发式评分，无训练模型；少量或缺失观测必须结合 confidence 判断。不发出探测，也不自动停用来源。

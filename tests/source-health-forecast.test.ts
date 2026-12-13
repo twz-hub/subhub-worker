@@ -28,11 +28,21 @@ test('forecast reports time remaining until stale evidence without changing risk
   const futureError = forecastSourceHealth('future-error', { attempts: 3, successes: 0,
     lastError: { code: 'fetch_failed', at: now + 1 } }, now);
   assert.equal(fresh.staleInMs, 86_400_000);
+  assert.equal(fresh.confidenceSamplesToNext, 2);
   assert.equal(boundary.staleInMs, 0);
   assert.equal(boundary.risk, 'low');
   assert.equal(missing.staleInMs, null);
   assert.equal(missing.lastErrorAgeMs, null);
   assert.equal(futureError.lastErrorAgeMs, null);
+  assert.equal(futureError.confidenceSamplesToNext, 2);
+});
+
+test('forecast reports the bounded sample gap to the next confidence tier', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(forecastSourceHealth('empty', {}, now).confidenceSamplesToNext, 1);
+  assert.equal(forecastSourceHealth('low', { attempts: 4 }, now).confidenceSamplesToNext, 1);
+  assert.equal(forecastSourceHealth('medium', { attempts: 5 }, now).confidenceSamplesToNext, 5);
+  assert.equal(forecastSourceHealth('high', { attempts: 10 }, now).confidenceSamplesToNext, null);
 });
 
 test('forecast reports time remaining to severe stale evidence without changing risk', () => {

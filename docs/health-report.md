@@ -7,6 +7,10 @@
 报告复用健康趋势读取及 60 秒 DO 缓存，不发出探测或额外写库。每节点最多处理既有保留的 40 条样本，每条历史正文最多 65,536 字符，每页最多 100 节点，每报告最多 30 日桶。数据缺失、过期清理、重启前未记录等不能由报告补回。日桶使用 UTC。
 
 `coverage.measurementAgeHours` reports the newest, median, and oldest valid TCP measurement ages on the selected page, rounded to one decimal hour. All are `null` when that page has no measured nodes. The median is the middle age, or the mean of the two middle ages for an even-sized page. These are evidence recency summaries, not a freshness threshold or health decision; text reports render the same summary.
+The same object includes `p90`, the nearest-rank 90th percentile of valid
+measurement ages on the selected page, rounded to one decimal hour. It is null
+when no valid age is available and is descriptive only; the text report renders
+the same value.
 
 Phase 10 adds `coverage.measurementAgeBands`, a fixed aggregate count of measured
 nodes with latest TCP evidence younger than one hour, from one to under 24 hours,

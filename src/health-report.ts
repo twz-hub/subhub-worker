@@ -50,7 +50,8 @@ export function buildHealthReport(trends: Trends) {
     newest: Math.round(sortedMeasurementAges[0] * 10) / 10,
     oldest: Math.round(sortedMeasurementAges.at(-1)! * 10) / 10,
     median: Math.round(medianMeasurementAge! * 10) / 10,
-  } : { newest: null, oldest: null, median: null };
+    p90: Math.round(sortedMeasurementAges[Math.ceil(sortedMeasurementAges.length * 0.9) - 1] * 10) / 10,
+  } : { newest: null, oldest: null, median: null, p90: null };
   const measurementAgeBands = { underOneHour: 0, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0,
     unknown: measuredNodes - measurementAges.length };
   for (const ageHours of measurementAges) {
@@ -111,7 +112,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Status: ${report.status}`,
     `Window UTC: ${report.window.from} through ${report.window.through}`,
     `Coverage: ${report.coverage.selectedNodes} selected nodes; ${report.coverage.measuredNodes} measured; ${report.coverage.insufficientNodes} insufficient`,
-    `TCP evidence age: newest=${report.coverage.measurementAgeHours.newest === null ? 'unknown' : report.coverage.measurementAgeHours.newest + 'h'}; median=${report.coverage.measurementAgeHours.median === null ? 'unknown' : report.coverage.measurementAgeHours.median + 'h'}; oldest=${report.coverage.measurementAgeHours.oldest === null ? 'unknown' : report.coverage.measurementAgeHours.oldest + 'h'}`,
+    `TCP evidence age: newest=${report.coverage.measurementAgeHours.newest === null ? 'unknown' : report.coverage.measurementAgeHours.newest + 'h'}; median=${report.coverage.measurementAgeHours.median === null ? 'unknown' : report.coverage.measurementAgeHours.median + 'h'}; p90=${report.coverage.measurementAgeHours.p90 === null ? 'unknown' : report.coverage.measurementAgeHours.p90 + 'h'}; oldest=${report.coverage.measurementAgeHours.oldest === null ? 'unknown' : report.coverage.measurementAgeHours.oldest + 'h'}`,
     `TCP evidence age bands: <1h=${report.coverage.measurementAgeBands.underOneHour}; 1-24h=${report.coverage.measurementAgeBands.oneToTwentyFourHours}; >=24h=${report.coverage.measurementAgeBands.atLeastTwentyFourHours}; unknown=${report.coverage.measurementAgeBands.unknown}`,
     `Retained TCP only: at most ${report.coverage.maxRetainedSamplesPerNode} samples per node; this is a selected page, not complete inventory coverage`,
     `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
