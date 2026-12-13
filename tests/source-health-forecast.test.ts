@@ -60,6 +60,18 @@ test('forecast reports distance to the high failure-rate boundary without changi
   assert.equal(above.risk, 'high');
 });
 
+test('forecast explains consecutive failures to the boundary without changing risk', () => {
+  const now = 1_800_000_000_000;
+  const empty = forecastSourceHealth('empty', {}, now);
+  const below = forecastSourceHealth('below', { attempts: 5, successes: 4 }, now);
+  const at = forecastSourceHealth('at', { attempts: 4, successes: 2 }, now);
+  assert.equal(empty.consecutiveFailuresToHighRisk, null);
+  assert.equal(below.consecutiveFailuresToHighRisk, 3);
+  assert.equal(below.risk, 'low');
+  assert.equal(at.consecutiveFailuresToHighRisk, 0);
+  assert.equal(at.risk, 'high');
+});
+
 test('forecast reports time remaining to severe stale evidence without changing risk', () => {
   const now = 1_800_000_000_000;
   const before = forecastSourceHealth('before', { attempts: 3, successes: 3,

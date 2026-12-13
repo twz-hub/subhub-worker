@@ -23,6 +23,13 @@ there are no attempts, zero at the boundary, and negative above it. It describes
 only the failure-rate criterion; other conditions can still produce high risk,
 and the field does not change risk or findings.
 
+Phase 14 adds `consecutiveFailuresToHighRisk`, the minimum number of
+hypothetical consecutive failed attempts (with no intervening successes) that
+would bring the cumulative failure rate to the fixed 50% boundary. It is `null`
+with no attempts and zero when already at or above that boundary. This bounded
+counterfactual is not a prediction and does not change the current risk or
+finding codes.
+
 当前持久数据只保存累计计数和最后尝试/成功/错误时间，没有逐次趋势序列。故 `trend` 仅表示失败是否晚于成功，不是统计趋势；高 confidence 只说明尝试样本数较多，不是预测准确度。该工具没有模型训练、概率承诺、外部探测、重试、来源停用或写入行为。
 
 响应只暴露来源 ID、有限计数、固定代码和时间/风险字段；来源名称、URL、流量、错误文本及凭据不会被反射。无效对象安全回落为空观测；重复 ID 或超出上限整体拒绝。

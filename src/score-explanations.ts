@@ -25,6 +25,7 @@ export function explainHealthScores(trends: Trends) {
       minimumSamples: 3, maximumRetainedSamplesPerNode: 40, latencyAffectsScore: false,
       regionalObservationsAffectScore: false, notAnSla: true },
     nodes: trends.nodes.slice(0, 100).map(node => ({ id: node.id, score: node.score,
+      samplesUntilScored: Math.max(0, 3 - node.samples),
       evidence: { samples: node.samples, successes: node.successes, failures: node.failures,
         successRatePercent: node.successRatePercent, skippedSamples: node.coverage.skippedSamples,
         invalidSamples: node.coverage.invalidSamples, historyOversized: node.coverage.historyOversized,

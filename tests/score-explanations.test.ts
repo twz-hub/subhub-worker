@@ -13,9 +13,11 @@ test('explanations exactly describe current score evidence without treating late
   const trends = report();
   const output = explainHealthScores(trends);
   assert.equal(output.nodes[0].score, 67);
+  assert.equal(output.nodes[0].samplesUntilScored, 0);
   assert.equal(output.nodes[0].evidence.successes, 2);
   assert.equal(output.nodes[0].explanation, 'RETAINED_TCP_SUCCESS_PERCENTAGE');
   assert.equal(output.nodes[1].score, null);
+  assert.equal(output.nodes[1].samplesUntilScored, 3);
   assert.equal(output.nodes[1].explanation, 'INSUFFICIENT_MEASURED_SAMPLES');
   assert.equal(output.nodes[0].trend.explanation, 'INSUFFICIENT_TREND_SAMPLES');
   assert.equal(output.method.regionalObservationsAffectScore, false);

@@ -6,6 +6,13 @@ type Trends = ReturnType<typeof buildHealthTrends>;
 
 export function buildHealthReport(trends: Trends) {
   const measuredNodes = trends.nodes.filter(node => node.coverage.state === 'measured').length;
+  const measuredSampleCounts = trends.nodes.filter(node => node.coverage.state === 'measured')
+    .map(node => node.coverage.retainedSamples).sort((left, right) => left - right);
+  const middleSampleCount = Math.floor(measuredSampleCounts.length / 2);
+  const medianSamplesPerMeasuredNode = measuredSampleCounts.length
+    ? measuredSampleCounts.length % 2 ? measuredSampleCounts[middleSampleCount]
+      : (measuredSampleCounts[middleSampleCount - 1] + measuredSampleCounts[middleSampleCount]) / 2
+    : null;
   const measurementAges = trends.nodes.filter(node => node.coverage.state === 'measured')
     .map(node => typeof node.coverage.lastMeasuredAt === 'string' ? Date.parse(node.coverage.lastMeasuredAt) : NaN)
     .filter(at => Number.isFinite(at) && at <= Date.parse(trends.generatedAt))
@@ -79,6 +86,8 @@ export function buildHealthReport(trends: Trends) {
     coverage: { selectedNodes: trends.summary.nodeCount, measuredNodes,
       insufficientNodes: trends.summary.nodeCount - measuredNodes, maxRetainedSamplesPerNode: 40,
       measurementAgeHours, measurementAgeBands,
+      samplesPerMeasuredNode: { minimum: measuredSampleCounts[0] ?? null,
+        median: medianSamplesPerMeasuredNode, maximum: measuredSampleCounts.at(-1) ?? null },
       skippedSamples: trends.summary.skippedSamples, invalidSamples: trends.summary.invalidSamples,
       invalidSamplePercent,
       oversizedHistories: trends.summary.oversizedHistories, completeInventory: false,
@@ -117,6 +126,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Coverage: ${report.coverage.selectedNodes} selected nodes; ${report.coverage.measuredNodes} measured; ${report.coverage.insufficientNodes} insufficient`,
     `TCP evidence age: newest=${report.coverage.measurementAgeHours.newest === null ? 'unknown' : report.coverage.measurementAgeHours.newest + 'h'}; median=${report.coverage.measurementAgeHours.median === null ? 'unknown' : report.coverage.measurementAgeHours.median + 'h'}; p90=${report.coverage.measurementAgeHours.p90 === null ? 'unknown' : report.coverage.measurementAgeHours.p90 + 'h'}; oldest=${report.coverage.measurementAgeHours.oldest === null ? 'unknown' : report.coverage.measurementAgeHours.oldest + 'h'}`,
     `TCP evidence age bands: <1h=${report.coverage.measurementAgeBands.underOneHour}; 1-24h=${report.coverage.measurementAgeBands.oneToTwentyFourHours}; >=24h=${report.coverage.measurementAgeBands.atLeastTwentyFourHours}; unknown=${report.coverage.measurementAgeBands.unknown}`,
+    `Samples per measured node: min=${report.coverage.samplesPerMeasuredNode.minimum ?? 'unknown'}; median=${report.coverage.samplesPerMeasuredNode.median ?? 'unknown'}; max=${report.coverage.samplesPerMeasuredNode.maximum ?? 'unknown'}`,
     `Retained TCP only: at most ${report.coverage.maxRetainedSamplesPerNode} samples per node; this is a selected page, not complete inventory coverage`,
     `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
     `Success rate: ${report.statistics.successRatePercent === null ? 'unknown' : report.statistics.successRatePercent + '%'}`,

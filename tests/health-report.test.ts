@@ -143,6 +143,22 @@ test('health report groups selected-page TCP evidence into fixed age bands', () 
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(recent|day|old)/);
 });
 
+test('health report summarizes retained sample-count spread across measured nodes', () => {
+  const history = (count: number) => Array.from({ length: count }, (_, index) => ({
+    t: new Date(now - (count - index) * 60_000).toISOString(), ok: 1, ms: 42,
+  }));
+  const report = buildHealthReport(buildHealthTrends([
+    { id: 'private-three', history: history(3) },
+    { id: 'private-four', history: history(4) },
+    { id: 'private-two', history: history(2) },
+  ], 1, now));
+  assert.deepEqual(report.coverage.samplesPerMeasuredNode, { minimum: 3, median: 3.5, maximum: 4 });
+  assert.match(healthReportText(report), /Samples per measured node: min=3; median=3.5; max=4/);
+  const empty = buildHealthReport(buildHealthTrends([], 1, now));
+  assert.deepEqual(empty.coverage.samplesPerMeasuredNode, { minimum: null, median: null, maximum: null });
+  assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-(three|four|two)/);
+});
+
 test('coverage reports invalid sample share separately from skipped and oversized evidence', () => {
   const history = [sample(1), { ...sample(0), reason: 'udp_unsupported' }, { t: 'bad-time', ok: 1 }, sample(0)];
   const report = buildHealthReport(buildHealthTrends([{ id: 'private-quality-node', history, history_oversized: 1 }], 1, now));

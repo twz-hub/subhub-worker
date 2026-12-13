@@ -133,3 +133,9 @@ Phase 12 adds a per-class `activeOwners` count for owners with a positive
 current-window counter in that class. Owners with no request in the class are
 excluded; the count is zero when none are active. It discloses only a bounded
 aggregate over the registry and does not change admission, retry, or persistence.
+
+Phase 13 adds `ownersWithMultipleActiveClasses` to the top-level view. It counts
+normalized owners with positive counters in more than one class during the
+current window. This bounded aggregate can show cross-class traffic overlap but
+does not expose identities or counters, and does not change admission, retry,
+or persistence.

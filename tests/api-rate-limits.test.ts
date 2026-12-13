@@ -157,6 +157,17 @@ test('rate limit view reports peak owner utilization without exposing identities
   assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}/);
 });
 
+test('rate limit view counts owners active in multiple classes without exposing identities', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { read: { at: current, count: 1 }, heavy: { at: current, count: 1 } } },
+    { key: 'b'.repeat(64), windows: { write: { at: current, count: 2 }, recovery: { at: current, count: 1 } } },
+    { key: 'c'.repeat(64), windows: { read: { at: current, count: 3 } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.ownersWithMultipleActiveClasses, 2);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
+});
+
 function fixture(denied = false) {
   let admissions = 0, identityReads = 0;
   const secret = 'synthetic-api-rate-secret-at-least-32-characters';
