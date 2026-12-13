@@ -16,6 +16,10 @@ equivalent across targets.
 
 The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, disabled/dead filtering, and endpoint selection before analyzing each target; `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
 
+## Phase 11 TLS validation diagnostic
+
+Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable` now return the fixed `TLS_FLAGS_INVALID` reason code across all formats. This is more specific than the generic unexportable-node code and does not echo the supplied value or change the exporter's rejection behavior.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

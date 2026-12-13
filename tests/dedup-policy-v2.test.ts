@@ -19,6 +19,7 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
     multiSourceMembers: 0, unattributedMembers: 1 });
   assert.equal(result.groups[0].keeperSourceCount, 1);
   assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
+  assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.distinctValueCount), [2, 2]);
   assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
   assert.deepEqual(result.groups[0].fieldCoverage, [
     { field: 'name', presentNodes: 3, missingNodes: 0, state: 'complete' },
@@ -84,6 +85,17 @@ test('configured source priority coverage is aggregate-only and does not change 
   assert.equal(prioritized.groups[0].keeperId, baseline.groups[0].keeperId);
   assert.equal(baseline.groups[0].membersWithConfiguredSourcePriority, 0);
   assert.equal(prioritized.groups[0].membersWithConfiguredSourcePriority, 1);
+});
+
+test('field conflict summaries count distinct values without exposing their contents', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'one', fingerprint, name: 'redacted-one' },
+    { id: 'two', fingerprint, name: 'redacted-two' },
+    { id: 'three', fingerprint, name: 'redacted-three' },
+  ]);
+  assert.deepEqual(result.groups[0].fieldConflicts, [{ field: 'name', nodeIds: ['one', 'three', 'two'], distinctValueCount: 3 }]);
+  const output = JSON.stringify(result);
+  for (const secret of ['redacted-one', 'redacted-two', 'redacted-three']) assert.ok(!output.includes(secret));
 });
 
 test('dedup source coverage counts cross-source links without exposing source payloads', () => {

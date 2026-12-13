@@ -12,3 +12,8 @@ Phase 10 adds `membersWithConfiguredSourcePriority` to each candidate group. It
 counts members that reference at least one source in the configured priority
 list, without exposing the list through this field. It is diagnostic only and
 does not change keeper ranking or source membership.
+
+Phase 11 adds `distinctValueCount` to each reported `fieldConflicts` item. It
+counts the distinct values among present members without returning those values.
+The summary is diagnostic only and does not change candidate or keeper
+selection.

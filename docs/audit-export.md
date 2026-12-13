@@ -32,6 +32,10 @@ Phase 10 adds `medianAgeMs`, the median age of those same filtered entries,
 rounded to the nearest millisecond; it is null when no entry matches. Like the
 age buckets, this measures only the exported retained evidence and makes no
 claim about events outside that bounded set.
+`p90AgeMs` reports the nearest-rank 90th-percentile age over those filtered
+entries (rank `ceil(count × 0.9)` in ascending age order); it is null for an
+empty result. It is a bounded recency diagnostic, not an alert threshold or a
+completeness claim.
 
 The export is deliberately bounded to the existing 200-entry and seven-day
 retention policy. It is not a complete audit archive. Metadata also contains a

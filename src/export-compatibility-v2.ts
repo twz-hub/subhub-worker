@@ -50,9 +50,10 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   const fields = Object.keys(detail);
   const type = typeof detail.type === 'string' ? detail.type : '';
   const protocolFieldSet = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'http', 'socks5']);
-  if (!type || !protocolFieldSet.has(type) || !hasValidTlsFlags(detail)) {
+  if (!type || !protocolFieldSet.has(type)) {
     return result(format, 'unsupported', fields, [], ['NODE_UNEXPORTABLE']);
   }
+  if (!hasValidTlsFlags(detail)) return result(format, 'unsupported', fields, [], ['TLS_FLAGS_INVALID']);
   if (typeof detail.server !== 'string' || !detail.server.trim()) {
     return result(format, 'unsupported', fields, [], ['HOST_INVALID']);
   }

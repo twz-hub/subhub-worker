@@ -25,7 +25,7 @@ test('metadata rejects unknown versions, fields, duplicate probes and invalid va
     { ...metadata, sourceLabels: { ...labels, entries: { ...labels.entries, bad: { group: '', tags: ['x'], updatedAt: now, sourceUrl: 'secret' } } } },
     { ...metadata, regionalProbes: { version: 2, observations: [] } },
     { ...metadata, regionalProbes: { version: 1, observations: [regionalProbes.observations[0], regionalProbes.observations[0]] } },
-    { ...metadata, regionalProbes: { version: 1, observations: [{ ...regionalProbes.observations[0], observedAt: now + 86400_000 }] } },
+    { ...metadata, regionalProbes: { version: 1, observations: [{ ...regionalProbes.observations[0], observedAt: Date.now() + 86400_000 }] } },
     { ...metadata, regionalProbes: { version: 1, observations: [{ ...regionalProbes.observations[0], password: 'leak' }] } },
   ];
   for (const value of invalid) assert.throws(() => serializeBackup({ version: 3, nodes: [], metadata: value }), /备份元数据/);

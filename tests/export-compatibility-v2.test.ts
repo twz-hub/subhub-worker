@@ -73,6 +73,20 @@ test('endpoint diagnostics reject the same invalid persisted fields in every exp
   }
 });
 
+test('invalid TLS switch types return a fixed diagnostic code without values', () => {
+  const formats = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
+  for (const field of ['tls', 'skip-cert-verify'] as const) {
+    for (const format of formats) {
+      const result = diagnoseExportCompatibility({ id: 'edge', detail: {
+        type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private', [field]: 'false',
+      } }, format);
+      assert.equal(result.status, 'unsupported');
+      assert.deepEqual(result.codes, ['TLS_FLAGS_INVALID']);
+      assert.doesNotMatch(JSON.stringify(result), /edge\.example|private|false/);
+    }
+  }
+});
+
 test('uses the real exporter allowlist for protocol-specific Reality and transport options', () => {
   const reality = { id: 'vmess', detail: { type: 'vmess', server: 'edge', port: 443, uuid: 'private', tls: true,
     'reality-opts': { 'public-key': 'private-key' } } };

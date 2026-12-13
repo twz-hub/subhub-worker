@@ -23,6 +23,12 @@ It is the non-negative number of additional attempts needed to reach the
 configured `minAttempts` gate, or zero when that gate is met. It is diagnostic
 only; other eligibility requirements and failover decisions remain unchanged.
 
+Phase 11 adds `successStaleRemainingMs` to each primary and backup health
+record. It counts down from the configured successful-sync freshness limit,
+returns zero once the observation is stale, and is `null` when the success
+timestamp is unavailable or invalid. This is a diagnostic countdown only and
+does not change eligibility or recommendation behavior.
+
 Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.
 
 Policy and state are strict, bounded, and sanitized. IDs are opaque safe identifiers; raw source URLs, credentials, error text, and node data are not accepted or emitted. The feature remains compatible with the remote-fetch safety gate: it consumes only existing observations and does not enable outbound fetching.

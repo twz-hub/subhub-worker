@@ -16,6 +16,7 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   assert.equal(json.largestGapMs, 1000);
   assert.deepEqual(json.ageDistribution, { underOneHour: 2, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0 });
   assert.equal(json.medianAgeMs, 500);
+  assert.equal(json.p90AgeMs, 1000);
   assert.deepEqual(json.summary.byOutcome, { success: 1, rejected: 1, failed: 0 });
   assert.deepEqual(json.summary.byStatus, [{ status: 200, count: 1 }, { status: 403, count: 1 }]);
   assert.deepEqual(json.summary.byUtcDay, [{ day: '2026-12-12', count: 2, byOutcome: { success: 1, rejected: 1, failed: 0 } }]);
@@ -95,6 +96,7 @@ test('audit export uses a null time range when filters select no retained entrie
   assert.equal(result.largestGapMs, null);
   assert.deepEqual(result.ageDistribution, { underOneHour: 0, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0 });
   assert.equal(result.medianAgeMs, null);
+  assert.equal(result.p90AgeMs, null);
 });
 
 test('audit export reports the median age of only filtered retained entries', () => {
@@ -106,6 +108,19 @@ test('audit export reports the median age of only filtered retained entries', ()
     new URL('https://panel.invalid/api/audit/export?action=POST%20%2Fapi%2Fsettings'), now).text);
   assert.equal(result.count, 2);
   assert.equal(result.medianAgeMs, 200);
+  assert.equal(result.p90AgeMs, 300);
+});
+
+test('audit export p90 age uses nearest rank over filtered retained evidence', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 5000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 4000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 3000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 2000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 1000);
+  const result = JSON.parse(auditExport(state, new URL(
+    'https://panel.invalid/api/audit/export?action=POST%20%2Fapi%2Fsettings&since=2026-12-12T11%3A59%3A56.000Z'), now).text);
+  assert.equal(result.p90AgeMs, 4000);
 });
 
 test('audit export summarizes entry ages in fixed buckets over filtered retained evidence', () => {
