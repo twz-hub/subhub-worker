@@ -5,12 +5,15 @@ Administrators can download the retained, redacted operation log with
 `version`, `generatedAt`, `scope`, `count`, `completeHistory:false`, and an
 `entries` array. `?format=ndjson` emits one metadata record followed by one
 entry per line for streaming consumers. `?since=<UTC ISO millisecond>` filters
-entries at or after the supplied timestamp.
+entries at or after the supplied timestamp. The timestamp must use the exact
+UTC millisecond format `YYYY-MM-DDTHH:mm:ss.sssZ` and cannot be in the future.
 Optional `action=<fixed audited action>` and `outcome=success|rejected|failed`
 filters compose with `since`; all filters are validated against fixed allowlists
 and are included in the export metadata. The summary reflects exactly the
-filtered entry set. Filtered exports remain a view over the same retained log,
-not a completeness guarantee.
+filtered entry set. With the same retained records and filters, `count` equals
+`matchingEntries` from [GET /api/audit](audit-log-api.md), independently of
+the page size and cursor. The export lists entries in ascending audit ID order,
+while the query returns the highest IDs first.
 
 Metadata `timeRange.from` and `timeRange.through` identify the oldest and newest
 timestamps in the filtered entries; both are null when no retained entry

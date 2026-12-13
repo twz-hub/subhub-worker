@@ -63,3 +63,12 @@ the absolute millisecond timestamp at which the configured successful-sync
 freshness boundary is reached, or `null` when no valid past success timestamp is
 available. The existing stale rule remains strictly greater-than this boundary;
 this field is explanatory only.
+
+Phase 18 adds `decisions[].backupBlockerCounts`. For each of the six fixed
+`eligibilityReasons` codes, the count is the number of configured backups in
+that group reporting the code. Each count ranges from zero to the group's
+backup count (at most eight). A backup can report several blockers, so the sum
+can exceed the number of ineligible backups. The primary is excluded. All six
+keys are present even when the backup list is empty or every backup qualifies,
+in which case all counts are zero. These counts leave selection, notifications
+and cooldown state unchanged.

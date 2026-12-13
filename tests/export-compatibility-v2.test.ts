@@ -13,6 +13,42 @@ test('reports supported formats without exposing values', () => {
   assert.doesNotMatch(JSON.stringify(plan), /secret\.example|private-uuid|\/x/);
 });
 
+test('per-format counts partition status and count each diagnostic code independently', () => {
+  const endpoint = { server: 'private.example.invalid', port: 443 };
+  const nodes = [
+    { id: 'plain', detail: { ...endpoint, type: 'http' } },
+    { id: 'omitted', detail: { ...endpoint, type: 'http', username: '' } },
+    { id: 'incomplete', detail: { ...endpoint, type: 'tuic', port: -1 } },
+  ];
+  const plan = buildExportCompatibilityPlan(nodes, ['links', 'clash']);
+  assert.deepEqual(plan.summary, { lossless: 1, partial: 1, unsupported: 4 });
+  assert.deepEqual(plan.byFormat, [
+    { format: 'clash', evaluatedNodes: 3, lossless: 1, partial: 1, unsupported: 1, missingCredentialNodes: 1,
+      codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }] },
+    { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3, missingCredentialNodes: 1,
+      codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }] },
+  ]);
+  assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
+  assert.deepEqual(buildExportCompatibilityPlan([], ['base64']).byFormat, [
+    { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0, missingCredentialNodes: 0, codeCounts: [] },
+  ]);
+});
+
+test('protocol coverage rejects unrecognized names and reports missing Snell keys without changing output', () => {
+  const detail = { type: 'snell', server: 'edge.invalid', port: 443 };
+  const snell = diagnoseExportCompatibility({ id: 'node', detail }, 'mihomo');
+  assert.equal(snell.status, 'lossless');
+  assert.equal(snell.missingCredentialCount, 1);
+  assert.deepEqual(snell.codes, ['AUTHENTICATION_FIELD_EMPTY']);
+  for (const type of ['unknown', 'constructor', 'toString', '__proto__']) {
+    const diagnostic = diagnoseExportCompatibility({ id: 'node', detail: { ...detail, type } }, 'clash');
+    assert.deepEqual(diagnostic.codes, ['NODE_UNEXPORTABLE']);
+    assert.equal(diagnostic.status, 'unsupported');
+    assert.equal(diagnostic.credentialCoveragePercent, null);
+  }
+});
+
 test('Clash diagnostics match fields emitted by the actual config builder', () => {
   const detail = { type: 'vless', server: 'edge.example', port: 443, uuid: 'private',
     'client-fingerprint': 'chrome', 'empty-option': '', 'missing-option': null, password: '' };

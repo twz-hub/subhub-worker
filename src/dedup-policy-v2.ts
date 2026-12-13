@@ -35,7 +35,8 @@ export interface DedupPolicyV2Plan {
     duplicateIds: string[];
     memberCount: number;
     sourceIds: string[];
-    sourceCoverage: { distinctSources: number; sourceLinks: number; singleSourceMembers: number;
+    sourceCoverage: { distinctSources: number; sourceLinks: number; duplicateOnlySources: number;
+      singleDuplicateSources: number; singleSourceMembers: number;
       multiSourceMembers: number; multiSourceMemberPercent: number; unattributedMembers: number };
     keeperSourceCount: number;
     membersWithConfiguredSourcePriority: number;
@@ -51,7 +52,8 @@ export interface DedupPolicyV2Plan {
   conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
     identitiesWithMultipleSources: number;
     reason: 'same-endpoint-different-identity' }>;
-  counts: { nodes: number; candidateGroups: number; redundantNodes: number; conflictGroups: number };
+  counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
+    redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number };
 }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
@@ -176,7 +178,13 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const ordered = [...members].sort((a, b) => compareNode(a, b, policy));
     const keeper = ordered[0];
     const duplicateIds = ordered.slice(1).map(node => node.id).sort(compareText);
-    const sourceIds = [...new Set(members.flatMap(node => node.sourceIds))].sort(compareText);
+    const membersPerSource = new Map<string, number>();
+    for (const member of members) for (const sourceId of member.sourceIds) {
+      membersPerSource.set(sourceId, (membersPerSource.get(sourceId) ?? 0) + 1);
+    }
+    const sourceIds = [...membersPerSource.keys()].sort(compareText);
+    const keeperSources = new Set(keeper.sourceIds);
+    const duplicateOnly = sourceIds.filter(sourceId => !keeperSources.has(sourceId));
     const sourceLinks = members.reduce((sum, node) => sum + node.sourceIds.length, 0);
     const singleSourceMembers = members.filter(node => node.sourceIds.length === 1).length;
     const multiSourceMembers = members.filter(node => node.sourceIds.length > 1).length;
@@ -199,7 +207,9 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
           .map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
-      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers,
+      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, duplicateOnlySources: duplicateOnly.length,
+        singleDuplicateSources: duplicateOnly.filter(sourceId => membersPerSource.get(sourceId) === 1).length,
+        singleSourceMembers,
         multiSourceMembers, multiSourceMemberPercent: Math.round(multiSourceMembers * 1000 / members.length) / 10,
         unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
@@ -239,5 +249,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
   conflicts.sort((a, b) => compareText(a.ids[0], b.ids[0]));
   return { version: 2, scope: 'non_destructive_cross_source_dedup_plan', policy, groups, conflicts,
     counts: { nodes: input.length, candidateGroups: groups.length,
-      redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length } };
+      groupsWithDuplicateOnlySources: groups.filter(group => group.sourceCoverage.duplicateOnlySources > 0).length,
+      redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
+      conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length } };
 }

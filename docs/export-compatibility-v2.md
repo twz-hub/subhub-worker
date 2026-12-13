@@ -50,6 +50,34 @@ credential fields that are non-empty (one decimal place). It is `null` for
 protocols without a defined credential requirement and does not affect status
 or export behavior.
 
+## Phase 17 per-format summaries
+
+`GET /api/export/compatibility?summary=1&limit=100` returns `summaryOnly: true`
+and omits `nodes`, including their IDs and detail field names. Omit `summary`
+for the usual node diagnostics. The only accepted value is `1`, once. Both
+views accept the same optional `format` and `limit` (1–500 per format, default
+500). Both use the same administrator permission, heavy-read limit, inventory
+read and diagnostic checks. Summary mode reduces the response size.
+
+Both views include `byFormat` in the order of `formats`. For each format,
+`selectedNodes` counts the matches after templates and inventory filters,
+before applying `limit`. `evaluatedNodes` counts the nodes actually diagnosed.
+`truncated` indicates that some matches for this format were omitted. The
+existing `limits.truncated` still compares the entire inventory to `limit`.
+
+`lossless`, `partial` and `unsupported` sum to `evaluatedNodes`. The top-level
+`summary` adds these counts across formats, so a node evaluated for five
+formats contributes five results. `missingCredentialNodes` counts a node once
+per format even when several required fields are missing. `codeCounts` lists
+the observed fixed codes and their counts in code-point order. Several codes
+may apply to one node, including support notices. An empty selection returns
+zero counts and an empty list of codes for each requested format.
+
+The preview now uses the [protocol matrix](protocol-matrix.md) to check base
+format support before evaluating individual options. Snell is supported in
+Clash and Mihomo, with advisory `psk` presence checks. SSR is unsupported in
+sing-box. The actual exporters are unchanged.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

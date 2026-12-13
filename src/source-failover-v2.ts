@@ -49,6 +49,7 @@ export interface SourceFailoverDecision {
   cooldownRemainingMs: number | null;
   eligibleBackupCount: number;
   eligibleBackupPercent: number | null;
+  backupBlockerCounts: Record<SourceFailoverEligibilityReason, number>;
   primary: SourceFailoverHealth;
   backups: SourceFailoverHealth[];
   notification: boolean;
@@ -204,7 +205,15 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const backups = group.backupSourceIds.map(id => health(id, observations.sources[id] ?? {
       attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null, lastHashHitAt: null, observedSince: null, lastError: null,
     }, nowMs, policy));
-    const eligibleBackupCount = backups.filter(backup => backup.eligible).length;
+    const backupBlockerCounts: Record<SourceFailoverEligibilityReason, number> = {
+      INSUFFICIENT_ATTEMPTS: 0, NO_SUCCESS: 0, FAILURE_RATE_EXCEEDED: 0,
+      SUCCESS_TIME_UNKNOWN: 0, SUCCESS_STALE: 0, ACTIVE_SYNC_ERROR: 0,
+    };
+    let eligibleBackupCount = 0;
+    for (const backup of backups) {
+      if (backup.eligible) eligibleBackupCount++;
+      for (const blocker of backup.eligibilityReasons) backupBlockerCounts[blocker]++;
+    }
     const eligibleBackupPercent = backups.length
       ? Math.round(eligibleBackupCount * 1000 / backups.length) / 10 : null;
     const previous = nextState.groups[group.id];
@@ -234,7 +243,8 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       }
     }
     decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary),
-      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, eligibleBackupCount, eligibleBackupPercent, primary, backups, notification });
+      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, eligibleBackupCount, eligibleBackupPercent,
+      backupBlockerCounts, primary, backups, notification });
   }
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
 }

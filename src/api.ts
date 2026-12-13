@@ -43,7 +43,7 @@ import { sourceHealthForecastReport } from './source-health-forecast';
 import { planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
-import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, type ExportCompatibilityFormat } from './export-compatibility-v2';
+import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 export { nodeView } from './node-view';
 
@@ -253,34 +253,40 @@ const routes: Record<string, Handler> = {
     return ok({ ...plan, scope: 'complete_bounded_inventory_dedup_plan', metrics: { inventoryNodeCount: rows.results.length } });
   },
   'GET /api/export/compatibility': async ctx => {
-    const format = ctx.url.searchParams.get('format');
-    let invalid = false;
-    ctx.url.searchParams.forEach((_value, key) => { if (!['format', 'limit'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
-    const limit = ctx.url.searchParams.get('limit') ?? '500';
-    if (invalid || (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
-        !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limit)) throw new PublicError('导出兼容性查询参数无效');
+    const params = ctx.url.searchParams;
+    const format = params.get('format');
+    const summaryOnly = params.get('summary') === '1';
+    const allowed = new Set(['format', 'limit', 'summary']);
+    params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('导出兼容性查询参数无效'); });
+    const limitText = params.get('limit') ?? '500';
+    if ((params.has('summary') && !summaryOnly) || (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
+        !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limitText)) throw new PublicError('导出兼容性查询参数无效');
+    const limit = Number(limitText);
     const formats = format ? [format as ExportCompatibilityFormat] : EXPORT_COMPATIBILITY_FORMATS;
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
     const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
-    const plans = formats.map(target => {
+    const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
+    const summary = { lossless: 0, partial: 0, unsupported: 0 };
+    const byFormat = formats.map(target => {
       const templateTarget = target === 'mihomo' ? 'clash' : target;
-      const templated = template ? applyExportTemplate(inventory, template, templateTarget as ExportTemplateTarget) : inventory;
+      const templated = template ? applyExportTemplate(inventory, template, templateTarget) : inventory;
       const grouped = smartGroups ? applySmartGroups(templated, smartGroups) : templated;
       const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-        !!node.detail?.server && !!node.detail?.port).slice(0, Number(limit)).map(node => ({ id: node.id, detail: node.detail }));
-      return buildExportCompatibilityPlan(selected, [target as ExportCompatibilityFormat]);
+        !!node.detail?.server && !!node.detail?.port);
+      const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
+      summary.lossless += plan.summary.lossless;
+      summary.partial += plan.summary.partial;
+      summary.unsupported += plan.summary.unsupported;
+      if (!summaryOnly) for (const node of plan.nodes) {
+        const current = nodesById.get(node.id);
+        if (current) current.diagnostics.push(...node.diagnostics);
+        else nodesById.set(node.id, node);
+      }
+      return { ...plan.byFormat[0], selectedNodes: selected.length, truncated: selected.length > limit };
     });
-    const nodesById = new Map<string, { id: string; diagnostics: unknown[] }>();
-    const summary = { lossless: 0, partial: 0, unsupported: 0 };
-    for (const plan of plans) for (const node of plan.nodes) {
-      const current = nodesById.get(node.id) || { id: node.id, diagnostics: [] };
-      current.diagnostics.push(...node.diagnostics);
-      nodesById.set(node.id, current);
-    }
-    for (const plan of plans) Object.assign(summary, { lossless: summary.lossless + plan.summary.lossless,
-      partial: summary.partial + plan.summary.partial, unsupported: summary.unsupported + plan.summary.unsupported });
-    return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], nodes: [...nodesById.values()], summary,
-      limits: { perFormatNodes: Number(limit), truncated: inventory.length > Number(limit) } });
+    return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
+      ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
+      limits: { perFormatNodes: limit, truncated: inventory.length > limit } });
   },
   'POST /api/alerts/channels/preview': async ctx => {
     if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'policy') || !Object.hasOwn(ctx.data, 'events')) throw new PublicError('告警渠道预览参数无效');

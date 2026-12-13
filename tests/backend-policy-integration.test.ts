@@ -103,7 +103,12 @@ test('new second-phase preview routes remain administrator-only, bounded and non
     minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 600,
   } });
   assert.equal(failover.status, 200);
-  assert.equal((await failover.json() as any).automaticSwitching, false);
+  const failoverReport = await failover.json() as any;
+  assert.equal(failoverReport.automaticSwitching, false);
+  assert.deepEqual(failoverReport.decisions[0].backupBlockerCounts, {
+    INSUFFICIENT_ATTEMPTS: 1, NO_SUCCESS: 1, FAILURE_RATE_EXCEEDED: 0,
+    SUCCESS_TIME_UNKNOWN: 0, SUCCESS_STALE: 0, ACTIVE_SYNC_ERROR: 0,
+  });
   const alert = await view.call('/api/alerts/channels/preview', 'admin', { policy: { version: 1, enabled: true, channels: [{
     id: 'ops', kind: 'webhook', enabled: true, priority: 1, codes: ['WORKER_UNAVAILABLE'], dedupeSeconds: 60,
     suppressSeconds: 300, endpoint: 'https://hooks.invalid/private-token',
@@ -149,6 +154,60 @@ test('export template changes invalidate format cache and rollback survives rest
   assert.equal(view.changes(), before);
 });
 
+test('summary-only compatibility matches each filtered format, omits node metadata and distinguishes inventory overflow', async context => {
+  const view = fixture(context), before = view.changes();
+  const policy = { version: 1, enabled: true, target: 'clash', includeCountries: ['US'], includeProtocols: [], namePrefix: '' };
+  assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
+  const path = '/export/compatibility?limit=1';
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call('/api' + path + '&summary=1', account)).status, account ? 403 : 401);
+  }
+  const full = await (await view.call('/api' + path, 'admin')).json() as any;
+  const summary = await (await view.call('/api/v1' + path + '&summary=1', 'admin')).json() as any;
+  assert.equal(summary.summaryOnly, true);
+  assert.equal(Object.hasOwn(summary, 'nodes'), false);
+  assert.doesNotMatch(JSON.stringify(summary), /node-us|node-jp|PRIVATE|private\.invalid|preservedFields|droppedFields/);
+  assert.deepEqual(summary.summary, full.summary);
+  assert.deepEqual(summary.byFormat, full.byFormat);
+  assert.deepEqual(summary.summary, { lossless: 5, partial: 0, unsupported: 0 });
+  assert.equal(summary.limits.truncated, true);
+  assert.deepEqual(summary.byFormat.map((item: any) => [item.format, item.selectedNodes, item.evaluatedNodes, item.truncated]), [
+    ['clash', 1, 1, false], ['mihomo', 1, 1, false], ['singbox', 2, 1, true], ['links', 2, 1, true], ['base64', 2, 1, true],
+  ]);
+  const one = await (await view.call('/api' + path + '&summary=1&format=mihomo', 'admin')).json() as any;
+  assert.deepEqual(one.byFormat, [summary.byFormat[1]]);
+  assert.deepEqual(one.summary, { lossless: 1, partial: 0, unsupported: 0 });
+  assert.equal((await view.call('/api/distribution/template', 'admin', { policy: { ...policy, includeCountries: ['DE'] } })).status, 200);
+  const empty = await (await view.call('/api' + path + '&summary=1&format=clash', 'admin')).json() as any;
+  assert.equal(empty.byFormat[0].evaluatedNodes, 0);
+  assert.equal(empty.byFormat[0].truncated, false);
+  assert.deepEqual(empty.byFormat[0].codeCounts, []);
+  for (const query of ['summary=0', 'summary=', 'summary=1&summary=1', 'summary=1&limit=1']) {
+    assert.equal((await view.call('/api' + path + '&' + query, 'admin')).status, 400);
+  }
+  assert.equal(view.changes(), before);
+});
+
+test('audit page and export use the same filtered evidence across a coordinator restart', async context => {
+  const view = fixture(context), before = view.changes();
+  const policy = { version: 1, enabled: true, target: 'links', includeCountries: [], includeProtocols: [], namePrefix: '' };
+  assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
+  const initial = await (await view.call('/api/audit', 'admin')).json() as any;
+  assert.equal(initial.matchingEntries, 1);
+  view.restart();
+  const filters = new URLSearchParams({ since: initial.entries[0].at, outcome: 'success' });
+  const page = await (await view.call(`/api/v1/audit?${filters}`, 'admin')).json() as any;
+  const exported = await (await view.call(`/api/audit/export?${filters}`, 'admin')).json() as any;
+  assert.equal(page.matchingEntries, 1);
+  assert.equal(exported.count, page.matchingEntries);
+  assert.deepEqual(exported.entries, page.entries);
+  assert.deepEqual(exported.filters, page.filters);
+  const afterExport = await (await view.call('/api/audit?limit=1', 'admin')).json() as any;
+  assert.equal(afterExport.matchingEntries, 2);
+  assert.equal(afterExport.entries[0].action, 'GET /api/audit/export');
+  assert.equal(view.changes(), before);
+});
+
 test('source prediction, dedup plans, export diagnostics and usage reports expose bounded data without credentials', async context => {
   const view = fixture(context), before = view.changes();
   for (const path of ['/api/v1/subs/quality', '/api/v1/nodes/dedup-preview', '/api/v1/nodes/dedup-plan-v2', '/api/v1/export/compatibility', '/api/v1/usage']) {
@@ -166,6 +225,8 @@ test('source prediction, dedup plans, export diagnostics and usage reports expos
   const dedupPlan = await (await view.call('/api/nodes/dedup-plan-v2', 'admin')).json() as any;
   assert.equal(dedupPlan.metrics.inventoryNodeCount, 2);
   assert.equal(dedupPlan.scope, 'complete_bounded_inventory_dedup_plan');
+  assert.equal(dedupPlan.counts.groupsWithDuplicateOnlySources, 0);
+  assert.equal(dedupPlan.counts.conflictGroupsWithSharedSources, 1);
   const compatibility = await (await view.call('/api/export/compatibility', 'admin')).json() as any;
   assert.equal(compatibility.nodes.length, 2);
   assert.deepEqual(compatibility.formats, ['clash', 'mihomo', 'singbox', 'links', 'base64']);

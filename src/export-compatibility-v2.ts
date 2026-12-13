@@ -1,6 +1,7 @@
 import { PublicError } from './util';
 import { normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
 import { hasValidTlsFlags } from './parser';
+import { protocolCompatibilityMatrix } from './protocol-matrix';
 
 export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 80 });
 export const EXPORT_COMPATIBILITY_FORMATS = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
@@ -25,6 +26,12 @@ export interface ExportCompatibilityPlan {
   formats: ExportCompatibilityFormat[];
   nodes: Array<{ id: string; diagnostics: ExportCompatibilityDiagnostic[] }>;
   summary: Record<ExportCompatibilityStatus, number>;
+  byFormat: Array<Record<ExportCompatibilityStatus, number> & {
+    format: ExportCompatibilityFormat;
+    evaluatedNodes: number;
+    missingCredentialNodes: number;
+    codeCounts: Array<{ code: string; count: number }>;
+  }>;
 }
 
 const compareText = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
@@ -36,10 +43,10 @@ function result(format: ExportCompatibilityFormat, status: ExportCompatibilitySt
     fieldCounts: { provided: fields.length, preserved: preserved.length, dropped: dropped.length },
     missingCredentialCount, credentialCoveragePercent, codes: sort(codes) };
 }
-const linkProtocols = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
+const protocols = new Map(protocolCompatibilityMatrix().protocols.map(row => [row.type, row]));
 const requiredCredentialFields: Record<string, string[]> = {
   ss: ['cipher', 'password'], ssr: ['cipher', 'password'], vmess: ['uuid'], vless: ['uuid'],
-  trojan: ['password'], hysteria2: ['password'], tuic: ['uuid', 'password'], anytls: ['password'],
+  trojan: ['password'], hysteria2: ['password'], tuic: ['uuid', 'password'], anytls: ['password'], snell: ['psk'],
 };
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -57,20 +64,16 @@ function validateNode(value: unknown): ExportCompatibilityNode {
 function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, unknown>): ExportCompatibilityDiagnostic {
   const fields = Object.keys(detail);
   const type = typeof detail.type === 'string' ? detail.type : '';
-  const hasRequiredCredentials = requiredCredentialFields[type]?.every(field =>
-    typeof detail[field] === 'string' && detail[field].trim().length > 0) ?? true;
-  const missingCredentialCount = (requiredCredentialFields[type] ?? []).filter(field =>
-    typeof detail[field] !== 'string' || !detail[field].trim()).length;
+  const protocol = protocols.get(type);
+  if (!protocol) return result(format, 'unsupported', fields, [], ['NODE_UNEXPORTABLE'], 0, null);
   const requiredCredentials = requiredCredentialFields[type] ?? [];
+  const missingCredentialCount = requiredCredentials.filter(field =>
+    typeof detail[field] !== 'string' || !detail[field].trim()).length;
   const credentialCoveragePercent = requiredCredentials.length
     ? Math.round((requiredCredentials.length - missingCredentialCount) * 1000 / requiredCredentials.length) / 10 : null;
-  const credentialCodes = hasRequiredCredentials ? [] : ['AUTHENTICATION_FIELD_EMPTY'];
+  const credentialCodes = missingCredentialCount ? ['AUTHENTICATION_FIELD_EMPTY'] : [];
   const report = (status: ExportCompatibilityStatus, preserved: string[], codes: string[] = []) =>
     result(format, status, fields, preserved, [...codes, ...credentialCodes], missingCredentialCount, credentialCoveragePercent);
-  const protocolFieldSet = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'http', 'socks5']);
-  if (!type || !protocolFieldSet.has(type)) {
-    return report('unsupported', [], ['NODE_UNEXPORTABLE']);
-  }
   if (!hasValidTlsFlags(detail)) return report('unsupported', [], ['TLS_FLAGS_INVALID']);
   if (typeof detail.server !== 'string' || !detail.server.trim()) {
     return report('unsupported', [], ['HOST_INVALID']);
@@ -78,13 +81,13 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   if (normalizeExportPort(detail.port) === null) {
     return report('unsupported', [], ['PORT_INVALID']);
   }
+  if (!protocol[format === 'mihomo' ? 'clash' : format]) return report('unsupported', [], ['PROTOCOL_UNSUPPORTED']);
   if (format === 'clash' || format === 'mihomo') {
     const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
     const preserved = fields.filter(field => !dropped.includes(field));
     return report(dropped.length ? 'partial' : 'lossless', preserved, dropped.length ? ['EMPTY_FIELDS_OMITTED'] : []);
   }
   const target = format === 'singbox' ? 'singbox' : 'link';
-  if (target === 'link' && !linkProtocols.has(type)) return report('unsupported', [], ['PROTOCOL_UNSUPPORTED']);
   if (!supportedConnectionFields(detail, target)) return report('unsupported', [],
     [type === 'vless' && detail.network === 'xhttp' && target === 'singbox' ? 'TRANSPORT_UNSUPPORTED' : 'FIELDS_NOT_ENCODABLE']);
   if (target === 'link' && toLink(detail, 'compatibility-preview') === null) {
@@ -129,7 +132,20 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
   if (formats.some(format => !EXPORT_COMPATIBILITY_FORMATS.includes(format)) || new Set(formats).size !== formats.length) throw new PublicError('导出格式无效');
   const selected = sort(formats) as ExportCompatibilityFormat[];
   const nodes = input.map(validateNode).map(node => ({ id: node.id, diagnostics: selected.map(format => diagnostic(format, node.detail)) }));
-  const summary = { lossless: 0, partial: 0, unsupported: 0 } as Record<ExportCompatibilityStatus, number>;
-  nodes.forEach(node => node.diagnostics.forEach(item => { summary[item.status]++; }));
-  return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary };
+  const summary = { lossless: 0, partial: 0, unsupported: 0 };
+  const byFormat = selected.map((format, index) => {
+    const counts = { lossless: 0, partial: 0, unsupported: 0 };
+    const codes = new Map<string, number>();
+    let missingCredentialNodes = 0;
+    for (const node of nodes) {
+      const item = node.diagnostics[index];
+      summary[item.status]++;
+      counts[item.status]++;
+      if (item.missingCredentialCount > 0) missingCredentialNodes++;
+      for (const code of item.codes) codes.set(code, (codes.get(code) ?? 0) + 1);
+    }
+    const codeCounts = [...codes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
+    return { format, evaluatedNodes: nodes.length, ...counts, missingCredentialNodes, codeCounts };
+  });
+  return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
 }

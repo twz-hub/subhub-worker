@@ -46,3 +46,14 @@ Phase 16 adds `sourceCoverage.multiSourceMemberPercent` to each candidate group:
 the percentage of members linked to more than one distinct source, rounded to
 one decimal place. Candidate groups always contain at least two members; this
 is an aggregate only and does not alter keeper selection.
+
+## 十七期 来源归属复核
+
+`counts.conflictGroupsWithSharedSources` 统计同端点、不同身份的冲突组中，至少有一个来源同时关联多个身份的组数。每组只计一次，即使有多个共享来源。当前 D1 库存对 `fingerprint` 设有唯一约束，即使没有重复身份候选组，仍可能出现此类端点冲突。
+
+`counts.groupsWithDuplicateOnlySources` 统计至少有一个来源尚未关联候选保留者的候选组数。审核这些组时，可查看 `groups[].sourceCoverage` 的两个计数。
+
+- `duplicateOnlySources` 统计组内仅关联非保留成员的不同来源数。来源同时关联候选保留者时不计入。
+- `singleDuplicateSources` 统计上述来源中仅关联一个非保留成员的来源数。同一来源关联多个非保留成员时仅计入前一项。
+
+每个成员的规范化来源标识先去重。API 将手动、粘贴及批次来源归为 `manual`，将没有可用归属的历史来源归为 `legacy`。这些标记参与计数，无法区分同一标记下的多个批次或历史来源。直接调用规划器时，来源标识列表为空的成员不贡献来源数。统计以当前候选组为范围，其他组的成员关系不影响本组计数。新增字段仅返回数量，规划器保持只读，不改变保留者选择或转移来源关系。

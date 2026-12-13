@@ -16,6 +16,7 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
   assert.deepEqual(result.groups[0].duplicateIds, ['plain', 'remote']);
   assert.deepEqual(result.groups[0].sourceIds, ['feed', 'manual']);
   assert.deepEqual(result.groups[0].sourceCoverage, { distinctSources: 2, sourceLinks: 2, singleSourceMembers: 2,
+    duplicateOnlySources: 1, singleDuplicateSources: 1,
     multiSourceMembers: 0, multiSourceMemberPercent: 0, unattributedMembers: 1 });
   assert.equal(result.groups[0].keeperSourceCount, 1);
   assert.equal(result.groups[0].keeperMissingFieldCount, 3);
@@ -102,6 +103,25 @@ test('dedup keeper reason identifies the first stable tie-break without exposing
   assert.ok(!json.includes(fingerprint));
 });
 
+test('endpoint conflict review counts shared ownership once per affected endpoint across distinct identities', () => {
+  const disjoint = [
+    { id: 'a', fingerprint, endpointFingerprint, sourceId: 'one' },
+    { id: 'b', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceId: 'two' },
+  ];
+  assert.equal(buildDedupPolicyV2(disjoint).counts.conflictGroupsWithSharedSources, 0);
+  const nodes = [...disjoint,
+    { id: 'c', fingerprint: 'd'.repeat(64), endpointFingerprint: 'e'.repeat(64), sourceIds: ['one', 'two'] },
+    { id: 'd', fingerprint: 'f'.repeat(64), endpointFingerprint: 'e'.repeat(64), sourceIds: ['two', 'one'] },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  assert.equal(plan.counts.candidateGroups, 0);
+  assert.equal(plan.counts.conflictGroups, 2);
+  assert.equal(plan.counts.conflictGroupsWithSharedSources, 1);
+  assert.equal(plan.conflicts[1].sharedSourceCount, 2);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.doesNotMatch(JSON.stringify(plan), /"one"|"two"|[a-f]{64}/);
+});
+
 test('configured source priority coverage is aggregate-only and does not change keeper selection', () => {
   const nodes = [
     { id: 'remote-priority', fingerprint, sourceId: 'preferred' },
@@ -149,6 +169,7 @@ test('dedup source coverage counts cross-source links without exposing source pa
   ]);
   assert.deepEqual(result.groups[0].sourceCoverage, {
     distinctSources: 2, sourceLinks: 3, singleSourceMembers: 1, multiSourceMembers: 1,
+    duplicateOnlySources: 2, singleDuplicateSources: 1,
     multiSourceMemberPercent: 33.3, unattributedMembers: 1,
   });
   assert.equal(result.groups[0].keeperSourceCount, 0);
@@ -157,12 +178,59 @@ test('dedup source coverage counts cross-source links without exposing source pa
     { id: 'single', fingerprint: 'd'.repeat(64), sourceId: 'feed-a' },
   ]);
   assert.equal(attributed.groups[0].keeperSourceCount, 2);
+  assert.equal(attributed.groups[0].sourceCoverage.duplicateOnlySources, 0);
+  assert.equal(attributed.groups[0].sourceCoverage.singleDuplicateSources, 0);
+  assert.equal(attributed.counts.groupsWithDuplicateOnlySources, 0);
   assert.doesNotMatch(JSON.stringify(result), /url|password|secret|endpointFingerprint/);
   assert.deepEqual(result, buildDedupPolicyV2([
     { id: 'none', fingerprint },
     { id: 'one', fingerprint, sourceId: 'feed-a' },
     { id: 'multi', fingerprint, sourceIds: ['feed-a', 'feed-b'] },
   ]));
+});
+
+test('duplicate-only source coverage counts distinct normalized memberships relative to the selected keeper', () => {
+  const nodes = [
+    { id: 'manual', fingerprint, source: 'manual', sourceIds: ['shared', 'manual'] },
+    { id: 'remote', fingerprint, pinned: true, source: 'sub:one', sourceId: 'one', sourceIds: ['shared', 'both', 'one', 'one'] },
+    { id: 'second', fingerprint, sourceIds: ['both', 'legacy'] },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  const group = plan.groups[0];
+  assert.equal(group.keeperId, 'manual');
+  assert.equal(group.sourceCoverage.duplicateOnlySources, 3);
+  assert.equal(group.sourceCoverage.singleDuplicateSources, 2);
+  assert.equal(group.sourceCoverage.sourceLinks, 7);
+  assert.doesNotMatch(JSON.stringify(group.sourceCoverage), /shared|legacy|both|manual|one/);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  const pinned = buildDedupPolicyV2(nodes, { keeperPriority: 'pinned-first' }).groups[0];
+  assert.equal(pinned.keeperId, 'remote');
+  assert.equal(pinned.sourceCoverage.duplicateOnlySources, 2);
+  assert.equal(pinned.sourceCoverage.singleDuplicateSources, 2);
+});
+
+test('review counts include each affected group once and ignore unattributed members and singletons', () => {
+  assert.equal(buildDedupPolicyV2([]).counts.groupsWithDuplicateOnlySources, 0);
+  const result = buildDedupPolicyV2([
+    { id: 'empty-a', fingerprint }, { id: 'empty-b', fingerprint, sourceIds: [] },
+    { id: 'keep', fingerprint: 'b'.repeat(64), source: 'manual' },
+    { id: 'other', fingerprint: 'b'.repeat(64), sourceIds: ['first', 'second'] },
+    { id: 'single', fingerprint: 'c'.repeat(64), sourceId: 'first' },
+  ]);
+  assert.equal(result.counts.candidateGroups, 2);
+  assert.equal(result.counts.groupsWithDuplicateOnlySources, 1);
+  assert.equal(result.groups[0].sourceCoverage.duplicateOnlySources, 0);
+  assert.equal(result.groups[0].sourceCoverage.singleDuplicateSources, 0);
+});
+
+test('duplicate-only source counts cover the maximum members and source links per group', () => {
+  const { members, sourcesPerNode } = DEDUP_POLICY_V2_LIMITS;
+  const nodes = Array.from({ length: members }, (_, index) => ({ id: `node-${index}`, fingerprint,
+    sourceIds: Array.from({ length: sourcesPerNode }, (_, sourceIndex) => `feed-${index}-${sourceIndex}`) }));
+  const coverage = buildDedupPolicyV2(nodes).groups[0].sourceCoverage;
+  assert.equal(coverage.duplicateOnlySources, (members - 1) * sourcesPerNode);
+  assert.equal(coverage.singleDuplicateSources, coverage.duplicateOnlySources);
+  assert.equal(coverage.distinctSources, members * sourcesPerNode);
 });
 
 test('dedup v2 rejects hostile, oversized, and ambiguous inputs', () => {

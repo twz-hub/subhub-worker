@@ -68,6 +68,42 @@ test('backup availability summary is bounded and does not change first-eligible 
   }, { sources: { primary: obs(4, 1) } }, undefined, now);
   assert.equal(noneConfigured.decisions[0].eligibleBackupCount, 0);
   assert.equal(noneConfigured.decisions[0].eligibleBackupPercent, null);
+  assert.deepEqual(noneConfigured.decisions[0].backupBlockerCounts, {
+    INSUFFICIENT_ATTEMPTS: 0, NO_SUCCESS: 0, FAILURE_RATE_EXCEEDED: 0,
+    SUCCESS_TIME_UNKNOWN: 0, SUCCESS_STALE: 0, ACTIVE_SYNC_ERROR: 0,
+  });
+});
+
+test('backup blocker counts exclude the primary and count overlapping reasons independently per group', () => {
+  const groups = [policy.groups[0], { id: 'other', primarySourceId: 'primary', backupSourceIds: ['backup-c', 'backup-d'] }];
+  const observations = { sources: {
+    primary: obs(4, 1),
+    'backup-a': { attempts: 1, successes: 0, lastError: { code: 'sync_failed', at: now } },
+    'backup-b': obs(4, 1, now - 3_600_001),
+    'backup-c': obs(3, 3, now + 1),
+    'backup-d': obs(4, 2, now - 3_600_000),
+  } };
+  const result = planSourceFailover({ ...policy, groups }, observations, undefined, now);
+  const [blocked, mixed] = result.decisions;
+  assert.deepEqual(blocked.backupBlockerCounts, {
+    INSUFFICIENT_ATTEMPTS: 1, NO_SUCCESS: 1, FAILURE_RATE_EXCEEDED: 2,
+    SUCCESS_TIME_UNKNOWN: 0, SUCCESS_STALE: 1, ACTIVE_SYNC_ERROR: 1,
+  });
+  assert.equal(blocked.status, 'no_eligible_backup');
+  assert.equal(blocked.notification, false);
+  assert.deepEqual(mixed.backupBlockerCounts, {
+    INSUFFICIENT_ATTEMPTS: 0, NO_SUCCESS: 0, FAILURE_RATE_EXCEEDED: 0,
+    SUCCESS_TIME_UNKNOWN: 1, SUCCESS_STALE: 0, ACTIVE_SYNC_ERROR: 0,
+  });
+  assert.equal(mixed.eligibleBackupCount, 1);
+  assert.equal(mixed.selectedSourceId, 'backup-d');
+  assert.equal(mixed.status, 'failover_recommended');
+  assert.equal(mixed.notification, true);
+  const repeated = planSourceFailover({ ...policy, groups }, observations, result.state, now);
+  assert.deepEqual(repeated.decisions[1].backupBlockerCounts, mixed.backupBlockerCounts);
+  assert.equal(repeated.decisions[1].status, 'cooldown');
+  assert.equal(repeated.decisions[1].notification, false);
+  assert.deepEqual(repeated.state, result.state);
 });
 
 test('success stale countdown is bounded and remains diagnostic only', () => {

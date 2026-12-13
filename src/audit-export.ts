@@ -1,22 +1,10 @@
-import { isAuditedAction, normalizeAuditLog } from './audit-log';
+import { selectAuditEntries } from './audit-log';
 import { PublicError } from './util';
 
 export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
-  url.searchParams.forEach((_value, key) => {
-    if (!['format', 'since', 'action', 'outcome'].includes(key) || url.searchParams.getAll(key).length !== 1) throw new PublicError('审计导出参数无效');
-  });
   const format = url.searchParams.get('format') || 'json';
-  const since = url.searchParams.get('since');
-  const action = url.searchParams.get('action'), outcome = url.searchParams.get('outcome');
-  if (!['json', 'ndjson'].includes(format) || since !== null &&
-      (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(since) || !Number.isFinite(Date.parse(since)) ||
-      new Date(since).toISOString() !== since || Date.parse(since) > nowMs) ||
-      action !== null && !isAuditedAction(action) || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome)) {
-    throw new PublicError('审计导出参数无效');
-  }
-  const state = normalizeAuditLog(input, nowMs);
-  const entries = state.entries.filter(entry => (since === null || Date.parse(entry.at) >= Date.parse(since)) &&
-    (action === null || entry.action === action) && (outcome === null || entry.outcome === outcome));
+  if (!['json', 'ndjson'].includes(format)) throw new PublicError('审计导出参数无效');
+  const { entries, filters } = selectAuditEntries(input, url, nowMs, 'export');
   let longestFailureRun: { count: number; from: string; through: string } | null = null;
   let currentFailureRun: { count: number; from: string; through: string } | null = null;
   for (const entry of entries) {
@@ -88,7 +76,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     ageDistribution,
     medianAgeMs,
     p90AgeMs,
-    filters: { since, action, outcome }, summary };
+    filters, summary };
   return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries }) :
     [JSON.stringify({ type: 'metadata', ...metadata }), ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',
     contentType: format === 'json' ? 'application/json' : 'application/x-ndjson' };

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { protocolCompatibilityMatrix } from '../src/protocol-matrix';
+import { buildExportCompatibilityPlan } from '../src/export-compatibility-v2';
 import { buildConfig, configYAML, exportLinks, toSingboxConfig } from '../src/exporter';
 import { fingerprint, parsePayload } from '../src/parser';
 import type { NodeRecord } from '../src/types';
@@ -26,6 +27,11 @@ test('machine matrix agrees with actual basic converters and structured import f
     const structured = parsePayload(configYAML(buildConfig([node]).config));
     assert.deepEqual(structured.errors, [], row.type);
     assert.equal(await fingerprint(structured.nodes[0].detail), await fingerprint(detail), row.type);
+    const preview = buildExportCompatibilityPlan([node]);
+    for (const item of preview.byFormat) {
+      const format = item.format === 'mihomo' ? 'clash' : item.format;
+      assert.equal(item.unsupported === 0, row[format], `${row.type} in ${item.format}`);
+    }
     assert.equal(toSingboxConfig([node]).info.proxy_count === 1, row.singbox, row.type);
     for (const encoded of [false, true]) {
       const output = exportLinks([node], false, encoded);
