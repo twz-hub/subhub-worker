@@ -41,6 +41,8 @@ test('local name and protocol search composes with status filters without changi
   const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
   const search = controls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
   const count = parent.children.find(child => child.className === 'import-preview-v2-result-count');
+  assert.equal(view.list.attributes['aria-live'], undefined);
+  assert.equal(count.attributes.role, 'status');
   assert.equal(search.type, 'search');
   assert.equal(search.maxLength, 80);
   assert.equal(search.attributes['aria-label'], '按名称、协议或地区查找预览节点');

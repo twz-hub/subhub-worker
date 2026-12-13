@@ -88,7 +88,7 @@
       addressToggle.setAttribute('aria-pressed', String(showAddresses));
     };
     addressToggle.addEventListener('click', () => { if (!current()) return; showAddresses = !showAddresses; updateAddressToggle(); draw(); });
-    const list = doc.createElement('div'); list.className = 'import-preview-v2-list'; list.setAttribute('aria-live', 'polite');
+    const list = doc.createElement('div'); list.className = 'import-preview-v2-list';
     const searchLabel = doc.createElement('label'); searchLabel.textContent = words('查找预览节点 ', 'Find preview nodes ', lang);
     const search = doc.createElement('input'); search.type = 'search'; search.maxLength = 80; search.value = ''; search.autocomplete = 'off';
     search.setAttribute('aria-label', words('按名称、协议或地区查找预览节点', 'Find preview nodes by name, protocol, or region', lang)); searchLabel.appendChild(search);
