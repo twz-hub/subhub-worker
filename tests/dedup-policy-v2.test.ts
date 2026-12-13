@@ -141,7 +141,7 @@ test('keeper decision quantifies only the adjacent runner-up and exact preceding
   assert.equal(plan.counts.keeperReasons.stable_id, 1);
   assert.equal(Object.values(plan.counts.keeperReasons).reduce((total, count) => total + count, 0), plan.counts.candidateGroups);
   assert.deepEqual(buildDedupPolicyV2([]).counts.keeperReasons,
-    { manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
+    { field_completeness: 0, manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
   assert.doesNotMatch(JSON.stringify(plan), /[a-f]{64}/);
 });
 
@@ -365,6 +365,35 @@ test('missing keeper fields leave agreement unknown even when other members disa
   assert.equal(pinned.keeperId, 'first');
   assert.equal(pinned.keeperConflictingFieldCount, 1);
   assert.equal(pinned.fieldConflicts[0].keeperAgreementPercent, 50);
+});
+
+test('most-complete keeper policy avoids discarding fields available on another duplicate', () => {
+  const nodes = [
+    { id: 'manual-sparse', fingerprint, source: 'manual', name: 'PRIVATE_MANUAL' },
+    { id: 'remote-complete', fingerprint, sourceId: 'feed', pinned: true, name: 'PRIVATE_REMOTE', country: 'US', server: 'private.invalid', port: 443 },
+    { id: 'remote-partial', fingerprint, sourceId: 'feed2', type: 'trojan' },
+  ];
+  const defaultPlan = buildDedupPolicyV2(nodes).groups[0];
+  assert.equal(defaultPlan.keeperId, 'manual-sparse');
+  const completePlan = buildDedupPolicyV2(nodes, { keeperPriority: 'most-complete-first' }).groups[0];
+  assert.equal(completePlan.keeperId, 'remote-complete');
+  assert.equal(completePlan.keeperReason, 'field_completeness');
+  assert.deepEqual(completePlan.keeperDecision, { runnerUpId: 'manual-sparse', comparedMembers: 2,
+    decisiveCriterion: 'field_completeness', precedingTieBreaks: [] });
+  assert.deepEqual(completePlan.duplicateIds, ['manual-sparse', 'remote-partial']);
+  assert.doesNotMatch(JSON.stringify(completePlan), /PRIVATE_MANUAL|PRIVATE_REMOTE|private\.invalid/);
+  assert.deepEqual(buildDedupPolicyV2([...nodes].reverse(), { keeperPriority: 'most-complete-first'}),
+    buildDedupPolicyV2(nodes, { keeperPriority: 'most-complete-first' }));
+});
+
+test('most-complete keeper falls back deterministically when completeness ties', () => {
+  const nodes = [
+    { id: 'remote-complete', fingerprint, sourceId: 'feed', pinned: true, name: 'remote', country: 'US' },
+    { id: 'manual-complete', fingerprint, source: 'manual', name: 'manual', country: 'US' },
+  ];
+  const group = buildDedupPolicyV2(nodes, { keeperPriority: 'most-complete-first' }).groups[0];
+  assert.equal(group.keeperId, 'manual-complete');
+  assert.equal(group.keeperReason, 'manual_priority');
 });
 
 test('dedup summarizes only conflicts with complete field coverage', () => {

@@ -44,7 +44,7 @@ import { parseNodePoolMaxAge, parseNodePoolPinned, parseNodePoolPriority, planNo
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
-  recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+  filterExportReadyNodes, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
@@ -875,9 +875,9 @@ const routes: Record<string, Handler> = {
     if ('error' in preview && typeof preview.error === 'string') throw new PublicError(preview.error);
     return ok(preview);
   },
-  'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash'),
-  'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox'),
-  'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links'),
+  'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash', false, true),
+  'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox', false, true),
+  'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links', false, true),
   'GET /api/backup': async ctx => {
     const payload = await backupPayload(ctx.env);
     if (ctx.url.searchParams.has('metadata')) {
@@ -947,8 +947,12 @@ const routes: Record<string, Handler> = {
   },
 };
 
-export async function exportResponse(ctx: Context, target: string, conditional = false) {
+export async function exportResponse(ctx: Context, target: string, conditional = false, allowReadyOnly = false) {
   target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
+  const readyOnlyValues = ctx.url.searchParams.getAll('readyOnly');
+  if (!allowReadyOnly && readyOnlyValues.length || readyOnlyValues.length > 1 ||
+      readyOnlyValues.length && readyOnlyValues[0] !== '1') throw new PublicError('无损导出筛选参数无效');
+  const readyOnly = allowReadyOnly && readyOnlyValues[0] === '1';
   const hints = conditional ? parseDistributionOrderHints(ctx.url) : { region: null, carrier: null };
   const hinted = Boolean(hints.region || hints.carrier);
   const load = async () => {
@@ -958,18 +962,25 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const template = ctx.env.CLOUD?.exportTemplate?.();
   const templated = template ? applyExportTemplate(inventory, template, target as ExportTemplateTarget) : inventory;
   const grouped = groups ? applySmartGroups(templated, groups) : templated;
-  const nodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
+  const selectedNodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
+  const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
+  const nodes = readiness?.nodes ?? selectedNodes;
   const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
     : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
     : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
-  return { text, etag: '"' + await sha256(target + '\n' + text) + '"', bytes: textEncoder.encode(text).byteLength };
+  return { text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
+    bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };
-  const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
+  const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target + (readyOnly ? ':ready-only' : ''), 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
     ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
   const response = textResponse(ctx, representation.text, kind[0], kind[1]);
   response.headers.set('ETag', representation.etag);
   response.headers.set('Content-Length', String(representation.bytes));
+  if (readyOnly && representation.excluded) {
+    response.headers.set('X-Subhub-Export-Selection', 'ready-only');
+    response.headers.set('X-Subhub-Export-Excluded', JSON.stringify(representation.excluded));
+  }
   if (target === 'clash') response.headers.set('profile-update-interval', '6');
   if (conditional && matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
     const headers = new Headers(response.headers);

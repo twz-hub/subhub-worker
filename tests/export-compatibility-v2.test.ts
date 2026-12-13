@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
+import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility, filterExportReadyNodes } from '../src/export-compatibility-v2.ts';
 import { buildConfig } from '../src/exporter.ts';
 
 test('reports supported formats without exposing values', () => {
@@ -150,6 +150,23 @@ test('blocked diagnostics count distinct issues independently of credential fiel
     assert.equal(single + row.multipleBlockedIssueNodes, row.blockedNodes);
   }
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /secret|private|support-notice|password|uuid/);
+});
+
+test('ready-only export filtering matches diagnostics and returns disjoint exclusion reasons', () => {
+  const nodes = [
+    { id: 'ready', detail: { type: 'trojan', server: 'ready.invalid', port: 443, password: 'secret' }, marker: 1 },
+    { id: 'missing-credential', detail: { type: 'trojan', server: 'missing.invalid', port: 443, password: '' }, marker: 2 },
+    { id: 'partial', detail: { type: 'trojan', server: 'partial.invalid', port: 443, password: 'secret', custom: '' }, marker: 3 },
+    { id: 'unsupported', detail: { type: 'private-protocol', server: 'unsupported.invalid', port: 443 }, marker: 4 },
+  ];
+  const result = filterExportReadyNodes(nodes, 'clash');
+  assert.deepEqual(result.nodes, [nodes[0]]);
+  assert.deepEqual(result.excluded, { partial: 1, unsupported: 1, missingCredentials: 1 });
+  assert.equal(Object.values(result.excluded).reduce((sum, count) => sum + count, result.nodes.length), nodes.length);
+  assert.deepEqual(filterExportReadyNodes(nodes, 'links'), { nodes: [nodes[0]],
+    excluded: { partial: 1, unsupported: 1, missingCredentials: 1 } });
+  assert.throws(() => filterExportReadyNodes(nodes, 'surge' as any), /导出格式无效/);
+  assert.throws(() => filterExportReadyNodes(new Array(5001), 'clash'), /范围无效/);
 });
 
 test('blocked causes count each node once and separate missing fields from unsupported diagnostics', () => {

@@ -20,6 +20,22 @@ test('failover plan recommends the first eligible backup without switching or le
   assert.doesNotMatch(JSON.stringify(result), /https?:\/\/|password|token/);
 });
 
+test('freshest-success backup selection overrides configured order and redirects to the next fresh fallback', () => {
+  const groups = [{ id: 'main', primarySourceId: 'primary', backupSourceIds: ['older', 'newer'] }];
+  const observations = { sources: {
+    primary: obs(5, 1), older: obs(4, 4, now - 20 * 60_000), newer: obs(4, 4, now - 2 * 60_000),
+  } };
+  const configured = planSourceFailover({ ...policy, groups }, observations, undefined, now);
+  assert.equal(configured.decisions[0].selectedSourceId, 'older');
+  const freshest = planSourceFailover({ ...policy, groups, backupSelection: 'freshest_success' }, observations, undefined, now);
+  assert.equal(freshest.decisions[0].selectedSourceId, 'newer');
+  assert.equal(freshest.decisions[0].backupPriorityIndex, 1);
+  assert.equal(freshest.decisions[0].status, 'failover_recommended');
+  const lost = freshest.selectionLossScenarios.find(scenario => scenario.unavailableSourceId === 'newer');
+  assert.equal(lost?.replacements[0].sourceId, 'older');
+  assert.throws(() => validateSourceFailoverPolicy({ ...policy, backupSelection: 'unknown' }));
+});
+
 test('attempt ages expose only valid non-future timestamps and do not affect eligibility', () => {
   const result = planSourceFailover(policy, { sources: {
     primary: { ...obs(4, 2), lastAttemptAt: now - 12_345 },

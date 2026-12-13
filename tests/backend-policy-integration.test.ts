@@ -756,7 +756,7 @@ test('source prediction, dedup plans, export diagnostics and usage reports expos
   assert.equal(dedupPlan.counts.groupsWithDuplicateOnlySources, 0);
   assert.equal(dedupPlan.counts.conflictGroupsWithSharedSources, 1);
   assert.deepEqual(dedupPlan.counts.keeperReasons,
-    { manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
+    { field_completeness: 0, manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
   const compatibility = await (await view.call('/api/export/compatibility', 'admin')).json() as any;
   assert.equal(compatibility.nodes.length, 2);
   assert.deepEqual(compatibility.formats, ['clash', 'mihomo', 'singbox', 'links', 'base64']);

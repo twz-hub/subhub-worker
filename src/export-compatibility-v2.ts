@@ -228,6 +228,23 @@ export function diagnoseExportCompatibility(input: unknown, format: ExportCompat
   return diagnostic(format, validateNode(input).detail);
 }
 
+export function filterExportReadyNodes<T extends ExportCompatibilityNode>(input: T[], format: ExportCompatibilityFormat): {
+  nodes: T[]; excluded: { partial: number; unsupported: number; missingCredentials: number };
+} {
+  if (!Array.isArray(input) || input.length > 5000) throw new PublicError('导出兼容性范围无效');
+  if (!EXPORT_COMPATIBILITY_FORMATS.includes(format)) throw new PublicError('导出格式无效');
+  const nodes: T[] = [];
+  const excluded = { partial: 0, unsupported: 0, missingCredentials: 0 };
+  for (const node of input) {
+    const item = diagnostic(format, validateNode(node).detail);
+    if (item.status === 'unsupported') excluded.unsupported++;
+    else if (item.missingCredentialCount > 0) excluded.missingCredentials++;
+    else if (item.status === 'partial') excluded.partial++;
+    else nodes.push(node);
+  }
+  return { nodes, excluded };
+}
+
 export function hasExportIssue(item: ExportCompatibilityDiagnostic): boolean {
   return item.status !== 'lossless' || item.missingCredentialCount > 0;
 }

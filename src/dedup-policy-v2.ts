@@ -3,8 +3,8 @@ import { PublicError } from './util';
 export const DEDUP_POLICY_V2_LIMITS = Object.freeze({ nodes: 5000, groups: 100, members: 100,
   sourcesPerNode: 16, sourcePriority: 100, fieldValueLength: 512 });
 
-export type DedupKeeperPriority = 'manual-first' | 'pinned-first';
-export type DedupKeeperReason = 'manual_priority' | 'pinned_priority' | 'configured_source_priority' | 'created_order' | 'stable_id';
+export type DedupKeeperPriority = 'manual-first' | 'pinned-first' | 'most-complete-first';
+export type DedupKeeperReason = 'field_completeness' | 'manual_priority' | 'pinned_priority' | 'configured_source_priority' | 'created_order' | 'stable_id';
 export interface DedupPolicyV2 {
   version: 1;
   keeperPriority: DedupKeeperPriority;
@@ -100,7 +100,7 @@ function normalizePolicy(value: unknown): DedupPolicyV2 {
   const keys = Object.keys(raw);
   if (keys.some(key => !['version', 'keeperPriority', 'sourcePriority'].includes(key))) throw invalid();
   const keeperPriority = raw.keeperPriority === undefined ? 'manual-first' : raw.keeperPriority;
-  if (raw.version !== undefined && raw.version !== 1 || keeperPriority !== 'manual-first' && keeperPriority !== 'pinned-first') throw invalid();
+  if (raw.version !== undefined && raw.version !== 1 || !['manual-first', 'pinned-first', 'most-complete-first'].includes(String(keeperPriority))) throw invalid();
   const sourcePriority = raw.sourcePriority === undefined ? [] : raw.sourcePriority;
   if (!Array.isArray(sourcePriority) || sourcePriority.length > DEDUP_POLICY_V2_LIMITS.sourcePriority ||
       sourcePriority.some(value => !validId(value)) || new Set(sourcePriority).size !== sourcePriority.length) throw invalid();
@@ -128,17 +128,21 @@ function normalizeNode(value: unknown): Node {
     fingerprint: raw.fingerprint.toLowerCase(), endpointFingerprint: raw.endpointFingerprint?.toLowerCase() };
 }
 
-function keeperRank(node: Node, policy: DedupPolicyV2): [number, number, number, string, string] {
+function keeperRank(node: Node, policy: DedupPolicyV2): Array<number | string> {
   return keeperRankValue(node, policy);
 }
 
-function keeperRankValue(node: Node, policy: DedupPolicyV2): [number, number, number, string, string] {
+function keeperRankValue(node: Node, policy: DedupPolicyV2): Array<number | string> {
   const manual = node.sourceIds.includes('manual') || node.sourceIds.length === 0;
   const priority = node.sourceIds.reduce((best, source) => {
     const index = policy.sourcePriority.indexOf(source);
     return index >= 0 && index < best ? index : best;
   }, policy.sourcePriority.length + 1);
   const pinned = !!node.pinned;
+  if (policy.keeperPriority === 'most-complete-first') {
+    const completeness = fields.filter(field => node[field] !== undefined).length;
+    return [-completeness, Number(!manual), Number(!pinned), priority, node.created || '', node.id];
+  }
   const first = policy.keeperPriority === 'pinned-first' ? Number(!pinned) : Number(!manual);
   const second = policy.keeperPriority === 'pinned-first' ? Number(!manual) : Number(!pinned);
   return [first, second, priority, node.created || '', node.id];
@@ -162,6 +166,8 @@ function keeperReason(keeper: Node, runnerUp: Node, policy: DedupPolicyV2): Dedu
 }
 
 function keeperCriterion(criterionIndex: number, policy: DedupPolicyV2): DedupKeeperReason {
+  if (policy.keeperPriority === 'most-complete-first') return ['field_completeness', 'manual_priority', 'pinned_priority',
+    'configured_source_priority', 'created_order', 'stable_id'][criterionIndex] as DedupKeeperReason;
   if (criterionIndex === 0) return policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority';
   if (criterionIndex === 1) return policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority';
   if (criterionIndex === 2) return 'configured_source_priority';
@@ -170,6 +176,8 @@ function keeperCriterion(criterionIndex: number, policy: DedupPolicyV2): DedupKe
 }
 
 function keeperCriteria(policy: DedupPolicyV2): DedupKeeperReason[] {
+  if (policy.keeperPriority === 'most-complete-first') return ['field_completeness', 'manual_priority', 'pinned_priority',
+    'configured_source_priority', 'created_order', 'stable_id'];
   return [policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority',
     policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority',
     'configured_source_priority', 'created_order', 'stable_id'];
@@ -330,7 +338,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
   groups.sort((a, b) => compareText(a.keeperId, b.keeperId));
   conflicts.sort((a, b) => compareText(a.ids[0], b.ids[0]));
   const keeperReasons: Record<DedupKeeperReason, number> = {
-    manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0,
+    field_completeness: 0, manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0,
   };
   for (const group of groups) keeperReasons[group.keeperReason]++;
   const fieldComplementarity = fields.map(field => {

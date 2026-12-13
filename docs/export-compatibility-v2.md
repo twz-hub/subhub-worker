@@ -98,6 +98,20 @@ alternative. An empty list means no selected format has blocked nodes or only
 one format was evaluated. These are compatibility estimates, not claims that
 the resulting client configurations are semantically equivalent.
 
+## Phase 27 ready-only export selection
+
+`filterExportReadyNodes(nodes, format)` applies the same concrete diagnostic
+used by the preview and returns only nodes whose status is `lossless` and
+whose known required credentials are present. This helper is intended for
+explicit opt-in export paths, not as a change to default exports. It validates
+the format and each node using the same bounded field/identifier rules and
+accepts at most 5,000 inventory rows. The result contains the original node
+objects for eligible entries and mutually exclusive exclusion counts: an
+`unsupported` diagnostic is counted first, then missing credentials, then
+`partial` loss. The three counts plus returned node count equal the input
+length. It does not alter inventory or make client-runtime compatibility
+claims.
+
 | `coverageBand` | Evaluated sample |
 | --- | --- |
 | `no_samples` | Empty |

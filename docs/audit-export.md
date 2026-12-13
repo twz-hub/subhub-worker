@@ -25,6 +25,14 @@ filtered entry set. With the same retained records and filters, `count` equals
 the page size and cursor. The export lists entries in ascending audit ID order,
 while the query returns the highest IDs first.
 
+Use `expiring=24h` to export every retained entry that will age out under the
+seven-day policy within the next 24 hours. It composes with `since`, `until`,
+`action` and `outcome`; its selection boundary is inclusive at six days old
+and excludes entries already past the seven-day retention boundary. The
+parameter is export-only and does not change retention or query pagination.
+Because this coordinator retains at most 200 entries, archive externally if
+the evidence must outlive the local window.
+
 Metadata `timeRange.from` and `timeRange.through` identify the oldest and newest
 timestamps in the filtered entries; both are null when no retained entry
 matches. This is evidence coverage only, not a claim that no omitted event

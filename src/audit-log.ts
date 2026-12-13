@@ -149,12 +149,14 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
 
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
-  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before'] : ['format'])]);
+  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after'] : ['format', 'expiring'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
   });
   const since = url.searchParams.get('since'), until = url.searchParams.get('until');
   const action = url.searchParams.get('action'), outcome = url.searchParams.get('outcome');
+  const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
+  if (expiring !== null && expiring !== '24h') throw invalid();
   const parseBound = (text: string | null) => {
     if (text === null) return null;
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(text)) throw invalid();
@@ -168,23 +170,28 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const retained = normalizeAuditLog(input, nowMs).entries;
   const entries = retained.filter(entry => {
     if (action !== null && entry.action !== action || outcome !== null && entry.outcome !== outcome) return false;
+    if (expiring === '24h' && nowMs - Date.parse(entry.at) < AUDIT_RETENTION_MS - 86_400_000) return false;
     if (sinceMs === null && untilMs === null) return true;
     const at = Date.parse(entry.at);
     return (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
   });
-  const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action, outcome };
+  const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action, outcome,
+    ...(expiring === null ? {} : { expiring }) };
   return { retained, entries, filters };
 }
 
 export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
-  const limitText = url.searchParams.get('limit') ?? '50', beforeText = url.searchParams.get('before');
-  if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) || beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText)) {
+  const limitText = url.searchParams.get('limit') ?? '50', beforeText = url.searchParams.get('before'), afterText = url.searchParams.get('after');
+  if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ||
+      beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) || afterText !== null && !/^[1-9]\d{0,15}$/.test(afterText)) {
     throw new PublicError('审计查询参数无效');
   }
   const before = beforeText === null ? null : Number(beforeText);
-  if (before !== null && !Number.isSafeInteger(before)) throw new PublicError('审计查询参数无效');
+  const after = afterText === null ? null : Number(afterText);
+  if (before !== null && !Number.isSafeInteger(before) || after !== null && !Number.isSafeInteger(after) ||
+      before !== null && after !== null && after >= before) throw new PublicError('审计查询参数无效');
   const { retained, entries: matching, filters } = selectAuditEntries(input, url, nowMs, 'page');
-  const selected = matching.filter(entry => before === null || entry.id < before).reverse();
+  const selected = matching.filter(entry => (before === null || entry.id < before) && (after === null || entry.id > after)).reverse();
   const entries = selected.slice(0, Number(limitText));
   const retainedEntries = retained.length;
   let oldestAt: number | null = null, latestExpiringAt: number | null = null;
