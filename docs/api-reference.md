@@ -15,6 +15,9 @@
 ## 监控方案预览
 
 - `GET /api/ops/consistency-audit` 有界读取最多 100 个订阅和 5,000 个节点，关联 SLA 观测、订阅节点引用、24 小时测活、备份清单/调度器状态和最多 100 个节点的告警证据。超出库存不会静默截断；告警范围为趋势 API 选出的首批节点。只返回固定问题码、数量、修复说明和固定请求建议，不返回节点/来源标识。快照时间使用应用统一的上海本地时间解析；没有可读时间与没有快照分别报告。建议只读请求可复核数据，恢复演练建议指向合成数据 dry-run，不自动执行修复。
+- `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
+- `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，并可与优先级及游标组合。以请求时刻计算边界；恰在边界上的测活仍视为新鲜，未测节点符合年龄筛选。
+- `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响。缺摘要、显式清空或跳过无效数据均需复核；不读目标库存、不写业务库、不应用可选元数据，亦不保证后续事务可成功。
 - `POST /api/backups/recovery-plan` 接受版本化检查子集及可选 `failAt`，补齐依赖并返回失败位置、后续未执行步骤和回滚点。仅计划演练，不读取备份正文或修改数据。
 - `POST /api/alerts/dedup/preview` 接受最多 200 条最近七天的告警事件和去重/冷却/升级窗口，返回逐事件匿名决策与汇总；策略只作用于本次请求，不持久化状态或投递通知。
 - `POST /api/nodes/pool-fairness` 接受 1–100 个订阅需求和池容量，对比均分、权重分配与按需求比例分配。结果不应用到现有调度器。
@@ -31,8 +34,10 @@
 | POST | /api/nodes/pool-fairness | admin | 多订阅节点池配额公平性模拟 |
 | GET | /api/ops/consistency-audit | admin | SLA、节点池、备份及告警跨域一致性审计 |
 | POST | /api/backups/recovery-plan | admin | 合成数据隔离恢复演练计划，不执行 |
+| POST | /api/backups/restore-preview | admin | 校验已存备份并预检业务恢复影响 |
 | POST | /api/alerts/dedup/preview | admin | 同源告警去重、抑制与升级预览 |
 | GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |
+| POST | /api/subs/sla/preview | admin | 对比默认与候选 SLA 策略，不保存 |
 | GET | /api/nodes/tag-rules | admin | 查询默认关闭的节点标签规则 |
 | POST | /api/nodes/tag-rules | admin | 更新节点标签规则 |
 | GET | /api/nodes/tag-rules/preview | admin | 有界只读节点规则标签预览 |

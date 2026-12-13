@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { archiveBackup } from '../scripts/backup-archive.mjs';
 import { parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { restoreBackup } from '../src/backups.ts';
+import { previewBackupRestore, restoreBackup } from '../src/backups.ts';
 import { backupPayload } from '../src/store.ts';
 import type { Env } from '../src/types.ts';
 
@@ -107,7 +107,12 @@ test('synthetic backup encrypts, decrypts and restores with current migrations w
   archiveBackup({ operation: 'encrypt', input: plaintext, output: archive, password });
   archiveBackup({ operation: 'decrypt', input: archive, output: decrypted, password });
   assert.equal(readFileSync(decrypted, 'utf8'), exported);
-  const result = await restoreBackup(targetEnv, parseBackup(readFileSync(decrypted, 'utf8')));
+  const parsed = parseBackup(readFileSync(decrypted, 'utf8'));
+  const preview = await previewBackupRestore(parsed);
+  assert.deepEqual(preview.reviewReasons, []);
+  assert.doesNotMatch(JSON.stringify(preview), /synthetic|recovery-node|recovery-provider|recovery-token/);
+  const result = await restoreBackup(targetEnv, parsed);
+  assert.deepEqual(preview.impact, result);
   assert.deepEqual(result, { restored_nodes: 1, skipped_bad: 0, skipped_invalid_nodes: 0,
     skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
     skipped_id_conflicts: 0, skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },

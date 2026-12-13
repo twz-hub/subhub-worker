@@ -105,6 +105,32 @@ merge and missing or duplicate links are removed. The counts reveal no IDs
 and require no additional database operations. A node without links may be
 manually managed, so check ownership before removing it.
 
+### Phase 26 — Preview a stored business backup
+
+An administrator can send `POST /api/backups/restore-preview` with the JSON
+body `{"name":"subhub-auto-20261214.json"}`. Select an existing backup name
+from `GET /api/backups`. The preview verifies the stored chunks, size and
+available digest, then uses the same record normalization, identity merging,
+reference repair and settings validation as business restore. A missing or
+damaged backup or invalid business data cannot produce a successful preview.
+
+`dryRun` is true and `mutationsPerformed` is false. `impact` projects the
+restore counts and fixed warnings described above. `sections` identifies
+`replace` or `clear` for nodes, and `replace`, `clear` or `preserve` for
+tokens and subscriptions. Settings are rebuilt from defaults plus the
+supported overrides (`replace`), or `defaults` if no overrides survive.
+When `subs` is absent, restore retains and repairs the target subscriptions.
+Preview does not load them, so all three subscription coverage and link
+summaries are `null` and `TARGET_SUBSCRIPTIONS_UNCHECKED` requires review.
+
+Check `reviewReasons` for explicit clears, skipped or merged records,
+missing or duplicate links, subscriptions losing all nodes, settings resets
+and removal of invalid local controller addresses. `LEGACY_SIZE_ONLY` marks
+a stored backup without a digest. Even an empty list of reasons cannot
+guarantee a successful transaction. The preview omits credentials, raw rows
+and identifiers, skips target inventory comparisons, and does not exercise
+database writes, apply optional metadata or replace an isolated drill.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.

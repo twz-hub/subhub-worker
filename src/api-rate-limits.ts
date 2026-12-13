@@ -27,6 +27,7 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
   '/api/nodes/history/replay', '/api/health/report', '/api/health/trends', '/api/health/alerts', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
   '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
+  '/api/backups/restore-preview', '/api/subs/sla/preview',
   '/api/nodes/pool-fairness', '/api/alerts/dedup/preview', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
 function fairnessReserve(category: ManagedClass) {

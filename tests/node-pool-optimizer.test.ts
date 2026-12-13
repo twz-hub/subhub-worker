@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NODE_POOL_LIMITS, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
+import { NODE_POOL_LIMITS, parseNodePoolMaxAge, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
 
 const compare = (left: any, right: any) => {
   const value = (item: any) => [item.lastCheckAt === null ? 0 : 1, item.pinned ? 0 : 1, item.lastCheckAt ?? 0, item.id] as const;
@@ -404,6 +404,68 @@ test('deferred page ranges match first visits through a finite tail or one rotat
       }
     }
   }
+});
+
+test('age filter includes unchecked nodes and checks strictly older than the cutoff while retaining inventory metrics', () => {
+  const age = { nowMs: 120_000, maxAgeMinutes: 1 };
+  const nodes = [
+    { id: 'never', lastCheckAt: null, pinned: true },
+    { id: 'old', lastCheckAt: 59_999, pinned: false },
+    { id: 'pin', lastCheckAt: 1, pinned: true },
+    { id: 'boundary', lastCheckAt: 60_000, pinned: true },
+    { id: 'recent', lastCheckAt: 60_001, pinned: false },
+  ];
+  const plan = planNodePoolBatch(nodes, 3, 'boundary', false, null, age);
+  assert.deepEqual(plan.filter, { priority: null, maxAgeMinutes: 1, cutoffAt: 60_000, matchingNodes: 3, excludedNodes: 2 });
+  assert.equal(plan.cursorStatus, 'stale_restart');
+  assert.deepEqual(plan.candidates.map(node => node.id), ['never', 'pin', 'old']);
+  assert.equal(plan.nextCursorId, null);
+  assert.equal(plan.metrics.remainingAfterPage, 0);
+  assert.equal(plan.metrics.deferredCount, 2);
+  assert.deepEqual(plan.metrics.priorityBuckets.map(bucket => bucket.eligible), [1, 2, 2]);
+  assert.deepEqual(plan.metrics.priorityBuckets[1].checkAtRanges.deferred, { oldest: 60_000, newest: 60_000 });
+  assert.doesNotMatch(JSON.stringify(plan), /boundary|recent/);
+  const empty = planNodePoolBatch(nodes, 3, null, true, 'pinned', { ...age, maxAgeMinutes: 2 });
+  assert.deepEqual(empty.filter, { priority: 'pinned', maxAgeMinutes: 2, cutoffAt: 0, matchingNodes: 0, excludedNodes: 5 });
+  assert.deepEqual(empty.candidates, []);
+  assert.equal(empty.nextCursorId, null);
+});
+
+test('age-filtered cursors and projections agree with traversing only the stale subset', () => {
+  const nodes = fullPool();
+  const age = { nowMs: 110_000, maxAgeMinutes: 1 };
+  const stale = nodes.filter(node => node.lastCheckAt === null || node.lastCheckAt < 50_000);
+  for (const priority of [null, 'pinned', 'oldest_check', 'never_checked'] as const) {
+    const first = planNodePoolBatch(stale, 100, null, false, priority);
+    for (const wrap of [true, false]) for (const after of [null, first.candidates.at(-1)!.id, 'missing']) {
+      const actual = planNodePoolBatch(nodes, 100, after, wrap, priority, age);
+      const expected = planNodePoolBatch(stale, 100, after, wrap, priority);
+      assert.equal(actual.filter?.matchingNodes, expected.filter?.matchingNodes ?? stale.length);
+      assert.deepEqual(actual.candidates, expected.candidates);
+      assert.equal(actual.cursorStatus, expected.cursorStatus);
+      assert.equal(actual.nextCursorId, expected.nextCursorId);
+      for (const field of ['cursorEligibleAfter', 'cursorEligibleBefore', 'remainingAfterPage', 'remainingTraversal',
+        'nextPage', 'nextPageOverlap', 'nextDeferredPriority', 'deferredPageRanges'] as const) {
+        assert.deepEqual(actual.metrics[field], expected.metrics[field], field);
+      }
+    }
+  }
+});
+
+test('age parameters reject ambiguous query values and invalid clocks and preserve validation on excluded rows', () => {
+  assert.equal(parseNodePoolMaxAge(null), null);
+  assert.equal(parseNodePoolMaxAge('1'), 1);
+  assert.equal(parseNodePoolMaxAge('43200'), 43_200);
+  for (const invalid of ['', '0', '01', ' 1', '1.0', '+1', '1e2', '43201', '100000', '1,2', 1, ['1']]) {
+    assert.throws(() => parseNodePoolMaxAge(invalid as string), /节点池/);
+  }
+  const age = { nowMs: 100_000, maxAgeMinutes: 1 };
+  for (const invalid of [null, {}, { ...age, nowMs: NaN }, { ...age, nowMs: -1 }, { ...age, nowMs: Number.MAX_SAFE_INTEGER },
+    { ...age, maxAgeMinutes: 0 }, { ...age, maxAgeMinutes: 1.5 }, { ...age, maxAgeMinutes: 43_201 }]) {
+    assert.throws(() => planNodePoolBatch([], 1, null, true, null, invalid as typeof age), /节点池/);
+  }
+  const recent = { id: 'recent', lastCheckAt: age.nowMs, pinned: false };
+  assert.throws(() => planNodePoolBatch([recent, recent], 1, null, true, null, age), /节点池/);
 });
 
 test('priority validation rejects unsupported values and still validates every excluded row', () => {

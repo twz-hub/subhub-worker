@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { restoreBackup, saveAutoBackup } from '../src/backups.ts';
+import { previewBackupRestore, previewStoredBackupRestore, restoreBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
 import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
@@ -134,6 +134,75 @@ test('all backup entry points support 5,000 normal nodes with 40 history results
   const writes = original.db.writes;
   await saveAutoBackup(original.env);
   assert.equal(original.db.writes, writes, 'the daily backup must remain idempotent');
+});
+
+test('restore preview predicts actual repairs without exposing records or changing input', async context => {
+  const { db, env } = fixture(context);
+  const original = node(1);
+  const input = { nodes: [original, { ...original, id: 'PRIVATE_ALIAS' }, { ...node(2), id: original.id }, null],
+    tokens: [{ token: 'sk-PRIVATE_BUSINESS_TOKEN' }],
+    subs: [{ id: 'PRIVATE_SOURCE', url: 'https://provider.example/PRIVATE_FEED', node_ids: ['PRIVATE_ALIAS', original.id] },
+      { id: 'PRIVATE_LOST', url: 'https://provider.example/lost', node_ids: ['PRIVATE_MISSING'] }],
+    settings: { clash_api_url: 'http://localhost/PRIVATE_URL', clash_api_secret: 'PRIVATE_SECRET' } };
+  const before = structuredClone(input);
+  const preview = await previewBackupRestore(input);
+  assert.deepEqual(input, before);
+  assert.equal(preview.dryRun, true);
+  assert.equal(preview.mutationsPerformed, false);
+  assert.deepEqual(preview.sections, { nodes: 'replace', tokens: 'replace', subs: 'replace', settings: 'replace' });
+  assert.deepEqual(preview.reviewReasons, ['INVALID_NODES_SKIPPED', 'NODE_ID_CONFLICTS_SKIPPED', 'DUPLICATE_NODES_MERGED',
+    'MISSING_NODE_REFERENCES', 'SUBSCRIPTIONS_LOSE_ALL_NODES', 'DUPLICATE_REFERENCES_REMOVED', 'CLASH_API_CLEARED']);
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|node-1|synthetic-password|provider\.example|localhost/);
+  assert.equal(db.reads + db.writes, 0);
+  assert.deepEqual(preview.impact, await restoreBackup(env, input));
+});
+
+test('restore preview distinguishes explicit clears from uninspected target records', async () => {
+  const omitted = await previewBackupRestore({ nodes: [], settings: null });
+  assert.deepEqual(omitted.sections, { nodes: 'clear', tokens: 'preserve', subs: 'preserve', settings: 'defaults' });
+  assert.deepEqual(omitted.reviewReasons, ['NODES_CLEARED', 'TARGET_SUBSCRIPTIONS_UNCHECKED', 'SETTINGS_RESET_TO_DEFAULTS']);
+  assert.equal(omitted.impact.subscription_node_references, null);
+  assert.equal(omitted.impact.subscription_reference_coverage, null);
+  assert.equal(omitted.impact.restored_node_subscription_coverage, null);
+  const cleared = await previewBackupRestore(payload([]));
+  assert.deepEqual(cleared.sections, { nodes: 'clear', tokens: 'clear', subs: 'clear', settings: 'defaults' });
+  assert.deepEqual(cleared.reviewReasons, ['NODES_CLEARED', 'TOKENS_CLEARED', 'SUBSCRIPTIONS_CLEARED', 'SETTINGS_RESET_TO_DEFAULTS']);
+  assert.equal(cleared.impact.subscription_reference_coverage?.total, 0);
+});
+
+test('stored preview reads only verified backup rows and flags legacy integrity', async context => {
+  const { db, env } = fixture(context);
+  assert.equal(await previewStoredBackupRestore(env, 'subhub-missing.json'), null);
+  await saveAutoBackup(env);
+  const { name } = db.rows('SELECT name FROM backups')[0];
+  const { reads, writes } = db;
+  const preview = await previewStoredBackupRestore(env, name);
+  assert.equal(db.reads - reads, 2);
+  assert.equal(preview?.integrity, 'sha256');
+  assert.equal(preview?.reviewReasons.includes('LEGACY_SIZE_ONLY'), false);
+  assert.equal(Object.hasOwn(preview!, 'body'), false);
+  assert.equal(Object.hasOwn(preview!, 'payload'), false);
+  db.connection.prepare('UPDATE backups SET sha256=?').run('a'.repeat(64));
+  await assert.rejects(previewStoredBackupRestore(env, name), /备份完整性/);
+  db.connection.exec('UPDATE backups SET sha256=NULL');
+  const legacy = await previewStoredBackupRestore(env, name);
+  assert.equal(legacy?.integrity, 'legacy-size');
+  assert.ok(legacy?.reviewReasons.includes('LEGACY_SIZE_ONLY'));
+  db.connection.exec('DELETE FROM backup_chunks');
+  await assert.rejects(previewStoredBackupRestore(env, name), /备份完整性/);
+  assert.equal(db.writes, writes);
+});
+
+test('preview rejects the same invalid business payloads as restore', async context => {
+  const { env, db } = fixture(context);
+  for (const input of [{ nodes: [null] }, { nodes: [], version: 4 }, { nodes: [], tokens: [{ token: 'PRIVATE' }] },
+    { nodes: [], subs: Array(2).fill({ url: 'https://provider.example/PRIVATE' }) },
+    { nodes: [], settings: { check_interval_min: 'PRIVATE' } }]) {
+    const expected = await restoreBackup(env, input).then(() => assert.fail('restore accepted invalid data'), error => error.message);
+    assert.doesNotMatch(expected, /PRIVATE/);
+    await assert.rejects(previewBackupRestore(input), { message: expected });
+  }
+  assert.equal(db.writes, 0);
 });
 
 test('restore reports subscription-reference reconciliation as aggregate-only counts', async t => {

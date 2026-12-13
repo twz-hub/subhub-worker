@@ -143,6 +143,24 @@ These summaries do not change findings or schedule a sync.
 
 四组之和等于 `summary.withinSla`。`both` 已同时计入 `withinSlaOneFailureFromBreach` 和 `staleWithin24Hours`，统计至少命中一项的来源数可直接用 `withinSla` 减去 `neither`。两项预测独立计算。若计数已达上限，无法推演下一次失败，仍按陈旧条件计入 `staleWithin24HoursOnly` 或 `neither`。分组仅用于排查，不改变同步调度或 SLA 判定。
 
+## 二十七期 达标来源的未来 24 小时风险交叉表
+
+`summary.withinSlaRecoveryWindow` 在当前 `within_sla` 来源中，仅纳入成功次数大于零且最近成功时间有效、尚未过期的来源。`summary.recoveryWindowEligibleSources` 等于此四项之和；缺少成功或可用时间的达标来源不计入该子集。`failureOnly` 表示下一次连续失败会越过累计失败率门槛，但首次陈旧时间不在 24 小时窗口；`staleOnly` 表示无新成功时窗口内首次陈旧，但一次失败不会违约；`both` 同时满足两项；`neither` 两项均不满足，包含陈旧阈值在窗口之后才首次越过的有效来源。
+
+陈旧判断仍严格使用年龄大于阈值。为覆盖恰在 24 小时边界上仍有效、在下一个毫秒才失效的来源，风险窗口包含至 `generatedAt + 86,400,001` 毫秒（含）。`firstStaleAt` 与 `firstStaleInMs` 给出该窗口内最早的预计陈旧边界和距生成时刻的毫秒数；首次陈旧时间晚于此边界的来源仍纳入有效子集，但只归入 `neither`。没有符合窗口的来源时两个时间字段均为 `null`。时间值超出平台可表示范围的来源不纳入有效子集。该交叉表仅帮助安排后续同步，不改变状态或调度。
+
+## 二十七期 策略变更预览
+
+管理员可向 `POST /api/subs/sla/preview` 提交一份完整的候选策略。以下示例将陈旧阈值设为一天，要求至少十次尝试，允许的最大失败率为 25%。
+
+```json
+{ "version": 1, "staleAfterMs": 86400000, "minimumAttempts": 10, "maximumFailureRate": 0.25 }
+```
+
+与 `GET /api/subs/sla` 一样，按 ID 升序读取前 100 个来源。以同一组观测和同一 `generatedAt` 比较默认策略 `baseline` 和候选策略 `candidate`，各自返回策略和 `withinSla`、`breached`、`unknown` 数量。`changes` 按来源 ID 列出判定状态、未知原因或违约码有变化的来源，附 `before`、`after`。只有阈值余量变化时不会列入。`enabledSources` 为零时所有来源仍停用，变更列表为空。
+
+接口沿用原有策略边界，拒绝查询参数、缺失或多余字段。`dryRun` 恒为真，不保存策略，不触发同步。只读预览使用重负载限流额度。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

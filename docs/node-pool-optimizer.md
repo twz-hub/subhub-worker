@@ -204,3 +204,21 @@ one. With `wrap=0`, the next page contains only the one remaining node.
 Wrapping alone can still yield zero repeats when the pool is large enough
 for two disjoint batches. The planner uses existing counts and leaves
 candidate selection and scheduling unchanged.
+
+## Phase 26 – preview overdue checks
+
+Use `GET /api/nodes/pool-plan?maxAgeMinutes=1440&wrap=0&limit=100` to
+find unchecked nodes and nodes last checked more than 24 hours ago. The
+optional `maxAgeMinutes` accepts a decimal integer from 1 through 43200
+without leading zeros. A check exactly at the cutoff is still fresh.
+Combine with `priority=pinned` to focus on overdue checked pins. Unchecked
+pins are in `never_checked`. Omitting the age filter keeps existing behavior.
+
+With an age filter the response includes `filter.maxAgeMinutes` and the
+exclusive Unix millisecond boundary `filter.cutoffAt`. `filter.priority` is
+`null` unless requested. `matchingNodes` and `excludedNodes` describe the
+combined filter. Inventory totals and priority buckets still include all
+nodes. Cursors, remaining traversal and page projections use matching nodes
+only. A refreshed cursor node that no longer matches triggers `stale_restart`.
+Each request computes its cutoff again, so estimates assume no nodes cross
+the age boundary between requests. This preview never schedules checks.

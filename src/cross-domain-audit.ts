@@ -65,7 +65,8 @@ export function buildCrossDomainAudit({ nowMs, subscriptions, nodes, backup, ale
   }
   add('SUBSCRIPTION_NODE_REFERENCE_MISSING', missing, 'warning', '对照订阅来源和库存，核验原始正文后重新导入缺失节点。', sla);
   add('NODE_WITHOUT_SUBSCRIPTION', inventory.size - referenced.size, 'info', '对照池计划核实手工节点归属，保留仍需使用的独立节点。', pool);
-  add('NODE_POOL_CHECK_STALE', inventory.size - fresh.size, 'warning', '按池计划分批补测，复查最近测活时间。', pool);
+  add('NODE_POOL_CHECK_STALE', inventory.size - fresh.size, 'warning', '按池计划分批补测，复查最近测活时间。',
+    { method: 'GET', path: pool.path + '&maxAgeMinutes=1440' });
   add('SLA_BREACH_WITHOUT_FRESH_POOL', breachedWithoutFreshNodes, 'critical', '复核违约来源，补测关联节点并检查备用来源。', sla);
   add('SLA_SUCCESS_WITHOUT_POOL_NODES', successWithoutNodes, 'warning', '检查达标来源的导入结果，核对过滤条件并修复关联。', sla);
   add('SLA_OBSERVATION_UNKNOWN', sources.filter(source => source.enabled && source.status === 'unknown').length,

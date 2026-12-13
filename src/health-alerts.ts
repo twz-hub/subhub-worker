@@ -81,6 +81,21 @@ function recoveryCode(metric: HealthAlertMetric): string {
   return metric === 'latency-above' ? 'HEALTH_LATENCY_RECOVERED' : 'HEALTH_SUCCESS_RATE_RECOVERED';
 }
 
+function minimumRetests(rule: HealthAlertRule, node: TrendReport['nodes'][number], reason: HealthAlertUnknownReason, nowMs: number) {
+  const { samples, successes, coverage } = node;
+  if (coverage.historyOversized || !Number.isSafeInteger(samples) || samples < 0 || samples > 40 ||
+      !Number.isSafeInteger(successes) || successes < 0 || successes > samples) return null;
+  if (samples > 0) {
+    const latest = Date.parse(coverage.lastMeasuredAt ?? '');
+    if (!Number.isFinite(latest) || latest > nowMs) return null;
+  }
+  if (reason === 'metric_unavailable') return null;
+  const required = rule.metric === 'decline-at-least' ? Math.max(rule.minSamples, 6) : rule.minSamples;
+  const evidence = rule.metric === 'latency-above' ? successes : samples;
+  if (reason === 'insufficient_samples' && samples >= rule.minSamples) return null;
+  return Math.max(1, required - evidence);
+}
+
 export function evaluateHealthAlertNode(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number):
   { matched: boolean; evidenceAgeMs: number; value: number } | { matched: null; unknownReason: HealthAlertUnknownReason } {
   if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) {
@@ -112,6 +127,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     matchedEvidenceAgeMs: { oldest: number; median: number; p90: number };
     notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
+    retestPlan: { minimumMeasurements: number; unestimatedNodes: number; byMinimum: Array<{ measurements: number; nodes: number }> };
     evidenceExpiry: { withinHour: number; matchedWithinHour: number; firstInMs: number | null };
     thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
     incidentStatus: HealthAlertIncidentStatus; incidentLastNotifiedAt: string | null; incidentResetByRuleChange: boolean;
@@ -137,6 +153,8 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     };
     const eligibleEvidenceAges: number[] = [];
     const matchedEvidenceAges: number[] = [];
+    const retests = new Map<number, number>();
+    let minimumMeasurements = 0, unestimatedNodes = 0;
     for (const [index, node] of nodes.entries()) {
       const evaluation = evaluateHealthAlertNode(rule, node, now);
       if (evaluation.matched !== null) {
@@ -153,6 +171,12 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       } else {
         nodeResults[index].incomplete = true;
         unknownReasons[evaluation.unknownReason]++;
+        const additional = minimumRetests(rule, node, evaluation.unknownReason, now);
+        if (additional === null) unestimatedNodes++;
+        else {
+          minimumMeasurements += additional;
+          retests.set(additional, (retests.get(additional) ?? 0) + 1);
+        }
       }
     }
     const matchedNodes = matchedEvidenceAges.length;
@@ -216,6 +240,8 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       state.rules.push({ ...retained, active: false });
     }
     evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
+      retestPlan: { minimumMeasurements, unestimatedNodes, byMinimum: [...retests].sort(([left], [right]) => left - right)
+        .map(([measurements, nodes]) => ({ measurements, nodes })) },
       thresholdApproach: { margin, approachingNodes, closestGap },
       incidentStatus, incidentLastNotifiedAt: lastNotifiedAt === null ? null : new Date(lastNotifiedAt).toISOString(), incidentResetByRuleChange,
       oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs, evidenceExpiry,

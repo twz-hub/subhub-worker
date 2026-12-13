@@ -84,7 +84,7 @@ export function normalizeSettings(data: Record<string, any>) {
 const BACKUP_CHUNK_SIZE = 100_000;
 const MAX_BACKUP_CHUNKS = Math.ceil(BACKUP_MAX_BODY / BACKUP_CHUNK_SIZE);
 
-export async function readVerifiedBackup(env: Env, name: string): Promise<{ body: string; integrity: 'sha256' | 'legacy-size' } | null> {
+async function loadVerifiedBackup(env: Env, name: string) {
   const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
   if (!metadata) return null;
   const invalid = () => new PublicError('备份完整性校验失败，请选择其他备份');
@@ -99,14 +99,17 @@ export async function readVerifiedBackup(env: Env, name: string): Promise<{ body
   }
   const body = chunks.results.map(chunk => chunk.body).join('');
   if (backupUtf8ByteLength(body, BACKUP_MAX_BODY) !== metadata.size) throw invalid();
-  try {
-    const payload = parseBackup(body);
-    if (!Array.isArray(payload.nodes)) throw invalid();
-  } catch { throw invalid(); }
   if (metadata.sha256 !== null) {
     if (!/^[a-f0-9]{64}$/.test(metadata.sha256) || await sha256(body) !== metadata.sha256) throw invalid();
   }
-  return { body, integrity: metadata.sha256 === null ? 'legacy-size' : 'sha256' };
+  const integrity = metadata.sha256 === null ? 'legacy-size' as const : 'sha256' as const;
+  try { return { body, payload: parseBackup(body), integrity }; }
+  catch { throw invalid(); }
+}
+
+export async function readVerifiedBackup(env: Env, name: string) {
+  const backup = await loadVerifiedBackup(env, name);
+  return backup && { body: backup.body, integrity: backup.integrity };
 }
 
 export async function saveAutoBackup(env: Env) {
@@ -126,9 +129,7 @@ export async function saveAutoBackup(env: Env) {
   await env.DB.batch(statements);
 }
 
-export async function restoreBackup(env: Env, payload: Record<string, any>) {
-  // Direct callers and HTTP restores share the same limit as downloadable backups.
-  serializeBackup(payload);
+async function prepareRestore(payload: Record<string, any>, env?: Env) {
   if (!Array.isArray(payload.nodes) || payload.nodes.length > 5000) throw new PublicError('备份需要 nodes 列表，且不超过 5000 个节点');
   const nodes: NodeRecord[] = [], groups = new Map<string, NodeRecord[]>();
   const ids = new Map<string, string>(), originalFingerprints = new Map<string, string>();
@@ -173,11 +174,14 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   }
   if (payload.nodes.length && !groups.size) throw new PublicError('备份中没有有效节点，已取消恢复');
   // Keep the current cloud login accounts and signing secret; restoring data must not lock out the operator.
-  const [tokens, subs] = await env.DB.batch<any>([
-    env.DB.prepare('SELECT * FROM tokens'), env.DB.prepare('SELECT * FROM subscriptions'),
-  ]);
-  let restoredTokens: any[] = tokens.results;
-  let restoredSubs: any[] = subs.results.map(s => ({ ...s, node_ids: parseJSON(s.node_ids, []), traffic: parseJSON(s.traffic, {}) }));
+  let restoredTokens: any[] = [], restoredSubs: any[] = [];
+  if (env) {
+    const [tokens, subs] = await env.DB.batch<any>([
+      env.DB.prepare('SELECT * FROM tokens'), env.DB.prepare('SELECT * FROM subscriptions'),
+    ]);
+    restoredTokens = tokens.results;
+    restoredSubs = subs.results.map(s => ({ ...s, node_ids: parseJSON(s.node_ids, []), traffic: parseJSON(s.traffic, {}) }));
+  }
   const subscriptionIdMap = new Map<string, string>();
   const legacySources = new Map<string, Set<string>>();
   const rememberSubscription = (subId: string, url: string, originalId: unknown = subId) => {
@@ -297,7 +301,57 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     try { publicURL(settings.clash_api_url, true); }
     catch { settings.clash_api_url = ''; settings.clash_api_secret = ''; settings.clash_sync_min = 0; warnings.push('本地 Clash API 地址已清空，请配置公网 HTTPS 接口'); }
   }
-  const patch = { ...defaults, ...normalizeSettings(settings), fingerprint_version: FINGERPRINT_VERSION };
+  const normalized = normalizeSettings(settings);
+  const patch = { ...defaults, ...normalized, fingerprint_version: FINGERPRINT_VERSION };
+  const skippedInvalidNodes = Object.values(invalidNodeReasons).reduce((sum, count) => sum + count, 0);
+  const skipped = skippedInvalidNodes + skippedIdConflicts + mergedDuplicateNodes;
+  const impact = { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
+    skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
+    skipped_invalid_node_reasons: invalidNodeReasons,
+    merged_duplicate_nodes: mergedDuplicateNodes, subscription_node_references: subscriptionNodeReferences,
+    subscription_reference_coverage: subscriptionReferenceCoverage, restored_node_subscription_coverage: nodeSubscriptionCoverage, warnings };
+  return { nodes, restoredSubs, restoredTokens, patch, impact, useDefaults: !Object.keys(normalized).length };
+}
+
+async function previewParsedBackupRestore(payload: Record<string, any>) {
+  const { impact, useDefaults } = await prepareRestore(payload);
+  const disposition = (rows?: unknown[]) => !rows ? 'preserve' : rows.length ? 'replace' : 'clear';
+  const sections = { nodes: disposition(payload.nodes), tokens: disposition(payload.tokens), subs: disposition(payload.subs),
+    settings: useDefaults ? 'defaults' : 'replace' };
+  const reviewReasons: string[] = [];
+  if (sections.nodes === 'clear') reviewReasons.push('NODES_CLEARED');
+  if (sections.tokens === 'clear') reviewReasons.push('TOKENS_CLEARED');
+  if (sections.subs === 'clear') reviewReasons.push('SUBSCRIPTIONS_CLEARED');
+  if (sections.subs === 'preserve') reviewReasons.push('TARGET_SUBSCRIPTIONS_UNCHECKED');
+  if (useDefaults) reviewReasons.push('SETTINGS_RESET_TO_DEFAULTS');
+  if (impact.skipped_invalid_nodes) reviewReasons.push('INVALID_NODES_SKIPPED');
+  if (impact.skipped_id_conflicts) reviewReasons.push('NODE_ID_CONFLICTS_SKIPPED');
+  if (impact.merged_duplicate_nodes) reviewReasons.push('DUPLICATE_NODES_MERGED');
+  if (impact.subscription_node_references.missing_nodes) reviewReasons.push('MISSING_NODE_REFERENCES');
+  if (impact.subscription_reference_coverage.all_missing) reviewReasons.push('SUBSCRIPTIONS_LOSE_ALL_NODES');
+  if (impact.subscription_node_references.duplicates_removed) reviewReasons.push('DUPLICATE_REFERENCES_REMOVED');
+  if (impact.warnings.length) reviewReasons.push('CLASH_API_CLEARED');
+  return { version: 1, dryRun: true, mutationsPerformed: false, scope: 'backup_business_payload', sections, reviewReasons,
+    impact: sections.subs === 'preserve' ? { ...impact, subscription_node_references: null,
+      subscription_reference_coverage: null, restored_node_subscription_coverage: null } : impact };
+}
+
+export async function previewBackupRestore(payload: Record<string, any>) {
+  serializeBackup(payload);
+  return previewParsedBackupRestore(payload);
+}
+
+export async function previewStoredBackupRestore(env: Env, name: string) {
+  const backup = await loadVerifiedBackup(env, name);
+  if (!backup) return null;
+  const preview = await previewParsedBackupRestore(backup.payload);
+  if (backup.integrity === 'legacy-size') preview.reviewReasons.push('LEGACY_SIZE_ONLY');
+  return { ...preview, integrity: backup.integrity };
+}
+
+export async function restoreBackup(env: Env, payload: Record<string, any>) {
+  serializeBackup(payload);
+  const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(payload, env);
   const statements: D1PreparedStatement[] = [
     env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
     env.DB.prepare('DELETE FROM nodes'), ...nodeInsertStatements(env, nodes),
@@ -313,11 +367,5 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch(statements);
-  const skippedInvalidNodes = Object.values(invalidNodeReasons).reduce((sum, count) => sum + count, 0);
-  const skipped = skippedInvalidNodes + skippedIdConflicts + mergedDuplicateNodes;
-  return { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
-    skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
-    skipped_invalid_node_reasons: invalidNodeReasons,
-    merged_duplicate_nodes: mergedDuplicateNodes, subscription_node_references: subscriptionNodeReferences,
-    subscription_reference_coverage: subscriptionReferenceCoverage, restored_node_subscription_coverage: nodeSubscriptionCoverage, warnings };
+  return impact;
 }

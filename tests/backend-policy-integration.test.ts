@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
@@ -120,6 +120,85 @@ test('new second-phase preview routes remain administrator-only, bounded and non
   assert.equal(alertBody.notifications, 1);
   assert.doesNotMatch(JSON.stringify(alertBody), /hooks\.invalid|private-token|a{64}/);
   assert.equal(view.changes(), before);
+});
+
+test('SLA and stored restore previews authenticate and reject invalid input before reading business data', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const prefix of ['/api', '/api/v1']) {
+    for (const path of ['/subs/sla/preview', '/backups/restore-preview']) {
+      assert.equal((await view.call(prefix + path, undefined, {})).status, 401);
+      assert.equal((await view.call(prefix + path, 'reader', {})).status, 403);
+      const valid = path.startsWith('/subs') ? { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 0.25 }
+        : { name: 'subhub-auto-20261214.json' };
+      assert.equal((await view.call(prefix + path + '?apply=1', 'admin', valid)).status, 400);
+      assert.equal((await view.call(prefix + path, 'admin', { ...valid, apply: true })).status, 400);
+    }
+  }
+  for (const name of ['../PRIVATE.json', 'subhub-.json', ['subhub-auto.json']]) {
+    const response = await view.call('/api/backups/restore-preview', 'admin', { name });
+    assert.equal(response.status, 400);
+    assert.doesNotMatch(await response.text(), /PRIVATE/);
+  }
+  assert.ok(view.queries.every(query => !/FROM (subscriptions|backups|backup_chunks)/.test(query)));
+  assert.equal(view.changes(), before);
+});
+
+test('SLA policy preview respects disabled sync on both aliases and leaves the live policy unchanged', async context => {
+  const view = fixture(context), before = view.changes();
+  const policy = { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 0 };
+  for (const prefix of ['/api', '/api/v1']) {
+    const response = await view.call(prefix + '/subs/sla/preview', 'admin', policy);
+    assert.equal(response.status, 200);
+    const report = await response.json() as any;
+    assert.equal(report.dryRun, true);
+    assert.equal(report.enabledSources, 0);
+    assert.deepEqual(report.changes, []);
+    assert.deepEqual(report.candidate, { policy, withinSla: 0, unknown: 1, breached: 0 });
+    const live = await (await view.call(prefix + '/subs/sla', 'admin')).json() as any;
+    assert.deepEqual(report.baseline.policy, live.policy);
+    assert.notDeepEqual(live.policy, policy);
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE|source-a|private\.invalid/);
+  }
+  assert.equal(view.changes(), before);
+});
+
+test('stored restore preview verifies chunks and redacts normalization results without loading target inventory', async context => {
+  const view = fixture(context);
+  const name = 'subhub-auto-20261214.json';
+  const node = { id: 'original', name: 'PRIVATE_NAME', detail: {
+    type: 'trojan', server: 'endpoint.private.invalid', port: 443, password: 'PRIVATE_PASSWORD', tls: true } };
+  const body = JSON.stringify({ nodes: [node, { ...node, id: 'second' }], tokens: [],
+    subs: [{ id: 'PRIVATE_SUB', url: 'https://source.private.invalid/PRIVATE_TOKEN', node_ids: ['original', 'second', 'gone'] }] });
+  view.sqlite.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)')
+    .run(name, Buffer.byteLength(body), '2026-12-14 01:00:00', createHash('sha256').update(body).digest('hex'));
+  view.sqlite.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)').run(name, 0, body);
+  const before = view.changes();
+  const path = '/backups/restore-preview';
+  for (const prefix of ['/api', '/api/v1']) {
+    const response = await view.call(prefix + path, 'admin', { name });
+    assert.equal(response.status, 200);
+    const preview = await response.json() as any;
+    assert.equal(preview.integrity, 'sha256');
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.mutationsPerformed, false);
+    assert.equal(preview.impact.restored_nodes, 1);
+    assert.equal(preview.impact.merged_duplicate_nodes, 1);
+    assert.deepEqual(preview.impact.subscription_node_references, { total: 3, restored: 1, missing_nodes: 1, duplicates_removed: 1 });
+    assert.ok(preview.reviewReasons.includes('TOKENS_CLEARED'));
+    assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|private\.invalid|original|second|subhub-auto|password/);
+  }
+  assert.equal((await view.call('/api' + path, 'admin', { name: 'subhub-missing.json' })).status, 404);
+  assert.equal(view.changes(), before);
+  assert.ok(view.queries.every(query => !/FROM (tokens|subscriptions|nodes)|INTO leases/.test(query)));
+  view.sqlite.prepare('UPDATE backups SET sha256=?').run('a'.repeat(64));
+  const corrupt = await view.call('/api' + path, 'admin', { name });
+  assert.equal(corrupt.status, 400);
+  assert.doesNotMatch(await corrupt.text(), /PRIVATE|private\.invalid/);
+  view.sqlite.exec('UPDATE backups SET sha256=NULL');
+  const legacy = await (await view.call('/api' + path, 'admin', { name })).json() as any;
+  assert.equal(legacy.integrity, 'legacy-size');
+  assert.ok(legacy.reviewReasons.includes('LEGACY_SIZE_ONLY'));
+  assert.equal(view.changes(), before + 2);
 });
 
 test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutating', async context => {

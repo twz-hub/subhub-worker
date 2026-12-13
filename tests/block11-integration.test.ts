@@ -117,11 +117,27 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|pool\.private|password|detail|server/i);
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
   assert.deepEqual((await nextPage.json() as any).candidates.map((node: any) => node.id), ['checked', 'never-pin']);
-  for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x']) {
+  for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x',
+    'maxAgeMinutes=0', 'maxAgeMinutes=43201', 'maxAgeMinutes=1&maxAgeMinutes=2']) {
     assert.equal((await view.call('/api/nodes/pool-plan?' + query, 'admin')).status, 400, query);
   }
   assert.equal(view.changes(), before);
   assert.ok(view.queries.filter(query => /FROM nodes/i.test(query)).every(query => query === 'SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001'));
+});
+
+test('pool age filter excludes the exact cutoff and combines with priority after a clock tick', async context => {
+  const checkedAt = Date.parse('2026-12-01T00:00:00Z');
+  context.mock.timers.enable({ apis: ['Date'], now: checkedAt + 86_400_000 });
+  const view = fixture(context), before = view.changes();
+  const path = '/nodes/pool-plan?maxAgeMinutes=1440&wrap=0';
+  const first = await (await view.call('/api' + path, 'admin')).json() as any;
+  assert.deepEqual(first.filter, { priority: null, maxAgeMinutes: 1440, cutoffAt: checkedAt, matchingNodes: 2, excludedNodes: 1 });
+  assert.deepEqual(first.candidates.map((row: any) => row.id), ['never-pin', 'never']);
+  context.mock.timers.tick(1);
+  const expired = await (await view.call('/api/v1' + path + '&priority=pinned', 'admin')).json() as any;
+  assert.deepEqual(expired.candidates.map((row: any) => row.id), ['checked']);
+  assert.equal(expired.filter.cutoffAt, checkedAt + 1);
+  assert.equal(view.changes(), before);
 });
 
 test('pool plan wrap=0 can finish across API aliases without replaying selected rows', async context => {
