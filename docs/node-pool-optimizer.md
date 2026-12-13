@@ -26,3 +26,8 @@ Phase 12 adds `metrics.limitReached`, which is true when the plan retains the
 requested batch limit and false when fewer candidates are available. It is a
 capacity diagnostic for the current snapshot only; it does not change ranking,
 queueing, or probe execution.
+
+Phase 13 adds `metrics.cursorWrappedPercent`, the selected rows marked as
+wrapped divided by the selected batch size, rounded to one decimal place. It is
+zero if no selected rows wrapped and `null` for an empty selection. This
+convenience summary does not affect cursor traversal or candidate order.

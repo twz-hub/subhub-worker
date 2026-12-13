@@ -53,6 +53,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const failureRate = attempts ? failures / attempts : null;
     const failureRateMarginPercentagePoints = failureRate === null ? null
       : Math.round((policy.maximumFailureRate - failureRate) * 1000) / 10;
+    const failureCountHeadroom = attempts ? Math.floor(policy.maximumFailureRate * attempts) - failures : null;
     const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
     const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
     const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
@@ -85,6 +86,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
     return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
       failureRateMarginPercentagePoints,
+      failureCountHeadroom,
       attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
       lastSuccessAt, successAgeMs, staleMs, staleInMs, staleOverdueMs, lastHashHitAgeMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);

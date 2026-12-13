@@ -16,6 +16,10 @@ and does not affect alert decisions or notification behavior.
 Phase 12 adds `p90EligibleEvidenceAgeMs`, the nearest-rank 90th-percentile age
 in milliseconds over that same eligible selected-page evidence. It is null when
 no node is eligible and is diagnostic only.
+Phase 13 adds `freshEligiblePercent`, the percentage of eligible nodes whose
+latest TCP evidence is less than one hour old, rounded to one decimal place. It
+is null when no node is eligible. This does not change the existing 24-hour
+eligibility boundary or alert decisions.
 
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
 

@@ -15,6 +15,7 @@ export interface NodePoolBatchPlan {
   candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
   nextCursorId: string | null;
   metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number; limitReached: boolean; cursorWrappedSelected: number;
+    cursorWrappedPercent: number | null;
     selectedInventoryPercent: number | null;
     cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
     priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
@@ -105,12 +106,14 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     cursorWrapped: cursor !== null && compareBase(row, cursor) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
   for (const row of candidates) selected[row.selectionReason]++;
+  const cursorWrappedSelected = candidates.filter(row => row.cursorWrapped).length;
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id',
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
     nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit,
       limitReached: candidates.length === limit,
-      cursorWrappedSelected: candidates.filter(row => row.cursorWrapped).length,
+      cursorWrappedSelected,
+      cursorWrappedPercent: candidates.length ? Math.round(cursorWrappedSelected * 1000 / candidates.length) / 10 : null,
       selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
       cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
       cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,

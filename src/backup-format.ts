@@ -41,7 +41,8 @@ export function serializeBackup(payload: Record<string, unknown>): string {
   assertBackupRoot(payload);
   assertJsonValueLimits(payload, BACKUP_JSON_LIMITS);
   if (Object.hasOwn(payload, 'metadata')) validateMetadataBackup(payload.metadata);
-  const serialized = JSON.stringify(payload);
+  let serialized: string | undefined;
+  try { serialized = JSON.stringify(payload); } catch { throw new PublicError('备份格式无效'); }
   if (typeof serialized !== 'string') throw new PublicError('备份格式无效');
   // Count UTF-8 without allocating another full-size encoded backup buffer.
   if (!withinByteLimit(serialized)) {

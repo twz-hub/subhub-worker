@@ -24,6 +24,7 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.deepEqual(plan.candidates.map(node => node.selectionReason), ['never_checked', 'never_checked', 'pinned']);
   assert.deepEqual(plan.candidates.map(node => node.cursorWrapped), [false, false, false]);
   assert.equal(plan.metrics.cursorWrappedSelected, 0);
+  assert.equal(plan.metrics.cursorWrappedPercent, 0);
   assert.equal(plan.metrics.selectedInventoryPercent, 75);
   assert.equal(plan.metrics.limitReached, true);
 });
@@ -75,6 +76,7 @@ test('selected inventory coverage is rounded and unknown for an empty inventory'
   assert.equal(partial.metrics.limitReached, true);
   assert.equal(planNodePoolBatch([], 1).metrics.selectedInventoryPercent, null);
   assert.equal(planNodePoolBatch([], 1).metrics.limitReached, false);
+  assert.equal(planNodePoolBatch([], 1).metrics.cursorWrappedPercent, null);
   assert.equal(planNodePoolBatch([{ id: 'a', lastCheckAt: null, pinned: false }], 3).metrics.limitReached, false);
 });
 
@@ -94,6 +96,7 @@ test('cursor continues after the selected ID, wraps deterministically and preser
   assert.deepEqual(wrapped.map(node => node.id), ['z-stale', 'a']);
   assert.deepEqual(wrapped.map(node => node.cursorWrapped), [false, true]);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorWrappedSelected, 1);
+  assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorWrappedPercent, 50);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorEligibleAfter, 1);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorEligibleBefore, 4);
   const initial = planNodePoolBatch(nodes, 2);
@@ -109,6 +112,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
   assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
+    cursorWrappedPercent: 0,
     selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null,
     priorityBuckets: [

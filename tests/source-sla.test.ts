@@ -35,9 +35,12 @@ test('source SLA exposes failure-rate margin as diagnostic headroom only', () =>
   ], { version: 1, staleAfterMs: 7 * 86_400_000, minimumAttempts: 1, maximumFailureRate: 0.5 }, now);
   const byId = new Map(result.sources.map(row => [row.sourceId, row]));
   assert.equal(byId.get('no-attempts')?.failureRateMarginPercentagePoints, null);
+  assert.equal(byId.get('no-attempts')?.failureCountHeadroom, null);
   assert.equal(byId.get('exact-boundary')?.failureRateMarginPercentagePoints, 0);
+  assert.equal(byId.get('exact-boundary')?.failureCountHeadroom, 0);
   assert.equal(byId.get('exact-boundary')?.status, 'within_sla');
   assert.equal(byId.get('over-boundary')?.failureRateMarginPercentagePoints, -25);
+  assert.equal(byId.get('over-boundary')?.failureCountHeadroom, -1);
   assert.equal(byId.get('over-boundary')?.status, 'breached');
 });
 

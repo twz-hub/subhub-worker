@@ -35,6 +35,12 @@ configured stale threshold. It is zero before or exactly at the boundary and
 positive only after the strict stale breach; it is `null` without a usable
 success timestamp. Use the finding/status to distinguish a zero from a breach;
 this diagnostic does not change evaluation or scheduling.
+
+Phase 13 adds `failureCountHeadroom`, the integer difference between failures
+allowed at the current attempt count (`floor(maximumFailureRate × attempts)`)
+and observed failures. It is `null` with no attempts and negative when current
+observations exceed the allowance. It does not project future attempts or alter
+SLA evaluation.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。
