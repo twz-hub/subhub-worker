@@ -29,6 +29,34 @@ test('reference uses current valid mappings and safely falls back on malformed m
   assert.equal(view.api.catalog({ keys: { next: '<script>' } })[1].key, 'j');
   assert.equal(view.api.catalog({ enabled: false })[0].enabled, false);
 });
+test('applying a new mapping updates filtered rows and practice without losing controls or reporting a stale copy', async () => {
+  let finish;
+  const view = fixture({ writeText: () => new Promise(resolve => { finish = resolve; }) });
+  const [, , controls, table, practice, , progress, , feedback] = view.root.children;
+  const [search, targetLabel, actions] = controls.children;
+  const target = targetLabel.children[0];
+  search.value = '下一个节点'; search.events.input();
+  view.document.activeElement = practice;
+  const press = key => practice.events.keydown({ key, preventDefault() {}, stopPropagation() {} });
+  press('p'); press('n');
+  assert.match(progress.textContent, /2\/5/);
+  target.value = 'next';
+  const visibleKeys = () => table.children[2].children.map(row => row.children[0].textContent);
+  assert.deepEqual(visibleKeys(), ['n']);
+  const copying = actions.children[2].events.click();
+  view.preferences.keys.next = 'j';
+  view.api.syncPreferences();
+  finish(); await copying;
+  assert.equal(feedback.textContent, '');
+  assert.equal(target.value, 'next');
+  assert.equal(view.root.children[2], controls);
+  assert.deepEqual(visibleKeys(), ['j']);
+  assert.match(progress.textContent, /1\/5/);
+  press('j');
+  assert.match(progress.textContent, /2\/5/);
+  view.api.clear(); view.api.syncPreferences();
+  assert.equal(view.root.children.length, 0);
+});
 test('practice handles only explicit focused input and blocks propagation without executing actions', () => {
   const view = fixture(), practice = view.root.children[4], status = view.root.children[5];
   let blocked = 0;

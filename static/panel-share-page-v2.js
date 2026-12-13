@@ -68,7 +68,7 @@
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
     root.hidden = false; content.replaceChildren();
-    let preview = null, generatedAt = 0, previewInfo = null;
+    let preview = null, generatedAt = 0, previewInfo = null, generation = 0;
     const heading = create('h3', text('分享快照导出', 'Share snapshot export'));
     const note = create('p', text('先选择格式和隐私范围，再生成、检查和复制。不会创建公开分享地址，也不会保存快照。', 'Choose format and privacy scope, then generate, review and copy. No public share address is created and no snapshot is saved.'));
     const controls = create('div', undefined, 'panel-share-v2-controls');
@@ -117,13 +117,14 @@
     };
     const expireReview = captured => {
       const age = now() - generatedAt;
-      if (!current() || preview !== captured || !Number.isFinite(age) || age < 0) return;
+      if (!current() || !preview || generation !== captured || !Number.isFinite(age) || age < 0) return;
       if (age < reviewWindow) {
         (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow - age);
         return;
       }
+      operation++;
       reviewed.checked = false; reviewed.disabled = true;
-      copy.disabled = download.disabled = true;
+      setBusy(false);
       status.textContent = text('审核窗口已过期；快照仅供查看，请重新生成、检查并确认后再导出。',
         'The review window expired. This snapshot is view-only; regenerate, review and confirm before exporting.');
     };
@@ -154,7 +155,8 @@
         'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters, ' + utf8Bytes(preview) + ' UTF-8 bytes. Counts describe this preview only.');
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
       status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
-      (dependencies.schedule || setTimeout)(() => expireReview(preview), reviewWindow);
+      const captured = ++generation;
+      (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow);
     });
     const run = async (kind, button) => {
       if (!current() || busy || !preview || !reviewed.checked || button.disabled) return;

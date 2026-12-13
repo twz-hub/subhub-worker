@@ -30,7 +30,7 @@
     preferences = value || { enabled: true, keys: { ...defaults } };
   }
   function snapshot() { return normalize(preferences); }
-  function renderPreferences() {
+  function renderPreferences(syncInputs = true) {
     if (trigger) trigger.textContent = copy('快捷键 ?', 'Shortcuts ?');
     if (helpTitle) helpTitle.textContent = copy('键盘快捷键', 'Keyboard shortcuts');
     if (closeButton) closeButton.textContent = copy('关闭帮助', 'Close help');
@@ -38,8 +38,10 @@
       (preferences.enabled ? '节点工作区：' + Object.entries(names).map(([action, name]) => preferences.keys[action] + ' ' + name).join('；') + '；↑ / ↓ 移动，Home / End 跳到首尾。' : '节点操作快捷键已关闭。') + ' ? 显示帮助；Esc 关闭帮助。全选仅包含当前已渲染节点。输入框、组合输入、修饰键与其他弹窗中暂停。不会删除、测活或提交变更。',
       (preferences.enabled ? 'Node workspace: ' + Object.entries(names).map(([action, name]) => preferences.keys[action] + ' ' + ({ '聚焦搜索': 'Focus search', '下一个节点': 'Next node', '上一个节点': 'Previous node', '切换当前选择': 'Toggle selection', '全选已渲染节点': 'Select rendered nodes' })[name]).join('; ') + '; ↑ / ↓ move, Home / End jump to the first or last item.' : 'Node shortcuts are disabled.') + ' ? opens help; Esc closes it. Select-all is limited to rendered nodes. Pauses in editable fields, composition, modifiers and other dialogs. Never deletes, probes or submits changes.');
     if (!settings) return;
-    settings.enabled.checked = preferences.enabled;
-    for (const action of Object.keys(defaults)) settings.inputs[action].value = preferences.keys[action];
+    if (syncInputs) {
+      settings.enabled.checked = preferences.enabled;
+      for (const action of Object.keys(defaults)) settings.inputs[action].value = preferences.keys[action];
+    }
     for (const action of Object.keys(defaults)) {
       settings.recordButtons[action].setAttribute('aria-pressed', String(recording?.action === action));
       settings.recordButtons[action].textContent = recording?.action === action
@@ -70,7 +72,9 @@
     }
     preferences = clean;
     try { localStorage.setItem(storageKey, JSON.stringify(clean)); persisted = true; } catch { persisted = false; }
-    renderPreferences(); return true;
+    renderPreferences();
+    dependencies.onChange?.();
+    return true;
   }
   const background = new Map();
   const session = () => dependencies.getSession?.() || {};
@@ -141,7 +145,7 @@
         if (settings) settings.feedback.textContent = copy('未录制：只接受未组合的小写字母或 /；Esc 取消。', 'Not recorded: use an unmodified lowercase letter or /; Esc cancels.');
         return;
       }
-      const conflict = Object.entries(preferences.keys).find(([action, key]) => action !== recording.action && key === event.key);
+      const conflict = Object.entries(settings.inputs).find(([action, input]) => action !== recording.action && input.value === event.key);
       if (conflict) {
         if (settings) settings.feedback.textContent = copy('此按键已分配给“' + names[conflict[0]] + '”；请录制其他按键。', 'This key is already assigned to “' + conflict[0] + '”; record a different key.');
         return;
@@ -226,9 +230,8 @@
       recordButton.addEventListener('click', () => {
         if (!allowed()) return;
         cancelRecording(); recording = { action, button: recordButton, owner: session().epoch };
-        recordButton.setAttribute('aria-pressed', 'true'); recordButton.focus();
-        if (settings) settings.feedback.textContent = copy('请按一个未组合的小写字母或 /；Esc 取消，不会自动保存。', 'Press one unmodified lowercase letter or /. Esc cancels. Nothing is saved automatically.');
-        renderPreferences();
+        renderPreferences(false);
+        recordButton.focus();
       });
       const controls = document.createElement('div'); controls.className = 'keyboard-shortcut-controls'; controls.append(caption, recordButton); field.appendChild(controls); fields.appendChild(field);
       inputs[action] = input; recordButtons[action] = recordButton;
@@ -271,10 +274,20 @@
 
   readPreferences();
   if (typeof MutationObserver === 'function' && document.documentElement) {
-    const languageObserver = new MutationObserver(() => { renderPreferences(); if (actionStatus) actionStatus.textContent = ''; });
+    const languageObserver = new MutationObserver(() => { renderPreferences(false); if (actionStatus) actionStatus.textContent = ''; });
     languageObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
   }
   globalThis.addEventListener?.('blur', cancelRecording);
-  globalThis.addEventListener?.('storage', event => { if (event.key === null || event.key === storageKey) { readPreferences(); renderPreferences(); } });
-  globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, mountSettings, normalize, configure, snapshot, clear() { cancelRecording(); close(false); }, open, isOpen: () => !!mask && !mask.hidden });
+  globalThis.addEventListener?.('storage', event => {
+    if (event.key !== null && event.key !== storageKey) return;
+    const editingDraft = settings && (settings.enabled.checked !== preferences.enabled ||
+      Object.entries(settings.inputs).some(([action, input]) => input.value !== preferences.keys[action]));
+    readPreferences();
+    renderPreferences(!editingDraft);
+    if (editingDraft && !recording) settings.feedback.textContent = copy(
+      '其他标签页已更新快捷键。这里保留了你的草稿，点击应用将覆盖最新设置。',
+      'Another tab updated the shortcuts. Your draft is preserved. Applying it will replace the latest settings.');
+    dependencies.onChange?.();
+  });
+  globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, mountSettings, normalize, configure, snapshot, clear() { cancelRecording(); close(false); renderPreferences(); }, open, isOpen: () => !!mask && !mask.hidden });
 })();

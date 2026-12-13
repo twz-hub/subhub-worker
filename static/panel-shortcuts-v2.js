@@ -3,7 +3,7 @@
 (() => {
   const defaults = { search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' };
   const names = { search: ['聚焦搜索', 'Focus search'], next: ['下一个节点', 'Next node'], previous: ['上一个节点', 'Previous node'], select: ['切换当前选择', 'Toggle selection'], all: ['全选已渲染节点', 'Select rendered nodes'] };
-  let dependencies = {}, root = null, revision = 0;
+  let dependencies = {}, root = null, revision = 0, syncCatalog = null;
   const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
   const allowed = () => dependencies.authorized?.() === true;
   const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
@@ -28,14 +28,14 @@
     return entries.find(item => item.key === event.key) || null;
   }
 
-  function clear() { revision++; if (root) { root.hidden = true; root.replaceChildren(); } }
+  function clear() { revision++; syncCatalog = null; if (root) { root.hidden = true; root.replaceChildren(); } }
   function update() {
     if (!root) return;
     if (!allowed()) { clear(); return; }
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
     root.hidden = false; root.replaceChildren();
-    const entries = catalog(dependencies.getPreferences?.());
+    let entries = catalog(dependencies.getPreferences?.());
     const heading = create('h3', text('快捷键参考与安全练习', 'Shortcut reference and safe practice'));
     const note = create('p', text('参考当前节点快捷键偏好。输入框、组合输入、其他弹窗中暂停；练习只解释按键，不执行操作。', 'Uses current node shortcut preferences. Shortcuts pause in editable fields, composition and other dialogs. Practice explains keys without executing actions.'));
     const label = create('div'); label.className = 'shortcut-discovery-controls'; const search = create('input'); search.type = 'search'; search.maxLength = 80; search.autocomplete = 'off'; search.setAttribute('aria-label', text('筛选快捷键', 'Filter shortcuts')); search.placeholder = text('筛选快捷键', 'Filter shortcuts'); label.appendChild(search);
@@ -61,7 +61,9 @@
     copy.setAttribute('aria-label', text('复制当前筛选显示的快捷键文本', 'Copy the currently filtered shortcut list as text'));
     controls.append(scopeLabel, reset, copy);
     const copyStatus = create('p'); copyStatus.setAttribute('role', 'status'); copyStatus.setAttribute('aria-live', 'polite');
+    let copyVersion = 0;
     const renderRows = () => {
+      copyVersion++; copyStatus.textContent = '';
       body.replaceChildren(); const query = search.value.trim().slice(0, 80).toLowerCase();
       const filtered = entries.filter(item => (scope.value === 'all' || item.scope === scope.value) && (item.key + ' ' + item.label + ' ' + item.scope + ' ' + (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages'))).toLowerCase().includes(query));
       copy.disabled = filtered.length === 0;
@@ -86,19 +88,29 @@
       if (!current()) return;
       const filtered = renderRows();
       if (!filtered.length) return;
+      const attempt = copyVersion;
       const content = filtered.map(item => `${item.key}\t${item.label}\t${item.scope}${item.enabled ? '' : text('\t已停用', '\tDisabled')}`).join('\n');
       try {
         const writeText = globalThis.navigator?.clipboard?.writeText;
         if (typeof writeText !== 'function') throw new Error('clipboard_unavailable');
         await writeText.call(globalThis.navigator.clipboard, content);
-        if (current()) copyStatus.textContent = text('已复制 ', 'Copied ') + filtered.length + text(' 项当前筛选快捷键。', ' visible shortcuts.');
+        if (current() && attempt === copyVersion) copyStatus.textContent = text('已复制 ', 'Copied ') + filtered.length + text(' 项当前筛选快捷键。', ' visible shortcuts.');
       } catch {
-        if (current()) copyStatus.textContent = text('无法访问剪贴板；可选择下方表格内容并手动复制。', 'Clipboard access is unavailable. Select and copy the table text manually.');
+        if (current() && attempt === copyVersion) copyStatus.textContent = text('无法访问剪贴板；可选择下方表格内容并手动复制。', 'Clipboard access is unavailable. Select and copy the table text manually.');
       }
     });
     const practiced = new Set();
     const progress = create('p'); progress.className = 'shortcut-practice-progress'; progress.setAttribute('role', 'status'); progress.setAttribute('aria-live', 'polite');
     const showProgress = () => { progress.textContent = text('本次已练习节点按键：', 'Node keys practiced this session: ') + practiced.size + '/5' + text('。仅当前页面内存；不执行实际操作。', '. Page memory only; no actual actions.'); };
+    syncCatalog = () => {
+      if (!current()) return;
+      const next = catalog(dependencies.getPreferences?.());
+      for (const item of next) {
+        if (entries.find(entry => entry.action === item.action)?.key !== item.key) practiced.delete(item.action);
+      }
+      entries = next;
+      renderRows(); showProgress();
+    };
     showProgress();
     const resetPractice = create('button', text('重新练习', 'Reset practice')); resetPractice.type = 'button'; resetPractice.className = 'btn btn-ghost';
     resetPractice.addEventListener('click', () => { if (!current()) return; practiced.clear(); showProgress(); practice.focus?.(); });
@@ -121,5 +133,5 @@
     root.append(heading, note, label, table, practice, status, progress, resetPractice, copyStatus); renderRows();
   }
   function mount(parent) { clear(); root?.remove(); if (!parent) return null; root = create('section'); root.className = 'panel-shortcuts-v2'; root.setAttribute('aria-label', text('快捷键学习工具', 'Shortcut learning tool')); parent.appendChild(root); update(); return root; }
-  globalThis.SubHubPanelShortcutsV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, catalog, matchPractice, mount, update, clear });
+  globalThis.SubHubPanelShortcutsV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, catalog, matchPractice, mount, update, clear, syncPreferences: () => syncCatalog?.() });
 })();

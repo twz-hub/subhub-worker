@@ -201,8 +201,10 @@
   function selected() {
     const ids = dependencies.getSelected?.();
     const selectedIds = ids instanceof Set || Array.isArray(ids) ? new Set(ids) : new Set();
+    if (selectedIds.size < 2 || selectedIds.size > MAX_NODES) return [];
     const nodes = dependencies.getNodes?.();
-    return Array.isArray(nodes) ? nodes.slice(0, 5000).filter(node => node && selectedIds.has(node.id)) : [];
+    const list = Array.isArray(nodes) ? nodes.slice(0, 5000).filter(node => node && selectedIds.has(node.id)) : [];
+    return list.length === selectedIds.size && new Set(list.map(node => node.id)).size === selectedIds.size ? list : [];
   }
 
   function close(restore = true) {
@@ -215,23 +217,28 @@
   }
 
   function update() {
-    if (trigger) {
-      const list = selected();
-      trigger.hidden = !authorized(); trigger.disabled = !authorized() || list.length < 2 || list.length > MAX_NODES;
-      trigger.textContent = text('节点对比（2–4 个）', 'Compare (2–4)');
-    }
-    if (!panel || panel.hidden) return;
-    if (!authorized() || owner !== epoch()) return close(false);
-    const list = selected();
-    if (list.length < 2 || list.length > MAX_NODES) return close();
-    render(content, list, viewOptions);
+    if (!trigger) return;
+    trigger.hidden = !authorized();
+    const list = trigger.hidden ? [] : selected();
+    trigger.disabled = !list.length;
+    trigger.textContent = text('节点对比（2–4 个）', 'Compare (2–4)');
+    if (panel.hidden) return;
+    if (trigger.hidden || owner !== epoch()) return close(false);
+    if (list.length !== viewOptions.columnIds.length) return close();
+    const columns = viewOptions.columnIds.map(id => list.find(node => node.id === id));
+    if (columns.includes(undefined)) return close();
+    const focused = ['input', 'select'].find(tag => content.querySelector(tag) === document.activeElement);
+    render(content, columns, viewOptions);
+    if (focused) content.querySelector(focused)?.focus();
     status.textContent = text('仅使用当前已加载节点字段，不发起请求。', 'Uses loaded node fields only; no request is made.');
   }
 
   function open() {
+    if (!panel || !authorized()) return false;
     const list = selected();
-    if (!panel || !authorized() || list.length < 2 || list.length > MAX_NODES) return false;
-    owner = epoch(); origin = document.activeElement; panel.hidden = false; render(content, list);
+    if (!list.length) return false;
+    viewOptions = { columnIds: list.map(node => node.id) };
+    owner = epoch(); origin = document.activeElement; panel.hidden = false; render(content, list, viewOptions);
     dependencies.openDialogFocus?.(panel, closeButton, null, () => close());
     if (!dependencies.openDialogFocus) closeButton.focus();
     return true;

@@ -14,6 +14,7 @@ function fixture(language = 'zh-CN') {
     replaceChildren(...items) { this.text = ''; this.children = []; this.append(...items); }
     setAttribute(name, value) { this.attributes[name] = String(value); }
     addEventListener(name, callback) { this.events ||= {}; this.events[name] = callback; }
+    querySelector(tag) { return descendants(this).find(node => node.tagName === tag) ?? null; }
     remove() { this.isConnected = false; this.parent?.replaceChildren(...this.parent.children.filter(item => item !== this)); }
     focus() { document.activeElement = this; }
     closest() { return null; }
@@ -104,6 +105,54 @@ test('five selected loaded nodes disable comparison instead of silently taking t
   assert.equal(view.api.open(), true);
   const content = descendants(view.document.body).find(node => node.className === 'node-compare-v2-content');
   assert.equal(descendants(content).filter(node => node.className === 'node-compare-v2-node').length, 4);
+});
+
+test('refresh retains column identities, reference, differences and focused control while updating evidence', () => {
+  const view = fixture();
+  let nodes = view.nodes;
+  view.api.bind({ authorized: () => true, getNodes: () => nodes, getSelected: () => ['a', 'b', 'c'] });
+  view.api.mount(view.document.createElement('div'));
+  assert.equal(view.api.open(), true);
+  const dialog = view.document.body;
+  const reference = dialog.querySelector('select');
+  reference.value = '1';
+  reference.events.change();
+  const filter = dialog.querySelector('input');
+  filter.checked = true;
+  filter.events.change();
+  nodes = [{ ...nodes[1], latency_ms: 100 }, nodes[2], nodes[0]];
+  view.api.update();
+  assert.deepEqual(dialog.querySelector('select').children.map(option => option.textContent), ['<alpha>', 'Beta', 'Gamma']);
+  assert.match(dialog.textContent, /以「Beta」为基准/);
+  assert.match(dialog.textContent, /较基准低 60 ms/);
+  assert.equal(dialog.querySelector('input').checked, true);
+  assert.equal(view.document.activeElement, dialog.querySelector('input'));
+  dialog.querySelector('select').focus();
+  view.api.update();
+  assert.equal(view.document.activeElement, dialog.querySelector('select'));
+  dialog.querySelector('button').focus();
+  view.api.update();
+  assert.equal(view.document.activeElement, dialog.querySelector('button'));
+});
+
+test('changing selected identities clears the comparison and incomplete selections cannot open it', () => {
+  const view = fixture();
+  let selection = ['a', 'b'];
+  view.api.bind({ authorized: () => true, getNodes: () => view.nodes, getSelected: () => selection });
+  const trigger = view.api.mount(view.document.createElement('div'));
+  assert.equal(view.api.open(), true);
+  selection = ['b', 'c'];
+  view.api.update();
+  assert.equal(view.document.body.children[0].hidden, true);
+  assert.doesNotMatch(view.document.body.textContent, /<alpha>|Beta/);
+  assert.equal(trigger.disabled, false);
+  assert.equal(view.api.open(), true);
+  assert.match(view.document.body.textContent, /以「Beta」为基准/);
+  selection = ['b', 'c', 'missing'];
+  view.api.update();
+  assert.equal(trigger.disabled, true);
+  assert.equal(view.document.body.children[0].hidden, true);
+  assert.equal(view.api.open(), false);
 });
 
 test('onlyChanges option hides equal metric rows while retaining differing evidence', () => {
