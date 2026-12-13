@@ -16,6 +16,7 @@ test('forecast remains unknown below minimum evidence and derives conservative r
   assert.equal(failed.risk, 'high');
   assert.equal(failed.trend, 'deteriorating');
   assert.equal(failed.lastErrorAgeMs, 50_000);
+  assert.equal(failed.lastAttemptAgeMs, 50_000);
   assert.deepEqual(failed.findings, ['SYNC_FAILURE_RATE_ELEVATED', 'SYNC_FAILURE_AFTER_LAST_SUCCESS']);
 });
 
@@ -33,8 +34,21 @@ test('forecast reports time remaining until stale evidence without changing risk
   assert.equal(boundary.risk, 'low');
   assert.equal(missing.staleInMs, null);
   assert.equal(missing.lastErrorAgeMs, null);
+  assert.equal(missing.lastAttemptAgeMs, null);
   assert.equal(futureError.lastErrorAgeMs, null);
   assert.equal(futureError.confidenceSamplesToNext, 2);
+});
+
+test('forecast reports age of the most recent valid attempt independently of success age', () => {
+  const now = 1_800_000_000_000;
+  const failed = forecastSourceHealth('recent', { attempts: 5, successes: 4,
+    lastSyncAt: now - 60_000, lastAttemptAt: now - 5_000 }, now);
+  const future = forecastSourceHealth('future', { attempts: 4, successes: 3,
+    lastAttemptAt: now + 1 }, now);
+  assert.equal(failed.successAgeMs, 60_000);
+  assert.equal(failed.lastAttemptAgeMs, 5_000);
+  assert.equal(failed.risk, 'low');
+  assert.equal(future.lastAttemptAgeMs, null);
 });
 
 test('forecast reports the bounded sample gap to the next confidence tier', () => {

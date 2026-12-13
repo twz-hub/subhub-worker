@@ -139,3 +139,8 @@ normalized owners with positive counters in more than one class during the
 current window. This bounded aggregate can show cross-class traffic overlap but
 does not expose identities or counters, and does not change admission, retry,
 or persistence.
+
+Phase 14 adds the top-level `ownersCappedInAnyClass` union count. An owner is
+counted once if any normalized class window has reached that class's per-owner
+limit; using the union avoids double-counting an owner capped in several
+classes. It is diagnostic only and exposes no account identity or counter.
