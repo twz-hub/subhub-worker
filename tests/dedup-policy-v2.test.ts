@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildDedupPolicyV2, DEDUP_POLICY_V2_LIMITS } from '../src/dedup-policy-v2.ts';
+
+const fingerprint = 'a'.repeat(64), endpointFingerprint = 'b'.repeat(64);
+
+test('dedup v2 is deterministic, manual-first by default, and reports field conflicts', () => {
+  const nodes = [
+    { id: 'remote', fingerprint, source: 'sub:feed', pinned: true, name: 'remote-name', server: 'edge.example' },
+    { id: 'manual', fingerprint, source: 'manual', name: 'manual-name', server: 'edge.example', node_group: 'preferred' },
+    { id: 'plain', fingerprint, created: '2024', name: 'manual-name', server: 'other.example' },
+  ];
+  const snapshot = structuredClone(nodes);
+  const result = buildDedupPolicyV2(nodes);
+  assert.equal(result.groups[0].keeperId, 'manual');
+  assert.deepEqual(result.groups[0].duplicateIds, ['plain', 'remote']);
+  assert.deepEqual(result.groups[0].sourceIds, ['feed', 'manual']);
+  assert.deepEqual(result.groups[0].sourceCoverage, { distinctSources: 2, sourceLinks: 2, singleSourceMembers: 2,
+    multiSourceMembers: 0, unattributedMembers: 1 });
+  assert.equal(result.groups[0].keeperSourceCount, 1);
+  assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
+  assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.distinctValueCount), [2, 2]);
+  assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
+  assert.deepEqual(result.groups[0].fieldCoverage, [
+    { field: 'name', presentNodes: 3, missingNodes: 0, state: 'complete' },
+    { field: 'country', presentNodes: 0, missingNodes: 3, state: 'absent' },
+    { field: 'node_group', presentNodes: 1, missingNodes: 2, state: 'partial' },
+    { field: 'server', presentNodes: 3, missingNodes: 0, state: 'complete' },
+    { field: 'port', presentNodes: 0, missingNodes: 3, state: 'absent' },
+    { field: 'type', presentNodes: 0, missingNodes: 3, state: 'absent' },
+  ]);
+  assert.deepEqual(result, buildDedupPolicyV2([...nodes].reverse()));
+  assert.deepEqual(nodes, snapshot);
+});
+
+test('pinned-first and configured source priority are explicit and cross-source conflicts stay non-destructive', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'a', fingerprint, source: 'sub:feed-a', endpointFingerprint },
+    { id: 'b', fingerprint, source: 'sub:feed-b', endpointFingerprint },
+    { id: 'c', fingerprint: 'c'.repeat(64), source: 'sub:feed-a', endpointFingerprint },
+  ], { version: 1, keeperPriority: 'pinned-first', sourcePriority: ['feed-b', 'feed-a'] });
+  assert.equal(result.groups[0].keeperId, 'b');
+  assert.equal(result.groups[0].membersWithConfiguredSourcePriority, 2);
+  assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2,
+    reason: 'same-endpoint-different-identity' }]);
+  const output = JSON.stringify(result);
+  for (const secret of ['edge.example', endpointFingerprint, fingerprint]) assert.ok(!output.includes(secret));
+});
+
+test('dedup keeper reason identifies the first stable tie-break without exposing field values', () => {
+  const scenarios = [
+    { nodes: [{ id: 'feed', fingerprint, source: 'sub:feed' }, { id: 'manual', fingerprint, source: 'manual' }],
+      policy: undefined, keeper: 'manual', reason: 'manual_priority' },
+    { nodes: [{ id: 'unpinned', fingerprint, source: 'sub:feed' }, { id: 'pinned', fingerprint, source: 'sub:feed', pinned: true }],
+      policy: undefined, keeper: 'pinned', reason: 'pinned_priority' },
+    { nodes: [{ id: 'first', fingerprint, source: 'sub:feed-a' }, { id: 'priority', fingerprint, source: 'sub:feed-b' }],
+      policy: { sourcePriority: ['feed-b'] }, keeper: 'priority', reason: 'configured_source_priority' },
+    { nodes: [{ id: 'later', fingerprint, source: 'sub:feed', created: '2024-02-01' }, { id: 'earlier', fingerprint, source: 'sub:feed', created: '2024-01-01' }],
+      policy: undefined, keeper: 'earlier', reason: 'created_order' },
+    { nodes: [{ id: 'b', fingerprint, source: 'sub:feed', created: '2024-01-01' }, { id: 'a', fingerprint, source: 'sub:feed', created: '2024-01-01' }],
+      policy: undefined, keeper: 'a', reason: 'stable_id' },
+  ] as const;
+  for (const scenario of scenarios) {
+    const result = buildDedupPolicyV2(scenario.nodes, scenario.policy);
+    assert.equal(result.groups[0].keeperId, scenario.keeper);
+    assert.equal(result.groups[0].keeperReason, scenario.reason);
+  }
+  const pinnedPolicy = buildDedupPolicyV2([
+    { id: 'manual', fingerprint, source: 'manual' }, { id: 'pinned-feed', fingerprint, source: 'sub:feed', pinned: true },
+  ], { keeperPriority: 'pinned-first' });
+  assert.equal(pinnedPolicy.groups[0].keeperReason, 'pinned_priority');
+  const json = JSON.stringify(scenarios.map(scenario => buildDedupPolicyV2(scenario.nodes, scenario.policy)));
+  assert.ok(!json.includes(fingerprint));
+});
+
+test('configured source priority coverage is aggregate-only and does not change keeper selection', () => {
+  const nodes = [
+    { id: 'remote-priority', fingerprint, sourceId: 'preferred' },
+    { id: 'manual', fingerprint, source: 'manual' },
+    { id: 'other', fingerprint, sourceId: 'other' },
+  ];
+  const baseline = buildDedupPolicyV2(nodes);
+  const prioritized = buildDedupPolicyV2(nodes, { sourcePriority: ['preferred'] });
+  assert.equal(baseline.groups[0].keeperId, 'manual');
+  assert.equal(prioritized.groups[0].keeperId, baseline.groups[0].keeperId);
+  assert.equal(baseline.groups[0].membersWithConfiguredSourcePriority, 0);
+  assert.equal(prioritized.groups[0].membersWithConfiguredSourcePriority, 1);
+});
+
+test('field conflict summaries count distinct values without exposing their contents', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'one', fingerprint, name: 'redacted-one' },
+    { id: 'two', fingerprint, name: 'redacted-two' },
+    { id: 'three', fingerprint, name: 'redacted-three' },
+  ]);
+  assert.deepEqual(result.groups[0].fieldConflicts, [{ field: 'name', nodeIds: ['one', 'three', 'two'], distinctValueCount: 3 }]);
+  const output = JSON.stringify(result);
+  for (const secret of ['redacted-one', 'redacted-two', 'redacted-three']) assert.ok(!output.includes(secret));
+});
+
+test('dedup summarizes only conflicts with complete field coverage', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'one', fingerprint, name: 'first', country: 'A' },
+    { id: 'two', fingerprint, name: 'second', country: 'A' },
+    { id: 'three', fingerprint, country: 'A' },
+  ]);
+  assert.equal(result.groups[0].fullyPopulatedConflictFields, 0);
+  const complete = buildDedupPolicyV2([
+    { id: 'one', fingerprint, name: 'first' },
+    { id: 'two', fingerprint, name: 'second' },
+  ]);
+  assert.equal(complete.groups[0].fullyPopulatedConflictFields, 1);
+});
+
+test('dedup source coverage counts cross-source links without exposing source payloads', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'multi', fingerprint, sourceIds: ['feed-a', 'feed-b'] },
+    { id: 'one', fingerprint, sourceId: 'feed-a' },
+    { id: 'none', fingerprint },
+  ]);
+  assert.deepEqual(result.groups[0].sourceCoverage, {
+    distinctSources: 2, sourceLinks: 3, singleSourceMembers: 1, multiSourceMembers: 1, unattributedMembers: 1,
+  });
+  assert.equal(result.groups[0].keeperSourceCount, 0);
+  const attributed = buildDedupPolicyV2([
+    { id: 'multi', fingerprint: 'd'.repeat(64), sourceIds: ['feed-a', 'feed-b'], pinned: true },
+    { id: 'single', fingerprint: 'd'.repeat(64), sourceId: 'feed-a' },
+  ]);
+  assert.equal(attributed.groups[0].keeperSourceCount, 2);
+  assert.doesNotMatch(JSON.stringify(result), /url|password|secret|endpointFingerprint/);
+  assert.deepEqual(result, buildDedupPolicyV2([
+    { id: 'none', fingerprint },
+    { id: 'one', fingerprint, sourceId: 'feed-a' },
+    { id: 'multi', fingerprint, sourceIds: ['feed-a', 'feed-b'] },
+  ]));
+});
+
+test('dedup v2 rejects hostile, oversized, and ambiguous inputs', () => {
+  for (const value of [null, {}, [{ id: '../bad', fingerprint }], [{ id: 'a', fingerprint: 'bad' }],
+    [{ id: 'a', fingerprint, sourceIds: ['bad/id'] }], [{ id: 'a', fingerprint, name: { secret: true } }],
+    [{ id: 'a', fingerprint }, { id: 'a', fingerprint }],
+    Array(DEDUP_POLICY_V2_LIMITS.nodes + 1).fill({ id: 'a', fingerprint }),
+    Array.from({ length: DEDUP_POLICY_V2_LIMITS.members + 1 }, (_, index) => ({ id: 'n-' + index, fingerprint })),
+  ]) assert.throws(() => buildDedupPolicyV2(value), /去重/);
+  assert.throws(() => buildDedupPolicyV2([], { keeperPriority: 'unsafe' }), /去重/);
+});

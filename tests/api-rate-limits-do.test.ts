@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import { API_RATE_LIMITS, type ApiRateLimitState } from '../src/api-rate-limits';
+import { FINGERPRINT_VERSION } from '../src/parser';
+import type { Env } from '../src/types';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') return { url: 'data:text/javascript,export class DurableObject{constructor(ctx,env){this.ctx=ctx;this.env=env}}', shortCircuit: true };
+    if (specifier === 'cloudflare:sockets') return { url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET")}', shortCircuit: true };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { SubHubCoordinator } = await import('../src/coordinator');
+const origin = 'https://panel.example.invalid';
+
+function fixture(context: TestContext) {
+  context.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const sqlite = new DatabaseSync(':memory:');
+  context.after(() => sqlite.close());
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity']) {
+    sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
+  }
+  sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)')
+    .run('private-owner', 'private-username', 'unused', 'admin', '', 'v1');
+  sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', JSON.stringify(FINGERPRINT_VERSION));
+  const changes = () => Number(sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+  const execute = (sql: string, args: any[]) => {
+    const before = changes(), results = sqlite.prepare(sql).all(...args);
+    return { results, success: true, meta: { changes: changes() - before, rows_written: changes() - before, rows_read: results.length } };
+  };
+  const db = { prepare(sql: string) {
+    let args: any[] = [];
+    const statement = { bind(...values: any[]) { args = values; return statement; },
+      all: async () => execute(sql, args), run: async () => execute(sql, args), first: async () => execute(sql, args).results[0] ?? null };
+    return statement;
+  } };
+  const stored = new Map<string, unknown>();
+  let alarm: number | null = null;
+  const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
+    get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
+      : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
+    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    delete: async (keys: string[]) => { for (const key of keys) stored.delete(key); },
+    getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
+  } } as unknown as DurableObjectState;
+  const secret = 'synthetic-api-rate-do-secret-at-least-32-characters';
+  const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
+  let coordinator = new SubHubCoordinator(state, env);
+  return { stored, changes,
+    restart() { coordinator = new SubHubCoordinator(state, env); },
+    call(path: string, body?: unknown) {
+      const payload = Buffer.from(JSON.stringify({ id: 'private-owner', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+      const headers = new Headers({ Origin: origin, Cookie: '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex') });
+      if (body !== undefined) headers.set('Content-Type', 'application/json');
+      return coordinator.fetch(new Request(origin + path, { method: body === undefined ? 'GET' : 'POST', headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
+    },
+  };
+}
+
+test('DO charges body preauthorization once, persists account allowance across restart and expires it without D1 writes', async context => {
+  const view = fixture(context), before = view.changes();
+  const setPolicy = () => view.call('/api/retention', { policy: { mode: 'standard' } });
+  assert.equal((await setPolicy()).status, 200);
+  let limits = view.stored.get('api-rate-limits') as ApiRateLimitState;
+  assert.equal(limits.global.write?.count, 1);
+  assert.equal(limits.owners[0].windows.write?.count, 1);
+  for (let index = 1; index < API_RATE_LIMITS.write.owner; index++) {
+    if (index === 30) view.restart();
+    assert.equal((await setPolicy()).status, 200);
+  }
+  view.restart();
+  const denied = await setPolicy();
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get('Retry-After'), '60');
+  assert.doesNotMatch(await denied.text(), /private-owner|private-username|v1|[a-f0-9]{64}/);
+  assert.equal((await view.call('/api/me/sessions')).status, 200);
+  assert.equal(view.changes(), before);
+  limits = view.stored.get('api-rate-limits') as ApiRateLimitState;
+  assert.doesNotMatch(JSON.stringify(limits), /private-owner|private-username|\/api\/|Cookie|token|password/);
+  context.mock.timers.tick(60_000);
+  view.restart();
+  assert.equal((await setPolicy()).status, 200);
+  assert.equal((view.stored.get('api-rate-limits') as ApiRateLimitState).global.write?.count, 1);
+  assert.equal(view.changes(), before);
+});
+
+test('DO normal API saturation preserves staged cancellation and device recovery', async context => {
+  const view = fixture(context), before = view.changes();
+  view.stored.set('api-rate-limits', { version: 1, owners: [], global: {
+    read: { at: Date.now(), count: API_RATE_LIMITS.read.global },
+    write: { at: Date.now(), count: API_RATE_LIMITS.write.global },
+    heavy: { at: Date.now(), count: API_RATE_LIMITS.heavy.global },
+  } });
+  view.restart();
+  assert.equal((await view.call('/api/subs/sync/staged')).status, 429);
+  assert.equal((await view.call('/api/retention', { policy: { mode: 'standard' } })).status, 429);
+  assert.equal((await view.call('/api/subs/sync/staged/cancel', {})).status, 200);
+  assert.equal((await view.call('/api/me/sessions')).status, 200);
+  assert.equal(view.changes(), before);
+  assert.equal((view.stored.get('api-rate-limits') as ApiRateLimitState).global.recovery?.count, 2);
+});

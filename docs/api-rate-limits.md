@@ -1,0 +1,135 @@
+# API rate limit matrix
+
+`GET /api/rate-limits` is an administrator-only read endpoint with no query parameters. It returns `{ok:true,version:1,scope,windowMs,activeOwners,maxOwners,classes}` using the summary below; `/api/v1/rate-limits` shares authorization and counters. A missing coordinator returns 503. Reading this endpoint itself consumes the normal read allowance.
+
+The coordinator persists sixty-second admission windows in DO storage. These
+limits introduce no D1 writes. Authorization runs before admission; rejected
+admission stops before identity migration, large body buffering or handlers.
+Preauthorization and dispatch of the same Request share one admission, while
+authorization is still checked again. Limits apply to all composed known API
+routes and include a conservative default for future routes.
+
+| Class | Per account/minute | Coordinator/minute | Routes |
+| --- | --- | --- | --- |
+| public_read | — | 600 | GET `/api/me`, `/api/panel/status` |
+| read | 240 | 1200 | Remaining GET APIs, including staged-sync status |
+| write | 60 | 300 | Remaining POST APIs |
+| heavy | 20 | 100 | Import/preview-import, sync/staged sync/preflight, personal subscription compatibility check, test/advance/snapshot, health trends/alerts/report, restore, backup/download, preview/export, sample load, Clash sync |
+| recovery | 30 | 120 | Logout, device list/revoke/revoke-all, security summary/revoke-sessions, token deletion, staged-sync cancellation |
+| external_auth | Existing limits | Existing limits | Login/register/setup, password changes/resets, account creation |
+
+`external_auth` keeps the existing concurrency and password-work/IP/account
+reservations. The generic limiter does not consume their recovery budget.
+`GET /api/me` remains public at dispatch, so its generic budget is coordinator
+wide even when the handler later verifies its cookie. Subscription bearer URLs
+retain the separate subscription-download limiter (60/token/minute and
+600/coordinator/minute); `/healthz` remains an unmetered lightweight probe.
+Unknown routes and wrong methods return 404/405 without entering this matrix.
+
+Owner keys are hashes of the authoritative account ID, so changing device sid or
+password version does not reset that account's generic allowance. State keeps
+at most 128 active accounts and fixed class names, timestamps and counters;
+it contains no raw account ID, IP, path, query, Cookie or token. At capacity,
+new accounts receive 429 for normal APIs until windows expire. Recovery for an
+untracked account continues under its separate global cap, avoiding a normal
+traffic flood exhausting the recovery registry. Recovery floods can still
+exhaust the recovery cap itself. Denials include a bounded `Retry-After` and
+`retry_after`, with no identifying values. Window expiry and restart normalization
+strip stale, malformed and unknown fields.
+
+The generic gate runs after cookie verification and therefore does not prevent
+all authentication reads or unauthenticated network floods. Worker/body queue
+limits and existing authentication controls remain necessary. Standalone local
+environments without the coordinator hook retain their existing behavior.
+`POST /api/me/sessions/revoke` now uses the same 8 KiB body limit as the other
+account-security mutations.
+
+## Phase 2 fairness and inspection
+
+Heavy and write classes reserve the final 20% of each coordinator window for
+accounts that have used less than half their per-account allowance. Read
+classes reserve the final 10% using the same rule. Public-read remains a
+coordinator-wide 600-request cap because its routes do not resolve an account
+owner before admission. Once a reserve is reached, an account at or above half receives 429 even when its own
+full allowance has not been consumed. A new or lightly used account can still
+enter until the coordinator cap is reached. Denials neither consume counts nor
+extend windows. Recovery and external authentication are unchanged. This is a
+bounded fairness safeguard, not guaranteed service under a flood of accounts.
+
+History replay, generated health reports and synchronization conflict previews
+are heavy operations, including their API v1 aliases. `apiRateLimitView` exposes
+only fixed class counters, remaining coordinator allowance, reset timestamps,
+per-account limits, reserved capacity and the active-owner count. The
+`fairnessReserved` value is 20% for heavy/write, 10% for read and zero for
+public-read/recovery. It never returns owner hashes. The remaining field is
+coordinator capacity, not a
+promise that the requesting account can consume it. Normalization across a DO
+restart retains admission counts and strips expired state without D1 writes.
+
+Windows begin at the first admitted request and expire after sixty seconds;
+this is not a sliding window. Traffic on both sides of an expiry boundary can
+consume two allowances in a short interval. Existing body, concurrency and
+password-work controls still apply independently. The fairness reserve reduces
+contention near the global cap without changing these established window or
+retry semantics.
+
+## Phase 4 fairness diagnostics
+
+Each class in the administrator view now includes `fairnessStartsAtGlobalCount`
+and `fairnessPerOwnerThreshold`. For classes with a reserve, the first value is
+the global count at which an account that has already consumed at least the
+second value may be denied to preserve capacity for lighter-use accounts. The
+threshold is `ceil(perOwnerLimit / 2)`; both values are `null` when the class has
+no reserve. This makes the fixed admission policy observable without exposing
+owner identity or changing admission decisions, counters, retry timing, or
+persistence.
+
+## Phase 6 window diagnostics
+
+Each class also returns `windowStartedAt`, the coordinator-wide fixed-window
+anchor, alongside `resetAt`. Both fields are epoch milliseconds and are `null`
+until that class receives its first admitted request in the current window.
+`resetAt` remains the start plus 60 seconds; per-account window anchors are not
+exposed. This makes the documented first-request window semantics explicit to
+read-only consumers without revealing account-level activity.
+
+## Phase 7 registry capacity
+
+The administrator summary also returns `ownerSlotsRemaining`, the number of
+free entries in the bounded active-owner registry (`maxOwners - activeOwners`).
+This helps diagnose when normal requests from new accounts may be held at the
+registry cap; it reveals no owner identity and changes neither admission nor
+eviction behavior.
+
+## Phase 8 utilization summary
+
+Each class now reports `utilizationPercent`, the rounded-to-one-decimal percentage
+of its coordinator-wide fixed-window limit consumed (`count / limit * 100`).
+It summarizes global traffic only; account windows remain private, and the
+field does not alter admission, fairness, or retry decisions.
+
+## Phase 9 fairness impact summary
+
+Each class reports `fairnessGatedOwners`, a count of active owner windows that
+meet the class's half-limit fairness threshold while still below their full
+per-owner limit, when the coordinator count has crossed the fairness-reserve
+start. The count is zero before that point and for classes without a reserve.
+It exposes neither owner identities nor per-owner counters, and is diagnostic
+only; admission decisions and persisted state are unchanged.
+
+Phase 10 adds `ownerCappedOwners`, the number of normalized active owners whose
+current window for that class has reached its per-owner limit. It is zero when
+no active owner is capped and exposes no owner identities or individual
+counters; it does not change admission, retry, or persistence behavior.
+
+Phase 11 adds `maxOwnerUtilizationPercent`, the highest active per-owner window
+usage as a rounded-to-one-decimal percentage of that class's per-owner limit.
+It is `null` when no owner has a positive count for the class. This aggregate
+helps distinguish global traffic pressure from one account approaching its
+limit without exposing account keys or individual request counts; it does not
+change admission, retry, or persistence behavior.
+
+Phase 12 adds a per-class `activeOwners` count for owners with a positive
+current-window counter in that class. Owners with no request in the class are
+excluded; the count is zero when none are active. It discloses only a bounded
+aggregate over the registry and does not change admission, retry, or persistence.

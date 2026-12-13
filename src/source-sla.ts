@@ -1,0 +1,98 @@
+import { normalizeSyncObservations, type SourceSyncObservation } from './sync-observations';
+import { PublicError } from './util';
+
+export const SOURCE_SLA_LIMITS = Object.freeze({ sources: 100, maxStaleAfterMs: 30 * 86_400_000, minStaleAfterMs: 60_000,
+  maxMinimumAttempts: 100, maxFailureRate: 1 });
+
+export interface SourceSlaPolicy {
+  version: 1;
+  staleAfterMs: number;
+  minimumAttempts: number;
+  maximumFailureRate: number;
+}
+
+export interface SourceSlaInput { id: string; observation?: unknown; enabled?: boolean }
+
+const defaultPolicy = (): SourceSlaPolicy => ({ version: 1, staleAfterMs: 7 * 86_400_000, minimumAttempts: 5, maximumFailureRate: 0.5 });
+const invalid = () => new PublicError('订阅源 SLA 策略无效');
+const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+
+export function validateSourceSlaPolicy(input?: unknown): SourceSlaPolicy {
+  if (input === undefined) return defaultPolicy();
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
+  const value = input as Record<string, unknown>;
+  if (Object.keys(value).length !== 4 || !['version', 'staleAfterMs', 'minimumAttempts', 'maximumFailureRate'].every(key => Object.hasOwn(value, key)) ||
+      value.version !== 1 || !Number.isSafeInteger(value.staleAfterMs) || Number(value.staleAfterMs) < SOURCE_SLA_LIMITS.minStaleAfterMs ||
+      Number(value.staleAfterMs) > SOURCE_SLA_LIMITS.maxStaleAfterMs || !Number.isSafeInteger(value.minimumAttempts) ||
+      Number(value.minimumAttempts) < 1 || Number(value.minimumAttempts) > SOURCE_SLA_LIMITS.maxMinimumAttempts ||
+      typeof value.maximumFailureRate !== 'number' || !Number.isFinite(value.maximumFailureRate) ||
+      value.maximumFailureRate < 0 || value.maximumFailureRate > SOURCE_SLA_LIMITS.maxFailureRate) throw invalid();
+  return { version: 1, staleAfterMs: value.staleAfterMs as number,
+    minimumAttempts: value.minimumAttempts as number, maximumFailureRate: value.maximumFailureRate };
+}
+
+function cleanObservation(input: unknown, id: string): SourceSyncObservation {
+  const value = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  return normalizeSyncObservations({ sources: { [id]: value } }).sources[id] || {
+    attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null,
+    lastHashHitAt: null, observedSince: null, lastError: null,
+  };
+}
+
+export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown, nowMs = Date.now()) {
+  const policy = validateSourceSlaPolicy(policyInput);
+  if (!Array.isArray(rows) || rows.length > SOURCE_SLA_LIMITS.sources || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
+      nowMs > 8_640_000_000_000_000) throw new PublicError('订阅源 SLA 查询范围无效');
+  const seen = new Set<string>();
+  const sources = rows.map(row => {
+    if (!row || typeof row !== 'object' || !validId(row.id) || seen.has(row.id) ||
+        row.enabled !== undefined && typeof row.enabled !== 'boolean') throw new PublicError('订阅源 SLA 来源标识无效');
+    seen.add(row.id);
+    const observation = cleanObservation(row.observation, row.id);
+    const attempts = observation.attempts, successes = observation.successes, failures = attempts - successes;
+    const failureRate = attempts ? failures / attempts : null;
+    const failureRateMarginPercentagePoints = failureRate === null ? null
+      : Math.round((policy.maximumFailureRate - failureRate) * 1000) / 10;
+    const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
+    const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+    const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
+      ? observation.lastAttemptAt : null;
+    const lastHashHitAt = typeof observation.lastHashHitAt === 'number' && observation.lastHashHitAt <= nowMs
+      ? observation.lastHashHitAt : null;
+    const observedSince = typeof observation.observedSince === 'number' && observation.observedSince <= nowMs
+      ? observation.observedSince : null;
+    const observationWindowMs = observedSince === null ? null : Math.max(0, nowMs - observedSince);
+    const lastHashHitAgeMs = lastHashHitAt === null ? null : Math.max(0, nowMs - lastHashHitAt);
+    const lastError = observation.lastError && observation.lastError.at <= nowMs ? observation.lastError : null;
+    const latestAttempt = lastAttemptAt === null ? { at: null, ageMs: null, outcome: 'unknown' as const, errorCode: null }
+      : lastSuccessAt === lastAttemptAt ? { at: lastAttemptAt, outcome: 'success' as const, errorCode: null }
+        : lastError?.at === lastAttemptAt ? { at: lastAttemptAt, outcome: 'failure' as const, errorCode: lastError.code }
+          : { at: lastAttemptAt, outcome: 'unknown' as const, errorCode: null };
+    if (latestAttempt.at !== null) Object.assign(latestAttempt, { ageMs: Math.max(0, nowMs - latestAttempt.at) });
+    const dataQuality = observation.successes > 0 && lastSuccessAt === null ? 'missing_success_timestamp' : 'complete';
+    const staleMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+    const staleInMs = staleMs === null ? null : Math.max(0, policy.staleAfterMs - staleMs);
+    const staleOverdueMs = staleMs === null ? null : Math.max(0, staleMs - policy.staleAfterMs);
+    const enabled = row.enabled === true;
+    const findings: Array<{ code: 'SLA_SYNC_FAILURE_RATE_EXCEEDED' | 'SLA_SYNC_SUCCESS_STALE'; severity: 'breach' }> = [];
+    if (enabled && attempts >= policy.minimumAttempts && failureRate !== null && failureRate > policy.maximumFailureRate) {
+      findings.push({ code: 'SLA_SYNC_FAILURE_RATE_EXCEEDED', severity: 'breach' });
+    }
+    if (enabled && observation.successes > 0 && staleMs !== null && staleMs > policy.staleAfterMs) {
+      findings.push({ code: 'SLA_SYNC_SUCCESS_STALE', severity: 'breach' });
+    }
+    const status = findings.length ? 'breached'
+      : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
+    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
+      failureRateMarginPercentagePoints,
+      attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
+      lastSuccessAt, successAgeMs, staleMs, staleInMs, staleOverdueMs, lastHashHitAgeMs, dataQuality, findings };
+  }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
+  return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,
+    policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
+      noObservationHistory: true, action: 'report_only' }, sources,
+    summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length,
+      withinSla: sources.filter(row => row.status === 'within_sla').length,
+      breached: sources.filter(row => row.status === 'breached').length,
+      unknown: sources.filter(row => row.status === 'unknown').length } };
+}

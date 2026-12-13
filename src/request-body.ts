@@ -1,17 +1,18 @@
 import { readLimited } from './fetch';
 import { AppSignal, fail, PublicError } from './util';
+import { canonicalApiPath } from './api-version';
 
 export const SMALL_JSON_BODY_LIMIT = 8 * 1024;
 export const SMALL_JSON_BODY_TIMEOUT_MS = 5_000;
 const smallJsonPaths = new Set([
   '/api/login', '/api/register', '/api/setup',
-  '/api/my/subscription/request', '/api/users/create', '/api/users/password', '/api/logout',
-  '/api/me/password', '/api/me/sessions/revoke-all',
+  '/api/my/subscription/request', '/api/my/subscription/rotate', '/api/users/create', '/api/users/password', '/api/logout',
+  '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions/revoke',
   '/api/security/revoke-sessions',
 ]);
 
 export function isSmallJsonPost(request: Request): boolean {
-  return request.method === 'POST' && smallJsonPaths.has(new URL(request.url).pathname);
+  return request.method === 'POST' && smallJsonPaths.has(canonicalApiPath(new URL(request.url).pathname) || '');
 }
 
 function rejectBody(request: Request, message: string, status: number): Response {

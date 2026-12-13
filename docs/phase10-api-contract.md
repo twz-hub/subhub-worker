@@ -1,0 +1,11 @@
+# Backend contracts: source SLA, tags and comparison
+
+These contracts are administrator-only and use the existing `/api/v1/` aliases, centralized authentication, response headers and rate classes. They add no external network calls.
+
+- `GET /api/subs/sla` reports bounded source observations. Disabled sources and insufficient sample counts are `unknown`; the thresholds operate over retained cumulative observations, not a rolling contractual availability window. Findings are fixed codes only and never disable or retry a source.
+- `GET /api/nodes/tag-rules` returns the stored declarative policy. `POST /api/nodes/tag-rules` accepts `{ "policy": ... }` and stores validated rules in DO metadata. Rules are disabled by default. `GET /api/nodes/tag-rules/preview` returns node IDs and calculated tags only; tags do not mutate `node_group`, `export_groups`, or node records.
+- `GET /api/export/manifest?format=clash&limit=100&after=...` returns a bounded page containing node IDs and opaque per-node hashes, a representation ETag, count, and `nextCursor`. Target format and policy revisions scope hashes. A manifest still reads the bounded inventory and is not a differential subscription body or a claim of lower D1 reads. There are no external network calls and the manifest endpoint performs no D1 writes.
+- `GET /api/config/compare?fromRevision=1&toRevision=2` compares retained policy snapshots and returns `changedPolicies`/unchanged policy paths and revision numbers only. It never returns policy values or secrets; unknown or expired revisions are rejected.
+- `GET /api/audit/alerts` reports fixed-code aggregates from the bounded audit log. `GET /api/audit/alerts/policy` reads the current rule policy and `POST /api/audit/alerts/policy` updates a validated bounded policy. Suppression state is bounded DO metadata; the report never returns identities, request contents, or arbitrary audit payloads.
+
+All list and report results remain bounded. `nextCursor` is null when a page is complete. Responses are private and non-cacheable according to the existing API response contract. A read may still trigger the established identity migration path in deployments that have not completed it; therefore this document does not promise that every GET is universally zero-D1-write.

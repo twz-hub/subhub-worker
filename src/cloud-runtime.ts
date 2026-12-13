@@ -1,6 +1,28 @@
 import type { Settings } from './types';
 import { nextUtcDay, utcDay } from './free-policy';
 import { AppSignal } from './util';
+import type { SourceSyncOutcome, SourceSyncObservation } from './sync-observations';
+import type { SignedSubscriptionClaims } from './signed-subscriptions';
+import type { evaluateHealthAlerts } from './health-alerts';
+import type { buildHealthTrends } from './health-trends';
+import type { RegionalProbe, regionalProbeReport } from './regional-probes';
+import type { sourceLabelsView } from './source-labels';
+import type { MetadataBackup } from './metadata-backup';
+import type { captureScoreSnapshots, scoreSnapshotReport } from './score-explanations';
+import type { DeviceSession, DeviceSessionView } from './device-sessions';
+import type { StagedSync } from './staged-sync';
+import type { DistributionOrderPolicy } from './distribution-order';
+import type { RetentionPolicy } from './retention-policy';
+import type { auditExport } from './audit-export';
+import type { SmartGroupsPolicy } from './smart-groups';
+import type { ExportTemplatePolicy } from './export-templates';
+import type { configHistoryView } from './config-history';
+import type { usageRollupView } from './usage-rollup';
+import type { apiRateLimitView } from './api-rate-limits';
+import type { NodeTagPolicy } from './node-tag-rules';
+import type { AuditAlertPolicy } from './audit-alerts';
+import type { evaluateAuditAlerts } from './audit-alerts';
+import type { compareConfigSnapshots } from './config-snapshot-diff';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -144,6 +166,10 @@ export class ApplicationCache {
   private entries = new Map<string, { expires: number; value: unknown }>();
   private generation = 0;
   clear() { this.generation++; this.entries.clear(); }
+  deletePrefix(prefix: string) {
+    this.generation++;
+    for (const key of this.entries.keys()) if (key.startsWith(prefix)) this.entries.delete(key);
+  }
   delete(key: string, ...otherKeys: string[]) {
     this.generation++;
     this.entries.delete(key);
@@ -157,7 +183,9 @@ export class ApplicationCache {
     const value = await load();
     // Keep large export/backup bodies out of the object's persistent cache.
     // An invalidation while load() was in flight must not reintroduce old data.
-    if (generation === this.generation && ttlMs > 0 && (typeof value !== 'string' || value.length <= 2_000_000)) {
+    const body = typeof value === 'string' ? value : value && typeof value === 'object' &&
+      'text' in value && typeof value.text === 'string' ? value.text : null;
+    if (generation === this.generation && ttlMs > 0 && (body === null || body.length <= 2_000_000)) {
       const current = Date.now();
       for (const [entryKey, entry] of this.entries) if (entry.expires <= current) this.entries.delete(entryKey);
       if (!this.entries.has(key) && this.entries.size >= 12) this.entries.delete(this.entries.keys().next().value!);
@@ -168,17 +196,69 @@ export class ApplicationCache {
 }
 
 const HEALTH_VIEW_CACHE_KEYS = ['settings', 'nodes-list', 'summary', 'preview', 'export-clash', 'export-singbox', 'export-links', 'export-base64',
-  'health-analytics-7', 'health-analytics-14', 'health-analytics-30'] as const;
+  'health-analytics-7', 'health-analytics-14', 'health-analytics-30',
+  'my-inventory', 'my-check-clash', 'my-check-singbox', 'my-check-base64'] as const;
 
 export function invalidateHealthViews(cache: ApplicationCache): void {
+  cache.deletePrefix('health-trends:');
   cache.delete(HEALTH_VIEW_CACHE_KEYS[0], ...HEALTH_VIEW_CACHE_KEYS.slice(1));
 }
 
 export interface CloudRuntime {
+  auditAlertPolicy?(): AuditAlertPolicy;
+  setAuditAlertPolicy?(policy: AuditAlertPolicy): void;
+  auditAlerts?(): ReturnType<typeof evaluateAuditAlerts>;
+  updateAuditAlertPolicy?(policy: AuditAlertPolicy): void;
+  compareConfigSnapshots?(fromRevision: unknown, toRevision: unknown): ReturnType<typeof compareConfigSnapshots>;
+  nodeTagPolicy?(): NodeTagPolicy;
+  setNodeTagPolicy?(policy: NodeTagPolicy): void;
+  rateLimitStatus?(): ReturnType<typeof apiRateLimitView>;
+  exportTemplate?(): ExportTemplatePolicy;
+  setExportTemplate?(policy: ExportTemplatePolicy): void;
+  configHistory?(): ReturnType<typeof configHistoryView>;
+  rollbackConfig?(target: unknown, expected: unknown): ReturnType<typeof configHistoryView>;
+  usageReport?(days: number): ReturnType<typeof usageRollupView>;
+  smartGroups?(): SmartGroupsPolicy;
+  setSmartGroups?(policy: SmartGroupsPolicy): void;
+  stagedSyncStatus?(): ReturnType<StagedSync['status']>;
+  enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
+  cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
+  distributionOrder?(): DistributionOrderPolicy;
+  setDistributionOrder?(policy: DistributionOrderPolicy): void;
+  retentionPolicy?(): RetentionPolicy;
+  setRetentionPolicy?(policy: RetentionPolicy): void;
+  admitApiRequest?(method: string, path: string, owner: string): number;
+  exportMetadataBackup?(): MetadataBackup;
+  registerDeviceSession?(entry: DeviceSession): Promise<boolean>;
+  checkDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
+  deviceSessions?(userId: string, version: string, currentSid?: string): Promise<DeviceSessionView[]>;
+  revokeDeviceSession?(userId: string, version: string, sid: string): Promise<boolean>;
+  restoreMetadataBackup?(metadata: MetadataBackup): void;
+  scoreSnapshots?(ids: string[]): ReturnType<typeof scoreSnapshotReport>;
+  captureScoreSnapshots?(trends: ReturnType<typeof buildHealthTrends>): Pick<ReturnType<typeof captureScoreSnapshots>, 'captured' | 'skipped'>;
+  syncWriteBudget?(): { remaining: number; limit: number };
+  recordAdminAudit?(event: { action: string; status: number }): void;
+  adminAuditLog?(url: URL): Record<string, unknown>;
+  exportAdminAudit?(url: URL): ReturnType<typeof auditExport>;
+  sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
+  setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
+  forgetSourceLabels?(id: string): void;
+  regionalProbes?(ids: string[]): ReturnType<typeof regionalProbeReport>;
+  recordRegionalProbes?(batch: RegionalProbe[]): void;
+  registerSignedLink?(claims: SignedSubscriptionClaims): void;
+  revokeSignedLink?(nonce: string): void;
+  isSignedLinkActive?(claims: SignedSubscriptionClaims): boolean;
+  evaluateHealthAlerts?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): ReturnType<typeof evaluateHealthAlerts>['report'];
+  dataWriteSerialized?: true;
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;
   invalidate(key?: string): void;
   status(settings: Settings): Record<string, unknown>;
+  recordSourceSync?(id: string, outcome: SourceSyncOutcome): void;
+  forgetSourceSync?(id: string): void;
+  sourceSyncStatus?(id: string): SourceSyncObservation & { scheduledAttemptAt: number | null; quotaPausedUntil: number };
+  admitSourceMutation?(): number | null;
   reserveHealthQueue(count: number): Promise<void>;
   subscriptionDownload?(id: string, recordStatistics?: boolean, countGlobal?: boolean): Promise<Response | null>;
   recordSubscriptionDownload?(id: string): Promise<void>;
+  recordDistributionOutcome?(outcome: 'served' | 'denied' | 'failed', format?: 'clash' | 'singbox' | 'base64' | 'links', transfer?: { bytes: number; notModified: boolean }): void;
 }

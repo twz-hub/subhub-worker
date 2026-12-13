@@ -1,0 +1,98 @@
+import type { buildHealthTrends } from './health-trends';
+import { PublicError } from './util';
+
+type Trends = ReturnType<typeof buildHealthTrends>;
+export interface ScoreSnapshot {
+  nodeId: string;
+  score: number | null;
+  samples: number;
+  coverage: 'measured' | 'insufficient';
+  at: number;
+  observedThrough: number;
+  windowDays: number;
+}
+export interface ScoreSnapshotsState { version: 1; snapshots: ScoreSnapshot[] }
+export const SCORE_SNAPSHOT_LIMITS = Object.freeze({ maxNodes: 100, maxSnapshots: 500, maxPerNode: 10,
+  minimumIntervalMs: 3_600_000, retentionMs: 30 * 86_400_000, maxReportAgeMs: 300_000 });
+const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const days = [1, 7, 14, 30];
+
+export function explainHealthScores(trends: Trends) {
+  return { version: 1, scope: 'selected_nodes_retained_tcp_score_explanations', generatedAt: trends.generatedAt,
+    window: { days: trends.window.days, from: trends.window.from, through: trends.window.through, timezone: 'UTC' },
+    method: { name: 'retained_tcp_success_percentage', expression: 'round(successes / samples * 100)',
+      minimumSamples: 3, maximumRetainedSamplesPerNode: 40, latencyAffectsScore: false,
+      regionalObservationsAffectScore: false, notAnSla: true },
+    nodes: trends.nodes.slice(0, 100).map(node => ({ id: node.id, score: node.score,
+      evidence: { samples: node.samples, successes: node.successes, failures: node.failures,
+        successRatePercent: node.successRatePercent, skippedSamples: node.coverage.skippedSamples,
+        invalidSamples: node.coverage.invalidSamples, historyOversized: node.coverage.historyOversized,
+        firstMeasuredAt: node.coverage.firstMeasuredAt, lastMeasuredAt: node.coverage.lastMeasuredAt },
+      explanation: node.score === null ? 'INSUFFICIENT_MEASURED_SAMPLES' : 'RETAINED_TCP_SUCCESS_PERCENTAGE',
+      trend: { direction: node.trend.direction, deltaPercentagePoints: node.trend.deltaPercentagePoints,
+        explanation: node.trend.deltaPercentagePoints === null ? 'INSUFFICIENT_TREND_SAMPLES' : 'EARLY_LATE_SUCCESS_RATE_COMPARISON' } })) };
+}
+
+function snapshot(value: unknown, nowMs: number): ScoreSnapshot | null {
+  if (!record(value) || !validId(value.nodeId) || !Number.isSafeInteger(value.samples) || Number(value.samples) < 0 || Number(value.samples) > 40 ||
+      !Number.isSafeInteger(value.at) || Number(value.at) > nowMs || Number(value.at) <= nowMs - SCORE_SNAPSHOT_LIMITS.retentionMs ||
+      !Number.isSafeInteger(value.observedThrough) || Number(value.observedThrough) < 0 || Number(value.observedThrough) > Number(value.at) ||
+      Number(value.at) - Number(value.observedThrough) > SCORE_SNAPSHOT_LIMITS.maxReportAgeMs || !days.includes(Number(value.windowDays)) ||
+      typeof value.windowDays !== 'number') return null;
+  const measured = Number(value.samples) >= 3;
+  if (value.coverage !== (measured ? 'measured' : 'insufficient') || (measured
+    ? !Number.isInteger(value.score) || Number(value.score) < 0 || Number(value.score) > 100 : value.score !== null)) return null;
+  return { nodeId: value.nodeId, score: measured ? Number(value.score) : null, samples: Number(value.samples),
+    coverage: measured ? 'measured' : 'insufficient', at: Number(value.at), observedThrough: Number(value.observedThrough), windowDays: value.windowDays };
+}
+
+export function normalizeScoreSnapshots(input: unknown, nowMs = Date.now()): ScoreSnapshotsState {
+  if (!record(input) || input.version !== 1 || !Array.isArray(input.snapshots) || input.snapshots.length > SCORE_SNAPSHOT_LIMITS.maxSnapshots) {
+    return { version: 1, snapshots: [] };
+  }
+  const candidates = input.snapshots.map(value => snapshot(value, nowMs)).filter((value): value is ScoreSnapshot => value !== null)
+    .sort((first, second) => second.at - first.at || first.nodeId.localeCompare(second.nodeId));
+  const counts = new Map<string, number>(), snapshots: ScoreSnapshot[] = [];
+  for (const value of candidates) {
+    if (!counts.has(value.nodeId) && counts.size >= SCORE_SNAPSHOT_LIMITS.maxNodes) continue;
+    const previous = snapshots.filter(item => item.nodeId === value.nodeId);
+    if (previous.length >= SCORE_SNAPSHOT_LIMITS.maxPerNode || previous.some(item => item.at - value.at < SCORE_SNAPSHOT_LIMITS.minimumIntervalMs)) continue;
+    counts.set(value.nodeId, (counts.get(value.nodeId) || 0) + 1);
+    snapshots.push(value);
+  }
+  return { version: 1, snapshots };
+}
+
+export function captureScoreSnapshots(input: unknown, trends: Trends, nowMs = Date.now()) {
+  const state = normalizeScoreSnapshots(input, nowMs);
+  const observedThrough = Date.parse(trends.generatedAt);
+  if (!Number.isSafeInteger(observedThrough) || observedThrough > nowMs || nowMs - observedThrough > SCORE_SNAPSHOT_LIMITS.maxReportAgeMs ||
+      !days.includes(trends.window.days) || trends.nodes.length > SCORE_SNAPSHOT_LIMITS.maxNodes ||
+      trends.nodes.some(node => !validId(node.id)) || new Set(trends.nodes.map(node => node.id)).size !== trends.nodes.length) {
+    throw new PublicError('评分快照需要最新的有界健康报告');
+  }
+  let captured = 0;
+  const retainedNodes = new Set(state.snapshots.map(item => item.nodeId));
+  for (const node of trends.nodes) {
+    if (!retainedNodes.has(node.id) && retainedNodes.size >= SCORE_SNAPSHOT_LIMITS.maxNodes) continue;
+    const previous = state.snapshots.find(item => item.nodeId === node.id);
+    if (previous && (nowMs - previous.at < SCORE_SNAPSHOT_LIMITS.minimumIntervalMs || previous.observedThrough >= observedThrough)) continue;
+    const value = snapshot({ nodeId: node.id, score: node.score, samples: node.samples,
+      coverage: node.coverage.state, at: nowMs, observedThrough, windowDays: trends.window.days }, nowMs);
+    if (!value) throw new PublicError('评分快照报告无效');
+    state.snapshots.unshift(value);
+    retainedNodes.add(node.id);
+    captured++;
+  }
+  state.snapshots = state.snapshots.sort((first, second) => second.at - first.at || first.nodeId.localeCompare(second.nodeId)).slice(0, SCORE_SNAPSHOT_LIMITS.maxSnapshots);
+  return { state: normalizeScoreSnapshots(state, nowMs), captured, skipped: trends.nodes.length - captured };
+}
+
+export function scoreSnapshotReport(input: unknown, nodeIds: string[], nowMs = Date.now()) {
+  if (!Array.isArray(nodeIds) || nodeIds.length > SCORE_SNAPSHOT_LIMITS.maxNodes || nodeIds.some(nodeId => !validId(nodeId)) ||
+      new Set(nodeIds).size !== nodeIds.length) throw new PublicError('评分快照节点选择无效');
+  const state = normalizeScoreSnapshots(input, nowMs);
+  return { version: 1, scope: 'explicit_retained_tcp_score_snapshots', limits: SCORE_SNAPSHOT_LIMITS,
+    nodes: nodeIds.map(nodeId => ({ id: nodeId, snapshots: state.snapshots.filter(item => item.nodeId === nodeId).map(item => ({ ...item })) })) };
+}

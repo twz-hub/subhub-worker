@@ -1,4 +1,5 @@
 import type { Context, Handler, Session } from './types';
+import { deviceCategory } from './device-sessions';
 import { AppSignal, base64Decode, base64Encode, fail, id, json, now, ok, randomHex, safeEqual, sha256, str, textEncoder } from './util';
 
 const COOKIE = 'subhub_panel', HOST_COOKIE = '__Host-subhub_panel', TTL = 7 * 86400;
@@ -53,27 +54,35 @@ export async function getSession(ctx: Context): Promise<Session | null> {
         typeof data.id !== 'string' || !data.id || data.id.length > 128 ||
         typeof data.version !== 'string' || !data.version || data.version.length > 128 ||
         !Number.isSafeInteger(data.exp) || data.exp <= Date.now() || data.exp > Date.now() + TTL * 1000 + 60000) return null;
+    if (data.sid !== undefined && (typeof data.sid !== 'string' || !/^[a-f0-9]{32}$/.test(data.sid))) return null;
     const user = await ctx.env.DB.prepare('SELECT id,username,role,session_version FROM users WHERE id=?').bind(data.id).first<any>();
     if (!user || user.session_version !== data.version) return null;
-    return { id: user.id, username: user.username, role: user.role, version: user.session_version };
+    if (data.sid && !await ctx.env.CLOUD?.checkDeviceSession?.(user.id, user.session_version, data.sid)) return null;
+    return { id: user.id, username: user.username, role: user.role, version: user.session_version, ...(data.sid ? { sid: data.sid } : {}) };
   } catch (error) {
     if (error instanceof AppSignal) throw error;
     return null;
   }
 }
 async function loginResponse(ctx: Context, user: any) {
-  const payload = base64Url(JSON.stringify({ id: user.id, version: user.session_version, exp: Date.now() + TTL * 1000 }));
+  const createdAt = Date.now(), exp = createdAt + TTL * 1000;
+  const sid = ctx.env.CLOUD?.registerDeviceSession ? randomHex(16) : undefined;
+  if (sid && !await ctx.env.CLOUD!.registerDeviceSession!({ sid, userId: user.id, version: user.session_version,
+    device: deviceCategory(ctx.request.headers.get('User-Agent')), createdAt, lastSeenAt: createdAt, expiresAt: exp })) {
+    return fail('会话容量已满，请撤销旧设备后重试', 503);
+  }
+  const payload = base64Url(JSON.stringify({ id: user.id, version: user.session_version, exp, ...(sid ? { sid } : {}) }));
   return json({ ok: true, username: user.username, role: user.role }, 200, { 'Set-Cookie': cookie(ctx, payload + '.' + await signature(payload, secret(ctx))) });
 }
 const publicPaths = new Set(['/api/panel/status', '/api/me', '/api/login', '/api/setup', '/api/register']);
-const readPaths = new Set(['/api/my/subscription']);
+const readPaths = new Set(['/api/my/subscription', '/api/me/sessions', '/api/my/overview', '/api/my/nodes', '/api/my/subscription/check']);
 export async function authorize(ctx: Context): Promise<Response | null> {
   if (publicPaths.has(ctx.url.pathname)) return null;
   ctx.session = await getSession(ctx) || undefined;
   if (!ctx.session) return fail('请先登录', 401, { auth: true, setup_required: !await hasUsers(ctx) });
   if (ctx.session.role === 'admin') return null;
   if (ctx.request.method === 'GET' && readPaths.has(ctx.url.pathname)) return null;
-  if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/logout', '/api/me/password', '/api/me/sessions/revoke-all'].includes(ctx.url.pathname)) return null;
+  if (ctx.request.method === 'POST' && ['/api/my/subscription/request', '/api/my/subscription/rotate', '/api/logout', '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions/revoke'].includes(ctx.url.pathname)) return null;
   return fail('需要管理员权限', 403, { need_admin: true });
 }
 
@@ -104,6 +113,19 @@ async function releaseAttempts(ctx: Context, ...attempts: Attempt[]): Promise<vo
 }
 
 export const authRoutes: Record<string, Handler> = {
+  'GET /api/me/sessions': async ctx => {
+    if (!ctx.session) return fail('请先登录', 401);
+    return ok({ sessions: await ctx.env.CLOUD?.deviceSessions?.(ctx.session.id, ctx.session.version, ctx.session.sid) || [],
+      managed: Boolean(ctx.env.CLOUD?.deviceSessions), currentSessionManaged: Boolean(ctx.session.sid),
+      legacySessions: 'not_enumerable_use_revoke_all', limit: 20 });
+  },
+  'POST /api/me/sessions/revoke': async ctx => {
+    if (!ctx.session) return fail('请先登录', 401);
+    if (typeof ctx.data.id !== 'string' || !/^[a-f0-9]{32}$/.test(ctx.data.id)) return fail('会话编号无效');
+    if (!ctx.env.CLOUD?.revokeDeviceSession) return fail('设备会话管理不可用', 503);
+    if (!await ctx.env.CLOUD.revokeDeviceSession(ctx.session.id, ctx.session.version, ctx.data.id)) return fail('会话不存在', 404);
+    return json({ ok: true, revoked: true }, 200, ctx.data.id === ctx.session.sid ? { 'Set-Cookie': cookie(ctx, '', 0) } : {});
+  },
   'GET /api/panel/status': async ctx => ok({ protected: true, setup_required: !await hasUsers(ctx) }),
   'GET /api/me': async ctx => {
     const session = await getSession(ctx);

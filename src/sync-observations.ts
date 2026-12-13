@@ -1,0 +1,131 @@
+export const SOURCE_SYNC_LIMIT = 100;
+export const SOURCE_MUTATION_LIMIT = 20;
+export const SOURCE_MUTATION_WINDOW_MS = 60_000;
+const MAX_TIMESTAMP = 8_640_000_000_000_000;
+
+export type SourceSyncOutcome = 'changed' | 'unchanged' | 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed';
+export type SourceSyncErrorCode = Extract<SourceSyncOutcome, 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed'>;
+
+export interface SourceSyncObservation {
+  attempts: number;
+  successes: number;
+  lastHashHit: number;
+  lastSyncAt: number | null;
+  lastAttemptAt: number | null;
+  lastHashHitAt: number | null;
+  observedSince: number | null;
+  lastError: { code: SourceSyncErrorCode; at: number } | null;
+}
+
+export interface SourceMutationWindow {
+  startedAt: number;
+  count: number;
+}
+
+export interface SyncObservationsState {
+  sources: Record<string, SourceSyncObservation>;
+  mutationWindow: SourceMutationWindow;
+}
+
+const outcomes = new Set<SourceSyncOutcome>(['changed', 'unchanged', 'parse_failed', 'fetch_failed', 'quota_limited', 'sync_failed']);
+const errors = new Set<SourceSyncErrorCode>(['parse_failed', 'fetch_failed', 'quota_limited', 'sync_failed']);
+const validSourceId = (value: string) => /^[\w-]{1,128}$/.test(value);
+const safeCounter = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
+const validTimestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= MAX_TIMESTAMP;
+
+function emptyObservation(): SourceSyncObservation {
+  return { attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null,
+    lastHashHitAt: null, observedSince: null, lastError: null };
+}
+
+function safeObject<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+export function normalizeSyncObservations(input: unknown): SyncObservationsState {
+  const state = input && typeof input === 'object' && !Array.isArray(input)
+    ? input as Record<string, unknown> : {};
+  const rawSources = state.sources && typeof state.sources === 'object' && !Array.isArray(state.sources)
+    ? state.sources as Record<string, unknown> : {};
+  const sourceEntries = Object.entries(rawSources).filter(([id]) => validSourceId(id))
+    .sort(([, left], [, right]) => {
+      const a = left && typeof left === 'object' ? (left as Record<string, unknown>).lastAttemptAt : null;
+      const b = right && typeof right === 'object' ? (right as Record<string, unknown>).lastAttemptAt : null;
+      return (validTimestamp(a) ? a : 0) - (validTimestamp(b) ? b : 0);
+    }).slice(-SOURCE_SYNC_LIMIT);
+  const sources = safeObject<SourceSyncObservation>();
+  for (const [id, value] of sourceEntries) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const raw = value as Record<string, unknown>;
+    const attempts = safeCounter(raw.attempts);
+    const successes = Math.min(attempts, safeCounter(raw.successes));
+    const observation: SourceSyncObservation = {
+      attempts, successes,
+      lastHashHit: Math.min(successes, safeCounter(raw.lastHashHit)),
+      lastSyncAt: validTimestamp(raw.lastSyncAt) ? raw.lastSyncAt : null,
+      lastAttemptAt: validTimestamp(raw.lastAttemptAt) ? raw.lastAttemptAt : null,
+      lastHashHitAt: validTimestamp(raw.lastHashHitAt) ? raw.lastHashHitAt : null,
+      observedSince: validTimestamp(raw.observedSince) ? raw.observedSince : null,
+      lastError: raw.lastError && typeof raw.lastError === 'object' && !Array.isArray(raw.lastError) &&
+        errors.has((raw.lastError as Record<string, unknown>).code as SourceSyncErrorCode) &&
+        validTimestamp((raw.lastError as Record<string, unknown>).at)
+        ? { code: (raw.lastError as { code: SourceSyncErrorCode }).code,
+          at: (raw.lastError as { at: number }).at } : null,
+    };
+    Object.defineProperty(sources, id, { value: observation, writable: true, configurable: true, enumerable: true });
+  }
+  const rawWindow = state.mutationWindow && typeof state.mutationWindow === 'object' && !Array.isArray(state.mutationWindow)
+    ? state.mutationWindow as Record<string, unknown> : {};
+  return { sources, mutationWindow: {
+    startedAt: validTimestamp(rawWindow.startedAt) ? rawWindow.startedAt : 0,
+    count: Math.min(SOURCE_MUTATION_LIMIT, safeCounter(rawWindow.count)),
+  } };
+}
+
+export function recordSourceSync(stateInput: SyncObservationsState, sourceId: string, outcome: SourceSyncOutcome, at = Date.now()): SyncObservationsState {
+  if (!validSourceId(sourceId) || !outcomes.has(outcome) || !validTimestamp(at)) return stateInput;
+  const state = normalizeSyncObservations(stateInput);
+  const observation = Object.hasOwn(state.sources, sourceId) ? state.sources[sourceId] : emptyObservation();
+  if (observation.observedSince === null) observation.observedSince = at;
+  observation.attempts++;
+  observation.lastAttemptAt = at;
+  if (outcome === 'changed' || outcome === 'unchanged') {
+    observation.successes++;
+    observation.lastSyncAt = at;
+    observation.lastError = null;
+    if (outcome === 'unchanged') {
+      observation.lastHashHit++;
+      observation.lastHashHitAt = at;
+    }
+  } else {
+    observation.lastError = { code: outcome, at };
+  }
+  Object.defineProperty(state.sources, sourceId, { value: observation, writable: true, configurable: true, enumerable: true });
+  return normalizeSyncObservations(state);
+}
+
+export function sourceSyncObservation(stateInput: SyncObservationsState, sourceId: string) {
+  const state = normalizeSyncObservations(stateInput);
+  return Object.hasOwn(state.sources, sourceId) ? state.sources[sourceId] : emptyObservation();
+}
+
+export function forgetSourceSync(stateInput: SyncObservationsState, sourceId: string): SyncObservationsState {
+  if (!validSourceId(sourceId)) return stateInput;
+  const state = normalizeSyncObservations(stateInput);
+  if (Object.hasOwn(state.sources, sourceId)) delete state.sources[sourceId];
+  return state;
+}
+
+export function admitSourceMutation(stateInput: SyncObservationsState, at = Date.now()): { state: SyncObservationsState; retrySeconds: number | null } {
+  const state = normalizeSyncObservations(stateInput);
+  if (!validTimestamp(at)) return { state, retrySeconds: 1 };
+  const elapsed = at - state.mutationWindow.startedAt;
+  if (state.mutationWindow.startedAt <= 0 || elapsed >= SOURCE_MUTATION_WINDOW_MS || elapsed < 0) {
+    state.mutationWindow = { startedAt: at, count: 0 };
+  }
+  if (state.mutationWindow.count >= SOURCE_MUTATION_LIMIT) {
+    return { state, retrySeconds: Math.max(1, Math.ceil((SOURCE_MUTATION_WINDOW_MS - (at - state.mutationWindow.startedAt)) / 1000)) };
+  }
+  state.mutationWindow.count++;
+  return { state, retrySeconds: null };
+}

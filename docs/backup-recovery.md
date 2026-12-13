@@ -1,5 +1,13 @@
 # Independent backup and recovery
 
+## Verify and rotate an encrypted archive
+
+`node scripts/backup-archive.mjs verify --input FILE` authenticates and validates an existing `SUBHUB01` archive without writing plaintext. Supply the existing passphrase through `SUBHUB_BACKUP_PASSPHRASE`; the command returns only fixed metadata and `verified:true`. It does not prove that the backup can be restored against a future schema; continue to run the isolated recovery drill.
+
+`node scripts/backup-archive.mjs rekey --input FILE --output NEW_FILE` decrypts in memory and creates a fresh v01 archive with a new salt and IV. Supply the old passphrase through `SUBHUB_BACKUP_PASSPHRASE` and the distinct new passphrase through `SUBHUB_BACKUP_NEW_PASSPHRASE`, each 32–4096 UTF-8 bytes. Both values belong in a local private environment supplied by a password manager, never command arguments or committed files. Remove them from the environment after use. The original archive remains unchanged and existing destinations are rejected. Verify the new archive with its new passphrase and retain the original until recovery and independent storage checks pass.
+
+All file-producing operations now write a private 0600 temporary file beside the destination, flush it, and publish the complete file using an exclusive hard link. The destination is never partially visible or overwritten; filesystems without hard-link support fail closed. Ordinary failures remove temporary files. A process or machine crash can leave a private temporary file (including plaintext for an explicit decrypt operation), so use a private directory and inspect stale `.subhub-archive-*.tmp` files after a crash. Verification and rekey do not create plaintext temporary files. JavaScript strings and crypto-internal allocations cannot be guaranteed erased; the tool clears its directly held plaintext and derived-key buffers where possible. Worker backups and Cloudflare secrets are unchanged.
+
 ## Existing backup scope
 
 SubHub already keeps the latest seven daily automatic business backups in the
@@ -8,6 +16,18 @@ and these backups. Export a business backup from the authenticated settings page
 and retain a separate encrypted copy on storage with an independent failure
 boundary. This document and the local tool do not configure automatic exports,
 external storage, retention, or a production backup schedule.
+
+Migration `0005_backup_integrity.sql` adds a nullable SHA-256 digest to automatic
+backup metadata. New backups store the digest in the same transaction as their
+UTF-8 size and ordered chunks. Download checks consecutive chunk indexes, size,
+valid bounded backup JSON (a top-level object with a `nodes` array) and the digest before releasing the body. The same root shape is enforced before serialization so malformed internal payloads are not emitted as downloadable backups. Serialization also validates its produced JSON against that bounded parser, so inherited or custom `toJSON` hooks cannot emit a malformed root or omit the backup body. A damaged backup is rejected with a fixed validation error; its content is never returned.
+`X-Backup-Integrity: sha256` identifies full digest verification. Older records
+with no digest remain readable with `X-Backup-Integrity: legacy-size`; their
+size, chunk sequence and JSON are checked, but same-size valid JSON tampering
+cannot be detected. The digest detects corruption, not malicious database edits
+that also replace the digest. No migration is run by the archive or drill tools.
+An existing backup for today's date is verified before automatic backup reports
+success; corruption is reported as failure rather than silently accepted.
 
 Business JSON backups include nodes, provider sources, administrator subscription
 tokens and supported settings. They can contain provider URLs, node passwords,
@@ -85,10 +105,14 @@ according to the storage owner's policy after verification.
 ## Repeatable synthetic recovery drill
 
 ```powershell
-node --import tsx --test tests/backup-archive.test.mjs tests/backup-recovery-drill.test.ts
+npm run backup:drill
 ```
 
-The drill applies the actual `0001` through `0003` migrations to two separate
+The command prints one redacted JSON report with `healthy`, timestamps, scope,
+check names and a fixed error code. It returns nonzero on failure or timeout;
+child test output is excluded. It accepts no backup path, deployment URL or
+credentials and does not inherit application secrets into the test process.
+The drill applies the actual `0001` through `0005` migrations to two separate
 in-memory SQLite databases, exports synthetic business data with `backupPayload`,
 encrypts/decrypts temporary files, and restores with the real `restoreBackup`.
 It checks nodes, grouping, health history, provider references, business tokens
@@ -96,3 +120,9 @@ and settings, plus retention of target users, session versions, personal
 authorizations and the deployment's disabled remote-HTTP policy. It does not
 open Wrangler state, read real backups or secrets, contact production, perform
 a production restore, or prove a real independent backup exists.
+
+Archive tests reject wrong passwords, tampering and truncation. Integrity tests
+reject missing/reordered chunks, size mismatches and digest corruption. A
+transaction failure injected during restore verifies that the previous business
+inventory survives rollback. For detailed local test diagnostics, run
+`node --import tsx --test tests/backup-archive.test.mjs tests/backup-integrity.test.ts tests/backup-recovery-drill.test.ts`.

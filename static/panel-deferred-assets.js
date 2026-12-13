@@ -2,6 +2,8 @@
 
 (() => {
   const definitions = Object.freeze({
+    userWorkspace: { mount: '', button: '', label: '个人工作区', script: 'user-workspace', style: 'user-workspace' },
+    personalDownload: { mount: '', button: '', label: '个人订阅下载', script: 'personal-download', style: 'user-workspace' },
     panelLayout: { mount: 'panelLayoutMount', button: 'panelLayoutLoad', label: '加载布局设置', script: 'panel-layout', style: 'panel-layout' },
     sharePage: { mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '订阅分享页二期', script: 'panel-share-page-v2', style: 'panel-share-page-v2' },
     panelKeyboardMacros: { mount: 'panelKeyboardMacrosMount', button: 'panelKeyboardMacrosLoad', label: '打开导航宏', script: 'panel-keyboard-macros', style: 'panel-keyboard-macros' },
@@ -169,5 +171,24 @@
     return Object.freeze(counts);
   }
 
-  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, snapshot, names: Object.freeze(Object.keys(definitions)) });
+  async function loadAsset(name) {
+    const definition = definitions[name];
+    if (!definition) return false;
+    let record = records.get(name);
+    if (!record) {
+      record = { name, definition, guard: {}, loaded: false, styleLoaded: false, scriptLoaded: false };
+      records.set(name, record);
+    }
+    if (record.loaded) return true;
+    try {
+      await loadStyle(record);
+      await loadScript(record);
+      record.loaded = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, loadAsset, snapshot, names: Object.freeze(Object.keys(definitions)) });
 })();

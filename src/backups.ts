@@ -1,10 +1,13 @@
 import type { Env, NodeRecord } from './types';
 import { backupPayload, defaults, nodeInsertStatements } from './store';
 import { detectCountry, fingerprint, FINGERPRINT_VERSION, normalizeNode, regionOrder } from './parser';
-import { id, int, jsonBatches, now, parseJSON, PublicError, str, textEncoder } from './util';
+import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
 import { publicURL } from './fetch';
-import { serializeBackup } from './backup-format';
+import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from './backup-format';
 import { isImportSource } from './source-groups';
+import { normalizeNodeMergePolicy } from './node-merge-policy';
+import { normalizeHealthAlertRules } from './health-alerts';
+import { normalizeSourcePreflightPolicy } from './source-preflight';
 
 function observationOrder(value: string | null): string {
   if (!value) return '';
@@ -37,6 +40,9 @@ function latestHistory(group: NodeRecord[]): NodeRecord['history'] {
 
 export function normalizeSettings(data: Record<string, any>) {
   const patch: Record<string, unknown> = {};
+  if ('health_alert_rules' in data) patch.health_alert_rules = normalizeHealthAlertRules(data.health_alert_rules);
+  if ('source_preflight_policy' in data) patch.source_preflight_policy = normalizeSourcePreflightPolicy(data.source_preflight_policy);
+  if ('node_merge_policy' in data) patch.node_merge_policy = normalizeNodeMergePolicy(data.node_merge_policy);
   const limits: Record<string, [number, number]> = { check_interval_min: [0, 1440], check_timeout_s: [1, 10],
     auto_disable_n: [0, 99], auto_sync_min: [0, 1440], clash_sync_min: [0, 1440], check_concurrency: [1, 3] };
   for (const [key, [min, max]] of Object.entries(limits)) if (key in data) {
@@ -75,12 +81,36 @@ export function normalizeSettings(data: Record<string, any>) {
   return patch;
 }
 
+export async function readVerifiedBackup(env: Env, name: string): Promise<{ body: string; integrity: 'sha256' | 'legacy-size' } | null> {
+  const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
+  if (!metadata) return null;
+  const invalid = () => new PublicError('备份完整性校验失败，请选择其他备份');
+  if (!Number.isSafeInteger(metadata.size) || metadata.size < 1 || metadata.size > BACKUP_MAX_BODY) throw invalid();
+  const chunks = await env.DB.prepare('SELECT part,body FROM backup_chunks WHERE name=? ORDER BY part').bind(name).all<{ part: number; body: string }>();
+  if (!chunks.results.length || chunks.results.some((chunk, index) => chunk.part !== index || typeof chunk.body !== 'string' || !chunk.body.length)) throw invalid();
+  let length = 0;
+  for (const chunk of chunks.results) {
+    length += chunk.body.length;
+    if (length > BACKUP_MAX_BODY) throw invalid();
+  }
+  const body = chunks.results.map(chunk => chunk.body).join('');
+  if (textEncoder.encode(body).byteLength !== metadata.size) throw invalid();
+  try {
+    const payload = parseBackup(body);
+    if (!Array.isArray(payload.nodes)) throw invalid();
+  } catch { throw invalid(); }
+  if (metadata.sha256 !== null) {
+    if (!/^[a-f0-9]{64}$/.test(metadata.sha256) || await sha256(body) !== metadata.sha256) throw invalid();
+  }
+  return { body, integrity: metadata.sha256 === null ? 'legacy-size' : 'sha256' };
+}
+
 export async function saveAutoBackup(env: Env) {
   const date = now().slice(0, 10), name = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
-  if (await env.DB.prepare('SELECT 1 FROM backups WHERE name=?').bind(name).first()) return;
+  if (await readVerifiedBackup(env, name)) return;
   const payload = serializeBackup(await backupPayload(env));
   const size = textEncoder.encode(payload).byteLength;
-  const statements = [env.DB.prepare('INSERT INTO backups(name,size,created) VALUES(?,?,?)').bind(name, size, now())];
+  const statements = [env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)').bind(name, size, now(), await sha256(payload))];
   const chunkSize = 100000;
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + chunkSize, payload.length);

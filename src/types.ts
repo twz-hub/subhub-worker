@@ -19,6 +19,7 @@ export interface Session {
   username: string;
   role: 'admin' | 'user';
   version: string;
+  sid?: string;
 }
 
 export interface Context {

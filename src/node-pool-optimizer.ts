@@ -1,0 +1,120 @@
+import { PublicError } from './util';
+
+export const NODE_POOL_LIMITS = Object.freeze({ nodes: 5000, maxBatch: 100 });
+
+export interface NodePoolCandidate {
+  id: string;
+  lastCheckAt: number | null;
+  pinned: boolean;
+}
+
+export interface NodePoolBatchPlan {
+  version: 1;
+  order: 'never-checked,pinned,oldest,cursor-id';
+  cursorStatus: 'initial' | 'continued' | 'stale_restart';
+  candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
+  nextCursorId: string | null;
+  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number; limitReached: boolean; cursorWrappedSelected: number;
+    selectedInventoryPercent: number | null;
+    cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
+    priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
+}
+
+const invalid = () => new PublicError('节点池计划输入无效');
+const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+
+function priority(candidate: NodePoolCandidate): readonly [number, number, number, string] {
+  return [candidate.lastCheckAt === null ? 0 : 1, candidate.pinned ? 0 : 1,
+    candidate.lastCheckAt ?? 0, candidate.id];
+}
+
+function compareBase(left: NodePoolCandidate, right: NodePoolCandidate): number {
+  const a = priority(left), b = priority(right);
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  if (a[2] !== b[2]) return a[2] - b[2];
+  return a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0;
+}
+
+function compare(left: NodePoolCandidate, right: NodePoolCandidate, cursor: NodePoolCandidate | null): number {
+  if (!cursor) return compareBase(left, right);
+  const leftRank = compareBase(left, cursor) > 0 ? 0 : 1;
+  const rightRank = compareBase(right, cursor) > 0 ? 0 : 1;
+  if (leftRank !== rightRank) return leftRank - rightRank;
+  return compareBase(left, right);
+}
+
+function candidate(input: unknown): NodePoolCandidate {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
+  const raw = input as Record<string, unknown>;
+  if (!validId(raw.id) || typeof raw.pinned !== 'boolean' || raw.lastCheckAt !== null &&
+      (!Number.isSafeInteger(raw.lastCheckAt) || Number(raw.lastCheckAt) < 0 || Number(raw.lastCheckAt) > 8_640_000_000_000_000)) throw invalid();
+  return { id: raw.id, lastCheckAt: raw.lastCheckAt as number | null, pinned: raw.pinned };
+}
+
+function heapPush(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null): void {
+  heap.push(value);
+  let index = heap.length - 1;
+  while (index > 0) {
+    const parent = Math.floor((index - 1) / 2);
+    if (compare(heap[parent], heap[index], cursor) >= 0) break;
+    [heap[parent], heap[index]] = [heap[index], heap[parent]];
+    index = parent;
+  }
+}
+
+function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null): void {
+  heap[0] = value;
+  let index = 0;
+  while (true) {
+    const left = index * 2 + 1, right = left + 1;
+    let largest = index;
+    if (left < heap.length && compare(heap[left], heap[largest], cursor) > 0) largest = left;
+    if (right < heap.length && compare(heap[right], heap[largest], cursor) > 0) largest = right;
+    if (largest === index) break;
+    [heap[index], heap[largest]] = [heap[largest], heap[index]];
+    index = largest;
+  }
+}
+
+export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null): NodePoolBatchPlan {
+  if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
+      limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter)) throw invalid();
+  const cursorInput = cursorAfter === null ? undefined : input.find(value => !!value && typeof value === 'object' &&
+    !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
+  const cursor = cursorInput === undefined ? null : candidate(cursorInput);
+  const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
+  const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  let cursorEligibleAfter = 0, cursorEligibleBefore = 0;
+  for (const value of input) {
+    const row = candidate(value);
+    if (seen.has(row.id)) throw invalid();
+    seen.add(row.id);
+    if (row.lastCheckAt === null) eligible.never_checked++;
+    else if (row.pinned) eligible.pinned++;
+    else eligible.oldest_check++;
+    if (cursor !== null) {
+      if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
+      else cursorEligibleBefore++;
+    }
+    if (heap.length < limit) heapPush(heap, row, cursor);
+    else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
+  }
+  const candidates = heap.sort((left, right) => compare(left, right, cursor)).map(row => ({ ...row,
+    selectionReason: row.lastCheckAt === null ? 'never_checked' as const : row.pinned ? 'pinned' as const : 'oldest_check' as const,
+    cursorWrapped: cursor !== null && compareBase(row, cursor) <= 0 }));
+  const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  for (const row of candidates) selected[row.selectionReason]++;
+  return { version: 1, order: 'never-checked,pinned,oldest,cursor-id',
+    cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
+    nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
+    metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit,
+      limitReached: candidates.length === limit,
+      cursorWrappedSelected: candidates.filter(row => row.cursorWrapped).length,
+      selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
+      cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
+      cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
+      priorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const).map(reason => ({ reason,
+        eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
+        selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null })) } };
+}

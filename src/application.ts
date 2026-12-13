@@ -5,15 +5,18 @@ import { subscriptionAccessRoutes } from './subscription-access';
 import { accountSecurityRoutes } from './account-security';
 import { healthAnalyticsRoutes } from './health-analytics';
 import { subscriptionToolRoutes } from './subscription-tools';
-import { AppSignal, fail, PublicError, secureHeaders } from './util';
+import { userPortalRoutes } from './user-portal';
+import { AppSignal, fail, PublicError, secureHeaders, sha256 } from './util';
 import { errorResponse } from './error-response';
 import { INBOUND_BODY_TIMEOUT_MS, MAX_BODY, readLimited } from './fetch';
 import { BACKUP_MAX_BODY, parseBackup } from './backup-format';
 import { API_JSON_LIMITS, assertJsonTextLimits } from './json-limits';
 import { ensureIdentity } from './identity';
 import { isSmallJsonPost, readSmallJsonBody } from './request-body';
+import { isAuditedAction } from './audit-log';
+import { API_VERSION, canonicalApiRequest } from './api-version';
 
-const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes, ...accountSecurityRoutes, ...healthAnalyticsRoutes, ...subscriptionToolRoutes };
+const routes = { ...apiRoutes, ...authRoutes, ...subscriptionAccessRoutes, ...accountSecurityRoutes, ...healthAnalyticsRoutes, ...subscriptionToolRoutes, ...userPortalRoutes };
 const methods = new Map<string, string[]>();
 for (const route of Object.keys(routes)) {
   const [method, path] = route.split(' ');
@@ -21,6 +24,7 @@ for (const route of Object.keys(routes)) {
 }
 
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
+const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
 
 async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Context; route: Handler } | Response> {
   const url = new URL(request.url);
@@ -34,6 +38,19 @@ async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Co
   }
   const authError = await authorize(ctx);
   if (authError) return authError;
+  if (env.CLOUD?.admitApiRequest) {
+    const owner = ctx.session ? await sha256('api-owner:' + ctx.session.id) : '';
+    const admitted = admittedRequests.get(request);
+    if (!admitted || admitted.env !== env || admitted.owner !== owner) {
+      const retry = env.CLOUD.admitApiRequest(request.method, url.pathname, owner);
+      if (retry > 0) {
+        const response = fail('接口请求过于频繁，请稍后重试', 429, { retry_after: retry });
+        response.headers.set('Retry-After', String(retry));
+        return response;
+      }
+      admittedRequests.set(request, { env, owner });
+    }
+  }
   return { ctx, route };
 }
 
@@ -59,6 +76,9 @@ async function readRequestBody(request: Request, pathname: string): Promise<Reco
 
 export async function preauthorizeApplicationRequest(request: Request, env: Env): Promise<Response | null> {
   try {
+    const canonical = canonicalApiRequest(request);
+    if (canonical instanceof Response) return secureResponse(canonical, request.url);
+    request = canonical;
     const pathname = new URL(request.url).pathname;
     if (pathname.startsWith('/sub/')) return secureResponse(fail('方法不允许', 405), request.url);
     const dispatch = await prepareApiDispatch(request, env);
@@ -70,6 +90,9 @@ export async function preauthorizeApplicationRequest(request: Request, env: Env)
 
 export async function prepareApplicationRequestBody(request: Request): Promise<Response | null> {
   try {
+    const canonical = canonicalApiRequest(request);
+    if (canonical instanceof Response) return secureResponse(canonical, request.url);
+    request = canonical;
     const data = await readRequestBody(request, new URL(request.url).pathname);
     if (data instanceof Response) return secureResponse(data, request.url);
     preparedBodies.set(request, data);
@@ -91,20 +114,31 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.signal.aborted) return cancelledRequestResponse(request);
   if (dispatch instanceof Response) return dispatch;
   const { ctx, route } = dispatch;
+  const action = request.method + ' ' + url.pathname;
+  const record = (response: Response) => {
+    if (ctx.session?.role === 'admin' && isAuditedAction(action)) {
+      try { env.CLOUD?.recordAdminAudit?.({ action, status: response.status }); }
+      catch { console.error('audit_record_deferred'); }
+    }
+    return response;
+  };
+  try {
   if (ctx.session) await ensureIdentity(env);
-  if (request.signal.aborted) return cancelledRequestResponse(request);
+  if (request.signal.aborted) return record(cancelledRequestResponse(request));
   if (ctx.session?.role === 'admin' && ['/api/restore', '/api/backup', '/api/backups/download'].includes(url.pathname)) env.CLOUD?.invalidate();
   if (request.method === 'POST') {
     const data = preparedBodies.get(request) ?? await readRequestBody(request, url.pathname);
-    if (data instanceof Response) return data;
+    if (data instanceof Response) return record(data);
     ctx.data = data;
   }
-  if (request.signal.aborted) return cancelledRequestResponse(request);
-  return route(ctx);
+  if (request.signal.aborted) return record(cancelledRequestResponse(request));
+  return record(await route(ctx));
+  } catch (error) { return record(errorResponse(error)); }
 }
 
 export function secureResponse(response: Response, requestUrl?: string | URL): Response {
   const headers = secureHeaders(response.headers, requestUrl);
+  if (requestUrl && /^\/api(?:\/|$)/.test(new URL(requestUrl).pathname)) headers.set('X-Subhub-API-Version', API_VERSION);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
@@ -114,7 +148,10 @@ export function cancelledRequestResponse(request: Request): Response {
 
 export async function applicationFetch(request: Request, env: Env): Promise<Response> {
   let response: Response;
-  try { response = await handle(request, env); }
+  try {
+    const canonical = canonicalApiRequest(request);
+    response = canonical instanceof Response ? canonical : await handle(canonical, env);
+  }
   catch (error) { response = errorResponse(error); }
   return secureResponse(response, request.url);
 }

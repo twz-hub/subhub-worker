@@ -1,16 +1,26 @@
 import { API_JSON_LIMITS, assertJsonTextLimits, assertJsonValueLimits, type JsonLimits } from './json-limits';
 import { PublicError } from './util';
+import { validateMetadataBackup } from './metadata-backup';
 
 // Backup uploads alone need room for the supported 5,000-node library and history.
 export const BACKUP_MAX_BODY = 32 * 1024 * 1024;
 export const BACKUP_JSON_LIMITS: JsonLimits = {
   ...API_JSON_LIMITS, containers: 250_000, values: 2_500_000,
-  rootKeys: new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings']),
+  rootKeys: new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings', 'metadata']),
 };
+
+function assertBackupRoot(payload: unknown): asserts payload is Record<string, any> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Array.isArray((payload as Record<string, unknown>).nodes)) {
+    throw new PublicError('备份格式无效');
+  }
+}
 
 export function parseBackup(text: string): Record<string, any> {
   assertJsonTextLimits(text, BACKUP_JSON_LIMITS);
-  return JSON.parse(text);
+  const payload = JSON.parse(text);
+  assertBackupRoot(payload);
+  if (Object.hasOwn(payload, 'metadata')) validateMetadataBackup(payload.metadata);
+  return payload;
 }
 
 function withinByteLimit(text: string): boolean {
@@ -28,11 +38,15 @@ function withinByteLimit(text: string): boolean {
 }
 
 export function serializeBackup(payload: Record<string, unknown>): string {
+  assertBackupRoot(payload);
   assertJsonValueLimits(payload, BACKUP_JSON_LIMITS);
+  if (Object.hasOwn(payload, 'metadata')) validateMetadataBackup(payload.metadata);
   const serialized = JSON.stringify(payload);
+  if (typeof serialized !== 'string') throw new PublicError('备份格式无效');
   // Count UTF-8 without allocating another full-size encoded backup buffer.
   if (!withinByteLimit(serialized)) {
     throw new PublicError('备份超过 32 MiB 限制，请减少库存或节点历史后重试');
   }
+  parseBackup(serialized);
   return serialized;
 }

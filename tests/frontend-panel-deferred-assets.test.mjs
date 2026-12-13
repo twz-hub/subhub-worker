@@ -73,6 +73,16 @@ test('new feature assets are absent from eager HTML and exposed as accessible ex
   }
 });
 
+test('personal workspace and download assets can be loaded on demand without eager HTML requests', async () => {
+  const view = fixture();
+  assert.doesNotMatch(html, /(?:user-workspace|personal-download)\.(?:js|css)/);
+  assert.equal(await view.api.loadAsset('userWorkspace'), true);
+  assert.equal(await view.api.loadAsset('personalDownload'), true);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/user-workspace.css', '/user-workspace.js', '/user-workspace.css', '/personal-download.js',
+  ]);
+});
+
 test('authorization and epoch guards prevent mounting after account changes', async () => {
   const view = fixture();
   let authorized = false, epoch = 1, mounted = 0;

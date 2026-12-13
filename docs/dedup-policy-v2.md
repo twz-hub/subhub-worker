@@ -1,0 +1,25 @@
+# 节点跨来源去重策略二期
+
+`buildDedupPolicyV2` 是一个有界、确定性的只读规划器。它按节点身份指纹生成候选保留者，报告字段冲突、字段缺口与同端点不同身份的冲突，但不会删除、改写、转移节点，也不会改变来源归属。每个端点冲突报告 `identityCount`，即该端点下不同身份指纹的数量，以及`distinctSources`，即冲突节点关联的不同来源数量；只暴露计数，不暴露指纹或来源 ID。每个候选组附带`keeperSourceCount`，表示所选保留节点当前关联的来源数量；0表示来源归属未知或未映射，且不影响优先级选择。每个候选组附带固定 `keeperReason` 码，指出决定保留者的首个排序条件：`manual_priority`、`pinned_priority`、`configured_source_priority`、`created_order` 或最终确定性 `stable_id`。`fieldGaps` 仅返回字段名及缺失/存在节点 ID；`fieldCoverage` 为六个固定字段分别汇总存在数、缺失数及 `complete`/`partial`/`absent` 状态，不包含实际字段值。`sourceCoverage` 只给出跨来源成员关系的总量：不同来源数、来源链接数、单来源成员数、多来源成员数与未归属成员数；成员数按0/1/多来源分区统计，不额外返回来源明细或链接值。上述解释不包含端点、指纹或实际字段值，便于面板解释计划但不授予自动合并语义。
+
+默认保留优先级为手动节点、非订阅节点、置顶节点、来源优先级、创建时间和节点 ID。`pinned-first` 可显式将置顶置于手动归属之前；`sourcePriority` 只接受安全来源 ID。字段冲突仅返回字段名和节点 ID，不返回服务器、密码、来源 URL 或指纹。
+
+输入最多 5,000 个节点，每个身份/端点候选组最多 100 个成员，候选组总数最多 100。来源仅接受安全 ID；`sub:<id>` 会投影为 `<id>`，其他带凭据的来源文本不会进入输出。规划结果供人工审核或后续面板消费，当前不接入生产同步或测活队列。
+
+`GET /api/nodes/dedup-plan-v2` 先对完整的至多 5,000 节点库存规划，不按节点 ID 截取样本；超出上限拒绝。来源 ID 从订阅成员关系表和规范 `sub:<id>` 节点来源字段推导，不从任意来源 URL 解析。旧来源无法映射时归入 `legacy`，不会错误提升为手动优先。管理员鉴权与重型限流由 API 层执行。
+
+Phase 10 adds `membersWithConfiguredSourcePriority` to each candidate group. It
+counts members that reference at least one source in the configured priority
+list, without exposing the list through this field. It is diagnostic only and
+does not change keeper ranking or source membership.
+
+Phase 11 adds `distinctValueCount` to each reported `fieldConflicts` item. It
+counts the distinct values among present members without returning those values.
+The summary is diagnostic only and does not change candidate or keeper
+selection.
+
+Phase 12 adds `fullyPopulatedConflictFields`, the number of conflicted fields
+whose values are present on every member in the candidate group. Conflicts with
+missing values remain visible in `fieldConflicts` but are excluded from this
+count, which helps separate complete-value disagreement from partial data. It
+does not expose field values or change keeper selection.

@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { readVerifiedBackup } from '../src/backups.ts';
+import { parseBackup, serializeBackup } from '../src/backup-format.ts';
+import { sha256, textEncoder } from '../src/util.ts';
+import type { Env } from '../src/types.ts';
+
+test('backup integrity validates digest, UTF8 length, contiguous chunks and legacy data', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  for (const name of ['0001_initial.sql', '0005_backup_integrity.sql']) db.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
+  const env = { DB: { prepare(sql: string) {
+    let values: any[] = [];
+    const prepared = { bind(...bound: any[]) { values = bound; return prepared; },
+      async first() { return db.prepare(sql).get(...values) ?? null; },
+      async all() { return { results: db.prepare(sql).all(...values) }; } };
+    return prepared;
+  } } } as unknown as Env;
+  const body = JSON.stringify({ version: 3, nodes: [], settings: { last_check: '完整 🌏' } });
+  const name = 'subhub-auto-synthetic.json';
+  const digest = await sha256(body);
+  const reset = () => {
+    db.exec('DELETE FROM backup_chunks; DELETE FROM backups');
+    db.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)').run(name, textEncoder.encode(body).byteLength, '2026-12-12', digest);
+    db.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)').run(name, 0, body);
+  };
+  reset();
+  assert.deepEqual(await readVerifiedBackup(env, name), { body, integrity: 'sha256' });
+  assert.equal(await readVerifiedBackup(env, 'missing'), null);
+  db.prepare('UPDATE backups SET sha256=NULL').run();
+  assert.deepEqual(await readVerifiedBackup(env, name), { body, integrity: 'legacy-size' });
+  const mutations = [
+    () => db.prepare('UPDATE backup_chunks SET body=?').run(body.replace('完整', '损坏')),
+    () => db.exec('UPDATE backup_chunks SET part=1'),
+    () => db.exec('DELETE FROM backup_chunks'),
+    () => db.exec('UPDATE backups SET size=size+1'),
+    () => db.prepare('UPDATE backups SET sha256=?').run('not-a-digest'),
+    () => {
+      db.prepare('UPDATE backup_chunks SET body=?').run('x'.repeat(textEncoder.encode(body).byteLength));
+      db.exec('UPDATE backups SET sha256=NULL');
+    },
+  ];
+  for (const mutate of mutations) {
+    reset(); mutate();
+    await assert.rejects(readVerifiedBackup(env, name), error => error instanceof Error && error.message === '备份完整性校验失败，请选择其他备份');
+  }
+});
+
+test('backup parser rejects valid JSON roots that cannot represent a backup', () => {
+  for (const text of ['null', '[]', '"backup"', '1', '{}', '{"nodes":{}}']) {
+    assert.throws(() => parseBackup(text), /备份格式无效/);
+  }
+  assert.deepEqual(parseBackup('{"version":3,"nodes":[]}'), { version: 3, nodes: [] });
+});
+
+test('backup serializer rejects malformed roots before producing a downloadable artifact', () => {
+  for (const value of [null, [], {}, { nodes: {} }]) {
+    assert.throws(() => serializeBackup(value as any), /备份格式无效/);
+  }
+  assert.equal(serializeBackup({ version: 3, nodes: [] }), '{"version":3,"nodes":[]}');
+});
+
+test('backup serializer validates the emitted JSON after custom serialization hooks', () => {
+  const malformedRoot = Object.assign(Object.create({ toJSON: () => ({ version: 3, nodes: {} }) }), { nodes: [] });
+  const omittedRoot = Object.assign(Object.create({ toJSON: () => undefined }), { nodes: [] });
+  assert.throws(() => serializeBackup(malformedRoot), /备份格式无效/);
+  assert.throws(() => serializeBackup(omittedRoot), /备份格式无效/);
+});

@@ -15,7 +15,15 @@ export default {
     const url = new URL(request.url);
     let response: Response;
     try {
-      if (url.pathname === '/api' || url.pathname === '/sub' ||
+      if (url.pathname === '/healthz') {
+        response = request.method === 'GET' || request.method === 'HEAD'
+          ? Response.json({ ok: true, service: 'subhub-worker', scope: 'worker' }, {
+            headers: { 'Cache-Control': 'no-store, private' },
+          })
+          : Response.json({ ok: false, error: '方法不允许' }, {
+            status: 405, headers: { Allow: 'GET, HEAD', 'Cache-Control': 'no-store, private' },
+          });
+      } else if (url.pathname === '/api' || url.pathname === '/sub' ||
           url.pathname.startsWith('/api/') || url.pathname.startsWith('/sub/')) {
         response = await coordinator(env).fetch(request);
       } else {

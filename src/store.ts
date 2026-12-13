@@ -1,19 +1,30 @@
 import { Env, NodeRecord, ParsedNode, Settings } from './types';
-import { id, int, jsonBatches, now, parseJSON, PublicError, str } from './util';
+import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str } from './util';
 import { detectCountry, fingerprint } from './parser';
 import { groupNodesBySource } from './source-groups';
+import { isQuotaError } from './scheduler';
+import { canRenameSourceNode, DEFAULT_NODE_MERGE_POLICY, readNodeMergePolicy } from './node-merge-policy';
+import { normalizeHealthAlertRules } from './health-alerts';
+import { DEFAULT_SOURCE_PREFLIGHT_POLICY, evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
   auto_disable_n: 0, clash_dns: false, auto_backup: true, auto_sync_min: 0,
   clash_api_url: '', clash_api_secret: '', clash_sync_min: 0, check_concurrency: 3,
   last_summary: null, last_check: '', last_backup_date: '', last_clash_sync: '',
+  node_merge_policy: { ...DEFAULT_NODE_MERGE_POLICY },
+  source_preflight_policy: { ...DEFAULT_SOURCE_PREFLIGHT_POLICY },
 };
 
 export async function getSettings(env: Env): Promise<Settings> {
   const load = async () => {
     const rows = (await env.DB.prepare('SELECT key, value FROM settings').all()).results;
-    return Object.assign({ ...defaults }, Object.fromEntries(rows.map(r => [str(r.key), parseJSON(r.value, null)]))) as Settings;
+    const settings = Object.assign({ ...defaults }, Object.fromEntries(rows.map(r => [str(r.key), parseJSON(r.value, null)]))) as Settings;
+    settings.node_merge_policy = readNodeMergePolicy(settings.node_merge_policy);
+    try { settings.health_alert_rules = normalizeHealthAlertRules(settings.health_alert_rules); }
+    catch { settings.health_alert_rules = normalizeHealthAlertRules(); }
+    settings.source_preflight_policy = readSourcePreflightPolicy(settings.source_preflight_policy);
+    return settings;
   };
   return env.CLOUD ? env.CLOUD.memo('settings', 900_000, load) : load();
 }
@@ -37,9 +48,23 @@ export async function allNodes(env: Env): Promise<NodeRecord[]> {
   return rows.map(parseNode);
 }
 
-export async function exportNodes(env: Env): Promise<NodeRecord[]> {
+export async function exportNodes(env: Env, maxNodes?: number): Promise<NodeRecord[]> {
+  if (maxNodes !== undefined && (!Number.isSafeInteger(maxNodes) || maxNodes < 1 || maxNodes > 10_000)) {
+    throw new PublicError('导出节点数量限制无效');
+  }
   const [nodes, subscriptions] = await Promise.all([
-    allNodes(env),
+    maxNodes === undefined ? allNodes(env) : env.DB.prepare(`SELECT id,name,
+      CASE WHEN SUM(length(CAST(detail AS BLOB))) OVER (ORDER BY pinned DESC,created,id ROWS UNBOUNDED PRECEDING)<=? THEN detail ELSE '{}' END AS detail,
+      type,server,port,fingerprint,country,status,disabled,pinned,node_group,source,created,
+      SUM(length(CAST(detail AS BLOB))) OVER (ORDER BY pinned DESC,created,id ROWS UNBOUNDED PRECEDING) AS accumulated_detail_bytes
+      FROM nodes ORDER BY pinned DESC,created,id LIMIT ?`)
+      .bind(2 * 1024 * 1024, maxNodes + 1).all().then(result => {
+        if (result.results.length > maxNodes) throw new PublicError('节点数量超过导出处理上限');
+        if (Number(result.results.at(-1)?.accumulated_detail_bytes || 0) > 2 * 1024 * 1024) {
+          throw new PublicError('节点详情超过导出处理上限');
+        }
+        return result.results.map(parseNode);
+      }),
     env.DB.prepare('SELECT id,name,node_ids FROM subscriptions ORDER BY created,id')
       .all<{ id: string; name: string; node_ids: string }>(),
   ]);
@@ -63,12 +88,15 @@ export async function findNode(env: Env, nodeId: string): Promise<NodeRecord | n
   return row ? parseNode(row) : null;
 }
 
-export async function prepareNodeInsert(env: Env, pairs: ParsedNode[], source: string, removing = 0) {
+export async function prepareNodeInsert(env: Env, pairs: ParsedNode[], source: string, removing = 0, preparedFingerprints?: string[]) {
+  if (preparedFingerprints && (preparedFingerprints.length !== pairs.length || preparedFingerprints.some(value => !/^[a-f0-9]{64}$/.test(value)))) {
+    throw new PublicError('预处理节点指纹无效');
+  }
   const existing = new Map((await env.DB.prepare('SELECT id,fingerprint FROM nodes').all()).results.map(r => [str(r.fingerprint), str(r.id)]));
   const inserted: NodeRecord[] = [];
   const matchedIds = new Set<string>();
-  for (const p of pairs) {
-    const fp = await fingerprint(p.detail);
+  for (const [index, p] of pairs.entries()) {
+    const fp = preparedFingerprints?.[index] ?? await fingerprint(p.detail);
     const match = existing.get(fp);
     if (match) { matchedIds.add(match); continue; }
     const node: NodeRecord = {
@@ -119,32 +147,108 @@ export async function backupPayload(env: Env) {
 }
 
 export async function syncSubscription(env: Env, sub: Record<string, any>) {
-  const { fetchSubscription, parseTraffic } = await import('./fetch');
+  const { fetchSubscription } = await import('./fetch');
+  let response;
+  try {
+    response = await fetchSubscription(env, sub.url);
+  } catch (error) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : 'fetch_failed');
+    throw error;
+  }
+  return syncSubscriptionContent(env, sub, response.text, response.headers.get('subscription-userinfo'));
+}
+
+export async function syncSubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null = null) {
+  try {
+    return await applySubscriptionContent(env, sub, text, userinfo);
+  } catch (error) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), isQuotaError(error) ? 'quota_limited' : error instanceof PublicError ? 'parse_failed' : 'sync_failed');
+    throw error;
+  }
+}
+
+async function applySubscriptionContent(env: Env, sub: Record<string, any>, text: string, userinfo: string | null) {
   const { parseSubscriptionResponse } = await import('./parser');
-  const response = await fetchSubscription(env, sub.url);
-  const traffic = parseTraffic(response.headers.get('subscription-userinfo'));
-  const { nodes, errors, kind } = await parseSubscriptionResponse(response.text);
+  const contentHash = await sha256(text);
+  if (sub.content_hash === contentHash) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
+    return { added: 0, removed: 0, skipped: parseJSON<string[]>(sub.node_ids, []).length, unchanged: true };
+  }
+  const { nodes, errors, kind } = await parseSubscriptionResponse(text);
   // A partial parse is not an authoritative list of removals or subscription references.
-  if (errors.length) throw new PublicError(`订阅内容未能完整解析，已取消同步并保留现有节点：${errors[0]}`);
+  if (errors.length) {
+    throw new PublicError(`订阅内容未能完整解析，已取消同步并保留现有节点：${errors[0]}`);
+  }
+  const fingerprints = await Promise.all(nodes.map(node => fingerprint(node.detail)));
+  return commitPreparedSubscription(env, sub, { nodes, fingerprints, contentHash, kind }, userinfo);
+}
+
+export interface PreparedSubscription {
+  nodes: ParsedNode[];
+  fingerprints: string[];
+  contentHash: string;
+  kind: string;
+}
+
+export async function commitPreparedSubscription(env: Env, sub: Record<string, any>, prepared: PreparedSubscription, userinfo: string | null = null) {
+  const { nodes, fingerprints, contentHash, kind } = prepared;
+  if (!/^[a-f0-9]{64}$/.test(contentHash) || !nodes.length || nodes.length > 5000 || fingerprints.length !== nodes.length ||
+      fingerprints.some(value => !/^[a-f0-9]{64}$/.test(value))) throw new PublicError('预处理订阅无效');
+  if (sub.content_hash === contentHash) {
+    env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
+    return { added: 0, removed: 0, skipped: nodes.length, unchanged: true };
+  }
+  const { parseTraffic } = await import('./fetch');
+  const traffic = parseTraffic(userinfo);
   const source = 'sub:' + sub.id;
   const oldIds = parseJSON<string[]>(sub.node_ids, []);
+  const settings = await getSettings(env);
+  const preflight = evaluateSourcePreflight({ errors: [], nodeCount: new Set(fingerprints).size,
+    previousCount: new Set(oldIds).size, kind }, readSourcePreflightPolicy(settings.source_preflight_policy));
+  if (preflight.decision !== 'accept') {
+    if (preflight.decision === 'reject') throw new PublicError('订阅源健康预检失败，已保留上次有效节点');
+    env.CLOUD?.recordSourceSync?.(str(sub.id), 'parse_failed');
+    return { added: 0, removed: 0, skipped: oldIds.length, retained: true, preflight };
+  }
   const [old, otherSubs] = await env.DB.batch<any>([
-    env.DB.prepare('SELECT id,fingerprint,source FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
+    env.DB.prepare('SELECT id,fingerprint,source,name,country,pinned FROM nodes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(oldIds)),
     env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id!=?').bind(sub.id),
   ]);
   const sharedIds = new Set(otherSubs.results.flatMap(row => parseJSON<string[]>(row.node_ids, [])));
-  const newFPs = new Set(await Promise.all(nodes.map(n => fingerprint(n.detail))));
+  const newFPs = new Set(fingerprints);
   const removed = old.results.filter(n => !newFPs.has(str(n.fingerprint)) && str(n.source).startsWith('sub:') && !sharedIds.has(str(n.id))).map(n => str(n.id));
-  const result = await prepareNodeInsert(env, nodes, source, removed.length);
+  const result = await prepareNodeInsert(env, nodes, source, removed.length, fingerprints);
   const statements: D1PreparedStatement[] = [env.DB.prepare(
-    'UPDATE subscriptions SET node_ids=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=? WHERE id=?')
-    .bind(JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(traffic || parseJSON(sub.traffic, {})), traffic ? now() : sub.traffic_updated || null, sub.id)];
-  // The caller holds the data-write lease, so the shared reference snapshot stays valid.
+    'UPDATE subscriptions SET node_ids=?,last_sync=?,last_attempt=?,traffic=?,traffic_updated=?,content_hash=? WHERE id=?')
+    .bind(JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(traffic || parseJSON(sub.traffic, {})), traffic ? now() : sub.traffic_updated || null, contentHash, sub.id)];
+  const oldByFingerprint = new Map(old.results.map(row => [str(row.fingerprint), row]));
+  const hasNameConflict = nodes.some((node, index) => {
+    const previous = oldByFingerprint.get(fingerprints[index]);
+    return previous?.source === source && previous.name !== node.name;
+  });
+  const mergePolicy = hasNameConflict
+    ? readNodeMergePolicy(settings.node_merge_policy) : DEFAULT_NODE_MERGE_POLICY;
+  const renamed = new Set<string>();
+  const updates: Array<{ id: string; name: string; country: string }> = [];
+  for (const [index, node] of nodes.entries()) {
+    const previous = oldByFingerprint.get(fingerprints[index]);
+    if (previous && canRenameSourceNode(mergePolicy, str(previous.source), source, sharedIds.has(str(previous.id)), !!previous.pinned) &&
+        previous.name !== node.name && !renamed.has(str(previous.id))) {
+      updates.push({ id: str(previous.id), name: node.name,
+        country: mergePolicy.countryConflict === 'preserve-existing' ? str(previous.country) : detectCountry(node.name) });
+      renamed.add(str(previous.id));
+    }
+  }
+  for (const batch of jsonBatches(updates, 1000)) statements.push(env.DB.prepare(`UPDATE nodes SET
+    name=json_extract(changes.value,'$.name'),country=json_extract(changes.value,'$.country')
+    FROM json_each(?) AS changes WHERE nodes.id=json_extract(changes.value,'$.id')`).bind(batch));
+  // The caller serializes writes through the coordinator or a data-write lease.
   if (removed.length) statements.push(env.DB.prepare(`DELETE FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND source LIKE 'sub:%'`)
     .bind(JSON.stringify(removed)));
   statements.push(...result.statements());
   await env.DB.batch(statements);
-  return { added: result.added, removed: removed.length, skipped: nodes.length - result.added, errors, kind };
+  env.CLOUD?.recordSourceSync?.(str(sub.id), 'changed');
+  return { added: result.added, removed: removed.length, skipped: nodes.length - result.added, errors: [], kind };
 }
 
 export function nodeInsertStatements(env: Env, nodes: NodeRecord[]): D1PreparedStatement[] {

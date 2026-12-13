@@ -79,7 +79,10 @@ async function api(path, opts) {
     throw new Error(data.error || '需要登录');
   }
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.error || ('请求失败 (' + resp.status + ')'));
+    const error = new Error(data.error || ('请求失败 (' + resp.status + ')'));
+    error.status = resp.status;
+    error.code = data.code;
+    throw error;
   }
   return data;
 }
@@ -98,6 +101,7 @@ function showAuthMask(setup = false) {
   authEpoch++;
   window.SubHubRuntimeStatus?.clear();
   window.SubHubSubscriptionAccess?.clear();
+  window.SubHubUserWorkspace?.clear();
   globalThis.SubHubHealthAnalytics?.clear();
   globalThis.SubHubPanelRegions?.clear();
   globalThis.SubHubPanelWeeklyReport?.clear();
@@ -672,22 +676,24 @@ function applyRemoteHttpPolicy() {
 
 /* ---------------- 页面切换 ---------------- */
 
-const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings', 'my-subscription']);
+const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
+  'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
+const USER_PAGES = new Set([...VALID_PAGES].filter(page => !ADMIN_PAGES.has(page)));
 
 function pageFromLocation() {
   const page = (location.hash || '').replace(/^#\/?/, '').trim();
-  return VALID_PAGES.has(page) ? page : (isAdmin() ? 'dashboard' : 'my-subscription');
+  return VALID_PAGES.has(page) ? page : (isAdmin() ? 'dashboard' : 'my-home');
 }
 
 function goto(page, options) {
   globalThis.SubHubMobileUX?.cancel();
   const push = !options || options.push !== false;
-  if (!VALID_PAGES.has(page)) page = isAdmin() ? 'dashboard' : 'my-subscription';
+  if (!VALID_PAGES.has(page)) page = isAdmin() ? 'dashboard' : 'my-home';
   if (ADMIN_PAGES.has(page) && !isAdmin()) {
-    page = 'my-subscription';
+    page = 'my-home';
   }
-  if (page === 'my-subscription' && isAdmin()) page = 'dashboard';
+  if (USER_PAGES.has(page) && isAdmin()) page = 'dashboard';
   if (!push && location.hash !== '#' + page) history.replaceState({ page: page }, '', '#' + page);
   if (push && location.hash !== '#' + page) {
     history.pushState({ page: page }, '', '#' + page);
@@ -706,11 +712,34 @@ function goto(page, options) {
   window.scrollTo({ top: 0 });
   if (!state.me.authenticated) return;
   if (page === 'my-subscription') { window.SubHubSubscriptionAccess?.loadMine(); return; }
-  if (page === 'nodes') loadNodes(true);
+  if (USER_PAGES.has(page)) {
+    if (window.SubHubUserWorkspace) window.SubHubUserWorkspace.load(page);
+    else void ensureUserWorkspace();
+    return;
+  }
+  if (page === 'nodes') { loadNodeBatchStyles(); loadNodes(true); }
   if (page === 'dashboard') refreshSummary();
   if (page === 'sub') { refreshPreview(); loadTokens(); }
   if (page === 'import') { loadSubs(); }
   if (page === 'settings') loadSettings();
+}
+
+function loadNodeBatchStyles() {
+  if (document.querySelector('link[data-node-batch-style]')) return;
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = '/node-batch.css';
+  link.dataset.nodeBatchStyle = 'true';
+  document.head.appendChild(link);
+}
+
+function loadAccountSecurityStyles() {
+  if (document.querySelector('link[data-account-security-style]')) return;
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = '/account-security.css';
+  link.dataset.accountSecurityStyle = 'true';
+  document.head.appendChild(link);
 }
 
 function navigateFromLocation() {
@@ -3104,10 +3133,12 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen() || globalThis.SubHubCommandPalette?.isOpen()) return;
   if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
-  const map = { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' };
+  const map = isAdmin()
+    ? { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' }
+    : { '1': 'my-home', '2': 'my-subscription', '3': 'my-nodes', '4': 'my-tools', '5': 'my-account' };
   if (!map[e.key] || !$('#authMask').hidden) return;
   if (!isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
-  for (const id of ['modalMask', 'detailMask', 'previewMask', 'backupMask']) {
+  for (const id of ['modalMask', 'detailMask', 'previewMask', 'backupMask', 'selfSecurityMask']) {
     const m = $('#' + id);
     if (m && !m.hidden) return;
   }
@@ -3123,7 +3154,11 @@ document.addEventListener('keydown', e => {
 
 setInterval(() => {
   if (document.hidden || !$('#authMask').hidden || checkPolling) return;
-  if (!isAdmin()) { window.SubHubSubscriptionAccess?.loadMine(); return; }
+  if (!isAdmin()) {
+    if (state.page === 'my-subscription') window.SubHubSubscriptionAccess?.loadMine();
+    else window.SubHubUserWorkspace?.refresh?.(state.page);
+    return;
+  }
   refreshSummary();
 }, 60000);
 
@@ -3134,7 +3169,11 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   if (!$('#authMask').hidden) return;
-  if (!isAdmin()) { window.SubHubSubscriptionAccess?.loadMine(); return; }
+  if (!isAdmin()) {
+    if (state.page === 'my-subscription') window.SubHubSubscriptionAccess?.loadMine();
+    else window.SubHubUserWorkspace?.refresh?.(state.page);
+    return;
+  }
   if (checkPolling) {
     if (!checkPollBusy) {
       clearTimeout(checkPollTimer);
@@ -3175,6 +3214,7 @@ function applyRole() {
   globalThis.SubHubHealthAlertRules?.sync();
   globalThis.SubHubSubscriptionTools?.sync();
   globalThis.SubHubNodeSavedViews?.sync();
+  window.SubHubUserWorkspace?.sync?.();
   if (!admin) {
     globalThis.SubHubNodeBatch?.clearUndo();
     globalThis.SubHubPanelSubTemplates?.clear();
@@ -3238,7 +3278,7 @@ function applyRole() {
   $$('.role-admin-only').forEach(el => { el.hidden = !admin; });
   $$('.role-user-only').forEach(el => { el.hidden = admin || !state.me.authenticated; });
   $('#topStatus').hidden = !admin;
-  if (!admin && ADMIN_PAGES.has(state.page)) goto('my-subscription');
+  if (!admin && ADMIN_PAGES.has(state.page)) goto(pageFromLocation(), { push: false });
   renderNodes();
   applyRemoteHttpPolicy();
 }
@@ -3359,7 +3399,10 @@ async function init() {
 }
 
 window.SubHubSubscriptionAccess?.bind({
-  $, api, post, esc, iconHTML, toast, copyText, promptModal,
+  $, api, post, esc, iconHTML, toast, copyText, promptModal, confirmModal, downloadFile: async (...args) => {
+    const loaded = await globalThis.SubHubPanelDeferredAssets?.loadAsset('personalDownload');
+    return loaded ? globalThis.SubHubPersonalDownload?.download(args[0], args[1], { ...args[2], onAuth: showAuthMask }) : false;
+  },
   getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
 });
 globalThis.SubHubHealthAnalytics?.bind({
@@ -3683,4 +3726,35 @@ globalThis.SubHubI18n?.mount($('#panelLanguageMount'));
 globalThis.SubHubPanelAccessibility?.bind({ getPage: () => state.page,
   authorized: () => state.me.authenticated === true, epoch: () => authEpoch });
 globalThis.SubHubPanelAccessibility?.mount(document.body);
+function bindUserWorkspace() {
+  window.SubHubUserWorkspace?.bind({
+  $, $$, api, post, esc, iconHTML, toast, copyText, goto, countryLabel, timeAgo, confirmModal,
+  getSession: () => ({ epoch: authEpoch, id: state.me.id, username: state.me.username,
+    authenticated: state.me.authenticated, admin: isAdmin() }),
+  getPage: () => state.page,
+  openSecurity: () => { loadAccountSecurityStyles(); globalThis.SubHubSelfSecurity?.open(); },
+  subscription: {
+    load: () => window.SubHubSubscriptionAccess?.loadMine(),
+    getUrl: (target, download) => window.SubHubSubscriptionAccess?.getUrl(target, download) || '',
+    copy: target => window.SubHubSubscriptionAccess?.copy(target),
+    download: target => window.SubHubSubscriptionAccess?.download(target),
+  },
+  });
+}
+let userWorkspaceLoading;
+function ensureUserWorkspace() {
+  if (window.SubHubUserWorkspace) { bindUserWorkspace(); return Promise.resolve(true); }
+  if (!state.me.authenticated || isAdmin()) return Promise.resolve(false);
+  if (!userWorkspaceLoading) userWorkspaceLoading = globalThis.SubHubPanelDeferredAssets?.loadAsset('userWorkspace')
+    .then(loaded => {
+      userWorkspaceLoading = null;
+      if (!loaded || !state.me.authenticated || isAdmin()) return false;
+      bindUserWorkspace();
+      if (USER_PAGES.has(state.page)) window.SubHubUserWorkspace?.load(state.page);
+      return true;
+    }) || Promise.resolve(false);
+  return userWorkspaceLoading;
+}
+if (state.me.authenticated && !isAdmin()) void ensureUserWorkspace();
 init();
+

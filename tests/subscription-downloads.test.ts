@@ -38,7 +38,8 @@ test('counter budget persists across object restarts and renews on UTC day chang
   time += 86400_000;
   assert.equal(await downloads.admit('a'), null);
   assert.equal(writes, 1);
-  assert.deepEqual(downloads.budget, { day: '2026-12-06', updates: 1 });
+  assert.equal(downloads.budget.day, '2026-12-06');
+  assert.equal(downloads.budget.updates, 1);
 });
 
 test('shared admission bounds many valid subscription keys', async () => {

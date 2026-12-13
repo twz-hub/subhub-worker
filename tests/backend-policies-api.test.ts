@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import { FINGERPRINT_VERSION } from '../src/parser';
+import { createSchedulerState } from '../src/scheduler';
+import type { Env } from '../src/types';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') return { url: 'data:text/javascript,export class DurableObject{constructor(ctx,env){this.ctx=ctx;this.env=env}}', shortCircuit: true };
+    if (specifier === 'cloudflare:sockets') return { url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET")}', shortCircuit: true };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { SubHubCoordinator } = await import('../src/coordinator');
+const origin = 'https://panel.example.invalid';
+const token = 'sk-' + 'a'.repeat(32);
+const policy = { version: 1, enabled: true, nodeAffinities: { 'node-us': { regions: ['US'], carriers: ['carrier-a'] } } };
+
+function fixture(context: TestContext) {
+  const sqlite = new DatabaseSync(':memory:');
+  context.after(() => sqlite.close());
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity']) {
+    sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
+  }
+  for (const [id, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
+    'INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)').run(id, id, 'unused', role, '', 'v1');
+  sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', JSON.stringify(FINGERPRINT_VERSION));
+  for (const country of ['JP', 'US']) {
+    const id = 'node-' + country.toLowerCase();
+    const detail = { type: 'trojan', server: id + '.example.invalid', port: 443, password: 'synthetic-only', tls: true };
+    sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,created) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(id, id, JSON.stringify(detail), 'trojan', detail.server, 443, id, country, '');
+  }
+  sqlite.prepare('INSERT INTO tokens(id,token,created) VALUES(?,?,?)').run('distribution-token', token, '');
+  const queries: string[] = [];
+  const changes = () => Number(sqlite.prepare('SELECT total_changes() AS n').get()!.n);
+  const execute = (sql: string, args: any[]) => {
+    queries.push(sql);
+    const before = changes(), results = sqlite.prepare(sql).all(...args);
+    return { results, success: true, meta: { changes: changes() - before, rows_written: changes() - before, rows_read: results.length } };
+  };
+  const db = { prepare(sql: string) {
+    let args: any[] = [];
+    const statement = { bind(...values: any[]) { args = values; return statement; },
+      all: async () => execute(sql, args), run: async () => execute(sql, args), first: async () => execute(sql, args).results[0] ?? null };
+    return statement;
+  }, async batch(statements: Array<{ all(): Promise<unknown> }>) { return Promise.all(statements.map(statement => statement.all())); } };
+  const stored = new Map<string, unknown>();
+  let alarm: number | null = null;
+  const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
+    get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
+      : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
+    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    delete: async (keys: string[] | string) => { for (const key of typeof keys === 'string' ? [keys] : keys) stored.delete(key); },
+    getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
+  } } as unknown as DurableObjectState;
+  const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
+  const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
+  let coordinator = new SubHubCoordinator(state, env);
+  return { sqlite, queries, changes, stored,
+    restart() { coordinator = new SubHubCoordinator(state, env); },
+    alarm: () => coordinator.alarm(),
+    call(path: string, options: { account?: string; body?: unknown; etag?: string } = {}) {
+      const headers = new Headers({ Origin: origin });
+      if (options.account) {
+        const payload = Buffer.from(JSON.stringify({ id: options.account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+        headers.set('Cookie', '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex'));
+      }
+      if (options.body !== undefined) headers.set('Content-Type', 'application/json');
+      if (options.etag) headers.set('If-None-Match', options.etag);
+      return coordinator.fetch(new Request(origin + path, { method: options.body === undefined ? 'GET' : 'POST', headers,
+        ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }) }));
+    },
+  };
+}
+
+test('policy APIs deny anonymous and ordinary users before reading inventory or policy data', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const account of [undefined, 'reader']) for (const path of ['/api/distribution/order', '/api/retention']) {
+    for (const body of [undefined, { policy: path.endsWith('order') ? policy : { mode: 'compact' } }]) {
+      assert.equal((await view.call(path, { account, body })).status, account ? 403 : 401);
+    }
+  }
+  assert.equal(view.changes(), before);
+  assert.ok(view.queries.every(sql => !/FROM nodes/.test(sql)));
+  assert.equal(view.stored.has('backend-policies'), true);
+});
+
+test('admin policies persist across coordinator restart with no D1 mutations and reject malformed or missing node configuration', async context => {
+  const view = fixture(context), before = view.changes();
+  assert.equal((await view.call('/api/distribution/order', { account: 'admin', body: { policy } })).status, 200);
+  assert.equal((await view.call('/api/retention', { account: 'admin', body: { policy: { mode: 'compact' } } })).status, 200);
+  view.restart();
+  const distribution = await (await view.call('/api/distribution/order', { account: 'admin' })).json() as any;
+  const retention = await (await view.call('/api/retention', { account: 'admin' })).json() as any;
+  assert.deepEqual(distribution.policy, policy);
+  assert.equal(retention.policy.mode, 'compact');
+  assert.equal(retention.limits.historyDays, 7);
+  assert.equal(retention.limits.regionalDays, 1);
+  assert.equal(retention.limits.auditDays, 7);
+  for (const body of [{ policy: { ...policy, version: 2 } }, { policy, extra: true },
+    { policy: { ...policy, nodeAffinities: { missing: { regions: ['US'], carriers: [] } } } }]) {
+    assert.equal((await view.call('/api/distribution/order', { account: 'admin', body })).status, 400);
+  }
+  assert.equal((await view.call('/api/retention', { account: 'admin', body: { policy: { mode: 'forever' } } })).status, 400);
+  assert.equal(view.changes(), before);
+  assert.doesNotMatch(JSON.stringify(distribution), /synthetic-only|example\.invalid|session_version/);
+});
+
+test('hinted subscriptions separate representations and conditional requests while rechecking token authorization', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/distribution/order', { account: 'admin', body: { policy } })).status, 200);
+  const base = '/sub/' + token + '?target=links';
+  const ordinary = await view.call(base), ordinaryText = await ordinary.text();
+  assert.equal(ordinary.status, 200);
+  assert.ok(ordinaryText.indexOf('node-jp') < ordinaryText.indexOf('node-us'));
+  const us = await view.call(base + '&region=US'), usText = await us.text();
+  assert.equal(us.status, 200);
+  assert.ok(usText.indexOf('node-us') < usText.indexOf('node-jp'));
+  const usTag = us.headers.get('ETag')!;
+  assert.notEqual(usTag, ordinary.headers.get('ETag'));
+  assert.equal((await view.call(base + '&region=US', { etag: usTag })).status, 304);
+  const jp = await view.call(base + '&region=JP', { etag: usTag });
+  assert.equal(jp.status, 200);
+  assert.equal(await jp.text(), ordinaryText);
+  assert.equal((await view.call(base, { etag: ordinary.headers.get('ETag')! })).status, 304);
+  assert.equal((await view.call(base + '&carrier=carrier-a')).status, 200);
+  assert.equal((await view.call(base + '&region=US&region=JP')).status, 400);
+  view.sqlite.prepare('DELETE FROM tokens WHERE token=?').run(token);
+  assert.equal((await view.call(base + '&region=US', { etag: usTag })).status, 403);
+});
+
+test('alarm cleanup persists a bounded cursor across restart and complete sweeps avoid repeated writes', async context => {
+  let current = Date.now();
+  context.mock.method(Date, 'now', () => current);
+  const day = 86_400_000, view = fixture(context);
+  const history = JSON.stringify([{ t: new Date(current - 31 * day).toISOString(), ok: 0 },
+    { t: new Date(current - 1000).toISOString(), ok: 1 }]);
+  const insert = view.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,history,created) VALUES(?,?,?,?,?,?,?,?,?)');
+  for (let index = 0; index < 50; index++) {
+    const id = 'retention-' + String(index).padStart(3, '0');
+    insert.run(id, id, '{}', 'trojan', 'synthetic.invalid', 443, id, history, '');
+  }
+  const scheduler = createSchedulerState(current);
+  for (const phase of Object.keys(scheduler.due) as Array<keyof typeof scheduler.due>) scheduler.due[phase] = current + 10 * day;
+  view.stored.set('scheduler', scheduler);
+  view.restart();
+  const before = view.changes();
+  await view.alarm();
+  assert.equal(view.changes() - before, 48);
+  const first = view.stored.get('backend-policies') as any;
+  assert.equal(first.cleanup.cursor, 'retention-047');
+  assert.equal(first.cleanup.nextAt, current + 60_000);
+  current += 60_000;
+  view.restart();
+  await view.alarm();
+  assert.equal(view.changes() - before, 50);
+  const complete = view.stored.get('backend-policies') as any;
+  assert.equal(complete.cleanup.cursor, '');
+  assert.equal(complete.cleanup.nextAt, current + day);
+  const rows = view.sqlite.prepare("SELECT history FROM nodes WHERE id LIKE 'retention-%'").all();
+  assert.ok(rows.every(row => JSON.parse(String(row.history)).length === 1));
+  const completedWrites = view.changes();
+  await view.alarm();
+  assert.equal(view.changes(), completedWrites);
+  current += day;
+  view.restart();
+  await view.alarm();
+  current += 60_000;
+  await view.alarm();
+  assert.equal(view.changes(), completedWrites);
+});
+
+test('cleanup defers under the observed write budget without advancing its persisted cursor', async context => {
+  const current = Date.now(), view = fixture(context), day = 86_400_000;
+  context.mock.method(Date, 'now', () => current);
+  const history = JSON.stringify([{ t: new Date(current - 31 * day).toISOString(), ok: 0 }]);
+  view.sqlite.prepare('UPDATE nodes SET history=?').run(history);
+  const scheduler = createSchedulerState(current);
+  for (const phase of Object.keys(scheduler.due) as Array<keyof typeof scheduler.due>) scheduler.due[phase] = current + day;
+  view.stored.set('scheduler', scheduler);
+  view.stored.set('usage', { day: new Date(current).toISOString().slice(0, 10), rows_read: 0, rows_written: 44_001 });
+  view.restart();
+  const before = view.changes();
+  await view.alarm();
+  assert.equal(view.changes(), before);
+  assert.equal((view.stored.get('backend-policies') as any).cleanup.cursor, '');
+  assert.ok(view.sqlite.prepare('SELECT history FROM nodes').all().every(row => row.history === history));
+  assert.ok(view.queries.every(sql => !sql.startsWith('SELECT id,CASE WHEN length(history)')));
+});

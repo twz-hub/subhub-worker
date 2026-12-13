@@ -347,6 +347,10 @@ test('large strings and zero TTL are not retained in the bounded cache', async (
   await cache.memo('summary', 0, async () => ++loads);
   await cache.memo('summary', 0, async () => ++loads);
   assert.equal(loads, 4);
+  const loadRepresentation = async () => { loads++; return { text: large, etag: 'synthetic' }; };
+  await cache.memo('export-clash', 1000, loadRepresentation);
+  await cache.memo('export-clash', 1000, loadRepresentation);
+  assert.equal(loads, 6);
 });
 
 test('clear fences a pending loader so it cannot restore stale data', async () => {
@@ -375,7 +379,7 @@ test('delete invalidates selected keys and fences an older pending loader', asyn
 
 test('health updates invalidate dependent views and retain unrelated cached data', async () => {
   const cache = new ApplicationCache();
-  const invalidated = ['settings', 'nodes-list', 'summary', 'preview', 'export-clash', 'export-singbox', 'export-links', 'export-base64'];
+  const invalidated = ['settings', 'nodes-list', 'summary', 'preview', 'export-clash', 'export-singbox', 'export-links', 'export-base64', 'health-trends:synthetic'];
   const retained = ['countries'];
   for (const key of [...invalidated, ...retained]) await cache.memo(key, 1000, async () => `old-${key}`);
 

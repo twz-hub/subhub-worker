@@ -1,19 +1,57 @@
 import type { Context, Env, Handler } from './types';
-import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, updateNode } from './store';
+import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, syncSubscriptionContent, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { normalizeSettings, restoreBackup } from './backups';
+import { normalizeSettings, readVerifiedBackup, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
+import { healthTrends } from './health-trends';
+import { evaluateHealthAlerts, normalizeHealthAlertRules } from './health-alerts';
+import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
+import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
+import { normalizeSourceLabelsValue } from './source-labels';
+import { parseRegionalProbeBatch } from './regional-probes';
+import { validateMetadataBackup } from './metadata-backup';
+import { explainHealthScores } from './score-explanations';
+import { parseDistributionOrderHints, orderDistributionNodes, validateDistributionOrderPolicy } from './distribution-order';
+import { normalizeRetentionPolicy, retentionLimits } from './retention-policy';
+import { protocolCompatibilityMatrix } from './protocol-matrix';
+import { healthBudgetReport } from './health-budget-report';
+import { getFreePolicy } from './free-policy';
+import { applySmartGroups, validateSmartGroupsPolicy } from './smart-groups';
 import { clashStatus, syncClash } from './clash';
-import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, str } from './util';
+import { AppSignal, PublicError, cleanIds, fail, id, now, ok, parseJSON, randomHex, sha256, str, textEncoder, timestamp } from './util';
 import { nodeView } from './node-view';
 import { queryNodes } from './node-query';
 import { serializeBackup } from './backup-format';
 import { ensureIdentity } from './identity';
+import { matchesSubscriptionETag, subscriptionTarget } from './subscription-distribution';
 import { batchDisable, batchGroup } from './node-batch';
 import { createImportSource, importSourceLabel } from './source-groups';
+import { predictSourceQuality } from './source-quality-prediction';
+import { buildDedupPreview } from './dedup-preview';
+import { applyExportTemplate, validateExportTemplatePolicy, type ExportTemplateTarget } from './export-templates';
+import { subscriptionAnomalyReport } from './subscription-anomalies';
+import { nodeHistoryReplay } from './node-history-replay';
+import { previewSyncConflicts } from './sync-conflicts';
+import { healthReport, healthReportText } from './health-report';
+import { evaluateSourceSla } from './source-sla';
+import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
+import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
+import { validateAuditAlertPolicy } from './audit-alerts';
+import { sourceHealthForecastReport } from './source-health-forecast';
+import { planNodePoolBatch } from './node-pool-optimizer';
+import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
+import { buildDedupPolicyV2 } from './dedup-policy-v2';
+import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, type ExportCompatibilityFormat } from './export-compatibility-v2';
+import { routeAlertChannels } from './alert-channels-v2';
 export { nodeView } from './node-view';
+
+function sourceMutationLimited(retry: number): Response {
+  return new Response(JSON.stringify({ ok: false, error: '手动同步请求过于频繁，请稍后重试', retry_after: retry }), {
+    status: 429, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store, private', 'Retry-After': String(retry) },
+  });
+}
 
 function textResponse(ctx: Context, text: string, contentType: string, filename: string) {
   return new Response(text, { headers: { 'Content-Type': contentType + '; charset=utf-8', 'Cache-Control': 'no-store, private',
@@ -55,21 +93,400 @@ async function parsedImport(ctx: Context, allowEmpty = false) {
   // Previews need the parser's full error list even if no nodes were valid.
   // Confirmed imports still require at least one node before planning writes.
   const parse = allowEmpty ? parsePayload : parseSubscriptionResponse;
+  if (ctx.data.mode !== undefined && !['text', 'sub'].includes(ctx.data.mode)) throw new PublicError('导入模式需为 text 或 sub');
+  if (typeof ctx.data.value !== 'string') throw new PublicError('导入内容需为文本');
   if (ctx.data.mode === 'sub') {
     const url = publicURL(str(ctx.data.value)).href;
     const response = await fetchSubscription(ctx.env, url);
-    return { ...parse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url };
+    return { ...parse(response.text), traffic: parseTraffic(response.headers.get('subscription-userinfo')), url, contentHash: await sha256(response.text) };
   }
-  return { ...parse(str(ctx.data.value)), traffic: null, url: '' };
+  if (ctx.data.source_url !== undefined && typeof ctx.data.source_url !== 'string') throw new PublicError('订阅来源地址需为文本');
+  if (ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') throw new PublicError('订阅流量头需为文本');
+  const text = str(ctx.data.value);
+  return { ...parse(text), traffic: parseTraffic(ctx.data.subscription_userinfo || null),
+    url: ctx.data.source_url ? publicURL(ctx.data.source_url).href : '', contentHash: await sha256(text) };
 }
 
-export async function withDataLock<T>(env: Env, fn: () => Promise<T>): Promise<T> {
+export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSerialized = false): Promise<T> {
+  if (allowSerialized && env.CLOUD?.dataWriteSerialized) return fn();
   const lease = await acquireLease(env, 'data-write', 180);
   if (!lease) throw new AppSignal('BUSY_DATA_WRITE');
   try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
 }
 
 const routes: Record<string, Handler> = {
+  'GET /api/nodes/pool-plan': async ctx => {
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (!['limit', 'after'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
+    const limit = ctx.url.searchParams.get('limit') ?? '3';
+    const after = ctx.url.searchParams.get('after');
+    if (invalid || !/^(?:[1-9]|[1-9]\d|100)$/.test(limit) || after !== null && !/^[\w-]{1,128}$/.test(after)) {
+      throw new PublicError('节点池计划参数无效');
+    }
+    const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
+    const nowMs = Date.now();
+    return ok({ ...planNodePoolBatch(rows.results.map(row => {
+      const measured = timestamp(str(row.last_check)) * 1000;
+      return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
+    }), Number(limit), after), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+  },
+  'GET /api/subs/sla': async ctx => {
+    if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
+    const [rows, settings] = await Promise.all([
+      ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>(), getSettings(ctx.env),
+    ]);
+    const enabled = ctx.env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
+    return ok(evaluateSourceSla(rows.results.map(row => ({ id: row.id, observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id), enabled }))));
+  },
+  'GET /api/nodes/tag-rules': async ctx => ctx.env.CLOUD?.nodeTagPolicy
+    ? ok({ policy: ctx.env.CLOUD.nodeTagPolicy() }) : fail('节点标签规则需要云端协调器', 503),
+  'POST /api/nodes/tag-rules': async ctx => {
+    if (!ctx.env.CLOUD?.setNodeTagPolicy) return fail('节点标签规则需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('节点标签规则无效');
+    const policy = validateNodeTagPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setNodeTagPolicy(policy);
+    return ok({ policy });
+  },
+  'GET /api/nodes/tag-rules/preview': async ctx => {
+    if (ctx.url.search) throw new PublicError('节点标签预览查询参数无效');
+    const policy = ctx.env.CLOUD?.nodeTagPolicy?.();
+    if (!policy) return fail('节点标签规则需要云端协调器', 503);
+    const nodes = await exportNodes(ctx.env);
+    return ok({ version: 1, scope: 'current_node_rule_tag_preview', nodeCount: nodes.length,
+      nodes: applyNodeTagRules(nodes, policy).map(node => ({ id: node.id, tags: node.rule_tags || [] })) });
+  },
+  'GET /api/export/manifest': async ctx => {
+    const target = ctx.url.searchParams.get('format') || 'clash';
+    if (!['clash', 'singbox', 'base64', 'links'].includes(target)) throw new PublicError('导出清单格式无效');
+    const after = ctx.url.searchParams.get('after') || '', limitText = ctx.url.searchParams.get('limit') || '100';
+    let unknown = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (!['format', 'after', 'limit'].includes(key)) unknown = true; });
+    if (ctx.url.searchParams.getAll('format').length > 1 || ctx.url.searchParams.getAll('after').length > 1 ||
+        ctx.url.searchParams.getAll('limit').length > 1 || unknown ||
+        !/^(?:[1-9]|[1-9][0-9]|100)$/.test(limitText)) throw new PublicError('导出清单查询参数无效');
+    const nodes = await exportNodes(ctx.env);
+    const template = ctx.env.CLOUD?.exportTemplate?.();
+    const templated = template ? applyExportTemplate(nodes, template, target as ExportTemplateTarget) : nodes;
+    const groups = ctx.env.CLOUD?.smartGroups?.();
+    const selected = groups ? applySmartGroups(templated, groups) : templated;
+    const policyVersion = await sha256(JSON.stringify({ groups, template, order: ctx.env.CLOUD?.distributionOrder?.() }));
+    const manifest = await buildNodeExportManifest(selected, target as 'clash' | 'singbox' | 'base64' | 'links', policyVersion);
+    return ok(pageExportManifest(manifest, after, Number(limitText)));
+  },
+  'GET /api/subs/conflicts/preview': async ctx => ok(await previewSyncConflicts(ctx.env, ctx.url)),
+  'GET /api/health/report': async ctx => {
+    const result = await healthReport(ctx.env, ctx.url);
+    if (result.format === 'json') return ok(result.report);
+    const response = textResponse(ctx, healthReportText(result.report), 'text/plain', 'subhub-health-report.txt');
+    response.headers.set('Content-Disposition', 'attachment; filename="subhub-health-report.txt"');
+    return response;
+  },
+  'GET /api/subs/anomalies': async ctx => {
+    if (ctx.url.search) throw new PublicError('订阅异常查询参数无效');
+    const [rows, settings] = await Promise.all([
+      ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>(), getSettings(ctx.env),
+    ]);
+    const autoSyncEnabled = ctx.env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
+    return ok({ ...subscriptionAnomalyReport(rows.results.map(row => ({ id: row.id,
+      observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id), autoSyncEnabled }))) });
+  },
+  'GET /api/nodes/history/replay': async ctx => ok(await nodeHistoryReplay(ctx.env, ctx.url)),
+  'GET /api/rate-limits': async ctx => {
+    if (ctx.url.search) throw new PublicError('限流状态查询参数无效');
+    return ctx.env.CLOUD?.rateLimitStatus ? ok(ctx.env.CLOUD.rateLimitStatus()) : fail('限流状态需要云端协调器', 503);
+  },
+  'GET /api/subs/quality': async ctx => {
+    const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
+    const generatedAt = Date.now();
+    return ok({ version: 1, generatedAt, scope: 'bounded_source_sync_quality_prediction', sources: rows.results.map(row =>
+      predictSourceQuality(row.id, ctx.env.CLOUD?.sourceSyncStatus?.(row.id), generatedAt)) });
+  },
+  'GET /api/subs/forecast': async ctx => {
+    if (ctx.url.search) throw new PublicError('来源健康预测查询参数无效');
+    const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
+    return ok(sourceHealthForecastReport(rows.results.map(row => ({ id: row.id,
+      observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id) }))));
+  },
+  'POST /api/subs/failover/preview': async ctx => {
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('来源故障转移参数无效');
+    const policy = validateSourceFailoverPolicy(ctx.data.policy);
+    const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>();
+    const observations = { sources: Object.fromEntries(rows.results.map(row => [row.id, ctx.env.CLOUD?.sourceSyncStatus?.(row.id)])) };
+    return ok({ ...planSourceFailover(policy, observations, undefined, Date.now()) });
+  },
+  'GET /api/nodes/dedup-preview': async ctx => {
+    const rows = await ctx.env.DB.prepare('SELECT id,fingerprint,source,created,pinned,type,server,port FROM nodes ORDER BY id LIMIT 5001').all<any>();
+    if (rows.results.length > 5000) throw new PublicError('去重节点数量超过限制');
+    const nodes = await Promise.all(rows.results.map(async row => ({ id: row.id, fingerprint: row.fingerprint,
+      source: row.source, created: row.created, pinned: !!row.pinned,
+      endpointFingerprint: await sha256(JSON.stringify([row.type, String(row.server).toLowerCase(), row.port])) })));
+    return ok({ ...buildDedupPreview(nodes) });
+  },
+  'GET /api/nodes/dedup-plan-v2': async ctx => {
+    if (ctx.url.search) throw new PublicError('去重计划不接受查询参数');
+    const rows = await ctx.env.DB.prepare('SELECT id,name,source,created,pinned,country,node_group,type,server,port,fingerprint FROM nodes ORDER BY id LIMIT 5001').all<any>();
+    if (rows.results.length > 5000) throw new PublicError('节点库存超过去重计划上限');
+    const memberships = await ctx.env.DB.prepare('SELECT id,node_ids FROM subscriptions ORDER BY created,id LIMIT 100').all<any>();
+    const sourceByNode = new Map<string, string[]>();
+    for (const subscription of memberships.results) {
+      if (!/^[\w-]{1,128}$/.test(str(subscription.id))) continue;
+      const ids = parseJSON<unknown>(subscription.node_ids, []);
+      if (!Array.isArray(ids)) continue;
+      for (const nodeId of ids) if (typeof nodeId === 'string') {
+        const sources = sourceByNode.get(nodeId) || [];
+        sources.push(subscription.id);
+        sourceByNode.set(nodeId, sources);
+      }
+    }
+    const nodes = await Promise.all(rows.results.map(async row => {
+      const rawSource = str(row.source), mappedSources = sourceByNode.get(str(row.id)) || [];
+      const directSubscription = /^sub:([\w-]{1,128})$/.exec(rawSource)?.[1];
+      const manualOwned = /^(?:manual|text)$/.test(rawSource) || rawSource.startsWith('batch:');
+      const sourceIds = [...new Set([...mappedSources, ...(directSubscription ? [directSubscription] : []),
+        ...(manualOwned ? ['manual'] : []), ...(!mappedSources.length && !directSubscription && !manualOwned ? ['legacy'] : [])])];
+      return { id: row.id, fingerprint: row.fingerprint, sourceIds,
+      created: row.created, pinned: !!row.pinned, name: row.name, country: row.country, node_group: row.node_group,
+      type: row.type, server: row.server, port: row.port,
+      endpointFingerprint: await sha256(JSON.stringify([row.type, String(row.server).toLowerCase(), row.port])) };
+    }));
+    const plan = buildDedupPolicyV2(nodes);
+    return ok({ ...plan, scope: 'complete_bounded_inventory_dedup_plan', metrics: { inventoryNodeCount: rows.results.length } });
+  },
+  'GET /api/export/compatibility': async ctx => {
+    const format = ctx.url.searchParams.get('format');
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (!['format', 'limit'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
+    const limit = ctx.url.searchParams.get('limit') ?? '500';
+    if (invalid || (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
+        !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limit)) throw new PublicError('导出兼容性查询参数无效');
+    const formats = format ? [format as ExportCompatibilityFormat] : EXPORT_COMPATIBILITY_FORMATS;
+    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
+    const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
+    const plans = formats.map(target => {
+      const templateTarget = target === 'mihomo' ? 'clash' : target;
+      const templated = template ? applyExportTemplate(inventory, template, templateTarget as ExportTemplateTarget) : inventory;
+      const grouped = smartGroups ? applySmartGroups(templated, smartGroups) : templated;
+      const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
+        !!node.detail?.server && !!node.detail?.port).slice(0, Number(limit)).map(node => ({ id: node.id, detail: node.detail }));
+      return buildExportCompatibilityPlan(selected, [target as ExportCompatibilityFormat]);
+    });
+    const nodesById = new Map<string, { id: string; diagnostics: unknown[] }>();
+    const summary = { lossless: 0, partial: 0, unsupported: 0 };
+    for (const plan of plans) for (const node of plan.nodes) {
+      const current = nodesById.get(node.id) || { id: node.id, diagnostics: [] };
+      current.diagnostics.push(...node.diagnostics);
+      nodesById.set(node.id, current);
+    }
+    for (const plan of plans) Object.assign(summary, { lossless: summary.lossless + plan.summary.lossless,
+      partial: summary.partial + plan.summary.partial, unsupported: summary.unsupported + plan.summary.unsupported });
+    return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], nodes: [...nodesById.values()], summary,
+      limits: { perFormatNodes: Number(limit), truncated: inventory.length > Number(limit) } });
+  },
+  'POST /api/alerts/channels/preview': async ctx => {
+    if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'policy') || !Object.hasOwn(ctx.data, 'events')) throw new PublicError('告警渠道预览参数无效');
+    return ok({ ...routeAlertChannels(ctx.data.policy, ctx.data.events) });
+  },
+  'GET /api/distribution/template': async ctx => ctx.env.CLOUD?.exportTemplate
+    ? ok({ policy: ctx.env.CLOUD.exportTemplate() }) : fail('导出模板需要云端协调器', 503),
+  'POST /api/distribution/template': async ctx => {
+    if (!ctx.env.CLOUD?.setExportTemplate) return fail('导出模板需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('导出模板策略无效');
+    const policy = validateExportTemplatePolicy(ctx.data.policy);
+    ctx.env.CLOUD.setExportTemplate(policy);
+    return ok({ policy });
+  },
+  'GET /api/config/history': async ctx => ctx.env.CLOUD?.configHistory
+    ? ok(ctx.env.CLOUD.configHistory()) : fail('配置历史需要云端协调器', 503),
+  'GET /api/config/compare': async ctx => {
+    if (!ctx.env.CLOUD?.compareConfigSnapshots) return fail('配置快照比较需要云端协调器', 503);
+    let invalid = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (!['fromRevision', 'toRevision'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
+    if (invalid || ctx.url.searchParams.getAll('fromRevision').length !== 1 || ctx.url.searchParams.getAll('toRevision').length !== 1) throw new PublicError('配置快照比较参数无效');
+    const parseRevision = (value: string) => /^(?:0|[1-9]\d{0,15})$/.test(value) ? Number(value) : NaN;
+    const from = parseRevision(ctx.url.searchParams.get('fromRevision')!), to = parseRevision(ctx.url.searchParams.get('toRevision')!);
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) throw new PublicError('配置快照版本无效');
+    return ok(ctx.env.CLOUD.compareConfigSnapshots(from, to));
+  },
+  'POST /api/config/rollback': async ctx => {
+    if (!ctx.env.CLOUD?.rollbackConfig) return fail('配置回滚需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'targetRevision') || !Object.hasOwn(ctx.data, 'expectedRevision')) throw new PublicError('配置回滚参数无效');
+    return ok(ctx.env.CLOUD.rollbackConfig(ctx.data.targetRevision, ctx.data.expectedRevision));
+  },
+  'GET /api/usage': async ctx => {
+    const days = ctx.url.searchParams.get('days') || '7';
+    let unknown = false;
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'days') unknown = true; });
+    if (!/^(?:[1-9]|[12][0-9]|30)$/.test(days) || unknown || ctx.url.searchParams.getAll('days').length > 1) throw new PublicError('用量查询参数无效');
+    return ctx.env.CLOUD?.usageReport ? ok(ctx.env.CLOUD.usageReport(Number(days))) : fail('用量统计需要云端协调器', 503);
+  },
+  'GET /api/distribution/groups': async ctx => ctx.env.CLOUD?.smartGroups
+    ? ok({ policy: ctx.env.CLOUD.smartGroups() }) : fail('智能分组需要云端协调器', 503),
+  'POST /api/distribution/groups': async ctx => {
+    if (!ctx.env.CLOUD?.setSmartGroups) return fail('智能分组需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('智能分组策略无效');
+    const policy = validateSmartGroupsPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setSmartGroups(policy);
+    return ok({ policy });
+  },
+  'GET /api/version': async () => ok({ version: 1, current: 'v1', legacyAlias: '/api', versionedPrefix: '/api/v1',
+    supported: [1], responseHeader: 'X-Subhub-API-Version' }),
+  'GET /api/protocols/matrix': async () => ok(protocolCompatibilityMatrix()),
+  'GET /api/health/budget': async ctx => {
+    if (ctx.url.search) throw new PublicError('测活预算查询参数无效');
+    const [settings, row] = await Promise.all([getSettings(ctx.env),
+      ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM nodes').first<{n: number}>()]);
+    const policy = getFreePolicy(Number(row?.n || 0), settings.check_interval_min, settings.check_concurrency);
+    return ok({ scope: 'conservative_application_projection', policy,
+      projection: healthBudgetReport(policy.node_count, policy.effective_check_interval_min, settings.check_concurrency) });
+  },
+  'GET /api/audit/export': async ctx => {
+    if (!ctx.env.CLOUD?.exportAdminAudit) return fail('审计导出需要云端协调器', 503);
+    const result = ctx.env.CLOUD.exportAdminAudit(ctx.url);
+    const filename = 'subhub-audit.' + (result.format === 'json' ? 'json' : 'ndjson');
+    const response = textResponse(ctx, result.text, result.contentType, filename);
+    response.headers.set('Content-Disposition', 'attachment; filename="' + filename + '"');
+    return response;
+  },
+  'GET /api/subs/sync/staged': async ctx => {
+    if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.stagedSyncStatus());
+  },
+  'POST /api/subs/sync/staged': async ctx => {
+    if (!ctx.env.CLOUD?.enqueueStagedSync) return fail('分片同步需要云端协调器', 503);
+    if (Object.keys(ctx.data).some(key => !['id', 'value', 'subscription_userinfo'].includes(key)) ||
+        typeof ctx.data.id !== 'string' || !/^[\w-]{1,128}$/.test(ctx.data.id) || typeof ctx.data.value !== 'string' ||
+        !ctx.data.value.trim() || ctx.data.subscription_userinfo !== undefined &&
+        (typeof ctx.data.subscription_userinfo !== 'string' || ctx.data.subscription_userinfo.length > 4096)) throw new PublicError('分片同步参数无效');
+    const retry = ctx.env.CLOUD.admitSourceMutation?.() || 0;
+    if (retry) return fail('导入请求过于频繁，请稍后重试', 429, { retry_after: retry });
+    const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(ctx.data.id).first<Record<string, any>>();
+    if (!sub) return fail('订阅源不存在', 404);
+    return ok(await ctx.env.CLOUD.enqueueStagedSync(sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+  },
+  'POST /api/subs/sync/staged/cancel': async ctx => {
+    if (Object.keys(ctx.data).length) throw new PublicError('取消正文需为空对象');
+    if (!ctx.env.CLOUD?.cancelStagedSync) return fail('分片同步需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.cancelStagedSync());
+  },
+  'GET /api/distribution/order': async ctx => {
+    if (!ctx.env.CLOUD?.distributionOrder) return fail('分发排序需要云端协调器', 503);
+    return ok({ policy: ctx.env.CLOUD.distributionOrder() });
+  },
+  'POST /api/distribution/order': async ctx => {
+    if (!ctx.env.CLOUD?.setDistributionOrder) return fail('分发排序需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1) throw new PublicError('分发排序配置无效');
+    const policy = validateDistributionOrderPolicy(ctx.data.policy);
+    const ids = new Set((await ctx.env.DB.prepare('SELECT id FROM nodes').all<{id: string}>()).results.map(row => row.id));
+    if (Object.keys(policy.nodeAffinities).some(id => !ids.has(id))) throw new PublicError('分发排序节点不存在');
+    ctx.env.CLOUD.setDistributionOrder(policy);
+    return ok({ policy });
+  },
+  'GET /api/retention': async ctx => ok({ policy: ctx.env.CLOUD?.retentionPolicy?.() || { mode: 'standard' },
+    limits: retentionLimits(ctx.env.CLOUD?.retentionPolicy?.()) }),
+  'POST /api/retention': async ctx => {
+    if (!ctx.env.CLOUD?.setRetentionPolicy) return fail('数据保留策略需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1) throw new PublicError('数据保留策略无效');
+    const policy = normalizeRetentionPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setRetentionPolicy(policy);
+    return ok({ policy, limits: retentionLimits(policy) });
+  },
+  'GET /api/health/scores': async ctx => {
+    const trends = await healthTrends(ctx.env, ctx.url);
+    return ok({ ...explainHealthScores(trends), history: ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null });
+  },
+  'POST /api/health/scores/snapshot': async ctx => {
+    if (!ctx.env.CLOUD?.captureScoreSnapshots) return fail('评分快照需要云端协调器', 503);
+    if (Object.keys(ctx.data).length) throw new PublicError('快照正文需为空对象');
+    const trends = await healthTrends(ctx.env, ctx.url);
+    return ok(ctx.env.CLOUD.captureScoreSnapshots(trends));
+  },
+  'GET /api/subs/labels': async ctx => {
+    if (!ctx.env.CLOUD?.sourceLabels) return fail('来源标签需要云端协调器', 503);
+    if (ctx.url.search) throw new PublicError('来源标签查询参数无效');
+    const ids = (await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>()).results.map(row => row.id);
+    return ok({ labels: ctx.env.CLOUD.sourceLabels(ids) });
+  },
+  'POST /api/subs/labels': async ctx => {
+    if (!ctx.env.CLOUD?.setSourceLabels) return fail('来源标签需要云端协调器', 503);
+    if (Object.keys(ctx.data).some(key => !['id', 'group', 'tags'].includes(key)) || typeof ctx.data.id !== 'string' || !/^[\w-]{1,128}$/.test(ctx.data.id)) throw new PublicError('来源标签参数无效');
+    const value = normalizeSourceLabelsValue({ group: ctx.data.group, tags: ctx.data.tags });
+    const ids = (await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>()).results.map(row => row.id);
+    if (!ids.includes(ctx.data.id)) return fail('订阅不存在', 404);
+    ctx.env.CLOUD.setSourceLabels(ctx.data.id, value, ids);
+    return ok({ updated: true });
+  },
+  'GET /api/health/regional': async ctx => {
+    if (!ctx.env.CLOUD?.regionalProbes) return fail('地区结果需要云端协调器', 503);
+    ctx.url.searchParams.forEach((_value, key) => { if (key !== 'ids' || ctx.url.searchParams.getAll(key).length !== 1) throw new PublicError('地区结果查询无效'); });
+    const selected = ctx.url.searchParams.has('ids') ? ctx.url.searchParams.get('ids')!.split(',') : [];
+    if (selected.length > 100 || selected.some(id => !/^[\w-]{1,128}$/.test(id)) || new Set(selected).size !== selected.length) throw new PublicError('地区结果查询无效');
+    const query = selected.length ? ctx.env.DB.prepare('SELECT id FROM nodes WHERE id IN(SELECT value FROM json_each(?)) ORDER BY id LIMIT 100').bind(JSON.stringify(selected))
+      : ctx.env.DB.prepare('SELECT id FROM nodes ORDER BY id LIMIT 100');
+    return ok(ctx.env.CLOUD.regionalProbes((await query.all<{ id: string }>()).results.map(row => row.id)));
+  },
+  'POST /api/health/regional': async ctx => {
+    if (!ctx.env.CLOUD?.recordRegionalProbes) return fail('地区结果需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'observations')) throw new PublicError('地区结果参数无效');
+    const batch = parseRegionalProbeBatch(ctx.data.observations);
+    const ids = [...new Set(batch.map(item => item.nodeId))];
+    const existing = (await ctx.env.DB.prepare('SELECT id FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)).all<{ id: string }>()).results;
+    if (existing.length !== ids.length) return fail('节点不存在', 404);
+    ctx.env.CLOUD.recordRegionalProbes(batch);
+    return ok({ accepted: batch.length });
+  },
+  'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
+    ? ok(ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+  'GET /api/audit/alerts/policy': async ctx => ctx.env.CLOUD?.auditAlertPolicy
+    ? ok({ policy: ctx.env.CLOUD.auditAlertPolicy() }) : fail('审计告警需要云端协调器', 503),
+  'POST /api/audit/alerts/policy': async ctx => {
+    if (!ctx.env.CLOUD?.setAuditAlertPolicy) return fail('审计告警需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('审计告警策略参数无效');
+    const policy = validateAuditAlertPolicy(ctx.data.policy);
+    ctx.env.CLOUD.setAuditAlertPolicy(policy);
+    return ok({ policy });
+  },
+  'GET /api/audit/alerts': async ctx => {
+    if (ctx.url.search) throw new PublicError('审计告警查询参数无效');
+    return ctx.env.CLOUD?.auditAlerts ? ok(ctx.env.CLOUD.auditAlerts()) : fail('审计告警需要云端协调器', 503);
+  },
+  'POST /api/subscriptions/signed-link': async ctx => {
+    if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
+    const { token, target, ttlSeconds } = ctx.data;
+    if (typeof token !== 'string' || typeof target !== 'string' || typeof ttlSeconds !== 'number') throw new PublicError('签名订阅参数无效');
+    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as 'clash', ttlSeconds);
+    const allowed = token.startsWith('uk-')
+      ? await ctx.env.DB.prepare("SELECT s.user_id FROM user_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.status='approved' AND u.role='user'").bind(token).first()
+      : await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first();
+    if (!allowed) return fail('无效的订阅密钥', 403);
+    ctx.env.CLOUD.registerSignedLink(signed);
+    return ok({ ...signed });
+  },
+  'POST /api/subscriptions/signed-link/revoke': async ctx => {
+    if (!ctx.env.CLOUD?.revokeSignedLink) return fail('签名订阅需要云端协调器', 503);
+    if (typeof ctx.data.nonce !== 'string') throw new PublicError('签名订阅标识无效');
+    ctx.env.CLOUD.revokeSignedLink(ctx.data.nonce);
+    return ok({ revoked: true });
+  },
+  'GET /api/health/alerts': async ctx => {
+    const settings = await getSettings(ctx.env);
+    const config = normalizeHealthAlertRules(settings.health_alert_rules);
+    if (config.enabled && !ctx.env.CLOUD?.evaluateHealthAlerts) return fail('健康告警需要云端协调器', 503);
+    const trends = await healthTrends(ctx.env, ctx.url);
+    return ok(ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report);
+  },
+  'POST /api/subs/preflight': async ctx => {
+    const retry = ctx.env.CLOUD?.admitSourceMutation?.();
+    if (retry) return sourceMutationLimited(retry);
+    if (typeof ctx.data.value !== 'string' || typeof ctx.data.id !== 'string') throw new PublicError('预检参数无效');
+    const sub = await ctx.env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id=?').bind(ctx.data.id).first<{ node_ids: string }>();
+    if (!sub) return fail('订阅不存在', 404);
+    const parsed = parsePayload(ctx.data.value);
+    const fingerprints = await Promise.all(parsed.nodes.map(node => fingerprint(node.detail)));
+    return ok(evaluateSourcePreflight({ errors: parsed.errors, nodeCount: new Set(fingerprints).size,
+      previousCount: parseJSON<string[]>(sub.node_ids, []).length, kind: parsed.kind },
+    readSourcePreflightPolicy((await getSettings(ctx.env)).source_preflight_policy)));
+  },
+  'GET /api/health/trends': async ctx => ok(await healthTrends(ctx.env, ctx.url)),
   'GET /api/summary': summary,
   'GET /api/runtime': async ctx => ok({ runtime: await runtime(ctx.env) }),
   'GET /api/nodes': async ctx => {
@@ -100,6 +517,8 @@ const routes: Record<string, Handler> = {
     return ok(ctx.env.CLOUD ? await ctx.env.CLOUD.memo('countries', 300_000, load) : await load());
   },
   'POST /api/nodes/preview-import': async ctx => {
+    const retry = ctx.env.CLOUD?.admitSourceMutation?.();
+    if (retry) return sourceMutationLimited(retry);
     const parsed = await parsedImport(ctx, true);
     const seen = new Set((await ctx.env.DB.prepare('SELECT fingerprint FROM nodes').all()).results.map(r => r.fingerprint));
     const items: any[] = []; let duplicates = 0;
@@ -113,7 +532,14 @@ const routes: Record<string, Handler> = {
     if (ctx.data.group !== undefined && (typeof ctx.data.group !== 'string' || ctx.data.group.trim().length > 40)) {
       return fail('分组名称需为不超过 40 个字符的文本');
     }
+    if (ctx.env.CLOUD?.admitSourceMutation) {
+      const retry = ctx.env.CLOUD.admitSourceMutation();
+      if (retry) return sourceMutationLimited(retry);
+    }
     const parsed = await parsedImport(ctx);
+    if (parsed.url && parsed.errors.length) {
+      throw new PublicError(`订阅内容未能完整解析，已取消导入：${parsed.errors[0]}`);
+    }
     let sub = parsed.url ? await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE url=?').bind(parsed.url).first<any>() : null;
     if (sub) return fail('此订阅源已存在，请使用同步操作', 409);
     if (parsed.url && Number((await ctx.env.DB.prepare('SELECT COUNT(*) AS n FROM subscriptions').first<any>())!.n) >= 100) return fail('订阅源上限为 100 条');
@@ -123,8 +549,8 @@ const routes: Record<string, Handler> = {
     const statements = result.statements();
     if (parsed.url) {
       const name = str(ctx.data.name).trim().slice(0, 128) || new URL(parsed.url).hostname;
-      statements.push(ctx.env.DB.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,last_sync,traffic,traffic_updated) VALUES(?,?,?,?,?,?,?,?)')
-        .bind(subId, name, parsed.url, JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(parsed.traffic || {}), parsed.traffic ? now() : null));
+      statements.push(ctx.env.DB.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,last_sync,traffic,traffic_updated,content_hash) VALUES(?,?,?,?,?,?,?,?,?)')
+        .bind(subId, name, parsed.url, JSON.stringify(result.matchedIds), now(), now(), JSON.stringify(parsed.traffic || {}), parsed.traffic ? now() : null, parsed.contentHash));
       sub = { id: subId, name };
     }
     if (statements.length) await ctx.env.DB.batch(statements);
@@ -133,12 +559,15 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/nodes/delete': async ctx => {
     const ids = cleanIds(ctx.data.ids); if (!ids.length) return fail('未选择节点');
-    const result = await ctx.env.DB.prepare('DELETE FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)).run();
-    return ok({ deleted: result.meta.changes });
+    const result = await ctx.env.DB.batch([
+      ctx.env.DB.prepare('DELETE FROM nodes WHERE id IN(SELECT value FROM json_each(?))').bind(JSON.stringify(ids)),
+      ctx.env.DB.prepare('UPDATE subscriptions SET content_hash=NULL WHERE EXISTS (SELECT 1 FROM json_each(node_ids) WHERE value IN (SELECT value FROM json_each(?)))').bind(JSON.stringify(ids)),
+    ]);
+    return ok({ deleted: result[0].meta.changes });
   },
   'POST /api/nodes/clear': async ctx => {
     const result = await ctx.env.DB.batch([ctx.env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
-      ctx.env.DB.prepare('DELETE FROM nodes'), ctx.env.DB.prepare("UPDATE subscriptions SET node_ids='[]'")]);
+      ctx.env.DB.prepare('DELETE FROM nodes'), ctx.env.DB.prepare("UPDATE subscriptions SET node_ids='[]',content_hash=NULL")]);
     return ok({ deleted: result[1].meta.changes });
   },
   'POST /api/nodes/test': async ctx => {
@@ -183,20 +612,65 @@ const routes: Record<string, Handler> = {
     const ids = new Set(nodes.results.map(n => n.id));
     return ok({ subs: subs.map(s => ({ ...s, node_count: s.node_ids.filter((i: string) => ids.has(i)).length })) });
   },
+  'GET /api/subs/status': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const [rows, settings] = await Promise.all([
+      ctx.env.DB.prepare('SELECT id,last_sync,last_attempt FROM subscriptions ORDER BY id LIMIT 100').all<any>(),
+      getSettings(ctx.env),
+    ]);
+    const sources = rows.results.map(row => {
+      const observation = ctx.env.CLOUD?.sourceSyncStatus?.(str(row.id));
+      const remoteEnabled = ctx.env.REMOTE_HTTP_ENABLED === 'true';
+      const autoEnabled = settings.auto_sync_min > 0;
+      const scheduleReason = !remoteEnabled ? 'remote_disabled' : !autoEnabled ? 'auto_sync_disabled'
+        : observation?.quotaPausedUntil && observation.quotaPausedUntil > Date.now() ? 'quota_paused' : 'scheduled';
+      const interval = Math.max(60, Number(settings.auto_sync_min) || 0) * 60_000;
+      const attempt = Math.max(observation?.scheduledAttemptAt || 0, timestamp(str(row.last_attempt || row.last_sync)) * 1000);
+      const nextMs = scheduleReason === 'scheduled' || scheduleReason === 'quota_paused'
+        ? Math.max(Date.now(), attempt + interval, observation?.quotaPausedUntil || 0) : null;
+      const epoch = (value: number | null | undefined) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8_640_000_000_000_000
+        ? new Date(value).toISOString() : null;
+      const successes = observation?.successes || 0, attempts = observation?.attempts || 0;
+      return {
+        id: str(row.id), lastSyncAt: epoch(observation?.lastSyncAt) || (timestamp(str(row.last_sync)) ? epoch(timestamp(str(row.last_sync)) * 1000) : null),
+        lastContentChangedAt: timestamp(str(row.last_sync)) ? epoch(timestamp(str(row.last_sync)) * 1000) : null,
+        lastAttemptAt: epoch(observation?.lastAttemptAt), lastHashHit: observation?.lastHashHit || 0,
+        lastHashHitAt: epoch(observation?.lastHashHitAt), attempts, successes,
+        hashHitRate: successes ? (observation?.lastHashHit || 0) / successes : null,
+        observedSince: epoch(observation?.observedSince), lastError: observation?.lastError
+          ? { code: observation.lastError.code, at: epoch(observation.lastError.at) } : null,
+        nextSyncAt: nextMs === null ? null : epoch(nextMs), scheduleReason,
+        observationAvailable: observation?.observedSince != null,
+      };
+    });
+    return ok({ sources });
+  },
   'POST /api/subs/sync': async ctx => {
+    if (ctx.env.CLOUD?.admitSourceMutation) {
+      const retry = ctx.env.CLOUD.admitSourceMutation();
+      if (retry) return sourceMutationLimited(retry);
+    }
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first();
-    return sub ? ok(await syncSubscription(ctx.env, sub)) : fail('订阅源不存在', 404);
+    if (!sub) return fail('订阅源不存在', 404);
+    if ('value' in ctx.data) {
+      if (typeof ctx.data.value !== 'string' || ctx.data.subscription_userinfo !== undefined && typeof ctx.data.subscription_userinfo !== 'string') return fail('订阅正文与流量头需为文本');
+      return ok(await syncSubscriptionContent(ctx.env, sub, ctx.data.value, ctx.data.subscription_userinfo || null));
+    }
+    return ok(await syncSubscription(ctx.env, sub));
   },
   'POST /api/subs/update': async ctx => {
     const sub = await ctx.env.DB.prepare('SELECT * FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).first<any>();
     if (!sub) return fail('订阅源不存在', 404);
     const name = str(ctx.data.name).trim().slice(0, 128) || sub.name, url = ctx.data.url ? publicURL(str(ctx.data.url)).href : sub.url;
     if (await ctx.env.DB.prepare('SELECT id FROM subscriptions WHERE url=? AND id!=?').bind(url, sub.id).first()) return fail('订阅地址已存在', 409);
-    await ctx.env.DB.prepare('UPDATE subscriptions SET name=?,url=? WHERE id=?').bind(name, url, sub.id).run();
+    await ctx.env.DB.prepare('UPDATE subscriptions SET name=?,url=?,content_hash=NULL WHERE id=?').bind(name, url, sub.id).run();
     return ok({ name, url });
   },
   'POST /api/subs/delete': async ctx => {
-    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run(); return ok();
+    await ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=?').bind(str(ctx.data.id)).run();
+    ctx.env.CLOUD?.forgetSourceSync?.(str(ctx.data.id));
+    ctx.env.CLOUD?.forgetSourceLabels?.(str(ctx.data.id));
+    return ok();
   },
   'GET /api/settings': async ctx => {
     const { clash_api_secret, ...settings } = await getSettings(ctx.env);
@@ -253,16 +727,45 @@ const routes: Record<string, Handler> = {
   'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash'),
   'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox'),
   'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links'),
-  'GET /api/backup': async ctx => textResponse(ctx, serializeBackup(await backupPayload(ctx.env)), 'application/json', 'subhub-backup-' + now().slice(0, 10) + '.json'),
-  'POST /api/restore': async ctx => ok(await restoreBackup(ctx.env, ctx.data)),
+  'GET /api/backup': async ctx => {
+    const payload = await backupPayload(ctx.env);
+    if (ctx.url.searchParams.has('metadata')) {
+      if (ctx.url.searchParams.getAll('metadata').length !== 1 || ctx.url.searchParams.get('metadata') !== '1') throw new PublicError('元数据备份选项无效');
+      if (!ctx.env.CLOUD?.exportMetadataBackup) return fail('元数据备份需要云端协调器', 503);
+      return textResponse(ctx, serializeBackup({ ...payload, metadata: ctx.env.CLOUD.exportMetadataBackup() }), 'application/json', 'subhub-backup-' + now().slice(0, 10) + '.json');
+    }
+    return textResponse(ctx, serializeBackup(payload), 'application/json', 'subhub-backup-' + now().slice(0, 10) + '.json');
+  },
+  'POST /api/restore': async ctx => {
+    const applyMetadata = ctx.url.searchParams.has('metadata');
+    if (applyMetadata && (ctx.url.searchParams.getAll('metadata').length !== 1 || ctx.url.searchParams.get('metadata') !== '1')) throw new PublicError('元数据恢复选项无效');
+    const metadata = ctx.data.metadata === undefined ? undefined : validateMetadataBackup(ctx.data.metadata);
+    if (applyMetadata && (!metadata || !ctx.env.CLOUD?.restoreMetadataBackup)) return fail('元数据恢复需要有效备份段与云端协调器', 400);
+    const result = await restoreBackup(ctx.env, ctx.data);
+    if (applyMetadata) {
+      try {
+        const sources = new Set((await ctx.env.DB.prepare('SELECT id FROM subscriptions').all<{ id: string }>()).results.map(row => row.id));
+        const nodes = new Set((await ctx.env.DB.prepare('SELECT id FROM nodes').all<{ id: string }>()).results.map(row => row.id));
+        const filtered = validateMetadataBackup({ ...metadata!, sourceLabels: { version: 1,
+          entries: Object.fromEntries(Object.entries(metadata!.sourceLabels.entries).filter(([id]) => sources.has(id))) },
+          regionalProbes: { version: 1, observations: metadata!.regionalProbes.observations.filter(row => nodes.has(row.nodeId)) } });
+        ctx.env.CLOUD!.restoreMetadataBackup!(filtered);
+      } catch {
+        return fail('业务数据已恢复，但元数据未应用；请检查状态后重试', 503, { businessRestored: true, metadataApplied: false });
+      }
+    }
+    return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
+  },
   'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
   'GET /api/backups/download': async ctx => {
     const name = ctx.url.searchParams.get('name') || '';
     if (!/^subhub-[\w-]+\.json$/.test(name)) return fail('备份名称无效');
-    const rows = (await ctx.env.DB.prepare('SELECT body FROM backup_chunks WHERE name=? ORDER BY part').bind(name).all()).results;
-    if (!rows.length) return fail('备份不存在', 404);
+    const backup = await readVerifiedBackup(ctx.env, name);
+    if (!backup) return fail('备份不存在', 404);
     ctx.url.searchParams.set('download', '1');
-    return textResponse(ctx, rows.map(r => r.body).join(''), 'application/json', name);
+    const response = textResponse(ctx, backup.body, 'application/json', name);
+    response.headers.set('X-Backup-Integrity', backup.integrity);
+    return response;
   },
   'POST /api/backups/delete': async ctx => {
     const name = str(ctx.data.name);
@@ -278,27 +781,53 @@ const routes: Record<string, Handler> = {
   },
 };
 
-export async function exportResponse(ctx: Context, target: string) {
+export async function exportResponse(ctx: Context, target: string, conditional = false) {
   target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
+  const hints = conditional ? parseDistributionOrderHints(ctx.url) : { region: null, carrier: null };
+  const hinted = Boolean(hints.region || hints.carrier);
   const load = async () => {
-  const st = await getSettings(ctx.env), nodes = await exportNodes(ctx.env);
-  if (target === 'singbox') return JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2);
-  if (target === 'base64' || target === 'links') return exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text;
-  return configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
+  const st = await getSettings(ctx.env), inventory = await exportNodes(ctx.env);
+  const policy = ctx.env.CLOUD?.distributionOrder?.();
+  const groups = ctx.env.CLOUD?.smartGroups?.();
+  const template = ctx.env.CLOUD?.exportTemplate?.();
+  const templated = template ? applyExportTemplate(inventory, template, target as ExportTemplateTarget) : inventory;
+  const grouped = groups ? applySmartGroups(templated, groups) : templated;
+  const nodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
+  const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
+    : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
+    : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
+  return { text, etag: '"' + await sha256(target + '\n' + text) + '"', bytes: textEncoder.encode(text).byteLength };
   };
-  const text = ctx.env.CLOUD ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
+  const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
     ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
-  const response = textResponse(ctx, text, kind[0], kind[1]);
+  const response = textResponse(ctx, representation.text, kind[0], kind[1]);
+  response.headers.set('ETag', representation.etag);
+  response.headers.set('Content-Length', String(representation.bytes));
   if (target === 'clash') response.headers.set('profile-update-interval', '6');
+  if (conditional && matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
+    const headers = new Headers(response.headers);
+    headers.delete('Content-Length');
+    return new Response(null, { status: 304, headers });
+  }
   return response;
 }
 
 export async function subscriptionResponse(ctx: Context) {
+  const record = ctx.env.CLOUD?.recordDistributionOutcome;
+  try {
   const token = ctx.url.pathname.slice(5);
-  if (!/^uk-[a-f0-9]{48}$/.test(token) && !/^sk-[\w-]{16,128}$/.test(token)) return fail('无效的订阅密钥', 403);
   const denied = await ctx.env.CLOUD?.subscriptionDownload?.('request:' + token, false);
   if (denied) return denied;
+  if (isSignedSubscriptionRequest(ctx.url)) {
+    const claims = await verifySignedSubscription(ctx.env.SESSION_SECRET, token, ctx.url);
+    if (!claims || !ctx.env.CLOUD?.isSignedLinkActive?.(claims)) {
+      record?.('denied'); return fail('签名订阅无效或已过期', 403);
+    }
+  }
+  if (!/^uk-[a-f0-9]{48}$/.test(token) && !/^sk-[\w-]{16,128}$/.test(token)) {
+    record?.('denied'); return fail('无效的订阅密钥', 403);
+  }
   let row: unknown;
   if (/^uk-[a-f0-9]{48}$/.test(token)) {
     // Authorization must be checked before serving any shared export cache.
@@ -314,13 +843,25 @@ export async function subscriptionResponse(ctx: Context) {
     row = await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first<{ id: string }>();
     if (row) await ctx.env.CLOUD?.recordSubscriptionDownload?.((row as { id: string }).id);
   }
-  if (!row) return fail('无效的订阅密钥', 403);
+  if (!row) { record?.('denied'); return fail('无效的订阅密钥', 403); }
   await ensureIdentity(ctx.env);
-  return exportResponse(ctx, ctx.url.searchParams.get('target') || 'clash');
+  const target = subscriptionTarget(ctx.url, ctx.request.headers.get('User-Agent'));
+  const response = await exportResponse(ctx, target, true);
+  response.headers.set('Vary', 'User-Agent');
+  record?.('served', target, { bytes: response.status === 304 ? 0 : Number(response.headers.get('Content-Length')),
+    notModified: response.status === 304 });
+  return response;
+  } catch (error) { record?.('failed'); throw error; }
 }
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
-const unlockedPosts = new Set(['POST /api/nodes/preview-import', 'POST /api/health/advance']);
+const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
+  'POST /api/distribution/groups',
+  'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
+  'POST /api/health/scores/snapshot',
+  'POST /api/subs/labels', 'POST /api/health/regional',
+  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
-  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx)) : handler]));
+  [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));
