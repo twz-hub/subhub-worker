@@ -14,7 +14,8 @@ function fixture(options = {}) {
   const html = element();
   const storage = new Map(options.saved);
   let writes = 0;
-  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); } };
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); },
+    removeItem: key => { writes++; storage.delete(key); } };
   const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
   const media = element(); media.matches = options.reduceMotion === true;
   if (options.legacyMediaListener) {
@@ -167,6 +168,41 @@ test('reduced-motion preference is locally persisted, described and system reduc
   const css = readFileSync(new URL('../static/panel-accessibility.css', import.meta.url), 'utf8');
   assert.match(css, /data-panel-motion="reduced"/);
   assert.match(css, /prefers-reduced-motion:reduce\)\{html body/);
+});
+
+test('manual reduced-motion override can return to system settings without losing keyboard focus', () => {
+  const view = fixture(), root = view.body.children[0], motion = root.children[4], note = root.children[5], reset = root.children[6];
+  assert.equal(reset.hidden, true);
+  motion.events.click();
+  assert.equal(view.storage.get('subhub_a11y_motion_v1'), 'true');
+  assert.equal(reset.hidden, false);
+  assert.equal(reset.attributes['aria-describedby'], note.id);
+  assert.match(note.textContent, /已手动设置/);
+  reset.focus();
+  const writes = view.writes;
+  view.media.matches = true;
+  view.media.events.change({ matches: true });
+  assert.equal(reset.hidden, false);
+  reset.events.click();
+  assert.equal(view.storage.has('subhub_a11y_motion_v1'), false);
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  assert.equal(view.document.activeElement, motion);
+  assert.equal(reset.hidden, true);
+  assert.equal(view.writes, writes + 1);
+  view.setLanguage('en'); view.api.update();
+  assert.match(note.textContent, /Motion follows your system settings/);
+});
+
+test('removing the motion preference in another tab resumes system tracking', () => {
+  const view = fixture();
+  view.body.children[0].children[4].events.click();
+  view.media.matches = true;
+  view.storageChange('subhub_a11y_motion_v1', null);
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  view.media.matches = false;
+  view.media.events.change({ matches: false });
+  assert.equal(view.body.dataset.panelMotion, undefined);
+  assert.equal(view.storage.has('subhub_a11y_motion_v1'), false);
 });
 
 test('reduced-motion control reflects the system default until the user chooses an override', () => {

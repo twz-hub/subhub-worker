@@ -251,6 +251,31 @@ test('load and export failures offer safe retry actions with useful guidance', a
   assert.equal(view.downloads.length, 1);
 });
 
+test('failed source refresh keeps stale inventory warnings and a retry across option changes', async () => {
+  const view = fixture();
+  await load(view, 'Source A');
+  const refreshing = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '暂时无法连接' }) });
+  await refreshing;
+  assert.equal(view.retry.hidden, false);
+  assert.match(view.status.textContent, /上次成功读取的结果，节点数量可能已变化/);
+
+  view.target.value = 'singbox';
+  await view.target.dispatch('change');
+  assert.equal(view.retry.hidden, false);
+  assert.match(view.status.textContent, /暂时无法连接/);
+  assert.match(view.status.textContent, /上次成功读取的结果，节点数量可能已变化/);
+  const retrying = view.retry.click();
+  assert.match(view.requests.at(-1).url, /\/api\/subs\/tools/);
+  view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources: [
+    { id: 'source-a', name: 'Source A', node_count: 3 },
+  ] }) });
+  await retrying;
+  assert.equal(view.retry.hidden, true);
+  assert.match(view.status.textContent, /3 个已关联节点可导出/);
+  assert.doesNotMatch(view.status.textContent, /上次成功读取的结果/);
+});
+
 test('server failure messages are control-free and bounded before live announcement', async () => {
   const view = fixture(), sourceError = '服务暂不可用\u0000\n' + '诊断'.repeat(200);
   const loading = view.tools.refresh();

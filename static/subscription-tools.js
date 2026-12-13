@@ -93,6 +93,8 @@
   let active = null;
   let sources = [];
   let sourcesTruncated = false;
+  let sourcesStale = false;
+  let sourceLoadFailure = '';
   let selectionUnavailable = false;
   let retryAction = null;
   let generated = null;
@@ -159,6 +161,8 @@
     session = null;
     sources = [];
     sourcesTruncated = false;
+    sourcesStale = false;
+    sourceLoadFailure = '';
     selectionUnavailable = false;
     source.replaceChildren();
     source.value = '';
@@ -239,6 +243,11 @@
     }
     if (sourcesTruncated) status.textContent += ' 来源列表超过 100 项，仅显示前 100 项。';
     if (invalidated) status.textContent += ' 已下载配置对应旧的来源或格式；如需复制，请重新下载当前配置。';
+    if (sourcesStale) {
+      status.textContent += ' ' + sourceLoadFailure + ' 来源列表是上次成功读取的结果，节点数量可能已变化；请刷新核实。';
+      retryAction = loadSources;
+      retry.hidden = false;
+    }
   }
 
   async function loadSources() {
@@ -254,6 +263,8 @@
       if (!response.ok || data?.ok !== true || !Array.isArray(data.sources)) {
         throw new Error(data?.error || '订阅来源加载失败');
       }
+      sourcesStale = false;
+      sourceLoadFailure = '';
       const previous = source.value;
       sourcesTruncated = data.sources.length > 100;
       sources = data.sources.slice(0, 100).filter(item => typeof item?.id === 'string' && item.id.trim() &&
@@ -285,8 +296,9 @@
       updateSelection();
     } catch (error) {
       if (!ownsRequest(owner)) return;
-      status.textContent = failureMessage(error, '订阅来源加载失败', owner);
-      status.textContent += ' 可检查管理员权限或网络后重试。';
+      sourcesStale = true;
+      sourceLoadFailure = failureMessage(error, '订阅来源加载失败', owner) + ' 可检查管理员权限或网络后重试。';
+      status.textContent = sourceLoadFailure + (sources.length ? ' 来源列表是上次成功读取的结果，节点数量可能已变化；请刷新核实。' : '');
       retryAction = loadSources;
       retry.hidden = false;
     } finally {
