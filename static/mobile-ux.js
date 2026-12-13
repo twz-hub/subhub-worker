@@ -87,7 +87,7 @@
   gestureParent.append(gestureToggle, gestureHint, gestureStatus);
   let enabled = false;
   let start = null;
-  const visible = node => !!node && node.isConnected !== false && !node.closest?.('[hidden], [inert]') &&
+  const visible = node => !!node && node.isConnected !== false && !node.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
     (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
   const editing = node => !!node?.closest?.('input, select, textarea, [contenteditable="true"], [contenteditable=""]');
   const blocked = () => document.visibilityState === 'hidden' || editing(document.activeElement) ||

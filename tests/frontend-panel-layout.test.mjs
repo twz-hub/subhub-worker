@@ -206,6 +206,21 @@ test('layout actions announce the resulting order and retain focus on reset and 
   assert.match(view.root.children[7].textContent, /已恢复默认顺序/);
 });
 
+test('restore-default action is disabled when the active layout is already default', () => {
+  const view = fixture();
+  assert.equal(view.root.children[5].disabled, true);
+  view.enable();
+  assert.equal(view.root.children[5].disabled, true);
+  view.api.applyPreset('health');
+  assert.equal(view.root.children[5].disabled, false);
+  view.root.children[5].events.click();
+  assert.equal(view.root.children[5].disabled, true);
+  view.root.children[6].events.click();
+  assert.equal(view.root.children[5].disabled, false);
+  view.root.children[6].events.click();
+  assert.equal(view.root.children[5].disabled, true);
+});
+
 test('layout undo keeps a bounded stack across preset and reorder changes', () => {
   const view = fixture(); view.enable();
   view.api.applyPreset('health');

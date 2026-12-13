@@ -129,7 +129,7 @@
     }
     const custom = create('span', text(...presetNames[activePreset])); custom.className = 'panel-layout-current-preset';
     custom.setAttribute('aria-live', 'polite'); presetGroup.appendChild(custom); root.appendChild(presetGroup);
-    const reset = create('button', text('恢复默认顺序', 'Restore default order')); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled;
+    const reset = create('button', text('恢复默认顺序', 'Restore default order')); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled || activePreset === 'overview';
     reset.addEventListener('click', () => { if (!valid() || !enabled || activePreset === 'overview') return; const previous = order, previousPreset = activePreset; order = ids.slice(); activePreset = 'overview'; if (arrange()) { remember(previous, previousPreset); save(); render('reset'); } else { order = previous; activePreset = previousPreset; } }); root.appendChild(reset);
     const undoButton = create('button', text(`撤销布局调整 (${history.length})`, `Undo layout change (${history.length})`)); undoButton.type = 'button'; undoButton.className = 'btn btn-ghost'; undoButton.disabled = !enabled || !history.length;
     undoButton.addEventListener('click', () => { if (valid()) undo(); }); root.appendChild(undoButton);

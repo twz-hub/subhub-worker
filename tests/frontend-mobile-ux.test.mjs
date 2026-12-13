@@ -21,7 +21,7 @@ function fixture(options = {}) {
   nav.buttons = Array.from({ length: 5 }, () => makeElement());
   nav.querySelectorAll = () => nav.buttons;
   const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; } } };
-  const controls = { isConnected: true, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
+  const controls = { isConnected: true, ariaHidden: false, closest(selector) { return this.ariaHidden && selector.includes('[aria-hidden="true"]') ? {} : null; }, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
   const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
   const dialogs = [];
   const document = { visibilityState: 'visible', activeElement: null, createElement: makeElement, body: { prepend(element) { banner = element; } },
@@ -148,6 +148,13 @@ test('modal and focused editing block gestures both before start and before comp
   view.dialogs[0] = { closest: () => ({ hidden: true }) };
   swipe();
   assert.equal(view.pageButtons.next.clicks, 1);
+});
+
+test('pagination swipe ignores controls hidden from assistive technology', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  view.controls.ariaHidden = true;
+  view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]);
+  assert.equal(view.pageButtons.next.clicks, 0);
 });
 
 test('scroll, page changes, focus and orientation cancel pending pagination without preventing default', () => {
