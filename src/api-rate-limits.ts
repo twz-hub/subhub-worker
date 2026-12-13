@@ -26,7 +26,8 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
   '/api/nodes/history/replay', '/api/health/report', '/api/health/trends', '/api/health/alerts', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
-  '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
+  '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
+  '/api/nodes/pool-fairness', '/api/alerts/dedup/preview', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
 function fairnessReserve(category: ManagedClass) {
   return Math.ceil(API_RATE_LIMITS[category].global * (FAIRNESS_RESERVE_PERCENT[category] || 0));

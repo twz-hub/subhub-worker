@@ -46,6 +46,11 @@ import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
   type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
+import { buildCrossDomainAudit } from './cross-domain-audit';
+import type { SchedulerState } from './scheduler';
+import { buildRecoveryPlan } from './recovery-plan';
+import { simulatePoolFairness } from './pool-fairness';
+import { planAlertDedup } from './alert-dedup';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -115,6 +120,13 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
   try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
 }
 
+function previewRequest(plan: (input: unknown) => Record<string, unknown>): Handler {
+  return async ctx => {
+    if (ctx.url.search) throw new PublicError('预览接口不接受查询参数');
+    return ok(plan(ctx.data));
+  };
+}
+
 const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
     const params = ctx.url.searchParams;
@@ -134,6 +146,27 @@ const routes: Record<string, Handler> = {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
     }), Number(limit), after, wrap === '1', priority), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+  },
+  'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),
+  'POST /api/alerts/dedup/preview': previewRequest(planAlertDedup),
+  'GET /api/ops/consistency-audit': async ctx => {
+    if (ctx.url.search) throw new PublicError('跨域一致性审计不接受查询参数');
+    const nowMs = Date.now();
+    const [settings, subscriptionRows, nodeRows, backup, trends] = await Promise.all([
+      getSettings(ctx.env),
+      ctx.env.DB.prepare('SELECT id,CASE WHEN length(node_ids)<=131072 THEN node_ids END AS node_ids FROM subscriptions ORDER BY id LIMIT 101')
+        .all<{ id: string; node_ids: string | null }>(),
+      ctx.env.DB.prepare('SELECT id,last_check FROM nodes ORDER BY id LIMIT 5001').all<{ id: string; last_check: string | null }>(),
+      ctx.env.DB.prepare('SELECT COUNT(*) AS retained,MAX(created) AS created FROM backups').first<{ retained: number; created: string | null }>(),
+      healthTrends(ctx.env, new URL('/api/health/trends?limit=100', ctx.url), nowMs),
+    ]);
+    const enabled = ctx.env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
+    const status = ctx.env.CLOUD?.status(settings).backup as SchedulerState['backupStatus'] | null;
+    return ok(buildCrossDomainAudit({ nowMs, nodes: nodeRows.results,
+      subscriptions: subscriptionRows.results.map(row => ({ ...row, enabled, observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id) })),
+      backup: { retained: backup?.retained ?? 0, created: backup?.created ?? null,
+        lastSuccessAt: status?.lastSuccessAt, lastErrorAt: status?.lastError?.at },
+      alertRules: normalizeHealthAlertRules(settings.health_alert_rules), alertNodes: trends.nodes }));
   },
   'GET /api/subs/sla': async ctx => {
     if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
@@ -800,6 +833,7 @@ const routes: Record<string, Handler> = {
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
   'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
+  'POST /api/backups/recovery-plan': previewRequest(buildRecoveryPlan),
   'GET /api/backups/download': async ctx => {
     const name = ctx.url.searchParams.get('name') || '';
     if (!/^subhub-[\w-]+\.json$/.test(name)) return fail('备份名称无效');
@@ -901,6 +935,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
+  'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',

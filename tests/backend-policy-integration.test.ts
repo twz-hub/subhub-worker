@@ -19,7 +19,7 @@ const { SubHubCoordinator } = await import('../src/coordinator');
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
-  '/distribution/template', '/config/history', '/usage'];
+  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -119,6 +119,78 @@ test('new second-phase preview routes remain administrator-only, bounded and non
   assert.equal(alert.status, 200);
   assert.equal(alertBody.notifications, 1);
   assert.doesNotMatch(JSON.stringify(alertBody), /hooks\.invalid|private-token|a{64}/);
+  assert.equal(view.changes(), before);
+});
+
+test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutating', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const prefix of ['/api', '/api/v1']) {
+    for (const path of ['/backups/recovery-plan', '/nodes/pool-fairness', '/alerts/dedup/preview']) {
+      assert.equal((await view.call(prefix + path, undefined, {})).status, 401);
+      assert.equal((await view.call(prefix + path, 'reader', {})).status, 403);
+      const invalid = await view.call(prefix + path, 'admin', { private: 'PRIVATE' });
+      assert.equal(invalid.status, 400);
+      assert.doesNotMatch(await invalid.text(), /PRIVATE/);
+    }
+  }
+  const audit = await (await view.call('/api/v1/ops/consistency-audit', 'admin')).json() as any;
+  assert.equal(audit.scope, 'bounded_read_only_cross_domain_audit');
+  assert.equal(audit.counts.nodes, 2);
+  assert.equal(audit.findings.find((finding: any) => finding.code === 'BACKUP_NOT_FOUND').suggestion.path, '/api/backups/recovery-plan');
+  assert.doesNotMatch(JSON.stringify(audit), /source-a|node-us|node-jp|PRIVATE|private\.invalid|password|SLA_BREACH/);
+  for (const { suggestion } of audit.findings) {
+    assert.equal(suggestion.method, suggestion.body ? 'POST' : 'GET');
+    assert.equal((await view.call(suggestion.path, 'admin', suggestion.body)).status, 200);
+  }
+  assert.equal((await view.call('/api/ops/consistency-audit?private=1', 'admin')).status, 400);
+  const drill = await (await view.call('/api/v1/backups/recovery-plan', 'admin', {
+    version: 1, checks: ['account_retention'], failAt: 'account_retention',
+  })).json() as any;
+  assert.equal(drill.dryRun, true);
+  assert.equal(drill.failure.atStepId, 'account_retention');
+  assert.equal(drill.mutationsPerformed, false);
+  const fairness = await (await view.call('/api/nodes/pool-fairness', 'admin', { capacity: 1,
+    subscriptions: [{ id: 'sub-a', demand: 1 }, { id: 'sub-b', demand: 1 }] })).json() as any;
+  assert.equal(fairness.schedulerChanged, false);
+  assert.equal(fairness.strategies.length, 3);
+  assert.doesNotMatch(JSON.stringify(fairness), /sub-a|sub-b/);
+  const nowMs = Date.now();
+  const dedup = await (await view.call('/api/v1/alerts/dedup/preview', 'admin', { version: 1,
+    nowMs, policy: { dedupeSeconds: 30, cooldownSeconds: 120, escalationThreshold: 3, escalationWindowSeconds: 300 },
+    events: [130, 110, 70, 0].map(age => ({ sourceId: 'source-a', occurredAt: nowMs - age * 1000,
+      code: 'WORKER_UNAVAILABLE', severity: 'alert' })) })).json() as any;
+  assert.equal(dedup.dryRun, true);
+  assert.deepEqual(dedup.totals, { sourceGroups: 1, events: 4, deduplicated: 1, notifications: 1, suppressed: 1, escalations: 1 });
+  assert.deepEqual(dedup.decisions.map((row: any) => row.action), ['notify', 'deduplicated', 'suppressed', 'escalate']);
+  assert.doesNotMatch(JSON.stringify(dedup), /source-a/);
+  assert.equal(view.stored.has('health-alerts'), false);
+  assert.ok(view.queries.every(query => !/backup_chunks|INTO leases/.test(query)));
+  assert.equal(view.changes(), before);
+});
+
+test('audit correlates pool evidence with scheduler and source observations without triggering a drill', async context => {
+  const nowMs = Date.parse('2026-12-13T12:00:00Z');
+  context.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const view = fixture(context);
+  view.sqlite.prepare('UPDATE nodes SET last_check=? WHERE id=?').run('2026-12-13 19:59:59', 'node-jp');
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=?').run('["node-jp","gone","gone"]');
+  view.sqlite.prepare('INSERT INTO backups(name,size,created) VALUES(?,?,?)').run('PRIVATE', 500, '2026-12-13 19:00:00');
+  view.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('health_alert_rules', JSON.stringify({ enabled: true,
+    rules: [{ id: 'rule', metric: 'success-rate-below', threshold: 75, minSamples: 3, suppressSeconds: 300 }] }));
+  view.stored.set('scheduler', { version: 1, backupStatus: { lastError: { at: nowMs - 100, code: 'task_failed' } } });
+  view.stored.set('sync-observations', { sources: { 'source-a': { attempts: 5, successes: 1, lastSyncAt: nowMs - 1000 } } });
+  view.restart();
+  const before = view.changes();
+  const audit = await (await view.call('/api/ops/consistency-audit', 'admin')).json() as any;
+  assert.equal(audit.latestBackupAgeMs, 3_600_000);
+  assert.deepEqual(Object.fromEntries(audit.findings.map((row: any) => [row.code, row.count])), {
+    SUBSCRIPTION_NODE_REFERENCE_MISSING: 1, NODE_WITHOUT_SUBSCRIPTION: 1, NODE_POOL_CHECK_STALE: 1,
+    SLA_SUCCESS_AFTER_BACKUP: 1, BACKUP_LAST_RUN_FAILED: 1, ALERT_EVIDENCE_GAP: 1,
+  });
+  for (const { suggestion } of audit.findings) {
+    assert.equal((await view.call(suggestion.path, 'admin', suggestion.body)).status, 200);
+  }
+  assert.equal(view.stored.has('health-alerts'), false);
   assert.equal(view.changes(), before);
 });
 

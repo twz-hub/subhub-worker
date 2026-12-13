@@ -81,7 +81,7 @@ function recoveryCode(metric: HealthAlertMetric): string {
   return metric === 'latency-above' ? 'HEALTH_LATENCY_RECOVERED' : 'HEALTH_SUCCESS_RATE_RECOVERED';
 }
 
-function evaluateNode(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number):
+export function evaluateHealthAlertNode(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number):
   { matched: boolean; evidenceAgeMs: number; value: number } | { matched: null; unknownReason: HealthAlertUnknownReason } {
   if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) {
     return { matched: null, unknownReason: 'insufficient_samples' };
@@ -138,7 +138,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const eligibleEvidenceAges: number[] = [];
     const matchedEvidenceAges: number[] = [];
     for (const [index, node] of nodes.entries()) {
-      const evaluation = evaluateNode(rule, node, now);
+      const evaluation = evaluateHealthAlertNode(rule, node, now);
       if (evaluation.matched !== null) {
         eligibleNodes++;
         eligibleEvidenceAges.push(evaluation.evidenceAgeMs);
