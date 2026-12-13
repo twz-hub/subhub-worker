@@ -27,14 +27,14 @@ class Element {
   appendChild(item) { item.parentElement = this; this.children.push(item); return item; }
   replaceChildren(...items) { this.children = []; this.append(...items); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
-  addEventListener() {}
+  addEventListener(name, handler) { this['on' + name] = handler; }
   get childElementCount() { return this.children.length; }
-  focus() { this.ownerDocument.activeElement = this; }
+  focus() { if (!this.disabled) this.ownerDocument.activeElement = this; }
   getClientRects() { return [1]; }
   contains(item) { return this === item || this.children.some(child => child.contains(item)); }
 }
 
-function harness(replies) {
+function harness(replies, preview) {
   const document = {
     activeElement: null,
     createElement(tag) { return new Element(tag, document); },
@@ -52,7 +52,7 @@ function harness(replies) {
     ${source}
     return previewImport;
   })()`, {
-    document, AbortController, URLSearchParams,
+    document, AbortController, URLSearchParams, SubHubImportPreviewV2: preview,
     $: selector => elements.get(selector.replace(/^#/, '')),
     isAdmin: () => true, requireRemoteHttp: () => true,
     post: async (path, payload) => { calls.push({ path, payload }); const reply = replies.shift(); return typeof reply === 'function' ? reply() : reply; },
@@ -68,6 +68,43 @@ function harness(replies) {
 }
 
 const flatten = node => [node.textContent || '', ...(node.children || []).map(flatten)].join(' ');
+
+test('only confirmation submits resolved lines with the chosen group and failure keeps choices for retry', async () => {
+  const preview = runInNewContext(readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8') + '\nSubHubImportPreviewV2');
+  const lines = ['vless://example#First', 'vless://example#Replacement', 'vless://other#Skip'];
+  const payload = { mode: 'text', value: lines.join('\n') };
+  const data = { kind: 'links', count: 3, new_count: 1, dup_count: 2, errors: [], items: [
+    { name: 'First', dup: false }, { name: 'Replacement', dup: true }, { name: 'Skip', dup: true },
+  ] };
+  let rejectAttempt;
+  const view = harness([data, () => new Promise((resolve, reject) => { rejectAttempt = reject; }), { added: 1, skipped: 0 }], preview);
+  const pending = view.previewImport(payload);
+  await new Promise(resolve => setImmediate(resolve));
+  const list = view.elements.get('previewList');
+  const rows = list.children.find(node => node.className === 'import-preview-v2-list').children;
+  const replace = rows[1].children.at(-1), skip = rows[2].children.at(-1);
+  replace.value = 'overwrite'; replace.onchange(); skip.value = 'skip'; skip.onchange();
+  view.elements.get('previewGroup').value = ' New group ';
+  const confirm = view.elements.get('previewConfirm');
+  assert.equal(view.calls.length, 1);
+  skip.focus();
+  const first = confirm.onclick();
+  assert.equal(list.inert, true);
+  assert.equal(replace.disabled, true);
+  assert.equal(skip.disabled, true);
+  assert.equal(view.calls[1].payload.value, lines[1]);
+  assert.equal(view.calls[1].payload.group, 'New group');
+  assert.equal(payload.value, lines.join('\n'));
+  rejectAttempt(new Error('try again')); await first;
+  assert.equal(list.inert, false);
+  assert.equal(replace.disabled, false);
+  assert.equal(skip.disabled, false);
+  assert.equal(confirm.ownerDocument.activeElement, confirm);
+  await confirm.onclick();
+  assert.equal((await pending).added, 1);
+  assert.equal(view.calls[2].payload.value, lines[1]);
+  assert.equal(list.children.length, 0);
+});
 
 test('preview explains exact counts and unavailable rename/removal diff without inventing values', async () => {
   const view = harness([{ kind: 'clash', count: 4, new_count: 2, dup_count: 2,
@@ -85,6 +122,31 @@ test('preview explains exact counts and unavailable rename/removal diff without 
   view.elements.get('previewCancel').onclick();
   assert.equal(await pending, null);
   assert.equal(view.calls.length, 1);
+});
+
+test('fallback preview hides endpoints and enhanced preview receives the original data without intermediate rows', async () => {
+  const data = { count: 2, new_count: 1, dup_count: 1, items: [
+    { name: 'edge', type: 'ss', server: 'private.invalid', port: 8443, dup: true },
+    { name: 'relay', type: 'vless', server: '2001:db8::1', port: 443 },
+  ] };
+  for (const enhanced of [false, true]) {
+    const renders = [];
+    const view = harness([data], enhanced ? { render(list, payload) {
+      renders.push({ initialRows: list.childElementCount, payload });
+    } } : undefined);
+    const pending = view.previewImport({ mode: 'text', value: 'sample' });
+    await new Promise(resolve => setImmediate(resolve));
+    const list = view.elements.get('previewList');
+    assert.doesNotMatch(flatten(list), /private\.invalid|2001:db8|443/);
+    if (enhanced) {
+      assert.deepEqual(renders, [{ initialRows: 0, payload: data }]);
+    } else {
+      assert.match(flatten(list), /ss edge 地址已隐藏 重复.*vless relay 地址已隐藏 新增/);
+    }
+    view.elements.get('previewCancel').onclick();
+    assert.equal(await pending, null);
+    assert.equal(view.calls.length, 1);
+  }
 });
 
 test('untrusted parser errors and node names remain text and failures include a correction path', async () => {

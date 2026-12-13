@@ -4,6 +4,7 @@
   const namespace = 'http://www.w3.org/2000/svg';
   let dependencies = {}, root = null, content = null, status = null, button = null, select = null;
   let generation = 0, pending = null, cache = null, ownerEpoch = null;
+  let updateLabels = null, statusMessage = ['', ''], displayed = null;
   const allowedDays = [1, 7, 14, 30];
   const english = () => globalThis.SubHubI18n?.getLang() === 'en';
   const label = (chinese, translated) => english() ? translated : chinese;
@@ -271,11 +272,17 @@
     table.append(caption, tableHead, body); details.append(summary, table); content.appendChild(details);
   }
 
+  function announce(chinese, translated) {
+    statusMessage = [chinese, translated];
+    status.textContent = label(chinese, translated);
+  }
+
   function clear() {
     generation++; pending = null; cache = null;
+    displayed = null;
     ownerEpoch = epoch();
     if (content) content.replaceChildren();
-    if (status) status.textContent = '';
+    if (status) announce('', '');
     if (button) { button.disabled = false; button.setAttribute('aria-busy', 'false'); }
     if (root) root.hidden = !authorized();
   }
@@ -291,10 +298,13 @@
     if (pending) return false;
     root.hidden = false;
     if (cache && cache.owner === owner && cache.key === key && Date.now() - cache.at >= 0 && Date.now() - cache.at < 60000) {
-      render(cache.data); status.textContent = label('复用最近 60 秒内的请求快照。', 'Reusing a request snapshot from the last 60 seconds.'); return true;
+      if (displayed !== cache.data) render(cache.data);
+      displayed = cache.data;
+      announce('复用最近 60 秒内的请求快照。', 'Reusing a request snapshot from the last 60 seconds.'); return true;
     }
     const request = {}; pending = request; button.disabled = true; button.setAttribute('aria-busy', 'true');
-    content.replaceChildren(); status.textContent = label('正在读取所选范围趋势…', 'Loading trends for the selected scope…');
+    displayed = null;
+    content.replaceChildren(); announce('正在读取所选范围趋势…', 'Loading trends for the selected scope…');
     try {
       const suffix = ids.length ? '&ids=' + encodeURIComponent(ids.join(',')) : '&limit=50';
       const response = await dependencies.api('/api/health/trends?days=' + days + suffix);
@@ -302,11 +312,12 @@
       const data = normalize(response, days);
       if (!data) throw new Error('invalid_contract');
       cache = { owner, key, data, at: Date.now() }; render(data);
-      status.textContent = ids.length ? label('当前已加载节点中至多 100 个；不是全库统计。', 'Up to 100 currently loaded nodes; not an inventory total.')
-        : label('按节点 ID 顺序的首批至多 50 个；不是全库统计。', 'First page of up to 50 nodes ordered by ID; not an inventory total.');
+      displayed = data;
+      if (ids.length) announce('当前已加载节点中至多 100 个；不是全库统计。', 'Up to 100 currently loaded nodes; not an inventory total.');
+      else announce('按节点 ID 顺序的首批至多 50 个；不是全库统计。', 'First page of up to 50 nodes ordered by ID; not an inventory total.');
       return true;
     } catch {
-      if (current()) { content.replaceChildren(); status.textContent = label('趋势暂不可用：当前服务可能尚未提供此接口，或返回数据不完整。请稍后手动重试；现有本地健康分析仍可使用。',
+      if (current()) { content.replaceChildren(); announce('趋势暂不可用：当前服务可能尚未提供此接口，或返回数据不完整。请稍后手动重试；现有本地健康分析仍可使用。',
         'Trends are unavailable: this server may not provide the endpoint yet, or returned incomplete data. Retry manually later; local health analytics remain available.'); }
       return false;
     } finally {
@@ -318,21 +329,41 @@
   function mount(parent) {
     if (!parent) return null;
     clear(); root?.remove(); root = create('section', undefined, 'health-trends-api');
-    root.setAttribute('aria-label', label('服务端保留历史趋势', 'Server retained observation trends'));
-    const heading = create('h2', label('服务端健康趋势', 'Server health trends'));
+    const heading = create('h2');
     const controls = create('div', undefined, 'health-trends-controls');
-    const field = create('label'); field.appendChild(create('span', label('UTC 观察窗口', 'UTC observation window')));
+    const field = create('label'), fieldText = create('span'); field.appendChild(fieldText);
     select = create('select'); select.className = 'input';
     field.appendChild(select);
-    for (const days of allowedDays) { const option = create('option', days + label(' 天', ' days')); option.value = String(days); select.appendChild(option); }
+    for (const days of allowedDays) { const option = create('option'); option.value = String(days); select.appendChild(option); }
     select.value = '7';
-    select.addEventListener('change', () => { clear(); status.textContent = label('窗口已改变，请手动读取趋势。', 'Window changed. Load trends manually.'); });
-    button = create('button', label('读取趋势', 'Load trends'), 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', refresh);
-    status = create('p', label('按需读取，不自动轮询。', 'Loaded on demand, with no automatic polling.')); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    select.addEventListener('change', () => { clear(); announce('窗口已改变，请手动读取趋势。', 'Window changed. Load trends manually.'); });
+    button = create('button', undefined, 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', refresh);
+    status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    announce('按需读取，不自动轮询。', 'Loaded on demand, with no automatic polling.');
+    updateLabels = () => {
+      root.setAttribute('aria-label', label('服务端保留历史趋势', 'Server retained observation trends'));
+      heading.textContent = label('服务端健康趋势', 'Server health trends');
+      fieldText.textContent = label('UTC 观察窗口', 'UTC observation window');
+      for (const option of select.children) option.textContent = option.value + label(' 天', option.value === '1' ? ' day' : ' days');
+      button.textContent = label('读取趋势', 'Load trends');
+      status.textContent = label(...statusMessage);
+    };
+    updateLabels();
     content = create('div', undefined, 'health-trends-content'); controls.append(field, button); root.append(heading, controls, status, content); parent.appendChild(root); root.hidden = !authorized(); return root;
   }
 
   window.SubHubHealthTrends = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, refresh, normalize, comparison, dailySignal, dailyExtremes, coverage, latencySeries, latencyPointDescription,
-    sync() { if (!authorized() || ownerEpoch !== epoch()) clear(); else if (cache) render(cache.data); if (root) root.hidden = !authorized(); },
+    sync() {
+      if (!authorized() || ownerEpoch !== epoch()) clear();
+      updateLabels?.();
+      if (displayed) {
+        const expanded = content.querySelector('details')?.open;
+        const focusIndex = Array.from(content.querySelectorAll('circle, summary')).indexOf(document.activeElement);
+        render(displayed);
+        if (expanded) content.querySelector('details').open = true;
+        if (focusIndex >= 0) content.querySelectorAll('circle, summary')[focusIndex]?.focus({ preventScroll: true });
+      }
+      if (root) root.hidden = !authorized();
+    },
   });
 })();

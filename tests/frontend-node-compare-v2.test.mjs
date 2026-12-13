@@ -96,6 +96,42 @@ test('copy summary reports success and failure, and stale clipboard completion c
   assert.match(dialog.textContent, /复制失败；请手动选择/);
 });
 
+test('copy keeps the displayed column order and reference after the loaded list is reordered', async () => {
+  const writes = [];
+  const view = fixture('en', { writeText: async value => writes.push(value) });
+  let nodes = view.nodes;
+  view.api.bind({ authorized: () => true, getSelected: () => ['a', 'b', 'c'], getNodes: () => nodes });
+  view.api.mount(view.document.createElement('div'));
+  view.api.open();
+  const reference = view.document.body.querySelector('select');
+  reference.value = '1';
+  reference.events.change();
+  nodes = [{ ...nodes[1], latency_ms: 100 }, nodes[2], nodes[0]];
+  view.api.update();
+  const copy = descendants(view.document.body).find(node => node.textContent === 'Copy comparison summary');
+  await copy.events.click();
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /Reference: Beta\n/);
+  assert.match(writes[0], /TCP latency:\n- <alpha> · 40 ms · 60 ms lower than reference\n- Beta · 100 ms\n- Gamma · Unknown/);
+});
+
+test('copy rejects a changed selection or lost access before the next update', async () => {
+  for (const changeSelection of [true, false]) {
+    const writes = [];
+    const view = fixture('en', { writeText: async value => writes.push(value) });
+    let selection = ['a', 'b'], allowed = true;
+    view.api.bind({ authorized: () => allowed, getSelected: () => selection, getNodes: () => view.nodes });
+    view.api.mount(view.document.createElement('div'));
+    view.api.open();
+    const copy = descendants(view.document.body).find(node => node.textContent === 'Copy comparison summary');
+    if (changeSelection) selection = ['a', 'c'];
+    else allowed = false;
+    await copy.events.click();
+    assert.equal(writes.length, 0);
+    assert.equal(view.document.body.children[0].hidden, true);
+  }
+});
+
 test('render creates accessible side-by-side table and marks known best values', () => {
   const view = fixture();
   const parent = view.document.createElement('div');
@@ -249,7 +285,38 @@ test('reference node produces evidence-bounded metric deltas and can be switched
   assert.equal(view.api.delta('latency', null, 40), null);
   assert.equal(view.api.delta('latency', 800, 40), '较基准高 760 ms');
   assert.equal(view.api.delta('latency', 40, 40), '与基准相同');
+  assert.equal(view.api.delta('latency', 40.04, 40), '与基准相同');
+  assert.equal(view.api.delta('latency', 40.4, 40), '较基准高 0.4 ms');
+  assert.equal(view.api.delta('quality', 40.4, 40), '与基准相同');
   assert.equal(view.api.delta('quality', 200, 40), '较基准 +160 分');
+});
+
+test('latency values retain the same decimal precision as comparison deltas', () => {
+  const view = fixture();
+  const parent = view.document.createElement('div');
+  const nodes = [
+    { ...view.nodes[0], latency_ms: 40.4 },
+    { ...view.nodes[1], latency_ms: 40 },
+  ];
+  view.api.render(parent, nodes);
+  assert.match(parent.textContent, /40\.4 ms/);
+  assert.match(parent.textContent, /较基准低 0\.4 ms/);
+  const summary = view.api.textSummary(nodes);
+  assert.match(summary, /40\.4 ms\n- Beta · 40 ms · 较基准低 0\.4 ms/);
+});
+
+test('displayed precision controls ties, difference filtering and history deltas', () => {
+  const view = fixture('en');
+  const parent = view.document.createElement('div');
+  const nodes = [view.nodes[0], { ...view.nodes[1], latency_ms: 40.04 }];
+  view.api.render(parent, nodes);
+  const latency = descendants(parent).find(node => node.tagName === 'tr' && node.textContent.includes('TCP latency'));
+  assert.equal(latency.children.filter(cell => cell.className === 'is-best').length, 2);
+  assert.match(latency.textContent, /Same as reference/);
+  view.api.render(parent, nodes, { onlyChanges: true });
+  assert.doesNotMatch(parent.querySelector('table').textContent, /TCP latency/);
+  assert.equal(view.api.delta('successRate', 200 / 3, 100 / 3), '+33.4 percentage points vs reference');
+  assert.equal(view.api.summarize(nodes)[1].latency, 40.04);
 });
 
 test('difference-only view explains when there are no differing metrics', () => {

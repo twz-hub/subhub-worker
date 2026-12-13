@@ -132,6 +132,11 @@
     });
     const deductionPoints = deductions.reduce((total, item) => total + item.points, 0);
     const rawScore = 100 - deductionPoints;
+    const calculationNote = !rated
+      ? choose(['待评估不参与计算。', 'Unrated nodes are not calculated.'])
+      : rawScore < 0
+        ? choose([`100 − ${deductionPoints} = ${rawScore}，最低为 0，显示 0。`, `100 − ${deductionPoints} = ${rawScore}; floored at 0, displaying 0.`])
+        : choose([`100 − ${deductionPoints} = ${result.score}。`, `100 − ${deductionPoints} = ${result.score}.`]);
     const samples = Number.isSafeInteger(result?.samples) && result.samples >= 0 && result.samples <= 14 ? result.samples : null;
     if (!rated) reasons.push({ code: 'unrated', points: null,
       title: choose(['暂无足够证据评分', 'Not enough evidence to score']),
@@ -146,8 +151,7 @@
     return { score: rated ? result.score : null, grade, gradeLabel: choose(explanationText.grades[grade]),
       calculation: { startingScore: 100, deductionPoints, floorApplied: rated && rawScore < 0,
         displayedScore: rated ? result.score : null,
-        note: choose(['按列出的扣分相加后从 100 分扣除，最低为 0；待评估不参与计算。',
-          'Listed deductions are subtracted from 100, floored at 0; unrated nodes are not calculated.']) },
+        note: calculationNote },
       assessed: rated, evidence: { type: choose(['近期 TCP 测活', 'Recent TCP probes']), samples,
         maximumSamples: 14, coverage, coverageLabel: choose(explanationText.coverage[coverage]),
         coverageNote: choose(['覆盖级别仅描述样本数量，不是统计置信度；窗口限于历史队列末尾最多 14 条记录。', 'Coverage describes sample count only, not statistical confidence; the window is limited to the final 14 history entries.']),

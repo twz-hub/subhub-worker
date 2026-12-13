@@ -83,6 +83,16 @@ test('personal workspace and download assets can be loaded on demand without eag
   ]);
 });
 
+test('subscription tools retry failed styles and reuse successful assets across visits', async () => {
+  const view = fixture({ failOnce: true });
+  assert.equal(await view.api.loadAsset('subscriptionTools'), false);
+  assert.equal(await view.api.loadAsset('subscriptionTools'), true);
+  assert.equal(await view.api.loadAsset('subscriptionTools'), true);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/subscription-tools.css', '/subscription-tools.css', '/subscription-tools.js',
+  ]);
+});
+
 test('authorization and epoch guards prevent mounting after account changes', async () => {
   const view = fixture();
   let authorized = false, epoch = 1, mounted = 0;

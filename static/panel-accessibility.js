@@ -14,34 +14,37 @@
   const allowed = () => dependencies.authorized?.() === true;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const text = (chinese, translated) => english() ? translated : chinese;
-  let motionQuery, followSystemMotion = true;
+  let motionQuery, resetMotionButton, followSystemMotion = true, motionUnsaved = false;
   const page = () => Object.hasOwn(pages, dependencies.getPage?.()) ? dependencies.getPage() : null;
   const visible = element => !!element && element.isConnected !== false && !element.hidden && !element.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
     (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
   const create = (tag, className) => { const element = document.createElement(tag); element.className = className; return element; };
 
+  function setMotion(savedMotion) {
+    motionUnsaved = false;
+    followSystemMotion = savedMotion !== 'true' && savedMotion !== 'false';
+    reduceMotion = followSystemMotion ? motionQuery?.matches === true : savedMotion === 'true';
+  }
+
   function readPreferences() {
     try { motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)'); } catch { }
     try { highContrast = localStorage.getItem(preferenceKey) === 'true'; } catch { }
-    let savedMotion;
-    try { savedMotion = localStorage.getItem(motionPreferenceKey); } catch { }
-    followSystemMotion = savedMotion !== 'true' && savedMotion !== 'false';
-    reduceMotion = followSystemMotion ? motionQuery?.matches === true : savedMotion === 'true';
-    motionQuery?.addEventListener?.('change', event => {
+    try { setMotion(localStorage.getItem(motionPreferenceKey)); } catch { setMotion(null); }
+    const updateSystemMotion = event => {
       if (!followSystemMotion) return;
       reduceMotion = event.matches;
       applyPreferences();
       updateLabels();
-    });
+    };
+    if (typeof motionQuery?.addEventListener === 'function') motionQuery.addEventListener('change', updateSystemMotion);
+    else motionQuery?.addListener?.(updateSystemMotion);
   }
 
   function syncStoredPreferences(event) {
-    if (event.storageArea !== localStorage || (event.key !== null && event.key !== preferenceKey && event.key !== motionPreferenceKey)) return;
     try {
-      highContrast = localStorage.getItem(preferenceKey) === 'true';
-      const savedMotion = localStorage.getItem(motionPreferenceKey);
-      followSystemMotion = savedMotion !== 'true' && savedMotion !== 'false';
-      reduceMotion = followSystemMotion ? motionQuery?.matches === true : savedMotion === 'true';
+      if (event.storageArea !== localStorage || (event.key !== null && event.key !== preferenceKey && event.key !== motionPreferenceKey)) return;
+      if (event.key !== motionPreferenceKey) highContrast = localStorage.getItem(preferenceKey) === 'true';
+      if (event.key !== preferenceKey) setMotion(localStorage.getItem(motionPreferenceKey));
     } catch { return; }
     applyPreferences();
     updateLabels();
@@ -61,10 +64,13 @@
     updateLabels();
   }
 
-  function saveMotionPreference() {
-    followSystemMotion = false;
+  function saveMotionPreference(value) {
+    setMotion(value);
     applyPreferences();
-    try { localStorage.setItem(motionPreferenceKey, JSON.stringify(reduceMotion)); } catch { }
+    try {
+      if (followSystemMotion) localStorage.removeItem(motionPreferenceKey);
+      else localStorage.setItem(motionPreferenceKey, value);
+    } catch { motionUnsaved = true; }
     updateLabels();
   }
 
@@ -78,17 +84,25 @@
       motionButton.textContent = reduceMotion
         ? text('关闭减少动态效果', 'Turn off reduced motion') : text('减少动态效果', 'Reduce motion');
       motionButton.setAttribute('aria-pressed', String(reduceMotion));
+      resetMotionButton.textContent = text('恢复跟随系统动态效果设置', 'Use system motion settings');
+      motionNote.textContent = (followSystemMotion
+        ? text('动态效果跟随系统。', 'Motion follows your system settings. ')
+        : text('已手动设置动态效果。', 'You chose a motion setting. ')) +
+        text('系统的减少动态效果偏好始终生效。', 'Your system’s reduced motion preference always applies.') +
+        (motionUnsaved ? text('浏览器无法保存更改，仅在本页生效。', ' The browser could not save this change. It only applies to this page.') : '');
+      if (followSystemMotion && document.activeElement === resetMotionButton) motionButton.focus();
+      resetMotionButton.hidden = followSystemMotion;
     }
   }
 
   function clear() {
-    revision++; owner = null; button = status = contrastButton = motionButton = settingNote = motionNote = null;
+    revision++; owner = null; button = status = contrastButton = motionButton = settingNote = motionNote = resetMotionButton = null;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
 
   function jump() {
     if (!allowed() || owner !== dependencies.epoch?.() || !page()) return false;
-    const dialog = Array.from(document.querySelectorAll?.('[role="dialog"], dialog[open]') || []).find(visible);
+    const dialog = Array.from(document.querySelectorAll?.('[role="dialog"], [role="alertdialog"], dialog[open]') || []).find(visible);
     if (dialog) return false;
     const section = document.getElementById('page-' + page());
     if (!visible(section)) return false;
@@ -125,12 +139,20 @@
       motionButton = create('button', 'btn btn-ghost btn-sm panel-accessibility-setting'); motionButton.type = 'button';
       motionButton.addEventListener('click', () => {
         if (version !== revision || captured !== dependencies.epoch?.()) return;
-        reduceMotion = !reduceMotion; saveMotionPreference();
+        saveMotionPreference(String(!reduceMotion));
       });
       root.append(motionButton);
       motionNote = create('p', 'panel-accessibility-setting-note');
       motionNote.id = 'panelAccessibilityMotionNote'; motionNote.setAttribute('role', 'note');
       root.append(motionNote);
+      resetMotionButton = create('button', 'btn btn-ghost btn-sm panel-accessibility-setting');
+      resetMotionButton.type = 'button';
+      resetMotionButton.setAttribute('aria-describedby', motionNote.id);
+      resetMotionButton.addEventListener('click', () => {
+        if (!allowed() || version !== revision || captured !== dependencies.epoch?.() || followSystemMotion) return;
+        saveMotionPreference(null);
+      });
+      root.append(resetMotionButton);
     }
     const currentPage = page();
     root.hidden = !currentPage;
@@ -145,7 +167,6 @@
     contrastButton.setAttribute('aria-describedby', settingNote.id);
     settingNote.textContent = text('高对比度仅保存在此浏览器，不会更改账号或系统设置。', 'High contrast is saved only in this browser; it does not change account or system settings.');
     motionButton.setAttribute('aria-describedby', motionNote.id);
-    motionNote.textContent = text('减少动态效果仅保存在此浏览器；系统的减少动态效果偏好始终生效。', 'Reduced motion is saved only in this browser; your operating system preference always remains in effect.');
     return !!currentPage;
   }
 

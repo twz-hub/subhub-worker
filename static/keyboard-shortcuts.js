@@ -30,6 +30,32 @@
     preferences = value || { enabled: true, keys: { ...defaults } };
   }
   function snapshot() { return normalize(preferences); }
+  function validateDraft(announce = false) {
+    if (!settings) return true;
+    const values = Object.fromEntries(Object.keys(defaults).map(action => [action, settings.inputs[action].value]));
+    const duplicates = new Map();
+    for (const [action, value] of Object.entries(values)) {
+      if (!/^[a-z/]$/.test(value)) continue;
+      if (!duplicates.has(value)) duplicates.set(value, []);
+      duplicates.get(value).push(action);
+    }
+    const collisions = [...duplicates].filter(([, actions]) => actions.length > 1);
+    const invalidKeys = Object.entries(values).filter(([, value]) => !/^[a-z/]$/.test(value));
+    const valid = collisions.length === 0 && invalidKeys.length === 0;
+    for (const [action, input] of Object.entries(settings.inputs)) {
+      input.setAttribute('aria-invalid', String(invalidKeys.some(([key]) => key === action) || collisions.some(([, actions]) => actions.includes(action))));
+    }
+    settings.save.disabled = !valid;
+    if (announce) {
+      if (collisions.length) {
+        const [key, actions] = collisions[0];
+        const captions = actions.map(action => copy(names[action], ({ '聚焦搜索': 'Focus search', '下一个节点': 'Next node', '上一个节点': 'Previous node', '切换当前选择': 'Toggle selection', '全选已渲染节点': 'Select rendered nodes' })[names[action]]));
+        settings.feedback.textContent = copy(`按键“${key}”重复分配给${captions.join('、')}。请使用不同按键。`, `Key “${key}” is assigned more than once (${captions.join(', ')}). Choose distinct keys.`);
+      } else if (invalidKeys.length) settings.feedback.textContent = copy('只支持未组合的小写字母或 /；数字、方向键、?、Tab、Esc 和组合键保留。', 'Use unmodified lowercase letters or /. Numbers, arrows, ?, Tab, Escape, and modified keys are reserved.');
+      else settings.feedback.textContent = copy('快捷键草稿无冲突；点击“应用快捷键”保存。', 'Shortcut draft has no conflicts. Select Apply shortcuts to save.');
+    }
+    return valid;
+  }
   function renderPreferences(syncInputs = true) {
     if (trigger) trigger.textContent = copy('快捷键 ?', 'Shortcuts ?');
     if (helpTitle) helpTitle.textContent = copy('键盘快捷键', 'Keyboard shortcuts');
@@ -62,6 +88,7 @@
       ? copy('录制仅在显式点击后进行；仅支持未组合的小写字母或 /。不会记录输入框内容。', 'Recording starts only after an explicit click. Unmodified lowercase letters or / only; text-field input is never recorded.')
       : persisted ? copy('快捷键偏好仅保存在当前浏览器，不包含账号或节点数据。', 'Shortcut preferences are stored only in this browser; no account or node data is included.')
         : copy('浏览器无法保存快捷键；本页仍可使用，刷新后可能恢复默认。', 'Shortcuts work on this page, but storage is unavailable and settings may reset after reload.');
+    validateDraft();
   }
   function configure(value) {
     cancelRecording();
@@ -223,6 +250,7 @@
       const field = document.createElement('div'), caption = document.createElement('label'), input = document.createElement('input');
       field.className = 'keyboard-shortcut-setting'; caption.textContent = copy(name, ({ '聚焦搜索': 'Focus search', '下一个节点': 'Next node', '上一个节点': 'Previous node', '切换当前选择': 'Toggle selection', '全选已渲染节点': 'Select rendered nodes' })[name]);
       input.type = 'text'; input.maxLength = 1; input.className = 'input'; input.autocomplete = 'off'; input.spellcheck = false; input.setAttribute('aria-label', copy(name, caption.textContent));
+      input.addEventListener('input', () => validateDraft(true));
       caption.appendChild(input);
       labels.push([action, caption]);
       const recordButton = document.createElement('button'); recordButton.type = 'button'; recordButton.className = 'btn btn-ghost'; recordButton.textContent = copy('录制按键', 'Record key'); recordButton.setAttribute('aria-pressed', 'false');
@@ -237,7 +265,10 @@
       inputs[action] = input; recordButtons[action] = recordButton;
     }
     const save = document.createElement('button'); save.type = 'button'; save.className = 'btn btn-primary'; save.textContent = copy('应用快捷键', 'Apply shortcuts');
-    save.addEventListener('click', () => configure({ enabled: enabled.checked, keys: Object.fromEntries(Object.keys(defaults).map(action => [action, inputs[action].value])) }));
+    save.addEventListener('click', () => {
+      if (!validateDraft(true)) return;
+      configure({ enabled: enabled.checked, keys: Object.fromEntries(Object.keys(defaults).map(action => [action, inputs[action].value])) });
+    });
     const reset = document.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.textContent = copy('恢复默认快捷键', 'Restore defaults');
     reset.addEventListener('click', () => { cancelRecording(); configure({ enabled: true, keys: { ...defaults } }); });
     const feedback = document.createElement('p'); feedback.setAttribute('role', 'status'); feedback.setAttribute('aria-live', 'polite');

@@ -5,7 +5,10 @@
   const gradeLabels = { excellent: ['优秀', 'Excellent'], good: ['良好', 'Good'], fair: ['一般', 'Fair'], poor: ['较差', 'Poor'], unknown: ['待评估', 'Unrated'] };
   const origins = { text: ['粘贴导入', 'Paste'], url: ['链接导入', 'URL'], manual: ['手动添加', 'Manual'], subscription: ['订阅来源', 'Subscription'], restore: ['恢复', 'Restore'], sample: ['示例', 'Sample'], demo: ['示例', 'Sample'] };
   const DAY = 86400000;
-  let dependencies = {}, root, heading, note, button, content, status;
+  let dependencies = {}, root, heading, note, button, content, status, resetLayoutButton, draggedWidget = null;
+  const layoutKey = 'subhub_dashboard_layout_v1';
+  const defaultWidgetOrder = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
+  let widgetOrder = defaultWidgetOrder.slice();
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   const finite = value => typeof value === 'number' && Number.isFinite(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -18,6 +21,113 @@
     if (className) element.className = className;
     return element;
   };
+  function saveLayout() {
+    const visible = [...(content?.children || [])].map(widget => widget.dataset.dashboardWidget);
+    widgetOrder = [...new Set([...visible, ...defaultWidgetOrder])].filter(id => defaultWidgetOrder.includes(id));
+    try { localStorage.setItem(layoutKey, JSON.stringify(widgetOrder)); return true; } catch { return false; }
+  }
+  function loadLayout() {
+    try {
+      const stored = JSON.parse(localStorage.getItem(layoutKey) || 'null');
+      if (Array.isArray(stored) && stored.length <= defaultWidgetOrder.length && stored.every(id => defaultWidgetOrder.includes(id)) && new Set(stored).size === stored.length) {
+        widgetOrder = [...stored, ...defaultWidgetOrder.filter(id => !stored.includes(id))];
+        return;
+      }
+    } catch { }
+    widgetOrder = defaultWidgetOrder.slice();
+  }
+  function syncLayoutControls() {
+    if (!content) return;
+    const widgets = [...content.children];
+    const order = widgets.map(widget => widget.dataset.dashboardWidget);
+    widgets.forEach((widget, index) => {
+      const earlier = widget.querySelector?.('[data-layout-move="earlier"]');
+      const later = widget.querySelector?.('[data-layout-move="later"]');
+      if (earlier) earlier.disabled = index === 0;
+      if (later) later.disabled = index === widgets.length - 1;
+    });
+    const defaultVisible = defaultWidgetOrder.filter(id => order.includes(id));
+    if (resetLayoutButton) resetLayoutButton.disabled = order.every((id, index) => id === defaultVisible[index]);
+  }
+  function persistCurrentLayout() {
+    const visible = [...content.children].map(widget => widget.dataset.dashboardWidget);
+    widgetOrder = [...visible, ...widgetOrder.filter(id => !visible.includes(id))];
+    if (!saveLayout()) status.textContent = text('布局无法保存到此浏览器；当前顺序只在本页生效。', 'Layout could not be saved in this browser; this order applies only on this page.');
+    else status.textContent = text('仪表盘布局已保存在此浏览器。', 'Dashboard layout saved in this browser.');
+    syncLayoutControls();
+  }
+  function moveWidget(id, offset) {
+    const widgets = [...content.children], index = widgets.findIndex(widget => widget.dataset.dashboardWidget === id);
+    const next = index + offset;
+    if (index < 0 || next < 0 || next >= widgets.length) return false;
+    const widget = widgets[index], target = widgets[next];
+    content.insertBefore(widget, offset < 0 ? target : target.nextSibling);
+    persistCurrentLayout();
+    widget.querySelector?.(`[data-layout-move="${offset < 0 ? 'earlier' : 'later'}"]`)?.focus?.({ preventScroll: true });
+    return true;
+  }
+  function dropWidget(sourceId, targetId, after) {
+    if (!sourceId || sourceId === targetId) return false;
+    const source = [...content.children].find(widget => widget.dataset.dashboardWidget === sourceId);
+    const target = [...content.children].find(widget => widget.dataset.dashboardWidget === targetId);
+    if (!source || !target) return false;
+    content.insertBefore(source, after ? target.nextSibling : target);
+    persistCurrentLayout();
+    return true;
+  }
+  function resetLayout() {
+    const current = [...content.children];
+    for (const id of defaultWidgetOrder.filter(item => current.some(widget => widget.dataset.dashboardWidget === item))) {
+      const widget = current.find(item => item.dataset.dashboardWidget === id);
+      content.appendChild(widget);
+    }
+    widgetOrder = defaultWidgetOrder.slice();
+    if (!saveLayout()) status.textContent = text('布局无法保存到此浏览器；默认顺序已在本页恢复。', 'Layout could not be saved in this browser; the default order was restored on this page.');
+    else status.textContent = text('已恢复仪表盘默认顺序。', 'Dashboard default order restored.');
+    syncLayoutControls(); resetLayoutButton?.focus?.({ preventScroll: true });
+  }
+  function appendWidget(id, labelPair, element) {
+    const widget = create('section', undefined, 'panel-dashboard-v2-widget');
+    widget.dataset.dashboardWidget = id;
+    const controls = create('div', undefined, 'panel-dashboard-v2-widget-controls');
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', text(labelPair[0] + '显示顺序', labelPair[1] + ' display order'));
+    const drag = create('button', '⠿', 'btn btn-ghost btn-sm panel-dashboard-v2-drag');
+    drag.type = 'button'; drag.setAttribute('draggable', 'true');
+    drag.setAttribute('aria-label', text('拖动以调整' + labelPair[0] + '顺序', 'Drag to reorder ' + labelPair[1]));
+    drag.addEventListener('dragstart', event => {
+      draggedWidget = id;
+      if (event.dataTransfer) { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', id); }
+    });
+    drag.addEventListener('dragend', () => { draggedWidget = null; });
+    const earlier = create('button', text('上移', 'Move up'), 'btn btn-ghost btn-sm');
+    earlier.type = 'button'; earlier.dataset.layoutMove = 'earlier';
+    earlier.setAttribute('aria-label', text('将' + labelPair[0] + '上移', 'Move ' + labelPair[1] + ' earlier'));
+    earlier.addEventListener('click', () => moveWidget(id, -1));
+    const later = create('button', text('下移', 'Move down'), 'btn btn-ghost btn-sm');
+    later.type = 'button'; later.dataset.layoutMove = 'later';
+    later.setAttribute('aria-label', text('将' + labelPair[0] + '下移', 'Move ' + labelPair[1] + ' later'));
+    later.addEventListener('click', () => moveWidget(id, 1));
+    controls.append(drag, earlier, later);
+    widget.addEventListener('dragover', event => { if (draggedWidget && draggedWidget !== id) event.preventDefault?.(); });
+    widget.addEventListener('drop', event => {
+      event.preventDefault?.();
+      const source = draggedWidget || event.dataTransfer?.getData('text/plain');
+      const bounds = widget.getBoundingClientRect?.();
+      dropWidget(source, id, !!bounds && event.clientY >= bounds.top + bounds.height / 2);
+      draggedWidget = null;
+    });
+    widget.append(controls, element);
+    content.appendChild(widget);
+  }
+  function applyWidgetOrder() {
+    const widgets = [...content.children];
+    for (const id of widgetOrder) {
+      const widget = widgets.find(item => item.dataset.dashboardWidget === id);
+      if (widget) content.appendChild(widget);
+    }
+    syncLayoutControls();
+  }
   const date = value => {
     if (typeof value !== 'string' || !value.trim() || value.length > 64) return NaN;
     const normalized = value.trim().replace(' ', 'T');
@@ -29,6 +139,12 @@
     return result && grades.includes(result.grade) ? result : { grade: 'unknown', score: null };
   };
   const bounded = (value, max) => Array.isArray(value) ? value.slice(0, max).filter(record) : [];
+  function percentage(part, total) {
+    const rounded = Math.round(part / total * 1000) / 10;
+    if (part > 0 && rounded === 0) return '<0.1%';
+    if (part < total && rounded === 100) return '>99.9%';
+    return rounded + '%';
+  }
   function formatBytes(bytes) {
     if (!Number.isSafeInteger(bytes) || bytes < 0) return text('未知', 'Unknown');
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
@@ -44,7 +160,8 @@
     const recentTrend = Array.from({ length: 7 }, (_, index) => ({ day: new Date(today - (6 - index) * DAY).toISOString().slice(0, 10), samples: 0, failures: 0 }));
     const distribution = Object.fromEntries(grades.map(grade => [grade, 0]));
     const originCounts = new Map();
-    let alive = 0, dead = 0, stale = 0, scoreTotal = 0, scored = 0, sourceFresh = 0, sourceStale = 0, quotaKnown = 0, remaining = 0;
+    let alive = 0, dead = 0, stale = 0, scoreTotal = 0, scored = 0, sourceFresh = 0, sourceStale = 0;
+    let quotaKnown = 0, quotaExhausted = 0, remaining = 0;
     for (const node of list) {
       if (node.status === 'alive') alive++;
       if (node.status === 'dead') dead++;
@@ -71,8 +188,10 @@
       } else sourceStale++;
       const traffic = record(source.traffic) ? source.traffic : null;
       if (traffic && integer(traffic.total) && traffic.total > 0 && integer(traffic.upload) && integer(traffic.download) && Number.isSafeInteger(traffic.upload + traffic.download)) {
-        const next = remaining + Math.max(0, traffic.total - traffic.upload - traffic.download);
-        if (Number.isSafeInteger(next)) { quotaKnown++; remaining = next; }
+        const available = Math.max(0, traffic.total - traffic.upload - traffic.download);
+        quotaKnown++;
+        if (!available) quotaExhausted++;
+        if (remaining !== null) remaining = integer(remaining + available) ? remaining + available : null;
       }
     }
     const availability = alive + dead ? Math.round(alive / (alive + dead) * 1000) / 10 : null;
@@ -99,7 +218,7 @@
       nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
       scored, averageScore: scored ? Math.round(scoreTotal / scored) : null,
       origins: [...originCounts].map(([key, count]) => ({ key, label: Object.hasOwn(origins, key) ? origins[key] : ['其他来源', 'Other'], count })).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)),
-      sources: subscriptions.length, sourceFresh, sourceStale, quotaKnown, remaining: quotaKnown ? remaining : null, generatedAt: new Date(clock).toISOString() };
+      sources: subscriptions.length, sourceFresh, sourceStale, quotaKnown, quotaExhausted, remaining: quotaKnown ? remaining : null, generatedAt: new Date(clock).toISOString() };
   }
 
   function metric(title, value, note, tone = '') {
@@ -121,14 +240,14 @@
       bar.setAttribute('x', String(x)); bar.setAttribute('y', String(130 - height)); bar.setAttribute('width', '64'); bar.setAttribute('height', String(height)); bar.setAttribute('class', 'dashboard-v2-bar dashboard-v2-' + grade);
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'title'); title.textContent = label(gradeLabels[grade]) + ': ' + count; bar.appendChild(title); svg.appendChild(bar);
       const caption = document.createElementNS('http://www.w3.org/2000/svg', 'text'); caption.setAttribute('x', String(x + 32)); caption.setAttribute('y', '151'); caption.setAttribute('text-anchor', 'middle'); caption.textContent = label(gradeLabels[grade]); svg.appendChild(caption);
-      const share = data.total ? Math.round(count / data.total * 1000) / 10 + '%' : '—';
+      const share = data.total ? percentage(count, data.total) : '—';
       const number = document.createElementNS('http://www.w3.org/2000/svg', 'text'); number.setAttribute('x', String(x + 32)); number.setAttribute('y', String(Math.max(14, 123 - height))); number.setAttribute('text-anchor', 'middle'); number.textContent = String(count); svg.appendChild(number);
       const proportion = document.createElementNS('http://www.w3.org/2000/svg', 'text'); proportion.setAttribute('x', String(x + 32)); proportion.setAttribute('y', '169'); proportion.setAttribute('text-anchor', 'middle'); proportion.textContent = share; svg.appendChild(proportion);
     });
     section.appendChild(svg);
     const list = create('ul', undefined, 'panel-dashboard-v2-legend');
     for (const grade of grades) {
-      const count = data.distribution[grade], share = data.total ? Math.round(count / data.total * 1000) / 10 + '%' : text('无节点', 'No nodes');
+      const count = data.distribution[grade], share = data.total ? percentage(count, data.total) : text('无节点', 'No nodes');
       list.appendChild(create('li', label(gradeLabels[grade]) + ': ' + count + ' / ' + data.total + ' · ' + share));
     }
     section.appendChild(create('p', text('占比按当前已加载节点计算；待评估节点保留在分母中。', 'Shares use currently loaded nodes as the denominator; unrated nodes remain included.')));
@@ -148,7 +267,7 @@
     const latest = data.latestCompleteEvidence;
     const latestSummary = latest.failureRate === null
       ? text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：无有效样本。', ': no valid samples.')
-      : text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + '：' + latest.failures + ' / ' + latest.samples + text(' 次失败 · ', ' failures · ') + latest.failureRate + text('%。', '%.');
+      : text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：', ': ') + latest.failures + ' / ' + latest.samples + text(' 次失败 · ', ' failures · ') + percentage(latest.failures, latest.samples) + text('。', '.');
     section.appendChild(create('p', latestSummary, 'panel-dashboard-v2-latest-complete'));
     const observed = data.recentTrend.filter(day => day.samples > 0);
     const peak = observed.length ? observed.reduce((highest, day) => day.failures / day.samples > highest.failures / highest.samples ? day : highest) : null;
@@ -156,15 +275,14 @@
       ? text('所选窗口内没有有效测活样本。', 'No valid probe samples in the selected window.')
       : evidence.failures === 0
         ? text('有样本日期均未记录失败。', 'No failures were recorded on sampled days.')
-        : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + text(' · ', ' · ') + Math.round(peak.failures / peak.samples * 1000) / 10 + text('%；样本有限，不代表 SLA。', '%; limited samples, not an SLA.');
+        : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + ' · ' + percentage(peak.failures, peak.samples) + text('；样本有限，不代表 SLA。', '. Limited samples, not an SLA.');
     section.appendChild(create('p', peakSummary, 'panel-dashboard-v2-peak-summary'));
     const list = create('ul', undefined, 'panel-dashboard-v2-trend');
     for (const day of data.recentTrend) {
       const item = create('li');
-      const ratio = day.samples ? Math.round(day.failures / day.samples * 1000) / 10 : null;
-      item.append(create('span', day.day), create('strong', ratio === null ? text('无样本', 'No samples') : day.failures + ' / ' + day.samples + ' · ' + ratio + '%'));
+      item.append(create('span', day.day), create('strong', day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples')));
       const track = create('div', undefined, 'panel-dashboard-v2-track'); track.setAttribute('aria-hidden', 'true');
-      const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (ratio ?? 0) + '%';
+      const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (day.samples ? day.failures / day.samples * 100 : 0) + '%';
       track.appendChild(bar); item.appendChild(track); list.appendChild(item);
     }
     section.appendChild(list);
@@ -178,6 +296,7 @@
     if (data.dead) list.appendChild(create('li', text(data.dead + ' 个节点最近测活失败：在节点列表按失效状态筛选，检查后再手动复测。', data.dead + ' nodes failed their latest probe: filter unavailable nodes in the list, review them and retest manually.')));
     if (data.stale) list.appendChild(create('li', text(data.stale + ' 个节点测活证据陈旧或缺失：按评分筛选后查看扣分解释，再决定是否更新证据。', data.stale + ' nodes have stale or missing probe evidence: filter by quality and review deductions before deciding to refresh evidence.')));
     if (data.sourceStale) list.appendChild(create('li', text(data.sourceStale + ' 个来源缺少 7 天内同步证据：在来源列表核对同步状态与出站策略。', data.sourceStale + ' sources lack sync evidence within 7 days: review source sync status and outbound policy.')));
+    if (data.quotaExhausted) list.appendChild(create('li', text('快照显示配额已用尽的来源数为 ' + data.quotaExhausted + '。请在导入页核对流量更新时间。', 'Sources with exhausted quota in the snapshot: ' + data.quotaExhausted + '. Check traffic update times on the Import page.')));
     if (!list.children.length) list.appendChild(create('li', text('当前快照未发现上述问题；不代表客户端连通性或带宽保证。', 'This snapshot shows none of these issues; it does not guarantee client connectivity or bandwidth.')));
     section.appendChild(list);
     return section;
@@ -187,43 +306,50 @@
     if (!content) return;
     content.replaceChildren();
     content.setAttribute('aria-busy', 'false');
-    if (!data.nodesLoaded) content.appendChild(create('p', text('节点列表尚未加载。打开「节点」可重新读取。', 'Node list not loaded yet. Open Nodes to reload it.'), 'panel-dashboard-v2-scope'));
-    else if (filtered) content.appendChild(create('p', data.total ? text(
+    if (!data.nodesLoaded) appendWidget('scope-nodes', ['节点范围', 'Node scope'], create('p', text('节点列表尚未加载。打开「节点」可重新读取。', 'Node list not loaded yet. Open Nodes to reload it.'), 'panel-dashboard-v2-scope'));
+    else if (filtered) appendWidget('scope-nodes', ['节点范围', 'Node scope'], create('p', data.total ? text(
       '仅汇总筛选后的节点。搜索、状态和地区影响汇总，协议、来源和评分只影响节点列表。',
       'Filtered nodes only. Search, status and region affect this summary. Protocol, source and quality only filter the node list.') : text(
       '没有符合筛选的节点。请在节点列表调整搜索、状态或地区。',
       'No nodes match. Adjust search, status or region in the node list.'), 'panel-dashboard-v2-scope'));
-    if (!data.sourcesLoaded) content.appendChild(create('p', text('来源列表尚未加载。打开「导入」可重新读取。', 'Source list not loaded yet. Open Import to reload it.'), 'panel-dashboard-v2-scope'));
-    if (!data.nodesLoaded && !data.sourcesLoaded) return;
+    if (!data.sourcesLoaded) appendWidget('scope-sources', ['来源范围', 'Source scope'], create('p', text('来源列表尚未加载。打开「导入」可重新读取。', 'Source list not loaded yet. Open Import to reload it.'), 'panel-dashboard-v2-scope'));
+    if (!data.nodesLoaded && !data.sourcesLoaded) { applyWidgetOrder(); return; }
     if (data.nodesLoaded && data.sourcesLoaded && !filtered && !data.total && !data.sources) {
       const empty = create('div', undefined, 'panel-dashboard-v2-empty');
       empty.append(create('h3', text('暂无面板数据', 'No dashboard data yet')), create('p', text('导入节点或加载来源后即可查看本地汇总。', 'Import nodes or load sources to see the local summary.')));
-      content.appendChild(empty); return;
+      appendWidget('empty', ['空状态', 'Empty state'], empty); applyWidgetOrder(); return;
     }
     const metrics = create('div', undefined, 'panel-dashboard-v2-metrics');
     if (data.nodesLoaded) metrics.append(metric(text('节点总数', 'Nodes'), data.total, data.total ? text('当前已加载节点', 'Currently loaded nodes') : text('无节点', 'No nodes')));
     if (data.total) metrics.append(
-      metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : data.availability + '%', data.alive + text(' 存活 / ', ' alive / ') + (data.alive + data.dead) + text(' 个已测活 · ', ' probed · ') + data.unknown + text(' 个待检测', ' unprobed'), data.availability === null ? 'unknown' : data.availability >= 90 ? 'good' : 'warn'),
+      metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : percentage(data.alive, data.alive + data.dead), data.alive + text(' 存活 / ', ' alive / ') + (data.alive + data.dead) + text(' 个已测活 · ', ' probed · ') + data.unknown + text(' 个待检测', ' unprobed'), data.availability === null ? 'unknown' : data.alive * 10 >= (data.alive + data.dead) * 9 ? 'good' : 'warn'),
       metric(text('平均评分', 'Average score'), data.averageScore === null ? text('待评估', 'Unrated') : data.averageScore + ' / 100', data.scored + ' / ' + data.total + text(' 个当前汇总节点有评分', ' currently summarized nodes rated')),
-      metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : data.recentEvidence.failureRate + '%', data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failureRate > 0 ? 'warn' : 'good'),
+      metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : percentage(data.recentEvidence.failures, data.recentEvidence.samples), data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failures ? 'warn' : 'good'),
       metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('评分检测到超过 24 小时或缺少可信时间', 'Scoring detects evidence older than 24 hours or missing a trusted timestamp'), data.stale ? 'warn' : 'good'));
-    if (data.sourcesLoaded) metrics.append(metric(text('来源状态', 'Source status'), data.sources ? data.sourceFresh + ' / ' + data.sources : text('无来源', 'No sources'), text('7 天内有同步证据', 'with sync evidence in 7 days')),
-      metric(text('供应商配额快照名义合计', 'Nominal supplier quota snapshot total'), formatBytes(data.remaining), text(data.quotaKnown + ' 个来源字段完整；来源可能共用账户并重复计数，不代表可用总量或平台流量。', data.quotaKnown + ' complete source snapshots; shared accounts may be double-counted. Not total available or platform traffic.')));
-    content.appendChild(metrics);
-    if (data.nodesTruncated || data.sourcesTruncated) content.appendChild(create('p', text('仅汇总前 5,000 个节点与前 100 个来源；超出部分未计入。', 'Summarizes only the first 5,000 nodes and 100 sources; additional records are excluded.'), 'panel-dashboard-v2-limit'));
-    if (data.dead || data.stale || data.sourceStale || (data.total && data.sourcesLoaded)) content.appendChild(renderAttention(data));
-    content.appendChild(create('p', text('统计范围限本页已加载的快照。生成时间 ', 'This summary covers data loaded on this page. Generated ') + data.generatedAt));
-    if (!data.total) return;
-    content.appendChild(renderChart(data));
-    content.appendChild(renderEvidence(data));
+    if (data.sourcesLoaded) {
+      const coverage = data.quotaKnown + ' / ' + data.sources + text(' 个来源字段完整。', ' complete source snapshots. ');
+      const limit = data.quotaKnown > 0 && data.remaining === null
+        ? text('合计超出安全计算范围。', 'The total exceeds the safe numeric range.')
+        : text('共用账户可能重复计数，实际可用量以供应商为准。此处不统计平台流量。', 'Shared accounts may be counted more than once. Check actual availability with the provider. Platform traffic is excluded.');
+      metrics.append(metric(text('来源状态', 'Source status'), data.sources ? data.sourceFresh + ' / ' + data.sources : text('无来源', 'No sources'), text('7 天内有同步证据', 'with sync evidence in 7 days')),
+        metric(text('供应商剩余配额快照合计', 'Remaining supplier quota snapshot total'), formatBytes(data.remaining), coverage + limit));
+    }
+    appendWidget('metrics', ['关键指标', 'Key metrics'], metrics);
+    if (data.nodesTruncated || data.sourcesTruncated) appendWidget('limit', ['统计范围', 'Data scope'], create('p', text('仅汇总前 5,000 个节点与前 100 个来源；超出部分未计入。', 'Summarizes only the first 5,000 nodes and 100 sources; additional records are excluded.'), 'panel-dashboard-v2-limit'));
+    if (data.dead || data.stale || data.sourceStale || data.quotaExhausted || (data.total && data.sourcesLoaded)) appendWidget('attention', ['优先关注', 'Needs attention'], renderAttention(data));
+    appendWidget('generated', ['生成时间', 'Snapshot time'], create('p', text('统计范围限本页已加载的快照。生成时间 ', 'This summary covers data loaded on this page. Generated ') + data.generatedAt));
+    if (!data.total) { applyWidgetOrder(); return; }
+    appendWidget('distribution', ['质量分布', 'Quality distribution'], renderChart(data));
+    appendWidget('evidence', ['测活证据', 'Probe evidence'], renderEvidence(data));
     const details = create('section', undefined, 'panel-dashboard-v2-details'); details.appendChild(create('h3', text('来源构成', 'Source composition')));
     const sourceList = create('ul');
     for (const item of data.origins) {
-      const share = data.total ? Math.round(item.count / data.total * 1000) / 10 + '%' : text('无节点', 'No nodes');
+      const share = data.total ? percentage(item.count, data.total) : text('无节点', 'No nodes');
       sourceList.appendChild(create('li', label(item.label) + ': ' + item.count + ' / ' + data.total + ' · ' + share));
     }
     details.appendChild(sourceList);
-    content.appendChild(details);
+    appendWidget('origins', ['来源构成', 'Source composition'], details);
+    applyWidgetOrder();
   }
 
   function clear() {
@@ -257,9 +383,14 @@
     heading = create('h2'); note = create('p');
     button = create('button', undefined, 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', () => refresh(true));
     status = create('p', undefined, 'panel-dashboard-v2-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
+    loadLayout();
+    resetLayoutButton = create('button', undefined, 'btn btn-ghost btn-sm panel-dashboard-v2-reset-layout'); resetLayoutButton.type = 'button';
+    resetLayoutButton.addEventListener('click', resetLayout);
     content = create('div'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, button, status, content);
+    root.appendChild(resetLayoutButton);
+    resetLayoutButton.textContent = text('恢复默认看板顺序', 'Reset dashboard order');
     refresh(); parent.appendChild(root); return root;
   }
   function bind(value) { clear(); dependencies = value || {}; }
-  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes });
+  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes, moveWidget, resetLayout });
 })();

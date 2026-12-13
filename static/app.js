@@ -659,6 +659,21 @@ const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
   'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
 const USER_PAGES = new Set([...VALID_PAGES].filter(page => !ADMIN_PAGES.has(page)));
+let subscriptionToolsStarted = false;
+
+async function ensureSubscriptionTools() {
+  if (subscriptionToolsStarted) return;
+  subscriptionToolsStarted = true;
+  if (!await globalThis.SubHubPanelDeferredAssets?.loadAsset('subscriptionTools')) {
+    subscriptionToolsStarted = false;
+    if (isAdmin() && state.page === 'import') toast('来源工具加载失败，请重新进入导入页重试', 'err');
+    return;
+  }
+  globalThis.SubHubSubscriptionTools?.bind({
+    getSession: () => ({ epoch: authEpoch, id: state.me.id, admin: isAdmin() }),
+    signedOut: showAuthMask,
+  });
+}
 
 function pageFromLocation() {
   const page = (location.hash || '').replace(/^#\/?/, '').trim();
@@ -702,7 +717,7 @@ function goto(page, options) {
     refreshSummary();
   }
   if (page === 'sub') { refreshPreview(); loadTokens(); }
-  if (page === 'import') { loadPageStyles('/subscription-tools.css'); loadSubs(); }
+  if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
   if (page === 'settings') loadSettings();
 }
 
@@ -2065,8 +2080,6 @@ async function previewImport(payload, origin) {
   let dismissDialog = null;
   const ownsPreview = () => importPreviewOwner === owner;
   const current = () => ownsPreview() && owner.epoch === authEpoch && isAdmin() && !dismissed;
-  // Register cancellation before the preview request starts, so a new login
-  // does not have to wait for the previous session's network request to end.
   const cancelPreview = () => {
     dismissed = true;
     if (dismissDialog) dismissDialog();
@@ -2094,31 +2107,32 @@ async function previewImport(payload, origin) {
       }
       const errorBox = $('#previewErrors');
       renderImportErrors(errorBox, errors, count);
-      const items = Array.isArray(d.items) ? d.items.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
       const list = $('#previewList');
-      list.hidden = items.length === 0;
-      const rows = items.slice(0, 60).map(it => {
-        const row = document.createElement('div'); row.className = 'pv-row' + (it.dup ? ' pv-dup' : '');
-        const type = document.createElement('span'); type.className = 'type-badge'; type.textContent = typeof it.type === 'string' ? it.type : '未知';
-        const name = document.createElement('span'); name.className = 'pv-name'; name.textContent = typeof it.name === 'string' ? it.name : '未命名节点';
-        const address = document.createElement('span'); address.className = 'pv-addr mono';
-        address.textContent = [it.server, it.port].filter(value => value !== null && value !== undefined).join(':');
-        const tag = document.createElement('span'); tag.className = 'pv-tag'; tag.textContent = it.dup ? '重复' : '新增';
-        row.append(type, name, address, tag); return row;
-      });
-      if (count > rows.length) {
-        const more = document.createElement('div'); more.className = 'muted import-preview-more';
-        more.textContent = '其余 ' + (count - rows.length) + ' 项未展开'; rows.push(more);
-      }
-      list.replaceChildren(...rows); list.setAttribute('aria-label', '预览节点列表');
+      const confirm = $('#previewConfirm');
+      let preview;
       if (typeof globalThis.SubHubImportPreviewV2?.render === 'function') {
         list.hidden = false;
-        globalThis.SubHubImportPreviewV2.render(list, d, { language: globalThis.SubHubI18n?.getLang?.() });
+        preview = globalThis.SubHubImportPreviewV2.render(list, d, { confirm }, payload);
+      } else {
+        const items = Array.isArray(d.items) ? d.items.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
+        list.hidden = items.length === 0;
+        const rows = items.slice(0, 60).map(item => {
+          const row = document.createElement('div'); row.className = 'pv-row' + (item.dup ? ' pv-dup' : '');
+          const type = document.createElement('span'); type.className = 'type-badge'; type.textContent = typeof item.type === 'string' ? item.type : '未知';
+          const name = document.createElement('span'); name.className = 'pv-name'; name.textContent = typeof item.name === 'string' ? item.name : '未命名节点';
+          const address = document.createElement('span'); address.className = 'pv-addr'; address.textContent = '地址已隐藏';
+          const tag = document.createElement('span'); tag.className = 'pv-tag'; tag.textContent = item.dup ? '重复' : '新增';
+          row.append(type, name, address, tag); return row;
+        });
+        if (count > rows.length) {
+          const more = document.createElement('div'); more.className = 'muted import-preview-more';
+          more.textContent = '其余 ' + (count - rows.length) + ' 项未展开'; rows.push(more);
+        }
+        list.replaceChildren(...rows); list.setAttribute('aria-label', '预览节点列表');
       }
       list.setAttribute('aria-busy', 'false');
       const mask = $('#previewMask');
       const previousFocus = origin || document.activeElement;
-      const confirm = $('#previewConfirm');
       const cancel = $('#previewCancel');
       const group = $('#previewGroup');
       group.value = '';
@@ -2136,10 +2150,11 @@ async function previewImport(payload, origin) {
           if (cancelImportPreview === cancelPreview) cancelImportPreview = null;
           if (ownsPreview()) {
             closeDialogFocus(mask);
+            preview?.destroy?.();
+            list.inert = false;
             confirm.onclick = null;
             cancel.onclick = null;
             mask.onclick = null;
-            // Let the awaiting import handler restore its disabled trigger first.
             if (current()) setTimeout(() => {
               if (owner.epoch !== authEpoch || !isAdmin() || importPreviewOpen || cancelActiveModal || mask.inert || !mask.hidden) return;
               if (previousFocus && !previousFocus.disabled && previousFocus.getClientRects().length &&
@@ -2152,13 +2167,16 @@ async function previewImport(payload, origin) {
         confirm.onclick = async () => {
           if (importing || settled || !count || !current()) return;
           if (payload.mode === 'sub' && !requireRemoteHttp()) return;
-          importing = true;
+          const value = preview?.resolve?.(payload.value) ?? payload.value;
+          if (!value) return;
+          preview?.setBusy?.(true);
+          list.inert = importing = true;
           btnBusy(confirm, true, '导入中...');
           cancel.disabled = true;
           group.disabled = true;
           try {
             const grp = group.value.trim();
-            const r = await post('/api/nodes/import', { ...payload, group: grp });
+            const r = await post('/api/nodes/import', { ...payload, value, group: grp });
             if (!current() || settled) return;
             const added = importCount(r.added), skipped = importCount(r.skipped);
             let msg = '导入完成：新增 ' + (added === null ? '计数未提供' : added + ' 个节点');
@@ -2176,14 +2194,14 @@ async function previewImport(payload, origin) {
               const detail = document.createElement('p'); detail.textContent = err?.message || '请求失败，请检查网络后重试。';
               const hint = document.createElement('p'); hint.textContent = '预览内容仍保留。请先刷新节点核对，再重试；已有指纹重复会跳过。';
               error.append(title, detail, hint); error.hidden = false;
-              confirm.focus();
             }
           } finally {
             importing = false;
             if (ownsPreview() && owner.epoch === authEpoch && isAdmin()) {
               btnBusy(confirm, false);
-              cancel.disabled = false;
-              group.disabled = false;
+              list.inert = cancel.disabled = group.disabled = false;
+              preview?.setBusy?.(false);
+              if (!settled) confirm.focus();
             }
           }
         };
@@ -3415,10 +3433,6 @@ globalThis.SubHubSelfSecurity?.bind({
   openDialogFocus, closeDialogFocus, confirmModal,
   signedOut: () => showAuthMask(),
 });
-globalThis.SubHubSubscriptionTools?.bind({
-  getSession: () => ({ epoch: authEpoch, id: state.me.id, admin: isAdmin() }),
-  signedOut: setup => showAuthMask(setup),
-});
 globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
 globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });
 globalThis.SubHubPanelPreferences?.mount($('#panelPreferencesMount'));
@@ -3474,7 +3488,7 @@ globalThis.SubHubSubLinksUX?.bind({
 globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
 globalThis.SubHubPanelDeferredAssets?.register('offlinePanel', parent => {
   globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch,
-    refresh: () => refreshSummary(), getLanguage: () => globalThis.SubHubI18n?.getLang?.(),
+    refresh: () => refreshSummary(), sources: () => loadSubs(), getLanguage: () => globalThis.SubHubI18n?.getLang?.(),
   });
   globalThis.SubHubPanelOffline?.mount(parent);
   if (state.summary) globalThis.SubHubPanelOffline?.update(state.summary);

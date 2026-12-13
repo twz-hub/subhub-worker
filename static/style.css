@@ -1328,7 +1328,7 @@ button.chip:not(:disabled):active {
 
 /* Node inventory: keep query controls together and reveal bulk tools on selection. */
 .node-filters { display: grid; grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr)); gap: 12px 14px; padding: 16px; margin-bottom: 12px; border: 1px solid var(--border); border-inline-start: 3px solid var(--accent-2); border-radius: var(--radius); background: var(--panel); }
-.node-workspace-summary { margin-top: 4px; max-width: 62ch; color: var(--text-dim); font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
+.node-workspace-summary { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; max-width: 62ch; color: var(--text-dim); font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
 #page-nodes .page-head { align-items: start; gap: 16px; }
 #page-nodes .page-head > div { min-width: 0; }
 #page-nodes .page-head-actions { flex-wrap: wrap; }

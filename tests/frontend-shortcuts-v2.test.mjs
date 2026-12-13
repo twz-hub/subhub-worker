@@ -81,6 +81,19 @@ test('practice preserves modifiers, IME, repeated keys and Tab without cancellin
   assert.equal(blocked, 0);
   assert.equal(status.textContent, originalStatus);
 });
+test('practice recognizes the shifted question-mark help shortcut without triggering help', () => {
+  const view = fixture(), practice = view.root.children[4], practiceStatus = view.root.children[9];
+  view.document.activeElement = practice;
+  let prevented = 0, stopped = 0;
+  const event = { key: '?', shiftKey: true, preventDefault() { prevented++; }, stopPropagation() { stopped++; } };
+  assert.equal(view.api.matchPractice(event, view.preferences).action, 'help');
+  practice.events.keydown(event);
+  assert.equal(prevented, 1);
+  assert.equal(stopped, 1);
+  assert.match(practiceStatus.textContent, /打开快捷键帮助：仅练习/);
+  assert.doesNotMatch(practiceStatus.textContent, /已执行/);
+  assert.equal(view.api.matchPractice({ key: 'n', shiftKey: true }, view.preferences), null);
+});
 test('practice can focus one node action and reports mismatches without executing them', () => {
   const view = fixture(), target = view.root.children[2].children[1].children[0];
   const practice = view.root.children[4], status = view.root.children[9];
@@ -94,6 +107,35 @@ test('practice can focus one node action and reports mismatches without executin
   practice.events.keydown({ key: 'n', preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
   assert.match(status.textContent, /下一个节点：仅练习/);
   assert.match(view.root.children[6].textContent, /1\/5/);
+});
+test('select-all practice only accepts its current mapping and stays separate from unrestricted practice', () => {
+  const view = fixture(), target = view.root.children[2].children[1].children[0];
+  const [, , , , practice, , progress, , , status] = view.root.children;
+  const unrestricted = target.children[0];
+  const selectAll = target.children.find(option => option.textContent === '全选已渲染节点');
+  assert.notEqual(selectAll.value, unrestricted.value);
+  assert.equal(target.value, unrestricted.value);
+  target.value = selectAll.value;
+  target.events.change();
+  view.document.activeElement = practice;
+  const press = key => practice.events.keydown({ key, preventDefault() {}, stopPropagation() {} });
+  press('n');
+  assert.match(status.textContent, /本次目标是“全选已渲染节点”/);
+  assert.match(progress.textContent, /0\/5/);
+  press('a');
+  assert.match(progress.textContent, /1\/5/);
+  view.preferences.keys.all = 'g';
+  view.api.syncPreferences();
+  assert.equal(target.value, selectAll.value);
+  press('a');
+  assert.match(progress.textContent, /0\/5/);
+  press('g');
+  assert.match(status.textContent, /全选已渲染节点：仅练习/);
+  assert.match(progress.textContent, /1\/5/);
+  target.value = unrestricted.value;
+  target.events.change();
+  press('n');
+  assert.match(progress.textContent, /2\/5/);
 });
 test('practice feedback does not overwrite the shortcut filter live region', () => {
   const view = fixture(), filterStatus = view.root.children[5], practiceStatus = view.root.children[9];
@@ -143,6 +185,10 @@ test('Escape clears a nonempty shortcut filter without leaving the search field'
   const view = fixture(), search = view.root.children[2].children[0], status = view.root.children[5];
   search.value = 'missing'; search.events.input();
   assert.match(status.textContent, /没有匹配项/);
+  for (const extra of [{ isComposing: true }, { keyCode: 229 }, { defaultPrevented: true }]) {
+    search.events.keydown({ key: 'Escape', ...extra, preventDefault() { assert.fail('Escape is already handled'); } });
+    assert.equal(search.value, 'missing');
+  }
   let prevented = 0, stopped = 0;
   search.events.keydown({ key: 'Escape', preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
   assert.equal(search.value, '');

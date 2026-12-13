@@ -13,6 +13,8 @@
   let snapshotCleared = false;
   let retrying = false;
   let retryFailed = false;
+  const queue = new Map();
+  let pendingSource = false;
   let freshnessTimer = null;
   let lifecycle = 0;
   let renderRevision = 0;
@@ -40,6 +42,8 @@
     snapshotCleared = false;
     retrying = false;
     retryFailed = false;
+    queue.clear();
+    pendingSource = false;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
 
@@ -54,13 +58,15 @@
       const status = root.querySelector?.('.offline-snapshot-status');
       if (status) status.textContent = offline()
         ? text('设备离线；正在等待手动读取结束，不会重放操作。', 'Device is offline; waiting for the manual read to finish. No actions are replayed.')
-        : text('正在手动读取最新总览；不会排队或自动重放任何操作。', 'Manually checking the latest overview; no actions are queued or replayed.');
+        : pendingSource ? text('正在读取订阅来源列表…', 'Loading subscription sources…')
+        : text('正在手动读取最新总览。', 'Checking the latest overview.');
       return;
     }
     const currentRender = ++renderRevision;
     const renderedRoot = root, renderedLifecycle = lifecycle;
     const focused = document.activeElement;
     const focusSelector = focused && ['.offline-forget', '.offline-retry'].find(selector => root.querySelector?.(selector) === focused);
+    const queueFocus = focused?.dataset?.queueAction && root.contains(focused) ? focused.dataset : null;
     root.replaceChildren();
     if (snapshot && (Date.now() - snapshot.at > MAX_AGE || Date.now() < snapshot.at)) snapshot = null;
     root.hidden = false;
@@ -100,37 +106,39 @@
       : retryFailed ? text('重试未能读取最新总览。请检查网络后再次手动重试；当前快照仍只是旧参考。', 'The retry could not load the latest overview. Check the network and retry manually; this snapshot remains reference-only.')
       : unavailable ? text('暂时无法连接服务。当前内容仅供参考，请确认网络后手动重试。', 'The service is temporarily unreachable. This content is reference-only; check the connection and retry manually.')
       : restored ? text('设备网络恢复，不代表服务器可用。请手动刷新核对；不会自动重放操作。', 'Device network returned, but the server may still be unavailable. Refresh manually to verify; no operations are replayed.')
-        : text('快照只保存在当前页面内存，刷新页面或退出登录后清除；不包含节点或订阅凭证。', 'Snapshot stays in this page memory and is cleared on reload or logout; it contains no node or subscription credentials.'));
+        : text('快照只保存在当前页面内存，页面隐藏、刷新或退出登录后清除。快照不包含节点或订阅凭证。', 'This in-memory snapshot is cleared when the page is hidden, reloaded or signed out. It contains no node or subscription credentials.'));
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     status.setAttribute('aria-atomic', 'true');
     root.appendChild(status);
+    const active = () => authorized() && root === renderedRoot && lifecycle === renderedLifecycle && owner === epoch();
+    const currentRenderActive = () => active() && currentRender === renderRevision;
+    const run = async (button, task = 'refresh') => {
+      if (!currentRenderActive() || retrying || offline()) return;
+      pendingSource = task === 'sources';
+      retrying = true;
+      for (const control of root.querySelectorAll('button')) {
+        if (control !== button) control.disabled = true;
+      }
+      button.setAttribute('aria-disabled', 'true');
+      button.textContent = text('正在重试…', 'Retrying…');
+      button.setAttribute('aria-label', pendingSource ? text('正在重试读取来源', 'Retrying sources') : text('正在重试读取总览', 'Retrying overview'));
+      render();
+      let succeeded = false;
+      try { succeeded = (await dependencies[task]()) !== false; } catch {}
+      if (!active()) return;
+      if (!pendingSource) retryFailed = unavailable = !succeeded;
+      retrying = pendingSource = false;
+      if (succeeded) queue.delete(task);
+      else if (queue.has(task)) queue.set(task, offline() ? 'offline' : 'failed');
+      render();
+    };
+    const queueTarget = renderQueue(currentRenderActive, run, queueFocus);
     if (unavailable && !offline() && typeof dependencies.refresh === 'function') {
       const retry = create('button', 'btn btn-ghost btn-sm offline-retry', text('重试读取总览', 'Retry overview'));
       retry.type = 'button';
       retry.setAttribute('aria-label', retry.textContent);
-      retry.onclick = async () => {
-        if (retrying || !authorized() || currentRender !== renderRevision || root !== renderedRoot || lifecycle !== renderedLifecycle || owner !== epoch()) return;
-        const panelRoot = renderedRoot;
-        const requestOwner = epoch();
-        const requestLifecycle = lifecycle;
-        retrying = true; retryFailed = false;
-        retry.setAttribute('aria-disabled', 'true');
-        retry.textContent = text('正在重试…', 'Retrying…');
-        retry.setAttribute('aria-label', text('正在重试读取总览', 'Retrying overview'));
-        root.dataset.state = 'retrying';
-        root.setAttribute('aria-busy', 'true');
-        const status = root.querySelector?.('.offline-snapshot-status');
-        if (status) status.textContent = text('正在手动读取最新总览；不会排队或自动重放任何操作。', 'Manually checking the latest overview; no actions are queued or replayed.');
-        let succeeded = false;
-        try { succeeded = (await dependencies.refresh()) !== false; }
-        catch { succeeded = false; }
-        if (requestOwner !== epoch() || requestOwner !== owner || requestLifecycle !== lifecycle || panelRoot !== root || !authorized()) return;
-        retrying = false;
-        retryFailed = !succeeded;
-        unavailable = !succeeded;
-        render();
-      };
+      retry.onclick = () => run(retry);
       root.appendChild(retry);
     }
     if (snapshot && typeof window.setTimeout === 'function') {
@@ -138,7 +146,58 @@
       const deadline = age < STALE_AGE ? STALE_AGE : age < VERY_STALE_AGE ? VERY_STALE_AGE : MAX_AGE + 1;
       freshnessTimer = window.setTimeout(render, Math.max(1, deadline - age));
     }
-    if (focusSelector) (root.querySelector(focusSelector) || root).focus?.({ preventScroll: true });
+    if (queueFocus || focusSelector) (queueTarget || (focusSelector && root.querySelector(focusSelector)) || root).focus?.({ preventScroll: true });
+  }
+
+  function renderQueue(current, run, focus) {
+    if (typeof dependencies.refresh !== 'function') return;
+    const section = create('div', 'offline-queue', '');
+    const heading = create('h4', '', text(`待手动读取 ${queue.size} 项`, `Pending manual reads (${queue.size})`));
+    heading.setAttribute('role', 'status');
+    section.appendChild(heading);
+    const tasks = { refresh: text('总览', 'Overview'), sources: text('订阅来源列表', 'Subscription sources') };
+    const preferred = focus?.queueAction === 'add' ? 'retry' : focus?.queueAction;
+    let target;
+    const control = (task, action, caption, disabled = false) => {
+      const button = create('button', 'btn btn-ghost btn-sm offline-queue-' + action, caption);
+      button.type = 'button'; button.dataset.queueId = task; button.dataset.queueAction = action;
+      button.disabled = disabled || retrying;
+      button.setAttribute('aria-label', action === 'add' ? caption : caption + ' · ' + tasks[task]);
+      if (focus?.queueId === task && !button.disabled && (action === preferred || action === 'add')) target = button;
+      return button;
+    };
+    for (const [task, title] of Object.entries(tasks)) {
+      if (typeof dependencies[task] !== 'function') continue;
+      const add = control(task, 'add', text('加入待办', 'Queue') + ' · ' + title, queue.has(task));
+      add.onclick = () => {
+        if (!current() || retrying || queue.has(task)) return;
+        queue.set(task, 'pending'); render();
+      };
+      section.appendChild(add);
+    }
+    const list = create('ul', 'offline-queue-list', '');
+    list.setAttribute('aria-label', heading.textContent);
+    for (const [task, state] of queue) {
+      const row = create('li', 'offline-queue-item', '');
+      row.appendChild(create('span', 'offline-queue-label', tasks[task]));
+      if (state !== 'pending') row.appendChild(create('span', 'offline-queue-error', state === 'offline'
+        ? text('上次读取时设备离线。', 'The device was offline during the last attempt.')
+        : text('上次手动尝试未成功，未取得最新数据。请检查连接后重试。', 'No updated data was received. Check the connection and retry.')));
+      const retry = control(task, 'retry', offline() ? text('等待联网', 'Waiting for network') : state === 'pending' ? text('立即读取', 'Refresh now') : text('重试', 'Retry'), offline());
+      retry.onclick = () => run(retry, task);
+      row.appendChild(retry);
+      const remove = control(task, 'remove', text('移除', 'Remove'));
+      remove.onclick = () => {
+        if (!current() || retrying) return;
+        queue.delete(task); render();
+      };
+      row.appendChild(remove);
+      list.appendChild(row);
+    }
+    section.appendChild(list);
+    section.appendChild(create('p', 'offline-queue-note', text('联网后请逐项手动读取。待办只保存在本页内存，页面隐藏、刷新或退出登录后清空。不会同步远程订阅或重放写入操作。', 'Refresh each item manually after reconnecting. In-memory reminders are cleared on logout, reload or when the page is hidden. No remote subscription sync or write replay.')));
+    root.appendChild(section);
+    return target;
   }
 
   function prepareSession() {
@@ -182,6 +241,7 @@
   window.addEventListener('offline', render);
   window.addEventListener('online', () => { restored = true; render(); });
   window.addEventListener('pagehide', clear);
+  document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') clear(); });
   window.SubHubPanelOffline = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; },
     mount, update, clear,

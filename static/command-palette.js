@@ -21,6 +21,7 @@
   ];
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const label = (chinese, en) => english() ? en : chinese;
+  const normalizeSearch = value => value.normalize('NFC').toLowerCase();
   const allowed = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const current = () => allowed() && owner === epoch();
@@ -103,7 +104,7 @@
     const tokens = [];
     let token = '';
     let quoted = false;
-    for (const character of value.trim().toLocaleLowerCase()) {
+    for (const character of normalizeSearch(value.trim())) {
       if (character === '"') { quoted = !quoted; continue; }
       if (/\s/.test(character) && !quoted) {
         if (token) tokens.push(token);
@@ -136,16 +137,16 @@
 
   function nodeMatchScore(node, query) {
     if (!node || typeof node.id !== 'string' || typeof node.name !== 'string') return -1;
-    const type = typeof node.type === 'string' ? node.type.toLocaleLowerCase() : '';
-    const region = typeof node.country === 'string' ? node.country.toLocaleLowerCase() : '';
-    const state = typeof node.status === 'string' ? node.status.toLocaleLowerCase() : '';
-    const group = typeof node.group === 'string' ? node.group.toLocaleLowerCase() : '';
+    const type = typeof node.type === 'string' ? normalizeSearch(node.type) : '';
+    const region = typeof node.country === 'string' ? normalizeSearch(node.country) : '';
+    const state = typeof node.status === 'string' ? normalizeSearch(node.status) : '';
+    const group = typeof node.group === 'string' ? normalizeSearch(node.group) : '';
     const filters = query.filters;
     if (filters.type && type !== filters.type) return -1;
     if (filters.region && region !== filters.region) return -1;
     if (filters.status && state !== filters.status) return -1;
     if (filters.group && group !== filters.group) return -1;
-    const name = node.name.toLocaleLowerCase();
+    const name = normalizeSearch(node.name);
     if (!query.terms.length || name === query.exactName) return 0;
     const fields = [name, type, region, state, group];
     if (!query.terms.every(term => fields.some(value => value.includes(term)))) return -1;
@@ -175,7 +176,7 @@
     }
     const recentPageIds = new Set(currentRecent.filter(item => item.kind === 'page').map(item => item.id));
     if (!parsed.error && !Object.keys(parsed.filters).length) {
-      matches = pages.filter(item => parsed.terms.every(term => item.join(' ').toLocaleLowerCase().includes(term))).map(item => ({
+      matches = pages.filter(item => parsed.terms.every(term => normalizeSearch(item.join(' ')).includes(term))).map(item => ({
         kind: 'page', id: item[0], name: label(item[1], item[2]),
       })).filter(item => hasQuery || !recentPageIds.has(item.id));
     }
@@ -264,6 +265,8 @@
       return;
     }
     if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey) || event.shiftKey || String(event.key).toLowerCase() !== 'k') return;
+    const target = event.target || document.activeElement;
+    if (target?.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName)) return;
     if (open()) event.preventDefault();
   }
 

@@ -177,7 +177,7 @@ test('quality explanations expose bilingual, bounded TCP evidence and preserve s
   assert.equal(english.evidence.coverage, 'developing');
   assert.deepEqual(JSON.parse(JSON.stringify(english.calculation)), {
     startingScore: 100, deductionPoints: 98, floorApplied: false, displayedScore: 2,
-    note: 'Listed deductions are subtracted from 100, floored at 0; unrated nodes are not calculated.',
+    note: '100 − 98 = 2.',
   });
   assert.match(english.evidence.coverageNote, /final 14 history entries/);
   assert.ok(english.reasons.some((reason: any) => reason.code === 'stability' && reason.points === 8));
@@ -240,6 +240,7 @@ test('quality explanations keep absent evidence unrated and ignore malformed ded
   assert.equal(malformed.calculation.deductionPoints, 0);
   assert.equal(malformed.calculation.displayedScore, null);
   assert.match(malformed.reasons[0].nextStep, /手动测活/);
+  assert.equal(malformed.calculation.note, '待评估不参与计算。');
 });
 
 test('quality explanation makes the zero-score floor explicit when deductions exceed the base score', () => {
@@ -255,7 +256,9 @@ test('quality explanation makes the zero-score floor explicit when deductions ex
   assert.ok(explanation.calculation.deductionPoints > 100);
   assert.equal(explanation.calculation.floorApplied, true);
   assert.equal(explanation.calculation.displayedScore, 0);
-  assert.match(explanation.calculation.note, /最低为 0/);
+  assert.match(explanation.calculation.note, /100 − \d+ = -\d+，最低为 0，显示 0/);
+  const english = context.SubHubNodeQuality.explainQuality(result, 'en');
+  assert.match(english.calculation.note, /100 − \d+ = -\d+; floored at 0, displaying 0\./);
 });
 
 test('quality explanations prioritize largest actionable deductions while preserving score and tied rule order', () => {

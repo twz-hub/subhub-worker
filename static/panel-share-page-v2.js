@@ -5,6 +5,7 @@
   let format = 'text', includeQuota = false;
   const allowed = () => dependencies.authorized?.() === true;
   const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
+  const noSources = () => text('暂无已加载来源。请先打开「导入」加载订阅来源，再生成预览。', 'No loaded sources. Open Import to load subscription sources, then generate a preview.');
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const reviewWindow = 10 * 60 * 1000;
   const now = () => typeof dependencies.now === 'function' ? dependencies.now() : Date.now();
@@ -43,7 +44,7 @@
       (row.nodes === null ? text('未知', 'Unknown') : row.nodes) + (quota ? text(' · 已用/配额字节 ', ' · Used/quota bytes ') +
       (row.quota ? row.quota.usedBytes + '/' + row.quota.totalBytes : text('未知', 'Unknown')) : ''));
     if (data.truncated) lines.push(text('已截断：仅展示输入的前 100 个来源。', 'Truncated: only the first 100 input sources are included.'));
-    if (!sources.length) lines.push(text('暂无已加载来源。请先回到订阅页加载来源，再生成预览。', 'No loaded sources. Load sources on the subscriptions page, then generate a preview.'));
+    if (!sources.length) lines.push(noSources());
     return lines.join('\n');
   }
 
@@ -126,12 +127,17 @@
       if (value) copy.disabled = download.disabled = true;
       else enableActions();
     };
-    const invalidate = () => {
+    const revokeReview = () => {
+      const restoreFocus = [reviewed, copy, download].includes(document.activeElement);
       operation++;
-      busy = false;
-      preview = null; output.textContent = ''; previewInfo.textContent = ''; copy.disabled = download.disabled = true;
-      generate.disabled = false; actions.setAttribute('aria-busy', 'false');
-      reviewed.checked = false; reviewed.disabled = clearPreview.disabled = true;
+      reviewed.checked = false; reviewed.disabled = true;
+      setBusy(false);
+      if (restoreFocus) generate.focus();
+    };
+    const invalidate = () => {
+      revokeReview();
+      preview = null; output.textContent = ''; previewInfo.textContent = '';
+      clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
     };
     const expireReview = captured => {
@@ -141,9 +147,7 @@
         (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow - age);
         return;
       }
-      operation++;
-      reviewed.checked = false; reviewed.disabled = true;
-      setBusy(false);
+      revokeReview();
       status.textContent = text('审核窗口已过期；快照仅供查看，请重新生成、检查并确认后再导出。',
         'The review window expired. This snapshot is view-only; regenerate, review and confirm before exporting.');
     };
@@ -167,8 +171,12 @@
     checkbox.addEventListener('change', () => { if (current()) { includeQuota = checkbox.checked; invalidate(); } });
     generate.addEventListener('click', () => {
       if (!current() || busy) return;
-      operation++;
       const data = aggregate(dependencies.getSubs?.());
+      if (!data.rows.length) {
+        invalidate(); status.textContent = noSources();
+        return;
+      }
+      operation++;
       preview = serialize(data, format, includeQuota); output.textContent = preview;
       previewInfo.textContent = text('预览范围：' + data.rows.length + ' 个已加载来源' + (data.truncated ? '（已截断）' : '') + '；' + preview.length + ' 个字符，UTF-8 ' + utf8Bytes(preview) + ' 字节。计数只代表当前预览。',
         'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters, ' + utf8Bytes(preview) + ' UTF-8 bytes. Counts describe this preview only.');

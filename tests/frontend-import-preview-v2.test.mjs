@@ -4,9 +4,207 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8');
 const componentSource = readFileSync(new URL('../static/panel-components.js', import.meta.url), 'utf8');
-class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
-function createApi(withComponents = false) { const document = { createElement: tag => new Element(tag, document) }; const window = {}; const context = { document, window, globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document }; }
+class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.disabled = false; this.inert = false; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
+function createApi(withComponents = false) { const document = { activeElement: null, createElement: tag => new Element(tag, document) }; const window = {}; const context = { document, window, globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document }; }
 const flatten = node => node.textContent;
+const duplicatePreview = (duplicates, overrides = {}) => ({
+  count: duplicates.length, dup_count: duplicates.filter(Boolean).length, new_count: duplicates.filter(value => !value).length,
+  kind: 'links', errors: [], items: duplicates.slice(0, 60).map((dup, index) => ({ name: `Item-${index}`, type: 'ss', dup })), ...overrides,
+});
+const selectOption = (select, value) => { select.value = value; select.events.change(); };
+
+test('conflict choices follow original line numbers across filters and bulk changes affect visible duplicates only', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const confirm = document.createElement('button');
+  const lines = ['ss://private#First', 'ss://private#Second', 'ss://other#Unrelated', 'ss://private#Last'];
+  const payload = { mode: 'text', value: lines.join('\r\n') };
+  const view = api.render(parent, duplicatePreview([false, true, true, true]), { confirm }, payload);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const [, batch, apply, status, restore] = section.children;
+  assert.doesNotMatch(parent.textContent, /private|Unrelated/);
+  assert.equal(view.resolve(payload.value), payload.value);
+  const second = view.list.children[1].children.at(-1);
+  const unrelated = view.list.children[2].children.at(-1);
+  assert.match(second.children.at(-1).textContent, /覆盖本批第 1 行/);
+  const diff = view.list.children[1].children.find(child => child.className === 'import-preview-v2-diff');
+  assert.equal(diff.children[0].textContent, '本批新增名称：Item-0');
+  assert.equal(diff.children[1].textContent, '重复项拟用名称：Item-1');
+  assert.doesNotMatch(diff.textContent, /private|ss:\/\//);
+  assert.equal(unrelated.children.at(-1).disabled, true);
+  selectOption(unrelated, 'overwrite'); assert.equal(unrelated.value, 'keep');
+  selectOption(second, 'overwrite');
+  assert.equal(view.resolve(payload.value), lines.slice(1).join('\r\n'));
+  selectOption(batch, 'overwrite'); assert.match(apply.textContent, /2 个重复项/); apply.click();
+  assert.match(status.textContent, /合并 2 行，将提交 2 行/);
+  assert.equal(view.resolve(payload.value), [lines[3], lines[2]].join('\r\n'));
+  assert.match(status.textContent, /第 1 行采用第 4 行的名称/);
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children).find(node => node.type === 'search');
+  search.value = 'Item-2'; search.events.input();
+  selectOption(batch, 'skip'); assert.match(apply.textContent, /1 个重复项/); apply.click();
+  assert.equal(view.resolve(payload.value), lines[3]);
+  selectOption(second, 'keep');
+  search.value = ''; search.events.input();
+  assert.equal(view.list.children[1].children.at(-1).value, 'overwrite');
+  assert.equal(view.list.children[2].children.at(-1).value, 'skip');
+  search.value = 'Item-1'; search.events.input();
+  assert.equal(restore.disabled, false);
+  restore.click();
+  assert.equal(view.resolve(payload.value), payload.value);
+  assert.doesNotMatch(status.textContent, /采用/);
+  assert.equal(document.activeElement, batch);
+  search.value = ''; search.events.input();
+  assert.ok(view.list.children.slice(1).every(row => row.children.at(-1).value === 'keep'));
+  assert.equal(restore.disabled, true);
+  selectOption(batch, 'skip'); apply.click();
+  assert.equal(view.resolve(payload.value), lines[0]);
+  search.value = 'Item-0'; search.events.input();
+  assert.equal(batch.disabled, true);
+  restore.click();
+  assert.equal(document.activeElement, confirm);
+  assert.equal(search.value, 'Item-0');
+  assert.equal(view.resolve(payload.value), payload.value);
+  search.value = ''; search.events.input();
+  selectOption(batch, 'keep'); apply.click();
+  assert.equal(view.resolve(payload.value), payload.value);
+  view.destroy(); selectOption(batch, 'skip'); apply.click();
+  assert.equal(view.resolve(payload.value), '');
+  assert.equal(confirm.disabled, false);
+});
+
+test('competing replacements use source order and report only the effective line numbers', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#private1\r\nss://same#private2\nss://other#private3\r\nss://same#private4' };
+  const view = api.render(parent, duplicatePreview([false, true, false, true]), { language: 'en' }, payload);
+  const status = parent.children.find(node => node.className === 'import-preview-conflicts').children[3];
+  const last = view.list.children[3].children.at(-1);
+  selectOption(last, 'overwrite');
+  selectOption(view.list.children[1].children.at(-1), 'overwrite');
+  assert.match(status.textContent, /Line 1 uses the name from line 4/);
+  assert.doesNotMatch(status.textContent, /private|ss:\/\//);
+  assert.equal(view.resolve(payload.value), 'ss://same#private4\r\nss://other#private3');
+  selectOption(last, 'skip');
+  assert.doesNotMatch(status.textContent, /line 4/);
+  assert.equal(view.resolve(payload.value), 'ss://same#private2\r\nss://other#private3');
+});
+
+test('name diffs never expose duplicate URIs and batch replacement remains limited to visible matches', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://user:secret@host#Old%20Name\r\nss://user:secret@host#New%20Name\r\nss://other#Keep' };
+  const view = api.render(parent, duplicatePreview([false, true, false], { items: [
+    { name: 'Old Name', type: 'ss', dup: false },
+    { name: 'New Name', type: 'ss', dup: true },
+    { name: 'Keep', type: 'ss', dup: false },
+  ] }), { language: 'en' }, payload);
+  const row = view.list.children[1];
+  const diff = row.children.find(child => child.className === 'import-preview-v2-diff');
+  assert.equal(diff.children[0].textContent, 'Name in this batch: Old Name');
+  assert.equal(diff.children[1].textContent, 'Duplicate name to apply: New Name');
+  assert.doesNotMatch(parent.textContent, /user:secret|ss:\/\/|host/);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const batch = section.children[1], apply = section.children[2];
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children).find(node => node.type === 'search');
+  search.value = 'Item-2'; search.events.input();
+  batch.value = 'overwrite'; batch.events.change(); apply.click();
+  assert.equal(view.resolve(payload.value), payload.value);
+  search.value = 'New Name'; search.events.input();
+  batch.events.change(); apply.click();
+  assert.equal(view.resolve(payload.value), 'ss://user:secret@host#New%20Name\r\nss://other#Keep');
+  search.value = ''; search.events.input();
+  assert.equal(view.resolve(payload.value), 'ss://user:secret@host#New%20Name\r\nss://other#Keep');
+});
+
+test('conflict controls lock during confirmation and stale views cannot restore choices', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#first\nss://same#second' };
+  const view = api.render(parent, duplicatePreview([false, true]), {}, payload);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const [, batch, apply, , restore] = section.children;
+  const choice = view.list.children[1].children.at(-1);
+  selectOption(choice, 'skip');
+  assert.equal(view.resolve(payload.value), 'ss://same#first');
+  view.setBusy(true);
+  assert.equal(choice.disabled, true);
+  assert.equal(batch.disabled, true);
+  assert.equal(apply.disabled, true);
+  assert.equal(restore.disabled, true);
+  restore.click();
+  assert.equal(view.resolve(payload.value), 'ss://same#first');
+  view.setBusy(false);
+  assert.equal(choice.disabled, false);
+  assert.equal(restore.disabled, false);
+  view.destroy();
+  view.setBusy(true);
+  restore.click();
+  assert.equal(choice.value, 'skip');
+  assert.equal(choice.disabled, false);
+});
+
+test('hidden conflict edits are disclosed and can be reviewed with keyboard focus', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#first\nss://same#second\nss://other#third' };
+  const view = api.render(parent, duplicatePreview([false, true, false]), {}, payload);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const review = section.children.at(-1);
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children || []).find(node => node.type === 'search');
+  const duplicate = view.list.children[1].children.at(-1);
+  assert.equal(review.hidden, true);
+  selectOption(duplicate, 'skip');
+  search.value = 'does-not-match'; search.events.input();
+  assert.equal(review.hidden, false);
+  assert.match(section.children[3].textContent, /改动已被筛选隐藏|filtered-out lines/);
+  assert.doesNotMatch(parent.textContent, /ss:\/\/same/);
+  review.click();
+  assert.equal(search.value, '');
+  assert.equal(document.activeElement, view.list.children[1].children.at(-1));
+  assert.equal(review.hidden, true);
+  assert.equal(view.resolve(payload.value), 'ss://same#first\nss://other#third');
+});
+
+test('skipping every duplicate blocks empty imports and keeps unlisted rows outside bulk scope', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  for (const total of [2, 61]) {
+    const lines = Array.from({ length: total }, (_, index) => `ss://same#${index}`);
+    const confirm = document.createElement('button');
+    const payload = { mode: 'text', value: lines.join('\n') };
+    const view = api.render(parent, duplicatePreview(lines.map(() => true)), { language: 'en', confirm }, payload);
+    const [, batch, apply] = parent.children.find(node => node.className === 'import-preview-conflicts').children;
+    assert.equal(batch.children.at(-1).disabled, true);
+    assert.match(batch.children.at(-1).textContent, /unsupported/);
+    selectOption(batch, 'skip'); apply.click();
+    assert.equal(view.resolve(payload.value), lines.slice(60).join('\n'));
+    assert.equal(confirm.disabled, total <= 60);
+    selectOption(view.list.children[0].children.at(-1), 'keep');
+    assert.equal(confirm.disabled, false);
+    assert.equal(view.resolve(payload.value), [lines[0], ...lines.slice(60)].join('\n'));
+  }
+});
+
+test('subscription inputs, encoded formats and unreliable preview mappings retain server deduplication', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const value = 'ss://example#one\nss://example#two';
+  for (const [input, payload] of [
+    [{ kind: 'base64' }, {}], [{ errors: ['invalid line'] }, {}], [{ dup_count: 0 }, {}],
+    [{ items: [{ dup: false }, null] }, {}], [{ items: [{ dup: false }, { dup: true }, { dup: false }] }, {}],
+    [{}, { mode: 'sub' }], [{}, { source_url: 'https://example.invalid' }], [{}, { value: 'ss://example' }],
+    [{}, { value: 'ss://example\n\nss://example' }], [{}, { value: 'ss://example\n# comment' }],
+  ]) {
+    const view = api.render(parent, duplicatePreview([false, true], input), {}, { mode: 'text', value, ...payload });
+    assert.equal(view.resolve, undefined);
+    assert.match(parent.textContent, /仅可处理预览中标为重复的本地链接/);
+  }
+});
+
+test('inventory duplicates stay non-overwritable without an earlier new item in this batch', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://existing#Old\nss://existing#New' };
+  const view = api.render(parent, duplicatePreview([true, true]), {}, payload);
+  assert.equal(view.list.children[0].children.at(-1).children.at(-1).disabled, true);
+  assert.equal(view.list.children[1].children.at(-1).children.at(-1).disabled, true);
+  assert.equal(view.resolve(payload.value), payload.value);
+});
 test('normalize bounds fields, flags partial API item lists and does not invent rename or removal data', () => { const { api } = createApi(); const value = api.normalize({ kind: 'x', count: 132, new_count: 132, dup_count: 0, errors: ['bad', '<img>'], items: [{ name: '<x>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }] }); assert.equal(value.countsKnown, true); assert.equal(value.truncated, true); assert.equal(value.items[0].name, '<x>'); assert.equal(value.items[0].duplicate, true); assert.equal('renamed' in value, false); assert.equal('removed' in value, false); });
 test('inconsistent parsed, new, and duplicate totals remain unknown', () => { const { api } = createApi(); const value = api.normalize({ count: 3, new_count: 1, dup_count: 1, items: [] }); assert.equal(value.countsKnown, false); });
 test('render uses text nodes, reports unknown counts, protocol sample and filters duplicates', () => { const { api, document } = createApi(); const parent = new Element('main', document); const view = api.render(parent, { count: null, errors: ['<img onerror=x>'], items: [{ name: '<script>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }, { name: 'new', type: 'ss', server: 'new.invalid', port: 8443, dup: false }] }); assert.match(flatten(parent), /计数缺失或新增与重复之和不一致/); assert.match(flatten(parent), /已列跳过原因/); assert.match(flatten(parent), /不是跳过总数/); assert.match(flatten(parent), /协议构成（仅当前最多 60 项预览）/); assert.match(flatten(parent), /vless: 1/); assert.match(flatten(parent), /<script>/); assert.equal(parent.querySelector, undefined); view.setFilter('duplicate'); assert.match(flatten(view.list), /<script>/); assert.doesNotMatch(flatten(view.list), /new/); });
@@ -78,6 +276,51 @@ test('local import preview search includes normalized region without revealing h
   assert.match(flatten(view.list), /edge-a/);
   assert.doesNotMatch(flatten(view.list), /edge-b|secret-a/);
 });
+test('unordered preview keywords must all match the same name, protocol and region sample', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 4, items: [
+    { name: 'Tokyo edge', type: 'vless', country: 'JP', server: 'private.invalid', port: 8443, dup: true },
+    { name: 'Tokyo exit', type: 'ss', country: 'JP' },
+    { name: 'Tokyo relay', type: 'vless', country: 'US' },
+    { name: 'Osaka exit', type: 'vless', country: 'JP' },
+  ] }, { language: 'en' });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children).find(child => child.tagName === 'input');
+  assert.match(search.placeholder, /keywords/);
+  search.value = ' JP  \t tokYo　VLESS '; search.events.input();
+  assert.equal(view.list.children.length, 1);
+  assert.match(view.list.textContent, /Tokyo edge/);
+  assert.doesNotMatch(view.list.textContent, /private/);
+  view.setFilter('new');
+  assert.match(view.list.textContent, /No nodes match/);
+  view.setFilter('duplicate');
+  controls.children.find(child => child.className?.includes('address-toggle')).click();
+  assert.match(view.list.textContent, /private.invalid:8443/);
+  for (const term of ['private.invalid', '8443']) {
+    search.value = 'Tokyo ' + term; search.events.input();
+    assert.match(view.list.textContent, /No nodes match/);
+  }
+});
+
+test('preview search waits for IME commit without consuming Escape or repeating the redraw', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 2, items: [{ name: '东京' }, { name: '大阪' }] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children).find(child => child.tagName === 'input');
+  const initial = view.list.children[0];
+  search.events.compositionstart();
+  search.value = 'dong'; search.events.input();
+  search.events.keydown({ key: 'Escape', preventDefault() { assert.fail('IME owns Escape'); } });
+  assert.equal(search.value, 'dong');
+  assert.equal(view.list.children[0], initial);
+  search.value = '东京'; search.events.compositionend();
+  assert.equal(view.list.children.length, 1);
+  const committed = view.list.children[0];
+  assert.match(committed.textContent, /东京/);
+  search.events.input();
+  assert.equal(view.list.children[0], committed);
+});
+
 test('Escape clears import preview search while preserving the selected status filter', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 2, items: [

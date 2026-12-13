@@ -100,20 +100,34 @@ test('summary rendering uses text nodes and clears stale content without network
   const result = module.renderSummary(parent, [{ name: '<script>bad()</script>', status: 'unknown' }]);
   assert.equal(result.total, 1);
   assert.deepEqual(Array.from(parent.children, (child: any) => child.textContent),
-    ['当前结果 1 个', '存活 0 个 · 0%（占当前结果）', '待评估 1 个']);
+    ['当前结果 1 个', '存活 0 个 · 0%（占当前结果）', '已评分 0 / 1 · 0% · 待评估 1 个']);
   module.renderSummary(parent, []);
   assert.equal(parent.children[1].textContent, '暂无节点数据');
+  assert.equal(parent.children[2].textContent, '暂无评分覆盖率');
   let language = 'en';
   context.SubHubI18n = { getLang: () => language };
   const nodes = [{ status: 'alive' }, { status: 'unknown' }, { status: 'dead', latency_ms: 4000 }];
   const summaryText = () => Array.from(parent.children, (child: any) => child.textContent);
   module.renderSummary(parent, nodes);
-  assert.deepEqual(summaryText(), ['Current results 3', 'Alive 1 · 33.3% of current results', 'Unrated 1']);
+  assert.deepEqual(summaryText(), ['Current results 3', 'Alive 1 · 33.3% of current results', 'Scored 2 / 3 · 66.7% · Unrated 1']);
   module.renderSummary(parent, []);
-  assert.deepEqual(summaryText(), ['Current results 0', 'No node data', 'Unrated 0']);
+  assert.deepEqual(summaryText(), ['Current results 0', 'No node data', 'Scoring coverage unavailable']);
   language = 'zh-CN';
   module.renderSummary(parent, nodes);
-  assert.deepEqual(summaryText(), ['当前结果 3 个', '存活 1 个 · 33.3%（占当前结果）', '待评估 1 个']);
+  assert.deepEqual(summaryText(), ['当前结果 3 个', '存活 1 个 · 33.3%（占当前结果）', '已评分 2 / 3 · 66.7% · 待评估 1 个']);
   assert.equal(module.renderSummary(null, []).total, 0);
   assert.doesNotMatch(source, /\bfetch\s*\(|XMLHttpRequest|innerHTML/);
+});
+
+test('coverage uses the filtered denominator and counts a zero score as assessed', () => {
+  const { module, context } = fixture();
+  const parent: any = { ownerDocument: { createElement: () => ({}) },
+    replaceChildren(...children: unknown[]) { this.children = children; } };
+  const failed = { type: 'ss', status: 'dead', latency_ms: 4000 };
+  assert.equal(context.SubHubNodeQuality.scoreNodeQuality(failed).score, 0);
+  const nodes = [failed, { type: 'vless', status: 'unknown' }];
+  module.renderSummary(parent, nodes);
+  assert.equal(parent.children[2].textContent, '已评分 1 / 2 · 50% · 待评估 1 个');
+  module.renderSummary(parent, module.filterNodes(nodes, { protocol: 'ss' }));
+  assert.equal(parent.children[2].textContent, '已评分 1 / 1 · 100% · 待评估 0 个');
 });

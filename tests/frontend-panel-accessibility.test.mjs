@@ -14,9 +14,14 @@ function fixture(options = {}) {
   const html = element();
   const storage = new Map(options.saved);
   let writes = 0;
-  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); } };
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); },
+    removeItem: key => { writes++; storage.delete(key); } };
   const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
   const media = element(); media.matches = options.reduceMotion === true;
+  if (options.legacyMediaListener) {
+    media.addEventListener = undefined;
+    media.addListener = callback => { media.events.change = callback; };
+  }
   const listeners = {};
   const context = { document, window: { matchMedia: query => query === '(prefers-reduced-motion: reduce)' ? media : null,
     addEventListener(key, callback) { listeners[key] = callback; } }, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
@@ -75,6 +80,17 @@ test('hidden pages, invalid routes and visible dialogs block skip focus', () => 
   assert.equal(view.document.activeElement, null);
   assert.equal(view.body.children[0].hidden, true);
   assert.equal(view.body.children[0].children[0].attributes['aria-controls'], undefined);
+});
+
+test('skip navigation stays within an active alert dialog', () => {
+  const view = fixture(), alert = view.element();
+  alert.setAttribute('role', 'alertdialog');
+  view.document.querySelectorAll = selector => selector.includes('[role="alertdialog"]') ? [alert] : [];
+  assert.equal(view.api.jump(), false);
+  assert.equal(view.document.activeElement, null);
+  alert.hidden = true;
+  assert.equal(view.api.jump(), true);
+  assert.equal(view.document.activeElement, view.heading);
 });
 
 test('session loss clears context and stale skip handlers cannot focus new account', () => {
@@ -154,6 +170,41 @@ test('reduced-motion preference is locally persisted, described and system reduc
   assert.match(css, /prefers-reduced-motion:reduce\)\{html body/);
 });
 
+test('manual reduced-motion override can return to system settings without losing keyboard focus', () => {
+  const view = fixture(), root = view.body.children[0], motion = root.children[4], note = root.children[5], reset = root.children[6];
+  assert.equal(reset.hidden, true);
+  motion.events.click();
+  assert.equal(view.storage.get('subhub_a11y_motion_v1'), 'true');
+  assert.equal(reset.hidden, false);
+  assert.equal(reset.attributes['aria-describedby'], note.id);
+  assert.match(note.textContent, /已手动设置/);
+  reset.focus();
+  const writes = view.writes;
+  view.media.matches = true;
+  view.media.events.change({ matches: true });
+  assert.equal(reset.hidden, false);
+  reset.events.click();
+  assert.equal(view.storage.has('subhub_a11y_motion_v1'), false);
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  assert.equal(view.document.activeElement, motion);
+  assert.equal(reset.hidden, true);
+  assert.equal(view.writes, writes + 1);
+  view.setLanguage('en'); view.api.update();
+  assert.match(note.textContent, /Motion follows your system settings/);
+});
+
+test('removing the motion preference in another tab resumes system tracking', () => {
+  const view = fixture();
+  view.body.children[0].children[4].events.click();
+  view.media.matches = true;
+  view.storageChange('subhub_a11y_motion_v1', null);
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  view.media.matches = false;
+  view.media.events.change({ matches: false });
+  assert.equal(view.body.dataset.panelMotion, undefined);
+  assert.equal(view.storage.has('subhub_a11y_motion_v1'), false);
+});
+
 test('reduced-motion control reflects the system default until the user chooses an override', () => {
   const view = fixture({ reduceMotion: true }), root = view.body.children[0], motion = root.children[4];
   assert.equal(motion.attributes['aria-pressed'], 'true');
@@ -178,6 +229,17 @@ test('live system changes track motion without moving focus or persisting an ove
   motion.events.click();
   view.media.events.change({ matches: false });
   assert.equal(view.body.dataset.panelMotion, 'reduced');
+});
+
+test('system motion changes use the legacy media-query listener when needed', () => {
+  const view = fixture({ legacyMediaListener: true }), motion = view.body.children[0].children[4];
+  view.media.events.change({ matches: true });
+  assert.equal(motion.attributes['aria-pressed'], 'true');
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  view.media.events.change({ matches: false });
+  assert.equal(motion.attributes['aria-pressed'], 'false');
+  assert.equal(view.body.dataset.panelMotion, undefined);
+  assert.equal(view.storage.size, 0);
 });
 
 test('cross-tab preference updates refresh controls without moving focus or writing back', () => {

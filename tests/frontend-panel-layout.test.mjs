@@ -16,7 +16,7 @@ function fixture(blocked = false, lang = 'zh') {
     replaceChildren() { this.children = []; }
     addEventListener(name, fn) { this.events[name] = fn; }
     setAttribute(name, value) { this.attributes[name] = value; }
-    focus() { document.activeElement = this; }
+    focus() { if (!this.disabled) document.activeElement = this; }
   }
   const nodes = new Map(), storage = new Map(); let authorized = true, epoch = 1;
   const dashboard = new Element('main'); dashboard.id = 'page-dashboard'; nodes.set(dashboard.id, dashboard);
@@ -61,6 +61,30 @@ test('detached drag callbacks cannot cancel a new rendered drag operation', () =
   detached.events.dragend();
   current[2].events.drop({ preventDefault() {} });
   assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), [ids[0], ids[2], ids[1], ...ids.slice(3)]);
+});
+
+test('a drag cannot carry over to a translated or reordered layout list', () => {
+  for (const redraw of ['language', 'preset']) {
+    const view = fixture(); view.enable();
+    const original = view.root.children[3].children[0];
+    original.events.dragstart({ dataTransfer: { setData() {} } });
+    if (redraw === 'language') {
+      view.setLanguage('en');
+      view.api.mount(view.parent);
+    } else view.api.applyPreset('health');
+    original.events.dragend();
+    const before = view.dashboard.children.map(node => node.id);
+    const saved = [...view.storage.values()];
+    const current = view.root.children[3].children;
+    const unrelated = { preventDefault() { assert.fail('must ignore drops without a drag from this list'); } };
+    current[2].events.dragover(unrelated);
+    current[2].events.drop(unrelated);
+    assert.deepEqual(view.dashboard.children.map(node => node.id), before);
+    assert.deepEqual([...view.storage.values()], saved);
+    current[0].events.dragstart({ dataTransfer: { setData() {} } });
+    current[2].events.drop({ preventDefault() {} });
+    assert.notDeepEqual(view.dashboard.children.map(node => node.id), before);
+  }
 });
 
 test('English layout provides localized accessible move controls and preserves stored IDs', () => {
@@ -202,22 +226,58 @@ test('one-step layout undo restores order and preset without changing storage sc
   assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 2, preset: 'overview', order: ids });
   assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), ids);
   assert.equal(view.root.children[6].disabled, true);
-  assert.equal(view.document.activeElement, view.root.children[6]);
+  assert.equal(view.document.activeElement, view.root.children[4].children[0]);
 });
 
-test('layout actions announce the resulting order and retain focus on reset and undo', () => {
+test('layout actions announce the resulting order and move focus to an available control', () => {
   const view = fixture(); view.enable();
   view.api.move(ids[0], 7);
   assert.equal(view.root.children[7].attributes['aria-live'], 'polite');
-  assert.match(view.root.children[7].textContent, /布局顺序已更新/);
-  assert.ok(view.root.children[7].textContent.indexOf('健康周报') < view.root.children[7].textContent.indexOf('地区分布'));
+  assert.match(view.root.children[7].textContent, /布局顺序已更新。地区分布已移至第 8 位。当前顺序：/);
+  const summary = view.root.children[7].textContent.split('当前顺序：')[1];
+  assert.ok(summary.indexOf('健康周报') < summary.indexOf('地区分布'));
   view.root.children[6].events.click();
-  assert.equal(view.document.activeElement, view.root.children[6]);
+  assert.equal(view.document.activeElement, view.root.children[4].children[0]);
   assert.match(view.root.children[7].textContent, /已撤销布局调整/);
   view.api.move(ids[0], 7);
   view.root.children[5].events.click();
-  assert.equal(view.document.activeElement, view.root.children[5]);
+  assert.equal(view.document.activeElement, view.root.children[6]);
   assert.match(view.root.children[7].textContent, /已恢复默认顺序/);
+  view.root.children[6].events.click();
+  assert.equal(view.document.activeElement, view.root.children[6]);
+  assert.equal(view.document.activeElement.disabled, false);
+});
+
+test('button, keyboard and drag reorders announce the moved module and its destination', () => {
+  for (const method of ['button', 'keyboard', 'drag']) {
+    const view = fixture(); view.enable();
+    if (method === 'button') view.root.children[3].children[0].children[2].events.click();
+    if (method === 'keyboard') {
+      const item = view.root.children[3].children[0];
+      item.events.keydown({ target: item, altKey: true, key: 'ArrowDown', preventDefault() {} });
+    }
+    if (method === 'drag') {
+      const list = view.root.children[3];
+      list.children[0].events.dragstart({ dataTransfer: { setData() {} } });
+      list.children[1].events.drop({ preventDefault() {} });
+    }
+    assert.match(view.root.children.at(-1).textContent, /地区分布已移至第 2 位/);
+    assert.equal(view.root.children.at(-1).attributes['aria-atomic'], 'true');
+  }
+});
+
+test('undoing the only edit of a saved custom layout focuses the available reset action', () => {
+  const view = fixture(); view.enable();
+  view.api.move(ids[0], 7);
+  const checkbox = view.root.children[2].children[0];
+  checkbox.checked = false;
+  checkbox.events.change();
+  view.enable();
+  view.root.children[5].events.click();
+  view.root.children[6].events.click();
+  assert.equal(view.root.children[6].disabled, true);
+  assert.equal(view.document.activeElement, view.root.children[5]);
+  assert.equal(view.document.activeElement.disabled, false);
 });
 
 test('restore-default action is disabled when the active layout is already default', () => {

@@ -18,7 +18,7 @@
 .mobile-page-gesture-hint { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
 .mobile-page-gesture-status { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
 .mobile-page-gesture-toggle { max-width: 100%; white-space: normal; }
-#nodeWindowControls { touch-action: pan-y; }
+#nodeWindowControls { touch-action: pan-y pinch-zoom; }
 button:focus-visible, a:focus-visible, input:focus-visible,
 select:focus-visible, textarea:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent);
@@ -37,9 +37,32 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .node-check input[type="checkbox"], .cb-label input[type="checkbox"] { width: 24px; height: 24px; }
   .cb-label { min-height: 44px; }
 }
+#nodeBatch > .mobile-batch-handle { display: none; }
+#nodeBatch[data-selected="false"] > .batch-undo:not(:disabled) { display: inline-flex; }
 @media (max-width: 760px) {
   :focus-visible { scroll-margin-block: 5rem; }
-  main.container { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+  main.container { padding-bottom: calc(78px + env(safe-area-inset-bottom)); }
+  main.container:has(#page-nodes:not([hidden]) #nodeBatch[data-selected="true"]) { padding-bottom: calc(90px + env(safe-area-inset-bottom) + min(38dvh, 300px)); }
+  #nodeBatch[data-selected="true"] ~ #nodeList :focus-visible { scroll-margin-block-end: calc(90px + env(safe-area-inset-bottom) + min(38dvh, 300px)); }
+  #nodeBatch[data-selected="true"] {
+    position: fixed;
+    z-index: 80;
+    inset-inline: 0;
+    top: auto;
+    bottom: calc(72px + env(safe-area-inset-bottom));
+    max-height: min(38dvh, 300px);
+    overflow-y: auto;
+    padding: 10px max(12px, env(safe-area-inset-left)) 10px max(12px, env(safe-area-inset-right));
+    border: 1px solid var(--border);
+    border-bottom: 0;
+    border-radius: 14px 14px 0 0;
+    background: var(--panel, var(--bg));
+    box-shadow: 0 -8px 28px rgb(0 0 0 / .2);
+    overscroll-behavior: contain;
+  }
+  #nodeBatch[data-selected="true"] #selInfo { flex: 1 1 100%; }
+  #nodeBatch[data-selected="true"] > .mobile-batch-handle:not([hidden]) { display: flex; flex: 1 1 100%; touch-action: pan-x pinch-zoom; }
+  #nodeBatch[data-selected="true"][data-collapsed="true"] > :not(.mobile-batch-handle) { display: none; }
   .topbar { padding-top: env(safe-area-inset-top); }
   .page-head-actions { min-width: 0; max-width: 100%; flex-wrap: wrap; }
   .modal-mask { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }

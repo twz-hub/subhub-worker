@@ -13,21 +13,19 @@
   const dismiss = document.createElement('button');
   dismiss.type = 'button';
   dismiss.className = 'btn btn-ghost';
-  dismiss.textContent = '收起提示';
-  dismiss.setAttribute('aria-label', '收起网络状态提示');
   banner.append(text, dismiss);
   document.body.prepend(banner);
   const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-  let wasOffline = navigator.onLine === false;
-  let dismissedState = null;
 
   function update() {
-    dismiss.textContent = words('收起提示', 'Dismiss notice');
-    dismiss.setAttribute('aria-label', words('收起网络状态提示', 'Dismiss connection notice'));
+    const label = words('收起提示', 'Dismiss notice');
+    if (dismiss.textContent !== label) {
+      dismiss.textContent = label;
+      dismiss.setAttribute('aria-label', words('收起网络状态提示', 'Dismiss connection notice'));
+    }
     let kind = 'online', message = '';
     if (navigator.onLine === false) {
       kind = 'offline';
-      wasOffline = true;
       message = words('设备当前离线。已显示的数据可能不是最新；操作结果未确认时，请联网后先刷新核对，再手动重试。', 'Your device is offline. Displayed data may be stale. Reconnect, refresh and check the result before retrying an unconfirmed action.');
     } else if (connection && ['slow-2g', '2g'].includes(connection.effectiveType)) {
       kind = 'slow';
@@ -35,23 +33,23 @@
     } else if (connection?.saveData === true) {
       kind = 'save-data';
       message = words('设备已启用省流量模式。面板不会因此自动刷新或重试；需要时请使用现有刷新按钮。', 'Data saver is enabled. The panel will not automatically refresh or retry; use the existing refresh button when needed.');
-    } else if (wasOffline) {
+    } else if (banner.dataset.state === 'offline' || banner.dataset.state === 'restored') {
       kind = 'restored';
       message = words('设备网络连接已恢复，但不代表服务器已可用。面板没有自动重放操作，请先刷新核对后再重试。', 'Your device is connected again, but the server may still be unavailable. Actions were not replayed. Refresh and check before retrying.');
     }
-    banner.dataset.state = kind;
-    text.textContent = message;
-    banner.hidden = !message || dismissedState === kind;
+    if (banner.dataset.state !== kind) {
+      banner.dataset.state = kind;
+      banner.hidden = !message;
+    }
+    if (text.textContent !== message) text.textContent = message;
   }
 
   dismiss.addEventListener('click', () => {
-    dismissedState = banner.dataset.state;
     banner.hidden = true;
   });
-  const changed = () => { dismissedState = null; update(); };
-  window.addEventListener('online', changed);
-  window.addEventListener('offline', changed);
-  connection?.addEventListener?.('change', changed);
+  window.addEventListener('online', update);
+  window.addEventListener('offline', update);
+  connection?.addEventListener?.('change', update);
   update();
 
   const nav = document.querySelector?.('#nav');
@@ -90,13 +88,54 @@
   const gestureAvailable = () => window.innerWidth <= 760 || window.matchMedia?.('(pointer: coarse)').matches === true;
   const visible = node => !!node && node.isConnected !== false && !node.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
     (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
-  const editing = node => !!node?.closest?.('input, select, textarea, [contenteditable="true"], [contenteditable=""]');
+  const editing = node => node?.type !== 'checkbox' && !!node?.closest?.('input, select, textarea, [contenteditable="true"], [contenteditable=""]');
   const blocked = () => document.visibilityState === 'hidden' || editing(document.activeElement) ||
     [...(document.querySelectorAll?.('[role="dialog"][aria-modal="true"], dialog[open]') || [])].some(visible);
-  const cancel = () => { start = null; };
+  const batch = document.getElementById?.('nodeBatch');
+  const handle = document.createElement('button');
+  const selected = () => window.innerWidth <= 760 && batch?.dataset.selected === 'true';
+  let ignoreClickUntil = 0;
+  const cancel = () => {
+    if (start?.controls === handle) ignoreClickUntil = Date.now() + 500;
+    start = null;
+  };
+  function renderBatch(collapsed = batch?.dataset.collapsed === 'true') {
+    if (!batch) return;
+    const active = selected();
+    if (!active && document.activeElement === handle) document.getElementById('cbAll')?.focus({ preventScroll: true });
+    handle.hidden = !active;
+    collapsed = active && collapsed;
+    batch.dataset.collapsed = String(collapsed);
+    handle.setAttribute('aria-expanded', String(!collapsed));
+    handle.textContent = collapsed ? words('点按或上滑展开批量操作', 'Tap or swipe up to show bulk actions')
+      : words('点按或下滑收起批量操作', 'Tap or swipe down to hide bulk actions');
+  }
+  if (batch && typeof MutationObserver === 'function') {
+    handle.type = 'button';
+    handle.className = 'btn btn-ghost mobile-batch-handle';
+    handle.setAttribute('aria-describedby', 'nodeSelectionCount');
+    handle.addEventListener('click', event => {
+      if (!selected() || blocked() || !visible(handle) || (event.detail && Date.now() < ignoreClickUntil)) return;
+      handle.focus({ preventScroll: true });
+      renderBatch(batch.dataset.collapsed !== 'true');
+    });
+    batch.prepend(handle);
+    new MutationObserver(() => { cancel(); renderBatch(); }).observe(batch, { attributes: true, attributeFilter: ['data-selected'] });
+  }
   const sync = () => {
-    update(); cancel();
+    update(); cancel(); renderBatch();
     const available = gestureAvailable();
+    if (!available && document.activeElement === gestureToggle) {
+      const controls = document.querySelector?.('#nodeWindowControls');
+      const nav = document.querySelector?.('#nav');
+      const candidates = [
+        ...['next', 'previous'].map(direction => controls?.querySelector?.('[data-node-window="' + direction + '"]')),
+        document.querySelector?.('#btnRefreshNodes'),
+        ...(nav?.querySelectorAll?.('.nav-item:not([hidden]):not(:disabled)') || []),
+      ];
+      const replacement = candidates.find(button => visible(button) && !button.disabled);
+      replacement?.focus?.({ preventScroll: true });
+    }
     gestureToggle.hidden = gestureHint.hidden = gestureStatus.hidden = !available;
     if (!available) enabled = false;
     gestureToggle.textContent = words('分页手势：', 'Page gestures: ') + (enabled ? words('开启', 'on') : words('关闭', 'off'));
@@ -110,29 +149,41 @@
   });
   document.addEventListener('touchstart', event => {
     cancel();
-    if (!enabled || event.touches?.length !== 1 || blocked()) return;
     const target = event.target;
-    if (target?.closest?.('button, a, input, select, textarea, summary, [contenteditable], [role="button"]')) return;
-    const controls = target?.closest?.('#nodeWindowControls');
+    const onHandle = target === handle;
+    if (onHandle) ignoreClickUntil = Date.now() + 500;
+    if ((onHandle ? !selected() : !enabled) || event.touches?.length !== 1 || blocked()) return;
+    if (!onHandle && target?.closest?.('button, a, input, select, textarea, summary, [contenteditable], [role="button"]')) return;
+    const controls = onHandle ? handle : target?.closest?.('#nodeWindowControls');
     if (!visible(controls)) return;
     const touch = event.touches[0];
-    start = { controls, content: controls.textContent, identifier: touch.identifier, x: touch.clientX, y: touch.clientY, at: Date.now() };
+    start = { controls, content: controls.textContent, identifier: touch.identifier, x: touch.clientX, y: touch.clientY, at: Date.now(), moved: false };
   }, { passive: true });
   document.addEventListener('touchmove', event => {
     if (!start) return;
-    if (event.touches?.length !== 1 || event.touches[0].identifier !== start.identifier ||
-      Math.abs(event.touches[0].clientY - start.y) > 30) cancel();
+    if (event.touches?.length !== 1 || event.touches[0].identifier !== start.identifier) return cancel();
+    const horizontal = Math.abs(event.touches[0].clientX - start.x);
+    const vertical = Math.abs(event.touches[0].clientY - start.y);
+    if (horizontal >= 12 || vertical >= 12) start.moved = true;
+    if ((start.controls === handle ? horizontal : vertical) > 30) cancel();
   }, { passive: true });
   document.addEventListener('touchend', event => {
     const gesture = start;
     cancel();
-    if (!enabled || !gesture || event.touches?.length !== 0 || event.changedTouches?.length !== 1 ||
+    if (!gesture || event.touches?.length !== 0 || event.changedTouches?.length !== 1 ||
       !visible(gesture.controls) || blocked() || gesture.controls.textContent !== gesture.content) return;
     const touch = event.changedTouches[0];
     const horizontal = touch.clientX - gesture.x;
     const vertical = Math.abs(touch.clientY - gesture.y);
-    if (touch.identifier !== gesture.identifier || Date.now() - gesture.at > 1000 || vertical > 30 ||
-      Math.abs(horizontal) < 60 || Math.abs(horizontal) < vertical * 2) return;
+    if (touch.identifier !== gesture.identifier || Date.now() - gesture.at > 1000) return;
+    if (gesture.controls === handle) {
+      if (!gesture.moved && vertical < 12 && Math.abs(horizontal) < 12) ignoreClickUntil = 0;
+      if (!selected() || vertical < 60 || Math.abs(horizontal) > 30) return;
+      handle.focus({ preventScroll: true });
+      renderBatch(touch.clientY > gesture.y);
+      return;
+    }
+    if (!enabled || vertical > 30 || Math.abs(horizontal) < 60 || Math.abs(horizontal) < vertical * 2) return;
     const button = gesture.controls.querySelector('[data-node-window="' + (horizontal < 0 ? 'next' : 'previous') + '"]');
     if (visible(button) && !button.disabled) {
       button.click();

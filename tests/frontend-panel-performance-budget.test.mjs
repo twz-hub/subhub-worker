@@ -35,4 +35,8 @@ test('every declared optional tool remains outside the initial script and styles
     assert.ok(!initial.has('/' + script + '.js'), `${script} must load only when requested`);
     assert.ok(!initial.has('/' + style + '.css'), `${style} styles must load only when requested`);
   }
+  const app = read('app.js').toString('utf8');
+  assert.match(loader, /subscriptionTools: \{[^}]*script: 'subscription-tools', style: 'subscription-tools'/);
+  assert.match(app, /function ensureSubscriptionTools\(\)[\s\S]*?loadAsset\('subscriptionTools'\)/);
+  assert.match(app, /if \(page === 'import'\) \{ ensureSubscriptionTools\(\); loadSubs\(\); \}/);
 });

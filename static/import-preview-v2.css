@@ -17,5 +17,12 @@
 .import-preview-v2-row { display: grid; grid-template-columns: minmax(100px, 1fr) auto minmax(90px, 1fr) auto; align-items: center; gap: 8px; padding: 7px 8px; border-bottom: 1px solid var(--border); min-width: 0; }
 .import-preview-v2-row .pv-name, .import-preview-v2-row .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-preview-v2-row.is-duplicate { opacity: .72; }
-.import-preview-v2 :is(button, input, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-@media (max-width: 560px) { .import-preview-v2-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .import-preview-v2-row { grid-template-columns: minmax(0, 1fr) auto; } .import-preview-v2-row .mono { grid-column: 1 / -1; } .import-preview-v2-protocols ul { columns: 1; } }
+.import-preview-v2-diff { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; min-width: 0; color: var(--text-dim); font-size: .82rem; overflow-wrap: anywhere; }
+.import-preview-v2-diff-new { color: var(--text); }
+.import-preview-conflicts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.import-preview-conflicts p { margin: 0; flex-basis: 100%; }
+.import-preview-v2 select { padding: 6px; max-width: 100%; min-height: 44px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+.import-preview-v2-row:has(select) { opacity: 1; }
+.import-preview-v2-row select { grid-column: 1 / -1; justify-self: end; }
+.import-preview-v2 :is(button, input, select, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 560px) { .import-preview-v2-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .import-preview-v2-row { grid-template-columns: minmax(0, 1fr) auto; } .import-preview-v2-row .mono { grid-column: 1 / -1; } .import-preview-v2-diff { grid-template-columns: minmax(0, 1fr); } .import-preview-v2-protocols ul { columns: 1; } }

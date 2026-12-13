@@ -1,6 +1,7 @@
 'use strict';
 
 (() => {
+  const sampleLimit = 200000;
   const choices = Object.freeze({
     paste: { title: '导入节点正文', titleEn: 'Import node content', description: '粘贴订阅正文或节点分享链接，再预览确认。不会自动抓取订阅 URL。', descriptionEn: 'Paste subscription content or node links, then review in the existing import flow. Subscription URLs are never fetched automatically.', page: 'import', action: 'paste', button: '打开粘贴导入', buttonEn: 'Open paste import' },
     file: { title: '从本地文件导入', titleEn: 'Import from file', description: '选择已有配置文件；文件读取与解析仍由现有导入页面完成。', descriptionEn: 'Choose a configuration file; the existing import page handles file reading and parsing.', page: 'import', action: 'file', button: '打开文件导入', buttonEn: 'Open file import' },
@@ -102,7 +103,7 @@
       const label = create('label', words('可选：在此本地识别格式（内容只留在此页面内）', 'Optional: identify the format locally (text stays in this page)'));
       label.htmlFor = 'dataWizardSample';
       sampleInput = create('textarea'); sampleInput.id = 'dataWizardSample';
-      sampleInput.value = sampleState?.value || ''; sampleInput.rows = 4; sampleInput.maxLength = 200000;
+      sampleInput.value = sampleState?.value || ''; sampleInput.rows = 4; sampleInput.maxLength = sampleLimit;
       if (sampleState) sampleInput.setSelectionRange?.(sampleState.start, sampleState.end, sampleState.direction);
       sampleInput.setAttribute('autocomplete', 'off');
       sampleInput.setAttribute('spellcheck', 'false');
@@ -116,16 +117,20 @@
       const recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
       const sampleCount = create('p'); sampleCount.id = 'dataWizardSampleCount'; sampleCount.className = 'data-wizard-sample-count';
       const updateCount = () => {
-        const length = sampleInput ? characterCount(sampleInput.value) : 0;
-        sampleCount.textContent = words(length + ' / 200000 个字符。样例仅在此页内存。', length + ' / 200000 characters. Sample stays in this page memory.');
-        clearSample.disabled = !sampleInput?.value.length;
+        const length = characterCount(sampleInput.value);
+        const remaining = Math.max(0, sampleLimit - sampleInput.value.length);
+        sampleCount.textContent = words(
+          `${length} 个 Unicode 字符。共 ${sampleLimit} 个 UTF-16 单元，剩余 ${remaining} 个。样例仅在此页内存。`,
+          `${length} Unicode characters. ${remaining} of ${sampleLimit} UTF-16 code units remaining. Sample stays in this page memory.`
+        );
+        clearSample.disabled = !sampleInput.value.length;
       };
       const showMessage = kind => {
         sampleMessage = kind;
         if (kind === 'identified') recognition.textContent = identify(sampleInput.value);
         else if (kind === 'changed') recognition.textContent = words('内容已变化；旧识别结论已清除，请重新识别。', 'Text changed; the previous result was cleared. Identify it again.');
         else if (kind === 'cleared') recognition.textContent = words('样例已清除。', 'Sample cleared.');
-        else if (kind === 'pasteTooLong') recognition.textContent = words('粘贴内容超过 200000 字符上限，未粘贴任何内容。请拆分后分别检查。', 'The pasted text exceeds the 200000-character limit; nothing was pasted. Split it into smaller samples.');
+        else if (kind === 'pasteTooLong') recognition.textContent = words(`粘贴后将超过 ${sampleLimit} 个 UTF-16 单元上限，未粘贴任何内容。请拆分后分别检查。`, `Pasting would exceed the limit of ${sampleLimit} UTF-16 code units. Nothing was pasted. Split the text into smaller samples.`);
         else recognition.textContent = '';
       };
       updateCount();
@@ -224,7 +229,7 @@
   function identify(value) {
     const report = inspect(value);
     const { text, kind } = report;
-    if (report.tooLong) return words('内容过长；请直接使用现有文件导入入口。', 'Text is too long. Use the existing file import instead.');
+    if (report.tooLong) return words(`内容超过 ${sampleLimit} 个 UTF-16 单元上限。请使用文件导入。`, `Text exceeds the limit of ${sampleLimit} UTF-16 code units. Use file import instead.`);
     if (!text) return words('未输入内容；没有识别任何数据。', 'No text entered; nothing was identified.');
     if (kind === 'mixed') return words('检测到混合内容（' + report.kinds.join('、') + '）；不会自动拆分或上传，请在现有导入预览中确认。', 'Mixed content detected (' + report.kinds.join(', ') + '); it will not be split or uploaded. Review it in the existing import preview.');
     const labels = {
@@ -242,7 +247,7 @@
 
   function inspect(value) {
     const text = String(value || '').trim();
-    const tooLong = text.length > 200000;
+    const tooLong = text.length > sampleLimit;
     const chars = characterCount(text);
     if (tooLong || !text) return Object.freeze({ text, kind: tooLong ? 'unknown' : 'empty', kinds: [], lines: text ? 1 : 0, chars, tooLong });
     const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);

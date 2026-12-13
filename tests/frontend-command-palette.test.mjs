@@ -69,6 +69,24 @@ test('global Ctrl+K and Meta+K open local navigation and keyboard execution', ()
   view.key('Escape'); assert.equal(view.mask.hidden, true);
 });
 
+test('global search shortcut leaves editable controls and contenteditable regions alone', () => {
+  const view = fixture();
+  for (const tagName of ['input', 'textarea', 'select']) {
+    const target = new (view.parent.constructor)(tagName);
+    target.tagName = tagName.toUpperCase();
+    view.document.activeElement = target;
+    assert.equal(view.key('k', { ctrlKey: true }).defaultPrevented, undefined);
+    assert.equal(view.api.isOpen(), false);
+  }
+  const editor = new (view.parent.constructor)(); editor.isContentEditable = true;
+  view.document.activeElement = editor;
+  assert.equal(view.key('k', { metaKey: true }).defaultPrevented, undefined);
+  assert.equal(view.api.isOpen(), false);
+  view.parent.focus();
+  assert.equal(view.key('k', { ctrlKey: true }).defaultPrevented, true);
+  assert.equal(view.api.isOpen(), true);
+});
+
 test('Escape clears an active search before closing the palette', () => {
   const view = fixture();
   view.setNodes([{ id: 'tokyo', name: 'Tokyo edge' }]);
@@ -181,6 +199,17 @@ test('quoted phrases stay together and unclosed quotes fail closed', () => {
   view.search('"Tokyo edge');
   assert.equal(view.results.children.length, 0);
   assert.match(view.status.textContent, /引号中的短语尚未闭合/);
+});
+
+test('Unicode canonical equivalents match names and filter values without changing displayed text', () => {
+  const view = fixture();
+  view.setNodes([
+    { id: 'cafe', name: 'Cafe\u0301 edge', type: 'vless', group: 'Re\u0301seau prive\u0301' },
+  ]);
+  view.api.open();
+  view.search('"Café edge" group:"Réseau privé"');
+  assert.equal(view.results.children.length, 1);
+  assert.equal(view.results.children[0].children[0].textContent, 'Cafe\u0301 edge');
 });
 
 test('query relevance ranks exact node names ahead of earlier partial matches', () => {

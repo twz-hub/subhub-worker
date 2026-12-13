@@ -12,7 +12,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture() {
+function fixture({ bind = true } = {}) {
   const elements = [];
   const downloads = [];
   const objectUrls = [];
@@ -89,7 +89,7 @@ function fixture() {
     },
   });
   const tools = window.SubHubSubscriptionTools;
-  tools.bind({
+  if (bind) tools.bind({
     getSession: () => session,
     signedOut(setup) { signedOut.push(setup); session = { epoch: session.epoch + 1, id: '', admin: false }; tools.clear(); },
   });
@@ -117,6 +117,67 @@ async function load(view, name, id) {
   view.requests.at(-1).resolve(sourceResponse(name, id));
   await promise;
 }
+
+function importNavigation() {
+  const view = fixture({ bind: false });
+  const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+  const assets = [], notices = [];
+  const state = { me: { id: 'admin-a', authenticated: true, role: 'admin' } };
+  view.page.id = 'page-import';
+  const context = {
+    state, authEpoch: 1, isAdmin: () => state.me.authenticated && state.me.role === 'admin',
+    $$: selector => selector === '.page' ? [view.page] : [], window: { scrollTo() {} },
+    location: {}, history: { pushState() {} }, loadSubs() {}, resetFileImport() {}, refreshSummary() {},
+    toast: message => notices.push(message), showAuthMask() {},
+    SubHubPanelDeferredAssets: { loadAsset(name) {
+      assert.equal(name, 'subscriptionTools');
+      const asset = deferred();
+      assets.push(asset);
+      return asset.promise;
+    } },
+  };
+  runInNewContext(app.slice(app.indexOf('const VALID_PAGES'), app.indexOf('function navigateFromLocation(')), context);
+  return { ...view, assets, notices, state, goto: context.goto, async finish(loaded) {
+    if (loaded) context.SubHubSubscriptionTools = view.tools;
+    assets.at(-1).resolve(loaded);
+    await new Promise(resolve => setImmediate(resolve));
+  } };
+}
+
+test('import retries failed assets on re-entry and binds once for concurrent visits', async () => {
+  const view = importNavigation();
+  view.goto('dashboard');
+  assert.equal(view.assets.length, 0);
+  view.goto('import');
+  await view.finish(false);
+  assert.match(view.notices[0], /重试/);
+  view.goto('dashboard');
+  view.goto('import');
+  view.goto('import');
+  assert.equal(view.assets.length, 2);
+  assert.equal(view.requests.length, 0);
+  await view.finish(true);
+  assert.deepEqual(view.requests.map(request => request.url), ['/api/subs/tools']);
+  view.goto('dashboard');
+  view.observer();
+  assert.equal(view.requests[0].options.signal.aborted, true);
+  view.goto('import');
+  view.observer();
+  assert.equal(view.assets.length, 2);
+  assert.equal(view.requests.length, 2);
+});
+
+test('late import assets do not read sources after leaving or losing admin access', async () => {
+  for (const leave of [true, false]) {
+    const view = importNavigation();
+    view.goto('import');
+    if (leave) view.goto('dashboard');
+    else view.state.me.role = 'user';
+    await view.finish(true);
+    assert.equal(view.requests.length, 0);
+    assert.equal(view.panel.hidden, true);
+  }
+});
 
 test('source tools do not request or display data without an authenticated administrator', async () => {
   const view = fixture();
@@ -190,6 +251,65 @@ test('load and export failures offer safe retry actions with useful guidance', a
   assert.equal(view.downloads.length, 1);
 });
 
+test('failed source refresh keeps stale inventory warnings and a retry across option changes', async () => {
+  const view = fixture();
+  await load(view, 'Source A');
+  const refreshing = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '暂时无法连接' }) });
+  await refreshing;
+  assert.equal(view.retry.hidden, false);
+  assert.match(view.status.textContent, /上次成功读取的结果，节点数量可能已变化/);
+
+  view.target.value = 'singbox';
+  await view.target.dispatch('change');
+  assert.equal(view.retry.hidden, false);
+  assert.match(view.status.textContent, /暂时无法连接/);
+  assert.match(view.status.textContent, /上次成功读取的结果，节点数量可能已变化/);
+  const retrying = view.retry.click();
+  assert.match(view.requests.at(-1).url, /\/api\/subs\/tools/);
+  view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources: [
+    { id: 'source-a', name: 'Source A', node_count: 3 },
+  ] }) });
+  await retrying;
+  assert.equal(view.retry.hidden, true);
+  assert.match(view.status.textContent, /3 个已关联节点可导出/);
+  assert.doesNotMatch(view.status.textContent, /上次成功读取的结果/);
+});
+
+test('server failure messages are control-free and bounded before live announcement', async () => {
+  const view = fixture(), sourceError = '服务暂不可用\u0000\n' + '诊断'.repeat(200);
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: sourceError }) });
+  await loading;
+  const sourceMessage = view.status.textContent.split(' 可检查管理员权限')[0];
+  assert.match(sourceMessage, /服务暂不可用 诊断/);
+  assert.match(sourceMessage, /…$/);
+  assert.equal(sourceMessage.length, 240);
+  assert.doesNotMatch(sourceMessage, /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/);
+
+  await load(view);
+  const exporting = view.download.click();
+  const exportError = '格式生成失败\u202e\u0000' + 'x'.repeat(400);
+  view.requests.at(-1).resolve({ ok: false, status: 500, json: async () => ({ error: exportError }) });
+  await exporting;
+  const exportMessage = view.status.textContent.split(' 请检查来源仍可用')[0];
+  assert.match(exportMessage, /格式生成失败/);
+  assert.match(exportMessage, /…$/);
+  assert.equal(exportMessage.length, 240);
+  assert.doesNotMatch(exportMessage, /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/);
+});
+
+test('failure messages keep exactly 240 code points and never split a surrogate pair', async () => {
+  const view = fixture();
+  const prefix = '字'.repeat(238) + '🔔';
+  for (const [error, expected] of [[prefix + '末', prefix + '末'], [prefix + '末尾', prefix + '…'], ['\u202e\n', '订阅来源加载失败']]) {
+    const loading = view.tools.refresh();
+    view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error }) });
+    await loading;
+    assert.equal(view.status.textContent.split(' 可检查管理员权限')[0], expected);
+  }
+});
+
 test('source request timeouts explain that waiting stopped and can be retried', async () => {
   const view = fixture();
   const loading = view.tools.refresh();
@@ -214,6 +334,61 @@ test('source picker discloses when its bounded list omits additional sources', a
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
   await view.source.dispatch('change');
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+});
+
+test('refresh never silently changes an unavailable source selection to another export target', async () => {
+  const view = fixture();
+  await load(view, 'Chosen source', 'chosen');
+  const refreshing = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources: [
+    { id: 'replacement', name: 'Replacement source', node_count: 4 },
+  ] }) });
+  await refreshing;
+
+  assert.equal(view.source.value, '');
+  assert.equal(view.source.children[0].textContent, '原来源已不可用，请重新选择');
+  assert.equal(view.download.disabled, true);
+  assert.match(view.status.textContent, /上次选择的订阅来源已不在刷新结果中/);
+  const requestCount = view.requests.length;
+  await view.download.click();
+  assert.equal(view.requests.length, requestCount);
+
+  await load(view, 'Replacement source', 'replacement');
+  assert.equal(view.source.value, '');
+  assert.equal(view.download.disabled, true);
+  view.page.hidden = true; view.observer();
+  view.page.hidden = false; view.observer();
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [
+    { id: '', name: 'Invalid source', node_count: 1 },
+    { id: 'replacement', name: 'Replacement source', node_count: 4 },
+  ] }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.source.value, '');
+  assert.equal(view.download.disabled, true);
+  assert.equal(view.source.children.length, 2);
+  view.source.value = 'replacement';
+  await view.source.dispatch('change');
+  assert.equal(view.download.disabled, false);
+  assert.match(view.status.textContent, /4 个已关联节点可导出/);
+  await load(view, 'Replacement source', 'replacement');
+  assert.equal(view.source.value, 'replacement');
+  assert.equal(view.source.children.length, 1);
+});
+
+test('an empty refresh preserves the need to reselect only for the current session', async () => {
+  const view = fixture();
+  await load(view);
+  const refreshing = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [] }) });
+  await refreshing;
+  assert.match(view.status.textContent, /没有可导出的订阅来源/);
+  await load(view, 'Other source', 'other');
+  assert.equal(view.source.value, '');
+  assert.equal(view.download.disabled, true);
+  view.setSession({ epoch: 2, id: 'admin-b', admin: true });
+  await load(view, 'New source', 'new');
+  assert.equal(view.source.value, 'new');
+  assert.equal(view.download.disabled, false);
 });
 
 test('source export skips empty and oversized sources but permits the server limit', async () => {

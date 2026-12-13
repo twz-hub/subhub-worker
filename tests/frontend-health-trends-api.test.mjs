@@ -6,7 +6,13 @@ import { runInNewContext } from 'node:vm';
 const script = readFileSync(new URL('../static/health-trends-api.js', import.meta.url), 'utf8');
 class Element {
   children = []; attributes = {}; events = {}; hidden = false; value = ''; _text = '';
-  constructor(tag) { this.tag = tag; }
+  constructor(tag, ownerDocument) { this.tag = tag; this.ownerDocument = ownerDocument; }
+  querySelectorAll(selector) {
+    const tags = selector.split(', ');
+    return this.children.flatMap(child => [...(tags.includes(child.tag) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+  focus() { this.ownerDocument.activeElement = this; }
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
   append(...children) { this.children.push(...children); }
@@ -30,16 +36,92 @@ function payload(empty = false) {
 }
 function fixture(response = payload(), getNodes) {
   let admin = true, epoch = 1, handler = async () => response;
-  let clock = Date.now();
+  let clock = Date.now(), language = 'zh-CN';
   const Clock = class extends Date { static now() { return clock; } };
   const requests = [], window = {};
-  runInNewContext(script, { window, document: { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag) },
-    Date: Clock, encodeURIComponent, setInterval: () => assert.fail('no polling') });
+  const document = { activeElement: null, createElement: tag => new Element(tag, document), createElementNS: (_namespace, tag) => new Element(tag, document) };
+  runInNewContext(script, { window, document,
+    Date: Clock, SubHubI18n: { getLang: () => language }, encodeURIComponent, setInterval: () => assert.fail('no polling') });
   const api = window.SubHubHealthTrends;
   api.bind({ authorized: () => admin, epoch: () => epoch, getNodes, api: path => { requests.push(path); return handler(); } });
   const root = api.mount(new Element('main'));
-  return { api, root, requests, setHandler(next) { handler = next; }, changeAccount() { epoch++; admin = false; }, login() { epoch++; admin = true; }, advance(milliseconds) { clock += milliseconds; } };
+  return { api, root, requests, setLanguage(next) { language = next; api.sync(); }, setHandler(next) { handler = next; }, changeAccount() { epoch++; admin = false; }, login() { epoch++; admin = true; }, advance(milliseconds) { clock += milliseconds; } };
 }
+
+test('language changes translate controls and live feedback while preserving the selected window', () => {
+  const view = fixture();
+  const [heading, controls, status] = view.root.children;
+  const select = controls.children[0].children[1];
+  select.value = '14';
+  select.events.change();
+  view.setLanguage('en');
+  assert.equal(view.root.attributes['aria-label'], 'Server retained observation trends');
+  assert.equal(heading.textContent, 'Server health trends');
+  assert.equal(controls.children[0].children[0].textContent, 'UTC observation window');
+  assert.equal(controls.children[1].textContent, 'Load trends');
+  assert.deepEqual(select.children.map(option => option.textContent), ['1 day', '7 days', '14 days', '30 days']);
+  assert.equal(select.value, '14');
+  assert.match(status.textContent, /Window changed/);
+  assert.equal(view.requests.length, 0);
+});
+
+test('language changes preserve the expanded table and focus in the same trend snapshot', async () => {
+  const view = fixture();
+  const [, controls, , content] = view.root.children;
+  const document = content.ownerDocument;
+  await view.api.refresh();
+  content.querySelector('details').open = true;
+  content.querySelector('summary').focus();
+  view.setLanguage('en');
+  assert.equal(content.querySelector('details').open, true);
+  assert.equal(document.activeElement, content.querySelector('summary'));
+  assert.match(document.activeElement.textContent, /View daily samples/);
+  content.querySelectorAll('circle')[1].focus();
+  view.setLanguage('zh-CN');
+  assert.equal(document.activeElement, content.querySelectorAll('circle')[1]);
+  assert.match(document.activeElement.attributes['aria-label'], /25 ms/);
+  controls.children[1].focus();
+  view.setLanguage('en');
+  assert.equal(document.activeElement, controls.children[1]);
+  const table = content.querySelector('details');
+  assert.equal(table.open, true);
+  await view.api.refresh();
+  assert.equal(content.querySelector('details'), table);
+  assert.equal(view.requests.length, 1);
+  view.advance(60001);
+  await view.api.refresh();
+  assert.notEqual(content.querySelector('details'), table);
+  assert.ok(!content.querySelector('details').open);
+});
+
+test('language sync never revives another scope while loading or after failure', async () => {
+  let id = 'first';
+  const view = fixture(payload(), () => [{ id }]);
+  const [, controls, status, content] = view.root.children;
+  await view.api.refresh();
+  view.setLanguage('en');
+  assert.match(content.textContent, /Daily TCP success rate/);
+  assert.match(status.textContent, /Up to 100/);
+  id = 'second';
+  let reject;
+  view.setHandler(() => new Promise((_resolve, fail) => { reject = fail; }));
+  const pending = view.api.refresh();
+  view.setLanguage('zh-CN');
+  assert.equal(content.textContent, '');
+  assert.match(status.textContent, /正在读取/);
+  assert.equal(controls.children[1].disabled, true);
+  reject(new Error('PRIVATE'));
+  assert.equal(await pending, false);
+  view.setLanguage('en');
+  assert.match(status.textContent, /Trends are unavailable/);
+  assert.equal(content.textContent, '');
+  assert.equal(controls.children[1].disabled, false);
+  id = 'first';
+  assert.equal(await view.api.refresh(), true);
+  assert.match(status.textContent, /Reusing/);
+  assert.match(content.textContent, /Daily TCP success rate/);
+  assert.equal(view.requests.length, 2);
+});
 
 test('trends load on demand, cache for the scope and expose only bounded aggregates', async () => {
   const view = fixture();
