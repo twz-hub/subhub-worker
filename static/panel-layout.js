@@ -14,7 +14,7 @@
   const moduleLabel = id => text(labels[ids.indexOf(id)], englishLabels[ids.indexOf(id)]);
   const storageKey = 'subhub_panel_layout_v1';
   const historyLimit = 10;
-  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, dragged = null, order = ids.slice(), activePreset = 'overview', persisted = true, history = [];
+  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, order = ids.slice(), activePreset = 'overview', persisted = true, history = [];
   const authorized = () => dependencies.authorized?.() === true;
   const current = () => authorized() && owner === dependencies.epoch?.();
   const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
@@ -80,11 +80,11 @@
     root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目、使用上移下移按钮，或聚焦项目按 Alt+↑/↓ 调整；Home/End 聚焦首尾项目。', 'Reorder these overview tools locally in this browser. Enable editing to drag items, use the move buttons, or press Alt+Up/Down on an item to reorder. Home/End focus the first or last item.')));
     const label = create('label', text('启用布局编辑 ', 'Enable layout editing ')), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
     const valid = () => current() && renderVersion === generation;
-    checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; dragged = null; if (!enabled) history = []; render('toggle'); });
+    checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; if (!enabled) history = []; render('toggle'); });
     label.appendChild(checkbox); root.appendChild(label);
     const list = create('ol'); list.className = 'panel-layout-list';
     list.setAttribute('aria-label', text('总览工具排序列表', 'Overview tools reorder list'));
-    let focus = null;
+    let focus = null, dragged = null;
     for (const [index, id] of order.entries()) {
       const item = create('li'); item.draggable = enabled; item.tabIndex = enabled ? 0 : -1;
       item.setAttribute('aria-keyshortcuts', enabled ? 'Home End Alt+ArrowUp Alt+ArrowDown' : '');
@@ -148,7 +148,7 @@
     }
     (focus || presetFocus)?.focus?.();
   }
-  function clear() { generation++; enabled = false; dragged = null; history = []; owner = null; root?.remove(); root = null; }
+  function clear() { generation++; enabled = false; history = []; owner = null; root?.remove(); root = null; }
   function mount(parent) {
     if (root && root.parentNode === parent && current()) { render(); return root; }
     clear(); if (!parent || !authorized()) return null; owner = dependencies.epoch?.(); order = ids.slice(); persisted = true;

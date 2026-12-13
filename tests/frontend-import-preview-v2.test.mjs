@@ -4,8 +4,8 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/import-preview-v2.js', import.meta.url), 'utf8');
 const componentSource = readFileSync(new URL('../static/panel-components.js', import.meta.url), 'utf8');
-class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
-function createApi(withComponents = false) { const document = { createElement: tag => new Element(tag, document) }; const window = {}; const context = { document, window, globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document }; }
+class Element { constructor(tag, document) { this.tagName = tag; this.ownerDocument = document; this.children = []; this.attributes = {}; this.disabled = false; this.inert = false; this.classList = { add: value => { this.className = (this.className || '') + ' ' + value; } }; this.events = {}; this._text = ''; } set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); } append(...items) { items.forEach(item => this.appendChild(item)); } appendChild(item) { this.children.push(item); return item; } replaceChildren(...items) { this.children = []; this.append(...items); } setAttribute(key, value) { this.attributes[key] = String(value); } addEventListener(key, fn) { this.events[key] = fn; } focus() { this.ownerDocument.activeElement = this; } click() { this.events.click?.(); } }
+function createApi(withComponents = false) { const document = { activeElement: null, createElement: tag => new Element(tag, document) }; const window = {}; const context = { document, window, globalThis: window, SubHubI18n: { getLang: () => 'zh' } }; if (withComponents) runInNewContext(componentSource, context); runInNewContext(source, context); return { api: window.SubHubImportPreviewV2, document }; }
 const flatten = node => node.textContent;
 const duplicatePreview = (duplicates, overrides = {}) => ({
   count: duplicates.length, dup_count: duplicates.filter(Boolean).length, new_count: duplicates.filter(value => !value).length,
@@ -20,7 +20,7 @@ test('conflict choices follow original line numbers across filters and bulk chan
   const payload = { mode: 'text', value: lines.join('\r\n') };
   const view = api.render(parent, duplicatePreview([false, true, true, true]), { confirm }, payload);
   const section = parent.children.find(node => node.className === 'import-preview-conflicts');
-  const [, batch, apply, status] = section.children;
+  const [, batch, apply, status, restore] = section.children;
   assert.doesNotMatch(parent.textContent, /private|Unrelated/);
   assert.equal(view.resolve(payload.value), payload.value);
   const second = view.list.children[1].children.at(-1);
@@ -42,11 +42,53 @@ test('conflict choices follow original line numbers across filters and bulk chan
   search.value = ''; search.events.input();
   assert.equal(view.list.children[1].children.at(-1).value, 'overwrite');
   assert.equal(view.list.children[2].children.at(-1).value, 'skip');
+  search.value = 'Item-1'; search.events.input();
+  assert.equal(restore.disabled, false);
+  restore.click();
+  assert.equal(view.resolve(payload.value), payload.value);
+  assert.equal(document.activeElement, batch);
+  search.value = ''; search.events.input();
+  assert.ok(view.list.children.slice(1).every(row => row.children.at(-1).value === 'keep'));
+  assert.equal(restore.disabled, true);
+  selectOption(batch, 'skip'); apply.click();
+  search.value = 'Item-0'; search.events.input();
+  assert.equal(batch.disabled, true);
+  restore.click();
+  assert.equal(document.activeElement, confirm);
+  assert.equal(search.value, 'Item-0');
+  assert.equal(view.resolve(payload.value), payload.value);
+  search.value = ''; search.events.input();
   selectOption(batch, 'keep'); apply.click();
   assert.equal(view.resolve(payload.value), payload.value);
   view.destroy(); selectOption(batch, 'skip'); apply.click();
   assert.equal(view.resolve(payload.value), '');
   assert.equal(confirm.disabled, false);
+});
+
+test('conflict controls lock during confirmation and stale views cannot restore choices', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#first\nss://same#second' };
+  const view = api.render(parent, duplicatePreview([false, true]), {}, payload);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const [, batch, apply, , restore] = section.children;
+  const choice = view.list.children[1].children.at(-1);
+  selectOption(choice, 'skip');
+  assert.equal(view.resolve(payload.value), 'ss://same#first');
+  view.setBusy(true);
+  assert.equal(choice.disabled, true);
+  assert.equal(batch.disabled, true);
+  assert.equal(apply.disabled, true);
+  assert.equal(restore.disabled, true);
+  restore.click();
+  assert.equal(view.resolve(payload.value), 'ss://same#first');
+  view.setBusy(false);
+  assert.equal(choice.disabled, false);
+  assert.equal(restore.disabled, false);
+  view.destroy();
+  view.setBusy(true);
+  restore.click();
+  assert.equal(choice.value, 'skip');
+  assert.equal(choice.disabled, false);
 });
 
 test('skipping every duplicate blocks empty imports and keeps unlisted rows outside bulk scope', () => {

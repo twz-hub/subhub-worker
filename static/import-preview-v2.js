@@ -67,12 +67,15 @@
     const choices = new Map(), visible = new Map();
     let busy = false;
     const status = doc.createElement('p'); status.setAttribute('role', 'status');
+    const restore = doc.createElement('button'); restore.type = 'button'; restore.className = 'btn btn-ghost';
+    restore.textContent = label('恢复所有重复项为保留原行', 'Reset all duplicates to Keep line');
     const update = () => {
       const remaining = data.count - choices.size;
       const skipped = [...choices.values()].filter(value => value === 'skip').length;
       const merged = choices.size - skipped;
       status.textContent = label(`跳过 ${skipped} 行，合并 ${merged} 行，将提交 ${remaining} 行。`, `${skipped} skipped, ${merged} merged, ${remaining} lines to submit.`);
-      if (confirm) confirm.disabled = !remaining;
+      restore.disabled = busy || !choices.size;
+      if (confirm) confirm.disabled = busy || !remaining;
     };
     const choice = (title, replacement) => {
       const select = doc.createElement('select'); select.setAttribute('aria-label', title);
@@ -103,10 +106,23 @@
       visible.forEach((select, index) => choose(index, select, batch.value));
       update();
     });
-    section.append(batch, apply, status); update();
+    restore.addEventListener('click', () => {
+      if (!current() || busy || parent.inert || !choices.size) return;
+      choices.clear();
+      visible.forEach(select => { select.value = 'keep'; });
+      batch.value = 'keep';
+      showScope(); update();
+      (batch.disabled ? confirm : batch)?.focus();
+    });
+    section.append(batch, apply, status, restore); update();
     return {
       clear() { visible.clear(); },
-      setBusy(value) { busy = value === true; visible.forEach(select => { select.disabled = busy; }); showScope(); },
+      setBusy(value) {
+        if (!current()) return;
+        busy = value === true;
+        visible.forEach(select => { select.disabled = busy; });
+        showScope(); update();
+      },
       showScope,
       append(row, item) {
         const index = data.items.indexOf(item);
@@ -263,7 +279,9 @@
       ? conflictControls(parent, data, conflictTargets(input, data, payload), options.confirm, lang, current) : null;
     parent.appendChild(list); draw();
     if (data.errors.length) { const errors = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = words('跳过原因（最多 50 项）', 'Skip reasons (up to 50)', lang); const errorList = doc.createElement('ul'); data.errors.forEach(value => { const item = doc.createElement('li'); item.textContent = value; errorList.appendChild(item); }); errors.append(summary, errorList); parent.appendChild(errors); }
-    return { data, list, resolve: conflicts?.resolve, setFilter(value) { if (current() && buttons.has(value)) buttons.get(value).click(); }, destroy() { if (current()) { owners.delete(parent); parent.replaceChildren(); } } };
+    return { data, list, resolve: conflicts?.resolve, setBusy: conflicts?.setBusy,
+      setFilter(value) { if (current() && buttons.has(value)) buttons.get(value).click(); },
+      destroy() { if (current()) { owners.delete(parent); parent.replaceChildren(); } } };
   }
 
   globalThis.SubHubImportPreviewV2 = Object.freeze({ normalize, render, MAX_ITEMS });

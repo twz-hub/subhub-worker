@@ -29,7 +29,7 @@ class Element {
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener(name, handler) { this['on' + name] = handler; }
   get childElementCount() { return this.children.length; }
-  focus() { this.ownerDocument.activeElement = this; }
+  focus() { if (!this.disabled) this.ownerDocument.activeElement = this; }
   getClientRects() { return [1]; }
   contains(item) { return this === item || this.children.some(child => child.contains(item)); }
 }
@@ -87,13 +87,19 @@ test('only confirmation submits resolved lines with the chosen group and failure
   view.elements.get('previewGroup').value = ' New group ';
   const confirm = view.elements.get('previewConfirm');
   assert.equal(view.calls.length, 1);
+  skip.focus();
   const first = confirm.onclick();
   assert.equal(list.inert, true);
+  assert.equal(replace.disabled, true);
+  assert.equal(skip.disabled, true);
   assert.equal(view.calls[1].payload.value, lines[1]);
   assert.equal(view.calls[1].payload.group, 'New group');
   assert.equal(payload.value, lines.join('\n'));
   rejectAttempt(new Error('try again')); await first;
   assert.equal(list.inert, false);
+  assert.equal(replace.disabled, false);
+  assert.equal(skip.disabled, false);
+  assert.equal(confirm.ownerDocument.activeElement, confirm);
   await confirm.onclick();
   assert.equal((await pending).added, 1);
   assert.equal(view.calls[2].payload.value, lines[1]);

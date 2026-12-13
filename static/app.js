@@ -2194,7 +2194,6 @@ async function previewImport(payload, origin) {
               const detail = document.createElement('p'); detail.textContent = err?.message || '请求失败，请检查网络后重试。';
               const hint = document.createElement('p'); hint.textContent = '预览内容仍保留。请先刷新节点核对，再重试；已有指纹重复会跳过。';
               error.append(title, detail, hint); error.hidden = false;
-              confirm.focus();
             }
           } finally {
             importing = false;
@@ -2202,6 +2201,7 @@ async function previewImport(payload, origin) {
               btnBusy(confirm, false);
               list.inert = cancel.disabled = group.disabled = false;
               preview?.setBusy?.(false);
+              if (!settled) confirm.focus();
             }
           }
         };

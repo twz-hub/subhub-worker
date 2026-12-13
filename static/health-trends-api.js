@@ -298,8 +298,9 @@
     if (pending) return false;
     root.hidden = false;
     if (cache && cache.owner === owner && cache.key === key && Date.now() - cache.at >= 0 && Date.now() - cache.at < 60000) {
+      if (displayed !== cache.data) render(cache.data);
       displayed = cache.data;
-      render(displayed); announce('复用最近 60 秒内的请求快照。', 'Reusing a request snapshot from the last 60 seconds.'); return true;
+      announce('复用最近 60 秒内的请求快照。', 'Reusing a request snapshot from the last 60 seconds.'); return true;
     }
     const request = {}; pending = request; button.disabled = true; button.setAttribute('aria-busy', 'true');
     displayed = null;
@@ -355,7 +356,13 @@
     sync() {
       if (!authorized() || ownerEpoch !== epoch()) clear();
       updateLabels?.();
-      if (displayed) render(displayed);
+      if (displayed) {
+        const expanded = content.querySelector('details')?.open;
+        const focusIndex = Array.from(content.querySelectorAll('circle, summary')).indexOf(document.activeElement);
+        render(displayed);
+        if (expanded) content.querySelector('details').open = true;
+        if (focusIndex >= 0) content.querySelectorAll('circle, summary')[focusIndex]?.focus({ preventScroll: true });
+      }
       if (root) root.hidden = !authorized();
     },
   });

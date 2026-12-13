@@ -208,7 +208,9 @@ test('cancel, visibility changes and gesture toggle reset pending swipes', () =>
 });
 
 test('selected node actions become a safe-area-aware mobile bottom bar without duplicating controls', () => {
+  assert.match(css, /main\.container \{ padding-bottom: calc\(78px \+ env\(safe-area-inset-bottom\)\); \}/);
   assert.match(css, /main\.container:has\(#page-nodes:not\(\[hidden\]\) #nodeBatch\[data-selected="true"\]\) \{ padding-bottom: calc\(90px \+ env\(safe-area-inset-bottom\) \+ min\(38dvh, 300px\)\); \}/);
+  assert.match(css, /#nodeBatch\[data-selected="true"\] ~ #nodeList :focus-visible \{ scroll-margin-block-end: calc\(90px \+ env\(safe-area-inset-bottom\) \+ min\(38dvh, 300px\)\); \}/);
   const bar = css.match(/#nodeBatch\[data-selected="true"\] \{([^}]*)\}/)[1];
   for (const rule of ['position: fixed', 'bottom: calc(72px + env(safe-area-inset-bottom))', 'top: auto', 'max-height: min(38dvh, 300px)', 'overflow-y: auto']) assert.ok(bar.includes(rule));
   assert.match(css, /#nodeBatch\[data-selected="true"\] \{[^}]*padding: 10px max\(12px, env\(safe-area-inset-left\)\) 10px max\(12px, env\(safe-area-inset-right\)\)/);

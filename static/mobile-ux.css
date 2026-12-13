@@ -41,8 +41,9 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
 #nodeBatch[data-selected="false"] > .batch-undo:not(:disabled) { display: inline-flex; }
 @media (max-width: 760px) {
   :focus-visible { scroll-margin-block: 5rem; }
-  main.container { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+  main.container { padding-bottom: calc(78px + env(safe-area-inset-bottom)); }
   main.container:has(#page-nodes:not([hidden]) #nodeBatch[data-selected="true"]) { padding-bottom: calc(90px + env(safe-area-inset-bottom) + min(38dvh, 300px)); }
+  #nodeBatch[data-selected="true"] ~ #nodeList :focus-visible { scroll-margin-block-end: calc(90px + env(safe-area-inset-bottom) + min(38dvh, 300px)); }
   #nodeBatch[data-selected="true"] {
     position: fixed;
     z-index: 80;

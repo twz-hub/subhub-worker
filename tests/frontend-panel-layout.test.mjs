@@ -63,6 +63,30 @@ test('detached drag callbacks cannot cancel a new rendered drag operation', () =
   assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), [ids[0], ids[2], ids[1], ...ids.slice(3)]);
 });
 
+test('a drag cannot carry over to a translated or reordered layout list', () => {
+  for (const redraw of ['language', 'preset']) {
+    const view = fixture(); view.enable();
+    const original = view.root.children[3].children[0];
+    original.events.dragstart({ dataTransfer: { setData() {} } });
+    if (redraw === 'language') {
+      view.setLanguage('en');
+      view.api.mount(view.parent);
+    } else view.api.applyPreset('health');
+    original.events.dragend();
+    const before = view.dashboard.children.map(node => node.id);
+    const saved = [...view.storage.values()];
+    const current = view.root.children[3].children;
+    const unrelated = { preventDefault() { assert.fail('must ignore drops without a drag from this list'); } };
+    current[2].events.dragover(unrelated);
+    current[2].events.drop(unrelated);
+    assert.deepEqual(view.dashboard.children.map(node => node.id), before);
+    assert.deepEqual([...view.storage.values()], saved);
+    current[0].events.dragstart({ dataTransfer: { setData() {} } });
+    current[2].events.drop({ preventDefault() {} });
+    assert.notDeepEqual(view.dashboard.children.map(node => node.id), before);
+  }
+});
+
 test('English layout provides localized accessible move controls and preserves stored IDs', () => {
   const view = fixture(false, 'en'); view.enable();
   assert.equal(view.root.children[0].textContent, 'Overview layout');

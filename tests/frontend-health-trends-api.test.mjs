@@ -6,7 +6,13 @@ import { runInNewContext } from 'node:vm';
 const script = readFileSync(new URL('../static/health-trends-api.js', import.meta.url), 'utf8');
 class Element {
   children = []; attributes = {}; events = {}; hidden = false; value = ''; _text = '';
-  constructor(tag) { this.tag = tag; }
+  constructor(tag, ownerDocument) { this.tag = tag; this.ownerDocument = ownerDocument; }
+  querySelectorAll(selector) {
+    const tags = selector.split(', ');
+    return this.children.flatMap(child => [...(tags.includes(child.tag) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+  focus() { this.ownerDocument.activeElement = this; }
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
   append(...children) { this.children.push(...children); }
@@ -33,7 +39,8 @@ function fixture(response = payload(), getNodes) {
   let clock = Date.now(), language = 'zh-CN';
   const Clock = class extends Date { static now() { return clock; } };
   const requests = [], window = {};
-  runInNewContext(script, { window, document: { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag) },
+  const document = { activeElement: null, createElement: tag => new Element(tag, document), createElementNS: (_namespace, tag) => new Element(tag, document) };
+  runInNewContext(script, { window, document,
     Date: Clock, SubHubI18n: { getLang: () => language }, encodeURIComponent, setInterval: () => assert.fail('no polling') });
   const api = window.SubHubHealthTrends;
   api.bind({ authorized: () => admin, epoch: () => epoch, getNodes, api: path => { requests.push(path); return handler(); } });
@@ -56,6 +63,35 @@ test('language changes translate controls and live feedback while preserving the
   assert.equal(select.value, '14');
   assert.match(status.textContent, /Window changed/);
   assert.equal(view.requests.length, 0);
+});
+
+test('language changes preserve the expanded table and focus in the same trend snapshot', async () => {
+  const view = fixture();
+  const [, controls, , content] = view.root.children;
+  const document = content.ownerDocument;
+  await view.api.refresh();
+  content.querySelector('details').open = true;
+  content.querySelector('summary').focus();
+  view.setLanguage('en');
+  assert.equal(content.querySelector('details').open, true);
+  assert.equal(document.activeElement, content.querySelector('summary'));
+  assert.match(document.activeElement.textContent, /View daily samples/);
+  content.querySelectorAll('circle')[1].focus();
+  view.setLanguage('zh-CN');
+  assert.equal(document.activeElement, content.querySelectorAll('circle')[1]);
+  assert.match(document.activeElement.attributes['aria-label'], /25 ms/);
+  controls.children[1].focus();
+  view.setLanguage('en');
+  assert.equal(document.activeElement, controls.children[1]);
+  const table = content.querySelector('details');
+  assert.equal(table.open, true);
+  await view.api.refresh();
+  assert.equal(content.querySelector('details'), table);
+  assert.equal(view.requests.length, 1);
+  view.advance(60001);
+  await view.api.refresh();
+  assert.notEqual(content.querySelector('details'), table);
+  assert.ok(!content.querySelector('details').open);
 });
 
 test('language sync never revives another scope while loading or after failure', async () => {
