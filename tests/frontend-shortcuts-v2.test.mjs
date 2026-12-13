@@ -100,6 +100,18 @@ test('scope and text filtering combine, and clearing restores reference without 
   assert.equal(scope.value, 'all'); assert.equal(filters.children[0].value, '');
   assert.match(view.root.children[5].textContent, /10/);
 });
+test('Escape clears a nonempty shortcut filter without leaving the search field', () => {
+  const view = fixture(), search = view.root.children[2].children[0], status = view.root.children[5];
+  search.value = 'missing'; search.events.input();
+  assert.match(status.textContent, /没有匹配项/);
+  let prevented = 0, stopped = 0;
+  search.events.keydown({ key: 'Escape', preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+  assert.equal(search.value, '');
+  assert.equal(prevented, 1);
+  assert.equal(stopped, 1);
+  assert.match(status.textContent, /显示 10 项/);
+  search.events.keydown({ key: 'Escape', preventDefault() { assert.fail('empty query should not consume Escape'); } });
+});
 test('practice tracks unique enabled node actions only and reset is session guarded', () => {
   const view = fixture(), practice = view.root.children[4], progress = view.root.children[6], reset = view.root.children[7];
   view.document.activeElement = practice;

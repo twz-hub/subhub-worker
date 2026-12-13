@@ -73,6 +73,13 @@
       return filtered;
     };
     search.addEventListener('input', () => { if (current()) renderRows(); });
+    search.addEventListener('keydown', event => {
+      if (!current() || event.key !== 'Escape' || !search.value) return;
+      event.preventDefault();
+      event.stopPropagation();
+      search.value = '';
+      renderRows();
+    });
     scope.addEventListener('change', () => { if (current()) renderRows(); });
     reset.addEventListener('click', () => { if (!current()) return; search.value = ''; scope.value = 'all'; renderRows(); search.focus?.(); });
     copy.addEventListener('click', async () => {
