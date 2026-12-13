@@ -22,12 +22,13 @@ function fixture(options = {}) {
   context.window = context;
   runInNewContext(source, context);
   let authorized = true, epoch = 1, clock = 1000, subs = options.subs || [{ name: 'private', url: 'https://secret.invalid/token', node_count: 4, traffic: { total: 100, upload: 2, download: 3 } }];
-  const copied = [];
+  const copied = [], scheduled = [];
   context.SubHubPanelSharePageV2.bind({ authorized: () => authorized, epoch: () => epoch, getSubs: () => subs,
     copyText: options.copyText || (async value => { copied.push(value); return options.copyResult ?? true; }),
-    downloadText: options.downloadText || (async () => true), now: () => clock });
+    downloadText: options.downloadText || (async () => true), now: () => clock,
+    schedule: (callback, delay) => scheduled.push({ callback, delay }) });
   const root = context.SubHubPanelSharePageV2.mount(new Element('main', document));
-  return { api: context.SubHubPanelSharePageV2, root, copied, setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; }, setClock: value => { clock = value; }, setSubs: value => { subs = value; } };
+  return { api: context.SubHubPanelSharePageV2, root, copied, scheduled, setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; }, setClock: value => { clock = value; }, setSubs: value => { subs = value; } };
 }
 
 function confirm(view) {
@@ -121,6 +122,23 @@ test('expired or changed previews cannot be exported without renewed review', as
     assert.equal(actions[1].disabled, true);
     assert.match(view.root.children[1].textContent, /重新生成|Regenerate/);
   }
+});
+
+test('review confirmation expires in the interface and requires a new checked preview', () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click(); confirm(view);
+  const expiration = view.scheduled.at(-1);
+  assert.equal(expiration.delay, 10 * 60 * 1000);
+  view.setClock(601000);
+  expiration.callback();
+  assert.equal(content.children[7].children[0].checked, false);
+  assert.equal(content.children[7].children[0].disabled, true);
+  assert.equal(actions[1].disabled, true);
+  assert.equal(actions[2].disabled, true);
+  assert.match(view.root.children[1].textContent, /审核窗口已过期|review window expired/);
+  assert.notEqual(content.children[4].textContent, '');
+  actions[0].events.click(); confirm(view);
+  assert.equal(actions[1].disabled, false);
 });
 
 test('review confirmation rejects expired or changed previews before enabling export', () => {

@@ -183,6 +183,7 @@
       if (checkbox && !checkbox.disabled) { event.preventDefault(); checkbox.click(); announce(checkbox.checked ? '已选择节点。' : '已取消选择节点。', checkbox.checked ? 'Node selected.' : 'Node selection cleared.'); }
     } else if (event.key === preferences.keys.all) {
       const boxes = list.map(row => row.querySelector('[data-check]')).filter(box => box && !box.disabled);
+      if (!boxes.length) return;
       const checked = !boxes.every(box => box.checked);
       event.preventDefault();
       for (const box of boxes) if (box.checked !== checked) box.click();

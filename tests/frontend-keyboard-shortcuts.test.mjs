@@ -59,6 +59,17 @@ test('list navigation and selection only use rendered visible nodes and no write
   assert.match(view.mask.children[0].children[2].textContent, /已聚焦节点搜索/);
 });
 
+test('select-all leaves the key and live feedback untouched when no visible selection is actionable', () => {
+  const view = fixture();
+  view.list.forEach(row => { row.checkbox.disabled = true; });
+  const status = view.mask.children[0].children[2];
+  status.textContent = 'Existing status';
+  const event = view.key('a');
+  assert.equal(event.prevented, undefined);
+  assert.equal(status.textContent, 'Existing status');
+  assert.equal(view.list.every(row => !row.checkbox.checked), true);
+});
+
 test('Home and End jump to the first and last currently rendered node', () => {
   const view = fixture();
   view.key('End'); assert.equal(view.document.activeElement, view.list[1].name);

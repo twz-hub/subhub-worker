@@ -29,6 +29,13 @@
     return result && grades.includes(result.grade) ? result : { grade: 'unknown', score: null };
   };
   const bounded = (value, max) => Array.isArray(value) ? value.slice(0, max).filter(record) : [];
+  function formatBytes(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return text('未知', 'Unknown');
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+    let amount = bytes, unit = 0;
+    while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit++; }
+    return (unit ? amount.toFixed(1) : String(amount)) + ' ' + units[unit];
+  }
 
   function analyze(nodes, sources, now = Date.now()) {
     const clock = finite(now) && now > 0 ? now : Date.now();
@@ -170,7 +177,7 @@
       metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : data.recentEvidence.failureRate + '%', data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failureRate > 0 ? 'warn' : 'good'),
       metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('评分检测到超过 24 小时或缺少可信时间', 'Scoring detects evidence older than 24 hours or missing a trusted timestamp'), data.stale ? 'warn' : 'good'),
       metric(text('来源状态', 'Source status'), data.sources ? data.sourceFresh + ' / ' + data.sources : text('无来源', 'No sources'), text('7 天内有同步证据', 'with sync evidence in 7 days')),
-      metric(text('供应商配额快照名义合计', 'Nominal supplier quota snapshot total'), data.remaining === null ? text('未知', 'Unknown') : data.remaining + ' B', text(data.quotaKnown + ' 个来源字段完整；来源可能共用账户并重复计数，不代表可用总量或平台流量。', data.quotaKnown + ' complete source snapshots; shared accounts may be double-counted. Not total available or platform traffic.')));
+      metric(text('供应商配额快照名义合计', 'Nominal supplier quota snapshot total'), formatBytes(data.remaining), text(data.quotaKnown + ' 个来源字段完整；来源可能共用账户并重复计数，不代表可用总量或平台流量。', data.quotaKnown + ' complete source snapshots; shared accounts may be double-counted. Not total available or platform traffic.')));
     content.appendChild(metrics);
     if (data.nodesTruncated || data.sourcesTruncated) content.appendChild(create('p', text('仅汇总前 5,000 个节点与前 100 个来源；超出部分未计入。', 'Summarizes only the first 5,000 nodes and 100 sources; additional records are excluded.'), 'panel-dashboard-v2-limit'));
     content.appendChild(renderAttention(data));
@@ -202,5 +209,5 @@
     content = create('div'); content.setAttribute('aria-live', 'polite'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, button, content); parent.appendChild(root); root.hidden = dependencies.authorized?.() !== true; return root;
   }
   function bind(value) { clear(); dependencies = value || {}; }
-  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render });
+  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes });
 })();

@@ -31,6 +31,17 @@ test('empty dashboard is bounded and explicitly unknown', () => {
   assert.equal(data.total, 0); assert.equal(data.sources, 0); assert.equal(data.availability, null); assert.equal(data.averageScore, null); assert.equal(data.remaining, null);
 });
 
+test('quota snapshots format exact byte amounts with readable binary units', () => {
+  const api = fixture();
+  assert.equal(api.formatBytes(0), '0 B');
+  assert.equal(api.formatBytes(1023), '1023 B');
+  assert.equal(api.formatBytes(1024), '1.0 KiB');
+  assert.equal(api.formatBytes(1048576), '1.0 MiB');
+  assert.equal(api.formatBytes(1099511627776), '1.0 TiB');
+  assert.equal(api.formatBytes(null), '未知');
+  assert.equal(api.formatBytes(-1), '未知');
+});
+
 test('dashboard aggregates availability, quality, origins and complete quota evidence', () => {
   const api = fixture();
   const data = api.analyze([
