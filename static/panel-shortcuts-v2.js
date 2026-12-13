@@ -49,7 +49,8 @@
     for (const title of [text('按键', 'Key'), text('操作', 'Action'), text('范围', 'Scope')]) { const cell = create('th', title); cell.scope = 'col'; row.appendChild(cell); }
     head.appendChild(row); table.appendChild(head); const body = create('tbody'); table.appendChild(body);
     const status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
-    target.addEventListener('change', () => { if (current()) status.textContent = text('练习目标已更新；请聚焦练习按钮输入对应按键。不会执行节点操作。', 'Practice target updated. Focus the practice button and enter the matching key. No node action will run.'); });
+    const practiceStatus = create('p'); practiceStatus.setAttribute('role', 'status'); practiceStatus.setAttribute('aria-live', 'polite');
+    target.addEventListener('change', () => { if (current()) practiceStatus.textContent = text('练习目标已更新；请聚焦练习按钮输入对应按键。不会执行节点操作。', 'Practice target updated. Focus the practice button and enter the matching key. No node action will run.'); });
     const controls = create('div'); controls.className = 'shortcut-discovery-controls';
     const scopeLabel = create('label', text('快捷键范围 ', 'Shortcut scope ')), scope = create('select');
     for (const [value, title] of [['all', text('所有范围', 'All scopes')], ['nodes', text('节点列表', 'Node list')], ['global', text('管理页面', 'Admin pages')]]) {
@@ -132,14 +133,14 @@
       event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.();
       if (entry.scope === 'nodes' && target.value !== 'all' && target.value !== entry.action) {
         const expected = entries.find(item => item.action === target.value);
-        status.textContent = text('按键对应“' + entry.label + '”，但本次目标是“' + (expected?.label || '') + '”；未完成练习，也未执行操作。', 'That key maps to “' + entry.label + '”, not the selected “' + (expected?.label || '') + '” target. Practice was not completed; no action ran.');
+        practiceStatus.textContent = text('按键对应“' + entry.label + '”，但本次目标是“' + (expected?.label || '') + '”；未完成练习，也未执行操作。', 'That key maps to “' + entry.label + '”, not the selected “' + (expected?.label || '') + '” target. Practice was not completed; no action ran.');
         return;
       }
-      status.textContent = entry.label + (entry.enabled ? text('：仅练习，未执行。', ': practice only; no action executed.') : text('：当前已停用，未执行。', ': currently disabled; no action executed.'));
+      practiceStatus.textContent = entry.label + (entry.enabled ? text('：仅练习，未执行。', ': practice only; no action executed.') : text('：当前已停用，未执行。', ': currently disabled; no action executed.'));
       if (entry.enabled && Object.hasOwn(defaults, entry.action)) { practiced.add(entry.action); showProgress(); }
     });
     label.appendChild(controls);
-    root.append(heading, note, label, table, practice, status, progress, resetPractice, copyStatus); renderRows();
+    root.append(heading, note, label, table, practice, status, progress, resetPractice, copyStatus, practiceStatus); renderRows();
   }
   function mount(parent) { clear(); root?.remove(); if (!parent) return null; root = create('section'); root.className = 'panel-shortcuts-v2'; root.setAttribute('aria-label', text('快捷键学习工具', 'Shortcut learning tool')); parent.appendChild(root); update(); return root; }
   globalThis.SubHubPanelShortcutsV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, catalog, matchPractice, mount, update, clear, syncPreferences: () => syncCatalog?.() });

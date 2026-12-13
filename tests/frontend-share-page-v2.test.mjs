@@ -128,6 +128,16 @@ test('rerendering after source changes restores focus to the equivalent share co
   assert.equal(replacement.document.activeElement, replacement);
 });
 
+test('rerendering after source changes moves focus off a disabled review control', () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click(); confirm(view);
+  const review = content.children[7].children[0]; review.focus();
+  view.setSubs([{ node_count: 99 }]); view.api.update();
+  const updated = view.root.children[0];
+  assert.equal(updated.children[7].children[0].disabled, true);
+  assert.equal(updated.children[3].children[0].document.activeElement, updated.children[3].children[0]);
+});
+
 test('expired or changed previews cannot be exported without renewed review', async () => {
   for (const change of [view => view.setClock(601000), view => view.setSubs([{ node_count: 99 }]), view => view.setClock(0)]) {
     const view = fixture(), actions = view.root.children[0].children[3].children;

@@ -59,6 +59,17 @@ test('plain-text comparison summary includes bounded evidence and never includes
   assert.equal(view.api.textSummary([view.nodes[0]]), '');
 });
 
+test('plain-text comparison disambiguates names that collide after control whitespace cleanup', () => {
+  const view = fixture();
+  const nodes = [
+    { ...view.nodes[0], name: 'Edge\nWest' },
+    { ...view.nodes[1], name: 'Edge West' },
+  ];
+  const summary = view.api.textSummary(nodes);
+  assert.match(summary, /Edge West \(1\) · 95 \/ 100/);
+  assert.match(summary, /Edge West \(2\) · 42 \/ 100/);
+});
+
 test('copy summary reports success and failure, and stale clipboard completion cannot update a reopened comparison', async () => {
   let resolveCopy, rejectCopy, copied = '';
   const clipboard = { writeText(value) { copied = value; return new Promise((resolve, reject) => { resolveCopy = resolve; rejectCopy = reject; }); } };

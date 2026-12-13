@@ -58,7 +58,7 @@ test('applying a new mapping updates filtered rows and practice without losing c
   assert.equal(view.root.children.length, 0);
 });
 test('practice handles only explicit focused input and blocks propagation without executing actions', () => {
-  const view = fixture(), practice = view.root.children[4], status = view.root.children[5];
+  const view = fixture(), practice = view.root.children[4], status = view.root.children[9];
   let blocked = 0;
   const event = { key: 'n', preventDefault() { blocked++; }, stopPropagation() { blocked++; } };
   practice.events.keydown(event); assert.equal(blocked, 0);
@@ -83,7 +83,7 @@ test('practice preserves modifiers, IME, repeated keys and Tab without cancellin
 });
 test('practice can focus one node action and reports mismatches without executing them', () => {
   const view = fixture(), target = view.root.children[2].children[1].children[0];
-  const practice = view.root.children[4], status = view.root.children[5];
+  const practice = view.root.children[4], status = view.root.children[9];
   target.value = 'next'; target.events.change();
   view.document.activeElement = practice;
   let prevented = 0;
@@ -95,15 +95,26 @@ test('practice can focus one node action and reports mismatches without executin
   assert.match(status.textContent, /下一个节点：仅练习/);
   assert.match(view.root.children[6].textContent, /1\/5/);
 });
+test('practice feedback does not overwrite the shortcut filter live region', () => {
+  const view = fixture(), filterStatus = view.root.children[5], practiceStatus = view.root.children[9];
+  const practice = view.root.children[4], search = view.root.children[2].children[0];
+  search.value = '下一个节点'; search.events.input();
+  const filteredAnnouncement = filterStatus.textContent;
+  view.document.activeElement = practice;
+  practice.events.keydown({ key: 'n', preventDefault() {}, stopPropagation() {} });
+  assert.equal(filterStatus.textContent, filteredAnnouncement);
+  assert.match(practiceStatus.textContent, /下一个节点：仅练习/);
+  assert.equal(practiceStatus.attributes['aria-live'], 'polite');
+});
 test('practice consumes only listed unmodified keys and never runs actions', () => {
   const view = fixture(); const practice = view.root.children[4]; view.document.activeElement = practice;
-  const status = view.root.children[5], originalStatus = status.textContent; let blocked = 0;
+  const status = view.root.children[5], practiceStatus = view.root.children[9], originalStatus = status.textContent; let blocked = 0;
   practice.events.keydown({ key: 'z', preventDefault() { blocked++; }, stopPropagation() { blocked++; } });
   assert.equal(blocked, 0);
   assert.equal(status.textContent, originalStatus);
   practice.events.keydown({ key: 'n', preventDefault() { blocked++; }, stopPropagation() { blocked++; } });
-  assert.equal(blocked, 2); assert.match(status.textContent, /仅练习/);
-  assert.doesNotMatch(status.textContent, /已执行|删除|测活|提交/);
+  assert.equal(blocked, 2); assert.match(practiceStatus.textContent, /仅练习/);
+  assert.doesNotMatch(practiceStatus.textContent, /已执行|删除|测活|提交/);
   assert.equal(view.api.matchPractice({ key: 'k', ctrlKey: true }, view.preferences), null);
 });
 test('practice leaves unlisted printable keys and reserved dialogs untouched', () => {

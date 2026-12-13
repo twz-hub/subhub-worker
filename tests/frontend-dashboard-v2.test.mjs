@@ -255,3 +255,17 @@ test('quality and source shares use the loaded-node denominator and stay unknown
   api.bind({ authorized: () => true, getNodes: () => [], getSubs: () => [{}] }); api.refresh();
   assert.match(walk(root), /无节点/);
 });
+
+test('average score card shows rated nodes over the summarized-node denominator in both languages', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language); const parent = new Element();
+  const checked = new Date(Date.now() - 3600000).toISOString();
+  api.bind({ authorized: () => true, getNodes: () => [
+    { status: 'alive', latency_ms: 20, last_check: checked, history: [{ t: checked, ok: 1 }] },
+    { status: 'unknown' },
+  ], getSubs: () => [] });
+  api.mount(parent);
+  assert.match(walk(parent), /平均评分 \d+ \/ 100 1 \/ 2 个当前汇总节点有评分/);
+  language = 'en'; api.update();
+  assert.match(walk(parent), /Average score \d+ \/ 100 1 \/ 2 currently summarized nodes rated/);
+});

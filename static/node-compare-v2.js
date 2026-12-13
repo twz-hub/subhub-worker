@@ -203,12 +203,10 @@
   function textSummary(nodes, options = {}) {
     const values = summarize(nodes);
     if (values.length < 2) return '';
+    const cleanedNames = values.map(item => item.name.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256));
     const counts = new Map();
-    values.forEach(item => counts.set(item.name, (counts.get(item.name) || 0) + 1));
-    const names = values.map((item, index) => {
-      const name = item.name.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256);
-      return counts.get(item.name) > 1 ? `${name} (${index + 1})` : name;
-    });
+    cleanedNames.forEach(name => counts.set(name, (counts.get(name) || 0) + 1));
+    const names = cleanedNames.map((name, index) => counts.get(name) > 1 ? `${name} (${index + 1})` : name);
     const baselineIndex = Number.isInteger(options.baselineIndex) && options.baselineIndex >= 0 && options.baselineIndex < values.length ? options.baselineIndex : 0;
     const labels = Object.fromEntries(metricRows().map(([key, label]) => [key, label]));
     const lines = [text('节点对比摘要', 'Node comparison summary'), `${text('比较基准', 'Reference')}: ${names[baselineIndex]}`];

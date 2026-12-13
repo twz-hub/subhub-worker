@@ -199,7 +199,10 @@
     actions.append(clearPreview);
     content.append(heading, note, controls, actions, output, previewInfo, privacy, reviewLabel);
     status.textContent = text('尚未生成快照；导出只读取当前已加载来源。', 'No snapshot generated; exports read only currently loaded sources.');
-    if (focusKey) focusTarget(content, focusKey)?.focus?.();
+    if (focusKey) {
+      const target = focusTarget(content, focusKey);
+      (target && !target.disabled ? target : focusTarget(content, 'generate'))?.focus?.();
+    }
   }
 
   function mount(parent) {
