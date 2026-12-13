@@ -186,3 +186,31 @@ existing `ownerCappedOwners` and `fairnessGatedOwners` still report threshold
 counts even during global exhaustion. New and inactive accounts are excluded
 from this breakdown. These anonymous counts do not change admission, retries
 or stored windows.
+
+## Phase 20 recovery estimates
+
+`ownerSlotWaitMs` estimates how long until one slot in the owner registry opens,
+assuming no new requests. It is zero when the registry has space. When full,
+the first slot opens as soon as all class windows for any one owner expire.
+Recovery requests from an untracked owner bypass a full registry.
+
+Each class reports `blockedOwnerRecovery: null` when no active owner is
+currently blocked. Otherwise `firstWaitMs` gives the shortest wait among
+blocked owners, `firstOwners` counts owners with that wait, and `allWaitMs`
+gives the longest wait. An owner at the per-owner cap must wait for its own
+window to expire. If the global cap is also exhausted, both windows must expire.
+A fairness hold alone ends when either window resets. Public-read traffic has
+no identified owners and returns `null`. Denied requests do not create active
+owner windows.
+
+Each class also reports `newOwnerAdmission` for a valid owner with no prior
+requests. Its `state` is `allowed`, `blockedByGlobal`, or `blockedByRegistry`.
+When both limits apply, `state` is `blockedByGlobal` and `waitMs` uses the
+later expiry. Recovery bypasses the registry. Public-read returns `null`
+because its routes do not resolve or track owner identity.
+
+All waits are in milliseconds from report time. A fixed window becomes
+available exactly at its 60-second expiry. Other traffic can change the
+estimates. Reading the endpoint consumes the usual read allowance. Computing
+the estimates uses existing DO counters without extra D1 writes, admissions,
+or changes to `Retry-After`.

@@ -19,6 +19,22 @@
 
 对比复用本次读取的显式快照，不新增历史查询、快照写入或探测。若恢复数据后复用节点 ID，快照无法验证两次是否为同一端点。
 
+## 二十期 多快照范围与连续变化
+
+`nodes[].snapshotHistory` 使用每个节点已保留的最多 10 条快照。只计入同一节点 ID、同一窗口天数且 `observedThrough` 严格早于当前报告 `generatedAt` 的快照。其他窗口和当前缓存报告的快照均跳过。
+
+- `priorSnapshots` 是符合上述条件的快照总数。`scoredSnapshots` 是其中有分数的条数，包含零分。`minimumScore` 与 `maximumScore` 给出这些历史分数的范围，不计当前分数。
+- `consecutiveDrops` 和 `consecutiveGains` 从当前分数开始，沿时间倒序逐对比较，统计最近连续下降或上升的步数。遇到持平、方向反转或任意一端缺分就停止。步数为 0 至 10，最多一个方向非零。快照间隔可以不同，步数不表示持续时长。
+- 无法读取历史时，`snapshotHistory` 为 `null`。已读取但无匹配快照时，`priorSnapshots` 为 0。有快照但全部缺分时，`priorSnapshots` 大于 0 且 `scoredSnapshots` 为 0。这两种情况下，分数范围均为 `null`，连续变化均为 0。
+
+例如同一窗口从早到晚的历史分数为 100、缺分、83、75，当前分数为 67。最近连续下降 2 步，历史最低分为 75，最高分为 100。该摘要复用本次查询的历史，不触发快照采集。
+
+### 筛选连续降分的节点
+
+`GET /api/health/scores?days=7&limit=50&minDrops=2` 只在 `nodes` 和 `history.nodes` 返回最近至少连续下降两步的节点。`minDrops` 可选，接受 1 到 10 的十进制整数。重复传入、前导零和越界值均返回 400。筛选需要协调器提供快照服务，服务不可用时返回 503。快照采集接口不接受此参数。
+
+筛选在选页后进行。`filter.selectedNodes` 是当前页检查数，`filter.matchingNodes` 是本页命中数，`filter.minDrops` 回显所用阈值。`snapshotSummary` 和 `nextCursor` 仍对应筛选前的整页。即使本页没有命中，只要 `nextCursor` 有值就可用它作为 `after` 查询下一页，保留相同的窗口和阈值。省略 `minDrops` 时返回原有整页，无 `filter` 字段。
+
 ## 保留样本与历史快照
 
 Phase 14 adds `nodes[].samplesUntilScored`, the bounded number of additional

@@ -19,6 +19,7 @@ register('data:text/javascript,' + encodeURIComponent(`
   }
 `), import.meta.url);
 const { SubHubCoordinator } = await import('../src/coordinator.ts');
+const { apiRoutes } = await import('../src/api.ts');
 const origin = 'https://panel.example.invalid';
 const secret = 'synthetic-score-api-secret-at-least-32-characters';
 
@@ -66,13 +67,14 @@ function fixture(context: TestContext) {
     return new Request(origin + path, { method: body === undefined ? 'GET' : 'POST', headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   };
-  return { sqlite, queries, changes, stored, request, restart: () => new SubHubCoordinator(state, env) };
+  return { sqlite, queries, changes, stored, request, env, restart: () => new SubHubCoordinator(state, env) };
 }
 
 test('score APIs reject anonymous and ordinary accounts before reading or sampling health history', async context => {
   const view = fixture(context), coordinator = view.restart(), before = view.changes();
   for (const account of [undefined, 'reader']) {
     assert.equal((await coordinator.fetch(view.request('/api/health/scores', undefined, account))).status, account ? 403 : 401);
+    assert.equal((await coordinator.fetch(view.request('/api/health/scores?minDrops=1', undefined, account))).status, account ? 403 : 401);
     assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot', {}, account))).status, account ? 403 : 401);
   }
   assert.ok(view.queries.every(query => !query.includes('length(history)')));
@@ -142,5 +144,66 @@ test('administrator score pages compare only selected nodes across restart and r
   assert.equal(different.snapshotSummary.noBaseline, 1);
   assert.equal(different.nodes[0].snapshotComparison, null);
   assert.deepEqual(view.stored.get('score-snapshots'), { version: 1, snapshots });
+  assert.equal(view.changes(), before);
+});
+
+test('minDrops filters both score and snapshot rows after paging while preserving the cursor and cached evidence', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-13T12:00:00Z') });
+  const view = fixture(context);
+  const history = [1, 0, 0].map(ok => ({ t: new Date(Date.now() - 1000).toISOString(), ok, ms: 20 }));
+  view.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,history,created) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run('node-b', 'PRIVATE_NAME', '{}', 'trojan', 'PRIVATE_ENDPOINT', 443, 'fp-b', JSON.stringify(history), '2026-12-12');
+  const prior = (nodeId: string, score: number, hours: number) => {
+    const at = Date.now() - hours * 3_600_000;
+    return { nodeId, score, samples: 3, coverage: 'measured', at, observedThrough: at, windowDays: 7 };
+  };
+  const snapshots = [prior('node-a', 100, 1), prior('node-b', 67, 1), prior('node-b', 100, 2)];
+  view.stored.set('score-snapshots', { version: 1, snapshots });
+  const before = view.changes(), coordinator = view.restart();
+  const page = async (path: string) => {
+    const response = await coordinator.fetch(view.request(path, undefined, 'admin'));
+    assert.equal(response.status, 200, path);
+    return await response.json() as any;
+  };
+  const empty = await page('/api/v1/health/scores?limit=1&minDrops=2');
+  assert.deepEqual(empty.filter, { minDrops: 2, selectedNodes: 1, matchingNodes: 0 });
+  assert.deepEqual(empty.nodes, []);
+  assert.deepEqual(empty.history.nodes, []);
+  assert.equal(empty.snapshotSummary.lower, 1);
+  assert.equal(empty.nextCursor, 'node-a');
+  const full = await page('/api/health/scores?limit=1');
+  assert.equal(full.filter, undefined);
+  assert.equal(full.nodes[0].snapshotHistory.consecutiveDrops, 1);
+  assert.equal(full.history.nodes[0].id, 'node-a');
+  assert.deepEqual(full.snapshotSummary, empty.snapshotSummary);
+  assert.equal(view.queries.filter(query => query.includes('length(history)')).length, 1);
+  const second = await page(`/api/health/scores?limit=1&minDrops=2&after=${empty.nextCursor}`);
+  assert.equal(second.nodes[0].id, 'node-b');
+  assert.equal(second.nodes[0].snapshotHistory.consecutiveDrops, 2);
+  assert.equal(second.history.nodes[0].snapshots.length, 2);
+  assert.equal(second.nextCursor, null);
+  const mixed = await page('/api/health/scores?minDrops=2&ids=node-b,node-a');
+  assert.deepEqual(mixed.filter, { minDrops: 2, selectedNodes: 2, matchingNodes: 1 });
+  assert.equal(mixed.snapshotSummary.lower, 2);
+  assert.deepEqual(mixed.nodes, second.nodes);
+  assert.deepEqual(mixed.history, second.history);
+  assert.doesNotMatch(JSON.stringify(mixed), /node-a|PRIVATE/);
+  assert.equal((await page('/api/health/scores?minDrops=10&ids=node-a,node-b')).filter.matchingNodes, 0);
+  assert.equal(view.queries.filter(query => query.includes('length(history)')).length, 3);
+  assert.deepEqual(view.stored.get('score-snapshots'), { version: 1, snapshots });
+  assert.equal(view.changes(), before);
+});
+
+test('score filters reject invalid selections, snapshot capture and missing history service before reading evidence', async context => {
+  const view = fixture(context), coordinator = view.restart(), before = view.changes();
+  for (const value of ['', '0', '-1', '01', '11', '1.5', '1e0', '%2B1', '1&minDrops=1', '1&extra=2', '1&days=5']) {
+    const response = await coordinator.fetch(view.request('/api/health/scores?minDrops=' + value, undefined, 'admin'));
+    assert.equal(response.status, 400, value);
+  }
+  assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot?minDrops=1', {}, 'admin'))).status, 400);
+  const request = view.request('/api/health/scores?minDrops=1', undefined, 'admin');
+  const offline = await apiRoutes['GET /api/health/scores']({ request, url: new URL(request.url), env: view.env, data: {} });
+  assert.equal(offline.status, 503);
+  assert.ok(view.queries.every(query => !query.includes('length(history)')));
   assert.equal(view.changes(), before);
 });

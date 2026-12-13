@@ -43,6 +43,18 @@ change the minimum-sample rule or report status.
 
 以上统计复用趋势查询结果，不改变健康状态或建议。
 
+## 二十期 节点成功率分布与完整日期比较
+
+`statistics.perMeasuredNodeSuccessRatePercent` 统计所选页中有至少 3 次有效 TCP 测量的节点。`nodes` 为参与数，`mean` 给每个节点相等权重。`p20` 和 `p80` 取升序排列后向上取整的百分位名次。`median` 取中间值，偶数个节点时取中间两项的均值。先按原始成功次数和样本数计算，最后将百分比保留一位小数。没有合格节点时这四个比例均为 `null`。
+
+`below50Nodes` 和 `below80Nodes` 分别统计成功率严格低于 50% 和 80% 的节点，前者包含在后者中。例如一个节点有 40 次成功，另一个节点有 3 次失败，按样本计算的 `statistics.successRatePercent` 为 93%，按节点等权计算的 `mean` 为 50%。原报告状态和建议继续使用原来的判定规则。
+
+`completedPeriodComparison` 取截至昨天的两个相邻、等长的 UTC 时段。7、14、30 天窗口的每段分别有 3、6、14 天。排除今天和无法配对的最早一天。1 天窗口返回 `null`。
+
+`previous` 和 `recent` 分别给出起止日 `from`、`through`，有测量的天数 `sampledDays`，总测量数 `samples`，成功数 `successes` 及按测量次数汇总的 `successRatePercent`。无样本的时段成功率为 `null`。两段每一天都至少有一次有效测量时，`complete` 为 `true`，`successRateDeltaPercentagePoints` 为近期减前期的显示成功率，保留一位小数。只要有一天缺测，变化量就为 `null`，仍可查看两段各自的统计。
+
+JSON 和文本共用相同结果。两段的采样节点和样本量可能不同，数据仅来自本页保留历史。`complete` 只描述日期覆盖情况。
+
 Phase 16 adds `dailyCoverage.sampledDayPercent`, the sampled-day share of this
 bounded window, rounded to one decimal place (null for an empty window). The
 text report carries the same percentage; it does not change completeness or

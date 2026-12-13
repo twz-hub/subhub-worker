@@ -12,7 +12,7 @@ import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-pre
 import { normalizeSourceLabelsValue } from './source-labels';
 import { parseRegionalProbeBatch } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
-import { explainHealthScores } from './score-explanations';
+import { explainHealthScores, SCORE_SNAPSHOT_LIMITS } from './score-explanations';
 import { parseDistributionOrderHints, orderDistributionNodes, validateDistributionOrderPolicy } from './distribution-order';
 import { normalizeRetentionPolicy, retentionLimits } from './retention-policy';
 import { protocolCompatibilityMatrix } from './protocol-matrix';
@@ -404,9 +404,24 @@ const routes: Record<string, Handler> = {
     return ok({ policy, limits: retentionLimits(policy) });
   },
   'GET /api/health/scores': async ctx => {
-    const trends = await healthTrends(ctx.env, ctx.url);
+    const selection = new URL(ctx.url);
+    const values = selection.searchParams.getAll('minDrops');
+    const minDrops = values.length ? Number(values[0]) : null;
+    if (minDrops !== null) {
+      if (values.length !== 1 || !/^[1-9]\d*$/.test(values[0]) || minDrops > SCORE_SNAPSHOT_LIMITS.maxPerNode) {
+        throw new PublicError('连续降分次数无效');
+      }
+      if (!ctx.env.CLOUD?.scoreSnapshots) return fail('连续降分筛选需要评分快照服务', 503);
+      selection.searchParams.delete('minDrops');
+    }
+    const trends = await healthTrends(ctx.env, selection);
     const history = ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null;
-    return ok({ ...explainHealthScores(trends, history), history, nextCursor: trends.nextCursor });
+    const scores = explainHealthScores(trends, history);
+    if (minDrops === null) return ok({ ...scores, history, nextCursor: trends.nextCursor });
+    const nodes = scores.nodes.filter(node => (node.snapshotHistory?.consecutiveDrops ?? 0) >= minDrops);
+    const matches = new Set(nodes.map(node => node.id));
+    return ok({ ...scores, nodes, history: history && { ...history, nodes: history.nodes.filter(node => matches.has(node.id)) },
+      filter: { minDrops, selectedNodes: scores.nodes.length, matchingNodes: nodes.length }, nextCursor: trends.nextCursor });
   },
   'POST /api/health/scores/snapshot': async ctx => {
     if (!ctx.env.CLOUD?.captureScoreSnapshots) return fail('评分快照需要云端协调器', 503);

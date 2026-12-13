@@ -123,13 +123,17 @@ test('admin pressure view follows independent owner and global expiries across c
   const reserved = await readHeavy('/api/rate-limits');
   assert.equal(reserved.globalPressure, 'fairness');
   assert.deepEqual(reserved.activeOwnerAdmission, { blockedByGlobal: 0, blockedByOwner: 1, blockedByFairness: 1, allowed: 1 });
+  assert.deepEqual(reserved.blockedOwnerRecovery, { firstWaitMs: 30_000, firstOwners: 1, allWaitMs: 40_000 });
+  assert.deepEqual(reserved.newOwnerAdmission, { state: 'allowed', waitMs: 0 });
   context.mock.timers.tick(30_000);
   const reset = await readHeavy('/api/v1/rate-limits');
   assert.equal(reset.globalPressure, 'normal');
   assert.deepEqual(reset.activeOwnerAdmission, { blockedByGlobal: 0, blockedByOwner: 1, blockedByFairness: 0, allowed: 2 });
+  assert.deepEqual(reset.blockedOwnerRecovery, { firstWaitMs: 10_000, firstOwners: 1, allWaitMs: 10_000 });
   context.mock.timers.tick(10_000);
   const empty = await readHeavy('/api/rate-limits');
   assert.deepEqual(empty.activeOwnerAdmission, { blockedByGlobal: 0, blockedByOwner: 0, blockedByFairness: 0, allowed: 0 });
-  assert.doesNotMatch(JSON.stringify(view.stored.get('api-rate-limits')), /globalPressure|activeOwnerAdmission/);
+  assert.equal(empty.blockedOwnerRecovery, null);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('api-rate-limits')), /globalPressure|activeOwnerAdmission|blockedOwnerRecovery|newOwnerAdmission|ownerSlotWaitMs/);
   assert.equal(view.changes(), before);
 });

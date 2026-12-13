@@ -4,6 +4,52 @@ import { PublicError } from './util';
 
 type Trends = ReturnType<typeof buildHealthTrends>;
 
+function median(sorted: number[]) {
+  if (!sorted.length) return null;
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+function meanSuccessPercent(measured: Trends['nodes']) {
+  if (!measured.length) return null;
+  let numerator = 0n, denominator = 1n;
+  for (const node of measured) {
+    numerator = numerator * BigInt(node.samples) + denominator * BigInt(node.successes);
+    denominator *= BigInt(node.samples);
+  }
+  denominator *= BigInt(measured.length);
+  return Number((numerator * 1000n + denominator / 2n) / denominator) / 10;
+}
+
+function measuredSuccessRates(measured: Trends['nodes']) {
+  const ordered = measured.slice().sort((left, right) => left.successes * right.samples - right.successes * left.samples);
+  const nodes = ordered.length;
+  const percentile = (rank: number) => ordered[Math.ceil(nodes * rank / 100) - 1]?.successRatePercent ?? null;
+  const middle = ordered.slice(Math.floor((nodes - 1) / 2), Math.floor(nodes / 2) + 1);
+  return { nodes, mean: meanSuccessPercent(ordered), p20: percentile(20), median: meanSuccessPercent(middle), p80: percentile(80),
+    below50Nodes: ordered.filter(node => node.successes * 2 < node.samples).length,
+    below80Nodes: ordered.filter(node => node.successes * 5 < node.samples * 4).length };
+}
+
+function completedPeriodComparison(buckets: Trends['buckets']) {
+  const completedDays = buckets.slice(0, -1);
+  const daysPerPeriod = Math.floor(completedDays.length / 2);
+  if (daysPerPeriod < 1) return null;
+  const summarize = (days: Trends['buckets']) => {
+    const samples = days.reduce((total, day) => total + day.samples, 0);
+    const successes = days.reduce((total, day) => total + day.successes, 0);
+    return { from: days[0].day, through: days[days.length - 1].day,
+      sampledDays: days.filter(day => day.samples > 0).length, samples, successes,
+      successRatePercent: samples ? Math.round(successes * 1000 / samples) / 10 : null };
+  };
+  const previous = summarize(completedDays.slice(-2 * daysPerPeriod, -daysPerPeriod));
+  const recent = summarize(completedDays.slice(-daysPerPeriod));
+  const complete = previous.sampledDays === daysPerPeriod && recent.sampledDays === daysPerPeriod;
+  return { daysPerPeriod, previous, recent, complete,
+    successRateDeltaPercentagePoints: complete && previous.successRatePercent !== null && recent.successRatePercent !== null
+      ? Math.round((recent.successRatePercent - previous.successRatePercent) * 10) / 10 : null };
+}
+
 function emptyDayRuns(buckets: Trends['buckets']) {
   let trailingEmptyDays = 0, longestEmptyRunDays = 0;
   let longestEmptyRun: { from: string; through: string } | null = null;
@@ -22,15 +68,11 @@ function emptyDayRuns(buckets: Trends['buckets']) {
 }
 
 export function buildHealthReport(trends: Trends) {
-  const measuredNodes = trends.nodes.filter(node => node.coverage.state === 'measured').length;
-  const measuredSampleCounts = trends.nodes.filter(node => node.coverage.state === 'measured')
+  const measured = trends.nodes.filter(node => node.coverage.state === 'measured');
+  const measuredNodes = measured.length;
+  const measuredSampleCounts = measured
     .map(node => node.coverage.retainedSamples).sort((left, right) => left - right);
-  const middleSampleCount = Math.floor(measuredSampleCounts.length / 2);
-  const medianSamplesPerMeasuredNode = measuredSampleCounts.length
-    ? measuredSampleCounts.length % 2 ? measuredSampleCounts[middleSampleCount]
-      : (measuredSampleCounts[middleSampleCount - 1] + measuredSampleCounts[middleSampleCount]) / 2
-    : null;
-  const measurementAges = trends.nodes.filter(node => node.coverage.state === 'measured')
+  const measurementAges = measured
     .map(node => typeof node.coverage.lastMeasuredAt === 'string' ? Date.parse(node.coverage.lastMeasuredAt) : NaN)
     .filter(at => Number.isFinite(at) && at <= Date.parse(trends.generatedAt))
     .map(at => Math.max(0, Date.parse(trends.generatedAt) - at) / 3_600_000);
@@ -54,18 +96,13 @@ export function buildHealthReport(trends: Trends) {
   const allFailedDays = sampledDays.filter(bucket => bucket.failures === bucket.samples);
   const dailySampleCounts = sampledDays.map(bucket => bucket.samples);
   const sortedDailySampleCounts = dailySampleCounts.slice().sort((left, right) => left - right);
-  const middleDailySampleCount = Math.floor(sortedDailySampleCounts.length / 2);
-  const medianSamplesPerSampledDay = sortedDailySampleCounts.length
-    ? sortedDailySampleCounts.length % 2 ? sortedDailySampleCounts[middleDailySampleCount]
-      : (sortedDailySampleCounts[middleDailySampleCount - 1] + sortedDailySampleCounts[middleDailySampleCount]) / 2
-    : null;
   const dailyCoverage = { windowDays: dailyBuckets.length, sampledDays: sampledDays.length,
     latestSampledDay: latestDay?.day ?? null, ...emptyDayRuns(dailyBuckets),
     allFailedDays: allFailedDays.length, latestAllFailedDay: allFailedDays.at(-1)?.day ?? null,
     emptyDays: dailyBuckets.length - sampledDays.length, complete: dailyBuckets.length > 0 && sampledDays.length === dailyBuckets.length,
     sampledDayPercent: dailyBuckets.length ? Math.round(sampledDays.length * 1000 / dailyBuckets.length) / 10 : null,
     minimumSamplesPerSampledDay: dailySampleCounts.length ? Math.min(...dailySampleCounts) : null,
-    medianSamplesPerSampledDay,
+    medianSamplesPerSampledDay: median(sortedDailySampleCounts),
     maximumSamplesPerSampledDay: dailySampleCounts.length ? Math.max(...dailySampleCounts) : null };
   const classifiedSamples = trends.summary.samples + trends.summary.skippedSamples + trends.summary.invalidSamples;
   const invalidSamplePercent = classifiedSamples
@@ -80,10 +117,7 @@ export function buildHealthReport(trends: Trends) {
       sampleDelta: latestDay.samples - previousDay.samples, reportOnly: true }
     : null;
   const sortedMeasurementAges = measurementAges.slice().sort((left, right) => left - right);
-  const middle = Math.floor(sortedMeasurementAges.length / 2);
-  const medianMeasurementAge = sortedMeasurementAges.length
-    ? sortedMeasurementAges.length % 2 ? sortedMeasurementAges[middle] : (sortedMeasurementAges[middle - 1] + sortedMeasurementAges[middle]) / 2
-    : null;
+  const medianMeasurementAge = median(sortedMeasurementAges);
   const measurementAgeHours = measurementAges.length ? {
     newest: Math.round(sortedMeasurementAges[0] * 10) / 10,
     oldest: Math.round(sortedMeasurementAges.at(-1)! * 10) / 10,
@@ -115,13 +149,14 @@ export function buildHealthReport(trends: Trends) {
       insufficientNodes: trends.summary.nodeCount - measuredNodes, maxRetainedSamplesPerNode: 40,
       measurementAgeHours, measurementAgeBands,
       samplesPerMeasuredNode: { minimum: measuredSampleCounts[0] ?? null,
-        median: medianSamplesPerMeasuredNode, maximum: measuredSampleCounts.at(-1) ?? null },
+        median: median(measuredSampleCounts), maximum: measuredSampleCounts.at(-1) ?? null },
       skippedSamples: trends.summary.skippedSamples, invalidSamples: trends.summary.invalidSamples,
       invalidSamplePercent,
       oversizedHistories: trends.summary.oversizedHistories, completeInventory: false,
       probe: 'retained_tcp_only', minimumSamplesPerMeasuredNode: 3 },
     statistics: { samples: trends.summary.samples, successes: trends.summary.successes, failures: trends.summary.failures,
       successRatePercent: trends.summary.successRatePercent, medianLatencyMs: trends.summary.medianLatencyMs,
+      perMeasuredNodeSuccessRatePercent: measuredSuccessRates(measured),
       decliningNodes, improvingNodes },
     forecast: { scope: 'measured_nodes_in_selected_page', horizonHours: 24, method: 'damped_recent_trend',
       confidenceBasis: 'per_node_sample_count', projectedNodes: usablePredictions.length, staleEvidenceNodes,
@@ -129,6 +164,7 @@ export function buildHealthReport(trends: Trends) {
       meanProjectedSuccessRatePercent: projectedSuccessRatePercent, reportOnly: true },
     dailyCoverage,
     dailyChange,
+    completedPeriodComparison: completedPeriodComparison(dailyBuckets),
     buckets: dailyBuckets.map(bucket => ({ day: bucket.day, samples: bucket.samples,
       successes: bucket.successes, failures: bucket.failures, successRatePercent: bucket.successRatePercent,
       medianLatencyMs: bucket.medianLatencyMs })),
@@ -147,7 +183,11 @@ export async function healthReport(env: Env, url: URL, nowMs = Date.now()) {
 }
 
 export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
-  const { dailyCoverage } = report;
+  const { dailyCoverage, completedPeriodComparison: periods } = report;
+  const distribution = report.statistics.perMeasuredNodeSuccessRatePercent;
+  const percentage = (value: number | null) => value === null ? 'unknown' : `${value}%`;
+  const periodText = (period: NonNullable<typeof periods>['previous']) =>
+    `${period.from} through ${period.through}, ${period.sampledDays} days sampled, ${period.successes}/${period.samples} successful, ${percentage(period.successRatePercent)}`;
   const { longestEmptyRun } = dailyCoverage;
   return [
     `SubHub health report ${report.generatedAt}`,
@@ -160,6 +200,8 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Retained TCP only: at most ${report.coverage.maxRetainedSamplesPerNode} samples per node; this is a selected page, not complete inventory coverage`,
     `Samples: ${report.statistics.samples}; successes=${report.statistics.successes}; failures=${report.statistics.failures}`,
     `Success rate: ${report.statistics.successRatePercent === null ? 'unknown' : report.statistics.successRatePercent + '%'}`,
+    `Measured nodes (${distribution.nodes}) have an equal-weight success rate of ${percentage(distribution.mean)}, p20=${percentage(distribution.p20)}, median=${percentage(distribution.median)}, p80=${percentage(distribution.p80)}`,
+    `Measured nodes below 50%=${distribution.below50Nodes}, below 80%=${distribution.below80Nodes}`,
     `Median successful latency: ${report.statistics.medianLatencyMs === null ? 'unknown' : report.statistics.medianLatencyMs + ' ms'}`,
     `24-hour forecast: ${report.forecast.projectedNodes} projected nodes; mean success rate=${report.forecast.meanProjectedSuccessRatePercent === null ? 'unknown' : report.forecast.meanProjectedSuccessRatePercent + '%'}`,
     `Forecast stale evidence: ${report.forecast.staleEvidenceNodes}`,
@@ -170,6 +212,11 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Longest run of empty UTC days: ${dailyCoverage.longestEmptyRunDays}${longestEmptyRun ? ` (${longestEmptyRun.from} through ${longestEmptyRun.through})` : ''}`,
     `UTC days with only failed TCP checks: ${dailyCoverage.allFailedDays} (latest: ${dailyCoverage.latestAllFailedDay ?? 'none'})`,
     `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
+    ...(periods ? [
+      `Previous ${periods.daysPerPeriod} completed UTC days — ${periodText(periods.previous)}`,
+      `Recent ${periods.daysPerPeriod} completed UTC days — ${periodText(periods.recent)}`,
+      `Completed period change in percentage points=${periods.successRateDeltaPercentagePoints ?? 'unknown (missing sample days)'}`,
+    ] : ['Completed period comparison unavailable for this window']),
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Invalid sample share: ${report.coverage.invalidSamplePercent === null ? 'unknown' : report.coverage.invalidSamplePercent + '%'}`,
     `Recommendations: ${report.recommendations.join(', ') || 'none'}`,

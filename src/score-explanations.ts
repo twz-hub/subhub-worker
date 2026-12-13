@@ -31,13 +31,31 @@ function scoreChange(current: number | null, previous: number | null) {
   return current > previous ? 'higher' : current < previous ? 'lower' : 'unchanged';
 }
 
+function summarizeSnapshotHistory(current: number | null, snapshots: ScoreSnapshot[]) {
+  const scores = snapshots.map(item => item.score).filter(score => score !== null);
+  let consecutiveDrops = 0, consecutiveGains = 0;
+  let newer = current;
+  for (const { score } of snapshots) {
+    if (newer === null || score === null || newer === score) break;
+    if (newer < score && !consecutiveGains) consecutiveDrops++;
+    else if (newer > score && !consecutiveDrops) consecutiveGains++;
+    else break;
+    newer = score;
+  }
+  return { priorSnapshots: snapshots.length, scoredSnapshots: scores.length,
+    minimumScore: scores.length ? Math.min(...scores) : null, maximumScore: scores.length ? Math.max(...scores) : null,
+    consecutiveDrops, consecutiveGains };
+}
+
 export function explainHealthScores(trends: Trends, history: ReturnType<typeof scoreSnapshotReport> | null = null) {
   const observedThrough = Date.parse(trends.generatedAt);
   const byNode = new Map(history?.nodes.map(node => [node.id, node.snapshots]));
   const snapshotSummary = history ? { higher: 0, lower: 0, unchanged: 0, newlyScored: 0,
     noLongerScored: 0, bothUnscored: 0, noBaseline: 0 } : null;
   const nodes = trends.nodes.slice(0, SCORE_SNAPSHOT_LIMITS.maxNodes).map(node => {
-    const previous = byNode.get(node.id)?.find(item => item.windowDays === trends.window.days && item.observedThrough < observedThrough);
+    const prior = byNode.get(node.id)?.slice(0, SCORE_SNAPSHOT_LIMITS.maxPerNode).filter(item =>
+      item.nodeId === node.id && item.windowDays === trends.window.days && item.observedThrough < observedThrough) ?? [];
+    const previous = prior[0];
     const snapshotComparison = previous ? {
       state: scoreChange(node.score, previous.score), previousObservedThrough: previous.observedThrough,
       previousScore: previous.score, previousSamples: previous.samples, sampleDelta: node.samples - previous.samples,
@@ -45,6 +63,7 @@ export function explainHealthScores(trends: Trends, history: ReturnType<typeof s
     } as const : null;
     if (snapshotSummary) snapshotSummary[snapshotComparison?.state ?? 'noBaseline']++;
     return { id: node.id, score: node.score, snapshotComparison,
+      snapshotHistory: history ? summarizeSnapshotHistory(node.score, prior) : null,
       samplesUntilScored: Math.max(0, trends.scoring.minimumSamples - node.samples),
       samplesUntilTrend: Math.max(0, trends.scoring.trendMinimumSamples - node.samples),
       ...sampleShares(node),

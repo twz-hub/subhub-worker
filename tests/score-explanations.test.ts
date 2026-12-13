@@ -67,6 +67,7 @@ test('score explanation uses the same rounded success percentage as health trend
   assert.equal(result.method.expression, 'round(round(successes / samples * 1000) / 10)');
   assert.equal(result.snapshotSummary, null);
   assert.equal(result.nodes[0].snapshotComparison, null);
+  assert.equal(result.nodes[0].snapshotHistory, null);
 });
 
 test('snapshot comparisons use only the most recent strictly earlier report with matching node and window', () => {
@@ -81,12 +82,57 @@ test('snapshot comparisons use only the most recent strictly earlier report with
   const output = explainHealthScores(report(), history);
   assert.deepEqual(output.nodes[0].snapshotComparison, { state: 'higher', previousObservedThrough: baseline - 1000,
     previousScore: 0, previousSamples: 4, sampleDelta: -1, scoreDelta: 67 });
+  assert.deepEqual(output.nodes[0].snapshotHistory, { priorSnapshots: 2, scoredSnapshots: 2,
+    minimumScore: 0, maximumScore: 100, consecutiveDrops: 0, consecutiveGains: 1 });
   assert.equal(output.nodes[1].snapshotComparison, null);
+  assert.deepEqual(output.nodes[1].snapshotHistory, { priorSnapshots: 0, scoredSnapshots: 0,
+    minimumScore: null, maximumScore: null, consecutiveDrops: 0, consecutiveGains: 0 });
   assert.equal(output.snapshotSummary?.noBaseline, 1);
   assert.deepEqual(history, original);
   const oneDay = explainHealthScores(buildHealthTrends([{ id: 'measured', history: [] }], 1, now), history);
   assert.equal(oneDay.nodes[0].snapshotComparison?.previousScore, 75);
   assert.equal(oneDay.nodes[0].snapshotComparison?.scoreDelta, null);
+  assert.deepEqual(oneDay.nodes[0].snapshotHistory, { priorSnapshots: 1, scoredSnapshots: 1,
+    minimumScore: 75, maximumScore: 75, consecutiveDrops: 0, consecutiveGains: 0 });
+});
+
+test('snapshot streaks end at ties, reversals or missing scores while ranges use all prior scores', () => {
+  const summarize = (...scores: Array<number | null>) => {
+    const snapshots = scores.map((score, index) => {
+      const at = now - (index + 1) * SCORE_SNAPSHOT_LIMITS.minimumIntervalMs;
+      return { nodeId: 'measured', at, observedThrough: at, windowDays: 7, score,
+        samples: score === null ? 1 : 12, coverage: score === null ? 'insufficient' : 'measured' };
+    });
+    const history = scoreSnapshotReport({ version: 1, snapshots: snapshots.reverse() }, ['measured'], now);
+    return explainHealthScores(report(), history).nodes[0].snapshotHistory;
+  };
+  assert.deepEqual(summarize(75, 83, 83, 100), { priorSnapshots: 4, scoredSnapshots: 4,
+    minimumScore: 75, maximumScore: 100, consecutiveDrops: 2, consecutiveGains: 0 });
+  assert.deepEqual(summarize(50, 25, 33, 0), { priorSnapshots: 4, scoredSnapshots: 4,
+    minimumScore: 0, maximumScore: 50, consecutiveDrops: 0, consecutiveGains: 2 });
+  assert.deepEqual(summarize(75, null, 100), { priorSnapshots: 3, scoredSnapshots: 2,
+    minimumScore: 75, maximumScore: 100, consecutiveDrops: 1, consecutiveGains: 0 });
+  assert.deepEqual(summarize(null, null), { priorSnapshots: 2, scoredSnapshots: 0,
+    minimumScore: null, maximumScore: null, consecutiveDrops: 0, consecutiveGains: 0 });
+  assert.equal(summarize(null, 100)?.consecutiveDrops, 0);
+  assert.equal(summarize(67, 100)?.consecutiveDrops, 0);
+});
+
+test('ten retained prior snapshots can contribute ten steps and exclude the current cached observation', () => {
+  const snapshots = Array.from({ length: 11 }, (_, index) => {
+    const at = now - (index + 1) * SCORE_SNAPSHOT_LIMITS.minimumIntervalMs;
+    return { nodeId: 'measured', at, observedThrough: at, windowDays: 7, samples: 10,
+      coverage: 'measured', score: index === 10 ? 100 : 90 - index * 10 };
+  });
+  const trends = buildHealthTrends([{ id: 'measured', history: [1, 1, 1].map(ok => ({ t: new Date(now).toISOString(), ok })) }], 7, now);
+  const history = scoreSnapshotReport({ version: 1, snapshots }, ['measured'], now);
+  assert.deepEqual(explainHealthScores(trends, history).nodes[0].snapshotHistory, { priorSnapshots: 10, scoredSnapshots: 10,
+    minimumScore: 0, maximumScore: 90, consecutiveDrops: 0, consecutiveGains: 10 });
+  const captured = captureScoreSnapshots({ version: 1, snapshots }, trends, now);
+  const refreshed = scoreSnapshotReport(captured.state, ['measured'], now);
+  assert.equal(captured.captured, 1);
+  assert.deepEqual(explainHealthScores(trends, refreshed).nodes[0].snapshotHistory, { priorSnapshots: 9, scoredSnapshots: 9,
+    minimumScore: 10, maximumScore: 90, consecutiveDrops: 0, consecutiveGains: 9 });
 });
 
 test('snapshot summary separates integer score changes from changes in evidence and missing baselines', () => {
