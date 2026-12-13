@@ -161,6 +161,7 @@
     const queryText = input.value.trim().slice(0, 128);
     const parsed = parseQuery(queryText);
     matches = [];
+    let selectionLost = false;
     const nodes = dependencies.getNodes?.();
     const hasQuery = queryText.length > 0;
     let currentRecent = [];
@@ -193,7 +194,11 @@
     }
     matches = matches.slice(0, 20);
     if (!refresh) active = 0;
-    else if (previous) active = matches.findIndex(item => item.kind === previous.kind && item.id === previous.id);
+    else if (previous) {
+      const previousIndex = matches.findIndex(item => item.kind === previous.kind && item.id === previous.id);
+      active = previousIndex;
+      selectionLost = previousIndex < 0 && matches.length > 0;
+    } else if (!matches.length) active = -1;
     results.replaceChildren();
     results.scrollTop = 0;
     for (const [index, item] of matches.entries()) {
@@ -208,7 +213,9 @@
       : queryText ? label('没有匹配项。可输入关键词，或使用 type:、region:、status:、group: 筛选。', 'No matches. Try terms or type:, region:, status:, or group: filters.')
         : label('输入关键词搜索页面和当前已加载节点。支持 type:、region:、status:、group:；最多扫描 5000 个节点。', 'Search pages and currently loaded nodes. Supports type:, region:, status:, group:; scans at most 5000 nodes.'));
     const truncated = !parsed.error && hasQuery && Array.isArray(nodes) && nodes.length > 5000;
-    status.textContent = message + (truncated
+    status.textContent = message + (selectionLost
+      ? label(' 原选项已不在结果中；请按上、下箭头选择后再按回车。', ' The previous result is no longer available. Use Up or Down to choose a result before pressing Enter.')
+      : '') + (truncated
       ? label(' 当前已加载 ' + nodes.length + ' 个节点，本次仅扫描前 5000 个；结果可能不完整。', ' ' + nodes.length + ' nodes are loaded; only the first 5000 were searched, so results may be incomplete.')
       : '');
     highlight();

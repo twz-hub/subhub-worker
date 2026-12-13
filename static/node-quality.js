@@ -104,8 +104,9 @@
     const grades = Object.keys(explanationText.grades);
     const grade = result && grades.includes(result.grade) ? result.grade : 'unknown';
     const rated = typeof result?.score === 'number' && Number.isFinite(result.score) && result.score >= 0 && result.score <= 100;
-    const deductions = Array.isArray(result?.deductions) ? result.deductions.filter(item => item &&
-      Object.hasOwn(explanationText.reasons, item.code) && Number.isSafeInteger(item.points) && item.points >= 0 && item.points <= 100) : [];
+    const rawDeductions = Array.isArray(result?.deductions) ? result.deductions : [];
+    const deductions = rawDeductions.filter(item => item &&
+      Object.hasOwn(explanationText.reasons, item.code) && Number.isSafeInteger(item.points) && item.points >= 0 && item.points <= 100);
     const thresholdDetail = item => {
       if (item.code === 'latency') {
         const thresholds = { 5: 200, 15: 500, 25: 1000, 35: 3000 };
@@ -132,8 +133,13 @@
     });
     const deductionPoints = deductions.reduce((total, item) => total + item.points, 0);
     const rawScore = 100 - deductionPoints;
+    const expectedScore = Math.max(0, rawScore);
+    const expectedGrade = result?.score >= 90 ? 'excellent' : result?.score >= 75 ? 'good' : result?.score >= 50 ? 'fair' : 'poor';
+    const consistent = rated && rawDeductions.length === deductions.length && result.score === expectedScore && grade === expectedGrade;
     const calculationNote = !rated
       ? choose(['待评估不参与计算。', 'Unrated nodes are not calculated.'])
+      : !consistent
+        ? choose(['扣分明细与显示分数不一致，无法核实评分计算。', 'The deduction details do not match the displayed score; calculation could not be verified.'])
       : rawScore < 0
         ? choose([`100 − ${deductionPoints} = ${rawScore}，最低为 0，显示 0。`, `100 − ${deductionPoints} = ${rawScore}; floored at 0, displaying 0.`])
         : choose([`100 − ${deductionPoints} = ${result.score}。`, `100 − ${deductionPoints} = ${result.score}.`]);
@@ -142,6 +148,10 @@
       title: choose(['暂无足够证据评分', 'Not enough evidence to score']),
       detail: choose(['没有可信测活记录时显示待评估，不将缺失数据当作零分。', 'Missing probe evidence is shown as unrated, not as a zero score.']),
       nextStep: choose(['手动测活后再查看评分；缺少证据不补零。', 'Probe manually before reviewing; missing evidence is not scored as zero.']) });
+    else if (!consistent) reasons.push({ code: 'calculation', points: null,
+      title: choose(['评分摘要无法核实', 'Score summary could not be verified']),
+      detail: choose(['扣分明细或等级与显示分数不匹配；当前摘要可能过期或格式不完整。', 'Deductions or grade do not match the displayed score; the summary may be stale or incomplete.']),
+      nextStep: choose(['刷新节点评分摘要后再查看。', 'Refresh the node score summary before reviewing it.']) });
     else if (!reasons.length) reasons.push({ code: 'no-deductions', points: 0,
       title: choose(['当前证据没有触发扣分', 'Current evidence triggered no deductions']),
       detail: choose(['这不代表代理带宽或用户侧连通性保证。', 'This does not guarantee proxy throughput or client-side connectivity.']),
@@ -150,7 +160,7 @@
     const coverage = samples === null ? 'unknown' : samples < 3 ? 'limited' : samples < 8 ? 'developing' : 'broader';
     return { score: rated ? result.score : null, grade, gradeLabel: choose(explanationText.grades[grade]),
       calculation: { startingScore: 100, deductionPoints, floorApplied: rated && rawScore < 0,
-        displayedScore: rated ? result.score : null,
+        displayedScore: rated ? result.score : null, consistent: rated ? consistent : null,
         note: calculationNote },
       assessed: rated, evidence: { type: choose(['近期 TCP 测活', 'Recent TCP probes']), samples,
         maximumSamples: 14, coverage, coverageLabel: choose(explanationText.coverage[coverage]),

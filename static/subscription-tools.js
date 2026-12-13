@@ -251,6 +251,7 @@
   }
 
   async function loadSources() {
+    const retryHadFocus = typeof document !== 'undefined' && document.activeElement === retry;
     const owner = begin();
     if (!owner) return;
     status.textContent = '正在读取订阅来源…';
@@ -303,6 +304,9 @@
       retry.hidden = false;
     } finally {
       finish(owner);
+      if (retryHadFocus && sameSession(owner.session, currentSession()) && !panel.hidden && retry.hidden &&
+          (document.activeElement === retry || document.activeElement === document.body)) source.focus?.({ preventScroll: true });
+      else if (retryHadFocus && !retry.hidden && document.activeElement === document.body && panel.hidden === false) retry.focus?.({ preventScroll: true });
     }
   }
 
@@ -357,6 +361,7 @@
     }
   });
   download.addEventListener('click', async () => {
+    const retryHadFocus = typeof document !== 'undefined' && document.activeElement === retry;
     if (!synchronize()) return;
     const current = selected();
     if (!canExport(current) || !['clash', 'singbox', 'base64'].includes(target.value)) return;
@@ -416,6 +421,10 @@
       }
     } finally {
       finish(owner);
+      if (retryHadFocus && sameSession(owner.session, currentSession()) && !panel.hidden &&
+          (document.activeElement === retry || document.activeElement === document.body)) {
+        (retry.hidden ? download : retry).focus?.({ preventScroll: true });
+      }
     }
   });
 
