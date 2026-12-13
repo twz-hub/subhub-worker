@@ -3,7 +3,7 @@ import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettin
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup } from './backups';
+import { normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
@@ -40,7 +40,7 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import { sourceHealthForecastReport } from './source-health-forecast';
-import { parseNodePoolMaxAge, parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
+import { parseNodePoolMaxAge, parseNodePoolPinned, parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
@@ -140,7 +140,7 @@ const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
     const params = ctx.url.searchParams;
     let invalid = false;
-    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority', 'maxAgeMinutes'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
+    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority', 'maxAgeMinutes', 'pinned'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
     const limit = params.get('limit') ?? '3';
     const after = params.get('after');
     const wrap = params.get('wrap') ?? '1';
@@ -150,12 +150,13 @@ const routes: Record<string, Handler> = {
     }
     const priority = parseNodePoolPriority(params.get('priority'));
     const maxAgeMinutes = parseNodePoolMaxAge(params.get('maxAgeMinutes'));
+    const pinned = parseNodePoolPinned(params.get('pinned'));
     const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
     const nowMs = Date.now();
     return ok({ ...planNodePoolBatch(rows.results.map(row => {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
-    }), Number(limit), after, wrap === '1', priority, maxAgeMinutes === null ? undefined : { nowMs, maxAgeMinutes }),
+    }), Number(limit), after, wrap === '1', priority, maxAgeMinutes === null ? undefined : { nowMs, maxAgeMinutes }, pinned),
     scope: 'read_only_pool_selection_plan', schedulerChanged: false });
   },
   'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),
@@ -617,6 +618,13 @@ const routes: Record<string, Handler> = {
     if (preview === '1') return ok(ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends));
     return ok(ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report);
   },
+  'POST /api/health/alerts/preview': async ctx => {
+    if (ctx.url.search) throw new PublicError('健康告警规则预览不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const config = normalizeHealthAlertRules(ctx.data);
+    const trends = await healthTrends(ctx.env, new URL(ctx.request.url));
+    return ok(previewHealthAlerts(config, trends));
+  },
   'POST /api/subs/preflight': async ctx => {
     const retry = ctx.env.CLOUD?.admitSourceMutation?.();
     if (retry) return sourceMutationLimited(retry);
@@ -900,6 +908,12 @@ const routes: Record<string, Handler> = {
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
   'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
+  'POST /api/backups/refresh': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
+    if (Object.keys(ctx.data).length !== 1 || ctx.data.confirmed !== true) throw new PublicError('必须明确确认备份刷新');
+    const changed = await saveAutoBackup(ctx.env);
+    return ok({ refreshed: changed, name: 'subhub-auto-' + now().slice(0, 10).replace(/-/g, '') + '.json' });
+  },
   'POST /api/backups/recovery-plan': previewRequest(buildRecoveryPlan),
   'POST /api/backups/restore-preview': async ctx => {
     const { name } = ctx.data;
@@ -1012,6 +1026,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',
+  'POST /api/health/alerts/preview',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',

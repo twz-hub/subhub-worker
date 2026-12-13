@@ -28,6 +28,16 @@ selected page that currently match the rule (one decimal place, null for an
 empty selection). Unlike `matchedPercent`, its denominator includes nodes with
 unknown evidence; this is contextual only and does not change matching.
 
+### Phase 28 – candidate policy preview
+
+`POST /api/health/alerts/preview` accepts the same exact configuration shape
+as `health_alert_rules` and evaluates it against the default bounded trend
+selection without persisting the candidate policy or incident state. The
+response is explicitly marked `preview`, contains no dispatchable
+`notifications`, and cannot consume or advance the Durable Object suppression
+window. Use the existing `GET /api/health/alerts?preview=1` to inspect the
+saved policy without consuming incident state.
+
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
 Phase 16 adds `suppressionUntil`, the UTC instant when the active suppression
 window ends. It is null when notification is not suppressed or the deadline

@@ -22,10 +22,16 @@ test('policy preview compares the same observations and includes changes in reas
   assert.deepEqual(preview.changes.map(row => row.sourceId), ['breach', 'missing', 'threshold']);
   assert.deepEqual(preview.changes[0].before.findingCodes, [failure]);
   assert.deepEqual(preview.changes[0].after.findingCodes, [failure, 'SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].introducedFindings, ['SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].clearedFindings, []);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['staleAfterMs']);
   assert.equal(preview.changes[1].before.unknownReason, 'insufficient_attempts');
   assert.equal(preview.changes[1].after.unknownReason, 'missing_success_timestamp');
+  assert.deepEqual(preview.changes[1].relevantPolicyDimensions, ['minimumAttempts']);
   assert.equal(preview.changes[2].before.status, 'within_sla');
   assert.equal(preview.changes[2].after.status, 'breached');
+  assert.deepEqual(preview.changes[2].introducedFindings, ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
+  assert.deepEqual(preview.changes[2].relevantPolicyDimensions, ['maximumFailureRate']);
   assert.equal(preview.baseline.breached, 1);
   assert.deepEqual(preview.candidate, { policy, breached: 2, withinSla: 1, unknown: 2 });
   assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|disabled|unchanged/);
@@ -39,7 +45,20 @@ test('relaxing a policy can resolve breaches or leave a source without sufficien
     { id: 'stale', enabled: true, observation: success(8, 7, now - 8 * 86_400_000) }], policy, now);
   assert.deepEqual(preview.changes.map(row => [row.before.status, row.after.status]),
     [['breached', 'unknown'], ['breached', 'within_sla']]);
+  assert.deepEqual(preview.changes[0].clearedFindings, ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['minimumAttempts', 'maximumFailureRate']);
+  assert.deepEqual(preview.changes[1].clearedFindings, ['SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[1].relevantPolicyDimensions, ['staleAfterMs']);
   assert.deepEqual(compareSourceSla([], policy, now).changes, []);
+});
+
+test('policy preview can identify multiple independently relevant dimensions', () => {
+  const candidate = { version: 1, minimumAttempts: 2, maximumFailureRate: 0.25, staleAfterMs: 60_000 };
+  const preview = compareSourceSla([{ id: 'joint', enabled: true, observation: success(3, 2, now - 60_001) }], candidate, now);
+  assert.equal(preview.changes[0].before.status, 'unknown');
+  assert.equal(preview.changes[0].after.status, 'breached');
+  assert.deepEqual(preview.changes[0].introducedFindings, ['SLA_SYNC_FAILURE_RATE_EXCEEDED', 'SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['staleAfterMs', 'minimumAttempts']);
 });
 
 test('source SLA keeps insufficient and disabled sources unknown and reports threshold breaches', () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NODE_POOL_LIMITS, parseNodePoolMaxAge, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
+import { NODE_POOL_LIMITS, parseNodePoolMaxAge, parseNodePoolPinned, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
 
 const compare = (left: any, right: any) => {
   const value = (item: any) => [item.lastCheckAt === null ? 0 : 1, item.pinned ? 0 : 1, item.lastCheckAt ?? 0, item.id] as const;
@@ -501,6 +501,55 @@ test('priority validation rejects unsupported values and still validates every e
     [...fullPool(), excluded]]) {
     assert.throws(() => planNodePoolBatch(invalid, 1, null, false, 'pinned'), /节点池/);
   }
+});
+
+test('pinned policy can isolate protected nodes or keep them out of routine probe batches', () => {
+  const nodes = [
+    { id: 'pin-old', pinned: true, lastCheckAt: 10 },
+    { id: 'pin-never', pinned: true, lastCheckAt: null },
+    { id: 'regular-old', pinned: false, lastCheckAt: 5 },
+    { id: 'regular-never', pinned: false, lastCheckAt: null },
+  ];
+  assert.equal(parseNodePoolPinned(null), null);
+  assert.equal(parseNodePoolPinned('any'), null);
+  assert.equal(parseNodePoolPinned('only'), 'only');
+  assert.equal(parseNodePoolPinned('exclude'), 'exclude');
+  for (const invalid of ['', 'true', 'false', 'pinned', '__proto__']) {
+    assert.throws(() => parseNodePoolPinned(invalid), /节点池/);
+    assert.throws(() => planNodePoolBatch(nodes, 10, null, true, null, undefined, invalid as never), /节点池/);
+  }
+  const protectedOnly = planNodePoolBatch(nodes, 10, null, true, null, undefined, 'only');
+  assert.deepEqual(protectedOnly.candidates.map(row => row.id), ['pin-never', 'pin-old']);
+  assert.deepEqual(protectedOnly.filter, { priority: null, pinned: 'only', matchingNodes: 2, excludedNodes: 2 });
+  const routine = planNodePoolBatch(nodes, 10, null, true, null, undefined, 'exclude');
+  assert.deepEqual(routine.candidates.map(row => row.id), ['regular-never', 'regular-old']);
+  assert.equal(routine.filter?.matchingNodes, 2);
+  assert.equal(routine.filter?.excludedNodes, 2);
+  assert.deepEqual(planNodePoolBatch(nodes, 10), planNodePoolBatch(nodes, 10, null, true, null, undefined, 'any'));
+});
+
+test('pin filtering intersects priority and age before cursor traversal and expiry forecasts', () => {
+  const nodes = [
+    { id: 'pin-never', pinned: true, lastCheckAt: null },
+    { id: 'pin-due', pinned: true, lastCheckAt: 1 },
+    { id: 'pin-fresh', pinned: true, lastCheckAt: 20 },
+    { id: 'regular-never', pinned: false, lastCheckAt: null },
+    { id: 'regular-fresh', pinned: false, lastCheckAt: 10 },
+  ];
+  const age = { nowMs: 60_010, maxAgeMinutes: 1 };
+  const page = planNodePoolBatch(nodes, 1, 'regular-never', false, null, age, 'only');
+  assert.equal(page.cursorStatus, 'stale_restart');
+  assert.equal(page.nextCursorId, 'pin-never');
+  assert.equal(page.metrics.remainingAfterPage, 1);
+  assert.deepEqual(page.metrics.ageEligibilityForecast, { nextAt: 60_021, inMs: 11, nodes: 1,
+    byPriority: { never_checked: 0, pinned: 1, oldest_check: 0 } });
+  const next = planNodePoolBatch(nodes, 1, page.nextCursorId, false, null, age, 'only');
+  assert.equal(next.cursorStatus, 'continued');
+  assert.deepEqual(next.candidates.map(row => row.id), ['pin-due']);
+  assert.equal(next.nextCursorId, null);
+  const empty = planNodePoolBatch(nodes, 1, null, true, 'pinned', age, 'exclude');
+  assert.deepEqual(empty.candidates, []);
+  assert.equal(empty.metrics.ageEligibilityForecast, null);
 });
 
 test('input and batch limits reject invalid, duplicate, future and oversized candidates', () => {

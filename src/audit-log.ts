@@ -10,7 +10,7 @@ const actions = new Set([
   'POST /api/nodes/rename', 'POST /api/nodes/set-group', 'POST /api/nodes/batch-group', 'POST /api/nodes/batch-disable',
   'POST /api/nodes/toggle-pin', 'POST /api/nodes/pin', 'POST /api/nodes/toggle-disable',
   'POST /api/subs/sync', 'POST /api/subs/update', 'POST /api/subs/delete', 'POST /api/settings',
-  'POST /api/tokens/create', 'POST /api/tokens/delete', 'POST /api/restore', 'POST /api/backups/delete',
+  'POST /api/tokens/create', 'POST /api/tokens/delete', 'POST /api/restore', 'POST /api/backups/delete', 'POST /api/backups/refresh',
   'POST /api/clash/sync', 'POST /api/sample/load', 'POST /api/users/create', 'POST /api/users/password',
   'POST /api/users/delete', 'POST /api/users/wipe', 'POST /api/security/revoke-sessions',
   'POST /api/subscription-requests/review', 'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke',

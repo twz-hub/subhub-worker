@@ -63,6 +63,10 @@ function fixture(t: TestContext) {
   return { db, env: { DB: db } as unknown as Env };
 }
 
+async function readStoredBody(db: MemoryD1, name: string) {
+  return db.rows('SELECT body FROM backup_chunks WHERE name=? ORDER BY part', name).map(row => row.body).join('');
+}
+
 function node(index: number, source = 'text', extraDetail: Row = {}): NodeRecord {
   const detail = { type: 'ss', server: `node-${index}.example.com`, port: 443,
     cipher: 'aes-128-gcm', password: 'synthetic-password', ...extraDetail };
@@ -217,6 +221,30 @@ test('stored preview reads only verified backup rows and flags legacy integrity'
   db.connection.exec('DELETE FROM backup_chunks');
   await assert.rejects(previewStoredBackupRestore(env, name), /备份完整性/);
   assert.equal(db.writes, writes);
+});
+
+test('automatic backup refreshes the current day snapshot when business data changes', async context => {
+  const { db, env } = fixture(context);
+  await db.batch(nodeInsertStatements(env, [node(1)]));
+  await saveAutoBackup(env);
+  const [{ name }] = db.rows('SELECT name FROM backups');
+  const before = JSON.parse(await readStoredBody(db, name));
+  assert.equal(before.nodes[0].status, 'dead');
+
+  db.connection.prepare("UPDATE nodes SET status='alive',fail_streak=0 WHERE id='node-1'").run();
+  const writesBeforeRefresh = db.writes;
+  await saveAutoBackup(env);
+  assert.ok(db.writes > writesBeforeRefresh);
+  const refreshed = JSON.parse(await readStoredBody(db, name));
+  assert.equal(refreshed.nodes[0].status, 'alive');
+  assert.equal(refreshed.nodes[0].fail_streak, 0);
+  const metadata = db.rows('SELECT size,sha256 FROM backups WHERE name=?', name)[0];
+  assert.equal(metadata.size, Buffer.byteLength(JSON.stringify(refreshed)));
+  assert.match(metadata.sha256, /^[a-f0-9]{64}$/);
+
+  const stableWrites = db.writes;
+  await saveAutoBackup(env);
+  assert.equal(db.writes, stableWrites, 'an unchanged daily snapshot remains write-free');
 });
 
 test('preview rejects the same invalid business payloads as restore', async context => {

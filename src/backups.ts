@@ -116,10 +116,19 @@ export async function readVerifiedBackup(env: Env, name: string) {
 
 export async function saveAutoBackup(env: Env) {
   const date = now().slice(0, 10), name = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
-  if (await readVerifiedBackup(env, name)) return;
   const payload = serializeBackup(await backupPayload(env));
+  const existing = await readVerifiedBackup(env, name);
+  const comparable = (body: string) => {
+    const parsed = parseBackup(body);
+    parsed.exported_at = null;
+    if (parsed.settings && typeof parsed.settings === 'object') delete parsed.settings.last_backup_date;
+    return JSON.stringify(parsed);
+  };
+  if (existing && comparable(existing.body) === comparable(payload)) return false;
   const size = textEncoder.encode(payload).byteLength;
-  const statements = [env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)').bind(name, size, now(), await sha256(payload))];
+  const statements = [env.DB.prepare('DELETE FROM backup_chunks WHERE name=?').bind(name)];
+  statements.push(env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET size=excluded.size,created=excluded.created,sha256=excluded.sha256')
+    .bind(name, size, now(), await sha256(payload)));
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
@@ -129,6 +138,7 @@ export async function saveAutoBackup(env: Env) {
   statements.push(env.DB.prepare('DELETE FROM backups WHERE name NOT IN(SELECT name FROM backups ORDER BY created DESC LIMIT 7)'));
   statements.push(env.DB.prepare("INSERT INTO settings(key,value) VALUES('last_backup_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(date)));
   await env.DB.batch(statements);
+  return true;
 }
 
 async function prepareRestore(payload: Record<string, any>, env?: Env) {

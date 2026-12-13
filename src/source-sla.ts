@@ -46,11 +46,23 @@ export function compareSourceSla(rows: SourceSlaInput[], candidatePolicy: Source
   const candidate = evaluateSourceSla(rows, candidatePolicy, nowMs);
   const state = (source: typeof baseline.sources[number]) => ({ status: source.status, unknownReason: source.unknownReason,
     findingCodes: source.findings.map(finding => finding.code) });
+  const changedDimensions = (['staleAfterMs', 'minimumAttempts', 'maximumFailureRate'] as const)
+    .filter(key => baseline.policy[key] !== candidate.policy[key]);
   const changes = baseline.sources.flatMap((source, index) => {
     const before = state(source), after = state(candidate.sources[index]);
-    if (before.status === after.status && before.unknownReason === after.unknownReason &&
-        before.findingCodes.length === after.findingCodes.length && before.findingCodes.every(code => after.findingCodes.includes(code))) return [];
-    return [{ sourceId: source.sourceId, before, after }];
+    const changed = (status: typeof before.status, unknownReason: string | null, codes: typeof before.findingCodes) =>
+      status !== before.status || unknownReason !== before.unknownReason ||
+      codes.length !== before.findingCodes.length || codes.some(code => !before.findingCodes.includes(code));
+    if (!changed(after.status, after.unknownReason, after.findingCodes)) return [];
+    const introducedFindings = after.findingCodes.filter(code => !before.findingCodes.includes(code));
+    const clearedFindings = before.findingCodes.filter(code => !after.findingCodes.includes(code));
+    const relevantDimensions = changedDimensions.filter(key => {
+      const isolated = evaluateSlaState(source.enabled, source.attempts, source.successes, source.lastSuccessAt, nowMs,
+        { ...baseline.policy, [key]: candidate.policy[key] });
+      return changed(isolated.status, isolated.unknownReason, isolated.findings);
+    });
+    return [{ sourceId: source.sourceId, before, after,
+      introducedFindings, clearedFindings, relevantPolicyDimensions: relevantDimensions }];
   });
   const totals = ({ policy, summary }: typeof baseline) => ({ policy, withinSla: summary.withinSla,
     breached: summary.breached, unknown: summary.unknown });

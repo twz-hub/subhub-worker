@@ -231,3 +231,14 @@ that same instant. A requested priority applies to the forecast too. Nodes
 without a check time already match and are not forecast; if no checked node
 remains fresh, the field is `null`. This assumes no new measurements and does
 not schedule checks.
+
+## Phase 28 – pin-aware batches
+
+The optional `pinned` query parameter accepts `only` or `exclude`. Use
+`pinned=exclude` for routine batches that must not repeatedly probe protected
+nodes, and `pinned=only` for an explicit maintenance batch. The default (`any`
+or omitted) preserves the mixed inventory behavior and response shape. Pin
+selection composes with age, priority, cursor, and wrap filters; the cursor
+must still refer to a matching node to continue. Invalid or repeated values
+are rejected. This only plans a batch and never changes a pin or schedules
+checks.

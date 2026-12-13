@@ -157,7 +157,7 @@ These summaries do not change findings or schedule a sync.
 { "version": 1, "staleAfterMs": 86400000, "minimumAttempts": 10, "maximumFailureRate": 0.25 }
 ```
 
-与 `GET /api/subs/sla` 一样，按 ID 升序读取前 100 个来源。以同一组观测和同一 `generatedAt` 比较默认策略 `baseline` 和候选策略 `candidate`，各自返回策略和 `withinSla`、`breached`、`unknown` 数量。`changes` 按来源 ID 列出判定状态、未知原因或违约码有变化的来源，附 `before`、`after`。只有阈值余量变化时不会列入。`enabledSources` 为零时所有来源仍停用，变更列表为空。
+与 `GET /api/subs/sla` 一样，按 ID 升序读取前 100 个来源。以同一组观测和同一 `generatedAt` 比较默认策略 `baseline` 和候选策略 `candidate`，各自返回策略和 `withinSla`、`breached`、`unknown` 数量。`changes` 按来源 ID 列出判定状态、未知原因或违约码有变化的来源，附 `before`、`after`、新增/清除的 `introducedFindings` 与 `clearedFindings`，以及影响该来源判定的 `relevantPolicyDimensions`（固定为 `staleAfterMs`、`minimumAttempts`、`maximumFailureRate` 的子集）。归因通过每次只应用一个变化维度并与基线比较确定；只有该维度单独就改变该来源判定时才列入。多个维度可同时独立相关；若变化只在多个阈值联合作用时出现，则不强行归因。只有阈值余量变化时不会列入。`enabledSources` 为零时所有来源仍停用，变更列表为空。
 
 接口沿用原有策略边界，拒绝查询参数、缺失或多余字段。`dryRun` 恒为真，不保存策略，不触发同步。只读预览使用重负载限流额度。
 

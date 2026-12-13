@@ -4,6 +4,7 @@ export const NODE_POOL_LIMITS = Object.freeze({ nodes: 5000, maxBatch: 100 });
 const priorityReasons = ['never_checked', 'pinned', 'oldest_check'] as const;
 const maxAgeLimit = 43_200;
 type NodePoolPriority = typeof priorityReasons[number];
+type PinnedFilter = 'only' | 'exclude' | null;
 type CheckAtRange = { oldest: number; newest: number } | null;
 type DeferredPageRanges = Record<NodePoolPriority, { first: number; last: number } | null>;
 type AgeEligibilityForecast = { nextAt: number; inMs: number; nodes: number; byPriority: Record<NodePoolPriority, number> } | null;
@@ -24,7 +25,7 @@ export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
   wrap: boolean;
-  filter?: { priority: NodePoolPriority | null; maxAgeMinutes?: number; cutoffAt?: number; matchingNodes: number; excludedNodes: number };
+  filter?: { priority: NodePoolPriority | null; pinned?: Exclude<PinnedFilter, null>; maxAgeMinutes?: number; cutoffAt?: number; matchingNodes: number; excludedNodes: number };
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
   candidates: Array<NodePoolCandidate & { selectionReason: NodePoolPriority; cursorWrapped: boolean }>;
   nextCursorId: string | null;
@@ -53,6 +54,13 @@ export function parseNodePoolPriority(input: string | null): NodePoolPriority | 
   const priority = priorityReasons.find(reason => reason === input);
   if (!priority) throw invalid();
   return priority;
+}
+
+export function parseNodePoolPinned(input: string | null): PinnedFilter {
+  if (input === null || input === 'any') return null;
+  if (input === 'only') return 'only';
+  if (input === 'exclude') return 'exclude';
+  throw invalid();
 }
 
 export function parseNodePoolMaxAge(input: string | null): number | null {
@@ -175,20 +183,23 @@ function selectedBatchPercentages(selected: Record<NodePoolPriority, number>, se
 }
 
 export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true,
-  priorityFilter: NodePoolPriority | null = null, age?: { nowMs: number; maxAgeMinutes: number }): NodePoolBatchPlan {
+  priorityFilter: NodePoolPriority | null = null, age?: { nowMs: number; maxAgeMinutes: number },
+  pinnedFilter: PinnedFilter | 'any' = null): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
       limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter) || typeof wrap !== 'boolean') throw invalid();
   const filter = parseNodePoolPriority(priorityFilter);
+  const pinned = parseNodePoolPinned(pinnedFilter);
   if (age !== undefined && (!age || typeof age !== 'object' || Array.isArray(age) ||
       !Number.isSafeInteger(age.nowMs) || age.nowMs < 0 || age.nowMs > 8_640_000_000_000_000 ||
       !Number.isInteger(age.maxAgeMinutes) || age.maxAgeMinutes < 1 || age.maxAgeMinutes > maxAgeLimit)) throw invalid();
   const ageFilter = age && { maxAgeMinutes: age.maxAgeMinutes, cutoffAt: age.nowMs - age.maxAgeMinutes * 60_000 };
-  const matches = (row: NodePoolCandidate) => (filter === null || selectionReason(row) === filter) &&
-    (!ageFilter || row.lastCheckAt === null || row.lastCheckAt < ageFilter.cutoffAt);
+  const matchesPolicy = (row: NodePoolCandidate, reason = selectionReason(row)) =>
+    (filter === null || reason === filter) && (pinned === null || row.pinned === (pinned === 'only'));
+  const matchesAge = (row: NodePoolCandidate) => !ageFilter || row.lastCheckAt === null || row.lastCheckAt < ageFilter.cutoffAt;
   const cursorInput = cursorAfter === null ? undefined : input.find(value => !!value && typeof value === 'object' &&
     !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
   const cursorRow = cursorInput === undefined ? null : candidate(cursorInput);
-  const cursor = cursorRow && matches(cursorRow) ? cursorRow : null;
+  const cursor = cursorRow && matchesPolicy(cursorRow) && matchesAge(cursorRow) ? cursorRow : null;
   const rotation = wrap ? cursor : null;
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
@@ -203,8 +214,8 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     const reason = selectionReason(row);
     eligible[reason]++;
     if (row.lastCheckAt !== null) eligibleCheckAtRanges[reason] = addCheckAt(eligibleCheckAtRanges[reason], row.lastCheckAt);
-    if (filter !== null && reason !== filter) continue;
-    if (age && row.lastCheckAt !== null && !matches(row)) {
+    if (!matchesPolicy(row, reason)) continue;
+    if (age && row.lastCheckAt !== null && !matchesAge(row)) {
       const nextAt = row.lastCheckAt + age.maxAgeMinutes * 60_000 + 1;
       if (nextAt > 8_640_000_000_000_000) continue;
       if (!ageEligibilityForecast || nextAt < ageEligibilityForecast.nextAt) {
@@ -254,7 +265,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const pendingNodes = remainingAfterPage ?? matchingNodes - candidates.length;
   const newNodes = Math.min(limit, pendingNodes);
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', wrap,
-    ...(filter === null && !ageFilter ? {} : { filter: { priority: filter, ...ageFilter, matchingNodes, excludedNodes: input.length - matchingNodes } }),
+    ...(filter === null && !ageFilter && pinned === null ? {} : { filter: { priority: filter, ...(pinned === null ? {} : { pinned }), ...ageFilter, matchingNodes, excludedNodes: input.length - matchingNodes } }),
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
     nextCursorId,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length,

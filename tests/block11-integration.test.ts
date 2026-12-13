@@ -59,13 +59,15 @@ function fixture(context: TestContext) {
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { queries, changes, sqlite, stored, restart() { coordinator = new SubHubCoordinator(state, env); }, call(path: string, account?: string) {
+  return { queries, changes, sqlite, stored, restart() { coordinator = new SubHubCoordinator(state, env); }, call(path: string, account?: string, body?: unknown) {
     const headers = new Headers();
     if (account) {
       const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
       headers.set('Cookie', '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex'));
     }
-    return coordinator.fetch(new Request(origin + path, { headers }));
+    if (body !== undefined) headers.set('Content-Type', 'application/json');
+    return coordinator.fetch(new Request(origin + path, { headers, method: body === undefined ? 'GET' : 'POST',
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
   } };
 }
 
@@ -115,10 +117,16 @@ test('node pool plans are bounded read-only selections with strict queries and n
   ]);
   assert.equal(plan.schedulerChanged, false);
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|pool\.private|password|detail|server/i);
+  const pinnedOnly = await (await view.call('/api/nodes/pool-plan?pinned=only&limit=3', 'admin')).json() as any;
+  assert.deepEqual(pinnedOnly.candidates.map((node: any) => node.id), ['never-pin', 'checked']);
+  assert.deepEqual(pinnedOnly.filter, { priority: null, pinned: 'only', matchingNodes: 2, excludedNodes: 1 });
+  const routine = await (await view.call('/api/v1/nodes/pool-plan?pinned=exclude&limit=3', 'admin')).json() as any;
+  assert.deepEqual(routine.candidates.map((node: any) => node.id), ['never']);
+  assert.deepEqual(routine.filter, { priority: null, pinned: 'exclude', matchingNodes: 1, excludedNodes: 2 });
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
   assert.deepEqual((await nextPage.json() as any).candidates.map((node: any) => node.id), ['checked', 'never-pin']);
   for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x',
-    'maxAgeMinutes=0', 'maxAgeMinutes=43201', 'maxAgeMinutes=1&maxAgeMinutes=2']) {
+    'maxAgeMinutes=0', 'maxAgeMinutes=43201', 'maxAgeMinutes=1&maxAgeMinutes=2', 'pinned=invalid', 'pinned=only&pinned=exclude']) {
     assert.equal((await view.call('/api/nodes/pool-plan?' + query, 'admin')).status, 400, query);
   }
   assert.equal(view.changes(), before);
@@ -221,6 +229,24 @@ test('pool priority selection pages only matching candidates and rejects invalid
   assert.equal(empty.filter.excludedNodes, 3);
   assert.equal(reads().length, 4);
   assert.equal(view.changes(), before);
+});
+
+test('manual daily backup refresh requires explicit admin confirmation and stays same-day', async context => {
+  const view = fixture(context), before = view.changes();
+  assert.equal((await view.call('/api/backups/refresh', undefined, { confirmed: true })).status, 401);
+  assert.equal((await view.call('/api/backups/refresh', 'reader', { confirmed: true })).status, 403);
+  assert.equal((await view.call('/api/backups/refresh', 'admin', { confirmed: false })).status, 400);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM backups').get()!.count, 0);
+  const first = await view.call('/api/v1/backups/refresh', 'admin', { confirmed: true });
+  assert.equal(first.status, 200);
+  assert.match((await first.json() as any).name, /^subhub-auto-\d{8}\.json$/);
+  const changesAfterRefresh = view.changes();
+  assert.ok(changesAfterRefresh > before);
+  const repeated = await view.call('/api/backups/refresh', 'admin', { confirmed: true });
+  assert.equal(repeated.status, 200);
+  assert.equal((await repeated.json() as any).refreshed, false);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM backups').get()!.count, 1);
+  assert.equal((await view.call('/api/backups/refresh?unexpected=1', 'admin', { confirmed: true })).status, 400);
 });
 
 test('alert incident evidence survives coordinator restarts and empty selections without D1 writes', async context => {
