@@ -144,14 +144,17 @@ test('source SLA reports time remaining to the stale threshold without changing 
   const byId = new Map(result.sources.map(row => [row.sourceId, row]));
   assert.equal(byId.get('fresh')?.staleInMs, 50_000);
   assert.equal(byId.get('fresh')?.staleOverdueMs, 0);
+  assert.equal(byId.get('fresh')?.staleThresholdAt, now + 50_000);
   assert.equal(byId.get('at-boundary')?.staleInMs, 0);
   assert.equal(byId.get('at-boundary')?.staleOverdueMs, 0);
+  assert.equal(byId.get('at-boundary')?.staleThresholdAt, now);
   assert.equal(byId.get('at-boundary')?.status, 'within_sla');
   assert.equal(byId.get('stale')?.staleInMs, 0);
   assert.equal(byId.get('stale')?.staleOverdueMs, 1);
   assert.equal(byId.get('stale')?.status, 'breached');
   assert.equal(byId.get('no-success-time')?.staleInMs, null);
   assert.equal(byId.get('no-success-time')?.staleOverdueMs, null);
+  assert.equal(byId.get('no-success-time')?.staleThresholdAt, null);
   assert.equal(byId.get('fresh')?.successAgeMs, 10_000);
   assert.equal(byId.get('no-success-time')?.successAgeMs, null);
 });

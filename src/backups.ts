@@ -81,13 +81,17 @@ export function normalizeSettings(data: Record<string, any>) {
   return patch;
 }
 
+const BACKUP_CHUNK_SIZE = 100_000;
+const MAX_BACKUP_CHUNKS = Math.ceil(BACKUP_MAX_BODY / BACKUP_CHUNK_SIZE);
+
 export async function readVerifiedBackup(env: Env, name: string): Promise<{ body: string; integrity: 'sha256' | 'legacy-size' } | null> {
   const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
   if (!metadata) return null;
   const invalid = () => new PublicError('备份完整性校验失败，请选择其他备份');
   if (!Number.isSafeInteger(metadata.size) || metadata.size < 1 || metadata.size > BACKUP_MAX_BODY) throw invalid();
-  const chunks = await env.DB.prepare('SELECT part,body FROM backup_chunks WHERE name=? ORDER BY part').bind(name).all<{ part: number; body: string }>();
-  if (!chunks.results.length || chunks.results.some((chunk, index) => chunk.part !== index || typeof chunk.body !== 'string' || !chunk.body.length)) throw invalid();
+  const chunks = await env.DB.prepare('SELECT part,body FROM backup_chunks WHERE name=? ORDER BY part LIMIT ?').bind(name, MAX_BACKUP_CHUNKS + 1).all<{ part: number; body: string }>();
+  if (!chunks.results.length || chunks.results.length > MAX_BACKUP_CHUNKS || chunks.results.some((chunk, index) =>
+    chunk.part !== index || typeof chunk.body !== 'string' || !chunk.body.length || chunk.body.length > BACKUP_CHUNK_SIZE)) throw invalid();
   let length = 0;
   for (const chunk of chunks.results) {
     length += chunk.body.length;
@@ -111,9 +115,8 @@ export async function saveAutoBackup(env: Env) {
   const payload = serializeBackup(await backupPayload(env));
   const size = textEncoder.encode(payload).byteLength;
   const statements = [env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)').bind(name, size, now(), await sha256(payload))];
-  const chunkSize = 100000;
   for (let start = 0, part = 0; start < payload.length; part++) {
-    let end = Math.min(start + chunkSize, payload.length);
+    let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
     statements.push(env.DB.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)').bind(name, part, payload.slice(start, end)));
     start = end;

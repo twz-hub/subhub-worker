@@ -26,6 +26,8 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.equal(plan.metrics.cursorWrappedSelected, 0);
   assert.equal(plan.metrics.cursorWrappedPercent, 0);
   assert.equal(plan.metrics.selectedInventoryPercent, 75);
+  assert.equal(plan.metrics.deferredCount, 1);
+  assert.equal(plan.metrics.deferredInventoryPercent, 25);
   assert.equal(plan.metrics.limitReached, true);
 });
 
@@ -73,8 +75,12 @@ test('selected inventory coverage is rounded and unknown for an empty inventory'
     { id: 'c', lastCheckAt: 2, pinned: false },
   ], 1);
   assert.equal(partial.metrics.selectedInventoryPercent, 33.3);
+  assert.equal(partial.metrics.deferredCount, 2);
+  assert.equal(partial.metrics.deferredInventoryPercent, 66.7);
   assert.equal(partial.metrics.limitReached, true);
   assert.equal(planNodePoolBatch([], 1).metrics.selectedInventoryPercent, null);
+  assert.equal(planNodePoolBatch([], 1).metrics.deferredCount, 0);
+  assert.equal(planNodePoolBatch([], 1).metrics.deferredInventoryPercent, null);
   assert.equal(planNodePoolBatch([], 1).metrics.limitReached, false);
   assert.equal(planNodePoolBatch([], 1).metrics.cursorWrappedPercent, null);
   assert.equal(planNodePoolBatch([{ id: 'a', lastCheckAt: null, pinned: false }], 3).metrics.limitReached, false);
@@ -111,7 +117,8 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
   const expected = [...nodes].sort(compare).slice(0, 3).map(node => node.id);
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
-  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
+  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, deferredCount: 4997, deferredInventoryPercent: 99.9,
+    maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
     cursorWrappedPercent: 0,
     selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null,

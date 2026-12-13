@@ -19,7 +19,10 @@ external storage, retention, or a production backup schedule.
 
 Migration `0005_backup_integrity.sql` adds a nullable SHA-256 digest to automatic
 backup metadata. New backups store the digest in the same transaction as their
-UTF-8 size and ordered chunks. Download checks consecutive chunk indexes, size,
+UTF-8 size and ordered chunks of at most 100,000 JavaScript characters (at most
+`ceil(32 MiB / 100,000)` chunks). Download bounds the number of fetched chunks
+and rejects oversized individual chunks before joining them, then checks
+consecutive chunk indexes, size,
 valid bounded backup JSON (a top-level object with a `nodes` array) and the digest before releasing the body. The same root shape is enforced before serialization so malformed internal payloads are not emitted as downloadable backups. Serialization also validates its produced JSON against that bounded parser, so inherited or custom `toJSON` hooks cannot emit a malformed root or omit the backup body. Exceptions from custom serialization hooks map to the same fixed invalid-backup error without exposing implementation details. Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged backup is rejected with a fixed validation error; its content is never returned.
 `X-Backup-Integrity: sha256` identifies full digest verification. Older records
 with no digest remain readable with `X-Backup-Integrity: legacy-size`; their

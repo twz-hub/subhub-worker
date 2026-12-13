@@ -100,7 +100,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
     medianEligibleEvidenceAgeMs: number | null; p90EligibleEvidenceAgeMs: number | null;
-    freshEligiblePercent: number | null; complete: boolean }> = [];
+    freshEligibleNodes: number; freshEligiblePercent: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
@@ -135,7 +135,8 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const freshEligiblePercent = eligibleEvidenceAges.length
       ? Math.round(freshEligibleCount * 1000 / eligibleEvidenceAges.length) / 10 : null;
     evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent,
-      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs, freshEligiblePercent, complete });
+      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
+      freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
     if (matchedNodes) {
       const ongoing = retained?.active === true;
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;

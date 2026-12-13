@@ -31,3 +31,10 @@ Phase 13 adds `metrics.cursorWrappedPercent`, the selected rows marked as
 wrapped divided by the selected batch size, rounded to one decimal place. It is
 zero if no selected rows wrapped and `null` for an empty selection. This
 convenience summary does not affect cursor traversal or candidate order.
+
+Phase 14 adds `metrics.deferredCount` and `deferredInventoryPercent` to show
+how much of the current inventory snapshot was not retained in this bounded
+plan. The count is inventory size minus retained candidates; the percentage
+uses the same denominator and one-decimal rounding as selected coverage. Empty
+inventories report zero deferred rows and `null` percentage. This does not
+represent the durable check queue or change ranking/execution.

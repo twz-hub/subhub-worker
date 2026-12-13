@@ -35,6 +35,11 @@ test('backup integrity validates digest, UTF8 length, contiguous chunks and lega
     () => db.prepare('UPDATE backup_chunks SET body=?').run(body.replace('完整', '损坏')),
     () => db.exec('UPDATE backup_chunks SET part=1'),
     () => db.exec('DELETE FROM backup_chunks'),
+    () => db.prepare('UPDATE backup_chunks SET body=?').run('x'.repeat(100_001)),
+    () => {
+      const insert = db.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)');
+      for (let part = 1; part <= Math.ceil(BACKUP_MAX_BODY / 100_000); part++) insert.run(name, part, 'x');
+    },
     () => db.exec('UPDATE backups SET size=size+1'),
     () => db.prepare('UPDATE backups SET sha256=?').run('not-a-digest'),
     () => {
