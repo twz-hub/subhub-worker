@@ -36,7 +36,7 @@ export interface DedupPolicyV2Plan {
     memberCount: number;
     sourceIds: string[];
     sourceCoverage: { distinctSources: number; sourceLinks: number; singleSourceMembers: number;
-      multiSourceMembers: number; unattributedMembers: number };
+      multiSourceMembers: number; multiSourceMemberPercent: number; unattributedMembers: number };
     keeperSourceCount: number;
     membersWithConfiguredSourcePriority: number;
     keeperPinned: boolean;
@@ -199,7 +199,9 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
           .map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
-      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers, multiSourceMembers, unattributedMembers },
+      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers,
+        multiSourceMembers, multiSourceMemberPercent: Math.round(multiSourceMembers * 1000 / members.length) / 10,
+        unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy),
       keeperMissingFieldCount: fields.filter(field => (keeper as unknown as Record<string, unknown>)[field] === undefined).length,

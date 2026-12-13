@@ -41,3 +41,8 @@ more than one source. The count complements `sharedSourceCount`: it describes
 multi-source coverage within identities, while the latter counts sources
 shared across different identities. Neither field exposes source IDs or
 changes keeper selection.
+
+Phase 16 adds `sourceCoverage.multiSourceMemberPercent` to each candidate group:
+the percentage of members linked to more than one distinct source, rounded to
+one decimal place. Candidate groups always contain at least two members; this
+is an aggregate only and does not alter keeper selection.

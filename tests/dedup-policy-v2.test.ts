@@ -16,7 +16,7 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
   assert.deepEqual(result.groups[0].duplicateIds, ['plain', 'remote']);
   assert.deepEqual(result.groups[0].sourceIds, ['feed', 'manual']);
   assert.deepEqual(result.groups[0].sourceCoverage, { distinctSources: 2, sourceLinks: 2, singleSourceMembers: 2,
-    multiSourceMembers: 0, unattributedMembers: 1 });
+    multiSourceMembers: 0, multiSourceMemberPercent: 0, unattributedMembers: 1 });
   assert.equal(result.groups[0].keeperSourceCount, 1);
   assert.equal(result.groups[0].keeperMissingFieldCount, 3);
   assert.equal(result.groups[0].keeperConflictingFieldCount, 2);
@@ -148,7 +148,8 @@ test('dedup source coverage counts cross-source links without exposing source pa
     { id: 'none', fingerprint },
   ]);
   assert.deepEqual(result.groups[0].sourceCoverage, {
-    distinctSources: 2, sourceLinks: 3, singleSourceMembers: 1, multiSourceMembers: 1, unattributedMembers: 1,
+    distinctSources: 2, sourceLinks: 3, singleSourceMembers: 1, multiSourceMembers: 1,
+    multiSourceMemberPercent: 33.3, unattributedMembers: 1,
   });
   assert.equal(result.groups[0].keeperSourceCount, 0);
   const attributed = buildDedupPolicyV2([

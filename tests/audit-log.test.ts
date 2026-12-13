@@ -10,7 +10,7 @@ test('audit retention is bounded, ordered, paginated and expiry removes old entr
   assert.equal(state.entries[0].id, 6);
   const first = auditLogPage(JSON.parse(JSON.stringify(state)), new URL('https://panel.invalid/api/audit?limit=2'), now + 205);
   assert.deepEqual(first.retention, { maxEntries: 200, maxAgeDays: 7, retainedEntries: 200, capacityPercent: 100,
-    expiringWithin24Hours: 0, expiringByOutcome: { success: 0, rejected: 0, failed: 0 }, oldestEntryAgeMs: 200 });
+    expiringWithin24Hours: 0, expiringByOutcome: { success: 0, rejected: 0, failed: 0 }, nextExpiryAt: null, oldestEntryAgeMs: 200 });
   assert.deepEqual(first.entries.map(entry => entry.id), [205, 204]);
   assert.equal(first.nextCursor, '204');
   const second = auditLogPage(state, new URL('https://panel.invalid/api/audit?limit=2&before=204'), now + 205);
@@ -29,11 +29,13 @@ test('audit retention reports bounded evidence expiring within one day', () => {
   assert.equal(result.retention.retainedEntries, 3);
   assert.equal(result.retention.oldestEntryAgeMs, AUDIT_RETENTION_MS - 60_000);
   assert.deepEqual(result.retention.expiringByOutcome, { success: 1, rejected: 0, failed: 0 });
+  assert.equal(result.retention.nextExpiryAt, new Date(now + 60_000).toISOString());
 });
 
 test('empty audit retention reports unknown oldest-entry age', () => {
   const result = auditLogPage(undefined, new URL('https://panel.invalid/api/audit'), now);
   assert.equal(result.retention.oldestEntryAgeMs, null);
+  assert.equal(result.retention.nextExpiryAt, null);
 });
 
 test('audit normalization strips arbitrary payload and only retains fixed actions and result metadata', () => {

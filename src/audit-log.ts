@@ -80,11 +80,13 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   const expiringWithin24Hours = expiringEntries.length;
   const expiringByOutcome = { success: 0, rejected: 0, failed: 0 };
   for (const entry of expiringEntries) expiringByOutcome[entry.outcome]++;
+  const nextExpiryAt = expiringEntries.length
+    ? new Date(Math.min(...expiringEntries.map(entry => Date.parse(entry.at) + AUDIT_RETENTION_MS))).toISOString() : null;
   const oldestEntryAgeMs = normalized.entries.length
     ? Math.max(0, nowMs - Date.parse(normalized.entries[0].at)) : null;
   return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
     retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10,
-    expiringWithin24Hours, expiringByOutcome, oldestEntryAgeMs },
+    expiringWithin24Hours, expiringByOutcome, nextExpiryAt, oldestEntryAgeMs },
     filters: { action, outcome: selectedOutcome },
     entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };
 }
