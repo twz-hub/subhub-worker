@@ -243,6 +243,12 @@
     origin = null;
   }
 
+  function orderedColumns(list) {
+    if (list.length !== viewOptions.columnIds.length) return null;
+    const columns = viewOptions.columnIds.map(id => list.find(node => node.id === id));
+    return columns.includes(undefined) ? null : columns;
+  }
+
   function update() {
     if (!trigger) return;
     trigger.hidden = !authorized();
@@ -251,9 +257,8 @@
     trigger.textContent = text('节点对比（2–4 个）', 'Compare (2–4)');
     if (panel.hidden) return;
     if (trigger.hidden || owner !== epoch()) return close(false);
-    if (list.length !== viewOptions.columnIds.length) return close();
-    const columns = viewOptions.columnIds.map(id => list.find(node => node.id === id));
-    if (columns.includes(undefined)) return close();
+    const columns = orderedColumns(list);
+    if (!columns) return close();
     const focused = ['input', 'select'].find(tag => content.querySelector(tag) === document.activeElement);
     render(content, columns, viewOptions);
     if (focused) content.querySelector(focused)?.focus();
@@ -281,8 +286,11 @@
     status = create('p', 'node-compare-v2-status'); status.setAttribute('role', 'status'); closeButton = create('button', 'btn btn-primary', text('关闭', 'Close')); closeButton.type = 'button'; closeButton.addEventListener('click', () => close());
     copyButton = create('button', 'btn btn-ghost', text('复制对比摘要', 'Copy comparison summary')); copyButton.type = 'button';
     copyButton.addEventListener('click', async () => {
-      if (!panel || panel.hidden || owner !== epoch()) return;
-      const summary = textSummary(selected(), viewOptions);
+      if (!panel || panel.hidden || copyButton.disabled) return;
+      if (!authorized() || owner !== epoch()) return close(false);
+      const columns = orderedColumns(selected());
+      if (!columns) return close();
+      const summary = textSummary(columns, viewOptions);
       if (!summary) return;
       if (!globalThis.navigator?.clipboard?.writeText) {
         status.textContent = text('此浏览器不支持剪贴板；可手动选择对比内容复制。', 'Clipboard is unavailable; select and copy the comparison manually.');

@@ -56,6 +56,47 @@ test('dashboard aggregates availability, quality, origins and complete quota evi
   assert.equal(data.origins[0].count, 1); assert.equal(data.sourceFresh, 1); assert.equal(data.sourceStale, 1); assert.equal(data.quotaKnown, 1); assert.equal(data.remaining, 700);
 });
 
+test('quota coverage separates exhausted snapshots from missing fields, even without loaded nodes', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language);
+  const sources = [
+    { total: 1024, upload: 100, download: 924 },
+    { total: 100, upload: 0, download: 120 },
+    { total: 4096, upload: 1024, download: 2048 },
+    { total: 800, upload: 1 },
+    { total: 0, upload: 0, download: 0 },
+  ].map(traffic => ({ name: 'PRIVATE_SOURCE', traffic, last_sync: '2026-12-12T11:00:00Z' }));
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  const data = api.analyze(null, sources, now);
+  assert.equal(data.quotaExhausted, 2);
+  assert.equal(data.remaining, 1024);
+  api.render(data);
+  assert.match(walk(root), /供应商剩余配额快照合计 1.0 KiB 3 \/ 5 个来源字段完整/);
+  assert.match(walk(root), /优先关注.*配额已用尽的来源数为 2/);
+  assert.doesNotMatch(walk(root), /PRIVATE_SOURCE/);
+  language = 'en'; api.render(data);
+  assert.match(walk(root), /3 \/ 5 complete source snapshots/);
+  assert.match(walk(root), /Sources with exhausted quota in the snapshot: 2/);
+  api.render(api.analyze(null, sources.slice(3), now));
+  assert.match(walk(root), /Unknown 0 \/ 2 complete source snapshots/);
+  assert.doesNotMatch(walk(root), /exhausted quota|safe numeric range/);
+});
+
+test('remaining quota overflow never presents a partial sum as a total', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  const sources = [Number.MAX_SAFE_INTEGER, 1, 5].map(total => ({ traffic: { total, upload: 0, download: 0 } }));
+  for (const ordered of [sources, [...sources].reverse()]) {
+    const data = api.analyze([], ordered, now);
+    assert.equal(data.quotaKnown, 3);
+    assert.equal(data.remaining, null);
+    api.render(data);
+    assert.match(walk(root), /未知 3 \/ 3 个来源字段完整。合计超出安全计算范围/);
+  }
+});
+
 test('stale status follows scoring freshness when history exists without last_check and rejects far-future checks', () => {
   const api = fixture();
   const data = api.analyze([

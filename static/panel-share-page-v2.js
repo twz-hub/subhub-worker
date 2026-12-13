@@ -126,12 +126,17 @@
       if (value) copy.disabled = download.disabled = true;
       else enableActions();
     };
-    const invalidate = () => {
+    const revokeReview = () => {
+      const restoreFocus = [reviewed, copy, download].includes(document.activeElement);
       operation++;
-      busy = false;
-      preview = null; output.textContent = ''; previewInfo.textContent = ''; copy.disabled = download.disabled = true;
-      generate.disabled = false; actions.setAttribute('aria-busy', 'false');
-      reviewed.checked = false; reviewed.disabled = clearPreview.disabled = true;
+      reviewed.checked = false; reviewed.disabled = true;
+      setBusy(false);
+      if (restoreFocus) generate.focus();
+    };
+    const invalidate = () => {
+      revokeReview();
+      preview = null; output.textContent = ''; previewInfo.textContent = '';
+      clearPreview.disabled = true;
       status.textContent = text('选项已变化；请重新生成预览。', 'Options changed; generate a new preview.');
     };
     const expireReview = captured => {
@@ -141,9 +146,7 @@
         (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow - age);
         return;
       }
-      operation++;
-      reviewed.checked = false; reviewed.disabled = true;
-      setBusy(false);
+      revokeReview();
       status.textContent = text('审核窗口已过期；快照仅供查看，请重新生成、检查并确认后再导出。',
         'The review window expired. This snapshot is view-only; regenerate, review and confirm before exporting.');
     };

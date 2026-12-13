@@ -165,6 +165,40 @@ test('review confirmation expires in the interface and requires a new checked pr
   assert.equal(actions[1].disabled, false);
 });
 
+test('expiry returns focus to generation only when the focused control becomes disabled', () => {
+  for (const target of ['review', 'copy', 'download', 'preview', 'clear', 'outside']) {
+    const view = fixture(), content = view.root.children[0];
+    const [generate, copy, download, clear] = content.children[3].children;
+    generate.events.click(); confirm(view);
+    const focused = { review: content.children[7].children[0], copy, download, clear,
+      preview: content.children[4], outside: generate.document.createElement('button') }[target];
+    focused.focus();
+    view.setClock(601000);
+    view.scheduled[0].callback();
+    assert.equal(generate.document.activeElement, focused.disabled ? generate : focused, target);
+    assert.equal(generate.document.activeElement.disabled, false);
+  }
+});
+
+test('source changes during review or export return focus to generation without copying or downloading', async () => {
+  for (const target of ['review', 'copy', 'download']) {
+    const view = fixture({ downloadText: () => assert.fail('stale download') });
+    const content = view.root.children[0], review = content.children[7].children[0];
+    const [generate, copy, download] = content.children[3].children;
+    generate.events.click();
+    if (target !== 'review') confirm(view);
+    const focused = { review, copy, download }[target];
+    focused.focus();
+    view.setSubs([{ node_count: 99 }]);
+    if (target === 'review') confirm(view);
+    else await focused.events.click();
+    assert.equal(view.copied.length, 0);
+    assert.equal(focused.disabled, true);
+    assert.equal(generate.document.activeElement, generate);
+    assert.equal(content.children[4].textContent, '');
+  }
+});
+
 test('old expiry callbacks leave cleared and regenerated previews alone, even with identical content', () => {
   const view = fixture(), actions = view.root.children[0].children[3].children, status = view.root.children[1];
   actions[0].events.click();

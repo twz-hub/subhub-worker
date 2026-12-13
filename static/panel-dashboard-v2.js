@@ -44,7 +44,8 @@
     const recentTrend = Array.from({ length: 7 }, (_, index) => ({ day: new Date(today - (6 - index) * DAY).toISOString().slice(0, 10), samples: 0, failures: 0 }));
     const distribution = Object.fromEntries(grades.map(grade => [grade, 0]));
     const originCounts = new Map();
-    let alive = 0, dead = 0, stale = 0, scoreTotal = 0, scored = 0, sourceFresh = 0, sourceStale = 0, quotaKnown = 0, remaining = 0;
+    let alive = 0, dead = 0, stale = 0, scoreTotal = 0, scored = 0, sourceFresh = 0, sourceStale = 0;
+    let quotaKnown = 0, quotaExhausted = 0, remaining = 0;
     for (const node of list) {
       if (node.status === 'alive') alive++;
       if (node.status === 'dead') dead++;
@@ -71,8 +72,10 @@
       } else sourceStale++;
       const traffic = record(source.traffic) ? source.traffic : null;
       if (traffic && integer(traffic.total) && traffic.total > 0 && integer(traffic.upload) && integer(traffic.download) && Number.isSafeInteger(traffic.upload + traffic.download)) {
-        const next = remaining + Math.max(0, traffic.total - traffic.upload - traffic.download);
-        if (Number.isSafeInteger(next)) { quotaKnown++; remaining = next; }
+        const available = Math.max(0, traffic.total - traffic.upload - traffic.download);
+        quotaKnown++;
+        if (!available) quotaExhausted++;
+        if (remaining !== null) remaining = integer(remaining + available) ? remaining + available : null;
       }
     }
     const availability = alive + dead ? Math.round(alive / (alive + dead) * 1000) / 10 : null;
@@ -99,7 +102,7 @@
       nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
       scored, averageScore: scored ? Math.round(scoreTotal / scored) : null,
       origins: [...originCounts].map(([key, count]) => ({ key, label: Object.hasOwn(origins, key) ? origins[key] : ['其他来源', 'Other'], count })).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)),
-      sources: subscriptions.length, sourceFresh, sourceStale, quotaKnown, remaining: quotaKnown ? remaining : null, generatedAt: new Date(clock).toISOString() };
+      sources: subscriptions.length, sourceFresh, sourceStale, quotaKnown, quotaExhausted, remaining: quotaKnown ? remaining : null, generatedAt: new Date(clock).toISOString() };
   }
 
   function metric(title, value, note, tone = '') {
@@ -178,6 +181,7 @@
     if (data.dead) list.appendChild(create('li', text(data.dead + ' 个节点最近测活失败：在节点列表按失效状态筛选，检查后再手动复测。', data.dead + ' nodes failed their latest probe: filter unavailable nodes in the list, review them and retest manually.')));
     if (data.stale) list.appendChild(create('li', text(data.stale + ' 个节点测活证据陈旧或缺失：按评分筛选后查看扣分解释，再决定是否更新证据。', data.stale + ' nodes have stale or missing probe evidence: filter by quality and review deductions before deciding to refresh evidence.')));
     if (data.sourceStale) list.appendChild(create('li', text(data.sourceStale + ' 个来源缺少 7 天内同步证据：在来源列表核对同步状态与出站策略。', data.sourceStale + ' sources lack sync evidence within 7 days: review source sync status and outbound policy.')));
+    if (data.quotaExhausted) list.appendChild(create('li', text('快照显示配额已用尽的来源数为 ' + data.quotaExhausted + '。请在导入页核对流量更新时间。', 'Sources with exhausted quota in the snapshot: ' + data.quotaExhausted + '. Check traffic update times on the Import page.')));
     if (!list.children.length) list.appendChild(create('li', text('当前快照未发现上述问题；不代表客户端连通性或带宽保证。', 'This snapshot shows none of these issues; it does not guarantee client connectivity or bandwidth.')));
     section.appendChild(list);
     return section;
@@ -207,11 +211,17 @@
       metric(text('平均评分', 'Average score'), data.averageScore === null ? text('待评估', 'Unrated') : data.averageScore + ' / 100', data.scored + ' / ' + data.total + text(' 个当前汇总节点有评分', ' currently summarized nodes rated')),
       metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : data.recentEvidence.failureRate + '%', data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failureRate > 0 ? 'warn' : 'good'),
       metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('评分检测到超过 24 小时或缺少可信时间', 'Scoring detects evidence older than 24 hours or missing a trusted timestamp'), data.stale ? 'warn' : 'good'));
-    if (data.sourcesLoaded) metrics.append(metric(text('来源状态', 'Source status'), data.sources ? data.sourceFresh + ' / ' + data.sources : text('无来源', 'No sources'), text('7 天内有同步证据', 'with sync evidence in 7 days')),
-      metric(text('供应商配额快照名义合计', 'Nominal supplier quota snapshot total'), formatBytes(data.remaining), text(data.quotaKnown + ' 个来源字段完整；来源可能共用账户并重复计数，不代表可用总量或平台流量。', data.quotaKnown + ' complete source snapshots; shared accounts may be double-counted. Not total available or platform traffic.')));
+    if (data.sourcesLoaded) {
+      const coverage = data.quotaKnown + ' / ' + data.sources + text(' 个来源字段完整。', ' complete source snapshots. ');
+      const limit = data.quotaKnown > 0 && data.remaining === null
+        ? text('合计超出安全计算范围。', 'The total exceeds the safe numeric range.')
+        : text('共用账户可能重复计数，实际可用量以供应商为准。此处不统计平台流量。', 'Shared accounts may be counted more than once. Check actual availability with the provider. Platform traffic is excluded.');
+      metrics.append(metric(text('来源状态', 'Source status'), data.sources ? data.sourceFresh + ' / ' + data.sources : text('无来源', 'No sources'), text('7 天内有同步证据', 'with sync evidence in 7 days')),
+        metric(text('供应商剩余配额快照合计', 'Remaining supplier quota snapshot total'), formatBytes(data.remaining), coverage + limit));
+    }
     content.appendChild(metrics);
     if (data.nodesTruncated || data.sourcesTruncated) content.appendChild(create('p', text('仅汇总前 5,000 个节点与前 100 个来源；超出部分未计入。', 'Summarizes only the first 5,000 nodes and 100 sources; additional records are excluded.'), 'panel-dashboard-v2-limit'));
-    if (data.dead || data.stale || data.sourceStale || (data.total && data.sourcesLoaded)) content.appendChild(renderAttention(data));
+    if (data.dead || data.stale || data.sourceStale || data.quotaExhausted || (data.total && data.sourcesLoaded)) content.appendChild(renderAttention(data));
     content.appendChild(create('p', text('统计范围限本页已加载的快照。生成时间 ', 'This summary covers data loaded on this page. Generated ') + data.generatedAt));
     if (!data.total) return;
     content.appendChild(renderChart(data));

@@ -96,6 +96,42 @@ test('copy summary reports success and failure, and stale clipboard completion c
   assert.match(dialog.textContent, /复制失败；请手动选择/);
 });
 
+test('copy keeps the displayed column order and reference after the loaded list is reordered', async () => {
+  const writes = [];
+  const view = fixture('en', { writeText: async value => writes.push(value) });
+  let nodes = view.nodes;
+  view.api.bind({ authorized: () => true, getSelected: () => ['a', 'b', 'c'], getNodes: () => nodes });
+  view.api.mount(view.document.createElement('div'));
+  view.api.open();
+  const reference = view.document.body.querySelector('select');
+  reference.value = '1';
+  reference.events.change();
+  nodes = [{ ...nodes[1], latency_ms: 100 }, nodes[2], nodes[0]];
+  view.api.update();
+  const copy = descendants(view.document.body).find(node => node.textContent === 'Copy comparison summary');
+  await copy.events.click();
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /Reference: Beta\n/);
+  assert.match(writes[0], /TCP latency:\n- <alpha> · 40 ms · 60 ms lower than reference\n- Beta · 100 ms\n- Gamma · Unknown/);
+});
+
+test('copy rejects a changed selection or lost access before the next update', async () => {
+  for (const changeSelection of [true, false]) {
+    const writes = [];
+    const view = fixture('en', { writeText: async value => writes.push(value) });
+    let selection = ['a', 'b'], allowed = true;
+    view.api.bind({ authorized: () => allowed, getSelected: () => selection, getNodes: () => view.nodes });
+    view.api.mount(view.document.createElement('div'));
+    view.api.open();
+    const copy = descendants(view.document.body).find(node => node.textContent === 'Copy comparison summary');
+    if (changeSelection) selection = ['a', 'c'];
+    else allowed = false;
+    await copy.events.click();
+    assert.equal(writes.length, 0);
+    assert.equal(view.document.body.children[0].hidden, true);
+  }
+});
+
 test('render creates accessible side-by-side table and marks known best values', () => {
   const view = fixture();
   const parent = view.document.createElement('div');
