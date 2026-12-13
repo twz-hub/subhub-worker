@@ -68,6 +68,48 @@ test('offline and restored notices never promise server availability or automati
   assert.equal(view.banner.hidden, false);
 });
 
+test('dismissed notices stay hidden through same-state network updates and reappear on a new condition', () => {
+  const view = fixture({ connection: { effectiveType: '2g' } });
+  const [message, dismiss] = view.banner.children;
+  dismiss.events.click();
+  view.navigator.connection.effectiveType = 'slow-2g';
+  view.networkListeners.get('change')();
+  view.listeners.get('online')();
+  assert.equal(view.banner.hidden, true);
+  view.language('en');
+  view.sync();
+  assert.equal(view.banner.hidden, true);
+  assert.match(message.textContent, /slow connection/);
+  view.navigator.onLine = false;
+  view.listeners.get('offline')();
+  assert.equal(view.banner.hidden, false);
+  assert.match(message.textContent, /device is offline/);
+  dismiss.events.click();
+  view.networkListeners.get('change')();
+  assert.equal(view.banner.hidden, true);
+  view.navigator.onLine = true;
+  view.listeners.get('online')();
+  assert.equal(view.banner.hidden, false);
+  assert.match(message.textContent, /slow connection/);
+});
+
+test('a past disconnection does not reappear as a stale recovery after a later slow connection', () => {
+  const view = fixture({ onLine: false, connection: { effectiveType: '4g' } });
+  view.navigator.onLine = true;
+  view.listeners.get('online')();
+  assert.equal(view.banner.dataset.state, 'restored');
+  view.banner.children[1].events.click();
+  view.networkListeners.get('change')();
+  assert.equal(view.banner.hidden, true);
+  view.navigator.connection.effectiveType = '2g';
+  view.networkListeners.get('change')();
+  assert.equal(view.banner.hidden, false);
+  view.navigator.connection.effectiveType = '4g';
+  view.networkListeners.get('change')();
+  assert.equal(view.banner.dataset.state, 'online');
+  assert.equal(view.banner.hidden, true);
+});
+
 test('weak-network and data-saver notices use only supported browser signals', () => {
   const view = fixture({ connection: { effectiveType: '2g' } });
   assert.equal(view.banner.dataset.state, 'slow');

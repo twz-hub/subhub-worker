@@ -16,7 +16,7 @@ function fixture(blocked = false, lang = 'zh') {
     replaceChildren() { this.children = []; }
     addEventListener(name, fn) { this.events[name] = fn; }
     setAttribute(name, value) { this.attributes[name] = value; }
-    focus() { document.activeElement = this; }
+    focus() { if (!this.disabled) document.activeElement = this; }
   }
   const nodes = new Map(), storage = new Map(); let authorized = true, epoch = 1;
   const dashboard = new Element('main'); dashboard.id = 'page-dashboard'; nodes.set(dashboard.id, dashboard);
@@ -202,22 +202,39 @@ test('one-step layout undo restores order and preset without changing storage sc
   assert.deepEqual(JSON.parse([...view.storage.values()][0]), { version: 2, preset: 'overview', order: ids });
   assert.deepEqual(view.dashboard.children.filter(node => ids.includes(node.id)).map(node => node.id), ids);
   assert.equal(view.root.children[6].disabled, true);
-  assert.equal(view.document.activeElement, view.root.children[6]);
+  assert.equal(view.document.activeElement, view.root.children[4].children[0]);
 });
 
-test('layout actions announce the resulting order and retain focus on reset and undo', () => {
+test('layout actions announce the resulting order and move focus to an available control', () => {
   const view = fixture(); view.enable();
   view.api.move(ids[0], 7);
   assert.equal(view.root.children[7].attributes['aria-live'], 'polite');
   assert.match(view.root.children[7].textContent, /布局顺序已更新/);
   assert.ok(view.root.children[7].textContent.indexOf('健康周报') < view.root.children[7].textContent.indexOf('地区分布'));
   view.root.children[6].events.click();
-  assert.equal(view.document.activeElement, view.root.children[6]);
+  assert.equal(view.document.activeElement, view.root.children[4].children[0]);
   assert.match(view.root.children[7].textContent, /已撤销布局调整/);
   view.api.move(ids[0], 7);
   view.root.children[5].events.click();
-  assert.equal(view.document.activeElement, view.root.children[5]);
+  assert.equal(view.document.activeElement, view.root.children[6]);
   assert.match(view.root.children[7].textContent, /已恢复默认顺序/);
+  view.root.children[6].events.click();
+  assert.equal(view.document.activeElement, view.root.children[6]);
+  assert.equal(view.document.activeElement.disabled, false);
+});
+
+test('undoing the only edit of a saved custom layout focuses the available reset action', () => {
+  const view = fixture(); view.enable();
+  view.api.move(ids[0], 7);
+  const checkbox = view.root.children[2].children[0];
+  checkbox.checked = false;
+  checkbox.events.change();
+  view.enable();
+  view.root.children[5].events.click();
+  view.root.children[6].events.click();
+  assert.equal(view.root.children[6].disabled, true);
+  assert.equal(view.document.activeElement, view.root.children[5]);
+  assert.equal(view.document.activeElement.disabled, false);
 });
 
 test('restore-default action is disabled when the active layout is already default', () => {

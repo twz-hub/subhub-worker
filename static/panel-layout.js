@@ -126,7 +126,7 @@
       button.disabled = !enabled; button.setAttribute('aria-pressed', String(activePreset === name));
       button.addEventListener('click', () => { if (valid()) applyPreset(name); });
       presetGroup.appendChild(button);
-      if (focusId === 'preset:' + name) presetFocus = button;
+      if (focusId === 'preset:' + name || (focusId === 'undo' && activePreset === name)) presetFocus = button;
     }
     const custom = create('span', text(...presetNames[activePreset])); custom.className = 'panel-layout-current-preset';
     custom.setAttribute('aria-live', 'polite'); presetGroup.appendChild(custom); root.appendChild(presetGroup);
@@ -141,7 +141,12 @@
     const orderSummary = operation ? order.map(moduleLabel).join(text('、', ', ')) : '';
     const storageNote = persisted ? text('顺序只保存在此浏览器；拖动不触发请求。', 'Order is saved only in this browser; dragging sends no requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.');
     const status = create('p', [operation, orderSummary, storageNote].filter(Boolean).join(' ')); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
-    (focusId === 'toggle' ? checkbox : focusId === 'reset' ? reset : focusId === 'undo' ? undoButton : presetFocus || focus)?.focus?.();
+    if (focusId === 'toggle') focus = checkbox;
+    if (focusId === 'reset' || focusId === 'undo') {
+      if (!undoButton.disabled) focus = undoButton;
+      else if (!reset.disabled) focus = reset;
+    }
+    (focus || presetFocus)?.focus?.();
   }
   function clear() { generation++; enabled = false; dragged = null; history = []; owner = null; root?.remove(); root = null; }
   function mount(parent) {

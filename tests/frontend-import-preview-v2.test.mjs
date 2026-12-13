@@ -78,6 +78,51 @@ test('local import preview search includes normalized region without revealing h
   assert.match(flatten(view.list), /edge-a/);
   assert.doesNotMatch(flatten(view.list), /edge-b|secret-a/);
 });
+test('unordered preview keywords must all match the same name, protocol and region sample', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 4, items: [
+    { name: 'Tokyo edge', type: 'vless', country: 'JP', server: 'private.invalid', port: 8443, dup: true },
+    { name: 'Tokyo exit', type: 'ss', country: 'JP' },
+    { name: 'Tokyo relay', type: 'vless', country: 'US' },
+    { name: 'Osaka exit', type: 'vless', country: 'JP' },
+  ] }, { language: 'en' });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children).find(child => child.tagName === 'input');
+  assert.match(search.placeholder, /keywords/);
+  search.value = ' JP  \t tokYo　VLESS '; search.events.input();
+  assert.equal(view.list.children.length, 1);
+  assert.match(view.list.textContent, /Tokyo edge/);
+  assert.doesNotMatch(view.list.textContent, /private/);
+  view.setFilter('new');
+  assert.match(view.list.textContent, /No nodes match/);
+  view.setFilter('duplicate');
+  controls.children.find(child => child.className?.includes('address-toggle')).click();
+  assert.match(view.list.textContent, /private.invalid:8443/);
+  for (const term of ['private.invalid', '8443']) {
+    search.value = 'Tokyo ' + term; search.events.input();
+    assert.match(view.list.textContent, /No nodes match/);
+  }
+});
+
+test('preview search waits for IME commit without consuming Escape or repeating the redraw', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 2, items: [{ name: '东京' }, { name: '大阪' }] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children).find(child => child.tagName === 'input');
+  const initial = view.list.children[0];
+  search.events.compositionstart();
+  search.value = 'dong'; search.events.input();
+  search.events.keydown({ key: 'Escape', preventDefault() { assert.fail('IME owns Escape'); } });
+  assert.equal(search.value, 'dong');
+  assert.equal(view.list.children[0], initial);
+  search.value = '东京'; search.events.compositionend();
+  assert.equal(view.list.children.length, 1);
+  const committed = view.list.children[0];
+  assert.match(committed.textContent, /东京/);
+  search.events.input();
+  assert.equal(view.list.children[0], committed);
+});
+
 test('Escape clears import preview search while preserving the selected status filter', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 2, items: [

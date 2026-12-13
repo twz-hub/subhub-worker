@@ -2109,26 +2109,26 @@ async function previewImport(payload, origin) {
       }
       const errorBox = $('#previewErrors');
       renderImportErrors(errorBox, errors, count);
-      const items = Array.isArray(d.items) ? d.items.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
       const list = $('#previewList');
-      list.hidden = items.length === 0;
-      const rows = items.slice(0, 60).map(it => {
-        const row = document.createElement('div'); row.className = 'pv-row' + (it.dup ? ' pv-dup' : '');
-        const type = document.createElement('span'); type.className = 'type-badge'; type.textContent = typeof it.type === 'string' ? it.type : '未知';
-        const name = document.createElement('span'); name.className = 'pv-name'; name.textContent = typeof it.name === 'string' ? it.name : '未命名节点';
-        const address = document.createElement('span'); address.className = 'pv-addr mono';
-        address.textContent = [it.server, it.port].filter(value => value !== null && value !== undefined).join(':');
-        const tag = document.createElement('span'); tag.className = 'pv-tag'; tag.textContent = it.dup ? '重复' : '新增';
-        row.append(type, name, address, tag); return row;
-      });
-      if (count > rows.length) {
-        const more = document.createElement('div'); more.className = 'muted import-preview-more';
-        more.textContent = '其余 ' + (count - rows.length) + ' 项未展开'; rows.push(more);
-      }
-      list.replaceChildren(...rows); list.setAttribute('aria-label', '预览节点列表');
       if (typeof globalThis.SubHubImportPreviewV2?.render === 'function') {
         list.hidden = false;
         globalThis.SubHubImportPreviewV2.render(list, d, { language: globalThis.SubHubI18n?.getLang?.() });
+      } else {
+        const items = Array.isArray(d.items) ? d.items.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
+        list.hidden = items.length === 0;
+        const rows = items.slice(0, 60).map(item => {
+          const row = document.createElement('div'); row.className = 'pv-row' + (item.dup ? ' pv-dup' : '');
+          const type = document.createElement('span'); type.className = 'type-badge'; type.textContent = typeof item.type === 'string' ? item.type : '未知';
+          const name = document.createElement('span'); name.className = 'pv-name'; name.textContent = typeof item.name === 'string' ? item.name : '未命名节点';
+          const address = document.createElement('span'); address.className = 'pv-addr'; address.textContent = '地址已隐藏';
+          const tag = document.createElement('span'); tag.className = 'pv-tag'; tag.textContent = item.dup ? '重复' : '新增';
+          row.append(type, name, address, tag); return row;
+        });
+        if (count > rows.length) {
+          const more = document.createElement('div'); more.className = 'muted import-preview-more';
+          more.textContent = '其余 ' + (count - rows.length) + ' 项未展开'; rows.push(more);
+        }
+        list.replaceChildren(...rows); list.setAttribute('aria-label', '预览节点列表');
       }
       list.setAttribute('aria-busy', 'false');
       const mask = $('#previewMask');

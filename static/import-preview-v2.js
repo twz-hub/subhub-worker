@@ -92,17 +92,22 @@
     list.setAttribute('aria-label', words('预览节点列表', 'Preview node list', lang));
     const searchLabel = doc.createElement('label'); searchLabel.textContent = words('查找预览节点 ', 'Find preview nodes ', lang);
     const search = doc.createElement('input'); search.type = 'search'; search.maxLength = 80; search.value = ''; search.autocomplete = 'off';
+    search.placeholder = words('用空格组合多个关键词', 'Separate keywords with spaces', lang);
     search.setAttribute('aria-label', words('按名称、协议或地区查找预览节点', 'Find preview nodes by name, protocol, or region', lang)); searchLabel.appendChild(search);
     const count = doc.createElement('p'); count.className = 'import-preview-v2-result-count'; count.setAttribute('role', 'status');
     const previewCounts = { all: data.items.length, new: data.items.filter(item => !item.duplicate).length, duplicate: data.items.filter(item => item.duplicate).length };
     const filters = [ ['all', words('全部', 'All', lang)], ['new', words('新增', 'New', lang)], ['duplicate', words('重复', 'Duplicate', lang)] ]; let active = 'all';
     const buttons = new Map();
+    let query = '', composing = false;
     const draw = () => {
       if (!current()) return;
       list.replaceChildren();
-      const query = search.value.trim().slice(0, 80).toLocaleLowerCase();
-      const shown = data.items.filter(item => (active === 'all' || active === (item.duplicate ? 'duplicate' : 'new')) &&
-        (item.name + ' ' + item.type + ' ' + item.country).toLocaleLowerCase().includes(query));
+      const terms = query.split(/\s+/).filter(Boolean);
+      const shown = data.items.filter(item => {
+        if (active !== 'all' && active !== (item.duplicate ? 'duplicate' : 'new')) return false;
+        const fields = (item.name + ' ' + item.type + ' ' + item.country).toLocaleLowerCase();
+        return terms.every(term => fields.includes(term));
+      });
       count.textContent = words('显示 ' + shown.length + ' / ' + data.items.length + ' 个预览节点；筛选不改变导入范围。', 'Showing ' + shown.length + ' / ' + data.items.length + ' preview nodes; filters do not change the import scope.', lang);
       list.setAttribute('role', shown.length ? 'list' : 'group');
       if (!shown.length) {
@@ -121,11 +126,19 @@
       });
     };
     filters.forEach(([value, label]) => { const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label + ' (' + previewCounts[value] + ')'; button.setAttribute('aria-pressed', String(value === active)); button.addEventListener('click', () => { if (!current()) return; active = value; buttons.forEach((node, key) => node.setAttribute('aria-pressed', String(key === active))); draw(); }); buttons.set(value, button); controls.appendChild(button); });
-    search.addEventListener('input', draw);
+    const updateSearch = () => {
+      const next = search.value.slice(0, search.maxLength).trim().toLocaleLowerCase();
+      if (next === query) return;
+      query = next;
+      draw();
+    };
+    search.addEventListener('compositionstart', () => { composing = true; });
+    search.addEventListener('compositionend', () => { composing = false; updateSearch(); });
+    search.addEventListener('input', event => { if (!composing && !event?.isComposing) updateSearch(); });
     search.addEventListener('keydown', event => {
-      if (!current() || event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || !search.value) return;
+      if (!current() || event.key !== 'Escape' || composing || event.isComposing || event.keyCode === 229 || !search.value) return;
       event.preventDefault(); event.stopPropagation();
-      search.value = ''; draw();
+      search.value = ''; updateSearch();
     });
     controls.appendChild(searchLabel);
     updateAddressToggle(); controls.appendChild(addressToggle);
@@ -133,7 +146,7 @@
     reset.textContent = words('重置预览筛选并隐藏地址', 'Reset preview filters and hide addresses', lang);
     reset.addEventListener('click', () => {
       if (!current()) return;
-      search.value = ''; active = 'all'; showAddresses = false;
+      search.value = ''; query = ''; active = 'all'; showAddresses = false;
       buttons.forEach((button, key) => button.setAttribute('aria-pressed', String(key === active)));
       updateAddressToggle(); draw(); search.focus?.();
     });

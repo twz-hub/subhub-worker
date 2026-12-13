@@ -34,7 +34,7 @@ class Element {
   contains(item) { return this === item || this.children.some(child => child.contains(item)); }
 }
 
-function harness(replies) {
+function harness(replies, preview) {
   const document = {
     activeElement: null,
     createElement(tag) { return new Element(tag, document); },
@@ -52,7 +52,7 @@ function harness(replies) {
     ${source}
     return previewImport;
   })()`, {
-    document, AbortController, URLSearchParams,
+    document, AbortController, URLSearchParams, SubHubImportPreviewV2: preview,
     $: selector => elements.get(selector.replace(/^#/, '')),
     isAdmin: () => true, requireRemoteHttp: () => true,
     post: async (path, payload) => { calls.push({ path, payload }); const reply = replies.shift(); return typeof reply === 'function' ? reply() : reply; },
@@ -85,6 +85,31 @@ test('preview explains exact counts and unavailable rename/removal diff without 
   view.elements.get('previewCancel').onclick();
   assert.equal(await pending, null);
   assert.equal(view.calls.length, 1);
+});
+
+test('fallback preview hides endpoints and enhanced preview receives the original data without intermediate rows', async () => {
+  const data = { count: 2, new_count: 1, dup_count: 1, items: [
+    { name: 'edge', type: 'ss', server: 'private.invalid', port: 8443, dup: true },
+    { name: 'relay', type: 'vless', server: '2001:db8::1', port: 443 },
+  ] };
+  for (const enhanced of [false, true]) {
+    const renders = [];
+    const view = harness([data], enhanced ? { render(list, payload) {
+      renders.push({ initialRows: list.childElementCount, payload });
+    } } : undefined);
+    const pending = view.previewImport({ mode: 'text', value: 'sample' });
+    await new Promise(resolve => setImmediate(resolve));
+    const list = view.elements.get('previewList');
+    assert.doesNotMatch(flatten(list), /private\.invalid|2001:db8|443/);
+    if (enhanced) {
+      assert.deepEqual(renders, [{ initialRows: 0, payload: data }]);
+    } else {
+      assert.match(flatten(list), /ss edge 地址已隐藏 重复.*vless relay 地址已隐藏 新增/);
+    }
+    view.elements.get('previewCancel').onclick();
+    assert.equal(await pending, null);
+    assert.equal(view.calls.length, 1);
+  }
 });
 
 test('untrusted parser errors and node names remain text and failures include a correction path', async () => {
