@@ -392,6 +392,23 @@ test('preview search waits for IME commit without consuming Escape or repeating 
   assert.equal(view.list.children[0], committed);
 });
 
+test('import preview strips bidi and control characters from displayed names without changing payload lines', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const hostileName = 'Alpha\u202e\n\u0000Beta';
+  const payload = { mode: 'text', value: `ss://same#${hostileName}` };
+  const data = { kind: 'links', count: 1, new_count: 1, dup_count: 0, errors: [], items: [
+    { name: hostileName, type: 'ss', dup: false },
+  ] };
+  const view = api.render(parent, data, {}, payload);
+  const row = view.list.children[0];
+  assert.equal(row.children[0].textContent, 'Alpha Beta');
+  assert.doesNotMatch(parent.textContent, /\u202e|\u0000/);
+  assert.equal(payload.value, `ss://same#${hostileName}`);
+
+  const blank = api.normalize({ ...data, items: [{ name: '\u202e\u0000\n', type: 'ss' }] });
+  assert.equal(blank.items[0].name, '未命名节点');
+});
+
 test('Escape clears import preview search while preserving the selected status filter', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 2, items: [

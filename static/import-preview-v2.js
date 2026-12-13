@@ -7,6 +7,10 @@
   let diffSequence = 0;
   const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const text = (value, fallback = '') => typeof value === 'string' && value.length <= MAX_TEXT ? value : fallback;
+  const displayName = value => text(value, '未命名节点')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ').trim() || '未命名节点';
   const language = value => value === 'en' ? 'en' : 'zh';
   const words = (zh, en, lang) => language(lang) === 'en' ? en : zh;
   const normalizeSearch = value => value.normalize('NFC').toLocaleLowerCase();
@@ -25,7 +29,7 @@
     const rawItems = Array.isArray(input.items) ? input.items.slice(0, MAX_ITEMS) : [];
     const items = rawItems.map(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-      return { name: text(item.name, '未命名节点'), type: text(item.type, '未知协议'), server: text(item.server),
+      return { name: displayName(item.name), type: text(item.type, '未知协议'), server: text(item.server),
         port: number(item.port), country: text(item.country), duplicate: item.dup === true };
     }).filter(Boolean);
     const known = [count, added, duplicates].every(value => value !== null);
