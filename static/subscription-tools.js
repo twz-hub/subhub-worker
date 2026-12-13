@@ -130,28 +130,36 @@
     forget.disabled = !allowed || !!active || !generated;
   }
 
-  function clear() {
+  function clearGenerated() {
+    generated = null;
+    copying = null;
+    copy.setAttribute('aria-busy', 'false');
+    copy.textContent = '复制刚生成配置';
+    copy.hidden = true;
+  }
+
+  function suspend() {
     if (active) {
       clearTimeout(active.timeout);
       active.controller.abort();
     }
     active = null;
+    status.textContent = '';
+    retry.hidden = true;
+    retryAction = null;
+    clearGenerated();
+    panel.hidden = true;
+    controls();
+  }
+
+  function clear() {
     session = null;
     sources = [];
     sourcesTruncated = false;
     source.replaceChildren();
     source.value = '';
     target.value = 'clash';
-    status.textContent = '';
-    retry.hidden = true;
-    retryAction = null;
-    generated = null;
-    copying = null;
-    copy.setAttribute('aria-busy', 'false');
-    copy.textContent = '复制刚生成配置';
-    copy.hidden = true;
-    panel.hidden = true;
-    controls();
+    suspend();
   }
 
   function synchronize() {
@@ -166,6 +174,7 @@
 
   function begin() {
     if (!synchronize() || active) return null;
+    clearGenerated();
     const owner = { session, controller: new AbortController(), timeout: null };
     owner.timeout = setTimeout(() => owner.controller.abort(), 30000);
     active = owner;
@@ -194,10 +203,7 @@
     if (!synchronize()) return;
     const current = selected();
     const invalidated = !!generated && (generated.sourceId !== current?.id || generated.format !== target.value || !sameSession(generated.session, session));
-    if (invalidated) {
-      generated = null;
-      copy.hidden = true;
-    }
+    if (invalidated) clearGenerated();
     controls();
     retry.hidden = true;
     retryAction = null;
@@ -211,8 +217,6 @@
   }
 
   async function loadSources() {
-    generated = null;
-    copy.hidden = true;
     const owner = begin();
     if (!owner) return;
     status.textContent = '正在读取订阅来源…';
@@ -260,8 +264,7 @@
   retry.addEventListener('click', () => retryAction?.());
   forget.addEventListener('click', () => {
     if (!synchronize() || active || !generated) return;
-    generated = null;
-    copy.hidden = true;
+    clearGenerated();
     status.textContent = '暂存配置正文已从当前页面清除；下载文件和系统剪贴板不会被删除。需要再次复制时请重新下载。';
     controls();
     download.focus?.();
@@ -272,8 +275,7 @@
   copy.addEventListener('click', async () => {
     if (copying) return;
     if (!synchronize() || !generated || !sameSession(generated.session, session)) {
-      generated = null;
-      copy.hidden = true;
+      clearGenerated();
       status.textContent = '复制内容已清除，请重新下载当前来源配置。';
       return;
     }
@@ -282,23 +284,22 @@
       return;
     }
     const owner = generated;
-    const attempt = { generated: owner, session };
-    copying = attempt;
+    copying = owner;
     copy.disabled = true;
     copy.setAttribute('aria-busy', 'true');
     copy.textContent = '正在复制…';
     status.textContent = '正在复制配置正文；内容含敏感连接信息。';
     try {
       await navigator.clipboard.writeText(owner.text);
-      if (copying !== attempt || generated !== owner || !sameSession(owner.session, currentSession())) return;
+      if (generated !== owner || !sameSession(owner.session, currentSession())) return;
       status.textContent = '配置正文已复制到剪贴板。剪贴板内容包含敏感连接信息，请勿粘贴到不可信位置。';
     } catch {
-      if (copying !== attempt || generated !== owner || !sameSession(owner.session, currentSession())) return;
+      if (generated !== owner || !sameSession(owner.session, currentSession())) return;
       generated = null;
       copy.hidden = true;
       status.textContent = '复制失败；为避免保留配置正文，请重新下载后从文件中复制。';
     } finally {
-      if (copying === attempt) {
+      if (copying === owner) {
         copying = null;
         copy.setAttribute('aria-busy', 'false');
         copy.textContent = '复制刚生成配置';
@@ -312,8 +313,6 @@
     if (!current || current.node_count < 1 || !['clash', 'singbox', 'base64'].includes(target.value)) return;
     const owner = begin();
     if (!owner) return;
-    generated = null;
-    copy.hidden = true;
     const format = target.value;
     status.textContent = '正在生成来源配置…';
     retry.hidden = true;
@@ -352,8 +351,7 @@
         }
       } catch {
         if (!ownsRequest(owner)) return;
-        generated = null;
-        copy.hidden = true;
+        clearGenerated();
       }
       if (!ownsRequest(owner)) return;
       const size = formatBytes(blob.size);
@@ -374,7 +372,7 @@
 
   const page = document.getElementById('page-import');
   if (page) new MutationObserver(() => {
-    if (!page.hidden) loadSources();
+    if (page.hidden) suspend(); else loadSources();
   }).observe(page, { attributes: true, attributeFilter: ['hidden'] });
 
   window.SubHubSubscriptionTools = Object.freeze({

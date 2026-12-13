@@ -33,10 +33,11 @@ function fixture(useFocusHelpers = false) {
   const api = context.window.SubHubCommandPalette;
   const dependencies = { authorized: () => authorized, epoch: () => epoch, getNodes: () => nodes,
     goto: id => calls.push(['goto', id]), onNode: id => calls.push(['node', id]) };
+  let closeTop;
   if (useFocusHelpers) {
     let focusOrigin;
-    dependencies.openDialogFocus = (mask, input, origin) => { calls.push(['open']); focusOrigin = origin; input.focus(); };
-    dependencies.closeDialogFocus = () => { calls.push(['close']); if (focusOrigin?.isConnected) focusOrigin.focus(); };
+    dependencies.openDialogFocus = (mask, input, origin, close) => { calls.push(['open']); focusOrigin = origin; closeTop = close; input.focus(); };
+    dependencies.closeDialogFocus = () => { calls.push(['close']); closeTop = null; if (focusOrigin?.isConnected) focusOrigin.focus(); };
   }
   api.bind(dependencies);
   const parent = new Element(); api.mount(parent);
@@ -44,12 +45,13 @@ function fixture(useFocusHelpers = false) {
   const [, input, results, status, close] = dialog.children;
   const key = (key, extra = {}) => {
     const event = { key, target: document.activeElement, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra };
+    if (closeTop && key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); closeTop(); }
     listeners.get('keydown')(event); return event;
   };
   return { api, parent, mask, dialog, input, results, status, close, document, calls, key,
     setNodes(value) { nodes = value; }, setSession(value, nextEpoch = epoch + 1) { authorized = value; epoch = nextEpoch; },
     setModal(value) { modal = value; }, setLang(value) { lang = value; },
-    search(value) { input.value = value; input.events.input(); } };
+    search(value) { input.value = value; input.events.input({ target: input }); } };
 }
 
 test('global Ctrl+K and Meta+K open local navigation and keyboard execution', () => {
@@ -79,6 +81,21 @@ test('Escape clears an active search before closing the palette', () => {
   assert.equal(view.document.activeElement, view.input);
   view.key('Escape');
   assert.equal(view.api.isOpen(), false);
+});
+
+test('the shared dialog Escape callback clears the query and focuses search before closing', () => {
+  const view = fixture(true);
+  view.parent.focus(); view.api.open(); view.search('settings'); view.close.focus();
+  view.key('Escape');
+  assert.equal(view.input.value, '');
+  assert.equal(view.document.activeElement, view.input);
+  assert.ok(view.results.children.length > 1);
+  assert.equal(view.api.isOpen(), true);
+  assert.deepEqual(view.calls, [['open']]);
+  view.key('Escape');
+  assert.equal(view.document.activeElement, view.parent);
+  assert.equal(view.api.isOpen(), false);
+  assert.deepEqual(view.calls, [['open'], ['close']]);
 });
 
 test('listbox options contain no nested interactive controls and remain pointer-selectable', () => {
@@ -203,6 +220,42 @@ test('filtered results remain keyboard navigable and stale click targets cannot 
   assert.deepEqual(view.calls, [['node', 'one']]);
   stale.click();
   assert.deepEqual(view.calls, [['node', 'one']]);
+});
+
+test('refresh follows the selected node across reordering and translation even if its id matches a page', () => {
+  const view = fixture();
+  const first = { id: 'one', name: 'Settings A' }, second = { id: 'settings', name: 'Settings B' };
+  view.setNodes([first, second]); view.api.open(); view.search('settings');
+  view.key('End');
+  const stale = view.results.children[2];
+  view.setNodes([{ ...second, name: 'Settings renamed' }, first]); view.setLang('en'); view.api.sync();
+  stale.click();
+  assert.deepEqual(view.calls, []);
+  assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-1');
+  assert.match(view.results.children[1].textContent, /Settings renamed.*Node details/);
+  assert.equal(view.results.children[1].attributes['aria-selected'], 'true');
+  view.key('Enter');
+  assert.deepEqual(view.calls, [['node', 'settings']]);
+});
+
+test('a removed selection requires a new choice before Enter and a new query resets to the first result', () => {
+  const remaining = [{ id: 'one', name: 'Tokyo A' }, { id: 'two', name: 'Tokyo B' }];
+  for (const [key, expected] of [['ArrowDown', 0], ['ArrowUp', 1]]) {
+    const view = fixture();
+    view.setNodes([...remaining, { id: 'old', name: 'Tokyo C' }]);
+    view.api.open(); view.search('Tokyo'); view.key('End');
+    view.setNodes(remaining); view.api.sync(); view.api.sync();
+    assert.equal(view.input.attributes['aria-activedescendant'], undefined);
+    assert.ok(view.results.children.every(row => row.attributes['aria-selected'] === 'false'));
+    view.key('Enter');
+    assert.deepEqual(view.calls, []);
+    view.key(key);
+    assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-' + expected);
+    view.search('Tok');
+    assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-0');
+    view.key('Enter');
+    assert.deepEqual(view.calls, [['node', 'one']]);
+  }
 });
 
 test('Home and End move the active result to the first or last option without moving focus', () => {

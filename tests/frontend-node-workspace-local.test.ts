@@ -76,7 +76,7 @@ test('thousands of nodes are processed without sorting, copying records or repea
 });
 
 test('summary rendering uses text nodes and clears stale content without network access', () => {
-  const { module } = fixture();
+  const { module, context } = fixture();
   const parent: any = {
     children: [{ textContent: 'stale' }],
     ownerDocument: { createElement(tag: string) { return { tag, className: '', textContent: '' }; } },
@@ -88,6 +88,17 @@ test('summary rendering uses text nodes and clears stale content without network
     ['当前结果 1 个', '存活 0 个 · 0%（占当前结果）', '待评估 1 个']);
   module.renderSummary(parent, []);
   assert.equal(parent.children[1].textContent, '暂无节点数据');
+  let language = 'en';
+  context.SubHubI18n = { getLang: () => language };
+  const nodes = [{ status: 'alive' }, { status: 'unknown' }, { status: 'dead', latency_ms: 4000 }];
+  const summaryText = () => Array.from(parent.children, (child: any) => child.textContent);
+  module.renderSummary(parent, nodes);
+  assert.deepEqual(summaryText(), ['Current results 3', 'Alive 1 · 33.3% of current results', 'Unrated 1']);
+  module.renderSummary(parent, []);
+  assert.deepEqual(summaryText(), ['Current results 0', 'No node data', 'Unrated 0']);
+  language = 'zh-CN';
+  module.renderSummary(parent, nodes);
+  assert.deepEqual(summaryText(), ['当前结果 3 个', '存活 1 个 · 33.3%（占当前结果）', '待评估 1 个']);
   assert.equal(module.renderSummary(null, []).total, 0);
   assert.doesNotMatch(source, /\bfetch\s*\(|XMLHttpRequest|innerHTML/);
 });

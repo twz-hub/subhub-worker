@@ -36,6 +36,8 @@ test('quality badges expose the displayed score to assistive technology and dist
   assert.match(render(poor), /<summary aria-label="Quality: 0 Poor, scoring evidence">0 Poor<\/summary>/);
   assert.match(render(unknown), /<summary aria-label="Quality: Unrated, scoring evidence">— Unrated<\/summary>/);
   assert.match(render(excellent), /<summary aria-label="Quality: 100 Excellent, scoring evidence">100 Excellent<\/summary>/);
+  assert.doesNotMatch(render(excellent), /−0/);
+  assert.match(render(poor), /−55/);
 });
 
 test('quality ordering keeps pin tiers and puts unmeasured nodes last without changing inventory', () => {

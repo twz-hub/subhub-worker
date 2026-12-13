@@ -33,6 +33,30 @@ test('skip navigation focuses visible current heading only on explicit action', 
   assert.equal(root.children[0].attributes['aria-controls'], 'page-nodes');
 });
 
+test('personal workspace routes announce the current page in both languages and skip to its content', () => {
+  const view = fixture(), root = view.body.children[0], [skip, status] = root.children;
+  for (const [route, chinese, english] of [
+    ['my-home', '个人总览', 'Personal overview'], ['my-nodes', '线路状态', 'Route status'],
+    ['my-tools', '连接工具', 'Connection tools'], ['my-account', '账户中心', 'Account center'],
+  ]) {
+    const section = view.element(), heading = view.element();
+    view.document.getElementById = id => id === `page-${route}` ? section : null;
+    view.setPage(route); view.setLanguage('zh-CN');
+    assert.equal(view.api.update(), true);
+    assert.equal(root.hidden, false);
+    assert.equal(skip.attributes['aria-controls'], `page-${route}`);
+    assert.equal(status.textContent, `当前页面：${chinese}`);
+    skip.events.click();
+    assert.equal(view.document.activeElement, section);
+    section.querySelector = () => heading;
+    view.setLanguage('en'); view.api.update();
+    assert.equal(status.textContent, `Current page: ${english}`);
+    assert.equal(view.document.activeElement, section);
+    skip.events.click();
+    assert.equal(view.document.activeElement, heading);
+  }
+});
+
 test('hidden pages, invalid routes and visible dialogs block skip focus', () => {
   const view = fixture(); view.section.hidden = true;
   assert.equal(view.api.jump(), false);

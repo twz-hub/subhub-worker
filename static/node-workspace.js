@@ -58,7 +58,11 @@
     const summary = summarize(nodes);
     if (!parent || typeof parent.replaceChildren !== 'function') return summary;
     const document = parent.ownerDocument || globalThis.document;
-    const values = [
+    const values = globalThis.SubHubI18n?.getLang?.() === 'en' ? [
+      `Current results ${summary.total}`,
+      summary.total ? `Alive ${summary.alive} · ${summary.alivePct}% of current results` : 'No node data',
+      `Unrated ${summary.quality.unknown}`,
+    ] : [
       `当前结果 ${summary.total} 个`,
       summary.total ? `存活 ${summary.alive} 个 · ${summary.alivePct}%（占当前结果）` : '暂无节点数据',
       `待评估 ${summary.quality.unknown} 个`,

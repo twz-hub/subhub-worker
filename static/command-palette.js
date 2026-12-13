@@ -36,8 +36,7 @@
   function close(restore = true) {
     if (!mask) return;
     const sameSession = current();
-    if (!restore || !sameSession) origin = null;
-    if (!restore || !sameSession) recent = [];
+    if (!restore || !sameSession) { origin = null; recent = []; }
     mask.hidden = true;
     if (typeof dependencies.closeDialogFocus === 'function') dependencies.closeDialogFocus(mask);
     else if (restore && sameSession && visible(origin)) origin.focus();
@@ -52,12 +51,19 @@
     trigger?.setAttribute('aria-expanded', 'false');
   }
 
+  function dismiss() {
+    if (!input.value || !current()) { close(); return; }
+    input.value = '';
+    search();
+    input.focus();
+  }
+
   function choose(index, generation = searchGeneration) {
     if (generation !== searchGeneration) return;
     if (!current()) { close(false); return; }
     const item = matches[index];
     if (!item) return;
-    recent = [{ kind: item.kind, id: item.id, name: item.name }, ...recent.filter(entry => entry.kind !== item.kind || entry.id !== item.id)].slice(0, 8);
+    recent = [{ kind: item.kind, id: item.id }, ...recent.filter(entry => entry.kind !== item.kind || entry.id !== item.id)].slice(0, 8);
     close();
     if (item.kind === 'page') dependencies.goto?.(item.id);
     else dependencies.onNode?.(item.id);
@@ -88,7 +94,7 @@
     input.setAttribute('aria-label', label('搜索页面或节点名称，可按类型、地区、状态、分组筛选', 'Search pages or nodes; filter by type, region, status, or group'));
     heading.textContent = label('搜索与跳转', 'Search and navigate');
     closeButton.textContent = label('关闭', 'Close');
-    if (!mask.hidden) search();
+    if (!mask.hidden) search(true);
   }
 
   function parseQuery(value) {
@@ -148,8 +154,9 @@
     return 3;
   }
 
-  function search() {
+  function search(refresh = false) {
     if (!current()) { close(false); return; }
+    const previous = matches[active];
     const generation = ++searchGeneration;
     const queryText = input.value.trim().slice(0, 128);
     const parsed = parseQuery(queryText);
@@ -185,7 +192,8 @@
       matches.push(...ranked.flat().slice(0, Math.max(0, 20 - matches.length)));
     }
     matches = matches.slice(0, 20);
-    active = 0;
+    if (!refresh) active = 0;
+    else if (previous) active = matches.findIndex(item => item.kind === previous.kind && item.id === previous.id);
     results.replaceChildren();
     results.scrollTop = 0;
     for (const [index, item] of matches.entries()) {
@@ -213,11 +221,6 @@
     mask.hidden = false;
     trigger?.setAttribute('aria-expanded', 'true');
     input.value = '';
-    input.placeholder = label('搜索页面或节点（引号短语；type:/region:/status:/group:）', 'Search pages or nodes ("phrases"; type:/region:/status:/group:)');
-    input.setAttribute('aria-label', label('搜索页面或节点名称，可按类型、地区、状态、分组筛选', 'Search pages or nodes; filter by type, region, status, or group'));
-    heading.textContent = label('搜索与跳转', 'Search and navigate');
-    trigger.textContent = label('搜索跳转 Ctrl+K', 'Search Ctrl+K');
-    closeButton.textContent = label('关闭', 'Close');
     search();
     if (typeof dependencies.openDialogFocus === 'function') {
       const guardedOrigin = {
@@ -225,7 +228,7 @@
         closest(selector) { return origin?.closest?.(selector); },
         focus() { if (current() && visible(origin)) origin.focus(); },
       };
-      dependencies.openDialogFocus(mask, input, guardedOrigin, () => close());
+      dependencies.openDialogFocus(mask, input, guardedOrigin, dismiss);
     }
     else input.focus();
     return true;
@@ -240,8 +243,7 @@
           (document.activeElement !== input || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return;
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation?.();
-        if (input.value) { input.value = ''; search(); }
-        else close();
+        dismiss();
       }
       else if (event.key === 'Home' || event.key === 'End') {
         if (!matches.length) return;
@@ -251,7 +253,9 @@
       }
       else if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
         event.preventDefault();
-        active = matches.length ? (active + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length : 0;
+        if (!matches.length) return;
+        const next = event.key === 'ArrowDown' ? active + 1 : Math.max(active, 0) - 1;
+        active = (next + matches.length) % matches.length;
         highlight();
       } else if (event.key === 'Enter' && document.activeElement === input) { event.preventDefault(); choose(active); }
       else if (event.key === 'Tab' && typeof dependencies.openDialogFocus !== 'function') {
@@ -276,7 +280,7 @@
     input = create('input', 'input'); input.type = 'search'; input.maxLength = 128;
     input.setAttribute('role', 'combobox'); input.setAttribute('aria-autocomplete', 'list'); input.setAttribute('aria-expanded', 'true');
     input.setAttribute('aria-controls', 'commandPaletteResults'); input.setAttribute('aria-label', label('搜索页面或节点名称', 'Search page or node names'));
-    input.addEventListener('input', search);
+    input.addEventListener('input', () => search());
     results = create('ul', 'command-results'); results.id = 'commandPaletteResults'; results.setAttribute('role', 'listbox');
     status = create('p', 'command-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     closeButton = create('button', 'btn btn-ghost', label('关闭', 'Close')); closeButton.type = 'button'; closeButton.addEventListener('click', () => close());

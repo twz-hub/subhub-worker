@@ -18,8 +18,8 @@ test('seventh block preserves static copy capture and module dependency order', 
   assert.ok(app.includes("SubHubPanelDeferredAssets?.register('healthTrends'"));
 });
 
-test('node navigation loads batch and comparison styles once and retries failed styles on re-entry', () => {
-  assert.doesNotMatch(html, /href="\/node-(?:batch|compare)\.css"/);
+test('node and import navigation load their styles once and retry failed styles on re-entry', () => {
+  assert.doesNotMatch(html, /href="\/(?:node-batch|node-compare|subscription-tools)\.css"/);
   const links = new Map(), requests = [];
   const document = {
     querySelector: selector => links.get(selector),
@@ -32,7 +32,7 @@ test('node navigation loads batch and comparison styles once and retries failed 
     } },
   };
   const context = { document, state: { me: { authenticated: true } }, isAdmin: () => true, $$: () => [],
-    window: { scrollTo() {} }, location: {}, history: { pushState() {} }, loadNodes() {}, refreshSummary() {} };
+    window: { scrollTo() {} }, location: {}, history: { pushState() {} }, loadNodes() {}, refreshSummary() {}, loadSubs() {} };
   runInNewContext(app.slice(app.indexOf('const VALID_PAGES'), app.indexOf('function navigateFromLocation(')), context);
   context.goto('dashboard');
   assert.deepEqual(requests, []);
@@ -42,6 +42,74 @@ test('node navigation loads batch and comparison styles once and retries failed 
   links.get('link[href="/node-compare.css"]').onerror();
   context.goto('nodes');
   assert.deepEqual(requests, ['/node-batch.css', '/node-compare.css', '/node-compare.css']);
+  context.goto('import');
+  context.goto('import');
+  assert.deepEqual(requests.slice(3), ['/subscription-tools.css']);
+  links.get('link[href="/subscription-tools.css"]').onerror();
+  context.goto('import');
+  assert.deepEqual(requests.slice(3), ['/subscription-tools.css', '/subscription-tools.css']);
+});
+
+test('shared Escape respects composition, held keys and earlier handlers before calling the top dialog', () => {
+  let keydown, closed = 0;
+  const dialogFocusStack = [{ mask: {}, close() { assert.fail('underlying dialog must not receive Escape'); } },
+    { mask: {}, close() { closed++; } }];
+  const document = { addEventListener(name, handler) { assert.equal(name, 'keydown'); keydown = handler; } };
+  const start = app.indexOf('/* Escape only closes the top dialog');
+  runInNewContext(app.slice(start, app.indexOf('setInterval(() =>', start)), { document, dialogFocusStack });
+  for (const extra of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
+    keydown({ key: 'Escape', ...extra, preventDefault() { assert.fail('this key must be ignored'); } });
+  }
+  assert.equal(closed, 0);
+  const event = { key: 'Escape', preventDefault() { this.defaultPrevented = true; } };
+  keydown(event);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(closed, 1);
+});
+
+test('the palette follows node query resets and accepted responses, ignoring stale loads', async () => {
+  const snapshots = [], pending = [];
+  const state = { page: 'nodes', nodes: [{ id: 'old' }], filters: {}, nodeQueryKey: '', selected: new Set() };
+  const context = { state, URLSearchParams, $: () => ({}), api: () => new Promise(resolve => pending.push(resolve)),
+    clearSortedNodeCache() {}, refreshNodeFacets() {}, updateBatchBar() {}, renderNodes() {},
+    SubHubCommandPalette: { sync() { snapshots.push(state.nodes.map(node => node.id).join(',')); } } };
+  runInNewContext(app.slice(app.indexOf('let nodeLoadFailNotified'), app.indexOf('const FAIL_REASON_LABELS')), context);
+  const stale = context.loadNodes();
+  state.filters.q = 'new';
+  const current = context.loadNodes();
+  assert.deepEqual(snapshots, ['']);
+  pending[1]({ nodes: [{ id: 'new' }], total: 1 });
+  await current;
+  pending[0]({ nodes: [{ id: 'old' }], total: 1 });
+  await stale;
+  assert.deepEqual(snapshots, ['', 'new']);
+});
+
+test('language changes refresh empty node counts while preserving loading and retry controls', () => {
+  const summary = { ownerDocument: { createElement: () => ({}) }, replaceChildren(...children) { this.children = children; } };
+  const count = {}, list = { innerHTML: 'loading' };
+  const elements = { '#nodeWorkspaceSummary': summary, '#nodeResultCount': count, '#nodeList': list };
+  let onChange, language = 'en';
+  const context = {
+    state: { me: { authenticated: true }, page: 'nodes', nodes: [], nodeQueryKey: null },
+    isAdmin: () => true, $: selector => elements[selector],
+    SubHubI18n: { bind(options) { onChange = options.onChange; }, getLang: () => language,
+      t: (key, values) => `${language} ${key} ${values.count}` },
+    renderNodes() { assert.fail('must not replace the node list'); },
+  };
+  runInNewContext(readFileSync(new URL('../static/node-workspace.js', import.meta.url), 'utf8'), context);
+  runInNewContext(app.slice(app.indexOf('function hasAnyNode()'), app.indexOf('/* 节点列表事件')), context);
+  runInNewContext(app.slice(app.indexOf('globalThis.SubHubI18n?.bind({ onChange:'), app.indexOf('globalThis.SubHubI18n?.mount(')), context);
+  onChange();
+  assert.equal(count.textContent, 'en overview.count 0');
+  assert.equal(summary.children[1].textContent, 'No node data');
+  assert.equal(list.innerHTML, 'loading');
+  language = 'zh-CN';
+  list.innerHTML = '<button id="retryNodes">重新加载</button>';
+  onChange();
+  assert.equal(count.textContent, 'zh-CN overview.count 0');
+  assert.equal(summary.children[1].textContent, '暂无节点数据');
+  assert.match(list.innerHTML, /retryNodes/);
 });
 
 test('new modules are cleared on authentication loss and read-only trends are never auto-refreshed', () => {

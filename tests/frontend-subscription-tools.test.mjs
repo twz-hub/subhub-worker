@@ -307,6 +307,89 @@ test('a delayed clipboard failure cannot clear a newer generated config', async 
   assert.equal(view.copied.at(-1), 'new config');
 });
 
+test('a replacement export can be copied while an earlier clipboard request is pending', async () => {
+  const view = fixture();
+  await load(view);
+  const generate = async text => {
+    const exporting = view.download.click();
+    view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => text }) });
+    await exporting;
+  };
+  await generate('old config');
+  const firstGate = deferred(); view.clipboardGate = firstGate;
+  const first = view.copy.click();
+  view.forget.click();
+  await generate('new config');
+  assert.equal(view.copy.disabled, false);
+  assert.equal(view.copy['aria-busy'], 'false');
+  const secondGate = deferred(); view.clipboardGate = secondGate;
+  const second = view.copy.click();
+  const pending = view.status.textContent;
+  firstGate.reject(new Error('Old write denied')); await first;
+  assert.equal(view.copy.disabled, true);
+  assert.equal(view.copy['aria-busy'], 'true');
+  assert.equal(view.status.textContent, pending);
+  secondGate.resolve(); await second;
+  assert.deepEqual(view.copied, ['new config']);
+  assert.equal(view.requests.length, 3);
+});
+
+test('leaving the import page clears staged text and aborts late downloads while preserving the format', async () => {
+  const view = fixture();
+  view.page.hidden = false;
+  await load(view);
+  view.target.value = 'singbox'; view.target.dispatch('change');
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => 'old config' }) });
+  await exporting;
+  view.page.hidden = true; view.observer();
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.forget.hidden, true);
+  assert.equal(view.status.textContent, '');
+  assert.equal(view.requests.length, 2);
+  view.page.hidden = false;
+  view.observer();
+  assert.equal(view.requests.length, 3);
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [
+    { id: 'source-b', name: 'Source B', node_count: 1 }, { id: 'source-a', name: 'Source A', node_count: 2 },
+  ] }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.source.value, 'source-a');
+  assert.equal(view.target.value, 'singbox');
+  assert.equal(view.copy.hidden, true);
+  const pending = view.download.click();
+  const request = view.requests.at(-1);
+  const blob = deferred();
+  request.resolve({ ok: true, blob: () => blob.promise });
+  await Promise.resolve();
+  view.page.hidden = true; view.observer();
+  assert.equal(request.options.signal.aborted, true);
+  blob.resolve({ text: async () => 'stale config' }); await pending;
+  assert.equal(view.objectUrls.length, 1);
+  assert.equal(view.downloads.length, 1);
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.status.textContent, '');
+});
+
+test('leaving during a source refresh ignores a late response after returning', async () => {
+  const view = fixture();
+  view.page.hidden = false; view.observer();
+  const first = view.requests[0];
+  view.page.hidden = true; view.observer();
+  assert.equal(first.options.signal.aborted, true);
+  assert.equal(view.panel.hidden, true);
+  view.page.hidden = false; view.observer();
+  assert.equal(view.requests.length, 2);
+  view.requests[1].resolve(sourceResponse('Current', 'current'));
+  await new Promise(resolve => setImmediate(resolve));
+  first.resolve(sourceResponse('Stale', 'stale'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.source.value, 'current');
+  assert.equal(view.panel.hidden, false);
+  assert.equal(view.download.disabled, false);
+  assert.equal(view.retry.hidden, true);
+});
+
 test('operator can clear the in-page sensitive export and pagehide clears it too', async () => {
   const view = fixture();
   await load(view);

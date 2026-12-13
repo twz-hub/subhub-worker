@@ -484,33 +484,12 @@ function modalCore(title, body, okText, input, isInput, okClass) {
       else $('#modalOk').focus();
     }, 60);
     let settled = false;
-    const escHandler = e => {
-      if (e.defaultPrevented || dialogFocusStack[dialogFocusStack.length - 1]?.mask !== mask) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        done(null);
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const focusable = $$('.modal button:not(:disabled), .modal input:not(:disabled), .modal a[href], .modal [tabindex]:not([tabindex="-1"])', mask)
-        .filter(el => !el.hidden && el.getClientRects().length);
-      if (!focusable.length) { e.preventDefault(); return; }
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (e.shiftKey && (document.activeElement === first || !mask.contains(document.activeElement))) {
-        e.preventDefault(); last.focus();
-      } else if (!e.shiftKey && (document.activeElement === last || !mask.contains(document.activeElement))) {
-        e.preventDefault(); first.focus();
-      }
-    };
-    document.addEventListener('keydown', escHandler);
     const done = v => {
       if (settled) return;
       settled = true;
       clearTimeout(focusTimer);
       if (cancelActiveModal === cancel) cancelActiveModal = null;
       closeDialogFocus(mask);
-      document.removeEventListener('keydown', escHandler);
       $('#modalOk').onclick = null;
       $('#modalCancel').onclick = null;
       mask.onclick = null;
@@ -526,8 +505,8 @@ function modalCore(title, body, okText, input, isInput, okClass) {
     $('#modalCancel').onclick = () => done(null);
     mask.onclick = e => { if (e.target === mask) done(null); };
     inputEl.onkeydown = e => {
-      if (e.key === 'Enter') done(inputValue());
-      if (e.key === 'Escape') { e.preventDefault(); done(null); }
+      if (e.key !== 'Enter' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
+      done(inputValue());
     };
   });
 }
@@ -717,18 +696,18 @@ function goto(page, options) {
     else void ensureUserWorkspace();
     return;
   }
-  if (page === 'nodes') { loadNodeStyles(); loadNodes(true); }
+  if (page === 'nodes') { loadPageStyles('/node-batch.css', '/node-compare.css'); loadNodes(true); }
   if (page === 'dashboard') {
     globalThis.SubHubPanelDashboardV2?.update();
     refreshSummary();
   }
   if (page === 'sub') { refreshPreview(); loadTokens(); }
-  if (page === 'import') { loadSubs(); }
+  if (page === 'import') { loadPageStyles('/subscription-tools.css'); loadSubs(); }
   if (page === 'settings') loadSettings();
 }
 
-function loadNodeStyles() {
-  for (const href of ['/node-batch.css', '/node-compare.css']) {
+function loadPageStyles(...styles) {
+  for (const href of styles) {
     if (document.querySelector(`link[href="${href}"]`)) continue;
     const link = document.createElement('link');
     link.rel = 'stylesheet';
@@ -1127,6 +1106,7 @@ async function loadNodes(showLoading) {
       state.nodeQueryKey = null;
       state.nodes = []; state.selected.clear();
       clearSortedNodeCache();
+      globalThis.SubHubCommandPalette?.sync();
       globalThis.SubHubHealthAnalytics?.updateNodes([]);
       if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
       updateBatchBar();
@@ -1141,6 +1121,7 @@ async function loadNodes(showLoading) {
     state.nodeTotal = d.total;
     state.nodes = d.nodes;
     clearSortedNodeCache();
+    globalThis.SubHubCommandPalette?.sync();
     globalThis.SubHubNodeWorkspace?.clearCache();
     refreshNodeFacets();
     globalThis.SubHubI18n?.apply(document);
@@ -1360,9 +1341,9 @@ function renderNodeRow(n) {
   const qualityEnglish = globalThis.SubHubI18n?.getLang?.() === 'en';
   const qualityExplanation = globalThis.SubHubNodeQuality?.explainQuality?.(rawQuality, globalThis.SubHubI18n?.getLang?.()) || null;
   const qualityDetails = qualityExplanation
-    ? qualityExplanation.reasons.map(reason => reason.title + (reason.points === null ? '' : (qualityEnglish ? ' (−' + reason.points + ')' : '（−' + reason.points + '）')) +
-      (qualityEnglish ? ': ' : '：') + reason.detail).join(qualityEnglish ? '; ' : '；') + (qualityEnglish ? ' · ' : ' · ') +
-      (qualityExplanation.calculation?.note || '') + (qualityEnglish ? ' ' : ' ') +
+    ? qualityExplanation.reasons.map(reason => reason.title + (!reason.points ? '' : (qualityEnglish ? ' (−' + reason.points + ')' : '（−' + reason.points + '）')) +
+      (qualityEnglish ? ': ' : '：') + reason.detail).join(qualityEnglish ? '; ' : '；') + ' · ' +
+      (qualityExplanation.calculation?.note || '') + ' ' +
       (qualityExplanation.evidence.samples === null ? (qualityEnglish ? 'Samples unknown' : '样本未知') : qualityExplanation.evidence.samples + ' / ' + qualityExplanation.evidence.maximumSamples +
       (qualityEnglish ? ' valid TCP samples' : ' 个有效TCP样本')) + ' · ' + qualityExplanation.evidence.skipped
     : (quality.reasons.join('；') || '当前未扣分');
@@ -1510,6 +1491,11 @@ function hasAnyNode() {
   return (state.nodeTotal ?? state.summary?.total ?? state.nodes.length) > 0;
 }
 
+function renderNodeSummary(resultNodes) {
+  globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), resultNodes);
+  $('#nodeResultCount').textContent = globalThis.SubHubI18n?.t('overview.count', { count: resultNodes.length }) ?? ('当前结果 ' + resultNodes.length + ' 个');
+}
+
 function updateBatchBar() {
   const sel = state.selected;
   $('#nodeBatch').dataset.selected = String(sel.size > 0);
@@ -1524,8 +1510,7 @@ function updateBatchBar() {
   $('#selInfo').textContent = sel.size ? (globalThis.SubHubI18n?.t('nodes.selectedCount', { count: sel.size }) ?? ('已选 ' + sel.size + ' 个节点')) : '';
   $('#nodeSelectionCount').textContent = $('#selInfo').textContent;
   const resultNodes = sortedNodes();
-  globalThis.SubHubNodeWorkspace?.renderSummary($('#nodeWorkspaceSummary'), resultNodes);
-  $('#nodeResultCount').textContent = globalThis.SubHubI18n?.t('overview.count', { count: resultNodes.length }) ?? ('当前结果 ' + resultNodes.length + ' 个');
+  renderNodeSummary(resultNodes);
   $('#btnTestVisible').disabled = !resultNodes.length || !!state.runtime?.checking;
   const cbAll = $('#cbAll');
   if (cbAll) {
@@ -3156,7 +3141,7 @@ document.addEventListener('keydown', e => {
 
 /* Escape only closes the top dialog, including dialogs opened by late requests. */
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
   const top = dialogFocusStack[dialogFocusStack.length - 1];
   if (top && !top.mask.hidden) { e.preventDefault(); top.close(); }
 });
@@ -3722,6 +3707,7 @@ globalThis.SubHubI18n?.bind({ onChange: () => {
   }
   globalThis.SubHubPanelPreferences?.applyTheme();
   if (state.nodeQueryKey !== null) renderNodes();
+  else if (state.page === 'nodes') renderNodeSummary([]);
   if (state.summary) {
     const summary = state.summary;
     $('#stAlivePct').textContent = globalThis.SubHubI18n?.getLang() === 'en'

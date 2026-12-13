@@ -1,7 +1,11 @@
 'use strict';
 
 (() => {
-  const pages = Object.freeze({ dashboard: ['总览', 'Overview'], nodes: ['节点工作区', 'Node workspace'], import: ['导入', 'Import'], sub: ['订阅', 'Subscriptions'], settings: ['设置', 'Settings'], 'my-subscription': ['我的订阅', 'My subscription'] });
+  const pages = Object.freeze({
+    dashboard: ['总览', 'Overview'], nodes: ['节点工作区', 'Node workspace'], import: ['导入', 'Import'], sub: ['订阅', 'Subscriptions'], settings: ['设置', 'Settings'],
+    'my-home': ['个人总览', 'Personal overview'], 'my-subscription': ['我的订阅', 'My subscription'], 'my-nodes': ['线路状态', 'Route status'],
+    'my-tools': ['连接工具', 'Connection tools'], 'my-account': ['账户中心', 'Account center'],
+  });
   const preferenceKey = 'subhub_a11y_display_v1';
   const motionPreferenceKey = 'subhub_a11y_motion_v1';
   let dependencies = {}, root = null, button = null, status = null, contrastButton = null, motionButton = null, settingNote = null, motionNote = null, owner = null, revision = 0;
