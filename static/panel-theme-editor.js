@@ -192,6 +192,7 @@
     const actions = create('div'); actions.className = 'theme-editor-controls'; let applyButton = null;
     for (const [field, label, action] of [['apply', text('应用主题', 'Apply theme'), apply], ['discard', text('放弃预览', 'Discard preview'), discard], ['undo', text('撤销上次操作', 'Undo last action'), undo], ['reset', text('恢复默认', 'Restore defaults'), reset]]) {
       const button = create('button', label); button.type = 'button'; button.className = 'btn btn-ghost';
+      if (field === 'undo' && previous) button.textContent = text('撤销并恢复为', 'Undo and restore ') + describe(previous);
       button.disabled = field === 'undo' ? !previous : field === 'discard' && same(draft, applied);
       button.dataset.themeField = field;
       if (field === 'apply') applyButton = button;

@@ -224,6 +224,29 @@ test('Escape clears a region search without resetting the selected sort', () => 
   assert.match(root.textContent, /3 \/ 3/);
 });
 
+test('map search keeps the input mounted until IME composition finishes', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'US' }, { country: 'JP' }, {}] });
+  const root = api.mount(parent);
+  const search = descendants(root).find(element => element.tag === 'input');
+  search.value = 'wei'; search.events.input({ isComposing: true });
+  assert.ok(root.contains(search));
+  for (const event of [
+    { key: 'Escape', isComposing: true },
+    { key: 'Escape', keyCode: 229 },
+  ]) {
+    let prevented = 0, stopped = 0;
+    search.events.keydown({ ...event, preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+    assert.equal(prevented, 0);
+    assert.equal(stopped, 0);
+    assert.equal(search.value, 'wei');
+    assert.match(root.textContent, /3 \/ 3/);
+  }
+  search.value = '未知'; search.events.compositionend();
+  assert.match(root.textContent, /1 \/ 3/);
+  assert.equal(activeElement.value, '未知');
+});
+
 test('node refresh preserves focus within the active region search and sort controls', () => {
   const api = fixture(), parent = new Element('main');
   let nodes = [{ country: 'US' }, { country: 'JP' }];

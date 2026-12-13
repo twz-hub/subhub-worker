@@ -136,6 +136,20 @@ test('preview can be discarded and applied theme can be undone locally', () => {
   assert.equal(view.document.body.dataset.panelCorners, undefined);
   assert.equal(view.api.undo(), false);
 });
+test('undo shows the preset it will restore even while previewing a different draft', () => {
+  const view = fixture(false, JSON.stringify({ version: 1, palette: 'forest', corners: 'square' }));
+  const undo = () => descendants(view.root).find(node => node.dataset.themeField === 'undo');
+  view.api.reset();
+  view.api.preview({ version: 1, palette: 'ocean', corners: 'round' });
+  assert.equal(undo().textContent, '撤销并恢复为森林 · 小圆角');
+  view.english();
+  assert.equal(undo().textContent, 'Undo and restore Forest · Small corners');
+  undo().events.click();
+  assert.equal(view.document.body.dataset.panelPalette, 'forest');
+  assert.equal(view.document.body.dataset.panelCorners, 'square');
+  assert.equal(undo().disabled, true);
+  assert.equal(undo().textContent, 'Undo last action');
+});
 test('discard and undo controls are disabled when there is nothing to change', () => {
   const view = fixture();
   const nodes = descendants(view.root);

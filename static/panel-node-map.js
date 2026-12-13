@@ -91,9 +91,15 @@
     const reset = create('button', text('重置地区视图', 'Reset region view'), 'btn btn-ghost panel-node-map-reset'); reset.type = 'button';
     reset.setAttribute('aria-label', text('清除地区搜索并恢复默认排序', 'Clear region search and restore default sorting'));
     controls.append(searchLabel, sortLabel, reset); body.appendChild(controls);
-    search.addEventListener('input', () => { if (current()) { regionQuery = search.value.trim().slice(0, 12).toLowerCase(); render(data, 'search'); } });
+    const filterRegions = event => {
+      if (!current() || event?.isComposing) return;
+      regionQuery = search.value.trim().slice(0, 12).toLowerCase();
+      render(data, 'search');
+    };
+    search.addEventListener('input', filterRegions);
+    search.addEventListener('compositionend', filterRegions);
     search.addEventListener('keydown', event => {
-      if (!current() || event.key !== 'Escape' || !search.value) return;
+      if (!current() || event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || !search.value) return;
       event.preventDefault(); event.stopPropagation();
       regionQuery = ''; render(data, 'search');
     });

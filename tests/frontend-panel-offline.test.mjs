@@ -115,6 +115,39 @@ test('freshness deadlines update idle pages locally and clear cancels timers', (
   assert.equal(view.timers.size, 0);
 });
 
+test('snapshot focus follows the forget control on timer and data updates until expiry', () => {
+  const view = fixture(); view.api.update(summary);
+  const forget = () => view.root.querySelector('.offline-forget');
+  const original = forget(); original.focus();
+  const timer = [...view.timers.values()][0];
+  view.advance(timer.delay); timer.callback();
+  original.onclick();
+  assert.ok(forget());
+  assert.equal(view.document.activeElement, forget());
+  view.api.update({ ...summary, alive: 6, dead: 1 });
+  assert.equal(view.document.activeElement, forget());
+  view.advance(24 * 60 * 60 * 1000 + 1); view.api.sync();
+  assert.equal(forget(), null);
+  assert.equal(view.document.activeElement, view.root);
+});
+
+test('retry focus follows translations, falls back offline and never takes focus from other controls', () => {
+  const view = fixture(() => assert.fail('no automatic retry'));
+  view.api.update(summary); view.api.markUnavailable();
+  const retry = () => view.root.querySelector('.offline-retry');
+  retry().focus();
+  view.setLanguage('en'); view.api.sync();
+  assert.equal(view.document.activeElement, retry());
+  assert.equal(retry().textContent, 'Retry overview');
+  view.navigator.onLine = false; view.events.get('offline')();
+  assert.equal(retry(), null);
+  assert.equal(view.document.activeElement, view.root);
+  const outside = new view.root.constructor(); outside.focus();
+  view.navigator.onLine = true; view.events.get('online')();
+  assert.ok(retry());
+  assert.equal(view.document.activeElement, outside);
+});
+
 test('user can explicitly forget the in-memory snapshot and retain the manual retry path', () => {
   const view = fixture();
   view.api.bind({ authorized: () => true, epoch: () => 1, refresh: async () => false });
@@ -189,6 +222,10 @@ test('retry reports pending and failed states, can be retried, and returns focus
   retry().focus();
   const failed = retry().onclick();
   assert.equal(root.attributes['aria-busy'], 'true');
+  assert.equal(retry().attributes['aria-disabled'], 'true');
+  assert.ok(!retry().disabled);
+  await retry().onclick();
+  assert.equal(attempts, 1);
   assert.equal(root.querySelector('.offline-retry'), view.document.activeElement);
   assert.match(root.children.map(node => node.textContent).join(' '), /正在手动读取最新总览/);
   finishFirst(false);
@@ -201,6 +238,7 @@ test('retry reports pending and failed states, can be retried, and returns focus
   await succeeded;
   assert.equal(attempts, 2);
   assert.equal(root.querySelector('.offline-retry'), null);
+  assert.equal(view.document.activeElement, root);
   assert.equal(root.dataset.state, 'online');
 });
 
