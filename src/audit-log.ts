@@ -108,14 +108,20 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   let oldestAt: number | null = null, latestExpiringAt: number | null = null;
   const expiring: AuditEntry[] = [];
   const expiringByOutcome = { success: 0, rejected: 0, failed: 0 };
+  const expiryByAction = new Map<string, { retained: number; expiringWithin24Hours: number; nextExpiryAt: number }>();
   for (const entry of retained) {
     const at = Date.parse(entry.at);
     if (oldestAt === null || at < oldestAt) oldestAt = at;
+    const expiry = expiryByAction.get(entry.action) || { retained: 0, expiringWithin24Hours: 0, nextExpiryAt: at + AUDIT_RETENTION_MS };
+    expiry.retained++;
+    expiry.nextExpiryAt = Math.min(expiry.nextExpiryAt, at + AUDIT_RETENTION_MS);
     if (nowMs - at >= AUDIT_RETENTION_MS - 86_400_000) {
       expiring.push(entry);
       expiringByOutcome[entry.outcome]++;
+      expiry.expiringWithin24Hours++;
       if (latestExpiringAt === null || at > latestExpiringAt) latestExpiringAt = at;
     }
+    expiryByAction.set(entry.action, expiry);
   }
   const nextExpiryAt = oldestAt !== null && expiring.length ? new Date(oldestAt + AUDIT_RETENTION_MS).toJSON() : null;
   const expiringThrough = latestExpiringAt === null ? null : new Date(latestExpiringAt).toISOString();
@@ -123,6 +129,9 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
     retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10,
     expiringWithin24Hours: expiring.length, expiringByOutcome, expiringByAction: auditActionCounts(expiring),
+    expiryByAction: [...expiryByAction].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+      .map(([action, details]) => ({ action, retained: details.retained,
+        expiringWithin24Hours: details.expiringWithin24Hours, nextExpiryAt: new Date(details.nextExpiryAt).toISOString() })),
     expiringThrough, nextExpiryAt, oldestEntryAgeMs },
     filters, matchingEntries: matching.length,
     entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };

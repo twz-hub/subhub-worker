@@ -115,6 +115,23 @@ empty list on a truncated sample leaves later nodes unchecked. Use `issues=1`
 once, optionally with `format` and `limit`. Combining it with `summary=1`
 returns 400.
 
+Phase 19 adds `nodes[].diagnostics[].issues`, which lists actionable issue codes
+with `fields`, the safe field names associated with that issue. It never
+includes field values. Missing-credential issues identify the required keys
+that are absent or blank; empty-field issues list the omitted keys. Protocol
+support notices such as `PIN_SHA256_SUPPORTED` remain in `codes` but are not
+issues and do not qualify a node for issue filtering. Protocol-level failures
+without a safe field-level cause have an empty `fields` list. The existing
+`preservedFields`, `droppedFields`, and `codes` keep their prior shapes and
+meaning.
+
+Each `byFormat` row adds `issueCounts`, unique node-format occurrences for
+each actionable code, sorted by code. The denominator is `issueNodes`, not
+`evaluatedNodes`; support notices are excluded. Thus counts may exceed
+`issueNodes` because a node can have multiple problems, while an empty issue
+sample always returns an empty list. Existing `codeCounts` still covers all
+diagnostic codes and uses `evaluatedNodes` as its sample.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

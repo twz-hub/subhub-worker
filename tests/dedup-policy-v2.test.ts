@@ -98,13 +98,37 @@ test('dedup keeper reason identifies the first stable tie-break without exposing
     const result = buildDedupPolicyV2(scenario.nodes, scenario.policy);
     assert.equal(result.groups[0].keeperId, scenario.keeper);
     assert.equal(result.groups[0].keeperReason, scenario.reason);
+    assert.ok(result.groups[0].duplicateIds.includes(result.groups[0].keeperDecision.runnerUpId!));
+    assert.equal(result.groups[0].keeperDecision.comparedMembers, 2);
+    assert.equal(result.groups[0].keeperDecision.decisiveCriterion, scenario.reason);
+    assert.equal(Object.values(result.counts.keeperReasons).reduce((total, count) => total + count, 0), 1);
   }
   const pinnedPolicy = buildDedupPolicyV2([
     { id: 'manual', fingerprint, source: 'manual' }, { id: 'pinned-feed', fingerprint, source: 'sub:feed', pinned: true },
   ], { keeperPriority: 'pinned-first' });
   assert.equal(pinnedPolicy.groups[0].keeperReason, 'pinned_priority');
+  assert.deepEqual(pinnedPolicy.groups[0].keeperDecision.precedingTieBreaks, []);
   const json = JSON.stringify(scenarios.map(scenario => buildDedupPolicyV2(scenario.nodes, scenario.policy)));
   assert.ok(!json.includes(fingerprint));
+});
+
+test('keeper decision quantifies only the adjacent runner-up and exact preceding ties', () => {
+  const nodes = [
+    { id: 'keeper', fingerprint, sourceId: 'preferred', created: '2024-01-01' },
+    { id: 'runner-up', fingerprint, sourceId: 'preferred', created: '2024-01-01' },
+    { id: 'last', fingerprint, sourceId: 'other', created: '2025-01-01' },
+  ];
+  const plan = buildDedupPolicyV2(nodes, { sourcePriority: ['preferred'] });
+  assert.deepEqual(plan.groups[0].keeperDecision, { runnerUpId: 'runner-up', comparedMembers: 2,
+    decisiveCriterion: 'stable_id', precedingTieBreaks: ['manual_priority', 'pinned_priority', 'configured_source_priority', 'created_order'] });
+  const shuffled = buildDedupPolicyV2([...nodes].reverse(), { sourcePriority: ['preferred'] });
+  assert.deepEqual(shuffled, plan);
+  assert.deepEqual(shuffled.groups[0].keeperDecision, plan.groups[0].keeperDecision);
+  assert.equal(plan.counts.keeperReasons.stable_id, 1);
+  assert.equal(Object.values(plan.counts.keeperReasons).reduce((total, count) => total + count, 0), plan.counts.candidateGroups);
+  assert.deepEqual(buildDedupPolicyV2([]).counts.keeperReasons,
+    { manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
+  assert.doesNotMatch(JSON.stringify(plan), /[a-f]{64}/);
 });
 
 test('endpoint conflict review counts shared ownership once per affected endpoint across distinct identities', () => {

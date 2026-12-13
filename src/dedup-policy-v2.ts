@@ -42,6 +42,8 @@ export interface DedupPolicyV2Plan {
     membersWithConfiguredSourcePriority: number;
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
+    keeperDecision: { runnerUpId: string | null; comparedMembers: number; decisiveCriterion: DedupKeeperReason | null;
+      precedingTieBreaks: DedupKeeperReason[] };
     keeperMissingFieldCount: number;
     keeperConflictingFieldCount: number;
     fullyPopulatedConflictFields: number;
@@ -55,7 +57,8 @@ export interface DedupPolicyV2Plan {
     identitiesWithMultipleSources: number; sharedNameCount: number; identitiesWithSharedNames: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
-    redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number };
+    redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number;
+    keeperReasons: Record<DedupKeeperReason, number> };
 }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
@@ -143,12 +146,31 @@ function compareNode(left: Node, right: Node, policy: DedupPolicyV2): number {
 
 function keeperReason(keeper: Node, runnerUp: Node, policy: DedupPolicyV2): DedupKeeperReason {
   const keeperRank = keeperRankValue(keeper, policy), runnerUpRank = keeperRankValue(runnerUp, policy);
-  const firstDifference = keeperRank.findIndex((value, index) => value !== runnerUpRank[index]);
-  if (firstDifference === 0) return policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority';
-  if (firstDifference === 1) return policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority';
-  if (firstDifference === 2) return 'configured_source_priority';
-  if (firstDifference === 3) return 'created_order';
+  const firstDifference = keeperRank.findIndex((value, criterionIndex) => value !== runnerUpRank[criterionIndex]);
+  return keeperCriterion(firstDifference, policy);
+}
+
+function keeperCriterion(criterionIndex: number, policy: DedupPolicyV2): DedupKeeperReason {
+  if (criterionIndex === 0) return policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority';
+  if (criterionIndex === 1) return policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority';
+  if (criterionIndex === 2) return 'configured_source_priority';
+  if (criterionIndex === 3) return 'created_order';
   return 'stable_id';
+}
+
+function keeperCriteria(policy: DedupPolicyV2): DedupKeeperReason[] {
+  return [policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority',
+    policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority',
+    'configured_source_priority', 'created_order', 'stable_id'];
+}
+
+function keeperDecision(keeper: Node, runnerUp: Node | undefined, policy: DedupPolicyV2) {
+  if (!runnerUp) return { runnerUpId: null, comparedMembers: 1, decisiveCriterion: null, precedingTieBreaks: [] };
+  const keeperRank = keeperRankValue(keeper, policy), runnerUpRank = keeperRankValue(runnerUp, policy);
+  const firstDifference = keeperRank.findIndex((value, criterionIndex) => value !== runnerUpRank[criterionIndex]);
+  const criteria = keeperCriteria(policy);
+  const precedingTieBreaks = criteria.slice(0, firstDifference);
+  return { runnerUpId: runnerUp.id, comparedMembers: 2, decisiveCriterion: keeperCriterion(firstDifference, policy), precedingTieBreaks };
 }
 
 export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): DedupPolicyV2Plan {
@@ -217,6 +239,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
         unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy),
+      keeperDecision: keeperDecision(keeper, ordered[1], policy),
       keeperMissingFieldCount: fields.filter(field => keeper[field] === undefined).length,
       keeperConflictingFieldCount: fieldConflicts.filter(conflict => conflict.keeperValuePresent).length,
       fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
@@ -254,10 +277,14 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
   if (groups.length + conflicts.length > DEDUP_POLICY_V2_LIMITS.groups) throw invalid('去重候选组超过数量上限');
   groups.sort((a, b) => compareText(a.keeperId, b.keeperId));
   conflicts.sort((a, b) => compareText(a.ids[0], b.ids[0]));
+  const keeperReasons: Record<DedupKeeperReason, number> = {
+    manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0,
+  };
+  for (const group of groups) keeperReasons[group.keeperReason]++;
   return { version: 2, scope: 'non_destructive_cross_source_dedup_plan', policy, groups, conflicts,
     counts: { nodes: input.length, candidateGroups: groups.length,
       groupsWithDuplicateOnlySources: groups.filter(group => group.sourceCoverage.duplicateOnlySources > 0).length,
       redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
       conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
-      conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length } };
+      conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length, keeperReasons } };
 }

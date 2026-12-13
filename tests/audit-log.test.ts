@@ -12,6 +12,8 @@ test('audit retention is bounded, ordered, paginated and expiry removes old entr
   const first = auditLogPage(JSON.parse(JSON.stringify(state)), new URL('https://panel.invalid/api/audit?limit=2'), now + 205);
   assert.deepEqual(first.retention, { maxEntries: 200, maxAgeDays: 7, retainedEntries: 200, capacityPercent: 100,
     expiringWithin24Hours: 0, expiringByOutcome: { success: 0, rejected: 0, failed: 0 }, expiringByAction: [],
+    expiryByAction: [{ action: 'POST /api/settings', retained: 200, expiringWithin24Hours: 0,
+      nextExpiryAt: new Date(now + AUDIT_RETENTION_MS + 5).toISOString() }],
     expiringThrough: null, nextExpiryAt: null, oldestEntryAgeMs: 200 });
   assert.deepEqual(first.entries.map(entry => entry.id), [205, 204]);
   assert.equal(first.matchingEntries, 200);
@@ -21,6 +23,8 @@ test('audit retention is bounded, ordered, paginated and expiry removes old entr
   const full = auditLogPage(state, new URL('https://panel.invalid/api/audit?limit=1'), now + 205 + 6 * 86_400_000);
   assert.equal(full.retention.expiringWithin24Hours, 200);
   assert.deepEqual(full.retention.expiringByAction, [{ action: 'POST /api/settings', count: 200 }]);
+  assert.deepEqual(full.retention.expiryByAction, [{ action: 'POST /api/settings', retained: 200,
+    expiringWithin24Hours: 200, nextExpiryAt: new Date(now + AUDIT_RETENTION_MS + 5).toISOString() }]);
   assert.equal(full.retention.expiringThrough, new Date(now + 204).toISOString());
   assert.equal(normalizeAuditLog(state, now + AUDIT_RETENTION_MS + 300).entries.length, 0);
 });
@@ -38,6 +42,10 @@ test('audit retention reports bounded evidence expiring within one day', () => {
   assert.deepEqual(result.retention.expiringByOutcome, { success: 1, rejected: 0, failed: 0 });
   assert.equal(result.retention.nextExpiryAt, new Date(now + 60_000).toISOString());
   assert.deepEqual(result.retention.expiringByAction, [{ action: 'POST /api/settings', count: 1 }]);
+  assert.deepEqual(result.retention.expiryByAction, [
+    { action: 'POST /api/restore', retained: 1, expiringWithin24Hours: 0, nextExpiryAt: new Date(now + 86_460_000).toISOString() },
+    { action: 'POST /api/settings', retained: 2, expiringWithin24Hours: 1, nextExpiryAt: new Date(now + 60_000).toISOString() },
+  ]);
   assert.equal(result.retention.expiringThrough, state.entries[0].at);
 });
 
@@ -60,6 +68,10 @@ test('expiring actions cover all retained evidence independently of pagination a
   assert.equal(retention.nextExpiryAt, new Date(now + 1).toISOString());
   assert.equal(retention.expiringThrough, expiry(86_400_000));
   assert.deepEqual(retention.expiringByAction, [{ action: 'GET /api/backup', count: 1 }, { action: 'POST /api/settings', count: 2 }]);
+  assert.deepEqual(retention.expiryByAction, [
+    { action: 'GET /api/backup', retained: 1, expiringWithin24Hours: 1, nextExpiryAt: new Date(now + 86_400_000).toISOString() },
+    { action: 'POST /api/settings', retained: 3, expiringWithin24Hours: 2, nextExpiryAt: new Date(now + 1).toISOString() },
+  ]);
   assert.deepEqual(retention.expiringByOutcome, { success: 1, rejected: 1, failed: 1 });
   const query = new URLSearchParams({ until: retention.expiringThrough });
   const result = auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}`), now);
@@ -85,6 +97,7 @@ test('empty audit retention reports unknown oldest-entry age', () => {
   assert.equal(result.retention.oldestEntryAgeMs, null);
   assert.equal(result.retention.nextExpiryAt, null);
   assert.deepEqual(result.retention.expiringByAction, []);
+  assert.deepEqual(result.retention.expiryByAction, []);
   assert.equal(result.retention.expiringThrough, null);
 });
 

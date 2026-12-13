@@ -146,6 +146,10 @@ test('failover previews project the same backup freshness after restart without 
     assert.equal(decision.status, 'failover_recommended');
     assert.equal(decision.selectedSourceId, 'source-c');
     assert.equal(decision.eligibleBackupAlternativesAfterSelection, 1);
+    assert.equal(decision.primary.consecutiveSuccessesToEligibility, 3);
+    assert.equal(decision.primary.eligibilityRecoveryUnavailableReason, null);
+    assert.equal(decision.backups.find((source: any) => source.sourceId === 'source-b').consecutiveSuccessesToEligibility, 0);
+    assert.deepEqual(body.recoverySummary, { alreadyEligible: 2, oneSuccess: 0, multipleSuccesses: 2, failureRateZero: 0, counterLimit: 0 });
     assert.deepEqual(decision.cooldownEndProjection, { afterMs: 600_000, selectedBackupFresh: false, eligibleAlternatives: 1 });
   }
   assert.equal(view.queries.filter(query => query.includes('FROM subscriptions')).length, 2);
@@ -322,6 +326,9 @@ test('audit expiry cutoff retrieves the same evidence in JSON and NDJSON despite
   const page = await (await view.call('/api/audit?outcome=success', 'admin')).json() as any;
   assert.equal(page.matchingEntries, 1);
   assert.equal(page.retention.expiringThrough, cutoff);
+  assert.deepEqual(page.retention.expiryByAction, [
+    { action: 'POST /api/settings', retained: 2, expiringWithin24Hours: 1, nextExpiryAt: new Date(now + 86_400_000).toISOString() },
+  ]);
   const query = new URLSearchParams({ until: page.retention.expiringThrough });
   const exported = await (await view.call(`/api/audit/export?${query}`, 'admin')).json() as any;
   assert.equal(exported.count, 1);
@@ -415,9 +422,18 @@ test('source prediction, dedup plans, export diagnostics and usage reports expos
   assert.equal(dedupPlan.scope, 'complete_bounded_inventory_dedup_plan');
   assert.equal(dedupPlan.counts.groupsWithDuplicateOnlySources, 0);
   assert.equal(dedupPlan.counts.conflictGroupsWithSharedSources, 1);
+  assert.deepEqual(dedupPlan.counts.keeperReasons,
+    { manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
   const compatibility = await (await view.call('/api/export/compatibility', 'admin')).json() as any;
   assert.equal(compatibility.nodes.length, 2);
   assert.deepEqual(compatibility.formats, ['clash', 'mihomo', 'singbox', 'links', 'base64']);
+  assert.ok(compatibility.byFormat.every((format: any) => Array.isArray(format.issueCounts)));
+  const diagnostics = compatibility.nodes.flatMap((node: any) => node.diagnostics);
+  assert.ok(diagnostics.every((diagnostic: any) => Array.isArray(diagnostic.issues)));
+  const issues = diagnostics.flatMap((diagnostic: any) => diagnostic.issues);
+  assert.ok(issues.every((issue: any) => Object.keys(issue).sort().join(',') === 'code,fields' && Array.isArray(issue.fields)));
+  assert.ok(issues.flatMap((issue: any) => issue.fields)
+    .every((field: string) => /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(field)));
   const quality = await (await view.call('/api/subs/quality', 'admin')).json() as any;
   assert.deepEqual(quality.sources.map((source: any) => source.sourceId), ['source-a']);
   assert.equal(quality.sources[0].status, 'unknown');

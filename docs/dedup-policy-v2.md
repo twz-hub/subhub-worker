@@ -67,3 +67,11 @@ is an aggregate only and does not alter keeper selection.
 每组的 `fieldConflicts` 按字段说明有多少成员与候选保留者取值一致。`keeperValuePresent` 表示保留者是否有该字段。当它为 `true` 时，`keeperValueMembers` 统计取值相同的成员数，包含保留者本人。`otherValueMembers` 统计取值不同的成员数。两者之和等于该字段的 `fieldCoverage.presentNodes`。`keeperAgreementPercent` 是取值相同成员占有值成员的百分比，四舍五入至一位小数。缺失字段的成员不计入分母。
 
 如果保留者缺少该冲突字段，`keeperValuePresent` 为 `false`，其余三个字段为 `null`。`null` 本身算作已定义的输入值。数字 `443` 与字符串 `"443"` 分别计数。直接调用规划器时，这六个字段仅接受缺失值、`null`、布尔值、有限数字或不超过 512 个 UTF-16 码元的字符串。每组仍最多 100 个成员，新增摘要不返回实际字段值，不更改保留者选择或来源归属。
+
+## 十九期 保留者的相邻决策依据
+
+每个重复组增加 `keeperDecision`，将选出的保留者与排序后紧随其后的唯一次选对照。`runnerUpId` 是该成员 ID，`comparedMembers` 固定为 2。`decisiveCriterion` 是此次比较中第一个产生差异的排序规则，沿用 `keeperReason` 的枚举。`precedingTieBreaks` 按原排序顺序列出此前两方取值相等的规则。它表示局部相邻决策，不表示保留者战胜组内每个其他成员所需的共同理由。
+
+单成员不形成候选重复组，API 不输出对应的 `keeperDecision`。内部计算保留对缺少次选成员的防御性处理。空候选计划的各原因计数均为零；`counts.keeperReasons` 统计实际重复组中各决定规则的数量，五项之和等于 `candidateGroups`。
+
+报告只返回相邻节点 ID 与规则类型，不返回排名字段的值、来源 ID 或指纹。排序规则、保留者、来源归属与规划器只读属性都不变；这些数值只用于人工复核 dry-run。

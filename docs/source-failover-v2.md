@@ -1,5 +1,27 @@
 # Subscription source failover (phase 2)
 
+## Phase 20 eligibility recovery estimate
+
+Each decision's `primary` and `backups[]` now includes
+`consecutiveSuccessesToEligibility`. It is the smallest number of consecutive
+successful syncs at the report time after which that source meets the same
+attempt, failure-rate, success-timestamp, freshness and active-error rules used
+by the current eligibility decision. An already eligible source reports `0`.
+The projection advances attempts and successes, updates successful-sync time,
+and clears an active sync error for each hypothetical success. It reports
+`eligibilityRecoveryUnavailableReason: "failure_rate_zero"` when failures
+cannot be cleared under a zero failure-rate limit, and
+`eligibilityRecoveryUnavailableReason: "counter_limit"` when the maximum safe
+cumulative attempt counter is insufficient. Otherwise that reason is `null`.
+
+`recoverySummary` counts unique sources visible across the plan's configured
+groups, avoiding duplicate totals when a source is shared between groups. It
+includes already eligible sources, those needing one or multiple successes,
+and the two distinct unreachable conditions. It is diagnostic only: a
+projected success never clears observed errors or changes selection, cooldown,
+notification, subscription ownership or active traffic. `automaticSwitching`
+remains false.
+
 `src/source-failover-v2.ts` produces a bounded, deterministic administrator advisory from retained sync observations. A policy declares a primary source and up to eight ordered backup source IDs per group. A backup is eligible only when it has enough attempts, a bounded failure rate, a recent successful sync, and no active sync error.
 
 The planner never fetches a source, mutates subscriptions, changes node ownership, or switches traffic. It returns `automaticSwitching: false`; `failover_recommended` is a notification/selection suggestion for a separately authorized workflow. `quota_limited` and `parse_failed` primary errors are held rather than switching automatically, because they do not prove a provider outage. A cooldown suppresses duplicate notifications but retains the candidate in the decision.

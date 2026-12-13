@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeSourceFailoverState, planSourceFailover, validateSourceFailoverPolicy } from '../src/source-failover-v2';
+import { normalizeSyncObservations, recordSourceSync } from '../src/sync-observations';
 
 const now = 1_800_000_000_000;
 const policy = { version: 1 as const, enabled: true, groups: [{ id: 'main', primarySourceId: 'primary', backupSourceIds: ['backup-a', 'backup-b'] }], minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 600 };
@@ -276,6 +277,69 @@ test('eligible backup alternatives stay within the configured eight-backup bound
   assert.equal(plan.decisions[0].eligibleBackupCount, 8);
   assert.equal(plan.decisions[0].eligibleBackupAlternativesAfterSelection, 7);
   assert.deepEqual(plan.decisions[0].cooldownEndProjection, { afterMs: 600_000, selectedBackupFresh: true, eligibleAlternatives: 7 });
+});
+
+test('primary and backups report the minimum consecutive successes needed to become eligible', () => {
+  const report = planSourceFailover(policy, { sources: {
+    primary: obs(5, 1),
+    'backup-a': { attempts: 4, successes: 4, lastSyncAt: null, lastAttemptAt: null, lastError: { code: 'fetch_failed', at: now } },
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  const [decision] = report.decisions;
+  assert.equal(decision.primary.consecutiveSuccessesToEligibility, 3);
+  assert.equal(decision.backups[0].consecutiveSuccessesToEligibility, 1);
+  assert.equal(decision.backups[0].activeError, 'fetch_failed');
+  assert.equal(decision.backups[1].consecutiveSuccessesToEligibility, 0);
+  assert.deepEqual(report.recoverySummary, { alreadyEligible: 1, oneSuccess: 1, multipleSuccesses: 1, failureRateZero: 0, counterLimit: 0 });
+  assert.equal(decision.status, 'failover_recommended');
+  assert.equal(decision.selectedSourceId, 'backup-b');
+  assert.equal(report.automaticSwitching, false);
+});
+
+test('success recovery projections match real consecutive sync observations at eligibility boundaries', () => {
+  const variants = [
+    { observation: { attempts: 5, successes: 1, lastSyncAt: now - 10_000, lastError: { code: 'fetch_failed', at: now } }, expected: 3 },
+    { observation: { attempts: 4, successes: 2, lastSyncAt: now - 3_600_001 }, expected: 1 },
+    { observation: { attempts: 1, successes: 1 }, expected: 2 },
+  ];
+  for (const [index, variant] of variants.entries()) {
+    let state = normalizeSyncObservations({ sources: { source: variant.observation } });
+    const original = structuredClone(state);
+    const report = planSourceFailover({ ...policy, groups: [{ ...policy.groups[0], primarySourceId: 'source' }] }, state, undefined, now);
+    const projection = report.decisions[0].primary.consecutiveSuccessesToEligibility;
+    assert.equal(projection, variant.expected);
+    for (let added = 1; added <= projection!; added++) {
+      state = recordSourceSync(state, 'source', 'unchanged', now + index);
+      const actual = planSourceFailover({ ...policy, groups: [{ ...policy.groups[0], primarySourceId: 'source' }] },
+        state, undefined, now + index).decisions[0].primary.eligible;
+      assert.equal(actual, added === projection, `variant ${index}, added ${added}, projected ${projection}`);
+    }
+    assert.deepEqual(state.sources.source.attempts, original.sources.source.attempts + projection!);
+  }
+});
+
+test('zero failure tolerance and bounded cumulative counters explain unreachable recovery without changing state', () => {
+  const strict = { ...policy, maxFailureRate: 0 };
+  const observations = { sources: {
+    primary: obs(1, 0), 'backup-a': { attempts: Number.MAX_SAFE_INTEGER, successes: Number.MAX_SAFE_INTEGER - 1 },
+    'backup-b': obs(4, 4),
+  } };
+  const report = planSourceFailover(strict, observations, undefined, now);
+  const [decision] = report.decisions;
+  assert.equal(decision.primary.consecutiveSuccessesToEligibility, null);
+  assert.equal(decision.primary.eligibilityRecoveryUnavailableReason, 'failure_rate_zero');
+  assert.equal(decision.backups[0].consecutiveSuccessesToEligibility, null);
+  assert.equal(decision.backups[0].eligibilityRecoveryUnavailableReason, 'failure_rate_zero');
+  assert.equal(decision.backups[1].consecutiveSuccessesToEligibility, 0);
+  assert.deepEqual(report.recoverySummary, { alreadyEligible: 1, oneSuccess: 0, multipleSuccesses: 0, failureRateZero: 2, counterLimit: 0 });
+  assert.equal(report.decisions[0].selectedSourceId, null);
+  assert.deepEqual(observations.sources.primary, obs(1, 0));
+  const bounded = planSourceFailover({ ...policy, maxFailureRate: 1e-18 }, { sources: {
+    primary: { attempts: Number.MAX_SAFE_INTEGER, successes: Number.MAX_SAFE_INTEGER - 1 },
+    'backup-a': obs(4, 4), 'backup-b': obs(4, 4),
+  } }, undefined, now).decisions[0].primary;
+  assert.equal(bounded.consecutiveSuccessesToEligibility, null);
+  assert.equal(bounded.eligibilityRecoveryUnavailableReason, 'counter_limit');
 });
 
 test('error ages expose only valid non-future timestamps and never change eligibility', () => {

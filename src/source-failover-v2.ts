@@ -75,6 +75,8 @@ export interface SourceFailoverHealth {
   successStaleOverdueMs: number | null;
   lastErrorAgeMs: number | null;
   eligible: boolean;
+  consecutiveSuccessesToEligibility: number | null;
+  eligibilityRecoveryUnavailableReason: 'failure_rate_zero' | 'counter_limit' | null;
   eligibilityReasons: SourceFailoverEligibilityReason[];
   activeError: 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed' | null;
 }
@@ -88,6 +90,8 @@ export interface SourceFailoverPlan {
   generatedAt: number;
   automaticSwitching: false;
   decisions: SourceFailoverDecision[];
+  recoverySummary: { alreadyEligible: number; oneSuccess: number; multipleSuccesses: number;
+    failureRateZero: number; counterLimit: number };
   state: SourceFailoverState;
 }
 
@@ -147,7 +151,7 @@ function sourceObservation(input: unknown): SyncObservationsState {
   return normalizeSyncObservations({ sources: input });
 }
 
-function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
+function baseHealth(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
   const attempts = observation.attempts, successes = observation.successes;
   const failureRate = attempts ? Math.max(0, attempts - successes) / attempts : null;
   const failureRateMarginPercentagePoints = failureRate === null ? null
@@ -178,7 +182,35 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
     failureCountHeadroom,
     lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleAt, successStaleRemainingMs,
     successStaleOverdueMs, lastErrorAgeMs,
-    eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
+    eligible: eligibilityReasons.length === 0, consecutiveSuccessesToEligibility: null,
+    eligibilityRecoveryUnavailableReason: null, eligibilityReasons, activeError };
+}
+
+function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
+  const current = baseHealth(id, observation, nowMs, policy);
+  if (current.eligible) return { ...current, consecutiveSuccessesToEligibility: 0 };
+  if (policy.maxFailureRate === 0 && current.attempts > current.successes) {
+    return { ...current, consecutiveSuccessesToEligibility: null, eligibilityRecoveryUnavailableReason: 'failure_rate_zero' };
+  }
+  const maximumAdditional = Number.MAX_SAFE_INTEGER - current.attempts;
+  const reachesEligibility = (additional: number) => baseHealth(id, {
+    ...observation,
+    attempts: current.attempts + additional,
+    successes: current.successes + additional,
+    lastSyncAt: nowMs,
+    lastAttemptAt: nowMs,
+    lastError: null,
+  }, nowMs, policy).eligible;
+  if (maximumAdditional < 1 || !reachesEligibility(maximumAdditional)) {
+    return { ...current, consecutiveSuccessesToEligibility: null, eligibilityRecoveryUnavailableReason: 'counter_limit' };
+  }
+  let lower = Math.max(1, current.attemptsBelowMinimum), upper = maximumAdditional;
+  while (lower < upper) {
+    const middle = lower + Math.floor((upper - lower) / 2);
+    if (reachesEligibility(middle)) upper = middle;
+    else lower = middle + 1;
+  }
+  return { ...current, consecutiveSuccessesToEligibility: lower };
 }
 
 function primaryReason(primary: SourceFailoverHealth): SourceFailoverReason {
@@ -255,5 +287,19 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       eligibleBackupAlternativesAfterSelection: backupPriorityIndex === null ? null : eligibleBackupCount - 1,
       cooldownEndProjection, backupBlockerCounts, primary, backups, notification });
   }
-  return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
+  const sourceHealth = new Map<string, SourceFailoverHealth>();
+  for (const decision of decisions) {
+    sourceHealth.set(decision.primary.sourceId, decision.primary);
+    for (const backup of decision.backups) sourceHealth.set(backup.sourceId, backup);
+  }
+  const recovery = { alreadyEligible: 0, oneSuccess: 0, multipleSuccesses: 0, failureRateZero: 0, counterLimit: 0 };
+  for (const item of sourceHealth.values()) {
+    if (item.eligible) recovery.alreadyEligible++;
+    else if (item.consecutiveSuccessesToEligibility === 1) recovery.oneSuccess++;
+    else if (item.consecutiveSuccessesToEligibility !== null) recovery.multipleSuccesses++;
+    else if (item.eligibilityRecoveryUnavailableReason === 'failure_rate_zero') recovery.failureRateZero++;
+    else recovery.counterLimit++;
+  }
+  return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false,
+    decisions, recoverySummary: recovery, state: nextState };
 }
