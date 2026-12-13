@@ -208,6 +208,12 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       if (nextStaleThresholdAt === null || threshold < nextStaleThresholdAt) nextStaleThresholdAt = threshold;
     }
   }
+  const latestAttemptOutcomesByStatus = {
+    within_sla: { success: 0, failure: 0, unknown: 0 },
+    breached: { success: 0, failure: 0, unknown: 0 },
+    unknown: { success: 0, failure: 0, unknown: 0 },
+  };
+  for (const source of sources) latestAttemptOutcomesByStatus[source.status][source.latestAttempt.outcome]++;
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
       noObservationHistory: true, action: 'report_only' }, sources,
@@ -215,6 +221,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       nextAttemptProjections,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       withinSlaOneFailureFromBreach: sources.filter(row => row.status === 'within_sla' && row.consecutiveFailuresToBreach === 1).length,
+      latestAttemptOutcomesByStatus,
       breached: sources.filter(row => row.status === 'breached').length,
       unknown: sources.filter(row => row.status === 'unknown').length, unknownReasons, staleWithin24Hours, nextStaleThresholdAt,
       staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length,

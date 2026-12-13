@@ -207,8 +207,18 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
       freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
   }
+  const summary = {
+    rules: evaluations.length,
+    matchedRules: evaluations.filter(entry => entry.matchedNodes > 0).length,
+    matchedRuleNodePairs: evaluations.reduce((total, entry) => total + entry.matchedNodes, 0),
+    unknownRules: evaluations.filter(entry => entry.incidentStatus === 'unknown').length,
+    recoveryPendingRules: evaluations.filter(entry => entry.incidentStatus === 'recovery_pending').length,
+    suppressedRules: active.filter(entry => entry.suppressed).length,
+    notifyingRules: active.filter(entry => entry.notify).length,
+    notificationCodes: notifications.length,
+  };
   return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(),
-    scope: 'selected_nodes_retained_tcp_observations', nodeCount: Math.min(100, trends.nodes.length), evaluations, active, notifications } };
+    scope: 'selected_nodes_retained_tcp_observations', nodeCount: Math.min(100, trends.nodes.length), summary, evaluations, active, notifications } };
 }
 
 export function previewHealthAlerts(config: unknown, trends: TrendReport, inputState?: unknown, nowMs = Date.now()) {

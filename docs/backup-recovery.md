@@ -65,6 +65,20 @@ reported as `merged_duplicate_nodes`. The summary does not expose the
 conflicting ID, identity or record data and does not change conflict handling
 or restore atomicity.
 
+Phase 23 adds `subscription_node_references` to a successful restore response.
+It summarizes node links in the restored subscription list (or the existing
+list when the backup omits that section): `total` is the input link count;
+`restored` counts unique links that resolve to a restored node;
+`missing_nodes` counts links with no node after normalization;
+`duplicates_removed` counts extra links after different old IDs map to the
+same restored node or the same link is repeated. These disjoint counts sum to
+`total`. The 5,000-node backup limit bounds unique resolved links, so the
+existing per-subscription cap cannot discard a further unique restored link.
+An older retained subscription can still contain more than 5,000 references;
+references with no node in the restored inventory are counted as missing.
+The aggregate reveals no subscription or node identifiers and does not change
+link repair or restore transactionality.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.

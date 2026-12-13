@@ -84,6 +84,8 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   };
   const prospective = await preview();
   assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(prospective.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
+    recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
   assert.equal(prospective.active[0].notify, false);
   assert.equal(prospective.active[0].wouldNotify, true);
   assert.deepEqual(prospective.active[0].suppressionEndProjection,
@@ -102,6 +104,8 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   const repeated = await preview();
   assert.deepEqual(repeated.wouldNotify, []);
   assert.equal(repeated.active[0].suppressed, true);
+  assert.equal(repeated.summary.suppressedRules, 1);
+  assert.equal(repeated.summary.notifyingRules, 0);
   assert.equal(repeated.active[0].wouldNotify, false);
   assert.deepEqual(repeated.active[0].suppressionEndProjection,
     { afterMs: repeated.active[0].suppressionRemainingMs, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });

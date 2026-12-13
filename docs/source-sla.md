@@ -127,6 +127,10 @@ These summaries do not change findings or schedule a sync.
 
 二十三期新增 `summary.nextAttemptProjections`，分别按 `success` 和 `failure` 假设汇总逐源投影。`projectedSources` 是可推演来源数；`unavailable.disabled` 与 `unavailable.counterLimit` 统计对应原因，三项之和等于 `summary.sourceCount`。`byStatus` 固定统计 `within_sla`、`breached`、`unknown`，三项之和等于 `projectedSources`。`byFinding` 固定统计来源中出现 `SLA_SYNC_FAILURE_RATE_EXCEEDED` 和 `SLA_SYNC_SUCCESS_STALE` 的来源数；两码可能重叠，因此各码计数之和可能超过投影违约来源数。摘要不暴露来源 ID，也不改变逐源推演。
 
+## 二十四期 最近尝试与累计状态
+
+新增 `summary.latestAttemptOutcomesByStatus`，以当前累计 SLA 状态 (`within_sla`、`breached`、`unknown`) 为行，以 `latestAttempt.outcome` (`success`、`failure`、`unknown`) 为列。每个来源只进入一个格子，各行之和分别等于 `summary.withinSla`、`summary.breached` 和 `summary.unknown`；全部格子之和等于 `summary.sourceCount`。该交叉表能区分累计违约但最近一次已成功，或累计达标但最近一次失败等不同排查情形。最近结果仍按 `latestAttempt` 的现有可信证据规则推导，缺少或不一致时归入 `unknown`。计数包括停用来源，且不改变 SLA 状态、finding、重试或同步调度。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

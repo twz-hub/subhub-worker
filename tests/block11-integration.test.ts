@@ -106,6 +106,12 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.equal(plan.wrap, true);
   assert.equal(plan.metrics.remainingAfterPage, null);
   assert.deepEqual(plan.metrics.priorityBuckets.map((bucket: any) => bucket.selectedBatchPercent), [100, 0, 0]);
+  assert.deepEqual(plan.metrics.priorityBuckets.map((bucket: any) => bucket.checkAtRanges), [
+    { eligible: null, selected: null, deferred: null },
+    { eligible: { oldest: Date.parse('2026-12-01T00:00:00Z'), newest: Date.parse('2026-12-01T00:00:00Z') }, selected: null,
+      deferred: { oldest: Date.parse('2026-12-01T00:00:00Z'), newest: Date.parse('2026-12-01T00:00:00Z') } },
+    { eligible: null, selected: null, deferred: null },
+  ]);
   assert.equal(plan.schedulerChanged, false);
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|pool\.private|password|detail|server/i);
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');

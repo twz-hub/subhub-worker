@@ -508,3 +508,33 @@ test('SLA next-attempt summary partitions projected statuses and counts overlapp
   }
   assert.doesNotMatch(JSON.stringify(report.summary.nextAttemptProjections), /double-breach|rate-breach/);
 });
+
+test('SLA summary cross-tabulates latest attempt outcomes against cumulative status', () => {
+  const report = evaluateSourceSla([
+    { id: 'healthy-success', enabled: true, observation: success(5, 5) },
+    { id: 'healthy-last-failure', enabled: true, observation: { ...success(5, 4, now - 1), lastAttemptAt: now,
+      lastError: { code: 'fetch_failed', at: now } } },
+    { id: 'stale-last-success', enabled: true, observation: success(5, 5, now - 60_001) },
+    { id: 'rate-breach-last-failure', enabled: true, observation: { ...success(5, 1, now - 1), lastAttemptAt: now,
+      lastError: { code: 'sync_failed', at: now } } },
+    { id: 'unknown-evidence', enabled: true, observation: { attempts: 3, successes: 2, lastAttemptAt: now - 1 } },
+    { id: 'disabled-last-success', enabled: false, observation: success(5, 5) },
+  ], { ...validateSourceSlaPolicy(), staleAfterMs: 60_000 }, now);
+  assert.deepEqual(report.summary.latestAttemptOutcomesByStatus, {
+    within_sla: { success: 1, failure: 1, unknown: 0 },
+    breached: { success: 0, failure: 1, unknown: 1 },
+    unknown: { success: 1, failure: 0, unknown: 1 },
+  });
+  const sourceCountsByStatus = { within_sla: report.summary.withinSla,
+    breached: report.summary.breached, unknown: report.summary.unknown };
+  for (const [status, counts] of Object.entries(report.summary.latestAttemptOutcomesByStatus)) {
+    assert.equal(Object.values(counts).reduce((sum, count) => sum + count, 0),
+      sourceCountsByStatus[status as keyof typeof sourceCountsByStatus]);
+  }
+  assert.deepEqual(evaluateSourceSla([], undefined, now).summary.latestAttemptOutcomesByStatus, {
+    within_sla: { success: 0, failure: 0, unknown: 0 },
+    breached: { success: 0, failure: 0, unknown: 0 },
+    unknown: { success: 0, failure: 0, unknown: 0 },
+  });
+  assert.doesNotMatch(JSON.stringify(report.summary.latestAttemptOutcomesByStatus), /healthy-success|healthy-last-failure|unknown-evidence/);
+});

@@ -158,3 +158,15 @@ uses largest remainders, with the fixed bucket order breaking ties. When no
 candidate is selected, all three values are `null`. This helps identify
 priority concentration within a batch and does not change candidate order,
 selection, pagination or scheduling.
+
+## Phase 23 – check-time ranges
+
+Each `metrics.priorityBuckets` entry adds `checkAtRanges` for `eligible`,
+`selected` and `deferred` nodes in the full inventory snapshot. A range reports
+the oldest and newest `lastCheckAt` millisecond timestamps in that set; it is
+`null` when the set contains no checked node. Never-checked nodes therefore
+have `null` ranges. Deferred ranges include items from earlier pages and rows
+excluded by a priority filter, matching the existing whole-inventory deferred
+counts. This makes the age spread visible without exposing node IDs or details.
+It is a snapshot summary, not an age-at-now estimate, and does not alter
+selection order, pagination, or scheduling.

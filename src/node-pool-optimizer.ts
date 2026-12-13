@@ -3,6 +3,13 @@ import { PublicError } from './util';
 export const NODE_POOL_LIMITS = Object.freeze({ nodes: 5000, maxBatch: 100 });
 const priorityReasons = ['never_checked', 'pinned', 'oldest_check'] as const;
 type NodePoolPriority = typeof priorityReasons[number];
+type CheckAtRange = { oldest: number; newest: number } | null;
+
+function addCheckAt(range: CheckAtRange, timestamp: number): CheckAtRange {
+  return range === null ? { oldest: timestamp, newest: timestamp } : {
+    oldest: Math.min(range.oldest, timestamp), newest: Math.max(range.newest, timestamp),
+  };
+}
 
 export interface NodePoolCandidate {
   id: string;
@@ -29,7 +36,7 @@ export interface NodePoolBatchPlan {
     deferredPriorityBuckets: number;
     priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
       deferred: number; selectedPercent: number | null; deferredPercent: number | null; selectedBatchPercent: number | null;
-      deferredInventoryPercent: number | null }> };
+      deferredInventoryPercent: number | null; checkAtRanges: { eligible: CheckAtRange; selected: CheckAtRange; deferred: CheckAtRange } }> };
 }
 
 const invalid = () => new PublicError('节点池计划输入无效');
@@ -148,6 +155,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const rotation = wrap ? cursor : null;
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  const eligibleCheckAtRanges: Record<NodePoolPriority, CheckAtRange> = { never_checked: null, pinned: null, oldest_check: null };
   let cursorEligibleAfter = 0, cursorEligibleBefore = 0;
   for (const value of input) {
     const row = candidate(value);
@@ -155,6 +163,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     seen.add(row.id);
     const reason = selectionReason(row);
     eligible[reason]++;
+    if (row.lastCheckAt !== null) eligibleCheckAtRanges[reason] = addCheckAt(eligibleCheckAtRanges[reason], row.lastCheckAt);
     if (filter !== null && reason !== filter) continue;
     if (cursor !== null) {
       if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
@@ -172,7 +181,17 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     selectionReason: selectionReason(row),
     cursorWrapped: rotation !== null && compareBase(row, rotation) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  const selectedIds = new Set(candidates.map(row => row.id));
   for (const row of candidates) selected[row.selectionReason]++;
+  const selectedCheckAtRanges: Record<NodePoolPriority, CheckAtRange> = { never_checked: null, pinned: null, oldest_check: null };
+  const deferredCheckAtRanges: Record<NodePoolPriority, CheckAtRange> = { never_checked: null, pinned: null, oldest_check: null };
+  for (const value of input) {
+    const row = candidate(value);
+    if (row.lastCheckAt === null) continue;
+    const reason = selectionReason(row);
+    if (selectedIds.has(row.id)) selectedCheckAtRanges[reason] = addCheckAt(selectedCheckAtRanges[reason], row.lastCheckAt);
+    else deferredCheckAtRanges[reason] = addCheckAt(deferredCheckAtRanges[reason], row.lastCheckAt);
+  }
   const batchPercentages = selectedBatchPercentages(selected, candidates.length);
   const cursorWrappedSelected = candidates.filter(row => row.cursorWrapped).length;
   const matchingNodes = filter === null ? input.length : eligible[filter];
@@ -207,5 +226,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
         deferredPercent: eligible[reason] ? Math.round((eligible[reason] - selected[reason]) * 1000 / eligible[reason]) / 10 : null,
         selectedBatchPercent: batchPercentages[reason],
         deferredInventoryPercent: input.length
-          ? Math.round((eligible[reason] - selected[reason]) * 1000 / input.length) / 10 : null })) } };
+          ? Math.round((eligible[reason] - selected[reason]) * 1000 / input.length) / 10 : null,
+        checkAtRanges: { eligible: eligibleCheckAtRanges[reason], selected: selectedCheckAtRanges[reason],
+          deferred: deferredCheckAtRanges[reason] } })) } };
 }

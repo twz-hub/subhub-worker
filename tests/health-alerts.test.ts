@@ -37,12 +37,15 @@ test('preview mirrors regular evaluation across suppression expiry and policy ch
     assert.deepEqual(preview.wouldNotify, actual.notifications);
     assert.deepEqual(preview.wouldNotify, delay >= 300_000 ? ['HEALTH_SUCCESS_RATE_LOW'] : []);
     assert.deepEqual(preview.evaluations, actual.evaluations);
+    assert.deepEqual(preview.summary, actual.summary);
     assert.deepEqual(preview.active.map(entry => entry.wouldNotify), [delay >= 300_000, delay >= 600_000]);
     assert.ok(preview.active.every(entry => entry.notify === false));
     assert.equal('state' in preview, false);
   }
   const empty = previewHealthAlerts(settings, buildHealthTrends([], 7, now), state, now);
   assert.ok(empty.evaluations.every(entry => entry.incidentStatus === 'recovery_pending'));
+  assert.deepEqual(empty.summary, { rules: 2, matchedRules: 0, matchedRuleNodePairs: 0, unknownRules: 0,
+    recoveryPendingRules: 2, suppressedRules: 0, notifyingRules: 0, notificationCodes: 0 });
   assert.deepEqual(empty.wouldNotify, []);
   const changed = previewHealthAlerts({ enabled: true, rules: [{ ...rule, threshold: 70 }] }, trends, state, now + 1);
   assert.equal(changed.evaluations[0].incidentResetByRuleChange, true);
@@ -53,6 +56,8 @@ test('preview mirrors regular evaluation across suppression expiry and policy ch
 test('suppression persists across restarts, is bounded and resets only on changed rule policy', () => {
   const first = evaluateHealthAlerts(config, report(), undefined, now);
   assert.deepEqual(first.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(first.report.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
+    recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
   assert.equal(first.report.active[0].matchedNodes, 1);
   assert.equal(first.report.active[0].suppressionRemainingMs, null);
   assert.equal(first.report.active[0].suppressionUntil, null);
@@ -72,6 +77,8 @@ test('suppression persists across restarts, is bounded and resets only on change
   const restarted = JSON.parse(JSON.stringify(first.state));
   const second = evaluateHealthAlerts(config, report(), restarted, now + 299_999);
   assert.equal(second.report.active[0].suppressed, true);
+  assert.equal(second.report.summary.suppressedRules, 1);
+  assert.equal(second.report.summary.notifyingRules, 0);
   assert.equal(second.report.active[0].suppressionRemainingMs, 1);
   assert.equal(second.report.active[0].suppressionUntil, new Date(now + 300_000).toISOString());
   assert.equal(second.report.evaluations[0].incidentStatus, 'ongoing');
@@ -274,6 +281,8 @@ test('threshold approach summarizes eligible nonmatches without exposing nodes o
   ]);
   assert.deepEqual(result.report.evaluations.map(entry => entry.matchedNodes), [1, 1, 2]);
   assert.deepEqual(result.report.notifications, ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING']);
+  assert.deepEqual(result.report.summary, { rules: 3, matchedRules: 3, matchedRuleNodePairs: 4, unknownRules: 0,
+    recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 3, notificationCodes: 3 });
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
 });
 

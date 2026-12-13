@@ -143,6 +143,10 @@ test('restore accounts for every input node once without exposing rejected value
   assert.equal(result.merged_duplicate_nodes, 1);
   assert.equal(result.skipped_bad, result.skipped_invalid_nodes + result.skipped_id_conflicts + result.merged_duplicate_nodes);
   assert.equal(result.restored_nodes + result.skipped_bad, backup.nodes.length);
+  assert.equal(result.subscription_node_references.total,
+    result.subscription_node_references.restored + result.subscription_node_references.missing_nodes +
+    result.subscription_node_references.duplicates_removed);
+  assert.doesNotMatch(JSON.stringify(result.subscription_node_references), /PRIVATE|node-us|private/);
   assert.doesNotMatch(JSON.stringify(result), /INVALID_PRIVATE_NODE|synthetic-password|node\.example/);
   view.restart();
   const exported = await (await view.call('/api/backup')).json() as any;

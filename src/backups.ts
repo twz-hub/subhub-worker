@@ -253,7 +253,27 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     nodes.push(keeper); restoredIds.set(fp, keeper.id);
   }
   const nodeIdMap = new Map([...originalFingerprints].map(([oldId, fp]) => [oldId, restoredIds.get(fp)!]));
-  restoredSubs = restoredSubs.map(sub => ({ ...sub, node_ids: [...new Set(sub.node_ids.map((oldId: string) => nodeIdMap.get(oldId)).filter(Boolean))].slice(0, 5000) }));
+  const subscriptionNodeReferences = { total: 0, restored: 0, missing_nodes: 0, duplicates_removed: 0 };
+  restoredSubs = restoredSubs.map(sub => {
+    const unique = new Set<string>();
+    subscriptionNodeReferences.total += sub.node_ids.length;
+    for (const oldId of sub.node_ids) {
+      const restoredId = nodeIdMap.get(oldId);
+      if (!restoredId) {
+        subscriptionNodeReferences.missing_nodes++;
+        continue;
+      }
+      if (unique.has(restoredId)) {
+        subscriptionNodeReferences.duplicates_removed++;
+        continue;
+      }
+      unique.add(restoredId);
+    }
+    const nodeIds = [...unique];
+    const retainedNodeIds = nodeIds.slice(0, 5000);
+    subscriptionNodeReferences.restored += retainedNodeIds.length;
+    return { ...sub, node_ids: retainedNodeIds };
+  });
   const settings = { ...(payload.settings || {}) };
   // Local controller addresses cannot be reached from Cloudflare; leave that feature unconfigured.
   const warnings: string[] = [];
@@ -282,5 +302,5 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   return { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
     skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
     skipped_invalid_node_reasons: invalidNodeReasons,
-    merged_duplicate_nodes: mergedDuplicateNodes, warnings };
+    merged_duplicate_nodes: mergedDuplicateNodes, subscription_node_references: subscriptionNodeReferences, warnings };
 }

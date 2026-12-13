@@ -116,3 +116,9 @@ UDP 不支持、平台限制和无效历史不参与测量，样本不足不触�
 ## 二十二期 · 命中告警的测量年龄
 
 `active[].matchedEvidenceAgeMs` 汇总当前命中节点最新 TCP 测量的年龄，按该告警命中节点单独统计。`oldest` 是最大年龄；`median` 是中位数（偶数样本取中间两值平均并四舍五入到毫秒）；`p90` 使用 nearest-rank P90。至少有一个命中节点时三个值均为非负毫秒数。此摘要只用于判断当前告警证据的陈旧程度，不改变证据有效性门槛、规则状态、抑制或通知。
+
+## 二十三期 · 整体告警态势
+
+正式评估和预览均返回顶层 `summary`，按本次实际启用的规则汇总：`rules` 是规则数；`matchedRules` 是当前命中规则数；`matchedRuleNodePairs` 是逐规则命中节点数之和，同一节点匹配多条规则会多次计入；`unknownRules` 与 `recoveryPendingRules` 分别统计对应事件状态的规则数；`suppressedRules` 和 `notifyingRules` 分别统计当前活动且受抑制或可通知的规则数；`notificationCodes` 是合并重复码后的通知码数量。
+
+预览中的 `summary.notificationCodes` 表示假设正式评估时将生成的通知码数，可与 `wouldNotify.length` 核对；预览的 `notifications` 仍为空且不会消费状态。摘要最多覆盖 8 条配置规则，仅描述当前选中节点与保留证据，不去重跨规则节点、不改变事件、抑制或投递行为。
