@@ -483,3 +483,28 @@ test('SLA projection does not treat a stale timestamp as a success when the reta
   assert.deepEqual(report.sources[0].nextAttemptProjection?.failure,
     { status: 'within_sla', findingCodes: [] });
 });
+
+test('SLA next-attempt summary partitions projected statuses and counts overlapping fixed findings by source', () => {
+  const stale = now - 60_001;
+  const policy = { ...validateSourceSlaPolicy(), minimumAttempts: 5, maximumFailureRate: 0.1, staleAfterMs: 60_000 };
+  const report = evaluateSourceSla([
+    { id: 'double-breach', enabled: true, observation: success(5, 5, stale) },
+    { id: 'rate-breach', enabled: true, observation: success(5, 1) },
+    { id: 'unknown', enabled: true },
+    { id: 'disabled', enabled: false, observation: success(5, 5) },
+    { id: 'counter-limit', enabled: true, observation: success(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) },
+  ], policy, now);
+  assert.deepEqual(report.summary.nextAttemptProjections, {
+    success: { projectedSources: 3, unavailable: { disabled: 1, counterLimit: 1 },
+      byStatus: { within_sla: 1, breached: 1, unknown: 1 },
+      byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 1, SLA_SYNC_SUCCESS_STALE: 0 } },
+    failure: { projectedSources: 3, unavailable: { disabled: 1, counterLimit: 1 },
+      byStatus: { within_sla: 0, breached: 2, unknown: 1 },
+      byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 2, SLA_SYNC_SUCCESS_STALE: 1 } },
+  });
+  for (const scenario of ['success', 'failure'] as const) {
+    const summary = report.summary.nextAttemptProjections[scenario];
+    assert.equal(Object.values(summary.byStatus).reduce((sum, count) => sum + count, 0), summary.projectedSources);
+  }
+  assert.doesNotMatch(JSON.stringify(report.summary.nextAttemptProjections), /double-breach|rate-breach/);
+});

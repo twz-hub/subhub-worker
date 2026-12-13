@@ -125,6 +125,8 @@ These summaries do not change findings or schedule a sync.
 
 `summary.nextAttempt.successWouldMeetSla` 统计当前未达标、下一次成功后预计达标的已启用来源；`failureWouldBreach` 统计当前未违约、下一次失败后预计违约的已启用来源。来源可同时计入两项，例如当前证据未知但一次成功可修复缺失时间，同时下一次失败会越过失败率阈值。`counterLimit` 汇总无法推演的已启用来源。投影只基于现有累计观测，不会执行同步、修改计数、改变 SLA 判定或安排调度。
 
+二十三期新增 `summary.nextAttemptProjections`，分别按 `success` 和 `failure` 假设汇总逐源投影。`projectedSources` 是可推演来源数；`unavailable.disabled` 与 `unavailable.counterLimit` 统计对应原因，三项之和等于 `summary.sourceCount`。`byStatus` 固定统计 `within_sla`、`breached`、`unknown`，三项之和等于 `projectedSources`。`byFinding` 固定统计来源中出现 `SLA_SYNC_FAILURE_RATE_EXCEEDED` 和 `SLA_SYNC_SUCCESS_STALE` 的来源数；两码可能重叠，因此各码计数之和可能超过投影违约来源数。摘要不暴露来源 ID，也不改变逐源推演。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

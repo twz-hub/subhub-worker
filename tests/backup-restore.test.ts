@@ -336,6 +336,7 @@ for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
     ]), version: 2 };
     assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, skipped_invalid_nodes: 0,
       skipped_id_conflicts: 0, skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
+      skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },
       merged_duplicate_nodes: 1, warnings: [] });
     const restored = db.rows('SELECT * FROM nodes')[0];
     assert.equal(restored.id, manual.id);
@@ -397,6 +398,7 @@ test('regenerated legacy IDs map equivalent references without admitting a confl
   assert.equal(result.restored_nodes, 1);
   assert.equal(result.skipped_bad, 2);
   assert.equal(result.skipped_id_conflicts, 1);
+  assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 1 });
   assert.equal(result.skipped_invalid_nodes, 0);
   assert.equal(result.merged_duplicate_nodes, 1);
   const [restored] = db.rows('SELECT id,source,server,pinned,disabled FROM nodes');
@@ -441,6 +443,7 @@ for (const conflictFirst of [false, true]) {
     assert.equal(result.restored_nodes, 2);
     assert.equal(result.skipped_bad, 1);
     assert.equal(result.skipped_id_conflicts, 1);
+    assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 1 });
     assert.equal(result.skipped_invalid_nodes, 0);
     assert.equal(result.merged_duplicate_nodes, 0);
     const rows = db.rows('SELECT id,name,server,source,pinned,disabled,last_check FROM nodes ORDER BY id');
@@ -480,6 +483,7 @@ test('restore summaries classify invalid nodes with fixed keys and preserve aggr
   assert.equal(result.skipped_invalid_nodes, 6);
   assert.deepEqual(result.skipped_invalid_node_reasons,
     { malformed_record: 3, missing_required_fields: 2, invalid_detail: 1 });
+  assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 0 });
   assert.equal(Object.values(result.skipped_invalid_node_reasons).reduce((sum, count) => sum + count, 0),
     result.skipped_invalid_nodes);
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|invalid-detail-secret-id|missing-detail-id/);

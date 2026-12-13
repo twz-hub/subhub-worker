@@ -137,6 +137,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   const numberOrNull = (value: any) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   const timeOrNull = (value: any) => typeof value === 'string' ? value.slice(0, 32) : null;
   let skippedIdConflicts = 0, mergedDuplicateNodes = 0;
+  const idConflictReasons = { backup_id_reused_with_different_identity: 0 };
   const invalidNodeReasons = { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 };
   for (const raw of payload.nodes) {
     try {
@@ -148,7 +149,11 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
       const parsed = normalizeNode(raw.detail, str(raw.name)), fp = await fingerprint(parsed.detail);
       const nodeId = validId(raw.id) ? raw.id : id();
       const existing = ids.get(nodeId) || (typeof raw.id === 'string' ? originalFingerprints.get(raw.id) : undefined);
-      if (existing && existing !== fp) { skippedIdConflicts++; continue; }
+      if (existing && existing !== fp) {
+        skippedIdConflicts++;
+        idConflictReasons.backup_id_reused_with_different_identity++;
+        continue;
+      }
       const status = ['alive', 'dead'].includes(raw.status) ? raw.status : 'unknown';
       const node: NodeRecord = { id: nodeId, name: parsed.name, detail: parsed.detail, type: parsed.detail.type, server: parsed.detail.server,
         port: parsed.detail.port, fingerprint: fp, country: [...regionOrder, 'OTHER'].includes(raw.country) ? raw.country : detectCountry(parsed.name), status, latency_ms: numberOrNull(raw.latency_ms),
@@ -275,6 +280,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   const skippedInvalidNodes = Object.values(invalidNodeReasons).reduce((sum, count) => sum + count, 0);
   const skipped = skippedInvalidNodes + skippedIdConflicts + mergedDuplicateNodes;
   return { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
-    skipped_id_conflicts: skippedIdConflicts, skipped_invalid_node_reasons: invalidNodeReasons,
+    skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
+    skipped_invalid_node_reasons: invalidNodeReasons,
     merged_duplicate_nodes: mergedDuplicateNodes, warnings };
 }

@@ -28,7 +28,7 @@ export interface NodePoolBatchPlan {
     nextDeferredPriority: NodePoolPriority | null;
     deferredPriorityBuckets: number;
     priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
-      deferred: number; selectedPercent: number | null; deferredPercent: number | null;
+      deferred: number; selectedPercent: number | null; deferredPercent: number | null; selectedBatchPercent: number | null;
       deferredInventoryPercent: number | null }> };
 }
 
@@ -117,6 +117,25 @@ function projectPage(eligible: Record<NodePoolPriority, number>, filter: NodePoo
   return { byPriority, cursorWrappedSelected };
 }
 
+function selectedBatchPercentages(selected: Record<NodePoolPriority, number>, selectedCount: number) {
+  const percentages: Record<NodePoolPriority, number | null> = { never_checked: null, pinned: null, oldest_check: null };
+  if (!selectedCount) return percentages;
+  const shares = priorityReasons.map(reason => ({ reason, tenths: selected[reason] * 1000 / selectedCount }));
+  let assigned = 0;
+  for (const share of shares) {
+    const roundedDown = Math.floor(share.tenths);
+    percentages[share.reason] = roundedDown / 10;
+    assigned += roundedDown;
+  }
+  const remainderOrder = shares.slice().sort((first, second) =>
+    (second.tenths - Math.floor(second.tenths)) - (first.tenths - Math.floor(first.tenths)) ||
+    priorityReasons.indexOf(first.reason) - priorityReasons.indexOf(second.reason));
+  for (const share of remainderOrder.slice(0, 1000 - assigned)) {
+    percentages[share.reason] = (percentages[share.reason]! * 10 + 1) / 10;
+  }
+  return percentages;
+}
+
 export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true,
   priorityFilter: NodePoolPriority | null = null): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
@@ -154,6 +173,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     cursorWrapped: rotation !== null && compareBase(row, rotation) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
   for (const row of candidates) selected[row.selectionReason]++;
+  const batchPercentages = selectedBatchPercentages(selected, candidates.length);
   const cursorWrappedSelected = candidates.filter(row => row.cursorWrapped).length;
   const matchingNodes = filter === null ? input.length : eligible[filter];
   const nextCursorId = candidates.length && (wrap || deferred !== null) ? candidates[candidates.length - 1].id : null;
@@ -185,6 +205,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
         selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null,
         deferredPercent: eligible[reason] ? Math.round((eligible[reason] - selected[reason]) * 1000 / eligible[reason]) / 10 : null,
+        selectedBatchPercent: batchPercentages[reason],
         deferredInventoryPercent: input.length
           ? Math.round((eligible[reason] - selected[reason]) * 1000 / input.length) / 10 : null })) } };
 }

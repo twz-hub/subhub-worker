@@ -57,6 +57,14 @@ calculation or record conversion. These counts sum to `skipped_invalid_nodes`.
 They contain no node IDs, names, endpoints or exception messages. Restore still
 rejects a nonempty list with no valid nodes before loading the target inventory.
 
+Phase 22 adds `skipped_id_conflict_reasons` with the fixed key
+`backup_id_reused_with_different_identity`. Its count equals the existing
+`skipped_id_conflicts` total: an input record reused an ID already associated
+with a different normalized node identity. Equivalent nodes continue to be
+reported as `merged_duplicate_nodes`. The summary does not expose the
+conflicting ID, identity or record data and does not change conflict handling
+or restore atomicity.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.

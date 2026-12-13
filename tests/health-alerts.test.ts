@@ -140,6 +140,22 @@ test('rule changes discard only the affected incident even when notification cod
   assert.deepEqual(next.report.notifications, []);
 });
 
+test('active alerts summarize evidence ages over matched nodes only', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  trends.nodes = [3_600_000, 7_200_000, 36_000_000, 86_200_000, 60_000].map((age, index) => ({
+    ...measured, id: `PRIVATE_${index}`, successRatePercent: index === 4 ? 100 : 50,
+    coverage: { ...measured.coverage, lastMeasuredAt: new Date(now - age).toISOString() },
+  }));
+  const result = evaluateHealthAlerts(config, trends, undefined, now);
+  assert.equal(result.report.active[0].matchedNodes, 4);
+  assert.deepEqual(result.report.active[0].matchedEvidenceAgeMs,
+    { oldest: 86_200_000, median: 21_600_000, p90: 86_200_000 });
+  assert.deepEqual(result.report.active[0].suppressionEndProjection,
+    { afterMs: 300_000, matchedEvidenceValid: 3, matchedEvidenceExpired: 1 });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+});
+
 test('suppression remains effective when its absolute deadline exceeds the supported date range', () => {
   const latest = 8_640_000_000_000_000;
   const trends = report();
@@ -151,6 +167,7 @@ test('suppression remains effective when its absolute deadline exceeds the suppo
   assert.equal(suppressed.report.active[0].suppressionUntil, null);
   assert.deepEqual(suppressed.report.active[0].suppressionEndProjection,
     { afterMs: 299_999, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(suppressed.report.active[0].matchedEvidenceAgeMs, { oldest: 1, median: 1, p90: 1 });
   assert.equal(suppressed.report.evaluations[0].incidentStatus, 'ongoing');
   assert.equal(suppressed.report.evaluations[0].incidentLastNotifiedAt, new Date(latest - 1).toISOString());
   assert.deepEqual(suppressed.report.notifications, []);

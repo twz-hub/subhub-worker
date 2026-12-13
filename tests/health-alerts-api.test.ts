@@ -88,6 +88,8 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   assert.equal(prospective.active[0].wouldNotify, true);
   assert.deepEqual(prospective.active[0].suppressionEndProjection,
     { afterMs: 300_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(Object.keys(prospective.active[0].matchedEvidenceAgeMs).sort(), ['median', 'oldest', 'p90']);
+  assert.ok(prospective.active[0].matchedEvidenceAgeMs.oldest >= prospective.active[0].matchedEvidenceAgeMs.p90);
   assert.deepEqual(prospective.evaluations[0].thresholdApproach,
     { margin: 8, approachingNodes: 0, closestGap: null });
   assert.equal(view.state(), undefined);

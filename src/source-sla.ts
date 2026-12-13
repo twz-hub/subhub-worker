@@ -171,6 +171,14 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
   const staleHorizon = Math.min(nowMs + 86_400_000, MAX_TIMESTAMP);
   const recovery = { oneSuccess: 0, multipleSuccesses: 0, zeroFailureTolerance: 0, counterLimit: 0 };
   const nextAttempt = { successWouldMeetSla: 0, failureWouldBreach: 0, counterLimit: 0 };
+  const nextAttemptProjections = {
+    success: { projectedSources: 0, unavailable: { disabled: 0, counterLimit: 0 },
+      byStatus: { within_sla: 0, breached: 0, unknown: 0 },
+      byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
+    failure: { projectedSources: 0, unavailable: { disabled: 0, counterLimit: 0 },
+      byStatus: { within_sla: 0, breached: 0, unknown: 0 },
+      byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
+  };
   let staleWithin24Hours = 0, nextStaleThresholdAt: number | null = null;
   for (const source of sources) {
     if (source.unknownReason !== null) unknownReasons[source.unknownReason]++;
@@ -183,6 +191,17 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       if (source.nextAttemptProjection.success.status === 'within_sla' && source.status !== 'within_sla') nextAttempt.successWouldMeetSla++;
       if (source.nextAttemptProjection.failure.status === 'breached' && source.status !== 'breached') nextAttempt.failureWouldBreach++;
     }
+    for (const scenario of ['success', 'failure'] as const) {
+      const projection = source.nextAttemptProjection?.[scenario];
+      if (projection === undefined) {
+        nextAttemptProjections[scenario].unavailable[source.nextAttemptProjectionUnavailableReason === 'disabled' ? 'disabled' : 'counterLimit']++;
+      } else {
+        const summary = nextAttemptProjections[scenario];
+        summary.projectedSources++;
+        summary.byStatus[projection.status]++;
+        for (const code of projection.findingCodes) summary.byFinding[code]++;
+      }
+    }
     const threshold = source.staleThresholdAt;
     if (source.status === 'within_sla' && source.successes > 0 && threshold !== null && threshold < staleHorizon) {
       staleWithin24Hours++;
@@ -193,6 +212,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
       noObservationHistory: true, action: 'report_only' }, sources,
     summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length, recovery, nextAttempt,
+      nextAttemptProjections,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       withinSlaOneFailureFromBreach: sources.filter(row => row.status === 'within_sla' && row.consecutiveFailuresToBreach === 1).length,
       breached: sources.filter(row => row.status === 'breached').length,

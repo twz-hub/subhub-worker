@@ -148,3 +148,13 @@ selection. The three counts sum to `remainingAfterPage`. At the end of a
 traversal the counts and page estimate are zero. A stale cursor restarts
 the estimate from the first page. With wrapping enabled, `remainingTraversal`
 is `null`. Estimates assume unchanged inventory, ordering and query options.
+
+## Phase 22 – selected batch mix
+
+Each `metrics.priorityBuckets` item adds `selectedBatchPercent`, the share of
+the current batch selected from that priority bucket. The three non-empty
+batch shares sum to exactly 100.0 percent at one-decimal precision. Rounding
+uses largest remainders, with the fixed bucket order breaking ties. When no
+candidate is selected, all three values are `null`. This helps identify
+priority concentration within a batch and does not change candidate order,
+selection, pagination or scheduling.

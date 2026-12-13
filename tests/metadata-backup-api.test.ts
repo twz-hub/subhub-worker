@@ -139,6 +139,7 @@ test('restore accounts for every input node once without exposing rejected value
   assert.equal(result.skipped_invalid_nodes, 3);
   assert.deepEqual(result.skipped_invalid_node_reasons, { malformed_record: 1, missing_required_fields: 1, invalid_detail: 1 });
   assert.equal(result.skipped_id_conflicts, 1);
+  assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 1 });
   assert.equal(result.merged_duplicate_nodes, 1);
   assert.equal(result.skipped_bad, result.skipped_invalid_nodes + result.skipped_id_conflicts + result.merged_duplicate_nodes);
   assert.equal(result.restored_nodes + result.skipped_bad, backup.nodes.length);

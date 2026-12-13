@@ -108,6 +108,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
     suppressionRemainingMs: number | null; suppressionUntil: string | null;
     suppressionEndProjection: { afterMs: number; matchedEvidenceValid: number; matchedEvidenceExpired: number };
+    matchedEvidenceAgeMs: { oldest: number; median: number; p90: number };
     notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
@@ -175,10 +176,17 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       const suppressionUntil = timestamp(suppressionEnd) ? new Date(suppressionEnd).toISOString() : null;
       const projectionAfterMs = suppressionRemainingMs ?? rule.suppressSeconds * 1000;
       const matchedEvidenceValid = matchedEvidenceAges.filter(age => age + projectionAfterMs <= ALERT_EVIDENCE_MAX_AGE_MS).length;
+      const sortedMatchedEvidenceAges = matchedEvidenceAges.slice().sort((first, second) => first - second);
+      const matchedMiddle = Math.floor(sortedMatchedEvidenceAges.length / 2);
+      const matchedMedianAge = Math.round(sortedMatchedEvidenceAges.length % 2 ? sortedMatchedEvidenceAges[matchedMiddle]
+        : (sortedMatchedEvidenceAges[matchedMiddle - 1] + sortedMatchedEvidenceAges[matchedMiddle]) / 2);
       active.push({ ruleId: rule.id, code: CODES[rule.metric], matchedNodes, suppressed,
         suppressionRemainingMs, suppressionUntil,
         suppressionEndProjection: { afterMs: projectionAfterMs, matchedEvidenceValid,
-          matchedEvidenceExpired: matchedNodes - matchedEvidenceValid }, notify: !suppressed });
+          matchedEvidenceExpired: matchedNodes - matchedEvidenceValid },
+        matchedEvidenceAgeMs: { oldest: sortedMatchedEvidenceAges[sortedMatchedEvidenceAges.length - 1],
+          median: matchedMedianAge, p90: sortedMatchedEvidenceAges[Math.ceil(sortedMatchedEvidenceAges.length * 0.9) - 1] },
+        notify: !suppressed });
       lastNotifiedAt = suppressed ? retained.lastNotifiedAt : now;
       state.rules.push({ id: rule.id, signature: policySignature, lastNotifiedAt, active: true });
       if (!suppressed && !notifications.includes(CODES[rule.metric])) notifications.push(CODES[rule.metric]);

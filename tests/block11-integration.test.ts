@@ -105,6 +105,7 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.equal(plan.nextCursorId, 'never');
   assert.equal(plan.wrap, true);
   assert.equal(plan.metrics.remainingAfterPage, null);
+  assert.deepEqual(plan.metrics.priorityBuckets.map((bucket: any) => bucket.selectedBatchPercent), [100, 0, 0]);
   assert.equal(plan.schedulerChanged, false);
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|pool\.private|password|detail|server/i);
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
@@ -174,6 +175,7 @@ test('pool priority selection pages only matching candidates and rejects invalid
   assert.equal(last.candidates[0].id, 'never');
   assert.deepEqual(last.metrics.remainingTraversal, { pages: 0, byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } });
   assert.deepEqual(last.metrics.priorityBuckets.map((bucket: any) => bucket.deferredInventoryPercent), [33.3, 33.3, 0]);
+  assert.deepEqual(last.metrics.priorityBuckets.map((bucket: any) => bucket.selectedBatchPercent), [100, 0, 0]);
   assert.equal(last.nextCursorId, null);
   assert.equal(last.metrics.remainingAfterPage, 0);
   const pinned = await page('pinned&after=' + first.nextCursorId);
@@ -209,6 +211,7 @@ test('alert incident evidence survives coordinator restarts and empty selections
   assert.equal(preview.active[0].notify, false);
   assert.deepEqual(preview.active[0].suppressionEndProjection,
     { afterMs: 3_600_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(preview.active[0].matchedEvidenceAgeMs, { oldest: 1000, median: 1000, p90: 1000 });
   assert.equal(view.stored.has('health-alerts'), false);
   const opened = await evaluate('checked');
   assert.deepEqual(opened.notifications, preview.wouldNotify);
@@ -223,6 +226,7 @@ test('alert incident evidence survives coordinator restarts and empty selections
   assert.equal(suppressed.active[0].suppressed, true);
   assert.deepEqual(suppressed.active[0].suppressionEndProjection,
     { afterMs: 3_599_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(suppressed.active[0].matchedEvidenceAgeMs, { oldest: 2000, median: 2000, p90: 2000 });
   const projected = await evaluate('never&preview=1');
   assert.deepEqual(projected.notifications, []);
   assert.deepEqual(projected.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);

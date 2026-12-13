@@ -55,9 +55,9 @@ test('pool plan reports selected and deferred priority coverage without changing
   ], 3);
   assert.deepEqual(plan.candidates.map(row => row.id), ['never-b', 'never-a', 'pin']);
   assert.deepEqual(plan.metrics.priorityBuckets, [
-    { reason: 'never_checked', eligible: 2, selected: 2, deferred: 0, selectedPercent: 100, deferredPercent: 0, deferredInventoryPercent: 0 },
-    { reason: 'pinned', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0, deferredInventoryPercent: 0 },
-    { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2, selectedPercent: 0, deferredPercent: 100, deferredInventoryPercent: 40 },
+    { reason: 'never_checked', eligible: 2, selected: 2, deferred: 0, selectedPercent: 100, deferredPercent: 0, selectedBatchPercent: 66.7, deferredInventoryPercent: 0 },
+    { reason: 'pinned', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0, selectedBatchPercent: 33.3, deferredInventoryPercent: 0 },
+    { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2, selectedPercent: 0, deferredPercent: 100, selectedBatchPercent: 0, deferredInventoryPercent: 40 },
   ]);
   assert.equal(plan.metrics.deferredPriorityBuckets, 1);
 });
@@ -65,10 +65,22 @@ test('pool plan reports selected and deferred priority coverage without changing
 test('empty priority buckets use null coverage rather than a fabricated percentage', () => {
   const plan = planNodePoolBatch([{ id: 'never', lastCheckAt: null, pinned: false }], 1);
   assert.deepEqual(plan.metrics.priorityBuckets, [
-    { reason: 'never_checked', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0, deferredInventoryPercent: 0 },
-    { reason: 'pinned', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null, deferredInventoryPercent: 0 },
-    { reason: 'oldest_check', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null, deferredInventoryPercent: 0 },
+    { reason: 'never_checked', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0, selectedBatchPercent: 100, deferredInventoryPercent: 0 },
+    { reason: 'pinned', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null, selectedBatchPercent: 0, deferredInventoryPercent: 0 },
+    { reason: 'oldest_check', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null, selectedBatchPercent: 0, deferredInventoryPercent: 0 },
   ]);
+});
+
+test('selected batch percentages sum to one hundred with deterministic rounding and are null when the batch is empty', () => {
+  const plan = planNodePoolBatch([
+    { id: 'never', lastCheckAt: null, pinned: false },
+    { id: 'pinned', lastCheckAt: 2, pinned: true },
+    { id: 'old', lastCheckAt: 1, pinned: false },
+  ], 3);
+  assert.deepEqual(plan.metrics.priorityBuckets.map(bucket => bucket.selectedBatchPercent), [33.4, 33.3, 33.3]);
+  assert.equal(Math.round(plan.metrics.priorityBuckets.reduce((sum, bucket) => sum + bucket.selectedBatchPercent!, 0) * 10) / 10, 100);
+  const empty = planNodePoolBatch([], 3);
+  assert.ok(empty.metrics.priorityBuckets.every(bucket => bucket.selectedBatchPercent === null));
 });
 
 test('selected inventory coverage is rounded and unknown for an empty inventory', () => {
@@ -136,9 +148,9 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     nextDeferredPriority: 'never_checked',
     deferredPriorityBuckets: 3,
     priorityBuckets: [
-      { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1, deferredPercent: 99, deferredInventoryPercent: 5.8 },
-      { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0, deferredPercent: 100, deferredInventoryPercent: 2.6 },
-      { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577, selectedPercent: 0, deferredPercent: 100, deferredInventoryPercent: 91.5 },
+      { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1, deferredPercent: 99, selectedBatchPercent: 100, deferredInventoryPercent: 5.8 },
+      { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0, deferredPercent: 100, selectedBatchPercent: 0, deferredInventoryPercent: 2.6 },
+      { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577, selectedPercent: 0, deferredPercent: 100, selectedBatchPercent: 0, deferredInventoryPercent: 91.5 },
     ] });
 });
 
@@ -255,6 +267,8 @@ test('each filtered traversal of a 5,000-node pool agrees with a full sort and c
         assert.equal(bucket.selected, bucket.reason === priority ? batch.length : 0);
         assert.equal(bucket.deferred, bucket.eligible - bucket.selected);
       }
+      const batchShare = page.metrics.priorityBuckets.reduce((sum, bucket) => sum + (bucket.selectedBatchPercent ?? 0), 0);
+      assert.equal(Math.round(batchShare * 10) / 10, batch.length ? 100 : 0);
       after = page.nextCursorId;
     }
   }
