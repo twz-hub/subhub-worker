@@ -31,6 +31,14 @@ Base64-link diagnostics. These codes describe support in those link encoders,
 not generic preservation by Clash/Mihomo or sing-box; statuses and exports are
 unchanged.
 
+## Phase 14 credential presence diagnostic
+
+`AUTHENTICATION_FIELD_EMPTY` reports when a recognized protocol is missing a
+non-empty required credential field (for example, a VLESS/VMess UUID or a
+password for password-authenticated protocols). It is advisory only: the
+existing compatibility status and export behavior do not change, and no
+credential values are returned.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

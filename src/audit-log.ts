@@ -75,8 +75,10 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
     (action === null || entry.action === action) && (selectedOutcome === null || entry.outcome === selectedOutcome)).reverse();
   const entries = selected.slice(0, Number(limitText));
   const retainedEntries = normalized.entries.length;
+  const expiringWithin24Hours = normalized.entries.filter(entry =>
+    nowMs - Date.parse(entry.at) >= AUDIT_RETENTION_MS - 86_400_000).length;
   return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
-    retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10 },
+    retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10, expiringWithin24Hours },
     filters: { action, outcome: selectedOutcome },
     entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };
 }

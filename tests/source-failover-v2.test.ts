@@ -48,6 +48,24 @@ test('failure headroom summarizes policy tolerance without changing eligibility 
   assert.equal(unknown.decisions[0].primary.failureCountHeadroom, null);
 });
 
+test('backup availability summary is bounded and does not change first-eligible selection', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': obs(4, 4),
+    'backup-b': obs(4, 1),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].eligibleBackupCount, 1);
+  assert.equal(result.decisions[0].eligibleBackupPercent, 50);
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
+  assert.equal(result.decisions[0].status, 'failover_recommended');
+
+  const noneConfigured = planSourceFailover({ ...policy,
+    groups: [{ id: 'main', primarySourceId: 'primary', backupSourceIds: [] }],
+  }, { sources: { primary: obs(4, 1) } }, undefined, now);
+  assert.equal(noneConfigured.decisions[0].eligibleBackupCount, 0);
+  assert.equal(noneConfigured.decisions[0].eligibleBackupPercent, null);
+});
+
 test('success stale countdown is bounded and remains diagnostic only', () => {
   const result = planSourceFailover(policy, { sources: {
     primary: obs(4, 4, now - 1_000),

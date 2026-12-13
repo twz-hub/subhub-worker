@@ -24,7 +24,13 @@ missing values remain visible in `fieldConflicts` but are excluded from this
 count, which helps separate complete-value disagreement from partial data. It
 does not expose field values or change keeper selection.
 
-Phase 13 adds `keeperMissingFieldCount`, the count of the six fixed node fields
-that are absent (`undefined`) on the selected keeper. Null values count as
-present, matching `fieldCoverage`. This bounded summary does not expose field
-values or alter keeper ranking.
+An earlier addition introduced `keeperMissingFieldCount`, the count of the six
+fixed node fields that are absent (`undefined`) on the selected keeper. Null
+values count as present, matching `fieldCoverage`. This bounded summary does
+not expose field values or alter keeper ranking.
+
+Phase 13 adds `keeperConflictingFieldCount`, the number of reported conflicting
+fields where the selected keeper has a defined value that differs from at
+least one other defined member value. Undefined keeper fields and equal values
+are excluded; null is a defined value. It exposes no values and does not alter
+keeper ranking or merge behavior.

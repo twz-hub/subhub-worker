@@ -14,4 +14,9 @@ and its percentage of the fixed 200-entry cap, rounded to one decimal place.
 This is bounded retention-pressure context, not a completeness signal; the
 seven-day expiry and pagination behavior are unchanged.
 
+Phase 13 adds `retention.expiringWithin24Hours`, the count of currently
+retained entries whose seven-day expiry is within the next 24 hours. It is
+bounded by the same 200-entry cap and reports retention turnover context only;
+it does not extend, reorder, or otherwise change retention.
+
 这是有界运维留痕，不是不可篡改、不可抵赖或完整安全审计。记录处理异常只输出固定 `audit_record_deferred`，不得使已完成业务变成失败响应；DO 持久化整体失败仍沿用既有失败行为。原始错误不进入审计；异常响应沿应用已有错误脱敏逻辑处理。

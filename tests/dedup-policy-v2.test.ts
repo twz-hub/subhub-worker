@@ -19,6 +19,7 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
     multiSourceMembers: 0, unattributedMembers: 1 });
   assert.equal(result.groups[0].keeperSourceCount, 1);
   assert.equal(result.groups[0].keeperMissingFieldCount, 3);
+  assert.equal(result.groups[0].keeperConflictingFieldCount, 2);
   assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
   assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.distinctValueCount), [2, 2]);
   assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
@@ -42,10 +43,22 @@ test('dedup reports keeper field gaps as a bounded summary without changing rank
   const result = buildDedupPolicyV2(nodes);
   assert.equal(result.groups[0].keeperId, 'keeper');
   assert.equal(result.groups[0].keeperMissingFieldCount, 5);
+  assert.equal(result.groups[0].keeperConflictingFieldCount, 1);
   assert.equal(result.groups[0].fieldCoverage.length, 6);
   const output = JSON.stringify(result);
   assert.ok(!output.includes('private-country'));
   assert.ok(!output.includes('private-host'));
+});
+
+test('dedup counts only populated keeper fields that conflict with another member', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'keeper', fingerprint, source: 'manual', name: null, country: 'same' },
+    { id: 'duplicate-a', fingerprint, sourceId: 'feed-a', name: null, country: 'same' },
+    { id: 'duplicate-b', fingerprint, sourceId: 'feed-b', name: 'different', country: 'same' },
+  ]);
+  assert.equal(result.groups[0].keeperConflictingFieldCount, 1);
+  assert.equal(result.groups[0].fieldConflicts[0].field, 'name');
+  assert.doesNotMatch(JSON.stringify(result), /different/);
 });
 
 test('pinned-first and configured source priority are explicit and cross-source conflicts stay non-destructive', () => {

@@ -47,6 +47,8 @@ export interface SourceFailoverDecision {
   selectedSourceId: string | null;
   backupPriorityIndex: number | null;
   cooldownRemainingMs: number | null;
+  eligibleBackupCount: number;
+  eligibleBackupPercent: number | null;
   primary: SourceFailoverHealth;
   backups: SourceFailoverHealth[];
   notification: boolean;
@@ -196,6 +198,9 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const backups = group.backupSourceIds.map(id => health(id, observations.sources[id] ?? {
       attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null, lastHashHitAt: null, observedSince: null, lastError: null,
     }, nowMs, policy));
+    const eligibleBackupCount = backups.filter(backup => backup.eligible).length;
+    const eligibleBackupPercent = backups.length
+      ? Math.round(eligibleBackupCount * 1000 / backups.length) / 10 : null;
     const previous = nextState.groups[group.id];
     let status: SourceFailoverStatus = 'unknown', reason: SourceFailoverReason = primaryReason(primary);
     let selectedSourceId: string | null = primary.eligible ? primary.sourceId : null;
@@ -223,7 +228,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       }
     }
     decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary),
-      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, primary, backups, notification });
+      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, eligibleBackupCount, eligibleBackupPercent, primary, backups, notification });
   }
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
 }

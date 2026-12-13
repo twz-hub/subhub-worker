@@ -40,6 +40,13 @@ attempt count (`floor(maxFailureRate × attempts)`) and observed failures. It is
 It is diagnostic only and does not change eligibility or recommendation
 behavior.
 
+Phase 14 adds `eligibleBackupCount` and `eligibleBackupPercent` to each group
+decision. They summarize the configured backup list that currently passes all
+existing eligibility checks; the percentage is rounded to one decimal place
+and is `null` when no backups are configured. These bounded group-level
+diagnostics do not change first-eligible selection, recommendation, or
+scheduling behavior.
+
 Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.
 
 Policy and state are strict, bounded, and sanitized. IDs are opaque safe identifiers; raw source URLs, credentials, error text, and node data are not accepted or emitted. The feature remains compatible with the remote-fetch safety gate: it consumes only existing observations and does not enable outbound fetching.

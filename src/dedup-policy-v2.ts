@@ -42,6 +42,7 @@ export interface DedupPolicyV2Plan {
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
     keeperMissingFieldCount: number;
+    keeperConflictingFieldCount: number;
     fullyPopulatedConflictFields: number;
     fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number }>;
     fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
@@ -201,6 +202,12 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy),
       keeperMissingFieldCount: fields.filter(field => (keeper as unknown as Record<string, unknown>)[field] === undefined).length,
+      keeperConflictingFieldCount: fieldConflicts.filter(conflict => {
+        const keeperValue = (keeper as unknown as Record<string, unknown>)[conflict.field];
+        return keeperValue !== undefined && members.some(node => node.id !== keeper.id &&
+          (node as unknown as Record<string, unknown>)[conflict.field] !== undefined &&
+          fieldKey((node as unknown as Record<string, unknown>)[conflict.field]) !== fieldKey(keeperValue));
+      }).length,
       fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
         fieldCoverage.find(coverage => coverage.field === conflict.field)?.state === 'complete').length,
       fieldConflicts, fieldGaps, fieldCoverage });

@@ -48,6 +48,16 @@ test('reports transport support codes only for link formats', () => {
   assert.equal(diagnoseExportCompatibility(xhttp, 'mihomo').codes.includes('XHTTP_LINK_SUPPORTED'), false);
 });
 
+test('reports absent required credentials without changing compatibility status or exposing values', () => {
+  const missing = { id: 'missing', detail: { type: 'vless', server: 'edge', port: 443 } };
+  const complete = { id: 'complete', detail: { ...missing.detail, uuid: 'secret' } };
+  const missingReport = diagnoseExportCompatibility(missing, 'links');
+  assert.equal(missingReport.status, 'lossless');
+  assert.ok(missingReport.codes.includes('AUTHENTICATION_FIELD_EMPTY'));
+  assert.equal(diagnoseExportCompatibility(complete, 'links').codes.includes('AUTHENTICATION_FIELD_EMPTY'), false);
+  assert.doesNotMatch(JSON.stringify(missingReport), /secret|uuid|edge/);
+});
+
 test('reports fixed endpoint diagnostics aligned with actual exporter validation', () => {
   const base = { id: 'edge', detail: { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private' } };
   for (const [detail, code] of [
