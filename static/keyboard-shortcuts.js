@@ -11,7 +11,7 @@
   const defaults = Object.freeze({ search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' });
   const names = { search: '聚焦搜索', next: '下一个节点', previous: '上一个节点', select: '切换当前选择', all: '全选已渲染节点' };
   const storageKey = 'subhub_shortcuts_v1';
-  let preferences = { enabled: true, keys: { ...defaults } }, persisted = true, settings = null, helpBody = null;
+  let preferences = { enabled: true, keys: { ...defaults } }, persisted = true, settings = null, helpBody = null, helpTitle = null;
   let recording = null;
   let actionStatus = null;
   const copy = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
@@ -31,6 +31,9 @@
   }
   function snapshot() { return normalize(preferences); }
   function renderPreferences() {
+    if (trigger) trigger.textContent = copy('快捷键 ?', 'Shortcuts ?');
+    if (helpTitle) helpTitle.textContent = copy('键盘快捷键', 'Keyboard shortcuts');
+    if (closeButton) closeButton.textContent = copy('关闭帮助', 'Close help');
     if (helpBody) helpBody.textContent = copy(
       (preferences.enabled ? '节点工作区：' + Object.entries(names).map(([action, name]) => preferences.keys[action] + ' ' + name).join('；') + '；↑ / ↓ 移动，Home / End 跳到首尾。' : '节点操作快捷键已关闭。') + ' ? 显示帮助；Esc 关闭帮助。全选仅包含当前已渲染节点。输入框、组合输入、修饰键与其他弹窗中暂停。不会删除、测活或提交变更。',
       (preferences.enabled ? 'Node workspace: ' + Object.entries(names).map(([action, name]) => preferences.keys[action] + ' ' + ({ '聚焦搜索': 'Focus search', '下一个节点': 'Next node', '上一个节点': 'Previous node', '切换当前选择': 'Toggle selection', '全选已渲染节点': 'Select rendered nodes' })[name]).join('; ') + '; ↑ / ↓ move, Home / End jump to the first or last item.' : 'Node shortcuts are disabled.') + ' ? opens help; Esc closes it. Select-all is limited to rendered nodes. Pauses in editable fields, composition, modifiers and other dialogs. Never deletes, probes or submits changes.');
@@ -62,7 +65,7 @@
     cancelRecording();
     const clean = normalize(value);
     if (!clean) {
-      if (settings) settings.feedback.textContent = '未应用：请为五个操作设置不同的小写字母或 /。数字、方向键、?、Tab、Esc 和组合键保留。';
+      if (settings) settings.feedback.textContent = copy('未应用：请为五个操作设置不同的小写字母或 /。数字、方向键、?、Tab、Esc 和组合键保留。', 'Not applied: assign five distinct lowercase letters or /. Numbers, arrows, ?, Tab, Escape, and modified keys are reserved.');
       return false;
     }
     preferences = clean;
@@ -250,7 +253,7 @@
     mask = document.createElement('div'); mask.hidden = true; mask.className = 'keyboard-help-mask';
     const dialog = document.createElement('section'); dialog.className = 'keyboard-help';
     dialog.id = 'keyboardHelpDialog'; dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'keyboardHelpTitle'); dialog.setAttribute('aria-describedby', 'keyboardHelpBody');
-    const title = document.createElement('h2'); title.id = 'keyboardHelpTitle'; title.textContent = '键盘快捷键';
+    const title = document.createElement('h2'); title.id = 'keyboardHelpTitle'; helpTitle = title; title.textContent = '键盘快捷键';
     const body = document.createElement('p'); body.id = 'keyboardHelpBody'; helpBody = body; renderPreferences();
     actionStatus = document.createElement('p'); actionStatus.className = 'keyboard-action-status';
     actionStatus.setAttribute('role', 'status'); actionStatus.setAttribute('aria-live', 'polite'); actionStatus.setAttribute('aria-atomic', 'true');
@@ -267,6 +270,10 @@
   }
 
   readPreferences();
+  if (typeof MutationObserver === 'function' && document.documentElement) {
+    const languageObserver = new MutationObserver(() => { renderPreferences(); if (actionStatus) actionStatus.textContent = ''; });
+    languageObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+  }
   globalThis.addEventListener?.('blur', cancelRecording);
   globalThis.addEventListener?.('storage', event => { if (event.key === null || event.key === storageKey) { readPreferences(); renderPreferences(); } });
   globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, mountSettings, normalize, configure, snapshot, clear() { cancelRecording(); close(false); }, open, isOpen: () => !!mask && !mask.hidden });

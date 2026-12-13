@@ -6,13 +6,13 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-dashboard-v2.js', import.meta.url), 'utf8');
 const qualitySource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 class Element {
-  constructor(tag = 'div') { this.tagName = tag; this.children = []; this.dataset = {}; this.style = {}; this.hidden = false; this.textContent = ''; this.attributes = {}; }
+  constructor(tag = 'div') { this.tagName = tag; this.children = []; this.dataset = {}; this.style = {}; this.hidden = false; this.textContent = ''; this.attributes = {}; this.events = {}; }
   append(...items) { this.children.push(...items); }
   appendChild(item) { this.children.push(item); return item; }
   replaceChildren(...items) { this.children = items; }
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key] ?? null; }
-  addEventListener() {}
+  addEventListener(name, callback) { this.events[name] = callback; }
   remove() {}
 }
 function fixture() {
@@ -68,8 +68,13 @@ test('mount and refresh remain local, bounded and accessible', () => {
   const api = fixture(); let reads = 0;
   api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => { reads++; return []; }, getSubs: () => [] });
   const parent = new Element(); const root = api.mount(parent); assert.equal(root.hidden, false); assert.equal(reads, 0);
-  const data = api.refresh(); assert.equal(data.total, 0); assert.equal(reads, 1); assert.equal(root.children[3].getAttribute('aria-live'), 'polite');
+  const data = api.refresh(); assert.equal(data.total, 0); assert.equal(reads, 1);
+  const status = root.children[3], content = root.children[4];
+  assert.equal(status.getAttribute('role'), 'status'); assert.equal(status.getAttribute('aria-live'), 'polite'); assert.equal(status.getAttribute('aria-atomic'), 'true');
+  assert.equal(content.getAttribute('aria-live'), null);
+  root.children[2].events.click(); assert.match(status.textContent, /仪表盘已刷新，包含 0 个节点和 0 个来源/);
   api.bind({ authorized: () => false, epoch: () => 2, getNodes: () => [], getSubs: () => [] }); api.update(); assert.equal(root.hidden, true);
+  assert.equal(status.textContent, '');
 });
 
 test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-window history', () => {
@@ -127,7 +132,7 @@ test('dashboard renders readable attention and trend evidence without leaking no
   assert.match(output, /7 日测活失败率/); assert.match(output, /1 \/ 1 个有效 TCP 样本失败；非 SLA/);
   assert.match(output, /0 存活 \/ 1 个已测活 · 1 个待检测/);
   assert.doesNotMatch(output, /PRIVATE|private\/token/);
-  const content = root.children[3]; assert.equal(content.getAttribute('aria-busy'), 'false');
+  const content = root.children[4]; assert.equal(content.getAttribute('aria-busy'), 'false');
   api.clear(); assert.equal(content.children.length, 0); assert.equal(root.hidden, true);
 });
 

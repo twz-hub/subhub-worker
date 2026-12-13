@@ -5,7 +5,7 @@
   const gradeLabels = { excellent: ['优秀', 'Excellent'], good: ['良好', 'Good'], fair: ['一般', 'Fair'], poor: ['较差', 'Poor'], unknown: ['待评估', 'Unrated'] };
   const origins = { text: ['粘贴导入', 'Paste'], url: ['链接导入', 'URL'], manual: ['手动添加', 'Manual'], subscription: ['订阅来源', 'Subscription'], restore: ['恢复', 'Restore'], sample: ['示例', 'Sample'], demo: ['示例', 'Sample'] };
   const DAY = 86400000;
-  let dependencies = {}, root = null, content = null, owner = null, revision = 0;
+  let dependencies = {}, root = null, content = null, status = null, owner = null, revision = 0;
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   const finite = value => typeof value === 'number' && Number.isFinite(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -195,18 +195,21 @@
     content.appendChild(details);
   }
 
-  function clear() { revision++; owner = null; if (content) { content.replaceChildren(); content.setAttribute('aria-busy', 'false'); } if (root) root.hidden = true; }
-  function refresh() {
+  function clear() { revision++; owner = null; if (content) { content.replaceChildren(); content.setAttribute('aria-busy', 'false'); } if (status) status.textContent = ''; if (root) root.hidden = true; }
+  function refresh(announce = false) {
     if (dependencies.authorized?.() !== true) { clear(); return null; }
-    owner = dependencies.epoch?.(); const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.()); render(data); if (root) root.hidden = false; return data;
+    owner = dependencies.epoch?.(); const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.()); render(data);
+    if (status && announce) status.textContent = text('仪表盘已刷新，包含 ', 'Dashboard refreshed with ') + data.total + text(' 个节点和 ', ' nodes and ') + data.sources + text(' 个来源。', ' sources.');
+    if (root) root.hidden = false; return data;
   }
   function update() { if (dependencies.authorized?.() !== true) clear(); else refresh(); }
   function mount(parent) {
     if (!parent) return null;
     clear(); root?.remove(); root = create('section', undefined, 'panel-dashboard-v2'); root.setAttribute('aria-label', text('仪表盘总览', 'Dashboard overview'));
     const heading = create('h2', text('面板仪表盘', 'Panel dashboard')); const note = create('p', text('本地聚合已加载节点和来源，不会产生额外请求；点击刷新读取当前页面数据。', 'Local aggregation of loaded nodes and sources; no extra request. Refresh reads data already in this page.'));
-    const button = create('button', text('刷新仪表盘', 'Refresh dashboard'), 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', () => refresh());
-    content = create('div'); content.setAttribute('aria-live', 'polite'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, button, content); parent.appendChild(root); root.hidden = dependencies.authorized?.() !== true; return root;
+    const button = create('button', text('刷新仪表盘', 'Refresh dashboard'), 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', () => refresh(true));
+    status = create('p', undefined, 'panel-dashboard-v2-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
+    content = create('div'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, button, status, content); parent.appendChild(root); root.hidden = dependencies.authorized?.() !== true; return root;
   }
   function bind(value) { clear(); dependencies = value || {}; }
   globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes });

@@ -7,7 +7,9 @@ const script = readFileSync(new URL('../static/keyboard-shortcuts.js', import.me
 function fixture(focusHelpers = {}, storage = new Map()) {
   let identity = { admin: true, epoch: 1 }, page = true, modal = false;
   const listeners = new Map();
-  const document = { activeElement: null };
+  const languageObservers = [];
+  let language = 'zh-CN';
+  const document = { activeElement: null, documentElement: { lang: 'zh-CN' } };
   function element() {
     return { hidden: false, disabled: false, checked: false, children: [], attributes: {}, events: {},
       getClientRects() { return this.hidden ? [] : [1]; },
@@ -32,7 +34,7 @@ function fixture(focusHelpers = {}, storage = new Map()) {
     querySelectorAll(query) { return query === '#nodeList .node-row' ? list : modal ? [element()] : []; },
   });
   const storageListeners = new Map();
-  const context = { document, localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) }, addEventListener(name, callback) { storageListeners.set(name, callback); } };
+  const context = { document, SubHubI18n: { getLang: () => language }, MutationObserver: class { constructor(callback) { this.callback = callback; } observe(target, options) { languageObservers.push({ callback: this.callback, target, options }); } }, localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) }, addEventListener(name, callback) { storageListeners.set(name, callback); } };
   runInNewContext(script, context);
   const api = context.SubHubKeyboardShortcuts;
   api.bind({ getSession: () => identity, isNodePage: () => page, ...focusHelpers }); api.mount(parent);
@@ -40,7 +42,8 @@ function fixture(focusHelpers = {}, storage = new Map()) {
     const event = { key, target: document.activeElement, preventDefault() { this.prevented = true; }, stopPropagation() {}, ...options };
     listeners.get('keydown')(event); return event;
   }
-  return { api, list, search, document, parent, key, listeners, storage, storageListeners, mask: document.body.children[0],
+  return { api, list, search, document, parent, key, listeners, storage, storageListeners, languageObservers, mask: document.body.children[0],
+    setLanguage(value) { language = value; document.documentElement.lang = value; for (const observer of languageObservers) observer.callback(); },
     setSession(value) { identity = value; }, setPage(value) { page = value; }, setModal(value) { modal = value; } };
 }
 
@@ -111,6 +114,23 @@ test('settings mount supports disabling, default restoration and browser-only pe
   const persisted = JSON.parse(view.storage.get('subhub_shortcuts_v1'));
   assert.deepEqual(Object.keys(persisted).sort(), ['enabled', 'keys']);
   assert.equal(fixture({}, view.storage).api.snapshot().keys.search, '/');
+});
+
+test('language changes refresh shortcut settings and the open help dialog', () => {
+  const view = fixture();
+  const panel = view.api.mountSettings(view.parent);
+  const trigger = view.parent.children[0];
+  trigger.click();
+  const dialog = view.mask.children[0];
+  assert.equal(panel.children[0].textContent, '自定义节点快捷键');
+  assert.equal(dialog.children[0].textContent, '键盘快捷键');
+  view.setLanguage('en');
+  assert.equal(panel.children[0].textContent, 'Customize keyboard shortcuts');
+  assert.equal(panel.children[6].textContent, 'Shortcut preferences are stored only in this browser; no account or node data is included.');
+  assert.equal(trigger.textContent, 'Shortcuts ?');
+  assert.equal(dialog.children[0].textContent, 'Keyboard shortcuts');
+  assert.match(dialog.children[1].textContent, /Node workspace/);
+  assert.equal(dialog.children[3].textContent, 'Close help');
 });
 
 test('explicit shortcut recording accepts only a unique safe single key and saves only on apply', () => {
