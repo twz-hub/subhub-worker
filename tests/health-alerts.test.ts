@@ -216,6 +216,7 @@ test('recovery closes an incident and a later recurrence alerts immediately', ()
     retestPlan: { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_330_001 },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovered', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 100, matchedPercent: 0, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: 70_000, medianEligibleEvidenceAgeMs: 70_000,
@@ -244,6 +245,7 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
     retestPlan: { minimumMeasurements: 1, unestimatedNodes: 0, byMinimum: [{ measurements: 1, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
@@ -256,6 +258,7 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
     retestPlan: { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: null, matchedPercent: null, matchedSelectedPercent: null, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
@@ -312,6 +315,9 @@ test('threshold approach summarizes eligible nonmatches without exposing nodes o
     { margin: 1, approachingNodes: 1, closestGap: 1 },
   ]);
   assert.deepEqual(result.report.evaluations.map(entry => entry.matchedNodes), [1, 1, 2]);
+  assert.deepEqual(result.report.evaluations.map(entry => entry.matchedThresholdExcess), [
+    { max: 1, median: 1, p90: 1 }, { max: 1, median: 1, p90: 1 }, { max: 1, median: 0.5, p90: 1 },
+  ]);
   assert.deepEqual(result.report.notifications, ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING']);
   assert.deepEqual(result.report.summary, { rules: 3, matchedRules: 3, matchedRuleNodePairs: 4, unknownRules: 0,
     nodeImpact: { matched: 2, multipleRules: 1, unknownWithoutMatch: 1, clear: 2, unevaluated: 0 },
@@ -471,6 +477,7 @@ test('recovery requires sufficient evidence for every node in the selected page'
     retestPlan: { minimumMeasurements: 2, unestimatedNodes: 0, byMinimum: [{ measurements: 2, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_330_001 },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 50, matchedPercent: 0, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: 70_000, medianEligibleEvidenceAgeMs: 70_000,
@@ -490,6 +497,7 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
     retestPlan: { minimumMeasurements: 1, unestimatedNodes: 0, byMinimum: [{ measurements: 1, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 1, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
@@ -504,6 +512,7 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
     retestPlan: { minimumMeasurements: 3, unestimatedNodes: 0, byMinimum: [{ measurements: 3, nodes: 1 }] },
     evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'unknown', incidentLastNotifiedAt: null, incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,

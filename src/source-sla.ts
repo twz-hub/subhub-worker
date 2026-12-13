@@ -203,6 +203,8 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     failure: { introduced: emptyFindingCounts(), cleared: emptyFindingCounts() },
   };
   const withinSlaRisk = { oneFailureOnly: 0, staleWithin24HoursOnly: 0, both: 0, neither: 0 };
+  const withinSlaFailureBreachDistance = { oneFailure: 0, twoFailures: 0, threeOrMoreFailures: 0,
+    noFiniteBreach: 0, counterLimit: 0 };
   let nextStaleThresholdAt: number | null = null;
   const withinSlaRecoveryWindow = { failureOnly: 0, staleOnly: 0, both: 0, neither: 0 };
   let recoveryWindowEligibleSources = 0, firstRecoveryWindowStaleAt: number | null = null;
@@ -236,6 +238,11 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       }
     }
     if (source.status !== 'within_sla') continue;
+    if (source.consecutiveFailuresToBreach === 1) withinSlaFailureBreachDistance.oneFailure++;
+    else if (source.consecutiveFailuresToBreach === 2) withinSlaFailureBreachDistance.twoFailures++;
+    else if (source.consecutiveFailuresToBreach !== null) withinSlaFailureBreachDistance.threeOrMoreFailures++;
+    else if (source.failureProjectionUnavailableReason === 'no_finite_breach') withinSlaFailureBreachDistance.noFiniteBreach++;
+    else withinSlaFailureBreachDistance.counterLimit++;
     const oneFailure = source.consecutiveFailuresToBreach === 1;
     const threshold = source.staleThresholdAt;
     if (source.successes > 0 && threshold !== null && threshold < staleHorizon) {
@@ -271,6 +278,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       nextAttemptProjections, nextAttemptFindingChanges,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       withinSlaRisk, withinSlaOneFailureFromBreach: withinSlaRisk.oneFailureOnly + withinSlaRisk.both,
+      withinSlaFailureBreachDistance,
       withinSlaRecoveryWindow, recoveryWindowEligibleSources,
       firstStaleAt: firstRecoveryWindowStaleAt,
       firstStaleInMs: firstRecoveryWindowStaleAt === null ? null : firstRecoveryWindowStaleAt - nowMs,

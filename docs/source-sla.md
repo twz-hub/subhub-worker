@@ -161,6 +161,10 @@ These summaries do not change findings or schedule a sync.
 
 接口沿用原有策略边界，拒绝查询参数、缺失或多余字段。`dryRun` 恒为真，不保存策略，不触发同步。只读预览使用重负载限流额度。
 
+## 二十八期 达标来源的失败违约距离
+
+`summary.withinSlaFailureBreachDistance` 将 `within_sla` 来源按再连续失败多少次会越过失败率门槛分组：`oneFailure`、`twoFailures`、`threeOrMoreFailures`，另列 `noFiniteBreach`（策略不可能通过有限失败达到失败率阈值）与 `counterLimit`（计数上限无法安全投影）。五项之和等于 `summary.withinSla`。此为累计窗口的数学投影，不预测失败发生、时间或来源可用性，不改变 SLA 判定或同步。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

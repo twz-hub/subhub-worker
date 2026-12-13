@@ -305,11 +305,23 @@ async function prepareRestore(payload: Record<string, any>, env?: Env) {
   const patch = { ...defaults, ...normalized, fingerprint_version: FINGERPRINT_VERSION };
   const skippedInvalidNodes = Object.values(invalidNodeReasons).reduce((sum, count) => sum + count, 0);
   const skipped = skippedInvalidNodes + skippedIdConflicts + mergedDuplicateNodes;
+  const restoredNodeObservationCoverage = { total: nodes.length, status_counts: { alive: 0, dead: 0, unknown: 0 },
+    with_last_check: 0, without_last_check: 0, with_history: 0, without_history: 0, retained_history_entries: 0 };
+  for (const node of nodes) {
+    const status = node.status === 'alive' || node.status === 'dead' ? node.status : 'unknown';
+    restoredNodeObservationCoverage.status_counts[status]++;
+    if (node.last_check) restoredNodeObservationCoverage.with_last_check++;
+    else restoredNodeObservationCoverage.without_last_check++;
+    if (node.history.length) restoredNodeObservationCoverage.with_history++;
+    else restoredNodeObservationCoverage.without_history++;
+    restoredNodeObservationCoverage.retained_history_entries += node.history.length;
+  }
   const impact = { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
     skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
     skipped_invalid_node_reasons: invalidNodeReasons,
     merged_duplicate_nodes: mergedDuplicateNodes, subscription_node_references: subscriptionNodeReferences,
-    subscription_reference_coverage: subscriptionReferenceCoverage, restored_node_subscription_coverage: nodeSubscriptionCoverage, warnings };
+    subscription_reference_coverage: subscriptionReferenceCoverage, restored_node_subscription_coverage: nodeSubscriptionCoverage,
+    restored_node_observation_coverage: restoredNodeObservationCoverage, warnings };
   return { nodes, restoredSubs, restoredTokens, patch, impact, useDefaults: !Object.keys(normalized).length };
 }
 

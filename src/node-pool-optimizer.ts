@@ -6,6 +6,7 @@ const maxAgeLimit = 43_200;
 type NodePoolPriority = typeof priorityReasons[number];
 type CheckAtRange = { oldest: number; newest: number } | null;
 type DeferredPageRanges = Record<NodePoolPriority, { first: number; last: number } | null>;
+type AgeEligibilityForecast = { nextAt: number; inMs: number; nodes: number; byPriority: Record<NodePoolPriority, number> } | null;
 
 function addCheckAt(range: CheckAtRange, timestamp: number): CheckAtRange {
   return range === null ? { oldest: timestamp, newest: timestamp } : {
@@ -36,6 +37,7 @@ export interface NodePoolBatchPlan {
     nextPage: { byPriority: Record<NodePoolPriority, number>; cursorWrappedSelected: number } | null;
     nextPageOverlap: { repeatedNodes: number; newNodes: number } | null;
     nextDeferredPriority: NodePoolPriority | null;
+    ageEligibilityForecast: AgeEligibilityForecast;
     deferredPageRanges: DeferredPageRanges;
     deferredPriorityBuckets: number;
     priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
@@ -191,6 +193,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
   const matching = { ...eligible };
+  let ageEligibilityForecast: AgeEligibilityForecast = null;
   const eligibleCheckAtRanges: Record<NodePoolPriority, CheckAtRange> = { never_checked: null, pinned: null, oldest_check: null };
   let cursorEligibleAfter = 0, cursorEligibleBefore = 0;
   for (const value of input) {
@@ -200,7 +203,20 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     const reason = selectionReason(row);
     eligible[reason]++;
     if (row.lastCheckAt !== null) eligibleCheckAtRanges[reason] = addCheckAt(eligibleCheckAtRanges[reason], row.lastCheckAt);
-    if (!matches(row)) continue;
+    if (filter !== null && reason !== filter) continue;
+    if (age && row.lastCheckAt !== null && !matches(row)) {
+      const nextAt = row.lastCheckAt + age.maxAgeMinutes * 60_000 + 1;
+      if (nextAt > 8_640_000_000_000_000) continue;
+      if (!ageEligibilityForecast || nextAt < ageEligibilityForecast.nextAt) {
+        ageEligibilityForecast = { nextAt, inMs: nextAt - age.nowMs, nodes: 0,
+          byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } };
+      }
+      if (nextAt === ageEligibilityForecast.nextAt) {
+        ageEligibilityForecast.nodes++;
+        ageEligibilityForecast.byPriority[reason]++;
+      }
+      continue;
+    }
     matching[reason]++;
     if (cursor !== null) {
       if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
@@ -259,6 +275,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
       nextPage: nextCursorId === null ? null : projectPage(matching, matchingNodes, nextOffset, limit, wrap),
       nextPageOverlap: nextCursorId === null ? null : { repeatedNodes: wrap ? candidates.length - newNodes : 0, newNodes },
       nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
+      ageEligibilityForecast,
       deferredPageRanges: projectDeferredPageRanges(matching, matchingNodes, nextOffset, pendingNodes, limit),
       deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
       priorityBuckets: priorityReasons.map(reason => ({ reason,

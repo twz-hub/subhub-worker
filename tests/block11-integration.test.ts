@@ -132,10 +132,15 @@ test('pool age filter excludes the exact cutoff and combines with priority after
   const path = '/nodes/pool-plan?maxAgeMinutes=1440&wrap=0';
   const first = await (await view.call('/api' + path, 'admin')).json() as any;
   assert.deepEqual(first.filter, { priority: null, maxAgeMinutes: 1440, cutoffAt: checkedAt, matchingNodes: 2, excludedNodes: 1 });
+  assert.deepEqual(first.metrics.ageEligibilityForecast, {
+    nextAt: checkedAt + 86_400_001, inMs: 1, nodes: 1,
+    byPriority: { never_checked: 0, pinned: 1, oldest_check: 0 },
+  });
   assert.deepEqual(first.candidates.map((row: any) => row.id), ['never-pin', 'never']);
   context.mock.timers.tick(1);
   const expired = await (await view.call('/api/v1' + path + '&priority=pinned', 'admin')).json() as any;
   assert.deepEqual(expired.candidates.map((row: any) => row.id), ['checked']);
+  assert.equal(expired.metrics.ageEligibilityForecast, null);
   assert.equal(expired.filter.cutoffAt, checkedAt + 1);
   assert.equal(view.changes(), before);
 });

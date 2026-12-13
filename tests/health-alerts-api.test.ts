@@ -99,12 +99,14 @@ test('preview shows prospective alerts and recoveries without consuming them or 
     { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_400_001 - prospective.evaluations[0].oldestEligibleEvidenceAgeMs });
   assert.deepEqual(prospective.evaluations[0].retestPlan,
     { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] });
+  assert.deepEqual(prospective.evaluations[0].matchedThresholdExcess, { max: 80, median: 80, p90: 80 });
   assert.equal(view.state(), undefined);
   const opened = await (await view.request(true, '?preview=0')).json() as any;
   assert.deepEqual(opened.notifications, prospective.wouldNotify);
   assert.deepEqual(opened.summary.nodeImpact, prospective.summary.nodeImpact);
   assert.equal(opened.evaluations[0].evidenceExpiry.firstInMs, 86_400_001 - opened.evaluations[0].oldestEligibleEvidenceAgeMs);
   assert.deepEqual(opened.evaluations[0].retestPlan, prospective.evaluations[0].retestPlan);
+  assert.deepEqual(opened.evaluations[0].matchedThresholdExcess, prospective.evaluations[0].matchedThresholdExcess);
   assert.equal(opened.active[0].notify, true);
   assert.deepEqual(opened.active[0].suppressionEndProjection, prospective.active[0].suppressionEndProjection);
   assert.equal('preview' in opened || 'wouldNotify' in opened.active[0], false);

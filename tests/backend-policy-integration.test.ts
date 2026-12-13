@@ -157,6 +157,8 @@ test('SLA policy preview respects disabled sync on both aliases and leaves the l
     const live = await (await view.call(prefix + '/subs/sla', 'admin')).json() as any;
     assert.deepEqual(report.baseline.policy, live.policy);
     assert.notDeepEqual(live.policy, policy);
+    assert.deepEqual(live.summary.withinSlaFailureBreachDistance,
+      { oneFailure: 0, twoFailures: 0, threeOrMoreFailures: 0, noFiniteBreach: 0, counterLimit: 0 });
     assert.doesNotMatch(JSON.stringify(report), /PRIVATE|source-a|private\.invalid/);
   }
   assert.equal(view.changes(), before);

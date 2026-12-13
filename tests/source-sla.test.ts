@@ -317,6 +317,27 @@ test('source SLA counts overlapping failure and freshness risks once per complia
     { oneFailureOnly: 0, staleWithin24HoursOnly: 1, both: 1, neither: 1 });
 });
 
+test('SLA distance summary partitions compliant sources by consecutive failures to breach', () => {
+  const policy = { version: 1, staleAfterMs: 30 * 86_400_000, minimumAttempts: 5, maximumFailureRate: 0.5 };
+  const report = evaluateSourceSla([
+    { id: 'one', enabled: true, observation: success(6, 3) },
+    { id: 'two', enabled: true, observation: success(5, 3) },
+    { id: 'many', enabled: true, observation: success(5, 5) },
+    { id: 'counter-limit', enabled: true, observation: success(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) },
+    { id: 'breached', enabled: true, observation: success(5, 2) },
+    { id: 'disabled', enabled: false, observation: success(5, 0) },
+  ], policy, now);
+  assert.equal(report.summary.withinSla, 4);
+  assert.deepEqual(report.summary.withinSlaFailureBreachDistance,
+    { oneFailure: 1, twoFailures: 1, threeOrMoreFailures: 1, noFiniteBreach: 0, counterLimit: 1 });
+  assert.equal(Object.values(report.summary.withinSlaFailureBreachDistance).reduce((sum, count) => sum + count, 0),
+    report.summary.withinSla);
+  assert.deepEqual(evaluateSourceSla([
+    { id: 'unbounded-rate', enabled: true, observation: success(5, 5) },
+  ], { ...policy, maximumFailureRate: 1 }, now).summary.withinSlaFailureBreachDistance,
+  { oneFailure: 0, twoFailures: 0, threeOrMoreFailures: 0, noFiniteBreach: 1, counterLimit: 0 });
+});
+
 test('SLA recovery window separates risk intersections, uses the first stale millisecond, and omits unusable successes', () => {
   const day = 86_400_000, staleAfterMs = 30 * day;
   const firstAt = (offset: number) => now + offset;
@@ -366,6 +387,8 @@ test('source SLA keeps fixed unknown counters and a bounded forecast on empty an
   assert.deepEqual(empty.summary.unknownReasons, { disabled: 0, insufficient_attempts: 0, missing_success_timestamp: 0 });
   assert.equal(empty.summary.staleWithin24Hours, 0);
   assert.deepEqual(empty.summary.withinSlaRisk, { oneFailureOnly: 0, staleWithin24HoursOnly: 0, both: 0, neither: 0 });
+  assert.deepEqual(empty.summary.withinSlaFailureBreachDistance,
+    { oneFailure: 0, twoFailures: 0, threeOrMoreFailures: 0, noFiniteBreach: 0, counterLimit: 0 });
   assert.equal(empty.summary.nextStaleThresholdAt, null);
   const rows = Array.from({ length: 100 }, (_, index) => ({ id: `source-${index}`, enabled: true,
     observation: success(5, 5, now - 7 * 86_400_000 + 100 - index) }));

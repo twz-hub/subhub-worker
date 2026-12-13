@@ -165,6 +165,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     nextPage: { byPriority: { never_checked: 3, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 0 },
     nextPageOverlap: { repeatedNodes: 0, newNodes: 3 },
     nextDeferredPriority: 'never_checked',
+    ageEligibilityForecast: null,
     deferredPageRanges: { never_checked: { first: 1, last: 98 }, pinned: { first: 98, last: 140 },
       oldest_check: { first: 141, last: 1666 } },
     deferredPriorityBuckets: 3,
@@ -450,6 +451,27 @@ test('age-filtered cursors and projections agree with traversing only the stale 
       }
     }
   }
+});
+
+test('age eligibility forecast reports the first strict-stale boundary and respects priority intersection', () => {
+  const age = { nowMs: 120_000, maxAgeMinutes: 1 };
+  const nodes = [
+    { id: 'never', lastCheckAt: null, pinned: true },
+    { id: 'old', lastCheckAt: 59_999, pinned: false },
+    { id: 'boundary-pinned', lastCheckAt: 60_000, pinned: true },
+    { id: 'boundary-pinned-tie', lastCheckAt: 60_000, pinned: true },
+    { id: 'boundary-old', lastCheckAt: 60_000, pinned: false },
+    { id: 'recent', lastCheckAt: 60_001, pinned: false },
+  ];
+  assert.deepEqual(planNodePoolBatch(nodes, 2, null, true, null, age).metrics.ageEligibilityForecast, {
+    nextAt: 120_001, inMs: 1, nodes: 3, byPriority: { never_checked: 0, pinned: 2, oldest_check: 1 },
+  });
+  assert.deepEqual(planNodePoolBatch(nodes, 2, null, true, 'pinned', age).metrics.ageEligibilityForecast, {
+    nextAt: 120_001, inMs: 1, nodes: 2, byPriority: { never_checked: 0, pinned: 2, oldest_check: 0 },
+  });
+  assert.equal(planNodePoolBatch(nodes, 2).metrics.ageEligibilityForecast, null);
+  assert.equal(planNodePoolBatch([{ id: 'only-stale', lastCheckAt: 0, pinned: false }], 1, null, true, null,
+    { nowMs: 60_001, maxAgeMinutes: 1 }).metrics.ageEligibilityForecast, null);
 });
 
 test('age parameters reject ambiguous query values and invalid clocks and preserve validation on excluded rows', () => {

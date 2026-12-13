@@ -254,3 +254,13 @@ reject missing/reordered chunks, size mismatches and digest corruption. A
 transaction failure injected during restore verifies that the previous business
 inventory survives rollback. For detailed local test diagnostics, run
 `node --import tsx --test tests/backup-archive.test.mjs tests/backup-integrity.test.ts tests/backup-recovery-drill.test.ts`.
+
+## Restore observation coverage
+
+Restore previews and restore results include aggregate
+`impact.restored_node_observation_coverage`: node status counts, presence of a
+last-check timestamp, presence of retained history, and retained history-entry
+count. Status counts partition restored nodes; timestamp and history presence
+each partition them independently. Evidence is counted after normalization,
+deduplication and invalid-node filtering. This does not validate that a
+measurement is fresh or usable and includes no node identity or measurements.

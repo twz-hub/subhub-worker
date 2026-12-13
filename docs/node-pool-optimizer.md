@@ -222,3 +222,12 @@ nodes. Cursors, remaining traversal and page projections use matching nodes
 only. A refreshed cursor node that no longer matches triggers `stale_restart`.
 Each request computes its cutoff again, so estimates assume no nodes cross
 the age boundary between requests. This preview never schedules checks.
+
+With `maxAgeMinutes`, `metrics.ageEligibilityForecast` estimates the next
+instant at which currently fresh, checked nodes will enter the stale match
+set. `nextAt` is the first strict-stale millisecond, `inMs` is its distance
+from this request's clock, and `nodes` / `byPriority` count nodes crossing at
+that same instant. A requested priority applies to the forecast too. Nodes
+without a check time already match and are not forecast; if no checked node
+remains fresh, the field is `null`. This assumes no new measurements and does
+not schedule checks.

@@ -130,6 +130,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     retestPlan: { minimumMeasurements: number; unestimatedNodes: number; byMinimum: Array<{ measurements: number; nodes: number }> };
     evidenceExpiry: { withinHour: number; matchedWithinHour: number; firstInMs: number | null };
     thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
+    matchedThresholdExcess: { max: number; median: number; p90: number } | null;
     incidentStatus: HealthAlertIncidentStatus; incidentLastNotifiedAt: string | null; incidentResetByRuleChange: boolean;
     unknownReasons: Record<HealthAlertUnknownReason, number>;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
@@ -153,6 +154,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     };
     const eligibleEvidenceAges: number[] = [];
     const matchedEvidenceAges: number[] = [];
+    const matchedThresholdExcesses: number[] = [];
     const retests = new Map<number, number>();
     let minimumMeasurements = 0, unestimatedNodes = 0;
     for (const [index, node] of nodes.entries()) {
@@ -163,6 +165,9 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
         if (evaluation.matched) {
           nodeResults[index].matches++;
           matchedEvidenceAges.push(evaluation.evidenceAgeMs);
+          const excess = rule.metric === 'success-rate-below' ? rule.threshold - evaluation.value :
+            rule.metric === 'latency-above' ? evaluation.value - rule.threshold : -rule.threshold - evaluation.value;
+          matchedThresholdExcesses.push(diagnosticPrecision(excess));
         } else {
           const gap = diagnosticPrecision(Math.abs(evaluation.value - boundary));
           closestGap = closestGap === null ? gap : Math.min(closestGap, gap);
@@ -194,6 +199,14 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       : null;
     const p90EligibleEvidenceAgeMs = sortedEvidenceAges.length
       ? sortedEvidenceAges[Math.ceil(sortedEvidenceAges.length * 0.9) - 1] : null;
+    const sortedThresholdExcesses = matchedThresholdExcesses.sort((first, second) => first - second);
+    const middleThresholdExcess = Math.floor(sortedThresholdExcesses.length / 2);
+    const matchedThresholdExcess = sortedThresholdExcesses.length ? {
+      max: sortedThresholdExcesses[sortedThresholdExcesses.length - 1],
+      median: diagnosticPrecision(sortedThresholdExcesses.length % 2 ? sortedThresholdExcesses[middleThresholdExcess]
+        : (sortedThresholdExcesses[middleThresholdExcess - 1] + sortedThresholdExcesses[middleThresholdExcess]) / 2),
+      p90: sortedThresholdExcesses[Math.ceil(sortedThresholdExcesses.length * 0.9) - 1],
+    } : null;
     const expiresWithinHour = (age: number) => age + HOUR_MS > ALERT_EVIDENCE_MAX_AGE_MS;
     const evidenceExpiry = {
       withinHour: eligibleEvidenceAges.filter(expiresWithinHour).length,
@@ -243,6 +256,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       retestPlan: { minimumMeasurements, unestimatedNodes, byMinimum: [...retests].sort(([left], [right]) => left - right)
         .map(([measurements, nodes]) => ({ measurements, nodes })) },
       thresholdApproach: { margin, approachingNodes, closestGap },
+      matchedThresholdExcess,
       incidentStatus, incidentLastNotifiedAt: lastNotifiedAt === null ? null : new Date(lastNotifiedAt).toISOString(), incidentResetByRuleChange,
       oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs, evidenceExpiry,
       freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
