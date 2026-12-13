@@ -144,3 +144,8 @@ Phase 14 adds the top-level `ownersCappedInAnyClass` union count. An owner is
 counted once if any normalized class window has reached that class's per-owner
 limit; using the union avoids double-counting an owner capped in several
 classes. It is diagnostic only and exposes no account identity or counter.
+
+Phase 15 adds per-class `ownersAtHalfLimit`, the count of normalized owner
+windows at or above `ceil(perOwnerLimit / 2)`. It is zero below the threshold
+and exposes neither identities nor individual counters; admission behavior
+continues to use the existing class-specific fairness policy.

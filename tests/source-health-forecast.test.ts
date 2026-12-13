@@ -74,6 +74,14 @@ test('forecast reports distance to the high failure-rate boundary without changi
   assert.equal(above.risk, 'high');
 });
 
+test('forecast reports counterfactual failures to the elevated rate boundary', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(forecastSourceHealth('empty', {}, now).consecutiveFailuresToElevatedRisk, null);
+  assert.equal(forecastSourceHealth('healthy', { attempts: 4, successes: 4 }, now).consecutiveFailuresToElevatedRisk, 2);
+  assert.equal(forecastSourceHealth('at', { attempts: 4, successes: 3 }, now).consecutiveFailuresToElevatedRisk, 0);
+  assert.equal(forecastSourceHealth('above', { attempts: 4, successes: 2 }, now).consecutiveFailuresToElevatedRisk, 0);
+});
+
 test('forecast explains consecutive failures to the boundary without changing risk', () => {
   const now = 1_800_000_000_000;
   const empty = forecastSourceHealth('empty', {}, now);

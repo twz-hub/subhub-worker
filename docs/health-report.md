@@ -36,6 +36,10 @@ It also exposes `minimumSamplesPerSampledDay` and
 `maximumSamplesPerSampledDay` for sampled days only; both are null when no day
 has samples. The text report includes the same range. These bounded counts help
 distinguish sparse from unevenly distributed evidence and do not affect status.
+Phase 15 adds `medianSamplesPerSampledDay`, the median of those same sampled-day
+counts (averaging the middle values for an even number of days). It is null
+when no day has samples; the text report includes the same minimum/median/maximum
+summary. This is descriptive only and does not affect report status.
 
 每节点至少三个有效 TCP 测量才视为 measured；一页没有 measured 节点时 `status:unknown`，不能因为没有失败样本而声称健康。平台限制与 UDP 不支持样本计入 skipped，不视为测量成功。至少存在 measured 节点且页面总测量成功率低于 50% 时状态为 degraded；否则存在下降趋势为 notice，其余为 healthy。此状态只描述所选保留 TCP 证据，不保证协议握手、UDP 或实际客户端可用。
 

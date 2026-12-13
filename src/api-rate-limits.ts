@@ -120,12 +120,15 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
       const window = state.global[category];
       const count = window?.count || 0;
       const activeOwners = state.owners.filter(owner => (owner.windows[category]?.count || 0) > 0).length;
+      const ownersAtHalfLimit = state.owners.filter(owner =>
+        (owner.windows[category]?.count || 0) >= Math.ceil(limits.owner / 2)).length;
       const maxOwnerCount = state.owners.reduce((maximum, owner) =>
         Math.max(maximum, owner.windows[category]?.count || 0), 0);
       const reserved = fairnessReserve(category);
       return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
         remaining: Math.max(0, limits.global - count), utilizationPercent: Math.round(count * 1000 / limits.global) / 10,
         activeOwners,
+        ownersAtHalfLimit,
         maxOwnerUtilizationPercent: maxOwnerCount ? Math.round(maxOwnerCount * 1000 / limits.owner) / 10 : null,
         resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
         windowStartedAt: window?.at ?? null,

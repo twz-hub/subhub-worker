@@ -36,6 +36,17 @@ test('trend sample guidance reaches zero at the existing comparison minimum', ()
   assert.notEqual(output.nodes[0].trend.deltaPercentagePoints, null);
 });
 
+test('measured sample share excludes skipped and invalid retained entries and is unknown for oversized history', () => {
+  const mixed = buildHealthTrends([{ id: 'mixed', history: [
+    { t: new Date(now - 3000).toISOString(), ok: 1, ms: 10 },
+    { t: new Date(now - 2000).toISOString(), ok: 1, reason: 'udp_unsupported' },
+    { t: new Date(now - 1000).toISOString(), ok: 'invalid', ms: 10 },
+  ] }], 7, now);
+  assert.equal(explainHealthScores(mixed).nodes[0].measuredSampleSharePercent, 33.3);
+  const oversized = buildHealthTrends([{ id: 'large', history: [], history_oversized: 1 }], 7, now);
+  assert.equal(explainHealthScores(oversized).nodes[0].measuredSampleSharePercent, null);
+});
+
 test('explicit snapshots persist across JSON restart and enforce hourly capture without read mutation', () => {
   const first = captureScoreSnapshots(undefined, report(), now);
   assert.equal(first.captured, 2);
