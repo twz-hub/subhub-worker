@@ -455,6 +455,14 @@ test('summary-only compatibility matches each filtered format, omits node metada
     assert.equal((await view.call('/api' + path + '&summary=1', account)).status, account ? 403 : 401);
   }
   const full = await (await view.call('/api' + path, 'admin')).json() as any;
+  const assignment = await (await view.call('/api/export/compatibility?assignment=1&formatOrder=links,singbox,clash&limit=2', 'admin')).json() as any;
+  assert.deepEqual(assignment.assignmentPlan.formats, ['links', 'singbox', 'clash']);
+  const assignedCount = assignment.assignmentPlan.assignments.reduce((sum: number, item: any) => sum + item.nodeIds.length, 0);
+  assert.ok(assignedCount + assignment.assignmentPlan.unassignedNodeIds.length <= 2);
+  assert.equal(assignedCount, assignment.assignmentPlan.assignedNodes);
+  assert.doesNotMatch(JSON.stringify(assignment.assignmentPlan), /private\.invalid|PRIVATE/);
+  assert.equal((await view.call('/api/export/compatibility?assignment=1&formatOrder=links,links', 'admin')).status, 400);
+  assert.equal((await view.call('/api/export/compatibility?formatOrder=links', 'admin')).status, 400);
   const summary = await (await view.call('/api/v1' + path + '&summary=1', 'admin')).json() as any;
   assert.equal(summary.summaryOnly, true);
   assert.equal(Object.hasOwn(summary, 'nodes'), false);

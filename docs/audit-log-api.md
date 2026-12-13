@@ -6,13 +6,15 @@
 
 当前 coordinator 在 DO 中持久化审计状态，最多保留 200 条且最长 7 天，读取和追加时清理过期记录，无需单独调度。审计不增加 D1 写入，业务备份不包含这些记录。`GET /api/audit` 查询本身不产生记录。`GET /api/audit/export` 与业务备份下载属于白名单操作，管理员导出后会新增一条操作记录，后续查询的匹配数可能因此变化。各 coordinator 的记录彼此独立。
 
-管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
+管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
 
 查询与[审计导出](audit-export.md)共用时间和动作筛选规则。`GET /api/audit?since=2026-12-12T12:00:00.000Z&outcome=failed&limit=10` 返回指定时刻及之后的失败记录，每页最多 10 条。十八期新增 `until`，可单独使用，也可与 `since` 合用。两端均包含指定毫秒，相等时只选该毫秒。时间必须是有效的 UTC 时间，精确到三位毫秒并以 `Z` 结尾。未来时间、空值、无效日历日期和起点晚于终点均返回 400。查询响应的 `filters` 仅在显式传入时包含对应的时间字段。
 
 顶层 `matchingEntries` 是当前保留记录中同时符合 `since`、`until`、`action` 和 `outcome` 的条数，在应用 ID 游标与 `limit` 前计算。`retention` 始终统计全部保留记录，最老记录按事件时间 `at` 确定。响应按审计 ID 倒序分页。继续翻页时沿用相同筛选条件，把 `nextCursor` 作为下一次的 `before`，仅获取 ID 小于游标的匹配项。每次请求都读取当前保留窗口，新增或过期记录可能改变总数，分页无法恢复已清理的记录。
 
 二十七期新增 `after` 递增 ID 游标，可从已知审计事件之后检查较新的操作，例如从告警记录的事件 ID 开始核查后续结果。`after` 为排他下界，与 `before` 上界同时使用时要求 `after < before`；分页仍按 ID 倒序返回，`nextCursor` 仍可作为下一页的 `before`。`matchingEntries` 与 `matchingSummary` 继续描述时间/动作/结果筛选后的完整保留匹配集，不受 ID 游标和页大小影响。审计窗口会随容量和时限淘汰变化，`after` 不会恢复已过期记录。
+
+二十八期新增 `around` 事件定位游标，方便从已知事件 ID 检查前后相邻的操作。该 ID 必须仍在当前保留窗口内，并符合 `since`、`until`、`action`、`outcome` 筛选；否则返回固定 400。`around` 与 `before`、`after` 互斥。返回页始终包含锚点，尽量向两侧均匀扩展到 `limit` 条，并保持 ID 倒序；靠近窗口边缘时用另一侧补齐。若该窗口仍有更旧匹配记录，`nextCursor` 可继续用作 `before`。匹配总数和汇总不受锚点窗口影响，且请求只读、不增加审计记录。
 
 二十二期新增顶层 `matchingSummary`，便于下载前核对与 `matchingEntries` 对应的全部匹配记录。即使当前页为空，汇总仍按应用 `before` 和 `limit` 之前的样本计算。`byAction`、`byStatus`、`byOutcome`、`byUtcDay` 分别按固定动作、HTTP 状态码、操作结果和 UTC 日期统计。`longestFailureRun` 按筛选后审计 ID 升序查找最长连续失败，长度相同时取第一段，无失败时为 `null`。若事件时间乱序，起止时间也可能倒序。
 

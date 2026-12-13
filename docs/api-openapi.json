@@ -1043,7 +1043,7 @@
     "/api/export/compatibility": {
       "get": {
         "operationId": "getApiExportCompatibility",
-        "summary": "有界导出格式字段兼容预览",
+        "summary": "有界导出格式字段兼容预览与无损格式分配",
         "security": [
           {
             "PanelSession": []

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility, filterExportReadyNodes } from '../src/export-compatibility-v2.ts';
+import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility, filterExportReadyNodes, planExportFormatAssignments } from '../src/export-compatibility-v2.ts';
 import { buildConfig } from '../src/exporter.ts';
 
 test('reports supported formats without exposing values', () => {
@@ -490,4 +490,38 @@ test('diagnostic key ordering is locale-independent for stable response contract
   } }, 'clash');
   assert.deepEqual(result.preservedFields, ['TLS', 'client-fingerprint', 'port', 'server', 'type', 'uuid']);
   assert.deepEqual(result.droppedFields, []);
+});
+
+test('assigns each bounded node to its first lossless format in caller order', () => {
+  const nodes = [
+    { id: 'http', detail: { type: 'http', server: 'edge.invalid', port: 443 } },
+    { id: 'xhttp', detail: { type: 'vless', server: 'edge.invalid', port: 443, uuid: 'private', network: 'xhttp', 'xhttp-opts': { path: '/x' } } },
+    { id: 'missing', detail: { type: 'tuic', server: 'edge.invalid', port: 443 } },
+    { id: 'unknown', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } },
+  ];
+  const plan = planExportFormatAssignments(nodes, ['singbox', 'clash', 'links']);
+  assert.deepEqual(plan, {
+    version: 1,
+    scope: 'bounded_lossless_export_format_assignment',
+    formats: ['singbox', 'clash', 'links'],
+    assignments: [
+      { format: 'singbox', nodeIds: ['http'] },
+      { format: 'clash', nodeIds: ['xhttp'] },
+      { format: 'links', nodeIds: [] },
+    ],
+    assignedNodes: 2,
+    unassignedNodeIds: ['missing', 'unknown'],
+  });
+  assert.deepEqual(planExportFormatAssignments([...nodes].reverse(), ['singbox', 'clash', 'links']).unassignedNodeIds,
+    ['unknown', 'missing']);
+  assert.doesNotMatch(JSON.stringify(plan), /edge\.invalid|private|\/x/);
+});
+
+test('rejects invalid assignment ranges, formats, ids and duplicate ids', () => {
+  const node = { id: 'node', detail: { type: 'http', server: 'edge.invalid', port: 443 } };
+  assert.throws(() => planExportFormatAssignments([], []), /范围无效/);
+  assert.throws(() => planExportFormatAssignments([], ['invalid' as never]), /格式无效/);
+  assert.throws(() => planExportFormatAssignments([], ['links', 'links']), /格式无效/);
+  assert.throws(() => planExportFormatAssignments([node, node], ['links']), /输入无效/);
+  assert.throws(() => planExportFormatAssignments(Array.from({ length: 501 }, (_, index) => ({ ...node, id: `node-${index}` })), ['links']), /范围无效/);
 });

@@ -36,6 +36,22 @@ test('freshest-success backup selection overrides configured order and redirects
   assert.throws(() => validateSourceFailoverPolicy({ ...policy, backupSelection: 'unknown' }));
 });
 
+test('lowest-failure-rate selection ranks eligible backups and applies the same order after a source loss', () => {
+  const groups = [{ id: 'main', primarySourceId: 'primary', backupSourceIds: ['first', 'better', 'tie'] }];
+  const observations = { sources: {
+    primary: obs(5, 1),
+    first: obs(10, 8, now - 5 * 60_000),
+    better: obs(10, 10, now - 20 * 60_000),
+    tie: obs(10, 9, now - 2 * 60_000),
+  } };
+  const result = planSourceFailover({ ...policy, groups, backupSelection: 'lowest_failure_rate' }, observations, undefined, now);
+  assert.equal(result.decisions[0].selectedSourceId, 'better');
+  assert.equal(result.decisions[0].backupPriorityIndex, 1);
+  const loss = result.selectionLossScenarios.find(scenario => scenario.unavailableSourceId === 'better');
+  assert.equal(loss?.replacements[0].sourceId, 'tie');
+  assert.throws(() => validateSourceFailoverPolicy({ ...policy, backupSelection: 'lowest-failure-rate' }));
+});
+
 test('attempt ages expose only valid non-future timestamps and do not affect eligibility', () => {
   const result = planSourceFailover(policy, { sources: {
     primary: { ...obs(4, 2), lastAttemptAt: now - 12_345 },

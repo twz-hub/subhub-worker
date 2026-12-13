@@ -149,7 +149,7 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
 
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
-  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after'] : ['format', 'expiring'])]);
+  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
   });
@@ -181,18 +181,37 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
 }
 
 export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
-  const limitText = url.searchParams.get('limit') ?? '50', beforeText = url.searchParams.get('before'), afterText = url.searchParams.get('after');
+  const limitText = url.searchParams.get('limit') ?? '50', beforeText = url.searchParams.get('before'),
+    afterText = url.searchParams.get('after'), aroundText = url.searchParams.get('around');
   if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ||
-      beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) || afterText !== null && !/^[1-9]\d{0,15}$/.test(afterText)) {
+      beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) || afterText !== null && !/^[1-9]\d{0,15}$/.test(afterText) ||
+      aroundText !== null && !/^[1-9]\d{0,15}$/.test(aroundText)) {
     throw new PublicError('审计查询参数无效');
   }
   const before = beforeText === null ? null : Number(beforeText);
   const after = afterText === null ? null : Number(afterText);
+  const around = aroundText === null ? null : Number(aroundText);
   if (before !== null && !Number.isSafeInteger(before) || after !== null && !Number.isSafeInteger(after) ||
-      before !== null && after !== null && after >= before) throw new PublicError('审计查询参数无效');
+      around !== null && !Number.isSafeInteger(around) || before !== null && after !== null && after >= before ||
+      around !== null && (before !== null || after !== null)) throw new PublicError('审计查询参数无效');
   const { retained, entries: matching, filters } = selectAuditEntries(input, url, nowMs, 'page');
-  const selected = matching.filter(entry => (before === null || entry.id < before) && (after === null || entry.id > after)).reverse();
-  const entries = selected.slice(0, Number(limitText));
+  let selected = matching.filter(entry => (before === null || entry.id < before) && (after === null || entry.id > after)).reverse();
+  let entries: AuditEntry[];
+  let hasOlderPage = false;
+  if (around !== null) {
+    const anchorIndex = selected.findIndex(entry => entry.id === around);
+    if (anchorIndex < 0) throw new PublicError('审计查询参数无效');
+    const limit = Number(limitText);
+    let start = Math.max(0, anchorIndex - Math.floor((limit - 1) / 2));
+    let end = Math.min(selected.length, start + limit);
+    start = Math.max(0, end - limit);
+    const page = selected.slice(start, end);
+    entries = page;
+    hasOlderPage = end < selected.length;
+  } else {
+    entries = selected.slice(0, Number(limitText));
+    hasOlderPage = selected.length > entries.length;
+  }
   const retainedEntries = retained.length;
   let oldestAt: number | null = null, latestExpiringAt: number | null = null;
   const expiring: AuditEntry[] = [];
@@ -242,5 +261,5 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
         expiringWithin24Hours: details.expiringWithin24Hours, nextExpiryAt: new Date(details.nextExpiryAt).toISOString() })),
     expiringThrough, nextExpiryAt, oldestEntryAgeMs },
     filters, matchingEntries: matching.length, matchingSummary: summarizeAuditEntries(matching),
-    entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };
+    entries, nextCursor: hasOlderPage && entries.length ? String(entries[entries.length - 1].id) : null };
 }

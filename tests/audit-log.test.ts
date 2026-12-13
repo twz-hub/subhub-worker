@@ -200,6 +200,21 @@ test('after cursor retrieves newer matching audit IDs and composes with before w
   }
 });
 
+test('around cursor returns a bounded chronological neighborhood containing the anchor', () => {
+  let state = normalizeAuditLog(undefined, now);
+  for (let status = 200; status < 210; status++) state = appendAuditLog(state, { action: 'POST /api/settings', status }, now + state.sequence);
+  const middle = auditLogPage(state, new URL('https://panel.invalid/api/audit?around=6&limit=5'), now + 20);
+  assert.deepEqual(middle.entries.map(entry => entry.id), [8, 7, 6, 5, 4]);
+  assert.equal(middle.nextCursor, '4');
+  assert.equal(middle.matchingEntries, 10);
+  const edge = auditLogPage(state, new URL('https://panel.invalid/api/audit?around=1&limit=5'), now + 20);
+  assert.deepEqual(edge.entries.map(entry => entry.id), [5, 4, 3, 2, 1]);
+  assert.equal(edge.nextCursor, null);
+  for (const query of ['around=999', 'around=1&before=2', 'around=2&after=1', 'around=0']) {
+    assert.throws(() => auditLogPage(state, new URL('https://panel.invalid/api/audit?' + query), now + 20), /审计/);
+  }
+});
+
 test('interleaved operations preserve per-action failure runs before pagination and break ties in ID order', () => {
   const settings = 'POST /api/settings', restore = 'POST /api/restore';
   const at = (age: number) => new Date(now - age).toISOString();

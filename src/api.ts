@@ -44,7 +44,7 @@ import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseN
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
-  filterExportReadyNodes, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+  filterExportReadyNodes, planExportFormatAssignments, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
@@ -364,16 +364,30 @@ const routes: Record<string, Handler> = {
     const format = params.get('format');
     const summaryOnly = params.get('summary') === '1';
     const issuesOnly = params.get('issues') === '1';
-    const allowed = new Set(['format', 'limit', 'summary', 'issues']);
+    const assignmentOnly = params.get('assignment') === '1';
+    const formatOrderText = params.get('formatOrder');
+    const allowed = new Set(['format', 'limit', 'summary', 'issues', 'assignment', 'formatOrder']);
     params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('导出兼容性查询参数无效'); });
     const limitText = params.get('limit') ?? '500';
     if ((params.has('summary') && !summaryOnly) || (params.has('issues') && !issuesOnly) || (issuesOnly && summaryOnly) ||
+        (params.has('assignment') && !assignmentOnly) || (formatOrderText !== null && !assignmentOnly) ||
         (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
         !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limitText)) throw new PublicError('导出兼容性查询参数无效');
     const limit = Number(limitText);
     const formats = format ? [format as ExportCompatibilityFormat] : EXPORT_COMPATIBILITY_FORMATS;
+    const formatOrder = formatOrderText === null ? formats : formatOrderText.split(',');
+    if (assignmentOnly && (format !== null && formatOrderText !== null || !formatOrder.length ||
+        formatOrder.some(target => !EXPORT_COMPATIBILITY_FORMATS.includes(target as ExportCompatibilityFormat)) ||
+        new Set(formatOrder).size !== formatOrder.length)) throw new PublicError('导出兼容性查询参数无效');
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
     const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
+    const assignmentBase = smartGroups ? applySmartGroups(inventory, smartGroups) : inventory;
+    const assignmentTarget = formatOrder[0] === 'mihomo' ? 'clash' : formatOrder[0];
+    const assignmentInventory = template ? applyExportTemplate(assignmentBase, template, assignmentTarget as ExportTemplateTarget) : assignmentBase;
+    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
+      !!node.detail?.server && !!node.detail?.port).slice(0, limit);
+    const assignmentPlan = assignmentOnly ? planExportFormatAssignments(assignmentSelection.map(node => ({ id: node.id, detail: node.detail })),
+      formatOrder as ExportCompatibilityFormat[]) : undefined;
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
     const samples: Array<{ format: ExportCompatibilityFormat; ready: Map<string, boolean> }> = [];
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
@@ -400,6 +414,7 @@ const routes: Record<string, Handler> = {
     return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
       formatReadinessComparisons: compareFormatReadiness(samples),
       fallbackRecommendations: recommendExportFallbacks(samples),
+      ...(assignmentPlan ? { assignmentPlan } : {}),
       ...(issuesOnly ? { issuesOnly: true } : {}),
       ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
       limits: { perFormatNodes: limit, truncated: inventory.length > limit } });

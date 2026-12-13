@@ -21,7 +21,7 @@ export interface SourceFailoverGroup {
 export interface SourceFailoverPolicy {
   version: 1;
   enabled: boolean;
-  backupSelection?: 'configured_order' | 'freshest_success';
+  backupSelection?: 'configured_order' | 'freshest_success' | 'lowest_failure_rate';
   groups: SourceFailoverGroup[];
   minAttempts: number;
   maxFailureRate: number;
@@ -119,7 +119,8 @@ export function validateSourceFailoverPolicy(input: unknown): SourceFailoverPoli
   if (!record(input) || !exactKeys(input, ['version', 'enabled', 'groups', 'minAttempts', 'maxFailureRate', 'maxStaleSeconds', 'cooldownSeconds',
         ...(Object.hasOwn(input, 'backupSelection') ? ['backupSelection'] : [])]) ||
       input.version !== 1 || typeof input.enabled !== 'boolean' || !Array.isArray(input.groups) || input.groups.length > SOURCE_FAILOVER_LIMITS.groups ||
-      input.backupSelection !== undefined && input.backupSelection !== 'configured_order' && input.backupSelection !== 'freshest_success' ||
+      input.backupSelection !== undefined && input.backupSelection !== 'configured_order' && input.backupSelection !== 'freshest_success' &&
+        input.backupSelection !== 'lowest_failure_rate' ||
       !integerIn(input.minAttempts, SOURCE_FAILOVER_LIMITS.minAttempts, SOURCE_FAILOVER_LIMITS.maxAttempts) ||
       typeof input.maxFailureRate !== 'number' || !Number.isFinite(input.maxFailureRate) || input.maxFailureRate < 0 || input.maxFailureRate > 1 ||
       !integerIn(input.maxStaleSeconds, SOURCE_FAILOVER_LIMITS.minStaleSeconds, SOURCE_FAILOVER_LIMITS.maxStaleSeconds) ||
@@ -140,7 +141,8 @@ export function validateSourceFailoverPolicy(input: unknown): SourceFailoverPoli
     return { id: groupId, primarySourceId, backupSourceIds: backupSourceIds as string[] };
   });
   return { version: 1, enabled, groups, minAttempts, maxFailureRate, maxStaleSeconds, cooldownSeconds,
-    backupSelection: input.backupSelection === 'freshest_success' ? 'freshest_success' : 'configured_order' };
+    backupSelection: input.backupSelection === 'lowest_failure_rate' ? 'lowest_failure_rate'
+      : input.backupSelection === 'freshest_success' ? 'freshest_success' : 'configured_order' };
 }
 
 function selectEligibleBackup(backups: SourceFailoverHealth[], selection: SourceFailoverPolicy['backupSelection'], excludedSourceId?: string) {
@@ -148,7 +150,11 @@ function selectEligibleBackup(backups: SourceFailoverHealth[], selection: Source
     .sort((first, second) => selection === 'freshest_success'
       ? (second.successStaleRemainingMs ?? -1) - (first.successStaleRemainingMs ?? -1) ||
         backups.indexOf(first) - backups.indexOf(second)
-      : backups.indexOf(first) - backups.indexOf(second))[0];
+      : selection === 'lowest_failure_rate'
+        ? (first.failureRate ?? Infinity) - (second.failureRate ?? Infinity) ||
+          (second.successStaleRemainingMs ?? -1) - (first.successStaleRemainingMs ?? -1) ||
+          backups.indexOf(first) - backups.indexOf(second)
+        : backups.indexOf(first) - backups.indexOf(second))[0];
 }
 
 export function normalizeSourceFailoverState(input: unknown, nowMs = Date.now()): SourceFailoverState {

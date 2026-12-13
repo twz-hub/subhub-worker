@@ -62,7 +62,7 @@
 | GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
 | GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
 | GET | /api/nodes/dedup-plan-v2 | admin | 跨来源去重字段冲突只读计划 |
-| GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览 |
+| GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览与无损格式分配 |
 | GET | /api/distribution/template | admin | 查询声明式导出模板 |
 | POST | /api/distribution/template | admin | 更新声明式导出模板 |
 | GET | /api/config/history | admin | 非密钥策略版本摘要 |

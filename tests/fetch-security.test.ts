@@ -135,3 +135,44 @@ test('rechecks DNS after redirects and rejects a hostname resolving to a private
     },
   );
 });
+
+test('retries one transient upstream failure inside the deadline and rechecks the destination', async () => {
+  await withMockFetch(
+    (_hostname, type) => publicAnswer(type),
+    (_url, _init, calls) => calls.length === 1
+      ? new Response(null, { status: 503 })
+      : new Response('recovered feed', { status: 200 }),
+    async calls => {
+      const result = await fetchSubscription(environment, 'https://subscription.example.test/feed');
+      assert.equal(result.text, 'recovered feed');
+      assert.equal(calls.length, 2);
+      assert.ok(calls.every(call => call.redirect === 'manual'));
+    },
+  );
+});
+
+test('does not retry permanent upstream errors', async () => {
+  await withMockFetch(
+    (_hostname, type) => publicAnswer(type),
+    () => new Response(null, { status: 500 }),
+    async calls => {
+      await assert.rejects(fetchSubscription(environment, 'https://subscription.example.test/feed'), /HTTP 500/);
+      assert.equal(calls.length, 1);
+    },
+  );
+});
+
+test('retries one transient transport exception without leaving its explicit egress transport', async () => {
+  await withMockFetch(
+    (_hostname, type) => publicAnswer(type),
+    (_url, _init, calls) => {
+      if (calls.length === 1) throw new TypeError('synthetic upstream reset');
+      return new Response('recovered feed', { status: 200 });
+    },
+    async calls => {
+      const result = await fetchSubscription(environment, 'https://subscription.example.test/feed');
+      assert.equal(result.text, 'recovered feed');
+      assert.equal(calls.length, 2);
+    },
+  );
+});
