@@ -27,7 +27,9 @@
     const quality = Object.fromEntries(Object.keys(grades).map(key => [key, 0]));
     const protocols = new Map(), origins = new Map(), countries = new Map(), trend = new Map(), sourceHealth = new Map();
     let alive = 0, checked = 0, latencyTotal = 0, latencyCount = 0;
-    const slow = [], cutoff = now - period * DAY;
+    const windowDays = [7, 14, 30].includes(period) ? period : 14;
+    const lastTrendStamp = Date.parse(dayLabel(now) + 'T00:00:00+08:00'), firstTrendStamp = lastTrendStamp - (windowDays - 1) * DAY;
+    const slow = [], cutoff = firstTrendStamp;
     for (const node of list) {
       const rating = globalThis.SubHubNodeQuality.scoreNodeQuality(node, now);
       quality[rating.grade]++;
@@ -60,8 +62,7 @@
     const breakdown = map => Array.from(map, ([key, count]) => ({ key, count })).sort((left, right) => right.count - left.count || left.key.localeCompare(right.key));
     const points = [];
     if (trend.size) {
-      const first = Array.from(trend.keys()).sort()[0], last = dayLabel(now);
-      for (let stamp = Date.parse(first + 'T00:00:00+08:00'); dayLabel(stamp) <= last; stamp += DAY) {
+      for (let stamp = firstTrendStamp; stamp <= lastTrendStamp; stamp += DAY) {
         const day = dayLabel(stamp); points.push(trend.get(day) || { day, checks: 0, failures: 0 });
       }
     }
