@@ -43,10 +43,26 @@ test('all sources retain deterministic fairness across JSON restarts and future 
   assert.equal(new Set(visited).size, 250);
   const state = createSchedulerState(now);
   state.syncAttempts = Object.fromEntries(rows.map(row => [row.id, row.lastAttemptAt]));
+  state.syncSelections = Object.fromEntries(rows.map((row, index) => [row.id, index]));
   assert.equal(Object.keys(normalizeSchedulerState(JSON.parse(JSON.stringify(state)), now).syncAttempts!).length, 250);
+  assert.equal(Object.keys(normalizeSchedulerState(JSON.parse(JSON.stringify(state)), now).syncSelections!).length, 250);
   const future = selectSyncSource([{ id: '__proto__', lastAttemptAt: now, nodeCount: 1 }], 60, now);
   assert.equal(future.sourceId, null);
   assert.equal(future.nextAt, now + 3600000);
+});
+
+test('sync contention uses configured quota strategy and stable persisted service counts', () => {
+  const candidates = [
+    { id: 'heavy', lastAttemptAt: 0, nodeCount: 8 },
+    { id: 'light', lastAttemptAt: 0, nodeCount: 2 },
+  ];
+  const policy = { strategy: 'weighted_share' as const, weights: { heavy: 3 } };
+  assert.equal(selectSyncSource(candidates, 1, now, undefined, policy, { heavy: 2, light: 1 }).sourceId, 'heavy');
+  assert.equal(selectSyncSource(candidates, 1, now, undefined, policy, { heavy: 4, light: 1 }).sourceId, 'light');
+  assert.equal(selectSyncSource(candidates, 1, now, undefined,
+    { strategy: 'proportional_demand', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'heavy');
+  assert.equal(selectSyncSource(candidates, 1, now, undefined,
+    { strategy: 'equal_share', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'light');
 });
 
 test('an affordable source beyond a hundred blocked sources is admitted', () => {

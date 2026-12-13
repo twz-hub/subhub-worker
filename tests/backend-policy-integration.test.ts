@@ -206,7 +206,7 @@ test('stored restore preview verifies chunks and redacts normalization results w
 test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutating', async context => {
   const view = fixture(context), before = view.changes();
   for (const prefix of ['/api', '/api/v1']) {
-    for (const path of ['/backups/recovery-plan', '/nodes/pool-fairness', '/alerts/dedup/preview']) {
+    for (const path of ['/backups/recovery-plan', '/nodes/pool-fairness', '/alerts/dedup/preview', '/ops/consistency-repair']) {
       assert.equal((await view.call(prefix + path, undefined, {})).status, 401);
       assert.equal((await view.call(prefix + path, 'reader', {})).status, 403);
       const invalid = await view.call(prefix + path, 'admin', { private: 'PRIVATE' });
@@ -247,6 +247,63 @@ test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutat
   assert.equal(view.stored.has('health-alerts'), false);
   assert.ok(view.queries.every(query => !/backup_chunks|INTO leases/.test(query)));
   assert.equal(view.changes(), before);
+});
+
+test('consistency repair requires a signed dry-run plan and applies missing-reference cleanup with an audit entry', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('["node-us","missing","missing"]', 'source-a');
+  const before = view.changes();
+  const denied = await view.call('/api/ops/consistency-repair', 'admin', { action: 'apply', confirmed: true, planToken: 'forged' });
+  assert.equal(denied.status, 400);
+  assert.equal(view.changes(), before);
+  const dryRun = await (await view.call('/api/v1/ops/consistency-repair', 'admin', { action: 'plan' })).json() as any;
+  assert.equal(dryRun.dryRun, true);
+  assert.equal(dryRun.removedMissingReferences, 2);
+  assert.doesNotMatch(JSON.stringify(dryRun), /node-us|missing|source-a/);
+  const applied = await (await view.call('/api/ops/consistency-repair', 'admin', {
+    action: 'apply', confirmed: true, planToken: dryRun.planToken,
+  })).json() as any;
+  assert.equal(applied.applied, true);
+  assert.equal(applied.affectedSubscriptions, 1);
+  assert.deepEqual(JSON.parse(view.sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids as string), ['node-us']);
+  const replay = await view.call('/api/ops/consistency-repair', 'admin', {
+    action: 'apply', confirmed: true, planToken: dryRun.planToken,
+  });
+  assert.equal(replay.status, 400);
+  const log = await (await view.call('/api/audit', 'admin')).json() as any;
+  assert.ok(log.entries.some((entry: any) => entry.action === 'POST /api/ops/consistency-repair' && entry.outcome === 'success'));
+});
+
+test('recovery drill API persists dry-run, confirmation, one-step advances and queryable synthetic failures', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/backups/recovery-drill', undefined, { action: 'create', plan: { version: 1 } })).status, 401);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'reader', { action: 'create', plan: { version: 1 } })).status, 403);
+  const created = await (await view.call('/api/v1/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, failAt: 'business_restore' },
+  })).json() as any;
+  assert.equal(created.phase, 'awaiting_confirmation');
+  assert.equal(created.plan.mutationsPerformed, false);
+  const queryPath = `/api/backups/recovery-drill?id=${created.id}`;
+  assert.equal((await view.call(queryPath, 'admin')).status, 200);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).status, 400);
+  const confirmed = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'confirm', id: created.id, confirmed: true,
+  })).json() as any;
+  assert.equal(confirmed.phase, 'ready');
+  const first = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(first.phase, 'running');
+  assert.equal(first.completedSteps.length, 1);
+  const second = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(second.phase, 'running');
+  const checkpoint = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(checkpoint.phase, 'running');
+  const failed = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(failed.phase, 'failed');
+  assert.equal(failed.errorCode, 'STEP_FAILED');
+  assert.equal(failed.rollbackPoint, 'restore_transaction');
+  const queried = await (await view.call(queryPath, 'admin')).json() as any;
+  assert.equal(queried.phase, 'failed');
+  assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
 });
 
 test('audit correlates pool evidence with scheduler and source observations without triggering a drill', async context => {

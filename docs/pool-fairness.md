@@ -25,5 +25,16 @@ when all demands are zero.
 
 The response has `dryRun: true` and `schedulerChanged: false`. The simulator
 does not read or change the node pool, persist quotas, schedule checks, or
-perform network requests. It compares hypothetical allocations only and does
-not claim that any real quota is currently configured.
+perform network requests. It compares hypothetical allocations only.
+
+The administrator settings API also accepts `pool_fairness_policy` with a
+strictly validated `strategy` (`equal_share`, `weighted_share`, or
+`proportional_demand`) and optional per-subscription `weights` from 1 through
+100. Missing or invalid stored policy falls back to `equal_share`; malformed
+updates are rejected. The real scheduled subscription selector applies this
+policy among due and budget-affordable sources. It tracks bounded per-source
+selection counts in the persisted scheduler state, chooses the lowest
+selection-count/weight (or demand) ratio, and breaks ties by source ID. Thus
+the setting affects contention while all existing due-time and write-budget
+guards remain in force. The standalone simulator remains a dry-run comparison
+and does not configure the scheduler.

@@ -50,6 +50,7 @@ export interface SchedulerState {
   lastPhase?: SchedulerPhase;
   lastError?: { phase: SchedulerPhase; code: string; at: number };
   syncAttempts?: Record<string, number>;
+  syncSelections?: Record<string, number>;
   backupStatus?: { lastSuccessAt?: number; lastError?: { code: string; at: number } };
 }
 
@@ -59,7 +60,7 @@ export interface SchedulerDependencies {
   runningHealth(env: Env): Promise<{ total: number; done: number } | null>;
   queueHealth(env: Env): Promise<{ queued: boolean; checking: boolean }>;
   advanceHealth(env: Env): Promise<{ advanced: boolean; progress?: { done: number; total: number } | null }>;
-  sync(env: Env, intervalMin: number, nowMs: number, attempts?: Record<string, number>): Promise<{ nextAt: number; changed: boolean }>;
+  sync(env: Env, intervalMin: number, nowMs: number, attempts?: Record<string, number>, selections?: Record<string, number>): Promise<{ nextAt: number; changed: boolean }>;
   backup(env: Env): Promise<void>;
   clash(env: Env): Promise<void>;
   cleanup(env: Env, nowMs: number): Promise<void>;
@@ -86,10 +87,12 @@ const productionDependencies: SchedulerDependencies = {
     return withDataLock(env, () => queueChecks(env, 'auto'));
   },
   async advanceHealth(env) { return (await import('./health')).advanceChecks(env); },
-  async sync(env, intervalMin, nowMs, attempts = {}) {
+  async sync(env, intervalMin, nowMs, attempts = {}, selections = {}) {
+    const settings = await (await import('./store')).getSettings(env);
     const subscriptions = (await env.DB.prepare('SELECT * FROM subscriptions ORDER BY id').all<Record<string, any>>()).results;
     const ids = new Set(subscriptions.map(sub => str(sub.id)));
     for (const subId of Object.keys(attempts)) if (!ids.has(subId)) delete attempts[subId];
+    for (const subId of Object.keys(selections)) if (!ids.has(subId)) delete selections[subId];
     const lastAttempt = (sub: Record<string, any>) => {
       const attemptedAt = Object.hasOwn(attempts, str(sub.id)) ? attempts[str(sub.id)] : 0;
       return Math.max(timestamp(str(sub.last_attempt || sub.last_sync)) * 1000 || 0, Number.isSafeInteger(attemptedAt) ? attemptedAt : 0);
@@ -97,12 +100,13 @@ const productionDependencies: SchedulerDependencies = {
     const queued = selectSyncSource(subscriptions.map(sub => {
       const nodeIds = parseJSON<unknown>(sub.node_ids, null);
       return { id: str(sub.id), lastAttemptAt: lastAttempt(sub), nodeCount: Array.isArray(nodeIds) ? nodeIds.length : 5000 };
-    }), intervalMin, nowMs, env.CLOUD?.syncWriteBudget?.());
+    }), intervalMin, nowMs, env.CLOUD?.syncWriteBudget?.(), settings.pool_fairness_policy as import('./sync-queue').SyncFairnessPolicy, selections);
     const due = subscriptions.find(sub => str(sub.id) === queued.sourceId);
     if (!due) return { nextAt: queued.nextAt, changed: false };
     const { withDataLock } = await import('./api');
     const { syncSubscription } = await import('./store');
     Object.defineProperty(attempts, str(due.id), { value: nowMs, enumerable: true, writable: true, configurable: true });
+    Object.defineProperty(selections, str(due.id), { value: Math.min(1_000_000, (selections[str(due.id)] || 0) + 1), enumerable: true, writable: true, configurable: true });
     let changed = false;
     await withDataLock(env, async () => {
       const result = await syncSubscription(env, due);
@@ -138,7 +142,7 @@ export function createSchedulerState(nowMs = Date.now()): SchedulerState {
     version: 1, cursor: 0,
     due: Object.fromEntries(PHASES.map(phase => [phase, nowMs])) as Record<SchedulerPhase, number>,
     nodeCount: 0, inventoryRefreshedAt: 0, day: utcDay(nowMs), healthWrites: 0,
-    healthPausedUntil: 0, quotaPausedUntil: 0, failures: {}, syncAttempts: {},
+    healthPausedUntil: 0, quotaPausedUntil: 0, failures: {}, syncAttempts: {}, syncSelections: {},
   };
 }
 
@@ -179,9 +183,15 @@ export function normalizeSchedulerState(input: unknown, nowMs = Date.now()): Sch
     ? Number(raw.cursor) : 0;
   const failures: SchedulerState['failures'] = {};
   const syncAttempts: Record<string, number> = {};
+  const syncSelections: Record<string, number> = {};
   if (isRecord(raw.syncAttempts)) for (const [subId, attemptedAt] of Object.entries(raw.syncAttempts)) {
     if (/^[\w-]{1,128}$/.test(subId) && isSchedulerTimestamp(attemptedAt)) {
       Object.defineProperty(syncAttempts, subId, { value: attemptedAt, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  if (isRecord(raw.syncSelections)) for (const [subId, count] of Object.entries(raw.syncSelections)) {
+    if (/^[\w-]{1,128}$/.test(subId) && Number.isSafeInteger(count) && Number(count) >= 0) {
+      Object.defineProperty(syncSelections, subId, { value: Math.min(1_000_000, Number(count)), enumerable: true, writable: true, configurable: true });
     }
   }
   for (const phase of PHASES) {
@@ -208,7 +218,7 @@ export function normalizeSchedulerState(input: unknown, nowMs = Date.now()): Sch
   return {
     version: 1, cursor, due, nodeCount, inventoryRefreshedAt, day, healthWrites,
     healthPausedUntil: pause(raw.healthPausedUntil), quotaPausedUntil: pause(raw.quotaPausedUntil),
-    failures, syncAttempts, ...(lastPhase ? { lastPhase } : {}), ...(lastError ? { lastError } : {}),
+    failures, syncAttempts, syncSelections, ...(lastPhase ? { lastPhase } : {}), ...(lastError ? { lastError } : {}),
     ...(Object.keys(backupStatus).length ? { backupStatus } : {}),
   };
 }
@@ -390,7 +400,7 @@ export async function runScheduledStep(
         }
       } else if (phase === 'sync') {
         if (settings.auto_sync_min > 0) {
-          const result = await deps.sync(env, Math.max(FREE_AUTO_SYNC_MINUTES, settings.auto_sync_min), nowMs, state.syncAttempts ||= {});
+          const result = await deps.sync(env, Math.max(FREE_AUTO_SYNC_MINUTES, settings.auto_sync_min), nowMs, state.syncAttempts ||= {}, state.syncSelections ||= {});
           changed = result.changed; state.due.sync = Math.max(nowMs + MINUTE, result.nextAt);
           if (changed) state.due.inventory = nowMs;
         } else state.due.sync = nowMs + IDLE_INTERVAL;

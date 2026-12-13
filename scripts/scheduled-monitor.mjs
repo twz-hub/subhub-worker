@@ -256,10 +256,10 @@ export async function main(args = process.argv.slice(2), options = {}) {
       const report = await runMonitor({ ...parsed, cookie: env.SUBHUB_MONITOR_COOKIE,
         healthAlerts: env.SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED === 'true', fetch: options.fetch });
       const webhook = { enabled: env.SUBHUB_MONITOR_WEBHOOK_ENABLED, url: env.SUBHUB_MONITOR_WEBHOOK_URL, fetch: options.fetch };
-      report.notification = env.SUBHUB_MONITOR_WEBHOOK_QUEUE_FILE
+      report.notification = webhook.enabled === 'true'
         ? await deliverQueuedWebhook(report, { ...webhook, path: env.SUBHUB_MONITOR_WEBHOOK_QUEUE_FILE,
           send: (summary, delivery) => notifyWebhook(summary, { ...webhook, ...delivery }) })
-        : await notifyWebhook(report, webhook);
+        : 'disabled';
       if (!report.healthy || ['failed', 'queued'].includes(report.notification)) exitCode = 1;
       log.log(parsed.format === 'json' ? JSON.stringify(report) : textReport(report));
       if (parsed.runs !== 0 && run + 1 >= parsed.runs) break;

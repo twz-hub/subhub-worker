@@ -20,6 +20,7 @@ import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppr
   type AuditAlertPolicy, type AuditAlertSuppression } from './audit-alerts';
 import { compareConfigSnapshots } from './config-snapshot-diff';
 import { StagedSync } from './staged-sync';
+import { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
 import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
@@ -160,6 +161,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        createRecoveryDrill: input => createRecoveryDrill({
+          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
+        }, input),
+        confirmRecoveryDrill: (id, confirmed) => confirmRecoveryDrill({
+          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
+        }, id, confirmed),
+        getRecoveryDrill: id => getRecoveryDrill({
+          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
+        }, id),
+        advanceRecoveryDrill: id => advanceRecoveryDrill({
+          get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+          put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
+        }, id),
         stagedSyncStatus: () => this.staged.status(),
         enqueueStagedSync: async (sub, value, userinfo) => {
           const result = await this.staged.enqueue(sub, value, userinfo);

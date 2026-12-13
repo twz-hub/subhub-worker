@@ -3,6 +3,7 @@ import { PublicError } from './util';
 
 const strategies = ['equal_share', 'weighted_share', 'proportional_demand'] as const;
 type Strategy = typeof strategies[number];
+export type PoolFairnessPolicy = { strategy: Strategy; weights: Record<string, number> };
 type Subscription = { id: string; index: number; demand: number; weight: number };
 
 const invalid = () => new PublicError('节点池配额模拟参数无效');
@@ -10,6 +11,23 @@ const record = (input: unknown): input is Record<string, unknown> =>
   input !== null && typeof input === 'object' && !Array.isArray(input);
 const inRange = (input: unknown, min: number, max: number): input is number =>
   typeof input === 'number' && Number.isInteger(input) && input >= min && input <= max;
+
+export const DEFAULT_POOL_FAIRNESS_POLICY: PoolFairnessPolicy = { strategy: 'equal_share', weights: {} };
+
+export function normalizePoolFairnessPolicy(input: unknown = undefined): PoolFairnessPolicy {
+  if (input === undefined || input === null) return { strategy: 'equal_share', weights: {} };
+  if (!record(input) || Object.keys(input).some(key => !['strategy', 'weights'].includes(key))) throw invalid();
+  const strategy = input.strategy === undefined ? 'equal_share' : input.strategy;
+  if (!strategies.includes(strategy as Strategy)) throw invalid();
+  const rawWeights = input.weights === undefined ? {} : input.weights;
+  if (!record(rawWeights) || Object.keys(rawWeights).length > 100) throw invalid();
+  const weights: Record<string, number> = {};
+  for (const [id, weight] of Object.entries(rawWeights)) {
+    if (!/^[\w-]{1,64}$/.test(id) || !inRange(weight, 1, 100)) throw invalid();
+    Object.defineProperty(weights, id, { value: weight, enumerable: true, writable: true, configurable: true });
+  }
+  return { strategy: strategy as Strategy, weights };
+}
 
 function allocate(strategy: Strategy, capacity: number, subscriptions: Subscription[]) {
   const allocations = subscriptions.map(({ index, demand }) => ({ index, allocated: 0, unmet: demand }));

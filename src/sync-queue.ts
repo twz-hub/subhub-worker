@@ -2,6 +2,8 @@ import { nextUtcDay } from './free-policy';
 
 export interface SyncQueueSource { id: string; lastAttemptAt: number; nodeCount: number }
 export interface SyncWriteBudget { remaining: number; limit: number }
+export interface SyncFairnessPolicy { strategy: 'equal_share' | 'weighted_share' | 'proportional_demand'; weights: Record<string, number> }
+export type SyncSelectionCounts = Record<string, number>;
 const MINUTE = 60_000;
 
 export function estimateSyncWrites(nodeCount: number): number {
@@ -9,7 +11,8 @@ export function estimateSyncWrites(nodeCount: number): number {
   return Math.min(Number.MAX_SAFE_INTEGER, Math.max(1000, count * 8) + 64);
 }
 
-export function selectSyncSource(sources: SyncQueueSource[], intervalMin: number, nowMs: number, budget?: SyncWriteBudget) {
+export function selectSyncSource(sources: SyncQueueSource[], intervalMin: number, nowMs: number, budget?: SyncWriteBudget,
+  policy: SyncFairnessPolicy = { strategy: 'equal_share', weights: {} }, selectionCounts: SyncSelectionCounts = {}) {
   const interval = Math.max(1, Number.isFinite(intervalMin) ? intervalMin : 60) * MINUTE;
   const validBudget = !budget || Number.isSafeInteger(budget.remaining) && budget.remaining >= 0 &&
     Number.isSafeInteger(budget.limit) && budget.limit > 0 && budget.remaining <= budget.limit;
@@ -27,8 +30,14 @@ export function selectSyncSource(sources: SyncQueueSource[], intervalMin: number
       if (estimatedWrites > limit) oversized++;
       continue;
     }
-    if (!selected || source.lastAttemptAt < selected.lastAttemptAt ||
-      source.lastAttemptAt === selected.lastAttemptAt && source.id.localeCompare(selected.id) < 0) selected = source;
+    const rank = (item: SyncQueueSource) => {
+      if (!Object.keys(selectionCounts).length) return item.lastAttemptAt;
+      return (selectionCounts[item.id] || 0) /
+        (policy.strategy === 'weighted_share' ? Math.max(1, policy.weights[item.id] ?? 1)
+          : policy.strategy === 'proportional_demand' ? Math.max(1, item.nodeCount) : 1);
+    };
+    if (!selected || rank(source) < rank(selected) ||
+      rank(source) === rank(selected) && source.id.localeCompare(selected.id) < 0) selected = source;
   }
   if (selected) return { sourceId: selected.id, nextAt: nowMs + MINUTE, reason: 'selected' as const,
     deferred, oversized, estimatedWrites: estimateSyncWrites(selected.nodeCount) };

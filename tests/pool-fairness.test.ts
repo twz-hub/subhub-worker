@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { simulatePoolFairness } from '../src/pool-fairness';
+import { normalizePoolFairnessPolicy, simulatePoolFairness } from '../src/pool-fairness';
 
 test('pool fairness compares equal, weighted and demand proportional allocations deterministically', () => {
   const input = { capacity: 8, subscriptions: [
@@ -53,5 +53,15 @@ test('pool fairness rejects unbounded, ambiguous and malformed inputs with a fix
     { capacity: 1, subscriptions: [{ id: 'x', demand: 1, weight: 0 }] }]) {
     assert.throws(() => simulatePoolFairness(input), error => error instanceof Error &&
       error.message === '节点池配额模拟参数无效' && !error.message.includes('secret'));
+  }
+});
+
+test('pool fairness policy strictly validates strategy and subscription weights', () => {
+  assert.deepEqual(normalizePoolFairnessPolicy(undefined), { strategy: 'equal_share', weights: {} });
+  assert.deepEqual(normalizePoolFairnessPolicy({ strategy: 'weighted_share', weights: { source_a: 4 } }),
+    { strategy: 'weighted_share', weights: { source_a: 4 } });
+  for (const input of [{ strategy: 'unknown' }, { strategy: 'equal_share', extra: true },
+    { strategy: 'weighted_share', weights: { '../secret': 2 } }, { strategy: 'weighted_share', weights: { source_a: 101 } }]) {
+    assert.throws(() => normalizePoolFairnessPolicy(input), /节点池配额模拟参数无效/);
   }
 });

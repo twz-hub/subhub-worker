@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { deliverQueuedWebhook } from '../scripts/webhook-retry-queue.mjs';
 import { main } from '../scripts/scheduled-monitor.mjs';
@@ -43,6 +44,70 @@ test('persistent retries back off across restarts with stable key and sanitized 
   });
 });
 
+test('same-source alert repeats merge, cooldown suppresses sends, and sustained events escalate', async () => {
+  await fixture(async path => {
+    const calls = [], options = { enabled: 'true', url: 'https://hooks.invalid/', path, now,
+      send: async (value, delivery) => { calls.push({ value, delivery }); return 'sent'; } };
+    const sendAt = async offset => deliverQueuedWebhook({ ...report, alerts: ['SUBSCRIPTION_SYNC_STALE', 'SUBSCRIPTION_SYNC_STALE'] },
+      { ...options, now: now + offset });
+
+    assert.equal(await sendAt(0), 'sent');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].value.alerts, ['SUBSCRIPTION_SYNC_STALE']);
+    assert.equal(calls[0].value.alertSeverity, 'alert');
+    assert.equal(await sendAt(5 * 60_000), 'suppressed');
+    assert.equal(calls.length, 1);
+    assert.equal(await sendAt(10 * 60_000), 'sent');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].value.alertSeverity, 'critical');
+    assert.equal(await sendAt(30 * 60_000), 'sent');
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].value.alertSeverity, 'critical');
+
+    const state = JSON.parse(await readFile(path, 'utf8')).alertState;
+    assert.equal(state.streams.length, 1);
+    assert.equal(state.streams[0].code, 'SUBSCRIPTION_SYNC_STALE');
+    assert.equal(state.streams[0].events.length, 3);
+  });
+});
+
+test('dedupe and cooldown state is isolated by alert code and destination', async () => {
+  await fixture(async path => {
+    const calls = [], options = { enabled: 'true', url: 'https://hooks.invalid/one', path, now,
+      send: async value => { calls.push(value); return 'sent'; } };
+    assert.equal(await deliverQueuedWebhook({ ...report, alerts: ['WORKER_UNAVAILABLE'] }, options), 'sent');
+    assert.equal(await deliverQueuedWebhook({ ...report, alerts: ['WORKER_UNAVAILABLE', 'PUBLIC_SMOKE_FAILED'] },
+      { ...options, now: now + 1000 }), 'sent');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].alerts, ['PUBLIC_SMOKE_FAILED']);
+    assert.equal(await deliverQueuedWebhook({ ...report, alerts: ['WORKER_UNAVAILABLE'] },
+      { ...options, url: 'https://hooks.invalid/two', now: now + 2000 }), 'sent');
+    assert.equal(calls.length, 3);
+  });
+});
+
+test('fixed code severity overrides caller input and a full queue does not consume cooldown', async () => {
+  await fixture(async path => {
+    const targetUrl = 'https://hooks.invalid/full';
+    const target = createHash('sha256').update(targetUrl).digest('hex');
+    const entries = Array.from({ length: 64 }, (_, index) => ({ id: String(index), target, createdAt: now,
+      nextAt: now + 60000, attempts: 0, report: {} }));
+    await writeFile(path, JSON.stringify({ version: 1, entries, alertState: { target, streams: [] } }), { mode: 0o600 });
+    const event = { checkedAt: new Date(now).toISOString(), healthy: false, worker: { status: 'ok' },
+      alerts: ['METRICS_UNAVAILABLE'], alertSeverity: 'critical' };
+    const options = { enabled: 'true', url: targetUrl, path, now };
+    assert.equal(await deliverQueuedWebhook(event, { ...options, send: async () => 'sent' }), 'failed');
+    let queue = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(queue.alertState.streams.length, 0);
+    queue.entries = [];
+    await writeFile(path, JSON.stringify(queue), { mode: 0o600 });
+    assert.equal(await deliverQueuedWebhook(event, { ...options, send: async payload => {
+      assert.equal(payload.alertSeverity, 'alert');
+      return 'sent';
+    } }), 'sent');
+  });
+});
+
 test('invalid targets and corrupt queues fail closed with no delivery or secret output', async () => {
   await fixture(async path => {
     const options = { enabled: 'true', url: 'https://hooks.invalid/', path, now, send: () => assert.fail('send') };
@@ -55,9 +120,10 @@ test('invalid targets and corrupt queues fail closed with no delivery or secret 
 
 test('target change discards old deliveries and bounded retry exhaustion expires entries', async () => {
   await fixture(async path => {
-    const options = { enabled: 'true', url: 'https://hooks.invalid/one', path, now, send: async () => 'failed' };
+    const baseNow = Date.now();
+    const options = { enabled: 'true', url: 'https://hooks.invalid/one', path, now: baseNow, send: async () => 'failed' };
     await deliverQueuedWebhook(report, options);
-    await deliverQueuedWebhook({ ...report, checkedAt: '2026-12-12T00:01:00Z' }, { ...options, url: 'https://hooks.invalid/two' });
+    await deliverQueuedWebhook({ ...report, checkedAt: '2026-12-12T00:01:00Z' }, { ...options, url: 'https://hooks.invalid/two', now: baseNow + 1000 });
     let queue = JSON.parse(await readFile(path, 'utf8'));
     assert.equal(queue.entries.length, 1);
     for (let attempt = 1; attempt < 5; attempt++) {
@@ -68,7 +134,7 @@ test('target change discards old deliveries and bounded retry exhaustion expires
     assert.equal(await deliverQueuedWebhook({ ...report, checkedAt: '2026-12-12T00:01:00Z' },
       { ...options, url: 'https://hooks.invalid/two', now: queue.entries[0].nextAt, send: () => assert.fail('sixth attempt') }), 'failed');
     assert.equal(await deliverQueuedWebhook({ ...report, checkedAt: '2026-12-12T23:59:00Z' },
-      { ...options, now: now + 86400000, send: async () => 'sent' }), 'sent');
+      { ...options, now: baseNow + 86400000, send: async () => 'sent' }), 'sent');
     assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).entries, []);
   });
 });
@@ -109,4 +175,18 @@ test('scheduled monitor opt-in queue sets idempotency header and preserves defau
     assert.equal(post.request.redirect, 'manual');
     assert.doesNotMatch(post.request.body, /SECRET_TOKEN/);
   });
+});
+
+test('scheduled monitor refuses enabled webhook delivery without persistent policy state', async () => {
+  const messages = [], calls = [];
+  const result = await main(['--url', 'https://subhub.invalid'], {
+    env: { SUBHUB_MONITOR_WEBHOOK_ENABLED: 'true', SUBHUB_MONITOR_WEBHOOK_URL: 'https://hooks.invalid/' },
+    log: { log: value => messages.push(JSON.parse(value)) },
+    fetch: async (url, request) => { calls.push({ url, request }); return Response.json({ ok: true,
+      service: 'subhub-worker', scope: 'worker' }); },
+  });
+  assert.equal(result, 1);
+  assert.equal(messages[0].notification, 'failed');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].request.method, 'GET');
 });

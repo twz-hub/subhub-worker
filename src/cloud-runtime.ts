@@ -23,6 +23,7 @@ import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
 import type { evaluateAuditAlerts } from './audit-alerts';
 import type { compareConfigSnapshots } from './config-snapshot-diff';
+import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -223,6 +224,10 @@ export interface CloudRuntime {
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
+  createRecoveryDrill?(input: unknown): ReturnType<typeof createRecoveryDrill>;
+  confirmRecoveryDrill?(id: string, confirmed: unknown): ReturnType<typeof confirmRecoveryDrill>;
+  getRecoveryDrill?(id: string): ReturnType<typeof getRecoveryDrill>;
+  advanceRecoveryDrill?(id: string): ReturnType<typeof advanceRecoveryDrill>;
   distributionOrder?(): DistributionOrderPolicy;
   setDistributionOrder?(policy: DistributionOrderPolicy): void;
   retentionPolicy?(): RetentionPolicy;

@@ -18,10 +18,11 @@
 - `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
 - `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，并可与优先级及游标组合。以请求时刻计算边界；恰在边界上的测活仍视为新鲜，未测节点符合年龄筛选。
 - `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响。缺摘要、显式清空或跳过无效数据均需复核；不读目标库存、不写业务库、不应用可选元数据，亦不保证后续事务可成功。
-- `POST /api/backups/recovery-plan` 接受版本化检查子集及可选 `failAt`，补齐依赖并返回失败位置、后续未执行步骤和回滚点。仅计划演练，不读取备份正文或修改数据。
-- `POST /api/alerts/dedup/preview` 接受最多 200 条最近七天的告警事件和去重/冷却/升级窗口，返回逐事件匿名决策与汇总；策略只作用于本次请求，不持久化状态或投递通知。
-- `POST /api/nodes/pool-fairness` 接受 1–100 个订阅需求和池容量，对比均分、权重分配与按需求比例分配。结果不应用到现有调度器。
-- 三个 POST 拒绝查询参数，要求精确版本/字段集合，适用统一的管理员鉴权、重负载速率预算和 JSON 限制。接口联测验证审计返回的固定建议路径/正文可被实际端点接受。
+- `POST /api/backups/recovery-plan` 保留纯预览。`POST /api/backups/recovery-drill` 创建合成恢复演练，需显式确认后逐步推进；`GET /api/backups/recovery-drill?id=...` 查询状态。检查、恢复、检查点和回滚均仅操作内存合成目标，不读取备份或修改业务库；最多保留 16 次。
+- `POST /api/alerts/dedup/preview` 保留纯预览。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
+- `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源按管理员配置的公平策略及持久化选择服务量进行配额调度，默认 `equal_share`，预算及到期筛选优先。
+- `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
+- 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
 
 ## 完整路由表
 
@@ -33,7 +34,10 @@
 | GET | /api/nodes/pool-plan | admin | 只读有界节点池批次规划 |
 | POST | /api/nodes/pool-fairness | admin | 多订阅节点池配额公平性模拟 |
 | GET | /api/ops/consistency-audit | admin | SLA、节点池、备份及告警跨域一致性审计 |
+| POST | /api/ops/consistency-repair | admin | 生成并确认应用订阅缺失节点引用修复计划 |
 | POST | /api/backups/recovery-plan | admin | 合成数据隔离恢复演练计划，不执行 |
+| GET | /api/backups/recovery-drill | admin | 查询恢复演练状态 |
+| POST | /api/backups/recovery-drill | admin | 创建、确认或推进合成恢复演练 |
 | POST | /api/backups/restore-preview | admin | 校验已存备份并预检业务恢复影响 |
 | POST | /api/alerts/dedup/preview | admin | 同源告警去重、抑制与升级预览 |
 | GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |

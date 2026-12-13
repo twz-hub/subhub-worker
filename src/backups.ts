@@ -8,6 +8,7 @@ import { isImportSource } from './source-groups';
 import { normalizeNodeMergePolicy } from './node-merge-policy';
 import { normalizeHealthAlertRules } from './health-alerts';
 import { normalizeSourcePreflightPolicy } from './source-preflight';
+import { normalizePoolFairnessPolicy } from './pool-fairness';
 
 function observationOrder(value: string | null): string {
   if (!value) return '';
@@ -42,6 +43,7 @@ export function normalizeSettings(data: Record<string, any>) {
   const patch: Record<string, unknown> = {};
   if ('health_alert_rules' in data) patch.health_alert_rules = normalizeHealthAlertRules(data.health_alert_rules);
   if ('source_preflight_policy' in data) patch.source_preflight_policy = normalizeSourcePreflightPolicy(data.source_preflight_policy);
+  if ('pool_fairness_policy' in data) patch.pool_fairness_policy = normalizePoolFairnessPolicy(data.pool_fairness_policy);
   if ('node_merge_policy' in data) patch.node_merge_policy = normalizeNodeMergePolicy(data.node_merge_policy);
   const limits: Record<string, [number, number]> = { check_interval_min: [0, 1440], check_timeout_s: [1, 10],
     auto_disable_n: [0, 99], auto_sync_min: [0, 1440], clash_sync_min: [0, 1440], check_concurrency: [1, 3] };

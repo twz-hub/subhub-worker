@@ -25,7 +25,7 @@ With a valid administrator cookie, the monitor makes read-only requests to `/api
 
 `sync` is evaluated independently from the node/budget/backup metrics. `GET /api/subs/status` supplies per-source ISO timestamps or `null`, counters, a success-based hash hit rate, a redacted error code, schedule reason and observation availability. The monitor does not include per-source identifiers or error text in its output. It alerts when a source whose schedule reason is `scheduled` or `quota_paused` has no successful sync for more than 48 hours; if neither a successful timestamp nor an observation start exists, it counts the source as unknown rather than stale. Sources with remote or automatic sync disabled are not treated as overdue. A hash-hit rate at or above 95% is an informational notice only after at least 10 successes; it does not make the monitor unhealthy. A sync-status request failure adds `SYNC_STATUS_UNAVAILABLE` without discarding otherwise available metrics. Without a cookie no sync-status request is made, so anonymous monitoring remains a single `/healthz` request.
 
-Webhook delivery is disabled by default. To enable it, inject both `SUBHUB_MONITOR_WEBHOOK_ENABLED=true` and `SUBHUB_MONITOR_WEBHOOK_URL` from the scheduler secret store. No real destination is supplied in this repository. The target must be HTTPS without URL userinfo or a fragment; provider secrets in its path/query never enter reports. Each completed run sends one POST with JSON `{ "report": ..., "text": ... }`, without redirects or retries and with a 10-second deadline. Duplicate/recovery routing and provider-specific formatting belong in the webhook receiver. Delivery failures are reported only as `notification: "failed"` and exit 1; raw errors and destination URLs are excluded. Leaving the enable flag unset guarantees no notification request, even if a URL is present.
+Webhook delivery is disabled by default. To enable it, inject `SUBHUB_MONITOR_WEBHOOK_ENABLED=true`, `SUBHUB_MONITOR_WEBHOOK_URL` and `SUBHUB_MONITOR_WEBHOOK_QUEUE_FILE` from the scheduler secret store/configuration. The queue path must be absolute inside a private writable directory; enabled delivery fails closed if it is missing. No real destination is supplied in this repository. The target must be HTTPS without URL userinfo or a fragment; provider secrets in its path/query never enter reports. Each eligible run sends one POST with JSON `{ "report": ..., "text": ... }`, without redirects and with a 10-second deadline. The persistent queue enforces same-code merging, cooldown and fixed severity escalation before alert sends; see `webhook-retry-queue.md`. Delivery failures are reported only as `notification: "failed"` and exit 1; raw errors and destination URLs are excluded. Leaving the enable flag unset guarantees no notification request, even if a URL is present.
 
 ## Full anonymous readiness probe
 
@@ -38,6 +38,26 @@ without D1 writes. Legacy instances without the field still use backup age.
 Neither this outcome nor backup age proves restore integrity. Run the isolated
 `npm run backup:drill` separately and let the external scheduler alert on its
 nonzero exit status. Webhooks remain disabled unless explicitly configured.
+
+The administrator-only consistency auditor has a separate explicit repair
+flow. `POST /api/ops/consistency-repair` with `{"action":"plan"}` returns an
+encrypted five-minute dry-run token and aggregate impact only. To apply, send
+that token back with `{"action":"apply","confirmed":true,"planToken":"…"}`.
+The operation removes only references to node IDs absent from inventory,
+rechecks exact original subscription snapshots under the data-write lock,
+uses conditional updates, and records the admin operation in the coordinator
+audit log. A changed snapshot, malformed references, oversize plan or expired
+token fails without applying; regenerate the plan after reviewing the latest
+audit. It does not reconstruct subscriptions, delete nodes, or alter SLA,
+alert, backup or health records.
+
+The stateful recovery drill API is distinct from the read-only plan preview.
+Create with `POST /api/backups/recovery-drill` and
+`{"action":"create","plan":{"version":1}}`; explicitly confirm the returned
+drill ID, then call `advance` once per step. `GET /api/backups/recovery-drill?id=…`
+returns current state, completed steps and a fixed rollback point on failure.
+It runs only synthetic in-memory steps and cannot restore a real backup or
+write business D1 data. Durable Object storage retains at most 16 drill runs.
 
 ```powershell
 node scripts/public-smoke.mjs --url https://proxy.tangwz.cn --assets-from ./static --output ./public-smoke-report.json

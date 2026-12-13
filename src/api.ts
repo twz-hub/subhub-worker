@@ -51,6 +51,7 @@ import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
 import { planAlertDedup } from './alert-dedup';
+import { createConsistencyRepairPlan, readConfirmedConsistencyRepair } from './consistency-repair';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -159,6 +160,59 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),
   'POST /api/alerts/dedup/preview': previewRequest(planAlertDedup),
+  'GET /api/backups/recovery-drill': async ctx => {
+    if (ctx.url.searchParams.size !== 1 || !ctx.url.searchParams.has('id')) throw new PublicError('恢复演练查询参数无效');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.getRecoveryDrill) return fail('恢复演练需要可用协调器', 503);
+    const state = await ctx.env.CLOUD.getRecoveryDrill(ctx.url.searchParams.get('id') || '');
+    return state ? ok({ ...state }) : fail('恢复演练不存在', 404);
+  },
+  'POST /api/backups/recovery-drill': async ctx => {
+    if (ctx.url.search) throw new PublicError('恢复演练不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const cloud = ctx.env.CLOUD;
+    if (!cloud?.createRecoveryDrill || !cloud.confirmRecoveryDrill || !cloud.advanceRecoveryDrill || !cloud.getRecoveryDrill) {
+      return fail('恢复演练需要可用协调器', 503);
+    }
+    if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan'].includes(key)) && ctx.data.plan !== undefined) {
+      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan) });
+    }
+    if (ctx.data.action === 'confirm' && Object.keys(ctx.data).every(key => ['action', 'id', 'confirmed'].includes(key)) && typeof ctx.data.id === 'string') {
+      return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) });
+    }
+    if (ctx.data.action === 'advance' && Object.keys(ctx.data).length === 2 && typeof ctx.data.id === 'string') {
+      return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id) });
+    }
+    throw new PublicError('恢复演练请求无效');
+  },
+  'POST /api/ops/consistency-repair': async ctx => {
+    if (ctx.url.search) throw new PublicError('一致性修复不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.data.action === 'plan' && Object.keys(ctx.data).length === 1) {
+      if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
+      return ok(await createConsistencyRepairPlan(ctx.env.DB, ctx.env.SESSION_SECRET));
+    }
+    if (ctx.data.action !== 'apply' || ctx.data.confirmed !== true || typeof ctx.data.planToken !== 'string' ||
+        Object.keys(ctx.data).some(key => !['action', 'confirmed', 'planToken'].includes(key))) {
+      throw new PublicError('一致性修复必须提交有效计划并明确确认');
+    }
+    if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
+    const plan = await readConfirmedConsistencyRepair(ctx.data.planToken, ctx.env.SESSION_SECRET);
+    return withDataLock(ctx.env, async () => {
+      for (const update of plan.updates) {
+        const current = await ctx.env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id=?').bind(update.id).first<{ node_ids: string }>();
+        if (!current || current.node_ids !== update.before) throw new PublicError('订阅已变化，请重新生成修复计划');
+      }
+      if (plan.updates.length) {
+        const results = await ctx.env.DB.batch(plan.updates.map(update => ctx.env.DB.prepare(
+          'UPDATE subscriptions SET node_ids=? WHERE id=? AND node_ids=?').bind(update.after, update.id, update.before)));
+        if (results.some(result => result.meta.changes !== 1)) throw new PublicError('一致性修复发生并发冲突，请重新审计');
+      }
+      return ok({ applied: true, affectedSubscriptions: plan.updates.length,
+        removedMissingReferences: plan.updates.reduce((sum, update) => sum + JSON.parse(update.before).length - JSON.parse(update.after).length, 0),
+        auditRecorded: true });
+    });
+  },
   'GET /api/ops/consistency-audit': async ctx => {
     if (ctx.url.search) throw new PublicError('跨域一致性审计不接受查询参数');
     const nowMs = Date.now();
@@ -962,6 +1016,6 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',
-  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke']);
+  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));
