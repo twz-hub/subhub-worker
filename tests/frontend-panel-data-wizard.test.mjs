@@ -307,6 +307,17 @@ test('sample edits invalidate old recognition and clear removes local text acces
   assert.match(counter.textContent, /0 \/ 200000/);
 });
 
+test('sample counts and local recognition count Unicode characters rather than UTF-16 code units', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const input = description.children.find(child => child.id === 'dataWizardSample');
+  const counter = description.children.find(child => child.id === 'dataWizardSampleCount');
+  input.value = 'x😀'; input.events.input();
+  assert.equal(counter.textContent, '2 / 200000 个字符。样例仅在此页内存。');
+  assert.equal(view.api.inspect('x😀').chars, 2);
+  assert.match(view.api.identify('x😀'), /2 个字符/);
+});
+
 test('oversized sample paste is rejected instead of being silently truncated', () => {
   const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
   const input = descendants(view.details()).find(child => child.id === 'dataWizardSample');

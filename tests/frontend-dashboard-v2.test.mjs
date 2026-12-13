@@ -176,6 +176,24 @@ test('dashboard marks a missing seven-day probe window unknown rather than zero 
   assert.equal(data.recentEvidence.failureRate, null);
 });
 
+test('dashboard separates the latest complete UTC day from today partial evidence', () => {
+  const api = fixture();
+  const data = api.analyze([{ history: [
+    { t: '2026-12-11T01:00:00Z', ok: 0 },
+    { t: '2026-12-11T02:00:00Z', ok: 1 },
+    { t: '2026-12-12T11:00:00Z', ok: 0 },
+  ] }], [], now);
+  assert.deepEqual(JSON.parse(JSON.stringify(data.latestCompleteEvidence)), {
+    day: '2026-12-11', samples: 2, failures: 1, failureRate: 50,
+  });
+
+  const parent = new Element();
+  api.bind({ authorized: () => true, getNodes: () => [{ history: [] }], getSubs: () => [] });
+  api.mount(parent);
+  api.render(api.analyze([{ history: [] }], [], now));
+  assert.match(walk(parent), /最近完整 UTC 日 2026-12-11：无有效样本/);
+});
+
 test('dashboard summarizes the highest sampled-day failure share with its sample limit', () => {
   const api = fixture(); const parent = new Element();
   const nodes = [{ history: [

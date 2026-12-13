@@ -1441,3 +1441,8 @@ body.light .s-alive .status-dot { box-shadow: none; }
   .quality-tooltip { inset-inline-start: 0; inset-inline-end: auto; }
   .quality-badge > summary { min-height: 36px; }
 }
+
+@media (max-width: 380px) {
+  .node-filters, .node-saved-views { grid-template-columns: minmax(0, 1fr); }
+  .node-filter-footer { grid-column: 1; }
+}

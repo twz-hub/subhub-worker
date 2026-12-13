@@ -86,7 +86,15 @@
       partialFailures: recentTrend.at(-1)?.failures || 0,
     };
     recentEvidence.failureRate = recentEvidence.samples ? Math.round(recentEvidence.failures / recentEvidence.samples * 1000) / 10 : null;
+    const latestCompleteDay = recentTrend.at(-2);
+    const latestCompleteEvidence = {
+      day: latestCompleteDay.day,
+      samples: latestCompleteDay.samples,
+      failures: latestCompleteDay.failures,
+      failureRate: latestCompleteDay.samples ? Math.round(latestCompleteDay.failures / latestCompleteDay.samples * 1000) / 10 : null,
+    };
     return { total: list.length, alive, dead, unknown: list.length - alive - dead, availability, stale, distribution, recentTrend, recentEvidence,
+      latestCompleteEvidence,
       nodesLoaded: Array.isArray(nodes), sourcesLoaded: Array.isArray(sources),
       nodesTruncated: Array.isArray(nodes) && nodes.length > 5000, sourcesTruncated: Array.isArray(sources) && sources.length > 100,
       scored, averageScore: scored ? Math.round(scoreTotal / scored) : null,
@@ -137,6 +145,11 @@
       '完整 UTC 日有样本：' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · 7 日有效样本：' + evidence.samples + ' · 失败：' + evidence.failures + ' · 今日部分日：' + evidence.partialSamples + ' 个样本（失败 ' + evidence.partialFailures + '）',
       'Complete UTC days with samples: ' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · Valid samples over 7 days: ' + evidence.samples + ' · Failures: ' + evidence.failures + ' · Today partial day: ' + evidence.partialSamples + ' samples (' + evidence.partialFailures + ' failures)'
     ), 'panel-dashboard-v2-evidence-summary'));
+    const latest = data.latestCompleteEvidence;
+    const latestSummary = latest.failureRate === null
+      ? text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：无有效样本。', ': no valid samples.')
+      : text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + '：' + latest.failures + ' / ' + latest.samples + text(' 次失败 · ', ' failures · ') + latest.failureRate + text('%。', '%.');
+    section.appendChild(create('p', latestSummary, 'panel-dashboard-v2-latest-complete'));
     const observed = data.recentTrend.filter(day => day.samples > 0);
     const peak = observed.length ? observed.reduce((highest, day) => day.failures / day.samples > highest.failures / highest.samples ? day : highest) : null;
     const peakSummary = !peak

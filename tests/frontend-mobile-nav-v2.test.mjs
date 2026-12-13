@@ -18,7 +18,8 @@ test('mobile navigation uses safe areas, clearer active selection and visible fo
 
 test('narrow navigation wraps labels and retains separate user-role layout', () => {
   assert.match(css, /\.nav-item \.nav-label \{ display: block; max-width: 100%; line-height: 1\.15; text-align: center; \}/);
-  assert.match(css, /body\.role-user \.nav \{ grid-template-columns: minmax\(0, 1fr\);/);
+  assert.match(css, /body\.role-user \.nav \{ grid-template-columns: repeat\(5, minmax\(0, 1fr\)\); \}/);
+  assert.doesNotMatch(css, /body\.role-user \.nav \{ grid-template-columns: minmax\(0, 1fr\);/);
   assert.match(css, /@media \(max-width: 380px\)/);
 });
 

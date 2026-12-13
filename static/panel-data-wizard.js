@@ -116,9 +116,9 @@
       const recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
       const sampleCount = create('p'); sampleCount.id = 'dataWizardSampleCount'; sampleCount.className = 'data-wizard-sample-count';
       const updateCount = () => {
-        const length = sampleInput?.value.length || 0;
+        const length = sampleInput ? characterCount(sampleInput.value) : 0;
         sampleCount.textContent = words(length + ' / 200000 个字符。样例仅在此页内存。', length + ' / 200000 characters. Sample stays in this page memory.');
-        clearSample.disabled = length === 0;
+        clearSample.disabled = !sampleInput?.value.length;
       };
       const showMessage = kind => {
         sampleMessage = kind;
@@ -243,7 +243,8 @@
   function inspect(value) {
     const text = String(value || '').trim();
     const tooLong = text.length > 200000;
-    if (tooLong || !text) return Object.freeze({ text, kind: tooLong ? 'unknown' : 'empty', kinds: [], lines: text ? 1 : 0, chars: text.length, tooLong });
+    const chars = characterCount(text);
+    if (tooLong || !text) return Object.freeze({ text, kind: tooLong ? 'unknown' : 'empty', kinds: [], lines: text ? 1 : 0, chars, tooLong });
     const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     const kinds = new Set();
     const first = lines[0] || text;
@@ -264,7 +265,13 @@
     }
     const values = [...kinds];
     const kind = values.length > 1 ? 'mixed' : values[0] || 'unknown';
-    return Object.freeze({ text, kind, kinds: values, lines: lines.length, chars: text.length, tooLong: false });
+    return Object.freeze({ text, kind, kinds: values, lines: lines.length, chars, tooLong: false });
+  }
+
+  function characterCount(value) {
+    let count = 0;
+    for (const character of value) count++;
+    return count;
   }
 
   function renderHeader() {
