@@ -311,6 +311,61 @@ test('source picker discloses when its bounded list omits additional sources', a
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
 });
 
+test('refresh never silently changes an unavailable source selection to another export target', async () => {
+  const view = fixture();
+  await load(view, 'Chosen source', 'chosen');
+  const refreshing = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources: [
+    { id: 'replacement', name: 'Replacement source', node_count: 4 },
+  ] }) });
+  await refreshing;
+
+  assert.equal(view.source.value, '');
+  assert.equal(view.source.children[0].textContent, '原来源已不可用，请重新选择');
+  assert.equal(view.download.disabled, true);
+  assert.match(view.status.textContent, /上次选择的订阅来源已不在刷新结果中/);
+  const requestCount = view.requests.length;
+  await view.download.click();
+  assert.equal(view.requests.length, requestCount);
+
+  await load(view, 'Replacement source', 'replacement');
+  assert.equal(view.source.value, '');
+  assert.equal(view.download.disabled, true);
+  view.page.hidden = true; view.observer();
+  view.page.hidden = false; view.observer();
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [
+    { id: '', name: 'Invalid source', node_count: 1 },
+    { id: 'replacement', name: 'Replacement source', node_count: 4 },
+  ] }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.source.value, '');
+  assert.equal(view.download.disabled, true);
+  assert.equal(view.source.children.length, 2);
+  view.source.value = 'replacement';
+  await view.source.dispatch('change');
+  assert.equal(view.download.disabled, false);
+  assert.match(view.status.textContent, /4 个已关联节点可导出/);
+  await load(view, 'Replacement source', 'replacement');
+  assert.equal(view.source.value, 'replacement');
+  assert.equal(view.source.children.length, 1);
+});
+
+test('an empty refresh preserves the need to reselect only for the current session', async () => {
+  const view = fixture();
+  await load(view);
+  const refreshing = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [] }) });
+  await refreshing;
+  assert.match(view.status.textContent, /没有可导出的订阅来源/);
+  await load(view, 'Other source', 'other');
+  assert.equal(view.source.value, '');
+  assert.equal(view.download.disabled, true);
+  view.setSession({ epoch: 2, id: 'admin-b', admin: true });
+  await load(view, 'New source', 'new');
+  assert.equal(view.source.value, 'new');
+  assert.equal(view.download.disabled, false);
+});
+
 test('source export skips empty and oversized sources but permits the server limit', async () => {
   const view = fixture();
   const loading = view.tools.refresh();

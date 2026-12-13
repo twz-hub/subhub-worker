@@ -81,6 +81,17 @@ test('hidden pages, invalid routes and visible dialogs block skip focus', () => 
   assert.equal(view.body.children[0].children[0].attributes['aria-controls'], undefined);
 });
 
+test('skip navigation stays within an active alert dialog', () => {
+  const view = fixture(), alert = view.element();
+  alert.setAttribute('role', 'alertdialog');
+  view.document.querySelectorAll = selector => selector.includes('[role="alertdialog"]') ? [alert] : [];
+  assert.equal(view.api.jump(), false);
+  assert.equal(view.document.activeElement, null);
+  alert.hidden = true;
+  assert.equal(view.api.jump(), true);
+  assert.equal(view.document.activeElement, view.heading);
+});
+
 test('session loss clears context and stale skip handlers cannot focus new account', () => {
   const view = fixture(), root = view.body.children[0], previous = root.children[0];
   view.setEpoch(2); previous.events.click(); assert.equal(view.document.activeElement, null);

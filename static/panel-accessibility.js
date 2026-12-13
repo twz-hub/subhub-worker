@@ -90,7 +90,7 @@
 
   function jump() {
     if (!allowed() || owner !== dependencies.epoch?.() || !page()) return false;
-    const dialog = Array.from(document.querySelectorAll?.('[role="dialog"], dialog[open]') || []).find(visible);
+    const dialog = Array.from(document.querySelectorAll?.('[role="dialog"], [role="alertdialog"], dialog[open]') || []).find(visible);
     if (dialog) return false;
     const section = document.getElementById('page-' + page());
     if (!visible(section)) return false;

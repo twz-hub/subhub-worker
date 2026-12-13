@@ -60,14 +60,16 @@
     const summary = summarize(nodes);
     if (!parent || typeof parent.replaceChildren !== 'function') return summary;
     const document = parent.ownerDocument || globalThis.document;
+    const assessed = summary.total - summary.quality.unknown;
+    const coverage = summary.total ? `${assessed} / ${summary.total} · ${Math.round(1000 * assessed / summary.total) / 10}%` : '';
     const values = globalThis.SubHubI18n?.getLang?.() === 'en' ? [
       `Current results ${summary.total}`,
       summary.total ? `Alive ${summary.alive} · ${summary.alivePct}% of current results` : 'No node data',
-      `Unrated ${summary.quality.unknown}`,
+      coverage ? `Scored ${coverage} · Unrated ${summary.quality.unknown}` : 'Scoring coverage unavailable',
     ] : [
       `当前结果 ${summary.total} 个`,
       summary.total ? `存活 ${summary.alive} 个 · ${summary.alivePct}%（占当前结果）` : '暂无节点数据',
-      `待评估 ${summary.quality.unknown} 个`,
+      coverage ? `已评分 ${coverage} · 待评估 ${summary.quality.unknown} 个` : '暂无评分覆盖率',
     ];
     const children = values.map(text => {
       const element = document.createElement('span');

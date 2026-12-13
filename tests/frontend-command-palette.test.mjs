@@ -201,6 +201,17 @@ test('quoted phrases stay together and unclosed quotes fail closed', () => {
   assert.match(view.status.textContent, /引号中的短语尚未闭合/);
 });
 
+test('Unicode canonical equivalents match names and filter values without changing displayed text', () => {
+  const view = fixture();
+  view.setNodes([
+    { id: 'cafe', name: 'Cafe\u0301 edge', type: 'vless', group: 'Re\u0301seau prive\u0301' },
+  ]);
+  view.api.open();
+  view.search('"Café edge" group:"Réseau privé"');
+  assert.equal(view.results.children.length, 1);
+  assert.equal(view.results.children[0].children[0].textContent, 'Cafe\u0301 edge');
+});
+
 test('query relevance ranks exact node names ahead of earlier partial matches', () => {
   const view = fixture();
   view.setNodes([

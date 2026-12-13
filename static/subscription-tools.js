@@ -93,6 +93,7 @@
   let active = null;
   let sources = [];
   let sourcesTruncated = false;
+  let selectionUnavailable = false;
   let retryAction = null;
   let generated = null;
   let copying = null;
@@ -158,6 +159,7 @@
     session = null;
     sources = [];
     sourcesTruncated = false;
+    selectionUnavailable = false;
     source.replaceChildren();
     source.value = '';
     target.value = 'clash';
@@ -231,7 +233,9 @@
         ? current.node_count + ' 个已关联节点超过单次导出上限 ' + MAX_EXPORT_NODES + ' 个。请减少关联节点后刷新来源列表。'
         : '此来源没有已关联节点。请关联节点后刷新来源列表。';
     } else {
-      status.textContent = sources.length ? '请选择订阅来源。' : '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。';
+      status.textContent = selectionUnavailable && sources.length
+        ? '上次选择的订阅来源已不在刷新结果中。请重新选择来源后再导出。'
+        : sources.length ? '请选择订阅来源。' : '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。';
     }
     if (sourcesTruncated) status.textContent += ' 来源列表超过 100 项，仅显示前 100 项。';
     if (invalidated) status.textContent += ' 已下载配置对应旧的来源或格式；如需复制，请重新下载当前配置。';
@@ -252,7 +256,7 @@
       }
       const previous = source.value;
       sourcesTruncated = data.sources.length > 100;
-      sources = data.sources.slice(0, 100).filter(item => typeof item?.id === 'string' &&
+      sources = data.sources.slice(0, 100).filter(item => typeof item?.id === 'string' && item.id.trim() &&
         typeof item?.name === 'string' && Number.isSafeInteger(item?.node_count) && item.node_count >= 0);
       const options = sources.map(item => {
         const option = document.createElement('option');
@@ -260,6 +264,15 @@
         option.textContent = item.name + ' · ' + item.node_count + ' 节点';
         return option;
       });
+      const previousStillExists = sources.some(item => item.id === previous);
+      if (previous && !previousStillExists) selectionUnavailable = true;
+      if (selectionUnavailable && options.length) {
+        const unavailable = document.createElement('option');
+        unavailable.value = '';
+        unavailable.hidden = true;
+        unavailable.textContent = '原来源已不可用，请重新选择';
+        options.unshift(unavailable);
+      }
       if (!options.length) {
         const empty = document.createElement('option');
         empty.value = '';
@@ -267,7 +280,7 @@
         options.push(empty);
       }
       source.replaceChildren(...options);
-      if (sources.some(item => item.id === previous)) source.value = previous;
+      if (previousStillExists) source.value = previous;
       panel.hidden = false;
       updateSelection();
     } catch (error) {
@@ -291,7 +304,10 @@
     download.focus?.();
   });
   window.addEventListener?.('pagehide', clear);
-  source.addEventListener('change', updateSelection);
+  source.addEventListener('change', () => {
+    if (selected()) selectionUnavailable = false;
+    updateSelection();
+  });
   target.addEventListener('change', updateSelection);
   copy.addEventListener('click', async () => {
     if (copying) return;
