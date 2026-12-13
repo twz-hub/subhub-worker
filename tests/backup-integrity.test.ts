@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readVerifiedBackup } from '../src/backups.ts';
-import { parseBackup, serializeBackup } from '../src/backup-format.ts';
+import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
 import { sha256, textEncoder } from '../src/util.ts';
 import type { Env } from '../src/types.ts';
 
@@ -53,6 +53,11 @@ test('backup parser rejects valid JSON roots that cannot represent a backup', ()
     assert.throws(() => parseBackup(text), /备份格式无效/);
   }
   assert.deepEqual(parseBackup('{"version":3,"nodes":[]}'), { version: 3, nodes: [] });
+});
+
+test('backup parser enforces the UTF-8 byte limit before parsing oversized content', () => {
+  const oversized = '{"version":3,"nodes":[],"settings":"' + 'x'.repeat(BACKUP_MAX_BODY) + '"}';
+  assert.throws(() => parseBackup(oversized), /32 MiB/);
 });
 
 test('backup serializer rejects malformed roots before producing a downloadable artifact', () => {

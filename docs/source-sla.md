@@ -41,6 +41,12 @@ allowed at the current attempt count (`floor(maximumFailureRate × attempts)`)
 and observed failures. It is `null` with no attempts and negative when current
 observations exceed the allowance. It does not project future attempts or alter
 SLA evaluation.
+
+Phase 14 adds `hashHitPercent`, the percentage of successful syncs that matched
+an unchanged body, rounded to one decimal place. It is `null` when there are no
+successful syncs and is bounded to 0–100% by the normalized observation counts.
+It is diagnostic only and does not affect failure-rate calculation, SLA status,
+or findings.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

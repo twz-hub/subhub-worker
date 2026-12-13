@@ -44,6 +44,21 @@ test('source SLA exposes failure-rate margin as diagnostic headroom only', () =>
   assert.equal(byId.get('over-boundary')?.status, 'breached');
 });
 
+test('source SLA reports the bounded share of successful syncs that were hash hits', () => {
+  const result = evaluateSourceSla([
+    { id: 'no-successes', enabled: true, observation: { attempts: 2, successes: 0, lastHashHit: 1 } },
+    { id: 'half-hits', enabled: true, observation: { attempts: 10, successes: 8, lastHashHit: 4 } },
+    { id: 'all-hits', enabled: true, observation: { attempts: 5, successes: 5, lastHashHit: 5 } },
+    { id: 'invalid-hit-count', enabled: true, observation: { attempts: 5, successes: 2, lastHashHit: 9 } },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('no-successes')?.hashHitPercent, null);
+  assert.equal(byId.get('half-hits')?.hashHitPercent, 50);
+  assert.equal(byId.get('all-hits')?.hashHitPercent, 100);
+  assert.equal(byId.get('invalid-hit-count')?.hashHitPercent, 100);
+  assert.ok(result.sources.every(row => row.hashHitPercent === null || row.hashHitPercent >= 0 && row.hashHitPercent <= 100));
+});
+
 test('source SLA exposes only the minimum-attempt gap without affecting disabled or breach state', () => {
   const result = evaluateSourceSla([
     { id: 'sparse-failure', enabled: true, observation: { attempts: 2, successes: 0 } },

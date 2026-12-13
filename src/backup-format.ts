@@ -16,6 +16,7 @@ function assertBackupRoot(payload: unknown): asserts payload is Record<string, a
 }
 
 export function parseBackup(text: string): Record<string, any> {
+  if (!withinByteLimit(text)) throw new PublicError('备份超过 32 MiB 限制，请减少库存或节点历史后重试');
   assertJsonTextLimits(text, BACKUP_JSON_LIMITS);
   const payload = JSON.parse(text);
   assertBackupRoot(payload);

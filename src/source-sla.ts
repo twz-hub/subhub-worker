@@ -51,6 +51,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const observation = cleanObservation(row.observation, row.id);
     const attempts = observation.attempts, successes = observation.successes, failures = attempts - successes;
     const failureRate = attempts ? failures / attempts : null;
+    const hashHitPercent = successes ? Math.round(observation.lastHashHit * 1000 / successes) / 10 : null;
     const failureRateMarginPercentagePoints = failureRate === null ? null
       : Math.round((policy.maximumFailureRate - failureRate) * 1000) / 10;
     const failureCountHeadroom = attempts ? Math.floor(policy.maximumFailureRate * attempts) - failures : null;
@@ -84,7 +85,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     }
     const status = findings.length ? 'breached'
       : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
-    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate,
+    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate, hashHitPercent,
       failureRateMarginPercentagePoints,
       failureCountHeadroom,
       attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
