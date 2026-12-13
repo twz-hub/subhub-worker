@@ -19,6 +19,7 @@ function fixture(refresh, sources) {
     setAttribute(key, value) { this.attributes[key] = value; }
     addEventListener(name, callback) { this.events ||= {}; this.events[name] = callback; }
     querySelector(selector) { return descendants(this).find(child => child.className.includes(selector.slice(1))) || null; }
+    querySelectorAll(selector) { return descendants(this).filter(child => child.tagName === selector); }
     focus() { document.activeElement = this; }
     remove() {}
   }
@@ -28,7 +29,7 @@ function fixture(refresh, sources) {
   const navigator = { onLine: true };
   const FakeDate = class extends Date { static now() { return now; } };
   const forbidden = () => assert.fail('snapshots must not use requests, storage or polling');
-  const document = { activeElement: null, visibilityState: 'visible', createElement: () => new Element(),
+  const document = { activeElement: null, visibilityState: 'visible', createElement: tagName => Object.assign(new Element(), { tagName }),
     addEventListener(name, callback) { events.set('document:' + name, callback); } };
   runInNewContext(source, { window, navigator, Date: FakeDate,
     document, fetch: forbidden, setInterval: forbidden,
@@ -333,6 +334,71 @@ test('queued refresh runs only on explicit retry and retains a safe failure reas
   await find('offline-queue-retry').onclick();
   assert.equal(attempts, 2);
   assert.equal(all(view.root).some(node => node.className.includes('offline-queue-item')), false);
+});
+
+test('failed queue reads and passive redraws keep keyboard retry away from removal', async () => {
+  let attempts = 0;
+  const view = fixture(async () => {
+    if (++attempts === 1) throw new Error('secret error');
+    return true;
+  });
+  const retry = () => view.root.querySelector('.offline-queue-retry');
+  const add = view.root.querySelector('.offline-queue-add');
+  add.focus(); add.onclick();
+  assert.equal(view.document.activeElement, retry());
+  await retry().onclick();
+  assert.equal(view.document.activeElement, retry());
+  assert.match(view.text(), /上次手动尝试未成功/);
+  assert.doesNotMatch(view.text(), /secret/);
+  view.setLanguage('en'); view.api.sync();
+  assert.equal(view.document.activeElement, retry());
+  assert.equal(retry().textContent, 'Retry');
+  assert.match(view.text(), /page is hidden/);
+  view.api.update(summary);
+  assert.equal(view.document.activeElement, retry());
+  await view.document.activeElement.onclick();
+  assert.equal(attempts, 2);
+  assert.equal(retry(), null);
+  assert.equal(view.document.activeElement, view.root.querySelector('.offline-queue-add'));
+});
+
+test('offline queue controls never move focus to removal implicitly', () => {
+  const view = fixture(() => assert.fail('no automatic read'));
+  view.navigator.onLine = false; view.events.get('offline')();
+  const add = view.root.querySelector('.offline-queue-add');
+  add.focus(); add.onclick();
+  assert.equal(view.document.activeElement, view.root);
+  assert.match(view.text(), /页面隐藏/);
+  view.navigator.onLine = true; view.events.get('online')();
+  view.root.querySelector('.offline-queue-retry').focus();
+  view.navigator.onLine = false; view.events.get('offline')();
+  assert.equal(view.document.activeElement, view.root);
+  view.root.querySelector('.offline-queue-remove').focus();
+  view.api.sync();
+  assert.equal(view.document.activeElement, view.root.querySelector('.offline-queue-remove'));
+});
+
+test('pending source reads lock competing controls and restore them after failure', async () => {
+  let finish, overviewReads = 0;
+  const view = fixture(() => { overviewReads++; }, () => new Promise(resolve => { finish = resolve; }));
+  view.api.update(summary); view.api.markUnavailable();
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'sources').onclick();
+  const retry = find('retry', 'sources'); retry.focus();
+  const pending = retry.onclick();
+  assert.equal(retry.attributes['aria-disabled'], 'true');
+  assert.equal(retry.disabled, false);
+  for (const control of [find('add', 'refresh'), find('remove', 'sources'), view.root.querySelector('.offline-retry'), view.root.querySelector('.offline-forget')]) {
+    assert.equal(control.disabled, true);
+    await control.onclick();
+  }
+  assert.equal(overviewReads, 0);
+  finish(false); await pending;
+  assert.equal(find('add', 'refresh').disabled, false);
+  assert.equal(find('remove', 'sources').disabled, false);
+  assert.equal(view.document.activeElement, find('retry', 'sources'));
+  assert.match(view.text(), /待手动读取 1 项/);
+  assert.match(view.text(), /节点 10/);
 });
 
 test('refresh reminders clear on account change, page hide and document hiding without automatic requests', () => {

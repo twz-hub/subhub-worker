@@ -204,7 +204,7 @@ test('cancel, visibility changes and gesture toggle reset pending swipes', () =>
   assert.equal(view.pageButtons.next.clicks, 0);
   assert.match(css, /env\(safe-area-inset-bottom\)/);
   assert.match(css, /prefers-reduced-motion: reduce/);
-  assert.match(css, /#nodeWindowControls \{ touch-action: pan-y; \}/);
+  assert.match(css, /#nodeWindowControls \{ touch-action: pan-y pinch-zoom; \}/);
 });
 
 test('selected node actions become a safe-area-aware mobile bottom bar without duplicating controls', () => {
@@ -251,6 +251,20 @@ test('selected mobile action handle toggles by click or vertical swipe, never by
   assert.equal(view.document.activeElement, handle);
   assert.equal(view.documentListeners.get('touchstart').options.passive, true);
   assert.equal(view.documentListeners.get('touchend').options.passive, true);
+});
+
+test('returning to the handle after a drag suppresses the synthetic click but a new tap works', () => {
+  const view = fixture();
+  const handle = view.batch.children[0];
+  view.select(true);
+  for (const distance of [80, 5]) {
+    view.fire('touchstart', [view.touch(100, 10)], [], handle);
+    view.fire('touchmove', [view.touch(100, 10 + distance)], [], handle);
+    view.fire('touchmove', [view.touch(100, 11)], [], handle);
+    view.fire('touchend', [], [view.touch(100, 10)], handle);
+    handle.events.click({ detail: 1 });
+    assert.equal(handle.attributes['aria-expanded'], distance === 80 ? 'true' : 'false');
+  }
 });
 
 test('batch handle ignores editing, multitouch, scrolling and modal states and resets selection focus', () => {

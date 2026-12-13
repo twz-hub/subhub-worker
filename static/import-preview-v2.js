@@ -69,11 +69,24 @@
     const status = doc.createElement('p'); status.setAttribute('role', 'status');
     const restore = doc.createElement('button'); restore.type = 'button'; restore.className = 'btn btn-ghost';
     restore.textContent = label('恢复所有重复项为保留原行', 'Reset all duplicates to Keep line');
+    const replacements = new Map();
     const update = () => {
       const remaining = data.count - choices.size;
       const skipped = [...choices.values()].filter(value => value === 'skip').length;
       const merged = choices.size - skipped;
-      status.textContent = label(`跳过 ${skipped} 行，合并 ${merged} 行，将提交 ${remaining} 行。`, `${skipped} skipped, ${merged} merged, ${remaining} lines to submit.`);
+      const details = [label(`跳过 ${skipped} 行，合并 ${merged} 行，将提交 ${remaining} 行。`, `${skipped} skipped, ${merged} merged, ${remaining} lines to submit.`)];
+      replacements.clear();
+      const competing = new Set();
+      targets.forEach((first, index) => {
+        if (choices.get(index) !== 'overwrite') return;
+        if (replacements.has(first)) competing.add(first);
+        replacements.set(first, index);
+      });
+      competing.forEach(first => {
+        const source = replacements.get(first) + 1;
+        details.push(label(`第 ${first + 1} 行采用第 ${source} 行的名称。`, `Line ${first + 1} uses the name from line ${source}.`));
+      });
+      status.textContent = details.join(' ');
       restore.disabled = busy || !choices.size;
       if (confirm) confirm.disabled = busy || !remaining;
     };
@@ -142,11 +155,15 @@
       resolve(value) {
         if (!current() || choices.size === data.count) return '';
         if (!choices.size) return value;
-        const lines = value.split('\n');
-        targets.forEach((first, index) => {
-          if (choices.get(index) === 'overwrite') lines[first] = lines[index];
+        const lines = value.split(/\r?\n/);
+        const endings = value.match(/\r?\n/g) || [];
+        const output = [];
+        lines.forEach((line, index) => {
+          if (choices.has(index)) return;
+          output.push(lines[replacements.get(index)] ?? line, endings[index]);
         });
-        return lines.filter((line, index) => !choices.has(index)).join('\n');
+        output.pop();
+        return output.join('');
       },
     };
   }

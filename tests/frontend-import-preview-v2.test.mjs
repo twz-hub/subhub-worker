@@ -32,7 +32,8 @@ test('conflict choices follow original line numbers across filters and bulk chan
   assert.equal(view.resolve(payload.value), lines.slice(1).join('\r\n'));
   selectOption(batch, 'overwrite'); assert.match(apply.textContent, /2 个重复项/); apply.click();
   assert.match(status.textContent, /合并 2 行，将提交 2 行/);
-  assert.equal(view.resolve(payload.value).trim(), [lines[3], lines[2]].join('\n'));
+  assert.equal(view.resolve(payload.value), [lines[3], lines[2]].join('\r\n'));
+  assert.match(status.textContent, /第 1 行采用第 4 行的名称/);
   const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
   const search = controls.children.flatMap(node => node.children).find(node => node.type === 'search');
   search.value = 'Item-2'; search.events.input();
@@ -46,11 +47,13 @@ test('conflict choices follow original line numbers across filters and bulk chan
   assert.equal(restore.disabled, false);
   restore.click();
   assert.equal(view.resolve(payload.value), payload.value);
+  assert.doesNotMatch(status.textContent, /采用/);
   assert.equal(document.activeElement, batch);
   search.value = ''; search.events.input();
   assert.ok(view.list.children.slice(1).every(row => row.children.at(-1).value === 'keep'));
   assert.equal(restore.disabled, true);
   selectOption(batch, 'skip'); apply.click();
+  assert.equal(view.resolve(payload.value), lines[0]);
   search.value = 'Item-0'; search.events.input();
   assert.equal(batch.disabled, true);
   restore.click();
@@ -63,6 +66,22 @@ test('conflict choices follow original line numbers across filters and bulk chan
   view.destroy(); selectOption(batch, 'skip'); apply.click();
   assert.equal(view.resolve(payload.value), '');
   assert.equal(confirm.disabled, false);
+});
+
+test('competing replacements use source order and report only the effective line numbers', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#private1\r\nss://same#private2\nss://other#private3\r\nss://same#private4' };
+  const view = api.render(parent, duplicatePreview([false, true, false, true]), { language: 'en' }, payload);
+  const status = parent.children.find(node => node.className === 'import-preview-conflicts').children[3];
+  const last = view.list.children[3].children.at(-1);
+  selectOption(last, 'overwrite');
+  selectOption(view.list.children[1].children.at(-1), 'overwrite');
+  assert.match(status.textContent, /Line 1 uses the name from line 4/);
+  assert.doesNotMatch(status.textContent, /private|ss:\/\//);
+  assert.equal(view.resolve(payload.value), 'ss://same#private4\r\nss://other#private3');
+  selectOption(last, 'skip');
+  assert.doesNotMatch(status.textContent, /line 4/);
+  assert.equal(view.resolve(payload.value), 'ss://same#private2\r\nss://other#private3');
 });
 
 test('conflict controls lock during confirmation and stale views cannot restore choices', () => {

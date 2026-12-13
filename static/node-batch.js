@@ -53,19 +53,27 @@
       undoStatus.setAttribute('role', 'status');
       toolbar.appendChild(undoButton); toolbar.appendChild(undoStatus);
     }
-    const available = undoAvailable();
+    const latest = undoAvailable() && undoStack.at(-1);
     if (undoButton) {
       undoButton.textContent = text('恢复上次分组', 'Restore previous group');
-      undoButton.disabled = busy || !available;
-      undoStatus.textContent = available
-        ? text(`可从最近一次开始恢复 ${undoStack.length} 项分组操作。每项保留 2 分钟，核对数据可能缓存最多 5 分钟。`, `${undoStack.length} group changes available, newest first. Each expires after 2 minutes. Verification data may be cached for up to 5 minutes.`)
+      undoButton.disabled = busy || !latest;
+      const deadline = latest && new Date(latest.expires).toTimeString().slice(0, 8);
+      undoStatus.textContent = latest
+        ? text(`可恢复 ${undoStack.length} 项分组操作。最近一次涉及 ${latest.ids.length} 个节点，本地时间 ${deadline} 到期。每项保留 2 分钟，核对数据可能缓存最多 5 分钟。`, `${undoStack.length} group changes available, newest first. Latest change: ${latest.ids.length} nodes, expires at ${deadline} local time. Each expires after 2 minutes. Verification data may be cached for up to 5 minutes.`)
         : text('没有可恢复的分组操作。删除和测活不可撤销。', 'No group change can be restored. Deletion and probes cannot be undone.');
     }
   }
   async function undoGroup() {
     if (busy || !undoAvailable()) return false;
     const record = undoStack.at(-1);
-    const current = () => isAdmin() && undoStack.at(-1) === record && record.epoch === authEpoch && Date.now() < record.expires;
+    const current = () => {
+      if (!isAdmin() || record.epoch !== authEpoch) return false;
+      if (Date.now() >= record.expires) {
+        toast(text('恢复期限已过，未提交恢复操作。', 'Restore window expired. No restore was submitted.'), 'warn');
+        return false;
+      }
+      return undoStack.at(-1) === record;
+    };
     const focused = undoButton && document.activeElement === undoButton;
     busy = true; update();
     try {

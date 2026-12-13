@@ -106,7 +106,7 @@
       : retryFailed ? text('重试未能读取最新总览。请检查网络后再次手动重试；当前快照仍只是旧参考。', 'The retry could not load the latest overview. Check the network and retry manually; this snapshot remains reference-only.')
       : unavailable ? text('暂时无法连接服务。当前内容仅供参考，请确认网络后手动重试。', 'The service is temporarily unreachable. This content is reference-only; check the connection and retry manually.')
       : restored ? text('设备网络恢复，不代表服务器可用。请手动刷新核对；不会自动重放操作。', 'Device network returned, but the server may still be unavailable. Refresh manually to verify; no operations are replayed.')
-        : text('快照只保存在当前页面内存，刷新页面或退出登录后清除；不包含节点或订阅凭证。', 'Snapshot stays in this page memory and is cleared on reload or logout; it contains no node or subscription credentials.'));
+        : text('快照只保存在当前页面内存，页面隐藏、刷新或退出登录后清除。快照不包含节点或订阅凭证。', 'This in-memory snapshot is cleared when the page is hidden, reloaded or signed out. It contains no node or subscription credentials.'));
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     status.setAttribute('aria-atomic', 'true');
@@ -117,6 +117,9 @@
       if (!currentRenderActive() || retrying || offline()) return;
       pendingSource = task === 'sources';
       retrying = true;
+      for (const control of root.querySelectorAll('button')) {
+        if (control !== button) control.disabled = true;
+      }
       button.setAttribute('aria-disabled', 'true');
       button.textContent = text('正在重试…', 'Retrying…');
       button.setAttribute('aria-label', pendingSource ? text('正在重试读取来源', 'Retrying sources') : text('正在重试读取总览', 'Retrying overview'));
@@ -153,15 +156,14 @@
     heading.setAttribute('role', 'status');
     section.appendChild(heading);
     const tasks = { refresh: text('总览', 'Overview'), sources: text('订阅来源列表', 'Subscription sources') };
-    let target, fallback;
+    const preferred = focus?.queueAction === 'add' ? 'retry' : focus?.queueAction;
+    let target;
     const control = (task, action, caption, disabled = false) => {
       const button = create('button', 'btn btn-ghost btn-sm offline-queue-' + action, caption);
       button.type = 'button'; button.dataset.queueId = task; button.dataset.queueAction = action;
       button.disabled = disabled || retrying;
-      button.setAttribute('aria-label', caption + ' · ' + tasks[task]);
-      const preferred = focus?.queueAction === 'add' ? 'retry' : focus?.queueAction === 'retry' ? 'remove' : focus?.queueAction;
-      if (focus?.queueId === task && !button.disabled && (!target || preferred === action)) target = button;
-      if (focus?.queueId === task && action === 'add' && !button.disabled) fallback = button;
+      button.setAttribute('aria-label', action === 'add' ? caption : caption + ' · ' + tasks[task]);
+      if (focus?.queueId === task && !button.disabled && (action === preferred || action === 'add')) target = button;
       return button;
     };
     for (const [task, title] of Object.entries(tasks)) {
@@ -193,9 +195,9 @@
       list.appendChild(row);
     }
     section.appendChild(list);
-    section.appendChild(create('p', 'offline-queue-note', text('联网后请逐项手动读取。只在本页内存保留任务类型，退出或刷新后清空。不会同步远程订阅或重放写入操作。', 'Refresh each item manually after reconnecting. Only task types stay in page memory until logout or reload. No remote subscription sync or write replay.')));
+    section.appendChild(create('p', 'offline-queue-note', text('联网后请逐项手动读取。待办只保存在本页内存，页面隐藏、刷新或退出登录后清空。不会同步远程订阅或重放写入操作。', 'Refresh each item manually after reconnecting. In-memory reminders are cleared on logout, reload or when the page is hidden. No remote subscription sync or write replay.')));
     root.appendChild(section);
-    return target || fallback;
+    return target;
   }
 
   function prepareSession() {

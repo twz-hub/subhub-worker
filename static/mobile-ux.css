@@ -18,7 +18,7 @@
 .mobile-page-gesture-hint { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
 .mobile-page-gesture-status { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
 .mobile-page-gesture-toggle { max-width: 100%; white-space: normal; }
-#nodeWindowControls { touch-action: pan-y; }
+#nodeWindowControls { touch-action: pan-y pinch-zoom; }
 button:focus-visible, a:focus-visible, input:focus-visible,
 select:focus-visible, textarea:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent);

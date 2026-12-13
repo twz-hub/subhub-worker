@@ -146,12 +146,15 @@
     const controls = onHandle ? handle : target?.closest?.('#nodeWindowControls');
     if (!visible(controls)) return;
     const touch = event.touches[0];
-    start = { controls, content: controls.textContent, identifier: touch.identifier, x: touch.clientX, y: touch.clientY, at: Date.now() };
+    start = { controls, content: controls.textContent, identifier: touch.identifier, x: touch.clientX, y: touch.clientY, at: Date.now(), moved: false };
   }, { passive: true });
   document.addEventListener('touchmove', event => {
     if (!start) return;
-    if (event.touches?.length !== 1 || event.touches[0].identifier !== start.identifier ||
-      (start.controls === handle ? Math.abs(event.touches[0].clientX - start.x) : Math.abs(event.touches[0].clientY - start.y)) > 30) cancel();
+    if (event.touches?.length !== 1 || event.touches[0].identifier !== start.identifier) return cancel();
+    const horizontal = Math.abs(event.touches[0].clientX - start.x);
+    const vertical = Math.abs(event.touches[0].clientY - start.y);
+    if (horizontal >= 12 || vertical >= 12) start.moved = true;
+    if ((start.controls === handle ? horizontal : vertical) > 30) cancel();
   }, { passive: true });
   document.addEventListener('touchend', event => {
     const gesture = start;
@@ -163,7 +166,7 @@
     const vertical = Math.abs(touch.clientY - gesture.y);
     if (touch.identifier !== gesture.identifier || Date.now() - gesture.at > 1000) return;
     if (gesture.controls === handle) {
-      if (vertical < 12 && Math.abs(horizontal) < 12) ignoreClickUntil = 0;
+      if (!gesture.moved && vertical < 12 && Math.abs(horizontal) < 12) ignoreClickUntil = 0;
       if (!selected() || vertical < 60 || Math.abs(horizontal) > 30) return;
       handle.focus({ preventScroll: true });
       renderBatch(touch.clientY > gesture.y);

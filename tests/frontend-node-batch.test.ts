@@ -324,6 +324,46 @@ test('uniform group changes form a reverse-order undo stack and identify each re
   assert.equal(view.timers.size, 0);
 });
 
+test('restore status tracks the latest captured count and local deadline across selection changes and undo', async () => {
+  const { view, batch, change } = groupHistory();
+  const status = view.toolbar.children[1];
+  await change();
+  const deadline = new Date(view.context.Date.now() + 120000).toTimeString().slice(0, 8);
+  assert.ok(status.textContent.includes(`最近一次涉及 2 个节点，本地时间 ${deadline} 到期`));
+  view.advance(30000);
+  await change();
+  view.state.selected.clear();
+  Object.assign(view.context, { SubHubI18n: { getLang: () => 'en' } });
+  view.context.window.SubHubNodeBatch!.update();
+  const latest = new Date(view.context.Date.now() + 120000).toTimeString().slice(0, 8);
+  assert.ok(status.textContent.includes(`2 nodes, expires at ${latest} local time`));
+  view.confirmation.resolve(true);
+  assert.equal(await batch.undoGroup(), true);
+  assert.ok(status.textContent.includes(`2 nodes, expires at ${deadline} local time`));
+  assert.doesNotMatch(status.textContent, /node-a|Old|New|Final/);
+});
+
+test('expiry during confirmation or verification explains why no restore was sent', async () => {
+  for (const phase of ['confirmation', 'verification']) {
+    const { view, batch, change } = groupHistory();
+    await change();
+    const checking = deferred<void>();
+    const inventory = deferred<unknown>();
+    Object.assign(view.context, { api: () => { checking.resolve(); return inventory.promise; } });
+    const restoring = batch.undoGroup();
+    if (phase === 'verification') {
+      view.confirmation.resolve(true);
+      await checking.promise;
+    }
+    view.advance(120000);
+    view.confirmation.resolve(true);
+    inventory.resolve({ nodes: view.state.nodes });
+    assert.equal(await restoring, false);
+    assert.match(view.messages.at(-1) || '', /期限已过，未提交/);
+    assert.equal(view.calls.length, 1);
+  }
+});
+
 test('undo records expire independently and the last expiry restores keyboard focus', async () => {
   const { view, batch, undoButton, change } = groupHistory();
   await change(); view.advance(60000); await change();
