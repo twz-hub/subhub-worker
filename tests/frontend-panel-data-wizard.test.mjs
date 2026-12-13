@@ -176,6 +176,44 @@ test('recognized text never changes the existing import destination', () => {
   assert.deepEqual(view.navigation, []);
 });
 
+test('mixed URLs and node links remain distinct with private bilingual guidance', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const samples = [
+    'https://example.invalid/private-sub?token=secret\r\n\r\nVLESS://private-node@private-host',
+    'VLESS://private-node@private-host\nhttps://example.invalid/private-sub?token=secret',
+  ];
+  for (const sample of samples) {
+    const report = view.api.inspect(sample);
+    assert.equal(report.kind, 'mixed');
+    assert.deepEqual([...report.kinds].sort(), ['share', 'url']);
+    const feedback = view.api.identify(sample);
+    assert.match(feedback, /检测到混合内容/);
+    assert.match(feedback, /节点分享链接/);
+    assert.match(feedback, /URL 不会被抓取/);
+    assert.doesNotMatch(feedback, /private|secret|share|text/);
+  }
+  const input = descendants(view.details()).find(child => child.id === 'dataWizardSample');
+  input.value = samples[0];
+  descendants(view.details()).find(child => child.textContent === '识别格式').events.click();
+  view.setLanguage('en');
+  const feedback = descendants(view.details()).find(child => child.attributes['aria-live'] === 'polite');
+  assert.match(feedback.textContent, /Mixed content detected \(URLs, node share links\)/);
+  assert.match(feedback.textContent, /URLs will not be fetched/);
+  assert.doesNotMatch(feedback.textContent, /private|secret/);
+  assert.deepEqual(view.actions, []);
+  view.details().children.at(-1).events.click();
+  assert.deepEqual(view.actions, ['paste']);
+});
+
+test('recognition preserves homogeneous URL and share-link samples and identifies mixed plain text', () => {
+  const view = fixture('en');
+  assert.equal(view.api.inspect('https://example.invalid\ncustom://example').kind, 'url');
+  assert.equal(view.api.inspect('ss://example\nVLESS://example').kind, 'share');
+  const feedback = view.api.identify('ss://example\nprivate plain text');
+  assert.match(feedback, /Mixed content detected \(node share links, other text\)/);
+  assert.doesNotMatch(feedback, /private|example/);
+});
+
 test('English format feedback and session cleanup do not reveal sample text', () => {
   const view = fixture('en');
   assert.equal(view.root.children[0].textContent, 'Data import and export guide');

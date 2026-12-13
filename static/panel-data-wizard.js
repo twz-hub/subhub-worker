@@ -231,7 +231,11 @@
     const { text, kind } = report;
     if (report.tooLong) return words(`内容超过 ${sampleLimit} 个 UTF-16 单元上限。请使用文件导入。`, `Text exceeds the limit of ${sampleLimit} UTF-16 code units. Use file import instead.`);
     if (!text) return words('未输入内容；没有识别任何数据。', 'No text entered; nothing was identified.');
-    if (kind === 'mixed') return words('检测到混合内容（' + report.kinds.join('、') + '）；不会自动拆分或上传，请在现有导入预览中确认。', 'Mixed content detected (' + report.kinds.join(', ') + '); it will not be split or uploaded. Review it in the existing import preview.');
+    if (kind === 'mixed') {
+      const labels = { share: words('节点分享链接', 'node share links'), url: words('URL', 'URLs'), text: words('其他文本', 'other text') };
+      const kinds = report.kinds.map(value => labels[value] || value);
+      return words('检测到混合内容（' + kinds.join('、') + '）；不会自动拆分或上传，URL 不会被抓取，请在现有导入预览中确认。', 'Mixed content detected (' + kinds.join(', ') + '); it will not be split or uploaded, and URLs will not be fetched. Review it in the existing import preview.');
+    }
     const labels = {
       url: ['检测到 URL：它不是订阅正文，不会被抓取。请在现有页面按需处理。', 'URL detected. It is not subscription content and will not be fetched. Handle it in the existing page if needed.'],
       share: ['检测到节点分享链接类型；未解析链接内容。请继续到现有导入预览。', 'Node share-link format detected; its content was not parsed. Continue to the existing import preview.'],
@@ -251,21 +255,21 @@
     const chars = characterCount(text);
     if (tooLong || !text) return Object.freeze({ text, kind: tooLong ? 'unknown' : 'empty', kinds: [], lines: text ? 1 : 0, chars, tooLong });
     const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const lineKinds = lines.map(line => {
+      if (/^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(line)) return 'share';
+      if (/^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line)) return 'url';
+      return 'text';
+    });
     const kinds = new Set();
     const first = lines[0] || text;
-    if (lines.every(line => /^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(line))) kinds.add('share');
-    else if (lines.every(line => /^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line))) kinds.add('url');
+    if (lineKinds.every(kind => kind === 'share')) kinds.add('share');
+    else if (lineKinds.every(kind => kind === 'url')) kinds.add('url');
     else if (/^[{[]/.test(first)) {
       try { JSON.parse(text); kinds.add('json'); } catch { }
     } else if (/^(?:proxies|proxy-groups|proxy-providers|rules|outbounds|inbounds|listeners|route|dns|tun|experimental|mixed-port|socks-port|port|allow-lan|mode|log-level):(?:[ \t]*.*)?\s*$/m.test(text)) kinds.add('yaml');
     // A long, alphabet-only token may be Base64, but is never decoded here.
     else if (lines.length === 1 && text.length >= 32 && /^[A-Za-z0-9+/=_-]+$/.test(text)) kinds.add('base64?');
     if (!kinds.size) {
-      const lineKinds = lines.map(line => {
-        if (/^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(line)) return 'share';
-        if (/^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line)) return 'url';
-        return 'text';
-      });
       for (const kind of lineKinds) kinds.add(kind);
     }
     const values = [...kinds];

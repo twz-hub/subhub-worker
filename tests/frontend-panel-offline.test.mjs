@@ -423,3 +423,49 @@ test('refresh reminders clear on account change, page hide and document hiding w
   assert.equal(view.text(), '');
   assert.equal(attempts, 0);
 });
+
+test('manual source read outcomes stay explicit after queue removal and translate without exposing errors', async () => {
+  let attempts = 0;
+  const view = fixture(() => assert.fail('no overview read'), async () => {
+    if (++attempts === 1) throw new Error('secret-source-token');
+    return true;
+  });
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'sources').onclick();
+  await find('retry', 'sources').onclick();
+  assert.match(view.root.querySelector('.offline-snapshot-status').textContent, /订阅来源列表手动读取未成功/);
+  assert.doesNotMatch(view.text(), /secret-source-token/);
+  await find('retry', 'sources').onclick();
+  assert.equal(find('retry', 'sources'), undefined);
+  assert.match(view.root.querySelector('.offline-snapshot-status').textContent, /订阅来源列表手动读取已完成/);
+  view.setLanguage('en'); view.api.sync();
+  assert.match(view.text(), /Subscription sources manual read completed/);
+  view.navigator.onLine = false; view.events.get('offline')();
+  assert.match(view.text(), /Device is offline/);
+  assert.equal(attempts, 2);
+  view.api.markUnavailable();
+  assert.doesNotMatch(view.text(), /manual read completed/);
+  view.navigator.onLine = true; view.events.get('online')();
+  find('add', 'sources').onclick();
+  await find('retry', 'sources').onclick();
+  assert.match(view.text(), /manual read completed/);
+  view.api.update(summary);
+  assert.doesNotMatch(view.text(), /manual read completed/);
+});
+
+test('new manual attempts and session clearing discard the previous read outcome', async () => {
+  let finish;
+  const view = fixture(async () => true, () => new Promise(resolve => { finish = resolve; }));
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'refresh').onclick();
+  await find('retry', 'refresh').onclick();
+  assert.match(view.text(), /总览手动读取已完成/);
+  find('add', 'sources').onclick();
+  const pending = find('retry', 'sources').onclick();
+  assert.doesNotMatch(view.text(), /总览手动读取已完成/);
+  assert.match(view.text(), /正在读取订阅来源列表/);
+  view.api.clear();
+  finish(true); await pending;
+  view.api.markUnavailable();
+  assert.doesNotMatch(view.text(), /手动读取已完成/);
+});

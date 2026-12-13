@@ -13,6 +13,7 @@
   let snapshotCleared = false;
   let retrying = false;
   let retryFailed = false;
+  let readResult = null;
   const queue = new Map();
   let pendingSource = false;
   let freshnessTimer = null;
@@ -42,6 +43,7 @@
     snapshotCleared = false;
     retrying = false;
     retryFailed = false;
+    readResult = null;
     queue.clear();
     pendingSource = false;
     if (root) { root.replaceChildren(); root.hidden = true; }
@@ -107,6 +109,13 @@
       : unavailable ? text('暂时无法连接服务。当前内容仅供参考，请确认网络后手动重试。', 'The service is temporarily unreachable. This content is reference-only; check the connection and retry manually.')
       : restored ? text('设备网络恢复，不代表服务器可用。请手动刷新核对；不会自动重放操作。', 'Device network returned, but the server may still be unavailable. Refresh manually to verify; no operations are replayed.')
         : text('快照只保存在当前页面内存，页面隐藏、刷新或退出登录后清除。快照不包含节点或订阅凭证。', 'This in-memory snapshot is cleared when the page is hidden, reloaded or signed out. It contains no node or subscription credentials.'));
+    if (readResult) {
+      const taskName = readResult.task === 'sources' ? text('订阅来源列表', 'Subscription sources') : text('总览', 'Overview');
+      const result = readResult.succeeded
+        ? text(`最近一次${taskName}手动读取已完成。`, `Last result: ${taskName} manual read completed.`)
+        : text(`最近一次${taskName}手动读取未成功，请检查连接后重试。`, `Last result: ${taskName} manual read failed. Check the connection and retry.`);
+      status.textContent = result + ' ' + status.textContent;
+    }
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     status.setAttribute('aria-atomic', 'true');
@@ -116,6 +125,7 @@
     const run = async (button, task = 'refresh') => {
       if (!currentRenderActive() || retrying || offline()) return;
       pendingSource = task === 'sources';
+      readResult = null;
       retrying = true;
       for (const control of root.querySelectorAll('button')) {
         if (control !== button) control.disabled = true;
@@ -127,6 +137,7 @@
       let succeeded = false;
       try { succeeded = (await dependencies[task]()) !== false; } catch {}
       if (!active()) return;
+      readResult = succeeded || pendingSource ? { task, succeeded } : null;
       if (!pendingSource) retryFailed = unavailable = !succeeded;
       retrying = pendingSource = false;
       if (succeeded) queue.delete(task);
@@ -220,6 +231,7 @@
     snapshotCleared = false;
     retryFailed = false;
     if (retrying) return true;
+    readResult = null;
     render();
     return true;
   }
@@ -245,7 +257,7 @@
   window.SubHubPanelOffline = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; },
     mount, update, clear,
-    markUnavailable() { if (prepareSession()) { unavailable = true; render(); } },
+    markUnavailable() { if (prepareSession()) { unavailable = true; if (!retrying) readResult = null; render(); } },
     sync() { render(); },
   });
 })();

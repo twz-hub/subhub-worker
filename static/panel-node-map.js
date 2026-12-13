@@ -57,6 +57,7 @@
     const focus = inside && active.type === 'search' ? 'search'
       : inside && (active.tag === 'select' || active.tagName === 'SELECT') ? 'sort'
         : inside && String(active.className || '').includes('panel-node-map-reset') ? 'reset-control'
+          : inside && String(active.className || '').includes('panel-node-map-table') ? { kind: 'table', scrollLeft: active.scrollLeft }
           : region ? { region, kind } : undefined;
     return render(aggregate(dependencies.getNodes?.()), focus);
   }
@@ -118,7 +119,7 @@
     result.setAttribute('role', 'status'); body.appendChild(result);
     if (!regions.length) {
       body.appendChild(create('p', text('没有匹配地区。清空地区搜索以恢复全部标签。', 'No matching region. Clear the region search to restore all labels.')));
-      if (focus?.region) search.focus();
+      if (focus?.region || focus?.kind === 'table') search.focus();
       return data;
     }
     let regionTarget = null;
@@ -180,6 +181,7 @@
     }
     table.append(caption, head, entries);
     const scroll = create('div', undefined, 'panel-node-map-table'); scroll.setAttribute('tabindex', '0'); scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', text('地图文字数据，可横向滚动', 'Map text data; scroll horizontally')); scroll.appendChild(table); body.appendChild(scroll);
+    if (focus?.kind === 'table') { scroll.focus(); scroll.scrollLeft = focus.scrollLeft; }
     if (focus?.region) (regionTarget || search).focus();
     return data;
   }
