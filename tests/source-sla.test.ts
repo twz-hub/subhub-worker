@@ -152,6 +152,7 @@ test('source SLA reports time remaining to the stale threshold without changing 
   assert.equal(byId.get('stale')?.staleInMs, 0);
   assert.equal(byId.get('stale')?.staleOverdueMs, 1);
   assert.equal(byId.get('stale')?.status, 'breached');
+  assert.equal(result.summary.staleSuccesses, 1);
   assert.equal(byId.get('no-success-time')?.staleInMs, null);
   assert.equal(byId.get('no-success-time')?.staleOverdueMs, null);
   assert.equal(byId.get('no-success-time')?.staleThresholdAt, null);
@@ -172,4 +173,14 @@ test('source SLA reports age of the latest hash hit without changing SLA finding
   assert.equal(byId.get('recent-hit')?.status, 'within_sla');
   assert.equal(byId.get('missing-hit-time')?.status, 'unknown');
   assert.equal(byId.get('future-hit-time')?.status, 'within_sla');
+});
+
+test('source SLA summary counts stale-success breaches separately from other breaches', () => {
+  const result = evaluateSourceSla([
+    { id: 'stale', enabled: true, observation: success(1, 1, now - 60_001) },
+    { id: 'failure-rate', enabled: true, observation: { attempts: 2, successes: 0 } },
+    { id: 'healthy', enabled: true, observation: success(5, 5, now - 1000) },
+  ], { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 0.5 }, now);
+  assert.equal(result.summary.breached, 2);
+  assert.equal(result.summary.staleSuccesses, 1);
 });

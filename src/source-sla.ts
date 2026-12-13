@@ -98,5 +98,6 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       breached: sources.filter(row => row.status === 'breached').length,
-      unknown: sources.filter(row => row.status === 'unknown').length } };
+      unknown: sources.filter(row => row.status === 'unknown').length,
+      staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length } };
 }

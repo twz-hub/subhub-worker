@@ -100,7 +100,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
     medianEligibleEvidenceAgeMs: number | null; p90EligibleEvidenceAgeMs: number | null;
-    freshEligibleNodes: number; freshEligiblePercent: number | null; complete: boolean }> = [];
+    matchedSelectedPercent: number | null; freshEligibleNodes: number; freshEligiblePercent: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
@@ -122,6 +122,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const complete = nodes.length > 0 && unknownNodes === 0;
     const eligiblePercent = nodes.length ? Math.round(eligibleNodes * 1000 / nodes.length) / 10 : null;
     const matchedPercent = eligibleNodes ? Math.round(matchedNodes * 1000 / eligibleNodes) / 10 : null;
+    const matchedSelectedPercent = nodes.length ? Math.round(matchedNodes * 1000 / nodes.length) / 10 : null;
     const oldestEligibleEvidenceAgeMs = eligibleEvidenceAges.length ? Math.max(...eligibleEvidenceAges) : null;
     const sortedEvidenceAges = eligibleEvidenceAges.slice().sort((first, second) => first - second);
     const middleEvidenceAge = Math.floor(sortedEvidenceAges.length / 2);
@@ -134,7 +135,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const freshEligibleCount = eligibleEvidenceAges.filter(age => age < 3_600_000).length;
     const freshEligiblePercent = eligibleEvidenceAges.length
       ? Math.round(freshEligibleCount * 1000 / eligibleEvidenceAges.length) / 10 : null;
-    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent,
+    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent, matchedSelectedPercent,
       oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
       freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
     if (matchedNodes) {

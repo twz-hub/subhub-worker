@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readVerifiedBackup } from '../src/backups.ts';
-import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
+import { BACKUP_MAX_BODY, backupUtf8ByteLength, parseBackup, serializeBackup } from '../src/backup-format.ts';
 import { sha256, textEncoder } from '../src/util.ts';
 import type { Env } from '../src/types.ts';
 
@@ -58,6 +58,14 @@ test('backup parser rejects valid JSON roots that cannot represent a backup', ()
     assert.throws(() => parseBackup(text), /备份格式无效/);
   }
   assert.deepEqual(parseBackup('{"version":3,"nodes":[]}'), { version: 3, nodes: [] });
+});
+
+test('backup UTF-8 byte measurement matches TextEncoder without allocating a second encoded buffer', () => {
+  for (const value of ['', 'ascii', '完整', '🌏', '\ud800', 'a🌏中\udfff']) {
+    assert.equal(backupUtf8ByteLength(value), textEncoder.encode(value).byteLength);
+  }
+  assert.equal(backupUtf8ByteLength('🌏', 3), null);
+  assert.equal(backupUtf8ByteLength('🌏', 4), 4);
 });
 
 test('backup parser enforces the UTF-8 byte limit before parsing oversized content', () => {

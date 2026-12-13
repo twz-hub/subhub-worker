@@ -53,6 +53,11 @@ usable successful sync reaches the configured stale threshold. It is `null`
 when no usable non-future success timestamp exists. The existing breach remains
 strictly after this instant; the timestamp is display/planning context only and
 does not change findings, scheduling, or SLA status.
+
+Phase 16 adds `summary.staleSuccesses`, the count of sources with the fixed
+`SLA_SYNC_SUCCESS_STALE` finding. It is a bounded subset of `summary.breached`
+and separates freshness breaches from failure-rate breaches without exposing
+additional source data or changing per-source evaluation.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

@@ -18,7 +18,8 @@ export interface NodePoolBatchPlan {
     cursorWrappedPercent: number | null;
     selectedInventoryPercent: number | null;
     cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
-    priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
+    priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number;
+      deferred: number; selectedPercent: number | null; deferredPercent: number | null }> };
 }
 
 const invalid = () => new PublicError('节点池计划输入无效');
@@ -122,5 +123,6 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
       cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
       priorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const).map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
-        selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null })) } };
+        selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null,
+        deferredPercent: eligible[reason] ? Math.round((eligible[reason] - selected[reason]) * 1000 / eligible[reason]) / 10 : null })) } };
 }

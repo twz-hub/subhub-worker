@@ -38,3 +38,8 @@ plan. The count is inventory size minus retained candidates; the percentage
 uses the same denominator and one-decimal rounding as selected coverage. Empty
 inventories report zero deferred rows and `null` percentage. This does not
 represent the durable check queue or change ranking/execution.
+
+Phase 15 adds `deferredPercent` to each fixed priority bucket, reporting the
+share of currently eligible candidates in that bucket omitted from this plan,
+rounded to one decimal place. Empty buckets report `null`. It complements
+`selectedPercent` and does not affect candidate selection.

@@ -3,7 +3,7 @@ import { backupPayload, defaults, nodeInsertStatements } from './store';
 import { detectCountry, fingerprint, FINGERPRINT_VERSION, normalizeNode, regionOrder } from './parser';
 import { id, int, jsonBatches, now, parseJSON, PublicError, sha256, str, textEncoder } from './util';
 import { publicURL } from './fetch';
-import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from './backup-format';
+import { BACKUP_MAX_BODY, backupUtf8ByteLength, parseBackup, serializeBackup } from './backup-format';
 import { isImportSource } from './source-groups';
 import { normalizeNodeMergePolicy } from './node-merge-policy';
 import { normalizeHealthAlertRules } from './health-alerts';
@@ -98,7 +98,7 @@ export async function readVerifiedBackup(env: Env, name: string): Promise<{ body
     if (length > BACKUP_MAX_BODY) throw invalid();
   }
   const body = chunks.results.map(chunk => chunk.body).join('');
-  if (textEncoder.encode(body).byteLength !== metadata.size) throw invalid();
+  if (backupUtf8ByteLength(body, BACKUP_MAX_BODY) !== metadata.size) throw invalid();
   try {
     const payload = parseBackup(body);
     if (!Array.isArray(payload.nodes)) throw invalid();
