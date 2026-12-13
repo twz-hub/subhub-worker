@@ -99,7 +99,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     suppressionRemainingMs: number | null; notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
-    medianEligibleEvidenceAgeMs: number | null; complete: boolean }> = [];
+    medianEligibleEvidenceAgeMs: number | null; p90EligibleEvidenceAgeMs: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
     const policySignature = signature(rule);
@@ -128,8 +128,10 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       ? Math.round(sortedEvidenceAges.length % 2 ? sortedEvidenceAges[middleEvidenceAge]
         : (sortedEvidenceAges[middleEvidenceAge - 1] + sortedEvidenceAges[middleEvidenceAge]) / 2)
       : null;
+    const p90EligibleEvidenceAgeMs = sortedEvidenceAges.length
+      ? sortedEvidenceAges[Math.ceil(sortedEvidenceAges.length * 0.9) - 1] : null;
     evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent,
-      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, complete });
+      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs, complete });
     if (matchedNodes) {
       const ongoing = retained?.active === true;
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;

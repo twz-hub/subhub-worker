@@ -42,9 +42,11 @@ export function serializeBackup(payload: Record<string, unknown>): string {
   assertJsonValueLimits(payload, BACKUP_JSON_LIMITS);
   if (Object.hasOwn(payload, 'metadata')) validateMetadataBackup(payload.metadata);
   const serialized = JSON.stringify(payload);
+  if (typeof serialized !== 'string') throw new PublicError('备份格式无效');
   // Count UTF-8 without allocating another full-size encoded backup buffer.
   if (!withinByteLimit(serialized)) {
     throw new PublicError('备份超过 32 MiB 限制，请减少库存或节点历史后重试');
   }
+  parseBackup(serialized);
   return serialized;
 }

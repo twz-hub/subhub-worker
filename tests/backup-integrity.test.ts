@@ -61,3 +61,10 @@ test('backup serializer rejects malformed roots before producing a downloadable 
   }
   assert.equal(serializeBackup({ version: 3, nodes: [] }), '{"version":3,"nodes":[]}');
 });
+
+test('backup serializer validates the emitted JSON after custom serialization hooks', () => {
+  const malformedRoot = Object.assign(Object.create({ toJSON: () => ({ version: 3, nodes: {} }) }), { nodes: [] });
+  const omittedRoot = Object.assign(Object.create({ toJSON: () => undefined }), { nodes: [] });
+  assert.throws(() => serializeBackup(malformedRoot), /备份格式无效/);
+  assert.throws(() => serializeBackup(omittedRoot), /备份格式无效/);
+});

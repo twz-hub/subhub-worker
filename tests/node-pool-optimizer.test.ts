@@ -25,6 +25,7 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.deepEqual(plan.candidates.map(node => node.cursorWrapped), [false, false, false]);
   assert.equal(plan.metrics.cursorWrappedSelected, 0);
   assert.equal(plan.metrics.selectedInventoryPercent, 75);
+  assert.equal(plan.metrics.limitReached, true);
 });
 
 test('pool plan gives fixed bounded reasons without exposing candidate input fields', () => {
@@ -71,7 +72,10 @@ test('selected inventory coverage is rounded and unknown for an empty inventory'
     { id: 'c', lastCheckAt: 2, pinned: false },
   ], 1);
   assert.equal(partial.metrics.selectedInventoryPercent, 33.3);
+  assert.equal(partial.metrics.limitReached, true);
   assert.equal(planNodePoolBatch([], 1).metrics.selectedInventoryPercent, null);
+  assert.equal(planNodePoolBatch([], 1).metrics.limitReached, false);
+  assert.equal(planNodePoolBatch([{ id: 'a', lastCheckAt: null, pinned: false }], 3).metrics.limitReached, false);
 });
 
 test('cursor continues after the selected ID, wraps deterministically and preserves base order', () => {
@@ -104,7 +108,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
   const expected = [...nodes].sort(compare).slice(0, 3).map(node => node.id);
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
-  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3, cursorWrappedSelected: 0,
+  assert.deepEqual(plan.metrics, { inventorySize: 5000, examined: 5000, retained: 3, maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
     selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null,
     priorityBuckets: [

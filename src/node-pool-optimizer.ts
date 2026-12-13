@@ -14,7 +14,7 @@ export interface NodePoolBatchPlan {
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
   candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
   nextCursorId: string | null;
-  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number; cursorWrappedSelected: number;
+  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number; limitReached: boolean; cursorWrappedSelected: number;
     selectedInventoryPercent: number | null;
     cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
     priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
@@ -109,6 +109,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
     nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit,
+      limitReached: candidates.length === limit,
       cursorWrappedSelected: candidates.filter(row => row.cursorWrapped).length,
       selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
       cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,

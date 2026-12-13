@@ -29,6 +29,12 @@ Phase 11 adds `successAgeMs`, the elapsed age of a valid latest-success timestam
 at report generation. It is `null` when no usable non-future success timestamp
 exists. This mirrors existing freshness evidence in a direct numeric form and
 does not alter stale findings or status.
+
+Phase 12 adds `staleOverdueMs`, the non-negative elapsed time beyond the
+configured stale threshold. It is zero before or exactly at the boundary and
+positive only after the strict stale breach; it is `null` without a usable
+success timestamp. Use the finding/status to distinguish a zero from a breach;
+this diagnostic does not change evaluation or scheduling.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。
