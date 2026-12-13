@@ -185,3 +185,26 @@ test('source SLA summary counts stale-success breaches separately from other bre
   assert.equal(result.summary.staleSuccesses, 1);
   assert.equal(result.summary.failureRateBreaches, 1);
 });
+
+test('source SLA summary counts unusable success timestamps without changing findings or status', () => {
+  const result = evaluateSourceSla([
+    { id: 'complete', enabled: true, observation: success(5, 4) },
+    { id: 'missing', enabled: true, observation: { attempts: 5, successes: 4, lastSyncAt: null } },
+    { id: 'future', enabled: true, observation: success(5, 4, now + 1) },
+    { id: 'disabled', enabled: false, observation: { attempts: 5, successes: 3 } },
+    { id: 'sparse', enabled: true, observation: { attempts: 1, successes: 1 } },
+    { id: 'breach', enabled: true, observation: { attempts: 5, successes: 1 } },
+    { id: 'failed', enabled: true, observation: { attempts: 5, successes: 0, lastSyncAt: null } },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row]));
+  assert.equal(result.summary.sourcesMissingSuccessTimestamp, 5);
+  assert.equal(result.summary.failureRateBreaches, 2);
+  assert.equal(byId.get('complete')?.status, 'within_sla');
+  assert.equal(byId.get('missing')?.status, 'unknown');
+  assert.equal(byId.get('future')?.status, 'unknown');
+  assert.equal(byId.get('disabled')?.status, 'unknown');
+  assert.equal(byId.get('sparse')?.status, 'unknown');
+  assert.equal(byId.get('breach')?.status, 'breached');
+  assert.equal(byId.get('failed')?.status, 'breached');
+  assert.deepEqual(byId.get('failed')?.findings.map(finding => finding.code), ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
+});

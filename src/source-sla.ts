@@ -100,5 +100,6 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       breached: sources.filter(row => row.status === 'breached').length,
       unknown: sources.filter(row => row.status === 'unknown').length,
       staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length,
-      failureRateBreaches: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_FAILURE_RATE_EXCEEDED')).length } };
+      failureRateBreaches: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_FAILURE_RATE_EXCEEDED')).length,
+      sourcesMissingSuccessTimestamp: sources.filter(row => row.dataQuality === 'missing_success_timestamp').length } };
 }

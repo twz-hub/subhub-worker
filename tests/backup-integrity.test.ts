@@ -60,6 +60,17 @@ test('backup parser rejects valid JSON roots that cannot represent a backup', ()
   assert.deepEqual(parseBackup('{"version":3,"nodes":[]}'), { version: 3, nodes: [] });
 });
 
+test('backup parser preserves legacy and supported versions but rejects malformed or future versions', () => {
+  for (const version of [1, 2, 3]) {
+    assert.equal(parseBackup(JSON.stringify({ version, nodes: [] })).version, version);
+  }
+  assert.deepEqual(parseBackup('{"nodes":[]}'), { nodes: [] });
+  for (const version of [0, -1, 3.5, 4, '3', null]) {
+    assert.throws(() => parseBackup(JSON.stringify({ version, nodes: [] })), /备份格式无效/);
+  }
+  assert.throws(() => serializeBackup({ version: 4, nodes: [] }), /备份格式无效/);
+});
+
 test('backup UTF-8 byte measurement matches TextEncoder without allocating a second encoded buffer', () => {
   for (const value of ['', 'ascii', '完整', '🌏', '\ud800', 'a🌏中\udfff']) {
     assert.equal(backupUtf8ByteLength(value), textEncoder.encode(value).byteLength);

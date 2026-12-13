@@ -1,6 +1,8 @@
 import { PublicError } from './util';
 
 export const NODE_POOL_LIMITS = Object.freeze({ nodes: 5000, maxBatch: 100 });
+const priorityReasons = ['never_checked', 'pinned', 'oldest_check'] as const;
+type NodePoolPriority = typeof priorityReasons[number];
 
 export interface NodePoolCandidate {
   id: string;
@@ -12,19 +14,24 @@ export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
-  candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
+  candidates: Array<NodePoolCandidate & { selectionReason: NodePoolPriority; cursorWrapped: boolean }>;
   nextCursorId: string | null;
   metrics: { inventorySize: number; examined: number; retained: number; deferredCount: number; deferredInventoryPercent: number | null; maxBatch: number; limitReached: boolean; cursorWrappedSelected: number;
     cursorWrappedPercent: number | null;
     selectedInventoryPercent: number | null;
     cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
+    nextDeferredPriority: NodePoolPriority | null;
     deferredPriorityBuckets: number;
-    priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number;
+    priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
       deferred: number; selectedPercent: number | null; deferredPercent: number | null }> };
 }
 
 const invalid = () => new PublicError('节点池计划输入无效');
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+
+function selectionReason(row: NodePoolCandidate): NodePoolPriority {
+  return row.lastCheckAt === null ? 'never_checked' : row.pinned ? 'pinned' : 'oldest_check';
+}
 
 function priority(candidate: NodePoolCandidate): readonly [number, number, number, string] {
   return [candidate.lastCheckAt === null ? 0 : 1, candidate.pinned ? 0 : 1,
@@ -93,18 +100,18 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     const row = candidate(value);
     if (seen.has(row.id)) throw invalid();
     seen.add(row.id);
-    if (row.lastCheckAt === null) eligible.never_checked++;
-    else if (row.pinned) eligible.pinned++;
-    else eligible.oldest_check++;
+    eligible[selectionReason(row)]++;
     if (cursor !== null) {
       if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
       else cursorEligibleBefore++;
     }
-    if (heap.length < limit) heapPush(heap, row, cursor);
+    if (heap.length < limit + 1) heapPush(heap, row, cursor);
     else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
   }
-  const candidates = heap.sort((left, right) => compare(left, right, cursor)).map(row => ({ ...row,
-    selectionReason: row.lastCheckAt === null ? 'never_checked' as const : row.pinned ? 'pinned' as const : 'oldest_check' as const,
+  const ranked = heap.sort((left, right) => compare(left, right, cursor));
+  const deferred = ranked.length > limit ? ranked[limit] : null;
+  const candidates = ranked.slice(0, limit).map(row => ({ ...row,
+    selectionReason: selectionReason(row),
     cursorWrapped: cursor !== null && compareBase(row, cursor) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
   for (const row of candidates) selected[row.selectionReason]++;
@@ -122,9 +129,9 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
       selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
       cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
       cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
-      deferredPriorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const)
-        .filter(reason => eligible[reason] > selected[reason]).length,
-      priorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const).map(reason => ({ reason,
+      nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
+      deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
+      priorityBuckets: priorityReasons.map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
         selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null,
         deferredPercent: eligible[reason] ? Math.round((eligible[reason] - selected[reason]) * 1000 / eligible[reason]) / 10 : null })) } };

@@ -31,6 +31,9 @@ backups. Serialization also validates its produced JSON against that bounded
 parser, so inherited or custom `toJSON` hooks cannot emit a malformed root or
 omit the backup body. Exceptions from custom serialization hooks map to the
 same fixed invalid-backup error without exposing implementation details.
+Versionless backups remain accepted as legacy input. If `version` is present,
+it must be a safe integer from 1 through 3; malformed or newer versions are
+rejected before restore rather than being interpreted with older semantics.
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.

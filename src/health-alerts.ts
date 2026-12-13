@@ -24,6 +24,7 @@ const validId = (value: unknown): value is string => typeof value === 'string' &
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const timestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
 const ALERT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60_000;
+type HealthAlertUnknownReason = 'insufficient_samples' | 'unusable_evidence_time' | 'insufficient_successes' | 'metric_unavailable';
 
 export function normalizeHealthAlertRules(value: unknown = { enabled: false, rules: [] }): HealthAlertRules {
   const invalid = () => new PublicError('health_alert_rules 配置无效');
@@ -77,17 +78,24 @@ function recoveryCode(metric: HealthAlertMetric): string {
   return metric === 'latency-above' ? 'HEALTH_LATENCY_RECOVERED' : 'HEALTH_SUCCESS_RATE_RECOVERED';
 }
 
-function evaluateNode(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number): boolean | null {
-  if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) return null;
+function evaluateNode(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number):
+  { matched: boolean; evidenceAgeMs: number } | { matched: null; unknownReason: HealthAlertUnknownReason } {
+  if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) {
+    return { matched: null, unknownReason: 'insufficient_samples' };
+  }
   const latestAt = typeof node.coverage.lastMeasuredAt === 'string' ? Date.parse(node.coverage.lastMeasuredAt) : NaN;
-  if (!Number.isFinite(latestAt) || latestAt > nowMs || nowMs - latestAt > ALERT_EVIDENCE_MAX_AGE_MS) return null;
-  if (rule.metric === 'latency-above' && !(node.successes >= rule.minSamples)) return null;
+  if (!Number.isFinite(latestAt) || latestAt > nowMs || nowMs - latestAt > ALERT_EVIDENCE_MAX_AGE_MS) {
+    return { matched: null, unknownReason: 'unusable_evidence_time' };
+  }
+  if (rule.metric === 'latency-above' && !(node.successes >= rule.minSamples)) {
+    return { matched: null, unknownReason: 'insufficient_successes' };
+  }
   const value = rule.metric === 'success-rate-below' ? node.successRatePercent :
     rule.metric === 'latency-above' ? node.medianLatencyMs : node.trend.deltaPercentagePoints;
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  if (rule.metric === 'success-rate-below') return value < rule.threshold;
-  if (rule.metric === 'latency-above') return value > rule.threshold;
-  return value <= -rule.threshold;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return { matched: null, unknownReason: 'metric_unavailable' };
+  const matched = rule.metric === 'success-rate-below' ? value < rule.threshold :
+    rule.metric === 'latency-above' ? value > rule.threshold : value <= -rule.threshold;
+  return { matched, evidenceAgeMs: nowMs - latestAt };
 }
 
 export function evaluateHealthAlerts(config: unknown, trends: TrendReport, inputState?: unknown, nowMs = Date.now()) {
@@ -98,6 +106,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
     suppressionRemainingMs: number | null; suppressionUntil: string | null; notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
+    unknownReasons: Record<HealthAlertUnknownReason, number>;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
     medianEligibleEvidenceAgeMs: number | null; p90EligibleEvidenceAgeMs: number | null;
     matchedSelectedPercent: number | null; freshEligibleNodes: number; freshEligiblePercent: number | null; complete: boolean }> = [];
@@ -108,15 +117,17 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     if (!settings.enabled) continue;
     const nodes = trends.nodes.slice(0, 100);
     let eligibleNodes = 0, matchedNodes = 0;
+    const unknownReasons: Record<HealthAlertUnknownReason, number> = {
+      insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0,
+    };
     const eligibleEvidenceAges: number[] = [];
     for (const node of nodes) {
-      const matched = evaluateNode(rule, node, now);
-      if (matched !== null) {
+      const evaluation = evaluateNode(rule, node, now);
+      if (evaluation.matched !== null) {
         eligibleNodes++;
-        const latestAt = Date.parse(node.coverage.lastMeasuredAt as string);
-        eligibleEvidenceAges.push(now - latestAt);
-      }
-      if (matched) matchedNodes++;
+        eligibleEvidenceAges.push(evaluation.evidenceAgeMs);
+        if (evaluation.matched) matchedNodes++;
+      } else unknownReasons[evaluation.unknownReason]++;
     }
     const unknownNodes = nodes.length - eligibleNodes;
     const complete = nodes.length > 0 && unknownNodes === 0;
@@ -135,7 +146,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const freshEligibleCount = eligibleEvidenceAges.filter(age => age < 3_600_000).length;
     const freshEligiblePercent = eligibleEvidenceAges.length
       ? Math.round(freshEligibleCount * 1000 / eligibleEvidenceAges.length) / 10 : null;
-    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, eligiblePercent, matchedPercent, matchedSelectedPercent,
+    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
       oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
       freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
     if (matchedNodes) {

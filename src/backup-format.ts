@@ -13,6 +13,11 @@ function assertBackupRoot(payload: unknown): asserts payload is Record<string, a
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Array.isArray((payload as Record<string, unknown>).nodes)) {
     throw new PublicError('备份格式无效');
   }
+  const backup = payload as Record<string, unknown>;
+  if (Object.hasOwn(backup, 'version') &&
+      (!Number.isSafeInteger(backup.version) || Number(backup.version) < 1 || Number(backup.version) > 3)) {
+    throw new PublicError('备份格式无效');
+  }
 }
 
 export function parseBackup(text: string): Record<string, any> {
