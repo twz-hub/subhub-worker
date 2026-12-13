@@ -233,8 +233,8 @@
     unavailable = false;
     snapshotCleared = false;
     retryFailed = false;
-    if (retrying) return true;
     queue.delete('refresh');
+    if (retrying) return true;
     readResult = null;
     render();
     return true;

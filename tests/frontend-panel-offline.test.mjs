@@ -426,6 +426,22 @@ test('pending source reads lock competing controls and restore them after failur
   assert.match(view.text(), /节点 10/);
 });
 
+test('a successful overview update clears only its reminder during a pending source read', async () => {
+  let finish;
+  const view = fixture(() => {}, () => new Promise(resolve => { finish = resolve; }));
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'refresh').onclick();
+  find('add', 'sources').onclick();
+  const pending = find('retry', 'sources').onclick();
+  assert.equal(view.api.update(summary), true);
+  finish(false);
+  await pending;
+  assert.match(view.text(), /待手动读取 1 项/);
+  assert.equal(find('retry', 'refresh'), undefined);
+  assert.ok(find('retry', 'sources'));
+  assert.ok(find('add', 'refresh'));
+});
+
 test('refresh reminders clear on account change, page hide and document hiding without automatic requests', () => {
   let attempts = 0;
   const view = fixture(async () => { attempts++; return true; });

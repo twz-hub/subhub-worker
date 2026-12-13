@@ -482,6 +482,23 @@ test('history expiry removes only expired entries and never submits writes', asy
   assert.equal(view.timers.size, 0);
 });
 
+test('restoring after a throttled expiry clears stale history with an explanation', async () => {
+  const { view, change } = groupHistory();
+  await change();
+  const history = view.toolbar.children[2];
+  history.open = true;
+  const restore = history.children[1].children[0].children[1];
+  restore.focus();
+  view.advance(120000);
+  assert.equal(await restore.click(), false);
+  assert.equal(history.hidden, true);
+  assert.equal(history.children[1].children.length, 0);
+  assert.match(view.messages.at(-1) || '', /恢复期限已过，未提交恢复操作/);
+  assert.equal(view.document.activeElement, view.buttons.get('btnGroupSelected'));
+  assert.equal(view.calls.length, 1);
+  assert.equal(view.timers.size, 0);
+});
+
 test('clearing undo history hides all entries on role loss and explicit invalidation', async () => {
   const { view, batch, change } = groupHistory();
   await change();

@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-shortcuts-v2.js', import.meta.url), 'utf8');
 class Element {
-  constructor(tag) { this.tagName = tag; this.children = []; this.events = {}; this.value = ''; this.hidden = false; this.attributes = {}; }
+  constructor(tag) { this.tagName = tag; this.children = []; this.events = {}; this.value = ''; this.hidden = false; this.attributes = {}; this.selectionStart = 0; this.selectionEnd = 0; this.selectionDirection = 'none'; }
   appendChild(child) { this.children.push(child); return child; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
@@ -13,6 +13,7 @@ class Element {
   getAttribute(key) { return this.attributes[key] ?? null; }
   contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
   focus() { document.activeElement = this; }
+  setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   addEventListener(name, callback) { this.events[name] = callback; }
   remove() {}
 }
@@ -56,6 +57,19 @@ test('reference redraw restores focus only to the matching control inside the pa
   const outside = view.document.createElement('button'); outside.focus();
   view.api.update();
   assert.equal(view.document.activeElement, outside);
+});
+test('reference redraw preserves the filter caret and selection direction', () => {
+  const view = fixture();
+  const all = node => [node, ...node.children.flatMap(all)];
+  const findFilter = () => all(view.root).find(item => item.getAttribute?.('data-shortcut-control') === 'filter');
+  const search = findFilter();
+  search.value = 'next node'; search.setSelectionRange(1, 5, 'forward'); search.focus();
+  view.api.update();
+  const restored = findFilter();
+  assert.equal(view.document.activeElement, restored);
+  assert.equal(restored.selectionStart, 1);
+  assert.equal(restored.selectionEnd, 5);
+  assert.equal(restored.selectionDirection, 'forward');
 });
 test('applying a new mapping updates filtered rows and practice without losing controls or reporting a stale copy', async () => {
   let finish;

@@ -111,9 +111,15 @@
     renderUndoHistory();
   }
   async function undoGroup(requestedRecord) {
-    if (busy || !undoAvailable()) return false;
+    if (busy) return false;
     const record = requestedRecord || undoStack.at(-1);
-    if (!undoStack.includes(record)) return false;
+    if (!undoAvailable() || !undoStack.includes(record)) {
+      renderUndo();
+      if (record && record.epoch === authEpoch && Date.now() >= record.expires) {
+        toast(text('恢复期限已过，未提交恢复操作。', 'Restore window expired. No restore was submitted.'), 'warn');
+      }
+      return false;
+    }
     const current = () => {
       if (!isAdmin() || record.epoch !== authEpoch) return false;
       if (Date.now() >= record.expires) {

@@ -40,6 +40,9 @@
     scopeValue = scopeSelect?.value ?? scopeValue;
     const active = document.activeElement;
     const focusedControl = active && root.contains?.(active) ? active.getAttribute?.('data-shortcut-control') : null;
+    const filterSelection = focusedControl === 'filter' && Number.isInteger(active?.selectionStart) && Number.isInteger(active?.selectionEnd)
+      ? { start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection }
+      : null;
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
     root.hidden = false; root.replaceChildren();
@@ -156,7 +159,11 @@
     if (focusedControl) {
       const controlsByKey = { filter: search, target, scope, reset, copy, 'reset-practice': resetPractice, practice };
       const destination = controlsByKey[focusedControl];
-      (destination?.disabled ? search : destination)?.focus?.({ preventScroll: true });
+      const restored = destination?.disabled ? search : destination;
+      restored?.focus?.({ preventScroll: true });
+      if (restored === search && filterSelection) {
+        try { search.setSelectionRange?.(filterSelection.start, filterSelection.end, filterSelection.direction || 'none'); } catch {}
+      }
     }
   }
   function mount(parent) { clear(); root?.remove(); if (!parent) return null; root = create('section'); root.className = 'panel-shortcuts-v2'; root.setAttribute('aria-label', text('快捷键学习工具', 'Shortcut learning tool')); parent.appendChild(root); update(); return root; }

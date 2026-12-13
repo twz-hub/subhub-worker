@@ -1460,7 +1460,8 @@ function restoreNodeListFocus(list, focus) {
 function renderNodes() {
   const list = $('#nodeList');
   const focus = captureNodeListFocus(list);
-  const pagingFocus = !!document.activeElement?.closest?.('#nodeWindowControls');
+  const activePagingControl = document.activeElement?.closest?.('#nodeWindowControls') ? document.activeElement : null;
+  const pagingAction = activePagingControl?.dataset?.nodeWindow || null;
   globalThis.SubHubNodeWindow?.clear?.($('#nodeWindowControls'));
   const nodes = sortedNodes();
   if (!nodes.length) {
@@ -1489,7 +1490,7 @@ function renderNodes() {
       onPage: offset => { state.nodeOffset = offset; renderNodes(); } });
     updateBatchBar();
     restoreNodeListFocus(list, focus);
-    if (pagingFocus) controls.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+    if (pagingAction) (controls.querySelector('[data-node-window="' + pagingAction + '"]:not(:disabled)') || controls.querySelector('button:not(:disabled)'))?.focus({ preventScroll: true });
     globalThis.SubHubPanelOnboarding?.update();
     return;
   }
