@@ -136,14 +136,14 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   const validId = (value: unknown) => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
   const numberOrNull = (value: any) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   const timeOrNull = (value: any) => typeof value === 'string' ? value.slice(0, 32) : null;
-  let skipped = 0;
+  let skippedInvalidNodes = 0, skippedIdConflicts = 0, mergedDuplicateNodes = 0;
   for (const raw of payload.nodes) {
     try {
       if (!raw || typeof raw !== 'object' || !raw.detail || !raw.name) throw new Error();
       const parsed = normalizeNode(raw.detail, str(raw.name)), fp = await fingerprint(parsed.detail);
       const nodeId = validId(raw.id) ? raw.id : id();
       const existing = ids.get(nodeId) || (typeof raw.id === 'string' ? originalFingerprints.get(raw.id) : undefined);
-      if (existing && existing !== fp) { skipped++; continue; }
+      if (existing && existing !== fp) { skippedIdConflicts++; continue; }
       const status = ['alive', 'dead'].includes(raw.status) ? raw.status : 'unknown';
       const node: NodeRecord = { id: nodeId, name: parsed.name, detail: parsed.detail, type: parsed.detail.type, server: parsed.detail.server,
         port: parsed.detail.port, fingerprint: fp, country: [...regionOrder, 'OTHER'].includes(raw.country) ? raw.country : detectCountry(parsed.name), status, latency_ms: numberOrNull(raw.latency_ms),
@@ -159,7 +159,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
       if (typeof raw.id === 'string') { originalFingerprints.set(raw.id, fp); originalIds.set(node, raw.id); }
       const group = groups.get(fp) || [];
       group.push(node); groups.set(fp, group);
-    } catch { skipped++; }
+    } catch { skippedInvalidNodes++; }
   }
   if (payload.nodes.length && !groups.size) throw new PublicError('备份中没有有效节点，已取消恢复');
   // Keep the current cloud login accounts and signing secret; restoring data must not lock out the operator.
@@ -238,7 +238,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
         last_check: health.last_check, fail_streak: health.fail_streak,
         clash_delay_ms: clash.clash_delay_ms, clash_delay_at: clash.clash_delay_at,
         history: latestHistory(group) });
-      skipped += group.length - 1;
+      mergedDuplicateNodes += group.length - 1;
     }
     nodes.push(keeper); restoredIds.set(fp, keeper.id);
   }
@@ -267,5 +267,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch(statements);
-  return { restored_nodes: nodes.length, skipped_bad: skipped, warnings };
+  const skipped = skippedInvalidNodes + skippedIdConflicts + mergedDuplicateNodes;
+  return { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
+    skipped_id_conflicts: skippedIdConflicts, merged_duplicate_nodes: mergedDuplicateNodes, warnings };
 }

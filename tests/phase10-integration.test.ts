@@ -114,6 +114,9 @@ test('SLA projection marks absent observations unknown and exposes no source cre
   assert.equal(report.sources[0].unknownReason, 'disabled');
   assert.equal(report.sources[0].consecutiveSuccessesToMeetSla, null);
   assert.equal(report.sources[0].recoveryUnavailableReason, 'disabled');
+  assert.equal(report.sources[0].consecutiveFailuresToBreach, null);
+  assert.equal(report.sources[0].failureProjectionUnavailableReason, 'disabled');
+  assert.equal(report.summary.withinSlaOneFailureFromBreach, 0);
   assert.deepEqual(report.summary.recovery, { oneSuccess: 0, multipleSuccesses: 0, zeroFailureTolerance: 0, counterLimit: 0 });
   assert.deepEqual(report.summary.unknownReasons, { disabled: 1, insufficient_attempts: 0, missing_success_timestamp: 0 });
   assert.equal(report.summary.staleWithin24Hours, 0);

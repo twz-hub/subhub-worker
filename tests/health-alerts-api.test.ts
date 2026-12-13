@@ -86,6 +86,8 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(prospective.active[0].notify, false);
   assert.equal(prospective.active[0].wouldNotify, true);
+  assert.deepEqual(prospective.evaluations[0].thresholdApproach,
+    { margin: 8, approachingNodes: 0, closestGap: null });
   assert.equal(view.state(), undefined);
   const opened = await (await view.request(true, '?preview=0')).json() as any;
   assert.deepEqual(opened.notifications, prospective.wouldNotify);
@@ -100,6 +102,7 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   const recovery = await preview();
   assert.deepEqual(recovery.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovery.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(recovery.evaluations[0].thresholdApproach, { margin: 8, approachingNodes: 0, closestGap: 20 });
   assert.deepEqual(view.state(), original);
   assert.deepEqual((await (await view.request()).json() as any).notifications, recovery.wouldNotify);
   assert.equal(view.state()?.rules[0].active, false);
@@ -137,6 +140,8 @@ test('administrator alert evaluation persists suppression without exposing nodes
   assert.equal(firstBody.active[0].matchedNodes, 1);
   assert.equal(firstBody.evaluations[0].incidentStatus, 'opened');
   assert.equal(firstBody.evaluations[0].incidentLastNotifiedAt, firstBody.evaluatedAt);
+  assert.deepEqual(firstBody.evaluations[0].thresholdApproach,
+    { margin: 8, approachingNodes: 0, closestGap: null });
   const second = await (await view.request()).json() as any;
   assert.deepEqual(second.notifications, []);
   assert.equal(second.active[0].suppressed, true);

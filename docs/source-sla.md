@@ -111,6 +111,14 @@ These summaries do not change findings or schedule a sync.
 
 `summary.recovery` 只统计已启用且尚未达标的来源。`oneSuccess` 和 `multipleSuccesses` 分别统计需要一次和至少两次成功的来源。`zeroFailureTolerance` 与 `counterLimit` 分别统计后两种无法估算的情况。四项之和等于 `summary.enabledSources - summary.withinSla`。
 
+## 二十一期 连续失败违约预测
+
+`sources[].consecutiveFailuresToBreach` 表示在策略和启用状态不变时，触发累计失败率违约所需的最少连续失败次数。尝试次数必须达到 `minimumAttempts`，且累计失败率严格大于 `maximumFailureRate`。当前已满足这两个条件的来源返回 `0`。成功记录是否陈旧不影响这项预测。
+
+例如，默认策略下 5 次尝试中有 2 次失败。下一次失败后累计失败率为 3/6，恰好达到上限。再失败一次才会以 4/7 触发违约，因此预测值为 `2`。`summary.withinSlaOneFailureFromBreach` 只统计当前 `within_sla` 且预测值为 `1` 的来源。
+
+停用来源、失败率上限为 100% 或所需累计尝试数超出安全整数范围时，预测值为 `null`，`failureProjectionUnavailableReason` 依次对应 `disabled`、`no_finite_breach` 和 `counter_limit`。有数值时原因为 `null`。预测不改变 `status`、`findings`、同步计数或调度。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

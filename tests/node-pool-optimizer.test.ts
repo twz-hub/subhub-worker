@@ -132,6 +132,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     cursorWrappedPercent: 0,
     selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null, remainingAfterPage: null,
+    nextPage: { byPriority: { never_checked: 3, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 0 },
     nextDeferredPriority: 'never_checked',
     deferredPriorityBuckets: 3,
     priorityBuckets: [
@@ -280,6 +281,37 @@ test('priority rotation stays in its bucket and restarts after a cursor leaves t
     assert.equal(empty.metrics.remainingAfterPage, wrap ? null : 0);
     assert.equal(empty.metrics.deferredInventoryPercent, 100);
   }
+});
+
+test('next-page projection matches the next request across wrap, filter, singleton and finite-tail cases', () => {
+  const nodes = [
+    { id: 'never-a', lastCheckAt: null, pinned: false },
+    { id: 'never-b', lastCheckAt: null, pinned: true },
+    { id: 'pin-a', lastCheckAt: 1, pinned: true },
+    { id: 'old-a', lastCheckAt: 2, pinned: false },
+    { id: 'old-b', lastCheckAt: 3, pinned: false },
+  ];
+  for (const filter of [null, 'never_checked', 'pinned', 'oldest_check'] as const) {
+    for (const after of [null, 'stale', ...nodes.map(node => node.id)]) {
+      for (const wrap of [false, true]) {
+        for (const limit of [1, 2, 3, 5, 100]) {
+          const page = planNodePoolBatch(nodes, limit, after, wrap, filter);
+          if (page.nextCursorId === null) {
+            assert.equal(page.metrics.nextPage, null);
+            continue;
+          }
+          const next = planNodePoolBatch(nodes, limit, page.nextCursorId, wrap, filter);
+          assert.deepEqual(page.metrics.nextPage, {
+            byPriority: Object.fromEntries(next.metrics.priorityBuckets.map(bucket => [bucket.reason, bucket.selected])),
+            cursorWrappedSelected: next.metrics.cursorWrappedSelected,
+          });
+        }
+      }
+    }
+  }
+  assert.equal(planNodePoolBatch([], 1).metrics.nextPage, null);
+  const singleton = planNodePoolBatch(nodes.slice(0, 1), 1);
+  assert.deepEqual(singleton.metrics.nextPage, { byPriority: { never_checked: 1, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 1 });
 });
 
 test('priority validation rejects unsupported values and still validates every excluded row', () => {

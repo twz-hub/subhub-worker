@@ -308,6 +308,7 @@ test('maximum duplicate backup group normalizes each observation once and keeps 
   finally { Date.parse = parse; }
   assert.equal(result.restored_nodes, 1);
   assert.equal(result.skipped_bad, 4999);
+  assert.equal(result.merged_duplicate_nodes, 4999);
   assert.deepEqual(JSON.parse(db.rows('SELECT history FROM nodes')[0].history), expected);
   assert.ok(parsedTimes <= entries + nodes.length * 4,
     `normalization must run at most once per history entry or node observation, received ${parsedTimes}`);
@@ -333,7 +334,8 @@ for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
     const input = { ...payload(manualFirst ? [manual, provider] : [provider, manual], [
       { id: 'provider', url, node_ids: [provider.id, manual.id, provider.id] },
     ]), version: 2 };
-    assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, warnings: [] });
+    assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, skipped_invalid_nodes: 0,
+      skipped_id_conflicts: 0, merged_duplicate_nodes: 1, warnings: [] });
     const restored = db.rows('SELECT * FROM nodes')[0];
     assert.equal(restored.id, manual.id);
     assert.equal(restored.source, 'text');
@@ -393,6 +395,9 @@ test('regenerated legacy IDs map equivalent references without admitting a confl
   ]));
   assert.equal(result.restored_nodes, 1);
   assert.equal(result.skipped_bad, 2);
+  assert.equal(result.skipped_id_conflicts, 1);
+  assert.equal(result.skipped_invalid_nodes, 0);
+  assert.equal(result.merged_duplicate_nodes, 1);
   const [restored] = db.rows('SELECT id,source,server,pinned,disabled FROM nodes');
   assert.match(restored.id, /^[\w-]{1,128}$/);
   assert.equal(restored.source, 'text');
@@ -434,6 +439,9 @@ for (const conflictFirst of [false, true]) {
     ]));
     assert.equal(result.restored_nodes, 2);
     assert.equal(result.skipped_bad, 1);
+    assert.equal(result.skipped_id_conflicts, 1);
+    assert.equal(result.skipped_invalid_nodes, 0);
+    assert.equal(result.merged_duplicate_nodes, 0);
     const rows = db.rows('SELECT id,name,server,source,pinned,disabled,last_check FROM nodes ORDER BY id');
     const restoredOther = rows.find(row => row.id === other.id)!;
     assert.equal(restoredOther.name, other.name);

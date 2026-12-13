@@ -42,6 +42,13 @@ array clears those records. `settings` accepts an object, `null` or omission.
 The last two use the existing restore defaults. A malformed section fails
 before the restore reads the target business inventory. Automatic backup
 downloads apply the same checks even if the stored size and digest match.
+Restore responses retain the aggregate `skipped_bad` count and also report
+`skipped_invalid_nodes`, `skipped_id_conflicts`, and `merged_duplicate_nodes`.
+These disjoint counts explain whether records were rejected as malformed,
+discarded because one backup ID named different node identities, or folded
+into an equivalent node. Duplicate folding remains part of `skipped_bad` for
+backwards compatibility; it is not itself a restore failure.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.

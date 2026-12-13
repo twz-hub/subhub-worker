@@ -24,6 +24,7 @@ const validId = (value: unknown): value is string => typeof value === 'string' &
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const timestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
 const ALERT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60_000;
+const diagnosticPrecision = (value: number) => Math.round(value * 1_000_000) / 1_000_000;
 type HealthAlertUnknownReason = 'insufficient_samples' | 'unusable_evidence_time' | 'insufficient_successes' | 'metric_unavailable';
 type HealthAlertIncidentStatus = 'opened' | 'ongoing' | 'recovery_pending' | 'recovered' | 'clear' | 'unknown';
 
@@ -80,7 +81,7 @@ function recoveryCode(metric: HealthAlertMetric): string {
 }
 
 function evaluateNode(rule: HealthAlertRule, node: TrendReport['nodes'][number], nowMs: number):
-  { matched: boolean; evidenceAgeMs: number } | { matched: null; unknownReason: HealthAlertUnknownReason } {
+  { matched: boolean; evidenceAgeMs: number; value: number } | { matched: null; unknownReason: HealthAlertUnknownReason } {
   if (node.coverage.state !== 'measured' || !Number.isSafeInteger(node.samples) || node.samples < rule.minSamples) {
     return { matched: null, unknownReason: 'insufficient_samples' };
   }
@@ -96,7 +97,7 @@ function evaluateNode(rule: HealthAlertRule, node: TrendReport['nodes'][number],
   if (typeof value !== 'number' || !Number.isFinite(value)) return { matched: null, unknownReason: 'metric_unavailable' };
   const matched = rule.metric === 'success-rate-below' ? value < rule.threshold :
     rule.metric === 'latency-above' ? value > rule.threshold : value <= -rule.threshold;
-  return { matched, evidenceAgeMs: nowMs - latestAt };
+  return { matched, evidenceAgeMs: nowMs - latestAt, value };
 }
 
 export function evaluateHealthAlerts(config: unknown, trends: TrendReport, inputState?: unknown, nowMs = Date.now()) {
@@ -107,6 +108,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
     suppressionRemainingMs: number | null; suppressionUntil: string | null; notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
+    thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
     incidentStatus: HealthAlertIncidentStatus; incidentLastNotifiedAt: string | null; incidentResetByRuleChange: boolean;
     unknownReasons: Record<HealthAlertUnknownReason, number>;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
@@ -120,7 +122,10 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const retained = prior?.signature === policySignature ? prior : undefined;
     const incidentResetByRuleChange = prior?.active === true && !retained;
     const nodes = trends.nodes.slice(0, 100);
-    let eligibleNodes = 0, matchedNodes = 0;
+    let eligibleNodes = 0, matchedNodes = 0, approachingNodes = 0;
+    const margin = diagnosticPrecision(Math.max(1, rule.threshold / 10));
+    const boundary = rule.metric === 'decline-at-least' ? -rule.threshold : rule.threshold;
+    let closestGap: number | null = null;
     const unknownReasons: Record<HealthAlertUnknownReason, number> = {
       insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0,
     };
@@ -131,6 +136,11 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
         eligibleNodes++;
         eligibleEvidenceAges.push(evaluation.evidenceAgeMs);
         if (evaluation.matched) matchedNodes++;
+        else {
+          const gap = diagnosticPrecision(Math.abs(evaluation.value - boundary));
+          closestGap = closestGap === null ? gap : Math.min(closestGap, gap);
+          if (gap <= margin) approachingNodes++;
+        }
       } else unknownReasons[evaluation.unknownReason]++;
     }
     const unknownNodes = nodes.length - eligibleNodes;
@@ -176,6 +186,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       state.rules.push({ ...retained, active: false });
     }
     evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
+      thresholdApproach: { margin, approachingNodes, closestGap },
       incidentStatus, incidentLastNotifiedAt: lastNotifiedAt === null ? null : new Date(lastNotifiedAt).toISOString(), incidentResetByRuleChange,
       oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
       freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });

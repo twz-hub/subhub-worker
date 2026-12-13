@@ -360,3 +360,65 @@ test('SLA recovery distinguishes zero failure tolerance from unsafe projected co
   assert.deepEqual(evaluateSourceSla([], undefined, now).summary.recovery,
     { oneSuccess: 0, multipleSuccesses: 0, zeroFailureTolerance: 0, counterLimit: 0 });
 });
+
+test('SLA forecasts consecutive failures needed to trigger the gated rate breach', () => {
+  const policy = { ...validateSourceSlaPolicy(), minimumAttempts: 5, maximumFailureRate: 0.5 };
+  const report = evaluateSourceSla([
+    { id: 'disabled', enabled: false, observation: success(5, 5) },
+    { id: 'no-history', enabled: true },
+    { id: 'below-gate', enabled: true, observation: { attempts: 3, successes: 3 } },
+    { id: 'reaches-boundary', enabled: true, observation: success(5, 3) },
+    { id: 'one-away', enabled: true, observation: success(6, 3) },
+    { id: 'missing', enabled: true, observation: { attempts: 6, successes: 3 } },
+    { id: 'already-breached', enabled: true, observation: { attempts: 5, successes: 1 } },
+    { id: 'stale-only', enabled: true, observation: success(5, 5, now - 8 * 86_400_000) },
+  ], policy, now);
+  const byId = new Map(report.sources.map(row => [row.sourceId, row]));
+  assert.deepEqual(Object.fromEntries([...byId].map(([id, row]) => [id,
+    [row.consecutiveFailuresToBreach, row.failureProjectionUnavailableReason]])), {
+    disabled: [null, 'disabled'], 'no-history': [5, null], 'below-gate': [4, null],
+    'reaches-boundary': [2, null], 'one-away': [1, null], missing: [1, null],
+    'already-breached': [0, null], 'stale-only': [6, null],
+  });
+  assert.equal(byId.get('reaches-boundary')?.status, 'within_sla');
+  assert.equal(byId.get('one-away')?.status, 'within_sla');
+  assert.equal(byId.get('missing')?.status, 'unknown');
+  assert.equal(report.summary.withinSlaOneFailureFromBreach, 1);
+  assert.equal(byId.get('already-breached')?.status, 'breached');
+  assert.equal(byId.get('stale-only')?.findings[0]?.code, 'SLA_SYNC_SUCCESS_STALE');
+});
+
+test('SLA failure projections count down to the first real rate finding even on decimal boundaries', () => {
+  for (const [maximumFailureRate, attempts, failures, needed] of [
+    [0.29, 99, 28, 2], [11 / 15, 14, 10, 2], [1 / 3, 11, 3, 2], [0.5, 4, 4, 1], [0, 0, 0, 5],
+  ]) {
+    const policy = { ...validateSourceSlaPolicy(), maximumFailureRate };
+    let state = normalizeSyncObservations({ sources: { example: success(attempts, attempts - failures) } });
+    for (let added = 0; added <= needed; added++) {
+      const row = { id: 'example', enabled: true, observation: state.sources.example };
+      const source = evaluateSourceSla([row], policy, now).sources[0];
+      assert.equal(source.consecutiveFailuresToBreach, needed - added);
+      assert.equal(source.findings.some(finding => finding.code === 'SLA_SYNC_FAILURE_RATE_EXCEEDED'), added === needed);
+      if (added < needed) state = recordSourceSync(state, 'example', 'fetch_failed', now);
+    }
+  }
+});
+
+test('SLA failure projection handles impossible and unsafe counter bounds', () => {
+  const base = { ...validateSourceSlaPolicy(), minimumAttempts: 1 };
+  const impossible = evaluateSourceSla([{ id: 'never', enabled: true, observation: success(1, 1) }],
+    { ...base, maximumFailureRate: 1 }, now).sources[0];
+  assert.equal(impossible.consecutiveFailuresToBreach, null);
+  assert.equal(impossible.failureProjectionUnavailableReason, 'no_finite_breach');
+  const exhausted = evaluateSourceSla([{ id: 'full', enabled: true, observation: success(Number.MAX_SAFE_INTEGER,
+    Number.MAX_SAFE_INTEGER) }], { ...base, maximumFailureRate: 0 }, now).sources[0];
+  assert.equal(exhausted.consecutiveFailuresToBreach, null);
+  assert.equal(exhausted.failureProjectionUnavailableReason, 'counter_limit');
+  assert.equal(exhausted.status, 'within_sla');
+  const limit = Number.MAX_SAFE_INTEGER;
+  const policy = { ...base, maximumFailureRate: 0 };
+  const last = evaluateSourceSla([{ id: 'last', enabled: true, observation: success(limit - 1, limit - 1) },
+    { id: 'over', enabled: true, observation: success(limit, limit - 1) }], policy, now);
+  assert.deepEqual(last.sources.map(source => source.consecutiveFailuresToBreach), [1, 0]);
+  assert.equal(last.summary.withinSlaOneFailureFromBreach, 1);
+});

@@ -111,3 +111,18 @@ The planner still validates every inventory row. `inventorySize`, `examined`,
 all 3 pinned checked nodes from a pool of 10 leaves `deferredCount=7` and
 `remainingAfterPage=0` in finite mode. Filtering has no effect on scheduling
 or the number of inventory reads per request.
+
+## Phase 20 – next-page projection
+
+`metrics.nextPage` projects the next request using this response's
+`nextCursorId`, batch limit, wrap mode and priority filter. It contains
+`byPriority` counts of selected nodes for each of the three priority reasons
+and `cursorWrappedSelected`, the number that would wrap to the beginning.
+The projection is `null` whenever `nextCursorId` is `null`, including an empty
+match set and the last finite page. A rotating singleton projects one wrapped
+selection even though `nextDeferredPriority` is `null`.
+
+The planner uses the three existing bucket counts and the last selected
+position in base order. It needs no additional inventory scan or database
+query. Changes to the inventory or ranking can affect the actual next page.
+The projection does not change selection or scheduling.

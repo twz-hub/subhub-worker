@@ -69,6 +69,18 @@ function recoveryEstimate(enabled: boolean, withinSla: boolean, attempts: number
   return { consecutiveSuccessesToMeetSla, recoveryUnavailableReason: consecutiveSuccessesToMeetSla === null ? 'counter_limit' : null } as const;
 }
 
+function failureProjection(enabled: boolean, attempts: number, failures: number, policy: SourceSlaPolicy) {
+  if (!enabled) return { consecutiveFailuresToBreach: null, failureProjectionUnavailableReason: 'disabled' } as const;
+  if (policy.maximumFailureRate === 1) {
+    return { consecutiveFailuresToBreach: null, failureProjectionUnavailableReason: 'no_finite_breach' } as const;
+  }
+  const minimum = Math.max(0, policy.minimumAttempts - attempts);
+  const consecutiveFailuresToBreach = firstMatchingCount(minimum, Number.MAX_SAFE_INTEGER - attempts,
+    extra => (failures + extra) / (attempts + extra) > policy.maximumFailureRate);
+  return { consecutiveFailuresToBreach,
+    failureProjectionUnavailableReason: consecutiveFailuresToBreach === null ? 'counter_limit' : null } as const;
+}
+
 export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown, nowMs = Date.now()) {
   const policy = validateSourceSlaPolicy(policyInput);
   if (!Array.isArray(rows) || rows.length > SOURCE_SLA_LIMITS.sources || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
@@ -124,6 +136,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const status = findings.length ? 'breached' : unknownReason !== null ? 'unknown' : 'within_sla';
     return { sourceId: row.id, enabled, status, unknownReason,
       ...recoveryEstimate(enabled, status === 'within_sla', attempts, failures, policy),
+      ...failureProjection(enabled, attempts, failures, policy),
       attempts, successes, failures, failureRate, hashHitPercent,
       failureRateMarginPercentagePoints,
       failureCountHeadroom,
@@ -150,6 +163,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       noObservationHistory: true, action: 'report_only' }, sources,
     summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length, recovery,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
+      withinSlaOneFailureFromBreach: sources.filter(row => row.status === 'within_sla' && row.consecutiveFailuresToBreach === 1).length,
       breached: sources.filter(row => row.status === 'breached').length,
       unknown: sources.filter(row => row.status === 'unknown').length, unknownReasons, staleWithin24Hours, nextStaleThresholdAt,
       staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length,
