@@ -12,6 +12,7 @@ test('failover plan recommends the first eligible backup without switching or le
   assert.equal(result.decisions[0].status, 'failover_recommended');
   assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
   assert.equal(result.decisions[0].backupPriorityIndex, 0);
+  assert.equal(result.decisions[0].eligibleBackupAlternativesAfterSelection, 1);
   assert.equal(result.decisions[0].notification, true);
   assert.equal(result.decisions[0].primary.attemptAgeMs, 1000);
   assert.equal(result.decisions[0].backups[0].attemptAgeMs, 1000);
@@ -200,12 +201,81 @@ test('backup priority index identifies which ordered fallback was selected', () 
   } }, undefined, now);
   assert.equal(result.decisions[0].selectedSourceId, 'backup-b');
   assert.equal(result.decisions[0].backupPriorityIndex, 1);
+  assert.equal(result.decisions[0].eligibleBackupAlternativesAfterSelection, 0);
 
   const healthy = planSourceFailover(policy, { sources: { primary: obs(4, 4) } }, undefined, now);
   assert.equal(healthy.decisions[0].backupPriorityIndex, null);
+  assert.equal(healthy.decisions[0].eligibleBackupAlternativesAfterSelection, null);
 
   const unavailable = planSourceFailover(policy, { sources: { primary: obs(1, 0) } }, undefined, now);
   assert.equal(unavailable.decisions[0].backupPriorityIndex, null);
+  assert.equal(unavailable.decisions[0].eligibleBackupAlternativesAfterSelection, null);
+});
+
+test('eligible backup alternatives after selection measure ordered fallback depth only when a backup is selected', () => {
+  const observations = { sources: {
+    primary: obs(4, 1), 'backup-a': obs(4, 4), 'backup-b': obs(4, 4),
+  } };
+  const recommended = planSourceFailover(policy, observations, undefined, now);
+  assert.equal(recommended.decisions[0].eligibleBackupAlternativesAfterSelection, 1);
+  assert.equal(recommended.decisions[0].status, 'failover_recommended');
+  const cooling = planSourceFailover(policy, observations, recommended.state, now + 1000);
+  assert.equal(cooling.decisions[0].eligibleBackupAlternativesAfterSelection, 1);
+  assert.equal(cooling.decisions[0].status, 'cooldown');
+
+  const lastEligible = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1), 'backup-a': obs(1, 0), 'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(lastEligible.decisions[0].backupPriorityIndex, 1);
+  assert.equal(lastEligible.decisions[0].eligibleBackupAlternativesAfterSelection, 0);
+
+  const plans = [
+    planSourceFailover({ ...policy, enabled: false }, observations, undefined, now),
+    planSourceFailover({ ...policy, groups: [{ id: 'main', primarySourceId: 'primary', backupSourceIds: [] }] },
+      { sources: { primary: obs(4, 1) } }, undefined, now),
+    planSourceFailover(policy, { sources: { primary: obs(4, 4) } }, undefined, now),
+    planSourceFailover(policy, { sources: { primary: obs(1, 0), 'backup-a': obs(4, 4) } }, undefined, now),
+    planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(1, 1) } }, undefined, now),
+  ];
+  for (const plan of plans) for (const decision of plan.decisions) {
+    assert.equal(decision.eligibleBackupAlternativesAfterSelection, null);
+    assert.equal(decision.cooldownEndProjection, null);
+  }
+  assert.doesNotMatch(JSON.stringify(recommended), /https?:\/\/|password|token|fingerprint/);
+});
+
+test('cooldown projection uses the remaining interval, excludes blocked sources and keeps exact freshness ties', () => {
+  const groups = [{ id: 'main', primarySourceId: 'primary', backupSourceIds: ['blocked', 'first', 'expired-soon', 'boundary'] }];
+  const observations = { sources: {
+    primary: obs(4, 1), blocked: obs(1, 1), first: obs(4, 4, now - 3_000_001),
+    'expired-soon': obs(4, 4, now - 3_000_002), boundary: obs(4, 4, now - 3_000_000),
+  } };
+  const first = planSourceFailover({ ...policy, groups }, observations, undefined, now);
+  const selected = first.decisions[0];
+  assert.equal(selected.selectedSourceId, 'first');
+  assert.equal(selected.eligibleBackupAlternativesAfterSelection, 2);
+  assert.deepEqual(selected.cooldownEndProjection, { afterMs: 600_000, selectedBackupFresh: false, eligibleAlternatives: 1 });
+  const suppressed = planSourceFailover({ ...policy, groups }, observations, first.state, now + 599_998);
+  assert.equal(suppressed.decisions[0].status, 'cooldown');
+  assert.deepEqual(suppressed.decisions[0].cooldownEndProjection, { afterMs: 2, selectedBackupFresh: false, eligibleAlternatives: 1 });
+  assert.deepEqual(suppressed.state, first.state);
+  const end = planSourceFailover({ ...policy, groups }, observations, first.state, now + 600_000).decisions[0];
+  assert.equal(end.selectedSourceId, 'boundary');
+  assert.equal(end.eligibleBackupAlternativesAfterSelection, 0);
+  assert.deepEqual(end.cooldownEndProjection, { afterMs: 600_000, selectedBackupFresh: false, eligibleAlternatives: 0 });
+});
+
+test('eligible backup alternatives stay within the configured eight-backup bound', () => {
+  const backupSourceIds = Array.from({ length: 8 }, (_, index) => `backup-${index}`);
+  const observations = Object.fromEntries([
+    ['primary', obs(4, 1)],
+    ...backupSourceIds.map(sourceId => [sourceId, obs(4, 4)]),
+  ]);
+  const plan = planSourceFailover({ ...policy, groups: [{ id: 'main', primarySourceId: 'primary', backupSourceIds }] },
+    { sources: observations }, undefined, now);
+  assert.equal(plan.decisions[0].eligibleBackupCount, 8);
+  assert.equal(plan.decisions[0].eligibleBackupAlternativesAfterSelection, 7);
+  assert.deepEqual(plan.decisions[0].cooldownEndProjection, { afterMs: 600_000, selectedBackupFresh: true, eligibleAlternatives: 7 });
 });
 
 test('error ages expose only valid non-future timestamps and never change eligibility', () => {
@@ -228,6 +298,7 @@ test('cooldown suppresses duplicate recommendation and state is bounded', () => 
   const second = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 1000);
   assert.equal(second.decisions[0].status, 'cooldown');
   assert.equal(second.decisions[0].notification, false);
+  assert.equal(second.decisions[0].eligibleBackupAlternativesAfterSelection, 0);
   assert.equal(second.decisions[0].cooldownRemainingMs, 599_000);
   const expired = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 600_000);
   assert.equal(expired.decisions[0].cooldownRemainingMs, null);

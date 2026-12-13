@@ -6,11 +6,11 @@
 
 当前 coordinator 在 DO 中持久化审计状态，最多保留 200 条且最长 7 天，读取和追加时清理过期记录，无需单独调度。审计不增加 D1 写入，业务备份不包含这些记录。`GET /api/audit` 查询本身不产生记录。`GET /api/audit/export` 与业务备份下载属于白名单操作，管理员导出后会新增一条操作记录，后续查询的匹配数可能因此变化。各 coordinator 的记录彼此独立。
 
-管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`since=<UTC 毫秒时间>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
+管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
 
-十七期新增 `since`，与[审计导出](audit-export.md)共用时间和动作筛选规则。`GET /api/audit?since=2026-12-12T12:00:00.000Z&outcome=failed&limit=10` 返回指定时刻及之后的失败记录，每页最多 10 条。时间必须是有效的 UTC 时间，精确到三位毫秒并以 `Z` 结尾。未来时间、空值和无效日历日期均返回 400。只有显式传入 `since` 时，响应的 `filters` 才包含该字段，否则仍只包含 `action` 和 `outcome`。
+查询与[审计导出](audit-export.md)共用时间和动作筛选规则。`GET /api/audit?since=2026-12-12T12:00:00.000Z&outcome=failed&limit=10` 返回指定时刻及之后的失败记录，每页最多 10 条。十八期新增 `until`，可单独使用，也可与 `since` 合用。两端均包含指定毫秒，相等时只选该毫秒。时间必须是有效的 UTC 时间，精确到三位毫秒并以 `Z` 结尾。未来时间、空值、无效日历日期和起点晚于终点均返回 400。查询响应的 `filters` 仅在显式传入时包含对应的时间字段。
 
-顶层 `matchingEntries` 是当前保留记录中同时符合 `since`、`action` 和 `outcome` 的条数，在应用 `before` 和 `limit` 前计算。`retention` 始终统计全部保留记录，最老记录按事件时间 `at` 确定。响应按审计 ID 倒序分页。继续翻页时沿用相同筛选条件，把 `nextCursor` 作为下一次的 `before`，仅获取 ID 小于游标的匹配项。每次请求都读取当前保留窗口，新增或过期记录可能改变总数，分页无法恢复已清理的记录。
+顶层 `matchingEntries` 是当前保留记录中同时符合 `since`、`until`、`action` 和 `outcome` 的条数，在应用 `before` 和 `limit` 前计算。`retention` 始终统计全部保留记录，最老记录按事件时间 `at` 确定。响应按审计 ID 倒序分页。继续翻页时沿用相同筛选条件，把 `nextCursor` 作为下一次的 `before`，仅获取 ID 小于游标的匹配项。每次请求都读取当前保留窗口，新增或过期记录可能改变总数，分页无法恢复已清理的记录。
 
 Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the
 response. They report the current normalized, unfiltered retained entry count
@@ -36,5 +36,11 @@ not change expiry or pagination.
 Phase 16 adds `retention.nextExpiryAt`, the UTC expiry instant of the oldest
 entry currently within the next-24-hour expiry window. It is null when no
 retained entry is due to expire within that window and does not change cleanup.
+
+## 十八期 到期前导出
+
+`retention.expiringByAction` 按固定动作名升序列出 `{ action, count }`，各项数量之和等于 `expiringWithin24Hours`。只列出有记录的动作。`retention.expiringThrough` 是这些记录中最晚的事件时间 `at`，包含恰好在 24 小时后到期的记录。无待到期记录时分别返回 `[]` 和 `null`。
+
+若 `expiringThrough` 有值，可将它作为 `GET /api/audit/export?until=<时间>` 的截止时间。只传 `until` 且保留记录未变时，导出的 `summary.byAction` 与 `retention.expiringByAction` 一致。可叠加 `action` 只下载一种操作。`nextExpiryAt` 表示最早清理时间，用作截止时间会选到其他记录。两次请求间仍可能发生过期或容量淘汰。
 
 这是有界运维留痕，不是不可篡改、不可抵赖或完整安全审计。记录处理异常只输出固定 `audit_record_deferred`，不得使已完成业务变成失败响应；DO 持久化整体失败仍沿用既有失败行为。原始错误不进入审计；异常响应沿应用已有错误脱敏逻辑处理。

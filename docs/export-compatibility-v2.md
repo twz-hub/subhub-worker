@@ -78,6 +78,43 @@ format support before evaluating individual options. Snell is supported in
 Clash and Mihomo, with advisory `psk` presence checks. SSR is unsupported in
 sing-box. The actual exporters are unchanged.
 
+## Phase 18 bounded sample coverage
+
+Each `byFormat` row adds `losslessPercent`, `partialPercent`, and
+`unsupportedPercent`, each rounded to one decimal place, plus `coverageBand`.
+The denominator is that format's `evaluatedNodes`. Independent rounding can
+make the percentages sum to 99.9 or 100.1. All three are `null` for an empty
+sample. The band uses counts before rounding.
+
+| `coverageBand` | Evaluated sample |
+| --- | --- |
+| `no_samples` | Empty |
+| `all_lossless` | Every node rated lossless |
+| `all_exportable_with_loss` | At least one partial result and no unsupported nodes |
+| `mostly_exportable` | Some unsupported nodes, fewer than `lossless + partial` |
+| `evenly_split` | Unsupported and `lossless + partial` counts equal and positive |
+| `mostly_unsupported` | More than half but fewer than all nodes unsupported |
+| `all_unsupported` | Every node unsupported |
+
+Check `truncated` before comparing formats. Omitted nodes could change the
+overall distribution. `missingCredentialNodes` remains a separate advisory.
+The band does not verify credentials or change export behavior.
+
+### Finding nodes that need attention
+
+`GET /api/export/compatibility?issues=1` returns `issuesOnly: true` and only
+the node/format diagnostics rated `partial` or `unsupported` or missing a
+required credential. A `lossless` diagnostic can therefore qualify. Support
+notices alone do not qualify. A node with issues in several formats appears
+once with just the affected diagnostics. If none qualify, `nodes` is empty.
+
+`byFormat[].issueNodes` counts each affected node once per format, including
+when several problems apply. All views use the same `summary`, `byFormat`
+and `limits`. The per-format limit applies before filtering issues, so an
+empty list on a truncated sample leaves later nodes unchecked. Use `issues=1`
+once, optionally with `format` and `limit`. Combining it with `summary=1`
+returns 400.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

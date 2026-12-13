@@ -21,8 +21,12 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
   assert.equal(result.groups[0].keeperSourceCount, 1);
   assert.equal(result.groups[0].keeperMissingFieldCount, 3);
   assert.equal(result.groups[0].keeperConflictingFieldCount, 2);
-  assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.field), ['name', 'server']);
-  assert.deepEqual(result.groups[0].fieldConflicts.map(item => item.distinctValueCount), [2, 2]);
+  assert.deepEqual(result.groups[0].fieldConflicts, [
+    { field: 'name', nodeIds: ['manual', 'plain', 'remote'], distinctValueCount: 2,
+      keeperValuePresent: true, keeperValueMembers: 2, otherValueMembers: 1, keeperAgreementPercent: 66.7 },
+    { field: 'server', nodeIds: ['manual', 'plain', 'remote'], distinctValueCount: 2,
+      keeperValuePresent: true, keeperValueMembers: 2, otherValueMembers: 1, keeperAgreementPercent: 66.7 },
+  ]);
   assert.deepEqual(result.groups[0].fieldGaps, [{ field: 'node_group', presentNodeIds: ['manual'], missingNodeIds: ['plain', 'remote'] }]);
   assert.deepEqual(result.groups[0].fieldCoverage, [
     { field: 'name', presentNodes: 3, missingNodes: 0, state: 'complete' },
@@ -71,7 +75,7 @@ test('pinned-first and configured source priority are explicit and cross-source 
   assert.equal(result.groups[0].keeperId, 'b');
   assert.equal(result.groups[0].membersWithConfiguredSourcePriority, 2);
   assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2, sharedSourceCount: 1,
-    identitiesWithMultipleSources: 1,
+    identitiesWithMultipleSources: 1, sharedNameCount: 0, identitiesWithSharedNames: 0,
     reason: 'same-endpoint-different-identity' }]);
   const output = JSON.stringify(result);
   for (const secret of ['edge.example', endpointFingerprint, fingerprint]) assert.ok(!output.includes(secret));
@@ -122,6 +126,27 @@ test('endpoint conflict review counts shared ownership once per affected endpoin
   assert.doesNotMatch(JSON.stringify(plan), /"one"|"two"|[a-f]{64}/);
 });
 
+test('endpoint conflicts count equal names across identities without revealing names or counting an identity twice', () => {
+  const nodes = [
+    { id: 'a1', fingerprint, endpointFingerprint, name: 'PRIVATE_FIRST', sourceId: 'one' },
+    { id: 'a2', fingerprint, endpointFingerprint, name: 'PRIVATE_SECOND', sourceId: 'one' },
+    { id: 'b1', fingerprint: 'c'.repeat(64), endpointFingerprint, name: 'PRIVATE_FIRST', sourceId: 'two' },
+    { id: 'b2', fingerprint: 'c'.repeat(64), endpointFingerprint, name: 'PRIVATE_FIRST', sourceId: 'two' },
+    { id: 'c1', fingerprint: 'd'.repeat(64), endpointFingerprint, name: 'PRIVATE_SECOND', sourceId: 'three' },
+    { id: 'd1', fingerprint: 'e'.repeat(64), endpointFingerprint, name: 'private_first' },
+    { id: 'e1', fingerprint: 'f'.repeat(64), endpointFingerprint: '1'.repeat(64), name: 'PRIVATE_FIRST' },
+    { id: 'e2', fingerprint: 'f'.repeat(64), endpointFingerprint: '1'.repeat(64), name: 'PRIVATE_FIRST' },
+    { id: 'e3', fingerprint: '2'.repeat(64), endpointFingerprint: '1'.repeat(64), name: '  ' },
+    { id: 'e4', fingerprint: '3'.repeat(64), endpointFingerprint: '1'.repeat(64), name: '  ' },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  assert.equal(plan.counts.conflictGroupsWithSharedNames, 1);
+  assert.equal(plan.counts.conflictGroupsWithSharedSources, 0);
+  assert.deepEqual(plan.conflicts.map(group => [group.sharedNameCount, group.identitiesWithSharedNames]), [[2, 3], [0, 0]]);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.doesNotMatch(JSON.stringify(plan), /private_|[a-f0-9]{64}/i);
+});
+
 test('configured source priority coverage is aggregate-only and does not change keeper selection', () => {
   const nodes = [
     { id: 'remote-priority', fingerprint, sourceId: 'preferred' },
@@ -142,9 +167,51 @@ test('field conflict summaries count distinct values without exposing their cont
     { id: 'two', fingerprint, name: 'redacted-two' },
     { id: 'three', fingerprint, name: 'redacted-three' },
   ]);
-  assert.deepEqual(result.groups[0].fieldConflicts, [{ field: 'name', nodeIds: ['one', 'three', 'two'], distinctValueCount: 3 }]);
+  assert.deepEqual(result.groups[0].fieldConflicts, [{ field: 'name', nodeIds: ['one', 'three', 'two'], distinctValueCount: 3,
+    keeperValuePresent: true, keeperValueMembers: 1, otherValueMembers: 2, keeperAgreementPercent: 33.3 }]);
   const output = JSON.stringify(result);
   for (const secret of ['redacted-one', 'redacted-two', 'redacted-three']) assert.ok(!output.includes(secret));
+});
+
+test('keeper field agreement counts stable typed values without exposing value contents', () => {
+  const nodes = [
+    { id: 'keeper', fingerprint, source: 'manual', name: null, country: true, port: 443, type: '443' },
+    { id: 'same', fingerprint, sourceId: 'feed', name: null, country: true, port: 443, type: 443 },
+    { id: 'different', fingerprint, sourceId: 'feed', name: 'PRIVATE_FIELD_VALUE', country: 'true', port: '443', type: 'PRIVATE_FIELD_VALUE' },
+    { id: 'missing', fingerprint, sourceId: 'feed' },
+  ];
+  const plan = buildDedupPolicyV2(nodes), conflicts = plan.groups[0].fieldConflicts;
+  assert.equal(plan.groups[0].keeperId, 'keeper');
+  assert.deepEqual(conflicts, [
+    { field: 'name', nodeIds: ['different', 'keeper', 'same'], distinctValueCount: 2,
+      keeperValuePresent: true, keeperValueMembers: 2, otherValueMembers: 1, keeperAgreementPercent: 66.7 },
+    { field: 'country', nodeIds: ['different', 'keeper', 'same'], distinctValueCount: 2,
+      keeperValuePresent: true, keeperValueMembers: 2, otherValueMembers: 1, keeperAgreementPercent: 66.7 },
+    { field: 'port', nodeIds: ['different', 'keeper', 'same'], distinctValueCount: 2,
+      keeperValuePresent: true, keeperValueMembers: 2, otherValueMembers: 1, keeperAgreementPercent: 66.7 },
+    { field: 'type', nodeIds: ['different', 'keeper', 'same'], distinctValueCount: 3,
+      keeperValuePresent: true, keeperValueMembers: 1, otherValueMembers: 2, keeperAgreementPercent: 33.3 },
+  ]);
+  assert.equal(plan.groups[0].keeperConflictingFieldCount, 4);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.doesNotMatch(JSON.stringify(plan), /PRIVATE_FIELD_VALUE|"true"|"443"/);
+});
+
+test('missing keeper fields leave agreement unknown even when other members disagree', () => {
+  const nodes = [
+    { id: 'manual', fingerprint, source: 'manual', port: undefined },
+    { id: 'first', fingerprint, sourceId: 'feed', pinned: true, port: 443 },
+    { id: 'second', fingerprint, sourceId: 'feed', port: null },
+  ];
+  const group = buildDedupPolicyV2(nodes).groups[0];
+  assert.equal(group.keeperId, 'manual');
+  assert.equal(group.keeperConflictingFieldCount, 0);
+  assert.deepEqual(group.fieldConflicts, [{ field: 'port', nodeIds: ['first', 'second'], distinctValueCount: 2,
+    keeperValuePresent: false, keeperValueMembers: null, otherValueMembers: null, keeperAgreementPercent: null }]);
+  const pinned = buildDedupPolicyV2(nodes, { keeperPriority: 'pinned-first' }).groups[0];
+  assert.equal(pinned.keeperId, 'first');
+  assert.equal(pinned.keeperConflictingFieldCount, 1);
+  assert.equal(pinned.fieldConflicts[0].keeperAgreementPercent, 50);
 });
 
 test('dedup summarizes only conflicts with complete field coverage', () => {
@@ -233,7 +300,29 @@ test('duplicate-only source counts cover the maximum members and source links pe
   assert.equal(coverage.distinctSources, members * sourcesPerNode);
 });
 
+test('keeper agreement fanout remains bounded at the full member and field limits', () => {
+  const nodes = Array.from({ length: DEDUP_POLICY_V2_LIMITS.members }, (_, index) => ({
+    id: `member-${index}`,
+    fingerprint,
+    source: index === 0 ? 'manual' : undefined,
+    name: index === 0 ? 'keeper' : `value-${index}`,
+    country: index === 0 ? 'keeper' : `country-${index}`,
+    node_group: index === 0 ? 'keeper' : `group-${index}`,
+    server: index === 0 ? 'keeper' : `server-${index}`,
+    port: index + 1,
+    type: index === 0 ? 'keeper' : `type-${index}`,
+  }));
+  const first = buildDedupPolicyV2(nodes).groups[0];
+  assert.equal(first.fieldConflicts.length, 6);
+  assert.ok(first.fieldConflicts.every(conflict => conflict.distinctValueCount === 100 &&
+    conflict.keeperValueMembers === 1 && conflict.otherValueMembers === 99 && conflict.keeperAgreementPercent === 1));
+  assert.deepEqual(first, buildDedupPolicyV2([...nodes].reverse()).groups[0]);
+});
+
 test('dedup v2 rejects hostile, oversized, and ambiguous inputs', () => {
+  for (const name of [NaN, Infinity, 100n, Symbol('PRIVATE_FIELD_VALUE'), () => 'PRIVATE_FIELD_VALUE']) {
+    assert.throws(() => buildDedupPolicyV2([{ id: 'invalid', fingerprint, name }]), { message: '去重节点字段无效' });
+  }
   for (const value of [null, {}, [{ id: '../bad', fingerprint }], [{ id: 'a', fingerprint: 'bad' }],
     [{ id: 'a', fingerprint, sourceIds: ['bad/id'] }], [{ id: 'a', fingerprint, name: { secret: true } }],
     [{ id: 'a', fingerprint }, { id: 'a', fingerprint }],

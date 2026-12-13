@@ -51,15 +51,16 @@ test('audit query exposes inclusive since and matching counts only to administra
   const state = appendAuditLog(appendAuditLog(null, event, now - 1), event, now);
   view.env.CLOUD!.adminAuditLog = url => auditLogPage(state, url, now);
   for (const prefix of ['/api', '/api/v1']) {
-    const path = `${prefix}/audit?since=${since}`;
+    const path = `${prefix}/audit?since=${since}&until=${since}`;
     assert.equal((await view.read(path, false)).status, 401);
     assert.equal((await fixture('user').read(path)).status, 403);
     const response = await view.read(path);
     assert.equal(response.status, 200);
     const body = await response.json() as ReturnType<typeof auditLogPage>;
-    assert.deepEqual(body.filters, { since, action: null, outcome: null });
+    assert.deepEqual(body.filters, { since, until: since, action: null, outcome: null });
     assert.equal(body.matchingEntries, 1);
     assert.equal(body.retention.retainedEntries, 2);
+    assert.deepEqual(body.retention.expiringByAction, []);
     assert.deepEqual(body.entries.map(entry => entry.id), [2]);
     assert.doesNotMatch(JSON.stringify(body), /PRIVATE/);
     const rejected = await view.read(`${prefix}/audit?since=PRIVATE_VALUE`);

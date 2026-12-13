@@ -23,16 +23,57 @@ test('per-format counts partition status and count each diagnostic code independ
   const plan = buildExportCompatibilityPlan(nodes, ['links', 'clash']);
   assert.deepEqual(plan.summary, { lossless: 1, partial: 1, unsupported: 4 });
   assert.deepEqual(plan.byFormat, [
-    { format: 'clash', evaluatedNodes: 3, lossless: 1, partial: 1, unsupported: 1, missingCredentialNodes: 1,
+    { format: 'clash', evaluatedNodes: 3, lossless: 1, partial: 1, unsupported: 1,
+      losslessPercent: 33.3, partialPercent: 33.3, unsupportedPercent: 33.3, coverageBand: 'mostly_exportable', issueNodes: 2, missingCredentialNodes: 1,
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }] },
-    { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3, missingCredentialNodes: 1,
+    { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
+      losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }] },
   ]);
   assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
   assert.deepEqual(buildExportCompatibilityPlan([], ['base64']).byFormat, [
-    { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0, missingCredentialNodes: 0, codeCounts: [] },
+    { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
+      losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0, codeCounts: [] },
   ]);
+});
+
+test('sample coverage buckets distinguish lossless, partial, unsupported and bounded rounding', () => {
+  const plain = { id: 'plain', detail: { type: 'http', server: 'edge.invalid', port: 443 } };
+  const partial = { id: 'partial', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } };
+  const unsupported = { id: 'unsupported', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } };
+  const singleLossless = buildExportCompatibilityPlan([plain], ['clash']).byFormat[0];
+  assert.equal(singleLossless.losslessPercent, 100);
+  assert.equal(singleLossless.partialPercent, 0);
+  assert.equal(singleLossless.unsupportedPercent, 0);
+  assert.equal(singleLossless.coverageBand, 'all_lossless');
+  const allPartial = buildExportCompatibilityPlan([partial], ['clash']).byFormat[0];
+  assert.equal(allPartial.coverageBand, 'all_exportable_with_loss');
+  const withLoss = buildExportCompatibilityPlan([plain, partial], ['clash']).byFormat[0];
+  assert.equal(withLoss.coverageBand, 'all_exportable_with_loss');
+  assert.equal(withLoss.issueNodes, 1);
+  const mixed = buildExportCompatibilityPlan([plain, partial, unsupported], ['clash']).byFormat[0];
+  assert.equal(mixed.losslessPercent, 33.3);
+  assert.equal(mixed.partialPercent, 33.3);
+  assert.equal(mixed.unsupportedPercent, 33.3);
+  assert.equal(mixed.coverageBand, 'mostly_exportable');
+  const tied = buildExportCompatibilityPlan([plain, partial, unsupported, unsupported], ['clash']).byFormat[0];
+  assert.equal(tied.unsupportedPercent, 50);
+  assert.equal(tied.coverageBand, 'evenly_split');
+  const mostlyUnsupported = buildExportCompatibilityPlan([plain, unsupported, unsupported], ['clash']).byFormat[0];
+  assert.equal(mostlyUnsupported.coverageBand, 'mostly_unsupported');
+  const mostlyExportable = buildExportCompatibilityPlan([plain, partial, partial, unsupported], ['clash']).byFormat[0];
+  assert.equal(mostlyExportable.coverageBand, 'mostly_exportable');
+  assert.deepEqual(buildExportCompatibilityPlan([unsupported, plain, partial], ['clash']).byFormat, [mixed]);
+  const inventory = Array.from({ length: 500 }, (_, index) => ({ ...(index % 2 ? unsupported : plain), id: `node-${index}` }));
+  const maximum = buildExportCompatibilityPlan(inventory, ['clash']).byFormat[0];
+  assert.equal(maximum.evaluatedNodes, 500);
+  assert.equal(maximum.unsupportedPercent, 50);
+  assert.equal(maximum.coverageBand, 'evenly_split');
+  const nearby = buildExportCompatibilityPlan(inventory.slice(1), ['clash']).byFormat[0];
+  assert.equal(nearby.unsupportedPercent, 50.1);
+  assert.equal(nearby.coverageBand, 'mostly_unsupported');
+  assert.throws(() => buildExportCompatibilityPlan([...inventory, plain], ['clash']), /范围无效/);
 });
 
 test('protocol coverage rejects unrecognized names and reports missing Snell keys without changing output', () => {

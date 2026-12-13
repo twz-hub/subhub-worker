@@ -29,6 +29,11 @@ export interface ExportCompatibilityPlan {
   byFormat: Array<Record<ExportCompatibilityStatus, number> & {
     format: ExportCompatibilityFormat;
     evaluatedNodes: number;
+    losslessPercent: number | null;
+    partialPercent: number | null;
+    unsupportedPercent: number | null;
+    coverageBand: 'no_samples' | 'all_lossless' | 'all_exportable_with_loss' | 'mostly_exportable' | 'evenly_split' | 'mostly_unsupported' | 'all_unsupported';
+    issueNodes: number;
     missingCredentialNodes: number;
     codeCounts: Array<{ code: string; count: number }>;
   }>;
@@ -36,6 +41,15 @@ export interface ExportCompatibilityPlan {
 
 const compareText = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
 const sort = (values: Iterable<string>) => [...new Set(values)].sort(compareText);
+function coverageBand(lossless: number, partial: number, unsupported: number): ExportCompatibilityPlan['byFormat'][number]['coverageBand'] {
+  const evaluated = lossless + partial + unsupported;
+  if (!evaluated) return 'no_samples';
+  if (lossless === evaluated) return 'all_lossless';
+  if (unsupported === evaluated) return 'all_unsupported';
+  if (!unsupported) return 'all_exportable_with_loss';
+  if (lossless + partial === unsupported) return 'evenly_split';
+  return lossless + partial > unsupported ? 'mostly_exportable' : 'mostly_unsupported';
+}
 function result(format: ExportCompatibilityFormat, status: ExportCompatibilityStatus, fields: string[], preserved: string[], codes: string[], missingCredentialCount: number, credentialCoveragePercent: number | null): ExportCompatibilityDiagnostic {
   const dropped = fields.filter(field => !preserved.includes(field));
   return { format, status, preservedFields: sort(preserved), droppedFields: sort(dropped),
@@ -125,6 +139,10 @@ export function diagnoseExportCompatibility(input: unknown, format: ExportCompat
   return diagnostic(format, validateNode(input).detail);
 }
 
+export function hasExportIssue(item: ExportCompatibilityDiagnostic): boolean {
+  return item.status !== 'lossless' || item.missingCredentialCount > 0;
+}
+
 export function buildExportCompatibilityPlan(input: unknown, formats: readonly ExportCompatibilityFormat[] = EXPORT_COMPATIBILITY_FORMATS): ExportCompatibilityPlan {
   if (!Array.isArray(input) || input.length > EXPORT_COMPATIBILITY_LIMITS.nodes || !Array.isArray(formats) || !formats.length || formats.length > EXPORT_COMPATIBILITY_FORMATS.length) {
     throw new PublicError('导出兼容性范围无效');
@@ -136,16 +154,21 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
   const byFormat = selected.map((format, index) => {
     const counts = { lossless: 0, partial: 0, unsupported: 0 };
     const codes = new Map<string, number>();
-    let missingCredentialNodes = 0;
+    let issueNodes = 0, missingCredentialNodes = 0;
     for (const node of nodes) {
       const item = node.diagnostics[index];
       summary[item.status]++;
       counts[item.status]++;
+      if (hasExportIssue(item)) issueNodes++;
       if (item.missingCredentialCount > 0) missingCredentialNodes++;
       for (const code of item.codes) codes.set(code, (codes.get(code) ?? 0) + 1);
     }
     const codeCounts = [...codes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
-    return { format, evaluatedNodes: nodes.length, ...counts, missingCredentialNodes, codeCounts };
+    const percentage = (count: number) => nodes.length ? Math.round(count * 1000 / nodes.length) / 10 : null;
+    return { format, evaluatedNodes: nodes.length, ...counts,
+      losslessPercent: percentage(counts.lossless), partialPercent: percentage(counts.partial),
+      unsupportedPercent: percentage(counts.unsupported), coverageBand: coverageBand(counts.lossless, counts.partial, counts.unsupported),
+      issueNodes, missingCredentialNodes, codeCounts };
   });
   return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
 }

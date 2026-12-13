@@ -1,4 +1,4 @@
-import { selectAuditEntries } from './audit-log';
+import { auditActionCounts, selectAuditEntries } from './audit-log';
 import { PublicError } from './util';
 
 export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
@@ -21,12 +21,10 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
       longestFailureRun = { ...currentFailureRun };
     }
   }
-  const byAction = new Map<string, number>();
   const byStatus = new Map<number, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
   const byUtcDay = new Map<string, { count: number; byOutcome: { success: number; rejected: number; failed: number } }>();
   for (const entry of entries) {
-    byAction.set(entry.action, (byAction.get(entry.action) || 0) + 1);
     byStatus.set(entry.status, (byStatus.get(entry.status) || 0) + 1);
     byOutcome[entry.outcome]++;
     const day = entry.at.slice(0, 10);
@@ -36,8 +34,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     byUtcDay.set(day, daily);
   }
   const summary = {
-    byAction: [...byAction.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
-      .map(([action, count]) => ({ action, count })),
+    byAction: auditActionCounts(entries),
     byStatus: [...byStatus.entries()].sort(([first], [second]) => first - second)
       .map(([status, count]) => ({ status, count })),
     byOutcome,

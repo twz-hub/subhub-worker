@@ -4,11 +4,21 @@ Administrators can download the retained, redacted operation log with
 `GET /api/audit/export`. The default JSON response is an object containing
 `version`, `generatedAt`, `scope`, `count`, `completeHistory:false`, and an
 `entries` array. `?format=ndjson` emits one metadata record followed by one
-entry per line for streaming consumers. `?since=<UTC ISO millisecond>` filters
-entries at or after the supplied timestamp. The timestamp must use the exact
-UTC millisecond format `YYYY-MM-DDTHH:mm:ss.sssZ` and cannot be in the future.
+entry per line for streaming consumers. `since` selects entries at or after a
+timestamp and `until` selects entries at or before a timestamp. Either bound
+can be used alone. Both require `YYYY-MM-DDTHH:mm:ss.sssZ` in UTC and cannot
+be in the future. Equal bounds select one millisecond. Reversed bounds return
+400. Export metadata retains `since: null` when no lower bound is supplied and
+includes `until` only when supplied.
+
+To download evidence due to expire within 24 hours, read `retention.expiringThrough`
+from `GET /api/audit`. If present, use this event time as `until`, for example
+`GET /api/audit/export?format=ndjson&until=2026-12-07T12:00:00.000Z`. With an
+unchanged retained log, `summary.byAction` matches `retention.expiringByAction`.
+An export request records its own audit event after the download is prepared.
+
 Optional `action=<fixed audited action>` and `outcome=success|rejected|failed`
-filters compose with `since`; all filters are validated against fixed allowlists
+filters compose with both time bounds. All filters are validated against fixed allowlists
 and are included in the export metadata. The summary reflects exactly the
 filtered entry set. With the same retained records and filters, `count` equals
 `matchingEntries` from [GET /api/audit](audit-log-api.md), independently of
@@ -47,8 +57,8 @@ names and counts, `byStatus` contains sorted HTTP status/count pairs,
 `byOutcome` always contains `success`, `rejected`, and `failed` counters, and
 `byUtcDay` groups the same filtered entries by UTC calendar date with
 per-outcome counts. Daily buckets are sorted by date and do not expose local
-timezone or actor data. The summary follows the `since` filter and is bounded
-by the same retained entries; it does not add a database or coordinator write.
+timezone or actor data. The summary covers the same filtered records without
+adding any writes.
 `summary.longestFailureRun` reports the longest sequence of consecutive
 `failed` outcomes in the filtered retained entries, with its count and first/
 last timestamps; it is null when the selection contains no failures. Sequence

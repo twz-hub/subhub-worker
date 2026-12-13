@@ -45,15 +45,17 @@ export interface DedupPolicyV2Plan {
     keeperMissingFieldCount: number;
     keeperConflictingFieldCount: number;
     fullyPopulatedConflictFields: number;
-    fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number }>;
+    fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number;
+      keeperValuePresent: boolean; keeperValueMembers: number | null; otherValueMembers: number | null;
+      keeperAgreementPercent: number | null }>;
     fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
     fieldCoverage: Array<{ field: string; presentNodes: number; missingNodes: number; state: 'complete' | 'partial' | 'absent' }>;
   }>;
   conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
-    identitiesWithMultipleSources: number;
+    identitiesWithMultipleSources: number; sharedNameCount: number; identitiesWithSharedNames: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
-    redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number };
+    redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number };
 }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
@@ -102,20 +104,14 @@ function normalizeNode(value: unknown): Node {
       raw.sourceIds !== undefined && (!Array.isArray(raw.sourceIds) || raw.sourceIds.some(value => !validId(value)))) throw invalid('去重节点标识无效');
   for (const field of fields) {
     const fieldValue = raw[field];
-    if (fieldValue !== undefined && (typeof fieldValue === 'object' && fieldValue !== null || typeof fieldValue === 'string' && fieldValue.length > DEDUP_POLICY_V2_LIMITS.fieldValueLength)) {
+    if (fieldValue != null && typeof fieldValue !== 'boolean' && !Number.isFinite(fieldValue) &&
+        !(typeof fieldValue === 'string' && fieldValue.length <= DEDUP_POLICY_V2_LIMITS.fieldValueLength)) {
       throw invalid('去重节点字段无效');
     }
   }
   const normalized = raw as unknown as DedupPolicyV2Input;
   return { ...normalized, sourceIds: sourceIds(normalized),
     fingerprint: raw.fingerprint.toLowerCase(), endpointFingerprint: raw.endpointFingerprint?.toLowerCase() };
-}
-
-function fieldKey(value: unknown): string {
-  if (value === undefined) return 'undefined';
-  if (value === null) return 'null';
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return typeof value + ':' + String(value);
-  return 'object';
 }
 
 function keeperRank(node: Node, policy: DedupPolicyV2): [number, number, number, string, string] {
@@ -191,19 +187,26 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const unattributedMembers = members.filter(node => node.sourceIds.length === 0).length;
     const membersWithConfiguredSourcePriority = members.filter(node =>
       node.sourceIds.some(sourceId => policy.sourcePriority.includes(sourceId))).length;
-    const fieldConflicts: Array<{ field: typeof fields[number]; nodeIds: string[]; distinctValueCount: number }> = [];
+    const fieldConflicts: DedupPolicyV2Plan['groups'][number]['fieldConflicts'] = [];
     const fieldGaps: DedupPolicyV2Plan['groups'][number]['fieldGaps'] = [];
     const fieldCoverage: DedupPolicyV2Plan['groups'][number]['fieldCoverage'] = [];
     for (const field of fields) {
-      const present = members.filter(node => (node as unknown as Record<string, unknown>)[field] !== undefined);
+      const present = members.filter(node => node[field] !== undefined);
       const missing = members.length - present.length;
-      const values = new Set(present.map(node => fieldKey((node as unknown as Record<string, unknown>)[field])));
-      if (values.size > 1) fieldConflicts.push({ field, nodeIds: present.map(node => node.id).sort(compareText), distinctValueCount: values.size });
+      const values = new Map<unknown, number>();
+      for (const node of present) values.set(node[field], (values.get(node[field]) ?? 0) + 1);
+      if (values.size > 1) {
+        const keeperValueMembers = values.get(keeper[field]) ?? null;
+        fieldConflicts.push({ field, nodeIds: present.map(node => node.id).sort(compareText), distinctValueCount: values.size,
+          keeperValuePresent: keeperValueMembers !== null, keeperValueMembers,
+          otherValueMembers: keeperValueMembers === null ? null : present.length - keeperValueMembers,
+          keeperAgreementPercent: keeperValueMembers === null ? null : Math.round(keeperValueMembers * 1000 / present.length) / 10 });
+      }
       fieldCoverage.push({ field, presentNodes: present.length, missingNodes: missing,
         state: present.length === 0 ? 'absent' : missing === 0 ? 'complete' : 'partial' });
       if (present.length && present.length < members.length) fieldGaps.push({ field,
         presentNodeIds: present.map(node => node.id).sort(compareText),
-        missingNodeIds: members.filter(node => (node as unknown as Record<string, unknown>)[field] === undefined)
+        missingNodeIds: members.filter(node => node[field] === undefined)
           .map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
@@ -214,13 +217,8 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
         unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy),
-      keeperMissingFieldCount: fields.filter(field => (keeper as unknown as Record<string, unknown>)[field] === undefined).length,
-      keeperConflictingFieldCount: fieldConflicts.filter(conflict => {
-        const keeperValue = (keeper as unknown as Record<string, unknown>)[conflict.field];
-        return keeperValue !== undefined && members.some(node => node.id !== keeper.id &&
-          (node as unknown as Record<string, unknown>)[conflict.field] !== undefined &&
-          fieldKey((node as unknown as Record<string, unknown>)[conflict.field]) !== fieldKey(keeperValue));
-      }).length,
+      keeperMissingFieldCount: fields.filter(field => keeper[field] === undefined).length,
+      keeperConflictingFieldCount: fieldConflicts.filter(conflict => conflict.keeperValuePresent).length,
       fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
         fieldCoverage.find(coverage => coverage.field === conflict.field)?.state === 'complete').length,
       fieldConflicts, fieldGaps, fieldCoverage });
@@ -229,19 +227,28 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
   for (const members of endpoints.values()) {
     const identityCount = new Set(members.map(node => node.fingerprint)).size;
     if (identityCount < 2) continue;
-    const distinctSources = new Set(members.flatMap(node => node.sourceIds)).size;
     const sourcesByIdentity = new Map<string, Set<string>>();
+    const identitiesByName = new Map<string, Set<string>>();
     for (const member of members) {
       const sources = sourcesByIdentity.get(member.fingerprint) || new Set<string>();
       for (const sourceId of member.sourceIds) sources.add(sourceId);
       sourcesByIdentity.set(member.fingerprint, sources);
+      if (typeof member.name === 'string' && member.name.trim()) {
+        const named = identitiesByName.get(member.name) ?? new Set<string>();
+        named.add(member.fingerprint);
+        identitiesByName.set(member.name, named);
+      }
     }
-    const identitySources = [...sourcesByIdentity.values()];
-    const sharedSourceCount = new Set(identitySources.flatMap((sources, index) => [...sources].filter(sourceId =>
-      identitySources.some((other, otherIndex) => otherIndex !== index && other.has(sourceId))))).size;
-    const identitiesWithMultipleSources = identitySources.filter(sources => sources.size > 1).length;
-    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources, sharedSourceCount,
-      identitiesWithMultipleSources,
+    const identitiesPerSource = new Map<string, number>();
+    let identitiesWithMultipleSources = 0;
+    for (const sources of sourcesByIdentity.values()) {
+      if (sources.size > 1) identitiesWithMultipleSources++;
+      for (const source of sources) identitiesPerSource.set(source, (identitiesPerSource.get(source) ?? 0) + 1);
+    }
+    const sharedNames = [...identitiesByName.values()].filter(named => named.size > 1);
+    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources: identitiesPerSource.size,
+      sharedSourceCount: [...identitiesPerSource.values()].filter(count => count > 1).length, identitiesWithMultipleSources,
+      sharedNameCount: sharedNames.length, identitiesWithSharedNames: new Set(sharedNames.flatMap(named => [...named])).size,
       reason: 'same-endpoint-different-identity' });
   }
   if (groups.length + conflicts.length > DEDUP_POLICY_V2_LIMITS.groups) throw invalid('去重候选组超过数量上限');
@@ -251,5 +258,6 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     counts: { nodes: input.length, candidateGroups: groups.length,
       groupsWithDuplicateOnlySources: groups.filter(group => group.sourceCoverage.duplicateOnlySources > 0).length,
       redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
-      conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length } };
+      conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
+      conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length } };
 }

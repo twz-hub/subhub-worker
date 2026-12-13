@@ -57,3 +57,13 @@ is an aggregate only and does not alter keeper selection.
 - `singleDuplicateSources` 统计上述来源中仅关联一个非保留成员的来源数。同一来源关联多个非保留成员时仅计入前一项。
 
 每个成员的规范化来源标识先去重。API 将手动、粘贴及批次来源归为 `manual`，将没有可用归属的历史来源归为 `legacy`。这些标记参与计数，无法区分同一标记下的多个批次或历史来源。直接调用规划器时，来源标识列表为空的成员不贡献来源数。统计以当前候选组为范围，其他组的成员关系不影响本组计数。新增字段仅返回数量，规划器保持只读，不改变保留者选择或转移来源关系。
+
+## 十八期 同端点重名与保留者字段一致性
+
+在 `GET /api/nodes/dedup-plan-v2` 中，先看 `counts.conflictGroupsWithSharedNames`。它统计同一端点下存在多个身份使用相同名称的冲突组。`conflicts[].sharedNameCount` 统计组内由至少两个身份共用的不同名称数，`identitiesWithSharedNames` 统计涉及的不同身份数。可通过组内 `ids` 复核节点，再决定是否改名。接口不返回名称或指纹。
+
+名称按原字符串精确比较，区分大小写，忽略缺失、非字符串和纯空白名称。单一身份内部重名不计。名称统计只涵盖当前端点组，未应用导出模板或名称后缀。D1 库存中即使没有重复身份候选，也能排查这类冲突。
+
+每组的 `fieldConflicts` 按字段说明有多少成员与候选保留者取值一致。`keeperValuePresent` 表示保留者是否有该字段。当它为 `true` 时，`keeperValueMembers` 统计取值相同的成员数，包含保留者本人。`otherValueMembers` 统计取值不同的成员数。两者之和等于该字段的 `fieldCoverage.presentNodes`。`keeperAgreementPercent` 是取值相同成员占有值成员的百分比，四舍五入至一位小数。缺失字段的成员不计入分母。
+
+如果保留者缺少该冲突字段，`keeperValuePresent` 为 `false`，其余三个字段为 `null`。`null` 本身算作已定义的输入值。数字 `443` 与字符串 `"443"` 分别计数。直接调用规划器时，这六个字段仅接受缺失值、`null`、布尔值、有限数字或不超过 512 个 UTF-16 码元的字符串。每组仍最多 100 个成员，新增摘要不返回实际字段值，不更改保留者选择或来源归属。

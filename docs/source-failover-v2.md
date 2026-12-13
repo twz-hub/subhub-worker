@@ -72,3 +72,22 @@ can exceed the number of ineligible backups. The primary is excluded. All six
 keys are present even when the backup list is empty or every backup qualifies,
 in which case all counts are zero. These counts leave selection, notifications
 and cooldown state unchanged.
+
+Phase 19 adds `eligibleBackupAlternativesAfterSelection`. When an eligible
+backup is selected (including during cooldown), this reports how many eligible
+backups remain after it in the configured priority order. A value of zero means
+the selected backup is the last currently eligible fallback; a positive value
+counts later candidates only. It is `null` when the primary is selected, no
+backup qualifies, the primary decision is held, or failover is disabled. The
+count ranges from zero to seven, exposes no additional source data, and does
+not change candidate selection or cooldown state.
+
+`cooldownEndProjection` estimates how many options will remain if there are
+no new sync observations. It is `null` unless a backup is selected. `afterMs`
+is the full cooldown for a new recommendation or the remaining time for a
+suppressed one. `selectedBackupFresh` says whether the selected backup's
+last success will still meet the freshness limit then. `eligibleAlternatives`
+counts other currently eligible backups whose last success will still meet
+that limit. An observation exactly at the age limit still qualifies. These
+values help flag a fallback that may go stale before another notification
+can be sent. The preview does not schedule checks or save the returned state.

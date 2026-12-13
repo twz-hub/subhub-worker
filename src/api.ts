@@ -43,7 +43,7 @@ import { sourceHealthForecastReport } from './source-health-forecast';
 import { planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
-import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 export { nodeView } from './node-view';
 
@@ -259,10 +259,12 @@ const routes: Record<string, Handler> = {
     const params = ctx.url.searchParams;
     const format = params.get('format');
     const summaryOnly = params.get('summary') === '1';
-    const allowed = new Set(['format', 'limit', 'summary']);
+    const issuesOnly = params.get('issues') === '1';
+    const allowed = new Set(['format', 'limit', 'summary', 'issues']);
     params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('导出兼容性查询参数无效'); });
     const limitText = params.get('limit') ?? '500';
-    if ((params.has('summary') && !summaryOnly) || (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
+    if ((params.has('summary') && !summaryOnly) || (params.has('issues') && !issuesOnly) || (issuesOnly && summaryOnly) ||
+        (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
         !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limitText)) throw new PublicError('导出兼容性查询参数无效');
     const limit = Number(limitText);
     const formats = format ? [format as ExportCompatibilityFormat] : EXPORT_COMPATIBILITY_FORMATS;
@@ -281,6 +283,7 @@ const routes: Record<string, Handler> = {
       summary.partial += plan.summary.partial;
       summary.unsupported += plan.summary.unsupported;
       if (!summaryOnly) for (const node of plan.nodes) {
+        if (issuesOnly && !hasExportIssue(node.diagnostics[0])) continue;
         const current = nodesById.get(node.id);
         if (current) current.diagnostics.push(...node.diagnostics);
         else nodesById.set(node.id, node);
@@ -288,6 +291,7 @@ const routes: Record<string, Handler> = {
       return { ...plan.byFormat[0], selectedNodes: selected.length, truncated: selected.length > limit };
     });
     return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
+      ...(issuesOnly ? { issuesOnly: true } : {}),
       ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
       limits: { perFormatNodes: limit, truncated: inventory.length > limit } });
   },

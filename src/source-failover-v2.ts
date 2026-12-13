@@ -49,6 +49,8 @@ export interface SourceFailoverDecision {
   cooldownRemainingMs: number | null;
   eligibleBackupCount: number;
   eligibleBackupPercent: number | null;
+  eligibleBackupAlternativesAfterSelection: number | null;
+  cooldownEndProjection: { afterMs: number; selectedBackupFresh: boolean; eligibleAlternatives: number } | null;
   backupBlockerCounts: Record<SourceFailoverEligibilityReason, number>;
   primary: SourceFailoverHealth;
   backups: SourceFailoverHealth[];
@@ -220,6 +222,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     let status: SourceFailoverStatus = 'unknown', reason: SourceFailoverReason = primaryReason(primary);
     let selectedSourceId: string | null = primary.eligible ? primary.sourceId : null;
     let backupPriorityIndex: number | null = null;
+    let cooldownEndProjection: SourceFailoverDecision['cooldownEndProjection'] = null;
     let cooldownRemainingMs: number | null = null;
     let notification = false;
     if (!policy.enabled) { status = 'disabled'; reason = 'PRIMARY_UNKNOWN'; }
@@ -240,11 +243,17 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
           status = 'failover_recommended'; reason = 'FAILOVER_RECOMMENDED'; notification = true;
           Object.defineProperty(nextState.groups, group.id, { value: { lastRecommendedSourceId: candidate.sourceId, lastRecommendedAt: nowMs }, enumerable: true, writable: true, configurable: true });
         }
+        const afterMs = cooldownRemainingMs ?? policy.cooldownSeconds * 1000;
+        const staysFresh = (backup: SourceFailoverHealth) => backup.eligible &&
+          backup.successStaleRemainingMs !== null && backup.successStaleRemainingMs >= afterMs;
+        cooldownEndProjection = { afterMs, selectedBackupFresh: staysFresh(candidate),
+          eligibleAlternatives: backups.filter(backup => backup !== candidate && staysFresh(backup)).length };
       }
     }
     decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary),
       selectedSourceId, backupPriorityIndex, cooldownRemainingMs, eligibleBackupCount, eligibleBackupPercent,
-      backupBlockerCounts, primary, backups, notification });
+      eligibleBackupAlternativesAfterSelection: backupPriorityIndex === null ? null : eligibleBackupCount - 1,
+      cooldownEndProjection, backupBlockerCounts, primary, backups, notification });
   }
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
 }
