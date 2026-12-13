@@ -168,8 +168,21 @@ test('failure trend includes accessible sample totals and decorative sample-volu
   const { analytics, root } = fixture();
   analytics.updateNodes([healthy]);
   assert.match(root.textContent, /窗口内 3 次有效记录，0 次失败/);
+  assert.match(root.textContent, /所选窗口的有效历史未记录失败/);
   assert.match(root.textContent, /不代表完整每日可用率/);
   const volume = find(root, node => node.className === 'health-analytics-volumes');
   assert.equal(volume?.attributes.get('aria-hidden'), 'true');
   assert.equal(volume?.children.length, 14);
+});
+
+test('failure trend names the highest observed failure day and explains sample limits', () => {
+  const { analytics, root } = fixture();
+  const day = new Date().toISOString().slice(0, 10);
+  analytics.updateNodes([{ ...healthy, history: [
+    { t: day + ' 08:00:00', ok: 0 }, { t: day + ' 09:00:00', ok: 1 },
+  ] }]);
+  assert.match(root.textContent, new RegExp(`样本内失败比例最高：${day} · 1/2 次失败（50%）`));
+  assert.match(root.textContent, /样本数量有限，不代表长期可用率/);
+  analytics.updateNodes([{ ...healthy, history: [] }]);
+  assert.match(root.textContent, /所选窗口内暂无有效测活历史/);
 });

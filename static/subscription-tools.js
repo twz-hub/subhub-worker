@@ -175,8 +175,11 @@
   function begin() {
     if (!synchronize() || active) return null;
     clearGenerated();
-    const owner = { session, controller: new AbortController(), timeout: null };
-    owner.timeout = setTimeout(() => owner.controller.abort(), 30000);
+    const owner = { session, controller: new AbortController(), timeout: null, timedOut: false };
+    owner.timeout = setTimeout(() => {
+      owner.timedOut = true;
+      owner.controller.abort();
+    }, 30000);
     active = owner;
     panel.hidden = false;
     controls();
@@ -197,6 +200,11 @@
     clear();
     if (response.status === 401) deps?.signedOut(!!data?.setup_required);
     return true;
+  }
+
+  function failureMessage(error, fallback, owner) {
+    if (owner.timedOut && error?.name === 'AbortError') return '请求超过 30 秒仍未完成，已停止等待。请检查网络后重试。';
+    return error instanceof Error ? error.message : fallback;
   }
 
   function updateSelection() {
@@ -251,7 +259,7 @@
       updateSelection();
     } catch (error) {
       if (!ownsRequest(owner)) return;
-      status.textContent = error instanceof Error ? error.message : '订阅来源加载失败';
+      status.textContent = failureMessage(error, '订阅来源加载失败', owner);
       status.textContent += ' 可检查管理员权限或网络后重试。';
       retryAction = loadSources;
       retry.hidden = false;
@@ -361,7 +369,7 @@
         (generated ? '。可复制刚生成的配置正文；内容含敏感连接信息，可随时清除页面暂存。' : tooLarge ? '；配置超过 2 MiB 暂存上限，不在页面保留正文，请从下载文件中复制。' : '；此浏览器暂不能读取已下载正文，仍可从下载文件中复制。');
     } catch (error) {
       if (ownsRequest(owner)) {
-        status.textContent = (error instanceof Error ? error.message : '来源配置导出失败') + ' 请检查来源仍可用、确认有已关联节点后重试，或刷新来源列表。';
+        status.textContent = failureMessage(error, '来源配置导出失败', owner) + ' 请检查来源仍可用、确认有已关联节点后重试，或刷新来源列表。';
         retryAction = () => download.click();
         retry.hidden = false;
       }

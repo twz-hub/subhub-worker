@@ -21,6 +21,7 @@ function fixture() {
   const signedOut = [];
   const copied = [];
   const windowEvents = new Map();
+  const requestTimeouts = [];
   let clipboardError = false;
   let clipboardGate = null;
   let session = { epoch: 1, id: 'admin-a', admin: true };
@@ -59,7 +60,18 @@ function fixture() {
       if (clipboardError) throw new Error('Clipboard denied');
       copied.push(text);
     } } },
-    setTimeout: (callback, delay) => setTimeout(callback, delay === 1000 ? 0 : delay), clearTimeout,
+    setTimeout(callback, delay) {
+      if (delay === 30000) {
+        const timeout = { callback, cleared: false };
+        requestTimeouts.push(timeout);
+        return timeout;
+      }
+      return setTimeout(callback, delay === 1000 ? 0 : delay);
+    },
+    clearTimeout(timeout) {
+      if (timeout && typeof timeout === 'object') timeout.cleared = true;
+      else clearTimeout(timeout);
+    },
     URL: { createObjectURL(blob) { objectUrls.push(blob); return 'blob:synthetic-' + objectUrls.length; }, revokeObjectURL() {} },
     MutationObserver: class {
       constructor(callback) { observer = callback; }
@@ -90,6 +102,7 @@ function fixture() {
     hint: elements.find(item => item.className === 'source-export-format-hint'),
     safety: elements.find(item => item.className === 'source-export-safety'),
     status: elements.find(item => item.tag === 'p'),
+    expireRequest() { requestTimeouts.at(-1).callback(); },
     set clipboardGate(value) { clipboardGate = value; },
     setSession(value, synchronize = true) { session = value; if (synchronize) tools.sync(); },
   };
@@ -175,6 +188,19 @@ test('load and export failures offer safe retry actions with useful guidance', a
   view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, text: async () => 'retry config' }) });
   await retrying;
   assert.equal(view.downloads.length, 1);
+});
+
+test('source request timeouts explain that waiting stopped and can be retried', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.expireRequest();
+  const timeout = new Error('The operation was aborted');
+  timeout.name = 'AbortError';
+  view.requests.at(-1).reject(timeout);
+  await loading;
+  assert.match(view.status.textContent, /超过 30 秒.*停止等待.*检查网络后重试/);
+  assert.equal(view.retry.hidden, false);
+  assert.equal(view.downloads.length, 0);
 });
 
 test('source picker discloses when its bounded list omits additional sources', async () => {
