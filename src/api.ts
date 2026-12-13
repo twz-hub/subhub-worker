@@ -44,7 +44,7 @@ import { parseNodePoolMaxAge, parseNodePoolPriority, planNodePoolBatch } from '.
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
-  type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+  recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
@@ -342,6 +342,7 @@ const routes: Record<string, Handler> = {
     });
     return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
       formatReadinessComparisons: compareFormatReadiness(samples),
+      fallbackRecommendations: recommendExportFallbacks(samples),
       ...(issuesOnly ? { issuesOnly: true } : {}),
       ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
       limits: { perFormatNodes: limit, truncated: inventory.length > limit } });

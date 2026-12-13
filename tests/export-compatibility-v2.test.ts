@@ -99,6 +99,38 @@ test('format readiness comparisons intersect ids and count unpaired evaluations 
     fromOnlyEvaluated: 1, toOnlyEvaluated: 1 }]);
 });
 
+test('fallback recommendations rank formats that recover blocked exports without exposing node data', () => {
+  const plan = buildExportCompatibilityPlan([
+    { id: 'xhttp-node', detail: { type: 'vless', server: 'private.invalid', port: 443, uuid: 'SECRET', network: 'xhttp', 'xhttp-opts': { path: '/secret' } } },
+    { id: 'unknown-node', detail: { type: 'private-protocol', server: 'private.invalid', port: 443 } },
+  ], ['singbox', 'links', 'clash']);
+  assert.deepEqual(plan.fallbackRecommendations, [
+    { format: 'clash', alternatives: [
+      { format: 'links', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 0 },
+      { format: 'singbox', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 1 },
+    ] },
+    { format: 'links', alternatives: [
+      { format: 'clash', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 0 },
+      { format: 'singbox', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 1 },
+    ] },
+    { format: 'singbox', alternatives: [
+      { format: 'clash', recoveredNodes: 1, blockedInBoth: 1, lostReadyNodes: 0 },
+      { format: 'links', recoveredNodes: 1, blockedInBoth: 1, lostReadyNodes: 0 },
+    ] },
+  ]);
+  assert.deepEqual(plan.fallbackRecommendations, buildExportCompatibilityPlan([
+    { id: 'unknown-node', detail: { type: 'private-protocol', server: 'private.invalid', port: 443 } },
+    { id: 'xhttp-node', detail: { type: 'vless', server: 'private.invalid', port: 443, uuid: 'SECRET', network: 'xhttp', 'xhttp-opts': { path: '/secret' } } },
+  ], ['clash', 'links', 'singbox']).fallbackRecommendations);
+  assert.deepEqual(buildExportCompatibilityPlan([
+    { id: 'ready', detail: pinDetail() },
+  ], ['links']).fallbackRecommendations, []);
+  assert.deepEqual(buildExportCompatibilityPlan([
+    { id: 'blocked', detail: { type: 'private-protocol', server: 'private.invalid', port: 443 } },
+  ], ['links']).fallbackRecommendations, []);
+  assert.doesNotMatch(JSON.stringify(plan.fallbackRecommendations), /private|SECRET|xhttp-node|unknown-node|secret/);
+});
+
 test('blocked diagnostics count distinct issues independently of credential fields and support notices', () => {
   const endpoint = { server: 'private.invalid', port: 443 };
   const plan = buildExportCompatibilityPlan([

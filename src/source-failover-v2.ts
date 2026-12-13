@@ -92,7 +92,7 @@ export interface SourceFailoverPlan {
   decisions: SourceFailoverDecision[];
   selectionDependencies: Array<{ sourceId: string; selectedAsPrimary: number; selectedAsBackup: number; groupsWithoutAlternative: number }>;
   selectionLossScenarios: Array<{ unavailableSourceId: string; groupsWithoutAlternative: number;
-    replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number }>;
+    replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number; deepestBackupPriorityIndex: number }>;
     projectedSelectionCoverage: { unselectedGroups: number; singleSourceGroups: number; redundantGroups: number };
     worstAdditionalLoss: { sourceId: string; additionalUnselectedGroups: number; tiedSources: number } | null;
     projectedSelectionConcentration: SourceFailoverPlan['selectionConcentration'] }>;
@@ -297,7 +297,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
   }
   const sourceHealth = new Map<string, SourceFailoverHealth>();
   const dependencies = new Map<string, SourceFailoverPlan['selectionDependencies'][number]>();
-  const replacementCounts = new Map<string, Map<string, number>>();
+  const replacementCounts = new Map<string, Map<string, { groups: number; deepestBackupPriorityIndex: number }>>();
   const selectionOptions: Set<string>[] = [];
   for (const decision of decisions) {
     sourceHealth.set(decision.primary.sourceId, decision.primary);
@@ -312,8 +312,11 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const replacement = decision.backups.find(backup => backup.eligible && backup.sourceId !== selected);
     if (!replacement) entry.groupsWithoutAlternative++;
     else {
-      const counts = replacementCounts.get(selected) ?? new Map<string, number>();
-      counts.set(replacement.sourceId, (counts.get(replacement.sourceId) ?? 0) + 1);
+      const counts = replacementCounts.get(selected) ?? new Map<string, { groups: number; deepestBackupPriorityIndex: number }>();
+      const priorityIndex = decision.backups.indexOf(replacement);
+      const prior = counts.get(replacement.sourceId);
+      counts.set(replacement.sourceId, { groups: (prior?.groups ?? 0) + 1,
+        deepestBackupPriorityIndex: Math.max(prior?.deepestBackupPriorityIndex ?? 0, priorityIndex) });
       replacementCounts.set(selected, counts);
     }
     dependencies.set(selected, entry);
@@ -344,10 +347,11 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       herfindahlIndex: selectedGroups ? Math.round(sumOfSquares * 100_000 / (selectedGroups * selectedGroups)) / 10 : null };
   };
   const selectionLossScenarios = selectionDependencies.map(({ sourceId: unavailableSourceId, groupsWithoutAlternative }) => {
-    const replacements = Array.from(replacementCounts.get(unavailableSourceId) ?? [], ([sourceId, redirectedGroups]) => {
+    const replacements = Array.from(replacementCounts.get(unavailableSourceId) ?? [], ([sourceId, replacement]) => {
+      const { groups: redirectedGroups, deepestBackupPriorityIndex } = replacement;
       const current = dependencies.get(sourceId);
       const totalSelectedGroups = redirectedGroups + (current?.selectedAsPrimary ?? 0) + (current?.selectedAsBackup ?? 0);
-      return { sourceId, redirectedGroups, totalSelectedGroups };
+      return { sourceId, redirectedGroups, totalSelectedGroups, deepestBackupPriorityIndex };
     }).sort((left, right) => right.redirectedGroups - left.redirectedGroups ||
       (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
     const projectedCounts = new Map(selectionCounts);

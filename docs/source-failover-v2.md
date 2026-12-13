@@ -205,3 +205,11 @@ loss. Add it to `groupsWithoutAlternative` to get the combined impact.
 reported `sourceId`, which comes first in ascending ASCII order. If no group
 depends on a sole remaining source, `worstAdditionalLoss` is `null`. This
 diagnostic does not trigger a switch or update cooldowns.
+
+## Phase 27 replacement depth
+
+Each replacement in `selectionLossScenarios[].replacements` includes
+`deepestBackupPriorityIndex`, the greatest zero-based backup-list index needed
+by any redirected group using that replacement source. It shows how deep the
+current fallback path reaches, not a probability or a change to selection
+order.

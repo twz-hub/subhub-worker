@@ -104,7 +104,7 @@ test('empty audit retention reports unknown oldest-entry age', () => {
   assert.equal(result.matchingEntries, 0);
   assert.deepEqual(result.matchingSummary, { byAction: [], byStatus: [], byUtcDay: [],
     byActionOutcome: [], byOutcome: { success: 0, rejected: 0, failed: 0 }, longestFailureRun: null,
-    longestFailureRunByAction: [], failureRunOutcomesByAction: [] });
+    longestFailureRunByAction: [], longestFailureRunElapsedByAction: [], failureRunOutcomesByAction: [] });
   assert.equal(result.retention.oldestEntryAgeMs, null);
   assert.equal(result.retention.nextExpiryAt, null);
   assert.deepEqual(result.retention.expiringByAction, []);
@@ -231,6 +231,44 @@ test('failure runs count the next same-action outcome once and retain an unfinis
     trailing: { count: 3, from: at(1), through: at(6) } }]);
   url.searchParams.set('outcome', 'success');
   assert.deepEqual(outcomes(), []);
+});
+
+test('longest timed failure runs report elapsed span in chronological time despite event-time disorder', () => {
+  const action = 'POST /api/settings';
+  const state = { version: 1, entries: [
+    { id: 1, at: new Date(now - 9_000).toISOString(), action, status: 500 },
+    { id: 2, at: new Date(now - 2_000).toISOString(), action, status: 503 },
+    { id: 3, at: new Date(now - 8_000).toISOString(), action, status: 502 },
+    { id: 4, at: new Date(now - 1_000).toISOString(), action, status: 200 },
+    { id: 5, at: new Date(now - 20_000).toISOString(), action, status: 500 },
+  ] };
+  const result = auditLogPage(state, new URL('https://panel.invalid/api/audit?limit=1'), now);
+  assert.deepEqual(result.matchingSummary.longestFailureRunElapsedByAction, [{ action, count: 3,
+    from: new Date(now - 9_000).toISOString(), through: new Date(now - 2_000).toISOString(), elapsedMs: 7_000 }]);
+  assert.deepEqual(result.matchingSummary.longestFailureRunByAction, [{ action, count: 3,
+    from: new Date(now - 9_000).toISOString(), through: new Date(now - 8_000).toISOString() }]);
+});
+
+test('elapsed failure spans retain full runs on ties and merge only across filtered interruptions', () => {
+  const action = 'POST /api/settings', other = 'POST /api/restore';
+  const at = (age: number) => new Date(now - age).toISOString();
+  const state = { version: 1, entries: [
+    { id: 1, at: at(5), action, status: 503 }, { id: 2, at: at(4), action: other, status: 500 },
+    { id: 3, at: at(8), action, status: 500 }, { id: 4, at: at(5), action, status: 400 },
+    { id: 5, at: at(3), action, status: 502 }, { id: 6, at: at(0), action, status: 500 },
+    { id: 7, at: at(0), action, status: 500 }, { id: 8, at: at(4), action: other, status: 503 },
+  ] };
+  const url = new URL('https://panel.invalid/api/audit?before=1');
+  const spans = auditLogPage(state, url, now).matchingSummary.longestFailureRunElapsedByAction;
+  assert.deepEqual(spans, [
+    { action: other, count: 2, from: at(4), through: at(4), elapsedMs: 0 },
+    { action, count: 2, from: at(8), through: at(5), elapsedMs: 3 },
+  ]);
+  const exported = auditExport(state, new URL('https://panel.invalid/api/audit/export?format=ndjson'), now);
+  assert.deepEqual(JSON.parse(exported.text.split('\n')[0]).summary.longestFailureRunElapsedByAction, spans);
+  url.searchParams.set('outcome', 'failed');
+  assert.deepEqual(auditLogPage(state, url, now).matchingSummary.longestFailureRunElapsedByAction,
+    [spans[0], { action, count: 5, from: at(8), through: at(0), elapsedMs: 8 }]);
 });
 
 test('audit action totals reconcile across outcomes before pagination and after filtering', () => {

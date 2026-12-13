@@ -105,3 +105,7 @@ is an aggregate only and does not alter keeper selection.
 每个端点冲突增加 `identitiesWithoutSource` 与 `identitiesWithExactlyOneSource`。它们与 `identitiesWithMultipleSources` 一起把不同身份按来源数 0、1、多分成互斥组，三项之和等于 `identityCount`。它们帮助区分来源归属缺失、单一来源和多来源身份，避免仅看共享来源计数而忽略缺少归属的身份。
 
 先按身份指纹合并成员来源，再在该身份内去重来源。同一身份的所有成员均无来源才计入 `identitiesWithoutSource`。相同来源在重复节点上出现多次仍仅计一个。API 的 `manual` 和 `legacy` 各算一个来源分类，不能据此推断实际订阅数量。新增统计不输出来源 ID、指纹或节点字段值，不改变保留者选择。
+
+## 二十六期 身份对来源重叠
+
+每个端点冲突新增 `identityPairSourceOverlap`：`possiblePairs` 是所有不同身份的无序对数，`overlappingPairs` 是至少共享一个去重后来源分类的身份对数，`disjointPairs` 是没有共同来源的身份对数，`overlappingPairPercent` 是重叠对占比（百分比保留一位小数，无身份对时为 0）。两类身份对之和等于 `possiblePairs`。先将相同指纹成员的来源合并，再比较身份对；只返回数量，不泄露来源或节点资料，也不影响保留者决策。

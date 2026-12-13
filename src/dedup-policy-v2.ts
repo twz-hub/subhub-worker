@@ -57,6 +57,7 @@ export interface DedupPolicyV2Plan {
   }>;
   conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
     commonSourceCount: number; maxIdentitiesPerSource: number;
+    identityPairSourceOverlap: { possiblePairs: number; overlappingPairs: number; disjointPairs: number; overlappingPairPercent: number };
     identitiesWithoutSource: number; identitiesWithExactlyOneSource: number; identitiesWithMultipleSources: number;
     sharedNameCount: number; identitiesWithSharedNames: number;
     sameSourceNameCount: number; sourcesWithNameCollisions: number;
@@ -305,9 +306,21 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       if (count === identityCount) commonSourceCount++;
       maxIdentitiesPerSource = Math.max(maxIdentitiesPerSource, count);
     }
+    let overlappingPairs = 0;
+    const identitySources = [...sourcesByIdentity.values()];
+    for (let leftIndex = 0; leftIndex < identitySources.length; leftIndex++) {
+      for (let rightIndex = leftIndex + 1; rightIndex < identitySources.length; rightIndex++) {
+        if ([...identitySources[leftIndex]].some(source => identitySources[rightIndex].has(source))) overlappingPairs++;
+      }
+    }
+    const possiblePairs = identityCount * (identityCount - 1) / 2;
+    const disjointPairs = possiblePairs - overlappingPairs;
     const sharedNames = [...byName.values()].filter(named => named.identities.size > 1);
     conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources: identitiesPerSource.size,
-      sharedSourceCount, commonSourceCount, maxIdentitiesPerSource, identitiesWithMultipleSources,
+      sharedSourceCount, commonSourceCount, maxIdentitiesPerSource,
+      identityPairSourceOverlap: { possiblePairs, overlappingPairs, disjointPairs,
+        overlappingPairPercent: possiblePairs === 0 ? 0 : Math.round(overlappingPairs * 1000 / possiblePairs) / 10 },
+      identitiesWithMultipleSources,
       identitiesWithoutSource, identitiesWithExactlyOneSource,
       sharedNameCount: sharedNames.length, identitiesWithSharedNames: new Set(sharedNames.flatMap(named => [...named.identities])).size,
       sameSourceNameCount: collidingNames.size, sourcesWithNameCollisions: collidingSources.size,

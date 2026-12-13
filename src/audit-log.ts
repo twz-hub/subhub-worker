@@ -67,6 +67,8 @@ export function auditActionCounts(entries: AuditEntry[]) {
 
 type FailureRun = { count: number; from: string; through: string };
 type FailureRuns = { current: FailureRun | null; longest: FailureRun | null };
+type TimedFailureRun = { count: number; from: string; through: string; elapsedMs: number };
+type TimedFailureRuns = { current: TimedFailureRun | null; longest: TimedFailureRun | null };
 
 function trackFailureRun(runs: FailureRuns, entry: AuditEntry) {
   if (entry.outcome !== 'failed') {
@@ -77,10 +79,24 @@ function trackFailureRun(runs: FailureRuns, entry: AuditEntry) {
   if (!runs.longest || runs.current.count > runs.longest.count) runs.longest = runs.current;
 }
 
+function trackTimedFailureRun(runs: TimedFailureRuns, entry: AuditEntry) {
+  if (entry.outcome !== 'failed') {
+    runs.current = null;
+    return;
+  }
+  const current = runs.current ??= { count: 0, from: entry.at, through: entry.at, elapsedMs: 0 };
+  current.count++;
+  const at = Date.parse(entry.at);
+  if (at < Date.parse(current.from)) current.from = entry.at;
+  if (at > Date.parse(current.through)) current.through = entry.at;
+  current.elapsedMs = Date.parse(current.through) - Date.parse(current.from);
+  if (!runs.longest || current.elapsedMs > runs.longest.elapsedMs) runs.longest = current;
+}
+
 export function summarizeAuditEntries(entries: AuditEntry[]) {
   const byStatus = new Map<number, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
-  const byAction = new Map<string, { outcomes: typeof byOutcome; runs: FailureRuns;
+  const byAction = new Map<string, { outcomes: typeof byOutcome; runs: FailureRuns; timedRuns: TimedFailureRuns;
     followedBySuccess: number; followedByRejection: number }>();
   const byUtcDay = new Map<string, { count: number; byOutcome: typeof byOutcome }>();
   const runs: FailureRuns = { current: null, longest: null };
@@ -89,6 +105,7 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
     byOutcome[entry.outcome]++;
     const actionStats = byAction.get(entry.action) ?? {
       outcomes: { success: 0, rejected: 0, failed: 0 }, runs: { current: null, longest: null },
+      timedRuns: { current: null, longest: null },
       followedBySuccess: 0, followedByRejection: 0,
     };
     actionStats.outcomes[entry.outcome]++;
@@ -97,6 +114,7 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
       if (entry.outcome === 'rejected') actionStats.followedByRejection++;
     }
     trackFailureRun(actionStats.runs, entry);
+    trackTimedFailureRun(actionStats.timedRuns, entry);
     trackFailureRun(runs, entry);
     byAction.set(entry.action, actionStats);
     const day = entry.at.slice(0, 10);
@@ -119,6 +137,8 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
     longestFailureRun: runs.longest,
     longestFailureRunByAction: sortedActions.flatMap(([action, stats]) =>
       stats.runs.longest ? [{ action, ...stats.runs.longest }] : []),
+    longestFailureRunElapsedByAction: sortedActions.flatMap(([action, stats]) =>
+      stats.timedRuns.longest ? [{ action, ...stats.timedRuns.longest }] : []),
     failureRunOutcomesByAction: sortedActions.flatMap(([action, stats]) => stats.runs.longest ? [{ action,
       followedBySuccess: stats.followedBySuccess, followedByRejection: stats.followedByRejection,
       trailing: stats.runs.current }] : []),

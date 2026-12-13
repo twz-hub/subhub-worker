@@ -301,7 +301,7 @@ test('failover previews project the same backup freshness after restart without 
     ]);
     assert.deepEqual(body.selectionLossScenarios, [
       { unavailableSourceId: 'source-c', groupsWithoutAlternative: 0,
-        replacements: [{ sourceId: 'source-b', redirectedGroups: 1, totalSelectedGroups: 1 }],
+        replacements: [{ sourceId: 'source-b', redirectedGroups: 1, totalSelectedGroups: 1, deepestBackupPriorityIndex: 2 }],
         worstAdditionalLoss: { sourceId: 'source-b', additionalUnselectedGroups: 1, tiedSources: 1 },
         projectedSelectionCoverage: { unselectedGroups: 0, singleSourceGroups: 1, redundantGroups: 0 },
         projectedSelectionConcentration: { selectedGroups: 1, distinctSelectedSources: 1,
@@ -340,6 +340,9 @@ test('dedup finds same-name endpoint conflicts in a unique-fingerprint inventory
   assert.equal(body.conflicts[0].identitiesWithoutSource, 0);
   assert.equal(body.conflicts[0].identitiesWithExactlyOneSource, 2);
   assert.equal(body.conflicts[0].identitiesWithMultipleSources, 0);
+  assert.deepEqual(body.conflicts[0].identityPairSourceOverlap, {
+    possiblePairs: 1, overlappingPairs: 1, disjointPairs: 0, overlappingPairPercent: 100,
+  });
   assert.equal(body.counts.conflictGroupsWithSameSourceNameCollisions, 1);
   assert.equal(body.conflicts[0].sharedNameCount, 1);
   assert.equal(body.conflicts[0].identitiesWithSharedNames, 2);
@@ -400,6 +403,7 @@ test('summary-only compatibility matches each filtered format, omits node metada
   assert.deepEqual(summary.summary, full.summary);
   assert.deepEqual(summary.byFormat, full.byFormat);
   assert.deepEqual(summary.formatReadinessComparisons, full.formatReadinessComparisons);
+  assert.deepEqual(summary.fallbackRecommendations, full.fallbackRecommendations);
   assert.equal(summary.formatReadinessComparisons.length, 10);
   assert.deepEqual(summary.formatReadinessComparisons[0], { from: 'clash', to: 'mihomo', bothReady: 1,
     fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 });
@@ -420,6 +424,7 @@ test('summary-only compatibility matches each filtered format, omits node metada
   const one = await (await view.call('/api' + path + '&summary=1&format=mihomo', 'admin')).json() as any;
   assert.deepEqual(one.byFormat, [summary.byFormat[1]]);
   assert.deepEqual(one.formatReadinessComparisons, []);
+  assert.deepEqual(one.fallbackRecommendations, []);
   assert.deepEqual(one.summary, { lossless: 1, partial: 0, unsupported: 0 });
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy: { ...policy, includeCountries: ['DE'] } })).status, 200);
   const empty = await (await view.call('/api' + path + '&summary=1&format=clash', 'admin')).json() as any;
@@ -450,6 +455,11 @@ test('compatibility issue view keeps sample totals and includes only affected no
   assert.deepEqual(issues.summary, full.summary);
   assert.deepEqual(issues.byFormat, full.byFormat);
   assert.deepEqual(issues.formatReadinessComparisons, full.formatReadinessComparisons);
+  assert.deepEqual(issues.fallbackRecommendations, full.fallbackRecommendations);
+  const singboxFallback = full.fallbackRecommendations.find((item: any) => item.format === 'singbox');
+  assert.ok(singboxFallback);
+  assert.equal(singboxFallback.alternatives.find((item: any) => item.format === 'links').recoveredNodes, 1);
+  assert.doesNotMatch(JSON.stringify(full.fallbackRecommendations), /PRIVATE|private\.invalid|node-us/);
   assert.deepEqual(issues.formatReadinessComparisons[1], { from: 'clash', to: 'singbox', bothReady: 1,
     fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 });
   assert.deepEqual(issues.limits, full.limits);

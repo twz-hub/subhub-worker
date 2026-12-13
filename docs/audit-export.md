@@ -79,6 +79,12 @@ matching entry for that action failed, `trailing` gives the final run's
 only trailing runs remain. A later success alone cannot establish that the
 same request was retried or that an incident was resolved.
 
+`summary.longestFailureRunElapsedByAction` selects the failure run with the
+widest time span for each action. `from` and `through` are the earliest and
+latest timestamps in that run, even if they occur out of order. `elapsedMs`
+is their difference, and `count` covers the whole run. Ties keep the first
+run in audit ID order. This span cannot establish incident duration.
+
 `summary.longestFailureRun` reports the longest sequence of consecutive
 `failed` outcomes in the filtered retained entries, with its count and first/
 last timestamps; it is null when the selection contains no failures. Sequence

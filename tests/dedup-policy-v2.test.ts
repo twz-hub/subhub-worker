@@ -87,6 +87,7 @@ test('pinned-first and configured source priority are explicit and cross-source 
   assert.equal(result.groups[0].membersWithConfiguredSourcePriority, 2);
   assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2, sharedSourceCount: 1,
     commonSourceCount: 1, maxIdentitiesPerSource: 2,
+    identityPairSourceOverlap: { possiblePairs: 1, overlappingPairs: 1, disjointPairs: 0, overlappingPairPercent: 100 },
     identitiesWithoutSource: 0, identitiesWithExactlyOneSource: 1, identitiesWithMultipleSources: 1,
     sharedNameCount: 0, identitiesWithSharedNames: 0, sameSourceNameCount: 0, sourcesWithNameCollisions: 0,
     reason: 'same-endpoint-different-identity' }]);
@@ -197,6 +198,26 @@ test('pairwise source overlap cannot imply a common source across every endpoint
     unattributed.conflicts[0].identitiesWithMultipleSources], [3, 0, 0]);
 });
 
+test('endpoint conflict summarizes identity-pair source overlap without exposing source links', () => {
+  const nodes = [
+    { id: 'identity-a', fingerprint, endpointFingerprint, sourceIds: ['PRIVATE_SHARED'] },
+    { id: 'identity-b-one', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_SHARED'] },
+    { id: 'identity-b-two', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_SECOND'] },
+    { id: 'identity-c', fingerprint: 'd'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_THIRD'] },
+    { id: 'identity-d', fingerprint: 'e'.repeat(64), endpointFingerprint },
+  ];
+  const plan = buildDedupPolicyV2(nodes), overlap = plan.conflicts[0].identityPairSourceOverlap;
+  assert.deepEqual(overlap, { possiblePairs: 6, overlappingPairs: 1, disjointPairs: 5, overlappingPairPercent: 16.7 });
+  assert.equal(overlap.overlappingPairs + overlap.disjointPairs, overlap.possiblePairs);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.doesNotMatch(JSON.stringify(overlap), /PRIVATE|[a-f0-9]{64}/);
+  assert.deepEqual(buildDedupPolicyV2([
+    { id: 'first', fingerprint, endpointFingerprint },
+    { id: 'second', fingerprint: 'c'.repeat(64), endpointFingerprint },
+  ]).conflicts[0].identityPairSourceOverlap,
+  { possiblePairs: 1, overlappingPairs: 0, disjointPairs: 1, overlappingPairPercent: 0 });
+});
+
 test('endpoint conflict source coverage partitions identities after combining all member links', () => {
   const nodes = [
     { id: 'unmapped', fingerprint, endpointFingerprint },
@@ -247,6 +268,7 @@ test('endpoint conflicts count same-source name collisions without exposing name
   const plan = buildDedupPolicyV2(nodes);
   assert.deepEqual(plan.conflicts[0], { ids: ['different-name', 'one-a', 'one-b', 'two'], identityCount: 4,
     commonSourceCount: 0, maxIdentitiesPerSource: 3,
+    identityPairSourceOverlap: { possiblePairs: 6, overlappingPairs: 3, disjointPairs: 3, overlappingPairPercent: 50 },
     distinctSources: 3, sharedSourceCount: 1, identitiesWithoutSource: 0, identitiesWithExactlyOneSource: 3,
     identitiesWithMultipleSources: 1, sharedNameCount: 1,
     identitiesWithSharedNames: 3, sameSourceNameCount: 1, sourcesWithNameCollisions: 1,

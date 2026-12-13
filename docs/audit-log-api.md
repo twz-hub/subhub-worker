@@ -22,6 +22,8 @@
 
 二十五期新增 `matchingSummary.failureRunOutcomesByAction`，按动作名升序列出出现过失败的动作。每段连续失败只计一次。下一条同动作记录为成功时计入 `followedBySuccess`，为拒绝时计入 `followedByRejection`。若该动作在匹配样本中以失败结束，`trailing` 给出末段的 `count`、`from` 和 `through`，否则为 `null`。其他动作不会中断连续失败。
 
+二十六期新增 `matchingSummary.longestFailureRunElapsedByAction`，按动作名升序列出事件时间跨度最大的连续失败段。每项包含 `count`、事件时间范围 `from`、`through` 和 `elapsedMs`。跨度取该段所有事件时间的最早与最晚值；跨度相同时保留按审计 ID 升序遇到的第一段，单个失败事件跨度为零。审计 ID 定义连续段，事件时间可能乱序，因此该字段只描述观测到的时间范围，不代表请求耗时或故障持续时间。查询过滤和分页语义不变。
+
 统计沿用筛选后、分页前的审计 ID 顺序。`outcome=failed` 会隐藏后续成功和拒绝，各动作只剩一段末尾失败。单凭匹配样本无法判断操作是否为同一次请求的重试，也无法确认故障是否已恢复。
 
 用相同筛选条件导出时，去掉 `before` 和 `limit`。保留记录不变时，JSON 和 NDJSON 的 `summary` 均与 `matchingSummary` 一致。查询不会冻结审计窗口，两次请求之间可能有新增、到期或淘汰的记录。

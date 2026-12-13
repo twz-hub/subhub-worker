@@ -31,6 +31,9 @@ export interface ExportCompatibilityPlan {
   formatReadinessComparisons: Array<{ from: ExportCompatibilityFormat; to: ExportCompatibilityFormat;
     bothReady: number; fromOnlyReady: number; toOnlyReady: number; neitherReady: number;
     fromOnlyEvaluated: number; toOnlyEvaluated: number }>;
+  fallbackRecommendations: Array<{ format: ExportCompatibilityFormat; alternatives: Array<{
+    format: ExportCompatibilityFormat; recoveredNodes: number; blockedInBoth: number; lostReadyNodes: number;
+  }> }>;
   byFormat: Array<Record<ExportCompatibilityStatus, number> & {
     format: ExportCompatibilityFormat;
     evaluatedNodes: number;
@@ -85,6 +88,26 @@ export function compareFormatReadiness(samples: Array<{ format: ExportCompatibil
     return { from: fromSample.format, to: toSample.format, bothReady, fromOnlyReady, toOnlyReady, neitherReady,
       fromOnlyEvaluated: fromSample.ready.size - common, toOnlyEvaluated: toSample.ready.size - common };
   }));
+}
+
+export function recommendExportFallbacks(samples: Array<{ format: ExportCompatibilityFormat; ready: ReadonlyMap<string, boolean> }>) {
+  if (samples.length < 2) return [];
+  return samples.flatMap((sample, index) => {
+    if (![...sample.ready.values()].some(ready => !ready)) return [];
+    const alternatives = samples.filter((_, otherIndex) => otherIndex !== index).map(alternative => {
+      let recoveredNodes = 0, blockedInBoth = 0, lostReadyNodes = 0;
+      for (const [id, sourceReady] of sample.ready) {
+        const alternativeReady = alternative.ready.get(id);
+        if (alternativeReady === undefined) continue;
+        if (!sourceReady && alternativeReady) recoveredNodes++;
+        else if (!sourceReady && !alternativeReady) blockedInBoth++;
+        else if (sourceReady && !alternativeReady) lostReadyNodes++;
+      }
+      return { format: alternative.format, recoveredNodes, blockedInBoth, lostReadyNodes };
+    }).sort((left, right) => right.recoveredNodes - left.recoveredNodes || left.lostReadyNodes - right.lostReadyNodes ||
+      compareText(left.format, right.format));
+    return [{ format: sample.format, alternatives }];
+  });
 }
 
 function droppedFieldCategory(field: string): DroppedFieldCategory {
@@ -274,6 +297,8 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
   });
   const formatReadinessComparisons = selected.length === 1 ? [] : compareFormatReadiness(selected.map((format, index) => ({ format,
     ready: new Map(nodes.map((node, nodeIndex) => [String(nodeIndex), !hasExportIssue(node.diagnostics[index])])) })));
+  const fallbackRecommendations = recommendExportFallbacks(selected.map((format, index) => ({ format,
+    ready: new Map(nodes.map((node, nodeIndex) => [String(nodeIndex), !hasExportIssue(node.diagnostics[index])])) })));
   return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary,
-    formatReadinessComparisons, byFormat };
+    formatReadinessComparisons, fallbackRecommendations, byFormat };
 }

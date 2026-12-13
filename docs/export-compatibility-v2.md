@@ -86,6 +86,18 @@ The denominator is that format's `evaluatedNodes`. Independent rounding can
 make the percentages sum to 99.9 or 100.1. All three are `null` for an empty
 sample. The band uses counts before rounding.
 
+## Phase 26 fallback recommendations
+
+`fallbackRecommendations` includes formats with at least one issue in the
+bounded evaluation sample. Each alternative is ordered by most recovered
+blocked nodes, fewest currently-ready nodes lost, then format name. The three
+counts compare only nodes evaluated in both formats: `recoveredNodes` becomes
+directly exportable in the alternative, `blockedInBoth` remains blocked, and
+`lostReadyNodes` was directly exportable in the original but not the
+alternative. An empty list means no selected format has blocked nodes or only
+one format was evaluated. These are compatibility estimates, not claims that
+the resulting client configurations are semantically equivalent.
+
 | `coverageBand` | Evaluated sample |
 | --- | --- |
 | `no_samples` | Empty |
