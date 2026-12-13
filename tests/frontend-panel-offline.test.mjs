@@ -378,6 +378,20 @@ test('offline queue controls never move focus to removal implicitly', () => {
   assert.equal(view.document.activeElement, view.root.querySelector('.offline-queue-remove'));
 });
 
+test('queue controls reference their manual-only safety instructions for assistive technology', () => {
+  const view = fixture(() => assert.fail('no automatic reads'), () => assert.fail('no automatic reads'));
+  const note = descendants(view.root).find(node => node.id === 'offline-queue-note');
+  assert.ok(note);
+  assert.match(note.textContent, /不会自动读取/);
+  const add = view.root.querySelector('.offline-queue-add');
+  assert.equal(add.attributes['aria-describedby'], note.id);
+  add.onclick();
+  const retry = view.root.querySelector('.offline-queue-retry');
+  assert.equal(retry.attributes['aria-describedby'], note.id);
+  view.setLanguage('en'); view.api.sync();
+  assert.match(descendants(view.root).find(node => node.id === 'offline-queue-note').textContent, /manual reads only/);
+});
+
 test('pending source reads lock competing controls and restore them after failure', async () => {
   let finish, overviewReads = 0;
   const view = fixture(() => { overviewReads++; }, () => new Promise(resolve => { finish = resolve; }));

@@ -420,6 +420,53 @@ test('group history exposes each safe summary and restores a selected independen
   assert.equal(view.calls.at(-1)?.payload && (view.calls.at(-1)?.payload as { group: string }).group, 'Old');
 });
 
+test('history restores keyboard focus by record with browser-like children and no implicit switch to a different restore action', async () => {
+  const { view, change } = groupHistory();
+  await change(); await change();
+  const history = view.toolbar.children[2];
+  history.open = true;
+  const list = history.children[1];
+  const restore = (index: number) => list.children[index].children[1];
+  restore(1).focus();
+  list.children = { 0: list.children[0], 1: list.children[1], length: 2 };
+  view.context.window.SubHubNodeBatch!.update();
+  assert.equal(view.document.activeElement, restore(1));
+  view.confirmation.resolve(false);
+  assert.equal(await restore(1).click(), false);
+  assert.equal(view.document.activeElement, restore(1));
+  assert.equal(view.calls.length, 2);
+  Object.assign(view.context, { confirmModal: async () => true });
+  restore(0).focus();
+  assert.equal(await restore(0).click(), true);
+  assert.equal(view.document.activeElement, history.children[0]);
+  restore(0).focus();
+  assert.equal(await restore(0).click(), true);
+  assert.equal(view.document.activeElement, view.buttons.get('btnGroupSelected'));
+});
+
+test('history expiry and cancellation never redirect focus to another change or away from external controls', async () => {
+  const { view, change } = groupHistory();
+  await change(); view.advance(60000); await change();
+  const history = view.toolbar.children[2];
+  history.open = true;
+  const list = history.children[1];
+  list.children[1].children[1].focus();
+  view.advance(60000);
+  assert.equal(view.document.activeElement, history.children[0]);
+  const latest = list.children[0].children[1];
+  latest.focus();
+  const pending = latest.click();
+  const external = { tag: 'external' };
+  view.document.activeElement = external;
+  view.confirmation.resolve(false);
+  assert.equal(await pending, false);
+  assert.equal(view.document.activeElement, external);
+  assert.equal(view.calls.length, 2);
+  history.children[0].focus();
+  view.advance(60000);
+  assert.equal(view.document.activeElement, view.buttons.get('btnGroupSelected'));
+});
+
 test('history expiry removes only expired entries and never submits writes', async () => {
   const { view, change } = groupHistory();
   await change(); view.advance(60000); await change();

@@ -166,6 +166,9 @@
     const heading = create('h4', '', text(`待手动读取 ${queue.size} 项`, `Pending manual reads (${queue.size})`));
     heading.setAttribute('role', 'status');
     section.appendChild(heading);
+    const note = create('p', 'offline-queue-note', text('待办只是在本页内存中的手动读取提醒，不会自动读取、同步远程订阅或重放写入；页面隐藏、刷新或退出登录时清除。', 'These are in-memory reminders for manual reads only. They never trigger automatic reads, sync remote subscriptions or replay writes, and are cleared when the page is hidden, reloaded or signed out.'));
+    note.id = 'offline-queue-note';
+    section.appendChild(note);
     const tasks = { refresh: text('总览', 'Overview'), sources: text('订阅来源列表', 'Subscription sources') };
     const preferred = focus?.queueAction === 'add' ? 'retry' : focus?.queueAction;
     let target;
@@ -174,6 +177,7 @@
       button.type = 'button'; button.dataset.queueId = task; button.dataset.queueAction = action;
       button.disabled = disabled || retrying;
       button.setAttribute('aria-label', action === 'add' ? caption : caption + ' · ' + tasks[task]);
+      button.setAttribute('aria-describedby', 'offline-queue-note');
       if (focus?.queueId === task && !button.disabled && (action === preferred || action === 'add')) target = button;
       return button;
     };
@@ -206,7 +210,6 @@
       list.appendChild(row);
     }
     section.appendChild(list);
-    section.appendChild(create('p', 'offline-queue-note', text('联网后请逐项手动读取。待办只保存在本页内存，页面隐藏、刷新或退出登录后清空。不会同步远程订阅或重放写入操作。', 'Refresh each item manually after reconnecting. In-memory reminders are cleared on logout, reload or when the page is hidden. No remote subscription sync or write replay.')));
     root.appendChild(section);
     return target;
   }

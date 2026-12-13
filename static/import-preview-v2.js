@@ -4,6 +4,7 @@
   const MAX_ITEMS = 60;
   const MAX_TEXT = 256;
   const owners = new WeakMap();
+  let diffSequence = 0;
   const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const text = (value, fallback = '') => typeof value === 'string' && value.length <= MAX_TEXT ? value : fallback;
   const language = value => value === 'en' ? 'en' : 'zh';
@@ -85,6 +86,7 @@
       const skipped = [...choices.values()].filter(value => value === 'skip').length;
       const merged = choices.size - skipped;
       const details = [label(`跳过 ${skipped} 行，合并 ${merged} 行，将提交 ${remaining} 行。`, `${skipped} skipped, ${merged} merged, ${remaining} lines to submit.`)];
+      if (!remaining) details.push(label('所有预览行都已跳过，不能提交空导入。请使用“恢复所有重复项为保留原行”，或将至少一行改为“保留原行”。', 'Every preview line is skipped, so an empty import cannot be submitted. Use “Reset all duplicates to Keep line” or change at least one line to “Keep line”.'));
       const hidden = hiddenChanges().length;
       if (hidden) details.push(label(`其中 ${hidden} 条改动已被筛选隐藏，确认时仍会生效。`, `Changes to ${hidden} filtered-out lines will still apply on confirmation.`));
       review.hidden = !hidden;
@@ -157,6 +159,7 @@
         const first = targets.has(index) ? firstIndex + 1 : null;
         if (first !== null) {
           const diff = doc.createElement('div'); diff.className = 'import-preview-v2-diff';
+          diff.id = 'import-preview-v2-diff-' + ++diffSequence;
           const oldName = doc.createElement('span'); oldName.className = 'import-preview-v2-diff-old';
           oldName.textContent = label('本批新增名称：', 'Name in this batch: ') + data.items[firstIndex].name;
           const newName = doc.createElement('span'); newName.className = 'import-preview-v2-diff-new';
@@ -166,6 +169,7 @@
         }
         const select = choice(label(`处理第 ${index + 1} 行 · `, `Action for line ${index + 1} · `) + item.name,
           targets.has(index) && label(`用此名称覆盖本批第 ${first} 行`, `Replace the name on line ${first}`));
+        if (first !== null) select.setAttribute('aria-describedby', row.children.find(child => child.className === 'import-preview-v2-diff').id);
         select.value = choices.get(index) || 'keep';
         select.disabled = busy;
         visible.set(index, select);
