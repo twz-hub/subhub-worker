@@ -8,4 +8,5 @@
 .panel-layout-presets [aria-pressed="true"] { border-color: var(--accent); color: var(--text); }
 .panel-layout-current-preset { padding: .45rem .7rem; border: 1px solid var(--border); border-radius: 999px; color: var(--text-dim); }
 .panel-layout :is(button,input):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.panel-layout-list li:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
 @media (max-width: 480px) { .panel-layout { padding: .75rem; } .panel-layout-list { padding-inline-start: 0; } }

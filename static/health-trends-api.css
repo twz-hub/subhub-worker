@@ -7,6 +7,7 @@
 .health-trends-api :is(button, select, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .health-trends-content svg { display: block; width: 100%; height: auto; color: var(--ok); }
 .health-trends-content circle { fill: currentColor; }
+.health-trends-content circle:focus-visible { stroke: var(--accent); stroke-width: 3; }
 .health-trends-content path { fill: none; stroke: currentColor; stroke-width: 2; }
 .health-trends-rate-tick { fill: var(--text-dim); font-size: 12px; }
 .health-trends-api details { overflow-x: auto; }

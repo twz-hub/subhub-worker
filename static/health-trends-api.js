@@ -190,6 +190,8 @@
       points.push(`${points.length && data.buckets[index - 1]?.latency !== null ? 'L' : 'M'}${x} ${y}`);
       const circle = document.createElementNS(namespace, 'circle');
       circle.setAttribute('cx', String(x)); circle.setAttribute('cy', String(y)); circle.setAttribute('r', '4');
+      circle.setAttribute('tabindex', '0');
+      circle.setAttribute('aria-label', latencyPointDescription(bucket));
       const title = document.createElementNS(namespace, 'title');
       title.textContent = latencyPointDescription(bucket);
       circle.appendChild(title); svg.appendChild(circle);
@@ -242,6 +244,8 @@
       const vertical = 140 - bucket.rate * 1.2;
       const point = document.createElementNS(namespace, 'circle');
       point.setAttribute('cx', String(horizontal)); point.setAttribute('cy', String(vertical)); point.setAttribute('r', '4');
+      point.setAttribute('tabindex', '0');
+      point.setAttribute('aria-label', bucket.day + ' · ' + bucket.rate + '% · ' + bucket.samples + label(' 个样本，失败 ', ' samples, failed ') + bucket.failures);
       const title = document.createElementNS(namespace, 'title');
       title.textContent = bucket.day + ' · ' + bucket.rate + '% · ' + bucket.samples + label(' 个样本，失败 ', ' samples, failed ') + bucket.failures;
       point.appendChild(title); svg.appendChild(point);

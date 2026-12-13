@@ -24,6 +24,13 @@ test('server addresses are hidden by default and revealed only by explicit acces
   toggle.click();
   assert.doesNotMatch(flatten(view.list), /private\.example/);
 });
+test('revealed IPv6 endpoints bracket the host before appending the port', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 1, items: [{ name: 'ipv6', type: 'vless', server: '2001:db8::7', port: 443 }] });
+  const toggle = parent.children.flatMap(node => node.children).find(child => child.className?.includes('address-toggle'));
+  toggle.click();
+  assert.match(flatten(view.list), /\[2001:db8::7\]:443/);
+});
 test('local name and protocol search composes with status filters without changing import scope', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 3, new_count: 2, dup_count: 1, items: [

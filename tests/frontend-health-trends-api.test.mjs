@@ -55,7 +55,10 @@ test('trends load on demand, cache for the scope and expose only bounded aggrega
   const rateChart = view.root.children[3].children.find(node => node.tag === 'svg' && node.children.some(child => child.tag === 'circle'));
   assert.match(rateChart.attributes['aria-label'], /纵轴百分比/);
   assert.deepEqual(rateChart.children.filter(child => child.tag === 'text').map(child => child.textContent), ['100%', '50%', '0%']);
-  assert.match(rateChart.children.find(child => child.tag === 'circle').children[0].textContent, /1 个样本，失败 0/);
+  const ratePoint = rateChart.children.find(child => child.tag === 'circle');
+  assert.equal(ratePoint.attributes.tabindex, '0');
+  assert.match(ratePoint.attributes['aria-label'], /1 个样本，失败 0/);
+  assert.match(ratePoint.children[0].textContent, /1 个样本，失败 0/);
   assert.match(view.root.textContent, /无样本日不代表故障/);
   assert.match(view.root.textContent, /完整 UTC 日采样：0\/6 天达到 3 个样本/);
   assert.match(view.root.textContent, /最长采样空白：5 天/);
@@ -83,6 +86,7 @@ test('latency chart keeps gaps, zero latency and millisecond ticks separate from
   const chart = view.root.children[3].children.find(node => node.tag === 'svg' && /延迟中位数趋势/.test(node.attributes['aria-label'] || ''));
   assert.ok(chart);
   assert.deepEqual(chart.children.filter(node => node.tag === 'text').map(node => node.textContent), ['25 ms', '0 ms']);
+  assert.ok(chart.children.filter(node => node.tag === 'circle').every(node => node.attributes.tabindex === '0' && /ms$/.test(node.attributes['aria-label'])));
   const path = chart.children.find(node => node.tag === 'path').attributes.d;
   assert.equal((path.match(/M/g) || []).length, 2);
   assert.equal(path.includes('L'), false);

@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-layout.js', import.meta.url), 'utf8');
+const styles = readFileSync(new URL('../static/panel-layout.css', import.meta.url), 'utf8');
 const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendarMount', 'healthAnalyticsMount', 'healthTrendsMount', 'panelObservationsMount', 'panelSyncTimelineMount', 'panelChartPngMount'];
 function fixture(blocked = false, lang = 'zh') {
   let language = lang;
@@ -156,6 +157,10 @@ test('boundary Alt+Arrow keys remain native when an item cannot move further', (
   list.children.at(-1).events.keydown({ target: list.children.at(-1), altKey: true, key: 'ArrowDown', preventDefault() { prevented = true; } });
   assert.equal(prevented, false);
   assert.equal(view.storage.size, 0);
+});
+
+test('reorderable list items have a visible keyboard focus indicator', () => {
+  assert.match(styles, /\.panel-layout-list\s+li:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--accent\)/);
 });
 
 test('language updates preserve opt-in editing state and refresh labels', () => {
