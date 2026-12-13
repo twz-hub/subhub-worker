@@ -151,6 +151,7 @@ test('failover previews project the same backup freshness after restart without 
     assert.deepEqual(body.selectionLossScenarios, [
       { unavailableSourceId: 'source-c', groupsWithoutAlternative: 0,
         replacements: [{ sourceId: 'source-b', redirectedGroups: 1, totalSelectedGroups: 1 }],
+        worstAdditionalLoss: { sourceId: 'source-b', additionalUnselectedGroups: 1, tiedSources: 1 },
         projectedSelectionCoverage: { unselectedGroups: 0, singleSourceGroups: 1, redundantGroups: 0 },
         projectedSelectionConcentration: { selectedGroups: 1, distinctSelectedSources: 1,
           largestSourceSharePercent: 100, herfindahlIndex: 10_000 } },
@@ -185,6 +186,9 @@ test('dedup finds same-name endpoint conflicts in a unique-fingerprint inventory
   assert.equal(body.counts.conflictGroupsWithCommonSources, 1);
   assert.equal(body.conflicts[0].commonSourceCount, 1);
   assert.equal(body.conflicts[0].maxIdentitiesPerSource, 2);
+  assert.equal(body.conflicts[0].identitiesWithoutSource, 0);
+  assert.equal(body.conflicts[0].identitiesWithExactlyOneSource, 2);
+  assert.equal(body.conflicts[0].identitiesWithMultipleSources, 0);
   assert.equal(body.counts.conflictGroupsWithSameSourceNameCollisions, 1);
   assert.equal(body.conflicts[0].sharedNameCount, 1);
   assert.equal(body.conflicts[0].identitiesWithSharedNames, 2);
@@ -244,6 +248,13 @@ test('summary-only compatibility matches each filtered format, omits node metada
   assert.doesNotMatch(JSON.stringify(summary), /node-us|node-jp|PRIVATE|private\.invalid|preservedFields|droppedFields/);
   assert.deepEqual(summary.summary, full.summary);
   assert.deepEqual(summary.byFormat, full.byFormat);
+  assert.deepEqual(summary.formatReadinessComparisons, full.formatReadinessComparisons);
+  assert.equal(summary.formatReadinessComparisons.length, 10);
+  assert.deepEqual(summary.formatReadinessComparisons[0], { from: 'clash', to: 'mihomo', bothReady: 1,
+    fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 });
+  const defaultLimit = await (await view.call('/api/export/compatibility?summary=1', 'admin')).json() as any;
+  assert.deepEqual(defaultLimit.formatReadinessComparisons[1], { from: 'clash', to: 'singbox', bothReady: 1,
+    fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 1 });
   assert.deepEqual(summary.summary, { lossless: 5, partial: 0, unsupported: 0 });
   assert.equal(summary.limits.truncated, true);
   assert.deepEqual(summary.byFormat.map((item: any) => [item.format, item.selectedNodes, item.evaluatedNodes, item.truncated]), [
@@ -257,6 +268,7 @@ test('summary-only compatibility matches each filtered format, omits node metada
   }
   const one = await (await view.call('/api' + path + '&summary=1&format=mihomo', 'admin')).json() as any;
   assert.deepEqual(one.byFormat, [summary.byFormat[1]]);
+  assert.deepEqual(one.formatReadinessComparisons, []);
   assert.deepEqual(one.summary, { lossless: 1, partial: 0, unsupported: 0 });
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy: { ...policy, includeCountries: ['DE'] } })).status, 200);
   const empty = await (await view.call('/api' + path + '&summary=1&format=clash', 'admin')).json() as any;
@@ -286,6 +298,9 @@ test('compatibility issue view keeps sample totals and includes only affected no
   assert.equal(issues.issuesOnly, true);
   assert.deepEqual(issues.summary, full.summary);
   assert.deepEqual(issues.byFormat, full.byFormat);
+  assert.deepEqual(issues.formatReadinessComparisons, full.formatReadinessComparisons);
+  assert.deepEqual(issues.formatReadinessComparisons[1], { from: 'clash', to: 'singbox', bothReady: 1,
+    fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 });
   assert.deepEqual(issues.limits, full.limits);
   assert.equal(issues.nodes.length, 1);
   assert.equal(issues.nodes[0].id, 'node-us');
@@ -300,6 +315,7 @@ test('compatibility issue view keeps sample totals and includes only affected no
     { category: 'protocol', count: 1 }, { category: 'transport', count: 1 },
   ]);
   const summary = await (await view.call('/api' + path + '?summary=1', 'admin')).json() as any;
+  assert.deepEqual(summary.formatReadinessComparisons, full.formatReadinessComparisons);
   assert.deepEqual(summary.byFormat, full.byFormat);
   assert.doesNotMatch(JSON.stringify(summary), /uuid|xhttp-opts|PRIVATE|node-us/);
   assert.doesNotMatch(JSON.stringify(issues), /node-jp|PRIVATE|private\.invalid/);
@@ -376,6 +392,10 @@ test('recent activity bounds reproduce the retained sample after restart without
   assert.deepEqual(preview.matchingSummary.byStatus, [{ status: 403, count: 1 }, { status: 503, count: 1 }]);
   assert.deepEqual(preview.matchingSummary.longestFailureRunByAction, [
     { action: 'POST /api/restore', count: 1, from: recent.until, through: recent.until },
+  ]);
+  assert.deepEqual(preview.matchingSummary.failureRunOutcomesByAction, [
+    { action: 'POST /api/restore', followedBySuccess: 0, followedByRejection: 0,
+      trailing: { count: 1, from: recent.until, through: recent.until } },
   ]);
   assert.deepEqual(preview.matchingSummary.byActionOutcome, [
     { action: 'POST /api/restore', success: 0, rejected: 0, failed: 1, total: 1 },

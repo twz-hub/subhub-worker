@@ -28,6 +28,9 @@ export interface ExportCompatibilityPlan {
   formats: ExportCompatibilityFormat[];
   nodes: Array<{ id: string; diagnostics: ExportCompatibilityDiagnostic[] }>;
   summary: Record<ExportCompatibilityStatus, number>;
+  formatReadinessComparisons: Array<{ from: ExportCompatibilityFormat; to: ExportCompatibilityFormat;
+    bothReady: number; fromOnlyReady: number; toOnlyReady: number; neitherReady: number;
+    fromOnlyEvaluated: number; toOnlyEvaluated: number }>;
   byFormat: Array<Record<ExportCompatibilityStatus, number> & {
     format: ExportCompatibilityFormat;
     evaluatedNodes: number;
@@ -66,6 +69,23 @@ function coverageBand(lossless: number, partial: number, unsupported: number): E
   return lossless + partial > unsupported ? 'mostly_exportable' : 'mostly_unsupported';
 }
 const supportNoticeCodes = new Set(['PIN_SHA256_SUPPORTED', 'XHTTP_LINK_SUPPORTED']);
+
+export function compareFormatReadiness(samples: Array<{ format: ExportCompatibilityFormat; ready: ReadonlyMap<string, boolean> }>) {
+  return samples.flatMap((fromSample, fromIndex) => samples.slice(fromIndex + 1).map(toSample => {
+    let bothReady = 0, fromOnlyReady = 0, toOnlyReady = 0, neitherReady = 0, common = 0;
+    for (const [id, fromReady] of fromSample.ready) {
+      const toReady = toSample.ready.get(id);
+      if (toReady === undefined) continue;
+      common++;
+      if (fromReady && toReady) bothReady++;
+      else if (fromReady) fromOnlyReady++;
+      else if (toReady) toOnlyReady++;
+      else neitherReady++;
+    }
+    return { from: fromSample.format, to: toSample.format, bothReady, fromOnlyReady, toOnlyReady, neitherReady,
+      fromOnlyEvaluated: fromSample.ready.size - common, toOnlyEvaluated: toSample.ready.size - common };
+  }));
+}
 
 function droppedFieldCategory(field: string): DroppedFieldCategory {
   if (field === 'server' || field === 'port') return 'endpoint';
@@ -252,5 +272,8 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
       droppedFieldCategories: [...droppedFieldCategories].sort(([left], [right]) => compareText(left, right))
         .map(([category, count]) => ({ category, count })) };
   });
-  return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
+  const formatReadinessComparisons = selected.length === 1 ? [] : compareFormatReadiness(selected.map((format, index) => ({ format,
+    ready: new Map(nodes.map((node, nodeIndex) => [String(nodeIndex), !hasExportIssue(node.diagnostics[index])])) })));
+  return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary,
+    formatReadinessComparisons, byFormat };
 }

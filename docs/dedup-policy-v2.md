@@ -99,3 +99,9 @@ is an aggregate only and does not alter keeper selection.
 `counts.conflictGroupsWithCommonSources` 统计至少有一个来源关联组内全部身份的端点冲突组数。管理员可以优先复核这些组的来源配置。每组的 `commonSourceCount` 表示覆盖全部身份的来源数，`maxIdentitiesPerSource` 表示单个来源最多关联的不同身份数。若三个身份分别属于 A 和 B、B 和 C、C 和 A，则 `sharedSourceCount` 为 3，`commonSourceCount` 为 0，`maxIdentitiesPerSource` 为 2。
 
 同一端点内，同一身份的成员先合并来源并去重。同一来源对该身份只计一次。直接调用规划器时，没有来源的身份仍计入身份总数，整组没有来源时两个新计数均为 0。API 中 `manual` 和 `legacy` 仍表示归属分类，无法证明属于同一订阅。新字段仅返回数量，不影响保留者选择。
+
+## 二十五期 冲突身份的来源覆盖
+
+每个端点冲突增加 `identitiesWithoutSource` 与 `identitiesWithExactlyOneSource`。它们与 `identitiesWithMultipleSources` 一起把不同身份按来源数 0、1、多分成互斥组，三项之和等于 `identityCount`。它们帮助区分来源归属缺失、单一来源和多来源身份，避免仅看共享来源计数而忽略缺少归属的身份。
+
+先按身份指纹合并成员来源，再在该身份内去重来源。同一身份的所有成员均无来源才计入 `identitiesWithoutSource`。相同来源在重复节点上出现多次仍仅计一个。API 的 `manual` 和 `legacy` 各算一个来源分类，不能据此推断实际订阅数量。新增统计不输出来源 ID、指纹或节点字段值，不改变保留者选择。

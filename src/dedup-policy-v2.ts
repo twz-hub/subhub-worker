@@ -57,7 +57,8 @@ export interface DedupPolicyV2Plan {
   }>;
   conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
     commonSourceCount: number; maxIdentitiesPerSource: number;
-    identitiesWithMultipleSources: number; sharedNameCount: number; identitiesWithSharedNames: number;
+    identitiesWithoutSource: number; identitiesWithExactlyOneSource: number; identitiesWithMultipleSources: number;
+    sharedNameCount: number; identitiesWithSharedNames: number;
     sameSourceNameCount: number; sourcesWithNameCollisions: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
@@ -291,9 +292,11 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       }
     }
     const identitiesPerSource = new Map<string, number>();
-    let identitiesWithMultipleSources = 0;
+    let identitiesWithoutSource = 0, identitiesWithExactlyOneSource = 0, identitiesWithMultipleSources = 0;
     for (const sources of sourcesByIdentity.values()) {
-      if (sources.size > 1) identitiesWithMultipleSources++;
+      if (sources.size === 0) identitiesWithoutSource++;
+      else if (sources.size === 1) identitiesWithExactlyOneSource++;
+      else identitiesWithMultipleSources++;
       for (const source of sources) identitiesPerSource.set(source, (identitiesPerSource.get(source) ?? 0) + 1);
     }
     let sharedSourceCount = 0, commonSourceCount = 0, maxIdentitiesPerSource = 0;
@@ -305,6 +308,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const sharedNames = [...byName.values()].filter(named => named.identities.size > 1);
     conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources: identitiesPerSource.size,
       sharedSourceCount, commonSourceCount, maxIdentitiesPerSource, identitiesWithMultipleSources,
+      identitiesWithoutSource, identitiesWithExactlyOneSource,
       sharedNameCount: sharedNames.length, identitiesWithSharedNames: new Set(sharedNames.flatMap(named => [...named.identities])).size,
       sameSourceNameCount: collidingNames.size, sourcesWithNameCollisions: collidingSources.size,
       reason: 'same-endpoint-different-identity' });

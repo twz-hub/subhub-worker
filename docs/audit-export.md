@@ -71,6 +71,14 @@ ascending audit IDs after filtering. A success or rejection interrupts the
 run for its own action only. Ties keep the first run. With `outcome=failed`,
 all failures for the same action in the selection form a single run.
 
+`summary.failureRunOutcomesByAction` uses the same order and selection. For
+each action with failures, `followedBySuccess` and `followedByRejection`
+count runs ended by a success or rejection of that action. If the last
+matching entry for that action failed, `trailing` gives the final run's
+`count`, `from` and `through`. Otherwise it is null. With `outcome=failed`,
+only trailing runs remain. A later success alone cannot establish that the
+same request was retried or that an incident was resolved.
+
 `summary.longestFailureRun` reports the longest sequence of consecutive
 `failed` outcomes in the filtered retained entries, with its count and first/
 last timestamps; it is null when the selection contains no failures. Sequence

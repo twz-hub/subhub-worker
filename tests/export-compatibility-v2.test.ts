@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildExportCompatibilityPlan, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
+import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
 import { buildConfig } from '../src/exporter.ts';
 
 test('reports supported formats without exposing values', () => {
@@ -10,6 +10,18 @@ test('reports supported formats without exposing values', () => {
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'clash')?.status, 'lossless');
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'singbox')?.status, 'unsupported');
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'links')?.status, 'lossless');
+  assert.deepEqual(plan.formatReadinessComparisons, [
+    { from: 'base64', to: 'clash', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'base64', to: 'links', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'base64', to: 'mihomo', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'base64', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'links', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'mihomo', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'links', to: 'mihomo', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'links', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'mihomo', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+  ]);
   assert.doesNotMatch(JSON.stringify(plan), /secret\.example|private-uuid|\/x/);
 });
 
@@ -45,6 +57,8 @@ test('per-format counts partition status and count each diagnostic code independ
       droppedFieldCategories: [{ category: 'authentication', count: 1 }, { category: 'endpoint', count: 3 }, { category: 'protocol', count: 3 }] },
   ]);
   assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
+  assert.deepEqual(plan.formatReadinessComparisons, [{ from: 'clash', to: 'links', bothReady: 0,
+    fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 2, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 }]);
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
   assert.deepEqual(buildExportCompatibilityPlan([], ['base64']).byFormat, [
     { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
@@ -53,6 +67,36 @@ test('per-format counts partition status and count each diagnostic code independ
       multipleMissingCredentialNodes: 0, blockedCauses: { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 0, both: 0 },
       blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0, droppedFieldCategories: [] },
   ]);
+  assert.deepEqual(buildExportCompatibilityPlan([], ['base64', 'links']).formatReadinessComparisons,
+    [{ from: 'base64', to: 'links', bothReady: 0, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0,
+      fromOnlyEvaluated: 0, toOnlyEvaluated: 0 }]);
+});
+
+test('format readiness comparisons are bounded to requested formats and do not expose node metadata', () => {
+  const plan = buildExportCompatibilityPlan([
+    { id: 'private-one', detail: { server: 'private.invalid', port: 443, type: 'vless', uuid: 'SECRET', network: 'xhttp', 'xhttp-opts': { path: '/secret' } } },
+    { id: 'private-two', detail: { server: 'private.invalid', port: 443, type: 'snell', psk: 'SECRET' } },
+  ], ['links', 'clash', 'singbox']);
+  assert.deepEqual(plan.formats, ['clash', 'links', 'singbox']);
+  assert.deepEqual(plan.formatReadinessComparisons, [
+    { from: 'clash', to: 'links', bothReady: 1, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'singbox', bothReady: 0, fromOnlyReady: 2, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'links', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 1, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+  ]);
+  for (const comparison of plan.formatReadinessComparisons) {
+    assert.equal(comparison.bothReady + comparison.fromOnlyReady + comparison.toOnlyReady + comparison.neitherReady +
+      comparison.fromOnlyEvaluated + comparison.toOnlyEvaluated, 2);
+  }
+  assert.deepEqual(buildExportCompatibilityPlan(plan.nodes.map(node => ({ id: node.id, detail: {} })), ['clash']).formatReadinessComparisons, []);
+  assert.doesNotMatch(JSON.stringify(plan.formatReadinessComparisons), /private|SECRET|private\.invalid/);
+});
+
+test('format readiness comparisons intersect ids and count unpaired evaluations separately', () => {
+  assert.deepEqual(compareFormatReadiness([
+    { format: 'clash', ready: new Map([['same', true], ['only-from', true], ['blocked', false]]) },
+    { format: 'links', ready: new Map([['same', false], ['only-to', true], ['blocked', false]]) },
+  ]), [{ from: 'clash', to: 'links', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 1,
+    fromOnlyEvaluated: 1, toOnlyEvaluated: 1 }]);
 });
 
 test('blocked diagnostics count distinct issues independently of credential fields and support notices', () => {

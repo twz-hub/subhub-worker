@@ -190,3 +190,18 @@ freshness, and every other observation stays fixed. The summary can reveal
 that successful redirection leaves no further backup; it does not estimate
 provider capacity or a later failure's effects, and changes no recommendation,
 cooldown, notification, or state.
+
+## Phase 26 exposure to a second source loss
+
+For each entry in `selectionLossScenarios`, `worstAdditionalLoss` identifies
+the remaining source whose loss would leave the most additional groups
+without an eligible option. The planner counts groups that have exactly one
+eligible source left after the first loss, including groups that kept their
+original selection. It holds all other observations fixed.
+
+`additionalUnselectedGroups` excludes groups already stranded by the first
+loss. Add it to `groupsWithoutAlternative` to get the combined impact.
+`tiedSources` counts all sources with that maximum impact, including the
+reported `sourceId`, which comes first in ascending ASCII order. If no group
+depends on a sole remaining source, `worstAdditionalLoss` is `null`. This
+diagnostic does not trigger a switch or update cooldowns.

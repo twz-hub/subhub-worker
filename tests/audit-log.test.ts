@@ -103,7 +103,8 @@ test('empty audit retention reports unknown oldest-entry age', () => {
   const result = auditLogPage(undefined, new URL('https://panel.invalid/api/audit'), now);
   assert.equal(result.matchingEntries, 0);
   assert.deepEqual(result.matchingSummary, { byAction: [], byStatus: [], byUtcDay: [],
-    byActionOutcome: [], byOutcome: { success: 0, rejected: 0, failed: 0 }, longestFailureRun: null, longestFailureRunByAction: [] });
+    byActionOutcome: [], byOutcome: { success: 0, rejected: 0, failed: 0 }, longestFailureRun: null,
+    longestFailureRunByAction: [], failureRunOutcomesByAction: [] });
   assert.equal(result.retention.oldestEntryAgeMs, null);
   assert.equal(result.retention.nextExpiryAt, null);
   assert.deepEqual(result.retention.expiringByAction, []);
@@ -210,6 +211,26 @@ test('interleaved operations preserve per-action failure runs before pagination 
   assert.deepEqual(filtered.longestFailureRunByAction, [{ action: settings, count: 5, from: at(6), through: at(0) }]);
   url.searchParams.set('outcome', 'rejected');
   assert.deepEqual(auditLogPage(state, url, now).matchingSummary.longestFailureRunByAction, []);
+});
+
+test('failure runs count the next same-action outcome once and retain an unfinished tail in the selected window', () => {
+  const settings = 'POST /api/settings', restore = 'POST /api/restore';
+  const at = (id: number) => new Date(now - id).toISOString();
+  const entries = [500, 503, 200, 403, 200, 502, 200, 500, 500, 200].map((status, index) => ({
+    id: index + 1, at: at(index + 1), status, action: index === 2 || index === 9 ? restore : settings,
+  }));
+  const state = { version: 1, entries: entries.reverse() };
+  const url = new URL('https://panel.invalid/api/audit?before=1');
+  const outcomes = () => auditLogPage(state, url, now).matchingSummary.failureRunOutcomesByAction;
+  assert.deepEqual(outcomes(), [{ action: settings, followedBySuccess: 1, followedByRejection: 1,
+    trailing: { count: 2, from: at(8), through: at(9) } }]);
+  url.searchParams.set('since', at(7));
+  assert.deepEqual(outcomes(), [{ action: settings, followedBySuccess: 1, followedByRejection: 1, trailing: null }]);
+  url.searchParams.set('outcome', 'failed');
+  assert.deepEqual(outcomes(), [{ action: settings, followedBySuccess: 0, followedByRejection: 0,
+    trailing: { count: 3, from: at(1), through: at(6) } }]);
+  url.searchParams.set('outcome', 'success');
+  assert.deepEqual(outcomes(), []);
 });
 
 test('audit action totals reconcile across outcomes before pagination and after filtering', () => {

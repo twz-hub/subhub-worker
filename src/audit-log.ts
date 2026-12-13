@@ -80,7 +80,8 @@ function trackFailureRun(runs: FailureRuns, entry: AuditEntry) {
 export function summarizeAuditEntries(entries: AuditEntry[]) {
   const byStatus = new Map<number, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
-  const byAction = new Map<string, { outcomes: typeof byOutcome; runs: FailureRuns }>();
+  const byAction = new Map<string, { outcomes: typeof byOutcome; runs: FailureRuns;
+    followedBySuccess: number; followedByRejection: number }>();
   const byUtcDay = new Map<string, { count: number; byOutcome: typeof byOutcome }>();
   const runs: FailureRuns = { current: null, longest: null };
   for (const entry of entries) {
@@ -88,8 +89,13 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
     byOutcome[entry.outcome]++;
     const actionStats = byAction.get(entry.action) ?? {
       outcomes: { success: 0, rejected: 0, failed: 0 }, runs: { current: null, longest: null },
+      followedBySuccess: 0, followedByRejection: 0,
     };
     actionStats.outcomes[entry.outcome]++;
+    if (actionStats.runs.current) {
+      if (entry.outcome === 'success') actionStats.followedBySuccess++;
+      if (entry.outcome === 'rejected') actionStats.followedByRejection++;
+    }
     trackFailureRun(actionStats.runs, entry);
     trackFailureRun(runs, entry);
     byAction.set(entry.action, actionStats);
@@ -113,6 +119,9 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
     longestFailureRun: runs.longest,
     longestFailureRunByAction: sortedActions.flatMap(([action, stats]) =>
       stats.runs.longest ? [{ action, ...stats.runs.longest }] : []),
+    failureRunOutcomesByAction: sortedActions.flatMap(([action, stats]) => stats.runs.longest ? [{ action,
+      followedBySuccess: stats.followedBySuccess, followedByRejection: stats.followedByRejection,
+      trailing: stats.runs.current }] : []),
   };
 }
 

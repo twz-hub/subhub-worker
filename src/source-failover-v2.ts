@@ -94,6 +94,7 @@ export interface SourceFailoverPlan {
   selectionLossScenarios: Array<{ unavailableSourceId: string; groupsWithoutAlternative: number;
     replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number }>;
     projectedSelectionCoverage: { unselectedGroups: number; singleSourceGroups: number; redundantGroups: number };
+    worstAdditionalLoss: { sourceId: string; additionalUnselectedGroups: number; tiedSources: number } | null;
     projectedSelectionConcentration: SourceFailoverPlan['selectionConcentration'] }>;
   selectionConcentration: { selectedGroups: number; distinctSelectedSources: number; largestSourceSharePercent: number | null;
     herfindahlIndex: number | null };
@@ -353,14 +354,28 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     projectedCounts.delete(unavailableSourceId);
     for (const replacement of replacements) projectedCounts.set(replacement.sourceId, replacement.totalSelectedGroups);
     const projectedSelectionCoverage = { unselectedGroups: 0, singleSourceGroups: 0, redundantGroups: 0 };
+    const soleSourceCounts = new Map<string, number>();
     for (const options of selectionOptions) {
       const remaining = options.size - (options.has(unavailableSourceId) ? 1 : 0);
       if (remaining === 0) projectedSelectionCoverage.unselectedGroups++;
-      else if (remaining === 1) projectedSelectionCoverage.singleSourceGroups++;
-      else projectedSelectionCoverage.redundantGroups++;
+      else if (remaining === 1) {
+        projectedSelectionCoverage.singleSourceGroups++;
+        for (const id of options) {
+          if (id !== unavailableSourceId) soleSourceCounts.set(id, (soleSourceCounts.get(id) ?? 0) + 1);
+        }
+      } else projectedSelectionCoverage.redundantGroups++;
+    }
+    let worstAdditionalLoss: SourceFailoverPlan['selectionLossScenarios'][number]['worstAdditionalLoss'] = null;
+    for (const [id, count] of soleSourceCounts) {
+      if (!worstAdditionalLoss || count > worstAdditionalLoss.additionalUnselectedGroups) {
+        worstAdditionalLoss = { sourceId: id, additionalUnselectedGroups: count, tiedSources: 1 };
+      } else if (count === worstAdditionalLoss.additionalUnselectedGroups) {
+        worstAdditionalLoss.tiedSources++;
+        if (id < worstAdditionalLoss.sourceId) worstAdditionalLoss.sourceId = id;
+      }
     }
     return { unavailableSourceId, groupsWithoutAlternative, replacements,
-      projectedSelectionCoverage,
+      projectedSelectionCoverage, worstAdditionalLoss,
       projectedSelectionConcentration: summarizeConcentration(projectedCounts) };
   });
   const selectionConcentration = summarizeConcentration(selectionCounts);

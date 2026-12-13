@@ -43,7 +43,8 @@ import { sourceHealthForecastReport } from './source-health-forecast';
 import { parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
-import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
+  type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 export { nodeView } from './node-view';
 
@@ -272,6 +273,7 @@ const routes: Record<string, Handler> = {
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
     const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
+    const samples: Array<{ format: ExportCompatibilityFormat; ready: Map<string, boolean> }> = [];
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
       const templateTarget = target === 'mihomo' ? 'clash' : target;
@@ -280,6 +282,8 @@ const routes: Record<string, Handler> = {
       const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
         !!node.detail?.server && !!node.detail?.port);
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
+      if (formats.length > 1) samples.push({ format: target,
+        ready: new Map(plan.nodes.map(node => [node.id, !hasExportIssue(node.diagnostics[0])])) });
       summary.lossless += plan.summary.lossless;
       summary.partial += plan.summary.partial;
       summary.unsupported += plan.summary.unsupported;
@@ -292,6 +296,7 @@ const routes: Record<string, Handler> = {
       return { ...plan.byFormat[0], selectedNodes: selected.length, truncated: selected.length > limit };
     });
     return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
+      formatReadinessComparisons: compareFormatReadiness(samples),
       ...(issuesOnly ? { issuesOnly: true } : {}),
       ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
       limits: { perFormatNodes: limit, truncated: inventory.length > limit } });

@@ -207,6 +207,26 @@ missing both UUID and password contributes one to this count even though it
 has a single credential issue code. All views use the same bounded sample
 and the new counts expose no field names or values.
 
+## Phase 25 cross-format readiness comparison
+
+`formatReadinessComparisons` compares every requested format pair over the
+intersection of their evaluated node IDs, in stable code-point format
+order. `from` and `to` name the compared formats. A node is ready only when
+its diagnostic is `lossless` and it has no missing known credential fields.
+`bothReady` counts common nodes ready in both formats; `fromOnlyReady` and
+`toOnlyReady` count common nodes ready only in the named format;
+`neitherReady` counts common nodes ready in neither. These four counts sum
+to the shared node count. `fromOnlyEvaluated` and `toOnlyEvaluated` count
+evaluations without a counterpart in the other format, so all six counts
+sum to the union of the evaluated node IDs for that pair. One requested
+format produces an empty list; an empty sample returns zero counts for each
+pair.
+
+The comparison is available in full, summary-only, and issues-only responses,
+uses the already bounded diagnostics, and does not expose node metadata or
+change export behavior. It helps estimate the node-level impact of changing
+formats, but is not a client acceptance or semantic-equivalence guarantee.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

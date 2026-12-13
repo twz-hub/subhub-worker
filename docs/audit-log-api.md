@@ -20,6 +20,10 @@
 
 计算采用筛选后、分页前的记录，按审计 ID 升序统计。同一动作的成功或拒绝会中断该动作的连续失败，其他动作不影响计数。长度相同时保留第一段，时间戳可能倒序。使用 `outcome=failed` 会过滤掉全部成功和拒绝记录，使同一动作的所有匹配失败合并为一段。要检查连续性，请省略该筛选条件。
 
+二十五期新增 `matchingSummary.failureRunOutcomesByAction`，按动作名升序列出出现过失败的动作。每段连续失败只计一次。下一条同动作记录为成功时计入 `followedBySuccess`，为拒绝时计入 `followedByRejection`。若该动作在匹配样本中以失败结束，`trailing` 给出末段的 `count`、`from` 和 `through`，否则为 `null`。其他动作不会中断连续失败。
+
+统计沿用筛选后、分页前的审计 ID 顺序。`outcome=failed` 会隐藏后续成功和拒绝，各动作只剩一段末尾失败。单凭匹配样本无法判断操作是否为同一次请求的重试，也无法确认故障是否已恢复。
+
 用相同筛选条件导出时，去掉 `before` 和 `limit`。保留记录不变时，JSON 和 NDJSON 的 `summary` 均与 `matchingSummary` 一致。查询不会冻结审计窗口，两次请求之间可能有新增、到期或淘汰的记录。
 
 Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the

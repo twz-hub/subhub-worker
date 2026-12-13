@@ -11,6 +11,7 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   const json = JSON.parse(auditExport(input, new URL('https://panel.invalid/api/audit/export'), now).text);
   assert.equal(json.count, 2);
   assert.deepEqual(json.summary.longestFailureRunByAction, []);
+  assert.deepEqual(json.summary.failureRunOutcomesByAction, []);
   assert.equal(json.completeHistory, false);
   assert.deepEqual(json.timeRange, { from: new Date(now - 1000).toISOString(), through: new Date(now).toISOString() });
   assert.deepEqual(json.timeRangeAgeMs, { oldest: 1000, newest: 0 });
@@ -54,6 +55,8 @@ test('audit export summary follows since filter and remains bounded and determin
     byActionOutcome: [{ action: 'POST /api/restore', success: 0, rejected: 0, failed: 1, total: 1 }],
     longestFailureRunByAction: [{ action: 'POST /api/restore', count: 1,
       from: new Date(now).toISOString(), through: new Date(now).toISOString() }],
+    failureRunOutcomesByAction: [{ action: 'POST /api/restore', followedBySuccess: 0, followedByRejection: 0,
+      trailing: { count: 1, from: new Date(now).toISOString(), through: new Date(now).toISOString() } }],
     byStatus: [{ status: 500, count: 1 }],
     byOutcome: { success: 0, rejected: 0, failed: 1 },
     byUtcDay: [{ day: '2026-12-12', count: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } }],
@@ -106,6 +109,13 @@ test('audit export summarizes the longest consecutive failed-operation run withi
   assert.deepEqual(result.summary.longestFailureRunByAction, [{ action: 'POST /api/settings', ...result.summary.longestFailureRun }]);
   const ndjson = auditExport(state, new URL('https://panel.invalid/api/audit/export?format=ndjson'), now);
   const metadata = JSON.parse(ndjson.text.split('\n')[0]);
+  assert.deepEqual(metadata.summary.failureRunOutcomesByAction, [
+    { action: 'POST /api/restore', followedBySuccess: 0, followedByRejection: 0,
+      trailing: { count: 1, from: new Date(now - 1000).toISOString(), through: new Date(now - 1000).toISOString() } },
+    { action: 'POST /api/settings', followedBySuccess: 1, followedByRejection: 0,
+      trailing: { count: 1, from: new Date(now - 2000).toISOString(), through: new Date(now - 2000).toISOString() } },
+  ]);
+  assert.deepEqual(result.summary.failureRunOutcomesByAction, metadata.summary.failureRunOutcomesByAction.slice(1));
   assert.deepEqual(metadata.summary.longestFailureRunByAction, [
     { action: 'POST /api/restore', count: 1, from: new Date(now - 1000).toISOString(), through: new Date(now - 1000).toISOString() },
     ...result.summary.longestFailureRunByAction,
