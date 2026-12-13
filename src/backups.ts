@@ -264,6 +264,8 @@ async function prepareRestore(payload: Record<string, any>, env?: Env) {
         last_check: health.last_check, fail_streak: health.fail_streak,
         clash_delay_ms: clash.clash_delay_ms, clash_delay_at: clash.clash_delay_at,
         history: latestHistory(group) });
+      if (keeper.country === 'OTHER') keeper.country = group.find(node => node.country !== 'OTHER')?.country ?? keeper.country;
+      if (!keeper.node_group) keeper.node_group = group.find(node => node.node_group)?.node_group ?? keeper.node_group;
       mergedDuplicateNodes += group.length - 1;
     }
     nodes.push(keeper); restoredIds.set(fp, keeper.id);

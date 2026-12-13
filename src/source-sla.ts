@@ -145,6 +145,26 @@ function nextAttemptProjection(enabled: boolean, attempts: number, successes: nu
   }, nextAttemptProjectionUnavailableReason: null } as const;
 }
 
+function recommendSourceAction(enabled: boolean, status: 'within_sla' | 'breached' | 'unknown',
+  unknownReason: 'disabled' | 'insufficient_attempts' | 'missing_success_timestamp' | null,
+  findings: Array<'SLA_SYNC_FAILURE_RATE_EXCEEDED' | 'SLA_SYNC_SUCCESS_STALE'>,
+  consecutiveSuccessesToMeetSla: number | null) {
+  if (!enabled) return { code: 'review_sync_configuration' as const, consecutiveSuccessesToRecover: null };
+  if (unknownReason === 'insufficient_attempts') return { code: 'collect_minimum_attempts' as const, consecutiveSuccessesToRecover: null };
+  if (unknownReason === 'missing_success_timestamp') return { code: 'verify_success_observation' as const, consecutiveSuccessesToRecover: null };
+  const stale = findings.includes('SLA_SYNC_SUCCESS_STALE');
+  const failureRate = findings.includes('SLA_SYNC_FAILURE_RATE_EXCEEDED');
+  if (stale && failureRate) return { code: 'sync_and_review_failures' as const,
+    consecutiveSuccessesToRecover: consecutiveSuccessesToMeetSla };
+  if (stale) return { code: 'sync_stale_source' as const,
+    consecutiveSuccessesToRecover: consecutiveSuccessesToMeetSla };
+  if (failureRate) return { code: consecutiveSuccessesToMeetSla === null
+    ? 'review_failure_tolerance' as const : 'continue_successful_syncs' as const,
+    consecutiveSuccessesToRecover: consecutiveSuccessesToMeetSla };
+  return { code: status === 'within_sla' ? 'continue_monitoring' as const : 'verify_observations' as const,
+    consecutiveSuccessesToRecover: null };
+}
+
 export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown, nowMs = Date.now()) {
   const policy = validateSourceSlaPolicy(policyInput);
   if (!Array.isArray(rows) || rows.length > SOURCE_SLA_LIMITS.sources || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
@@ -188,8 +208,11 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const findings = state.findings.map(code => ({ code, severity: 'breach' as const }));
     const unknownReason = state.unknownReason as keyof typeof unknownReasons | null;
     const status = state.status;
+    const recovery = recoveryEstimate(enabled, status === 'within_sla', attempts, failures, policy);
     return { sourceId: row.id, enabled, status, unknownReason,
-      ...recoveryEstimate(enabled, status === 'within_sla', attempts, failures, policy),
+      ...recovery,
+      recommendedAction: recommendSourceAction(enabled, status, unknownReason, state.findings,
+        recovery.consecutiveSuccessesToMeetSla),
       ...failureProjection(enabled, attempts, failures, policy),
       ...nextAttemptProjection(enabled, attempts, successes, lastSuccessAt, nowMs, policy),
       attempts, successes, failures, failureRate, hashHitPercent,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NODE_POOL_LIMITS, parseNodePoolMaxAge, parseNodePoolPinned, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
+import { NODE_POOL_LIMITS, parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
 
 const compare = (left: any, right: any) => {
   const value = (item: any) => [item.lastCheckAt === null ? 0 : 1, item.pinned ? 0 : 1, item.lastCheckAt ?? 0, item.id] as const;
@@ -550,6 +550,35 @@ test('pin filtering intersects priority and age before cursor traversal and expi
   const empty = planNodePoolBatch(nodes, 1, null, true, 'pinned', age, 'exclude');
   assert.deepEqual(empty.candidates, []);
   assert.equal(empty.metrics.ageEligibilityForecast, null);
+});
+
+test('bounded stale-age windows select only nodes between the due and abandonment thresholds', () => {
+  assert.equal(parseNodePoolMaxStale(null, null), null);
+  assert.equal(parseNodePoolMaxStale('30', 10), 30);
+  for (const [input, minimum] of [[null, 10], ['10', 10], ['9', 10], ['43201', 10], ['01', 10], [' 30', 10], ['30', null]] as const) {
+    if (input === null && minimum === 10) continue;
+    assert.throws(() => parseNodePoolMaxStale(input, minimum), /节点池/);
+  }
+  const nowMs = 60 * 60_000;
+  const nodes = [
+    { id: 'age-9', lastCheckAt: nowMs - 9 * 60_000, pinned: false },
+    { id: 'age-10', lastCheckAt: nowMs - 10 * 60_000, pinned: false },
+    { id: 'age-20', lastCheckAt: nowMs - 20 * 60_000, pinned: false },
+    { id: 'age-30', lastCheckAt: nowMs - 30 * 60_000, pinned: false },
+    { id: 'age-31', lastCheckAt: nowMs - 31 * 60_000, pinned: false },
+    { id: 'never', lastCheckAt: null, pinned: false },
+  ];
+  const age = { nowMs, maxAgeMinutes: 10, maxStaleMinutes: 30 };
+  const plan = planNodePoolBatch(nodes, 10, null, true, null, age);
+  assert.deepEqual(plan.candidates.map(row => row.id), ['age-30', 'age-20']);
+  assert.deepEqual(plan.filter, { priority: null, maxAgeMinutes: 10, cutoffAt: nowMs - 10 * 60_000,
+    maxStaleMinutes: 30, maxStaleCutoffAt: nowMs - 30 * 60_000, matchingNodes: 2, excludedNodes: 4 });
+  assert.deepEqual(plan.metrics.ageEligibilityForecast, { nextAt: nowMs + 1, inMs: 1, nodes: 1,
+    byPriority: { never_checked: 0, pinned: 0, oldest_check: 1 } });
+  const next = planNodePoolBatch(nodes, 1, null, true, 'oldest_check', age);
+  assert.deepEqual(next.candidates.map(row => row.id), ['age-30']);
+  assert.throws(() => planNodePoolBatch(nodes, 10, null, true, null, { ...age, maxStaleMinutes: 10 }), /节点池/);
+  assert.throws(() => planNodePoolBatch(nodes, 10, null, true, null, { ...age, maxStaleMinutes: 43_201 }), /节点池/);
 });
 
 test('input and batch limits reject invalid, duplicate, future and oversized candidates', () => {

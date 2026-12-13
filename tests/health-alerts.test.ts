@@ -24,6 +24,40 @@ test('health rules are disabled by default and enforce bounded strict configurat
   assert.equal(evaluateHealthAlerts(undefined, report(), undefined, now).report.active.length, 0);
 });
 
+test('minimum matched share gates incidents and changes reset retained incident state', () => {
+  const inputs = [
+    { id: 'node-a', history: [0, 0, 1, 1, 1, 1].map((ok, index) => ({ t: new Date(now - (6 - index) * 60_000).toISOString(), ok, ms: 100 })) },
+    { id: 'node-b', history: [0, 0, 1, 1, 1, 1].map((ok, index) => ({ t: new Date(now - (6 - index) * 60_000).toISOString(), ok, ms: 100 })) },
+    { id: 'node-c', history: [0, 0, 1, 1, 1, 1].map((ok, index) => ({ t: new Date(now - (6 - index) * 60_000).toISOString(), ok, ms: 100 })) },
+    { id: 'node-d', history: [1, 1, 1, 1, 1, 1].map((ok, index) => ({ t: new Date(now - (6 - index) * 60_000).toISOString(), ok, ms: 100 })) },
+  ];
+  const trends = buildHealthTrends(inputs, 7, now);
+  const gated = { enabled: true, rules: [{ ...rule, minMatchedPercent: 76 }] };
+  const below = evaluateHealthAlerts(gated, trends, undefined, now);
+  assert.equal(below.report.evaluations[0].matchedNodes, 3);
+  assert.equal(below.report.evaluations[0].incidentStatus, 'clear');
+  assert.deepEqual(below.report.notifications, []);
+  assert.deepEqual(below.state.rules, []);
+  const legacyActive = evaluateHealthAlerts(config, report(), undefined, now);
+  const explicitZero = evaluateHealthAlerts({ enabled: true, rules: [{ ...rule, minMatchedPercent: 0 }] },
+    report(), legacyActive.state, now + 1);
+  assert.equal(explicitZero.report.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(explicitZero.report.evaluations[0].incidentResetByRuleChange, false);
+
+  const reached = evaluateHealthAlerts({ enabled: true, rules: [{ ...rule, minMatchedPercent: 76 }] },
+    buildHealthTrends([...inputs, { id: 'node-e', history: [0, 0, 1, 1, 1, 1].map((ok, index) => ({
+      t: new Date(now - (6 - index) * 60_000).toISOString(), ok, ms: 100,
+    })) }], 7, now), undefined, now);
+  assert.equal(reached.report.evaluations[0].matchedNodes, 4);
+  assert.deepEqual(reached.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  const reset = evaluateHealthAlerts({ enabled: true, rules: [{ ...rule, minMatchedPercent: 76 }] }, trends, reached.state, now + 1);
+  assert.equal(reset.report.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(reset.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  for (const minMatchedPercent of [-1, 100.1, '50']) {
+    assert.throws(() => normalizeHealthAlertRules({ enabled: true, rules: [{ ...rule, minMatchedPercent }] }), /health_alert_rules/);
+  }
+});
+
 test('preview mirrors regular evaluation across suppression expiry and policy changes without mutating retained state', () => {
   const settings = { enabled: true, rules: [rule, { ...rule, id: 'second', suppressSeconds: 600 }] };
   const trends = report();

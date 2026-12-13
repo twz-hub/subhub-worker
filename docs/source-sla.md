@@ -165,6 +165,12 @@ These summaries do not change findings or schedule a sync.
 
 `summary.withinSlaFailureBreachDistance` 将 `within_sla` 来源按再连续失败多少次会越过失败率门槛分组：`oneFailure`、`twoFailures`、`threeOrMoreFailures`，另列 `noFiniteBreach`（策略不可能通过有限失败达到失败率阈值）与 `counterLimit`（计数上限无法安全投影）。五项之和等于 `summary.withinSla`。此为累计窗口的数学投影，不预测失败发生、时间或来源可用性，不改变 SLA 判定或同步。
 
+## 三十期 来源级下一步建议
+
+每个 `sources[]` 项新增 `recommendedAction`，按该来源当前 `status`、未知原因及固定违约码给出一个操作建议，而不是额外的汇总计数。停用来源建议 `review_sync_configuration`，不表示启用远程抓取；样本不足建议 `collect_minimum_attempts`；缺少最近成功时间建议 `verify_success_observation`；仅陈旧违约建议 `sync_stale_source`；失败率违约且有恢复路径建议 `continue_successful_syncs`，同时陈旧与失败率违约建议 `sync_and_review_failures`。失败容忍度为零且已有失败时建议 `review_failure_tolerance`；符合 SLA 的来源建议 `continue_monitoring`。
+
+建议同时带 `consecutiveSuccessesToRecover`：存在失败率违约时复用当前策略下的最少连续成功数；陈旧且无失败率违约时表示刷新成功记录所需的一次成功；未知、已达标或无有限恢复路径时为 `null`。这是固定码的排障指引，不触发同步、不修改策略或调度。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

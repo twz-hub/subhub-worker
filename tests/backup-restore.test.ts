@@ -280,6 +280,24 @@ test('restore reports subscription-reference reconciliation as aggregate-only co
   assert.doesNotMatch(JSON.stringify(result), /missing-node|equivalent-node|subscriptions\.example/);
 });
 
+test('restore preserves informative country and group when equivalent records collapse', async t => {
+  const { db, env } = fixture(t);
+  const preferred = { ...node(1, 'manual'), id: 'manual-node' };
+  const annotated = { ...node(1, 'subscription'), id: 'subscription-node', country: 'JP', node_group: 'Premium' };
+  const result = await restoreBackup(env, payload([preferred, annotated]));
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.merged_duplicate_nodes, 1);
+  const restored = db.rows('SELECT id,country,node_group FROM nodes')[0];
+  assert.equal(restored.id, 'manual-node');
+  assert.equal(restored.country, 'JP');
+  assert.equal(restored.node_group, 'Premium');
+  const explicit = { ...preferred, country: 'US', node_group: 'Manual' };
+  await restoreBackup(env, payload([explicit, annotated]));
+  const retained = db.rows('SELECT country,node_group FROM nodes')[0];
+  assert.equal(retained.country, 'US');
+  assert.equal(retained.node_group, 'Manual');
+});
+
 test('restore diagnoses more than 5,000 references retained from a subscription omitted by the backup', async t => {
   const { db, env } = fixture(t);
   const references = ['node-7', ...Array.from({ length: 5000 }, (_, index) => `stale-${index}`)];

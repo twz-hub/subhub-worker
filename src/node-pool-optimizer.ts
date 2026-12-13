@@ -25,7 +25,8 @@ export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
   wrap: boolean;
-  filter?: { priority: NodePoolPriority | null; pinned?: Exclude<PinnedFilter, null>; maxAgeMinutes?: number; cutoffAt?: number; matchingNodes: number; excludedNodes: number };
+  filter?: { priority: NodePoolPriority | null; pinned?: Exclude<PinnedFilter, null>; maxAgeMinutes?: number; cutoffAt?: number;
+    maxStaleMinutes?: number; maxStaleCutoffAt?: number; matchingNodes: number; excludedNodes: number };
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
   candidates: Array<NodePoolCandidate & { selectionReason: NodePoolPriority; cursorWrapped: boolean }>;
   nextCursorId: string | null;
@@ -66,6 +67,14 @@ export function parseNodePoolPinned(input: string | null): PinnedFilter {
 export function parseNodePoolMaxAge(input: string | null): number | null {
   if (input === null) return null;
   if (typeof input !== 'string' || !/^[1-9]\d{0,4}$/.test(input) || Number(input) > maxAgeLimit) throw invalid();
+  return Number(input);
+}
+
+export function parseNodePoolMaxStale(input: string | null, maxAgeMinutes: number | null): number | null {
+  if (input === null) return null;
+  if (maxAgeMinutes === null || !Number.isInteger(maxAgeMinutes) || maxAgeMinutes < 1 || maxAgeMinutes > maxAgeLimit ||
+      typeof input !== 'string' || !/^[1-9]\d{0,4}$/.test(input) || Number(input) > maxAgeLimit ||
+      Number(input) <= maxAgeMinutes) throw invalid();
   return Number(input);
 }
 
@@ -183,7 +192,7 @@ function selectedBatchPercentages(selected: Record<NodePoolPriority, number>, se
 }
 
 export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true,
-  priorityFilter: NodePoolPriority | null = null, age?: { nowMs: number; maxAgeMinutes: number },
+  priorityFilter: NodePoolPriority | null = null, age?: { nowMs: number; maxAgeMinutes: number; maxStaleMinutes?: number },
   pinnedFilter: PinnedFilter | 'any' = null): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
       limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter) || typeof wrap !== 'boolean') throw invalid();
@@ -191,11 +200,16 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const pinned = parseNodePoolPinned(pinnedFilter);
   if (age !== undefined && (!age || typeof age !== 'object' || Array.isArray(age) ||
       !Number.isSafeInteger(age.nowMs) || age.nowMs < 0 || age.nowMs > 8_640_000_000_000_000 ||
-      !Number.isInteger(age.maxAgeMinutes) || age.maxAgeMinutes < 1 || age.maxAgeMinutes > maxAgeLimit)) throw invalid();
-  const ageFilter = age && { maxAgeMinutes: age.maxAgeMinutes, cutoffAt: age.nowMs - age.maxAgeMinutes * 60_000 };
+      !Number.isInteger(age.maxAgeMinutes) || age.maxAgeMinutes < 1 || age.maxAgeMinutes > maxAgeLimit ||
+      age.maxStaleMinutes !== undefined && (!Number.isInteger(age.maxStaleMinutes) || age.maxStaleMinutes <= age.maxAgeMinutes || age.maxStaleMinutes > maxAgeLimit))) throw invalid();
+  const ageFilter = age && { maxAgeMinutes: age.maxAgeMinutes, cutoffAt: age.nowMs - age.maxAgeMinutes * 60_000,
+    ...(age.maxStaleMinutes === undefined ? {} : { maxStaleMinutes: age.maxStaleMinutes,
+      maxStaleCutoffAt: age.nowMs - age.maxStaleMinutes * 60_000 }) };
   const matchesPolicy = (row: NodePoolCandidate, reason = selectionReason(row)) =>
     (filter === null || reason === filter) && (pinned === null || row.pinned === (pinned === 'only'));
-  const matchesAge = (row: NodePoolCandidate) => !ageFilter || row.lastCheckAt === null || row.lastCheckAt < ageFilter.cutoffAt;
+  const matchesAge = (row: NodePoolCandidate) => !ageFilter || (ageFilter.maxStaleCutoffAt === undefined ||
+    row.lastCheckAt !== null && row.lastCheckAt >= ageFilter.maxStaleCutoffAt) &&
+    (row.lastCheckAt === null || row.lastCheckAt < ageFilter.cutoffAt);
   const cursorInput = cursorAfter === null ? undefined : input.find(value => !!value && typeof value === 'object' &&
     !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
   const cursorRow = cursorInput === undefined ? null : candidate(cursorInput);
@@ -215,16 +229,18 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     eligible[reason]++;
     if (row.lastCheckAt !== null) eligibleCheckAtRanges[reason] = addCheckAt(eligibleCheckAtRanges[reason], row.lastCheckAt);
     if (!matchesPolicy(row, reason)) continue;
-    if (age && row.lastCheckAt !== null && !matchesAge(row)) {
-      const nextAt = row.lastCheckAt + age.maxAgeMinutes * 60_000 + 1;
-      if (nextAt > 8_640_000_000_000_000) continue;
-      if (!ageEligibilityForecast || nextAt < ageEligibilityForecast.nextAt) {
-        ageEligibilityForecast = { nextAt, inMs: nextAt - age.nowMs, nodes: 0,
-          byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } };
-      }
-      if (nextAt === ageEligibilityForecast.nextAt) {
-        ageEligibilityForecast.nodes++;
-        ageEligibilityForecast.byPriority[reason]++;
+    if (age && !matchesAge(row)) {
+      if (row.lastCheckAt !== null && row.lastCheckAt >= ageFilter!.cutoffAt) {
+        const nextAt = row.lastCheckAt + age.maxAgeMinutes * 60_000 + 1;
+        if (nextAt > 8_640_000_000_000_000) continue;
+        if (!ageEligibilityForecast || nextAt < ageEligibilityForecast.nextAt) {
+          ageEligibilityForecast = { nextAt, inMs: nextAt - age.nowMs, nodes: 0,
+            byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } };
+        }
+        if (nextAt === ageEligibilityForecast.nextAt) {
+          ageEligibilityForecast.nodes++;
+          ageEligibilityForecast.byPriority[reason]++;
+        }
       }
       continue;
     }

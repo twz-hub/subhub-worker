@@ -278,3 +278,11 @@ count. Status counts partition restored nodes; timestamp and history presence
 each partition them independently. Evidence is counted after normalization,
 deduplication and invalid-node filtering. This does not validate that a
 measurement is fresh or usable and includes no node identity or measurements.
+
+When equivalent node identities collapse, restore keeps the normal deterministic
+keeper (manual/oldest/ID precedence) and merges health evidence as before. If
+that keeper has country `OTHER`, it inherits the first known country in that
+same deterministic order; if its node group is empty, it inherits the first
+nonempty group. Existing keeper country and group values are never overwritten.
+This avoids discarding useful labels without changing keeper identity or
+automatically merging node connection details.

@@ -112,6 +112,7 @@ test('SLA projection marks absent observations unknown and exposes no source cre
   const report = await response.json() as any;
   assert.equal(report.summary.unknown, 1);
   assert.equal(report.sources[0].unknownReason, 'disabled');
+  assert.equal(report.sources[0].recommendedAction.code, 'review_sync_configuration');
   assert.equal(report.sources[0].consecutiveSuccessesToMeetSla, null);
   assert.equal(report.sources[0].recoveryUnavailableReason, 'disabled');
   assert.equal(report.sources[0].consecutiveFailuresToBreach, null);

@@ -126,7 +126,9 @@ test('node pool plans are bounded read-only selections with strict queries and n
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
   assert.deepEqual((await nextPage.json() as any).candidates.map((node: any) => node.id), ['checked', 'never-pin']);
   for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x',
-    'maxAgeMinutes=0', 'maxAgeMinutes=43201', 'maxAgeMinutes=1&maxAgeMinutes=2', 'pinned=invalid', 'pinned=only&pinned=exclude']) {
+    'maxAgeMinutes=0', 'maxAgeMinutes=43201', 'maxAgeMinutes=1&maxAgeMinutes=2', 'maxStaleMinutes=30',
+    'maxAgeMinutes=10&maxStaleMinutes=10', 'maxAgeMinutes=10&maxStaleMinutes=43201',
+    'pinned=invalid', 'pinned=only&pinned=exclude']) {
     assert.equal((await view.call('/api/nodes/pool-plan?' + query, 'admin')).status, 400, query);
   }
   assert.equal(view.changes(), before);
@@ -150,6 +152,10 @@ test('pool age filter excludes the exact cutoff and combines with priority after
   assert.deepEqual(expired.candidates.map((row: any) => row.id), ['checked']);
   assert.equal(expired.metrics.ageEligibilityForecast, null);
   assert.equal(expired.filter.cutoffAt, checkedAt + 1);
+  const bounded = await (await view.call('/api/nodes/pool-plan?maxAgeMinutes=10&maxStaleMinutes=2000&wrap=0', 'admin')).json() as any;
+  assert.deepEqual(bounded.candidates.map((row: any) => row.id), ['checked']);
+  assert.deepEqual(bounded.filter, { priority: null, maxAgeMinutes: 10, cutoffAt: checkedAt + 86_400_001 - 10 * 60_000,
+    maxStaleMinutes: 2000, maxStaleCutoffAt: checkedAt + 86_400_001 - 2000 * 60_000, matchingNodes: 1, excludedNodes: 2 });
   assert.equal(view.changes(), before);
 });
 

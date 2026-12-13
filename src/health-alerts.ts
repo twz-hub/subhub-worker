@@ -8,6 +8,7 @@ export interface HealthAlertRule {
   threshold: number;
   minSamples: number;
   suppressSeconds: number;
+  minMatchedPercent?: number;
 }
 export interface HealthAlertRules { enabled: boolean; rules: HealthAlertRule[] }
 export interface HealthAlertState {
@@ -35,22 +36,27 @@ export function normalizeHealthAlertRules(value: unknown = { enabled: false, rul
       !Array.isArray(value.rules) || value.rules.length > 8) throw invalid();
   const rules: HealthAlertRule[] = [];
   for (const input of value.rules) {
-    if (!record(input) || Object.keys(input).length !== 5 || !validId(input.id) ||
+    if (!record(input) || Object.keys(input).length !== 5 && Object.keys(input).length !== 6 ||
+        Object.keys(input).some(key => !['id', 'metric', 'threshold', 'minSamples', 'suppressSeconds', 'minMatchedPercent'].includes(key)) || !validId(input.id) ||
         typeof input.metric !== 'string' || !Object.hasOwn(CODES, input.metric) || !Number.isFinite(input.threshold) ||
         !Number.isInteger(input.minSamples) || Number(input.minSamples) < 3 || Number(input.minSamples) > 40 ||
         !Number.isInteger(input.suppressSeconds) || Number(input.suppressSeconds) < 60 || Number(input.suppressSeconds) > 86_400) throw invalid();
     const metric = input.metric as HealthAlertMetric;
     const threshold = Number(input.threshold);
     if (typeof input.threshold !== 'number' || threshold < 0 || threshold > (metric === 'latency-above' ? 120_000 : 100) ||
-        metric === 'decline-at-least' && (threshold === 0 || Number(input.minSamples) < 6)) throw invalid();
+        metric === 'decline-at-least' && (threshold === 0 || Number(input.minSamples) < 6) ||
+        input.minMatchedPercent !== undefined && (typeof input.minMatchedPercent !== 'number' || !Number.isFinite(input.minMatchedPercent) ||
+          input.minMatchedPercent < 0 || input.minMatchedPercent > 100)) throw invalid();
     if (rules.some(rule => rule.id === input.id)) throw invalid();
-    rules.push({ id: input.id, metric, threshold, minSamples: Number(input.minSamples), suppressSeconds: Number(input.suppressSeconds) });
+    rules.push({ id: input.id, metric, threshold, minSamples: Number(input.minSamples), suppressSeconds: Number(input.suppressSeconds),
+      ...(input.minMatchedPercent === undefined ? {} : { minMatchedPercent: input.minMatchedPercent }) });
   }
   return { enabled: value.enabled, rules };
 }
 
 function signature(rule: HealthAlertRule): string {
-  return JSON.stringify([rule.metric, rule.threshold, rule.minSamples, rule.suppressSeconds]);
+  return JSON.stringify([rule.metric, rule.threshold, rule.minSamples, rule.suppressSeconds,
+    ...(rule.minMatchedPercent === undefined || rule.minMatchedPercent === 0 ? [] : [rule.minMatchedPercent])]);
 }
 
 export function normalizeHealthAlertState(value: unknown, nowMs = Date.now()): HealthAlertState {
@@ -62,11 +68,12 @@ export function normalizeHealthAlertState(value: unknown, nowMs = Date.now()): H
     let parsed: unknown;
     try { parsed = typeof entry === 'object' && entry && typeof (entry as { signature?: unknown }).signature === 'string'
       ? JSON.parse((entry as { signature: string }).signature) : null; } catch { parsed = null; }
-    const validSignature = Array.isArray(parsed) && parsed.length === 4 &&
+    const validSignature = Array.isArray(parsed) && (parsed.length === 4 || parsed.length === 5) &&
       typeof parsed[0] === 'string' && Object.hasOwn(CODES, parsed[0]) && typeof parsed[1] === 'number' && Number.isFinite(parsed[1]) &&
       parsed[1] >= 0 && parsed[1] <= (parsed[0] === 'latency-above' ? 120_000 : 100) &&
       Number.isInteger(parsed[2]) && parsed[2] >= 3 && parsed[2] <= 40 &&
-      Number.isInteger(parsed[3]) && parsed[3] >= 60 && parsed[3] <= 86_400;
+      Number.isInteger(parsed[3]) && parsed[3] >= 60 && parsed[3] <= 86_400 &&
+      (parsed.length === 4 || typeof parsed[4] === 'number' && Number.isFinite(parsed[4]) && parsed[4] >= 0 && parsed[4] <= 100);
     if (!record(entry) || !validId(entry.id) || typeof entry.signature !== 'string' || entry.signature.length > 128 || !validSignature ||
         !timestamp(entry.lastNotifiedAt) || entry.lastNotifiedAt > now || version === 2 && typeof entry.active !== 'boolean' ||
         rules.some(rule => rule.id === entry.id)) continue;
@@ -185,6 +192,8 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       }
     }
     const matchedNodes = matchedEvidenceAges.length;
+    const incidentThresholdMet = matchedNodes > 0 && (rule.minMatchedPercent === undefined ||
+      matchedNodes * 100 / Math.max(1, nodes.length) >= rule.minMatchedPercent);
     const unknownNodes = nodes.length - eligibleNodes;
     const complete = nodes.length > 0 && unknownNodes === 0;
     const eligiblePercent = nodes.length ? Math.round(eligibleNodes * 1000 / nodes.length) / 10 : null;
@@ -219,7 +228,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const ongoing = retained?.active === true;
     let incidentStatus: HealthAlertIncidentStatus = complete ? 'clear' : 'unknown';
     let lastNotifiedAt = ongoing ? retained.lastNotifiedAt : null;
-    if (matchedNodes) {
+    if (incidentThresholdMet) {
       incidentStatus = ongoing ? 'ongoing' : 'opened';
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;
       const suppressionEnd = suppressed ? retained.lastNotifiedAt + rule.suppressSeconds * 1000 : null;

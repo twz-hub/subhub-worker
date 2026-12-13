@@ -82,6 +82,27 @@ test('source SLA keeps insufficient and disabled sources unknown and reports thr
   assert.equal(result.sources.find(row => row.sourceId === 'failed')?.failureRateMarginPercentagePoints, -30);
 });
 
+test('source SLA recommends a bounded next action from the actual evaluation state', () => {
+  const result = evaluateSourceSla([
+    { id: 'disabled', enabled: false, observation: success(10, 10) },
+    { id: 'insufficient', enabled: true, observation: success(2, 2) },
+    { id: 'missing-time', enabled: true, observation: { attempts: 5, successes: 4 } },
+    { id: 'stale', enabled: true, observation: success(5, 5, now - 8 * 86_400_000) },
+    { id: 'failures', enabled: true, observation: success(5, 1) },
+    { id: 'both', enabled: true, observation: success(5, 1, now - 8 * 86_400_000) },
+    { id: 'healthy', enabled: true, observation: success(5, 5) },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row.recommendedAction]));
+  assert.deepEqual(byId.get('disabled'), { code: 'review_sync_configuration', consecutiveSuccessesToRecover: null });
+  assert.deepEqual(byId.get('insufficient'), { code: 'collect_minimum_attempts', consecutiveSuccessesToRecover: null });
+  assert.deepEqual(byId.get('missing-time'), { code: 'verify_success_observation', consecutiveSuccessesToRecover: null });
+  assert.deepEqual(byId.get('stale'), { code: 'sync_stale_source', consecutiveSuccessesToRecover: 1 });
+  assert.deepEqual(byId.get('failures'), { code: 'continue_successful_syncs', consecutiveSuccessesToRecover: 3 });
+  assert.deepEqual(byId.get('both'), { code: 'sync_and_review_failures', consecutiveSuccessesToRecover: 3 });
+  assert.deepEqual(byId.get('healthy'), { code: 'continue_monitoring', consecutiveSuccessesToRecover: null });
+  assert.doesNotMatch(JSON.stringify(result), /https?:|password|private/i);
+});
+
 test('source SLA exposes failure-rate margin as diagnostic headroom only', () => {
   const result = evaluateSourceSla([
     { id: 'no-attempts', enabled: true, observation: {} },

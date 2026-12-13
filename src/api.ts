@@ -40,7 +40,7 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import { sourceHealthForecastReport } from './source-health-forecast';
-import { parseNodePoolMaxAge, parseNodePoolPinned, parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
+import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
@@ -140,7 +140,7 @@ const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
     const params = ctx.url.searchParams;
     let invalid = false;
-    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority', 'maxAgeMinutes', 'pinned'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
+    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority', 'maxAgeMinutes', 'maxStaleMinutes', 'pinned'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
     const limit = params.get('limit') ?? '3';
     const after = params.get('after');
     const wrap = params.get('wrap') ?? '1';
@@ -150,13 +150,15 @@ const routes: Record<string, Handler> = {
     }
     const priority = parseNodePoolPriority(params.get('priority'));
     const maxAgeMinutes = parseNodePoolMaxAge(params.get('maxAgeMinutes'));
+    const maxStaleMinutes = parseNodePoolMaxStale(params.get('maxStaleMinutes'), maxAgeMinutes);
     const pinned = parseNodePoolPinned(params.get('pinned'));
     const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
     const nowMs = Date.now();
     return ok({ ...planNodePoolBatch(rows.results.map(row => {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
-    }), Number(limit), after, wrap === '1', priority, maxAgeMinutes === null ? undefined : { nowMs, maxAgeMinutes }, pinned),
+    }), Number(limit), after, wrap === '1', priority,
+    maxAgeMinutes === null ? undefined : { nowMs, maxAgeMinutes, ...(maxStaleMinutes === null ? {} : { maxStaleMinutes }) }, pinned),
     scope: 'read_only_pool_selection_plan', schedulerChanged: false });
   },
   'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),

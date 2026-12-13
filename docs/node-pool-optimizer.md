@@ -242,3 +242,20 @@ selection composes with age, priority, cursor, and wrap filters; the cursor
 must still refer to a matching node to continue. Invalid or repeated values
 are rejected. This only plans a batch and never changes a pin or schedules
 checks.
+
+## Phase 29 – bound the stale-age window
+
+`maxAgeMinutes` continues to mean “checked longer ago than this” and preserves
+its existing behavior when used alone. Add `maxStaleMinutes` to cap how old a
+check may be: the selected window contains checked nodes whose age is strictly
+greater than `maxAgeMinutes` and at most `maxStaleMinutes`. For example,
+`GET /api/nodes/pool-plan?maxAgeMinutes=10&maxStaleMinutes=30&wrap=0` selects
+nodes due for a retry but not yet beyond the 30-minute abandonment boundary.
+Never-checked nodes and checks exactly at the `maxAgeMinutes` cutoff are
+excluded from this bounded window; checks exactly at the `maxStaleMinutes`
+cutoff remain eligible. `maxStaleMinutes` must be an integer greater than
+`maxAgeMinutes` and no greater than 43,200. It composes with priority, pinned,
+and cursor filters. The response filter reports both cutoffs. The eligibility
+forecast continues to project entry into the window at the `maxAgeMinutes`
+boundary; already over-age nodes do not re-enter the window. This is a
+read-only planning filter and does not change production probe scheduling.
