@@ -206,6 +206,8 @@ test('sample edits invalidate old recognition and clear removes local text acces
   const clear = descendantsList.find(child => child.textContent === '清除样例');
   const feedback = description.children.at(-1), counter = descendantsList.find(child => child.className === 'data-wizard-sample-count');
   input.value = 'vless://sample'; input.events.input();
+  assert.equal(input.attributes['aria-describedby'], 'dataWizardSampleCount');
+  assert.equal(counter.attributes['aria-live'], undefined);
   assert.match(counter.textContent, /14 \/ 200000/);
   recognize.events.click(); assert.match(feedback.textContent, /分享链接类型/);
   input.value = 'plain changed'; input.events.input();

@@ -96,13 +96,14 @@
       sampleInput.setAttribute('autocomplete', 'off');
       sampleInput.setAttribute('spellcheck', 'false');
       sampleInput.setAttribute('aria-label', words('粘贴样例内容，仅本地识别', 'Paste sample text for local recognition only'));
+      sampleInput.setAttribute('aria-describedby', 'dataWizardSampleCount');
       const recognize = create('button', words('识别格式', 'Identify format'), 'btn btn-ghost');
       recognize.type = 'button';
       const clearSample = create('button', words('清除样例', 'Clear sample'), 'btn btn-ghost');
       clearSample.type = 'button'; clearSample.disabled = true;
       const sampleActions = create('div', undefined, 'data-wizard-sample-actions');
       recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
-      const sampleCount = create('p'); sampleCount.setAttribute('aria-live', 'polite'); sampleCount.className = 'data-wizard-sample-count';
+      const sampleCount = create('p'); sampleCount.id = 'dataWizardSampleCount'; sampleCount.className = 'data-wizard-sample-count';
       const updateCount = () => {
         const length = sampleInput?.value.length || 0;
         sampleCount.textContent = words(length + ' / 200000 个字符。样例仅在此页内存。', length + ' / 200000 characters. Sample stays in this page memory.');
