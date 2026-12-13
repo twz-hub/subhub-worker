@@ -13,6 +13,7 @@ class Element {
   appendChild(child) { this.children.push(child); return child; }
   replaceChildren(...children) { this.children = children; this.content = ''; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(key, value) { this.events[key] = value; }
   contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   focus() { this.focused = true; activeElement = this; }
@@ -280,4 +281,54 @@ test('map reports truncated input without fabricating geographical meaning', () 
   assert.match(root.textContent, /仅汇总前 5,000|only the first 5,000/);
   assert.match(root.textContent, /不是实际定位|not physical locations/);
   assert.match(root.textContent, /最多展示 20|up to 20/);
+});
+
+test('refresh preserves focus on the same map point or region filter button', () => {
+  const api = fixture(), parent = new Element('main');
+  let nodes = [{ country: 'US', status: 'alive' }, { country: 'JP', status: 'dead' }];
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => nodes });
+  const root = api.mount(parent);
+  assert.equal(descendants(root).find(element => element.tag === 'svg').attributes.role, 'group');
+  for (const focusTarget of ['circle', 'button']) {
+    const target = descendants(root).find(element => element.tag === focusTarget && element.getAttribute('data-map-region') === 'JP');
+    assert.ok(target);
+    target.focus();
+    nodes = [{ country: 'JP', status: 'alive' }, { country: 'US', status: 'dead' }, { country: 'JP', status: 'unknown' }];
+    api.update();
+    const refreshed = descendants(root).find(element => element.tag === focusTarget && element.getAttribute('data-map-region') === 'JP');
+    assert.ok(refreshed);
+    assert.equal(activeElement, refreshed, focusTarget);
+  }
+});
+
+test('map focus follows an omitted point to its table row, then falls back when data disappears', () => {
+  const api = fixture();
+  let nodes = [{ country: 'US' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(new Element('main'));
+  const find = tag => descendants(root).find(element => element.tag === tag);
+  find('circle').focus();
+  const countries = ['CA', 'MX', 'BR', 'AR', 'CL', 'GB', 'FR', 'DE', 'NL', 'ES', 'IT', 'CH', 'SE', 'NO', 'FI', 'PL', 'UA', 'RU', 'TR', 'IL'];
+  nodes.push(...countries.map(country => ({ country })));
+  api.update();
+  assert.equal(activeElement.tag, 'button');
+  assert.equal(activeElement.textContent, 'US');
+  assert.ok(root.contains(activeElement));
+  nodes = [{ country: 'JP' }];
+  api.update();
+  assert.equal(activeElement, find('input'));
+  find('input').value = 'jp'; find('input').events.input();
+  find('circle').focus();
+  nodes = [{ country: 'US' }];
+  api.update();
+  assert.equal(activeElement, find('input'));
+  assert.equal(activeElement.value, 'jp');
+  nodes = [];
+  api.update();
+  assert.equal(activeElement, find('h2'));
+  assert.equal(activeElement.tabIndex, -1);
+  const outside = new Element('button'); outside.focus();
+  nodes = [{ country: 'JP' }];
+  api.update();
+  assert.equal(activeElement, outside);
 });

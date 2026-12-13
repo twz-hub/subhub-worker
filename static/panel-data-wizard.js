@@ -8,9 +8,9 @@
     preferences: { title: '迁移本地偏好', titleEn: 'Migrate local preferences', description: '导入主题、密度、语言与减少动态效果偏好。版本 2 兼容原版本 1；不包含账号、节点、凭证或云端设置。', descriptionEn: 'Import theme, density, language, and reduced-motion preferences. Version 2 accepts version 1; no accounts, nodes, credentials, or cloud settings.', page: 'settings', action: 'preferences', button: '打开偏好迁移', buttonEn: 'Open preference migration' },
     backup: { title: '备份与恢复', titleEn: 'Backup and restore', description: '前往现有备份说明与管理入口；本向导不会创建、下载或恢复备份。', descriptionEn: 'Open existing backup guidance and management. This guide does not create, download, or restore backups.', page: 'settings', action: 'backup', button: '打开备份管理', buttonEn: 'Open backup management' },
   });
-  let dependencies = {}, root = null, choicesNode = null, status = null, details = null;
-  let sampleInput = null, recognition = null;
-  let selected = '', step = 0, ownerEpoch = null, revision = 0;
+  let dependencies = {}, root = null, choicesNode = null, status = null, details = null, title = null, note = null;
+  let sampleInput = null, sampleMessage = '';
+  let selected = '', step = 0, ownerEpoch = null, revision = 0, renderedLanguage = null;
 
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -23,14 +23,18 @@
     return node;
   };
 
+  function clearSampleState() {
+    if (sampleInput) sampleInput.value = '';
+    sampleInput = null;
+    sampleMessage = '';
+  }
+
   function clear() {
     revision++;
     selected = '';
     step = 0;
     ownerEpoch = null;
-    if (sampleInput) sampleInput.value = '';
-    sampleInput = null;
-    recognition = null;
+    clearSampleState();
     choicesNode?.replaceChildren();
     details?.replaceChildren();
     if (status) status.textContent = '';
@@ -42,11 +46,10 @@
   }
 
   function choose(key) {
-    if (!current() || !Object.hasOwn(choices, key)) return false;
+    if (!current() || step !== 0 || !Object.hasOwn(choices, key)) return false;
     selected = key;
     revision++;
     renderChoices();
-    status.textContent = words('已选择「' + choices[key].title + '」。请继续查看下一步。', 'Selected ' + choices[key].titleEn + '. Continue to the next step.');
     return true;
   }
 
@@ -54,7 +57,9 @@
     const capturedEpoch = ownerEpoch, capturedRevision = revision;
     choicesNode.replaceChildren();
     choicesNode.setAttribute('aria-current', 'step');
+    choicesNode.setAttribute('aria-label', words('选择数据任务', 'Choose a data task'));
     details.setAttribute('aria-current', 'false');
+    if (selected) status.textContent = words('已选择「' + choices[selected].title + '」。请继续查看下一步。', 'Selected ' + choices[selected].titleEn + '. Continue to the next step.');
     for (const [key, item] of Object.entries(choices)) {
       const button = create('button', undefined, 'btn btn-ghost data-wizard-choice');
       button.type = 'button';
@@ -78,12 +83,17 @@
   }
 
   function showConfirmation() {
-    if (!current() || !Object.hasOwn(choices, selected)) return false;
-    if (sampleInput) sampleInput.value = '';
-    sampleInput = null; recognition = null; revision++;
+    if (!current() || step !== 0 || !Object.hasOwn(choices, selected)) return false;
+    renderConfirmation();
+    return true;
+  }
+
+  function renderConfirmation(sampleState) {
+    revision++;
     step = 1;
     const item = choices[selected], capturedEpoch = ownerEpoch, capturedRevision = revision;
     details.replaceChildren();
+    for (const control of choicesNode.children) control.disabled = true;
     choicesNode.setAttribute('aria-current', 'false');
     details.setAttribute('aria-current', 'step');
     const title = create('h3', words(item.title, item.titleEn));
@@ -92,7 +102,8 @@
       const label = create('label', words('可选：在此本地识别格式（内容只留在此页面内）', 'Optional: identify the format locally (text stays in this page)'));
       label.htmlFor = 'dataWizardSample';
       sampleInput = create('textarea'); sampleInput.id = 'dataWizardSample';
-      sampleInput.value = ''; sampleInput.rows = 4; sampleInput.maxLength = 200000;
+      sampleInput.value = sampleState?.value || ''; sampleInput.rows = 4; sampleInput.maxLength = 200000;
+      if (sampleState) sampleInput.setSelectionRange?.(sampleState.start, sampleState.end, sampleState.direction);
       sampleInput.setAttribute('autocomplete', 'off');
       sampleInput.setAttribute('spellcheck', 'false');
       sampleInput.setAttribute('aria-label', words('粘贴样例内容，仅本地识别', 'Paste sample text for local recognition only'));
@@ -102,30 +113,38 @@
       const clearSample = create('button', words('清除样例', 'Clear sample'), 'btn btn-ghost');
       clearSample.type = 'button'; clearSample.disabled = true;
       const sampleActions = create('div', undefined, 'data-wizard-sample-actions');
-      recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
+      const recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
       const sampleCount = create('p'); sampleCount.id = 'dataWizardSampleCount'; sampleCount.className = 'data-wizard-sample-count';
       const updateCount = () => {
         const length = sampleInput?.value.length || 0;
         sampleCount.textContent = words(length + ' / 200000 个字符。样例仅在此页内存。', length + ' / 200000 characters. Sample stays in this page memory.');
         clearSample.disabled = length === 0;
       };
+      const showMessage = kind => {
+        sampleMessage = kind;
+        if (kind === 'identified') recognition.textContent = identify(sampleInput.value);
+        else if (kind === 'changed') recognition.textContent = words('内容已变化；旧识别结论已清除，请重新识别。', 'Text changed; the previous result was cleared. Identify it again.');
+        else if (kind === 'cleared') recognition.textContent = words('样例已清除。', 'Sample cleared.');
+        else recognition.textContent = '';
+      };
+      updateCount();
+      showMessage(sampleState?.message || '');
       sampleInput.addEventListener('input', () => {
         if (!current(capturedEpoch) || capturedRevision !== revision) return;
-        if (recognition.textContent) recognition.textContent = words('内容已变化；旧识别结论已清除，请重新识别。', 'Text changed; the previous result was cleared. Identify it again.');
+        if (sampleMessage === 'identified') showMessage('changed');
+        else if (sampleMessage === 'cleared') showMessage('');
         updateCount();
       });
-      const captured = ownerEpoch, capturedRevision = revision;
       recognize.addEventListener('click', () => {
-        if (!current(captured) || capturedRevision !== revision || !sampleInput) return;
-        recognition.textContent = identify(sampleInput.value);
+        if (!current(capturedEpoch) || capturedRevision !== revision || !sampleInput) return;
+        showMessage('identified');
       });
       clearSample.addEventListener('click', () => {
-        if (!current(captured) || capturedRevision !== revision || !sampleInput) return;
-        sampleInput.value = ''; recognition.textContent = words('样例已清除。', 'Sample cleared.'); updateCount(); sampleInput.focus?.();
+        if (!current(capturedEpoch) || capturedRevision !== revision || !sampleInput) return;
+        sampleInput.value = ''; showMessage('cleared'); updateCount(); sampleInput.focus?.();
       });
       sampleActions.append(recognize, clearSample);
       description.append(label, sampleInput, sampleCount, sampleActions, recognition);
-      updateCount();
     }
     if (selected === 'export') {
       const formats = create('section', undefined, 'data-wizard-export-guide');
@@ -135,7 +154,7 @@
       const entries = [
         ['Clash / Mihomo YAML', words('完整配置；适合兼容 Clash/Mihomo 的客户端，可能包含分组。', 'Full config for Clash/Mihomo-compatible clients; may include groups.')],
         ['sing-box JSON', words('完整配置；仅包含可转换的节点与规则结构。', 'Full config with supported nodes and rule structure.')],
-        ['Base64 节点列表', words('分享链接列表；不包含客户端分组。', 'Share-link list; client groups are not included.')],
+        [words('Base64 节点列表', 'Base64 node list'), words('分享链接列表；不包含客户端分组。', 'Share-link list; client groups are not included.')],
       ];
       for (const [name, descriptionText] of entries) {
         const entry = create('li'); entry.append(create('strong', name), create('span', ' · ' + descriptionText)); formatList.appendChild(entry);
@@ -161,8 +180,7 @@
     back.type = 'button';
     back.addEventListener('click', () => {
       if (!current(capturedEpoch) || capturedRevision !== revision) return;
-      if (sampleInput) sampleInput.value = '';
-      sampleInput = null; recognition = null;
+      clearSampleState();
       step = 0; revision++; renderChoices(); status.textContent = words('返回选择；尚未离开向导。', 'Back to choices; you are still in the wizard.');
       choicesNode.querySelector?.('[aria-pressed="true"]')?.focus?.();
     });
@@ -183,16 +201,14 @@
         return;
       }
       status.textContent = words('已打开现有「' + item.title + '」页面；实际导入、导出或备份需在该页单独确认。', 'Opened the existing ' + item.titleEn + ' page. Confirm any import, export, or backup there.');
-      if (sampleInput) sampleInput.value = '';
-      sampleInput = null; recognition = null;
+      clearSampleState();
       step = 0; selected = ''; revision++; renderChoices();
     });
     details.append(title, description, back, confirm);
     status.textContent = selected === 'paste'
       ? words('第 2 步，共 2 步。可选格式识别仅在本地执行；继续只会打开现有导入页，不会上传或抓取。', 'Step 2 of 2. Optional format recognition runs locally; continuing only opens the existing import page. Nothing is uploaded or fetched.')
       : words('第 2 步，共 2 步。确认后只会跳转到现有功能，不会在此读取或传输数据。', 'Step 2 of 2. Continue only opens the existing feature; this wizard does not read or transmit data.');
-    confirm.focus?.();
-    return true;
+    if (!sampleState) confirm.focus?.();
   }
 
   function identify(value) {
@@ -241,20 +257,27 @@
     return Object.freeze({ text, kind, kinds: values, lines: lines.length, chars: text.length, tooLong: false });
   }
 
+  function renderHeader() {
+    title.textContent = words('数据导入与导出向导', 'Data import and export guide');
+    note.textContent = words('选择任务，可选识别样例格式。样例不上传或保存；节点解析和差异预览仍由现有导入页完成。', 'Choose a task and optionally identify a sample format locally. Samples are not uploaded or saved. Node parsing and change previews remain in the existing import page.');
+    renderedLanguage = english();
+  }
+
   function mount(parent) {
     if (!parent || typeof parent.appendChild !== 'function') return null;
     clear(); root?.remove();
     ownerEpoch = epoch();
     root = create('section', undefined, 'panel-data-wizard');
     root.setAttribute('aria-labelledby', 'panelDataWizardTitle');
-    const title = create('h2', words('数据导入与导出向导', 'Data import and export guide')); title.id = 'panelDataWizardTitle';
-    const note = create('p', words('选择任务，可选识别样例格式。样例不上传或保存；节点解析和差异预览仍由现有导入页完成。', 'Choose a task and optionally identify a sample format locally. Samples are not uploaded or saved. Node parsing and change previews remain in the existing import page.'));
+    title = create('h2'); title.id = 'panelDataWizardTitle';
+    note = create('p');
     status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
     choicesNode = create('div', undefined, 'panel-data-wizard-choices');
-    choicesNode.setAttribute('role', 'group'); choicesNode.setAttribute('aria-label', words('选择数据任务', 'Choose a data task'));
+    choicesNode.setAttribute('role', 'group');
     details = create('div', undefined, 'panel-data-wizard-confirmation');
     root.append(title, note, status, choicesNode, details); parent.appendChild(root);
     root.hidden = !authorized();
+    renderHeader();
     renderChoices();
     return root;
   }
@@ -263,14 +286,28 @@
     if (!authorized()) { clear(); return false; }
     if (ownerEpoch !== epoch()) {
       clear(); ownerEpoch = epoch();
-      if (choicesNode && details) renderChoices();
+      if (root) { renderHeader(); renderChoices(); }
+    } else if (root && renderedLanguage !== english()) {
+      const controls = () => Array.from(root.querySelectorAll('button, textarea'));
+      const focusedIndex = controls().indexOf(document.activeElement);
+      const sampleState = sampleInput ? {
+        value: sampleInput.value, message: sampleMessage,
+        start: sampleInput.selectionStart, end: sampleInput.selectionEnd, direction: sampleInput.selectionDirection,
+      } : {};
+      revision++;
+      clearSampleState();
+      status.textContent = '';
+      renderHeader();
+      renderChoices();
+      if (step === 1) renderConfirmation(sampleState);
+      if (focusedIndex >= 0) controls()[focusedIndex]?.focus?.({ preventScroll: true });
     }
     if (root) root.hidden = false;
     return true;
   }
 
   window.SubHubPanelDataWizard = Object.freeze({
-    bind(value) { clear(); dependencies = value || {}; ownerEpoch = epoch(); },
+    bind(value) { clear(); dependencies = value || {}; ownerEpoch = epoch(); renderedLanguage = null; },
     mount, update, clear, choose, showConfirmation,
     getState: () => ({ selected, step, revision, hasSample: !!sampleInput?.value }), identify, inspect,
     choices: Object.freeze(Object.keys(choices)),

@@ -3718,7 +3718,7 @@ globalThis.SubHubI18n?.bind({ onChange: () => {
     globalThis.SubHubPanelSubHealth?.update();
     globalThis.SubHubPanelNodeTags?.update();
     globalThis.SubHubPanelPwa?.update();
-    if ($('#panelDataWizardMount')?.querySelector('.panel-data-wizard')) globalThis.SubHubPanelDataWizard?.mount($('#panelDataWizardMount'));
+    globalThis.SubHubPanelDataWizard?.update();
   }
   globalThis.SubHubPanelPreferences?.applyTheme();
   if (state.nodeQueryKey !== null) renderNodes();

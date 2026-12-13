@@ -147,10 +147,15 @@
     }
   }
 
-  function update(summary) {
+  function prepareSession() {
     if (!authorized()) { clear(); return false; }
-    if (owner !== epoch()) clear();
-    owner = epoch();
+    const current = epoch();
+    if (owner !== current) { clear(); owner = current; }
+    return true;
+  }
+
+  function update(summary) {
+    if (!prepareSession()) return false;
     const fields = ['total', 'alive', 'dead', 'unknown'];
     if (!summary || !fields.every(field => counter(summary[field])) || summary.alive + summary.dead + summary.unknown !== summary.total) {
       render();
@@ -176,8 +181,7 @@
     root.tabIndex = -1;
     root.hidden = true;
     parent.appendChild(root);
-    if (authorized()) owner = epoch();
-    render();
+    if (prepareSession()) render();
     return root;
   }
 
@@ -187,7 +191,7 @@
   window.SubHubPanelOffline = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; },
     mount, update, clear,
-    markUnavailable() { if (authorized()) { unavailable = true; render(); } },
+    markUnavailable() { if (prepareSession()) { unavailable = true; render(); } },
     sync() { render(); },
   });
 })();

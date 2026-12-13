@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-offline.js', import.meta.url), 'utf8');
-function fixture() {
+function fixture(refresh) {
   let admin = true, epoch = 1, now = Date.parse('2026-12-12T12:00:00Z');
   let language = 'zh';
   const events = new Map();
@@ -31,7 +31,7 @@ function fixture() {
     document, fetch: forbidden, setInterval: forbidden,
     localStorage: { getItem: forbidden, setItem: forbidden }, sessionStorage: { getItem: forbidden, setItem: forbidden } });
   const api = window.SubHubPanelOffline;
-  api.bind({ authorized: () => admin, epoch: () => epoch, getLanguage: () => language });
+  api.bind({ authorized: () => admin, epoch: () => epoch, getLanguage: () => language, refresh });
   const root = api.mount(new Element());
   const text = () => root.children.map(node => node.textContent).join(' ');
   return { api, root, text, navigator, events, timers, document, setAuth(nextAdmin, nextEpoch) { admin = nextAdmin; epoch = nextEpoch; }, setLanguage(value) { language = value; }, advance(ms) { now += ms; } };
@@ -146,6 +146,32 @@ test('server failures expose a manual retry without queuing a request', async ()
   await retry.onclick();
   assert.equal(attempts, 1);
   assert.doesNotMatch(text(), /暂时无法连接服务/);
+});
+
+test('first overview failure in a new session restores manual retry without retaining prior evidence', async () => {
+  for (const clearFirst of [true, false]) {
+    let attempts = 0;
+    const view = fixture(async () => { attempts++; return false; });
+    view.api.update(summary);
+    view.api.markUnavailable();
+    const oldRetry = view.root.querySelector('.offline-retry');
+    if (clearFirst) view.api.clear();
+    view.setAuth(true, 2);
+    view.api.markUnavailable();
+    assert.equal(view.root.hidden, false);
+    assert.equal(view.root.dataset.state, 'unavailable');
+    assert.match(view.text(), /暂无可用快照/);
+    assert.doesNotMatch(view.text(), /节点 10/);
+    assert.equal(view.timers.size, 0);
+    await oldRetry.onclick();
+    assert.equal(attempts, 0);
+    await view.root.querySelector('.offline-retry').onclick();
+    assert.equal(attempts, 1);
+    view.setAuth(false, 3);
+    view.api.markUnavailable();
+    assert.equal(view.root.hidden, true);
+    assert.equal(view.text(), '');
+  }
 });
 
 test('retry reports pending and failed states, can be retried, and returns focus', async () => {

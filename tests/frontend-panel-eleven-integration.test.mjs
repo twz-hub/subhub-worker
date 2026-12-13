@@ -40,3 +40,20 @@ test('wizard is deferred and session-cleared, shortcut settings share the settin
   const role = app.slice(start, start + 2000);
   assert.ok(role.includes('SubHubPanelDataWizard?.update()'));
 });
+
+test('language changes refresh a loaded admin wizard without remounting it', () => {
+  const start = app.indexOf('globalThis.SubHubI18n?.bind({ onChange:');
+  const end = app.indexOf('globalThis.SubHubI18n?.mount(', start);
+  let onChange, admin = true, updates = 0;
+  const context = {
+    state: { me: { authenticated: true }, nodeQueryKey: null }, isAdmin: () => admin, $: () => null,
+    SubHubI18n: { bind(options) { onChange = options.onChange; } },
+    SubHubPanelDataWizard: { update() { updates++; }, mount() { assert.fail('must keep the current wizard'); } },
+  };
+  runInNewContext(app.slice(start, end), context);
+  onChange();
+  assert.equal(updates, 1);
+  admin = false;
+  onChange();
+  assert.equal(updates, 1);
+});
