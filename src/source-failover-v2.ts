@@ -91,6 +91,8 @@ export interface SourceFailoverPlan {
   automaticSwitching: false;
   decisions: SourceFailoverDecision[];
   selectionDependencies: Array<{ sourceId: string; selectedAsPrimary: number; selectedAsBackup: number; groupsWithoutAlternative: number }>;
+  selectionLossScenarios: Array<{ unavailableSourceId: string; groupsWithoutAlternative: number;
+    replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number }> }>;
   selectionConcentration: { selectedGroups: number; distinctSelectedSources: number; largestSourceSharePercent: number | null;
     herfindahlIndex: number | null };
   recoverySummary: { alreadyEligible: number; oneSuccess: number; multipleSuccesses: number;
@@ -292,6 +294,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
   }
   const sourceHealth = new Map<string, SourceFailoverHealth>();
   const dependencies = new Map<string, SourceFailoverPlan['selectionDependencies'][number]>();
+  const replacementCounts = new Map<string, Map<string, number>>();
   for (const decision of decisions) {
     sourceHealth.set(decision.primary.sourceId, decision.primary);
     for (const backup of decision.backups) sourceHealth.set(backup.sourceId, backup);
@@ -300,7 +303,13 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const entry = dependencies.get(selected) ?? { sourceId: selected, selectedAsPrimary: 0, selectedAsBackup: 0, groupsWithoutAlternative: 0 };
     if (decision.backupPriorityIndex === null) entry.selectedAsPrimary++;
     else entry.selectedAsBackup++;
-    if ((decision.eligibleBackupAlternativesAfterSelection ?? decision.eligibleBackupCount) === 0) entry.groupsWithoutAlternative++;
+    const replacement = decision.backups.find(backup => backup.eligible && backup.sourceId !== selected);
+    if (!replacement) entry.groupsWithoutAlternative++;
+    else {
+      const counts = replacementCounts.get(selected) ?? new Map<string, number>();
+      counts.set(replacement.sourceId, (counts.get(replacement.sourceId) ?? 0) + 1);
+      replacementCounts.set(selected, counts);
+    }
     dependencies.set(selected, entry);
   }
   const recovery = { alreadyEligible: 0, oneSuccess: 0, multipleSuccesses: 0, failureRateZero: 0, counterLimit: 0 };
@@ -315,6 +324,15 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     right.groupsWithoutAlternative - left.groupsWithoutAlternative ||
     (right.selectedAsPrimary + right.selectedAsBackup) - (left.selectedAsPrimary + left.selectedAsBackup) ||
     (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
+  const selectionLossScenarios = selectionDependencies.map(({ sourceId: unavailableSourceId, groupsWithoutAlternative }) => {
+    const replacements = Array.from(replacementCounts.get(unavailableSourceId) ?? [], ([sourceId, redirectedGroups]) => {
+      const current = dependencies.get(sourceId);
+      const totalSelectedGroups = redirectedGroups + (current?.selectedAsPrimary ?? 0) + (current?.selectedAsBackup ?? 0);
+      return { sourceId, redirectedGroups, totalSelectedGroups };
+    }).sort((left, right) => right.redirectedGroups - left.redirectedGroups ||
+      (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
+    return { unavailableSourceId, groupsWithoutAlternative, replacements };
+  });
   const selectedGroups = selectionDependencies.reduce((sum, entry) => sum + entry.selectedAsPrimary + entry.selectedAsBackup, 0);
   const largestSelectionCount = selectionDependencies.reduce((largest, entry) =>
     Math.max(largest, entry.selectedAsPrimary + entry.selectedAsBackup), 0);
@@ -326,5 +344,5 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     largestSourceSharePercent: selectedGroups ? Math.round(largestSelectionCount * 1000 / selectedGroups) / 10 : null,
     herfindahlIndex };
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false,
-    decisions, selectionDependencies, selectionConcentration, recoverySummary: recovery, state: nextState };
+    decisions, selectionDependencies, selectionLossScenarios, selectionConcentration, recoverySummary: recovery, state: nextState };
 }

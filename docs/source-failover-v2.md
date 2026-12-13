@@ -142,3 +142,21 @@ it sums the squared source shares. No selected groups returns zero counts and
 `null` percentages/index. This supplements per-source dependency detail with
 one bounded concentration signal. It does not measure traffic or change
 selection, cooldown, notifications, or state.
+
+## Phase 23 single-source loss scenarios
+
+`selectionLossScenarios` considers each selected source unavailable in turn,
+in `selectionDependencies` order. Each scenario holds all other observations
+fixed. For each group currently selecting `unavailableSourceId`, it picks the
+first eligible backup other than that source, in the group's configured order.
+This includes groups with a recommendation in cooldown. Disabled groups and
+groups without a selection are excluded.
+
+Each `replacements` entry shows the `sourceId`, the number of affected groups
+that would redirect to it (`redirectedGroups`) and its resulting group count
+including current selections in either role (`totalSelectedGroups`). Entries
+sort by redirected count descending, then source ID in ascending ASCII order.
+The redirected counts plus `groupsWithoutAlternative` account for every group
+currently selecting the unavailable source. At most 100 groups contribute
+across all scenarios. This preview estimates group counts only. It neither
+predicts traffic or provider capacity nor changes recommendations or state.

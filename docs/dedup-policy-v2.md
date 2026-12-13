@@ -83,3 +83,9 @@ is an aggregate only and does not alter keeper selection.
 全局 `groupsWithKeeperOnlyFields`、`groupsWithDuplicateOnlyFields` 分别统计至少有一个相应字段的候选组；`groupsWithComplementaryFields` 统计同一组同时包含保留者独有字段和重复成员独有字段的情况。这样可快速发现候选合并会丢失互补信息的组，再结合现有 `fieldGaps`、`fieldCoverage` 进行人工复核。此为只读提示，不改变保留者排序，也不表示系统会合并或迁移字段。
 
 二十一期在 `counts.fieldComplementarity` 中，按六个固定字段汇总 `keeperMissingGroups`（保留者缺失字段的候选组数）、`duplicateAvailableGroups`（至少一个重复成员有值的组数）以及 `fillableKeeperGaps`（两种情况同时成立的组数）。三项均以候选组为单位计数，不统计成员或输出字段值；`null` 按已定义字段计算，因此不会被误报为空缺。该摘要限定于当前最多 100 个候选组，不改变保留者选择或字段数据。
+
+## 二十二期 同来源同名身份冲突
+
+同端点不同身份冲突增加 `sameSourceNameCount` 与 `sourcesWithNameCollisions`。前者统计至少有两个身份在同一来源下共用名称的不同名称数；后者统计存在此类重名的来源数。`counts.conflictGroupsWithSameSourceNameCollisions` 统计至少出现一个此类重名的端点组数。必须由身份不同的成员在同一来源上共现同名才计入；跨来源同名或同来源异名不计。输出仅有计数，不返回名称、来源 ID 或指纹，不改变保留者选择与归属。
+
+这里的来源沿用 API 的归属分类。手动导入的不同批次可同属 `manual`，无法映射的旧记录可同属 `legacy`。这两类重名只能提示人工复核，不能据此认定节点来自同一份订阅。

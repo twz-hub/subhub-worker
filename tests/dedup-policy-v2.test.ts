@@ -86,7 +86,7 @@ test('pinned-first and configured source priority are explicit and cross-source 
   assert.equal(result.groups[0].keeperId, 'b');
   assert.equal(result.groups[0].membersWithConfiguredSourcePriority, 2);
   assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2, sharedSourceCount: 1,
-    identitiesWithMultipleSources: 1, sharedNameCount: 0, identitiesWithSharedNames: 0,
+    identitiesWithMultipleSources: 1, sharedNameCount: 0, identitiesWithSharedNames: 0, sameSourceNameCount: 0, sourcesWithNameCollisions: 0,
     reason: 'same-endpoint-different-identity' }]);
   const output = JSON.stringify(result);
   for (const secret of ['edge.example', endpointFingerprint, fingerprint]) assert.ok(!output.includes(secret));
@@ -180,6 +180,45 @@ test('endpoint conflicts count equal names across identities without revealing n
   assert.deepEqual(plan.conflicts.map(group => [group.sharedNameCount, group.identitiesWithSharedNames]), [[2, 3], [0, 0]]);
   assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
   assert.doesNotMatch(JSON.stringify(plan), /private_|[a-f0-9]{64}/i);
+});
+
+test('endpoint conflicts count same-source name collisions without exposing names or sources', () => {
+  const nodes = [
+    { id: 'one-a', fingerprint, endpointFingerprint, name: 'PRIVATE_NAME', sourceIds: ['shared', 'one'] },
+    { id: 'one-b', fingerprint: 'c'.repeat(64), endpointFingerprint, name: 'PRIVATE_NAME', sourceId: 'shared' },
+    { id: 'two', fingerprint: 'd'.repeat(64), endpointFingerprint, name: 'PRIVATE_NAME', sourceId: 'other' },
+    { id: 'different-name', fingerprint: 'e'.repeat(64), endpointFingerprint, name: 'PRIVATE_OTHER', sourceId: 'shared' },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  assert.deepEqual(plan.conflicts[0], { ids: ['different-name', 'one-a', 'one-b', 'two'], identityCount: 4,
+    distinctSources: 3, sharedSourceCount: 1, identitiesWithMultipleSources: 1, sharedNameCount: 1,
+    identitiesWithSharedNames: 3, sameSourceNameCount: 1, sourcesWithNameCollisions: 1,
+    reason: 'same-endpoint-different-identity' });
+  assert.equal(plan.counts.conflictGroupsWithSameSourceNameCollisions, 1);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.doesNotMatch(JSON.stringify(plan), /PRIVATE_|"(?:one|shared|other)"|[a-f0-9]{64}/i);
+});
+
+test('same-source collisions require names and sources on the same members and count each affected name and source once', () => {
+  const nodes = [
+    { id: 'a', fingerprint, endpointFingerprint, name: 'first', sourceId: 'one' },
+    { id: 'b', fingerprint, endpointFingerprint, name: 'second', sourceId: 'two' },
+    { id: 'c', fingerprint: 'c'.repeat(64), endpointFingerprint, name: 'first', sourceId: 'two' },
+    { id: 'd', fingerprint: 'c'.repeat(64), endpointFingerprint, name: 'first', sourceId: 'two' },
+  ];
+  const disjoint = buildDedupPolicyV2(nodes);
+  assert.equal(disjoint.counts.conflictGroupsWithSharedNames, 1);
+  assert.equal(disjoint.counts.conflictGroupsWithSharedSources, 1);
+  assert.equal(disjoint.counts.conflictGroupsWithSameSourceNameCollisions, 0);
+  assert.equal(disjoint.conflicts[0].sameSourceNameCount, 0);
+  assert.equal(disjoint.conflicts[0].sourcesWithNameCollisions, 0);
+  const multiple = buildDedupPolicyV2([...nodes,
+    { id: 'e', fingerprint: 'd'.repeat(64), endpointFingerprint, name: 'first', sourceIds: ['one', 'two'] },
+    { id: 'f', fingerprint: 'e'.repeat(64), endpointFingerprint, name: 'second', sourceId: 'two' },
+  ]);
+  assert.equal(multiple.counts.conflictGroupsWithSameSourceNameCollisions, 1);
+  assert.equal(multiple.conflicts[0].sameSourceNameCount, 2);
+  assert.equal(multiple.conflicts[0].sourcesWithNameCollisions, 2);
 });
 
 test('configured source priority coverage is aggregate-only and does not change keeper selection', () => {

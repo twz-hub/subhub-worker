@@ -102,6 +102,8 @@ test('expiring actions cover all retained evidence independently of pagination a
 test('empty audit retention reports unknown oldest-entry age', () => {
   const result = auditLogPage(undefined, new URL('https://panel.invalid/api/audit'), now);
   assert.equal(result.matchingEntries, 0);
+  assert.deepEqual(result.matchingSummary, { byAction: [], byStatus: [], byUtcDay: [],
+    byOutcome: { success: 0, rejected: 0, failed: 0 }, longestFailureRun: null });
   assert.equal(result.retention.oldestEntryAgeMs, null);
   assert.equal(result.retention.nextExpiryAt, null);
   assert.deepEqual(result.retention.expiringByAction, []);
@@ -200,6 +202,8 @@ test('audit since includes the exact millisecond and composes with action and ou
   assert.equal(first.nextCursor, '5');
   assert.equal(first.matchingEntries, 2);
   assert.equal(first.matchingEntries, exported.count);
+  assert.deepEqual(first.matchingSummary, exported.summary);
+  assert.deepEqual(first.matchingSummary.longestFailureRun, { count: 2, from: new Date(now).toISOString(), through: since });
   assert.equal(first.retention.retainedEntries, 6);
   assert.equal(first.retention.oldestEntryAgeMs, AUDIT_RETENTION_MS - 1);
   assert.equal(first.retention.nextExpiryAt, new Date(now + 1).toISOString());
@@ -215,6 +219,7 @@ test('audit since includes the exact millisecond and composes with action and ou
   const exhausted = auditLogPage(state, url, now);
   assert.equal(exhausted.matchingEntries, 2);
   assert.deepEqual(exhausted.entries, []);
+  assert.deepEqual(exhausted.matchingSummary, first.matchingSummary);
   url.searchParams.delete('before');
   url.searchParams.set('since', new Date(now).toISOString());
   assert.equal(auditLogPage(state, url, now).matchingEntries, 1);

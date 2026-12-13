@@ -29,6 +29,7 @@ test('per-format counts partition status and count each diagnostic code independ
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
+      singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 1,
       degradedIssueCounts: [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }] },
     { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
       losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
@@ -36,7 +37,8 @@ test('per-format counts partition status and count each diagnostic code independ
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 },
-        { code: 'PROTOCOL_UNSUPPORTED', count: 2 }], degradedIssueCounts: [] },
+        { code: 'PROTOCOL_UNSUPPORTED', count: 2 }], degradedIssueCounts: [],
+      singleBlockedIssueCounts: [{ code: 'PROTOCOL_UNSUPPORTED', count: 2 }], multipleBlockedIssueNodes: 1 },
   ]);
   assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
@@ -44,8 +46,29 @@ test('per-format counts partition status and count each diagnostic code independ
     { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
       losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0,
       readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [],
-      blockedIssueCounts: [], degradedIssueCounts: [] },
+      blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0 },
   ]);
+});
+
+test('blocked diagnostics count distinct issues independently of credential fields and support notices', () => {
+  const endpoint = { server: 'private.invalid', port: 443 };
+  const plan = buildExportCompatibilityPlan([
+    { id: 'invalid', detail: { ...endpoint, type: 'vless', uuid: 'secret', port: -1 } },
+    { id: 'two-fields', detail: { ...endpoint, type: 'tuic' } },
+    { id: 'support-notice', detail: { ...pinDetail(), password: '' } },
+    { id: 'two-issues', detail: { ...endpoint, type: 'tuic', uuid: '' } },
+    { id: 'ready', detail: pinDetail() },
+  ]);
+  const links = plan.byFormat.find(row => row.format === 'links')!;
+  assert.deepEqual(links.singleBlockedIssueCounts, [
+    { code: 'AUTHENTICATION_FIELD_EMPTY', count: 2 }, { code: 'PORT_INVALID', count: 1 },
+  ]);
+  assert.equal(links.multipleBlockedIssueNodes, 1);
+  for (const row of plan.byFormat) {
+    const single = row.singleBlockedIssueCounts.reduce((total, item) => total + item.count, 0);
+    assert.equal(single + row.multipleBlockedIssueNodes, row.blockedNodes);
+  }
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /secret|private|support-notice|password|uuid/);
 });
 
 test('sample coverage buckets distinguish lossless, partial, unsupported and bounded rounding', () => {

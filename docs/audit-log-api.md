@@ -12,6 +12,10 @@
 
 顶层 `matchingEntries` 是当前保留记录中同时符合 `since`、`until`、`action` 和 `outcome` 的条数，在应用 `before` 和 `limit` 前计算。`retention` 始终统计全部保留记录，最老记录按事件时间 `at` 确定。响应按审计 ID 倒序分页。继续翻页时沿用相同筛选条件，把 `nextCursor` 作为下一次的 `before`，仅获取 ID 小于游标的匹配项。每次请求都读取当前保留窗口，新增或过期记录可能改变总数，分页无法恢复已清理的记录。
 
+二十二期新增顶层 `matchingSummary`，便于下载前核对与 `matchingEntries` 对应的全部匹配记录。即使当前页为空，汇总仍按应用 `before` 和 `limit` 之前的样本计算。`byAction`、`byStatus`、`byOutcome`、`byUtcDay` 分别按固定动作、HTTP 状态码、操作结果和 UTC 日期统计。`longestFailureRun` 按筛选后审计 ID 升序查找最长连续失败，长度相同时取第一段，无失败时为 `null`。若事件时间乱序，起止时间也可能倒序。
+
+用相同筛选条件导出时，去掉 `before` 和 `limit`。保留记录不变时，JSON 和 NDJSON 的 `summary` 均与 `matchingSummary` 一致。查询不会冻结审计窗口，两次请求之间可能有新增、到期或淘汰的记录。
+
 Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the
 response. They report the current normalized, unfiltered retained entry count
 and its percentage of the fixed 200-entry cap, rounded to one decimal place.

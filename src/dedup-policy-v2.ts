@@ -57,12 +57,14 @@ export interface DedupPolicyV2Plan {
   }>;
   conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
     identitiesWithMultipleSources: number; sharedNameCount: number; identitiesWithSharedNames: number;
+    sameSourceNameCount: number; sourcesWithNameCollisions: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
     groupsWithKeeperOnlyFields: number; groupsWithDuplicateOnlyFields: number; groupsWithComplementaryFields: number;
     fieldComplementarity: Array<{ field: typeof fields[number]; keeperMissingGroups: number;
       duplicateAvailableGroups: number; fillableKeeperGaps: number }>;
     redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number;
+    conflictGroupsWithSameSourceNameCollisions: number;
     keeperReasons: Record<DedupKeeperReason, number> };
 }
 
@@ -261,15 +263,24 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const identityCount = new Set(members.map(node => node.fingerprint)).size;
     if (identityCount < 2) continue;
     const sourcesByIdentity = new Map<string, Set<string>>();
-    const identitiesByName = new Map<string, Set<string>>();
+    const byName = new Map<string, { identities: Set<string>; firstBySource: Map<string, string> }>();
+    const collidingNames = new Set<string>(), collidingSources = new Set<string>();
     for (const member of members) {
       const sources = sourcesByIdentity.get(member.fingerprint) || new Set<string>();
       for (const sourceId of member.sourceIds) sources.add(sourceId);
       sourcesByIdentity.set(member.fingerprint, sources);
       if (typeof member.name === 'string' && member.name.trim()) {
-        const named = identitiesByName.get(member.name) ?? new Set<string>();
-        named.add(member.fingerprint);
-        identitiesByName.set(member.name, named);
+        const named = byName.get(member.name) ?? { identities: new Set<string>(), firstBySource: new Map<string, string>() };
+        named.identities.add(member.fingerprint);
+        byName.set(member.name, named);
+        for (const source of member.sourceIds) {
+          const first = named.firstBySource.get(source);
+          if (first === undefined) named.firstBySource.set(source, member.fingerprint);
+          else if (first !== member.fingerprint) {
+            collidingNames.add(member.name);
+            collidingSources.add(source);
+          }
+        }
       }
     }
     const identitiesPerSource = new Map<string, number>();
@@ -278,10 +289,11 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       if (sources.size > 1) identitiesWithMultipleSources++;
       for (const source of sources) identitiesPerSource.set(source, (identitiesPerSource.get(source) ?? 0) + 1);
     }
-    const sharedNames = [...identitiesByName.values()].filter(named => named.size > 1);
+    const sharedNames = [...byName.values()].filter(named => named.identities.size > 1);
     conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources: identitiesPerSource.size,
       sharedSourceCount: [...identitiesPerSource.values()].filter(count => count > 1).length, identitiesWithMultipleSources,
-      sharedNameCount: sharedNames.length, identitiesWithSharedNames: new Set(sharedNames.flatMap(named => [...named])).size,
+      sharedNameCount: sharedNames.length, identitiesWithSharedNames: new Set(sharedNames.flatMap(named => [...named.identities])).size,
+      sameSourceNameCount: collidingNames.size, sourcesWithNameCollisions: collidingSources.size,
       reason: 'same-endpoint-different-identity' });
   }
   if (groups.length + conflicts.length > DEDUP_POLICY_V2_LIMITS.groups) throw invalid('去重候选组超过数量上限');
@@ -311,5 +323,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       fieldComplementarity,
       redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
       conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
-      conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length, keeperReasons } };
+      conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length,
+      conflictGroupsWithSameSourceNameCollisions: conflicts.filter(conflict => conflict.sameSourceNameCount > 0).length,
+      keeperReasons } };
 }

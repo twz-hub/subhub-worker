@@ -148,6 +148,10 @@ test('failover previews project the same backup freshness after restart without 
     assert.deepEqual(body.selectionDependencies, [
       { sourceId: 'source-c', selectedAsPrimary: 0, selectedAsBackup: 1, groupsWithoutAlternative: 0 },
     ]);
+    assert.deepEqual(body.selectionLossScenarios, [
+      { unavailableSourceId: 'source-c', groupsWithoutAlternative: 0,
+        replacements: [{ sourceId: 'source-b', redirectedGroups: 1, totalSelectedGroups: 1 }] },
+    ]);
     assert.deepEqual(body.selectionConcentration, {
       selectedGroups: 1, distinctSelectedSources: 1, largestSourceSharePercent: 100, herfindahlIndex: 10_000,
     });
@@ -164,7 +168,7 @@ test('failover previews project the same backup freshness after restart without 
 
 test('dedup finds same-name endpoint conflicts in a unique-fingerprint inventory without exposing the name', async context => {
   const view = fixture(context);
-  view.sqlite.prepare('UPDATE nodes SET name=?').run('PRIVATE_SHARED_NAME');
+  view.sqlite.prepare('UPDATE nodes SET name=?,source=?').run('PRIVATE_SHARED_NAME', 'sub:source-a');
   const before = view.changes();
   const result = await view.call('/api/v1/nodes/dedup-plan-v2', 'admin');
   assert.equal(result.status, 200);
@@ -174,10 +178,13 @@ test('dedup finds same-name endpoint conflicts in a unique-fingerprint inventory
   assert.equal(body.counts.groupsWithDuplicateOnlyFields, 0);
   assert.equal(body.counts.groupsWithComplementaryFields, 0);
   assert.equal(body.counts.conflictGroupsWithSharedNames, 1);
+  assert.equal(body.counts.conflictGroupsWithSameSourceNameCollisions, 1);
   assert.equal(body.conflicts[0].sharedNameCount, 1);
   assert.equal(body.conflicts[0].identitiesWithSharedNames, 2);
+  assert.equal(body.conflicts[0].sameSourceNameCount, 1);
+  assert.equal(body.conflicts[0].sourcesWithNameCollisions, 1);
   assert.deepEqual(body.conflicts[0].ids, ['node-jp', 'node-us']);
-  assert.doesNotMatch(JSON.stringify(body), /PRIVATE|private\.invalid|[a-f0-9]{64}/);
+  assert.doesNotMatch(JSON.stringify(body), /PRIVATE|source-a|private\.invalid|[a-f0-9]{64}/);
   assert.equal(view.changes(), before);
 });
 
@@ -277,6 +284,8 @@ test('compatibility issue view keeps sample totals and includes only affected no
   assert.deepEqual(issues.nodes[0].diagnostics.map((item: any) => item.format), ['singbox']);
   assert.deepEqual(issues.byFormat.map((item: any) => item.issueNodes), [0, 0, 1, 0, 0]);
   assert.equal(issues.byFormat[2].coverageBand, 'evenly_split');
+  assert.deepEqual(issues.byFormat[2].singleBlockedIssueCounts, [{ code: 'TRANSPORT_UNSUPPORTED', count: 1 }]);
+  assert.equal(issues.byFormat[2].multipleBlockedIssueNodes, 0);
   assert.doesNotMatch(JSON.stringify(issues), /node-jp|PRIVATE|private\.invalid/);
   const clean = await (await view.call('/api' + path + '?issues=1&format=links', 'admin')).json() as any;
   assert.deepEqual(clean.nodes, []);
@@ -295,10 +304,15 @@ test('an otherwise lossless node with missing credentials is included once per a
   assert.equal(issues.nodes.length, 1);
   assert.deepEqual(issues.nodes[0].diagnostics.map((item: any) => item.status), ['lossless', 'lossless', 'unsupported', 'unsupported', 'unsupported']);
   assert.equal(issues.byFormat[0].coverageBand, 'all_lossless');
+  const summary = await (await view.call('/api/v1/export/compatibility?summary=1', 'admin')).json() as any;
+  assert.deepEqual(summary.byFormat, issues.byFormat);
   for (const item of issues.byFormat) {
     assert.equal(item.issueNodes, 1);
     assert.equal(item.missingCredentialNodes, 1);
     assert.deepEqual([item.readyNodes, item.degradedNodes, item.blockedNodes], [1, 0, 1]);
+    const credentialOnly = item.format === 'clash' || item.format === 'mihomo';
+    assert.deepEqual(item.singleBlockedIssueCounts, credentialOnly ? [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }] : []);
+    assert.equal(item.multipleBlockedIssueNodes, credentialOnly ? 0 : 1);
   }
   assert.equal(view.changes(), before);
 });
@@ -337,12 +351,17 @@ test('recent activity bounds reproduce the retained sample after restart without
   assert.deepEqual(page.entries.map((entry: any) => entry.id), [2]);
   const recent = page.retention.recentActivity;
   const query = new URLSearchParams({ since: recent.since, until: recent.until });
+  const preview = await (await view.call(`/api/audit?${query}&limit=1&before=3`, 'admin')).json() as any;
+  assert.deepEqual(preview.entries.map((entry: any) => entry.id), [1]);
+  assert.equal(preview.matchingEntries, 2);
+  assert.deepEqual(preview.matchingSummary.byStatus, [{ status: 403, count: 1 }, { status: 503, count: 1 }]);
   context.mock.timers.tick(1);
   for (const prefix of ['/api', '/api/v1']) {
     view.restart();
     const exported = await (await view.call(`${prefix}/audit/export?${query}`, 'admin')).json() as any;
     assert.deepEqual(exported.entries.map((entry: any) => entry.id), [1, 3]);
     assert.equal(exported.count, recent.entries);
+    assert.deepEqual(exported.summary, preview.matchingSummary);
     assert.deepEqual(exported.summary.byOutcome, recent.byOutcome);
     assert.deepEqual(exported.summary.byAction, recent.byAction);
   }
@@ -380,6 +399,7 @@ test('audit expiry cutoff retrieves the same evidence in JSON and NDJSON despite
   assert.deepEqual(lines[1], { type: 'entry', ...exported.entries[0] });
   const after = await (await view.call(`/api/v1/audit?${query}`, 'admin')).json() as any;
   assert.deepEqual(after.entries, exported.entries);
+  assert.deepEqual(after.matchingSummary, lines[0].summary);
   assert.equal(after.retention.retainedEntries, 4);
   assert.equal(view.changes(), before);
 });

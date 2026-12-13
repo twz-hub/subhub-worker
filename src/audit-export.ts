@@ -1,47 +1,11 @@
-import { auditActionCounts, selectAuditEntries } from './audit-log';
+import { selectAuditEntries, summarizeAuditEntries } from './audit-log';
 import { PublicError } from './util';
 
 export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
   const format = url.searchParams.get('format') || 'json';
   if (!['json', 'ndjson'].includes(format)) throw new PublicError('审计导出参数无效');
   const { entries, filters } = selectAuditEntries(input, url, nowMs, 'export');
-  let longestFailureRun: { count: number; from: string; through: string } | null = null;
-  let currentFailureRun: { count: number; from: string; through: string } | null = null;
-  for (const entry of entries) {
-    if (entry.outcome !== 'failed') {
-      currentFailureRun = null;
-      continue;
-    }
-    if (currentFailureRun === null) currentFailureRun = { count: 1, from: entry.at, through: entry.at };
-    else {
-      currentFailureRun.count++;
-      currentFailureRun.through = entry.at;
-    }
-    if (longestFailureRun === null || currentFailureRun.count > longestFailureRun.count) {
-      longestFailureRun = { ...currentFailureRun };
-    }
-  }
-  const byStatus = new Map<number, number>();
-  const byOutcome = { success: 0, rejected: 0, failed: 0 };
-  const byUtcDay = new Map<string, { count: number; byOutcome: { success: number; rejected: number; failed: number } }>();
-  for (const entry of entries) {
-    byStatus.set(entry.status, (byStatus.get(entry.status) || 0) + 1);
-    byOutcome[entry.outcome]++;
-    const day = entry.at.slice(0, 10);
-    const daily = byUtcDay.get(day) || { count: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } };
-    daily.count++;
-    daily.byOutcome[entry.outcome]++;
-    byUtcDay.set(day, daily);
-  }
-  const summary = {
-    byAction: auditActionCounts(entries),
-    byStatus: [...byStatus.entries()].sort(([first], [second]) => first - second)
-      .map(([status, count]) => ({ status, count })),
-    byOutcome,
-    byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
-      .map(([day, totals]) => ({ day, ...totals })),
-    longestFailureRun,
-  };
+  const summary = summarizeAuditEntries(entries);
   const timestamps = entries.map(entry => entry.at).sort();
   const timeRange = { from: timestamps[0] ?? null, through: timestamps.at(-1) ?? null };
   const ageDistribution = { underOneHour: 0, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0 };

@@ -43,11 +43,15 @@ export interface ExportCompatibilityPlan {
     issueCounts: Array<{ code: string; count: number }>;
     blockedIssueCounts: Array<{ code: string; count: number }>;
     degradedIssueCounts: Array<{ code: string; count: number }>;
+    singleBlockedIssueCounts: Array<{ code: string; count: number }>;
+    multipleBlockedIssueNodes: number;
   }>;
 }
 
 const compareText = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
 const sort = (values: Iterable<string>) => [...new Set(values)].sort(compareText);
+const sortedCounts = (counts: Map<string, number>) => [...counts].sort(([left], [right]) => compareText(left, right))
+  .map(([code, count]) => ({ code, count }));
 function coverageBand(lossless: number, partial: number, unsupported: number): ExportCompatibilityPlan['byFormat'][number]['coverageBand'] {
   const evaluated = lossless + partial + unsupported;
   if (!evaluated) return 'no_samples';
@@ -187,33 +191,39 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     const issueCodes = new Map<string, number>();
     const blockedIssueCodes = new Map<string, number>();
     const degradedIssueCodes = new Map<string, number>();
+    const singleBlockedIssueCodes = new Map<string, number>();
+    let multipleBlockedIssueNodes = 0;
     for (const node of nodes) {
       const item = node.diagnostics[index];
+      const blocked = item.status === 'unsupported' || item.missingCredentialCount > 0;
       summary[item.status]++;
       counts[item.status]++;
       if (hasExportIssue(item)) issueNodes++;
       if (item.missingCredentialCount > 0) missingCredentialNodes++;
-      if (item.status === 'unsupported' || item.missingCredentialCount > 0) blockedNodes++;
-      else if (item.status === 'partial') degradedNodes++;
+      if (blocked) {
+        blockedNodes++;
+        if (item.issues.length === 1) {
+          const code = item.issues[0].code;
+          singleBlockedIssueCodes.set(code, (singleBlockedIssueCodes.get(code) ?? 0) + 1);
+        } else if (item.issues.length > 1) multipleBlockedIssueNodes++;
+      } else if (item.status === 'partial') degradedNodes++;
       else readyNodes++;
       for (const code of item.codes) codes.set(code, (codes.get(code) ?? 0) + 1);
       if (hasExportIssue(item)) for (const { code } of item.issues) {
         issueCodes.set(code, (issueCodes.get(code) ?? 0) + 1);
-        if (item.status === 'unsupported' || item.missingCredentialCount > 0) {
+        if (blocked) {
           blockedIssueCodes.set(code, (blockedIssueCodes.get(code) ?? 0) + 1);
         } else if (item.status === 'partial') degradedIssueCodes.set(code, (degradedIssueCodes.get(code) ?? 0) + 1);
       }
     }
-    const codeCounts = [...codes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
-    const issueCounts = [...issueCodes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
-    const blockedIssueCounts = [...blockedIssueCodes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
-    const degradedIssueCounts = [...degradedIssueCodes].sort(([left], [right]) => compareText(left, right)).map(([code, count]) => ({ code, count }));
     const percentage = (count: number) => nodes.length ? Math.round(count * 1000 / nodes.length) / 10 : null;
     return { format, evaluatedNodes: nodes.length, ...counts,
       losslessPercent: percentage(counts.lossless), partialPercent: percentage(counts.partial),
       unsupportedPercent: percentage(counts.unsupported), coverageBand: coverageBand(counts.lossless, counts.partial, counts.unsupported),
-      issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes, codeCounts, issueCounts,
-      blockedIssueCounts, degradedIssueCounts };
+      issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes,
+      codeCounts: sortedCounts(codes), issueCounts: sortedCounts(issueCodes),
+      blockedIssueCounts: sortedCounts(blockedIssueCodes), degradedIssueCounts: sortedCounts(degradedIssueCodes),
+      singleBlockedIssueCounts: sortedCounts(singleBlockedIssueCodes), multipleBlockedIssueNodes };
   });
   return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
 }

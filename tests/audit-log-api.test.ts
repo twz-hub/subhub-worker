@@ -59,6 +59,10 @@ test('audit query exposes inclusive since and matching counts only to administra
     const body = await response.json() as ReturnType<typeof auditLogPage>;
     assert.deepEqual(body.filters, { since, until: since, action: null, outcome: null });
     assert.equal(body.matchingEntries, 1);
+    assert.deepEqual(body.matchingSummary, { byAction: [{ action: event.action, count: 1 }],
+      byStatus: [{ status: 200, count: 1 }], byOutcome: { success: 1, rejected: 0, failed: 0 },
+      byUtcDay: [{ day: '2026-12-12', count: 1, byOutcome: { success: 1, rejected: 0, failed: 0 } }],
+      longestFailureRun: null });
     assert.equal(body.retention.retainedEntries, 2);
     assert.deepEqual(body.retention.sequenceGaps, { adjacentGapCount: 0, omittedIdCount: 0, largestGap: null });
     assert.deepEqual(body.retention.recentActivity, { since: '2026-12-11T12:00:00.000Z', until: since,

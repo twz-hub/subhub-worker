@@ -158,6 +158,19 @@ may exceed `blockedNodes` or `degradedNodes`. Their combined code counts equal
 `issueCounts`; support notices remain excluded. These counts expose no field
 values and do not alter status or export behavior.
 
+## Phase 22 single and multiple issues on blocked nodes
+
+For each format's evaluated sample, `singleBlockedIssueCounts` groups blocked
+nodes with exactly one actionable issue code by that code, in code-point
+order. `multipleBlockedIssueNodes` counts blocked nodes with two or more
+distinct issue codes once each. Adding this count to the sum of the single
+issue counts gives `blockedNodes`. An empty sample returns `[]` and `0`.
+
+Support notices do not count as issues. One issue code can identify several
+fields. For example, missing both a TUIC UUID and password produces one
+`AUTHENTICATION_FIELD_EMPTY` code. Check the affected fields and rerun the
+preview after edits, since resolving one issue may reveal another.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

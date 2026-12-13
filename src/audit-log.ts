@@ -65,6 +65,44 @@ export function auditActionCounts(entries: AuditEntry[]) {
     .map(([action, count]) => ({ action, count }));
 }
 
+export function summarizeAuditEntries(entries: AuditEntry[]) {
+  const byStatus = new Map<number, number>();
+  const byOutcome = { success: 0, rejected: 0, failed: 0 };
+  const byUtcDay = new Map<string, { count: number; byOutcome: typeof byOutcome }>();
+  let longestFailureRun: { count: number; from: string; through: string } | null = null;
+  let currentFailureRun: { count: number; from: string; through: string } | null = null;
+  for (const entry of entries) {
+    byStatus.set(entry.status, (byStatus.get(entry.status) || 0) + 1);
+    byOutcome[entry.outcome]++;
+    const day = entry.at.slice(0, 10);
+    const daily = byUtcDay.get(day) || { count: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } };
+    daily.count++;
+    daily.byOutcome[entry.outcome]++;
+    byUtcDay.set(day, daily);
+    if (entry.outcome !== 'failed') {
+      currentFailureRun = null;
+      continue;
+    }
+    if (currentFailureRun === null) currentFailureRun = { count: 1, from: entry.at, through: entry.at };
+    else {
+      currentFailureRun.count++;
+      currentFailureRun.through = entry.at;
+    }
+    if (longestFailureRun === null || currentFailureRun.count > longestFailureRun.count) {
+      longestFailureRun = { ...currentFailureRun };
+    }
+  }
+  return {
+    byAction: auditActionCounts(entries),
+    byStatus: [...byStatus.entries()].sort(([first], [second]) => first - second)
+      .map(([status, count]) => ({ status, count })),
+    byOutcome,
+    byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+      .map(([day, totals]) => ({ day, ...totals })),
+    longestFailureRun,
+  };
+}
+
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
   const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before'] : ['format'])]);
@@ -152,6 +190,6 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
       .map(([action, details]) => ({ action, retained: details.retained,
         expiringWithin24Hours: details.expiringWithin24Hours, nextExpiryAt: new Date(details.nextExpiryAt).toISOString() })),
     expiringThrough, nextExpiryAt, oldestEntryAgeMs },
-    filters, matchingEntries: matching.length,
+    filters, matchingEntries: matching.length, matchingSummary: summarizeAuditEntries(matching),
     entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };
 }
