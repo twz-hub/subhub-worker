@@ -49,7 +49,7 @@
       const score = Number.isFinite(quality?.score) && quality.score >= 0 && quality.score <= 100 ? quality.score : null;
       const latency = finite(item.latency_ms) ? item.latency_ms : null;
       const name = typeof item.name === 'string'
-        ? item.name.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256)
+        ? item.name.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256)
         : '';
       return Object.freeze({
         id: typeof item.id === 'string' ? item.id.slice(0, 128) : String(index),

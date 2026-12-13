@@ -20,6 +20,9 @@
     if (text !== undefined) node.textContent = String(text);
     return node;
   };
+  const displayName = value => typeof value === 'string'
+    ? value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256)
+    : '';
   const timestamp = value => {
     if (typeof value !== 'string' || value.length > 64) return NaN;
     const normalized = value.trim().replace(' ', 'T');
@@ -116,7 +119,7 @@
     });
     for (const node of nodes) {
       const card = create('article', 'node-compare-card');
-      card.appendChild(create('h3', '', typeof node.name === 'string' ? node.name.slice(0, 256) : copy('未命名节点', 'Unnamed node')));
+      card.appendChild(create('h3', '', displayName(node.name) || copy('未命名节点', 'Unnamed node')));
       const rawQuality = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
       const quality = rawQuality && (globalThis.SubHubBusinessCopy?.translateQuality(rawQuality, english() ? 'en' : 'zh-CN') || rawQuality);
       const scorePosition = Number.isFinite(quality?.score) ? 1 + scores.filter(score => score !== null && score > quality.score).length : null;

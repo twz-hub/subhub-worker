@@ -72,14 +72,14 @@ test('plain-text comparison disambiguates names that collide after control white
 
 test('comparison labels and copied summaries neutralize bidirectional control characters', () => {
   const view = fixture();
-  const nodes = [{ ...view.nodes[0], name: 'Node \u202eevil' }, { ...view.nodes[1], name: 'Node safe' }];
+  const nodes = [{ ...view.nodes[0], name: 'Node \u061c\u200e\u200f\u202eevil\ufeff' }, { ...view.nodes[1], name: 'Node safe' }];
   const parent = view.document.createElement('div');
   view.api.render(parent, nodes);
   const labels = descendants(parent).filter(node => node.tagName === 'th' && node.scope === 'col').map(node => node.textContent);
   assert.deepEqual(labels, ['Node evil基准', 'Node safe']);
   const summary = view.api.textSummary(nodes);
-  assert.doesNotMatch(summary, /[\u202a-\u202e\u2066-\u2069]/);
-  assert.equal(view.api.summarize([{ ...nodes[0], name: '\u202e\u2066' }, nodes[1]])[0].name, '未命名节点');
+  assert.doesNotMatch(summary, /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/);
+  assert.equal(view.api.summarize([{ ...nodes[0], name: '\u061c\u200e\u200f\u202e\u2066\ufeff' }, nodes[1]])[0].name, '未命名节点');
 });
 
 test('copy summary reports success and failure, and stale clipboard completion cannot update a reopened comparison', async () => {
