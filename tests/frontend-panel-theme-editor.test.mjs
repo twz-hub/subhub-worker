@@ -219,6 +219,12 @@ test('palette and corner toolbars use roving focus and retain activation for Ent
     assert.equal(toolbar.attributes.role, 'toolbar');
     assert.equal(toolbar.children.filter(node => node.tabIndex === 0).length, 1);
     const first = toolbar.children[0]; first.focus();
+    for (const extra of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }, { isComposing: true }, { keyCode: 229 }, { defaultPrevented: true }]) {
+      let ignored = false;
+      toolbar.events.keydown({ key: 'ArrowRight', ...extra, preventDefault() { ignored = true; } });
+      assert.equal(ignored, false);
+      assert.equal(view.document.activeElement, first);
+    }
     let prevented = false;
     toolbar.events.keydown({ key: 'ArrowRight', preventDefault() { prevented = true; } });
     assert.equal(prevented, true);

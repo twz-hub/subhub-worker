@@ -126,7 +126,7 @@
     const paletteChoices = create('div'); paletteChoices.className = 'theme-editor-palette-choices';
     paletteChoices.setAttribute('role', 'toolbar'); paletteChoices.setAttribute('aria-label', text('快速预览配色', 'Quick palette preview'));
     paletteChoices.addEventListener('keydown', event => {
-      if (!current(captured, version) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      if (!current(captured, version) || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       const choices = [...paletteChoices.children]; const index = choices.indexOf(document.activeElement);
       if (index < 0 || !choices.length) return;
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
@@ -151,7 +151,7 @@
     const cornerChoices = create('div'); cornerChoices.className = 'theme-editor-corner-choices';
     cornerChoices.setAttribute('role', 'toolbar'); cornerChoices.setAttribute('aria-label', text('快速预览圆角', 'Quick corner preview'));
     cornerChoices.addEventListener('keydown', event => {
-      if (!current(captured, version) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      if (!current(captured, version) || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       const choices = [...cornerChoices.children]; const index = choices.indexOf(document.activeElement);
       if (index < 0 || !choices.length) return;
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));

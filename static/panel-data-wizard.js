@@ -125,14 +125,24 @@
         if (kind === 'identified') recognition.textContent = identify(sampleInput.value);
         else if (kind === 'changed') recognition.textContent = words('内容已变化；旧识别结论已清除，请重新识别。', 'Text changed; the previous result was cleared. Identify it again.');
         else if (kind === 'cleared') recognition.textContent = words('样例已清除。', 'Sample cleared.');
+        else if (kind === 'pasteTooLong') recognition.textContent = words('粘贴内容超过 200000 字符上限，未粘贴任何内容。请拆分后分别检查。', 'The pasted text exceeds the 200000-character limit; nothing was pasted. Split it into smaller samples.');
         else recognition.textContent = '';
       };
       updateCount();
       showMessage(sampleState?.message || '');
+      sampleInput.addEventListener('paste', event => {
+        if (!current(capturedEpoch) || capturedRevision !== revision) return;
+        const pasted = event.clipboardData?.getData?.('text/plain');
+        if (typeof pasted !== 'string') return;
+        const selectionLength = Math.max(0, (sampleInput.selectionEnd || 0) - (sampleInput.selectionStart || 0));
+        if (sampleInput.value.length - selectionLength + pasted.length <= sampleInput.maxLength) return;
+        event.preventDefault();
+        showMessage('pasteTooLong');
+      });
       sampleInput.addEventListener('input', () => {
         if (!current(capturedEpoch) || capturedRevision !== revision) return;
         if (sampleMessage === 'identified') showMessage('changed');
-        else if (sampleMessage === 'cleared') showMessage('');
+        else if (sampleMessage === 'cleared' || sampleMessage === 'pasteTooLong') showMessage('');
         updateCount();
       });
       recognize.addEventListener('click', () => {

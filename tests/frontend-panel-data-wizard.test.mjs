@@ -307,6 +307,23 @@ test('sample edits invalidate old recognition and clear removes local text acces
   assert.match(counter.textContent, /0 \/ 200000/);
 });
 
+test('oversized sample paste is rejected instead of being silently truncated', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const input = descendants(view.details()).find(child => child.id === 'dataWizardSample');
+  input.value = 'x'.repeat(199999);
+  input.selectionStart = 199999; input.selectionEnd = 199999;
+  let prevented = false;
+  input.events.paste({ clipboardData: { getData: () => 'too long' }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  const recognition = descendants(view.details()).find(child => child.attributes['aria-live'] === 'polite');
+  assert.match(recognition.textContent, /超过 200000 字符上限，未粘贴任何内容/);
+  assert.equal(input.value.length, 199999);
+  input.selectionStart = 0; input.selectionEnd = 1;
+  prevented = false;
+  input.events.paste({ clipboardData: { getData: () => 'y' }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+});
+
 test('export guide explains existing formats and scopes without passing a selection or exporting', () => {
   const view = fixture(); view.api.choose('export'); view.api.showConfirmation();
   const description = view.details().children[1];
