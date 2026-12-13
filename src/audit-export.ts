@@ -17,6 +17,22 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
   const state = normalizeAuditLog(input, nowMs);
   const entries = state.entries.filter(entry => (since === null || Date.parse(entry.at) >= Date.parse(since)) &&
     (action === null || entry.action === action) && (outcome === null || entry.outcome === outcome));
+  let longestFailureRun: { count: number; from: string; through: string } | null = null;
+  let currentFailureRun: { count: number; from: string; through: string } | null = null;
+  for (const entry of entries) {
+    if (entry.outcome !== 'failed') {
+      currentFailureRun = null;
+      continue;
+    }
+    if (currentFailureRun === null) currentFailureRun = { count: 1, from: entry.at, through: entry.at };
+    else {
+      currentFailureRun.count++;
+      currentFailureRun.through = entry.at;
+    }
+    if (longestFailureRun === null || currentFailureRun.count > longestFailureRun.count) {
+      longestFailureRun = { ...currentFailureRun };
+    }
+  }
   const byAction = new Map<string, number>();
   const byStatus = new Map<number, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
@@ -39,6 +55,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     byOutcome,
     byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([day, totals]) => ({ day, ...totals })),
+    longestFailureRun,
   };
   const timestamps = entries.map(entry => entry.at).sort();
   const timeRange = { from: timestamps[0] ?? null, through: timestamps.at(-1) ?? null };

@@ -39,15 +39,19 @@ test('success stale countdown is bounded and remains diagnostic only', () => {
     'backup-b': obs(4, 4, now - 3_601_000),
   } }, undefined, now);
   assert.equal(result.decisions[0].primary.successStaleRemainingMs, 3_599_000);
+  assert.equal(result.decisions[0].primary.successStaleOverdueMs, 0);
   assert.equal(result.decisions[0].backups[0].successStaleRemainingMs, 1_000);
+  assert.equal(result.decisions[0].backups[0].successStaleOverdueMs, 0);
   assert.equal(result.decisions[0].backups[0].eligible, true);
   assert.equal(result.decisions[0].backups[1].successStaleRemainingMs, 0);
+  assert.equal(result.decisions[0].backups[1].successStaleOverdueMs, 1_000);
   assert.equal(result.decisions[0].backups[1].eligible, false);
 
   const unknown = planSourceFailover(policy, { sources: {
     primary: { ...obs(4, 1), lastSyncAt: now + 1 },
   } }, undefined, now);
   assert.equal(unknown.decisions[0].primary.successStaleRemainingMs, null);
+  assert.equal(unknown.decisions[0].primary.successStaleOverdueMs, null);
 });
 
 test('timestamp order diagnostics identify contradictory clocks without changing health eligibility', () => {

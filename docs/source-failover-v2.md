@@ -28,6 +28,10 @@ record. It counts down from the configured successful-sync freshness limit,
 returns zero once the observation is stale, and is `null` when the success
 timestamp is unavailable or invalid. This is a diagnostic countdown only and
 does not change eligibility or recommendation behavior.
+Phase 12 adds `successStaleOverdueMs`, which reports how long valid successful
+sync evidence has exceeded the configured freshness limit. It is zero at or
+before the boundary and `null` when the success timestamp is unavailable or
+invalid. It does not change eligibility or recommendation behavior.
 
 Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.
 

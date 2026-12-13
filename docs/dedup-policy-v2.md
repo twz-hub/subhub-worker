@@ -17,3 +17,9 @@ Phase 11 adds `distinctValueCount` to each reported `fieldConflicts` item. It
 counts the distinct values among present members without returning those values.
 The summary is diagnostic only and does not change candidate or keeper
 selection.
+
+Phase 12 adds `fullyPopulatedConflictFields`, the number of conflicted fields
+whose values are present on every member in the candidate group. Conflicts with
+missing values remain visible in `fieldConflicts` but are excluded from this
+count, which helps separate complete-value disagreement from partial data. It
+does not expose field values or change keeper selection.

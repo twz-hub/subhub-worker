@@ -49,6 +49,7 @@ test('audit export summary follows since filter and remains bounded and determin
     byStatus: [{ status: 500, count: 1 }],
     byOutcome: { success: 0, rejected: 0, failed: 1 },
     byUtcDay: [{ day: '2026-12-12', count: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } }],
+    longestFailureRun: { count: 1, from: new Date(now).toISOString(), through: new Date(now).toISOString() },
   });
   assert.ok(result.summary.byAction.length <= 200);
 });
@@ -77,6 +78,22 @@ test('audit export daily buckets use UTC dates and deterministic ordering across
     { day: '2026-12-12', count: 1, byOutcome: { success: 1, rejected: 0, failed: 0 } },
     { day: '2026-12-13', count: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } },
   ]);
+});
+
+test('audit export summarizes the longest consecutive failed-operation run within filtered evidence', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 500 }, now - 5000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 502 }, now - 4000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now - 3000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 503 }, now - 2000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 1000);
+  const result = JSON.parse(auditExport(state, new URL(
+    'https://panel.invalid/api/audit/export?action=POST%20%2Fapi%2Fsettings'), now).text);
+  assert.deepEqual(result.summary.longestFailureRun, {
+    count: 2, from: new Date(now - 5000).toISOString(), through: new Date(now - 4000).toISOString(),
+  });
+  const empty = JSON.parse(auditExport(null, new URL('https://panel.invalid/api/audit/export'), now).text);
+  assert.equal(empty.summary.longestFailureRun, null);
 });
 
 test('audit export rejects invalid filters without reflecting values', () => {

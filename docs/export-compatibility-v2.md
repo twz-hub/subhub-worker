@@ -20,6 +20,10 @@ The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagno
 
 Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable` now return the fixed `TLS_FLAGS_INVALID` reason code across all formats. This is more specific than the generic unexportable-node code and does not echo the supplied value or change the exporter's rejection behavior.
 
+## Phase 12 deterministic ordering
+
+Diagnostic field names, reason codes, and selected formats use locale-independent code-point ordering. Identical reports therefore remain stable across runtimes with different default locale collation; compatibility decisions and export output are unchanged.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

@@ -145,3 +145,11 @@ test('reports a rounded field coverage percentage with null for empty detail', (
   assert.deepEqual(empty.fieldCounts, { provided: 0, preserved: 0, dropped: 0 });
   assert.equal(empty.status, 'unsupported');
 });
+
+test('diagnostic key ordering is locale-independent for stable response contracts', () => {
+  const result = diagnoseExportCompatibility({ id: 'node', detail: {
+    type: 'vless', server: 'edge', port: 443, uuid: 'private', TLS: 'extension', 'client-fingerprint': 'chrome',
+  } }, 'clash');
+  assert.deepEqual(result.preservedFields, ['TLS', 'client-fingerprint', 'port', 'server', 'type', 'uuid']);
+  assert.deepEqual(result.droppedFields, []);
+});

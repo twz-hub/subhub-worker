@@ -25,7 +25,8 @@ export interface ExportCompatibilityPlan {
   summary: Record<ExportCompatibilityStatus, number>;
 }
 
-const sort = (values: Iterable<string>) => [...new Set(values)].sort((left, right) => left.localeCompare(right));
+const compareText = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
+const sort = (values: Iterable<string>) => [...new Set(values)].sort(compareText);
 function result(format: ExportCompatibilityFormat, status: ExportCompatibilityStatus, fields: string[], preserved: string[], codes: string[]): ExportCompatibilityDiagnostic {
   const dropped = fields.filter(field => !preserved.includes(field));
   return { format, status, preservedFields: sort(preserved), droppedFields: sort(dropped),

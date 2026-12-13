@@ -64,6 +64,7 @@ export interface SourceFailoverHealth {
   lastSuccessAt: number | null;
   successAgeMs: number | null;
   successStaleRemainingMs: number | null;
+  successStaleOverdueMs: number | null;
   lastErrorAgeMs: number | null;
   eligible: boolean;
   eligibilityReasons: SourceFailoverEligibilityReason[];
@@ -146,6 +147,7 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   const lastSuccessAt = finiteTimestamp(observation.lastSyncAt) && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
   const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
   const successStaleRemainingMs = successAgeMs === null ? null : Math.max(0, policy.maxStaleSeconds * 1000 - successAgeMs);
+  const successStaleOverdueMs = successAgeMs === null ? null : Math.max(0, successAgeMs - policy.maxStaleSeconds * 1000);
   const lastErrorAt = observation.lastError && finiteTimestamp(observation.lastError.at) && observation.lastError.at <= nowMs
     ? observation.lastError.at : null;
   const lastErrorAgeMs = lastErrorAt === null ? null : Math.max(0, nowMs - lastErrorAt);
@@ -160,7 +162,8 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   if (successAgeMs !== null && successAgeMs > policy.maxStaleSeconds * 1000) eligibilityReasons.push('SUCCESS_STALE');
   if (activeError !== null) eligibilityReasons.push('ACTIVE_SYNC_ERROR');
   return { sourceId: id, attempts, attemptsBelowMinimum: Math.max(0, policy.minAttempts - attempts), successes, failureRate,
-    lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleRemainingMs, lastErrorAgeMs,
+    lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleRemainingMs,
+    successStaleOverdueMs, lastErrorAgeMs,
     eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
 }
 

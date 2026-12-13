@@ -41,6 +41,7 @@ export interface DedupPolicyV2Plan {
     membersWithConfiguredSourcePriority: number;
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
+    fullyPopulatedConflictFields: number;
     fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number }>;
     fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
     fieldCoverage: Array<{ field: string; presentNodes: number; missingNodes: number; state: 'complete' | 'partial' | 'absent' }>;
@@ -197,7 +198,10 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
       sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers, multiSourceMembers, unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
-      keeperReason: keeperReason(keeper, ordered[1], policy), fieldConflicts, fieldGaps, fieldCoverage });
+      keeperReason: keeperReason(keeper, ordered[1], policy),
+      fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
+        fieldCoverage.find(coverage => coverage.field === conflict.field)?.state === 'complete').length,
+      fieldConflicts, fieldGaps, fieldCoverage });
   }
   const conflicts: DedupPolicyV2Plan['conflicts'] = [];
   for (const members of endpoints.values()) {

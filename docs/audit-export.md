@@ -46,6 +46,11 @@ names and counts, `byStatus` contains sorted HTTP status/count pairs,
 per-outcome counts. Daily buckets are sorted by date and do not expose local
 timezone or actor data. The summary follows the `since` filter and is bounded
 by the same retained entries; it does not add a database or coordinator write.
+`summary.longestFailureRun` reports the longest sequence of consecutive
+`failed` outcomes in the filtered retained entries, with its count and first/
+last timestamps; it is null when the selection contains no failures. Sequence
+ordering follows retained audit IDs. It describes only this filtered evidence,
+not an incident classification or complete history.
 Entries contain only the
 fixed action, status, actor, outcome, sequence and timestamp fields; request
 bodies, credentials, cookies, IP addresses, usernames and internal errors are

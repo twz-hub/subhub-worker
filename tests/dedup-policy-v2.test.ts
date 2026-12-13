@@ -98,6 +98,20 @@ test('field conflict summaries count distinct values without exposing their cont
   for (const secret of ['redacted-one', 'redacted-two', 'redacted-three']) assert.ok(!output.includes(secret));
 });
 
+test('dedup summarizes only conflicts with complete field coverage', () => {
+  const result = buildDedupPolicyV2([
+    { id: 'one', fingerprint, name: 'first', country: 'A' },
+    { id: 'two', fingerprint, name: 'second', country: 'A' },
+    { id: 'three', fingerprint, country: 'A' },
+  ]);
+  assert.equal(result.groups[0].fullyPopulatedConflictFields, 0);
+  const complete = buildDedupPolicyV2([
+    { id: 'one', fingerprint, name: 'first' },
+    { id: 'two', fingerprint, name: 'second' },
+  ]);
+  assert.equal(complete.groups[0].fullyPopulatedConflictFields, 1);
+});
+
 test('dedup source coverage counts cross-source links without exposing source payloads', () => {
   const result = buildDedupPolicyV2([
     { id: 'multi', fingerprint, sourceIds: ['feed-a', 'feed-b'] },
