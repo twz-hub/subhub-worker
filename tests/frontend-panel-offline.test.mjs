@@ -28,7 +28,8 @@ function fixture(refresh, sources) {
   const navigator = { onLine: true };
   const FakeDate = class extends Date { static now() { return now; } };
   const forbidden = () => assert.fail('snapshots must not use requests, storage or polling');
-  const document = { activeElement: null, createElement: () => new Element() };
+  const document = { activeElement: null, visibilityState: 'visible', createElement: () => new Element(),
+    addEventListener(name, callback) { events.set('document:' + name, callback); } };
   runInNewContext(source, { window, navigator, Date: FakeDate,
     document, fetch: forbidden, setInterval: forbidden,
     localStorage: { getItem: forbidden, setItem: forbidden }, sessionStorage: { getItem: forbidden, setItem: forbidden } });
@@ -334,7 +335,7 @@ test('queued refresh runs only on explicit retry and retains a safe failure reas
   assert.equal(all(view.root).some(node => node.className.includes('offline-queue-item')), false);
 });
 
-test('refresh reminders clear on account change and page hide without automatic requests', () => {
+test('refresh reminders clear on account change, page hide and document hiding without automatic requests', () => {
   let attempts = 0;
   const view = fixture(async () => { attempts++; return true; });
   const all = node => [node, ...node.children.flatMap(all)];
@@ -343,6 +344,16 @@ test('refresh reminders clear on account change and page hide without automatic 
   assert.equal(all(view.root).some(node => node.className.includes('offline-queue-item')), false);
   view.root.querySelector('.offline-queue-add').onclick();
   view.events.get('pagehide')();
+  assert.equal(view.text(), '');
+  view.api.markUnavailable();
+  view.root.querySelector('.offline-queue-add').onclick();
+  view.api.update(summary);
+  view.document.visibilityState = 'hidden';
+  view.events.get('document:visibilitychange')();
+  assert.equal(view.root.hidden, true);
+  assert.equal(view.text(), '');
+  view.document.visibilityState = 'visible';
+  view.events.get('document:visibilitychange')();
   assert.equal(view.text(), '');
   assert.equal(attempts, 0);
 });

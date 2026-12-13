@@ -60,6 +60,30 @@ test('map uses the production scorer and updates headings when language changes'
   assert.equal(root.children[0].textContent, 'Schematic node region map');
 });
 
+test('map region labels and local search follow the active display language', () => {
+  let language = 'zh';
+  const api = fixture({ language: () => language }), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'JP' }, { country: 'US' }] });
+  const root = api.mount(parent), find = () => descendants(root);
+  assert.match(root.textContent, /日本 \(JP\)/);
+  assert.match(root.textContent, /美国 \(US\)/);
+  let search = find().find(element => element.tag === 'input');
+  assert.equal(search.maxLength, 40);
+  assert.match(search.placeholder, /日本/);
+  search.value = '日本'; search.events.input();
+  assert.match(root.textContent, /1 \/ 2/);
+  assert.doesNotMatch(root.textContent, /美国/);
+  search = find().find(element => element.tag === 'input');
+  search.value = ''; search.events.input();
+  language = 'en'; api.update();
+  assert.match(root.textContent, /Japan \(JP\)/);
+  assert.match(root.textContent, /United States \(US\)/);
+  const englishSearch = find().find(element => element.tag === 'input');
+  englishSearch.value = 'united states'; englishSearch.events.input();
+  assert.match(root.textContent, /1 \/ 2/);
+  assert.doesNotMatch(root.textContent, /Japan \(JP\)/);
+});
+
 test('map limits anchored points to twenty and accounts for omitted nodes', () => {
   const api = fixture();
   const codes = ['US','CA','MX','BR','AR','CL','GB','FR','DE','NL','ES','IT','CH','SE','NO','FI','PL','UA','RU','TR','IL','AE'];
@@ -145,7 +169,7 @@ test('map points act as accessible keyboard and pointer region filters', () => {
   const point = descendants(root).find(element => element.tag === 'circle');
   assert.equal(point.attributes.role, 'button');
   assert.equal(point.attributes.tabindex, '0');
-  assert.match(point.attributes['aria-label'], /筛选地区：JP/);
+  assert.match(point.attributes['aria-label'], /筛选地区：日本 \(JP\)/);
   let prevented = false;
   point.events.keydown({ type: 'keydown', key: 'Enter', preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
@@ -201,7 +225,7 @@ test('reset map view clears a no-result search, restores node order and returns 
   sort = find().find(element => element.tag === 'select');
   assert.equal(search.value, ''); assert.equal(search.focused, true); assert.equal(sort.value, 'nodes');
   assert.match(root.textContent, /3 \/ 3/);
-  assert.deepEqual(find().filter(element => element.tag === 'tr').slice(1).map(row => row.children[0].textContent), ['FR', 'JP', 'US']);
+  assert.deepEqual(find().filter(element => element.tag === 'tr').slice(1).map(row => row.children[0].textContent), ['法国 (FR)', '日本 (JP)', '美国 (US)']);
 });
 
 test('Escape clears a region search without resetting the selected sort', () => {
@@ -338,7 +362,7 @@ test('map focus follows an omitted point to its table row, then falls back when 
   nodes.push(...countries.map(country => ({ country })));
   api.update();
   assert.equal(activeElement.tag, 'button');
-  assert.equal(activeElement.textContent, 'US');
+  assert.equal(activeElement.textContent, '美国 (US)');
   assert.ok(root.contains(activeElement));
   nodes = [{ country: 'JP' }];
   api.update();

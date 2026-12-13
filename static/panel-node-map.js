@@ -6,6 +6,11 @@
   let regionQuery = '', order = 'nodes';
   const authorized = () => dependencies.authorized?.() === true;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
+  const regionLabel = code => {
+    if (code === 'OTHER') return text('未知地区', 'Unknown region');
+    try { return new Intl.DisplayNames([globalThis.SubHubI18n?.getLang?.() === 'en' ? 'en' : 'zh-CN'], { type: 'region' }).of(code) || code; }
+    catch { return code; }
+  };
   const create = (tag, value, className) => {
     const element = document.createElement(tag);
     if (value !== undefined) element.textContent = String(value);
@@ -59,7 +64,7 @@
   function render(data, focus) {
     const owner = dependencies.epoch?.(), revision = ++generation;
     const current = () => authorized() && owner === dependencies.epoch?.() && revision === generation;
-    const regions = data.regions.filter(row => (row.code + (row.code === 'OTHER' ? ' 未知 unknown' : '')).toLowerCase().includes(regionQuery));
+    const regions = data.regions.filter(row => (row.code + ' ' + regionLabel(row.code) + (row.code === 'OTHER' ? ' 未知 unknown' : '')).toLowerCase().includes(regionQuery));
     regions.sort((first, second) => order === 'quality' ? (first.averageScore ?? Infinity) - (second.averageScore ?? Infinity) || second.total - first.total || first.code.localeCompare(second.code) : order === 'coverage' ? first.coverage - second.coverage || second.total - first.total || first.code.localeCompare(second.code) : order === 'code' ? first.code.localeCompare(second.code) : second.total - first.total || first.code.localeCompare(second.code));
     const visible = regions.filter(row => Object.hasOwn(anchors, row.code)).slice(0, 20);
     heading.textContent = text('节点地区示意地图', 'Schematic node region map');
@@ -81,7 +86,7 @@
     }
     const controls = create('div', undefined, 'panel-node-map-controls');
     const searchLabel = create('label', text('查找地区标签 ', 'Find region label ')), search = create('input');
-    search.type = 'search'; search.maxLength = 12; search.value = regionQuery; search.placeholder = text('例如 JP / 未知', 'e.g. JP / unknown'); search.setAttribute('aria-label', text('查找地区标签', 'Find region label')); searchLabel.appendChild(search);
+    search.type = 'search'; search.maxLength = 40; search.value = regionQuery; search.placeholder = text('例如 JP / 日本 / 未知', 'e.g. JP / Japan / unknown'); search.setAttribute('aria-label', text('查找地区标签', 'Find region label')); searchLabel.appendChild(search);
     const sortLabel = create('label', text('排序 ', 'Sort ')), sort = create('select');
     for (const [value, label] of [['nodes', text('节点数最多', 'Most nodes')], ['quality', text('已知质量从低到高', 'Known quality: low to high')], ['coverage', text('评分覆盖从低到高', 'Score coverage: low to high')], ['code', text('地区代码', 'Region code')]]) {
       const option = create('option', label); option.value = value; sort.appendChild(option);
@@ -93,7 +98,7 @@
     controls.append(searchLabel, sortLabel, reset); body.appendChild(controls);
     const filterRegions = event => {
       if (!current() || event?.isComposing) return;
-      regionQuery = search.value.trim().slice(0, 12).toLowerCase();
+      regionQuery = search.value.trim().slice(0, 40).toLowerCase();
       render(data, 'search');
     };
     search.addEventListener('input', filterRegions);
@@ -124,10 +129,10 @@
     for (const row of visible) {
       const [horizontal, vertical] = anchors[row.code];
       const band = row.averageScore === null ? 'unknown' : row.averageScore >= 80 ? 'excellent' : row.averageScore >= 60 ? 'good' : 'watch';
-      const regionName = row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code;
+      const regionName = regionLabel(row.code);
       const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / largestVisible), class: 'panel-node-map-point quality-' + band,
         role: 'button', tabindex: '0', 'data-map-region': row.code, 'data-map-kind': 'point',
-        'aria-label': text('筛选地区：', 'Filter region: ') + regionName + ' · ' + row.total + text(' 个节点', ' nodes') });
+        'aria-label': text('筛选地区：', 'Filter region: ') + regionName + ' (' + row.code + ') · ' + row.total + text(' 个节点', ' nodes') });
       if (focus?.kind === 'point' && focus.region === row.code) regionTarget = point;
       let spacePressed = false;
       const selectRegion = () => {
@@ -151,7 +156,7 @@
         selectRegion();
       });
       point.addEventListener('blur', () => { spacePressed = false; });
-      const title = svgElement('title', {}); title.textContent = row.code + ': ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
+      const title = svgElement('title', {}); title.textContent = regionName + ' (' + row.code + '): ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
       const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label', 'aria-hidden': 'true' }); label.textContent = row.code; map.appendChild(label);
     }
     body.appendChild(map);
@@ -162,10 +167,10 @@
     head.appendChild(headings);
     const entries = create('tbody');
     for (const row of regions) {
-      const line = create('tr'), cell = create('td'), button = create('button', row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code, 'btn btn-ghost btn-sm');
+      const line = create('tr'), cell = create('td'), button = create('button', regionLabel(row.code) + (row.code === 'OTHER' ? '' : ' (' + row.code + ')'), 'btn btn-ghost btn-sm');
       button.type = 'button'; button.setAttribute('data-map-region', row.code); button.setAttribute('data-map-kind', 'filter');
       if (!regionTarget && focus?.region === row.code) regionTarget = button;
-      button.setAttribute('aria-label', text('筛选地区：', 'Filter region: ') + (row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code));
+      button.setAttribute('aria-label', text('筛选地区：', 'Filter region: ') + regionLabel(row.code) + (row.code === 'OTHER' ? '' : ' (' + row.code + ')'));
       button.addEventListener('click', () => { if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code); });
       cell.appendChild(button); line.appendChild(cell);
       const checked = row.alive + row.dead;

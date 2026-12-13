@@ -239,6 +239,7 @@
   window.addEventListener('offline', render);
   window.addEventListener('online', () => { restored = true; render(); });
   window.addEventListener('pagehide', clear);
+  document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') clear(); });
   window.SubHubPanelOffline = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; },
     mount, update, clear,
