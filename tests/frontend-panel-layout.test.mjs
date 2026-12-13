@@ -146,6 +146,18 @@ test('keyboard layout movement requires opt-in, ignores ordinary arrows and reje
   assert.equal([...view.storage.values()][0], saved);
 });
 
+test('boundary Alt+Arrow keys remain native when an item cannot move further', () => {
+  const view = fixture(); view.enable();
+  const list = view.root.children[3];
+  let prevented = false;
+  list.children[0].events.keydown({ target: list.children[0], altKey: true, key: 'ArrowUp', preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  prevented = false;
+  list.children.at(-1).events.keydown({ target: list.children.at(-1), altKey: true, key: 'ArrowDown', preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(view.storage.size, 0);
+});
+
 test('language updates preserve opt-in editing state and refresh labels', () => {
   const view = fixture(false, 'en'); view.enable();
   view.setLanguage('zh-CN'); view.api.mount(view.parent);

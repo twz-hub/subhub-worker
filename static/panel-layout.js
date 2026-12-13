@@ -98,8 +98,10 @@
           return;
         }
         if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+        const destination = index + (event.key === 'ArrowUp' ? -1 : 1);
+        if (destination < 0 || destination >= order.length) return;
         event.preventDefault();
-        move(id, index + (event.key === 'ArrowUp' ? -1 : 1), 'keyboard:' + id);
+        move(id, destination, 'keyboard:' + id);
       });
       item.addEventListener('dragstart', event => { if (!valid() || !enabled) { event.preventDefault(); return; } dragged = id; event.dataTransfer?.setData('text/plain', id); });
       item.addEventListener('dragover', event => { if (valid() && enabled && dragged) event.preventDefault(); });

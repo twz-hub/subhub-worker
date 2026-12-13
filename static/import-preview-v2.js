@@ -24,7 +24,7 @@
     const known = [count, added, duplicates].every(value => value !== null);
     return { kind: text(input.kind, '未知格式'), count, added, duplicates, errors, items,
       truncated: (Array.isArray(input.items) && input.items.length > MAX_ITEMS) || (count !== null && count > items.length),
-      countsKnown: known && added + duplicates <= count };
+      countsKnown: known && added + duplicates === count };
   }
 
   function render(parent, input, options = {}) {
@@ -58,7 +58,7 @@
       parent.appendChild(metrics);
     }
     const note = doc.createElement('p'); note.className = 'import-preview-v2-note';
-    note.textContent = data.countsKnown ? words('新增和重复仅依据当前接口返回的指纹计数；此预览不提供更名或删除差异。', 'New and duplicate counts use the fingerprint counts returned by the current API; rename or removal diffs are not provided.', lang) : words('部分计数未由接口提供，显示为未知；此预览不提供更名或删除差异。', 'Some counts were not provided by the API and remain unknown; rename or removal diffs are not provided.', lang);
+    note.textContent = data.countsKnown ? words('新增和重复仅依据当前接口返回的指纹计数；此预览不提供更名或删除差异。', 'New and duplicate counts use the fingerprint counts returned by the current API; rename or removal diffs are not provided.', lang) : words('计数缺失或新增与重复之和不一致，按未知显示；此预览不提供更名或删除差异。', 'Missing counts or a mismatch between parsed, new, and duplicate totals are shown as unknown; rename or removal diffs are not provided.', lang);
     parent.appendChild(note);
     if (data.items.length) {
       const protocolCounts = new Map();
