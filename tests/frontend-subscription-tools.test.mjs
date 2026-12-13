@@ -200,6 +200,7 @@ test('generated config copy clears on source and format change and does not surv
   view.source.value = 'other-source';
   await view.source.dispatch('change');
   assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /旧的来源或格式.*重新下载/);
   view.source.value = 'source-a';
   await view.source.dispatch('change');
 
@@ -210,6 +211,7 @@ test('generated config copy clears on source and format change and does not surv
   view.target.value = 'base64';
   await view.target.dispatch('change');
   assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /旧的来源或格式.*重新下载/);
   assert.match(view.status.textContent, /选择来源后|关联节点/);
 
   view.target.value = 'clash';

@@ -184,11 +184,9 @@
       const row = create('li', 'command-result');
       row.id = 'commandResult-' + index;
       row.setAttribute('role', 'option');
-      const button = create('button', '', item.name);
-      button.type = 'button'; button.tabIndex = -1;
-      button.appendChild(create('span', 'command-result-kind', item.recent ? label('最近打开', 'Recent') : item.kind === 'page' ? label('页面', 'Page') : label('节点详情', 'Node details')));
-      button.addEventListener('click', () => choose(index, generation));
-      row.appendChild(button); results.appendChild(row);
+      row.append(create('span', 'command-result-name', item.name), create('span', 'command-result-kind', item.recent ? label('最近打开', 'Recent') : item.kind === 'page' ? label('页面', 'Page') : label('节点详情', 'Node details')));
+      row.addEventListener('click', () => choose(index, generation));
+      results.appendChild(row);
     }
     const message = parsed.error || (matches.length ? label('找到 ', 'Found ') + matches.length + (hasQuery ? label(' 项，最多显示 20 项。仅搜索页面及当前已加载的前 5000 个节点名称、协议、地区、状态和分组。', ' results; up to 20 shown. Searches pages and name, type, region, status, and group of the first 5000 loaded nodes only.') : label(' 项；最近打开记录仅保存在本次登录会话中。', ' results; recent selections stay in this sign-in session only.'))
       : queryText ? label('没有匹配项。可输入关键词，或使用 type:、region:、status:、group: 筛选。', 'No matches. Try terms or type:, region:, status:, or group: filters.')

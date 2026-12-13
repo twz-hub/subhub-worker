@@ -4,9 +4,10 @@
 .command-palette h2 { font-size: 1.1rem; margin-bottom: 12px; }
 .command-palette input { width: 100%; min-height: 44px; }
 .command-results { list-style: none; padding: 0; margin: 12px 0; max-height: 48vh; overflow: auto; }
-.command-result { border: 1px solid transparent; border-radius: 8px; }
+.command-result { border: 1px solid transparent; border-radius: 8px; cursor: pointer; }
 .command-result[aria-selected="true"] { border-color: var(--accent); background: var(--panel); }
-.command-result button { width: 100%; min-height: 44px; text-align: start; padding: 10px; background: transparent; border: 0; color: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.command-result:hover { background: var(--panel-strong, var(--panel)); }
+.command-result-name { display: block; min-height: 24px; padding: 10px 10px 0; overflow-wrap: anywhere; }
 .command-result-kind { display: block; font-size: .75rem; color: var(--text-dim); margin-top: 3px; }
 .command-status { font-size: .8rem; color: var(--text-dim); margin: 10px 0; overflow-wrap: anywhere; }
 .command-palette :is(button, input):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }

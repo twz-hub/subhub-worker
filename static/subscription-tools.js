@@ -193,7 +193,8 @@
   function updateSelection() {
     if (!synchronize()) return;
     const current = selected();
-    if (generated && (generated.sourceId !== current?.id || generated.format !== target.value || !sameSession(generated.session, session))) {
+    const invalidated = !!generated && (generated.sourceId !== current?.id || generated.format !== target.value || !sameSession(generated.session, session));
+    if (invalidated) {
       generated = null;
       copy.hidden = true;
     }
@@ -206,6 +207,7 @@
     }
     else if (!sources.length) status.textContent = '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
     else status.textContent = '选择来源后查看关联节点数和可导出状态。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
+    if (invalidated) status.textContent += ' 已下载配置对应旧的来源或格式；如需复制，请重新下载当前配置。';
   }
 
   async function loadSources() {

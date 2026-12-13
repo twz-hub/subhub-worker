@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const css = readFileSync(new URL('../static/style.css', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 
 function luminance(hex) {
   const value = hex.length === 4 ? '#' + [...hex.slice(1)].map(channel => channel + channel).join('') : hex;
@@ -23,6 +24,19 @@ test('effective faint text meets normal-text contrast on every solid theme surfa
       const background = luminance(tokens.get(surface));
       const ratio = (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
       assert.ok(ratio >= 4.5, `${selector} ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
+
+test('static ARIA ID references resolve to unique nonempty elements', () => {
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+  assert.equal(new Set(ids).size, ids.length, 'static element IDs must be unique');
+  const available = new Set(ids);
+  for (const attribute of ['aria-controls', 'aria-describedby', 'aria-labelledby']) {
+    for (const match of html.matchAll(new RegExp(attribute + '=\"([^\"]*)\"', 'g'))) {
+      const references = match[1].trim().split(/\s+/).filter(Boolean);
+      assert.ok(references.length, `${attribute} must not be empty`);
+      for (const reference of references) assert.ok(available.has(reference), `${attribute} references missing #${reference}`);
     }
   }
 });

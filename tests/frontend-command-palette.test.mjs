@@ -10,6 +10,7 @@ function fixture(useFocusHelpers = false) {
   const calls = [], listeners = new Map();
   const document = { activeElement: null };
   class Element {
+    constructor(tagName = 'div') { this.tagName = tagName; }
     children = []; events = {}; attributes = {}; hidden = false; value = ''; _text = ''; isConnected = true;
     set textContent(value) { this._text = String(value); this.children = []; }
     get textContent() { return this._text + this.children.map(node => node.textContent).join(' '); }
@@ -25,7 +26,7 @@ function fixture(useFocusHelpers = false) {
     focus() { document.activeElement = this; }
     click() { return this.events.click?.({ target: this }); }
   }
-  Object.assign(document, { body: new Element(), createElement: () => new Element(),
+  Object.assign(document, { body: new Element('body'), createElement: tag => new Element(tag),
     querySelectorAll: () => modal ? [new Element()] : [], addEventListener: (name, callback) => listeners.set(name, callback) });
   const context = { window: {}, document, SubHubI18n: { getLang: () => lang }, fetch() { assert.fail('palette must not request'); } };
   runInNewContext(script, context);
@@ -78,6 +79,18 @@ test('Escape clears an active search before closing the palette', () => {
   assert.equal(view.document.activeElement, view.input);
   view.key('Escape');
   assert.equal(view.api.isOpen(), false);
+});
+
+test('listbox options contain no nested interactive controls and remain pointer-selectable', () => {
+  const view = fixture();
+  view.setNodes([{ id: 'tokyo', name: 'Tokyo edge' }]);
+  view.api.open(); view.search('Tokyo');
+  const option = view.results.children[0];
+  assert.equal(option.attributes.role, 'option');
+  assert.equal(option.children.some(child => child.tagName === 'button' || child.attributes.role === 'button'), false);
+  assert.equal(option.children[0].className, 'command-result-name');
+  option.click();
+  assert.deepEqual(view.calls, [['node', 'tokyo']]);
 });
 
 test('search only reads safe node fields, bounds results and scans, and renders hostile text safely', () => {
@@ -180,11 +193,11 @@ test('filtered results remain keyboard navigable and stale click targets cannot 
   const view = fixture();
   view.setNodes([{ id: 'one', name: 'Tokyo edge', type: 'vless', country: 'jp', status: 'alive' }]);
   view.api.open(); view.search('region:jp status:alive');
-  const stale = view.results.children[0].children[0];
+  const stale = view.results.children[0];
   view.key('Enter');
   assert.deepEqual(view.calls, [['node', 'one']]);
   view.api.open(); view.search('region:jp');
-  const oldTarget = view.results.children[0].children[0];
+  const oldTarget = view.results.children[0];
   view.search('region:us');
   oldTarget.click();
   assert.deepEqual(view.calls, [['node', 'one']]);
@@ -222,7 +235,7 @@ test('composition, repeat, modifiers, other dialogs and unauthorized sessions su
 test('session invalidation clears names and query without invoking stale actions', () => {
   const view = fixture(); view.setNodes([{ id: 'one', name: 'private-node' }]);
   view.api.open(); view.search('private');
-  const stale = view.results.children[0].children[0];
+  const stale = view.results.children[0];
   view.setSession(true, 2); stale.click();
   assert.equal(view.api.isOpen(), false); assert.equal(view.results.textContent, ''); assert.equal(view.input.value, '');
   assert.deepEqual(view.calls, []);
@@ -233,7 +246,7 @@ test('focus helpers integrate with app dialogs and English navigation still sear
   const view = fixture(true); view.setLang('en'); view.api.open();
   assert.deepEqual(view.calls, [['open']]); assert.match(view.input.placeholder, /Search pages/);
   view.search('导入'); assert.match(view.results.textContent, /Import nodes/);
-  view.results.children[0].children[0].click();
+  view.results.children[0].click();
   assert.deepEqual(view.calls, [['open'], ['close'], ['goto', 'import']]);
 });
 
