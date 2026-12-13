@@ -61,11 +61,18 @@
     });
   }
 
+  function displayValue(key, value) {
+    if (!finite(value)) return value;
+    if (key === 'quality') return Math.round(value);
+    if (key === 'latency' || key === 'successRate') return Math.round(value * 10) / 10;
+    return value;
+  }
+
   const valueText = (key, value) => {
     if (value === null || value === undefined) return text('未知', 'Unknown');
-    if (key === 'latency') return `${Math.round(value)} ms`;
-    if (key === 'quality') return `${Math.round(value)} / 100`;
-    if (key === 'successRate') return `${Math.round(value * 10) / 10}%`;
+    if (key === 'latency') return `${displayValue(key, value)} ms`;
+    if (key === 'quality') return `${displayValue(key, value)} / 100`;
+    if (key === 'successRate') return `${displayValue(key, value)}%`;
     if (key === 'samples') return `${value}`;
     const labels = {
       alive: text('存活', 'Alive'), dead: text('失效', 'Unavailable'), checking: text('检测中', 'Probing'), unknown: text('未检测', 'Untested'),
@@ -87,7 +94,7 @@
 
   function bestIndices(values, key) {
     if (!['quality', 'successRate', 'latency'].includes(key)) return new Set();
-    const known = values.map((item, index) => [item[key], index]).filter(([value]) => typeof value === 'number' && Number.isFinite(value));
+    const known = values.map((value, index) => [value, index]).filter(([value]) => finite(value));
     if (known.length < 2) return new Set();
     const target = key === 'latency' ? Math.min(...known.map(item => item[0])) : Math.max(...known.map(item => item[0]));
     return new Set(known.filter(item => item[0] === target).map(item => item[1]));
@@ -95,7 +102,7 @@
 
   function delta(key, value, baseline) {
     if (!['quality', 'successRate', 'latency'].includes(key) || !finite(value) || !finite(baseline)) return null;
-    const difference = Math.round((value - baseline) * 10) / 10;
+    const difference = Math.round((displayValue(key, value) - displayValue(key, baseline)) * 10) / 10;
     if (difference === 0) return text('与基准相同', 'Same as reference');
     const amount = `${difference > 0 ? '+' : ''}${difference}`;
     if (key === 'latency') {
@@ -176,9 +183,10 @@
     const body = create('tbody'); const onlyChanges = options.onlyChanges === true;
     for (const [key, label] of metricRows()) {
       const raw = values.map(item => item[key]);
-      if (onlyChanges && raw.every(value => value !== null && value === raw[0])) continue;
+      const displayed = raw.map(value => displayValue(key, value));
+      if (onlyChanges && displayed.every(value => value !== null && value === displayed[0])) continue;
       const row = create('tr'); const rowHeader = create('th', '', label); rowHeader.scope = 'row'; row.appendChild(rowHeader);
-      const best = bestIndices(values, key);
+      const best = bestIndices(displayed, key);
       raw.forEach((value, index) => {
         const cell = create('td', best.has(index) ? 'is-best' : '', valueText(key, value));
         if (best.has(index)) cell.setAttribute('aria-label', valueText(key, value) + ' · ' + text('当前最佳', 'best available'));

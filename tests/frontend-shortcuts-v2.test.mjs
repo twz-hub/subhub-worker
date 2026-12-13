@@ -81,6 +81,19 @@ test('practice preserves modifiers, IME, repeated keys and Tab without cancellin
   assert.equal(blocked, 0);
   assert.equal(status.textContent, originalStatus);
 });
+test('practice recognizes the shifted question-mark help shortcut without triggering help', () => {
+  const view = fixture(), practice = view.root.children[4], practiceStatus = view.root.children[9];
+  view.document.activeElement = practice;
+  let prevented = 0, stopped = 0;
+  const event = { key: '?', shiftKey: true, preventDefault() { prevented++; }, stopPropagation() { stopped++; } };
+  assert.equal(view.api.matchPractice(event, view.preferences).action, 'help');
+  practice.events.keydown(event);
+  assert.equal(prevented, 1);
+  assert.equal(stopped, 1);
+  assert.match(practiceStatus.textContent, /打开快捷键帮助：仅练习/);
+  assert.doesNotMatch(practiceStatus.textContent, /已执行/);
+  assert.equal(view.api.matchPractice({ key: 'n', shiftKey: true }, view.preferences), null);
+});
 test('practice can focus one node action and reports mismatches without executing them', () => {
   const view = fixture(), target = view.root.children[2].children[1].children[0];
   const practice = view.root.children[4], status = view.root.children[9];

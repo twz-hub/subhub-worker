@@ -29,6 +29,12 @@
     return result && grades.includes(result.grade) ? result : { grade: 'unknown', score: null };
   };
   const bounded = (value, max) => Array.isArray(value) ? value.slice(0, max).filter(record) : [];
+  function percentage(part, total) {
+    const rounded = Math.round(part / total * 1000) / 10;
+    if (part > 0 && rounded === 0) return '<0.1%';
+    if (part < total && rounded === 100) return '>99.9%';
+    return rounded + '%';
+  }
   function formatBytes(bytes) {
     if (!Number.isSafeInteger(bytes) || bytes < 0) return text('未知', 'Unknown');
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
@@ -124,14 +130,14 @@
       bar.setAttribute('x', String(x)); bar.setAttribute('y', String(130 - height)); bar.setAttribute('width', '64'); bar.setAttribute('height', String(height)); bar.setAttribute('class', 'dashboard-v2-bar dashboard-v2-' + grade);
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'title'); title.textContent = label(gradeLabels[grade]) + ': ' + count; bar.appendChild(title); svg.appendChild(bar);
       const caption = document.createElementNS('http://www.w3.org/2000/svg', 'text'); caption.setAttribute('x', String(x + 32)); caption.setAttribute('y', '151'); caption.setAttribute('text-anchor', 'middle'); caption.textContent = label(gradeLabels[grade]); svg.appendChild(caption);
-      const share = data.total ? Math.round(count / data.total * 1000) / 10 + '%' : '—';
+      const share = data.total ? percentage(count, data.total) : '—';
       const number = document.createElementNS('http://www.w3.org/2000/svg', 'text'); number.setAttribute('x', String(x + 32)); number.setAttribute('y', String(Math.max(14, 123 - height))); number.setAttribute('text-anchor', 'middle'); number.textContent = String(count); svg.appendChild(number);
       const proportion = document.createElementNS('http://www.w3.org/2000/svg', 'text'); proportion.setAttribute('x', String(x + 32)); proportion.setAttribute('y', '169'); proportion.setAttribute('text-anchor', 'middle'); proportion.textContent = share; svg.appendChild(proportion);
     });
     section.appendChild(svg);
     const list = create('ul', undefined, 'panel-dashboard-v2-legend');
     for (const grade of grades) {
-      const count = data.distribution[grade], share = data.total ? Math.round(count / data.total * 1000) / 10 + '%' : text('无节点', 'No nodes');
+      const count = data.distribution[grade], share = data.total ? percentage(count, data.total) : text('无节点', 'No nodes');
       list.appendChild(create('li', label(gradeLabels[grade]) + ': ' + count + ' / ' + data.total + ' · ' + share));
     }
     section.appendChild(create('p', text('占比按当前已加载节点计算；待评估节点保留在分母中。', 'Shares use currently loaded nodes as the denominator; unrated nodes remain included.')));
@@ -151,7 +157,7 @@
     const latest = data.latestCompleteEvidence;
     const latestSummary = latest.failureRate === null
       ? text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：无有效样本。', ': no valid samples.')
-      : text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + '：' + latest.failures + ' / ' + latest.samples + text(' 次失败 · ', ' failures · ') + latest.failureRate + text('%。', '%.');
+      : text('最近完整 UTC 日 ', 'Latest complete UTC day ') + latest.day + text('：', ': ') + latest.failures + ' / ' + latest.samples + text(' 次失败 · ', ' failures · ') + percentage(latest.failures, latest.samples) + text('。', '.');
     section.appendChild(create('p', latestSummary, 'panel-dashboard-v2-latest-complete'));
     const observed = data.recentTrend.filter(day => day.samples > 0);
     const peak = observed.length ? observed.reduce((highest, day) => day.failures / day.samples > highest.failures / highest.samples ? day : highest) : null;
@@ -159,15 +165,14 @@
       ? text('所选窗口内没有有效测活样本。', 'No valid probe samples in the selected window.')
       : evidence.failures === 0
         ? text('有样本日期均未记录失败。', 'No failures were recorded on sampled days.')
-        : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + text(' · ', ' · ') + Math.round(peak.failures / peak.samples * 1000) / 10 + text('%；样本有限，不代表 SLA。', '%; limited samples, not an SLA.');
+        : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + ' · ' + percentage(peak.failures, peak.samples) + text('；样本有限，不代表 SLA。', '. Limited samples, not an SLA.');
     section.appendChild(create('p', peakSummary, 'panel-dashboard-v2-peak-summary'));
     const list = create('ul', undefined, 'panel-dashboard-v2-trend');
     for (const day of data.recentTrend) {
       const item = create('li');
-      const ratio = day.samples ? Math.round(day.failures / day.samples * 1000) / 10 : null;
-      item.append(create('span', day.day), create('strong', ratio === null ? text('无样本', 'No samples') : day.failures + ' / ' + day.samples + ' · ' + ratio + '%'));
+      item.append(create('span', day.day), create('strong', day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples')));
       const track = create('div', undefined, 'panel-dashboard-v2-track'); track.setAttribute('aria-hidden', 'true');
-      const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (ratio ?? 0) + '%';
+      const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (day.samples ? day.failures / day.samples * 100 : 0) + '%';
       track.appendChild(bar); item.appendChild(track); list.appendChild(item);
     }
     section.appendChild(list);
@@ -207,9 +212,9 @@
     const metrics = create('div', undefined, 'panel-dashboard-v2-metrics');
     if (data.nodesLoaded) metrics.append(metric(text('节点总数', 'Nodes'), data.total, data.total ? text('当前已加载节点', 'Currently loaded nodes') : text('无节点', 'No nodes')));
     if (data.total) metrics.append(
-      metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : data.availability + '%', data.alive + text(' 存活 / ', ' alive / ') + (data.alive + data.dead) + text(' 个已测活 · ', ' probed · ') + data.unknown + text(' 个待检测', ' unprobed'), data.availability === null ? 'unknown' : data.availability >= 90 ? 'good' : 'warn'),
+      metric(text('可用率', 'Availability'), data.availability === null ? text('未知', 'Unknown') : percentage(data.alive, data.alive + data.dead), data.alive + text(' 存活 / ', ' alive / ') + (data.alive + data.dead) + text(' 个已测活 · ', ' probed · ') + data.unknown + text(' 个待检测', ' unprobed'), data.availability === null ? 'unknown' : data.alive * 10 >= (data.alive + data.dead) * 9 ? 'good' : 'warn'),
       metric(text('平均评分', 'Average score'), data.averageScore === null ? text('待评估', 'Unrated') : data.averageScore + ' / 100', data.scored + ' / ' + data.total + text(' 个当前汇总节点有评分', ' currently summarized nodes rated')),
-      metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : data.recentEvidence.failureRate + '%', data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failureRate > 0 ? 'warn' : 'good'),
+      metric(text('7 日测活失败率', '7-day probe failure rate'), data.recentEvidence.failureRate === null ? text('无样本', 'No samples') : percentage(data.recentEvidence.failures, data.recentEvidence.samples), data.recentEvidence.failures + ' / ' + data.recentEvidence.samples + text(' 个有效 TCP 样本失败；非 SLA', ' valid TCP samples failed; not an SLA'), data.recentEvidence.failureRate === null ? 'unknown' : data.recentEvidence.failures ? 'warn' : 'good'),
       metric(text('测活陈旧/未知', 'Stale/unknown checks'), data.stale, text('评分检测到超过 24 小时或缺少可信时间', 'Scoring detects evidence older than 24 hours or missing a trusted timestamp'), data.stale ? 'warn' : 'good'));
     if (data.sourcesLoaded) {
       const coverage = data.quotaKnown + ' / ' + data.sources + text(' 个来源字段完整。', ' complete source snapshots. ');
@@ -229,7 +234,7 @@
     const details = create('section', undefined, 'panel-dashboard-v2-details'); details.appendChild(create('h3', text('来源构成', 'Source composition')));
     const sourceList = create('ul');
     for (const item of data.origins) {
-      const share = data.total ? Math.round(item.count / data.total * 1000) / 10 + '%' : text('无节点', 'No nodes');
+      const share = data.total ? percentage(item.count, data.total) : text('无节点', 'No nodes');
       sourceList.appendChild(create('li', label(item.label) + ': ' + item.count + ' / ' + data.total + ' · ' + share));
     }
     details.appendChild(sourceList);

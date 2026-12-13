@@ -210,6 +210,29 @@ test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-
   assert.equal(data.recentEvidence.failureRate, 33.3);
 });
 
+test('rare failures remain visible on cards, daily evidence and the distribution legend', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  const checked = '2026-12-11T23:00:00Z';
+  const healthy = { source: 'manual', status: 'alive', last_check: checked, latency_ms: 20, history: [{ t: checked, ok: 1 }] };
+  const failed = { source: 'text', status: 'dead', last_check: checked, history: [{ t: checked, ok: 0 }] };
+  api.render(api.analyze([...Array(2000).fill(healthy), failed], [], now));
+  const output = walk(root);
+  assert.match(output, /可用率 >99\.9% 2000 存活/);
+  assert.match(output, /7 日测活失败率 <0\.1% 1 \/ 2001/);
+  assert.match(output, /最近完整 UTC 日 2026-12-11：1 \/ 2001 次失败 · <0\.1%/);
+  assert.match(output, /样本日失败比例最高：2026-12-11 · 1 \/ 2001 · <0\.1%/);
+  assert.match(output, /2026-12-11 1 \/ 2001 · <0\.1%/);
+  assert.match(output, /较差: 1 \/ 2001 · <0\.1%/);
+  assert.match(output, /手动添加: 2000 \/ 2001 · >99\.9%/);
+  const failureCard = () => root.children[4].children[0].children.find(card => card.children[0].textContent === '7 日测活失败率');
+  assert.match(failureCard().className, /is-warn/);
+  api.render(api.analyze([healthy], [], now));
+  assert.match(walk(root), /可用率 100%.*7 日测活失败率 0%/);
+  assert.match(failureCard().className, /is-good/);
+});
+
 test('dashboard marks a missing seven-day probe window unknown rather than zero percent', () => {
   const api = fixture();
   const data = api.analyze([{ status: 'alive', history: [{ t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' }] }], [], now);

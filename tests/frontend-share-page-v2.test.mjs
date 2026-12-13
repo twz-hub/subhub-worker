@@ -88,6 +88,38 @@ test('preview must be generated before copy and copy failure is actionable', asy
   assert.match(view.root.children[1].textContent, /手动复制|manually/);
 });
 
+test('generating without valid sources clears prior review and guides users to load sources', async () => {
+  for (const [language, format, message] of [['zh-CN', 'text', /「导入」加载订阅来源/], ['en', 'json', /Open Import to load subscription sources/]]) {
+    const view = fixture({ language, subs: [], downloadText: () => assert.fail('empty download') });
+    const [content, status] = view.root.children;
+    const select = content.children[2].children[0].children[0];
+    const [generate, copy, download, clear] = content.children[3].children;
+    const review = content.children[7].children[0];
+    select.value = format; select.events.change();
+    generate.events.click();
+    assert.match(status.textContent, message);
+    assert.equal(review.disabled, true);
+    assert.equal(view.scheduled.length, 0);
+    view.setSubs([{ node_count: 0 }]);
+    generate.events.click(); confirm(view);
+    assert.equal(copy.disabled, false);
+    assert.equal(download.disabled, false);
+    await copy.events.click();
+    assert.equal(view.copied.length, 1);
+    view.setSubs([null, [], false]);
+    generate.events.click();
+    assert.equal(content.children[4].textContent, '');
+    assert.equal(content.children[5].textContent, '');
+    assert.equal(review.checked, false);
+    for (const control of [review, copy, download, clear]) assert.equal(control.disabled, true);
+    await copy.events.click(); await download.events.click();
+    assert.equal(view.copied.length, 1);
+    assert.equal(view.scheduled.length, 1);
+    view.setClock(601000); view.scheduled[0].callback();
+    assert.match(status.textContent, message);
+  }
+});
+
 test('session changes hide the tool and do not leak stale copy completion', async () => {
   let resolve;
   const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });

@@ -21,7 +21,7 @@
   }
 
   function matchPractice(event, preferences) {
-    if (!event || event.isComposing || event.keyCode === 229 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return null;
+    if (!event || event.isComposing || event.keyCode === 229 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || (event.shiftKey && event.key !== '?')) return null;
     const entries = catalog(preferences);
     if (['ArrowUp', 'ArrowDown'].includes(event.key)) return entries.find(item => item.action === 'arrows');
     if (/^[1-5]$/.test(event.key)) return entries.find(item => item.action === 'pages');
@@ -127,7 +127,7 @@
     const practice = create('button', text('聚焦此处练习按键（不执行操作）', 'Focus here to practice keys (no actions)')); practice.type = 'button'; practice.className = 'btn btn-ghost';
     practice.addEventListener('keydown', event => {
       if (!current() || document.activeElement !== practice || ['Tab', 'Escape'].includes(event.key)) return;
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || (event.shiftKey && event.key !== '?')) return;
       const entry = matchPractice(event, dependencies.getPreferences?.());
       if (!entry || ['commands', 'escape'].includes(entry.action)) return;
       event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.();
