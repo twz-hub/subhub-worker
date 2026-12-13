@@ -335,7 +335,8 @@ for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
       { id: 'provider', url, node_ids: [provider.id, manual.id, provider.id] },
     ]), version: 2 };
     assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, skipped_invalid_nodes: 0,
-      skipped_id_conflicts: 0, merged_duplicate_nodes: 1, warnings: [] });
+      skipped_id_conflicts: 0, skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
+      merged_duplicate_nodes: 1, warnings: [] });
     const restored = db.rows('SELECT * FROM nodes')[0];
     assert.equal(restored.id, manual.id);
     assert.equal(restored.source, 'text');
@@ -466,6 +467,22 @@ test('a malformed restore leaves existing data unchanged', async t => {
   ])), /重复/);
   assert.equal(db.writes, writes);
   assert.deepEqual(db.rows('SELECT * FROM nodes'), before);
+});
+
+test('restore summaries classify invalid nodes with fixed keys and preserve aggregate counts', async context => {
+  const { env } = fixture(context);
+  const invalidDetail = { ...node(2), id: 'invalid-detail-secret-id', name: 'PRIVATE_NAME', detail: { type: 'ss' } };
+  const input = { nodes: [node(0), null, [], 'PRIVATE_BAD_VALUE', { id: 'missing-detail-id', name: 'PRIVATE_MISSING_NAME' },
+    { ...node(1), name: '' }, invalidDetail] };
+  const result = await restoreBackup(env, input);
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.skipped_bad, 6);
+  assert.equal(result.skipped_invalid_nodes, 6);
+  assert.deepEqual(result.skipped_invalid_node_reasons,
+    { malformed_record: 3, missing_required_fields: 2, invalid_detail: 1 });
+  assert.equal(Object.values(result.skipped_invalid_node_reasons).reduce((sum, count) => sum + count, 0),
+    result.skipped_invalid_nodes);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|invalid-detail-secret-id|missing-detail-id/);
 });
 
 test('unknown or excessively nested restore fields reject before database reads or writes', async t => {

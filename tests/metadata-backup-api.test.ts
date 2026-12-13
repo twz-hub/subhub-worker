@@ -130,12 +130,14 @@ test('restore accounts for every input node once without exposing rejected value
   const backup = await (await view.call('/api/backup')).json() as any;
   const original = backup.nodes[0];
   backup.nodes.push({ ...original, id: 'duplicate' },
-    { ...original, detail: { ...original.detail, port: 8443 } }, { name: 'INVALID_PRIVATE_NODE' }, null);
+    { ...original, detail: { ...original.detail, port: 8443 } }, { name: 'INVALID_PRIVATE_NODE' }, null,
+    { ...original, detail: { type: 'ss', password: 'INVALID_PRIVATE_NODE' } });
   const response = await view.call('/api/restore', backup);
   assert.equal(response.status, 200);
   const result = await response.json() as any;
   assert.equal(result.restored_nodes, 1);
-  assert.equal(result.skipped_invalid_nodes, 2);
+  assert.equal(result.skipped_invalid_nodes, 3);
+  assert.deepEqual(result.skipped_invalid_node_reasons, { malformed_record: 1, missing_required_fields: 1, invalid_detail: 1 });
   assert.equal(result.skipped_id_conflicts, 1);
   assert.equal(result.merged_duplicate_nodes, 1);
   assert.equal(result.skipped_bad, result.skipped_invalid_nodes + result.skipped_id_conflicts + result.merged_duplicate_nodes);

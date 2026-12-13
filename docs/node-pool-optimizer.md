@@ -126,3 +126,25 @@ The planner uses the three existing bucket counts and the last selected
 position in base order. It needs no additional inventory scan or database
 query. Changes to the inventory or ranking can affect the actual next page.
 The projection does not change selection or scheduling.
+
+## Phase 21 – deferred inventory mix
+
+Each `metrics.priorityBuckets` entry adds `deferredInventoryPercent`. It is the
+number of deferred candidates in that bucket divided by the full inventory
+snapshot, rounded to one decimal place. Unlike `deferredPercent`, whose
+denominator is the bucket's eligible candidates, this shows which priority
+category contributes most to the inventory outside this page, including
+earlier pages and rows excluded by the filter. Values across the three
+fixed buckets sum to the inventory-wide deferred share, subject to rounding.
+An empty inventory reports `null`; a non-empty inventory with an empty or
+fully selected bucket reports zero. Filtering still affects selection but not
+the inventory-wide denominator or bucket scope. This diagnostic does not
+change candidate order, pagination, or scheduling.
+
+With `wrap=0`, `metrics.remainingTraversal.pages` estimates how many more
+requests are needed at the current page size. `byPriority` counts the
+matching candidates on those pages, excluding earlier pages and the current
+selection. The three counts sum to `remainingAfterPage`. At the end of a
+traversal the counts and page estimate are zero. A stale cursor restarts
+the estimate from the first page. With wrapping enabled, `remainingTraversal`
+is `null`. Estimates assume unchanged inventory, ordering and query options.

@@ -81,6 +81,40 @@ function failureProjection(enabled: boolean, attempts: number, failures: number,
     failureProjectionUnavailableReason: consecutiveFailuresToBreach === null ? 'counter_limit' : null } as const;
 }
 
+function evaluateSlaState(enabled: boolean, attempts: number, successes: number, lastSuccessAt: number | null,
+  nowMs: number, policy: SourceSlaPolicy) {
+  const failures = attempts - successes;
+  const failureRate = attempts ? failures / attempts : null;
+  const findings: Array<'SLA_SYNC_FAILURE_RATE_EXCEEDED' | 'SLA_SYNC_SUCCESS_STALE'> = [];
+  if (enabled && attempts >= policy.minimumAttempts && failureRate !== null && failureRate > policy.maximumFailureRate) {
+    findings.push('SLA_SYNC_FAILURE_RATE_EXCEEDED');
+  }
+  if (enabled && successes > 0 && lastSuccessAt !== null && nowMs - lastSuccessAt > policy.staleAfterMs) {
+    findings.push('SLA_SYNC_SUCCESS_STALE');
+  }
+  const unknownReason = findings.length ? null : !enabled ? 'disabled'
+    : attempts < policy.minimumAttempts ? 'insufficient_attempts'
+      : successes > 0 && lastSuccessAt === null ? 'missing_success_timestamp' : null;
+  return { findings, unknownReason, status: findings.length ? 'breached' as const
+    : unknownReason !== null ? 'unknown' as const : 'within_sla' as const };
+}
+
+function nextAttemptProjection(enabled: boolean, attempts: number, successes: number, lastSuccessAt: number | null,
+  nowMs: number, policy: SourceSlaPolicy) {
+  if (!enabled) return { nextAttemptProjection: null, nextAttemptProjectionUnavailableReason: 'disabled' } as const;
+  if (attempts >= Number.MAX_SAFE_INTEGER) {
+    return { nextAttemptProjection: null, nextAttemptProjectionUnavailableReason: 'counter_limit' } as const;
+  }
+  const projected = (successCount: number, projectedLastSuccessAt: number | null) => {
+    const state = evaluateSlaState(enabled, attempts + 1, successCount, projectedLastSuccessAt, nowMs, policy);
+    return { status: state.status, findingCodes: state.findings };
+  };
+  return { nextAttemptProjection: {
+    success: projected(successes + 1, nowMs),
+    failure: projected(successes, lastSuccessAt),
+  }, nextAttemptProjectionUnavailableReason: null } as const;
+}
+
 export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown, nowMs = Date.now()) {
   const policy = validateSourceSlaPolicy(policyInput);
   if (!Array.isArray(rows) || rows.length > SOURCE_SLA_LIMITS.sources || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
@@ -120,23 +154,14 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     const staleOverdueMs = staleMs === null ? null : Math.max(0, staleMs - policy.staleAfterMs);
     const staleThresholdAt = lastSuccessAt === null ? null : lastSuccessAt + policy.staleAfterMs;
     const enabled = row.enabled === true;
-    const findings: Array<{ code: 'SLA_SYNC_FAILURE_RATE_EXCEEDED' | 'SLA_SYNC_SUCCESS_STALE'; severity: 'breach' }> = [];
-    if (enabled && attempts >= policy.minimumAttempts && failureRate !== null && failureRate > policy.maximumFailureRate) {
-      findings.push({ code: 'SLA_SYNC_FAILURE_RATE_EXCEEDED', severity: 'breach' });
-    }
-    if (enabled && observation.successes > 0 && staleMs !== null && staleMs > policy.staleAfterMs) {
-      findings.push({ code: 'SLA_SYNC_SUCCESS_STALE', severity: 'breach' });
-    }
-    let unknownReason: keyof typeof unknownReasons | null = null;
-    if (!findings.length) {
-      if (!enabled) unknownReason = 'disabled';
-      else if (attempts < policy.minimumAttempts) unknownReason = 'insufficient_attempts';
-      else if (dataQuality !== 'complete') unknownReason = dataQuality;
-    }
-    const status = findings.length ? 'breached' : unknownReason !== null ? 'unknown' : 'within_sla';
+    const state = evaluateSlaState(enabled, attempts, successes, lastSuccessAt, nowMs, policy);
+    const findings = state.findings.map(code => ({ code, severity: 'breach' as const }));
+    const unknownReason = state.unknownReason as keyof typeof unknownReasons | null;
+    const status = state.status;
     return { sourceId: row.id, enabled, status, unknownReason,
       ...recoveryEstimate(enabled, status === 'within_sla', attempts, failures, policy),
       ...failureProjection(enabled, attempts, failures, policy),
+      ...nextAttemptProjection(enabled, attempts, successes, lastSuccessAt, nowMs, policy),
       attempts, successes, failures, failureRate, hashHitPercent,
       failureRateMarginPercentagePoints,
       failureCountHeadroom,
@@ -145,6 +170,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
   const staleHorizon = Math.min(nowMs + 86_400_000, MAX_TIMESTAMP);
   const recovery = { oneSuccess: 0, multipleSuccesses: 0, zeroFailureTolerance: 0, counterLimit: 0 };
+  const nextAttempt = { successWouldMeetSla: 0, failureWouldBreach: 0, counterLimit: 0 };
   let staleWithin24Hours = 0, nextStaleThresholdAt: number | null = null;
   for (const source of sources) {
     if (source.unknownReason !== null) unknownReasons[source.unknownReason]++;
@@ -152,6 +178,11 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     else if (source.consecutiveSuccessesToMeetSla !== null && source.consecutiveSuccessesToMeetSla > 1) recovery.multipleSuccesses++;
     else if (source.recoveryUnavailableReason === 'zero_failure_tolerance') recovery.zeroFailureTolerance++;
     else if (source.recoveryUnavailableReason === 'counter_limit') recovery.counterLimit++;
+    if (source.nextAttemptProjectionUnavailableReason === 'counter_limit') nextAttempt.counterLimit++;
+    else if (source.nextAttemptProjection !== null) {
+      if (source.nextAttemptProjection.success.status === 'within_sla' && source.status !== 'within_sla') nextAttempt.successWouldMeetSla++;
+      if (source.nextAttemptProjection.failure.status === 'breached' && source.status !== 'breached') nextAttempt.failureWouldBreach++;
+    }
     const threshold = source.staleThresholdAt;
     if (source.status === 'within_sla' && source.successes > 0 && threshold !== null && threshold < staleHorizon) {
       staleWithin24Hours++;
@@ -161,7 +192,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
       noObservationHistory: true, action: 'report_only' }, sources,
-    summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length, recovery,
+    summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length, recovery, nextAttempt,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       withinSlaOneFailureFromBreach: sources.filter(row => row.status === 'within_sla' && row.consecutiveFailuresToBreach === 1).length,
       breached: sources.filter(row => row.status === 'breached').length,

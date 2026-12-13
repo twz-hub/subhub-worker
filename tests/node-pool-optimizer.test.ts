@@ -55,9 +55,9 @@ test('pool plan reports selected and deferred priority coverage without changing
   ], 3);
   assert.deepEqual(plan.candidates.map(row => row.id), ['never-b', 'never-a', 'pin']);
   assert.deepEqual(plan.metrics.priorityBuckets, [
-    { reason: 'never_checked', eligible: 2, selected: 2, deferred: 0, selectedPercent: 100, deferredPercent: 0 },
-    { reason: 'pinned', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0 },
-    { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2, selectedPercent: 0, deferredPercent: 100 },
+    { reason: 'never_checked', eligible: 2, selected: 2, deferred: 0, selectedPercent: 100, deferredPercent: 0, deferredInventoryPercent: 0 },
+    { reason: 'pinned', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0, deferredInventoryPercent: 0 },
+    { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2, selectedPercent: 0, deferredPercent: 100, deferredInventoryPercent: 40 },
   ]);
   assert.equal(plan.metrics.deferredPriorityBuckets, 1);
 });
@@ -65,9 +65,9 @@ test('pool plan reports selected and deferred priority coverage without changing
 test('empty priority buckets use null coverage rather than a fabricated percentage', () => {
   const plan = planNodePoolBatch([{ id: 'never', lastCheckAt: null, pinned: false }], 1);
   assert.deepEqual(plan.metrics.priorityBuckets, [
-    { reason: 'never_checked', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0 },
-    { reason: 'pinned', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null },
-    { reason: 'oldest_check', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null },
+    { reason: 'never_checked', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0, deferredInventoryPercent: 0 },
+    { reason: 'pinned', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null, deferredInventoryPercent: 0 },
+    { reason: 'oldest_check', eligible: 0, selected: 0, deferred: 0, selectedPercent: null, deferredPercent: null, deferredInventoryPercent: 0 },
   ]);
 });
 
@@ -131,14 +131,14 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
     cursorWrappedPercent: 0,
     selectedInventoryPercent: 0.1,
-    cursorEligibleAfter: null, cursorEligibleBefore: null, remainingAfterPage: null,
+    cursorEligibleAfter: null, cursorEligibleBefore: null, remainingAfterPage: null, remainingTraversal: null,
     nextPage: { byPriority: { never_checked: 3, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 0 },
     nextDeferredPriority: 'never_checked',
     deferredPriorityBuckets: 3,
     priorityBuckets: [
-      { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1, deferredPercent: 99 },
-      { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0, deferredPercent: 100 },
-      { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577, selectedPercent: 0, deferredPercent: 100 },
+      { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1, deferredPercent: 99, deferredInventoryPercent: 5.8 },
+      { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0, deferredPercent: 100, deferredInventoryPercent: 2.6 },
+      { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577, selectedPercent: 0, deferredPercent: 100, deferredInventoryPercent: 91.5 },
     ] });
 });
 
@@ -153,6 +153,12 @@ test('non-wrapping pages walk every candidate once in full priority order and st
     assert.equal(page.cursorStatus, offset ? 'continued' : 'initial');
     assert.equal(page.metrics.cursorEligibleBefore, offset || null);
     assert.equal(page.metrics.remainingAfterPage, nodes.length - offset - limit);
+    const remaining = expected.slice(offset + limit);
+    assert.deepEqual(page.metrics.remainingTraversal, { pages: Math.ceil(remaining.length / limit), byPriority: {
+      never_checked: remaining.filter(node => node.lastCheckAt === null).length,
+      pinned: remaining.filter(node => node.lastCheckAt !== null && node.pinned).length,
+      oldest_check: remaining.filter(node => node.lastCheckAt !== null && !node.pinned).length,
+    } });
     assert.equal(page.metrics.deferredCount, nodes.length - limit);
     assert.equal(page.metrics.limitReached, true);
     assert.equal(page.metrics.cursorWrappedSelected, 0);
@@ -180,17 +186,20 @@ test('non-wrapping tail skips prior rows for selection while retaining inventory
   assert.equal(page.nextCursorId, null);
   assert.equal(page.metrics.deferredCount, 2);
   assert.deepEqual(page.metrics.priorityBuckets.map(bucket => bucket.deferred), [1, 1, 0]);
+  assert.deepEqual(page.metrics.priorityBuckets.map(bucket => bucket.deferredInventoryPercent), [33.3, 33.3, 0]);
   assert.equal(planNodePoolBatch(nodes, 3, 'pin').nextCursorId, 'pin');
   const restart = planNodePoolBatch(nodes, 2, 'removed', false);
   assert.equal(restart.cursorStatus, 'stale_restart');
   assert.deepEqual(restart.candidates.map(row => row.id), ['never', 'pin']);
   assert.equal(restart.metrics.remainingAfterPage, 1);
+  assert.deepEqual(restart.metrics.remainingTraversal, { pages: 1, byPriority: { never_checked: 0, pinned: 0, oldest_check: 1 } });
   assert.equal(restart.nextCursorId, 'pin');
   for (const empty of [planNodePoolBatch(nodes, 2, 'old', false), planNodePoolBatch([], 2, null, false)]) {
     assert.deepEqual(empty.candidates, []);
     assert.equal(empty.nextCursorId, null);
     assert.equal(empty.metrics.nextDeferredPriority, null);
     assert.equal(empty.metrics.remainingAfterPage, 0);
+    assert.deepEqual(empty.metrics.remainingTraversal, { pages: 0, byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } });
   }
   assert.throws(() => planNodePoolBatch([...nodes, nodes[1]], 2, 'pin', false), /节点池/);
 });
@@ -234,6 +243,8 @@ test('each filtered traversal of a 5,000-node pool agrees with a full sort and c
       assert.equal(page.metrics.cursorEligibleBefore, offset || null);
       assert.equal(page.metrics.cursorEligibleAfter, offset ? expected.length - offset : null);
       assert.equal(page.metrics.remainingAfterPage, remaining);
+      assert.deepEqual(page.metrics.remainingTraversal, { pages: Math.ceil(remaining / limit),
+        byPriority: { never_checked: 0, pinned: 0, oldest_check: 0, [priority]: remaining } });
       assert.equal(page.metrics.nextDeferredPriority, remaining ? priority : null);
       assert.equal(page.nextCursorId, remaining ? batch.at(-1)!.id : null);
       assert.equal(page.metrics.examined, nodes.length);

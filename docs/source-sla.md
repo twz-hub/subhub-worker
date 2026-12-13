@@ -119,6 +119,12 @@ These summaries do not change findings or schedule a sync.
 
 停用来源、失败率上限为 100% 或所需累计尝试数超出安全整数范围时，预测值为 `null`，`failureProjectionUnavailableReason` 依次对应 `disabled`、`no_finite_breach` 和 `counter_limit`。有数值时原因为 `null`。预测不改变 `status`、`findings`、同步计数或调度。
 
+## 二十二期 下一次同步影响
+
+`sources[].nextAttemptProjection` 分别展示若下一次同步成功或失败时的投影 `status` 与固定 `findingCodes`。一次成功假设最新成功时间更新为 `generatedAt`，并计为成功；一次失败只增加失败尝试，保留当前成功时间。计算沿用同一策略门槛、严格大于的失败率/陈旧比较，以及“违约优先于证据未知”的状态顺序。失败投影遇到已有成功但缺少可用成功时间时仍可能为 `unknown`。停用来源返回 `null`，原因为 `disabled`；尝试计数已达 `Number.MAX_SAFE_INTEGER` 返回 `null`，原因为 `counter_limit`。可用投影时原因为 `null`。
+
+`summary.nextAttempt.successWouldMeetSla` 统计当前未达标、下一次成功后预计达标的已启用来源；`failureWouldBreach` 统计当前未违约、下一次失败后预计违约的已启用来源。来源可同时计入两项，例如当前证据未知但一次成功可修复缺失时间，同时下一次失败会越过失败率阈值。`counterLimit` 汇总无法推演的已启用来源。投影只基于现有累计观测，不会执行同步、修改计数、改变 SLA 判定或安排调度。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

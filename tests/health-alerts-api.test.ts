@@ -86,18 +86,23 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(prospective.active[0].notify, false);
   assert.equal(prospective.active[0].wouldNotify, true);
+  assert.deepEqual(prospective.active[0].suppressionEndProjection,
+    { afterMs: 300_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
   assert.deepEqual(prospective.evaluations[0].thresholdApproach,
     { margin: 8, approachingNodes: 0, closestGap: null });
   assert.equal(view.state(), undefined);
   const opened = await (await view.request(true, '?preview=0')).json() as any;
   assert.deepEqual(opened.notifications, prospective.wouldNotify);
   assert.equal(opened.active[0].notify, true);
+  assert.deepEqual(opened.active[0].suppressionEndProjection, prospective.active[0].suppressionEndProjection);
   assert.equal('preview' in opened || 'wouldNotify' in opened.active[0], false);
   const original = structuredClone(view.state());
   const repeated = await preview();
   assert.deepEqual(repeated.wouldNotify, []);
   assert.equal(repeated.active[0].suppressed, true);
   assert.equal(repeated.active[0].wouldNotify, false);
+  assert.deepEqual(repeated.active[0].suppressionEndProjection,
+    { afterMs: repeated.active[0].suppressionRemainingMs, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
   view.setSamples([1, 1, 1]);
   const recovery = await preview();
   assert.deepEqual(recovery.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);

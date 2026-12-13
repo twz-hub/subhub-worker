@@ -94,6 +94,34 @@ test('suppression persists across restarts, is bounded and resets only on change
   assert.deepEqual(evaluateHealthAlerts({ enabled: false, rules: [] }, report(), first.state, now).state.rules, []);
 });
 
+test('suppression end counts only matched evidence and includes the exact 24-hour freshness boundary', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  const boundaryAge = 86_400_000 - rule.suppressSeconds * 1000;
+  trends.nodes = [boundaryAge, boundaryAge + 1, 86_400_001, 0].map((age, index) => ({
+    ...measured, id: `PRIVATE_${index}`, successRatePercent: index === 3 ? 100 : 50,
+    coverage: { ...measured.coverage, lastMeasuredAt: new Date(now - age).toISOString() },
+  }));
+  const opened = evaluateHealthAlerts(config, trends, undefined, now);
+  const expected = { afterMs: 300_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 1 };
+  assert.equal(opened.report.active[0].matchedNodes, 2);
+  assert.deepEqual(opened.report.active[0].suppressionEndProjection, expected);
+  const preview = previewHealthAlerts(config, trends, opened.state, now + 299_999);
+  assert.deepEqual(preview.active[0].suppressionEndProjection, { ...expected, afterMs: 1 });
+  assert.deepEqual(preview.wouldNotify, []);
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE/);
+  const repeated = evaluateHealthAlerts(config, trends, opened.state, now + 299_999);
+  assert.deepEqual(repeated.report.active[0].suppressionEndProjection, preview.active[0].suppressionEndProjection);
+  assert.deepEqual(repeated.state, opened.state);
+  const boundary = evaluateHealthAlerts(config, trends, repeated.state, now + 300_000);
+  assert.equal(boundary.report.active[0].matchedNodes, expected.matchedEvidenceValid);
+  assert.deepEqual(boundary.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(boundary.report.active[0].suppressionEndProjection, { ...expected, matchedEvidenceValid: 0 });
+  const expired = evaluateHealthAlerts(config, trends, boundary.state, now + 600_000);
+  assert.equal(expired.report.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(expired.report.notifications, []);
+});
+
 test('rule changes discard only the affected incident even when notification codes are shared', () => {
   const shared = { enabled: true, rules: [rule, { ...rule, id: 'also-low' }] };
   const opened = evaluateHealthAlerts(shared, report(), undefined, now);
@@ -121,6 +149,8 @@ test('suppression remains effective when its absolute deadline exceeds the suppo
   assert.equal(suppressed.report.active[0].suppressed, true);
   assert.equal(suppressed.report.active[0].suppressionRemainingMs, 299_999);
   assert.equal(suppressed.report.active[0].suppressionUntil, null);
+  assert.deepEqual(suppressed.report.active[0].suppressionEndProjection,
+    { afterMs: 299_999, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
   assert.equal(suppressed.report.evaluations[0].incidentStatus, 'ongoing');
   assert.equal(suppressed.report.evaluations[0].incidentLastNotifiedAt, new Date(latest - 1).toISOString());
   assert.deepEqual(suppressed.report.notifications, []);

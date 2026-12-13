@@ -106,7 +106,9 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const previous = normalizeHealthAlertState(inputState, now);
   const state: HealthAlertState = { version: 2, rules: [] };
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
-    suppressionRemainingMs: number | null; suppressionUntil: string | null; notify: boolean }> = [];
+    suppressionRemainingMs: number | null; suppressionUntil: string | null;
+    suppressionEndProjection: { afterMs: number; matchedEvidenceValid: number; matchedEvidenceExpired: number };
+    notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
     incidentStatus: HealthAlertIncidentStatus; incidentLastNotifiedAt: string | null; incidentResetByRuleChange: boolean;
@@ -122,7 +124,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const retained = prior?.signature === policySignature ? prior : undefined;
     const incidentResetByRuleChange = prior?.active === true && !retained;
     const nodes = trends.nodes.slice(0, 100);
-    let eligibleNodes = 0, matchedNodes = 0, approachingNodes = 0;
+    let eligibleNodes = 0, approachingNodes = 0;
     const margin = diagnosticPrecision(Math.max(1, rule.threshold / 10));
     const boundary = rule.metric === 'decline-at-least' ? -rule.threshold : rule.threshold;
     let closestGap: number | null = null;
@@ -130,12 +132,13 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0,
     };
     const eligibleEvidenceAges: number[] = [];
+    const matchedEvidenceAges: number[] = [];
     for (const node of nodes) {
       const evaluation = evaluateNode(rule, node, now);
       if (evaluation.matched !== null) {
         eligibleNodes++;
         eligibleEvidenceAges.push(evaluation.evidenceAgeMs);
-        if (evaluation.matched) matchedNodes++;
+        if (evaluation.matched) matchedEvidenceAges.push(evaluation.evidenceAgeMs);
         else {
           const gap = diagnosticPrecision(Math.abs(evaluation.value - boundary));
           closestGap = closestGap === null ? gap : Math.min(closestGap, gap);
@@ -143,6 +146,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
         }
       } else unknownReasons[evaluation.unknownReason]++;
     }
+    const matchedNodes = matchedEvidenceAges.length;
     const unknownNodes = nodes.length - eligibleNodes;
     const complete = nodes.length > 0 && unknownNodes === 0;
     const eligiblePercent = nodes.length ? Math.round(eligibleNodes * 1000 / nodes.length) / 10 : null;
@@ -169,8 +173,12 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       const suppressionEnd = suppressed ? retained.lastNotifiedAt + rule.suppressSeconds * 1000 : null;
       const suppressionRemainingMs = suppressionEnd === null ? null : suppressionEnd - now;
       const suppressionUntil = timestamp(suppressionEnd) ? new Date(suppressionEnd).toISOString() : null;
+      const projectionAfterMs = suppressionRemainingMs ?? rule.suppressSeconds * 1000;
+      const matchedEvidenceValid = matchedEvidenceAges.filter(age => age + projectionAfterMs <= ALERT_EVIDENCE_MAX_AGE_MS).length;
       active.push({ ruleId: rule.id, code: CODES[rule.metric], matchedNodes, suppressed,
-        suppressionRemainingMs, suppressionUntil, notify: !suppressed });
+        suppressionRemainingMs, suppressionUntil,
+        suppressionEndProjection: { afterMs: projectionAfterMs, matchedEvidenceValid,
+          matchedEvidenceExpired: matchedNodes - matchedEvidenceValid }, notify: !suppressed });
       lastNotifiedAt = suppressed ? retained.lastNotifiedAt : now;
       state.rules.push({ id: rule.id, signature: policySignature, lastNotifiedAt, active: true });
       if (!suppressed && !notifications.includes(CODES[rule.metric])) notifications.push(CODES[rule.metric]);

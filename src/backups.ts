@@ -136,10 +136,15 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   const validId = (value: unknown) => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
   const numberOrNull = (value: any) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   const timeOrNull = (value: any) => typeof value === 'string' ? value.slice(0, 32) : null;
-  let skippedInvalidNodes = 0, skippedIdConflicts = 0, mergedDuplicateNodes = 0;
+  let skippedIdConflicts = 0, mergedDuplicateNodes = 0;
+  const invalidNodeReasons = { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 };
   for (const raw of payload.nodes) {
     try {
-      if (!raw || typeof raw !== 'object' || !raw.detail || !raw.name) throw new Error();
+      if (!raw || typeof raw !== 'object' || !raw.detail || !raw.name) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalidNodeReasons.malformed_record++;
+        else invalidNodeReasons.missing_required_fields++;
+        continue;
+      }
       const parsed = normalizeNode(raw.detail, str(raw.name)), fp = await fingerprint(parsed.detail);
       const nodeId = validId(raw.id) ? raw.id : id();
       const existing = ids.get(nodeId) || (typeof raw.id === 'string' ? originalFingerprints.get(raw.id) : undefined);
@@ -159,7 +164,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
       if (typeof raw.id === 'string') { originalFingerprints.set(raw.id, fp); originalIds.set(node, raw.id); }
       const group = groups.get(fp) || [];
       group.push(node); groups.set(fp, group);
-    } catch { skippedInvalidNodes++; }
+    } catch { invalidNodeReasons.invalid_detail++; }
   }
   if (payload.nodes.length && !groups.size) throw new PublicError('备份中没有有效节点，已取消恢复');
   // Keep the current cloud login accounts and signing secret; restoring data must not lock out the operator.
@@ -267,7 +272,9 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch(statements);
+  const skippedInvalidNodes = Object.values(invalidNodeReasons).reduce((sum, count) => sum + count, 0);
   const skipped = skippedInvalidNodes + skippedIdConflicts + mergedDuplicateNodes;
   return { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
-    skipped_id_conflicts: skippedIdConflicts, merged_duplicate_nodes: mergedDuplicateNodes, warnings };
+    skipped_id_conflicts: skippedIdConflicts, skipped_invalid_node_reasons: invalidNodeReasons,
+    merged_duplicate_nodes: mergedDuplicateNodes, warnings };
 }

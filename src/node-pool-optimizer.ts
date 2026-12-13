@@ -23,11 +23,13 @@ export interface NodePoolBatchPlan {
     selectedInventoryPercent: number | null;
     cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
     remainingAfterPage: number | null;
+    remainingTraversal: { pages: number; byPriority: Record<NodePoolPriority, number> } | null;
     nextPage: { byPriority: Record<NodePoolPriority, number>; cursorWrappedSelected: number } | null;
     nextDeferredPriority: NodePoolPriority | null;
     deferredPriorityBuckets: number;
     priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
-      deferred: number; selectedPercent: number | null; deferredPercent: number | null }> };
+      deferred: number; selectedPercent: number | null; deferredPercent: number | null;
+      deferredInventoryPercent: number | null }> };
 }
 
 const invalid = () => new PublicError('节点池计划输入无效');
@@ -98,7 +100,7 @@ function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cu
   }
 }
 
-function projectNextPage(eligible: Record<NodePoolPriority, number>, filter: NodePoolPriority | null,
+function projectPage(eligible: Record<NodePoolPriority, number>, filter: NodePoolPriority | null,
   matchingNodes: number, offset: number, limit: number, wrap: boolean) {
   const byPriority = { never_checked: 0, pinned: 0, oldest_check: 0 };
   const end = Math.min(offset + limit, matchingNodes);
@@ -156,6 +158,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const matchingNodes = filter === null ? input.length : eligible[filter];
   const nextCursorId = candidates.length && (wrap || deferred !== null) ? candidates[candidates.length - 1].id : null;
   const nextOffset = cursorWrappedSelected > 0 ? cursorWrappedSelected : cursorEligibleBefore + candidates.length;
+  const remainingAfterPage = wrap ? null : matchingNodes - nextOffset;
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', wrap,
     ...(filter === null ? {} : { filter: { priority: filter, matchingNodes, excludedNodes: input.length - matchingNodes } }),
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
@@ -170,12 +173,18 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
       selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
       cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
       cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
-      remainingAfterPage: wrap ? null : matchingNodes - cursorEligibleBefore - candidates.length,
-      nextPage: nextCursorId === null ? null : projectNextPage(eligible, filter, matchingNodes, nextOffset, limit, wrap),
+      remainingAfterPage,
+      remainingTraversal: remainingAfterPage === null ? null : {
+        pages: Math.ceil(remainingAfterPage / limit),
+        byPriority: projectPage(eligible, filter, matchingNodes, nextOffset, remainingAfterPage, false).byPriority,
+      },
+      nextPage: nextCursorId === null ? null : projectPage(eligible, filter, matchingNodes, nextOffset, limit, wrap),
       nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
       deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
       priorityBuckets: priorityReasons.map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
         selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null,
-        deferredPercent: eligible[reason] ? Math.round((eligible[reason] - selected[reason]) * 1000 / eligible[reason]) / 10 : null })) } };
+        deferredPercent: eligible[reason] ? Math.round((eligible[reason] - selected[reason]) * 1000 / eligible[reason]) / 10 : null,
+        deferredInventoryPercent: input.length
+          ? Math.round((eligible[reason] - selected[reason]) * 1000 / input.length) / 10 : null })) } };
 }

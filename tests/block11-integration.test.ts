@@ -163,6 +163,7 @@ test('pool priority selection pages only matching candidates and rejects invalid
   };
   const first = await page('never_checked');
   assert.deepEqual(first.filter, { priority: 'never_checked', matchingNodes: 2, excludedNodes: 1 });
+  assert.deepEqual(first.metrics.remainingTraversal, { pages: 1, byPriority: { never_checked: 1, pinned: 0, oldest_check: 0 } });
   assert.equal(first.nextCursorId, 'never-pin');
   assert.equal(first.metrics.remainingAfterPage, 1);
   const last = await page('never_checked&after=' + first.nextCursorId, '/api/v1');
@@ -171,6 +172,8 @@ test('pool priority selection pages only matching candidates and rejects invalid
     cursorWrappedSelected: last.metrics.cursorWrappedSelected,
   });
   assert.equal(last.candidates[0].id, 'never');
+  assert.deepEqual(last.metrics.remainingTraversal, { pages: 0, byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } });
+  assert.deepEqual(last.metrics.priorityBuckets.map((bucket: any) => bucket.deferredInventoryPercent), [33.3, 33.3, 0]);
   assert.equal(last.nextCursorId, null);
   assert.equal(last.metrics.remainingAfterPage, 0);
   const pinned = await page('pinned&after=' + first.nextCursorId);
@@ -204,16 +207,22 @@ test('alert incident evidence survives coordinator restarts and empty selections
   assert.deepEqual(preview.notifications, []);
   assert.deepEqual(preview.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(preview.active[0].notify, false);
+  assert.deepEqual(preview.active[0].suppressionEndProjection,
+    { afterMs: 3_600_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
   assert.equal(view.stored.has('health-alerts'), false);
   const opened = await evaluate('checked');
   assert.deepEqual(opened.notifications, preview.wouldNotify);
   assert.equal(view.queries.filter(query => query.includes('length(history)')).length, 1);
   assert.equal(opened.evaluations[0].incidentStatus, 'opened');
+  assert.deepEqual(opened.active[0].suppressionEndProjection, preview.active[0].suppressionEndProjection);
   const saved = structuredClone(view.stored.get('health-alerts'));
+  context.mock.timers.tick(1000);
   view.restart();
   const suppressed = await evaluate('checked&preview=1');
   assert.deepEqual(suppressed.wouldNotify, []);
   assert.equal(suppressed.active[0].suppressed, true);
+  assert.deepEqual(suppressed.active[0].suppressionEndProjection,
+    { afterMs: 3_599_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
   const projected = await evaluate('never&preview=1');
   assert.deepEqual(projected.notifications, []);
   assert.deepEqual(projected.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
@@ -230,6 +239,7 @@ test('alert incident evidence survives coordinator restarts and empty selections
   const ongoing = await evaluate('checked');
   assert.equal(ongoing.evaluations[0].incidentStatus, 'ongoing');
   assert.equal(ongoing.active[0].suppressed, true);
+  assert.deepEqual(ongoing.active[0].suppressionEndProjection, suppressed.active[0].suppressionEndProjection);
   assert.deepEqual(ongoing.notifications, []);
   const recovered = await evaluate('never');
   assert.equal(recovered.evaluations[0].incidentStatus, 'recovered');

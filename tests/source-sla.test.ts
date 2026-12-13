@@ -422,3 +422,64 @@ test('SLA failure projection handles impossible and unsafe counter bounds', () =
   assert.deepEqual(last.sources.map(source => source.consecutiveFailuresToBreach), [1, 0]);
   assert.equal(last.summary.withinSlaOneFailureFromBreach, 1);
 });
+
+test('SLA projects one success or failure using existing gates, freshness and failure precedence', () => {
+  const stale = now - 7 * 86_400_000 - 1;
+  const observations = [
+    { id: 'below-gate', enabled: true, observation: success(4, 2) },
+    { id: 'missing-time', enabled: true, observation: { attempts: 5, successes: 3 } },
+    { id: 'stale', enabled: true, observation: success(5, 5, stale) },
+    { id: 'rate-breach', enabled: true, observation: { attempts: 5, successes: 1 } },
+    { id: 'disabled', enabled: false, observation: success(4, 2) },
+  ];
+  const original = structuredClone(observations);
+  const report = evaluateSourceSla(observations, undefined, now);
+  const byId = new Map(report.sources.map(row => [row.sourceId, row]));
+  assert.deepEqual(byId.get('below-gate')?.nextAttemptProjection, {
+    success: { status: 'within_sla', findingCodes: [] },
+    failure: { status: 'breached', findingCodes: ['SLA_SYNC_FAILURE_RATE_EXCEEDED'] },
+  });
+  assert.deepEqual(byId.get('missing-time')?.nextAttemptProjection, {
+    success: { status: 'within_sla', findingCodes: [] },
+    failure: { status: 'unknown', findingCodes: [] },
+  });
+  assert.equal(byId.get('missing-time')?.nextAttemptProjection?.failure.status, 'unknown');
+  assert.deepEqual(byId.get('stale')?.nextAttemptProjection, {
+    success: { status: 'within_sla', findingCodes: [] },
+    failure: { status: 'breached', findingCodes: ['SLA_SYNC_SUCCESS_STALE'] },
+  });
+  assert.equal(byId.get('rate-breach')?.status, 'breached');
+  assert.equal(byId.get('rate-breach')?.nextAttemptProjection?.success.status, 'breached');
+  assert.deepEqual(byId.get('disabled')?.nextAttemptProjection, null);
+  assert.equal(byId.get('disabled')?.nextAttemptProjectionUnavailableReason, 'disabled');
+  assert.deepEqual(report.summary.nextAttempt, { successWouldMeetSla: 3, failureWouldBreach: 1, counterLimit: 0 });
+  assert.deepEqual(observations, original);
+  assert.doesNotMatch(JSON.stringify(report), /lastError|url|private/i);
+});
+
+test('SLA next-attempt projection declines exhausted counters and follows strict threshold boundaries', () => {
+  const policy = { ...validateSourceSlaPolicy(), minimumAttempts: 1, maximumFailureRate: 0.5 };
+  const limit = Number.MAX_SAFE_INTEGER;
+  const report = evaluateSourceSla([
+    { id: 'limit', enabled: true, observation: success(limit, limit) },
+    { id: 'exact', enabled: true, observation: success(1, 1) },
+  ], policy, now);
+  const byId = new Map(report.sources.map(row => [row.sourceId, row]));
+  assert.equal(byId.get('limit')?.nextAttemptProjection, null);
+  assert.equal(byId.get('limit')?.nextAttemptProjectionUnavailableReason, 'counter_limit');
+  assert.deepEqual(byId.get('exact')?.nextAttemptProjection, {
+    success: { status: 'within_sla', findingCodes: [] },
+    failure: { status: 'within_sla', findingCodes: [] },
+  });
+  assert.deepEqual(report.summary.nextAttempt, { successWouldMeetSla: 0, failureWouldBreach: 0, counterLimit: 1 });
+});
+
+test('SLA projection does not treat a stale timestamp as a success when the retained success count is zero', () => {
+  const policy = { ...validateSourceSlaPolicy(), minimumAttempts: 1, maximumFailureRate: 1, staleAfterMs: 60_000 };
+  const report = evaluateSourceSla([{ id: 'no-success', enabled: true,
+    observation: { attempts: 1, successes: 0, lastSyncAt: now - 60_001 } }], policy, now);
+  assert.equal(report.sources[0].status, 'within_sla');
+  assert.deepEqual(report.sources[0].findings, []);
+  assert.deepEqual(report.sources[0].nextAttemptProjection?.failure,
+    { status: 'within_sla', findingCodes: [] });
+});

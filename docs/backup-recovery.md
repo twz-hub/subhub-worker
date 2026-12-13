@@ -49,6 +49,14 @@ discarded because one backup ID named different node identities, or folded
 into an equivalent node. Duplicate folding remains part of `skipped_bad` for
 backwards compatibility; it is not itself a restore failure.
 
+Phase 21 adds `skipped_invalid_node_reasons` to successful restore responses.
+`malformed_record` counts nulls, primitives and arrays. `missing_required_fields`
+counts objects where either `name` or `detail` fails the existing truthiness
+check. `invalid_detail` covers failures during node normalization, fingerprint
+calculation or record conversion. These counts sum to `skipped_invalid_nodes`.
+They contain no node IDs, names, endpoints or exception messages. Restore still
+rejects a nonempty list with no valid nodes before loading the target inventory.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.
