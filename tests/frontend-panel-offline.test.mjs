@@ -336,6 +336,19 @@ test('queued refresh runs only on explicit retry and retains a safe failure reas
   assert.equal(all(view.root).some(node => node.className.includes('offline-queue-item')), false);
 });
 
+test('a successful overview refresh clears its queued reminder and restores the matching add control', () => {
+  const view = fixture(() => assert.fail('queue reminder must not trigger a read'));
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'refresh').onclick();
+  const retry = find('retry', 'refresh');
+  retry.focus();
+  assert.match(view.text(), /待手动读取 1 项/);
+  view.api.update(summary);
+  assert.match(view.text(), /待手动读取 0 项/);
+  assert.equal(find('retry', 'refresh'), undefined);
+  assert.equal(view.document.activeElement, find('add', 'refresh'));
+});
+
 test('failed queue reads and passive redraws keep keyboard retry away from removal', async () => {
   let attempts = 0;
   const view = fixture(async () => {
@@ -355,11 +368,9 @@ test('failed queue reads and passive redraws keep keyboard retry away from remov
   assert.equal(retry().textContent, 'Retry');
   assert.match(view.text(), /page is hidden/);
   view.api.update(summary);
-  assert.equal(view.document.activeElement, retry());
-  await view.document.activeElement.onclick();
-  assert.equal(attempts, 2);
   assert.equal(retry(), null);
   assert.equal(view.document.activeElement, view.root.querySelector('.offline-queue-add'));
+  assert.equal(attempts, 1);
 });
 
 test('offline queue controls never move focus to removal implicitly', () => {

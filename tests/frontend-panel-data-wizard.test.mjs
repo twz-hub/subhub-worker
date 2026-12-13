@@ -362,6 +362,17 @@ test('sample counts and local recognition count Unicode characters rather than U
   assert.match(view.details().children[1].children[2].textContent, /100000 Unicode characters\. 0 of 200000 UTF-16 code units remaining/);
 });
 
+test('sample character counts treat combining marks and joined emoji as one visible character', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const input = description.children.find(child => child.id === 'dataWizardSample');
+  const counter = description.children.find(child => child.id === 'dataWizardSampleCount');
+  input.value = 'e\u0301👩‍👩‍👧‍👦'; input.events.input();
+  assert.equal(view.api.inspect(input.value).chars, 2);
+  assert.match(counter.textContent, /2 个 Unicode 字符/);
+  assert.match(counter.textContent, /共 200000 个 UTF-16 单元，剩余 199987 个/);
+});
+
 test('oversized sample paste is rejected instead of being silently truncated', () => {
   const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
   const input = descendants(view.details()).find(child => child.id === 'dataWizardSample');

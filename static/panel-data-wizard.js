@@ -12,6 +12,8 @@
   let dependencies = {}, root = null, choicesNode = null, status = null, details = null, title = null, note = null;
   let sampleInput = null, sampleMessage = '';
   let selected = '', step = 0, ownerEpoch = null, revision = 0, renderedLanguage = null;
+  const graphemeSegmenter = typeof Intl?.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
 
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -278,6 +280,11 @@
   }
 
   function characterCount(value) {
+    if (graphemeSegmenter) {
+      let count = 0;
+      for (const _ of graphemeSegmenter.segment(value)) count++;
+      return count;
+    }
     let count = 0;
     for (const character of value) count++;
     return count;

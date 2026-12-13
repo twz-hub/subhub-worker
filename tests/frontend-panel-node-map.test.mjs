@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 let activeElement = null;
 class Element {
-  children = []; attributes = {}; events = {}; hidden = false; content = '';
+  children = []; attributes = {}; events = {}; hidden = false; content = ''; selectionStart = 0; selectionEnd = 0; selectionDirection = 'none';
   constructor(tag) { this.tag = tag; }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
@@ -17,6 +17,7 @@ class Element {
   addEventListener(key, value) { this.events[key] = value; }
   contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   focus() { this.focused = true; activeElement = this; }
+  setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   remove() {}
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
@@ -272,6 +273,22 @@ test('map search keeps the input mounted until IME composition finishes', () => 
   search.value = '未知'; search.events.compositionend();
   assert.match(root.textContent, /1 \/ 3/);
   assert.equal(activeElement.value, '未知');
+});
+
+test('map search preserves the caret and selection while rerendering filtered regions', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'US' }, { country: 'JP' }, { country: 'FR' }] });
+  const root = api.mount(parent), find = () => descendants(root);
+  const original = find().find(element => element.tag === 'input');
+  original.value = 'usjp'; original.setSelectionRange(1, 3, 'forward');
+  original.events.input();
+  const refreshed = find().find(element => element.tag === 'input');
+  assert.notEqual(refreshed, original);
+  assert.equal(refreshed.value, 'usjp');
+  assert.equal(refreshed.selectionStart, 1);
+  assert.equal(refreshed.selectionEnd, 3);
+  assert.equal(refreshed.selectionDirection, 'forward');
+  assert.equal(activeElement, refreshed);
 });
 
 test('node refresh preserves focus within the active region search and sort controls', () => {

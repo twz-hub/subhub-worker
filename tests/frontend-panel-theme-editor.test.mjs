@@ -105,17 +105,17 @@ test('session storage events preserve the applied theme, draft and undo history'
   assert.equal(view.document.body.dataset.panelPalette, undefined);
   assert.equal(view.api.undo(), false);
 });
-test('cross-tab draft conflicts explain replacement until the preview is applied or discarded', () => {
+test('cross-tab draft conflicts explain every action that replaces the other tab theme', () => {
   for (const action of ['apply', 'discard', 'reset']) {
     const view = fixture();
     view.api.preview({ version: 1, palette: 'violet', corners: 'round' });
     view.listeners.get('storage')({ storageArea: view.localStorage, key: 'subhub_theme_editor_v1', newValue: JSON.stringify({ version: 1, palette: 'ocean', corners: 'square' }) });
-    assert.match(view.root.textContent, /已保留本页未应用预览.*应用主题将覆盖另一标签页的主题.*放弃预览则保留最新已应用主题/);
+    assert.match(view.root.textContent, /已保留本页未应用预览.*应用主题或恢复默认都会覆盖另一标签页的主题.*放弃预览则保留最新已应用主题/);
     assert.equal(view.storage.size, 0);
     view.api.preview({ version: 1, palette: 'forest', corners: 'round' });
-    assert.match(view.root.textContent, /应用主题将覆盖另一标签页的主题/);
+    assert.match(view.root.textContent, /应用主题或恢复默认都会覆盖另一标签页的主题/);
     view.english();
-    assert.match(view.root.textContent, /Your unapplied preview is preserved.*Applying it will replace the theme from the other tab/);
+    assert.match(view.root.textContent, /Your unapplied preview is preserved.*Applying it or restoring defaults will replace the theme from the other tab/);
     view.api[action]();
     assert.doesNotMatch(view.root.textContent, /Applying it will replace/);
     assert.equal(view.document.body.dataset.panelPalette, action === 'apply' ? 'forest' : action === 'discard' ? 'ocean' : undefined);
@@ -129,7 +129,7 @@ test('cross-tab updates that converge with the preview do not leave a conflict w
   assert.doesNotMatch(view.root.textContent, /应用主题将覆盖/);
   view.api.preview({ version: 1, palette: 'forest', corners: 'round' });
   sync({ version: 1, palette: 'violet', corners: 'square' });
-  assert.match(view.root.textContent, /应用主题将覆盖/);
+  assert.match(view.root.textContent, /应用主题或恢复默认都会覆盖/);
   view.api.preview({ version: 1, palette: 'violet', corners: 'square' });
   assert.doesNotMatch(view.root.textContent, /应用主题将覆盖/);
   view.api.preview(next);

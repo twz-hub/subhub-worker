@@ -208,7 +208,7 @@
     if (focusTarget?.disabled) focusTarget = applyButton;
     root.appendChild(actions);
     const pending = same(draft, applied) ? text('预览与已应用主题一致。', 'Preview matches the applied theme.') : text('有尚未应用的主题预览；页面外观未改变。', 'Theme preview has unapplied changes; page appearance is unchanged.');
-    const conflict = externalConflict ? text('已保留本页未应用预览。应用主题将覆盖另一标签页的主题；放弃预览则保留最新已应用主题。', 'Your unapplied preview is preserved. Applying it will replace the theme from the other tab; discard the preview to keep the latest applied theme.') : '';
+    const conflict = externalConflict ? text('已保留本页未应用预览。应用主题或恢复默认都会覆盖另一标签页的主题；放弃预览则保留最新已应用主题。', 'Your unapplied preview is preserved. Applying it or restoring defaults will replace the theme from the other tab; discard the preview to keep the latest applied theme.') : '';
     const status = create('p', [message?.(), pending, conflict, persisted ? '' : text('浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', 'Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')].filter(Boolean).join(' '));
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
     focusTarget?.focus?.({ preventScroll: true });

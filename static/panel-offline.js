@@ -234,6 +234,7 @@
     snapshotCleared = false;
     retryFailed = false;
     if (retrying) return true;
+    queue.delete('refresh');
     readResult = null;
     render();
     return true;
