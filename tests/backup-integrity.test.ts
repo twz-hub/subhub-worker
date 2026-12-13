@@ -61,6 +61,30 @@ test('backup integrity validates digest, UTF8 length, contiguous chunks and lega
   }
 });
 
+test('offline creation and Worker parsing enforce the same root and structural limits before decoding records', () => {
+  const password = 'synthetic-backup-compatibility-passphrase';
+  const fields = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => ['field' + index, 0]));
+  const nested = (depth: number) => '['.repeat(depth) + '0' + ']'.repeat(depth);
+  for (const text of [
+    '{"nodes":["PRIVATE_VALUE"],"n\\u006fdes":[]}',
+    '{"nodes":[],"settings":{},"settings":null}',
+    `{"nodes":[],"settings":{"nested":${nested(31)}}}`,
+    JSON.stringify({ nodes: [], settings: fields(513) }),
+    JSON.stringify({ nodes: [], settings: { ['key'.repeat(86)]: true } }),
+    JSON.stringify({ nodes: [], settings: { values: Array(5001).fill(null) } }),
+    JSON.stringify({ nodes: Array.from({ length: 5 }, (_, group) => Object.fromEntries(
+      Object.keys(fields(500)).map(key => [group + key, 0]))) }),
+  ]) {
+    assert.throws(() => parseBackup(text), { name: 'PublicError' });
+    assert.throws(() => encryptBackup(Buffer.from(text), password), (error: Error) =>
+      /backup JSON/.test(error.message) && !error.message.includes('PRIVATE_VALUE'));
+  }
+  const text = `{"n\\u006fdes":${JSON.stringify(Array(5000).fill({}))},"settings":${JSON.stringify(fields(512))},"exported":${nested(31)}}`;
+  const bytes = Buffer.from(text);
+  assert.equal(parseBackup(text).nodes.length, 5000);
+  assert.deepEqual(decryptBackup(encryptBackup(bytes, password), password), bytes);
+});
+
 test('backup parser rejects valid JSON roots that cannot represent a backup', () => {
   for (const text of ['null', '[]', '"backup"', '1', '{}', '{"nodes":{}}']) {
     assert.throws(() => parseBackup(text), /备份格式无效/);

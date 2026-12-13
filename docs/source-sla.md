@@ -21,8 +21,8 @@ Each source also reports `lastHashHitAgeMs`, the elapsed age of the latest uncha
 Phase 10 adds `failureRateMarginPercentagePoints`: the configured maximum failure
 rate minus the observed cumulative failure rate, expressed in percentage points
 and rounded to one decimal place. A negative value means the observed rate is
-above the policy threshold; exactly zero remains within SLA because the breach
-comparison is strict. It is `null` when there are no attempts. The margin is a
+above the policy threshold. A rounded zero can mask a small difference, so
+check `findings` to identify a breach. It is `null` when there are no attempts. The margin is a
 diagnostic only and does not change the SLA decision.
 
 Phase 11 adds `successAgeMs`, the elapsed age of a valid latest-success timestamp
@@ -37,8 +37,10 @@ success timestamp. Use the finding/status to distinguish a zero from a breach;
 this diagnostic does not change evaluation or scheduling.
 
 Phase 13 adds `failureCountHeadroom`, the integer difference between failures
-allowed at the current attempt count (`floor(maximumFailureRate × attempts)`)
-and observed failures. It is `null` with no attempts and negative when current
+allowed at the current attempt count and observed failures. Phase 20 uses the
+largest count satisfying `count / attempts <= maximumFailureRate`, matching
+the SLA comparison at decimal boundaries such as 29 failures in 100 attempts
+under a 29% limit. It is `null` with no attempts and negative when current
 observations exceed the allowance. It does not project future attempts or alter
 SLA evaluation.
 
@@ -92,6 +94,22 @@ timestamp. The first stale millisecond is `staleThresholdAt + 1`. A threshold
 equal to `generatedAt` counts, while one exactly 24 hours later falls outside
 the projection. The window ends at the latest valid report time if earlier.
 These summaries do not change findings or schedule a sync.
+
+## 二十期 达标所需的连续成功次数
+
+`sources[].consecutiveSuccessesToMeetSla` 表示从报告生成时刻起，至少需要多少次连续同步成功才能达到 `within_sla`。已达标时返回 `0`。估算假设策略和启用状态保持不变，所有新增尝试均在 `generatedAt` 成功，正文未变化也算成功。首次成功即可更新缺失或陈旧的成功时间。
+
+估算同时检查最少尝试次数和累计失败率上限。按默认策略，尚无观测的来源需要成功 5 次。若此前 5 次中失败 4 次，再成功 3 次后失败率恰为 50%，达到要求。计算沿用实际 SLA 的浮点除法和比较规则，直接比较 `failures / (attempts + 新增成功次数)` 与上限。报告不发起同步，也不更改计数或调度。
+
+估算为 `null` 时，`recoveryUnavailableReason` 按下表顺序说明原因。有数值时原因为 `null`。
+
+| 原因 | 条件 |
+| --- | --- |
+| `disabled` | 自动同步未启用。 |
+| `zero_failure_tolerance` | 上限为零且已经出现失败。再多成功也无法清除累计失败次数。 |
+| `counter_limit` | 达标所需的累计尝试数超过 `Number.MAX_SAFE_INTEGER`。 |
+
+`summary.recovery` 只统计已启用且尚未达标的来源。`oneSuccess` 和 `multipleSuccesses` 分别统计需要一次和至少两次成功的来源。`zeroFailureTolerance` 与 `counterLimit` 分别统计后两种无法估算的情况。四项之和等于 `summary.enabledSources - summary.withinSla`。
 
 # API 接入
 

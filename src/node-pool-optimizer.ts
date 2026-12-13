@@ -14,6 +14,7 @@ export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
   wrap: boolean;
+  filter?: { priority: NodePoolPriority; matchingNodes: number; excludedNodes: number };
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
   candidates: Array<NodePoolCandidate & { selectionReason: NodePoolPriority; cursorWrapped: boolean }>;
   nextCursorId: string | null;
@@ -30,6 +31,13 @@ export interface NodePoolBatchPlan {
 
 const invalid = () => new PublicError('节点池计划输入无效');
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+
+export function parseNodePoolPriority(input: string | null): NodePoolPriority | null {
+  if (input === null) return null;
+  const priority = priorityReasons.find(reason => reason === input);
+  if (!priority) throw invalid();
+  return priority;
+}
 
 function selectionReason(row: NodePoolCandidate): NodePoolPriority {
   return row.lastCheckAt === null ? 'never_checked' : row.pinned ? 'pinned' : 'oldest_check';
@@ -89,12 +97,15 @@ function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cu
   }
 }
 
-export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true): NodePoolBatchPlan {
+export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true,
+  priorityFilter: NodePoolPriority | null = null): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
       limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter) || typeof wrap !== 'boolean') throw invalid();
+  const filter = parseNodePoolPriority(priorityFilter);
   const cursorInput = cursorAfter === null ? undefined : input.find(value => !!value && typeof value === 'object' &&
     !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
-  const cursor = cursorInput === undefined ? null : candidate(cursorInput);
+  const cursorRow = cursorInput === undefined ? null : candidate(cursorInput);
+  const cursor = cursorRow && filter !== null && selectionReason(cursorRow) !== filter ? null : cursorRow;
   const rotation = wrap ? cursor : null;
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
@@ -103,7 +114,9 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     const row = candidate(value);
     if (seen.has(row.id)) throw invalid();
     seen.add(row.id);
-    eligible[selectionReason(row)]++;
+    const reason = selectionReason(row);
+    eligible[reason]++;
+    if (filter !== null && reason !== filter) continue;
     if (cursor !== null) {
       if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
       else {
@@ -122,7 +135,9 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
   for (const row of candidates) selected[row.selectionReason]++;
   const cursorWrappedSelected = candidates.filter(row => row.cursorWrapped).length;
+  const matchingNodes = filter === null ? input.length : eligible[filter];
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', wrap,
+    ...(filter === null ? {} : { filter: { priority: filter, matchingNodes, excludedNodes: input.length - matchingNodes } }),
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
     nextCursorId: candidates.length && (wrap || deferred !== null) ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length,
@@ -135,7 +150,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
       selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
       cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
       cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
-      remainingAfterPage: wrap ? null : input.length - cursorEligibleBefore - candidates.length,
+      remainingAfterPage: wrap ? null : matchingNodes - cursorEligibleBefore - candidates.length,
       nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
       deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
       priorityBuckets: priorityReasons.map(reason => ({ reason,

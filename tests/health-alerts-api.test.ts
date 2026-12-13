@@ -4,7 +4,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
-import { evaluateHealthAlerts, type HealthAlertState } from '../src/health-alerts.ts';
+import { evaluateHealthAlerts, previewHealthAlerts, type HealthAlertState } from '../src/health-alerts.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -45,6 +45,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   } } } as unknown as Env;
   if (withCoordinator) env.CLOUD = {
     memo: async (key, ttl, load) => load(),
+    previewHealthAlerts: (rules, trends) => previewHealthAlerts(rules, trends, state),
     evaluateHealthAlerts: (rules, trends) => {
       const result = evaluateHealthAlerts(rules, trends, state);
       state = JSON.parse(JSON.stringify(result.state));
@@ -53,10 +54,10 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   } as Env['CLOUD'];
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
   const signature = createHmac('sha256', secret).update(payload).digest('hex');
-  const request = (authorized = true) => applicationFetch(new Request('https://panel.example.invalid/api/health/alerts', {
+  const request = (authorized = true, query = '', prefix = '/api') => applicationFetch(new Request(`https://panel.example.invalid${prefix}/health/alerts${query}`, {
     headers: authorized ? { Cookie: `__Host-subhub_panel=${payload}.${signature}` } : {},
   }), env);
-  return { request, reads: () => healthReads, statements, state: () => state, setSamples(values: number[]) { samples = values; } };
+  return { request, env, reads: () => healthReads, statements, state: () => state, setSamples(values: number[]) { samples = values; } };
 }
 
 test('health alert route denies anonymous and ordinary users before history reads', async () => {
@@ -64,8 +65,65 @@ test('health alert route denies anonymous and ordinary users before history read
     const view = fixture('user');
     const response = await view.request(authorized);
     assert.equal(response.status, authorized ? 403 : 401);
+    assert.equal((await view.request(authorized, '?preview=1', '/api/v1')).status, authorized ? 403 : 401);
     assert.equal(view.reads(), 0);
   }
+});
+
+test('preview shows prospective alerts and recoveries without consuming them or updating incidents', async () => {
+  const view = fixture('admin');
+  const preview = async () => {
+    const response = await view.request(true, '?ids=PRIVATE_NODE&preview=1&days=7', '/api/v1');
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('Cache-Control') || '', /no-store/);
+    const result = await response.json() as any;
+    assert.equal(result.preview, true);
+    assert.deepEqual(result.notifications, []);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|password|server|signature/);
+    return result;
+  };
+  const prospective = await preview();
+  assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.equal(prospective.active[0].notify, false);
+  assert.equal(prospective.active[0].wouldNotify, true);
+  assert.equal(view.state(), undefined);
+  const opened = await (await view.request(true, '?preview=0')).json() as any;
+  assert.deepEqual(opened.notifications, prospective.wouldNotify);
+  assert.equal(opened.active[0].notify, true);
+  assert.equal('preview' in opened || 'wouldNotify' in opened.active[0], false);
+  const original = structuredClone(view.state());
+  const repeated = await preview();
+  assert.deepEqual(repeated.wouldNotify, []);
+  assert.equal(repeated.active[0].suppressed, true);
+  assert.equal(repeated.active[0].wouldNotify, false);
+  view.setSamples([1, 1, 1]);
+  const recovery = await preview();
+  assert.deepEqual(recovery.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(recovery.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(view.state(), original);
+  assert.deepEqual((await (await view.request()).json() as any).notifications, recovery.wouldNotify);
+  assert.equal(view.state()?.rules[0].active, false);
+  assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
+});
+
+test('preview validates selection and never falls back to a stateful coordinator method', async () => {
+  const view = fixture('admin');
+  for (const query of ['preview=', 'preview=01', 'preview=2', 'preview=true', 'preview=1&preview=1', 'preview=0&preview=1',
+    'preview=1&limit=101', 'preview=1&days=2', 'preview=1&extra=1', 'preview=1&ids=node&after=node']) {
+    assert.equal((await view.request(true, '?' + query)).status, 400, query);
+  }
+  delete view.env.CLOUD!.previewHealthAlerts;
+  assert.equal((await view.request(true, '?preview=1')).status, 503);
+  assert.equal(view.reads(), 0);
+  assert.equal(view.state(), undefined);
+  const offline = fixture('admin', validConfig, false);
+  assert.equal((await offline.request(true, '?preview=1')).status, 503);
+  assert.equal(offline.reads(), 0);
+  const disabled = fixture('admin', { enabled: false, rules: [] }, false);
+  const body = await (await disabled.request(true, '?preview=1')).json() as any;
+  assert.equal(body.enabled, false);
+  assert.equal(body.preview, true);
+  assert.deepEqual([body.notifications, body.wouldNotify, body.active, body.evaluations], [[], [], [], []]);
 });
 
 test('administrator alert evaluation persists suppression without exposing nodes or D1 writes', async () => {

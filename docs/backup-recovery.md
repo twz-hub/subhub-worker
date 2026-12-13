@@ -74,12 +74,18 @@ rather than read from untrusted archives. Inputs are bounded to the application'
 32 MiB business-backup limit. Archive overhead is 52 bytes. `encrypt`, `verify`
 and `rekey` check the business version and optional section types and counts
 described above, along with JSON syntax, supported top-level fields and the
-5,000-node limit. The standalone tool uses Node's JSON parser. The Worker also
-checks duplicate root keys, JSON complexity, metadata and individual records
-during restore. Use the isolated drill to test recovery.
+5,000-node limit. Keep `src/json-structure.mjs` with the checkout when running
+the CLI offline. The CLI and Worker use this same scan before parsing the full
+JSON document. They reject duplicate top-level keys even when encoded with
+Unicode escapes. Both enforce a depth of 32, 250,000 containers, 2,500,000
+values including property names, 512 properties per object, 5,000 items per
+array, and 2,048 distinct property names of up to 256 UTF-16 units each.
+The scan checks duplicates only at the root. The Worker also validates metadata
+and individual records during restore. Use the isolated drill to test recovery.
 
 Older versions of the tool could archive JSON with an unsupported business
-version or malformed optional sections. If verification fails for this reason,
+version, malformed optional sections, duplicate root keys or excessive JSON
+complexity. If verification fails for one of these reasons,
 `decrypt` still authenticates the archive and can extract its original bytes
 under the previous format checks for local repair. Keep the original archive
 and verify the repaired copy separately before attempting a restore.

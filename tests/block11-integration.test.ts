@@ -139,7 +139,45 @@ test('pool plan wrap=0 can finish across API aliases without replaying selected 
   assert.equal(view.changes(), before);
 });
 
+test('pool priority selection pages only matching candidates and rejects invalid filters before inventory reads', async context => {
+  const view = fixture(context), before = view.changes();
+  const path = '/api/nodes/pool-plan?priority=';
+  assert.equal((await view.call(path + 'pinned')).status, 401);
+  assert.equal((await view.call(path + 'pinned', 'reader')).status, 403);
+  for (const value of ['', 'PINNED', 'pinned%20', 'other', 'pinned&priority=pinned', 'pinned&priority=never_checked']) {
+    assert.equal((await view.call(path + value, 'admin')).status, 400, value);
+  }
+  const reads = () => view.queries.filter(query => /FROM nodes/i.test(query));
+  assert.equal(reads().length, 0);
+  const page = async (query: string, prefix = '/api') => {
+    const response = await view.call(`${prefix}/nodes/pool-plan?wrap=0&limit=1&priority=${query}`, 'admin');
+    assert.equal(response.status, 200);
+    const result = await response.json() as any;
+    assert.equal(result.schedulerChanged, false);
+    assert.equal(result.metrics.inventorySize, 3);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|pool\.private|password|detail|server/i);
+    return result;
+  };
+  const first = await page('never_checked');
+  assert.deepEqual(first.filter, { priority: 'never_checked', matchingNodes: 2, excludedNodes: 1 });
+  assert.equal(first.nextCursorId, 'never-pin');
+  assert.equal(first.metrics.remainingAfterPage, 1);
+  const last = await page('never_checked&after=' + first.nextCursorId, '/api/v1');
+  assert.equal(last.candidates[0].id, 'never');
+  assert.equal(last.nextCursorId, null);
+  assert.equal(last.metrics.remainingAfterPage, 0);
+  const pinned = await page('pinned&after=' + first.nextCursorId);
+  assert.equal(pinned.cursorStatus, 'stale_restart');
+  assert.equal(pinned.candidates[0].id, 'checked');
+  const empty = await page('oldest_check');
+  assert.deepEqual(empty.candidates, []);
+  assert.equal(empty.filter.excludedNodes, 3);
+  assert.equal(reads().length, 4);
+  assert.equal(view.changes(), before);
+});
+
 test('alert incident evidence survives coordinator restarts and empty selections without D1 writes', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-13T12:00:00Z') });
   const view = fixture(context);
   view.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('health_alert_rules', JSON.stringify({ enabled: true,
     rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80, minSamples: 3, suppressSeconds: 3600 }] }));
@@ -154,9 +192,25 @@ test('alert incident evidence survives coordinator restarts and empty selections
     assert.equal(response.status, 200);
     return await response.json() as any;
   };
+  const preview = await evaluate('checked&preview=1');
+  assert.deepEqual(preview.notifications, []);
+  assert.deepEqual(preview.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.equal(preview.active[0].notify, false);
+  assert.equal(view.stored.has('health-alerts'), false);
   const opened = await evaluate('checked');
+  assert.deepEqual(opened.notifications, preview.wouldNotify);
+  assert.equal(view.queries.filter(query => query.includes('length(history)')).length, 1);
   assert.equal(opened.evaluations[0].incidentStatus, 'opened');
   const saved = structuredClone(view.stored.get('health-alerts'));
+  view.restart();
+  const suppressed = await evaluate('checked&preview=1');
+  assert.deepEqual(suppressed.wouldNotify, []);
+  assert.equal(suppressed.active[0].suppressed, true);
+  const projected = await evaluate('never&preview=1');
+  assert.deepEqual(projected.notifications, []);
+  assert.deepEqual(projected.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(projected.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(view.stored.get('health-alerts'), saved);
   view.restart();
   const pending = await evaluate('absent');
   assert.equal(pending.evaluations[0].incidentStatus, 'recovery_pending');

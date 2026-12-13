@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NODE_POOL_LIMITS, planNodePoolBatch } from '../src/node-pool-optimizer';
+import { NODE_POOL_LIMITS, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
 
 const compare = (left: any, right: any) => {
   const value = (item: any) => [item.lastCheckAt === null ? 0 : 1, item.pinned ? 0 : 1, item.lastCheckAt ?? 0, item.id] as const;
@@ -209,6 +209,90 @@ test('next deferred priority describes the first omitted candidate without chang
   assert.equal(planNodePoolBatch(nodes, 2, 'deferred-old').metrics.nextDeferredPriority, 'pinned');
   assert.equal(planNodePoolBatch(nodes, 2, 'removed').metrics.nextDeferredPriority, 'oldest_check');
   assert.equal(planNodePoolBatch(nodes, nodes.length, 'pinned').metrics.nextDeferredPriority, null);
+});
+
+test('each filtered traversal of a 5,000-node pool agrees with a full sort and counts all inventory buckets', () => {
+  const nodes = fullPool().reverse(), ranked = [...nodes].sort(compare);
+  const groups = {
+    never_checked: ranked.filter(node => node.lastCheckAt === null),
+    pinned: ranked.filter(node => node.lastCheckAt !== null && node.pinned),
+    oldest_check: ranked.filter(node => node.lastCheckAt !== null && !node.pinned),
+  };
+  const limit = 64;
+  for (const priority of ['never_checked', 'pinned', 'oldest_check'] as const) {
+    const expected = groups[priority];
+    let after: string | null = null;
+    for (let offset = 0; offset < expected.length; offset += limit) {
+      const page = planNodePoolBatch(nodes, limit, after, false, priority);
+      const batch = expected.slice(offset, offset + limit);
+      const remaining = expected.length - offset - batch.length;
+      assert.deepEqual(page.candidates.map(node => node.id), batch.map(node => node.id));
+      assert.ok(page.candidates.every(node => node.selectionReason === priority && !node.cursorWrapped));
+      assert.deepEqual(page.filter, { priority, matchingNodes: expected.length, excludedNodes: nodes.length - expected.length });
+      assert.equal(page.cursorStatus, offset ? 'continued' : 'initial');
+      assert.equal(page.metrics.cursorEligibleBefore, offset || null);
+      assert.equal(page.metrics.cursorEligibleAfter, offset ? expected.length - offset : null);
+      assert.equal(page.metrics.remainingAfterPage, remaining);
+      assert.equal(page.metrics.nextDeferredPriority, remaining ? priority : null);
+      assert.equal(page.nextCursorId, remaining ? batch.at(-1)!.id : null);
+      assert.equal(page.metrics.examined, nodes.length);
+      assert.equal(page.metrics.inventorySize, nodes.length);
+      assert.equal(page.metrics.deferredCount, nodes.length - batch.length);
+      for (const bucket of page.metrics.priorityBuckets) {
+        assert.equal(bucket.eligible, groups[bucket.reason].length);
+        assert.equal(bucket.selected, bucket.reason === priority ? batch.length : 0);
+        assert.equal(bucket.deferred, bucket.eligible - bucket.selected);
+      }
+      after = page.nextCursorId;
+    }
+  }
+});
+
+test('priority rotation stays in its bucket and restarts after a cursor leaves the bucket', () => {
+  const nodes = [
+    { id: 'never-pin', pinned: true, lastCheckAt: null },
+    { id: 'checked', pinned: true, lastCheckAt: 0 },
+    { id: 'never', pinned: false, lastCheckAt: null },
+    { id: 'excluded', pinned: false, lastCheckAt: 10 },
+  ];
+  assert.deepEqual(planNodePoolBatch(nodes), planNodePoolBatch(nodes, 3, null, true, null));
+  assert.equal(Object.hasOwn(planNodePoolBatch(nodes), 'filter'), false);
+  const rotated = planNodePoolBatch(nodes, 3, 'never-pin', true, 'never_checked');
+  assert.deepEqual(rotated.candidates.map(node => [node.id, node.cursorWrapped]), [['never', false], ['never-pin', true]]);
+  assert.equal(rotated.nextCursorId, 'never-pin');
+  assert.equal(rotated.metrics.cursorWrappedPercent, 50);
+  assert.equal(rotated.metrics.selectedInventoryPercent, 50);
+  assert.equal(rotated.metrics.remainingAfterPage, null);
+  assert.equal(rotated.metrics.nextDeferredPriority, null);
+  assert.doesNotMatch(JSON.stringify(rotated), /"excluded"|"checked"/);
+  for (const wrap of [true, false]) {
+    const restart = planNodePoolBatch(nodes, 1, 'never-pin', wrap, 'pinned');
+    assert.equal(restart.cursorStatus, 'stale_restart');
+    assert.equal(restart.metrics.cursorEligibleBefore, null);
+    assert.equal(restart.metrics.cursorEligibleAfter, null);
+    assert.deepEqual(restart.candidates.map(node => node.id), ['checked']);
+    assert.equal(restart.nextCursorId, wrap ? 'checked' : null);
+    const empty = planNodePoolBatch(nodes.slice(0, 3), 1, 'excluded', wrap, 'oldest_check');
+    assert.equal(empty.cursorStatus, 'stale_restart');
+    assert.deepEqual(empty.filter, { priority: 'oldest_check', matchingNodes: 0, excludedNodes: 3 });
+    assert.deepEqual(empty.candidates, []);
+    assert.equal(empty.nextCursorId, null);
+    assert.equal(empty.metrics.remainingAfterPage, wrap ? null : 0);
+    assert.equal(empty.metrics.deferredInventoryPercent, 100);
+  }
+});
+
+test('priority validation rejects unsupported values and still validates every excluded row', () => {
+  assert.equal(parseNodePoolPriority(null), null);
+  for (const priority of ['', 'all', 'pinned ', 'Pinned', 'never_checked,pinned', 'constructor', false, [], {}]) {
+    assert.throws(() => parseNodePoolPriority(priority as string), /节点池/);
+    assert.throws(() => planNodePoolBatch([], 1, null, true, priority as 'pinned'), /节点池/);
+  }
+  const excluded = { id: 'excluded', pinned: false, lastCheckAt: 1 };
+  for (const invalid of [[excluded, excluded], [excluded, { ...excluded, pinned: true }], [{ ...excluded, lastCheckAt: -1 }],
+    [...fullPool(), excluded]]) {
+    assert.throws(() => planNodePoolBatch(invalid, 1, null, false, 'pinned'), /节点池/);
+  }
 });
 
 test('input and batch limits reject invalid, duplicate, future and oversized candidates', () => {

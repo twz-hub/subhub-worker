@@ -33,11 +33,11 @@ test('verify authenticates v01 without creating plaintext or changing input', co
   assert.throws(() => parseArchiveArgs(['verify', '--input', view.input, '--output', view.output]), /Usage/);
 });
 
-test('authenticated legacy archives with unsupported business versions remain extractable for repair only', context => {
+function checkLegacyExtraction(context, text) {
   const directory = mkdtempSync(join(tmpdir(), 'subhub-legacy-'));
   context.after(() => rmSync(directory, { recursive: true, force: true }));
   const input = join(directory, 'legacy.subhub'), output = join(directory, 'recovered.json');
-  const original = Buffer.from('{"version":4,"nodes":[],"settings":{"marker":"PRIVATE_VALUE"}}');
+  const original = Buffer.from(text);
   const salt = randomBytes(16), iv = randomBytes(12);
   const header = Buffer.concat([Buffer.from('SUBHUB01'), salt, iv]);
   const key = scryptSync(password, salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
@@ -54,6 +54,15 @@ test('authenticated legacy archives with unsupported business versions remain ex
   archiveBackup({ operation: 'decrypt', input, output, password });
   assert.deepEqual(readFileSync(output), original);
   assert.deepEqual(readFileSync(input), archive);
+}
+
+test('authenticated legacy archives with unsupported business versions remain extractable for repair only', context => {
+  checkLegacyExtraction(context, '{"version":4,"nodes":[],"settings":{"marker":"PRIVATE_VALUE"}}');
+});
+
+test('verify and rekey reject duplicate root keys and excessive nesting while decrypt recovers original bytes', context => {
+  checkLegacyExtraction(context, '{"nodes":["PRIVATE_VALUE"],"n\\u006fdes":[]}');
+  checkLegacyExtraction(context, JSON.stringify({ nodes: [], settings: { values: Array(5001).fill('PRIVATE_VALUE') } }));
 });
 
 test('rekey uses a fresh authenticated archive, preserves source and refuses overwrites', context => {

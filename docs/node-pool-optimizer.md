@@ -77,3 +77,37 @@ An unchanged inventory and ranking give one visit per candidate in a finite
 traversal. Each request reads a fresh snapshot. A removed cursor causes a
 `stale_restart` from the beginning. Changes to checks, pins or inventory can
 move rows across the cursor, causing omissions or repeat visits.
+
+## Phase 19 – filter by priority
+
+To review the unchecked backlog, start with
+`GET /api/nodes/pool-plan?priority=never_checked&wrap=0&limit=20`. Keep the
+same priority and `wrap=0` while paging with `after=<nextCursorId>`. Stop when
+`nextCursorId` is `null`. For rotation, omit `wrap` or use `wrap=1`.
+
+The optional `priority` parameter accepts one exact `selectionReason`.
+
+| Priority | Matching nodes |
+| --- | --- |
+| `never_checked` | All unchecked nodes, with pinned nodes first |
+| `pinned` | Checked and pinned nodes, oldest checks first |
+| `oldest_check` | Checked and unpinned nodes, oldest checks first |
+
+Empty, repeated and unknown priorities return 400. The planner accepts the
+same priority as the fifth argument of `planNodePoolBatch`, defaulting to
+`null`. Omitting the filter preserves the original response. With a filter,
+the response adds `filter.priority`, `filter.matchingNodes` and
+`filter.excludedNodes`. Both counts cover the inventory before paging.
+
+The planner filters before heap selection. Rotation, `cursorEligibleBefore`,
+`cursorEligibleAfter`, `remainingAfterPage` and `nextDeferredPriority` apply
+only to matching nodes. A cursor outside the matching set causes a
+`stale_restart`, including when a node has since been checked or unpinned.
+An empty matching set returns no candidates and a `null` cursor in both modes.
+
+The planner still validates every inventory row. `inventorySize`, `examined`,
+`deferredCount`, both inventory percentages, `deferredPriorityBuckets` and
+`priorityBuckets` retain their whole-inventory scope. For example, selecting
+all 3 pinned checked nodes from a pool of 10 leaves `deferredCount=7` and
+`remainingAfterPage=0` in finite mode. Filtering has no effect on scheduling
+or the number of inventory reads per request.

@@ -183,3 +183,9 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(),
     scope: 'selected_nodes_retained_tcp_observations', nodeCount: Math.min(100, trends.nodes.length), evaluations, active, notifications } };
 }
+
+export function previewHealthAlerts(config: unknown, trends: TrendReport, inputState?: unknown, nowMs = Date.now()) {
+  const { report } = evaluateHealthAlerts(config, trends, inputState, nowMs);
+  return { ...report, preview: true as const, notifications: [] as string[], wouldNotify: report.notifications,
+    active: report.active.map(entry => ({ ...entry, notify: false as const, wouldNotify: entry.notify })) };
+}

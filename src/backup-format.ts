@@ -1,13 +1,11 @@
-import { API_JSON_LIMITS, assertJsonTextLimits, assertJsonValueLimits, type JsonLimits } from './json-limits';
+import { assertJsonTextLimits, assertJsonValueLimits } from './json-limits';
+import { BACKUP_JSON_LIMITS } from './json-structure.mjs';
 import { PublicError } from './util';
 import { validateMetadataBackup } from './metadata-backup';
 
 // Backup uploads alone need room for the supported 5,000-node library and history.
 export const BACKUP_MAX_BODY = 32 * 1024 * 1024;
-export const BACKUP_JSON_LIMITS: JsonLimits = {
-  ...API_JSON_LIMITS, containers: 250_000, values: 2_500_000,
-  rootKeys: new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings', 'metadata']),
-};
+export { BACKUP_JSON_LIMITS };
 
 function assertBackupRoot(payload: unknown): asserts payload is Record<string, any> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Array.isArray((payload as Record<string, unknown>).nodes)) {

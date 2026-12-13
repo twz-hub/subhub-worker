@@ -6,7 +6,7 @@ import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, readVerifiedBackup, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { healthTrends } from './health-trends';
-import { evaluateHealthAlerts, normalizeHealthAlertRules } from './health-alerts';
+import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
@@ -40,7 +40,7 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import { sourceHealthForecastReport } from './source-health-forecast';
-import { planNodePoolBatch } from './node-pool-optimizer';
+import { parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
@@ -118,7 +118,7 @@ const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
     const params = ctx.url.searchParams;
     let invalid = false;
-    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
+    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
     const limit = params.get('limit') ?? '3';
     const after = params.get('after');
     const wrap = params.get('wrap') ?? '1';
@@ -126,12 +126,13 @@ const routes: Record<string, Handler> = {
         wrap !== '0' && wrap !== '1') {
       throw new PublicError('节点池计划参数无效');
     }
+    const priority = parseNodePoolPriority(params.get('priority'));
     const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
     const nowMs = Date.now();
     return ok({ ...planNodePoolBatch(rows.results.map(row => {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
-    }), Number(limit), after, wrap === '1'), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+    }), Number(limit), after, wrap === '1', priority), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
   },
   'GET /api/subs/sla': async ctx => {
     if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
@@ -497,10 +498,18 @@ const routes: Record<string, Handler> = {
     return ok({ revoked: true });
   },
   'GET /api/health/alerts': async ctx => {
+    const selection = new URL(ctx.url);
+    const preview = selection.searchParams.get('preview') ?? '0';
+    if (selection.searchParams.getAll('preview').length > 1 || (preview !== '0' && preview !== '1')) {
+      throw new PublicError('健康告警预览参数无效');
+    }
+    selection.searchParams.delete('preview');
     const settings = await getSettings(ctx.env);
     const config = normalizeHealthAlertRules(settings.health_alert_rules);
-    if (config.enabled && !ctx.env.CLOUD?.evaluateHealthAlerts) return fail('健康告警需要云端协调器', 503);
-    const trends = await healthTrends(ctx.env, ctx.url);
+    const available = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts : ctx.env.CLOUD?.evaluateHealthAlerts;
+    if (config.enabled && !available) return fail('健康告警需要云端协调器', 503);
+    const trends = await healthTrends(ctx.env, selection);
+    if (preview === '1') return ok(ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends));
     return ok(ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report);
   },
   'POST /api/subs/preflight': async ctx => {

@@ -2,11 +2,11 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 import { closeSync, fstatSync, fsyncSync, linkSync, openSync, readSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { BACKUP_JSON_LIMITS, scanJsonText } from '../src/json-structure.mjs';
 
 export const MAX_BACKUP_BYTES = 32 * 1024 * 1024;
 const MAGIC = Buffer.from('SUBHUB01');
 const HEADER_BYTES = 52;
-const ROOT_KEYS = new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings', 'metadata']);
 const USAGE = 'Usage: node scripts/backup-archive.mjs encrypt|decrypt|rekey --input FILE --output NEW_FILE; verify --input FILE';
 
 function validatePassword(password) {
@@ -18,10 +18,12 @@ function validatePassword(password) {
 function validateBackup(input, extractLegacy = false) {
   if (!Buffer.isBuffer(input) || input.length > MAX_BACKUP_BYTES) throw new Error('Backup size exceeds 32 MiB.');
   try {
-    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input));
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(input);
+    if (!extractLegacy) scanJsonText(text, BACKUP_JSON_LIMITS);
+    const payload = JSON.parse(text);
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
         !Array.isArray(payload.nodes) || payload.nodes.length > 5000 ||
-        Object.keys(payload).some(key => !ROOT_KEYS.has(key))) throw new Error();
+        Object.keys(payload).some(key => !BACKUP_JSON_LIMITS.rootKeys.has(key))) throw new Error();
     if (extractLegacy) return;
     if (Object.hasOwn(payload, 'version') && ![1, 2, 3].includes(payload.version)) throw new Error();
     if ('tokens' in payload && (!Array.isArray(payload.tokens) || payload.tokens.length > 500)) throw new Error();

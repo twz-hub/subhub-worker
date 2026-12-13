@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildHealthTrends } from '../src/health-trends.ts';
-import { evaluateHealthAlerts, normalizeHealthAlertRules, normalizeHealthAlertState } from '../src/health-alerts.ts';
+import { evaluateHealthAlerts, normalizeHealthAlertRules, normalizeHealthAlertState, previewHealthAlerts } from '../src/health-alerts.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
 const rule = { id: 'low-rate', metric: 'success-rate-below', threshold: 80, minSamples: 3, suppressSeconds: 300 };
@@ -22,6 +22,32 @@ test('health rules are disabled by default and enforce bounded strict configurat
     assert.throws(() => normalizeHealthAlertRules(input), /health_alert_rules/);
   }
   assert.equal(evaluateHealthAlerts(undefined, report(), undefined, now).report.active.length, 0);
+});
+
+test('preview mirrors regular evaluation across suppression expiry and policy changes without mutating retained state', () => {
+  const settings = { enabled: true, rules: [rule, { ...rule, id: 'second', suppressSeconds: 600 }] };
+  const trends = report();
+  const { state } = evaluateHealthAlerts(settings, trends, undefined, now);
+  const original = structuredClone(state);
+  for (const delay of [299_999, 300_000, 599_999, 600_000]) {
+    const preview = previewHealthAlerts(settings, trends, state, now + delay);
+    const actual = evaluateHealthAlerts(settings, trends, state, now + delay).report;
+    assert.equal(preview.preview, true);
+    assert.deepEqual(preview.notifications, []);
+    assert.deepEqual(preview.wouldNotify, actual.notifications);
+    assert.deepEqual(preview.wouldNotify, delay >= 300_000 ? ['HEALTH_SUCCESS_RATE_LOW'] : []);
+    assert.deepEqual(preview.evaluations, actual.evaluations);
+    assert.deepEqual(preview.active.map(entry => entry.wouldNotify), [delay >= 300_000, delay >= 600_000]);
+    assert.ok(preview.active.every(entry => entry.notify === false));
+    assert.equal('state' in preview, false);
+  }
+  const empty = previewHealthAlerts(settings, buildHealthTrends([], 7, now), state, now);
+  assert.ok(empty.evaluations.every(entry => entry.incidentStatus === 'recovery_pending'));
+  assert.deepEqual(empty.wouldNotify, []);
+  const changed = previewHealthAlerts({ enabled: true, rules: [{ ...rule, threshold: 70 }] }, trends, state, now + 1);
+  assert.equal(changed.evaluations[0].incidentResetByRuleChange, true);
+  assert.deepEqual(changed.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(state, original);
 });
 
 test('suppression persists across restarts, is bounded and resets only on changed rule policy', () => {
