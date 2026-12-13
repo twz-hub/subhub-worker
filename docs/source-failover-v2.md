@@ -50,3 +50,10 @@ scheduling behavior.
 Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.
 
 Policy and state are strict, bounded, and sanitized. IDs are opaque safe identifiers; raw source URLs, credentials, error text, and node data are not accepted or emitted. The feature remains compatible with the remote-fetch safety gate: it consumes only existing observations and does not enable outbound fetching.
+
+Phase 15 adds `failureRateMarginPercentagePoints` to each primary and backup
+health record. It is the configured maximum failure rate minus the observed
+failure rate, expressed in percentage points and rounded to two decimal places.
+It is `null` when no attempts are available and may be negative when the
+observed rate exceeds policy. This diagnostic does not alter eligibility or
+recommendation behavior.

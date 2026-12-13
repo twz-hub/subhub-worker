@@ -60,6 +60,7 @@ export interface SourceFailoverHealth {
   attemptsBelowMinimum: number;
   successes: number;
   failureRate: number | null;
+  failureRateMarginPercentagePoints: number | null;
   failureCountHeadroom: number | null;
   lastAttemptAt: number | null;
   attemptAgeMs: number | null;
@@ -145,6 +146,8 @@ function sourceObservation(input: unknown): SyncObservationsState {
 function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
   const attempts = observation.attempts, successes = observation.successes;
   const failureRate = attempts ? Math.max(0, attempts - successes) / attempts : null;
+  const failureRateMarginPercentagePoints = failureRate === null ? null
+    : Math.round((policy.maxFailureRate - failureRate) * 10_000) / 100;
   const failureCountHeadroom = attempts ? Math.floor(policy.maxFailureRate * attempts) - Math.max(0, attempts - successes) : null;
   const lastAttemptAt = finiteTimestamp(observation.lastAttemptAt) && observation.lastAttemptAt <= nowMs ? observation.lastAttemptAt : null;
   const attemptAgeMs = lastAttemptAt === null ? null : Math.max(0, nowMs - lastAttemptAt);
@@ -166,6 +169,7 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   if (successAgeMs !== null && successAgeMs > policy.maxStaleSeconds * 1000) eligibilityReasons.push('SUCCESS_STALE');
   if (activeError !== null) eligibilityReasons.push('ACTIVE_SYNC_ERROR');
   return { sourceId: id, attempts, attemptsBelowMinimum: Math.max(0, policy.minAttempts - attempts), successes, failureRate,
+    failureRateMarginPercentagePoints,
     failureCountHeadroom,
     lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleRemainingMs,
     successStaleOverdueMs, lastErrorAgeMs,

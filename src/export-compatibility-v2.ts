@@ -15,6 +15,7 @@ export interface ExportCompatibilityDiagnostic {
   droppedFields: string[];
   fieldCoveragePercent: number | null;
   fieldCounts: { provided: number; preserved: number; dropped: number };
+  missingCredentialCount: number;
   codes: string[];
 }
 export interface ExportCompatibilityPlan {
@@ -27,11 +28,11 @@ export interface ExportCompatibilityPlan {
 
 const compareText = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
 const sort = (values: Iterable<string>) => [...new Set(values)].sort(compareText);
-function result(format: ExportCompatibilityFormat, status: ExportCompatibilityStatus, fields: string[], preserved: string[], codes: string[]): ExportCompatibilityDiagnostic {
+function result(format: ExportCompatibilityFormat, status: ExportCompatibilityStatus, fields: string[], preserved: string[], codes: string[], missingCredentialCount: number): ExportCompatibilityDiagnostic {
   const dropped = fields.filter(field => !preserved.includes(field));
   return { format, status, preservedFields: sort(preserved), droppedFields: sort(dropped),
     fieldCoveragePercent: fields.length ? Math.round(preserved.length * 1000 / fields.length) / 10 : null,
-    fieldCounts: { provided: fields.length, preserved: preserved.length, dropped: dropped.length }, codes: sort(codes) };
+    fieldCounts: { provided: fields.length, preserved: preserved.length, dropped: dropped.length }, missingCredentialCount, codes: sort(codes) };
 }
 const linkProtocols = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
 const requiredCredentialFields: Record<string, string[]> = {
@@ -56,9 +57,11 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   const type = typeof detail.type === 'string' ? detail.type : '';
   const hasRequiredCredentials = requiredCredentialFields[type]?.every(field =>
     typeof detail[field] === 'string' && detail[field].trim().length > 0) ?? true;
+  const missingCredentialCount = (requiredCredentialFields[type] ?? []).filter(field =>
+    typeof detail[field] !== 'string' || !detail[field].trim()).length;
   const credentialCodes = hasRequiredCredentials ? [] : ['AUTHENTICATION_FIELD_EMPTY'];
   const report = (status: ExportCompatibilityStatus, preserved: string[], codes: string[] = []) =>
-    result(format, status, fields, preserved, [...codes, ...credentialCodes]);
+    result(format, status, fields, preserved, [...codes, ...credentialCodes], missingCredentialCount);
   const protocolFieldSet = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls', 'http', 'socks5']);
   if (!type || !protocolFieldSet.has(type)) {
     return report('unsupported', [], ['NODE_UNEXPORTABLE']);

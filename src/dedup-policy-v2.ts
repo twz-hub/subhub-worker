@@ -48,7 +48,7 @@ export interface DedupPolicyV2Plan {
     fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
     fieldCoverage: Array<{ field: string; presentNodes: number; missingNodes: number; state: 'complete' | 'partial' | 'absent' }>;
   }>;
-  conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number;
+  conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; redundantNodes: number; conflictGroups: number };
 }
@@ -217,7 +217,16 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const identityCount = new Set(members.map(node => node.fingerprint)).size;
     if (identityCount < 2) continue;
     const distinctSources = new Set(members.flatMap(node => node.sourceIds)).size;
-    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources,
+    const sourcesByIdentity = new Map<string, Set<string>>();
+    for (const member of members) {
+      const sources = sourcesByIdentity.get(member.fingerprint) || new Set<string>();
+      for (const sourceId of member.sourceIds) sources.add(sourceId);
+      sourcesByIdentity.set(member.fingerprint, sources);
+    }
+    const identitySources = [...sourcesByIdentity.values()];
+    const sharedSourceCount = new Set(identitySources.flatMap((sources, index) => [...sources].filter(sourceId =>
+      identitySources.some((other, otherIndex) => otherIndex !== index && other.has(sourceId))))).size;
+    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources, sharedSourceCount,
       reason: 'same-endpoint-different-identity' });
   }
   if (groups.length + conflicts.length > DEDUP_POLICY_V2_LIMITS.groups) throw invalid('去重候选组超过数量上限');

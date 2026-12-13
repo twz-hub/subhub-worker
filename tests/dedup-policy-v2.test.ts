@@ -69,7 +69,7 @@ test('pinned-first and configured source priority are explicit and cross-source 
   ], { version: 1, keeperPriority: 'pinned-first', sourcePriority: ['feed-b', 'feed-a'] });
   assert.equal(result.groups[0].keeperId, 'b');
   assert.equal(result.groups[0].membersWithConfiguredSourcePriority, 2);
-  assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2,
+  assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2, sharedSourceCount: 1,
     reason: 'same-endpoint-different-identity' }]);
   const output = JSON.stringify(result);
   for (const secret of ['edge.example', endpointFingerprint, fingerprint]) assert.ok(!output.includes(secret));

@@ -39,13 +39,17 @@ test('failure headroom summarizes policy tolerance without changing eligibility 
     'backup-b': obs(4, 4),
   } }, undefined, now);
   assert.equal(result.decisions[0].primary.failureCountHeadroom, -1);
+  assert.equal(result.decisions[0].primary.failureRateMarginPercentagePoints, -25);
   assert.equal(result.decisions[0].backups[0].failureCountHeadroom, 0);
+  assert.equal(result.decisions[0].backups[0].failureRateMarginPercentagePoints, 0);
   assert.equal(result.decisions[0].backups[1].failureCountHeadroom, 2);
+  assert.equal(result.decisions[0].backups[1].failureRateMarginPercentagePoints, 50);
   assert.equal(result.decisions[0].status, 'failover_recommended');
   assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
 
   const unknown = planSourceFailover(policy, { sources: {} }, undefined, now);
   assert.equal(unknown.decisions[0].primary.failureCountHeadroom, null);
+  assert.equal(unknown.decisions[0].primary.failureRateMarginPercentagePoints, null);
 });
 
 test('backup availability summary is bounded and does not change first-eligible selection', () => {

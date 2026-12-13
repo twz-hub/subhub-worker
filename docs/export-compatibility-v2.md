@@ -39,6 +39,12 @@ password for password-authenticated protocols). It is advisory only: the
 existing compatibility status and export behavior do not change, and no
 credential values are returned.
 
+Phase 15 adds `missingCredentialCount`, the count of empty required credential
+fields for recognized protocols (at most two). It is zero when credentials are
+complete or the protocol has no known credential requirements. The count does
+not identify fields or expose values, and does not change compatibility status
+or exporter behavior.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.
