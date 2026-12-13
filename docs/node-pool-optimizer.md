@@ -1,8 +1,8 @@
 # Node pool batch planner
 
-`planNodePoolBatch(candidates, limit, after)` selects a deterministic bounded batch from at most 5,000 existing node summaries. The base priority is never-checked nodes, then pinned nodes, then oldest check time, then node ID. Pinned preference applies within checked/unchecked status; source ownership, endpoint, credentials and node status do not affect selection. Each selected candidate includes a fixed `selectionReason`: `never_checked`, `pinned`, or `oldest_check`, describing the first applicable selection factor without exposing extra input fields. `metrics.priorityBuckets` reports eligible, selected and deferred counts plus `selectedPercent` coverage for each fixed reason. Coverage is selected/eligible rounded to one decimal; empty buckets return `null`, not a fabricated zero-percent observation. These bounded counts never include node details. `cursorStatus` is `initial` when no cursor was requested, `continued` when `after` matched a candidate, and `stale_restart` when the cursor ID is syntactically valid but no longer exists in the snapshot. A stale cursor restarts at base order. With a valid `after` ID from the inventory, selection continues after that candidate in base order and wraps at the end; the response's `nextCursorId` can be supplied as `after` for the next page. The planner never removes or disables candidates.
+`planNodePoolBatch(candidates, limit, after, wrap = true)` selects a deterministic bounded batch from at most 5,000 existing node summaries. The base priority is never-checked nodes, then pinned nodes, then oldest check time, then node ID. Pinned preference applies within checked/unchecked status; source ownership, endpoint, credentials and node status do not affect selection. Each selected candidate includes a fixed `selectionReason`: `never_checked`, `pinned`, or `oldest_check`, describing the first applicable selection factor without exposing extra input fields. `metrics.priorityBuckets` reports eligible, selected and deferred counts plus `selectedPercent` coverage for each fixed reason. Coverage is selected/eligible rounded to one decimal; empty buckets return `null`, not a fabricated zero-percent observation. These bounded counts never include node details. `cursorStatus` is `initial` when no cursor was requested, `continued` when `after` matched a candidate, and `stale_restart` when the cursor ID is syntactically valid but no longer exists in the snapshot. A stale cursor restarts at base order. With a valid `after` ID from the inventory, selection continues after that candidate in base order and wraps at the end by default. Supply the response's `nextCursorId` as `after` for the next page. The planner never removes or disables candidates.
 
-The binary heap scans each supplied summary and retains at most `limit + 1` candidates: the selected batch and one deferred boundary item. With the current health concurrency limit of 3, a 5,000-node pool examines 5,000 lightweight summaries but returns only 3 selections, instead of sorting all 5,000. Complexity is `O(N log K)` work and `O(K)` selection memory for batch size `K`; input summaries must still be loaded by the caller. The regression compares the result against a complete-sort oracle and asserts `examined=5000`, `retained=3`. This does not claim fewer D1 reads or writes by itself.
+The binary heap scans each supplied summary and retains at most `limit + 1` candidates: the selected batch and one deferred boundary item. With the current health concurrency limit of 3, a 5,000-node pool examines 5,000 lightweight summaries but returns only 3 selections, instead of sorting all 5,000. Selection takes `O(N log(K + 1))` work and `O(K)` heap space for batch size `K`. Duplicate detection holds up to `N` IDs, and the caller loads the inventory on every page. The regression compares the result against a complete-sort oracle and asserts `examined=5000`, `retained=3`. This does not claim fewer D1 reads or writes by itself.
 
 The admin `GET /api/nodes/pool-plan?limit=3&after=<node-id>` endpoint exposes this as a read-only planning preview. It loads a bounded lightweight inventory projection and returns selected IDs/timestamps only, plus `nextCursorId`. Each selected candidate has `cursorWrapped`: `false` means it occurs after the cursor in base order; `true` means selection wrapped to the beginning. Initial and stale-restart plans always report `false`. This makes cross-end-of-inventory pages observable without changing ranking. It does not alter the scheduler or execute probes. `queueChecks` still enqueues all node IDs into `health_items`, while `advanceChecks` consumes persisted rows in ID order. Replacing that durable job with priority resampling requires a DO-owned resumable cursor and preservation of job totals/`skipped` semantics; doing it only at enqueue would not change current probe order. Static UDP/port-25 skips remain in the pool so existing completion summaries are not altered. A future scheduler integration needs restart integration tests.
 
@@ -54,3 +54,26 @@ order. It is `null` when no candidate is deferred; no deferred ID or candidate
 fields are returned. The planner retains at most one extra heap item to report
 this boundary. Selected candidates, cursor traversal, and scheduling remain
 unchanged.
+
+## Phase 18 – finite traversal
+
+Start with `GET /api/nodes/pool-plan?limit=100&wrap=0`. For every subsequent
+page, keep `wrap=0` and pass the last `nextCursorId` as `after`. Stop when
+`nextCursorId` is `null`, including when the last page is exactly full. A
+cursor on the final candidate returns an empty page. The response echoes
+`wrap` as a boolean. Omitting `wrap` or specifying `wrap=1` keeps the default
+rotation. The API rejects duplicate `wrap` parameters and values other than
+`0` and `1`.
+
+With `wrap=0`, `metrics.remainingAfterPage` counts rows still ahead in base
+order. `metrics.nextDeferredPriority` describes the first of these or is
+`null` when none remain. With rotation, `remainingAfterPage` is `null` because
+there is no final page. In both modes `deferredCount`, the inventory percentages
+and `priorityBuckets` compare this page with the whole inventory. They include
+earlier pages among unselected rows, so `deferredCount` can be positive on the
+last page.
+
+An unchanged inventory and ranking give one visit per candidate in a finite
+traversal. Each request reads a fresh snapshot. A removed cursor causes a
+`stale_restart` from the beginning. Changes to checks, pins or inventory can
+move rows across the cursor, causing omissions or repeat visits.

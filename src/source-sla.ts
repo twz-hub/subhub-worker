@@ -1,6 +1,7 @@
 import { normalizeSyncObservations, type SourceSyncObservation } from './sync-observations';
 import { PublicError } from './util';
 
+const MAX_TIMESTAMP = 8_640_000_000_000_000;
 export const SOURCE_SLA_LIMITS = Object.freeze({ sources: 100, maxStaleAfterMs: 30 * 86_400_000, minStaleAfterMs: 60_000,
   maxMinimumAttempts: 100, maxFailureRate: 1 });
 
@@ -42,7 +43,8 @@ function cleanObservation(input: unknown, id: string): SourceSyncObservation {
 export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown, nowMs = Date.now()) {
   const policy = validateSourceSlaPolicy(policyInput);
   if (!Array.isArray(rows) || rows.length > SOURCE_SLA_LIMITS.sources || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
-      nowMs > 8_640_000_000_000_000) throw new PublicError('订阅源 SLA 查询范围无效');
+      nowMs > MAX_TIMESTAMP) throw new PublicError('订阅源 SLA 查询范围无效');
+  const unknownReasons = { disabled: 0, insufficient_attempts: 0, missing_success_timestamp: 0 };
   const seen = new Set<string>();
   const sources = rows.map(row => {
     if (!row || typeof row !== 'object' || !validId(row.id) || seen.has(row.id) ||
@@ -84,21 +86,36 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     if (enabled && observation.successes > 0 && staleMs !== null && staleMs > policy.staleAfterMs) {
       findings.push({ code: 'SLA_SYNC_SUCCESS_STALE', severity: 'breach' });
     }
-    const status = findings.length ? 'breached'
-      : !enabled || attempts < policy.minimumAttempts || dataQuality !== 'complete' ? 'unknown' : 'within_sla';
-    return { sourceId: row.id, enabled, status, attempts, successes, failures, failureRate, hashHitPercent,
+    let unknownReason: keyof typeof unknownReasons | null = null;
+    if (!findings.length) {
+      if (!enabled) unknownReason = 'disabled';
+      else if (attempts < policy.minimumAttempts) unknownReason = 'insufficient_attempts';
+      else if (dataQuality !== 'complete') unknownReason = dataQuality;
+    }
+    const status = findings.length ? 'breached' : unknownReason !== null ? 'unknown' : 'within_sla';
+    return { sourceId: row.id, enabled, status, unknownReason, attempts, successes, failures, failureRate, hashHitPercent,
       failureRateMarginPercentagePoints,
       failureCountHeadroom,
       attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
       lastSuccessAt, successAgeMs, staleMs, staleInMs, staleOverdueMs, staleThresholdAt, lastHashHitAgeMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
+  const staleHorizon = Math.min(nowMs + 86_400_000, MAX_TIMESTAMP);
+  let staleWithin24Hours = 0, nextStaleThresholdAt: number | null = null;
+  for (const source of sources) {
+    if (source.unknownReason !== null) unknownReasons[source.unknownReason]++;
+    const threshold = source.staleThresholdAt;
+    if (source.status === 'within_sla' && source.successes > 0 && threshold !== null && threshold < staleHorizon) {
+      staleWithin24Hours++;
+      if (nextStaleThresholdAt === null || threshold < nextStaleThresholdAt) nextStaleThresholdAt = threshold;
+    }
+  }
   return { version: 1, scope: 'bounded_cumulative_source_sync_observations', generatedAt: nowMs,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
       noObservationHistory: true, action: 'report_only' }, sources,
     summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       breached: sources.filter(row => row.status === 'breached').length,
-      unknown: sources.filter(row => row.status === 'unknown').length,
+      unknown: sources.filter(row => row.status === 'unknown').length, unknownReasons, staleWithin24Hours, nextStaleThresholdAt,
       staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length,
       failureRateBreaches: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_FAILURE_RATE_EXCEEDED')).length,
       sourcesMissingSuccessTimestamp: sources.filter(row => row.dataQuality === 'missing_success_timestamp').length } };

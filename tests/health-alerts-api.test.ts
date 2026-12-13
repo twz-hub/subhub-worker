@@ -20,6 +20,7 @@ const validConfig = { enabled: true, rules: [{ id: 'low-rate', metric: 'success-
 
 function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoordinator = true) {
   let healthReads = 0;
+  let samples = [0, 0, 0];
   let state: HealthAlertState | undefined;
   const statements: string[] = [];
   const env = { SESSION_SECRET: secret, DB: { prepare(sql: string) {
@@ -35,8 +36,9 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
         if (sql === 'SELECT key, value FROM settings') return { results: [{ key: 'health_alert_rules', value: JSON.stringify(config) }] };
         assert.match(sql, /^SELECT id,CASE WHEN length\(history\)/);
         healthReads++;
-        return { results: [{ id: 'PRIVATE_NODE', history: JSON.stringify(Array.from({ length: 3 }, (_, index) => ({
-          t: new Date(Date.now() - (index + 1) * 1000).toISOString(), ok: 0, ms: null,
+        if (!samples.length) return { results: [] };
+        return { results: [{ id: 'PRIVATE_NODE', history: JSON.stringify(samples.map((ok, index) => ({
+          t: new Date(Date.now() - (index + 1) * 1000).toISOString(), ok, ms: null,
         }))), history_oversized: 0, password: 'PRIVATE_PASSWORD', server: 'PRIVATE_HOST' }] };
       } };
     return statement;
@@ -54,7 +56,7 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   const request = (authorized = true) => applicationFetch(new Request('https://panel.example.invalid/api/health/alerts', {
     headers: authorized ? { Cookie: `__Host-subhub_panel=${payload}.${signature}` } : {},
   }), env);
-  return { request, reads: () => healthReads, statements, state: () => state };
+  return { request, reads: () => healthReads, statements, state: () => state, setSamples(values: number[]) { samples = values; } };
 }
 
 test('health alert route denies anonymous and ordinary users before history reads', async () => {
@@ -75,11 +77,41 @@ test('administrator alert evaluation persists suppression without exposing nodes
   assert.deepEqual(firstBody.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(firstBody.active[0].notify, true);
   assert.equal(firstBody.active[0].matchedNodes, 1);
+  assert.equal(firstBody.evaluations[0].incidentStatus, 'opened');
+  assert.equal(firstBody.evaluations[0].incidentLastNotifiedAt, firstBody.evaluatedAt);
   const second = await (await view.request()).json() as any;
   assert.deepEqual(second.notifications, []);
   assert.equal(second.active[0].suppressed, true);
+  assert.equal(second.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(second.evaluations[0].incidentLastNotifiedAt, firstBody.evaluatedAt);
   assert.equal(view.state()?.rules.length, 1);
   assert.doesNotMatch(JSON.stringify([firstBody, second, view.state()]), /PRIVATE|password|server/);
+  assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
+});
+
+test('administrator can distinguish an empty alert page from confirmed recovery', async () => {
+  const view = fixture('admin');
+  const opened = await (await view.request()).json() as any;
+  const initialState = view.state();
+  view.setSamples([]);
+  const pending = await (await view.request()).json() as any;
+  assert.equal(pending.nodeCount, 0);
+  assert.deepEqual(pending.active, []);
+  assert.deepEqual(pending.notifications, []);
+  assert.equal(pending.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.equal(pending.evaluations[0].incidentLastNotifiedAt, opened.evaluatedAt);
+  assert.equal(pending.evaluations[0].incidentResetByRuleChange, false);
+  assert.deepEqual(view.state(), initialState);
+
+  view.setSamples([1, 1, 1]);
+  const recovered = await (await view.request()).json() as any;
+  assert.equal(recovered.evaluations[0].incidentStatus, 'recovered');
+  assert.equal(recovered.evaluations[0].incidentLastNotifiedAt, opened.evaluatedAt);
+  assert.deepEqual(recovered.active, []);
+  assert.deepEqual(recovered.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(view.state()?.rules[0].active, false);
+  assert.doesNotMatch(JSON.stringify([pending, recovered]), /PRIVATE|password|server|signature/);
+  assert.equal(view.reads(), 3);
   assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
 });
 

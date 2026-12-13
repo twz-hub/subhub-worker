@@ -178,14 +178,12 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     }
   };
   if ('tokens' in payload) {
-    if (!Array.isArray(payload.tokens) || payload.tokens.length > 500) throw new PublicError('备份密钥列表无效或超过 500 条');
     restoredTokens = payload.tokens.map((t: any) => {
       if (!t || typeof t.token !== 'string' || !/^sk-[\w-]{16,128}$/.test(t.token)) throw new PublicError('备份包含无效的订阅密钥');
       return { id: validId(t.id) ? t.id : id(), token: t.token, remark: str(t.remark).slice(0, 128), created: str(t.created || now()).slice(0, 32), hits: Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Math.max(0, Number(t.hits) || 0))), last_hit: timeOrNull(t.last_hit) };
     });
   }
   if ('subs' in payload) {
-    if (!Array.isArray(payload.subs) || payload.subs.length > 100) throw new PublicError('备份订阅源列表无效或超过 100 条');
     restoredSubs = payload.subs.map((s: any) => {
       if (!s || !s.url) throw new PublicError('备份包含无效订阅源');
       const subId = validId(s.id) ? s.id : id();
@@ -246,7 +244,6 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   }
   const nodeIdMap = new Map([...originalFingerprints].map(([oldId, fp]) => [oldId, restoredIds.get(fp)!]));
   restoredSubs = restoredSubs.map(sub => ({ ...sub, node_ids: [...new Set(sub.node_ids.map((oldId: string) => nodeIdMap.get(oldId)).filter(Boolean))].slice(0, 5000) }));
-  if (payload.settings != null && (typeof payload.settings !== 'object' || Array.isArray(payload.settings))) throw new PublicError('备份设置格式无效');
   const settings = { ...(payload.settings || {}) };
   // Local controller addresses cannot be reached from Cloudflare; leave that feature unconfigured.
   const warnings: string[] = [];

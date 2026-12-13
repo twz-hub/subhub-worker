@@ -4,7 +4,7 @@
 
 The default version-1 policy requires at least five observed attempts, allows a failure rate up to 50%, and marks the last successful sync stale after seven days. A failure rate strictly above the allowed threshold or a last successful sync strictly older than the stale bound is a breach. Policy bounds are 60 seconds through 30 days, one through 100 attempts, and a failure rate between zero and one. Unknown keys and malformed policies are rejected.
 
-`enabled:false` sources and sources below the minimum attempt count remain `unknown`; this avoids treating absent or sparse observations as healthy or failing. A source with no successful observation cannot be declared stale because there is no reliable retained start boundary for its service expectation. Hash-hit ratios do not affect SLA. Output contains source IDs, bounded counters, fixed finding codes, and policy; provider URLs, names, error text, traffic headers and credentials are omitted.
+Disabled sources remain `unknown`. The minimum attempt count gates failure-rate findings. An enabled source below that count remains `unknown` unless its last recorded success is already stale, in which case the stale finding takes precedence. A source with no successful observation cannot be declared stale because there is no reliable retained start boundary for its service expectation. Hash-hit ratios do not affect SLA. Output contains source IDs, bounded counters, fixed finding codes, and policy. Provider URLs, names, error text, traffic headers and credentials are omitted.
 
 If retained observations report successes but have no usable `lastSyncAt` (including a timestamp later than report generation), the source is also `unknown` with `dataQuality: "missing_success_timestamp"`; it is not silently counted as within SLA. Independently observable failure-rate breaches still take precedence and remain `breached`. This is a conservative compatibility rule for incomplete/legacy telemetry; it does not rewrite observation state.
 
@@ -69,6 +69,29 @@ with at least one retained success and no usable non-future `lastSyncAt`.
 The count includes disabled sources and sources below the minimum attempt
 count. It can overlap with `failureRateBreaches` and does not change
 per-source status or findings.
+
+Phase 19 adds `sources[].unknownReason` and `summary.unknownReasons`. Each
+`unknown` source counts once, under the first applicable reason in table order.
+
+| Reason | Condition |
+| --- | --- |
+| `disabled` | Automatic synchronization is disabled. |
+| `insufficient_attempts` | Retained attempts fall below `minimumAttempts`. |
+| `missing_success_timestamp` | A retained success lacks a usable timestamp. |
+
+The three counts always sum to `summary.unknown`, including on an empty report.
+Both `within_sla` and `breached` sources have `unknownReason: null`. A breach
+takes precedence even if a separate data-quality issue exists.
+
+`summary.staleWithin24Hours` counts current `within_sla` sources whose retained
+success would become stale in the next 24 hours if no new success arrives and
+the policy and enabled state stay unchanged. `summary.nextStaleThresholdAt` is
+the earliest `staleThresholdAt` in this group in Unix milliseconds, or `null`
+if the count is zero. A source needs at least one recorded success and a usable
+timestamp. The first stale millisecond is `staleThresholdAt + 1`. A threshold
+equal to `generatedAt` counts, while one exactly 24 hours later falls outside
+the projection. The window ends at the latest valid report time if earlier.
+These summaries do not change findings or schedule a sync.
 
 # API 接入
 

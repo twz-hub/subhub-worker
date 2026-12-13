@@ -59,7 +59,7 @@ function fixture(context: TestContext) {
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { queries, changes, call(path: string, account?: string) {
+  return { queries, changes, sqlite, stored, restart() { coordinator = new SubHubCoordinator(state, env); }, call(path: string, account?: string) {
     const headers = new Headers();
     if (account) {
       const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
@@ -103,6 +103,8 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.equal(plan.metrics.inventorySize, 3);
   assert.equal(plan.metrics.retained, 2);
   assert.equal(plan.nextCursorId, 'never');
+  assert.equal(plan.wrap, true);
+  assert.equal(plan.metrics.remainingAfterPage, null);
   assert.equal(plan.schedulerChanged, false);
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|pool\.private|password|detail|server/i);
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
@@ -112,4 +114,67 @@ test('node pool plans are bounded read-only selections with strict queries and n
   }
   assert.equal(view.changes(), before);
   assert.ok(view.queries.filter(query => /FROM nodes/i.test(query)).every(query => query === 'SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001'));
+});
+
+test('pool plan wrap=0 can finish across API aliases without replaying selected rows', async context => {
+  const view = fixture(context), before = view.changes();
+  const inventoryReads = () => view.queries.filter(query => /FROM nodes/i.test(query)).length;
+  for (const query of ['wrap=', 'wrap=00', 'wrap=true', 'wrap=2', 'wrap=0&wrap=1', 'wrap=0&wrap=0']) {
+    assert.equal((await view.call('/api/v1/nodes/pool-plan?' + query, 'admin')).status, 400, query);
+  }
+  assert.equal(inventoryReads(), 0);
+  const first = await (await view.call('/api/nodes/pool-plan?limit=2&wrap=0', 'admin')).json() as any;
+  assert.equal(first.wrap, false);
+  assert.equal(first.metrics.remainingAfterPage, 1);
+  assert.equal(first.nextCursorId, 'never');
+  const path = '/api/v1/nodes/pool-plan?limit=2&after=' + first.nextCursorId;
+  const last = await (await view.call(path + '&wrap=0', 'admin')).json() as any;
+  assert.deepEqual([...first.candidates, ...last.candidates].map(node => node.id), ['never-pin', 'never', 'checked']);
+  assert.equal(last.metrics.remainingAfterPage, 0);
+  assert.equal(last.nextCursorId, null);
+  assert.equal(last.schedulerChanged, false);
+  const rotating = await (await view.call(path + '&wrap=1', 'admin')).json() as any;
+  assert.deepEqual(rotating.candidates.map((node: any) => node.id), ['checked', 'never-pin']);
+  assert.equal(inventoryReads(), 3);
+  assert.equal(view.changes(), before);
+});
+
+test('alert incident evidence survives coordinator restarts and empty selections without D1 writes', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('health_alert_rules', JSON.stringify({ enabled: true,
+    rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80, minSamples: 3, suppressSeconds: 3600 }] }));
+  const history = (ok: number) => JSON.stringify([1, 2, 3].map(offset => ({
+    t: new Date(Date.now() - offset * 1000).toISOString(), ok, ms: ok ? 20 : null,
+  })));
+  view.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run(history(0), 'checked');
+  view.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run(history(1), 'never');
+  const before = view.changes();
+  const evaluate = async (selection: string) => {
+    const response = await view.call('/api/v1/health/alerts?ids=' + selection, 'admin');
+    assert.equal(response.status, 200);
+    return await response.json() as any;
+  };
+  const opened = await evaluate('checked');
+  assert.equal(opened.evaluations[0].incidentStatus, 'opened');
+  const saved = structuredClone(view.stored.get('health-alerts'));
+  view.restart();
+  const pending = await evaluate('absent');
+  assert.equal(pending.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(pending.notifications, []);
+  assert.deepEqual(view.stored.get('health-alerts'), saved);
+  view.restart();
+  const ongoing = await evaluate('checked');
+  assert.equal(ongoing.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(ongoing.active[0].suppressed, true);
+  assert.deepEqual(ongoing.notifications, []);
+  const recovered = await evaluate('never');
+  assert.equal(recovered.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(recovered.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  for (const report of [pending, ongoing, recovered]) assert.equal(report.evaluations[0].incidentLastNotifiedAt, opened.evaluatedAt);
+  view.restart();
+  const clear = await evaluate('never');
+  assert.equal(clear.evaluations[0].incidentStatus, 'clear');
+  assert.equal(clear.evaluations[0].incidentLastNotifiedAt, null);
+  assert.deepEqual(clear.notifications, []);
+  assert.equal(view.changes(), before);
 });

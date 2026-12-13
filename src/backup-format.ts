@@ -18,6 +18,15 @@ function assertBackupRoot(payload: unknown): asserts payload is Record<string, a
       (!Number.isSafeInteger(backup.version) || Number(backup.version) < 1 || Number(backup.version) > 3)) {
     throw new PublicError('备份格式无效');
   }
+  if ('tokens' in backup && (!Array.isArray(backup.tokens) || backup.tokens.length > 500)) {
+    throw new PublicError('备份密钥列表无效或超过 500 条');
+  }
+  if ('subs' in backup && (!Array.isArray(backup.subs) || backup.subs.length > 100)) {
+    throw new PublicError('备份订阅源列表无效或超过 100 条');
+  }
+  if (backup.settings != null && (typeof backup.settings !== 'object' || Array.isArray(backup.settings))) {
+    throw new PublicError('备份设置格式无效');
+  }
 }
 
 export function parseBackup(text: string): Record<string, any> {
@@ -55,10 +64,6 @@ export function serializeBackup(payload: Record<string, unknown>): string {
   let serialized: string | undefined;
   try { serialized = JSON.stringify(payload); } catch { throw new PublicError('备份格式无效'); }
   if (typeof serialized !== 'string') throw new PublicError('备份格式无效');
-  // Count UTF-8 without allocating another full-size encoded backup buffer.
-  if (backupUtf8ByteLength(serialized, BACKUP_MAX_BODY) === null) {
-    throw new PublicError('备份超过 32 MiB 限制，请减少库存或节点历史后重试');
-  }
   parseBackup(serialized);
   return serialized;
 }

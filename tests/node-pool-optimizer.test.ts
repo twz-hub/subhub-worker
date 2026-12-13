@@ -20,6 +20,7 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.deepEqual(plan.candidates.map(node => node.id), ['never-a', 'never-z', 'recent-pin']);
   assert.deepEqual(plan, planNodePoolBatch([...nodes].reverse(), 3));
   assert.equal(plan.nextCursorId, 'recent-pin');
+  assert.equal(plan.wrap, true);
   assert.equal(plan.cursorStatus, 'initial');
   assert.deepEqual(plan.candidates.map(node => node.selectionReason), ['never_checked', 'never_checked', 'pinned']);
   assert.deepEqual(plan.candidates.map(node => node.cursorWrapped), [false, false, false]);
@@ -105,6 +106,7 @@ test('cursor continues after the selected ID, wraps deterministically and preser
   assert.equal(second.metrics.cursorEligibleBefore, 2);
   assert.throws(() => planNodePoolBatch(nodes, 2, '../bad'), /节点池/);
   const wrapped = planNodePoolBatch(nodes, 2, 'd').candidates;
+  assert.deepEqual(planNodePoolBatch(nodes, 2, 'd', true), planNodePoolBatch(nodes, 2, 'd'));
   assert.deepEqual(wrapped.map(node => node.id), ['z-stale', 'a']);
   assert.deepEqual(wrapped.map(node => node.cursorWrapped), [false, true]);
   assert.equal(planNodePoolBatch(nodes, 2, 'd').metrics.cursorWrappedSelected, 1);
@@ -117,9 +119,11 @@ test('cursor continues after the selected ID, wraps deterministically and preser
   assert.equal(planNodePoolBatch(nodes, 2, 'removed-node').cursorStatus, 'stale_restart');
 });
 
+const fullPool = () => Array.from({ length: NODE_POOL_LIMITS.nodes }, (_, index) => ({ id: 'node-' + String(index).padStart(4, '0'),
+  lastCheckAt: index % 17 === 0 ? null : (index * 7919) % 100_000, pinned: index % 37 === 0 }));
+
 test('bounded heap returns the same top batch as full deterministic ranking for a 5,000-node pool', () => {
-  const nodes = Array.from({ length: NODE_POOL_LIMITS.nodes }, (_, index) => ({ id: 'node-' + String(index).padStart(4, '0'),
-    lastCheckAt: index % 17 === 0 ? null : (index * 7919) % 100_000, pinned: index % 37 === 0 }));
+  const nodes = fullPool();
   const expected = [...nodes].sort(compare).slice(0, 3).map(node => node.id);
   const plan = planNodePoolBatch(nodes, 3);
   assert.deepEqual(plan.candidates.map(node => node.id), expected);
@@ -127,7 +131,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     maxBatch: 3, limitReached: true, cursorWrappedSelected: 0,
     cursorWrappedPercent: 0,
     selectedInventoryPercent: 0.1,
-    cursorEligibleAfter: null, cursorEligibleBefore: null,
+    cursorEligibleAfter: null, cursorEligibleBefore: null, remainingAfterPage: null,
     nextDeferredPriority: 'never_checked',
     deferredPriorityBuckets: 3,
     priorityBuckets: [
@@ -135,6 +139,59 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
       { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0, deferredPercent: 100 },
       { reason: 'oldest_check', eligible: 4577, selected: 0, deferred: 4577, selectedPercent: 0, deferredPercent: 100 },
     ] });
+});
+
+test('non-wrapping pages walk every candidate once in full priority order and stop on an exactly full page', () => {
+  const nodes = fullPool(), expected = [...nodes].sort(compare);
+  const limit = NODE_POOL_LIMITS.maxBatch;
+  let after: string | null = null;
+  for (let offset = 0; offset < nodes.length; offset += limit) {
+    const page = planNodePoolBatch(nodes, limit, after, false);
+    const next = expected[offset + limit];
+    assert.equal(page.wrap, false);
+    assert.equal(page.cursorStatus, offset ? 'continued' : 'initial');
+    assert.equal(page.metrics.cursorEligibleBefore, offset || null);
+    assert.equal(page.metrics.remainingAfterPage, nodes.length - offset - limit);
+    assert.equal(page.metrics.deferredCount, nodes.length - limit);
+    assert.equal(page.metrics.limitReached, true);
+    assert.equal(page.metrics.cursorWrappedSelected, 0);
+    assert.deepEqual(page.candidates.map(row => row.id), expected.slice(offset, offset + limit).map(row => row.id));
+    assert.equal(page.metrics.nextDeferredPriority, !next ? null : next.lastCheckAt === null ? 'never_checked' : next.pinned ? 'pinned' : 'oldest_check');
+    assert.equal(page.nextCursorId, next ? expected[offset + limit - 1].id : null);
+    after = page.nextCursorId;
+  }
+});
+
+test('non-wrapping tail skips prior rows for selection while retaining inventory and bucket counts', () => {
+  const nodes = [
+    { id: 'old', lastCheckAt: 1, pinned: false },
+    { id: 'never', lastCheckAt: null, pinned: false },
+    { id: 'pin', lastCheckAt: 2, pinned: true },
+  ];
+  const page = planNodePoolBatch(nodes, 2, 'pin', false);
+  assert.deepEqual(page.candidates.map(row => row.id), ['old']);
+  assert.equal(page.candidates[0].cursorWrapped, false);
+  assert.equal(page.metrics.limitReached, false);
+  assert.equal(page.metrics.cursorEligibleAfter, 1);
+  assert.equal(page.metrics.cursorEligibleBefore, 2);
+  assert.equal(page.metrics.remainingAfterPage, 0);
+  assert.equal(page.metrics.nextDeferredPriority, null);
+  assert.equal(page.nextCursorId, null);
+  assert.equal(page.metrics.deferredCount, 2);
+  assert.deepEqual(page.metrics.priorityBuckets.map(bucket => bucket.deferred), [1, 1, 0]);
+  assert.equal(planNodePoolBatch(nodes, 3, 'pin').nextCursorId, 'pin');
+  const restart = planNodePoolBatch(nodes, 2, 'removed', false);
+  assert.equal(restart.cursorStatus, 'stale_restart');
+  assert.deepEqual(restart.candidates.map(row => row.id), ['never', 'pin']);
+  assert.equal(restart.metrics.remainingAfterPage, 1);
+  assert.equal(restart.nextCursorId, 'pin');
+  for (const empty of [planNodePoolBatch(nodes, 2, 'old', false), planNodePoolBatch([], 2, null, false)]) {
+    assert.deepEqual(empty.candidates, []);
+    assert.equal(empty.nextCursorId, null);
+    assert.equal(empty.metrics.nextDeferredPriority, null);
+    assert.equal(empty.metrics.remainingAfterPage, 0);
+  }
+  assert.throws(() => planNodePoolBatch([...nodes, nodes[1]], 2, 'pin', false), /节点池/);
 });
 
 test('next deferred priority describes the first omitted candidate without changing selection', () => {
@@ -162,4 +219,5 @@ test('input and batch limits reject invalid, duplicate, future and oversized can
     assert.throws(() => planNodePoolBatch(input), /节点池/);
   }
   for (const limit of [0, 101, 1.5, NaN]) assert.throws(() => planNodePoolBatch([], limit), /节点池/);
+  for (const wrap of [0, 1, null, 'false', 'true', {}]) assert.throws(() => planNodePoolBatch([], 1, null, wrap as boolean), /节点池/);
 });

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createCipheriv, randomBytes, scryptSync } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +31,29 @@ test('verify authenticates v01 without creating plaintext or changing input', co
   assert.deepEqual(readFileSync(view.input), view.archive);
   assert.throws(() => archiveBackup({ operation: 'verify', input: view.input, password: newPassword }), /authentication/);
   assert.throws(() => parseArchiveArgs(['verify', '--input', view.input, '--output', view.output]), /Usage/);
+});
+
+test('authenticated legacy archives with unsupported business versions remain extractable for repair only', context => {
+  const directory = mkdtempSync(join(tmpdir(), 'subhub-legacy-'));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  const input = join(directory, 'legacy.subhub'), output = join(directory, 'recovered.json');
+  const original = Buffer.from('{"version":4,"nodes":[],"settings":{"marker":"PRIVATE_VALUE"}}');
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const header = Buffer.concat([Buffer.from('SUBHUB01'), salt, iv]);
+  const key = scryptSync(password, salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(header);
+  const ciphertext = Buffer.concat([cipher.update(original), cipher.final()]);
+  const archive = Buffer.concat([header, cipher.getAuthTag(), ciphertext]);
+  writeFileSync(input, archive);
+  for (const options of [{ operation: 'verify' }, { operation: 'rekey', newPassword, output }]) {
+    assert.throws(() => archiveBackup({ input, password, ...options }), error =>
+      /backup JSON/.test(error.message) && !error.message.includes('PRIVATE_VALUE'));
+  }
+  assert.deepEqual(readdirSync(directory), ['legacy.subhub']);
+  archiveBackup({ operation: 'decrypt', input, output, password });
+  assert.deepEqual(readFileSync(output), original);
+  assert.deepEqual(readFileSync(input), archive);
 });
 
 test('rekey uses a fresh authenticated archive, preserves source and refuses overwrites', context => {

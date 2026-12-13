@@ -111,6 +111,10 @@ test('SLA projection marks absent observations unknown and exposes no source cre
   assert.equal(response.status, 200);
   const report = await response.json() as any;
   assert.equal(report.summary.unknown, 1);
+  assert.equal(report.sources[0].unknownReason, 'disabled');
+  assert.deepEqual(report.summary.unknownReasons, { disabled: 1, insufficient_attempts: 0, missing_success_timestamp: 0 });
+  assert.equal(report.summary.staleWithin24Hours, 0);
+  assert.equal(report.summary.nextStaleThresholdAt, null);
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE|private.invalid|fingerprint|url/);
   assert.equal(view.changes(), before);
 });

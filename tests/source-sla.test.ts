@@ -208,3 +208,78 @@ test('source SLA summary counts unusable success timestamps without changing fin
   assert.equal(byId.get('failed')?.status, 'breached');
   assert.deepEqual(byId.get('failed')?.findings.map(finding => finding.code), ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
 });
+
+test('source SLA attributes each unknown once and keeps independent breaches ahead of missing evidence', () => {
+  const report = evaluateSourceSla([
+    { id: 'disabled', enabled: false, observation: { attempts: 1, successes: 1 } },
+    { id: 'no-observations', enabled: true },
+    { id: 'sparse-missing', enabled: true, observation: { attempts: 4, successes: 2 } },
+    { id: 'future', enabled: true, observation: success(5, 5, now + 1) },
+    { id: 'sparse-stale', enabled: true, observation: success(1, 1, now - 7 * 86_400_000 - 1) },
+    { id: 'failure-missing', enabled: true, observation: { attempts: 5, successes: 1 } },
+    { id: 'healthy', enabled: true, observation: success(5, 5) },
+  ], undefined, now);
+  const byId = new Map(report.sources.map(row => [row.sourceId, row]));
+  assert.deepEqual(report.summary.unknownReasons, { disabled: 1, insufficient_attempts: 2, missing_success_timestamp: 1 });
+  assert.equal(Object.values(report.summary.unknownReasons).reduce((sum, count) => sum + count, 0), report.summary.unknown);
+  assert.equal(report.summary.sourcesMissingSuccessTimestamp, 4);
+  assert.equal(byId.get('disabled')?.unknownReason, 'disabled');
+  assert.equal(byId.get('no-observations')?.unknownReason, 'insufficient_attempts');
+  assert.equal(byId.get('sparse-missing')?.unknownReason, 'insufficient_attempts');
+  assert.equal(byId.get('future')?.unknownReason, 'missing_success_timestamp');
+  assert.equal(byId.get('sparse-stale')?.status, 'breached');
+  assert.deepEqual(byId.get('sparse-stale')?.findings.map(finding => finding.code), ['SLA_SYNC_SUCCESS_STALE']);
+  assert.equal(byId.get('failure-missing')?.status, 'breached');
+  assert.equal(byId.get('healthy')?.status, 'within_sla');
+  assert.ok(report.sources.every(row => (row.unknownReason !== null) === (row.status === 'unknown')));
+});
+
+test('source SLA forecasts only currently healthy successes that become strictly stale within 24 hours', () => {
+  const day = 86_400_000;
+  const atThreshold = (offset: number) => success(5, 5, now - 7 * day + offset);
+  const rows = [
+    { id: 'already-stale', enabled: true, observation: atThreshold(-1) },
+    { id: 'current-boundary', enabled: true, observation: atThreshold(0) },
+    { id: 'almost-day', enabled: true, observation: atThreshold(day - 1) },
+    { id: 'end-boundary', enabled: true, observation: atThreshold(day) },
+    { id: 'later', enabled: true, observation: atThreshold(day + 1) },
+    { id: 'disabled', enabled: false, observation: atThreshold(100) },
+    { id: 'too-few', enabled: true, observation: success(3, 3, now - 7 * day + 100) },
+    { id: 'breached', enabled: true, observation: success(5, 1, now - 7 * day + 100) },
+  ];
+  const current = evaluateSourceSla(rows, undefined, now);
+  assert.equal(current.summary.staleWithin24Hours, 2);
+  assert.equal(current.summary.nextStaleThresholdAt, now);
+  const next = evaluateSourceSla(rows, undefined, now + 1);
+  assert.equal(next.summary.staleWithin24Hours, 2);
+  assert.equal(next.summary.nextStaleThresholdAt, now + day - 1);
+  assert.equal(next.summary.staleSuccesses, current.summary.staleSuccesses + 1);
+});
+
+test('source SLA omits stale forecasts without recorded successes or a representable breach instant', () => {
+  const policy = { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 1 };
+  const zero = evaluateSourceSla([
+    { id: 'inconsistent', enabled: true, observation: success(1, 0) },
+    { id: 'no-time', enabled: true, observation: { attempts: 1, successes: 0 } },
+  ], policy, now);
+  assert.equal(zero.summary.withinSla, 2);
+  assert.equal(zero.summary.staleWithin24Hours, 0);
+  assert.equal(zero.summary.nextStaleThresholdAt, null);
+  const last = 8_640_000_000_000_000;
+  const capped = evaluateSourceSla([{ id: 'max', enabled: true, observation: success(1, 1, last - 60_000) }], policy, last);
+  assert.equal(capped.summary.staleWithin24Hours, 0);
+  assert.equal(capped.summary.nextStaleThresholdAt, null);
+});
+
+test('source SLA keeps fixed unknown counters and a bounded forecast on empty and full inventories', () => {
+  const empty = evaluateSourceSla([], undefined, now);
+  assert.deepEqual(empty.summary.unknownReasons, { disabled: 0, insufficient_attempts: 0, missing_success_timestamp: 0 });
+  assert.equal(empty.summary.staleWithin24Hours, 0);
+  assert.equal(empty.summary.nextStaleThresholdAt, null);
+  const rows = Array.from({ length: 100 }, (_, index) => ({ id: `source-${index}`, enabled: true,
+    observation: success(5, 5, now - 7 * 86_400_000 + 100 - index) }));
+  const full = evaluateSourceSla(rows, undefined, now);
+  assert.equal(full.summary.staleWithin24Hours, 100);
+  assert.equal(full.summary.nextStaleThresholdAt, now + 1);
+  assert.deepEqual(full.summary.unknownReasons, empty.summary.unknownReasons);
+});

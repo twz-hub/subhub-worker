@@ -471,3 +471,13 @@ test('unknown or excessively nested restore fields reject before database reads 
   assert.equal(db.reads, 0);
   assert.equal(db.writes, 0);
 });
+
+test('invalid optional backup sections fail before loading existing business data', async context => {
+  const { db, env } = fixture(context);
+  for (const fields of [{ tokens: null }, { tokens: Array(501).fill({}) }, { subs: {} },
+    { subs: Array(101).fill({}) }, { settings: 'PRIVATE_VALUE' }, { settings: [] }]) {
+    await assert.rejects(restoreBackup(env, { nodes: [], ...fields }), /^PublicError: 备份(密钥列表|订阅源列表|设置格式)无效/);
+  }
+  assert.equal(db.reads, 0);
+  assert.equal(db.writes, 0);
+});

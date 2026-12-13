@@ -30,8 +30,9 @@ unknown evidence; this is contextual only and does not change matching.
 
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
 Phase 16 adds `suppressionUntil`, the UTC instant when the active suppression
-window ends; it is null when notification is not suppressed. It corresponds
-to `suppressionRemainingMs` and does not change notification timing.
+window ends. It is null when notification is not suppressed or the deadline
+exceeds the supported date range. In the latter case `suppressed` and
+`suppressionRemainingMs` still describe the window.
 
 Phase 17 adds four fixed counts to `evaluations[].unknownReasons`.
 `insufficient_samples`, `unusable_evidence_time`, `insufficient_successes`, and
@@ -65,5 +66,22 @@ UDP 不支持、平台限制和无效历史不参与测量，样本不足不触�
 `complete` 仅在选择非空且所有所选节点均可评估时为 `true`。最新 TCP 测量时间须不晚于评估时刻且距评估时刻不超过 24 小时。陈旧、未来或缺少有效时间的证据视为未知，不触发新告警，也不能单独据此关闭活动事件。规则开启时需要正式 DO 协调器，避免无持久状态时反复通知。规则按需评估，不另建后台扫描。
 
 默认选择前 50 个节点。同一规则的抑制窗口跨节点选择共享，因此恢复仅表示当前所选观测窗口中未再匹配。活动事件持续未恢复时遵守 `suppressSeconds`，只有当前所选页证据完整并且无节点匹配时才会关闭既有事件。空选择或证据不足保持原活动状态，不发出虚假恢复通知。有效证据充足且所选观测恢复后输出固定恢复码（延迟规则为 `HEALTH_LATENCY_RECOVERED`，成功率规则为 `HEALTH_SUCCESS_RATE_RECOVERED`），随后同一规则再次命中可立即通知。历史 v1 DO 状态按活动事件迁移，避免升级瞬间重复通知。
+
+## 十八期 · 逐规则事件状态
+
+`active` 仅列出本次匹配的规则。即使 `active` 为空，仍可能有尚未确认恢复的事件。管理员可查看 `evaluations[].incidentStatus` 来区分以下情况。
+
+| `incidentStatus` | 当前所选页的评估结果 |
+| --- | --- |
+| `opened` | 本次命中，开启新事件。已恢复后再次命中也属于此类。 |
+| `ongoing` | 同一事件继续命中。`active[].suppressed` 和 `notify` 区分抑制和再次通知。 |
+| `recovery_pending` | 已有活动事件，本次无命中但页为空或证据不全。保留原事件，等待完整证据。 |
+| `recovered` | 本次证据完整且无命中，关闭此前活动事件并生成恢复码。 |
+| `clear` | 证据完整且无命中，无活动事件需要关闭。 |
+| `unknown` | 无活动事件，本次无命中且页为空或证据不全。 |
+
+`incidentLastNotifiedAt` 记录该事件最近一次未受抑制的问题通知时间（UTC ISO 8601）。抑制、等待恢复和本次确认恢复均保留原时间。`clear`、`unknown` 返回 `null`。相同通知码在 `notifications` 中合并，每条规则独立记录时间。该时间无法证明外部消息投递成功。
+
+`incidentResetByRuleChange` 只在同 ID 的旧活动事件因规则参数变化被舍弃的当次评估为 `true`。新规则独立计算状态和通知时间，旧事件不会生成恢复码。规则关闭时 `evaluations` 为空。以上字段复用现有 DO 状态，不增加持久化字段或 D1 写入。
 
 监控只有显式 `SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED=true` 且提供管理员会话时才调用该 API，只转发固定通知码。轮询消费抑制窗口，投递失败不会撤销已消费窗口。

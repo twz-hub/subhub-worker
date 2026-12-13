@@ -116,11 +116,14 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 
 const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
+    const params = ctx.url.searchParams;
     let invalid = false;
-    ctx.url.searchParams.forEach((_value, key) => { if (!['limit', 'after'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
-    const limit = ctx.url.searchParams.get('limit') ?? '3';
-    const after = ctx.url.searchParams.get('after');
-    if (invalid || !/^(?:[1-9]|[1-9]\d|100)$/.test(limit) || after !== null && !/^[\w-]{1,128}$/.test(after)) {
+    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
+    const limit = params.get('limit') ?? '3';
+    const after = params.get('after');
+    const wrap = params.get('wrap') ?? '1';
+    if (invalid || !/^(?:[1-9]|[1-9]\d|100)$/.test(limit) || after !== null && !/^[\w-]{1,128}$/.test(after) ||
+        wrap !== '0' && wrap !== '1') {
       throw new PublicError('节点池计划参数无效');
     }
     const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
@@ -128,7 +131,7 @@ const routes: Record<string, Handler> = {
     return ok({ ...planNodePoolBatch(rows.results.map(row => {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
-    }), Number(limit), after), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+    }), Number(limit), after, wrap === '1'), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
   },
   'GET /api/subs/sla': async ctx => {
     if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');

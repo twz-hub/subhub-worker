@@ -13,6 +13,7 @@ export interface NodePoolCandidate {
 export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
+  wrap: boolean;
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
   candidates: Array<NodePoolCandidate & { selectionReason: NodePoolPriority; cursorWrapped: boolean }>;
   nextCursorId: string | null;
@@ -20,6 +21,7 @@ export interface NodePoolBatchPlan {
     cursorWrappedPercent: number | null;
     selectedInventoryPercent: number | null;
     cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
+    remainingAfterPage: number | null;
     nextDeferredPriority: NodePoolPriority | null;
     deferredPriorityBuckets: number;
     priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
@@ -87,12 +89,13 @@ function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cu
   }
 }
 
-export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null): NodePoolBatchPlan {
+export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
-      limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter)) throw invalid();
+      limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter) || typeof wrap !== 'boolean') throw invalid();
   const cursorInput = cursorAfter === null ? undefined : input.find(value => !!value && typeof value === 'object' &&
     !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
   const cursor = cursorInput === undefined ? null : candidate(cursorInput);
+  const rotation = wrap ? cursor : null;
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
   let cursorEligibleAfter = 0, cursorEligibleBefore = 0;
@@ -103,22 +106,25 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     eligible[selectionReason(row)]++;
     if (cursor !== null) {
       if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
-      else cursorEligibleBefore++;
+      else {
+        cursorEligibleBefore++;
+        if (!wrap) continue;
+      }
     }
-    if (heap.length < limit + 1) heapPush(heap, row, cursor);
-    else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
+    if (heap.length < limit + 1) heapPush(heap, row, rotation);
+    else if (compare(row, heap[0], rotation) < 0) heapReplaceRoot(heap, row, rotation);
   }
-  const ranked = heap.sort((left, right) => compare(left, right, cursor));
+  const ranked = heap.sort((left, right) => compare(left, right, rotation));
   const deferred = ranked.length > limit ? ranked[limit] : null;
   const candidates = ranked.slice(0, limit).map(row => ({ ...row,
     selectionReason: selectionReason(row),
-    cursorWrapped: cursor !== null && compareBase(row, cursor) <= 0 }));
+    cursorWrapped: rotation !== null && compareBase(row, rotation) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
   for (const row of candidates) selected[row.selectionReason]++;
   const cursorWrappedSelected = candidates.filter(row => row.cursorWrapped).length;
-  return { version: 1, order: 'never-checked,pinned,oldest,cursor-id',
+  return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', wrap,
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
-    nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
+    nextCursorId: candidates.length && (wrap || deferred !== null) ? candidates[candidates.length - 1].id : null,
     metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length,
       deferredCount: input.length - candidates.length,
       deferredInventoryPercent: input.length ? Math.round((input.length - candidates.length) * 1000 / input.length) / 10 : null,
@@ -129,6 +135,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
       selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
       cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
       cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
+      remainingAfterPage: wrap ? null : input.length - cursorEligibleBefore - candidates.length,
       nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
       deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
       priorityBuckets: priorityReasons.map(reason => ({ reason,

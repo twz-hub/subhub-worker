@@ -25,6 +25,7 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const timestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
 const ALERT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60_000;
 type HealthAlertUnknownReason = 'insufficient_samples' | 'unusable_evidence_time' | 'insufficient_successes' | 'metric_unavailable';
+type HealthAlertIncidentStatus = 'opened' | 'ongoing' | 'recovery_pending' | 'recovered' | 'clear' | 'unknown';
 
 export function normalizeHealthAlertRules(value: unknown = { enabled: false, rules: [] }): HealthAlertRules {
   const invalid = () => new PublicError('health_alert_rules 配置无效');
@@ -106,15 +107,18 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
     suppressionRemainingMs: number | null; suppressionUntil: string | null; notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
+    incidentStatus: HealthAlertIncidentStatus; incidentLastNotifiedAt: string | null; incidentResetByRuleChange: boolean;
     unknownReasons: Record<HealthAlertUnknownReason, number>;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
     medianEligibleEvidenceAgeMs: number | null; p90EligibleEvidenceAgeMs: number | null;
     matchedSelectedPercent: number | null; freshEligibleNodes: number; freshEligiblePercent: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
   for (const rule of settings.rules) {
-    const policySignature = signature(rule);
-    const retained = previous.rules.find(entry => entry.id === rule.id && entry.signature === policySignature);
     if (!settings.enabled) continue;
+    const policySignature = signature(rule);
+    const prior = previous.rules.find(entry => entry.id === rule.id);
+    const retained = prior?.signature === policySignature ? prior : undefined;
+    const incidentResetByRuleChange = prior?.active === true && !retained;
     const nodes = trends.nodes.slice(0, 100);
     let eligibleNodes = 0, matchedNodes = 0;
     const unknownReasons: Record<HealthAlertUnknownReason, number> = {
@@ -146,30 +150,35 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     const freshEligibleCount = eligibleEvidenceAges.filter(age => age < 3_600_000).length;
     const freshEligiblePercent = eligibleEvidenceAges.length
       ? Math.round(freshEligibleCount * 1000 / eligibleEvidenceAges.length) / 10 : null;
-    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
-      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
-      freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
+    const ongoing = retained?.active === true;
+    let incidentStatus: HealthAlertIncidentStatus = complete ? 'clear' : 'unknown';
+    let lastNotifiedAt = ongoing ? retained.lastNotifiedAt : null;
     if (matchedNodes) {
-      const ongoing = retained?.active === true;
+      incidentStatus = ongoing ? 'ongoing' : 'opened';
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;
-      const suppressionRemainingMs = suppressed
-        ? Math.max(0, rule.suppressSeconds * 1000 - (now - retained.lastNotifiedAt)) : null;
-      const suppressionUntil = suppressed
-        ? new Date(retained.lastNotifiedAt + rule.suppressSeconds * 1000).toISOString() : null;
+      const suppressionEnd = suppressed ? retained.lastNotifiedAt + rule.suppressSeconds * 1000 : null;
+      const suppressionRemainingMs = suppressionEnd === null ? null : suppressionEnd - now;
+      const suppressionUntil = timestamp(suppressionEnd) ? new Date(suppressionEnd).toISOString() : null;
       active.push({ ruleId: rule.id, code: CODES[rule.metric], matchedNodes, suppressed,
         suppressionRemainingMs, suppressionUntil, notify: !suppressed });
-      const lastNotifiedAt = suppressed ? retained.lastNotifiedAt : now;
+      lastNotifiedAt = suppressed ? retained.lastNotifiedAt : now;
       state.rules.push({ id: rule.id, signature: policySignature, lastNotifiedAt, active: true });
       if (!suppressed && !notifications.includes(CODES[rule.metric])) notifications.push(CODES[rule.metric]);
-    } else if (retained && retained.active && !complete) {
+    } else if (ongoing && !complete) {
+      incidentStatus = 'recovery_pending';
       state.rules.push(retained);
     } else if (retained) {
-      if (retained.active) {
+      if (ongoing) {
+        incidentStatus = 'recovered';
         const code = recoveryCode(rule.metric);
         if (!notifications.includes(code)) notifications.push(code);
       }
       state.rules.push({ ...retained, active: false });
     }
+    evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
+      incidentStatus, incidentLastNotifiedAt: lastNotifiedAt === null ? null : new Date(lastNotifiedAt).toISOString(), incidentResetByRuleChange,
+      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
+      freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
   }
   return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(),
     scope: 'selected_nodes_retained_tcp_observations', nodeCount: Math.min(100, trends.nodes.length), evaluations, active, notifications } };
