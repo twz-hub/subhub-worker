@@ -1,0 +1,30 @@
+# 来源健康预测二期
+
+`sourceHealthForecastReport(rows, nowMs?)` 为已有同步观测生成确定性、仅供分诊的健康展望。最多100个来源，使用固定失败率阈值及最近一次成功/失败时间；不足3次尝试时风险为 `unknown`。输出包含 low/moderate/high 风险、观测样本置信度、最近失败是否晚于最近成功及固定 finding codes。
+
+每个来源的 `staleInMs` 是距离固定7天陈旧阈值剩余时间的只读诊断：缺少有效成功时间时为 `null`，达到边界或超过边界时为 `0`。风险判定仍在成功年龄严格大于7天时才标陈旧，因此倒计时为0本身不意味着已经触发陈旧风险。
+
+每个来源的 `lastErrorAgeMs` 是相对于报告生成时间的最近错误年龄，仅当错误时间有效且不晚于生成时间时返回非负毫秒数；没有错误时间或时间在未来时为 `null`。此字段只帮助面板判断错误证据的新旧，不改变失败率、风险或趋势判定，也不反射错误文本。
+
+Phase 11 adds `severeStaleInMs`, the non-negative time remaining until the
+fixed 14-day severe-staleness threshold. It is `null` without a valid success
+timestamp and zero at or beyond the boundary. The high-risk boundary remains
+strictly older than 14 days; this countdown does not alter risk or findings.
+
+Phase 12 adds `confidenceSamplesToNext`, the bounded number of additional
+attempts before the next sample-count confidence tier: `none` to `low` needs
+one attempt, `low` to `medium` reaches five cumulative attempts, and `medium`
+to `high` reaches ten. It is `null` once confidence is already high. This is a
+sample-count explanation only, not a calibration or prediction guarantee.
+
+Phase 13 adds `failureRateToHighRiskMarginPoints`, the percentage-point
+distance from the fixed 50% failure-rate high-risk boundary. It is `null` when
+there are no attempts, zero at the boundary, and negative above it. It describes
+only the failure-rate criterion; other conditions can still produce high risk,
+and the field does not change risk or findings.
+
+当前持久数据只保存累计计数和最后尝试/成功/错误时间，没有逐次趋势序列。故 `trend` 仅表示失败是否晚于成功，不是统计趋势；高 confidence 只说明尝试样本数较多，不是预测准确度。该工具没有模型训练、概率承诺、外部探测、重试、来源停用或写入行为。
+
+响应只暴露来源 ID、有限计数、固定代码和时间/风险字段；来源名称、URL、流量、错误文本及凭据不会被反射。无效对象安全回落为空观测；重复 ID 或超出上限整体拒绝。
+
+管理员 `GET /api/subs/forecast` 返回最多100个现存来源的只读风险展望，不接受查询参数，不改变来源启停或调度。

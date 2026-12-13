@@ -20,8 +20,9 @@ const SECURITY_ROUTES: Record<string, Handler> = {
       ctx.env.DB.prepare(`SELECT
         SUM(CASE WHEN username GLOB 'ip:*' AND failures>=100 AND locked_until>? THEN 1 ELSE 0 END) AS locked_login_ips,
         SUM(CASE WHEN username GLOB 'login:*' AND failures>=10 AND locked_until>? THEN 1 ELSE 0 END) AS locked_login_pairs,
-        SUM(CASE WHEN username GLOB 'register-attempt:*' AND failures>=30 AND locked_until>? THEN 1 ELSE 0 END) AS registration_throttles
-        FROM login_attempts`).bind(current, current, current),
+        SUM(CASE WHEN username GLOB 'register-attempt:*' AND failures>=30 AND locked_until>? THEN 1 ELSE 0 END) AS registration_throttles,
+        MAX(CASE WHEN username='auth-work:login' AND locked_until>? THEN failures ELSE 0 END) AS password_work_reserved
+        FROM login_attempts`).bind(current, current, current, current),
     ]);
     const accountRow = accounts.results[0] || {};
     const attemptRow = attempts.results[0] || {};
@@ -47,6 +48,14 @@ const SECURITY_ROUTES: Record<string, Handler> = {
         registration_throttles: Number(attemptRow.registration_throttles || 0),
       },
       session_model: 'signed-cookie-versioned',
+      login_audit: {
+        scope: 'active_reservation_windows',
+        password_work_window_seconds: 60,
+        password_work_limit: 60,
+        password_work_reserved: Number(attemptRow.password_work_reserved || 0),
+        password_work_throttled: Number(attemptRow.password_work_reserved || 0) >= 60,
+        stores_rejected_request_history: false,
+      },
     });
   },
   'POST /api/security/revoke-sessions': async ctx => {

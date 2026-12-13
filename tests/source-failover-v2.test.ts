@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { normalizeSourceFailoverState, planSourceFailover, validateSourceFailoverPolicy } from '../src/source-failover-v2';
+
+const now = 1_800_000_000_000;
+const policy = { version: 1 as const, enabled: true, groups: [{ id: 'main', primarySourceId: 'primary', backupSourceIds: ['backup-a', 'backup-b'] }], minAttempts: 3, maxFailureRate: 0.5, maxStaleSeconds: 3600, cooldownSeconds: 600 };
+const obs = (attempts: number, successes: number, at = now - 1000, error?: string) => ({ attempts, successes, lastSyncAt: at, lastAttemptAt: at, lastError: error ? { code: error, at: now } : null });
+
+test('failover plan recommends the first eligible backup without switching or leaking details', () => {
+  const result = planSourceFailover(policy, { sources: { primary: obs(5, 1), 'backup-a': obs(4, 4), 'backup-b': obs(4, 3) } }, undefined, now);
+  assert.equal(result.automaticSwitching, false);
+  assert.equal(result.decisions[0].status, 'failover_recommended');
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
+  assert.equal(result.decisions[0].backupPriorityIndex, 0);
+  assert.equal(result.decisions[0].notification, true);
+  assert.equal(result.decisions[0].primary.attemptAgeMs, 1000);
+  assert.equal(result.decisions[0].backups[0].attemptAgeMs, 1000);
+  assert.doesNotMatch(JSON.stringify(result), /https?:\/\/|password|token/);
+});
+
+test('attempt ages expose only valid non-future timestamps and do not affect eligibility', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: { ...obs(4, 2), lastAttemptAt: now - 12_345 },
+    'backup-a': { ...obs(4, 4), lastAttemptAt: now + 1 },
+    'backup-b': { ...obs(4, 4), lastAttemptAt: 'PRIVATE_TIMESTAMP' },
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.attemptAgeMs, 12_345);
+  assert.equal(result.decisions[0].backups[0].lastAttemptAt, null);
+  assert.equal(result.decisions[0].backups[0].attemptAgeMs, null);
+  assert.equal(result.decisions[0].backups[1].lastAttemptAt, null);
+  assert.equal(result.decisions[0].backups[1].attemptAgeMs, null);
+  assert.equal(result.decisions[0].backups[0].eligible, true);
+});
+
+test('success stale countdown is bounded and remains diagnostic only', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 4, now - 1_000),
+    'backup-a': obs(4, 4, now - 3_599_000),
+    'backup-b': obs(4, 4, now - 3_601_000),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.successStaleRemainingMs, 3_599_000);
+  assert.equal(result.decisions[0].primary.successStaleOverdueMs, 0);
+  assert.equal(result.decisions[0].backups[0].successStaleRemainingMs, 1_000);
+  assert.equal(result.decisions[0].backups[0].successStaleOverdueMs, 0);
+  assert.equal(result.decisions[0].backups[0].eligible, true);
+  assert.equal(result.decisions[0].backups[1].successStaleRemainingMs, 0);
+  assert.equal(result.decisions[0].backups[1].successStaleOverdueMs, 1_000);
+  assert.equal(result.decisions[0].backups[1].eligible, false);
+
+  const unknown = planSourceFailover(policy, { sources: {
+    primary: { ...obs(4, 1), lastSyncAt: now + 1 },
+  } }, undefined, now);
+  assert.equal(unknown.decisions[0].primary.successStaleRemainingMs, null);
+  assert.equal(unknown.decisions[0].primary.successStaleOverdueMs, null);
+});
+
+test('timestamp order diagnostics identify contradictory clocks without changing health eligibility', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: { ...obs(4, 4), lastAttemptAt: now - 2_000, lastSyncAt: now - 1_000 },
+    'backup-a': { ...obs(4, 4), lastAttemptAt: now + 1, lastSyncAt: now - 1_000 },
+    'backup-b': { ...obs(4, 4), lastAttemptAt: null },
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.timestampOrder, 'attempt_before_success');
+  assert.equal(result.decisions[0].primary.eligible, true);
+  assert.equal(result.decisions[0].backups[0].timestampOrder, 'unknown');
+  assert.equal(result.decisions[0].backups[0].eligible, true);
+  assert.equal(result.decisions[0].backups[1].timestampOrder, 'unknown');
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|https?:\/\//);
+});
+
+test('healthy primary, unknown, quota and parse failures are held conservatively', () => {
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 4) } }, undefined, now).decisions[0].status, 'primary_healthy');
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(1, 0), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].status, 'held');
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 2, now - 1000, 'quota_limited'), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].reason, 'PRIMARY_QUOTA_LIMITED');
+  assert.equal(planSourceFailover(policy, { sources: { primary: obs(4, 2, now - 1000, 'parse_failed'), 'backup-a': obs(4, 4) } }, undefined, now).decisions[0].reason, 'PRIMARY_PARSE_FAILED');
+});
+
+test('active fetch and sync failures expose distinct fixed primary reasons', () => {
+  const fetchFailure = planSourceFailover(policy, { sources: {
+    primary: obs(4, 2, now - 1000, 'fetch_failed'), 'backup-a': obs(4, 4),
+  } }, undefined, now).decisions[0];
+  assert.equal(fetchFailure.primaryReason, 'PRIMARY_FETCH_FAILED');
+  assert.equal(fetchFailure.status, 'failover_recommended');
+  const syncFailure = planSourceFailover(policy, { sources: {
+    primary: obs(4, 2, now - 1000, 'sync_failed'), 'backup-a': obs(4, 4),
+  } }, undefined, now).decisions[0];
+  assert.equal(syncFailure.primaryReason, 'PRIMARY_SYNC_FAILED');
+  assert.equal(syncFailure.status, 'failover_recommended');
+  assert.doesNotMatch(JSON.stringify([fetchFailure, syncFailure]), /PRIVATE_URL|password|token/);
+});
+
+test('eligibility diagnostics explain bounded backup blockers using fixed codes only', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': { attempts: 1, successes: 0, lastSyncAt: null, lastAttemptAt: now, lastError: { code: 'parse_failed', at: now, message: 'PRIVATE_URL' } },
+    'backup-b': obs(4, 4, now - 7_200_000),
+  } }, undefined, now);
+  assert.deepEqual(result.decisions[0].backups.map(backup => backup.eligibilityReasons), [
+    ['INSUFFICIENT_ATTEMPTS', 'NO_SUCCESS', 'FAILURE_RATE_EXCEEDED', 'ACTIVE_SYNC_ERROR'],
+    ['SUCCESS_STALE'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_URL|message|password|token/);
+});
+
+test('attempt gap quantifies the configured eligibility gate without changing selection', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(2, 1),
+    'backup-a': obs(1, 1),
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.attemptsBelowMinimum, 1);
+  assert.equal(result.decisions[0].backups[0].attemptsBelowMinimum, 2);
+  assert.equal(result.decisions[0].backups[0].eligible, false);
+  assert.equal(result.decisions[0].backups[1].attemptsBelowMinimum, 0);
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-b');
+});
+
+test('backup priority index identifies which ordered fallback was selected', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': obs(4, 1),
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-b');
+  assert.equal(result.decisions[0].backupPriorityIndex, 1);
+
+  const healthy = planSourceFailover(policy, { sources: { primary: obs(4, 4) } }, undefined, now);
+  assert.equal(healthy.decisions[0].backupPriorityIndex, null);
+
+  const unavailable = planSourceFailover(policy, { sources: { primary: obs(1, 0) } }, undefined, now);
+  assert.equal(unavailable.decisions[0].backupPriorityIndex, null);
+});
+
+test('error ages expose only valid non-future timestamps and never change eligibility', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: { ...obs(4, 2), lastSyncAt: now - 4000, lastError: { code: 'fetch_failed', at: now - 3210 } },
+    'backup-a': { ...obs(4, 4), lastError: { code: 'sync_failed', at: now + 1 } },
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.lastErrorAgeMs, 3210);
+  assert.equal(result.decisions[0].primary.eligible, false);
+  assert.equal(result.decisions[0].backups[0].lastErrorAgeMs, null);
+  assert.equal(result.decisions[0].backups[0].eligible, false);
+  assert.equal(result.decisions[0].backups[1].lastErrorAgeMs, null);
+  assert.equal(result.decisions[0].backups[1].eligible, true);
+});
+
+test('cooldown suppresses duplicate recommendation and state is bounded', () => {
+  const first = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, undefined, now);
+  assert.equal(first.decisions[0].cooldownRemainingMs, null);
+  const second = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 1000);
+  assert.equal(second.decisions[0].status, 'cooldown');
+  assert.equal(second.decisions[0].notification, false);
+  assert.equal(second.decisions[0].cooldownRemainingMs, 599_000);
+  const expired = planSourceFailover(policy, { sources: { primary: obs(4, 1), 'backup-a': obs(4, 4) } }, first.state, now + 600_000);
+  assert.equal(expired.decisions[0].cooldownRemainingMs, null);
+  const hostile = JSON.parse('{"version":1,"groups":{"__proto__":{"lastRecommendedSourceId":"x","lastRecommendedAt":1800000000000}}}');
+  assert.equal(normalizeSourceFailoverState(hostile, now).groups['__proto__'].lastRecommendedSourceId, 'x');
+});
+
+test('strict policy validation rejects duplicate or unsafe groups and disabled policy stays advisory', () => {
+  assert.throws(() => validateSourceFailoverPolicy({ ...policy, groups: [{ ...policy.groups[0], backupSourceIds: ['backup-a', 'backup-a'] }] }));
+  assert.throws(() => validateSourceFailoverPolicy({ ...policy, maxFailureRate: 2 }));
+  const disabled = planSourceFailover({ ...policy, enabled: false }, { sources: {} }, undefined, now);
+  assert.equal(disabled.decisions[0].status, 'disabled');
+});

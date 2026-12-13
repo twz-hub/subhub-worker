@@ -20,6 +20,7 @@ class MemoryD1 {
 
   constructor() {
     this.db.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
+    this.db.exec(readFileSync(new URL('../migrations/0004_subscription_content_hash.sql', import.meta.url), 'utf8'));
     this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('fingerprint_version', '2');
   }
 
@@ -107,28 +108,28 @@ test('confirming an all-invalid manual import remains rejected without node writ
   assert.equal(view.networkCalls(), 0);
 });
 
-test('unsupported XHTTP links preview with guidance and cannot create incomplete nodes', async t => {
+test('invalid XHTTP links preview with guidance and cannot create incomplete nodes', async t => {
   const view = await fixture(t);
   const value = 'vless://11111111-1111-4111-8111-111111111111@edge.example.invalid:443?' +
-    'security=tls&type=xhttp&path=%2Frequired&host=front.example.invalid&mode=packet-up';
+    'security=tls&type=xhttp&path=%2Frequired&host=front.example.invalid&mode=invalid';
   const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value });
   assert.equal(preview.status, 200);
   assert.equal(preview.data.count, 0);
   assert.equal(preview.data.new_count, 0);
   assert.deepEqual(preview.data.items, []);
-  assert.match(preview.data.errors[0], /XHTTP.*Clash YAML/);
+  assert.match(preview.data.errors[0], /XHTTP mode/);
 
   const imported = await view.post('/api/nodes/import', { mode: 'text', value });
   assert.equal(imported.status, 400);
-  assert.match(imported.data.error, /XHTTP.*Clash YAML/);
+  assert.match(imported.data.error, /XHTTP mode/);
   assert.equal(view.database.db.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
   assert.equal(view.networkCalls(), 0);
 });
 
-test('pinned Hysteria2 preview explains rejection and confirmation cannot create a downgraded node', async t => {
+test('invalid Hysteria2 pins are rejected without creating a downgraded node', async t => {
   const view = await fixture(t);
   for (const scheme of ['hy2', 'hysteria2']) {
-    const uri = `${scheme}://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=${'ab'.repeat(32)}`;
+    const uri = `${scheme}://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=invalid`;
     for (const value of [uri, Buffer.from(uri).toString('base64')]) {
       const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value });
       assert.equal(preview.status, 200);
@@ -146,23 +147,24 @@ test('pinned Hysteria2 preview explains rejection and confirmation cannot create
   assert.equal(view.networkCalls(), 0);
 });
 
-test('mixed Hysteria2 import adds only unpinned nodes and preserves the pin error from preview', async t => {
+test('mixed Hysteria2 import persists both unpinned and pinned nodes', async t => {
   const view = await fixture(t);
   const value = 'hy2://synthetic-password@valid.example.invalid:443/#valid\n' +
     `hy2://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=${'ab'.repeat(32)}#pinned`;
   const preview = await view.post('/api/nodes/preview-import', { mode: 'text', value });
   assert.equal(preview.status, 200);
-  assert.equal(preview.data.count, 1);
-  assert.equal(preview.data.new_count, 1);
-  assert.match(preview.data.errors[0], /第 2 行.*pinSHA256/);
+  assert.equal(preview.data.count, 2);
+  assert.equal(preview.data.new_count, 2);
+  assert.deepEqual(preview.data.errors, []);
   const imported = await view.post('/api/nodes/import', { mode: 'text', value });
   assert.equal(imported.status, 200);
-  assert.equal(imported.data.added, 1);
+  assert.equal(imported.data.added, 2);
   assert.deepEqual(imported.data.errors, preview.data.errors);
   const rows = view.database.db.prepare('SELECT server,detail FROM nodes').all();
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].server, 'valid.example.invalid');
-  assert.equal(JSON.parse(String(rows[0].detail))['skip-cert-verify'], undefined);
+  assert.equal(rows.length, 2);
+  const pinned = rows.find(row => row.server === 'pinned.example.invalid')!;
+  assert.equal(JSON.parse(String(pinned.detail)).fingerprint, 'ab'.repeat(32));
+  assert.equal(JSON.parse(String(pinned.detail))['skip-cert-verify'], true);
   assert.equal(view.networkCalls(), 0);
 });
 

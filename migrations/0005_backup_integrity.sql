@@ -1,0 +1,1 @@
+ALTER TABLE backups ADD COLUMN sha256 TEXT;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { fingerprint } from '../src/parser.ts';
-import { syncSubscription } from '../src/store.ts';
+import { syncSubscription, syncSubscriptionContent } from '../src/store.ts';
 import type { Env } from '../src/types.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
@@ -30,7 +30,8 @@ class MemoryDB {
   }
   execute(statement: MemoryStatement): Row[] {
     const { sql, values } = statement;
-    if (sql.startsWith('SELECT id,fingerprint,source FROM nodes')) {
+    if (sql === 'SELECT key, value FROM settings') return [];
+    if (sql.startsWith('SELECT id,fingerprint,source,name,country,pinned FROM nodes')) {
       const ids = new Set(JSON.parse(values[0]));
       return this.nodes.filter(node => ids.has(node.id)).map(node => ({ ...node }));
     }
@@ -42,11 +43,11 @@ class MemoryDB {
     }
     this.writes.push(statement);
     if (sql.startsWith('UPDATE subscriptions SET node_ids=')) {
-      const sub = this.subscriptions.find(sub => sub.id === values[5]);
+      const sub = this.subscriptions.find(sub => sub.id === values[6]);
       assert.ok(sub, 'the referenced subscription must exist');
       Object.assign(sub, {
         node_ids: values[0], last_sync: values[1], last_attempt: values[2],
-        traffic: values[3], traffic_updated: values[4],
+        traffic: values[3], traffic_updated: values[4], content_hash: values[5],
       });
       return [];
     }
@@ -55,6 +56,10 @@ class MemoryDB {
       for (let i = this.nodes.length - 1; i >= 0; i--) {
         if (ids.has(this.nodes[i].id) && this.nodes[i].source.startsWith('sub:')) this.nodes.splice(i, 1);
       }
+      return [];
+    }
+    if (sql.startsWith('UPDATE nodes SET\n    name=json_extract')) {
+      for (const update of JSON.parse(values[0])) Object.assign(this.nodes.find(node => node.id === update.id)!, { name: update.name, country: update.country });
       return [];
     }
     if (sql.startsWith('INSERT INTO nodes')) {
@@ -129,12 +134,12 @@ test('an unknown line in a Base64 feed cannot silently remove a previous node', 
 
 test('unsupported XHTTP links abort source synchronization before planning removals', async t => {
   const xhttp = 'vless://11111111-1111-4111-8111-111111111111@edge.example.invalid:443?' +
-    'security=tls&type=xhttp&path=%2Frequired&mode=packet-up';
+    'security=tls&type=xhttp&path=%2Frequired&mode=unsupported-mode';
   await assertRejectedWithoutWrites(t, `${uri('a')}\n${xhttp}`);
 });
 
 test('pinned Hysteria2 links abort source synchronization without altering the previous inventory', async t => {
-  const pinned = `hy2://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=${'ab'.repeat(32)}`;
+  const pinned = 'hy2://synthetic-password@pinned.example.invalid:443/?insecure=1&pinSHA256=invalid';
   const mixed = `${uri('a')}\n${pinned}`;
   await assertRejectedWithoutWrites(t, mixed);
   await assertRejectedWithoutWrites(t, Buffer.from(mixed).toString('base64'));
@@ -216,4 +221,57 @@ test('missing or rejecting egress preserves saved subscription data before any w
   }
   assert.equal(dnsCalls, 2);
   assert.equal(ordinaryTargetCalls, 0);
+});
+
+test('an unchanged body skips parsing and all D1 operations even when traffic headers change', async () => {
+  const { db, env, sub } = await fixture();
+  const body = clash([proxy('a'), proxy('b')]);
+  await syncSubscriptionContent(env, sub, body, 'upload=2;download=3;total=100');
+  const before = db.snapshot();
+  db.writes.length = 0;
+  db.prepared.length = 0;
+  const result = await syncSubscriptionContent(env, sub, body, 'upload=9;download=10;total=100');
+  assert.equal(result.unchanged, true);
+  assert.deepEqual(db.snapshot(), before);
+  assert.equal(db.writes.length, 0);
+  assert.equal(db.prepared.length, 0);
+});
+
+test('a changed body only writes provider node renames and source metadata', async () => {
+  const { db, env, sub } = await fixture();
+  const renamed = proxy('a'); renamed.name = 'renamed';
+  await syncSubscriptionContent(env, sub, clash([renamed, proxy('b')]));
+  assert.equal(db.nodes.find(node => node.id === 'node-a')?.name, 'renamed');
+  assert.equal(db.nodes.find(node => node.id === 'node-b')?.name, 'b');
+  assert.equal(db.writes.length, 2);
+  assert.equal(db.writes.some(statement => /INSERT INTO nodes|DELETE FROM nodes/.test(statement.sql)), false);
+});
+
+test('manual body synchronization remains available with remote HTTP disabled and keeps traffic metadata', async t => {
+  const { db, env, sub } = await fixture();
+  env.REMOTE_HTTP_ENABLED = 'false';
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('UNEXPECTED_NETWORK'); });
+  await syncSubscriptionContent(env, sub, clash([proxy('a'), proxy('b')]), 'upload=20;download=30;total=1000;expire=1790000000');
+  assert.deepEqual(JSON.parse(sub.traffic), { upload: 20, download: 30, total: 1000, expire: 1790000000 });
+  assert.ok(sub.traffic_updated);
+  assert.match(sub.content_hash!, /^[a-f0-9]{64}$/);
+  assert.equal(db.writes.length, 1);
+});
+
+test('bulk source renames use bounded JSON updates and preserve node identity and health', async () => {
+  const nodes: Row[] = [];
+  const proxies: Row[] = [];
+  for (let index = 0; index < 1200; index++) {
+    const oldName = 'bulk-' + index;
+    nodes.push({ id: oldName, name: oldName, fingerprint: await fingerprint(detail(oldName)), source: 'sub:bulk', status: 'alive' });
+    proxies.push({ ...proxy(oldName), name: 'renamed-' + index });
+  }
+  const sub: Row = { id: 'bulk', node_ids: JSON.stringify(nodes.map(node => node.id)) };
+  const db = new MemoryDB(nodes, [sub]);
+  await syncSubscriptionContent({ DB: db } as unknown as Env, sub, clash(proxies));
+  assert.equal(db.writes.length, 3, 'one source update plus two bounded rename statements');
+  assert.equal(nodes[0].name, 'renamed-0');
+  assert.equal(nodes[1199].name, 'renamed-1199');
+  assert.equal(nodes[1199].status, 'alive');
+  assert.equal(nodes[1199].id, 'bulk-1199');
 });

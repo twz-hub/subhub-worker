@@ -177,6 +177,23 @@ test('catalog search, facets, sorting and pagination act over the entire publish
   assert.equal((await json('GET /api/my/nodes', '?q=PRIVATE_HOST')).filtered, 0);
 });
 
+test('catalog refuses oversized published inventories instead of returning partial results', async t => {
+  const { db, json, call } = fixture(t); db.approve();
+  const insert = db.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,status,created)
+    VALUES(?,?, '{}','ss','synthetic.example.invalid',443,?,'US','alive','2026-12-10')`);
+  for (let index = 0; index < 5_000; index++) insert.run('node-' + index, 'Node ' + index, 'fingerprint-' + index);
+  const complete = await json('GET /api/my/nodes', '?limit=1');
+  assert.equal(complete.total, 5_000);
+  assert.equal(complete.summary.total, 5_000);
+  insert.run('node-over-limit', 'Node over limit', 'fingerprint-over-limit');
+  const response = await call('GET /api/my/nodes');
+  assert.equal(response.status, 503);
+  const body = await response.json();
+  assert.deepEqual(body, { ok: false, error: '线路目录超过个人工作台处理上限，请联系管理员。' });
+  assert.doesNotMatch(JSON.stringify(body), /node-over-limit|fingerprint|server/);
+  assert.match(db.queries.find(sql => /FROM nodes/.test(sql)) || '', /LIMIT \?/);
+});
+
 test('favorite IDs filter before pagination while keeping the full catalog summary and empty IDs mean no matches', async t => {
   const { db, json } = fixture(t); db.approve();
   for (const id of ['a', 'b', 'c']) db.node(id, id.toUpperCase());
@@ -245,6 +262,44 @@ test('compatibility checks use the actual target converters and reveal counts wi
   assert.doesNotMatch(JSON.stringify([clash, singbox, base64]), /PRIVATE_|uk-|server|password|outbounds|proxies/);
 });
 
+test('compatibility reports an explicit bounded result when inventory exceeds the workspace limit', async t => {
+  const { db, call } = fixture(t); db.approve();
+  const insert = db.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,status,created)
+    VALUES(?,?, '{}','ss','synthetic.example.invalid',443,?,'US','alive','2026-12-10')`);
+  for (let index = 0; index < 5_001; index++) insert.run('node-' + index, 'Node ' + index, 'fingerprint-' + index);
+  const response = await call('GET /api/my/subscription/check');
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.check.ready, false);
+  assert.equal(body.check.exported, 0);
+  assert.match(body.check.issues[0], /超过个人工作台处理上限/);
+  assert.doesNotMatch(JSON.stringify(body), /node-5000|fingerprint|synthetic\.example/);
+});
+
+test('compatibility rejects oversized aggregate connection details without returning partial counts', async t => {
+  const { db, call } = fixture(t); db.approve();
+  db.node('large', 'Large', { detail: { password: 'PRIVATE_' + 'x'.repeat(2 * 1024 * 1024) } });
+  const response = await call('GET /api/my/subscription/check');
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.check.ready, false);
+  assert.equal(body.check.exported, 0);
+  assert.match(body.check.issues[0], /超过个人工作台处理上限/);
+  assert.doesNotMatch(JSON.stringify(body), /PRIVATE_|password|Large/);
+});
+
+test('compatibility detail budget counts encoded UTF-8 bytes rather than characters', async t => {
+  const { db, call } = fixture(t); db.approve();
+  db.node('unicode-large', 'Unicode', { detail: { password: '界'.repeat(700_000) } });
+  const response = await call('GET /api/my/subscription/check');
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.check.ready, false);
+  assert.equal(body.check.exported, 0);
+  assert.match(body.check.issues[0], /超过个人工作台处理上限/);
+  assert.doesNotMatch(JSON.stringify(body), /界|password/);
+});
+
 test('empty and malformed inventories produce an actionable check without claiming a usable configuration', async t => {
   const { db, json } = fixture(t); db.approve();
   const empty = (await json('GET /api/my/subscription/check')).check;
@@ -257,7 +312,7 @@ test('empty and malformed inventories produce an actionable check without claimi
 
 test('compatibility checks reject unknown targets and recheck approval before using a warm format cache', async t => {
   const { db, json, call, memoLoads, cache } = fixture(t, true); db.approve(); db.node('one', 'One');
-  for (const query of ['?target=links', '?target=', '?target=clash&target=base64']) {
+  for (const query of ['?target=links', '?target=', '?target=clash&target=base64', '?target=clash&unexpected=value']) {
     assert.equal((await call('GET /api/my/subscription/check', 'alice', {}, query)).status, 400);
   }
   await json('GET /api/my/subscription/check', '?target=singbox'); await json('GET /api/my/subscription/check', '?target=singbox');

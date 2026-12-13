@@ -33,7 +33,7 @@ class MemoryD1 {
   readonly connection = new DatabaseSync(':memory:');
   constructor() {
     this.connection.exec('PRAGMA foreign_keys=ON;');
-    for (const migration of ['0001_initial.sql', '0002_free_indexes.sql', '0003_subscription_access.sql']) {
+    for (const migration of ['0001_initial.sql', '0002_free_indexes.sql', '0003_subscription_access.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql']) {
       this.connection.exec(readFileSync(new URL('../migrations/' + migration, import.meta.url), 'utf8'));
     }
   }
@@ -125,4 +125,19 @@ test('synthetic backup encrypts, decrypts and restores with current migrations w
   assert.equal(targetEnv.SESSION_SECRET, sessionSecretBefore);
   assert.equal(targetEnv.REMOTE_HTTP_ENABLED, 'false');
   assert.equal(source.rows('SELECT COUNT(*) AS count FROM nodes')[0].count, 1);
+});
+
+test('failed restore rolls back replaced business data without changing accounts', async t => {
+  const target = new MemoryD1();
+  t.after(() => target.connection.close());
+  const env = { DB: target, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
+  const payload = { version: 3, nodes: [{ id: 'original-node', name: 'Original',
+    detail: { type: 'ss', server: 'original.example.com', port: 443, cipher: 'aes-128-gcm', password: 'synthetic' } }],
+    tokens: [], subs: [], settings: {} };
+  await restoreBackup(env, payload);
+  const before = target.rows('SELECT * FROM nodes');
+  target.connection.exec("CREATE TRIGGER fail_restore BEFORE INSERT ON nodes BEGIN SELECT RAISE(ABORT,'synthetic rollback failure'); END;");
+  await assert.rejects(restoreBackup(env, payload), /synthetic rollback failure/);
+  assert.deepEqual(target.rows('SELECT * FROM nodes'), before);
+  assert.equal(env.REMOTE_HTTP_ENABLED, 'false');
 });

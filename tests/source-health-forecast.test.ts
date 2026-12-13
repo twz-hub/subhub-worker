@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { forecastSourceHealth, sourceHealthForecastReport, SOURCE_HEALTH_FORECAST_LIMITS } from '../src/source-health-forecast';
+
+test('forecast remains unknown below minimum evidence and derives conservative risk from retained observations', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(forecastSourceHealth('empty', {}, now).risk, 'unknown');
+  const low = forecastSourceHealth('stable', { attempts: 10, successes: 10, lastSyncAt: now - 1000, lastAttemptAt: now - 500 }, now);
+  assert.equal(low.risk, 'low');
+  assert.equal(low.trend, 'stable');
+  const moderate = forecastSourceHealth('aging', { attempts: 4, successes: 4, lastSyncAt: now - 8 * 86_400_000 }, now);
+  assert.equal(moderate.risk, 'moderate');
+  assert.equal(moderate.staleInMs, 0);
+  const failed = forecastSourceHealth('recent-fail', { attempts: 8, successes: 6, lastSyncAt: now - 100_000,
+    lastAttemptAt: now - 50_000, lastError: { code: 'fetch_failed', at: now - 50_000 } }, now);
+  assert.equal(failed.risk, 'high');
+  assert.equal(failed.trend, 'deteriorating');
+  assert.equal(failed.lastErrorAgeMs, 50_000);
+  assert.deepEqual(failed.findings, ['SYNC_FAILURE_RATE_ELEVATED', 'SYNC_FAILURE_AFTER_LAST_SUCCESS']);
+});
+
+test('forecast reports time remaining until stale evidence without changing risk thresholds', () => {
+  const now = 1_800_000_000_000;
+  const fresh = forecastSourceHealth('fresh', { attempts: 3, successes: 3, lastSyncAt: now - 6 * 86_400_000 }, now);
+  const boundary = forecastSourceHealth('boundary', { attempts: 3, successes: 3,
+    lastSyncAt: now - SOURCE_HEALTH_FORECAST_LIMITS.staleAfterMs }, now);
+  const missing = forecastSourceHealth('missing', { attempts: 3, successes: 0 }, now);
+  const futureError = forecastSourceHealth('future-error', { attempts: 3, successes: 0,
+    lastError: { code: 'fetch_failed', at: now + 1 } }, now);
+  assert.equal(fresh.staleInMs, 86_400_000);
+  assert.equal(fresh.confidenceSamplesToNext, 2);
+  assert.equal(boundary.staleInMs, 0);
+  assert.equal(boundary.risk, 'low');
+  assert.equal(missing.staleInMs, null);
+  assert.equal(missing.lastErrorAgeMs, null);
+  assert.equal(futureError.lastErrorAgeMs, null);
+  assert.equal(futureError.confidenceSamplesToNext, 2);
+});
+
+test('forecast reports the bounded sample gap to the next confidence tier', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(forecastSourceHealth('empty', {}, now).confidenceSamplesToNext, 1);
+  assert.equal(forecastSourceHealth('low', { attempts: 4 }, now).confidenceSamplesToNext, 1);
+  assert.equal(forecastSourceHealth('medium', { attempts: 5 }, now).confidenceSamplesToNext, 5);
+  assert.equal(forecastSourceHealth('high', { attempts: 10 }, now).confidenceSamplesToNext, null);
+});
+
+test('forecast reports distance to the high failure-rate boundary without changing risk', () => {
+  const now = 1_800_000_000_000;
+  const noAttempts = forecastSourceHealth('empty', {}, now);
+  const below = forecastSourceHealth('below', { attempts: 3, successes: 2 }, now);
+  const at = forecastSourceHealth('at', { attempts: 4, successes: 2 }, now);
+  const above = forecastSourceHealth('above', { attempts: 3, successes: 1 }, now);
+  assert.equal(noAttempts.failureRateToHighRiskMarginPoints, null);
+  assert.equal(below.failureRateToHighRiskMarginPoints, 16.7);
+  assert.equal(below.risk, 'moderate');
+  assert.equal(at.failureRateToHighRiskMarginPoints, 0);
+  assert.equal(at.risk, 'high');
+  assert.equal(above.failureRateToHighRiskMarginPoints, -16.7);
+  assert.equal(above.risk, 'high');
+});
+
+test('forecast reports time remaining to severe stale evidence without changing risk', () => {
+  const now = 1_800_000_000_000;
+  const before = forecastSourceHealth('before', { attempts: 3, successes: 3,
+    lastSyncAt: now - 10 * 86_400_000 }, now);
+  const boundary = forecastSourceHealth('boundary', { attempts: 3, successes: 3,
+    lastSyncAt: now - SOURCE_HEALTH_FORECAST_LIMITS.severeStaleAfterMs }, now);
+  const beyond = forecastSourceHealth('beyond', { attempts: 3, successes: 3,
+    lastSyncAt: now - SOURCE_HEALTH_FORECAST_LIMITS.severeStaleAfterMs - 1 }, now);
+  const missing = forecastSourceHealth('missing', { attempts: 3, successes: 0 }, now);
+  assert.equal(before.severeStaleInMs, 4 * 86_400_000);
+  assert.equal(boundary.severeStaleInMs, 0);
+  assert.equal(boundary.risk, 'moderate');
+  assert.equal(beyond.severeStaleInMs, 0);
+  assert.equal(beyond.risk, 'high');
+  assert.equal(missing.severeStaleInMs, null);
+});
+
+test('forecast bounds sources, contains hostile observation shapes and reveals no provider details', () => {
+  const now = 1_800_000_000_000;
+  const result = sourceHealthForecastReport([
+    { id: 'source-a', observation: 1 },
+    { id: '__proto__', observation: { attempts: 3, successes: 0, lastError: { code: 'fetch_failed', at: now, text: 'PRIVATE https://secret.invalid/token' } } },
+  ], now);
+  assert.equal(result.sources.length, 2);
+  assert.equal(result.sources[0].sourceId, '__proto__');
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|secret\.invalid|token/);
+  assert.equal(result.sources[0].lastErrorAgeMs, 0);
+  assert.throws(() => sourceHealthForecastReport(Array.from({ length: SOURCE_HEALTH_FORECAST_LIMITS.sources + 1 }, (_, index) => ({ id: 's' + index }))));
+  assert.throws(() => sourceHealthForecastReport([{ id: 'x' }, { id: 'x' }]));
+});

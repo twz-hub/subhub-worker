@@ -1,0 +1,38 @@
+# Subscription source failover (phase 2)
+
+`src/source-failover-v2.ts` produces a bounded, deterministic administrator advisory from retained sync observations. A policy declares a primary source and up to eight ordered backup source IDs per group. A backup is eligible only when it has enough attempts, a bounded failure rate, a recent successful sync, and no active sync error.
+
+The planner never fetches a source, mutates subscriptions, changes node ownership, or switches traffic. It returns `automaticSwitching: false`; `failover_recommended` is a notification/selection suggestion for a separately authorized workflow. `quota_limited` and `parse_failed` primary errors are held rather than switching automatically, because they do not prove a provider outage. A cooldown suppresses duplicate notifications but retains the candidate in the decision.
+
+Each decision exposes a fixed `primaryReason` in addition to the overall `reason`, which may describe a backup recommendation or cooldown. Primary active errors map to distinct fixed values (`PRIMARY_QUOTA_LIMITED`, `PRIMARY_PARSE_FAILED`, `PRIMARY_FETCH_FAILED`, or `PRIMARY_SYNC_FAILED`) without changing the existing decision flow.
+
+Each source health record also reports `lastAttemptAt` and `attemptAgeMs` when the latest attempt timestamp is a valid non-future millisecond timestamp. Missing, invalid, or future timestamps produce `null` for both fields. These are diagnostic values only; attempt recency does not change eligibility or recommendation behavior.
+
+Each source health record also reports `lastErrorAgeMs`, the elapsed time since its most recent valid non-future error timestamp, or `null` when no such timestamp exists. It does not expose error text or alter active-error handling, eligibility, or recommendation behavior.
+
+Each decision reports `cooldownRemainingMs` while a repeated recommendation is suppressed. It is `null` outside the active cooldown and otherwise counts down to zero based on the selected backup's prior recommendation timestamp. This is advisory timing only and does not extend or alter the configured cooldown.
+
+Each decision also reports `backupPriorityIndex`: the zero-based position of the selected backup in the configured ordered list, for both a new recommendation and an active cooldown. It is `null` when the primary is selected or no eligible backup exists. This exposes which fallback tier won without changing first-eligible selection.
+
+`timestampOrder` provides a fixed diagnostic comparing the valid last-attempt and last-success timestamps: `consistent` when the attempt is at or after the success, `attempt_before_success` when the timestamps contradict that expected ordering, and `unknown` when either timestamp is unavailable or invalid. It is informational only and does not alter eligibility, cooldowns, or recommendation behavior.
+
+Each primary and backup health record includes a bounded `eligibilityReasons` array of fixed codes: `INSUFFICIENT_ATTEMPTS`, `NO_SUCCESS`, `FAILURE_RATE_EXCEEDED`, `SUCCESS_TIME_UNKNOWN`, `SUCCESS_STALE`, and `ACTIVE_SYNC_ERROR`. An empty array means the source is eligible. Multiple blockers may be reported together; for example, a source can have too few attempts and no successful sync. This makes a `no_eligible_backup` result diagnosable without exposing raw error text, URLs, or credentials. The codes describe the configured policy check, not a provider-side root cause.
+
+Phase 10 adds `attemptsBelowMinimum` to each primary and backup health record.
+It is the non-negative number of additional attempts needed to reach the
+configured `minAttempts` gate, or zero when that gate is met. It is diagnostic
+only; other eligibility requirements and failover decisions remain unchanged.
+
+Phase 11 adds `successStaleRemainingMs` to each primary and backup health
+record. It counts down from the configured successful-sync freshness limit,
+returns zero once the observation is stale, and is `null` when the success
+timestamp is unavailable or invalid. This is a diagnostic countdown only and
+does not change eligibility or recommendation behavior.
+Phase 12 adds `successStaleOverdueMs`, which reports how long valid successful
+sync evidence has exceeded the configured freshness limit. It is zero at or
+before the boundary and `null` when the success timestamp is unavailable or
+invalid. It does not change eligibility or recommendation behavior.
+
+Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.
+
+Policy and state are strict, bounded, and sanitized. IDs are opaque safe identifiers; raw source URLs, credentials, error text, and node data are not accepted or emitted. The feature remains compatible with the remote-fetch safety gate: it consumes only existing observations and does not enable outbound fetching.

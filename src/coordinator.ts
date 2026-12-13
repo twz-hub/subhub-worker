@@ -3,12 +3,36 @@ import type { Env, Settings } from './types';
 import { applicationFetch, cancelledRequestResponse, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
+import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
+import { evaluateHealthAlerts, normalizeHealthAlertState, type HealthAlertState } from './health-alerts';
+import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } from './audit-log';
+import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
+import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
+import { validateMetadataBackup } from './metadata-backup';
+import { auditExport } from './audit-export';
+import { canonicalApiRequest } from './api-version';
+import { normalizeSmartGroupsPolicy, type SmartGroupsPolicy } from './smart-groups';
+import { normalizeExportTemplatePolicy, type ExportTemplatePolicy } from './export-templates';
+import { normalizeConfigHistory, recordConfigChange, rollbackConfig, configHistoryView, type ConfigHistory, type ConfigPolicyBundle } from './config-history';
+import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
+import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
+import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
+  type AuditAlertPolicy, type AuditAlertSuppression } from './audit-alerts';
+import { compareConfigSnapshots } from './config-snapshot-diff';
+import { StagedSync } from './staged-sync';
+import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
+import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
+import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
+import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
+import { captureScoreSnapshots, normalizeScoreSnapshots, scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
 import { isSmallJsonPost, prepareSmallJsonRequest } from './request-body';
 import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQueue,
-  extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerRecoveryAlarmAt,
+  extendQuotaPause, isValidSchedulerTimestamp, runScheduledStep, safeAlarmTimestamp, schedulerAlarmRepairAt,
   type SchedulerState } from './scheduler';
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
-import { AppSignal, json } from './util';
+import { AppSignal, json, PublicError } from './util';
+import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
+  type SourceSyncOutcome, type SyncObservationsState } from './sync-observations';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
@@ -17,6 +41,7 @@ const authenticationPaths = new Set([
   '/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/create', '/api/users/password',
 ]);
 const essentialPaths = new Set(['/api/login', '/api/logout', '/api/users/password', '/api/me/password', '/api/me/sessions/revoke-all',
+  '/api/me/sessions', '/api/me/sessions/revoke',
   '/api/setup', '/api/me', '/api/panel/status', '/api/security/summary', '/api/security/revoke-sessions',
   '/api/tokens/delete', '/api/subscription-requests/review']);
 
@@ -30,6 +55,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private ready: Promise<void>;
   private tail: Promise<unknown> = Promise.resolve();
   private scheduler!: SchedulerState;
+  private syncObservations!: SyncObservationsState;
   private guard!: D1UsageGuard;
   private application!: Env;
   private cache = new ApplicationCache();
@@ -37,6 +63,38 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedUsage = '';
   private downloads!: SubscriptionDownloads;
   private savedDownloadBudget = '';
+  private savedSyncObservations = '';
+  private signedLinks!: SignedLinksState;
+  private healthAlerts!: HealthAlertState;
+  private savedSignedLinks = '';
+  private savedHealthAlerts = '';
+  private auditLog!: AuditLogState;
+  private savedAuditLog = '';
+  private sourceLabelState!: SourceLabelsState;
+  private regionalState!: RegionalProbesState;
+  private savedSourceLabels = '';
+  private savedRegionalProbes = '';
+  private scoreSnapshots!: ScoreSnapshotsState;
+  private savedScoreSnapshots = '';
+  private deviceSessionState: DeviceSession[] = [];
+  private savedDeviceSessions = '';
+  private staged!: StagedSync;
+  private orderPolicy!: DistributionOrderPolicy;
+  private retention: RetentionPolicy = { mode: 'standard' };
+  private cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 };
+  private rateLimits!: ApiRateLimitState;
+  private savedExtra = '';
+  private groupPolicy!: SmartGroupsPolicy;
+  private templatePolicy!: ExportTemplatePolicy;
+  private policyHistory!: ConfigHistory;
+  private usageHistory!: UsageRollup;
+  private savedHistory = '';
+  private savedUsageHistory = '';
+  private nodeTagPolicy!: NodeTagPolicy;
+  private auditAlertPolicy!: AuditAlertPolicy;
+  private auditAlertSuppression!: AuditAlertSuppression;
+  private savedAuditAlertSuppression = '';
+  private savedRateLimits = '';
   private authenticationPending = 0;
   private smallBodyPending = 0;
   private bufferedBodyPending = 0;
@@ -44,18 +102,56 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<Usage | SchedulerState | DownloadBudget>(['usage', 'scheduler', 'download-budget']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression']);
+      this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
+      this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
+      this.savedHistory = JSON.stringify(this.policyHistory);
+      this.savedUsageHistory = JSON.stringify(this.usageHistory);
+      this.scoreSnapshots = normalizeScoreSnapshots(stored.get('score-snapshots'));
+      this.deviceSessionState = normalizeDeviceSessions(stored.get('device-sessions'));
+      this.savedDeviceSessions = JSON.stringify(this.deviceSessionState);
+      const extra = stored.get('backend-policies') as Record<string, unknown> | undefined;
+      this.orderPolicy = normalizeDistributionOrderPolicy(extra?.distributionOrder);
+      this.groupPolicy = normalizeSmartGroupsPolicy(extra?.smartGroups);
+      this.templatePolicy = normalizeExportTemplatePolicy(extra?.exportTemplate);
+      this.nodeTagPolicy = normalizeNodeTagPolicy(extra?.nodeTags);
+      this.auditAlertPolicy = validateAuditAlertPolicy(extra?.auditAlerts ?? auditAlertPolicyDefaults());
+      this.auditAlertSuppression = normalizeAuditAlertSuppression(stored.get('audit-alert-suppression'));
+      this.savedAuditAlertSuppression = JSON.stringify(this.auditAlertSuppression);
+      try { this.retention = normalizeRetentionPolicy(extra?.retention); } catch {}
+      const cleanup = extra?.cleanup as typeof this.cleanupState | undefined;
+      if (cleanup && Number.isSafeInteger(cleanup.nextAt) && cleanup.nextAt >= 0 && Number.isSafeInteger(cleanup.metadataAt) &&
+          cleanup.metadataAt >= 0 && typeof cleanup.cursor === 'string' && /^[\w-]{0,128}$/.test(cleanup.cursor)) this.cleanupState = cleanup;
+      this.rateLimits = normalizeApiRateLimits(stored.get('api-rate-limits'));
+      this.savedRateLimits = JSON.stringify(this.rateLimits);
+      this.staged = new StagedSync({
+        get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+        put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
+      });
+      this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
+      this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
+      this.auditLog = normalizeAuditLog(stored.get('audit-log'));
+      this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
+      this.healthAlerts = normalizeHealthAlertState(stored.get('health-alerts'));
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined);
+      this.syncObservations = normalizeSyncObservations(stored.get('sync-observations'));
       if (stored.has('scheduler')) this.savedScheduler = JSON.stringify(stored.get('scheduler'));
       if (stored.has('usage')) this.savedUsage = JSON.stringify(stored.get('usage'));
       if (stored.has('download-budget')) this.savedDownloadBudget = JSON.stringify(stored.get('download-budget'));
-      // Recover a lost alarm after a restart, but preserve any alarm already
-      // persisted by the Durable Object.
+      if (stored.has('sync-observations')) this.savedSyncObservations = JSON.stringify(stored.get('sync-observations'));
       if (stored.has('scheduler')) {
         const alarm = await ctx.storage.getAlarm();
-        if (alarm === null) await ctx.storage.setAlarm(schedulerRecoveryAlarmAt(this.scheduler));
+        const repaired = schedulerAlarmRepairAt(this.scheduler, alarm);
+        if (repaired !== null) await ctx.storage.setAlarm(repaired);
+      }
+      const stagedStatus = await this.staged.status();
+      const startupAlarm = stagedStatus.active && stagedStatus.job?.nextAt
+        ? stagedStatus.job.nextAt : this.cleanupState.nextAt > 0 ? this.cleanupState.nextAt : null;
+      if (startupAlarm !== null) {
+        const alarm = await ctx.storage.getAlarm();
+        if (alarm === null || alarm > startupAlarm) await ctx.storage.setAlarm(safeAlarmTimestamp(startupAlarm));
       }
       const database = meteredDatabase(env.DB, this.guard);
       this.downloads = new SubscriptionDownloads(async (id, count, at) => {
@@ -63,11 +159,108 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
+        stagedSyncStatus: () => this.staged.status(),
+        enqueueStagedSync: async (sub, value, userinfo) => {
+          const result = await this.staged.enqueue(sub, value, userinfo);
+          await this.ensureAlarm(Date.now() + 1000, true);
+          return result;
+        },
+        cancelStagedSync: () => this.staged.cancel(),
+        distributionOrder: () => structuredClone(this.orderPolicy),
+        exportTemplate: () => structuredClone(this.templatePolicy),
+        setExportTemplate: policy => this.changePolicies({ ...this.policyBundle(), exportTemplate: policy }),
+        configHistory: () => configHistoryView(this.policyHistory),
+        rollbackConfig: (target, expected) => {
+          const result = rollbackConfig(this.policyHistory, target, expected, this.policyBundle());
+          this.policyHistory = result.state;
+          this.applyPolicies(result.policies);
+          return configHistoryView(this.policyHistory);
+        },
+        usageReport: days => usageRollupView(recordUsageSnapshot(this.usageHistory, this.guard.view()), days),
+        smartGroups: () => ({ ...this.groupPolicy }),
+        setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
+        setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
+        retentionPolicy: () => ({ ...this.retention }),
+        setRetentionPolicy: policy => this.changePolicies({ ...this.policyBundle(), retention: policy }),
+        admitApiRequest: (method, path, owner) => {
+          const result = admitApiRequest(this.rateLimits, method, path, owner);
+          this.rateLimits = result.state;
+          return result.retrySeconds;
+        },
+        rateLimitStatus: () => apiRateLimitView(this.rateLimits),
+        nodeTagPolicy: () => structuredClone(this.nodeTagPolicy),
+        setNodeTagPolicy: policy => { this.nodeTagPolicy = policy; this.cache.clear(); },
+        auditAlertPolicy: () => structuredClone(this.auditAlertPolicy),
+        updateAuditAlertPolicy: policy => { this.auditAlertPolicy = policy; },
+        setAuditAlertPolicy: policy => { this.auditAlertPolicy = policy; },
+        auditAlerts: () => {
+          const result = evaluateAuditAlerts(this.auditLog, this.auditAlertPolicy, this.auditAlertSuppression);
+          this.auditAlertSuppression = result.suppression;
+          return result;
+        },
+        compareConfigSnapshots: (fromRevision, toRevision) => {
+          const from = this.policyHistory.entries.find(entry => entry.revision === fromRevision);
+          const to = this.policyHistory.entries.find(entry => entry.revision === toRevision);
+          if (!from || !to) throw new PublicError('配置快照版本无效');
+          return compareConfigSnapshots(from, to);
+        },
+        registerDeviceSession: async entry => registerSession(this.deviceSessionState, entry),
+        checkDeviceSession: async (userId, version, sid) => checkSession(this.deviceSessionState, userId, version, sid),
+        deviceSessions: async (userId, version, sid) => listSessions(this.deviceSessionState, userId, version, sid),
+        revokeDeviceSession: async (userId, version, sid) => revokeSession(this.deviceSessionState, userId, version, sid),
+        exportMetadataBackup: () => validateMetadataBackup({ version: 1, sourceLabels: normalizeSourceLabels(this.sourceLabelState), regionalProbes: normalizeRegionalProbes(this.regionalState) }),
+        restoreMetadataBackup: metadata => {
+          const validated = validateMetadataBackup(metadata);
+          this.sourceLabelState = validated.sourceLabels;
+          this.regionalState = validated.regionalProbes;
+        },
+        scoreSnapshots: ids => scoreSnapshotReport(this.scoreSnapshots, ids),
+        captureScoreSnapshots: trends => {
+          const result = captureScoreSnapshots(this.scoreSnapshots, trends);
+          this.scoreSnapshots = result.state;
+          return { captured: result.captured, skipped: result.skipped };
+        },
+        syncWriteBudget: () => ({ remaining: Math.max(0, WRITE_SOFT_LIMIT - this.guard.view().rows_written), limit: WRITE_SOFT_LIMIT }),
+        recordAdminAudit: event => { this.auditLog = appendAuditLog(this.auditLog, event); },
+        adminAuditLog: url => auditLogPage(this.auditLog, url),
+        exportAdminAudit: url => auditExport(this.auditLog, url),
+        sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
+        setSourceLabels: (id, value, existingIds) => {
+          this.sourceLabelState = setSourceLabels(pruneSourceLabels(this.sourceLabelState, existingIds), id, value);
+        },
+        forgetSourceLabels: id => { delete this.sourceLabelState.entries[id]; },
+        regionalProbes: ids => regionalProbeReport(this.regionalState, ids),
+        recordRegionalProbes: batch => { this.regionalState = applyRegionalProbes(this.regionalState, batch); },
+        registerSignedLink: claims => { this.signedLinks = registerSignedLink(this.signedLinks, claims); },
+        revokeSignedLink: nonce => { this.signedLinks = revokeSignedLink(this.signedLinks, nonce); },
+        isSignedLinkActive: claims => isSignedLinkActive(this.signedLinks, claims),
+        evaluateHealthAlerts: (config, trends) => {
+          const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
+          this.healthAlerts = result.state;
+          return result.report;
+        },
+        dataWriteSerialized: true,
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),
+        recordSourceSync: (sourceId: string, outcome: SourceSyncOutcome) => {
+          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome);
+        },
+        forgetSourceSync: (sourceId: string) => {
+          this.syncObservations = forgetSourceSync(this.syncObservations, sourceId);
+        },
+        sourceSyncStatus: (sourceId: string) => ({ ...sourceSyncObservation(this.syncObservations, sourceId),
+          scheduledAttemptAt: Object.hasOwn(this.scheduler.syncAttempts || {}, sourceId)
+            ? this.scheduler.syncAttempts![sourceId] : null,
+          quotaPausedUntil: this.scheduler.quotaPausedUntil }),
+        admitSourceMutation: () => {
+          const result = admitSourceMutation(this.syncObservations);
+          this.syncObservations = result.state;
+          return result.retrySeconds;
+        },
         subscriptionDownload: (id, recordStatistics = true, countGlobal = true) => this.downloads.admit(id, recordStatistics, countGlobal),
         recordSubscriptionDownload: id => this.downloads.recordDownload(id),
+        recordDistributionOutcome: (outcome, format, transfer) => this.downloads.recordOutcome(outcome, format, transfer),
         reserveHealthQueue: async count => {
           const reservation = reserveHealthQueue(this.scheduler, count);
           this.scheduler = reservation.state;
@@ -93,32 +286,103 @@ export class SubHubCoordinator extends DurableObject<Env> {
       health_budget_remaining: Math.max(0, FREE_HEALTH_DAILY_WRITES - this.scheduler.healthWrites),
       health_paused_until: paused > Date.now() ? paused : null,
       usage: this.guard.view(), cache_ttl_s: CACHE_TTL_MS / 1000,
+      backup: this.scheduler.backupStatus || null,
+      distribution: this.downloads.view(),
       scheduler: { next_health_at: this.scheduler.due.health, last_phase: this.scheduler.lastPhase,
         last_error: this.scheduler.lastError || null },
     };
   }
 
+  private policyBundle(): ConfigPolicyBundle {
+    return structuredClone({ distributionOrder: this.orderPolicy, smartGroups: this.groupPolicy, retention: this.retention, exportTemplate: this.templatePolicy });
+  }
+
+  private applyPolicies(policies: ConfigPolicyBundle) {
+    const retentionChanged = JSON.stringify(this.retention) !== JSON.stringify(policies.retention);
+    this.orderPolicy = structuredClone(policies.distributionOrder);
+    this.groupPolicy = structuredClone(policies.smartGroups);
+    this.retention = structuredClone(policies.retention);
+    this.templatePolicy = structuredClone(policies.exportTemplate);
+    this.cache.clear();
+    if (retentionChanged) this.cleanupState = { nextAt: 0, cursor: '', metadataAt: 0 };
+  }
+
+  private changePolicies(policies: ConfigPolicyBundle) {
+    this.policyHistory = recordConfigChange(this.policyHistory, this.policyBundle(), policies);
+    this.applyPolicies(policies);
+  }
+
   private async saveState() {
+    this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view());
+    const history = JSON.stringify(this.policyHistory), usageHistory = JSON.stringify(this.usageHistory);
+    const extra = { ...this.policyBundle(), nodeTags: this.nodeTagPolicy, auditAlerts: this.auditAlertPolicy, cleanup: this.cleanupState };
+    const serializedExtra = JSON.stringify(extra);
+    if (serializedExtra !== this.savedExtra || history !== this.savedHistory || usageHistory !== this.savedUsageHistory) {
+      const update: Record<string, unknown> = {};
+      if (serializedExtra !== this.savedExtra || history !== this.savedHistory) {
+        update['backend-policies'] = extra;
+        update['config-history'] = this.policyHistory;
+      }
+      if (usageHistory !== this.savedUsageHistory) update['usage-history'] = this.usageHistory;
+      await this.ctx.storage.put(update);
+      this.savedExtra = serializedExtra;
+      this.savedHistory = history;
+      this.savedUsageHistory = usageHistory;
+    }
+    const serializedLimits = JSON.stringify(this.rateLimits);
+    if (serializedLimits !== this.savedRateLimits) {
+      await this.ctx.storage.put({ 'api-rate-limits': this.rateLimits });
+      this.savedRateLimits = serializedLimits;
+    }
     const scheduler = JSON.stringify(this.scheduler), usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
-    const update: Record<string, SchedulerState | Usage | DownloadBudget> = {};
+    const syncObservations = JSON.stringify(this.syncObservations);
+    const signedLinks = JSON.stringify(this.signedLinks), healthAlerts = JSON.stringify(this.healthAlerts);
+    const auditLog = JSON.stringify(this.auditLog);
+    const auditSuppression = JSON.stringify(this.auditAlertSuppression);
+    const sourceLabels = JSON.stringify(this.sourceLabelState), regionalProbes = JSON.stringify(this.regionalState);
+    const scoreSnapshots = JSON.stringify(this.scoreSnapshots);
+    const deviceSessions = JSON.stringify(this.deviceSessionState);
+    const update: Record<string, unknown> = {};
+    if (deviceSessions !== this.savedDeviceSessions) update['device-sessions'] = this.deviceSessionState;
+    if (scoreSnapshots !== this.savedScoreSnapshots) update['score-snapshots'] = this.scoreSnapshots;
+    if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
+    if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
+    if (auditLog !== this.savedAuditLog) update['audit-log'] = this.auditLog;
+    if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
+    if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
+    if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
     if (scheduler !== this.savedScheduler) update.scheduler = this.scheduler;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
+    if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
     if (Object.keys(update).length) await this.ctx.storage.put(update);
     this.savedScheduler = scheduler; this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
+    this.savedSyncObservations = syncObservations;
+    this.savedSignedLinks = signedLinks;
+    this.savedHealthAlerts = healthAlerts;
+    this.savedAuditLog = auditLog;
+    this.savedAuditAlertSuppression = auditSuppression;
+    this.savedSourceLabels = sourceLabels;
+    this.savedRegionalProbes = regionalProbes;
+    this.savedScoreSnapshots = scoreSnapshots;
+    this.savedDeviceSessions = deviceSessions;
   }
 
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {
     const alarm = await this.ctx.storage.getAlarm();
     const safeAt = safeAlarmTimestamp(at);
-    if (alarm === null || expedite && alarm > safeAt) {
-      await this.ctx.storage.setAlarm(safeAt);
+    const repaired = schedulerAlarmRepairAt(this.scheduler, alarm);
+    if (repaired !== null || expedite && alarm !== null && alarm > safeAt) {
+      await this.ctx.storage.setAlarm(expedite ? Math.min(repaired ?? safeAt, safeAt) : repaired!);
     }
   }
 
   async fetch(request: Request): Promise<Response> {
+    const canonical = canonicalApiRequest(request);
+    if (canonical instanceof Response) return secureResponse(canonical, request.url);
+    request = canonical;
     const cancelled = () => cancelledRequestResponse(request);
     if (request.signal.aborted) return cancelled();
     const smallJson = isSmallJsonPost(request);
@@ -176,6 +440,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           // Recovery mutations still pass normal administrator authorization.
           this.guard.essential = essentialPaths.has(path);
           try {
+            this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view(), 1);
             const response = await applicationFetch(request, this.application);
             return response;
           } finally {
@@ -209,8 +474,33 @@ export class SubHubCoordinator extends DurableObject<Env> {
       // save and schedule the next alarm after the phase completes below.
       let next = Date.now() + 60_000;
       try {
+        const staged = await this.staged.advance(this.application);
+        if (staged.changed) {
+          this.cache.clear();
+          this.scheduler = invalidateSchedulerInventory(this.scheduler);
+        }
+        const current = Date.now();
+        if (this.cleanupState.metadataAt <= current) {
+          const pruned = pruneRetainedMetadata({ auditLog: this.auditLog, regionalProbes: this.regionalState,
+            scoreSnapshots: this.scoreSnapshots, signedLinks: this.signedLinks, deviceSessions: this.deviceSessionState }, this.retention, current);
+          this.auditLog = pruned.auditLog; this.regionalState = pruned.regionalProbes; this.scoreSnapshots = pruned.scoreSnapshots;
+          this.signedLinks = pruned.signedLinks; this.deviceSessionState = pruned.deviceSessions;
+          this.cleanupState.metadataAt = current + RETENTION_SCAN_INTERVAL_MS;
+        }
+        const allowance = this.guard.view();
+        if (this.cleanupState.nextAt <= current && allowance.rows_written < WRITE_SOFT_LIMIT - 1000 &&
+            allowance.rows_read < allowance.read_soft_limit - 1000) {
+          try {
+            const cleaned = await cleanupNodeHistoryBatch(this.application, this.cleanupState.cursor, this.retention, current);
+            this.cleanupState.cursor = cleaned.nextCursor;
+            this.cleanupState.nextAt = current + (cleaned.complete ? RETENTION_SCAN_INTERVAL_MS : 60_000);
+            if (cleaned.changed) this.cache.clear();
+          } catch { this.cleanupState.nextAt = current + 3600_000; }
+        }
         const result = await runScheduledStep(this.application, this.scheduler);
         this.scheduler = result.state; next = result.nextAlarmMs;
+        if (staged.active && staged.nextAt !== null) next = Math.min(next, staged.nextAt);
+        if (this.cleanupState.nextAt > 0) next = Math.min(next, this.cleanupState.nextAt);
         if (result.changed || result.error) {
           if (result.phase === 'health' && result.state.due.health <= Date.now() + 2000) {
             invalidateHealthViews(this.cache);

@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildExportCompatibilityPlan, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
+import { buildConfig } from '../src/exporter.ts';
+
+test('reports supported formats without exposing values', () => {
+  const node = { id: 'node-1', detail: { type: 'vless', server: 'secret.example', port: 443, uuid: 'private-uuid', network: 'xhttp', 'xhttp-opts': { path: '/x' } } };
+  const plan = buildExportCompatibilityPlan([node]);
+  assert.deepEqual(plan.formats, ['base64', 'clash', 'links', 'mihomo', 'singbox']);
+  assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'clash')?.status, 'lossless');
+  assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'singbox')?.status, 'unsupported');
+  assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'links')?.status, 'lossless');
+  assert.doesNotMatch(JSON.stringify(plan), /secret\.example|private-uuid|\/x/);
+});
+
+test('Clash diagnostics match fields emitted by the actual config builder', () => {
+  const detail = { type: 'vless', server: 'edge.example', port: 443, uuid: 'private',
+    'client-fingerprint': 'chrome', 'empty-option': '', 'missing-option': null, password: '' };
+  const output = buildConfig([{ id: 'node-1', name: 'edge', detail, fingerprint: '', country: '', status: 'unknown',
+    latency_ms: null, fail_reason: null, last_check: null, history: [], fail_streak: 0, disabled: false, pinned: false,
+    node_group: '', clash_delay_ms: null, clash_delay_at: null, source: '', created: '' } as any]).config.proxies[0];
+  const report = diagnoseExportCompatibility({ id: 'node-1', detail }, 'clash');
+
+  assert.deepEqual(report.preservedFields, Object.keys(output).filter(key => key !== 'name').sort((left, right) => left.localeCompare(right)));
+  assert.deepEqual(report.droppedFields, ['empty-option', 'missing-option']);
+  assert.equal(report.fieldCoveragePercent, 75);
+  assert.deepEqual(report.fieldCounts, { provided: 8, preserved: 6, dropped: 2 });
+  assert.equal(output.password, '');
+  assert.equal(output['client-fingerprint'], 'chrome');
+});
+
+test('covers pinSHA256 and unsupported native link protocols', () => {
+  const pin = { id: 'pin', detail: { type: 'hysteria2', server: 'edge', port: 443, password: 'secret', fingerprint: 'ab'.repeat(32) } };
+  const http = { id: 'http', detail: { type: 'http', server: 'edge', port: 80, username: 'u', password: 'secret' } };
+  assert.equal(diagnoseExportCompatibility(pin, 'links').status, 'lossless');
+  assert.ok(diagnoseExportCompatibility(pin, 'links').codes.includes('PIN_SHA256_SUPPORTED'));
+  assert.equal(diagnoseExportCompatibility(http, 'links').status, 'unsupported');
+});
+
+test('reports fixed endpoint diagnostics aligned with actual exporter validation', () => {
+  const base = { id: 'edge', detail: { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private' } };
+  for (const [detail, code] of [
+    [{ ...base.detail, server: '   ' }, 'HOST_INVALID'],
+    [{ ...base.detail, port: 0 }, 'PORT_INVALID'],
+    [{ ...base.detail, port: 65536 }, 'PORT_INVALID'],
+    [{ ...base.detail, port: 443.5 }, 'PORT_INVALID'],
+  ] as const) {
+    const result = diagnoseExportCompatibility({ id: base.id, detail }, 'clash');
+    assert.equal(result.status, 'unsupported');
+    assert.deepEqual(result.codes, [code]);
+    assert.doesNotMatch(JSON.stringify(result), /edge\.example|private|443/);
+  }
+  assert.equal(diagnoseExportCompatibility({ ...base, detail: { ...base.detail, port: '443' } }, 'links').status, 'lossless');
+});
+
+test('endpoint diagnostics reject the same invalid persisted fields in every export format', () => {
+  const formats = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
+  const detail = { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private' };
+  for (const [patch, code] of [
+    [{ server: '' }, 'HOST_INVALID'],
+    [{ server: '   ' }, 'HOST_INVALID'],
+    [{ port: 0 }, 'PORT_INVALID'],
+    [{ port: 65536 }, 'PORT_INVALID'],
+    [{ port: 443.5 }, 'PORT_INVALID'],
+    [{ port: 'bad' }, 'PORT_INVALID'],
+  ] as const) {
+    for (const format of formats) {
+      const result = diagnoseExportCompatibility({ id: 'edge', detail: { ...detail, ...patch } }, format);
+      assert.equal(result.status, 'unsupported', `${format}: ${code}`);
+      assert.deepEqual(result.codes, [code]);
+      assert.doesNotMatch(JSON.stringify(result), /edge\.example|private|443/);
+    }
+  }
+});
+
+test('invalid TLS switch types return a fixed diagnostic code without values', () => {
+  const formats = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
+  for (const field of ['tls', 'skip-cert-verify'] as const) {
+    for (const format of formats) {
+      const result = diagnoseExportCompatibility({ id: 'edge', detail: {
+        type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private', [field]: 'false',
+      } }, format);
+      assert.equal(result.status, 'unsupported');
+      assert.deepEqual(result.codes, ['TLS_FLAGS_INVALID']);
+      assert.doesNotMatch(JSON.stringify(result), /edge\.example|private|false/);
+    }
+  }
+});
+
+test('uses the real exporter allowlist for protocol-specific Reality and transport options', () => {
+  const reality = { id: 'vmess', detail: { type: 'vmess', server: 'edge', port: 443, uuid: 'private', tls: true,
+    'reality-opts': { 'public-key': 'private-key' } } };
+  const unrelatedTransport = { id: 'ss', detail: { type: 'ss', server: 'edge', port: 443, cipher: 'aes-128-gcm', password: 'private',
+    'ws-opts': { path: '/not-supported-here' } } };
+  assert.equal(diagnoseExportCompatibility(reality, 'links').status, 'unsupported');
+  assert.equal(diagnoseExportCompatibility(unrelatedTransport, 'singbox').status, 'unsupported');
+});
+
+test('uses concrete export outcomes for value-level VMess, AnyTLS and ECH failures', () => {
+  const vmess = { id: 'vmess-fp', detail: { type: 'vmess', server: 'edge', port: 443, uuid: 'private',
+    tls: true, 'client-fingerprint': 'chrome' } };
+  const anytls = { id: 'anytls-alpn', detail: { type: 'anytls', server: 'edge', port: 443, password: 'private',
+    tls: true, alpn: ['h2'] } };
+  const brokenEch = { id: 'anytls-ech', detail: { type: 'anytls', server: 'edge', port: 443, password: 'private',
+    tls: true, 'ech-opts': { enable: true, config: 'invalid!' } } };
+
+  const vmessLink = diagnoseExportCompatibility(vmess, 'links');
+  assert.equal(vmessLink.status, 'unsupported');
+  assert.ok(vmessLink.codes.includes('LINK_CLIENT_FINGERPRINT_UNSUPPORTED'));
+  assert.equal(diagnoseExportCompatibility(anytls, 'base64').status, 'unsupported');
+  assert.ok(diagnoseExportCompatibility(anytls, 'links').codes.includes('LINK_ALPN_UNSUPPORTED'));
+  const echSingbox = diagnoseExportCompatibility(brokenEch, 'singbox');
+  assert.equal(echSingbox.status, 'unsupported');
+  assert.deepEqual(echSingbox.codes, ['SINGBOX_ECH_CONFIG_INVALID']);
+  for (const result of [vmessLink, diagnoseExportCompatibility(anytls, 'links'), echSingbox]) {
+    assert.doesNotMatch(JSON.stringify(result), /private|edge|chrome|h2|ECH data/i);
+  }
+});
+
+test('rejects duplicate formats, oversized input and malformed ids', () => {
+  assert.throws(() => buildExportCompatibilityPlan([{ id: 'bad id', detail: { type: 'ss' } }]), /输入无效/);
+  assert.throws(() => buildExportCompatibilityPlan([], ['links', 'links']), /格式无效/);
+});
+
+test('bounds and validates diagnostic field names before returning them', () => {
+  const base = { id: 'node', detail: { type: 'vless', server: 'edge', port: 443, uuid: 'private' } };
+  for (const field of ['x'.repeat(65), 'private credential', 'token\nvalue', '💥']) {
+    const detail = { ...base.detail, [field]: 'secret' };
+    assert.throws(() => diagnoseExportCompatibility({ ...base, detail }, 'links'), /输入无效/);
+    assert.throws(() => buildExportCompatibilityPlan([{ ...base, detail }]), /输入无效/);
+  }
+  const safeField = diagnoseExportCompatibility({ ...base, detail: { ...base.detail, 'custom-field_2': 'safe' } }, 'links');
+  assert.equal(safeField.status, 'unsupported');
+  assert.ok(safeField.droppedFields.includes('custom-field_2'));
+});
+
+test('reports a rounded field coverage percentage with null for empty detail', () => {
+  const partial = diagnoseExportCompatibility({ id: 'node', detail: {
+    type: 'vless', server: 'edge', port: 443, uuid: 'private', 'empty-option': '',
+  } }, 'clash');
+  assert.equal(partial.fieldCoveragePercent, 80);
+  assert.deepEqual(partial.fieldCounts, { provided: 5, preserved: 4, dropped: 1 });
+  const empty = diagnoseExportCompatibility({ id: 'node', detail: {} }, 'clash');
+  assert.equal(empty.fieldCoveragePercent, null);
+  assert.deepEqual(empty.fieldCounts, { provided: 0, preserved: 0, dropped: 0 });
+  assert.equal(empty.status, 'unsupported');
+});
+
+test('diagnostic key ordering is locale-independent for stable response contracts', () => {
+  const result = diagnoseExportCompatibility({ id: 'node', detail: {
+    type: 'vless', server: 'edge', port: 443, uuid: 'private', TLS: 'extension', 'client-fingerprint': 'chrome',
+  } }, 'clash');
+  assert.deepEqual(result.preservedFields, ['TLS', 'client-fingerprint', 'port', 'server', 'type', 'uuid']);
+  assert.deepEqual(result.droppedFields, []);
+});

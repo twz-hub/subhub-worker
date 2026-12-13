@@ -1,0 +1,137 @@
+import { canonicalApiPath } from './api-version';
+
+export type ApiRateClass = 'read' | 'write' | 'heavy' | 'recovery' | 'public_read' | 'external_auth';
+type ManagedClass = Exclude<ApiRateClass, 'external_auth'>;
+interface RateWindow { at: number; count: number }
+interface OwnerWindows { key: string; windows: Partial<Record<ManagedClass, RateWindow>> }
+export interface ApiRateLimitState {
+  version: 1;
+  global: Partial<Record<ManagedClass, RateWindow>>;
+  owners: OwnerWindows[];
+}
+export const API_RATE_WINDOW_MS = 60_000;
+export const API_RATE_OWNER_LIMIT = 128;
+export const API_RATE_LIMITS = Object.freeze({
+  read: { owner: 240, global: 1200 }, write: { owner: 60, global: 300 },
+  heavy: { owner: 20, global: 100 }, recovery: { owner: 30, global: 120 },
+  public_read: { owner: 120, global: 600 },
+});
+const FAIRNESS_RESERVE_PERCENT: Partial<Record<ManagedClass, number>> = Object.freeze({
+  read: 0.1, write: 0.2, heavy: 0.2,
+});
+const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
+const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
+  '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
+const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
+  '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
+  '/api/nodes/history/replay', '/api/health/report', '/api/health/trends', '/api/health/alerts', '/api/subs/conflicts/preview',
+  '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
+  '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
+
+function fairnessReserve(category: ManagedClass) {
+  return Math.ceil(API_RATE_LIMITS[category].global * (FAIRNESS_RESERVE_PERCENT[category] || 0));
+}
+
+export function apiRateLimitClass(method: string, path: string): ApiRateClass {
+  path = canonicalApiPath(path) || path;
+  if (method === 'POST' && externalAuth.has(path)) return 'external_auth';
+  if (recovery.has(path)) return 'recovery';
+  if (method === 'GET' && ['/api/panel/status', '/api/me'].includes(path)) return 'public_read';
+  if (method === 'GET' && path === '/api/subs/sync/staged') return 'read';
+  if (heavy.has(path) || path.startsWith('/api/export/')) return 'heavy';
+  return method === 'GET' ? 'read' : 'write';
+}
+
+function windowValue(input: unknown, nowMs: number): RateWindow | undefined {
+  if (!input || typeof input !== 'object') return;
+  const value = input as RateWindow;
+  if (!Number.isSafeInteger(value.at) || value.at < 0 || value.at > nowMs || nowMs - value.at >= API_RATE_WINDOW_MS ||
+      !Number.isSafeInteger(value.count) || value.count < 0 || value.count > 1200) return;
+  return { at: value.at, count: value.count };
+}
+
+function windows(input: unknown, nowMs: number) {
+  const result: Partial<Record<ManagedClass, RateWindow>> = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return result;
+  for (const category of Object.keys(API_RATE_LIMITS) as ManagedClass[]) {
+    const value = windowValue((input as Record<string, unknown>)[category], nowMs);
+    if (value) result[category] = value;
+  }
+  return result;
+}
+
+export function normalizeApiRateLimits(input: unknown, nowMs = Date.now()): ApiRateLimitState {
+  const state: ApiRateLimitState = { version: 1, global: {}, owners: [] };
+  if (!input || typeof input !== 'object' || (input as ApiRateLimitState).version !== 1) return state;
+  const raw = input as ApiRateLimitState;
+  state.global = windows(raw.global, nowMs);
+  const seen = new Set<string>();
+  if (Array.isArray(raw.owners)) for (const owner of raw.owners.slice(0, API_RATE_OWNER_LIMIT)) {
+    if (!owner || !/^[a-f0-9]{64}$/.test(owner.key) || seen.has(owner.key)) continue;
+    const active = windows(owner.windows, nowMs);
+    if (!Object.keys(active).length) continue;
+    seen.add(owner.key);
+    state.owners.push({ key: owner.key, windows: active });
+  }
+  return state;
+}
+
+export function admitApiRequest(input: unknown, method: string, path: string, owner = '', nowMs = Date.now()) {
+  const state = normalizeApiRateLimits(input, nowMs), category = apiRateLimitClass(method, path);
+  if (category === 'external_auth') return { state, retrySeconds: 0 };
+  const limits = API_RATE_LIMITS[category], global = state.global[category] || { at: nowMs, count: 0 };
+  const retry = (at: number) => Math.max(1, Math.ceil((at + API_RATE_WINDOW_MS - nowMs) / 1000));
+  if (global.count >= limits.global) return { state, retrySeconds: retry(global.at) };
+  let local = state.owners.find(entry => entry.key === owner);
+  if (owner) {
+    if (!/^[a-f0-9]{64}$/.test(owner)) return { state, retrySeconds: 60 };
+    if (!local && state.owners.length >= API_RATE_OWNER_LIMIT) {
+      if (category !== 'recovery') return { state, retrySeconds: 60 };
+      state.global[category] = { at: global.at, count: global.count + 1 };
+      return { state, retrySeconds: 0 };
+    }
+    const current = local?.windows[category];
+    if (current && current.count >= limits.owner) return { state, retrySeconds: retry(current.at) };
+    const reserve = fairnessReserve(category);
+    if (reserve > 0 && global.count >= limits.global - reserve &&
+        (current?.count || 0) >= Math.ceil(limits.owner / 2)) {
+      return { state, retrySeconds: retry(global.at) };
+    }
+    if (!local) { local = { key: owner, windows: {} }; state.owners.push(local); }
+    local.windows[category] = { at: current?.at ?? nowMs, count: (current?.count || 0) + 1 };
+  }
+  state.global[category] = { at: global.at, count: global.count + 1 };
+  return { state, retrySeconds: 0 };
+}
+
+export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
+  const state = normalizeApiRateLimits(input, nowMs);
+  return { version: 1, scope: 'coordinator_api_admission', windowMs: API_RATE_WINDOW_MS,
+    activeOwners: state.owners.length, maxOwners: API_RATE_OWNER_LIMIT,
+    ownerSlotsRemaining: Math.max(0, API_RATE_OWNER_LIMIT - state.owners.length),
+    classes: Object.entries(API_RATE_LIMITS).map(([rawCategory, limits]) => {
+      const category = rawCategory as ManagedClass;
+      const window = state.global[category];
+      const count = window?.count || 0;
+      const activeOwners = state.owners.filter(owner => (owner.windows[category]?.count || 0) > 0).length;
+      const maxOwnerCount = state.owners.reduce((maximum, owner) =>
+        Math.max(maximum, owner.windows[category]?.count || 0), 0);
+      const reserved = fairnessReserve(category);
+      return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
+        remaining: Math.max(0, limits.global - count), utilizationPercent: Math.round(count * 1000 / limits.global) / 10,
+        activeOwners,
+        maxOwnerUtilizationPercent: maxOwnerCount ? Math.round(maxOwnerCount * 1000 / limits.owner) / 10 : null,
+        resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
+        windowStartedAt: window?.at ?? null,
+        fairnessReserved: reserved,
+        fairnessStartsAtGlobalCount: reserved ? limits.global - reserved : null,
+        fairnessPerOwnerThreshold: reserved ? Math.ceil(limits.owner / 2) : null,
+        fairnessGatedOwners: reserved && count >= limits.global - reserved
+          ? state.owners.filter(owner => {
+            const ownerCount = owner.windows[category]?.count || 0;
+            return ownerCount >= Math.ceil(limits.owner / 2) && ownerCount < limits.owner;
+          }).length
+          : 0,
+        ownerCappedOwners: state.owners.filter(owner => (owner.windows[category]?.count || 0) >= limits.owner).length };
+    }) };
+}

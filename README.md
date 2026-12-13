@@ -33,7 +33,19 @@ WZ PROXY 订阅管家的 Cloudflare 版本。前端、登录、节点解析、�
 
 1. 在自己的设备上用订阅客户端或浏览器读取供应商订阅，取得 Clash YAML、Base64 正文或节点分享链接列表；仅复制供应商 URL 不能作为粘贴正文导入。
 2. 登录面板的「导入 → 粘贴配置」，粘贴正文，检查预览的成功、跳过、新增和重复数，再确认导入。
-3. 从「订阅」导出配置。手动导入不建立供应商订阅源记录，不会从响应头保存剩余流量；需要更新时重新获取正文并导入。
+3. 从「订阅」导出配置。面板默认的手动导入仍按独立批次保存；需要更新时重新获取正文并导入。管理员 API 还支持将手动正文绑定到订阅来源，并显式传入供应商的流量头，见下节。
+
+### 手动正文同步与增量写入
+
+远程 HTTP 关闭时，管理员可通过已有登录会话调用 `POST /api/nodes/import`，传入 `{"mode":"text","value":"节点正文","source_url":"https://provider.example.invalid/feed","name":"来源名称","subscription_userinfo":"upload=20; download=30; total=1000; expire=1893456000"}`。`source_url` 只作为来源标识保存，不发起抓取；流量头应从本地获取供应商响应时复制。省略 `source_url` 时仍为普通独立批次导入，流量头不会建立独立来源记录。面板暂未提供这些可选字段。
+
+之后调用 `POST /api/subs/sync`，传入 `{"id":"来源编号","value":"新正文","subscription_userinfo":"upload=20; download=30; total=1000"}`，即使远程抓取关闭也可同步。省略 `value` 才使用远程抓取路径，仍受部署开关与出站安全策略限制。两种同步共用正文 SHA-256 与增量计划：正文完全一致时返回 `unchanged: true`，跳过解析与全部 D1 写入；正文改变时只插入新增节点、删除不再被其他来源引用的来源节点，并更新有变化的来源节点名称和一行来源元数据，保留健康记录、分组、置顶与禁用状态。部分解析失败时整次取消。
+
+为严格保证正文未变时零 D1 写入，即使流量头变化，也保留上次保存的流量与成功同步时间；因此这些值表示上次正文变化时的快照。后台尝试时间保存在 Durable Object 调度状态，避免无变化来源占住其他来源的同步轮次。远程抓取关闭时后台仍跳过抓取。零 D1 写入依赖正式 Worker 的固定单实例 DO 串行执行；直接调用应用函数的非 DO 环境仍保留 D1 租约保护。流量保存 `upload`、`download`、`total` 与可选 `expire`，剩余字节可按 `max(0, total-upload-download)` 计算；无效流量头不覆盖旧值。
+
+升级源码需先审核并在发布流程中应用新增的 `0004_subscription_content_hash.sql`（本轮仅提交迁移文件，不执行迁移）。旧来源首次同步会计算并保存哈希；恢复备份后哈希重新建立，避免节点合并或人工删除后错误跳过同步。
+
+绑定来源的首次导入也要求正文完整解析成功，防止将不完整节点列表保存为可信哈希；预览仍展示完整错误列表。普通独立批次粘贴导入继续保留部分成功的行为。
 
 管理员可在「导入 → 订阅链接」输入公开 HTTP/HTTPS 订阅地址，检查预览后确认导入并建立订阅源；当前源码配置暂时关闭此功能，直至公网出站边界通过云端 DNS 重绑定验收。粘贴正文导入仍可用。
 
@@ -85,6 +97,16 @@ Cloudflare 平台日额度在 **00:00 UTC（北京时间 08:00）**重置；本�
 
 ## 功能与兼容性
 
+新增[订阅源故障转移建议](docs/source-failover-v2.md)、[跨来源节点去重计划](docs/dedup-policy-v2.md)、[导出兼容性诊断](docs/export-compatibility-v2.md)和[告警渠道路由预览](docs/alert-channels-v2.md)。故障转移、去重和告警仅提供有界预览，不自动切源、改节点或投递；告警策略默认关闭。
+
+新增基于保留观测的[订阅健康风险展望](docs/source-health-forecast.md)、管理员可查看的[节点池批次规划预览](docs/node-pool-optimizer.md)、从路由权限契约生成的 [OpenAPI 3.1 文档](docs/api-doc-generation.md)，以及只生成保留建议的[离线异地备份策略规划器](docs/offsite-backup-policy.md)。节点池预览尚未改变持久测活调度顺序；异地策略不上传、不删除，要求操作者独立验证归档。
+
+后端新增[订阅源 SLA 报告](docs/source-sla.md)、默认关闭且只做投影的[节点标签规则](docs/node-tag-rules.md)、[导出增量清单](docs/export-incremental.md)、默认关闭的[审计告警](docs/audit-alerts.md)和[配置快照对比](docs/config-snapshot-diff.md)。SLA 基于保留累计观测，不是可用性承诺；增量清单需要读取现有库存，不能替代完整订阅正文。均不自动改节点数据或发起网络探测。
+
+新增管理员[订阅异常检测](docs/subscription-anomalies.md)、[节点历史时间点回放](docs/node-history-replay.md)、[同步冲突策略预览](docs/sync-conflicts.md)与 [JSON/文本健康报告](docs/health-report.md)。这些接口只使用已有观测，不触发远程探测；[限流二期](docs/api-rate-limits.md)为重型和写入请求保留部分低用量账户容量。离线[备份加密工具](docs/backup-recovery.md)支持不落明文的 `verify` 与 `rekey`，保持旧归档兼容；本轮源码提交不代表部署。
+
+管理员新增后端契约：来源[质量预测](docs/source-quality-prediction.md)、库存[去重预览](docs/dedup-preview.md)、默认关闭的[声明式导出模板](docs/export-templates.md)、非密钥策略[版本回滚](docs/config-history.md)和[每日观测用量](docs/usage-rollup.md)。去重只返回预览，预测不自动停用来源；策略和有界统计保存在 DO，不增加业务 D1 写入。监控支持显式启用的[本地 Webhook 重试队列](docs/webhook-retry-queue.md)，通知仍默认关闭，不改变 Worker 出站开关。
+
 - 管理面板必须登录。首次部署使用初始化令牌创建管理员；登录密码以 100,000 轮 PBKDF2-HMAC-SHA-256 保存，最少 12 个字符；无需在浏览器中降低哈希强度。
 - 支持管理员与普通用户。普通用户有「个人总览、我的订阅、线路状态、连接工具、账户中心」五个入口；自行注册并在「我的订阅」提交申请，管理员批准后才能获取个人 Clash、sing-box 或 Base64 订阅链接。
 - 注册仅创建普通账号，不能自行选择管理员角色或直接开通订阅。用户名为 2–32 位字母、数字、下划线或连字符，密码为 12–256 位；同一来源 IP 每 5 分钟最多处理 30 次注册尝试，总账号上限 500。注册成功、重名或容量已满均返回相同的 202 通用响应，不自动登录；用户随后使用所填凭据登录。旧的 24 小时注册限制记录不再参与判断。
@@ -111,15 +133,15 @@ Cloudflare 平台日额度在 **00:00 UTC（北京时间 08:00）**重置；本�
 - 结构配置最多包含 20,000 条分组节点引用；同一节点出现在多个来源中分别计数，超限会明确报错，可减少重叠来源或用自定义分组合并。此保护用于限制导出内存，不保证所有极端节点参数都能成功导出。
 - 导出选项按用户操作顺序保存；若最后一次保存失败，恢复到服务器最后确认的值。
 - 手动导入即使全部解析失败，也能预览完整错误列表；没有有效节点时不能确认导入。登录状态变化会取消旧预览，旧请求不会清空新输入或解锁新会话的导入按钮。
-- 分享链接只导入已实现参数映射的 TCP、WebSocket、gRPC、H2 和 HTTP 传输。XHTTP 等未实现的链接会在预览中明确报错；需要保留这类节点时，改用包含完整传输参数的 Clash YAML 配置。
-- 含 `pinSHA256` 的 Hysteria2 / HY2 分享链接暂不支持导入，预览会明确拒绝，避免静默丢失证书固定要求；不会只保留 `insecure=1` 后生成节点。完整 Clash YAML 中已有的证书字段仍原样保留，不能等价转换的格式会跳过该节点。旧版本导入时已经丢失的指纹无法从库存恢复，需要核对原始配置后重新导入受支持的完整配置。
+- 分享链接支持 TCP、WebSocket、gRPC、H2、HTTP 和 VLESS XHTTP 传输。XHTTP 的 `path`、`host`、`mode` 与 JSON 对象 `extra` 保存为 `xhttp-opts`，可往返导出；未设置路径和模式时使用 `/` 与 `auto`。重复参数、无效模式或非对象 `extra` 会明确报错；其它协议的 XHTTP 分享链接仍需使用完整 Clash YAML。
+- Hysteria2 / HY2 分享链接支持 `pinSHA256`：接受 64 位十六进制或冒号分隔指纹，归一化保存为 Clash `fingerprint`，分享链接导出时恢复为 `pinSHA256`，不会丢弃证书固定要求。空值、重复或无效指纹会拒绝导入；sing-box 无等价映射时跳过该节点。旧版本已经丢失的指纹无法从库存恢复，需要核对原始配置后重新导入。
 - 节点的 `tls`、`skip-cert-verify` 和 ECH `enable` 开关只接受布尔值（或未设置），不会把字符串 `"false"` 当作开启。旧库存含错误类型时，结构导出会明确报错，需要修正相关节点后重新导入。
 - 远程订阅及普通 API 请求体上限 **8 MiB**；登录、注册、初始化、账号创建与口令/会话操作使用 **8 KiB / 5 秒**小请求体限制。管理员备份恢复、手动备份和自动备份的紧凑 JSON 上限统一为 **32 MiB**。恢复 JSON 在解析前验证结构：嵌套不超过 32 层，单对象最多 512 个属性、单数组最多 5,000 项，不同属性名最多 2,048 个、每名最多 256 字符；备份最多 250,000 个对象/数组、2,500,000 个键和值，普通 API 使用更小的总量限制。备份顶层仅接受 `version`、`exported`、`exported_at`、`nodes`、`tokens`、`subs`、`settings`，拒绝未知或重复字段。仍需满足节点数、单行大小和 128 MB 运行内存等限制，上限不是所有极端内容都一定成功的保证。
 - 订阅同步只要出现解析错误就整次取消，保留旧节点和关联，避免把无法解析的记录当成下架节点删除。
 - 远程 HTTP 当前关闭，避免在云端 DNS 重绑定边界未验收时接受任意主机名。恢复开启前须完成独立出站验收，不能只凭配置标志或一次失败通过验收。
 - 节点指纹升级会在数据写锁下迁移存量，保留配置与订阅关联；等价重复记录的合并摘要存入内部设置。过去已被旧实现丢弃的配置需要重新导入或同步来源。
 - 恢复旧版备份中的等价节点时，优先保留手动归属，合并置顶和禁用标记，分别保留最新健康与 Clash 观测以及最近 40 条去重历史；订阅引用统一映射到保留节点。没有对应订阅的未知来源仍归为恢复节点，避免之后的来源同步误删。
-- Clash YAML 保留支持的节点参数；sing-box JSON 会保留支持字段范围内的 AnyTLS（包括 ECH 配置），并跳过目标格式不支持的类型和传输，例如 SSR、Snell、VLESS xhttp 和启用 TLS 的 SOCKS5。标准分享链接不输出带 ECH 的 AnyTLS 或 VLESS xhttp，避免丢失连接参数；它们仍保留在 Clash YAML 中。打包预览会显示各格式的未转换数量。
+- Clash YAML 保留支持的节点参数；sing-box JSON 会保留支持字段范围内的 AnyTLS（包括 ECH 配置），并跳过目标格式不支持的类型和传输，例如 SSR、Snell、VLESS xhttp 和启用 TLS 的 SOCKS5。分享链接支持已映射的 VLESS XHTTP 参数；带 ECH 的 AnyTLS 或无法表达的扩展字段仍跳过，Clash YAML 保留原字段。打包预览会显示各格式的未转换数量。
 - VMess 分享链接保留 SNI 别名；含证书校验例外、客户端指纹、冲突 SNI 或无法表达的 WebSocket 扩展参数时跳过该链接转换，避免生成丢参数的链接。Clash YAML 仍可保留这些合法参数。
 - TCP 检测只判断 Cloudflare 到公网 TCP 端点能否建立连接，不代表节点协议认证成功或真实代理质量。Hysteria、Hysteria2、TUIC 使用 UDP，显示为跳过；不因 TCP 检测失败自动禁用。
 - 本机、私网和平台限制的 TCP 端点无法在云端测活。Clash 延迟同步只连接公网 HTTPS external-controller，不能访问电脑上的 `127.0.0.1`。
@@ -187,7 +209,7 @@ npm run release:record -- check --record releases/20261206-auth-viewport.json
 - `test:auth-viewport` 需要本机 ego-browser，会自行创建隔离 Worker 与测试库，运行 60 组布局和真实登录/注册/主题交互，随后停止预览。详见 [浏览器回归](docs/auth-viewport-regression.md)。
 - `test:user-workspace` 同样使用 ego-browser，创建独立 Worker、D1 和合成账号/线路，验收用户申请、审批、筛选、分页、收藏、三个格式的真实下载、链接重置、权限撤销与 40 组页面布局，随后停止预览。`npm run dev:user-preview` 可启动有合成数据的本地演示；停止命令及数据边界见 [用户工作区](docs/user-workspace.md)。
 - `test:recovery` 使用合成业务备份和内存 SQLite 验证加密、解密与真实恢复路径；本地归档工具支持显式文件输入。详见 [库外备份与恢复](docs/backup-recovery.md)。
-- `monitor:public` 是匿名只读的一次性探针，返回状态、安全头和可选资源哈希，不提交登录或业务数据。持续调度和通知尚未配置。详见 [探针说明](docs/monitoring.md)。
+- `monitor:public` 是匿名只读的一次性完整探针，返回状态、安全头和可选资源哈希。`npm run monitor:scheduled -- --url https://sub.example.invalid` 默认只调用零 D1/DO 访问的 `/healthz`；可由外部 cron 单次执行，或添加 `--runs 0 --interval-seconds 900 --format text` 持续运行。可选管理员会话读取节点存活率、应用观测额度和备份状态，webhook 默认关闭；本轮未安装生产调度或通知地址。详见 [探针说明](docs/monitoring.md)。
 - `release:record` 将指定 Git 提交的白名单源码哈希与人工提供的 Worker 发布标识对应，独立校验历史提交；工具本身不查询远端。详见 [发布归档](docs/release-records.md)。
 
 ## Cloudflare Free 部署方案
@@ -216,7 +238,7 @@ npm run deploy:check
 
 远程 HTTP 开启时，发布还须通过出站检查，可用 `npm run deploy:egress` 单独核对。当前关闭配置不需要出站凭据；`public-fetch` 在本项目完成连接级验收前会被运行时和部署门禁拒绝。`gateway` 模式仍要求 `cf1:network`、完整 DNS/Network 阻断策略及 Gateway API 的只读核验；不能将两种模式混用。
 
-当前主线发布包不包含个人流量额度配置功能；该功能、对应测试和 `0004_subscription_quota.sql` 保存在 `pending/subscription-quota-20261205` 分支。本次发布仅依赖 `0001`–`0003` 迁移，不应用 `0004`。历史配额验证文档仅描述待审分支，不表示主线具有该功能。
+当前源码不包含个人流量额度配置功能；该功能、对应测试和 `0004_subscription_quota.sql` 保存在 `pending/subscription-quota-20261205` 分支。本分支新增的是 `0004_subscription_content_hash.sql`，与待审配额迁移用途不同，不能混用；后续若合并配额功能需先解决迁移编号冲突。历史配额验证文档仅描述待审分支，不表示本分支具有该功能。
 
 发布入口固定使用当前目录的 `wrangler.jsonc` 和默认环境，不接受额外命令行参数、命名环境或 `CLOUDFLARE_ENV`，避免迁移检查与实际发布指向不同数据库。
 
@@ -236,7 +258,7 @@ npx wrangler d1 create subhub
 
 把创建结果中的 `database_id` 写入 `wrangler.jsonc` 的 `d1_databases[0].database_id`，替换全零占位值，保留绑定名 `DB`。已有专用数据库可以沿用其名称和 ID，不要把测试数据恢复到不相关的数据库。
 
-新实例应用本发布包的三条 D1 迁移，包含测活索引优化和 `0003_subscription_access.sql` 个人订阅授权表。已有实例若已应用 `0001`–`0003`，本次无需新增迁移；不要应用待审分支的 `0004`：
+新实例应用本分支的四条 D1 迁移，包含测活索引优化、`0003_subscription_access.sql` 个人订阅授权表和 `0004_subscription_content_hash.sql` 同步哈希。已有实例若已应用 `0001`–`0003`，升级本分支前需单独审核新增哈希迁移；不要应用待审配额分支的同编号迁移：
 
 ```powershell
 npm run db:migrate:remote
@@ -315,7 +337,25 @@ npx wrangler secret delete SETUP_TOKEN
 
 自动备份保存在同一个 D1，保留最近 7 份，不能替代独立备份。定期从设置页「导出备份」或登录后访问 `/api/backup?download=1` 下载并另存。删除本地 `.wrangler` 不会删除远端数据；删除 DO 命名空间或远端 D1 则可能造成不可恢复的数据损失。
 
+自动备份新增 SHA-256、分块序号与 UTF-8 长度校验，下载前拒绝损坏内容；旧备份仍使用长度与结构校验，响应头 `X-Backup-Integrity` 标记校验强度。升级前需审核 `0005_backup_integrity.sql`，本轮未执行生产迁移。隔离恢复演练与故障报告见 [备份恢复说明](docs/backup-recovery.md)。
+
+订阅分发可按客户端 User-Agent 选择 Clash、sing-box 或通用 Base64，也可通过显式 `target` 固定输出；管理员汇总只显示无密钥/IP/原始 UA 的 DO 聚合计数与异常告警，D1 写策略不变。详见 [分发契约](docs/subscription-distribution.md)。
+
+订阅条件请求在每次鉴权后按格式校验 ETag，匹配时返回无正文的 304；DO 另聚合正文 UTF-8 字节与 304 次数。管理员可读取有界脱敏的 [健康趋势 API](docs/health-trends-api.md)，评分表示保留的 TCP 历史成功率，样本不足不评分。`npm run load:budget` 运行无生产目标的隔离合成链路并输出实测与每日额度模型，见 [压测与额度报告](docs/load-budget-report.md)。
+
+可选 [签名订阅包装](docs/signed-subscriptions.md) 支持限定格式、到期与 DO nonce 撤销；不替代底层 bearer 密钥撤销。[健康规则引擎](docs/health-alerts-api.md) 与 [来源骤减预检](docs/source-preflight.md) 默认关闭，前者按需评估并抑制重复通知，后者可保留上次有效节点；均不打开出站抓取。解析模块职责拆分的行为回归与行数量化见 [代码质量说明](docs/code-quality-refactor.md)。
+
+管理员可读取 [有界操作审计](docs/audit-log-api.md)、管理 [来源分组标签](docs/source-labels-api.md)，并手动提交 [多地区观测结果](docs/regional-probes-api.md)。这些元数据仅保存在 DO，不增加日常 D1 写入；来源标签和地区观测可显式纳入 [版本化元数据备份](docs/metadata-backup.md)，默认备份仍仅含业务数据，审计与安全状态不导出。地区数据标注为管理员上报且未经验证，不运行远程探针、不影响现有 TCP 评分。完整路由权限与错误处理见 [API 清单](docs/api-reference.md) 和 [错误契约](docs/api-errors.md)。
+
+[评分解释与历史快照](docs/score-explanations-api.md) 提供有界脱敏管理员 API，快照需显式提交并限制每节点每小时一条。[设备会话](docs/device-sessions.md) 支持本人设备列表与单设备撤销，兼容旧 Cookie 的全会话撤销。[预算感知同步队列](docs/sync-queue.md) 按来源轮转并跳过暂时超预算来源，保留延后任务优先级；单来源正文仍完整校验并原子更新，不跨闹钟分批提交。
+
+来源同步保留完整连接指纹作为去重身份，名称冲突可配置为保留已有名称或限制共享节点改名；不会因同端点而合并凭证或 TLS 不同的节点，详见 [节点合并策略](docs/node-merge-policy.md)。导入错误页与编码/畸形边界见 [解析鲁棒性](docs/import-robustness.md)，闹钟修复和公平性见 [调度可靠性](docs/scheduler-reliability.md)。
+
+导出字段及客户端兼容边界见 [导出格式契约](docs/export-compatibility.md)，测活写入量对比见 [测活额度审计](docs/health-write-budget.md)，鉴权、导入限流与错误脱敏回归见 [API 安全审查](docs/api-security-review.md)。
+
 ## 官方依据
+
+后端提供 [协议兼容矩阵](docs/protocol-matrix.md)、[测活预算报告](docs/health-budget3.md)、[API v1 兼容别名](docs/api-versioning.md)、默认关闭的 [智能分组](docs/smart-groups.md) 与 [有界审计导出](docs/audit-export.md)。`npm run backup:drill:scheduled` 可定时运行隔离的合成恢复演练，见 [自动演练](docs/scheduled-backup-drill.md)；webhook 默认关闭，演练不访问生产备份。
 
 额度和产品能力可能调整，上线时再次核对：
 

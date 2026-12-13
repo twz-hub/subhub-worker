@@ -371,6 +371,7 @@ test('ordinary users can only access their subscription portal and account actio
     ['GET', '/api/my/subscription'], ['POST', '/api/my/subscription/request'],
     ['GET', '/api/my/overview'], ['GET', '/api/my/nodes'], ['GET', '/api/my/subscription/check'],
     ['POST', '/api/my/subscription/rotate'],
+    ['GET', '/api/me/sessions'], ['POST', '/api/me/sessions/revoke'],
     ['POST', '/api/logout'], ['POST', '/api/me/password'], ['POST', '/api/me/sessions/revoke-all'],
   ]) {
     const ctx = context(db, method, path, {}, { cookie });

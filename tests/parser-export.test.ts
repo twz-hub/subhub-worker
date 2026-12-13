@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FINGERPRINT_VERSION, fingerprint, MAX_IMPORT_LINE_LENGTH, MAX_IMPORT_LINES, parsePayload, parseURI } from '../src/parser.ts';
-import { buildConfig, collect, exportLinks, toLink, toSingboxConfig } from '../src/exporter.ts';
+import { buildConfig, collect, exportLinks, normalizeExportPort, toLink, toSingboxConfig } from '../src/exporter.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 const endpoint = { server: 'example.com', port: 443 };
@@ -43,6 +43,17 @@ test('large export grouping preserves order, unique names and node exclusions', 
   assert.equal(members.includes('node-100'), false);
   assert.equal(members.includes('node-200'), false);
   assert.equal(new Set(members).size, members.length);
+});
+
+test('export port validation rejects malformed and out-of-range endpoints consistently', () => {
+  assert.equal(normalizeExportPort('443'), 443);
+  assert.equal(normalizeExportPort(65535), 65535);
+  for (const value of [0, -1, 65536, 1.5, '000000', '443x', null, true]) assert.equal(normalizeExportPort(value), null);
+  const detail = { type: 'vless', server: 'edge.example', port: 70000, uuid: 'secret', network: 'tcp' };
+  assert.equal(toLink(detail, 'bad-port'), null);
+  assert.equal(exportLinks([asNode(detail)]).proxy_count, 0);
+  assert.equal(buildConfig([asNode(detail)]).info.proxy_count, 0);
+  assert.equal(toSingboxConfig([asNode(detail)]).info.proxy_count, 0);
 });
 
 test('large exports disambiguate repeated names and existing suffixes consistently', () => {
@@ -125,16 +136,19 @@ test('AnyTLS invalid ECH PEM is skipped while complete PEM is normalized', () =>
   assert.equal(config.outbounds.find(value => value.type === 'anytls')?.tls.ech.config[0], pem);
 });
 
-test('xhttp share links are skipped instead of losing connection-specific options', () => {
+test('xhttp share links preserve connection-specific options', () => {
   const detail = { ...endpoint, type: 'vless', uuid, network: 'xhttp',
     'xhttp-opts': { path: '/synthetic-path', host: 'tls.example.test', mode: 'packet-up', extra: { xPaddingBytes: '100-200' } } };
-  assert.equal(toLink(detail, 'xhttp sample'), null);
-  assert.deepEqual(exportLinks([asNode(detail)]), { text: '', proxy_count: 0, skipped: 1 });
+  const link = toLink(detail, 'xhttp sample');
+  assert.ok(link);
+  assert.deepEqual(parseURI(link)?.detail['xhttp-opts'], detail['xhttp-opts']);
+  assert.equal(exportLinks([asNode(detail)]).proxy_count, 1);
+  assert.equal(toSingboxConfig([asNode(detail)]).info.skipped, 1);
   assert.deepEqual(buildConfig([asNode(detail)]).config.proxies[0]['xhttp-opts'], detail['xhttp-opts']);
 });
 
 test('unsupported URI transports are rejected instead of importing incomplete nodes', () => {
-  for (const network of ['xhttp', 'XHTTP', 'httpupgrade', 'synthetic-future-transport']) {
+  for (const network of ['httpupgrade', 'synthetic-future-transport']) {
     const link = `vless://${uuid}@example.com:443?security=tls&type=${network}&path=%2Frequired&host=front.example.invalid&mode=packet-up`;
     assert.equal(parseURI(link), null, network);
     for (const value of [link, Buffer.from(link).toString('base64')]) {
@@ -151,17 +165,17 @@ test('unsupported URI transports are rejected instead of importing incomplete no
   assert.match(parsePayload(vmess).errors[0], /Clash YAML/);
 });
 
-test('plain and Base64 mixed feeds report XHTTP rejection while retaining supported nodes', () => {
+test('plain and Base64 mixed feeds import XHTTP while retaining supported nodes', () => {
   const valid = 'trojan://synthetic@example.com:443#supported';
   const unsupported = (path: string) => `vless://${uuid}@example.com:443?type=xhttp&path=${path}&mode=packet-up`;
   const input = [valid, unsupported('/first'), unsupported('/second')].join('\n');
   for (const value of [input, Buffer.from(input).toString('base64')]) {
     const result = parsePayload(value);
-    assert.equal(result.nodes.length, 1);
+    assert.equal(result.nodes.length, 3);
     assert.equal(result.nodes[0].detail.type, 'trojan');
-    assert.equal(result.errors.length, 2);
-    assert.match(result.errors[0], /第 2 行链接无法解析.*XHTTP.*Clash YAML/);
-    assert.match(result.errors[1], /第 3 行链接无法解析.*XHTTP.*Clash YAML/);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.nodes[1].detail['xhttp-opts'].path, '/first');
+    assert.equal(result.nodes[2].detail['xhttp-opts'].path, '/second');
   }
 });
 
@@ -175,6 +189,31 @@ test('complete XHTTP Clash imports retain their options and distinct identities'
   assert.notEqual(await fingerprint(parsed.nodes[0].detail), await fingerprint(parsed.nodes[1].detail));
   assert.deepEqual(buildConfig(parsed.nodes.map(node => asNode(node.detail))).config.proxies
     .map(proxy => proxy['xhttp-opts']), proxies.map(proxy => proxy['xhttp-opts']));
+});
+
+test('XHTTP URI defaults, encoded extra and uppercase transport round-trip', async () => {
+  const extra = { xPaddingBytes: '100-200', headers: { 'X-Synthetic': '中文 + % /' }, nested: { value: true } };
+  for (const mode of ['auto', 'packet-up', 'stream-up', 'stream-one']) {
+    const query = new URLSearchParams({ type: 'XHTTP', path: '/路径 + %', host: 'front.example.invalid', mode,
+      extra: JSON.stringify(extra), security: 'tls' });
+    const parsed = parseURI(`vless://${uuid}@example.com:443?${query}#测试`)!;
+    assert.ok(parsed);
+    assert.deepEqual(parsed.detail['xhttp-opts'].extra, extra);
+    const exported = toLink(parsed.detail, parsed.name);
+    assert.ok(exported);
+    assert.equal(await fingerprint(parseURI(exported)!.detail), await fingerprint(parsed.detail));
+  }
+  assert.deepEqual(parseURI(`vless://${uuid}@example.com?type=xhttp`)?.detail['xhttp-opts'], { path: '/', mode: 'auto' });
+  for (const query of ['mode=invalid', 'extra=', 'extra=%5B%5D', 'extra=null', 'extra=%7Bbroken',
+    'mode=auto&mode=packet-up', 'path=%2Fa&path=%2Fb']) {
+    const parsed = parsePayload(`vless://${uuid}@example.com?type=xhttp&${query}`);
+    assert.equal(parsed.nodes.length, 0, query);
+    assert.match(parsed.errors[0], /XHTTP/);
+    assert.doesNotMatch(parsed.errors[0], new RegExp(uuid));
+  }
+  assert.equal(parseURI('vless://example.com?type=xhttp'), null);
+  const extended = { ...endpoint, type: 'vless', uuid, network: 'xhttp', 'xhttp-opts': { 'future-option': true } };
+  assert.equal(toLink(extended, 'synthetic'), null);
 });
 
 for (const protocol of protocols) {

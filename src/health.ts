@@ -54,6 +54,7 @@ export async function advanceChecks(env: Env) {
   const job = await env.DB.prepare(`UPDATE health_jobs SET lease_token=?,lease_until=?
     WHERE state='running' AND lease_until < ? RETURNING *`).bind(token, current + 45, current).first<any>();
   if (!job) return { advanced: false };
+  let leaseReleased = false;
   try {
     const st = await getSettings(env);
     const items = (await env.DB.prepare(`SELECT node_id FROM health_items WHERE job_id=? AND done=0 ORDER BY node_id LIMIT ?`)
@@ -71,6 +72,8 @@ export async function advanceChecks(env: Env) {
       if (autoDisable) disabled++;
       const history = result.alive === null ? node.history :
         [...node.history, { t: now(), ok: result.alive ? 1 : 0, ms: result.ms, reason: result.reason }].slice(-40);
+      const staticSkip = result.alive === null && (result.reason === 'udp_unsupported' || node.port === 25);
+      if (staticSkip && node.status === status && node.latency_ms === result.ms && node.fail_reason === result.reason) continue;
       statements.push(env.DB.prepare(`UPDATE nodes SET status=?,latency_ms=?,fail_reason=?,last_check=?,history=?,fail_streak=?,
         disabled=CASE WHEN ? THEN 1 ELSE disabled END WHERE id=? AND fingerprint=?
         AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)`)
@@ -78,21 +81,25 @@ export async function advanceChecks(env: Env) {
     }
     statements.push(env.DB.prepare(`UPDATE health_items SET done=1 WHERE job_id=? AND node_id IN (SELECT value FROM json_each(?))
       AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)`).bind(job.id, JSON.stringify(items.map(i => i.node_id)), job.id, token));
-    statements.push(env.DB.prepare(`UPDATE health_jobs SET done=done+?,alive=alive+?,dead=dead+?,skipped=skipped+?,newly_disabled=newly_disabled+?,updated_at=?
-      WHERE id=? AND state='running' AND lease_token=? RETURNING *`).bind(items.length, alive, dead, skipped, disabled, current, job.id, token));
+    statements.push(env.DB.prepare(`UPDATE health_jobs SET done=done+?,alive=alive+?,dead=dead+?,skipped=skipped+?,newly_disabled=newly_disabled+?,updated_at=?,
+      lease_token=CASE WHEN done+? < total THEN NULL ELSE lease_token END,
+      lease_until=CASE WHEN done+? < total THEN 0 ELSE lease_until END
+      WHERE id=? AND state='running' AND lease_token=? RETURNING *`).bind(items.length, alive, dead, skipped, disabled, current, items.length, items.length, job.id, token));
     const batch = await env.DB.batch(statements);
     const updated = batch[batch.length - 1].results[0] as any;
+    if (updated && updated.done < updated.total) leaseReleased = true;
     if (updated && updated.done >= updated.total) {
       const summary = { alive: updated.alive, dead: updated.dead, skipped: updated.skipped, total: updated.total, newly_disabled: updated.newly_disabled, reason: updated.reason, at: now() };
       await env.DB.batch([
         env.DB.prepare(`INSERT INTO settings(key,value) SELECT 'last_summary',?
           WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)
           ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(JSON.stringify(summary), job.id, token),
-        env.DB.prepare("UPDATE health_jobs SET state='done' WHERE id=? AND state='running' AND lease_token=?").bind(job.id, token),
+        env.DB.prepare("UPDATE health_jobs SET state='done',lease_token=NULL,lease_until=0 WHERE id=? AND state='running' AND lease_token=?").bind(job.id, token),
       ]);
+      leaseReleased = true;
     }
     return { advanced: true, progress: updated ? { done: updated.done, total: updated.total } : null };
   } finally {
-    await env.DB.prepare('UPDATE health_jobs SET lease_token=NULL,lease_until=0 WHERE id=? AND lease_token=?').bind(job.id, token).run();
+    if (!leaseReleased) await env.DB.prepare('UPDATE health_jobs SET lease_token=NULL,lease_until=0 WHERE id=? AND lease_token=?').bind(job.id, token).run();
   }
 }

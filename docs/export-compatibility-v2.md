@@ -1,0 +1,33 @@
+# Export compatibility phase 2
+
+`src/export-compatibility-v2.ts` provides a bounded, read-only compatibility preview for Clash/Mihomo, sing-box, URI links, and Base64 link subscriptions. It reports `lossless`, `partial`, or `unsupported` per node and format, with stable reason codes and field names only.
+
+The preview is advisory: it does not export credentials, servers, URLs, or raw option values, and it does not mutate nodes. Clash/Mihomo preserve the structured node fields; sing-box and URI formats report protocol or field limitations before export. Base64 uses the same compatibility rules as links. XHTTP VLESS links and Hysteria2 `pinSHA256` links are called out explicitly.
+
+Diagnostic field names are limited to 64 ASCII letters, digits, underscores, or hyphens (starting with a letter). Malformed names are rejected with the fixed input error rather than reflected in the response; this bounds metadata and prevents values embedded in attacker-controlled object keys from appearing in diagnostics.
+
+Each node/format diagnostic includes `fieldCoveragePercent`: the percentage of that node's supplied detail keys that the target exporter is expected to preserve, rounded to one decimal place. It is `null` if there are no detail keys. Unsupported nodes report zero when fields are present. This key-count summary supplements the explicit field lists; it is not a semantic-equivalence or client-compatibility guarantee.
+
+Phase 10 adds `fieldCounts: { provided, preserved, dropped }` alongside the
+field lists. These bounded counts correspond exactly to the diagnostic's
+top-level detail-key lists and let clients summarize coverage without
+recounting them. They do not imply that nested values or runtime semantics are
+equivalent across targets.
+
+The administrator-only heavy-rate-limited `GET /api/export/compatibility` diagnoses at most 500 nodes per format and optionally accepts one `format` from the documented set. It applies current templates, smart groups, disabled/dead filtering, and endpoint selection before analyzing each target; `limits.truncated` identifies inventory overflow. The response is a compatibility report, not byte-for-byte export output or a guarantee of client runtime compatibility. VLESS XHTTP is marked unsupported for sing-box because the current exporter skips that node entirely. Field representability is delegated to the exporter's own whitelist to keep protocol-specific Reality and transport rules aligned.
+
+## Phase 11 TLS validation diagnostic
+
+Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable` now return the fixed `TLS_FLAGS_INVALID` reason code across all formats. This is more specific than the generic unexportable-node code and does not echo the supplied value or change the exporter's rejection behavior.
+
+## Phase 12 deterministic ordering
+
+Diagnostic field names, reason codes, and selected formats use locale-independent code-point ordering. Identical reports therefore remain stable across runtimes with different default locale collation; compatibility decisions and export output are unchanged.
+
+## Phase 4 endpoint validation
+
+All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.
+
+## Phase 5 endpoint diagnostics
+
+The compatibility preview uses the same port validator as the exporter and returns fixed `HOST_INVALID` or `PORT_INVALID` codes for those failures. It includes no host or port value in the diagnostic. A decimal string remains compatible with persisted legacy data; invalid endpoints are `unsupported` for every selected format, matching the actual export skip.

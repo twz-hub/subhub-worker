@@ -5,6 +5,12 @@ import { base64Encode, PublicError, str } from './util';
 
 export const MAX_EXPORT_GROUP_MEMBERSHIPS = 20_000;
 
+export function normalizeExportPort(value: unknown): number | null {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d{1,5}$/.test(value))) return null;
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
 const MAIN = '🚀 节点选择', AUTO = '♻️ 自动选择', FALLBACK = '🐟 漏网之鱼';
 const PROBE = 'http://www.gstatic.com/generate_204';
 const label = (key: string) => key.startsWith('G|') ? '🏷️ ' + key.slice(2) : countryLabel(key).join(' ');
@@ -27,10 +33,12 @@ export function collect(nodes: NodeRecord[], excludeDead = false) {
   const entries: Array<{ proxy: Record<string, any>; node: NodeRecord }> = [];
   for (const node of [...nodes].sort((a, b) => Number(b.pinned) - Number(a.pinned))) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
-    if (!node.detail?.server || !node.detail.port) continue;
+    const port = normalizeExportPort(node.detail?.port);
+    if (typeof node.detail?.server !== 'string' || !node.detail.server.trim() || port === null) continue;
     assertValidTlsFlags(node.detail);
     const d = structuredClone(node.detail);
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
+    d.port = port;
     const name = unique(node.name || `${d.type}-${d.server}`, used);
     const proxy = { ...d, name, port: Number(d.port) };
     entries.push({ proxy, node });
@@ -145,10 +153,17 @@ function hysteriaBandwidth(value: unknown): { bytes: bigint; mbps: number | null
   return { bytes, mbps: bytes % 125000n === 0n ? Number(bytes / 125000n) : null };
 }
 
-function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link'): boolean {
+export function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | 'link'): boolean {
   if (d.type === 'anytls') return supportedAnyTlsFields(d);
   const fields = CONNECTION_FIELDS[d.type];
   if (!fields) return false;
+  if (d.type === 'ss') {
+    if (d.plugin != null && (typeof d.plugin !== 'string' || !d.plugin || /[;=]/.test(d.plugin))) return false;
+    if (d['plugin-opts'] != null && (!d.plugin || !record(d['plugin-opts']) ||
+        Object.entries(d['plugin-opts']).some(([key, value]) => !key || /[;=]/.test(key) ||
+          !['string', 'boolean', 'number'].includes(typeof value) ||
+          typeof value === 'number' && !Number.isFinite(value) || /;/.test(String(value))))) return false;
+  }
   if (d.type === 'hysteria' && [d.up, d.down].some(value => {
     const bandwidth = hysteriaBandwidth(value);
     return bandwidth === null || (format === 'link' && bandwidth !== undefined && bandwidth.mbps === null);
@@ -156,8 +171,23 @@ function supportedConnectionFields(d: Record<string, any>, format: 'singbox' | '
   const allowed = new Set(['name', 'type', 'server', 'port', 'udp', 'network', 'tls', ...fields]);
   const hasTransport = ['vmess', 'vless', 'trojan'].includes(d.type);
   const hasTls = !['ss', 'ssr', 'socks5'].includes(d.type);
+  if (format === 'singbox' && !d.tls && !['trojan', 'hysteria', 'hysteria2', 'tuic'].includes(d.type) &&
+      (d.sni || d.servername || d['skip-cert-verify'] || d.alpn?.length || d['client-fingerprint'])) return false;
   const network = d.network || 'tcp';
-  if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network))) return false;
+  const xhttp = format === 'link' && d.type === 'vless' && network === 'xhttp';
+  if ((!hasTransport && network !== 'tcp') || (hasTransport && !['tcp', 'ws', 'grpc', 'h2', 'http'].includes(network) && !xhttp)) return false;
+  if (d.type === 'hysteria2' && format === 'link') {
+    allowed.add('fingerprint');
+    if (d.fingerprint != null && !/^(?:[a-f\d]{64}|(?:[a-f\d]{2}:){31}[a-f\d]{2})$/i.test(d.fingerprint)) return false;
+  }
+  if (xhttp) {
+    allowed.add('xhttp-opts');
+    const options = d['xhttp-opts'];
+    if (!onlyKeys(options, ['path', 'host', 'mode', 'extra'])) return false;
+    if (options?.path != null && typeof options.path !== 'string' || options?.host != null && typeof options.host !== 'string') return false;
+    if (options?.mode != null && !['auto', 'packet-up', 'stream-up', 'stream-one'].includes(options.mode)) return false;
+    if (options?.extra != null && !record(options.extra)) return false;
+  }
   if (!hasTls && d.tls) return false;
   // These encoders cannot represent TLS for SS/SSR/SOCKS5. An explicit false
   // override is still the default; enabled TLS options must not be discarded.
@@ -227,7 +257,7 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
       break;
     }
     case 'tuic': ob = { ...ob, type: 'tuic', uuid: d.uuid, password: str(d.password), ...(d['congestion-controller'] ? { congestion_control: d['congestion-controller'] } : {}), ...(d['udp-relay-mode'] ? { udp_relay_mode: d['udp-relay-mode'] } : {}) }; break;
-    case 'http': case 'socks5': ob = { ...ob, type: d.type === 'http' ? 'http' : 'socks', ...(d.type === 'socks5' ? { version: '5' } : {}), ...(d.username ? { username: d.username, password: str(d.password) } : {}) }; break;
+    case 'http': case 'socks5': ob = { ...ob, type: d.type === 'http' ? 'http' : 'socks', ...(d.type === 'socks5' ? { version: '5' } : {}), ...(d.username != null || d.password != null ? { username: str(d.username), password: str(d.password) } : {}) }; break;
     default: return null;
   }
   if (d.tls || ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(d.type)) {
@@ -251,7 +281,8 @@ function outbound(d: Record<string, any>): Record<string, any> | null {
     else if (d.network === 'grpc') ob.transport = { type: 'grpc', service_name: d['grpc-opts']?.['grpc-service-name'] || '' };
     else if (d.network === 'h2' || d.network === 'http') {
       const opts = d[d.network === 'h2' ? 'h2-opts' : 'http-opts'] || {};
-      ob.transport = { type: 'http', path: Array.isArray(opts.path) ? opts.path[0] : opts.path || '/', host: opts.host || opts.headers?.Host || [] };
+      const hosts = opts.host || opts.headers?.Host || [];
+      ob.transport = { type: 'http', path: Array.isArray(opts.path) ? opts.path[0] : opts.path || '/', host: typeof hosts === 'string' ? [hosts] : hosts };
     } else if (d.network && d.network !== 'tcp') return null;
   }
   return ob;
@@ -312,14 +343,12 @@ export function toSingboxConfig(nodes: NodeRecord[], excludeDead = false,
 
 export function toLink(d: Record<string, any>, name: string): string | null {
   if (!hasValidTlsFlags(d) || !supportedConnectionFields(d, 'link')) return null;
-  // xhttp carries mode/extra settings which the share-link encoder cannot
-  // preserve. Keep those nodes in Clash YAML instead of emitting a broken URI.
-  if (d.type === 'vless' && d.network === 'xhttp') return null;
+  const port = normalizeExportPort(d.port);
   const host = str(d.server).includes(':') ? `[${str(d.server).replace(/^\[|\]$/g, '')}]` : d.server;
-  if (!host || !d.port) return null;
-  const fragment = '#' + encodeURIComponent(name), addr = `${host}:${d.port}`, q = new URLSearchParams();
+  if (!host || !host.trim() || port === null) return null;
+  const fragment = '#' + encodeURIComponent(name), addr = `${host}:${port}`, q = new URLSearchParams();
   const put = (key: string, value: any) => { if (value != null && value !== '') q.set(key, String(value)); };
-  const http = d.network === 'h2' ? d['h2-opts'] : d.network === 'http' ? d['http-opts'] : null;
+  const http = d.network === 'xhttp' ? d['xhttp-opts'] : d.network === 'h2' ? d['h2-opts'] : d.network === 'http' ? d['http-opts'] : null;
   const path = http?.path, hosts = http?.host || http?.headers?.Host;
   const transportPath = d['ws-opts']?.path || d['grpc-opts']?.['grpc-service-name'] || (Array.isArray(path) ? path[0] : path) || '';
   const transportHost = d['ws-opts']?.headers?.Host || (Array.isArray(hosts) ? hosts.join(',') : hosts) || '';
@@ -363,6 +392,11 @@ export function toLink(d: Record<string, any>, name: string): string | null {
   if (d.network && d.network !== 'tcp') put('type', d.network);
   if (d.network !== 'grpc') put('path', transportPath);
   put('host', transportHost);
+  if (d.network === 'xhttp') {
+    put('mode', d['xhttp-opts']?.mode || 'auto');
+    if (d['xhttp-opts']?.extra != null) put('extra', JSON.stringify(d['xhttp-opts'].extra));
+  }
+  if (d.type === 'hysteria2') put('pinSHA256', d.fingerprint);
   put('serviceName', d['grpc-opts']?.['grpc-service-name']);
   let auth = '';
   if (d.type === 'vless') {

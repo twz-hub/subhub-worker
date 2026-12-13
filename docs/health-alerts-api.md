@@ -1,0 +1,40 @@
+# 健康异常规则契约
+
+每条规则的只读 `evaluations` 提供 `matchedNodes` 与 `matchedPercent`：前者是当前所选页中证据有效且匹配阈值的节点数；后者以该规则的可评估节点数为分母，保留一位小数。没有可评估节点时百分比为 `null`。这两个聚合字段不暴露节点标识，不改变事件恢复、抑制或通知行为。
+
+Phase 10 adds `oldestEligibleEvidenceAgeMs` to each rule evaluation: the age
+at evaluation time of the oldest latest-TCP measurement among eligible nodes.
+It is null when no node has eligible evidence. Eligibility still uses the
+existing 24-hour freshness boundary; this aggregate does not alter rule matches,
+recovery, suppression, or notifications and reveals no node identity.
+
+Phase 11 adds `medianEligibleEvidenceAgeMs`, the median age in milliseconds of
+eligible selected nodes' latest TCP evidence (the arithmetic mean of the two
+middle ages is rounded to the nearest millisecond for even counts). It is null
+when no node is eligible. This bounded summary describes only the selected page
+and does not affect alert decisions or notification behavior.
+Phase 12 adds `p90EligibleEvidenceAgeMs`, the nearest-rank 90th-percentile age
+in milliseconds over that same eligible selected-page evidence. It is null when
+no node is eligible and is diagnostic only.
+
+每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
+
+管理员设置字段 `health_alert_rules` 默认 `{"enabled":false,"rules":[]}`。规则不开启时不产生异常通知，不改变测活频率或 D1 写入策略。规则基于 `/api/health/trends` 的有界 TCP 保留历史，不代表完整协议连通性或供应商 SLA。
+
+配置示例：
+
+```json
+{"health_alert_rules":{"enabled":true,"rules":[{"id":"low-rate","metric":"success-rate-below","threshold":70,"minSamples":6,"suppressSeconds":900}]}}
+```
+
+最多 8 条规则，ID 为小写字母开头、至多 32 位字母数字/下划线/连字符且不可重复。对象仅接受已知字段。`minSamples` 为 3–40 的整数；`suppressSeconds` 为 60–86400 的整数。三个 metric：
+
+| metric | 比较 | threshold |
+| --- | --- | --- |
+| `success-rate-below` | 有效历史成功百分比严格小于阈值 | 0–100 |
+| `latency-above` | 成功测量的中位延迟严格大于阈值；成功样本数也须达到 minSamples | 0–120000 ms |
+| `decline-at-least` | 历史后半组比前半组成功率下降至少阈值百分点 | 大于 0、至多 100；minSamples 至少 6 |
+
+UDP 不支持、平台限制和无效历史不参与测量；样本不足不触发规则。每次评估至多 100 个所选节点；仅返回规则 ID、固定告警码、匹配数量与抑制标志，不返回节点 ID、名称、端点或凭证。抑制状态最多 8 项，按规则 ID 保存配置签名与上次通知时间；规则修改后窗口重新计时。状态通过 Durable Object 存储跨重启恢复，只有状态改变时才应持久化，不新增 D1 行写。webhook/外部通知仍默认关闭，告警评估本身不发送消息。
+
+管理员 `GET /api/health/alerts` 复用健康趋势的 days/limit/after/ids 有界选择，返回 enabled/evaluatedAt/nodeCount/evaluations/active/notifications。每条 `evaluations` 只含规则 ID、所选页中可评估/证据未知节点计数和可评估百分比；空页时百分比为null。`complete` 仅在选择非空且所有所选节点都具备该规则要求的最小有效样本时为 true。可评估证据还要求最新 TCP 测量时间不晚于评估时刻且距评估时刻不超过24小时；陈旧、未来或缺少有效时间的证据视为未知，不触发新告警，也不能单独据此关闭活动事件。规则开启时需要正式 DO 协调器，避免无持久状态时反复通知；规则按需评估，不另建后台扫描。默认选择前 50 节点，并非全库覆盖；同一规则的抑制窗口跨节点选择共享，因此恢复仅表示当前所选观测窗口中未再匹配，不代表全节点池已恢复。抑制按活动事件而非单纯规则冷却：持续未恢复时遵守 `suppressSeconds`，且只有当前所选页证据完整并且无节点匹配时才会关闭既有事件；空选择或证据不足保持原活动状态，不发出虚假恢复通知。有效证据充足且所选观测恢复后输出固定恢复码（延迟规则为 `HEALTH_LATENCY_RECOVERED`，成功率规则为 `HEALTH_SUCCESS_RATE_RECOVERED`），随后同一规则再次命中可立即通知。历史 v1 DO 状态按活动事件迁移，避免升级瞬间重复通知。监控只有显式 `SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED=true` 且提供管理员会话时才调用该 API，只转发固定通知码。轮询消费抑制窗口，不代表 webhook 已投递；投递失败不会撤销已消费窗口。
