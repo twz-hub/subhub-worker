@@ -61,12 +61,12 @@
     copy.setAttribute('aria-label', text('复制当前筛选显示的快捷键文本', 'Copy the currently filtered shortcut list as text'));
     controls.append(scopeLabel, reset, copy);
     const copyStatus = create('p'); copyStatus.setAttribute('role', 'status'); copyStatus.setAttribute('aria-live', 'polite');
-    let copyVersion = 0;
+    let copyVersion = 0, copyPending = false;
     const renderRows = () => {
       copyVersion++; copyStatus.textContent = '';
       body.replaceChildren(); const query = search.value.trim().slice(0, 80).toLowerCase();
       const filtered = entries.filter(item => (scope.value === 'all' || item.scope === scope.value) && (item.key + ' ' + item.label + ' ' + item.scope + ' ' + (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages'))).toLowerCase().includes(query));
-      copy.disabled = filtered.length === 0;
+      copy.disabled = filtered.length === 0 || copyPending;
       for (const item of filtered) {
         const line = create('tr'); const key = create('th', item.key); key.scope = 'row';
         line.append(key, create('td', item.label), create('td', (item.scope === 'nodes' ? text('节点列表', 'Node list') : text('管理页面', 'Admin pages')) + (item.enabled ? '' : text(' · 已停用', ' · Disabled')))); body.appendChild(line);
@@ -85,11 +85,14 @@
     scope.addEventListener('change', () => { if (current()) renderRows(); });
     reset.addEventListener('click', () => { if (!current()) return; search.value = ''; scope.value = 'all'; renderRows(); search.focus?.(); });
     copy.addEventListener('click', async () => {
-      if (!current()) return;
+      if (!current() || copyPending) return;
       const filtered = renderRows();
       if (!filtered.length) return;
       const attempt = copyVersion;
       const content = filtered.map(item => `${item.key}\t${item.label}\t${item.scope}${item.enabled ? '' : text('\t已停用', '\tDisabled')}`).join('\n');
+      copyPending = true;
+      copy.disabled = true;
+      copy.setAttribute('aria-busy', 'true');
       try {
         const writeText = globalThis.navigator?.clipboard?.writeText;
         if (typeof writeText !== 'function') throw new Error('clipboard_unavailable');
@@ -97,6 +100,12 @@
         if (current() && attempt === copyVersion) copyStatus.textContent = text('已复制 ', 'Copied ') + filtered.length + text(' 项当前筛选快捷键。', ' visible shortcuts.');
       } catch {
         if (current() && attempt === copyVersion) copyStatus.textContent = text('无法访问剪贴板；可选择下方表格内容并手动复制。', 'Clipboard access is unavailable. Select and copy the table text manually.');
+      } finally {
+        copyPending = false;
+        if (current()) {
+          copy.setAttribute('aria-busy', 'false');
+          copy.disabled = body.children.length === 0;
+        }
       }
     });
     const practiced = new Set();

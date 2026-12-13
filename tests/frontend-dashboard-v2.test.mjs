@@ -176,6 +176,28 @@ test('dashboard marks a missing seven-day probe window unknown rather than zero 
   assert.equal(data.recentEvidence.failureRate, null);
 });
 
+test('dashboard summarizes the highest sampled-day failure share with its sample limit', () => {
+  const api = fixture(); const parent = new Element();
+  const nodes = [{ history: [
+    { t: '2026-12-10T01:00:00Z', ok: 0 }, { t: '2026-12-10T02:00:00Z', ok: 1 },
+    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-12T01:00:00Z', ok: 1 },
+  ] }];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  api.mount(parent);
+  assert.match(walk(parent), /样本日失败比例最高：2026-12-11 · 1 \/ 1 · 100%/);
+  assert.match(walk(parent), /样本有限，不代表 SLA/);
+});
+
+test('dashboard peak trend summary stays honest for all-success and unsampled windows', () => {
+  const api = fixture();
+  const root = new Element(); let nodes = [{ history: [{ t: '2026-12-12T01:00:00Z', ok: 1 }] }];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  api.mount(root);
+  assert.match(walk(root), /有样本日期均未记录失败/);
+  nodes = [{ history: [] }]; api.update();
+  assert.match(walk(root), /所选窗口内没有有效测活样本/);
+});
+
 test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {
   const api = fixture();
   const history = [{ t: '2026-12-12T11:00:00Z', ok: 0 }, ...Array.from({ length: 14 }, () => ({ t: '2026-12-12T11:00:00Z', ok: 1 }))];

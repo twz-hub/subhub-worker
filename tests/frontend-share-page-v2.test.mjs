@@ -11,6 +11,8 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
+  contains(target) { return this === target || this.children.some(child => child.contains(target)); }
   addEventListener(name, callback) { this.events[name] = callback; }
   focus() { this.document.activeElement = this; }
   remove() { this.removed = true; }
@@ -112,6 +114,18 @@ test('sharing requires review and changed options reset confirmation', async () 
   assert.equal(content.children[7].children[0].checked, false);
   assert.equal(content.children[5].textContent, '');
   assert.match(content.children[6].textContent, /无法撤回|cannot be revoked/);
+});
+
+test('rerendering after source changes restores focus to the equivalent share control', () => {
+  const view = fixture(), content = view.root.children[0];
+  const format = content.children[2].children[0].children[0];
+  format.focus();
+  view.setSubs([{ node_count: 8 }]);
+  view.api.update();
+  const replacement = view.root.children[0].children[2].children[0].children[0];
+  assert.equal(view.root.children[0].children[4].textContent, '');
+  assert.equal(replacement.getAttribute('data-share-v2-focus'), 'format');
+  assert.equal(replacement.document.activeElement, replacement);
 });
 
 test('expired or changed previews cannot be exported without renewed review', async () => {

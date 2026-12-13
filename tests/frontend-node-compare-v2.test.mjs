@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/node-compare-v2.js', import.meta.url), 'utf8');
-function fixture(language = 'zh-CN') {
+function fixture(language = 'zh-CN', clipboard) {
   class Element {
     constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.hidden = false; this.disabled = false; this.parent = null; this.text = ''; this.isConnected = true; }
     set textContent(value) { this.text = String(value); this.children = []; }
@@ -26,7 +26,7 @@ function fixture(language = 'zh-CN') {
     { id: 'b', name: 'Beta', type: 'trojan', country: 'US', status: 'dead', latency_ms: 800, history: [{ ok: 0, t: now }, { ok: 1, t: now }] },
     { id: 'c', name: 'Gamma', type: 'ss', country: 'DE', status: 'unknown', history: [] },
   ];
-  const context = { document, globalThis: null, SubHubI18n: { getLang: () => language }, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.id === 'a' ? 95 : node.id === 'b' ? 42 : null }) }, Set, Date, Math };
+  const context = { document, globalThis: null, navigator: clipboard ? { clipboard } : undefined, SubHubI18n: { getLang: () => language }, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.id === 'a' ? 95 : node.id === 'b' ? 42 : null }) }, Set, Date, Math };
   context.globalThis = context;
   runInNewContext(source, context);
   return { api: context.SubHubNodeCompareV2, nodes, document };
@@ -45,6 +45,44 @@ test('summarize bounds fields, preserves unknown values and excludes connection 
   assert.equal(values[2].successRate, null);
   assert.equal(Object.hasOwn(values[0], 'server'), false);
   assert.equal(view.api.summarize(view.nodes.concat(view.nodes)).length, 0);
+});
+
+test('plain-text comparison summary includes bounded evidence and never includes node identifiers or endpoints', () => {
+  const view = fixture();
+  const summary = view.api.textSummary(view.nodes.slice(0, 2), { baselineIndex: 1 });
+  assert.match(summary, /节点对比摘要/);
+  assert.match(summary, /比较基准: Beta/);
+  assert.match(summary, /质量评分:[\s\S]*<alpha> · 95 \/ 100 · 较基准 \+53 分/);
+  assert.match(summary, /TCP 延迟:[\s\S]*<alpha> · 40 ms · 较基准低 760 ms/);
+  assert.match(summary, /未知值不会被当作零/);
+  assert.doesNotMatch(summary, /(?:^|\n)- [ab](?: ·|$)|server|password|uuid/);
+  assert.equal(view.api.textSummary([view.nodes[0]]), '');
+});
+
+test('copy summary reports success and failure, and stale clipboard completion cannot update a reopened comparison', async () => {
+  let resolveCopy, rejectCopy, copied = '';
+  const clipboard = { writeText(value) { copied = value; return new Promise((resolve, reject) => { resolveCopy = resolve; rejectCopy = reject; }); } };
+  const view = fixture('zh-CN', clipboard);
+  view.api.bind({ authorized: () => true, epoch: () => 1, getSelected: () => ['a', 'b'], getNodes: () => view.nodes });
+  view.api.mount(view.document.createElement('div'));
+  view.api.open();
+  let dialog = view.document.body.children[0].children[0];
+  let copy = descendants(dialog).find(node => node.tagName === 'button' && node.textContent === '复制对比摘要');
+  const pending = copy.events.click();
+  assert.equal(copy.disabled, true);
+  assert.match(copied, /节点对比摘要/);
+  view.api.close(false);
+  view.api.open();
+  dialog = view.document.body.children[0].children[0];
+  copy = descendants(dialog).find(node => node.tagName === 'button' && node.textContent === '复制对比摘要');
+  resolveCopy();
+  await pending;
+  assert.equal(copy.disabled, false);
+  assert.doesNotMatch(dialog.textContent, /对比摘要已复制/);
+  const current = copy.events.click();
+  rejectCopy(new Error('denied'));
+  await current;
+  assert.match(dialog.textContent, /复制失败；请手动选择/);
 });
 
 test('render creates accessible side-by-side table and marks known best values', () => {

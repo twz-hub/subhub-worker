@@ -9,11 +9,13 @@
   let content = null;
   let trigger = null;
   let closeButton = null;
+  let copyButton = null;
   let heading = null;
   let status = null;
   let owner = null;
   let origin = null;
   let viewOptions = {};
+  let copyRequest = 0;
 
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -198,6 +200,31 @@
     note.setAttribute('role', 'note'); wrapper.appendChild(note); container.appendChild(wrapper); return wrapper;
   }
 
+  function textSummary(nodes, options = {}) {
+    const values = summarize(nodes);
+    if (values.length < 2) return '';
+    const counts = new Map();
+    values.forEach(item => counts.set(item.name, (counts.get(item.name) || 0) + 1));
+    const names = values.map((item, index) => {
+      const name = item.name.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256);
+      return counts.get(item.name) > 1 ? `${name} (${index + 1})` : name;
+    });
+    const baselineIndex = Number.isInteger(options.baselineIndex) && options.baselineIndex >= 0 && options.baselineIndex < values.length ? options.baselineIndex : 0;
+    const labels = Object.fromEntries(metricRows().map(([key, label]) => [key, label]));
+    const lines = [text('节点对比摘要', 'Node comparison summary'), `${text('比较基准', 'Reference')}: ${names[baselineIndex]}`];
+    for (const [key] of metricRows()) {
+      lines.push(`${labels[key]}:`);
+      values.forEach((item, index) => {
+        const difference = index === baselineIndex ? null : delta(key, item[key], values[baselineIndex][key]);
+        const parts = [names[index], valueText(key, item[key])];
+        if (difference) parts.push(difference);
+        lines.push(`- ${parts.join(' · ')}`);
+      });
+    }
+    lines.push(text('仅包含当前已加载节点字段；未知值不会被当作零。', 'Loaded node fields only; unknown values are not treated as zero.'));
+    return lines.join('\n');
+  }
+
   function selected() {
     const ids = dependencies.getSelected?.();
     const selectedIds = ids instanceof Set || Array.isArray(ids) ? new Set(ids) : new Set();
@@ -209,6 +236,8 @@
 
   function close(restore = true) {
     if (!panel) return;
+    copyRequest++;
+    if (copyButton) copyButton.disabled = false;
     const canRestore = restore && authorized() && owner === epoch();
     panel.hidden = true; owner = null; viewOptions = {}; content?.replaceChildren(); status && (status.textContent = '');
     dependencies.closeDialogFocus?.(panel);
@@ -252,10 +281,30 @@
     heading = create('h2', '', text('节点对比', 'Node comparison')); heading.id = 'nodeCompareV2Title'; dialog.setAttribute('aria-labelledby', heading.id);
     content = create('div', 'node-compare-v2-content'); content.tabIndex = 0; content.setAttribute('aria-label', text('节点对比内容，可横向滚动', 'Node comparison content; horizontally scrollable'));
     status = create('p', 'node-compare-v2-status'); status.setAttribute('role', 'status'); closeButton = create('button', 'btn btn-primary', text('关闭', 'Close')); closeButton.type = 'button'; closeButton.addEventListener('click', () => close());
-    dialog.append(heading, content, status, closeButton); panel.appendChild(dialog); document.body.appendChild(panel); panel.addEventListener('click', event => { if (event.target === panel) close(); }); update(); return trigger;
+    copyButton = create('button', 'btn btn-ghost', text('复制对比摘要', 'Copy comparison summary')); copyButton.type = 'button';
+    copyButton.addEventListener('click', async () => {
+      if (!panel || panel.hidden || owner !== epoch()) return;
+      const summary = textSummary(selected(), viewOptions);
+      if (!summary) return;
+      if (!globalThis.navigator?.clipboard?.writeText) {
+        status.textContent = text('此浏览器不支持剪贴板；可手动选择对比内容复制。', 'Clipboard is unavailable; select and copy the comparison manually.');
+        return;
+      }
+      const request = ++copyRequest;
+      copyButton.disabled = true;
+      try {
+        await globalThis.navigator.clipboard.writeText(summary);
+        if (request === copyRequest && !panel.hidden && owner === epoch()) status.textContent = text('对比摘要已复制。', 'Comparison summary copied.');
+      } catch {
+        if (request === copyRequest && !panel.hidden && owner === epoch()) status.textContent = text('复制失败；请手动选择对比内容复制。', 'Copy failed; select and copy the comparison manually.');
+      } finally {
+        if (request === copyRequest) copyButton.disabled = false;
+      }
+    });
+    dialog.append(heading, content, status, copyButton, closeButton); panel.appendChild(dialog); document.body.appendChild(panel); panel.addEventListener('click', event => { if (event.target === panel) close(); }); update(); return trigger;
   }
 
   function bind(value) { close(false); dependencies = value || {}; update(); }
   function clear() { close(false); update(); }
-  globalThis.SubHubNodeCompareV2 = Object.freeze({ bind, mount, update, open, close, clear, summarize, render, delta });
+  globalThis.SubHubNodeCompareV2 = Object.freeze({ bind, mount, update, open, close, clear, summarize, render, delta, textSummary });
 })();

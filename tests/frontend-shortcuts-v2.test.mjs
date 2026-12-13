@@ -169,3 +169,20 @@ test('copy exports only the visible filtered shortcuts and reports clipboard fai
   assert.match(unavailable.root.children[8].textContent, /手动复制/);
   unavailable.api.clear();
 });
+
+test('copy blocks duplicate clipboard writes while pending and releases controls afterward', async () => {
+  let finish, writes = 0;
+  const view = fixture({ writeText: () => { writes++; return new Promise(resolve => { finish = resolve; }); } });
+  const controls = view.root.children[2].children.find(child => child.className === 'shortcut-discovery-controls');
+  const copy = controls.children[2];
+  const first = copy.events.click();
+  assert.equal(copy.disabled, true);
+  assert.equal(copy.attributes['aria-busy'], 'true');
+  await copy.events.click();
+  assert.equal(writes, 1);
+  finish();
+  await first;
+  assert.equal(copy.disabled, false);
+  assert.equal(copy.attributes['aria-busy'], 'false');
+  assert.match(view.root.children[8].textContent, /已复制 10 项/);
+});

@@ -137,6 +137,14 @@
       '完整 UTC 日有样本：' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · 7 日有效样本：' + evidence.samples + ' · 失败：' + evidence.failures + ' · 今日部分日：' + evidence.partialSamples + ' 个样本（失败 ' + evidence.partialFailures + '）',
       'Complete UTC days with samples: ' + evidence.completeDays + ' / ' + (evidence.days - 1) + ' · Valid samples over 7 days: ' + evidence.samples + ' · Failures: ' + evidence.failures + ' · Today partial day: ' + evidence.partialSamples + ' samples (' + evidence.partialFailures + ' failures)'
     ), 'panel-dashboard-v2-evidence-summary'));
+    const observed = data.recentTrend.filter(day => day.samples > 0);
+    const peak = observed.length ? observed.reduce((highest, day) => day.failures / day.samples > highest.failures / highest.samples ? day : highest) : null;
+    const peakSummary = !peak
+      ? text('所选窗口内没有有效测活样本。', 'No valid probe samples in the selected window.')
+      : evidence.failures === 0
+        ? text('有样本日期均未记录失败。', 'No failures were recorded on sampled days.')
+        : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + text(' · ', ' · ') + Math.round(peak.failures / peak.samples * 1000) / 10 + text('%；样本有限，不代表 SLA。', '%; limited samples, not an SLA.');
+    section.appendChild(create('p', peakSummary, 'panel-dashboard-v2-peak-summary'));
     const list = create('ul', undefined, 'panel-dashboard-v2-trend');
     for (const day of data.recentTrend) {
       const item = create('li');
