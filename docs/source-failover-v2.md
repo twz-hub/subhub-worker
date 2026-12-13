@@ -160,3 +160,15 @@ The redirected counts plus `groupsWithoutAlternative` account for every group
 currently selecting the unavailable source. At most 100 groups contribute
 across all scenarios. This preview estimates group counts only. It neither
 predicts traffic or provider capacity nor changes recommendations or state.
+
+## Phase 24 post-loss concentration
+
+Each loss scenario adds `projectedSelectionConcentration`, recomputed from
+the surviving selections plus the scenario's replacement counts. Groups with
+no eligible alternative are unselected in this projection. The object reports
+the projected selected group count, distinct selected sources, largest source
+share percentage and Herfindahl index using the same rounding and empty-pool
+conventions as the current `selectionConcentration`. This shows whether a
+fallback plan increases dependency on one remaining provider; it holds every
+other observation fixed and does not predict traffic, capacity, or perform a
+switch.

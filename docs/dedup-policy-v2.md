@@ -89,3 +89,7 @@ is an aggregate only and does not alter keeper selection.
 同端点不同身份冲突增加 `sameSourceNameCount` 与 `sourcesWithNameCollisions`。前者统计至少有两个身份在同一来源下共用名称的不同名称数；后者统计存在此类重名的来源数。`counts.conflictGroupsWithSameSourceNameCollisions` 统计至少出现一个此类重名的端点组数。必须由身份不同的成员在同一来源上共现同名才计入；跨来源同名或同来源异名不计。输出仅有计数，不返回名称、来源 ID 或指纹，不改变保留者选择与归属。
 
 这里的来源沿用 API 的归属分类。手动导入的不同批次可同属 `manual`，无法映射的旧记录可同属 `legacy`。这两类重名只能提示人工复核，不能据此认定节点来自同一份订阅。
+
+## 二十三期 保留者的冲突值占比
+
+`counts.keeperConflictBalance` 将所有候选组的冲突字段按保留者在已定义值成员中的位置分类：`missing` 表示保留者缺少该字段；否则以保留者取值成员数和取其他值成员数比较，分别归入 `minority`、`tied` 或 `majority`。四项之和等于所有 `groups[].fieldConflicts.length` 的总和。`null` 继续视为已定义值；未参与字段冲突的组不计。它提供全局复核排序线索，不泄露字段值，也不改变保留者选择或自动合并语义。

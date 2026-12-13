@@ -65,6 +65,7 @@ export interface DedupPolicyV2Plan {
       duplicateAvailableGroups: number; fillableKeeperGaps: number }>;
     redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number;
     conflictGroupsWithSameSourceNameCollisions: number;
+    keeperConflictBalance: { missing: number; minority: number; tied: number; majority: number };
     keeperReasons: Record<DedupKeeperReason, number> };
 }
 
@@ -198,6 +199,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     }
   }
   const groups: DedupPolicyV2Plan['groups'] = [];
+  const keeperConflictBalance = { missing: 0, minority: 0, tied: 0, majority: 0 };
   for (const members of identities.values()) {
     if (members.length < 2) continue;
     const ordered = [...members].sort((a, b) => compareNode(a, b, policy));
@@ -231,9 +233,13 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       for (const node of present) values.set(node[field], (values.get(node[field]) ?? 0) + 1);
       if (values.size > 1) {
         const keeperValueMembers = values.get(keeper[field]) ?? null;
+        const otherValueMembers = keeperValueMembers === null ? null : present.length - keeperValueMembers;
+        if (keeperValueMembers === null || otherValueMembers === null) keeperConflictBalance.missing++;
+        else if (keeperValueMembers < otherValueMembers) keeperConflictBalance.minority++;
+        else if (keeperValueMembers === otherValueMembers) keeperConflictBalance.tied++;
+        else keeperConflictBalance.majority++;
         fieldConflicts.push({ field, nodeIds: present.map(node => node.id).sort(compareText), distinctValueCount: values.size,
-          keeperValuePresent: keeperValueMembers !== null, keeperValueMembers,
-          otherValueMembers: keeperValueMembers === null ? null : present.length - keeperValueMembers,
+          keeperValuePresent: keeperValueMembers !== null, keeperValueMembers, otherValueMembers,
           keeperAgreementPercent: keeperValueMembers === null ? null : Math.round(keeperValueMembers * 1000 / present.length) / 10 });
       }
       fieldCoverage.push({ field, presentNodes: present.length, missingNodes: missing,
@@ -325,5 +331,5 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
       conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length,
       conflictGroupsWithSameSourceNameCollisions: conflicts.filter(conflict => conflict.sameSourceNameCount > 0).length,
-      keeperReasons } };
+      keeperConflictBalance, keeperReasons } };
 }

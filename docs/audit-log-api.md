@@ -14,6 +14,8 @@
 
 二十二期新增顶层 `matchingSummary`，便于下载前核对与 `matchingEntries` 对应的全部匹配记录。即使当前页为空，汇总仍按应用 `before` 和 `limit` 之前的样本计算。`byAction`、`byStatus`、`byOutcome`、`byUtcDay` 分别按固定动作、HTTP 状态码、操作结果和 UTC 日期统计。`longestFailureRun` 按筛选后审计 ID 升序查找最长连续失败，长度相同时取第一段，无失败时为 `null`。若事件时间乱序，起止时间也可能倒序。
 
+二十三期增加 `matchingSummary.byActionOutcome`，按固定动作名升序提供每种动作的 `success`、`rejected`、`failed` 与 `total` 数量。各行结果数量之和等于该行 `total`；每种结果列汇总等于 `byOutcome` 对应值，所有 `total` 之和等于 `matchingEntries`。这有助于在导出前定位具体失败操作类型。仅包含当前匹配样本中出现的动作，不暴露身份或请求详情。
+
 用相同筛选条件导出时，去掉 `before` 和 `limit`。保留记录不变时，JSON 和 NDJSON 的 `summary` 均与 `matchingSummary` 一致。查询不会冻结审计窗口，两次请求之间可能有新增、到期或淘汰的记录。
 
 Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the

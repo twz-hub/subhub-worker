@@ -171,6 +171,20 @@ fields. For example, missing both a TUIC UUID and password produces one
 `AUTHENTICATION_FIELD_EMPTY` code. Check the affected fields and rerun the
 preview after edits, since resolving one issue may reveal another.
 
+## Phase 23 dropped-field profile
+
+Each format adds `droppedFieldCategories`, a list of `{ category, count }`
+pairs sorted by category. `count` measures nodes that drop at least one
+top-level field in that category. Categories can overlap. For example, losing
+both host and port counts once under `endpoint`. Unsupported diagnostics count
+all provided fields as dropped. Samples with no drops return `[]`.
+
+The fixed categories cover `authentication` (credentials and cipher),
+`endpoint` (host and port), `protocol` (type), `tls` (TLS options), `transport`
+(network, UDP and transport options), and `other` (all remaining fields,
+including custom keys). The summary omits field names, values and node IDs.
+This preview does not change compatibility status or exporter behavior.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

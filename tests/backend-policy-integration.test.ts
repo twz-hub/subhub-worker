@@ -150,7 +150,9 @@ test('failover previews project the same backup freshness after restart without 
     ]);
     assert.deepEqual(body.selectionLossScenarios, [
       { unavailableSourceId: 'source-c', groupsWithoutAlternative: 0,
-        replacements: [{ sourceId: 'source-b', redirectedGroups: 1, totalSelectedGroups: 1 }] },
+        replacements: [{ sourceId: 'source-b', redirectedGroups: 1, totalSelectedGroups: 1 }],
+        projectedSelectionConcentration: { selectedGroups: 1, distinctSelectedSources: 1,
+          largestSourceSharePercent: 100, herfindahlIndex: 10_000 } },
     ]);
     assert.deepEqual(body.selectionConcentration, {
       selectedGroups: 1, distinctSelectedSources: 1, largestSourceSharePercent: 100, herfindahlIndex: 10_000,
@@ -174,6 +176,7 @@ test('dedup finds same-name endpoint conflicts in a unique-fingerprint inventory
   assert.equal(result.status, 200);
   const body = await result.json() as any;
   assert.deepEqual(body.groups, []);
+  assert.deepEqual(body.counts.keeperConflictBalance, { missing: 0, minority: 0, tied: 0, majority: 0 });
   assert.equal(body.counts.groupsWithKeeperOnlyFields, 0);
   assert.equal(body.counts.groupsWithDuplicateOnlyFields, 0);
   assert.equal(body.counts.groupsWithComplementaryFields, 0);
@@ -246,6 +249,7 @@ test('summary-only compatibility matches each filtered format, omits node metada
     assert.equal(item.coverageBand, 'all_lossless');
     assert.equal(item.losslessPercent, 100);
     assert.equal(item.issueNodes, 0);
+    assert.deepEqual(item.droppedFieldCategories, []);
   }
   const one = await (await view.call('/api' + path + '&summary=1&format=mihomo', 'admin')).json() as any;
   assert.deepEqual(one.byFormat, [summary.byFormat[1]]);
@@ -286,6 +290,13 @@ test('compatibility issue view keeps sample totals and includes only affected no
   assert.equal(issues.byFormat[2].coverageBand, 'evenly_split');
   assert.deepEqual(issues.byFormat[2].singleBlockedIssueCounts, [{ code: 'TRANSPORT_UNSUPPORTED', count: 1 }]);
   assert.equal(issues.byFormat[2].multipleBlockedIssueNodes, 0);
+  assert.deepEqual(issues.byFormat[2].droppedFieldCategories, [
+    { category: 'authentication', count: 1 }, { category: 'endpoint', count: 1 },
+    { category: 'protocol', count: 1 }, { category: 'transport', count: 1 },
+  ]);
+  const summary = await (await view.call('/api' + path + '?summary=1', 'admin')).json() as any;
+  assert.deepEqual(summary.byFormat, full.byFormat);
+  assert.doesNotMatch(JSON.stringify(summary), /uuid|xhttp-opts|PRIVATE|node-us/);
   assert.doesNotMatch(JSON.stringify(issues), /node-jp|PRIVATE|private\.invalid/);
   const clean = await (await view.call('/api' + path + '?issues=1&format=links', 'admin')).json() as any;
   assert.deepEqual(clean.nodes, []);
@@ -355,6 +366,10 @@ test('recent activity bounds reproduce the retained sample after restart without
   assert.deepEqual(preview.entries.map((entry: any) => entry.id), [1]);
   assert.equal(preview.matchingEntries, 2);
   assert.deepEqual(preview.matchingSummary.byStatus, [{ status: 403, count: 1 }, { status: 503, count: 1 }]);
+  assert.deepEqual(preview.matchingSummary.byActionOutcome, [
+    { action: 'POST /api/restore', success: 0, rejected: 0, failed: 1, total: 1 },
+    { action: 'POST /api/settings', success: 0, rejected: 1, failed: 0, total: 1 },
+  ]);
   context.mock.timers.tick(1);
   for (const prefix of ['/api', '/api/v1']) {
     view.restart();

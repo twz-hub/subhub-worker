@@ -59,6 +59,11 @@ names and counts, `byStatus` contains sorted HTTP status/count pairs,
 per-outcome counts. Daily buckets are sorted by date and do not expose local
 timezone or actor data. The summary covers the same filtered records without
 adding any writes.
+`byActionOutcome` adds one sorted row per action present in the selection, with
+`success`, `rejected`, `failed`, and `total` counts. Each row's outcome counts
+sum to its total; the columns sum to `byOutcome`, and row totals sum to `count`.
+This cross-tab is bounded by the retained audit sample and exposes no request
+details or identities.
 `summary.longestFailureRun` reports the longest sequence of consecutive
 `failed` outcomes in the filtered retained entries, with its count and first/
 last timestamps; it is null when the selection contains no failures. Sequence

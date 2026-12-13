@@ -92,7 +92,8 @@ export interface SourceFailoverPlan {
   decisions: SourceFailoverDecision[];
   selectionDependencies: Array<{ sourceId: string; selectedAsPrimary: number; selectedAsBackup: number; groupsWithoutAlternative: number }>;
   selectionLossScenarios: Array<{ unavailableSourceId: string; groupsWithoutAlternative: number;
-    replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number }> }>;
+    replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number }>;
+    projectedSelectionConcentration: SourceFailoverPlan['selectionConcentration'] }>;
   selectionConcentration: { selectedGroups: number; distinctSelectedSources: number; largestSourceSharePercent: number | null;
     herfindahlIndex: number | null };
   recoverySummary: { alreadyEligible: number; oneSuccess: number; multipleSuccesses: number;
@@ -324,6 +325,19 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     right.groupsWithoutAlternative - left.groupsWithoutAlternative ||
     (right.selectedAsPrimary + right.selectedAsBackup) - (left.selectedAsPrimary + left.selectedAsBackup) ||
     (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
+  const selectionCounts = new Map(selectionDependencies.map(entry =>
+    [entry.sourceId, entry.selectedAsPrimary + entry.selectedAsBackup]));
+  const summarizeConcentration = (counts: ReadonlyMap<string, number>) => {
+    let selectedGroups = 0, largest = 0, sumOfSquares = 0;
+    for (const count of counts.values()) {
+      selectedGroups += count;
+      largest = Math.max(largest, count);
+      sumOfSquares += count * count;
+    }
+    return { selectedGroups, distinctSelectedSources: counts.size,
+      largestSourceSharePercent: selectedGroups ? Math.round(largest * 1000 / selectedGroups) / 10 : null,
+      herfindahlIndex: selectedGroups ? Math.round(sumOfSquares * 100_000 / (selectedGroups * selectedGroups)) / 10 : null };
+  };
   const selectionLossScenarios = selectionDependencies.map(({ sourceId: unavailableSourceId, groupsWithoutAlternative }) => {
     const replacements = Array.from(replacementCounts.get(unavailableSourceId) ?? [], ([sourceId, redirectedGroups]) => {
       const current = dependencies.get(sourceId);
@@ -331,18 +345,13 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       return { sourceId, redirectedGroups, totalSelectedGroups };
     }).sort((left, right) => right.redirectedGroups - left.redirectedGroups ||
       (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
-    return { unavailableSourceId, groupsWithoutAlternative, replacements };
+    const projectedCounts = new Map(selectionCounts);
+    projectedCounts.delete(unavailableSourceId);
+    for (const replacement of replacements) projectedCounts.set(replacement.sourceId, replacement.totalSelectedGroups);
+    return { unavailableSourceId, groupsWithoutAlternative, replacements,
+      projectedSelectionConcentration: summarizeConcentration(projectedCounts) };
   });
-  const selectedGroups = selectionDependencies.reduce((sum, entry) => sum + entry.selectedAsPrimary + entry.selectedAsBackup, 0);
-  const largestSelectionCount = selectionDependencies.reduce((largest, entry) =>
-    Math.max(largest, entry.selectedAsPrimary + entry.selectedAsBackup), 0);
-  const herfindahlIndex = selectedGroups ? Math.round(selectionDependencies.reduce((sum, entry) => {
-    const count = entry.selectedAsPrimary + entry.selectedAsBackup;
-    return sum + count * count;
-  }, 0) * 100_000 / (selectedGroups * selectedGroups)) / 10 : null;
-  const selectionConcentration = { selectedGroups, distinctSelectedSources: selectionDependencies.length,
-    largestSourceSharePercent: selectedGroups ? Math.round(largestSelectionCount * 1000 / selectedGroups) / 10 : null,
-    herfindahlIndex };
+  const selectionConcentration = summarizeConcentration(selectionCounts);
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false,
     decisions, selectionDependencies, selectionLossScenarios, selectionConcentration, recoverySummary: recovery, state: nextState };
 }

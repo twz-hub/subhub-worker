@@ -439,6 +439,22 @@ test('keeper agreement fanout remains bounded at the full member and field limit
   assert.deepEqual(first, buildDedupPolicyV2([...nodes].reverse()).groups[0]);
 });
 
+test('global keeper conflict balance classifies the selected value against defined members only', () => {
+  const nodes = [
+    { id: 'keeper', fingerprint, source: 'manual', name: 'PRIVATE_MAJORITY', country: 'PRIVATE_TIE', server: 'PRIVATE_MINORITY' },
+    { id: 'same-country', fingerprint, name: 'PRIVATE_MAJORITY', country: 'PRIVATE_TIE', node_group: 'PRIVATE_GROUP_A', server: 'PRIVATE_OTHER' },
+    { id: 'other-country', fingerprint, name: 'PRIVATE_MAJORITY', country: 'PRIVATE_OTHER', node_group: 'PRIVATE_GROUP_B', server: 'PRIVATE_OTHER' },
+    { id: 'last', fingerprint, name: 'PRIVATE_OTHER', country: 'PRIVATE_OTHER', node_group: 'PRIVATE_GROUP_C', server: 'PRIVATE_OTHER' },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  assert.equal(plan.groups[0].keeperId, 'keeper');
+  assert.deepEqual(plan.counts.keeperConflictBalance, { missing: 1, minority: 1, tied: 1, majority: 1 });
+  assert.equal(Object.values(plan.counts.keeperConflictBalance).reduce((sum, count) => sum + count, 0),
+    plan.groups.reduce((sum, group) => sum + group.fieldConflicts.length, 0));
+  assert.deepEqual(plan.counts.keeperConflictBalance, buildDedupPolicyV2([...nodes].reverse()).counts.keeperConflictBalance);
+  assert.doesNotMatch(JSON.stringify(plan.counts.keeperConflictBalance), /PRIVATE/);
+});
+
 test('dedup v2 rejects hostile, oversized, and ambiguous inputs', () => {
   for (const name of [NaN, Infinity, 100n, Symbol('PRIVATE_FIELD_VALUE'), () => 'PRIVATE_FIELD_VALUE']) {
     assert.throws(() => buildDedupPolicyV2([{ id: 'invalid', fingerprint, name }]), { message: '去重节点字段无效' });

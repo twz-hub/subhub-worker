@@ -30,6 +30,7 @@ test('per-format counts partition status and count each diagnostic code independ
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 1,
+      droppedFieldCategories: [{ category: 'authentication', count: 1 }, { category: 'endpoint', count: 1 }, { category: 'protocol', count: 1 }],
       degradedIssueCounts: [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }] },
     { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
       losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
@@ -38,7 +39,8 @@ test('per-format counts partition status and count each diagnostic code independ
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 },
         { code: 'PROTOCOL_UNSUPPORTED', count: 2 }], degradedIssueCounts: [],
-      singleBlockedIssueCounts: [{ code: 'PROTOCOL_UNSUPPORTED', count: 2 }], multipleBlockedIssueNodes: 1 },
+      singleBlockedIssueCounts: [{ code: 'PROTOCOL_UNSUPPORTED', count: 2 }], multipleBlockedIssueNodes: 1,
+      droppedFieldCategories: [{ category: 'authentication', count: 1 }, { category: 'endpoint', count: 3 }, { category: 'protocol', count: 3 }] },
   ]);
   assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
@@ -46,7 +48,7 @@ test('per-format counts partition status and count each diagnostic code independ
     { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
       losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0,
       readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [],
-      blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0 },
+      blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0, droppedFieldCategories: [] },
   ]);
 });
 
@@ -140,6 +142,22 @@ test('readiness issue counts partition actionable reasons by blocked and degrade
   assert.deepEqual(result.degradedIssueCounts, [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }]);
   assert.deepEqual(result.issueCounts, [...result.blockedIssueCounts, ...result.degradedIssueCounts]
     .sort((left, right) => left.code < right.code ? -1 : left.code > right.code ? 1 : 0));
+});
+
+test('dropped-field categories count each node once per category without exposing keys or values', () => {
+  const nodes = [
+    { id: 'first', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } },
+    { id: 'second', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '', password: '' } },
+    { id: 'invalid-port', detail: { type: 'http', server: 'edge.invalid', port: 0, tls: true, sni: 'edge.invalid',
+      PRIVATE_KEY: 'PRIVATE_VALUE', PRIVATE_EXTRA: true, network: 'tcp' } },
+  ];
+  const plan = buildExportCompatibilityPlan(nodes, ['clash']);
+  assert.deepEqual(plan.byFormat[0].droppedFieldCategories, [
+    { category: 'authentication', count: 2 }, { category: 'endpoint', count: 1 }, { category: 'other', count: 1 },
+    { category: 'protocol', count: 1 }, { category: 'tls', count: 1 }, { category: 'transport', count: 1 },
+  ]);
+  assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash']).byFormat);
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /PRIVATE|edge|first|second|password|username|sni/);
 });
 
 test('protocol coverage rejects unrecognized names and reports missing Snell keys without changing output', () => {

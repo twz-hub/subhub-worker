@@ -103,7 +103,7 @@ test('empty audit retention reports unknown oldest-entry age', () => {
   const result = auditLogPage(undefined, new URL('https://panel.invalid/api/audit'), now);
   assert.equal(result.matchingEntries, 0);
   assert.deepEqual(result.matchingSummary, { byAction: [], byStatus: [], byUtcDay: [],
-    byOutcome: { success: 0, rejected: 0, failed: 0 }, longestFailureRun: null });
+    byActionOutcome: [], byOutcome: { success: 0, rejected: 0, failed: 0 }, longestFailureRun: null });
   assert.equal(result.retention.oldestEntryAgeMs, null);
   assert.equal(result.retention.nextExpiryAt, null);
   assert.deepEqual(result.retention.expiringByAction, []);
@@ -180,6 +180,31 @@ test('audit pagination filters by fixed action and outcome before applying its c
   for (const query of ['action=POST%20%2Fapi%2Flogin', 'outcome=unknown', 'action=POST%20%2Fapi%2Fsettings&action=POST%20%2Fapi%2Frestore']) {
     assert.throws(() => auditLogPage(state, new URL('https://panel.invalid/api/audit?' + query), now + 3), /审计/);
   }
+});
+
+test('audit action totals reconcile across outcomes before pagination and after filtering', () => {
+  const at = new Date(now).toISOString();
+  const settings = 'POST /api/settings', restore = 'POST /api/restore';
+  const state = { version: 1, entries: [
+    { id: 1, at, action: settings, status: 200 }, { id: 2, at, action: settings, status: 403 },
+    { id: 3, at, action: restore, status: 500 }, { id: 4, at, action: settings, status: 503 },
+    { id: 5, at, action: restore, status: 500 },
+  ] };
+  const url = new URL('https://panel.invalid/api/audit?limit=1&before=3');
+  const page = auditLogPage(state, url, now);
+  assert.deepEqual(page.entries.map(entry => entry.id), [2]);
+  const { byAction, byActionOutcome, byOutcome } = page.matchingSummary;
+  assert.deepEqual(byActionOutcome, [
+    { action: restore, success: 0, rejected: 0, failed: 2, total: 2 },
+    { action: settings, success: 1, rejected: 1, failed: 1, total: 3 },
+  ]);
+  assert.deepEqual(byActionOutcome.map(row => ({ action: row.action, count: row.total })), byAction);
+  assert.equal(byActionOutcome.reduce((sum, row) => sum + row.total, 0), page.matchingEntries);
+  for (const outcome of ['success', 'rejected', 'failed'] as const) {
+    assert.equal(byActionOutcome.reduce((sum, row) => sum + row[outcome], 0), byOutcome[outcome]);
+  }
+  url.searchParams.set('action', settings);
+  assert.deepEqual(auditLogPage(state, url, now).matchingSummary.byActionOutcome, [byActionOutcome[1]]);
 });
 
 test('audit since includes the exact millisecond and composes with action and outcome before ID pagination', () => {

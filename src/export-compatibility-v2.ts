@@ -7,6 +7,7 @@ export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 8
 export const EXPORT_COMPATIBILITY_FORMATS = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
 export type ExportCompatibilityFormat = typeof EXPORT_COMPATIBILITY_FORMATS[number];
 export type ExportCompatibilityStatus = 'lossless' | 'partial' | 'unsupported';
+type DroppedFieldCategory = 'authentication' | 'endpoint' | 'other' | 'protocol' | 'tls' | 'transport';
 
 export interface ExportCompatibilityNode { id: string; detail: Record<string, unknown> }
 export interface ExportCompatibilityDiagnostic {
@@ -45,6 +46,7 @@ export interface ExportCompatibilityPlan {
     degradedIssueCounts: Array<{ code: string; count: number }>;
     singleBlockedIssueCounts: Array<{ code: string; count: number }>;
     multipleBlockedIssueNodes: number;
+    droppedFieldCategories: Array<{ category: DroppedFieldCategory; count: number }>;
   }>;
 }
 
@@ -62,6 +64,15 @@ function coverageBand(lossless: number, partial: number, unsupported: number): E
   return lossless + partial > unsupported ? 'mostly_exportable' : 'mostly_unsupported';
 }
 const supportNoticeCodes = new Set(['PIN_SHA256_SUPPORTED', 'XHTTP_LINK_SUPPORTED']);
+
+function droppedFieldCategory(field: string): DroppedFieldCategory {
+  if (field === 'server' || field === 'port') return 'endpoint';
+  if (field === 'type') return 'protocol';
+  if (['username', 'password', 'uuid', 'psk', 'auth-str', 'cipher'].includes(field)) return 'authentication';
+  if (['tls', 'sni', 'servername', 'skip-cert-verify', 'alpn', 'fingerprint', 'client-fingerprint', 'ech-opts', 'reality-opts'].includes(field)) return 'tls';
+  if (['network', 'udp', 'ws-opts', 'grpc-opts', 'http-opts', 'h2-opts', 'xhttp-opts'].includes(field)) return 'transport';
+  return 'other';
+}
 
 function issueFields(code: string, detail: Record<string, unknown>, requiredCredentials: string[], dropped: string[]) {
   if (code === 'AUTHENTICATION_FIELD_EMPTY') return requiredCredentials.filter(field => typeof detail[field] !== 'string' || !detail[field].trim());
@@ -192,6 +203,7 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     const blockedIssueCodes = new Map<string, number>();
     const degradedIssueCodes = new Map<string, number>();
     const singleBlockedIssueCodes = new Map<string, number>();
+    const droppedFieldCategories = new Map<DroppedFieldCategory, number>();
     let multipleBlockedIssueNodes = 0;
     for (const node of nodes) {
       const item = node.diagnostics[index];
@@ -215,6 +227,9 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
           blockedIssueCodes.set(code, (blockedIssueCodes.get(code) ?? 0) + 1);
         } else if (item.status === 'partial') degradedIssueCodes.set(code, (degradedIssueCodes.get(code) ?? 0) + 1);
       }
+      for (const category of new Set(item.droppedFields.map(droppedFieldCategory))) {
+        droppedFieldCategories.set(category, (droppedFieldCategories.get(category) ?? 0) + 1);
+      }
     }
     const percentage = (count: number) => nodes.length ? Math.round(count * 1000 / nodes.length) / 10 : null;
     return { format, evaluatedNodes: nodes.length, ...counts,
@@ -223,7 +238,9 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
       issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes,
       codeCounts: sortedCounts(codes), issueCounts: sortedCounts(issueCodes),
       blockedIssueCounts: sortedCounts(blockedIssueCodes), degradedIssueCounts: sortedCounts(degradedIssueCodes),
-      singleBlockedIssueCounts: sortedCounts(singleBlockedIssueCodes), multipleBlockedIssueNodes };
+      singleBlockedIssueCounts: sortedCounts(singleBlockedIssueCodes), multipleBlockedIssueNodes,
+      droppedFieldCategories: [...droppedFieldCategories].sort(([left], [right]) => compareText(left, right))
+        .map(([category, count]) => ({ category, count })) };
   });
   return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
 }

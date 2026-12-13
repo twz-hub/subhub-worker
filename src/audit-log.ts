@@ -68,12 +68,16 @@ export function auditActionCounts(entries: AuditEntry[]) {
 export function summarizeAuditEntries(entries: AuditEntry[]) {
   const byStatus = new Map<number, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
+  const outcomesByAction = new Map<string, typeof byOutcome>();
   const byUtcDay = new Map<string, { count: number; byOutcome: typeof byOutcome }>();
   let longestFailureRun: { count: number; from: string; through: string } | null = null;
   let currentFailureRun: { count: number; from: string; through: string } | null = null;
   for (const entry of entries) {
     byStatus.set(entry.status, (byStatus.get(entry.status) || 0) + 1);
     byOutcome[entry.outcome]++;
+    const actionOutcome = outcomesByAction.get(entry.action) ?? { success: 0, rejected: 0, failed: 0 };
+    actionOutcome[entry.outcome]++;
+    outcomesByAction.set(entry.action, actionOutcome);
     const day = entry.at.slice(0, 10);
     const daily = byUtcDay.get(day) || { count: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } };
     daily.count++;
@@ -92,8 +96,11 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
       longestFailureRun = { ...currentFailureRun };
     }
   }
+  const byActionOutcome = [...outcomesByAction].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+    .map(([action, outcomes]) => ({ action, ...outcomes, total: outcomes.success + outcomes.rejected + outcomes.failed }));
   return {
-    byAction: auditActionCounts(entries),
+    byAction: byActionOutcome.map(({ action, total }) => ({ action, count: total })),
+    byActionOutcome,
     byStatus: [...byStatus.entries()].sort(([first], [second]) => first - second)
       .map(([status, count]) => ({ status, count })),
     byOutcome,
