@@ -161,6 +161,21 @@ test('duplicate node names receive distinct labels in columns, baseline and cove
   assert.deepEqual(coverage.children[2].children.map(item => item.children[0].textContent), ['Same (1)', 'Same (2)']);
 });
 
+test('duplicate labels cannot collide with another node name in the table or copied summary', () => {
+  const view = fixture(), parent = view.document.createElement('div');
+  const nodes = [{ ...view.nodes[0], name: 'Edge' }, { ...view.nodes[1], name: 'Edge' },
+    { ...view.nodes[2], name: 'Edge (1)' }];
+  const rendered = view.api.render(parent, nodes);
+  const select = descendants(rendered).find(node => node.tagName === 'select');
+  const names = select.children.map(option => option.textContent);
+  assert.deepEqual(names, ['Edge (1) (1)', 'Edge (2)', 'Edge (1)']);
+  assert.equal(new Set(names).size, 3);
+  const summary = view.api.textSummary(nodes);
+  assert.match(summary, /Edge \(1\) \(1\)/);
+  assert.match(summary, /Edge \(2\)/);
+  assert.match(summary, /Edge \(1\) ·/);
+});
+
 test('empty and one-node selections degrade without fabricating a score', () => {
   const view = fixture();
   const parent = view.document.createElement('div');

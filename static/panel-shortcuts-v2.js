@@ -3,7 +3,7 @@
 (() => {
   const defaults = { search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' };
   const names = { search: ['聚焦搜索', 'Focus search'], next: ['下一个节点', 'Next node'], previous: ['上一个节点', 'Previous node'], select: ['切换当前选择', 'Toggle selection'], all: ['全选已渲染节点', 'Select rendered nodes'] };
-  let dependencies = {}, root = null, revision = 0, syncCatalog = null;
+  let dependencies = {}, root = null, revision = 0, syncCatalog = null, filterValue = '', targetValue = 'any', scopeValue = 'all', searchInput = null, practiceTarget = null, scopeSelect = null;
   const text = (zh, en) => globalThis.SubHubI18n?.getLang?.() === 'en' ? en : zh;
   const allowed = () => dependencies.authorized?.() === true;
   const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
@@ -28,22 +28,30 @@
     return entries.find(item => item.key === event.key) || null;
   }
 
-  function clear() { revision++; syncCatalog = null; if (root) { root.hidden = true; root.replaceChildren(); } }
+  function clear() {
+    revision++; syncCatalog = null; filterValue = ''; targetValue = 'any'; scopeValue = 'all'; searchInput = practiceTarget = scopeSelect = null;
+    if (root) { root.hidden = true; root.replaceChildren(); }
+  }
   function update() {
     if (!root) return;
     if (!allowed()) { clear(); return; }
+    filterValue = searchInput?.value ?? filterValue;
+    targetValue = practiceTarget?.value ?? targetValue;
+    scopeValue = scopeSelect?.value ?? scopeValue;
+    const active = document.activeElement;
+    const focusedControl = active && root.contains?.(active) ? active.getAttribute?.('data-shortcut-control') : null;
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
     root.hidden = false; root.replaceChildren();
     let entries = catalog(dependencies.getPreferences?.());
     const heading = create('h3', text('快捷键参考与安全练习', 'Shortcut reference and safe practice'));
     const note = create('p', text('参考当前节点快捷键偏好。输入框、组合输入、其他弹窗中暂停；练习只解释按键，不执行操作。', 'Uses current node shortcut preferences. Shortcuts pause in editable fields, composition and other dialogs. Practice explains keys without executing actions.'));
-    const label = create('div'); label.className = 'shortcut-discovery-controls'; const search = create('input'); search.type = 'search'; search.maxLength = 80; search.autocomplete = 'off'; search.setAttribute('aria-label', text('筛选快捷键', 'Filter shortcuts')); search.placeholder = text('筛选快捷键', 'Filter shortcuts'); label.appendChild(search);
-    const targetLabel = create('label', text('练习目标 ', 'Practice target ')), target = create('select');
+    const label = create('div'); label.className = 'shortcut-discovery-controls'; const search = create('input'); search.type = 'search'; search.maxLength = 80; search.autocomplete = 'off'; search.setAttribute('aria-label', text('筛选快捷键', 'Filter shortcuts')); search.placeholder = text('筛选快捷键', 'Filter shortcuts'); search.setAttribute('data-shortcut-control', 'filter'); search.value = filterValue; searchInput = search; label.appendChild(search);
+    const targetLabel = create('label', text('练习目标 ', 'Practice target ')), target = create('select'); target.setAttribute('data-shortcut-control', 'target');
     for (const [value, caption] of [['any', text('全部节点快捷键', 'All node shortcuts')], ...Object.keys(defaults).map(action => [action, text(...names[action])])]) {
       const option = create('option', caption); option.value = value; target.appendChild(option);
     }
-    target.value = 'any'; target.setAttribute('aria-label', text('选择安全练习目标', 'Choose a safe practice target')); targetLabel.appendChild(target); label.appendChild(targetLabel);
+    target.value = targetValue; target.setAttribute('aria-label', text('选择安全练习目标', 'Choose a safe practice target')); targetLabel.appendChild(target); label.appendChild(targetLabel); practiceTarget = target;
     const table = create('table'); const caption = create('caption', text('当前浏览器快捷键参考', 'Shortcut reference for this browser')); table.appendChild(caption);
     const head = create('thead'), row = create('tr');
     for (const title of [text('按键', 'Key'), text('操作', 'Action'), text('范围', 'Scope')]) { const cell = create('th', title); cell.scope = 'col'; row.appendChild(cell); }
@@ -52,13 +60,15 @@
     const practiceStatus = create('p'); practiceStatus.setAttribute('role', 'status'); practiceStatus.setAttribute('aria-live', 'polite');
     target.addEventListener('change', () => { if (current()) practiceStatus.textContent = text('练习目标已更新；请聚焦练习按钮输入对应按键。不会执行节点操作。', 'Practice target updated. Focus the practice button and enter the matching key. No node action will run.'); });
     const controls = create('div'); controls.className = 'shortcut-discovery-controls';
-    const scopeLabel = create('label', text('快捷键范围 ', 'Shortcut scope ')), scope = create('select');
+    const scopeLabel = create('label', text('快捷键范围 ', 'Shortcut scope ')), scope = create('select'); scope.setAttribute('data-shortcut-control', 'scope');
     for (const [value, title] of [['all', text('所有范围', 'All scopes')], ['nodes', text('节点列表', 'Node list')], ['global', text('管理页面', 'Admin pages')]]) {
       const option = create('option', title); option.value = value; scope.appendChild(option);
     }
-    scope.value = 'all'; scopeLabel.appendChild(scope);
+    scope.value = scopeValue; scopeLabel.appendChild(scope); scopeSelect = scope;
     const reset = create('button', text('清空筛选', 'Clear filters')); reset.type = 'button'; reset.className = 'btn btn-ghost';
     const copy = create('button', text('复制当前快捷键', 'Copy visible shortcuts')); copy.type = 'button'; copy.className = 'btn btn-ghost';
+    reset.setAttribute('data-shortcut-control', 'reset');
+    copy.setAttribute('data-shortcut-control', 'copy');
     copy.setAttribute('aria-label', text('复制当前筛选显示的快捷键文本', 'Copy the currently filtered shortcut list as text'));
     controls.append(scopeLabel, reset, copy);
     const copyStatus = create('p'); copyStatus.setAttribute('role', 'status'); copyStatus.setAttribute('aria-live', 'polite');
@@ -123,8 +133,10 @@
     };
     showProgress();
     const resetPractice = create('button', text('重新练习', 'Reset practice')); resetPractice.type = 'button'; resetPractice.className = 'btn btn-ghost';
+    resetPractice.setAttribute('data-shortcut-control', 'reset-practice');
     resetPractice.addEventListener('click', () => { if (!current()) return; practiced.clear(); showProgress(); practice.focus?.(); });
     const practice = create('button', text('聚焦此处练习按键（不执行操作）', 'Focus here to practice keys (no actions)')); practice.type = 'button'; practice.className = 'btn btn-ghost';
+    practice.setAttribute('data-shortcut-control', 'practice');
     practice.addEventListener('keydown', event => {
       if (!current() || document.activeElement !== practice || ['Tab', 'Escape'].includes(event.key)) return;
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || (event.shiftKey && event.key !== '?')) return;
@@ -141,6 +153,11 @@
     });
     label.appendChild(controls);
     root.append(heading, note, label, table, practice, status, progress, resetPractice, copyStatus, practiceStatus); renderRows();
+    if (focusedControl) {
+      const controlsByKey = { filter: search, target, scope, reset, copy, 'reset-practice': resetPractice, practice };
+      const destination = controlsByKey[focusedControl];
+      (destination?.disabled ? search : destination)?.focus?.({ preventScroll: true });
+    }
   }
   function mount(parent) { clear(); root?.remove(); if (!parent) return null; root = create('section'); root.className = 'panel-shortcuts-v2'; root.setAttribute('aria-label', text('快捷键学习工具', 'Shortcut learning tool')); parent.appendChild(root); update(); return root; }
   globalThis.SubHubPanelShortcutsV2 = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, catalog, matchPractice, mount, update, clear, syncPreferences: () => syncCatalog?.() });

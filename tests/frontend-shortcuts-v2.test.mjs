@@ -10,11 +10,14 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
+  contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
+  focus() { document.activeElement = this; }
   addEventListener(name, callback) { this.events[name] = callback; }
   remove() {}
 }
 function fixture(clipboard = { writeText: async () => {} }) {
-  const document = { createElement: tag => new Element(tag), activeElement: null };
+  const document = { createElement: tag => { const element = new Element(tag); element.focus = () => { document.activeElement = element; }; return element; }, activeElement: null };
   const context = { document, navigator: { clipboard } }; runInNewContext(source, context);
   let epoch = 1;
   const preferences = { enabled: true, keys: { search: '/', next: 'n', previous: 'p', select: 'x', all: 'a' } };
@@ -28,6 +31,31 @@ test('reference uses current valid mappings and safely falls back on malformed m
   assert.equal(view.api.catalog(view.preferences)[1].key, 'n');
   assert.equal(view.api.catalog({ keys: { next: '<script>' } })[1].key, 'j');
   assert.equal(view.api.catalog({ enabled: false })[0].enabled, false);
+});
+test('reference redraw restores focus only to the matching control inside the panel', () => {
+  const view = fixture();
+  const all = node => [node, ...node.children.flatMap(all)];
+  const find = (node, key) => all(node).find(item => item.getAttribute?.('data-shortcut-control') === key);
+  const search = find(view.root, 'filter');
+  search.value = 'next'; search.events.input();
+  find(view.root, 'target').value = 'next'; find(view.root, 'target').events.change();
+  find(view.root, 'scope').value = 'nodes'; find(view.root, 'scope').events.change();
+  search.focus();
+  view.api.update();
+  const refreshedSearch = find(view.root, 'filter');
+  assert.equal(view.document.activeElement, refreshedSearch);
+  assert.equal(refreshedSearch.value, 'next');
+  assert.equal(find(view.root, 'target').value, 'next');
+  assert.equal(find(view.root, 'scope').value, 'nodes');
+
+  const practice = find(view.root, 'practice');
+  practice.focus();
+  view.api.update();
+  assert.equal(view.document.activeElement, find(view.root, 'practice'));
+
+  const outside = view.document.createElement('button'); outside.focus();
+  view.api.update();
+  assert.equal(view.document.activeElement, outside);
 });
 test('applying a new mapping updates filtered rows and practice without losing controls or reporting a stale copy', async () => {
   let finish;

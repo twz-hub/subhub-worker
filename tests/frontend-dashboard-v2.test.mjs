@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-dashboard-v2.js', import.meta.url), 'utf8');
 const qualitySource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+let activeDocument;
 class Element {
   constructor(tag = 'div') { this.tagName = tag; this.children = []; this.dataset = {}; this.style = {}; this.hidden = false; this.textContent = ''; this.attributes = {}; this.events = {}; this.parentNode = null; this.disabled = false; }
   append(...items) { this.children.push(...items); }
@@ -16,20 +17,28 @@ class Element {
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key] ?? null; }
   addEventListener(name, callback) { this.events[name] = callback; }
-  querySelector(selector) { const value = selector.match(/data-layout-move="([^"]+)"/)?.[1]; return this.children.flatMap(child => [child, ...child.children]).find(child => child.dataset.layoutMove === value) || null; }
-  focus() { this.focused = true; }
+  querySelector(selector) {
+    const value = selector.match(/data-layout-move="([^"]+)"/)?.[1];
+    const all = this.children.flatMap(child => [child, ...child.children.flatMap(grandchild => [grandchild, ...grandchild.children])]);
+    return all.find(child => value ? child.dataset.layoutMove === value && (!selector.includes(':not(:disabled)') || !child.disabled)
+      : selector === '.panel-dashboard-v2-drag' && child.className === 'btn btn-ghost btn-sm panel-dashboard-v2-drag') || null;
+  }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+  focus() { this.focused = true; if (activeDocument) activeDocument.activeElement = this; }
   getBoundingClientRect() { return { top: 0, height: 100 }; }
   remove() {}
 }
 function fixture(getLang = () => 'zh-CN') {
   const values = new Map();
+  const document = { activeElement: null };
   const context = { globalThis: null, SubHubI18n: { getLang },
     localStorage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) },
-    document: { createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
+    document: { ...document, createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
   context.globalThis = context;
+  activeDocument = context.document;
   runInNewContext(qualitySource, context);
   runInNewContext(source, context);
-  return { ...context.SubHubPanelDashboardV2, storage: values };
+  return { ...context.SubHubPanelDashboardV2, storage: values, document: context.document };
 }
 const now = Date.parse('2026-12-12T12:00:00Z');
 const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
@@ -262,6 +271,26 @@ test('dashboard widget order supports keyboard moves, drag drops, persistence an
   assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins', 'scope-nodes', 'scope-sources', 'empty', 'limit']);
   assert.equal(reset.disabled, true);
+});
+
+test('dashboard data refresh restores the same widget reorder control without stealing external focus', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true, getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(new Element()), content = root.children[4];
+  const widget = content.children.find(item => item.querySelector('[data-layout-move="later"]') &&
+    !item.querySelector('[data-layout-move="later"]').disabled);
+  const oldButton = widget.querySelector('[data-layout-move="later"]');
+  oldButton.focus();
+  api.update();
+  const replacement = content.children.find(item => item.dataset.dashboardWidget === widget.dataset.dashboardWidget)
+    .querySelector('[data-layout-move="later"]');
+  assert.notEqual(replacement, oldButton);
+  assert.equal(api.document.activeElement, replacement);
+
+  const outside = new Element('button');
+  outside.focus();
+  api.update();
+  assert.equal(api.document.activeElement, outside);
 });
 
 test('dashboard marks a missing seven-day probe window unknown rather than zero percent', () => {
