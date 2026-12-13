@@ -85,6 +85,7 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   const prospective = await preview();
   assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.deepEqual(prospective.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
+    nodeImpact: { matched: 1, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
     recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
   assert.equal(prospective.active[0].notify, false);
   assert.equal(prospective.active[0].wouldNotify, true);
@@ -97,6 +98,7 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   assert.equal(view.state(), undefined);
   const opened = await (await view.request(true, '?preview=0')).json() as any;
   assert.deepEqual(opened.notifications, prospective.wouldNotify);
+  assert.deepEqual(opened.summary.nodeImpact, prospective.summary.nodeImpact);
   assert.equal(opened.active[0].notify, true);
   assert.deepEqual(opened.active[0].suppressionEndProjection, prospective.active[0].suppressionEndProjection);
   assert.equal('preview' in opened || 'wouldNotify' in opened.active[0], false);
@@ -105,6 +107,7 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   assert.deepEqual(repeated.wouldNotify, []);
   assert.equal(repeated.active[0].suppressed, true);
   assert.equal(repeated.summary.suppressedRules, 1);
+  assert.deepEqual(repeated.summary.nodeImpact, opened.summary.nodeImpact);
   assert.equal(repeated.summary.notifyingRules, 0);
   assert.equal(repeated.active[0].wouldNotify, false);
   assert.deepEqual(repeated.active[0].suppressionEndProjection,
@@ -113,6 +116,7 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   const recovery = await preview();
   assert.deepEqual(recovery.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovery.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(recovery.summary.nodeImpact, { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 1, unevaluated: 0 });
   assert.deepEqual(recovery.evaluations[0].thresholdApproach, { margin: 8, approachingNodes: 0, closestGap: 20 });
   assert.deepEqual(view.state(), original);
   assert.deepEqual((await (await view.request()).json() as any).notifications, recovery.wouldNotify);

@@ -15,6 +15,7 @@ export interface SourceSlaPolicy {
 export interface SourceSlaInput { id: string; observation?: unknown; enabled?: boolean }
 
 const defaultPolicy = (): SourceSlaPolicy => ({ version: 1, staleAfterMs: 7 * 86_400_000, minimumAttempts: 5, maximumFailureRate: 0.5 });
+const emptyFindingCounts = () => ({ SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 });
 const invalid = () => new PublicError('订阅源 SLA 策略无效');
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
 
@@ -174,10 +175,14 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
   const nextAttemptProjections = {
     success: { projectedSources: 0, unavailable: { disabled: 0, counterLimit: 0 },
       byStatus: { within_sla: 0, breached: 0, unknown: 0 },
-      byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
+      byFinding: emptyFindingCounts() },
     failure: { projectedSources: 0, unavailable: { disabled: 0, counterLimit: 0 },
       byStatus: { within_sla: 0, breached: 0, unknown: 0 },
-      byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
+      byFinding: emptyFindingCounts() },
+  };
+  const nextAttemptFindingChanges = {
+    success: { introduced: emptyFindingCounts(), cleared: emptyFindingCounts() },
+    failure: { introduced: emptyFindingCounts(), cleared: emptyFindingCounts() },
   };
   let staleWithin24Hours = 0, nextStaleThresholdAt: number | null = null;
   for (const source of sources) {
@@ -199,7 +204,14 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
         const summary = nextAttemptProjections[scenario];
         summary.projectedSources++;
         summary.byStatus[projection.status]++;
-        for (const code of projection.findingCodes) summary.byFinding[code]++;
+        const changes = nextAttemptFindingChanges[scenario];
+        for (const code of projection.findingCodes) {
+          summary.byFinding[code]++;
+          if (!source.findings.some(finding => finding.code === code)) changes.introduced[code]++;
+        }
+        for (const { code } of source.findings) {
+          if (!projection.findingCodes.includes(code)) changes.cleared[code]++;
+        }
       }
     }
     const threshold = source.staleThresholdAt;
@@ -218,7 +230,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     policy, limitations: { observationWindow: 'since_first_retained_observation', disabledSources: 'unknown',
       noObservationHistory: true, action: 'report_only' }, sources,
     summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length, recovery, nextAttempt,
-      nextAttemptProjections,
+      nextAttemptProjections, nextAttemptFindingChanges,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       withinSlaOneFailureFromBreach: sources.filter(row => row.status === 'within_sla' && row.consecutiveFailuresToBreach === 1).length,
       latestAttemptOutcomesByStatus,

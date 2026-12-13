@@ -79,6 +79,22 @@ references with no node in the restored inventory are counted as missing.
 The aggregate reveals no subscription or node identifiers and does not change
 link repair or restore transactionality.
 
+Phase 24 adds `subscription_reference_coverage` to distinguish subscriptions
+that lost all their links during restore from those already empty. Its `total`
+counts subscriptions in the backup, or retained subscriptions if `subs` was
+omitted. Each contributes to exactly one of four counts.
+
+- `empty_input` counts subscriptions with no input links. Missing, null or
+  non-array `node_ids` in the backup still normalize to an empty list.
+- `fully_resolved` counts nonempty lists where every link resolved. Repeated
+  links and links to equivalent nodes folded into one keeper qualify.
+- `partially_missing` counts lists with both resolved and missing links.
+- `all_missing` counts nonempty lists where no link resolved.
+
+The four counts sum to `total`. An explicit `subs: []` returns all zeros.
+The summary contains no identifiers, URLs or node details. It adds no reads
+or writes and uses the same mapping that repairs subscription links.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.

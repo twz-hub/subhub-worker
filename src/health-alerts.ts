@@ -118,13 +118,14 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     medianEligibleEvidenceAgeMs: number | null; p90EligibleEvidenceAgeMs: number | null;
     matchedSelectedPercent: number | null; freshEligibleNodes: number; freshEligiblePercent: number | null; complete: boolean }> = [];
   const notifications: string[] = [];
+  const nodes = trends.nodes.slice(0, 100);
+  const nodeResults = nodes.map(() => ({ matches: 0, incomplete: false }));
   for (const rule of settings.rules) {
     if (!settings.enabled) continue;
     const policySignature = signature(rule);
     const prior = previous.rules.find(entry => entry.id === rule.id);
     const retained = prior?.signature === policySignature ? prior : undefined;
     const incidentResetByRuleChange = prior?.active === true && !retained;
-    const nodes = trends.nodes.slice(0, 100);
     let eligibleNodes = 0, approachingNodes = 0;
     const margin = diagnosticPrecision(Math.max(1, rule.threshold / 10));
     const boundary = rule.metric === 'decline-at-least' ? -rule.threshold : rule.threshold;
@@ -134,18 +135,23 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     };
     const eligibleEvidenceAges: number[] = [];
     const matchedEvidenceAges: number[] = [];
-    for (const node of nodes) {
+    for (const [index, node] of nodes.entries()) {
       const evaluation = evaluateNode(rule, node, now);
       if (evaluation.matched !== null) {
         eligibleNodes++;
         eligibleEvidenceAges.push(evaluation.evidenceAgeMs);
-        if (evaluation.matched) matchedEvidenceAges.push(evaluation.evidenceAgeMs);
-        else {
+        if (evaluation.matched) {
+          nodeResults[index].matches++;
+          matchedEvidenceAges.push(evaluation.evidenceAgeMs);
+        } else {
           const gap = diagnosticPrecision(Math.abs(evaluation.value - boundary));
           closestGap = closestGap === null ? gap : Math.min(closestGap, gap);
           if (gap <= margin) approachingNodes++;
         }
-      } else unknownReasons[evaluation.unknownReason]++;
+      } else {
+        nodeResults[index].incomplete = true;
+        unknownReasons[evaluation.unknownReason]++;
+      }
     }
     const matchedNodes = matchedEvidenceAges.length;
     const unknownNodes = nodes.length - eligibleNodes;
@@ -207,7 +213,17 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
       freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
   }
+  const nodeImpact = { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 };
+  for (const result of nodeResults) {
+    if (!evaluations.length) nodeImpact.unevaluated++;
+    else if (result.matches) {
+      nodeImpact.matched++;
+      if (result.matches > 1) nodeImpact.multipleRules++;
+    } else if (result.incomplete) nodeImpact.unknownWithoutMatch++;
+    else nodeImpact.clear++;
+  }
   const summary = {
+    nodeImpact,
     rules: evaluations.length,
     matchedRules: evaluations.filter(entry => entry.matchedNodes > 0).length,
     matchedRuleNodePairs: evaluations.reduce((total, entry) => total + entry.matchedNodes, 0),
@@ -218,7 +234,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     notificationCodes: notifications.length,
   };
   return { state, report: { enabled: settings.enabled, evaluatedAt: new Date(now).toISOString(),
-    scope: 'selected_nodes_retained_tcp_observations', nodeCount: Math.min(100, trends.nodes.length), summary, evaluations, active, notifications } };
+    scope: 'selected_nodes_retained_tcp_observations', nodeCount: nodes.length, summary, evaluations, active, notifications } };
 }
 
 export function previewHealthAlerts(config: unknown, trends: TrendReport, inputState?: unknown, nowMs = Date.now()) {

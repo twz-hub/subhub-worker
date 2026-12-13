@@ -509,6 +509,42 @@ test('SLA next-attempt summary partitions projected statuses and counts overlapp
   assert.doesNotMatch(JSON.stringify(report.summary.nextAttemptProjections), /double-breach|rate-breach/);
 });
 
+test('SLA finding changes include partial recovery and new breaches when the attempt gate opens', () => {
+  const stale = now - 7 * 86_400_000 - 1;
+  const report = evaluateSourceSla([
+    { id: 'clear-both', enabled: true, observation: success(5, 2, stale) },
+    { id: 'clear-only-stale', enabled: true, observation: success(5, 1, stale) },
+    { id: 'stale-at-rate-limit', enabled: true, observation: success(6, 3, stale) },
+    { id: 'gate-on-failure', enabled: true, observation: success(4, 2) },
+    { id: 'gate-on-either', enabled: true, observation: success(4, 1) },
+    { id: 'exact-after-failure', enabled: true, observation: success(5, 3) },
+    { id: 'disabled', enabled: false, observation: success(4, 1) },
+    { id: 'exhausted', enabled: true, observation: success(Number.MAX_SAFE_INTEGER, 1, stale) },
+  ], undefined, now);
+  const gate = report.sources.find(source => source.sourceId === 'gate-on-either');
+  assert.equal(gate?.status, 'unknown');
+  assert.equal(gate?.nextAttemptProjection?.success.status, 'breached');
+  assert.deepEqual(report.summary.nextAttemptFindingChanges, {
+    success: { introduced: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 1, SLA_SYNC_SUCCESS_STALE: 0 },
+      cleared: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 1, SLA_SYNC_SUCCESS_STALE: 3 } },
+    failure: { introduced: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 3, SLA_SYNC_SUCCESS_STALE: 0 },
+      cleared: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
+  });
+  for (const scenario of ['success', 'failure'] as const) {
+    const changes = report.summary.nextAttemptFindingChanges[scenario];
+    for (const code of ['SLA_SYNC_FAILURE_RATE_EXCEEDED', 'SLA_SYNC_SUCCESS_STALE'] as const) {
+      const current = report.sources.filter(source => source.nextAttemptProjection !== null &&
+        source.findings.some(finding => finding.code === code)).length;
+      assert.equal(current + changes.introduced[code] - changes.cleared[code],
+        report.summary.nextAttemptProjections[scenario].byFinding[code]);
+    }
+  }
+  const zero = { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 };
+  assert.deepEqual(evaluateSourceSla([], undefined, now).summary.nextAttemptFindingChanges, {
+    success: { introduced: zero, cleared: zero }, failure: { introduced: zero, cleared: zero },
+  });
+});
+
 test('SLA summary cross-tabulates latest attempt outcomes against cumulative status', () => {
   const report = evaluateSourceSla([
     { id: 'healthy-success', enabled: true, observation: success(5, 5) },

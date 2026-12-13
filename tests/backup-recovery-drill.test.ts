@@ -111,7 +111,8 @@ test('synthetic backup encrypts, decrypts and restores with current migrations w
   assert.deepEqual(result, { restored_nodes: 1, skipped_bad: 0, skipped_invalid_nodes: 0,
     skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
     skipped_id_conflicts: 0, skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },
-    merged_duplicate_nodes: 0, subscription_node_references: { total: 1, restored: 1, missing_nodes: 0, duplicates_removed: 0 }, warnings: [] });
+    merged_duplicate_nodes: 0, subscription_node_references: { total: 1, restored: 1, missing_nodes: 0, duplicates_removed: 0 },
+    subscription_reference_coverage: { total: 1, empty_input: 0, fully_resolved: 1, partially_missing: 0, all_missing: 0 }, warnings: [] });
   const [node] = target.rows('SELECT id,name,source,node_group,pinned,status,latency_ms,history FROM nodes');
   assert.equal(node.id, 'recovery-node');
   assert.equal(node.source, 'sub:recovery-provider');

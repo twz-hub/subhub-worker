@@ -129,6 +129,7 @@ test('restore accounts for every input node once without exposing rejected value
   const view = fixture(context);
   const backup = await (await view.call('/api/backup')).json() as any;
   const original = backup.nodes[0];
+  backup.subs[0].node_ids = ['INVALID_PRIVATE_NODE'];
   backup.nodes.push({ ...original, id: 'duplicate' },
     { ...original, detail: { ...original.detail, port: 8443 } }, { name: 'INVALID_PRIVATE_NODE' }, null,
     { ...original, detail: { type: 'ss', password: 'INVALID_PRIVATE_NODE' } });
@@ -147,10 +148,14 @@ test('restore accounts for every input node once without exposing rejected value
     result.subscription_node_references.restored + result.subscription_node_references.missing_nodes +
     result.subscription_node_references.duplicates_removed);
   assert.doesNotMatch(JSON.stringify(result.subscription_node_references), /PRIVATE|node-us|private/);
+  assert.deepEqual(result.subscription_reference_coverage, {
+    total: 1, empty_input: 0, fully_resolved: 0, partially_missing: 0, all_missing: 1,
+  });
   assert.doesNotMatch(JSON.stringify(result), /INVALID_PRIVATE_NODE|synthetic-password|node\.example/);
   view.restart();
   const exported = await (await view.call('/api/backup')).json() as any;
   assert.deepEqual(exported.nodes.map((row: any) => row.detail.port), [443]);
+  assert.deepEqual(exported.subs[0].node_ids, []);
 });
 
 test('opt-in restore persists DO metadata across restart and filters non-restored business IDs', async context => {

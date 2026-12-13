@@ -254,13 +254,15 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   }
   const nodeIdMap = new Map([...originalFingerprints].map(([oldId, fp]) => [oldId, restoredIds.get(fp)!]));
   const subscriptionNodeReferences = { total: 0, restored: 0, missing_nodes: 0, duplicates_removed: 0 };
+  const subscriptionReferenceCoverage = { total: restoredSubs.length, empty_input: 0, fully_resolved: 0, partially_missing: 0, all_missing: 0 };
   restoredSubs = restoredSubs.map(sub => {
     const unique = new Set<string>();
+    let missingReferences = 0;
     subscriptionNodeReferences.total += sub.node_ids.length;
     for (const oldId of sub.node_ids) {
       const restoredId = nodeIdMap.get(oldId);
       if (!restoredId) {
-        subscriptionNodeReferences.missing_nodes++;
+        missingReferences++;
         continue;
       }
       if (unique.has(restoredId)) {
@@ -272,6 +274,11 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     const nodeIds = [...unique];
     const retainedNodeIds = nodeIds.slice(0, 5000);
     subscriptionNodeReferences.restored += retainedNodeIds.length;
+    subscriptionNodeReferences.missing_nodes += missingReferences;
+    if (sub.node_ids.length === 0) subscriptionReferenceCoverage.empty_input++;
+    else if (missingReferences === 0) subscriptionReferenceCoverage.fully_resolved++;
+    else if (!retainedNodeIds.length) subscriptionReferenceCoverage.all_missing++;
+    else subscriptionReferenceCoverage.partially_missing++;
     return { ...sub, node_ids: retainedNodeIds };
   });
   const settings = { ...(payload.settings || {}) };
@@ -302,5 +309,6 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   return { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
     skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
     skipped_invalid_node_reasons: invalidNodeReasons,
-    merged_duplicate_nodes: mergedDuplicateNodes, subscription_node_references: subscriptionNodeReferences, warnings };
+    merged_duplicate_nodes: mergedDuplicateNodes, subscription_node_references: subscriptionNodeReferences,
+    subscription_reference_coverage: subscriptionReferenceCoverage, warnings };
 }

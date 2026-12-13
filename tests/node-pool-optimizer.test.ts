@@ -164,6 +164,8 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     cursorEligibleAfter: null, cursorEligibleBefore: null, remainingAfterPage: null, remainingTraversal: null,
     nextPage: { byPriority: { never_checked: 3, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 0 },
     nextDeferredPriority: 'never_checked',
+    deferredPageRanges: { never_checked: { first: 1, last: 98 }, pinned: { first: 98, last: 140 },
+      oldest_check: { first: 141, last: 1666 } },
     deferredPriorityBuckets: 3,
     priorityBuckets: [
       { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1, deferredPercent: 99, selectedBatchPercent: 100, deferredInventoryPercent: 5.8,
@@ -361,6 +363,41 @@ test('next-page projection matches the next request across wrap, filter, singlet
   assert.equal(planNodePoolBatch([], 1).metrics.nextPage, null);
   const singleton = planNodePoolBatch(nodes.slice(0, 1), 1);
   assert.deepEqual(singleton.metrics.nextPage, { byPriority: { never_checked: 1, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 1 });
+});
+
+test('deferred page ranges match first visits through a finite tail or one rotation', () => {
+  const nodes = [
+    { id: 'never', lastCheckAt: null, pinned: false },
+    ...[1, 2, 3, 4, 5].map(lastCheckAt => ({ id: `pin-${lastCheckAt}`, lastCheckAt, pinned: true })),
+    { id: 'old', lastCheckAt: 0, pinned: false },
+  ];
+  const empty = { never_checked: null, pinned: null, oldest_check: null };
+  assert.deepEqual(planNodePoolBatch([], 2).metrics.deferredPageRanges, empty);
+  assert.deepEqual(planNodePoolBatch(nodes, 2, 'pin-2').metrics.deferredPageRanges, {
+    never_checked: { first: 2, last: 2 }, pinned: { first: 1, last: 3 }, oldest_check: { first: 1, last: 1 },
+  });
+  for (const filter of [null, 'never_checked', 'pinned', 'oldest_check'] as const) {
+    for (const after of [null, 'stale', ...nodes.map(node => node.id)]) {
+      for (const wrap of [false, true]) for (const limit of [1, 2, 3, 7, 100]) {
+        const page = planNodePoolBatch(nodes, limit, after, wrap, filter);
+        const expected: typeof page.metrics.deferredPageRanges = { ...empty };
+        const seen = new Set(page.candidates.map(row => row.id));
+        let cursor = page.nextCursorId;
+        for (let number = 1; cursor !== null && number <= nodes.length; number++) {
+          const next = planNodePoolBatch(nodes, limit, cursor, wrap, filter);
+          if (next.candidates.every(row => seen.has(row.id))) break;
+          for (const row of next.candidates) {
+            if (seen.has(row.id)) continue;
+            seen.add(row.id);
+            const reason = row.selectionReason;
+            expected[reason] = { first: expected[reason]?.first ?? number, last: number };
+          }
+          cursor = next.nextCursorId;
+        }
+        assert.deepEqual(page.metrics.deferredPageRanges, expected, JSON.stringify({ filter, after, wrap, limit }));
+      }
+    }
+  }
 });
 
 test('priority validation rejects unsupported values and still validates every excluded row', () => {

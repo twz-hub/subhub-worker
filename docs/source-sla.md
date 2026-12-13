@@ -131,6 +131,12 @@ These summaries do not change findings or schedule a sync.
 
 新增 `summary.latestAttemptOutcomesByStatus`，以当前累计 SLA 状态 (`within_sla`、`breached`、`unknown`) 为行，以 `latestAttempt.outcome` (`success`、`failure`、`unknown`) 为列。每个来源只进入一个格子，各行之和分别等于 `summary.withinSla`、`summary.breached` 和 `summary.unknown`；全部格子之和等于 `summary.sourceCount`。该交叉表能区分累计违约但最近一次已成功，或累计达标但最近一次失败等不同排查情形。最近结果仍按 `latestAttempt` 的现有可信证据规则推导，缺少或不一致时归入 `unknown`。计数包括停用来源，且不改变 SLA 状态、finding、重试或同步调度。
 
+## 二十五期 下一次同步新增与解除的违约
+
+`summary.nextAttemptFindingChanges` 分别按下一次同步 `success` 和 `failure` 统计两类固定违约码的变化。`introduced` 统计当前没有该码、投影后出现该码的来源数，`cleared` 统计当前有该码、投影后消失的来源数。停用和计数已达安全整数上限的来源无法推演，不计入任何变化。对每个码，可推演来源中的当前数量加上新增数再减去解除数，等于 `summary.nextAttemptProjections` 中对应场景的 `byFinding` 数量。
+
+一个来源可同时解除两个违约码，也可能解除陈旧违约后仍因失败率过高而保持 `breached`。达到最少尝试次数时，即使下一次同步成功也可能新增失败率违约。例如默认策略下，前四次只成功一次，第五次成功后累计失败率为 3/5，状态从 `unknown` 变为 `breached`。这些计数只用于排查，不会执行同步或调整调度。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

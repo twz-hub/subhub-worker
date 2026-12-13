@@ -129,6 +129,10 @@ test('SLA projection marks absent observations unknown and exposes no source cre
       byStatus: { within_sla: 0, breached: 0, unknown: 0 },
       byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
   });
+  const noChanges = { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 };
+  assert.deepEqual(report.summary.nextAttemptFindingChanges, {
+    success: { introduced: noChanges, cleared: noChanges }, failure: { introduced: noChanges, cleared: noChanges },
+  });
   assert.deepEqual(report.summary.latestAttemptOutcomesByStatus, {
     within_sla: { success: 0, failure: 0, unknown: 0 },
     breached: { success: 0, failure: 0, unknown: 0 },

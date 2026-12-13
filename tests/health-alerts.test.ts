@@ -45,6 +45,7 @@ test('preview mirrors regular evaluation across suppression expiry and policy ch
   const empty = previewHealthAlerts(settings, buildHealthTrends([], 7, now), state, now);
   assert.ok(empty.evaluations.every(entry => entry.incidentStatus === 'recovery_pending'));
   assert.deepEqual(empty.summary, { rules: 2, matchedRules: 0, matchedRuleNodePairs: 0, unknownRules: 0,
+    nodeImpact: { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
     recoveryPendingRules: 2, suppressedRules: 0, notifyingRules: 0, notificationCodes: 0 });
   assert.deepEqual(empty.wouldNotify, []);
   const changed = previewHealthAlerts({ enabled: true, rules: [{ ...rule, threshold: 70 }] }, trends, state, now + 1);
@@ -57,6 +58,7 @@ test('suppression persists across restarts, is bounded and resets only on change
   const first = evaluateHealthAlerts(config, report(), undefined, now);
   assert.deepEqual(first.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.deepEqual(first.report.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
+    nodeImpact: { matched: 1, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
     recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
   assert.equal(first.report.active[0].matchedNodes, 1);
   assert.equal(first.report.active[0].suppressionRemainingMs, null);
@@ -282,8 +284,39 @@ test('threshold approach summarizes eligible nonmatches without exposing nodes o
   assert.deepEqual(result.report.evaluations.map(entry => entry.matchedNodes), [1, 1, 2]);
   assert.deepEqual(result.report.notifications, ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING']);
   assert.deepEqual(result.report.summary, { rules: 3, matchedRules: 3, matchedRuleNodePairs: 4, unknownRules: 0,
+    nodeImpact: { matched: 2, multipleRules: 1, unknownWithoutMatch: 1, clear: 2, unevaluated: 0 },
     recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 3, notificationCodes: 3 });
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+});
+
+test('node impact counts a match even with incomplete evidence for another rule and distinguishes disabled checks', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  trends.nodes = [measured, { ...measured, id: 'PRIVATE_UNKNOWN', successRatePercent: 100 }];
+  const rules = [rule, { ...rule, id: 'latency', metric: 'latency-above', minSamples: 4 }];
+  const settings = { enabled: true, rules };
+  const opened = evaluateHealthAlerts(settings, trends, undefined, now);
+  const expected = { matched: 1, multipleRules: 0, unknownWithoutMatch: 1, clear: 0, unevaluated: 0 };
+  assert.deepEqual(opened.report.summary.nodeImpact, expected);
+  const preview = previewHealthAlerts({ ...settings, rules: [...rules].reverse() }, trends, opened.state, now + 1);
+  assert.equal(preview.summary.suppressedRules, 1);
+  assert.deepEqual(preview.summary.nodeImpact, expected);
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE/);
+  for (const disabled of [{ enabled: false, rules }, { enabled: true, rules: [] }]) {
+    assert.deepEqual(evaluateHealthAlerts(disabled, trends, undefined, now).report.summary.nodeImpact,
+      { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 2 });
+  }
+});
+
+test('overlapping rules count the same 100 selected nodes once even when notification codes coincide', () => {
+  const trends = report();
+  trends.nodes = Array.from({ length: 101 }, (_, index) => ({ ...trends.nodes[0], id: `PRIVATE_${index}` }));
+  const rules = Array.from({ length: 8 }, (_, index) => ({ ...rule, id: `rule-${index}` }));
+  const { summary, nodeCount } = evaluateHealthAlerts({ enabled: true, rules }, trends, undefined, now).report;
+  assert.equal(nodeCount, 100);
+  assert.equal(summary.matchedRuleNodePairs, 800);
+  assert.equal(summary.notificationCodes, 1);
+  assert.deepEqual(summary.nodeImpact, { matched: 100, multipleRules: 100, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 });
 });
 
 test('decimal gaps at the margin count as near without rounding the matching threshold', () => {

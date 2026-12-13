@@ -121,4 +121,15 @@ UDP 不支持、平台限制和无效历史不参与测量，样本不足不触�
 
 正式评估和预览均返回顶层 `summary`，按本次实际启用的规则汇总：`rules` 是规则数；`matchedRules` 是当前命中规则数；`matchedRuleNodePairs` 是逐规则命中节点数之和，同一节点匹配多条规则会多次计入；`unknownRules` 与 `recoveryPendingRules` 分别统计对应事件状态的规则数；`suppressedRules` 和 `notifyingRules` 分别统计当前活动且受抑制或可通知的规则数；`notificationCodes` 是合并重复码后的通知码数量。
 
-预览中的 `summary.notificationCodes` 表示假设正式评估时将生成的通知码数，可与 `wouldNotify.length` 核对；预览的 `notifications` 仍为空且不会消费状态。摘要最多覆盖 8 条配置规则，仅描述当前选中节点与保留证据，不去重跨规则节点、不改变事件、抑制或投递行为。
+预览中的 `summary.notificationCodes` 表示假设正式评估时将生成的通知码数，可与 `wouldNotify.length` 核对。预览的 `notifications` 仍为空且不会消费状态。摘要最多覆盖 8 条配置规则，仅描述当前选中节点与保留证据，不改变事件、抑制或投递行为。
+
+## 二十四期 · 跨规则受影响节点数
+
+正式评估与预览的 `summary.nodeImpact` 统计当前所选页中最多 100 个节点。每个节点在以下四项中只计一次，合计等于 `nodeCount`。
+
+- `matched` 至少命中一条规则。即使其他规则证据不足，或命中规则正在抑制期，也计入此项。
+- `unknownWithoutMatch` 没有命中，且至少一条规则证据不足。
+- `clear` 所有启用规则都能评估且均未命中。
+- `unevaluated` 规则关闭或规则列表为空时，全部所选节点计入此项。
+
+`multipleRules` 是 `matched` 中命中至少两条规则的节点数，不重复加入合计。例如，某一个节点同时命中三条规则，`matched` 和 `multipleRules` 各增加 1，`matchedRuleNodePairs` 增加 3。跨规则统计只在当前请求中进行，不记录节点标识，也不跨页合并。

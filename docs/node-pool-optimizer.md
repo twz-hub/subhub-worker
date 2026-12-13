@@ -170,3 +170,23 @@ excluded by a priority filter, matching the existing whole-inventory deferred
 counts. This makes the age spread visible without exposing node IDs or details.
 It is a snapshot summary, not an age-at-now estimate, and does not alter
 selection order, pagination, or scheduling.
+
+## Phase 24 – pages until each priority is covered
+
+`metrics.deferredPageRanges` estimates how many more page requests it takes
+to reach and finish each priority bucket. For `never_checked`, `pinned` and
+`oldest_check`, `first` and `last` are inclusive page numbers relative to
+the current page. The next request is page 1. For example, if `pinned` has
+`{ "first": 2, "last": 4 }`, the first pending pinned node appears two
+requests from now and the fourth request covers the last pending pinned node.
+A bucket with no pending nodes returns `null`.
+
+With `wrap=0`, only matching nodes after this page count. Earlier pages stay
+excluded even when `deferredCount` is positive. With rotation, the estimate
+covers each matching node outside the current batch once, ending before this
+batch repeats. A bucket can span both sides of the cursor, so intermediate
+pages need not contain that priority. A stale cursor restarts the estimate
+from the first batch. Keep the inventory, ranking, priority filter, wrap mode
+and limit fixed when following `nextCursorId`. These estimates describe
+preview pages only and imply no actual probe timing. The planner uses bucket
+positions without extra inventory reads or changes to selection or scheduling.

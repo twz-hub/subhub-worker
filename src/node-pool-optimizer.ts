@@ -4,6 +4,7 @@ export const NODE_POOL_LIMITS = Object.freeze({ nodes: 5000, maxBatch: 100 });
 const priorityReasons = ['never_checked', 'pinned', 'oldest_check'] as const;
 type NodePoolPriority = typeof priorityReasons[number];
 type CheckAtRange = { oldest: number; newest: number } | null;
+type DeferredPageRanges = Record<NodePoolPriority, { first: number; last: number } | null>;
 
 function addCheckAt(range: CheckAtRange, timestamp: number): CheckAtRange {
   return range === null ? { oldest: timestamp, newest: timestamp } : {
@@ -33,6 +34,7 @@ export interface NodePoolBatchPlan {
     remainingTraversal: { pages: number; byPriority: Record<NodePoolPriority, number> } | null;
     nextPage: { byPriority: Record<NodePoolPriority, number>; cursorWrappedSelected: number } | null;
     nextDeferredPriority: NodePoolPriority | null;
+    deferredPageRanges: DeferredPageRanges;
     deferredPriorityBuckets: number;
     priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
       deferred: number; selectedPercent: number | null; deferredPercent: number | null; selectedBatchPercent: number | null;
@@ -122,6 +124,27 @@ function projectPage(eligible: Record<NodePoolPriority, number>, filter: NodePoo
     bucketStart = bucketEnd;
   }
   return { byPriority, cursorWrappedSelected };
+}
+
+function projectDeferredPageRanges(eligible: Record<NodePoolPriority, number>, filter: NodePoolPriority | null,
+  matchingNodes: number, offset: number, remaining: number, limit: number): DeferredPageRanges {
+  const ranges: DeferredPageRanges = { never_checked: null, pinned: null, oldest_check: null };
+  const end = offset + remaining;
+  for (const cycleStart of [0, matchingNodes]) {
+    if (cycleStart >= end) break;
+    let bucketStart = cycleStart;
+    for (const reason of priorityReasons) {
+      if (filter !== null && reason !== filter) continue;
+      const bucketEnd = bucketStart + eligible[reason];
+      const first = Math.max(bucketStart, offset), afterLast = Math.min(bucketEnd, end);
+      if (first < afterLast) {
+        ranges[reason] = { first: ranges[reason]?.first ?? Math.floor((first - offset) / limit) + 1,
+          last: Math.ceil((afterLast - offset) / limit) };
+      }
+      bucketStart = bucketEnd;
+    }
+  }
+  return ranges;
 }
 
 function selectedBatchPercentages(selected: Record<NodePoolPriority, number>, selectedCount: number) {
@@ -219,6 +242,8 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
       },
       nextPage: nextCursorId === null ? null : projectPage(eligible, filter, matchingNodes, nextOffset, limit, wrap),
       nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
+      deferredPageRanges: projectDeferredPageRanges(eligible, filter, matchingNodes, nextOffset,
+        remainingAfterPage ?? matchingNodes - candidates.length, limit),
       deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
       priorityBuckets: priorityReasons.map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
