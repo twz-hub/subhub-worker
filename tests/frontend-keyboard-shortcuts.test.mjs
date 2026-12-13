@@ -104,6 +104,7 @@ test('settings mount supports disabling, default restoration and browser-only pe
   const enabled = panel.children[2].children[0], save = panel.children[4], reset = panel.children[5];
   enabled.checked = false; save.click();
   assert.equal(view.api.snapshot().enabled, false);
+  assert.match(panel.children[6].textContent, /快捷键已应用并保存在此浏览器/);
   assert.equal(view.key('ArrowDown').prevented, undefined);
   assert.equal(view.key('/').prevented, undefined);
   view.key('?'); assert.equal(view.api.isOpen(), true); view.key('Escape');
@@ -286,7 +287,7 @@ test('storage changes validate payloads and blocked storage keeps current-page c
   const broken = fixture({}, { get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); } });
   const panel = broken.api.mountSettings(broken.parent);
   assert.equal(broken.api.configure({ enabled: true, keys: { search: 's', next: 'n', previous: 'p', select: 't', all: 'z' } }), true);
-  assert.match(panel.children[6].textContent, /无法保存/);
+  assert.match(panel.children[6].textContent, /已在本页应用，但浏览器无法保存/);
   broken.key('s'); assert.equal(broken.document.activeElement, broken.search);
 });
 

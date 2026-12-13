@@ -49,11 +49,17 @@
     const defaultVisible = defaultWidgetOrder.filter(id => order.includes(id));
     if (resetLayoutButton) resetLayoutButton.disabled = order.every((id, index) => id === defaultVisible[index]);
   }
-  function persistCurrentLayout() {
+  function persistCurrentLayout(id) {
     const visible = [...content.children].map(widget => widget.dataset.dashboardWidget);
     widgetOrder = [...visible, ...widgetOrder.filter(id => !visible.includes(id))];
-    if (!saveLayout()) status.textContent = text('布局无法保存到此浏览器；当前顺序只在本页生效。', 'Layout could not be saved in this browser; this order applies only on this page.');
-    else status.textContent = text('仪表盘布局已保存在此浏览器。', 'Dashboard layout saved in this browser.');
+    const saved = saveLayout();
+    const moved = [...content.children].find(widget => widget.dataset.dashboardWidget === id);
+    const name = moved?.dataset.dashboardWidgetLabel || text('所选组件', 'Selected widget');
+    const position = [...content.children].indexOf(moved) + 1;
+    const savedNote = saved
+      ? text('已保存在此浏览器。', 'Saved in this browser.')
+      : text('无法保存到此浏览器，当前顺序只在本页生效。', 'Could not save in this browser; this order applies only on this page.');
+    status.textContent = text(`${name} 已移至第 ${position} 项，共 ${visible.length} 项。${savedNote}`, `${name} moved to item ${position} of ${visible.length}. ${savedNote}`);
     syncLayoutControls();
   }
   function moveWidget(id, offset) {
@@ -62,7 +68,7 @@
     if (index < 0 || next < 0 || next >= widgets.length) return false;
     const widget = widgets[index], target = widgets[next];
     content.insertBefore(widget, offset < 0 ? target : target.nextSibling);
-    persistCurrentLayout();
+    persistCurrentLayout(id);
     widget.querySelector?.(`[data-layout-move="${offset < 0 ? 'earlier' : 'later'}"]`)?.focus?.({ preventScroll: true });
     return true;
   }
@@ -72,7 +78,7 @@
     const target = [...content.children].find(widget => widget.dataset.dashboardWidget === targetId);
     if (!source || !target) return false;
     content.insertBefore(source, after ? target.nextSibling : target);
-    persistCurrentLayout();
+    persistCurrentLayout(sourceId);
     return true;
   }
   function resetLayout() {
@@ -89,6 +95,7 @@
   function appendWidget(id, labelPair, element) {
     const widget = create('section', undefined, 'panel-dashboard-v2-widget');
     widget.dataset.dashboardWidget = id;
+    widget.dataset.dashboardWidgetLabel = labelPair[english() ? 1 : 0];
     const controls = create('div', undefined, 'panel-dashboard-v2-widget-controls');
     controls.setAttribute('role', 'group');
     controls.setAttribute('aria-label', text(labelPair[0] + '显示顺序', labelPair[1] + ' display order'));

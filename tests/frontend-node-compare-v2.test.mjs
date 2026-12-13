@@ -192,6 +192,34 @@ test('five selected loaded nodes disable comparison instead of silently taking t
   assert.equal(descendants(content).filter(node => node.className === 'node-compare-v2-node').length, 4);
 });
 
+test('comparison selection guidance explains lower and upper limits without requesting data', () => {
+  const view = fixture('en');
+  const extra = [{ id: 'd', name: 'Delta' }, { id: 'e', name: 'Epsilon' }];
+  const nodes = view.nodes.concat(extra);
+  let selection = ['a'];
+  let reads = 0;
+  const parent = view.document.createElement('div');
+  view.api.bind({ authorized: () => true, getSelected: () => selection, getNodes: () => { reads++; return nodes; } });
+  const trigger = view.api.mount(parent);
+  const status = parent.children[1];
+  assert.equal(status.attributes.role, 'status');
+  assert.equal(status.attributes['aria-live'], 'polite');
+  assert.match(status.textContent, /Select 1 more loaded node/);
+  assert.equal(trigger.disabled, true);
+
+  selection = nodes.map(node => node.id);
+  view.api.update();
+  assert.match(status.textContent, /supports up to 4 nodes; 5 are selected/);
+  assert.equal(trigger.disabled, true);
+
+  selection = ['a', 'b'];
+  view.api.update();
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, '');
+  assert.equal(trigger.disabled, false);
+  assert.equal(reads, 1);
+});
+
 test('refresh retains column identities, reference, differences and focused control while updating evidence', () => {
   const view = fixture();
   let nodes = view.nodes;
@@ -352,7 +380,7 @@ test('clear retains controls and later update re-enables the mounted trigger aft
   assert.equal(trigger.hidden, true);
   view.api.clear();
   assert.equal(trigger.isConnected, true);
-  assert.equal(parent.children.length, 1);
+  assert.equal(parent.children.length, 2);
   admin = true;
   view.api.update();
   assert.equal(trigger.hidden, false);

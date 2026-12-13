@@ -131,6 +131,29 @@ test('session changes hide the tool and do not leak stale copy completion', asyn
   assert.equal(view.root.hidden, true);
 });
 
+test('export in progress locks review options and clearing preview until the operation settles', async () => {
+  let resolveCopy;
+  const view = fixture({ copyText: () => new Promise(resolve => { resolveCopy = resolve; }) });
+  const content = view.root.children[0], controls = content.children[2], actions = content.children[3];
+  actions.children[0].events.click(); confirm(view);
+  const review = content.children[7].children[0];
+  const pending = actions.children[1].events.click();
+  assert.equal(controls.children[0].children[0].disabled, true);
+  assert.equal(controls.children[1].children[0].disabled, true);
+  assert.equal(review.disabled, true);
+  assert.equal(actions.children[0].disabled, true);
+  assert.equal(actions.children[2].disabled, true);
+  assert.equal(actions.children[3].disabled, true);
+  actions.children[3].events.click();
+  assert.notEqual(content.children[4].textContent, '');
+  resolveCopy(true); await pending;
+  assert.equal(controls.children[0].children[0].disabled, false);
+  assert.equal(controls.children[1].children[0].disabled, false);
+  assert.equal(review.disabled, false);
+  assert.equal(actions.children[1].disabled, false);
+  assert.equal(actions.children[3].disabled, false);
+});
+
 test('source contains no network or persistent storage access', () => {
   assert.doesNotMatch(source, /fetch\s*\(|localStorage|sessionStorage|URL\s*\(/);
 });
@@ -307,7 +330,7 @@ test('copy and download share a busy lock and announce progress until completion
   const pending = actions[1].events.click();
   assert.equal(actions[1].disabled, true);
   assert.equal(actions[2].disabled, true);
-  assert.equal(actions[3].disabled, false);
+  assert.equal(actions[3].disabled, true);
   assert.equal(actionGroup.attributes['aria-busy'], 'true');
   assert.match(view.root.children[1].textContent, /正在复制|Copying/);
   resolve(true); await pending;
@@ -316,16 +339,15 @@ test('copy and download share a busy lock and announce progress until completion
   assert.match(view.root.children[1].textContent, /已复制|copied/);
 });
 
-test('an old completion cannot repaint after a new preview invalidates the operation', async () => {
+test('an old completion cannot repaint after refreshed data invalidates the operation', async () => {
   let resolve;
   const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
   const content = view.root.children[0], actionGroup = content.children[3], actions = actionGroup.children;
   actions[0].events.click(); confirm(view);
   const pending = actions[1].events.click();
-  const format = content.children[2].children[0].children[0];
-  format.value = 'json'; format.events.change();
+  view.setSubs([{ node_count: 12 }]); view.api.update();
   assert.equal(actions[1].disabled, true);
-  assert.match(view.root.children[1].textContent, /重新生成|generate/);
+  assert.match(view.root.children[1].textContent, /尚未生成|No snapshot generated/);
   resolve(true); await pending;
   assert.doesNotMatch(view.root.children[1].textContent, /已复制|copied/);
 });

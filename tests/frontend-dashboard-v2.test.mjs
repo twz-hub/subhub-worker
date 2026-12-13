@@ -249,12 +249,14 @@ test('dashboard widget order supports keyboard moves, drag drops, persistence an
   const before = content.children[1];
   before.querySelector('[data-layout-move="earlier"]').events.click();
   assert.deepEqual(order().slice(0, 3), ['attention', 'metrics', 'generated']);
+  assert.match(root.children[3].textContent, /优先关注 已移至第 1 项，共 6 项/);
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')).slice(0, 3), ['attention', 'metrics', 'generated']);
 
   const first = content.children[0], target = content.children[2];
   first.children[0].children[0].events.dragstart({ dataTransfer: { setData() {}, effectAllowed: '' } });
   target.events.drop({ preventDefault() {}, clientY: 90, dataTransfer: { getData: () => first.dataset.dashboardWidget } });
   assert.equal(order()[2], 'attention');
+  assert.match(root.children[3].textContent, /优先关注 已移至第 3 项，共 6 项/);
   assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')), order().concat(['scope-nodes', 'scope-sources', 'empty', 'limit', 'evidence', 'origins']).filter((id, index, all) => all.indexOf(id) === index));
   reset.events.click();
   assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);

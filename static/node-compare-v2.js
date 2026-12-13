@@ -16,6 +16,7 @@
   let origin = null;
   let viewOptions = {};
   let copyRequest = 0;
+  let selectionStatus = null;
 
   const authorized = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
@@ -260,9 +261,19 @@
   function update() {
     if (!trigger) return;
     trigger.hidden = !authorized();
+    const selectedIds = dependencies.getSelected?.();
+    const selectionCount = selectedIds instanceof Set || Array.isArray(selectedIds) ? new Set(selectedIds).size : 0;
     const list = trigger.hidden ? [] : selected();
     trigger.disabled = !list.length;
     trigger.textContent = text('节点对比（2–4 个）', 'Compare (2–4)');
+    if (selectionStatus) {
+      selectionStatus.textContent = trigger.hidden ? '' : selectionCount === 1
+        ? text('再选择 1 个已加载节点即可开始对比。', 'Select 1 more loaded node to compare.')
+        : selectionCount > MAX_NODES
+          ? text(`对比最多支持 ${MAX_NODES} 个节点；当前选择 ${selectionCount} 个，请取消多选后重试。`, `Compare supports up to ${MAX_NODES} nodes; ${selectionCount} are selected. Deselect some nodes and try again.`)
+          : '';
+      selectionStatus.hidden = !selectionStatus.textContent;
+    }
     if (panel.hidden) return;
     if (trigger.hidden || owner !== epoch()) return close(false);
     const columns = orderedColumns(list);
@@ -287,6 +298,7 @@
   function mount(parent) {
     if (!parent || trigger) return trigger;
     trigger = create('button', 'btn btn-ghost btn-sm', text('节点对比（2–4 个）', 'Compare (2–4)')); trigger.type = 'button'; trigger.setAttribute('aria-haspopup', 'dialog'); trigger.addEventListener('click', open); parent.appendChild(trigger);
+    selectionStatus = create('p', 'node-compare-v2-selection-status'); selectionStatus.setAttribute('role', 'status'); selectionStatus.setAttribute('aria-live', 'polite'); selectionStatus.setAttribute('aria-atomic', 'true'); selectionStatus.hidden = true; parent.appendChild(selectionStatus);
     panel = create('div', 'modal-mask node-compare-v2-mask'); panel.hidden = true;
     const dialog = create('section', 'modal node-compare-v2-dialog'); dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true');
     heading = create('h2', '', text('节点对比', 'Node comparison')); heading.id = 'nodeCompareV2Title'; dialog.setAttribute('aria-labelledby', heading.id);
