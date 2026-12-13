@@ -40,3 +40,19 @@ test('static ARIA ID references resolve to unique nonempty elements', () => {
     }
   }
 });
+
+test('static tabs and tab panels have reciprocal accessible relationships', () => {
+  const tabs = [...html.matchAll(/<[^>]+\brole="tab"[^>]*>/g)];
+  const panels = [...html.matchAll(/<[^>]+\brole="tabpanel"[^>]*>/g)];
+  assert.ok(tabs.length > 0);
+  assert.equal(tabs.length, panels.length);
+  const attributes = tag => Object.fromEntries([...tag.matchAll(/\b([\w-]+)="([^"]*)"/g)].map(match => [match[1], match[2]]));
+  const tabById = new Map(tabs.map(match => { const attrs = attributes(match[0]); return [attrs.id, attrs]; }));
+  const panelById = new Map(panels.map(match => { const attrs = attributes(match[0]); return [attrs.id, attrs]; }));
+  for (const [, tab] of tabById) {
+    assert.ok(['true', 'false'].includes(tab['aria-selected']), `tab #${tab.id} must expose selection state`);
+    const panel = panelById.get(tab['aria-controls']);
+    assert.ok(panel, `tab #${tab.id} must control an existing tab panel`);
+    assert.equal(panel['aria-labelledby'], tab.id, `panel #${panel.id} must reference its tab`);
+  }
+});
