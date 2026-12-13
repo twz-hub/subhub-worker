@@ -32,6 +32,22 @@ test('attempt ages expose only valid non-future timestamps and do not affect eli
   assert.equal(result.decisions[0].backups[0].eligible, true);
 });
 
+test('failure headroom summarizes policy tolerance without changing eligibility or recommendation', () => {
+  const result = planSourceFailover(policy, { sources: {
+    primary: obs(4, 1),
+    'backup-a': obs(4, 2),
+    'backup-b': obs(4, 4),
+  } }, undefined, now);
+  assert.equal(result.decisions[0].primary.failureCountHeadroom, -1);
+  assert.equal(result.decisions[0].backups[0].failureCountHeadroom, 0);
+  assert.equal(result.decisions[0].backups[1].failureCountHeadroom, 2);
+  assert.equal(result.decisions[0].status, 'failover_recommended');
+  assert.equal(result.decisions[0].selectedSourceId, 'backup-a');
+
+  const unknown = planSourceFailover(policy, { sources: {} }, undefined, now);
+  assert.equal(unknown.decisions[0].primary.failureCountHeadroom, null);
+});
+
 test('success stale countdown is bounded and remains diagnostic only', () => {
   const result = planSourceFailover(policy, { sources: {
     primary: obs(4, 4, now - 1_000),

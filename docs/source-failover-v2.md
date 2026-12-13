@@ -33,6 +33,13 @@ sync evidence has exceeded the configured freshness limit. It is zero at or
 before the boundary and `null` when the success timestamp is unavailable or
 invalid. It does not change eligibility or recommendation behavior.
 
+Phase 13 adds `failureCountHeadroom` to each primary and backup health record.
+It is the integer difference between the failures allowed at the current
+attempt count (`floor(maxFailureRate × attempts)`) and observed failures. It is
+`null` with no attempts and negative when observations exceed that allowance.
+It is diagnostic only and does not change eligibility or recommendation
+behavior.
+
 Administrators can submit `{policy}` to `POST /api/subs/failover/preview`; it is a heavy-rate-limited read-only report and does not persist cooldown state. Repeated preview calls may therefore repeat a recommendation. Caller policy is not saved or treated as an instruction to change active subscriptions.
 
 Policy and state are strict, bounded, and sanitized. IDs are opaque safe identifiers; raw source URLs, credentials, error text, and node data are not accepted or emitted. The feature remains compatible with the remote-fetch safety gate: it consumes only existing observations and does not enable outbound fetching.

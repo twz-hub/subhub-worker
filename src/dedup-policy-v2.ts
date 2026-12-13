@@ -41,6 +41,7 @@ export interface DedupPolicyV2Plan {
     membersWithConfiguredSourcePriority: number;
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
+    keeperMissingFieldCount: number;
     fullyPopulatedConflictFields: number;
     fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number }>;
     fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
@@ -199,6 +200,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers, multiSourceMembers, unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy),
+      keeperMissingFieldCount: fields.filter(field => (keeper as unknown as Record<string, unknown>)[field] === undefined).length,
       fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
         fieldCoverage.find(coverage => coverage.field === conflict.field)?.state === 'complete').length,
       fieldConflicts, fieldGaps, fieldCoverage });

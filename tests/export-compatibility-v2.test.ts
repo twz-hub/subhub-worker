@@ -34,7 +34,18 @@ test('covers pinSHA256 and unsupported native link protocols', () => {
   const http = { id: 'http', detail: { type: 'http', server: 'edge', port: 80, username: 'u', password: 'secret' } };
   assert.equal(diagnoseExportCompatibility(pin, 'links').status, 'lossless');
   assert.ok(diagnoseExportCompatibility(pin, 'links').codes.includes('PIN_SHA256_SUPPORTED'));
+  assert.equal(diagnoseExportCompatibility(pin, 'clash').codes.includes('PIN_SHA256_SUPPORTED'), false);
+  assert.equal(diagnoseExportCompatibility(pin, 'singbox').codes.includes('PIN_SHA256_SUPPORTED'), false);
   assert.equal(diagnoseExportCompatibility(http, 'links').status, 'unsupported');
+});
+
+test('reports transport support codes only for link formats', () => {
+  const xhttp = { id: 'xhttp', detail: { type: 'vless', server: 'edge', port: 443, uuid: 'private', network: 'xhttp',
+    'xhttp-opts': { path: '/' } } };
+  assert.ok(diagnoseExportCompatibility(xhttp, 'links').codes.includes('XHTTP_LINK_SUPPORTED'));
+  assert.ok(diagnoseExportCompatibility(xhttp, 'base64').codes.includes('XHTTP_LINK_SUPPORTED'));
+  assert.equal(diagnoseExportCompatibility(xhttp, 'clash').codes.includes('XHTTP_LINK_SUPPORTED'), false);
+  assert.equal(diagnoseExportCompatibility(xhttp, 'mihomo').codes.includes('XHTTP_LINK_SUPPORTED'), false);
 });
 
 test('reports fixed endpoint diagnostics aligned with actual exporter validation', () => {

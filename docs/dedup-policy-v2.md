@@ -23,3 +23,8 @@ whose values are present on every member in the candidate group. Conflicts with
 missing values remain visible in `fieldConflicts` but are excluded from this
 count, which helps separate complete-value disagreement from partial data. It
 does not expose field values or change keeper selection.
+
+Phase 13 adds `keeperMissingFieldCount`, the count of the six fixed node fields
+that are absent (`undefined`) on the selected keeper. Null values count as
+present, matching `fieldCoverage`. This bounded summary does not expose field
+values or alter keeper ranking.

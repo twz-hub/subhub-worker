@@ -70,10 +70,13 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   }
   const before = beforeText === null ? Number.MAX_SAFE_INTEGER : Number(beforeText);
   if (!Number.isSafeInteger(before)) throw new PublicError('审计查询参数无效');
-  const selected = normalizeAuditLog(input, nowMs).entries.filter(entry => entry.id < before &&
+  const normalized = normalizeAuditLog(input, nowMs);
+  const selected = normalized.entries.filter(entry => entry.id < before &&
     (action === null || entry.action === action) && (selectedOutcome === null || entry.outcome === selectedOutcome)).reverse();
   const entries = selected.slice(0, Number(limitText));
-  return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7 },
+  const retainedEntries = normalized.entries.length;
+  return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
+    retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10 },
     filters: { action, outcome: selectedOutcome },
     entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };
 }

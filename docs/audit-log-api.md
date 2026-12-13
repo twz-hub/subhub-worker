@@ -8,4 +8,10 @@
 
 管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`，未知、重复或不在审计白名单中的参数拒绝。过滤先于最新优先分页，游标仍为匹配项的递增 ID；响应额外回显非敏感且已校验的 `filters`。继续分页时必须沿用相同 `action`/`outcome` 过滤条件；更换过滤条件后旧游标不再代表同一结果集。分页游标之前被保留策略删除的记录不会恢复，序列号允许有缺口。普通用户和匿名请求不能读取。无 coordinator 时应返回 503 而不是虚构空日志。
 
+Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the
+response. They report the current normalized, unfiltered retained entry count
+and its percentage of the fixed 200-entry cap, rounded to one decimal place.
+This is bounded retention-pressure context, not a completeness signal; the
+seven-day expiry and pagination behavior are unchanged.
+
 这是有界运维留痕，不是不可篡改、不可抵赖或完整安全审计。记录处理异常只输出固定 `audit_record_deferred`，不得使已完成业务变成失败响应；DO 持久化整体失败仍沿用既有失败行为。原始错误不进入审计；异常响应沿应用已有错误脱敏逻辑处理。

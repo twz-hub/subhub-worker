@@ -24,6 +24,13 @@ Persisted non-boolean values for `tls`, `skip-cert-verify`, or `ech-opts.enable`
 
 Diagnostic field names, reason codes, and selected formats use locale-independent code-point ordering. Identical reports therefore remain stable across runtimes with different default locale collation; compatibility decisions and export output are unchanged.
 
+## Phase 13 link-specific support codes
+
+`XHTTP_LINK_SUPPORTED` and `PIN_SHA256_SUPPORTED` appear only in URI-link and
+Base64-link diagnostics. These codes describe support in those link encoders,
+not generic preservation by Clash/Mihomo or sing-box; statuses and exports are
+unchanged.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

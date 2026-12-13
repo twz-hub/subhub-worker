@@ -94,8 +94,8 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
   }
   const dropped = fields.filter(field => detail[field] == null || detail[field] === '' && field !== 'password');
   const codes = dropped.length ? ['EMPTY_FIELDS_OMITTED'] : [];
-  if (type === 'vless' && detail.network === 'xhttp') codes.push('XHTTP_LINK_SUPPORTED');
-  if (type === 'hysteria2' && detail.fingerprint != null) codes.push('PIN_SHA256_SUPPORTED');
+  if (target === 'link' && type === 'vless' && detail.network === 'xhttp') codes.push('XHTTP_LINK_SUPPORTED');
+  if (target === 'link' && type === 'hysteria2' && detail.fingerprint != null) codes.push('PIN_SHA256_SUPPORTED');
   const preserved = fields.filter(field => !dropped.includes(field));
   return result(format, dropped.length ? 'partial' : 'lossless', fields, preserved, codes);
 }
