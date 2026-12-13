@@ -125,6 +125,17 @@
   const sync = () => {
     update(); cancel(); renderBatch();
     const available = gestureAvailable();
+    if (!available && document.activeElement === gestureToggle) {
+      const controls = document.querySelector?.('#nodeWindowControls');
+      const nav = document.querySelector?.('#nav');
+      const candidates = [
+        ...['next', 'previous'].map(direction => controls?.querySelector?.('[data-node-window="' + direction + '"]')),
+        document.querySelector?.('#btnRefreshNodes'),
+        ...(nav?.querySelectorAll?.('.nav-item:not([hidden]):not(:disabled)') || []),
+      ];
+      const replacement = candidates.find(button => visible(button) && !button.disabled);
+      replacement?.focus?.({ preventScroll: true });
+    }
     gestureToggle.hidden = gestureHint.hidden = gestureStatus.hidden = !available;
     if (!available) enabled = false;
     gestureToggle.textContent = words('分页手势：', 'Page gestures: ') + (enabled ? words('开启', 'on') : words('关闭', 'off'));

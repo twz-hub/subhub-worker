@@ -109,6 +109,13 @@
     parent.appendChild(list);
   }
 
+  function dailyFailureLabel(point) {
+    if (!point.checks) return `${point.day} · 无样本`;
+    const rounded = Math.round(point.failures / point.checks * 1000) / 10;
+    const share = rounded === 0 && point.failures > 0 ? '<0.1%' : rounded === 100 && point.failures < point.checks ? '>99.9%' : rounded + '%';
+    return `${point.day} · ${point.failures}/${point.checks} 次失败（${share}）`;
+  }
+
   function drawTrend(parent, points) {
     if (!points.length) { parent.appendChild(element('p', 'health-analytics-empty', '所选窗口内暂无有效测活历史；测活后将显示失败趋势。')); return; }
     const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('viewBox', '0 0 640 190'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', '每日测活失败比例，缺少样本的日期断开');
@@ -125,20 +132,20 @@
       pathData.push(`${continuing ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`); continuing = true;
       const circle = document.createElementNS(NS, 'circle');
       circle.setAttribute('cx', x.toFixed(1)); circle.setAttribute('cy', y.toFixed(1)); circle.setAttribute('r', '4'); circle.setAttribute('class', 'health-analytics-failure-point');
-      const pointTitle = document.createElementNS(NS, 'title'); pointTitle.textContent = `${point.day} · ${point.failures}/${point.checks} 次失败（${Math.round(rate)}%）`; circle.appendChild(pointTitle); svg.appendChild(circle);
+      const pointTitle = document.createElementNS(NS, 'title'); pointTitle.textContent = dailyFailureLabel(point); circle.appendChild(pointTitle); svg.appendChild(circle);
     }
     path.setAttribute('d', pathData.join(' ')); path.setAttribute('class', 'health-analytics-failure-line'); svg.appendChild(path); parent.appendChild(svg);
     const dates = element('div', 'health-analytics-trend-dates'); dates.append(element('span', '', points[0].day), element('span', '', points.at(-1).day)); parent.appendChild(dates);
     const details = element('details', 'health-analytics-history-details'); details.appendChild(element('summary', '', '查看每日样本（' + points.filter(point => point.checks).length + ' 天有记录）'));
     const list = element('ul', 'health-analytics-trend-list');
-    for (const point of points) list.appendChild(element('li', '', `${point.day} · ${point.checks ? point.failures + '/' + point.checks + ' 次失败' : '无样本'}`));
+    for (const point of points) list.appendChild(element('li', '', dailyFailureLabel(point)));
     details.appendChild(list); parent.appendChild(details);
     const checks = points.reduce((sum, point) => sum + point.checks, 0), failures = points.reduce((sum, point) => sum + point.failures, 0);
     const observed = points.filter(point => point.checks > 0);
     if (!failures) parent.appendChild(element('p', 'health-analytics-trend-summary', '所选窗口的有效历史未记录失败。'));
     else {
       const peak = observed.reduce((highest, point) => point.failures / point.checks > highest.failures / highest.checks ? point : highest);
-      parent.appendChild(element('p', 'health-analytics-trend-summary', `样本内失败比例最高：${peak.day} · ${peak.failures}/${peak.checks} 次失败（${Math.round(peak.failures / peak.checks * 100)}%）。样本数量有限，不代表长期可用率。`));
+      parent.appendChild(element('p', 'health-analytics-trend-summary', `样本内失败比例最高：${dailyFailureLabel(peak)}。样本数量有限，不代表长期可用率。`));
     }
     parent.appendChild(element('p', 'health-analytics-note', `窗口内 ${checks} 次有效记录，${failures} 次失败；${points.filter(point => point.checks).length} 天有样本。点的比例以当天记录数为分母，不代表完整每日可用率。`));
     const volumes = element('div', 'health-analytics-volumes'); volumes.setAttribute('aria-hidden', 'true');

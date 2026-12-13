@@ -141,6 +141,28 @@ test('conflict controls lock during confirmation and stale views cannot restore 
   assert.equal(choice.disabled, false);
 });
 
+test('hidden conflict edits are disclosed and can be reviewed with keyboard focus', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#first\nss://same#second\nss://other#third' };
+  const view = api.render(parent, duplicatePreview([false, true, false]), {}, payload);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const review = section.children.at(-1);
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children || []).find(node => node.type === 'search');
+  const duplicate = view.list.children[1].children.at(-1);
+  assert.equal(review.hidden, true);
+  selectOption(duplicate, 'skip');
+  search.value = 'does-not-match'; search.events.input();
+  assert.equal(review.hidden, false);
+  assert.match(section.children[3].textContent, /改动已被筛选隐藏|filtered-out lines/);
+  assert.doesNotMatch(parent.textContent, /ss:\/\/same/);
+  review.click();
+  assert.equal(search.value, '');
+  assert.equal(document.activeElement, view.list.children[1].children.at(-1));
+  assert.equal(review.hidden, true);
+  assert.equal(view.resolve(payload.value), 'ss://same#first\nss://other#third');
+});
+
 test('skipping every duplicate blocks empty imports and keeps unlisted rows outside bulk scope', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   for (const total of [2, 61]) {

@@ -126,6 +126,23 @@ test('single-node history displays an SVG point and keyboard-accessible daily sa
   assert.ok(find(root, node => node.tagName === 'title' && node.textContent.includes('0/3 次失败')));
 });
 
+test('daily sample details, chart and peak preserve partial failure rates near zero and one hundred', () => {
+  const { analytics, root } = fixture();
+  for (const [failures, checks, share] of [[1, 2001, '<0.1%'], [2000, 2001, '>99.9%'], [1, 3, '33.3%'], [3, 3, '100%'], [0, 3, '0%']] as const) {
+    const history = Array.from({ length: checks }, (_, index) => ({ t: checked, ok: index < failures ? 0 : 1 }));
+    const nodes = [];
+    for (let index = 0; index < history.length; index += 14) nodes.push({ ...healthy, history: history.slice(index, index + 14) });
+    analytics.updateNodes(nodes);
+    const label = `${failures}/${checks} 次失败（${share}）`;
+    const details = find(root, node => node.className === 'health-analytics-trend-list');
+    assert.ok(details?.children.some(row => row.textContent.endsWith(label)), label);
+    assert.ok(details?.children.some(row => row.textContent.endsWith('无样本')));
+    assert.ok(find(root, node => node.tagName === 'title' && node.textContent.endsWith(label)));
+    const peak = find(root, node => node.className === 'health-analytics-trend-summary');
+    assert.ok(peak?.textContent.includes(failures ? label : '未记录失败'));
+  }
+});
+
 test('local aggregation bounds history work for five thousand nodes and does not mutate inventory', () => {
   const { analytics } = fixture();
   const nodes = Array.from({ length: 5000 }, (_, index) => ({ ...healthy, name: 'Node ' + index }));

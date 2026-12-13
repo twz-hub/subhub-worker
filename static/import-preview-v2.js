@@ -52,7 +52,7 @@
     return targets;
   }
 
-  function conflictControls(parent, data, targets, confirm, lang, current) {
+  function conflictControls(parent, data, targets, confirm, lang, current, resetFilters) {
     const doc = parent.ownerDocument || document;
     const label = (zh, en) => words(zh, en, lang);
     const section = doc.createElement('div'); section.className = 'import-preview-conflicts';
@@ -69,12 +69,26 @@
     const status = doc.createElement('p'); status.setAttribute('role', 'status');
     const restore = doc.createElement('button'); restore.type = 'button'; restore.className = 'btn btn-ghost';
     restore.textContent = label('恢复所有重复项为保留原行', 'Reset all duplicates to Keep line');
+    const review = doc.createElement('button'); review.type = 'button'; review.className = 'btn btn-ghost';
+    review.textContent = label('清除筛选并查看隐藏的改动', 'Clear filters and review hidden changes');
+    const hiddenChanges = () => [...choices.keys()].filter(index => !visible.has(index));
+    review.addEventListener('click', () => {
+      if (!current() || busy || parent.inert) return;
+      const hidden = hiddenChanges();
+      if (!hidden.length) return;
+      resetFilters();
+      visible.get(Math.min(...hidden)).focus();
+    });
     const replacements = new Map();
     const update = () => {
       const remaining = data.count - choices.size;
       const skipped = [...choices.values()].filter(value => value === 'skip').length;
       const merged = choices.size - skipped;
       const details = [label(`跳过 ${skipped} 行，合并 ${merged} 行，将提交 ${remaining} 行。`, `${skipped} skipped, ${merged} merged, ${remaining} lines to submit.`)];
+      const hidden = hiddenChanges().length;
+      if (hidden) details.push(label(`其中 ${hidden} 条改动已被筛选隐藏，确认时仍会生效。`, `Changes to ${hidden} filtered-out lines will still apply on confirmation.`));
+      review.hidden = !hidden;
+      review.disabled = busy || !hidden;
       replacements.clear();
       const competing = new Set();
       targets.forEach((first, index) => {
@@ -127,7 +141,7 @@
       showScope(); update();
       (batch.disabled ? confirm : batch)?.focus();
     });
-    section.append(batch, apply, status, restore); update();
+    section.append(batch, apply, status, restore, review);
     return {
       clear() { visible.clear(); },
       setBusy(value) {
@@ -136,7 +150,7 @@
         visible.forEach(select => { select.disabled = busy; });
         showScope(); update();
       },
-      showScope,
+      showScope() { showScope(); update(); },
       append(row, item) {
         const index = data.items.indexOf(item);
         const firstIndex = targets.get(index);
@@ -294,16 +308,19 @@
     updateAddressToggle(); controls.appendChild(addressToggle);
     const reset = doc.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-ghost import-preview-v2-reset';
     reset.textContent = words('重置预览筛选并隐藏地址', 'Reset preview filters and hide addresses', lang);
-    reset.addEventListener('click', () => {
-      if (!current()) return;
+    const resetFilters = () => {
       search.value = ''; query = ''; active = 'all'; showAddresses = false;
       buttons.forEach((button, key) => button.setAttribute('aria-pressed', String(key === active)));
-      updateAddressToggle(); draw(); search.focus?.();
+      updateAddressToggle(); draw();
+    };
+    reset.addEventListener('click', () => {
+      if (!current()) return;
+      resetFilters(); search.focus?.();
     });
     controls.appendChild(reset);
     parent.append(controls, count);
     const conflicts = data.duplicates || previewCounts.duplicate
-      ? conflictControls(parent, data, conflictTargets(input, data, payload), options.confirm, lang, current) : null;
+      ? conflictControls(parent, data, conflictTargets(input, data, payload), options.confirm, lang, current, resetFilters) : null;
     parent.appendChild(list); draw();
     if (data.errors.length) { const errors = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = words('跳过原因（最多 50 项）', 'Skip reasons (up to 50)', lang); const errorList = doc.createElement('ul'); data.errors.forEach(value => { const item = doc.createElement('li'); item.textContent = value; errorList.appendChild(item); }); errors.append(summary, errorList); parent.appendChild(errors); }
     return { data, list, resolve: conflicts?.resolve, setBusy: conflicts?.setBusy,

@@ -29,13 +29,17 @@ function fixture(options = {}) {
   }
   const nav = makeElement();
   nav.buttons = Array.from({ length: 5 }, () => makeElement());
+  nav.buttons.forEach(button => { button.focus = () => { document.activeElement = button; }; });
   nav.querySelectorAll = () => nav.buttons;
-  const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; } } };
+  const refresh = makeElement();
+  refresh.focus = () => { document.activeElement = refresh; };
+  refresh.closest = selector => options.refreshHidden && selector.includes('[hidden]') ? {} : null;
+  const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; }, focus() { document.activeElement = this; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; }, focus() { document.activeElement = this; } } };
   const controls = { isConnected: true, ariaHidden: false, closest(selector) { return this.ariaHidden && selector.includes('[aria-hidden="true"]') ? {} : null; }, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
   const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
   const dialogs = [];
   const document = { visibilityState: 'visible', activeElement: null, createElement: makeElement, getElementById: id => ({ nodeBatch: batch, cbAll: checkbox })[id], body: { prepend(element) { banner = element; } },
-    querySelector: selector => selector === '#nav' ? nav : actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
+    querySelector: selector => selector === '#nav' ? nav : selector === '#nodeWindowControls' ? controls : selector === '#btnRefreshNodes' ? refresh : actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
   const navigator = { onLine: true, ...options };
   if (navigator.connection) navigator.connection.addEventListener = (name, callback) => networkListeners.set(name, callback);
   const window = { innerWidth: options.wide ? 1200 : 390, matchMedia: query => ({ matches: query.includes('pointer: coarse') ? options.coarse === true : options.wide !== true }), addEventListener: (name, callback) => listeners.set(name, callback) };
@@ -50,7 +54,7 @@ function fixture(options = {}) {
   const fire = (name, touches, changedTouches = [], startTarget = target) => documentListeners.get(name).callback({ touches, changedTouches, target: startTarget,
     preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
   return { banner, navigator, listeners, networkListeners, actions, nav, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
-    batch, checkbox, select(value) { batch.dataset.selected = String(value); observeBatch(); },
+    batch, checkbox, refresh, select(value) { batch.dataset.selected = String(value); observeBatch(); },
     sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; }, window };
 }
 
@@ -156,6 +160,12 @@ test('pagination gesture controls are limited to narrow or coarse-pointer device
   desktop.window.innerWidth = 390;
   desktop.listeners.get('resize')();
   assert.equal(toggle.hidden, false);
+  toggle.focus();
+  desktop.window.innerWidth = 1200;
+  desktop.listeners.get('resize')();
+  assert.equal(desktop.document.activeElement, desktop.pageButtons.next);
+  desktop.window.innerWidth = 390;
+  desktop.listeners.get('resize')();
   toggle.events.click();
   assert.equal(toggle.attributes['aria-pressed'], 'true');
   desktop.window.innerWidth = 1200;
@@ -164,6 +174,20 @@ test('pagination gesture controls are limited to narrow or coarse-pointer device
   assert.equal(toggle.attributes['aria-pressed'], 'false');
   const coarse = fixture({ wide: true, coarse: true });
   assert.equal(coarse.actions.children[0].hidden, false);
+});
+
+test('hiding the focused pagination gesture toggle moves focus to an available control', () => {
+  const noPaging = fixture(); const toggle = noPaging.actions.children[0];
+  noPaging.pageButtons.next.disabled = true;
+  noPaging.pageButtons.previous.disabled = true;
+  toggle.focus(); noPaging.window.innerWidth = 1200; noPaging.listeners.get('resize')();
+  assert.equal(noPaging.document.activeElement, noPaging.refresh);
+
+  const hiddenRefresh = fixture({ refreshHidden: true }); const hiddenToggle = hiddenRefresh.actions.children[0];
+  hiddenRefresh.pageButtons.next.disabled = true;
+  hiddenRefresh.pageButtons.previous.disabled = true;
+  hiddenToggle.focus(); hiddenRefresh.window.innerWidth = 1200; hiddenRefresh.listeners.get('resize')();
+  assert.equal(hiddenRefresh.document.activeElement, hiddenRefresh.nav.buttons[0]);
 });
 
 test('opt-in swipe on pagination text invokes local page buttons with passive listeners', () => {

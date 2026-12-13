@@ -233,8 +233,9 @@ test('layout actions announce the resulting order and move focus to an available
   const view = fixture(); view.enable();
   view.api.move(ids[0], 7);
   assert.equal(view.root.children[7].attributes['aria-live'], 'polite');
-  assert.match(view.root.children[7].textContent, /布局顺序已更新/);
-  assert.ok(view.root.children[7].textContent.indexOf('健康周报') < view.root.children[7].textContent.indexOf('地区分布'));
+  assert.match(view.root.children[7].textContent, /布局顺序已更新。地区分布已移至第 8 位。当前顺序：/);
+  const summary = view.root.children[7].textContent.split('当前顺序：')[1];
+  assert.ok(summary.indexOf('健康周报') < summary.indexOf('地区分布'));
   view.root.children[6].events.click();
   assert.equal(view.document.activeElement, view.root.children[4].children[0]);
   assert.match(view.root.children[7].textContent, /已撤销布局调整/);
@@ -245,6 +246,24 @@ test('layout actions announce the resulting order and move focus to an available
   view.root.children[6].events.click();
   assert.equal(view.document.activeElement, view.root.children[6]);
   assert.equal(view.document.activeElement.disabled, false);
+});
+
+test('button, keyboard and drag reorders announce the moved module and its destination', () => {
+  for (const method of ['button', 'keyboard', 'drag']) {
+    const view = fixture(); view.enable();
+    if (method === 'button') view.root.children[3].children[0].children[2].events.click();
+    if (method === 'keyboard') {
+      const item = view.root.children[3].children[0];
+      item.events.keydown({ target: item, altKey: true, key: 'ArrowDown', preventDefault() {} });
+    }
+    if (method === 'drag') {
+      const list = view.root.children[3];
+      list.children[0].events.dragstart({ dataTransfer: { setData() {} } });
+      list.children[1].events.drop({ preventDefault() {} });
+    }
+    assert.match(view.root.children.at(-1).textContent, /地区分布已移至第 2 位/);
+    assert.equal(view.root.children.at(-1).attributes['aria-atomic'], 'true');
+  }
 });
 
 test('undoing the only edit of a saved custom layout focuses the available reset action', () => {

@@ -14,7 +14,7 @@
   const moduleLabel = id => text(labels[ids.indexOf(id)], englishLabels[ids.indexOf(id)]);
   const storageKey = 'subhub_panel_layout_v1';
   const historyLimit = 10;
-  let dependencies = {}, root = null, owner = null, generation = 0, enabled = false, order = ids.slice(), activePreset = 'overview', persisted = true, history = [];
+  let dependencies = {}, root = null, status = null, owner = null, generation = 0, enabled = false, order = ids.slice(), activePreset = 'overview', persisted = true, history = [];
   const authorized = () => dependencies.authorized?.() === true;
   const current = () => authorized() && owner === dependencies.epoch?.();
   const create = (tag, value) => { const element = document.createElement(tag); if (value !== undefined) element.textContent = value; return element; };
@@ -52,7 +52,7 @@
     if (!arrange()) { order = previous; return false; }
     activePreset = 'custom';
     remember(previous, previousPreset);
-    save(); render(focusTarget); return true;
+    save(); render(focusTarget, id); return true;
   }
   function applyPreset(name) {
     if (!current() || !enabled || !Object.hasOwn(presets, name)) return false;
@@ -72,16 +72,17 @@
     if (!arrange()) { order = latestOrder; activePreset = latestPreset; return false; }
     history.pop(); save(); render('undo'); return true;
   }
-  function render(focusId) {
+  function render(focusId, movedId) {
     if (!root || !current()) return;
     const renderVersion = ++generation;
-    root.replaceChildren();
-    root.appendChild(create('h3', text('总览布局', 'Overview layout')));
-    root.appendChild(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目、使用上移下移按钮，或聚焦项目按 Alt+↑/↓ 调整；Home/End 聚焦首尾项目。', 'Reorder these overview tools locally in this browser. Enable editing to drag items, use the move buttons, or press Alt+Up/Down on an item to reorder. Home/End focus the first or last item.')));
+    for (const child of [...root.children]) if (child !== status) child.remove();
+    const addControl = control => root.insertBefore(control, status);
+    addControl(create('h3', text('总览布局', 'Overview layout')));
+    addControl(create('p', text('只调整下列总览工具顺序；本浏览器保存，不修改云端。勾选后可拖动项目、使用上移下移按钮，或聚焦项目按 Alt+↑/↓ 调整；Home/End 聚焦首尾项目。', 'Reorder these overview tools locally in this browser. Enable editing to drag items, use the move buttons, or press Alt+Up/Down on an item to reorder. Home/End focus the first or last item.')));
     const label = create('label', text('启用布局编辑 ', 'Enable layout editing ')), checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = enabled;
     const valid = () => current() && renderVersion === generation;
     checkbox.addEventListener('change', () => { if (!valid()) return; enabled = checkbox.checked; if (!enabled) history = []; render('toggle'); });
-    label.appendChild(checkbox); root.appendChild(label);
+    label.appendChild(checkbox); addControl(label);
     const list = create('ol'); list.className = 'panel-layout-list';
     list.setAttribute('aria-label', text('总览工具排序列表', 'Overview tools reorder list'));
     let focus = null, dragged = null;
@@ -117,7 +118,7 @@
       if (focusId === 'keyboard:' + id) focus = item;
       list.appendChild(item);
     }
-    root.appendChild(list);
+    addControl(list);
     const presetGroup = create('div'); presetGroup.className = 'panel-layout-presets';
     presetGroup.setAttribute('role', 'group'); presetGroup.setAttribute('aria-label', text('布局预设', 'Layout presets'));
     let presetFocus = null;
@@ -129,18 +130,20 @@
       if (focusId === 'preset:' + name || (focusId === 'undo' && activePreset === name)) presetFocus = button;
     }
     const custom = create('span', text(...presetNames[activePreset])); custom.className = 'panel-layout-current-preset';
-    custom.setAttribute('aria-live', 'polite'); presetGroup.appendChild(custom); root.appendChild(presetGroup);
+    custom.setAttribute('aria-live', 'polite'); presetGroup.appendChild(custom); addControl(presetGroup);
     const reset = create('button', text('恢复默认顺序', 'Restore default order')); reset.type = 'button'; reset.className = 'btn btn-ghost'; reset.disabled = !enabled || activePreset === 'overview';
-    reset.addEventListener('click', () => { if (!valid() || !enabled || activePreset === 'overview') return; const previous = order, previousPreset = activePreset; order = ids.slice(); activePreset = 'overview'; if (arrange()) { remember(previous, previousPreset); save(); render('reset'); } else { order = previous; activePreset = previousPreset; } }); root.appendChild(reset);
+    reset.addEventListener('click', () => { if (!valid() || !enabled || activePreset === 'overview') return; const previous = order, previousPreset = activePreset; order = ids.slice(); activePreset = 'overview'; if (arrange()) { remember(previous, previousPreset); save(); render('reset'); } else { order = previous; activePreset = previousPreset; } }); addControl(reset);
     const undoButton = create('button', text(`撤销布局调整 (${history.length})`, `Undo layout change (${history.length})`)); undoButton.type = 'button'; undoButton.className = 'btn btn-ghost'; undoButton.disabled = !enabled || !history.length;
-    undoButton.addEventListener('click', () => { if (valid()) undo(); }); root.appendChild(undoButton);
-    const operation = focusId === 'undo' ? text('已撤销布局调整。当前顺序：', 'Layout change undone. Current order: ')
+    undoButton.addEventListener('click', () => { if (valid()) undo(); }); addControl(undoButton);
+    const position = order.indexOf(movedId) + 1;
+    const operation = movedId ? text(`布局顺序已更新。${moduleLabel(movedId)}已移至第 ${position} 位。当前顺序：`, `Layout order updated. ${moduleLabel(movedId)} moved to position ${position}. Current order:`)
+      : focusId === 'undo' ? text('已撤销布局调整。当前顺序：', 'Layout change undone. Current order: ')
       : focusId === 'reset' ? text('已恢复默认顺序。', 'Default order restored. ')
-        : typeof focusId === 'string' && focusId.startsWith('preset:') ? text('已应用布局预设。', 'Layout preset applied. ')
-          : ids.includes(focusId) || typeof focusId === 'string' && focusId.startsWith('keyboard:') ? text('布局顺序已更新。当前顺序：', 'Layout order updated. Current order: ') : '';
+        : typeof focusId === 'string' && focusId.startsWith('preset:') ? text('已应用布局预设。', 'Layout preset applied. ') : '';
     const orderSummary = operation ? order.map(moduleLabel).join(text('、', ', ')) : '';
     const storageNote = persisted ? text('顺序只保存在此浏览器；拖动不触发请求。', 'Order is saved only in this browser; dragging sends no requests.') : text('浏览器无法保存布局，本页仍可调整；刷新后可能丢失。', 'Browser storage is unavailable. Layout changes work on this page but may be lost after refresh.');
-    const status = create('p', [operation, orderSummary, storageNote].filter(Boolean).join(' ')); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
+    const message = [operation, orderSummary, storageNote].filter(Boolean).join(' ');
+    if (status.textContent !== message) status.textContent = message;
     if (focusId === 'toggle') focus = checkbox;
     if (focusId === 'reset' || focusId === 'undo') {
       if (!undoButton.disabled) focus = undoButton;
@@ -148,7 +151,7 @@
     }
     (focus || presetFocus)?.focus?.();
   }
-  function clear() { generation++; enabled = false; history = []; owner = null; root?.remove(); root = null; }
+  function clear() { generation++; enabled = false; history = []; owner = null; root?.remove(); root = null; status = null; }
   function mount(parent) {
     if (root && root.parentNode === parent && current()) { render(); return root; }
     clear(); if (!parent || !authorized()) return null; owner = dependencies.epoch?.(); order = ids.slice(); persisted = true;
@@ -160,7 +163,9 @@
         if (value) { order = value.order; activePreset = value.preset; }
       }
     } catch { persisted = false; }
-    arrange(); root = create('section'); root.className = 'panel-layout'; parent.appendChild(root); render(); return root;
+    arrange(); root = create('section'); root.className = 'panel-layout';
+    status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true'); root.appendChild(status);
+    render(); parent.appendChild(root); return root;
   }
   globalThis.SubHubPanelLayout = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, clear, normalize, move, applyPreset,
     presets: Object.freeze(Object.keys(presets)) });
