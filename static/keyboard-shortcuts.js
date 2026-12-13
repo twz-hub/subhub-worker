@@ -248,9 +248,9 @@
     parent.appendChild(trigger);
     mask = document.createElement('div'); mask.hidden = true; mask.className = 'keyboard-help-mask';
     const dialog = document.createElement('section'); dialog.className = 'keyboard-help';
-    dialog.id = 'keyboardHelpDialog'; dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'keyboardHelpTitle');
+    dialog.id = 'keyboardHelpDialog'; dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'keyboardHelpTitle'); dialog.setAttribute('aria-describedby', 'keyboardHelpBody');
     const title = document.createElement('h2'); title.id = 'keyboardHelpTitle'; title.textContent = '键盘快捷键';
-    const body = document.createElement('p'); helpBody = body; renderPreferences();
+    const body = document.createElement('p'); body.id = 'keyboardHelpBody'; helpBody = body; renderPreferences();
     actionStatus = document.createElement('p'); actionStatus.className = 'keyboard-action-status';
     actionStatus.setAttribute('role', 'status'); actionStatus.setAttribute('aria-live', 'polite'); actionStatus.setAttribute('aria-atomic', 'true');
     closeButton = document.createElement('button'); closeButton.type = 'button'; closeButton.className = 'btn btn-primary'; closeButton.textContent = '关闭帮助'; closeButton.addEventListener('click', () => close());

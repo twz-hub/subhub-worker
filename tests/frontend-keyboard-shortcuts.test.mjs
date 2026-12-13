@@ -225,6 +225,7 @@ test('help traps focus, closes with Escape and avoids restoring another account 
   const trigger = view.parent.children[0], dialog = view.mask.children[0];
   assert.equal(trigger.attributes['aria-haspopup'], 'dialog');
   assert.equal(trigger.attributes['aria-controls'], dialog.id);
+  assert.equal(dialog.attributes['aria-describedby'], dialog.children[1].id);
   assert.equal(trigger.attributes['aria-keyshortcuts'], '?');
   assert.equal(trigger.attributes['aria-expanded'], 'false');
   assert.equal(view.api.isOpen(), false);

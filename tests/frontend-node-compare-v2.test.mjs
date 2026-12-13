@@ -62,6 +62,19 @@ test('render creates accessible side-by-side table and marks known best values',
   assert.equal(table.attributes['aria-label'], '节点并排比较');
 });
 
+test('duplicate node names receive distinct labels in columns, baseline and coverage', () => {
+  const view = fixture(), parent = view.document.createElement('div');
+  const nodes = [{ ...view.nodes[0], name: 'Same' }, { ...view.nodes[1], name: 'Same' }];
+  const rendered = view.api.render(parent, nodes, { baselineIndex: 1 });
+  const select = descendants(rendered).find(node => node.tagName === 'select');
+  assert.deepEqual(select.children.map(option => option.textContent), ['Same (1)', 'Same (2)']);
+  assert.match(rendered.textContent, /Same \(2\).*基准/);
+  const headers = descendants(rendered).filter(node => node.tagName === 'th' && node.scope === 'col');
+  assert.deepEqual(headers.map(header => header.textContent), ['Same (1)', 'Same (2)基准']);
+  const coverage = descendants(rendered).find(node => node.className === 'node-compare-v2-coverage');
+  assert.deepEqual(coverage.children[2].children.map(item => item.children[0].textContent), ['Same (1)', 'Same (2)']);
+});
+
 test('empty and one-node selections degrade without fabricating a score', () => {
   const view = fixture();
   const parent = view.document.createElement('div');

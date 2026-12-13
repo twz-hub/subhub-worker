@@ -5,11 +5,11 @@ import { runInNewContext } from 'node:vm';
 
 function fixture(copyText = async () => true) {
   class Element {
-    constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.textContent = ''; }
+    constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.textContent = ''; this.attributes = {}; this.checked = false; this.disabled = false; }
     appendChild(child) { this.children.push(child); return child; }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
-    setAttribute() {}
+    setAttribute(key, value) { this.attributes[key] = value; }
     addEventListener(name, callback) { this.events[name] = callback; }
     remove() {}
   }
@@ -31,18 +31,27 @@ test('summary aggregation contains only safe anonymous counts and complete quota
 
 test('copy is explicit after preview and excludes link, name and credential data', async () => {
   const calls = [], view = fixture(async value => { calls.push(value); return true; });
-  const actions = view.root.children[1].children[1], [generate, copy] = actions.children;
+  const body = view.root.children[1], quota = body.children[1].children[0], actions = body.children[3], [generate, copy] = actions.children;
+  assert.equal(quota.checked, false);
+  assert.equal(quota.attributes['aria-describedby'], body.children[2].id);
   assert.equal(copy.disabled, true); assert.equal(calls.length, 0);
   generate.events.click(); assert.equal(copy.disabled, false);
   await copy.events.click(); assert.equal(calls.length, 1);
-  assert.match(calls[0], /不是订阅链接/); assert.match(calls[0], /5\/100/);
+  assert.match(calls[0], /不是订阅链接/);
+  assert.doesNotMatch(calls[0], /已用\/配额字节/);
   assert.doesNotMatch(calls[0], /SECRET|BEARER|https|token/);
+  quota.checked = true; quota.events.change();
+  assert.equal(copy.disabled, true);
+  assert.equal(body.children[4].textContent, '');
+  generate.events.click();
+  assert.match(body.children[4].textContent, /已用\/配额字节/);
+  assert.match(body.children[4].textContent, /5\/100/);
 });
 
 test('stale callbacks and clipboard completions cannot revive cleared data', async () => {
   let resolve;
   const view = fixture(() => new Promise(done => { resolve = done; }));
-  const [generate, copy] = view.root.children[1].children[1].children;
+  const [generate, copy] = view.root.children[1].children[3].children;
   generate.events.click(); const pending = copy.events.click();
   view.api.clear(); resolve(true); await pending;
   assert.equal(view.root.hidden, true); assert.equal(view.root.children[1].children.length, 0);
@@ -51,9 +60,9 @@ test('stale callbacks and clipboard completions cannot revive cleared data', asy
 
 test('copy failure retains manual preview and authorization loss clears the card', async () => {
   const view = fixture(async () => false), body = view.root.children[1];
-  const [generate, copy] = body.children[1].children;
+  const [generate, copy] = body.children[3].children;
   generate.events.click(); await copy.events.click();
   assert.match(view.root.children[2].textContent, /手动复制/);
-  assert.match(body.children[2].textContent, /匿名摘要/);
+  assert.match(body.children[4].textContent, /匿名摘要/);
   view.setAuth(false); view.api.update(); assert.equal(view.root.hidden, true);
 });

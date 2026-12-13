@@ -17,10 +17,10 @@
     }
     return rows;
   }
-  function summary(rows) {
+  function summary(rows, includeQuota = false) {
     const lines = [text('订阅匿名摘要（不是订阅链接）', 'Anonymous subscription summary (not a subscription link)'),
-      text('仅当前已加载的最多 100 个来源。字节为供应商配额快照，不是历史用量或平台额度。', 'Loaded sources only, up to 100. Bytes are provider quota snapshots, not usage history or platform quotas.')];
-    for (const row of rows) lines.push(text('来源 ', 'Source ') + row.number + text(' · 节点 ', ' · Nodes ') + (row.nodes === null ? text('未知', 'Unknown') : row.nodes) + text(' · 已用/配额字节 ', ' · Used/quota bytes ') + (row.total === null ? text('未知', 'Unknown') : row.used + '/' + row.total));
+      includeQuota ? text('仅当前已加载的最多 100 个来源。所含字节为供应商配额快照，不是历史用量或平台额度。', 'Loaded sources only, up to 100. Included bytes are provider quota snapshots, not usage history or platform quotas.') : text('仅当前已加载的最多 100 个来源；流量配额默认隐藏。', 'Loaded sources only, up to 100; traffic quotas are hidden by default.')];
+    for (const row of rows) lines.push(text('来源 ', 'Source ') + row.number + text(' · 节点 ', ' · Nodes ') + (row.nodes === null ? text('未知', 'Unknown') : row.nodes) + (includeQuota ? text(' · 已用/配额字节 ', ' · Used/quota bytes ') + (row.total === null ? text('未知', 'Unknown') : row.used + '/' + row.total) : ''));
     if (!rows.length) lines.push(text('暂无已加载来源。', 'No loaded sources.'));
     return lines.join('\n');
   }
@@ -33,11 +33,24 @@
     body.appendChild(create('p', text('分享匿名摘要前先生成并检查预览。不会包含名称、地址、订阅链接或凭证；客户端导入请使用原有订阅链接工具。', 'Generate and inspect the anonymous preview before copying. No names, addresses, subscription links or credentials. Use the existing subscription-link tools for client import.')));
     const owner = dependencies.epoch?.(), render = revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && render === revision;
+    let includeQuota = false;
+    const quotaLabel = create('label');
+    const quota = create('input'); quota.type = 'checkbox'; quota.checked = false;
+    quota.setAttribute('aria-describedby', 'panelShareCardQuotaNote');
+    quotaLabel.append(quota, create('span', text('包含供应商配额快照（默认关闭）', 'Include provider quota snapshots (off by default)')));
+    const quotaNote = create('p', text('配额快照可能透露使用情况；选择后仍需检查预览。', 'Quota snapshots may reveal usage; inspect the preview after opting in.'));
+    quotaNote.id = 'panelShareCardQuotaNote';
+    quota.addEventListener('change', () => {
+      if (!current()) return;
+      includeQuota = quota.checked;
+      preview = null; output.textContent = ''; copy.disabled = true;
+      feedback.textContent = text('隐私范围已变化；请重新生成并检查预览。', 'Privacy scope changed; regenerate and inspect the preview.');
+    });
     const actions = create('div'); actions.className = 'panel-share-card-actions';
     const generate = create('button', text('生成摘要预览', 'Generate summary preview')); generate.type = 'button'; generate.className = 'btn btn-ghost';
     const copy = create('button', text('复制已预览摘要', 'Copy previewed summary')); copy.type = 'button'; copy.className = 'btn btn-ghost'; copy.disabled = true;
     const output = create('pre'); output.tabIndex = 0; output.setAttribute('aria-label', text('匿名摘要预览', 'Anonymous summary preview'));
-    generate.addEventListener('click', () => { if (!current()) return; preview = summary(aggregate(dependencies.getSubs?.())); output.textContent = preview; copy.disabled = false; feedback.textContent = text('请检查预览；确认后可复制。', 'Inspect the preview, then copy when ready.'); });
+    generate.addEventListener('click', () => { if (!current()) return; preview = summary(aggregate(dependencies.getSubs?.()), includeQuota); output.textContent = preview; copy.disabled = false; feedback.textContent = text('请检查预览；确认后可复制。', 'Inspect the preview, then copy when ready.'); });
     copy.addEventListener('click', async () => {
       if (!current() || !preview || copy.disabled) return;
       const captured = preview; copy.disabled = true;
@@ -47,7 +60,7 @@
       } catch { if (current()) feedback.textContent = text('复制未完成，请选中预览文字手动复制。', 'Copy did not finish. Select the preview text and copy manually.'); }
       finally { if (current()) copy.disabled = false; }
     });
-    actions.append(generate, copy); body.append(actions, output);
+    actions.append(generate, copy); body.append(quotaLabel, quotaNote, actions, output);
     feedback.textContent = text('尚未生成摘要。', 'No summary generated.');
   }
   function mount(parent) {

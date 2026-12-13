@@ -115,6 +115,9 @@
       empty.setAttribute('role', 'status'); container.appendChild(empty); return empty;
     }
     const wrapper = create('div', 'node-compare-v2-view');
+    const nameCounts = new Map();
+    values.forEach(item => nameCounts.set(item.name, (nameCounts.get(item.name) || 0) + 1));
+    const displayNames = values.map((item, index) => nameCounts.get(item.name) > 1 ? `${item.name} (${index + 1})` : item.name);
     const baselineIndex = Number.isInteger(options.baselineIndex) && options.baselineIndex >= 0 && options.baselineIndex < values.length ? options.baselineIndex : 0;
     const controls = create('div', 'node-compare-v2-controls');
     const filterLabel = create('label', 'node-compare-v2-filter');
@@ -133,12 +136,12 @@
     const reference = create('select');
     reference.setAttribute('aria-label', text('比较基准节点', 'Reference node'));
     values.forEach((item, index) => {
-      const option = create('option', '', item.name); option.value = String(index); option.selected = index === baselineIndex; reference.appendChild(option);
+      const option = create('option', '', displayNames[index]); option.value = String(index); option.selected = index === baselineIndex; reference.appendChild(option);
     });
     reference.value = String(baselineIndex);
     reference.addEventListener('change', () => rerender({ ...options, baselineIndex: Number(reference.value) }, 'reference'));
     referenceLabel.appendChild(reference); controls.append(filterLabel, referenceLabel); wrapper.appendChild(controls);
-    const comparisonNote = create('p', 'node-compare-v2-summary', text(`以「${values[baselineIndex].name}」为基准；差值仅计算双方均已知的指标。`, `Reference: ${values[baselineIndex].name}. Deltas require known values for both nodes.`));
+    const comparisonNote = create('p', 'node-compare-v2-summary', text(`以「${displayNames[baselineIndex]}」为基准；差值仅计算双方均已知的指标。`, `Reference: ${displayNames[baselineIndex]}. Deltas require known values for both nodes.`));
     comparisonNote.setAttribute('role', 'status'); wrapper.appendChild(comparisonNote);
     const coverage = create('section', 'node-compare-v2-coverage');
     coverage.setAttribute('aria-label', text('比较证据覆盖', 'Comparison evidence coverage'));
@@ -152,7 +155,7 @@
         ? text(`已知指标 ${3 - missing.length}/3`, `Known metrics ${3 - missing.length}/3`)
         : text(`与基准可比 ${3 - missing.length}/3`, `Comparable with reference ${3 - missing.length}/3`);
       const entry = create('li');
-      entry.append(create('strong', '', item.name), create('span', '', summary));
+      entry.append(create('strong', '', displayNames[index]), create('span', '', summary));
       if (missing.length) entry.appendChild(create('span', '', text('证据不足：', 'Insufficient evidence: ') + missing.join('、')));
       coverageList.appendChild(entry);
     }
@@ -163,7 +166,7 @@
     table.appendChild(caption);
     const head = create('thead'); const headRow = create('tr'); headRow.appendChild(create('th', '', text('指标', 'Metric')));
     for (const [index, item] of values.entries()) {
-      const th = create('th', 'node-compare-v2-node', item.name); th.scope = 'col';
+      const th = create('th', 'node-compare-v2-node', displayNames[index]); th.scope = 'col';
       if (index === baselineIndex) th.appendChild(create('span', 'node-compare-v2-reference-badge', text('基准', 'Reference')));
       headRow.appendChild(th);
     }
