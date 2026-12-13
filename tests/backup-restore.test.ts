@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { restoreBackup, saveAutoBackup } from '../src/backups.ts';
+import { previewBackupRestore, previewStoredBackupRestore, restoreBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
 import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
@@ -110,6 +110,9 @@ test('all backup entry points support 5,000 normal nodes with 40 history results
   const posted = JSON.stringify(JSON.parse(download));
   const result = await restoreBackup(restored.env, parseBackup(posted));
   assert.equal(result.restored_nodes, 5000);
+  assert.deepEqual(result.restored_node_subscription_coverage, {
+    unreferenced: 5000, one_subscription: 0, multiple_subscriptions: 0, max_subscriptions_per_node: 0,
+  });
   assert.equal(result.skipped_bad, 0);
   assert.equal(restored.db.rows('SELECT COUNT(*) AS count FROM nodes')[0].count, 5000);
   assert.equal(JSON.parse(restored.db.rows("SELECT history FROM nodes WHERE id='node-4999'")[0].history).length, 40);
@@ -131,6 +134,190 @@ test('all backup entry points support 5,000 normal nodes with 40 history results
   const writes = original.db.writes;
   await saveAutoBackup(original.env);
   assert.equal(original.db.writes, writes, 'the daily backup must remain idempotent');
+});
+
+test('restore preview predicts actual repairs without exposing records or changing input', async context => {
+  const { db, env } = fixture(context);
+  const original = node(1);
+  const input = { nodes: [original, { ...original, id: 'PRIVATE_ALIAS' }, { ...node(2), id: original.id }, null],
+    tokens: [{ token: 'sk-PRIVATE_BUSINESS_TOKEN' }],
+    subs: [{ id: 'PRIVATE_SOURCE', url: 'https://provider.example/PRIVATE_FEED', node_ids: ['PRIVATE_ALIAS', original.id] },
+      { id: 'PRIVATE_LOST', url: 'https://provider.example/lost', node_ids: ['PRIVATE_MISSING'] }],
+    settings: { clash_api_url: 'http://localhost/PRIVATE_URL', clash_api_secret: 'PRIVATE_SECRET' } };
+  const before = structuredClone(input);
+  const preview = await previewBackupRestore(input);
+  assert.deepEqual(input, before);
+  assert.equal(preview.dryRun, true);
+  assert.equal(preview.mutationsPerformed, false);
+  assert.deepEqual(preview.sections, { nodes: 'replace', tokens: 'replace', subs: 'replace', settings: 'replace' });
+  assert.deepEqual(preview.reviewReasons, ['INVALID_NODES_SKIPPED', 'NODE_ID_CONFLICTS_SKIPPED', 'DUPLICATE_NODES_MERGED',
+    'MISSING_NODE_REFERENCES', 'SUBSCRIPTIONS_LOSE_ALL_NODES', 'DUPLICATE_REFERENCES_REMOVED', 'CLASH_API_CLEARED']);
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|node-1|synthetic-password|provider\.example|localhost/);
+  assert.equal(db.reads + db.writes, 0);
+  assert.deepEqual(preview.impact, await restoreBackup(env, input));
+});
+
+test('restore preview distinguishes explicit clears from uninspected target records', async () => {
+  const omitted = await previewBackupRestore({ nodes: [], settings: null });
+  assert.deepEqual(omitted.sections, { nodes: 'clear', tokens: 'preserve', subs: 'preserve', settings: 'defaults' });
+  assert.deepEqual(omitted.reviewReasons, ['NODES_CLEARED', 'TARGET_SUBSCRIPTIONS_UNCHECKED', 'SETTINGS_RESET_TO_DEFAULTS']);
+  assert.equal(omitted.impact.subscription_node_references, null);
+  assert.equal(omitted.impact.subscription_reference_coverage, null);
+  assert.equal(omitted.impact.restored_node_subscription_coverage, null);
+  assert.deepEqual(omitted.impact.restored_node_observation_coverage, {
+    total: 0, status_counts: { alive: 0, dead: 0, unknown: 0 }, with_last_check: 0, without_last_check: 0,
+    with_history: 0, without_history: 0, retained_history_entries: 0,
+  });
+  const cleared = await previewBackupRestore(payload([]));
+  assert.deepEqual(cleared.sections, { nodes: 'clear', tokens: 'clear', subs: 'clear', settings: 'defaults' });
+  assert.deepEqual(cleared.reviewReasons, ['NODES_CLEARED', 'TOKENS_CLEARED', 'SUBSCRIPTIONS_CLEARED', 'SETTINGS_RESET_TO_DEFAULTS']);
+  assert.equal(cleared.impact.subscription_reference_coverage?.total, 0);
+});
+
+test('restore preview summarizes retained node health evidence without reading or mutating D1', async context => {
+  const { db, env } = fixture(context);
+  const alive: NodeRecord = { ...node(1), status: 'alive', history: [
+    { t: '2026-11-18T01:01:01.000Z', ok: 1, ms: 21, reason: '' },
+    { t: '2026-11-18T01:01:02.000Z', ok: 0, ms: null, reason: 'udp_unsupported' },
+  ] };
+  const deadWithoutEvidence = { ...node(2), status: 'dead' as const, last_check: null, history: [] };
+  const unknownWithOnlySkippedEvidence: NodeRecord = { ...node(3), status: 'checking', last_check: 'not-a-date',
+    history: [{ t: '2026-11-18T01:01:03.000Z', ok: 0, ms: null, reason: 'platform_restricted' }] };
+  const input = payload([alive, deadWithoutEvidence, unknownWithOnlySkippedEvidence]);
+  const preview = await previewBackupRestore(input);
+  const coverage = preview.impact.restored_node_observation_coverage;
+  assert.deepEqual(coverage, {
+    total: 3, status_counts: { alive: 1, dead: 1, unknown: 1 }, with_last_check: 2, without_last_check: 1,
+    with_history: 1, without_history: 2, retained_history_entries: 1,
+  });
+  assert.equal(Object.values(coverage.status_counts).reduce((sum, count) => sum + count, 0), coverage.total);
+  assert.equal(db.reads, 0);
+  assert.equal(db.writes, 0);
+  assert.deepEqual((await restoreBackup(env, input)).restored_node_observation_coverage, coverage);
+});
+
+test('stored preview reads only verified backup rows and flags legacy integrity', async context => {
+  const { db, env } = fixture(context);
+  assert.equal(await previewStoredBackupRestore(env, 'subhub-missing.json'), null);
+  await saveAutoBackup(env);
+  const { name } = db.rows('SELECT name FROM backups')[0];
+  const { reads, writes } = db;
+  const preview = await previewStoredBackupRestore(env, name);
+  assert.equal(db.reads - reads, 2);
+  assert.equal(preview?.integrity, 'sha256');
+  assert.equal(preview?.reviewReasons.includes('LEGACY_SIZE_ONLY'), false);
+  assert.equal(Object.hasOwn(preview!, 'body'), false);
+  assert.equal(Object.hasOwn(preview!, 'payload'), false);
+  db.connection.prepare('UPDATE backups SET sha256=?').run('a'.repeat(64));
+  await assert.rejects(previewStoredBackupRestore(env, name), /备份完整性/);
+  db.connection.exec('UPDATE backups SET sha256=NULL');
+  const legacy = await previewStoredBackupRestore(env, name);
+  assert.equal(legacy?.integrity, 'legacy-size');
+  assert.ok(legacy?.reviewReasons.includes('LEGACY_SIZE_ONLY'));
+  db.connection.exec('DELETE FROM backup_chunks');
+  await assert.rejects(previewStoredBackupRestore(env, name), /备份完整性/);
+  assert.equal(db.writes, writes);
+});
+
+test('preview rejects the same invalid business payloads as restore', async context => {
+  const { env, db } = fixture(context);
+  for (const input of [{ nodes: [null] }, { nodes: [], version: 4 }, { nodes: [], tokens: [{ token: 'PRIVATE' }] },
+    { nodes: [], subs: Array(2).fill({ url: 'https://provider.example/PRIVATE' }) },
+    { nodes: [], settings: { check_interval_min: 'PRIVATE' } }]) {
+    const expected = await restoreBackup(env, input).then(() => assert.fail('restore accepted invalid data'), error => error.message);
+    assert.doesNotMatch(expected, /PRIVATE/);
+    await assert.rejects(previewBackupRestore(input), { message: expected });
+  }
+  assert.equal(db.writes, 0);
+});
+
+test('restore reports subscription-reference reconciliation as aggregate-only counts', async t => {
+  const { db, env } = fixture(t);
+  const original = node(1), equivalent = { ...original, id: 'equivalent-node' };
+  const result = await restoreBackup(env, payload([original, equivalent], [
+    { id: 'provider', url: 'https://subscriptions.example.com/feed', node_ids: [original.id, equivalent.id, original.id, 'missing-node'] },
+  ]));
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.merged_duplicate_nodes, 1);
+  assert.deepEqual(result.subscription_node_references, {
+    total: 4, restored: 1, missing_nodes: 1, duplicates_removed: 2,
+  });
+  assert.deepEqual(result.subscription_reference_coverage, {
+    total: 1, empty_input: 0, fully_resolved: 0, partially_missing: 1, all_missing: 0,
+  });
+  assert.equal(result.subscription_node_references.total,
+    result.subscription_node_references.restored + result.subscription_node_references.missing_nodes +
+    result.subscription_node_references.duplicates_removed);
+  assert.deepEqual(JSON.parse(db.rows('SELECT node_ids FROM subscriptions')[0].node_ids), [equivalent.id]);
+  assert.doesNotMatch(JSON.stringify(result), /missing-node|equivalent-node|subscriptions\.example/);
+});
+
+test('restore diagnoses more than 5,000 references retained from a subscription omitted by the backup', async t => {
+  const { db, env } = fixture(t);
+  const references = ['node-7', ...Array.from({ length: 5000 }, (_, index) => `stale-${index}`)];
+  db.connection.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created,last_sync,traffic,traffic_updated) VALUES(?,?,?,?,?,?,?,?)')
+    .run('current', 'Current', 'https://subscriptions.example.com/current', JSON.stringify(references), '', null, '{}', null);
+  const result = await restoreBackup(env, { version: 3, nodes: [node(7)], tokens: [], settings: {} });
+  assert.deepEqual(result.subscription_reference_coverage, {
+    total: 1, empty_input: 0, fully_resolved: 0, partially_missing: 1, all_missing: 0,
+  });
+  assert.deepEqual(result.subscription_node_references, {
+    total: 5001, restored: 1, missing_nodes: 5000, duplicates_removed: 0,
+  });
+  assert.deepEqual(result.restored_node_subscription_coverage, {
+    unreferenced: 0, one_subscription: 1, multiple_subscriptions: 0, max_subscriptions_per_node: 1,
+  });
+  assert.equal(result.subscription_node_references.total,
+    result.subscription_node_references.restored + result.subscription_node_references.missing_nodes +
+    result.subscription_node_references.duplicates_removed);
+  assert.deepEqual(JSON.parse(db.rows('SELECT node_ids FROM subscriptions')[0].node_ids), ['node-7']);
+  assert.doesNotMatch(JSON.stringify(result), /stale-|Current|subscriptions\.example/);
+});
+
+test('restore classifies per-subscription reference coverage without exposing identities', async t => {
+  const { db, env } = fixture(t);
+  const result = await restoreBackup(env, payload([node(1)], [
+    { id: 'provider-a', url: 'https://subscriptions.example.com/a', node_ids: ['node-1', 'node-1'] },
+    { id: 'provider-b', url: 'https://subscriptions.example.com/b', node_ids: ['node-1', 'missing-1'] },
+    { id: 'provider-c', url: 'https://subscriptions.example.com/c', node_ids: ['missing-2', 'missing-2'] },
+    { id: 'provider-d', url: 'https://subscriptions.example.com/d', node_ids: [] },
+    { id: 'provider-e', url: 'https://subscriptions.example.com/e', node_ids: null },
+    { id: 'provider-f', url: 'https://subscriptions.example.com/f' },
+  ]));
+  assert.deepEqual(result.subscription_reference_coverage, {
+    total: 6, empty_input: 3, fully_resolved: 1, partially_missing: 1, all_missing: 1,
+  });
+  const { total, ...categories } = result.subscription_reference_coverage;
+  assert.equal(Object.values(categories).reduce((sum, count) => sum + count, 0), total);
+  assert.doesNotMatch(JSON.stringify(result), /provider-|node-1|missing-|subscriptions\.example/);
+  assert.deepEqual(db.rows('SELECT node_ids FROM subscriptions ORDER BY id').map(row => JSON.parse(row.node_ids)),
+    [['node-1'], ['node-1'], [], [], [], []]);
+  const cleared = await restoreBackup(env, payload([node(1)]));
+  assert.deepEqual(cleared.subscription_reference_coverage, {
+    total: 0, empty_input: 0, fully_resolved: 0, partially_missing: 0, all_missing: 0,
+  });
+});
+
+test('restore counts distinct subscriptions per surviving node after link repair', async t => {
+  const { db, env } = fixture(t);
+  const equivalent = { ...node(1), id: 'node-alias' };
+  const result = await restoreBackup(env, payload([node(1), equivalent, node(2), node(3)], [
+    { id: 'provider-a', url: 'https://subscriptions.example.com/a', node_ids: ['node-1', 'node-alias', 'node-2', 'node-2'] },
+    { id: 'provider-b', url: 'https://subscriptions.example.com/b', node_ids: ['node-alias', 'missing'] },
+    { id: 'provider-c', url: 'https://subscriptions.example.com/c', node_ids: ['node-1'] },
+  ]));
+  const coverage = result.restored_node_subscription_coverage;
+  assert.deepEqual(coverage, {
+    unreferenced: 1, one_subscription: 1, multiple_subscriptions: 1, max_subscriptions_per_node: 3,
+  });
+  assert.equal(coverage.unreferenced + coverage.one_subscription + coverage.multiple_subscriptions, result.restored_nodes);
+  assert.doesNotMatch(JSON.stringify(coverage), /provider-|node-|missing|subscriptions\.example/);
+  assert.deepEqual(db.rows('SELECT node_ids FROM subscriptions ORDER BY id').map(row => JSON.parse(row.node_ids)),
+    [['node-1', 'node-2'], ['node-1'], ['node-1']]);
+  const empty = await restoreBackup(env, payload([]));
+  assert.deepEqual(empty.restored_node_subscription_coverage, {
+    unreferenced: 0, one_subscription: 0, multiple_subscriptions: 0, max_subscriptions_per_node: 0,
+  });
 });
 
 test('over-32 MiB backup export, restore and automatic backup fail before any mutation', async t => {
@@ -337,7 +524,11 @@ for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
     assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, skipped_invalid_nodes: 0,
       skipped_id_conflicts: 0, skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
       skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },
-      merged_duplicate_nodes: 1, warnings: [] });
+      merged_duplicate_nodes: 1, subscription_node_references: { total: 3, restored: 1, missing_nodes: 0, duplicates_removed: 2 },
+      subscription_reference_coverage: { total: 1, empty_input: 0, fully_resolved: 1, partially_missing: 0, all_missing: 0 },
+      restored_node_subscription_coverage: { unreferenced: 0, one_subscription: 1, multiple_subscriptions: 0, max_subscriptions_per_node: 1 },
+      restored_node_observation_coverage: { total: 1, status_counts: { alive: 1, dead: 0, unknown: 0 },
+        with_last_check: 1, without_last_check: 0, with_history: 1, without_history: 0, retained_history_entries: 40 }, warnings: [] });
     const restored = db.rows('SELECT * FROM nodes')[0];
     assert.equal(restored.id, manual.id);
     assert.equal(restored.source, 'text');

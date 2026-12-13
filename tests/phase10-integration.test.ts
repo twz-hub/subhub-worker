@@ -119,6 +119,7 @@ test('SLA projection marks absent observations unknown and exposes no source cre
   assert.equal(report.sources[0].nextAttemptProjectionUnavailableReason, 'disabled');
   assert.equal(report.sources[0].nextAttemptProjection, null);
   assert.equal(report.summary.withinSlaOneFailureFromBreach, 0);
+  assert.deepEqual(report.summary.withinSlaRisk, { oneFailureOnly: 0, staleWithin24HoursOnly: 0, both: 0, neither: 0 });
   assert.deepEqual(report.summary.recovery, { oneSuccess: 0, multipleSuccesses: 0, zeroFailureTolerance: 0, counterLimit: 0 });
   assert.deepEqual(report.summary.nextAttempt, { successWouldMeetSla: 0, failureWouldBreach: 0, counterLimit: 0 });
   assert.deepEqual(report.summary.nextAttemptProjections, {
@@ -128,6 +129,15 @@ test('SLA projection marks absent observations unknown and exposes no source cre
     failure: { projectedSources: 0, unavailable: { disabled: 1, counterLimit: 0 },
       byStatus: { within_sla: 0, breached: 0, unknown: 0 },
       byFinding: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
+  });
+  const noChanges = { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 };
+  assert.deepEqual(report.summary.nextAttemptFindingChanges, {
+    success: { introduced: noChanges, cleared: noChanges }, failure: { introduced: noChanges, cleared: noChanges },
+  });
+  assert.deepEqual(report.summary.latestAttemptOutcomesByStatus, {
+    within_sla: { success: 0, failure: 0, unknown: 0 },
+    breached: { success: 0, failure: 0, unknown: 0 },
+    unknown: { success: 0, failure: 0, unknown: 1 },
   });
   assert.deepEqual(report.summary.unknownReasons, { disabled: 1, insufficient_attempts: 0, missing_success_timestamp: 0 });
   assert.equal(report.summary.staleWithin24Hours, 0);

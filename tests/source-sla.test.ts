@@ -1,11 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluateSourceSla, validateSourceSlaPolicy } from '../src/source-sla';
+import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from '../src/source-sla';
 import { normalizeSyncObservations, recordSourceSync } from '../src/sync-observations';
 
 const now = Date.UTC(2026, 11, 12);
 const success = (attempts: number, successes: number, lastSyncAt = now) => ({ attempts, successes,
   lastHashHit: 0, lastSyncAt, lastAttemptAt: now, lastHashHitAt: null, observedSince: now - 1000, lastError: null });
+
+test('policy preview compares the same observations and includes changes in reasons even without a status change', () => {
+  const policy = { version: 1, minimumAttempts: 2, maximumFailureRate: 0.25, staleAfterMs: 60_000 };
+  const rows = [
+    { id: 'unchanged', enabled: true, observation: success(8, 6, now - 60_000) },
+    { id: 'disabled', enabled: false, observation: success(5, 1) },
+    { id: 'missing', enabled: true, observation: { attempts: 3, successes: 3, url: 'PRIVATE' } },
+    { id: 'breach', enabled: true, observation: success(5, 1, now - 60_001) },
+    { id: 'threshold', enabled: true, observation: success(10, 5) },
+  ];
+  const preview = compareSourceSla(rows, policy, now);
+  const failure = 'SLA_SYNC_FAILURE_RATE_EXCEEDED';
+  assert.equal(preview.enabledSources, 4);
+  assert.deepEqual(preview.changes.map(row => row.sourceId), ['breach', 'missing', 'threshold']);
+  assert.deepEqual(preview.changes[0].before.findingCodes, [failure]);
+  assert.deepEqual(preview.changes[0].after.findingCodes, [failure, 'SLA_SYNC_SUCCESS_STALE']);
+  assert.equal(preview.changes[1].before.unknownReason, 'insufficient_attempts');
+  assert.equal(preview.changes[1].after.unknownReason, 'missing_success_timestamp');
+  assert.equal(preview.changes[2].before.status, 'within_sla');
+  assert.equal(preview.changes[2].after.status, 'breached');
+  assert.equal(preview.baseline.breached, 1);
+  assert.deepEqual(preview.candidate, { policy, breached: 2, withinSla: 1, unknown: 2 });
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|disabled|unchanged/);
+  assert.deepEqual(compareSourceSla(rows.reverse(), policy, now), preview);
+  assert.deepEqual(compareSourceSla(rows, preview.baseline.policy, now).changes, []);
+});
+
+test('relaxing a policy can resolve breaches or leave a source without sufficient evidence', () => {
+  const policy = { version: 1, minimumAttempts: 6, maximumFailureRate: 0.9, staleAfterMs: 30 * 86_400_000 };
+  const preview = compareSourceSla([{ id: 'rate', enabled: true, observation: success(5, 1) },
+    { id: 'stale', enabled: true, observation: success(8, 7, now - 8 * 86_400_000) }], policy, now);
+  assert.deepEqual(preview.changes.map(row => [row.before.status, row.after.status]),
+    [['breached', 'unknown'], ['breached', 'within_sla']]);
+  assert.deepEqual(compareSourceSla([], policy, now).changes, []);
+});
 
 test('source SLA keeps insufficient and disabled sources unknown and reports threshold breaches', () => {
   const result = evaluateSourceSla([
@@ -257,6 +292,80 @@ test('source SLA forecasts only currently healthy successes that become strictly
   assert.equal(next.summary.staleSuccesses, current.summary.staleSuccesses + 1);
 });
 
+test('source SLA counts overlapping failure and freshness risks once per compliant source', () => {
+  const day = 86_400_000;
+  const boundary = now - 7 * day;
+  const rows = [
+    { id: 'both', enabled: true, observation: success(6, 3, boundary) },
+    { id: 'failure', enabled: true, observation: success(6, 3, boundary + day) },
+    { id: 'freshness', enabled: true, observation: success(5, 3, boundary + day - 1) },
+    { id: 'freshness-again', enabled: true, observation: success(5, 5, boundary) },
+    { id: 'neither', enabled: true, observation: success(5, 3) },
+    { id: 'disabled', enabled: false, observation: success(6, 3, boundary) },
+    { id: 'insufficient', enabled: true, observation: success(4, 2, boundary) },
+    { id: 'already-stale', enabled: true, observation: success(6, 3, boundary - 1) },
+    { id: 'already-failed', enabled: true, observation: success(6, 2, boundary) },
+  ];
+  const { summary } = evaluateSourceSla(rows, undefined, now);
+  const risk = summary.withinSlaRisk;
+  assert.deepEqual(risk, { oneFailureOnly: 1, staleWithin24HoursOnly: 2, both: 1, neither: 1 });
+  assert.equal(Object.values(risk).reduce((sum, count) => sum + count, 0), summary.withinSla);
+  assert.equal(risk.oneFailureOnly + risk.both, summary.withinSlaOneFailureFromBreach);
+  assert.equal(risk.staleWithin24HoursOnly + risk.both, summary.staleWithin24Hours);
+  assert.deepEqual(evaluateSourceSla(rows.reverse(), undefined, now).summary.withinSlaRisk, risk);
+  assert.deepEqual(evaluateSourceSla(rows, undefined, now + 1).summary.withinSlaRisk,
+    { oneFailureOnly: 0, staleWithin24HoursOnly: 1, both: 1, neither: 1 });
+});
+
+test('SLA distance summary partitions compliant sources by consecutive failures to breach', () => {
+  const policy = { version: 1, staleAfterMs: 30 * 86_400_000, minimumAttempts: 5, maximumFailureRate: 0.5 };
+  const report = evaluateSourceSla([
+    { id: 'one', enabled: true, observation: success(6, 3) },
+    { id: 'two', enabled: true, observation: success(5, 3) },
+    { id: 'many', enabled: true, observation: success(5, 5) },
+    { id: 'counter-limit', enabled: true, observation: success(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) },
+    { id: 'breached', enabled: true, observation: success(5, 2) },
+    { id: 'disabled', enabled: false, observation: success(5, 0) },
+  ], policy, now);
+  assert.equal(report.summary.withinSla, 4);
+  assert.deepEqual(report.summary.withinSlaFailureBreachDistance,
+    { oneFailure: 1, twoFailures: 1, threeOrMoreFailures: 1, noFiniteBreach: 0, counterLimit: 1 });
+  assert.equal(Object.values(report.summary.withinSlaFailureBreachDistance).reduce((sum, count) => sum + count, 0),
+    report.summary.withinSla);
+  assert.deepEqual(evaluateSourceSla([
+    { id: 'unbounded-rate', enabled: true, observation: success(5, 5) },
+  ], { ...policy, maximumFailureRate: 1 }, now).summary.withinSlaFailureBreachDistance,
+  { oneFailure: 0, twoFailures: 0, threeOrMoreFailures: 0, noFiniteBreach: 1, counterLimit: 0 });
+});
+
+test('SLA recovery window separates risk intersections, uses the first stale millisecond, and omits unusable successes', () => {
+  const day = 86_400_000, staleAfterMs = 30 * day;
+  const firstAt = (offset: number) => now + offset;
+  const lastSuccessForFirstStaleAt = (at: number) => at - staleAfterMs - 1;
+  const report = evaluateSourceSla([
+    { id: 'both', enabled: true, observation: success(5, 3, lastSuccessForFirstStaleAt(firstAt(day - 1))) },
+    { id: 'stale-only', enabled: true, observation: success(5, 5, lastSuccessForFirstStaleAt(firstAt(day - 1))) },
+    { id: 'failure-only', enabled: true, observation: success(5, 3, now) },
+    { id: 'horizon-boundary', enabled: true, observation: success(5, 5, lastSuccessForFirstStaleAt(firstAt(day))) },
+    { id: 'horizon-plus-one', enabled: true, observation: success(5, 5, lastSuccessForFirstStaleAt(firstAt(day + 1))) },
+    { id: 'beyond-horizon', enabled: true, observation: success(5, 5, lastSuccessForFirstStaleAt(firstAt(day + 2))) },
+    { id: 'missing-time', enabled: true, observation: { attempts: 5, successes: 5 } },
+    { id: 'stale-already', enabled: true, observation: success(5, 5, now - staleAfterMs - 1) },
+  ], { version: 1, staleAfterMs, minimumAttempts: 1, maximumFailureRate: 0.4 }, now);
+  assert.deepEqual(report.summary.withinSlaRecoveryWindow, { failureOnly: 1, staleOnly: 3, both: 1, neither: 1 });
+  assert.equal(report.summary.recoveryWindowEligibleSources, 6);
+  assert.equal(Object.values(report.summary.withinSlaRecoveryWindow).reduce((sum, value) => sum + value, 0),
+    report.summary.recoveryWindowEligibleSources);
+  assert.equal(report.summary.firstStaleAt, now + day - 1);
+  assert.equal(report.summary.firstStaleInMs, day - 1);
+  const atBoundary = evaluateSourceSla([
+    { id: 'boundary', enabled: true, observation: success(5, 5, lastSuccessForFirstStaleAt(firstAt(day))) },
+  ], { version: 1, staleAfterMs, minimumAttempts: 1, maximumFailureRate: 0.4 }, now);
+  assert.deepEqual(atBoundary.summary.withinSlaRecoveryWindow, { failureOnly: 0, staleOnly: 1, both: 0, neither: 0 });
+  assert.equal(atBoundary.summary.firstStaleAt, now + day);
+  assert.equal(atBoundary.summary.firstStaleInMs, day);
+});
+
 test('source SLA omits stale forecasts without recorded successes or a representable breach instant', () => {
   const policy = { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 1 };
   const zero = evaluateSourceSla([
@@ -264,6 +373,7 @@ test('source SLA omits stale forecasts without recorded successes or a represent
     { id: 'no-time', enabled: true, observation: { attempts: 1, successes: 0 } },
   ], policy, now);
   assert.equal(zero.summary.withinSla, 2);
+  assert.equal(zero.summary.withinSlaRisk.neither, 2);
   assert.equal(zero.summary.staleWithin24Hours, 0);
   assert.equal(zero.summary.nextStaleThresholdAt, null);
   const last = 8_640_000_000_000_000;
@@ -276,11 +386,15 @@ test('source SLA keeps fixed unknown counters and a bounded forecast on empty an
   const empty = evaluateSourceSla([], undefined, now);
   assert.deepEqual(empty.summary.unknownReasons, { disabled: 0, insufficient_attempts: 0, missing_success_timestamp: 0 });
   assert.equal(empty.summary.staleWithin24Hours, 0);
+  assert.deepEqual(empty.summary.withinSlaRisk, { oneFailureOnly: 0, staleWithin24HoursOnly: 0, both: 0, neither: 0 });
+  assert.deepEqual(empty.summary.withinSlaFailureBreachDistance,
+    { oneFailure: 0, twoFailures: 0, threeOrMoreFailures: 0, noFiniteBreach: 0, counterLimit: 0 });
   assert.equal(empty.summary.nextStaleThresholdAt, null);
   const rows = Array.from({ length: 100 }, (_, index) => ({ id: `source-${index}`, enabled: true,
     observation: success(5, 5, now - 7 * 86_400_000 + 100 - index) }));
   const full = evaluateSourceSla(rows, undefined, now);
   assert.equal(full.summary.staleWithin24Hours, 100);
+  assert.equal(full.summary.withinSlaRisk.staleWithin24HoursOnly, 100);
   assert.equal(full.summary.nextStaleThresholdAt, now + 1);
   assert.deepEqual(full.summary.unknownReasons, empty.summary.unknownReasons);
 });
@@ -507,4 +621,70 @@ test('SLA next-attempt summary partitions projected statuses and counts overlapp
     assert.equal(Object.values(summary.byStatus).reduce((sum, count) => sum + count, 0), summary.projectedSources);
   }
   assert.doesNotMatch(JSON.stringify(report.summary.nextAttemptProjections), /double-breach|rate-breach/);
+});
+
+test('SLA finding changes include partial recovery and new breaches when the attempt gate opens', () => {
+  const stale = now - 7 * 86_400_000 - 1;
+  const report = evaluateSourceSla([
+    { id: 'clear-both', enabled: true, observation: success(5, 2, stale) },
+    { id: 'clear-only-stale', enabled: true, observation: success(5, 1, stale) },
+    { id: 'stale-at-rate-limit', enabled: true, observation: success(6, 3, stale) },
+    { id: 'gate-on-failure', enabled: true, observation: success(4, 2) },
+    { id: 'gate-on-either', enabled: true, observation: success(4, 1) },
+    { id: 'exact-after-failure', enabled: true, observation: success(5, 3) },
+    { id: 'disabled', enabled: false, observation: success(4, 1) },
+    { id: 'exhausted', enabled: true, observation: success(Number.MAX_SAFE_INTEGER, 1, stale) },
+  ], undefined, now);
+  const gate = report.sources.find(source => source.sourceId === 'gate-on-either');
+  assert.equal(gate?.status, 'unknown');
+  assert.equal(gate?.nextAttemptProjection?.success.status, 'breached');
+  assert.deepEqual(report.summary.nextAttemptFindingChanges, {
+    success: { introduced: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 1, SLA_SYNC_SUCCESS_STALE: 0 },
+      cleared: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 1, SLA_SYNC_SUCCESS_STALE: 3 } },
+    failure: { introduced: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 3, SLA_SYNC_SUCCESS_STALE: 0 },
+      cleared: { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 } },
+  });
+  for (const scenario of ['success', 'failure'] as const) {
+    const changes = report.summary.nextAttemptFindingChanges[scenario];
+    for (const code of ['SLA_SYNC_FAILURE_RATE_EXCEEDED', 'SLA_SYNC_SUCCESS_STALE'] as const) {
+      const current = report.sources.filter(source => source.nextAttemptProjection !== null &&
+        source.findings.some(finding => finding.code === code)).length;
+      assert.equal(current + changes.introduced[code] - changes.cleared[code],
+        report.summary.nextAttemptProjections[scenario].byFinding[code]);
+    }
+  }
+  const zero = { SLA_SYNC_FAILURE_RATE_EXCEEDED: 0, SLA_SYNC_SUCCESS_STALE: 0 };
+  assert.deepEqual(evaluateSourceSla([], undefined, now).summary.nextAttemptFindingChanges, {
+    success: { introduced: zero, cleared: zero }, failure: { introduced: zero, cleared: zero },
+  });
+});
+
+test('SLA summary cross-tabulates latest attempt outcomes against cumulative status', () => {
+  const report = evaluateSourceSla([
+    { id: 'healthy-success', enabled: true, observation: success(5, 5) },
+    { id: 'healthy-last-failure', enabled: true, observation: { ...success(5, 4, now - 1), lastAttemptAt: now,
+      lastError: { code: 'fetch_failed', at: now } } },
+    { id: 'stale-last-success', enabled: true, observation: success(5, 5, now - 60_001) },
+    { id: 'rate-breach-last-failure', enabled: true, observation: { ...success(5, 1, now - 1), lastAttemptAt: now,
+      lastError: { code: 'sync_failed', at: now } } },
+    { id: 'unknown-evidence', enabled: true, observation: { attempts: 3, successes: 2, lastAttemptAt: now - 1 } },
+    { id: 'disabled-last-success', enabled: false, observation: success(5, 5) },
+  ], { ...validateSourceSlaPolicy(), staleAfterMs: 60_000 }, now);
+  assert.deepEqual(report.summary.latestAttemptOutcomesByStatus, {
+    within_sla: { success: 1, failure: 1, unknown: 0 },
+    breached: { success: 0, failure: 1, unknown: 1 },
+    unknown: { success: 1, failure: 0, unknown: 1 },
+  });
+  const sourceCountsByStatus = { within_sla: report.summary.withinSla,
+    breached: report.summary.breached, unknown: report.summary.unknown };
+  for (const [status, counts] of Object.entries(report.summary.latestAttemptOutcomesByStatus)) {
+    assert.equal(Object.values(counts).reduce((sum, count) => sum + count, 0),
+      sourceCountsByStatus[status as keyof typeof sourceCountsByStatus]);
+  }
+  assert.deepEqual(evaluateSourceSla([], undefined, now).summary.latestAttemptOutcomesByStatus, {
+    within_sla: { success: 0, failure: 0, unknown: 0 },
+    breached: { success: 0, failure: 0, unknown: 0 },
+    unknown: { success: 0, failure: 0, unknown: 0 },
+  });
+  assert.doesNotMatch(JSON.stringify(report.summary.latestAttemptOutcomesByStatus), /healthy-success|healthy-last-failure|unknown-evidence/);
 });

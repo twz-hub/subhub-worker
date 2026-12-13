@@ -160,3 +160,56 @@ The redirected counts plus `groupsWithoutAlternative` account for every group
 currently selecting the unavailable source. At most 100 groups contribute
 across all scenarios. This preview estimates group counts only. It neither
 predicts traffic or provider capacity nor changes recommendations or state.
+
+## Phase 24 post-loss concentration
+
+Each loss scenario adds `projectedSelectionConcentration`, recomputed from
+the surviving selections plus the scenario's replacement counts. Groups with
+no eligible alternative are unselected in this projection. The object reports
+the projected selected group count, distinct selected sources, largest source
+share percentage and Herfindahl index using the same rounding and empty-pool
+conventions as the current `selectionConcentration`. This shows whether a
+fallback plan increases dependency on one remaining provider; it holds every
+other observation fixed and does not predict traffic, capacity, or perform a
+switch.
+
+## Phase 25 remaining selection coverage
+
+Each loss scenario adds `projectedSelectionCoverage`, describing the remaining
+eligible choices for all currently selected groups after removing the failed
+source. `unselectedGroups` have no choices left; `singleSourceGroups` have
+exactly one; `redundantGroups` still have at least two. These three counts sum
+to current `selectionConcentration.selectedGroups`. The last two sum to the
+scenario's projected selected groups, and `unselectedGroups` equals the
+scenario's `groupsWithoutAlternative`.
+
+The counts include unaffected selections whose unselected standby is the
+failed source. Held groups with no selection and disabled groups are excluded.
+Eligible primaries and backups use the existing checks, including current
+freshness, and every other observation stays fixed. The summary can reveal
+that successful redirection leaves no further backup; it does not estimate
+provider capacity or a later failure's effects, and changes no recommendation,
+cooldown, notification, or state.
+
+## Phase 26 exposure to a second source loss
+
+For each entry in `selectionLossScenarios`, `worstAdditionalLoss` identifies
+the remaining source whose loss would leave the most additional groups
+without an eligible option. The planner counts groups that have exactly one
+eligible source left after the first loss, including groups that kept their
+original selection. It holds all other observations fixed.
+
+`additionalUnselectedGroups` excludes groups already stranded by the first
+loss. Add it to `groupsWithoutAlternative` to get the combined impact.
+`tiedSources` counts all sources with that maximum impact, including the
+reported `sourceId`, which comes first in ascending ASCII order. If no group
+depends on a sole remaining source, `worstAdditionalLoss` is `null`. This
+diagnostic does not trigger a switch or update cooldowns.
+
+## Phase 27 replacement depth
+
+Each replacement in `selectionLossScenarios[].replacements` includes
+`deepestBackupPriorityIndex`, the greatest zero-based backup-list index needed
+by any redirected group using that replacement source. It shows how deep the
+current fallback path reaches, not a probability or a change to selection
+order.

@@ -3,7 +3,7 @@ import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettin
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { normalizeSettings, readVerifiedBackup, restoreBackup } from './backups';
+import { normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
@@ -35,16 +35,22 @@ import { subscriptionAnomalyReport } from './subscription-anomalies';
 import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
 import { healthReport, healthReportText } from './health-report';
-import { evaluateSourceSla } from './source-sla';
+import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import { sourceHealthForecastReport } from './source-health-forecast';
-import { parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
+import { parseNodePoolMaxAge, parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
-import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
+  recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
+import { buildCrossDomainAudit } from './cross-domain-audit';
+import type { SchedulerState } from './scheduler';
+import { buildRecoveryPlan } from './recovery-plan';
+import { simulatePoolFairness } from './pool-fairness';
+import { planAlertDedup } from './alert-dedup';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -114,11 +120,26 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
   try { return await fn(); } finally { await releaseLease(env, 'data-write', lease); }
 }
 
+function previewRequest(plan: (input: unknown) => Record<string, unknown>): Handler {
+  return async ctx => {
+    if (ctx.url.search) throw new PublicError('预览接口不接受查询参数');
+    return ok(plan(ctx.data));
+  };
+}
+
+async function sourceSlaRows(env: Env) {
+  const [rows, settings] = await Promise.all([
+    env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>(), getSettings(env),
+  ]);
+  const enabled = env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
+  return rows.results.map(row => ({ id: row.id, observation: env.CLOUD?.sourceSyncStatus?.(row.id), enabled }));
+}
+
 const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
     const params = ctx.url.searchParams;
     let invalid = false;
-    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
+    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority', 'maxAgeMinutes'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
     const limit = params.get('limit') ?? '3';
     const after = params.get('after');
     const wrap = params.get('wrap') ?? '1';
@@ -127,20 +148,45 @@ const routes: Record<string, Handler> = {
       throw new PublicError('节点池计划参数无效');
     }
     const priority = parseNodePoolPriority(params.get('priority'));
+    const maxAgeMinutes = parseNodePoolMaxAge(params.get('maxAgeMinutes'));
     const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
     const nowMs = Date.now();
     return ok({ ...planNodePoolBatch(rows.results.map(row => {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
-    }), Number(limit), after, wrap === '1', priority), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+    }), Number(limit), after, wrap === '1', priority, maxAgeMinutes === null ? undefined : { nowMs, maxAgeMinutes }),
+    scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+  },
+  'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),
+  'POST /api/alerts/dedup/preview': previewRequest(planAlertDedup),
+  'GET /api/ops/consistency-audit': async ctx => {
+    if (ctx.url.search) throw new PublicError('跨域一致性审计不接受查询参数');
+    const nowMs = Date.now();
+    const [settings, subscriptionRows, nodeRows, backup, trends] = await Promise.all([
+      getSettings(ctx.env),
+      ctx.env.DB.prepare('SELECT id,CASE WHEN length(node_ids)<=131072 THEN node_ids END AS node_ids FROM subscriptions ORDER BY id LIMIT 101')
+        .all<{ id: string; node_ids: string | null }>(),
+      ctx.env.DB.prepare('SELECT id,last_check FROM nodes ORDER BY id LIMIT 5001').all<{ id: string; last_check: string | null }>(),
+      ctx.env.DB.prepare('SELECT COUNT(*) AS retained,MAX(created) AS created FROM backups').first<{ retained: number; created: string | null }>(),
+      healthTrends(ctx.env, new URL('/api/health/trends?limit=100', ctx.url), nowMs),
+    ]);
+    const enabled = ctx.env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
+    const status = ctx.env.CLOUD?.status(settings).backup as SchedulerState['backupStatus'] | null;
+    return ok(buildCrossDomainAudit({ nowMs, nodes: nodeRows.results,
+      subscriptions: subscriptionRows.results.map(row => ({ ...row, enabled, observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id) })),
+      backup: { retained: backup?.retained ?? 0, created: backup?.created ?? null,
+        lastSuccessAt: status?.lastSuccessAt, lastErrorAt: status?.lastError?.at },
+      alertRules: normalizeHealthAlertRules(settings.health_alert_rules), alertNodes: trends.nodes }));
   },
   'GET /api/subs/sla': async ctx => {
     if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
-    const [rows, settings] = await Promise.all([
-      ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY id LIMIT 100').all<{ id: string }>(), getSettings(ctx.env),
-    ]);
-    const enabled = ctx.env.REMOTE_HTTP_ENABLED === 'true' && settings.auto_sync_min > 0;
-    return ok(evaluateSourceSla(rows.results.map(row => ({ id: row.id, observation: ctx.env.CLOUD?.sourceSyncStatus?.(row.id), enabled }))));
+    return ok(evaluateSourceSla(await sourceSlaRows(ctx.env)));
+  },
+  'POST /api/subs/sla/preview': async ctx => {
+    if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
+    const policy = validateSourceSlaPolicy(ctx.data);
+    const rows = await sourceSlaRows(ctx.env);
+    return ok(compareSourceSla(rows, policy, Date.now()));
   },
   'GET /api/nodes/tag-rules': async ctx => ctx.env.CLOUD?.nodeTagPolicy
     ? ok({ policy: ctx.env.CLOUD.nodeTagPolicy() }) : fail('节点标签规则需要云端协调器', 503),
@@ -272,6 +318,7 @@ const routes: Record<string, Handler> = {
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
     const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
+    const samples: Array<{ format: ExportCompatibilityFormat; ready: Map<string, boolean> }> = [];
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
       const templateTarget = target === 'mihomo' ? 'clash' : target;
@@ -280,6 +327,8 @@ const routes: Record<string, Handler> = {
       const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
         !!node.detail?.server && !!node.detail?.port);
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
+      if (formats.length > 1) samples.push({ format: target,
+        ready: new Map(plan.nodes.map(node => [node.id, !hasExportIssue(node.diagnostics[0])])) });
       summary.lossless += plan.summary.lossless;
       summary.partial += plan.summary.partial;
       summary.unsupported += plan.summary.unsupported;
@@ -292,6 +341,8 @@ const routes: Record<string, Handler> = {
       return { ...plan.byFormat[0], selectedNodes: selected.length, truncated: selected.length > limit };
     });
     return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
+      formatReadinessComparisons: compareFormatReadiness(samples),
+      fallbackRecommendations: recommendExportFallbacks(samples),
       ...(issuesOnly ? { issuesOnly: true } : {}),
       ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
       limits: { perFormatNodes: limit, truncated: inventory.length > limit } });
@@ -795,6 +846,15 @@ const routes: Record<string, Handler> = {
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
   'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
+  'POST /api/backups/recovery-plan': previewRequest(buildRecoveryPlan),
+  'POST /api/backups/restore-preview': async ctx => {
+    const { name } = ctx.data;
+    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || typeof name !== 'string' || !/^subhub-[\w-]{1,128}\.json$/.test(name)) {
+      throw new PublicError('恢复预检参数无效');
+    }
+    const preview = await previewStoredBackupRestore(ctx.env, name);
+    return preview ? ok(preview) : fail('备份不存在', 404);
+  },
   'GET /api/backups/download': async ctx => {
     const name = ctx.url.searchParams.get('name') || '';
     if (!/^subhub-[\w-]+\.json$/.test(name)) return fail('备份名称无效');
@@ -896,6 +956,8 @@ export async function subscriptionResponse(ctx: Context) {
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
+  'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
+  'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',

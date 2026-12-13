@@ -60,6 +60,8 @@ test('audit query exposes inclusive since and matching counts only to administra
     assert.deepEqual(body.filters, { since, until: since, action: null, outcome: null });
     assert.equal(body.matchingEntries, 1);
     assert.deepEqual(body.matchingSummary, { byAction: [{ action: event.action, count: 1 }],
+      byActionOutcome: [{ action: event.action, success: 1, rejected: 0, failed: 0, total: 1 }],
+      longestFailureRunByAction: [], longestFailureRunElapsedByAction: [], failureRunOutcomesByAction: [],
       byStatus: [{ status: 200, count: 1 }], byOutcome: { success: 1, rejected: 0, failed: 0 },
       byUtcDay: [{ day: '2026-12-12', count: 1, byOutcome: { success: 1, rejected: 0, failed: 0 } }],
       longestFailureRun: null });

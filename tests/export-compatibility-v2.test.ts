@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildExportCompatibilityPlan, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
+import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
 import { buildConfig } from '../src/exporter.ts';
 
 test('reports supported formats without exposing values', () => {
@@ -10,6 +10,18 @@ test('reports supported formats without exposing values', () => {
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'clash')?.status, 'lossless');
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'singbox')?.status, 'unsupported');
   assert.equal(plan.nodes[0].diagnostics.find(item => item.format === 'links')?.status, 'lossless');
+  assert.deepEqual(plan.formatReadinessComparisons, [
+    { from: 'base64', to: 'clash', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'base64', to: 'links', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'base64', to: 'mihomo', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'base64', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'links', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'mihomo', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'links', to: 'mihomo', bothReady: 1, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'links', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'mihomo', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+  ]);
   assert.doesNotMatch(JSON.stringify(plan), /secret\.example|private-uuid|\/x/);
 });
 
@@ -26,28 +38,97 @@ test('per-format counts partition status and count each diagnostic code independ
     { format: 'clash', evaluatedNodes: 3, lossless: 1, partial: 1, unsupported: 1,
       losslessPercent: 33.3, partialPercent: 33.3, unsupportedPercent: 33.3, coverageBand: 'mostly_exportable', issueNodes: 2, missingCredentialNodes: 1,
       readyNodes: 1, degradedNodes: 1, blockedNodes: 1,
+      multipleMissingCredentialNodes: 1, blockedCauses: { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 0, both: 1 },
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 1,
+      droppedFieldCategories: [{ category: 'authentication', count: 1 }, { category: 'endpoint', count: 1 }, { category: 'protocol', count: 1 }],
       degradedIssueCounts: [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }] },
     { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
       losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
       readyNodes: 0, degradedNodes: 0, blockedNodes: 3,
+      multipleMissingCredentialNodes: 1, blockedCauses: { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 2, both: 1 },
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 },
         { code: 'PROTOCOL_UNSUPPORTED', count: 2 }], degradedIssueCounts: [],
-      singleBlockedIssueCounts: [{ code: 'PROTOCOL_UNSUPPORTED', count: 2 }], multipleBlockedIssueNodes: 1 },
+      singleBlockedIssueCounts: [{ code: 'PROTOCOL_UNSUPPORTED', count: 2 }], multipleBlockedIssueNodes: 1,
+      droppedFieldCategories: [{ category: 'authentication', count: 1 }, { category: 'endpoint', count: 3 }, { category: 'protocol', count: 3 }] },
   ]);
   assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
+  assert.deepEqual(plan.formatReadinessComparisons, [{ from: 'clash', to: 'links', bothReady: 0,
+    fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 2, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 }]);
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
   assert.deepEqual(buildExportCompatibilityPlan([], ['base64']).byFormat, [
     { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
       losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0,
       readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [],
-      blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0 },
+      multipleMissingCredentialNodes: 0, blockedCauses: { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 0, both: 0 },
+      blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0, droppedFieldCategories: [] },
   ]);
+  assert.deepEqual(buildExportCompatibilityPlan([], ['base64', 'links']).formatReadinessComparisons,
+    [{ from: 'base64', to: 'links', bothReady: 0, fromOnlyReady: 0, toOnlyReady: 0, neitherReady: 0,
+      fromOnlyEvaluated: 0, toOnlyEvaluated: 0 }]);
+});
+
+test('format readiness comparisons are bounded to requested formats and do not expose node metadata', () => {
+  const plan = buildExportCompatibilityPlan([
+    { id: 'private-one', detail: { server: 'private.invalid', port: 443, type: 'vless', uuid: 'SECRET', network: 'xhttp', 'xhttp-opts': { path: '/secret' } } },
+    { id: 'private-two', detail: { server: 'private.invalid', port: 443, type: 'snell', psk: 'SECRET' } },
+  ], ['links', 'clash', 'singbox']);
+  assert.deepEqual(plan.formats, ['clash', 'links', 'singbox']);
+  assert.deepEqual(plan.formatReadinessComparisons, [
+    { from: 'clash', to: 'links', bothReady: 1, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'clash', to: 'singbox', bothReady: 0, fromOnlyReady: 2, toOnlyReady: 0, neitherReady: 0, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+    { from: 'links', to: 'singbox', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 1, fromOnlyEvaluated: 0, toOnlyEvaluated: 0 },
+  ]);
+  for (const comparison of plan.formatReadinessComparisons) {
+    assert.equal(comparison.bothReady + comparison.fromOnlyReady + comparison.toOnlyReady + comparison.neitherReady +
+      comparison.fromOnlyEvaluated + comparison.toOnlyEvaluated, 2);
+  }
+  assert.deepEqual(buildExportCompatibilityPlan(plan.nodes.map(node => ({ id: node.id, detail: {} })), ['clash']).formatReadinessComparisons, []);
+  assert.doesNotMatch(JSON.stringify(plan.formatReadinessComparisons), /private|SECRET|private\.invalid/);
+});
+
+test('format readiness comparisons intersect ids and count unpaired evaluations separately', () => {
+  assert.deepEqual(compareFormatReadiness([
+    { format: 'clash', ready: new Map([['same', true], ['only-from', true], ['blocked', false]]) },
+    { format: 'links', ready: new Map([['same', false], ['only-to', true], ['blocked', false]]) },
+  ]), [{ from: 'clash', to: 'links', bothReady: 0, fromOnlyReady: 1, toOnlyReady: 0, neitherReady: 1,
+    fromOnlyEvaluated: 1, toOnlyEvaluated: 1 }]);
+});
+
+test('fallback recommendations rank formats that recover blocked exports without exposing node data', () => {
+  const plan = buildExportCompatibilityPlan([
+    { id: 'xhttp-node', detail: { type: 'vless', server: 'private.invalid', port: 443, uuid: 'SECRET', network: 'xhttp', 'xhttp-opts': { path: '/secret' } } },
+    { id: 'unknown-node', detail: { type: 'private-protocol', server: 'private.invalid', port: 443 } },
+  ], ['singbox', 'links', 'clash']);
+  assert.deepEqual(plan.fallbackRecommendations, [
+    { format: 'clash', alternatives: [
+      { format: 'links', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 0 },
+      { format: 'singbox', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 1 },
+    ] },
+    { format: 'links', alternatives: [
+      { format: 'clash', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 0 },
+      { format: 'singbox', recoveredNodes: 0, blockedInBoth: 1, lostReadyNodes: 1 },
+    ] },
+    { format: 'singbox', alternatives: [
+      { format: 'clash', recoveredNodes: 1, blockedInBoth: 1, lostReadyNodes: 0 },
+      { format: 'links', recoveredNodes: 1, blockedInBoth: 1, lostReadyNodes: 0 },
+    ] },
+  ]);
+  assert.deepEqual(plan.fallbackRecommendations, buildExportCompatibilityPlan([
+    { id: 'unknown-node', detail: { type: 'private-protocol', server: 'private.invalid', port: 443 } },
+    { id: 'xhttp-node', detail: { type: 'vless', server: 'private.invalid', port: 443, uuid: 'SECRET', network: 'xhttp', 'xhttp-opts': { path: '/secret' } } },
+  ], ['clash', 'links', 'singbox']).fallbackRecommendations);
+  assert.deepEqual(buildExportCompatibilityPlan([
+    { id: 'ready', detail: pinDetail() },
+  ], ['links']).fallbackRecommendations, []);
+  assert.deepEqual(buildExportCompatibilityPlan([
+    { id: 'blocked', detail: { type: 'private-protocol', server: 'private.invalid', port: 443 } },
+  ], ['links']).fallbackRecommendations, []);
+  assert.doesNotMatch(JSON.stringify(plan.fallbackRecommendations), /private|SECRET|xhttp-node|unknown-node|secret/);
 });
 
 test('blocked diagnostics count distinct issues independently of credential fields and support notices', () => {
@@ -69,6 +150,31 @@ test('blocked diagnostics count distinct issues independently of credential fiel
     assert.equal(single + row.multipleBlockedIssueNodes, row.blockedNodes);
   }
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /secret|private|support-notice|password|uuid/);
+});
+
+test('blocked causes count each node once and separate missing fields from unsupported diagnostics', () => {
+  const endpoint = { server: 'private.invalid', port: 443 };
+  const nodes = [
+    { id: 'missing-two', detail: { ...endpoint, type: 'tuic' } },
+    { id: 'missing-one', detail: { ...endpoint, type: 'tuic', uuid: 'secret' } },
+    { id: 'loss', detail: { ...endpoint, type: 'trojan', PRIVATE_KEY: '' } },
+    { id: 'unknown', detail: { ...endpoint, type: 'unknown' } },
+    { id: 'bad-port', detail: { ...endpoint, type: 'ss', port: -1 } },
+    { id: 'degraded', detail: { ...endpoint, type: 'http', username: '' } },
+    { id: 'ready', detail: { ...endpoint, type: 'trojan', password: 'secret' } },
+  ];
+  const plan = buildExportCompatibilityPlan(nodes);
+  const clash = plan.byFormat.find(row => row.format === 'clash')!;
+  assert.deepEqual(clash.blockedCauses, { credentialsOnly: 2, credentialsWithLoss: 1, unsupportedOnly: 1, both: 1 });
+  for (const row of plan.byFormat) {
+    const { credentialsOnly, credentialsWithLoss, unsupportedOnly, both } = row.blockedCauses;
+    assert.equal(credentialsOnly + credentialsWithLoss + both, row.missingCredentialNodes);
+    assert.equal(unsupportedOnly + both, row.unsupported);
+    assert.equal(row.missingCredentialNodes + unsupportedOnly, row.blockedNodes);
+    assert.equal(row.multipleMissingCredentialNodes, 2);
+  }
+  assert.deepEqual(buildExportCompatibilityPlan([...nodes].reverse()).byFormat, plan.byFormat);
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|secret|bad-port|missing-two|username|password|uuid/i);
 });
 
 test('sample coverage buckets distinguish lossless, partial, unsupported and bounded rounding', () => {
@@ -140,6 +246,22 @@ test('readiness issue counts partition actionable reasons by blocked and degrade
   assert.deepEqual(result.degradedIssueCounts, [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }]);
   assert.deepEqual(result.issueCounts, [...result.blockedIssueCounts, ...result.degradedIssueCounts]
     .sort((left, right) => left.code < right.code ? -1 : left.code > right.code ? 1 : 0));
+});
+
+test('dropped-field categories count each node once per category without exposing keys or values', () => {
+  const nodes = [
+    { id: 'first', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } },
+    { id: 'second', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '', password: '' } },
+    { id: 'invalid-port', detail: { type: 'http', server: 'edge.invalid', port: 0, tls: true, sni: 'edge.invalid',
+      PRIVATE_KEY: 'PRIVATE_VALUE', PRIVATE_EXTRA: true, network: 'tcp' } },
+  ];
+  const plan = buildExportCompatibilityPlan(nodes, ['clash']);
+  assert.deepEqual(plan.byFormat[0].droppedFieldCategories, [
+    { category: 'authentication', count: 2 }, { category: 'endpoint', count: 1 }, { category: 'other', count: 1 },
+    { category: 'protocol', count: 1 }, { category: 'tls', count: 1 }, { category: 'transport', count: 1 },
+  ]);
+  assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash']).byFormat);
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /PRIVATE|edge|first|second|password|username|sni/);
 });
 
 test('protocol coverage rejects unrecognized names and reports missing Snell keys without changing output', () => {

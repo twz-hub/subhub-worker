@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { archiveBackup } from '../scripts/backup-archive.mjs';
 import { parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { restoreBackup } from '../src/backups.ts';
+import { previewBackupRestore, restoreBackup } from '../src/backups.ts';
 import { backupPayload } from '../src/store.ts';
 import type { Env } from '../src/types.ts';
 
@@ -107,11 +107,20 @@ test('synthetic backup encrypts, decrypts and restores with current migrations w
   archiveBackup({ operation: 'encrypt', input: plaintext, output: archive, password });
   archiveBackup({ operation: 'decrypt', input: archive, output: decrypted, password });
   assert.equal(readFileSync(decrypted, 'utf8'), exported);
-  const result = await restoreBackup(targetEnv, parseBackup(readFileSync(decrypted, 'utf8')));
+  const parsed = parseBackup(readFileSync(decrypted, 'utf8'));
+  const preview = await previewBackupRestore(parsed);
+  assert.deepEqual(preview.reviewReasons, []);
+  assert.doesNotMatch(JSON.stringify(preview), /synthetic|recovery-node|recovery-provider|recovery-token/);
+  const result = await restoreBackup(targetEnv, parsed);
+  assert.deepEqual(preview.impact, result);
   assert.deepEqual(result, { restored_nodes: 1, skipped_bad: 0, skipped_invalid_nodes: 0,
     skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
     skipped_id_conflicts: 0, skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },
-    merged_duplicate_nodes: 0, warnings: [] });
+    merged_duplicate_nodes: 0, subscription_node_references: { total: 1, restored: 1, missing_nodes: 0, duplicates_removed: 0 },
+    subscription_reference_coverage: { total: 1, empty_input: 0, fully_resolved: 1, partially_missing: 0, all_missing: 0 },
+    restored_node_subscription_coverage: { unreferenced: 0, one_subscription: 1, multiple_subscriptions: 0, max_subscriptions_per_node: 1 },
+    restored_node_observation_coverage: { total: 1, status_counts: { alive: 1, dead: 0, unknown: 0 },
+      with_last_check: 0, without_last_check: 1, with_history: 1, without_history: 0, retained_history_entries: 1 }, warnings: [] });
   const [node] = target.rows('SELECT id,name,source,node_group,pinned,status,latency_ms,history FROM nodes');
   assert.equal(node.id, 'recovery-node');
   assert.equal(node.source, 'sub:recovery-provider');

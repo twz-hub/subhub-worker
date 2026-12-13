@@ -158,3 +158,76 @@ uses largest remainders, with the fixed bucket order breaking ties. When no
 candidate is selected, all three values are `null`. This helps identify
 priority concentration within a batch and does not change candidate order,
 selection, pagination or scheduling.
+
+## Phase 23 – check-time ranges
+
+Each `metrics.priorityBuckets` entry adds `checkAtRanges` for `eligible`,
+`selected` and `deferred` nodes in the full inventory snapshot. A range reports
+the oldest and newest `lastCheckAt` millisecond timestamps in that set; it is
+`null` when the set contains no checked node. Never-checked nodes therefore
+have `null` ranges. Deferred ranges include items from earlier pages and rows
+excluded by a priority filter, matching the existing whole-inventory deferred
+counts. This makes the age spread visible without exposing node IDs or details.
+It is a snapshot summary, not an age-at-now estimate, and does not alter
+selection order, pagination, or scheduling.
+
+## Phase 24 – pages until each priority is covered
+
+`metrics.deferredPageRanges` estimates how many more page requests it takes
+to reach and finish each priority bucket. For `never_checked`, `pinned` and
+`oldest_check`, `first` and `last` are inclusive page numbers relative to
+the current page. The next request is page 1. For example, if `pinned` has
+`{ "first": 2, "last": 4 }`, the first pending pinned node appears two
+requests from now and the fourth request covers the last pending pinned node.
+A bucket with no pending nodes returns `null`.
+
+With `wrap=0`, only matching nodes after this page count. Earlier pages stay
+excluded even when `deferredCount` is positive. With rotation, the estimate
+covers each matching node outside the current batch once, ending before this
+batch repeats. A bucket can span both sides of the cursor, so intermediate
+pages need not contain that priority. A stale cursor restarts the estimate
+from the first batch. Keep the inventory, ranking, priority filter, wrap mode
+and limit fixed when following `nextCursorId`. These estimates describe
+preview pages only and imply no actual probe timing. The planner uses bucket
+positions without extra inventory reads or changes to selection or scheduling.
+
+## Phase 25 – next-page overlap
+
+`metrics.nextPageOverlap` estimates how many nodes on the next page also
+appear in this batch (`repeatedNodes`) and how many are absent from this
+batch (`newNodes`). A new node may have appeared on an earlier page. The
+estimate assumes the same inventory, order, filter, wrap mode and limit
+when following `nextCursorId`. It is `null` when there is no next page.
+
+For three matching nodes and `limit=2`, rotation repeats one node and adds
+one. With `wrap=0`, the next page contains only the one remaining node.
+Wrapping alone can still yield zero repeats when the pool is large enough
+for two disjoint batches. The planner uses existing counts and leaves
+candidate selection and scheduling unchanged.
+
+## Phase 26 – preview overdue checks
+
+Use `GET /api/nodes/pool-plan?maxAgeMinutes=1440&wrap=0&limit=100` to
+find unchecked nodes and nodes last checked more than 24 hours ago. The
+optional `maxAgeMinutes` accepts a decimal integer from 1 through 43200
+without leading zeros. A check exactly at the cutoff is still fresh.
+Combine with `priority=pinned` to focus on overdue checked pins. Unchecked
+pins are in `never_checked`. Omitting the age filter keeps existing behavior.
+
+With an age filter the response includes `filter.maxAgeMinutes` and the
+exclusive Unix millisecond boundary `filter.cutoffAt`. `filter.priority` is
+`null` unless requested. `matchingNodes` and `excludedNodes` describe the
+combined filter. Inventory totals and priority buckets still include all
+nodes. Cursors, remaining traversal and page projections use matching nodes
+only. A refreshed cursor node that no longer matches triggers `stale_restart`.
+Each request computes its cutoff again, so estimates assume no nodes cross
+the age boundary between requests. This preview never schedules checks.
+
+With `maxAgeMinutes`, `metrics.ageEligibilityForecast` estimates the next
+instant at which currently fresh, checked nodes will enter the stale match
+set. `nextAt` is the first strict-stale millisecond, `inMs` is its distance
+from this request's clock, and `nodes` / `byPriority` count nodes crossing at
+that same instant. A requested priority applies to the forecast too. Nodes
+without a check time already match and are not forecast; if no checked node
+remains fresh, the field is `null`. This assumes no new measurements and does
+not schedule checks.

@@ -7,6 +7,7 @@ export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 8
 export const EXPORT_COMPATIBILITY_FORMATS = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
 export type ExportCompatibilityFormat = typeof EXPORT_COMPATIBILITY_FORMATS[number];
 export type ExportCompatibilityStatus = 'lossless' | 'partial' | 'unsupported';
+type DroppedFieldCategory = 'authentication' | 'endpoint' | 'other' | 'protocol' | 'tls' | 'transport';
 
 export interface ExportCompatibilityNode { id: string; detail: Record<string, unknown> }
 export interface ExportCompatibilityDiagnostic {
@@ -27,6 +28,12 @@ export interface ExportCompatibilityPlan {
   formats: ExportCompatibilityFormat[];
   nodes: Array<{ id: string; diagnostics: ExportCompatibilityDiagnostic[] }>;
   summary: Record<ExportCompatibilityStatus, number>;
+  formatReadinessComparisons: Array<{ from: ExportCompatibilityFormat; to: ExportCompatibilityFormat;
+    bothReady: number; fromOnlyReady: number; toOnlyReady: number; neitherReady: number;
+    fromOnlyEvaluated: number; toOnlyEvaluated: number }>;
+  fallbackRecommendations: Array<{ format: ExportCompatibilityFormat; alternatives: Array<{
+    format: ExportCompatibilityFormat; recoveredNodes: number; blockedInBoth: number; lostReadyNodes: number;
+  }> }>;
   byFormat: Array<Record<ExportCompatibilityStatus, number> & {
     format: ExportCompatibilityFormat;
     evaluatedNodes: number;
@@ -36,15 +43,18 @@ export interface ExportCompatibilityPlan {
     coverageBand: 'no_samples' | 'all_lossless' | 'all_exportable_with_loss' | 'mostly_exportable' | 'evenly_split' | 'mostly_unsupported' | 'all_unsupported';
     issueNodes: number;
     missingCredentialNodes: number;
+    multipleMissingCredentialNodes: number;
     readyNodes: number;
     degradedNodes: number;
     blockedNodes: number;
+    blockedCauses: { credentialsOnly: number; credentialsWithLoss: number; unsupportedOnly: number; both: number };
     codeCounts: Array<{ code: string; count: number }>;
     issueCounts: Array<{ code: string; count: number }>;
     blockedIssueCounts: Array<{ code: string; count: number }>;
     degradedIssueCounts: Array<{ code: string; count: number }>;
     singleBlockedIssueCounts: Array<{ code: string; count: number }>;
     multipleBlockedIssueNodes: number;
+    droppedFieldCategories: Array<{ category: DroppedFieldCategory; count: number }>;
   }>;
 }
 
@@ -62,6 +72,52 @@ function coverageBand(lossless: number, partial: number, unsupported: number): E
   return lossless + partial > unsupported ? 'mostly_exportable' : 'mostly_unsupported';
 }
 const supportNoticeCodes = new Set(['PIN_SHA256_SUPPORTED', 'XHTTP_LINK_SUPPORTED']);
+
+export function compareFormatReadiness(samples: Array<{ format: ExportCompatibilityFormat; ready: ReadonlyMap<string, boolean> }>) {
+  return samples.flatMap((fromSample, fromIndex) => samples.slice(fromIndex + 1).map(toSample => {
+    let bothReady = 0, fromOnlyReady = 0, toOnlyReady = 0, neitherReady = 0, common = 0;
+    for (const [id, fromReady] of fromSample.ready) {
+      const toReady = toSample.ready.get(id);
+      if (toReady === undefined) continue;
+      common++;
+      if (fromReady && toReady) bothReady++;
+      else if (fromReady) fromOnlyReady++;
+      else if (toReady) toOnlyReady++;
+      else neitherReady++;
+    }
+    return { from: fromSample.format, to: toSample.format, bothReady, fromOnlyReady, toOnlyReady, neitherReady,
+      fromOnlyEvaluated: fromSample.ready.size - common, toOnlyEvaluated: toSample.ready.size - common };
+  }));
+}
+
+export function recommendExportFallbacks(samples: Array<{ format: ExportCompatibilityFormat; ready: ReadonlyMap<string, boolean> }>) {
+  if (samples.length < 2) return [];
+  return samples.flatMap((sample, index) => {
+    if (![...sample.ready.values()].some(ready => !ready)) return [];
+    const alternatives = samples.filter((_, otherIndex) => otherIndex !== index).map(alternative => {
+      let recoveredNodes = 0, blockedInBoth = 0, lostReadyNodes = 0;
+      for (const [id, sourceReady] of sample.ready) {
+        const alternativeReady = alternative.ready.get(id);
+        if (alternativeReady === undefined) continue;
+        if (!sourceReady && alternativeReady) recoveredNodes++;
+        else if (!sourceReady && !alternativeReady) blockedInBoth++;
+        else if (sourceReady && !alternativeReady) lostReadyNodes++;
+      }
+      return { format: alternative.format, recoveredNodes, blockedInBoth, lostReadyNodes };
+    }).sort((left, right) => right.recoveredNodes - left.recoveredNodes || left.lostReadyNodes - right.lostReadyNodes ||
+      compareText(left.format, right.format));
+    return [{ format: sample.format, alternatives }];
+  });
+}
+
+function droppedFieldCategory(field: string): DroppedFieldCategory {
+  if (field === 'server' || field === 'port') return 'endpoint';
+  if (field === 'type') return 'protocol';
+  if (['username', 'password', 'uuid', 'psk', 'auth-str', 'cipher'].includes(field)) return 'authentication';
+  if (['tls', 'sni', 'servername', 'skip-cert-verify', 'alpn', 'fingerprint', 'client-fingerprint', 'ech-opts', 'reality-opts'].includes(field)) return 'tls';
+  if (['network', 'udp', 'ws-opts', 'grpc-opts', 'http-opts', 'h2-opts', 'xhttp-opts'].includes(field)) return 'transport';
+  return 'other';
+}
 
 function issueFields(code: string, detail: Record<string, unknown>, requiredCredentials: string[], dropped: string[]) {
   if (code === 'AUTHENTICATION_FIELD_EMPTY') return requiredCredentials.filter(field => typeof detail[field] !== 'string' || !detail[field].trim());
@@ -188,20 +244,29 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     const counts = { lossless: 0, partial: 0, unsupported: 0 };
     const codes = new Map<string, number>();
     let issueNodes = 0, missingCredentialNodes = 0, readyNodes = 0, degradedNodes = 0, blockedNodes = 0;
+    let multipleMissingCredentialNodes = 0;
+    const blockedCauses = { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 0, both: 0 };
     const issueCodes = new Map<string, number>();
     const blockedIssueCodes = new Map<string, number>();
     const degradedIssueCodes = new Map<string, number>();
     const singleBlockedIssueCodes = new Map<string, number>();
+    const droppedFieldCategories = new Map<DroppedFieldCategory, number>();
     let multipleBlockedIssueNodes = 0;
     for (const node of nodes) {
       const item = node.diagnostics[index];
-      const blocked = item.status === 'unsupported' || item.missingCredentialCount > 0;
+      const missingCredentials = item.missingCredentialCount > 0;
+      const blocked = item.status === 'unsupported' || missingCredentials;
       summary[item.status]++;
       counts[item.status]++;
       if (hasExportIssue(item)) issueNodes++;
-      if (item.missingCredentialCount > 0) missingCredentialNodes++;
+      if (missingCredentials) missingCredentialNodes++;
+      if (item.missingCredentialCount > 1) multipleMissingCredentialNodes++;
       if (blocked) {
         blockedNodes++;
+        if (!missingCredentials) blockedCauses.unsupportedOnly++;
+        else if (item.status === 'unsupported') blockedCauses.both++;
+        else if (item.status === 'partial') blockedCauses.credentialsWithLoss++;
+        else blockedCauses.credentialsOnly++;
         if (item.issues.length === 1) {
           const code = item.issues[0].code;
           singleBlockedIssueCodes.set(code, (singleBlockedIssueCodes.get(code) ?? 0) + 1);
@@ -215,15 +280,25 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
           blockedIssueCodes.set(code, (blockedIssueCodes.get(code) ?? 0) + 1);
         } else if (item.status === 'partial') degradedIssueCodes.set(code, (degradedIssueCodes.get(code) ?? 0) + 1);
       }
+      for (const category of new Set(item.droppedFields.map(droppedFieldCategory))) {
+        droppedFieldCategories.set(category, (droppedFieldCategories.get(category) ?? 0) + 1);
+      }
     }
     const percentage = (count: number) => nodes.length ? Math.round(count * 1000 / nodes.length) / 10 : null;
     return { format, evaluatedNodes: nodes.length, ...counts,
       losslessPercent: percentage(counts.lossless), partialPercent: percentage(counts.partial),
       unsupportedPercent: percentage(counts.unsupported), coverageBand: coverageBand(counts.lossless, counts.partial, counts.unsupported),
-      issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes,
+      issueNodes, missingCredentialNodes, multipleMissingCredentialNodes, readyNodes, degradedNodes, blockedNodes, blockedCauses,
       codeCounts: sortedCounts(codes), issueCounts: sortedCounts(issueCodes),
       blockedIssueCounts: sortedCounts(blockedIssueCodes), degradedIssueCounts: sortedCounts(degradedIssueCodes),
-      singleBlockedIssueCounts: sortedCounts(singleBlockedIssueCodes), multipleBlockedIssueNodes };
+      singleBlockedIssueCounts: sortedCounts(singleBlockedIssueCodes), multipleBlockedIssueNodes,
+      droppedFieldCategories: [...droppedFieldCategories].sort(([left], [right]) => compareText(left, right))
+        .map(([category, count]) => ({ category, count })) };
   });
-  return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
+  const formatReadinessComparisons = selected.length === 1 ? [] : compareFormatReadiness(selected.map((format, index) => ({ format,
+    ready: new Map(nodes.map((node, nodeIndex) => [String(nodeIndex), !hasExportIssue(node.diagnostics[index])])) })));
+  const fallbackRecommendations = recommendExportFallbacks(selected.map((format, index) => ({ format,
+    ready: new Map(nodes.map((node, nodeIndex) => [String(nodeIndex), !hasExportIssue(node.diagnostics[index])])) })));
+  return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary,
+    formatReadinessComparisons, fallbackRecommendations, byFormat };
 }

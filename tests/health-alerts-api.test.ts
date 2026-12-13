@@ -84,6 +84,9 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   };
   const prospective = await preview();
   assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(prospective.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
+    nodeImpact: { matched: 1, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
+    recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
   assert.equal(prospective.active[0].notify, false);
   assert.equal(prospective.active[0].wouldNotify, true);
   assert.deepEqual(prospective.active[0].suppressionEndProjection,
@@ -92,9 +95,18 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   assert.ok(prospective.active[0].matchedEvidenceAgeMs.oldest >= prospective.active[0].matchedEvidenceAgeMs.p90);
   assert.deepEqual(prospective.evaluations[0].thresholdApproach,
     { margin: 8, approachingNodes: 0, closestGap: null });
+  assert.deepEqual(prospective.evaluations[0].evidenceExpiry,
+    { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_400_001 - prospective.evaluations[0].oldestEligibleEvidenceAgeMs });
+  assert.deepEqual(prospective.evaluations[0].retestPlan,
+    { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] });
+  assert.deepEqual(prospective.evaluations[0].matchedThresholdExcess, { max: 80, median: 80, p90: 80 });
   assert.equal(view.state(), undefined);
   const opened = await (await view.request(true, '?preview=0')).json() as any;
   assert.deepEqual(opened.notifications, prospective.wouldNotify);
+  assert.deepEqual(opened.summary.nodeImpact, prospective.summary.nodeImpact);
+  assert.equal(opened.evaluations[0].evidenceExpiry.firstInMs, 86_400_001 - opened.evaluations[0].oldestEligibleEvidenceAgeMs);
+  assert.deepEqual(opened.evaluations[0].retestPlan, prospective.evaluations[0].retestPlan);
+  assert.deepEqual(opened.evaluations[0].matchedThresholdExcess, prospective.evaluations[0].matchedThresholdExcess);
   assert.equal(opened.active[0].notify, true);
   assert.deepEqual(opened.active[0].suppressionEndProjection, prospective.active[0].suppressionEndProjection);
   assert.equal('preview' in opened || 'wouldNotify' in opened.active[0], false);
@@ -102,13 +114,26 @@ test('preview shows prospective alerts and recoveries without consuming them or 
   const repeated = await preview();
   assert.deepEqual(repeated.wouldNotify, []);
   assert.equal(repeated.active[0].suppressed, true);
+  assert.equal(repeated.summary.suppressedRules, 1);
+  assert.deepEqual(repeated.summary.nodeImpact, opened.summary.nodeImpact);
+  assert.equal(repeated.summary.notifyingRules, 0);
   assert.equal(repeated.active[0].wouldNotify, false);
   assert.deepEqual(repeated.active[0].suppressionEndProjection,
     { afterMs: repeated.active[0].suppressionRemainingMs, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  view.setSamples([1]);
+  const incomplete = await preview();
+  assert.equal(incomplete.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(incomplete.evaluations[0].retestPlan,
+    { minimumMeasurements: 2, unestimatedNodes: 0, byMinimum: [{ measurements: 2, nodes: 1 }] });
+  assert.deepEqual((await (await view.request()).json() as any).evaluations[0].retestPlan, incomplete.evaluations[0].retestPlan);
+  assert.deepEqual(view.state(), original);
   view.setSamples([1, 1, 1]);
   const recovery = await preview();
   assert.deepEqual(recovery.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovery.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(recovery.evaluations[0].retestPlan,
+    { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] });
+  assert.deepEqual(recovery.summary.nodeImpact, { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 1, unevaluated: 0 });
   assert.deepEqual(recovery.evaluations[0].thresholdApproach, { margin: 8, approachingNodes: 0, closestGap: 20 });
   assert.deepEqual(view.state(), original);
   assert.deepEqual((await (await view.request()).json() as any).notifications, recovery.wouldNotify);

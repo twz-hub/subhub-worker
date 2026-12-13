@@ -86,6 +86,18 @@ The denominator is that format's `evaluatedNodes`. Independent rounding can
 make the percentages sum to 99.9 or 100.1. All three are `null` for an empty
 sample. The band uses counts before rounding.
 
+## Phase 26 fallback recommendations
+
+`fallbackRecommendations` includes formats with at least one issue in the
+bounded evaluation sample. Each alternative is ordered by most recovered
+blocked nodes, fewest currently-ready nodes lost, then format name. The three
+counts compare only nodes evaluated in both formats: `recoveredNodes` becomes
+directly exportable in the alternative, `blockedInBoth` remains blocked, and
+`lostReadyNodes` was directly exportable in the original but not the
+alternative. An empty list means no selected format has blocked nodes or only
+one format was evaluated. These are compatibility estimates, not claims that
+the resulting client configurations are semantically equivalent.
+
 | `coverageBand` | Evaluated sample |
 | --- | --- |
 | `no_samples` | Empty |
@@ -170,6 +182,62 @@ Support notices do not count as issues. One issue code can identify several
 fields. For example, missing both a TUIC UUID and password produces one
 `AUTHENTICATION_FIELD_EMPTY` code. Check the affected fields and rerun the
 preview after edits, since resolving one issue may reveal another.
+
+## Phase 23 dropped-field profile
+
+Each format adds `droppedFieldCategories`, a list of `{ category, count }`
+pairs sorted by category. `count` measures nodes that drop at least one
+top-level field in that category. Categories can overlap. For example, losing
+both host and port counts once under `endpoint`. Unsupported diagnostics count
+all provided fields as dropped. Samples with no drops return `[]`.
+
+The fixed categories cover `authentication` (credentials and cipher),
+`endpoint` (host and port), `protocol` (type), `tls` (TLS options), `transport`
+(network, UDP and transport options), and `other` (all remaining fields,
+including custom keys). The summary omits field names, values and node IDs.
+This preview does not change compatibility status or exporter behavior.
+
+## Phase 24 blocked node triage
+
+`byFormat[].blockedCauses` counts each blocked node once. The following four
+counts sum to `blockedNodes`. An empty sample has four zero counts.
+
+- `credentialsOnly` counts missing required credentials with `lossless` status.
+- `credentialsWithLoss` counts missing required credentials with `partial`
+  status. Review the omitted fields as well as the credential warning.
+- `unsupportedOnly` counts `unsupported` nodes with no known missing credentials.
+  This includes unknown protocols with no known credential schema.
+- `both` counts `unsupported` nodes that also lack required credentials.
+
+An `unsupported` result can indicate invalid host or port data as well as a
+format limitation. Check the issue codes before switching formats and rerun
+the preview after corrections. The preview checks presence only.
+
+`byFormat[].multipleMissingCredentialNodes` counts the subset of
+`missingCredentialNodes` missing at least two required fields. A TUIC node
+missing both UUID and password contributes one to this count even though it
+has a single credential issue code. All views use the same bounded sample
+and the new counts expose no field names or values.
+
+## Phase 25 cross-format readiness comparison
+
+`formatReadinessComparisons` compares every requested format pair over the
+intersection of their evaluated node IDs, in stable code-point format
+order. `from` and `to` name the compared formats. A node is ready only when
+its diagnostic is `lossless` and it has no missing known credential fields.
+`bothReady` counts common nodes ready in both formats; `fromOnlyReady` and
+`toOnlyReady` count common nodes ready only in the named format;
+`neitherReady` counts common nodes ready in neither. These four counts sum
+to the shared node count. `fromOnlyEvaluated` and `toOnlyEvaluated` count
+evaluations without a counterpart in the other format, so all six counts
+sum to the union of the evaluated node IDs for that pair. One requested
+format produces an empty list; an empty sample returns zero counts for each
+pair.
+
+The comparison is available in full, summary-only, and issues-only responses,
+uses the already bounded diagnostics, and does not expose node metadata or
+change export behavior. It helps estimate the node-level impact of changing
+formats, but is not a client acceptance or semantic-equivalence guarantee.
 
 ## Phase 4 endpoint validation
 

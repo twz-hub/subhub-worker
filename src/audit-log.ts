@@ -65,41 +65,83 @@ export function auditActionCounts(entries: AuditEntry[]) {
     .map(([action, count]) => ({ action, count }));
 }
 
+type FailureRun = { count: number; from: string; through: string };
+type FailureRuns = { current: FailureRun | null; longest: FailureRun | null };
+type TimedFailureRun = { count: number; from: string; through: string; elapsedMs: number };
+type TimedFailureRuns = { current: TimedFailureRun | null; longest: TimedFailureRun | null };
+
+function trackFailureRun(runs: FailureRuns, entry: AuditEntry) {
+  if (entry.outcome !== 'failed') {
+    runs.current = null;
+    return;
+  }
+  runs.current = { count: (runs.current?.count ?? 0) + 1, from: runs.current?.from ?? entry.at, through: entry.at };
+  if (!runs.longest || runs.current.count > runs.longest.count) runs.longest = runs.current;
+}
+
+function trackTimedFailureRun(runs: TimedFailureRuns, entry: AuditEntry) {
+  if (entry.outcome !== 'failed') {
+    runs.current = null;
+    return;
+  }
+  const current = runs.current ??= { count: 0, from: entry.at, through: entry.at, elapsedMs: 0 };
+  current.count++;
+  const at = Date.parse(entry.at);
+  if (at < Date.parse(current.from)) current.from = entry.at;
+  if (at > Date.parse(current.through)) current.through = entry.at;
+  current.elapsedMs = Date.parse(current.through) - Date.parse(current.from);
+  if (!runs.longest || current.elapsedMs > runs.longest.elapsedMs) runs.longest = current;
+}
+
 export function summarizeAuditEntries(entries: AuditEntry[]) {
   const byStatus = new Map<number, number>();
   const byOutcome = { success: 0, rejected: 0, failed: 0 };
+  const byAction = new Map<string, { outcomes: typeof byOutcome; runs: FailureRuns; timedRuns: TimedFailureRuns;
+    followedBySuccess: number; followedByRejection: number }>();
   const byUtcDay = new Map<string, { count: number; byOutcome: typeof byOutcome }>();
-  let longestFailureRun: { count: number; from: string; through: string } | null = null;
-  let currentFailureRun: { count: number; from: string; through: string } | null = null;
+  const runs: FailureRuns = { current: null, longest: null };
   for (const entry of entries) {
     byStatus.set(entry.status, (byStatus.get(entry.status) || 0) + 1);
     byOutcome[entry.outcome]++;
+    const actionStats = byAction.get(entry.action) ?? {
+      outcomes: { success: 0, rejected: 0, failed: 0 }, runs: { current: null, longest: null },
+      timedRuns: { current: null, longest: null },
+      followedBySuccess: 0, followedByRejection: 0,
+    };
+    actionStats.outcomes[entry.outcome]++;
+    if (actionStats.runs.current) {
+      if (entry.outcome === 'success') actionStats.followedBySuccess++;
+      if (entry.outcome === 'rejected') actionStats.followedByRejection++;
+    }
+    trackFailureRun(actionStats.runs, entry);
+    trackTimedFailureRun(actionStats.timedRuns, entry);
+    trackFailureRun(runs, entry);
+    byAction.set(entry.action, actionStats);
     const day = entry.at.slice(0, 10);
     const daily = byUtcDay.get(day) || { count: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } };
     daily.count++;
     daily.byOutcome[entry.outcome]++;
     byUtcDay.set(day, daily);
-    if (entry.outcome !== 'failed') {
-      currentFailureRun = null;
-      continue;
-    }
-    if (currentFailureRun === null) currentFailureRun = { count: 1, from: entry.at, through: entry.at };
-    else {
-      currentFailureRun.count++;
-      currentFailureRun.through = entry.at;
-    }
-    if (longestFailureRun === null || currentFailureRun.count > longestFailureRun.count) {
-      longestFailureRun = { ...currentFailureRun };
-    }
   }
+  const sortedActions = [...byAction].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0);
+  const byActionOutcome = sortedActions.map(([action, { outcomes }]) =>
+    ({ action, ...outcomes, total: outcomes.success + outcomes.rejected + outcomes.failed }));
   return {
-    byAction: auditActionCounts(entries),
+    byAction: byActionOutcome.map(({ action, total }) => ({ action, count: total })),
+    byActionOutcome,
     byStatus: [...byStatus.entries()].sort(([first], [second]) => first - second)
       .map(([status, count]) => ({ status, count })),
     byOutcome,
     byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([day, totals]) => ({ day, ...totals })),
-    longestFailureRun,
+    longestFailureRun: runs.longest,
+    longestFailureRunByAction: sortedActions.flatMap(([action, stats]) =>
+      stats.runs.longest ? [{ action, ...stats.runs.longest }] : []),
+    longestFailureRunElapsedByAction: sortedActions.flatMap(([action, stats]) =>
+      stats.timedRuns.longest ? [{ action, ...stats.timedRuns.longest }] : []),
+    failureRunOutcomesByAction: sortedActions.flatMap(([action, stats]) => stats.runs.longest ? [{ action,
+      followedBySuccess: stats.followedBySuccess, followedByRejection: stats.followedByRejection,
+      trailing: stats.runs.current }] : []),
   };
 }
 

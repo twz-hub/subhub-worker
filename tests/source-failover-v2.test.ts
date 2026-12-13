@@ -397,9 +397,15 @@ test('shared selections count both roles and isolate groups losing their last op
   });
   assert.deepEqual(report.selectionLossScenarios, [
     { unavailableSourceId: 'shared', groupsWithoutAlternative: 2,
-      replacements: [{ sourceId: 'other', redirectedGroups: 1, totalSelectedGroups: 2 }] },
+      replacements: [{ sourceId: 'other', redirectedGroups: 1, totalSelectedGroups: 2, deepestBackupPriorityIndex: 1 }],
+      projectedSelectionCoverage: { unselectedGroups: 2, singleSourceGroups: 2, redundantGroups: 0 },
+      worstAdditionalLoss: { sourceId: 'other', additionalUnselectedGroups: 2, tiedSources: 1 },
+      projectedSelectionConcentration: { selectedGroups: 2, distinctSelectedSources: 1, largestSourceSharePercent: 100, herfindahlIndex: 10_000 } },
     { unavailableSourceId: 'other', groupsWithoutAlternative: 0,
-      replacements: [{ sourceId: 'shared', redirectedGroups: 1, totalSelectedGroups: 4 }] },
+      replacements: [{ sourceId: 'shared', redirectedGroups: 1, totalSelectedGroups: 4, deepestBackupPriorityIndex: 0 }],
+      projectedSelectionCoverage: { unselectedGroups: 0, singleSourceGroups: 4, redundantGroups: 0 },
+      worstAdditionalLoss: { sourceId: 'shared', additionalUnselectedGroups: 4, tiedSources: 1 },
+      projectedSelectionConcentration: { selectedGroups: 4, distinctSelectedSources: 1, largestSourceSharePercent: 100, herfindahlIndex: 10_000 } },
   ]);
   const cooling = planSourceFailover({ ...policy, groups }, observations, report.state, now + 1);
   assert.equal(cooling.decisions[1].status, 'cooldown');
@@ -426,12 +432,18 @@ test('single-source loss redirects each group once to the first eligible alterna
   const sources = { shared: obs(4, 4), bad: obs(4, 1), blocked: obs(1, 1), z: obs(4, 4), Z: obs(4, 4), ['__proto__']: obs(4, 4) };
   const report = planSourceFailover({ ...policy, groups }, { sources }, undefined, now);
   assert.deepEqual(report.selectionLossScenarios, [
-    { unavailableSourceId: 'z', groupsWithoutAlternative: 2, replacements: [] },
+    { unavailableSourceId: 'z', groupsWithoutAlternative: 2, replacements: [],
+      projectedSelectionCoverage: { unselectedGroups: 2, singleSourceGroups: 0, redundantGroups: 4 },
+      worstAdditionalLoss: null,
+      projectedSelectionConcentration: { selectedGroups: 4, distinctSelectedSources: 1, largestSourceSharePercent: 100, herfindahlIndex: 10_000 } },
     { unavailableSourceId: 'shared', groupsWithoutAlternative: 0, replacements: [
-      { sourceId: 'z', redirectedGroups: 2, totalSelectedGroups: 4 },
-      { sourceId: 'Z', redirectedGroups: 1, totalSelectedGroups: 1 },
-      { sourceId: '__proto__', redirectedGroups: 1, totalSelectedGroups: 1 },
-    ] },
+      { sourceId: 'z', redirectedGroups: 2, totalSelectedGroups: 4, deepestBackupPriorityIndex: 2 },
+      { sourceId: 'Z', redirectedGroups: 1, totalSelectedGroups: 1, deepestBackupPriorityIndex: 0 },
+      { sourceId: '__proto__', redirectedGroups: 1, totalSelectedGroups: 1, deepestBackupPriorityIndex: 0 },
+    ], projectedSelectionCoverage: { unselectedGroups: 0, singleSourceGroups: 2, redundantGroups: 4 },
+    worstAdditionalLoss: { sourceId: 'z', additionalUnselectedGroups: 2, tiedSources: 1 },
+    projectedSelectionConcentration: { selectedGroups: 6, distinctSelectedSources: 3,
+      largestSourceSharePercent: 66.7, herfindahlIndex: 5000 } },
   ]);
   const reversed = planSourceFailover({ ...policy, groups: [...groups].reverse() }, { sources }, undefined, now);
   assert.deepEqual(reversed.selectionLossScenarios, report.selectionLossScenarios);
@@ -459,5 +471,77 @@ test('selection dependency order prioritizes last options then frequency and ASC
     assert.equal(scenario.unavailableSourceId, dependency.sourceId);
     const redirected = scenario.replacements.reduce((sum, entry) => sum + entry.redirectedGroups, 0);
     assert.equal(redirected + scenario.groupsWithoutAlternative, dependency.selectedAsPrimary + dependency.selectedAsBackup);
+    const coverage = scenario.projectedSelectionCoverage;
+    assert.equal(coverage.unselectedGroups, scenario.groupsWithoutAlternative);
+    assert.equal(coverage.unselectedGroups + coverage.singleSourceGroups + coverage.redundantGroups,
+      report.selectionConcentration.selectedGroups);
+    assert.equal(coverage.singleSourceGroups + coverage.redundantGroups, scenario.projectedSelectionConcentration.selectedGroups);
+    assert.equal(scenario.projectedSelectionConcentration.selectedGroups,
+      report.selectionConcentration.selectedGroups - scenario.groupsWithoutAlternative);
+    assert.equal(scenario.projectedSelectionConcentration.distinctSelectedSources, scenario.replacements.length +
+      report.selectionDependencies.filter(item => item.sourceId !== scenario.unavailableSourceId &&
+        !scenario.replacements.some(replacement => replacement.sourceId === item.sourceId)).length);
   }
+});
+
+test('loss of the only selected source returns null concentration percentages when no group can switch', () => {
+  const report = planSourceFailover({ ...policy, groups: [{ id: 'only', primarySourceId: 'primary', backupSourceIds: [] }] },
+    { sources: { primary: obs(4, 4) } }, undefined, now);
+  assert.deepEqual(report.selectionLossScenarios, [{ unavailableSourceId: 'primary', groupsWithoutAlternative: 1,
+    replacements: [], projectedSelectionCoverage: { unselectedGroups: 1, singleSourceGroups: 0, redundantGroups: 0 },
+    worstAdditionalLoss: null,
+    projectedSelectionConcentration: {
+      selectedGroups: 0, distinctSelectedSources: 0, largestSourceSharePercent: null, herfindahlIndex: null,
+    } }]);
+});
+
+test('post-loss coverage includes groups losing an unselected standby and excludes held groups', () => {
+  const groups = [
+    { id: 'lost-primary', primarySourceId: 'shared', backupSourceIds: ['replacement', 'blocked'] },
+    { id: 'lost-standby', primarySourceId: 'survivor', backupSourceIds: ['shared', 'blocked'] },
+    { id: 'still-redundant', primarySourceId: 'survivor', backupSourceIds: ['shared', 'replacement'] },
+    { id: 'held', primarySourceId: 'unknown', backupSourceIds: ['shared', 'replacement'] },
+  ];
+  const observations = { sources: { shared: obs(4, 4), survivor: obs(4, 4), replacement: obs(4, 4), blocked: obs(1, 1) } };
+  const first = planSourceFailover({ ...policy, groups }, observations, undefined, now);
+  assert.equal(first.decisions[3].selectedSourceId, null);
+  const shared = first.selectionLossScenarios.find(scenario => scenario.unavailableSourceId === 'shared')!;
+  assert.deepEqual(shared.projectedSelectionCoverage, { unselectedGroups: 0, singleSourceGroups: 2, redundantGroups: 1 });
+  assert.deepEqual(shared.worstAdditionalLoss, { sourceId: 'replacement', additionalUnselectedGroups: 1, tiedSources: 2 });
+  assert.deepEqual(shared.replacements, [{ sourceId: 'replacement', redirectedGroups: 1, totalSelectedGroups: 1, deepestBackupPriorityIndex: 0 }]);
+  assert.deepEqual(planSourceFailover({ ...policy, groups }, observations, first.state, now).selectionLossScenarios,
+    first.selectionLossScenarios);
+  assert.deepEqual(planSourceFailover({ ...policy, groups: [...groups].reverse() }, observations, first.state, now).selectionLossScenarios,
+    first.selectionLossScenarios);
+});
+
+test('replacement reports deepest backup priority index across redirected groups', () => {
+  const groups = [
+    { id: 'first-choice', primarySourceId: 'lost', backupSourceIds: ['replacement', 'other'] },
+    { id: 'later-choice', primarySourceId: 'lost', backupSourceIds: ['blocked', 'replacement', 'other'] },
+  ];
+  const sources = { lost: obs(4, 1), replacement: obs(4, 4), other: obs(4, 4), blocked: obs(1, 1) };
+  const report = planSourceFailover({ ...policy, groups }, { sources }, undefined, now);
+  const scenario = report.selectionLossScenarios.find(item => item.unavailableSourceId === 'replacement')!;
+  assert.deepEqual(scenario.replacements, [{ sourceId: 'other', redirectedGroups: 2,
+    totalSelectedGroups: 2, deepestBackupPriorityIndex: 2 }]);
+});
+
+test('additional loss counts just the newly stranded groups and breaks ties by ASCII source ID', () => {
+  const groups = [
+    { id: 'already-lost', primarySourceId: 'first', backupSourceIds: [] },
+    { id: 'independent', primarySourceId: 'other', backupSourceIds: [] },
+    { id: 'redirected', primarySourceId: 'first', backupSourceIds: ['z'] },
+    { id: 'unchanged', primarySourceId: 'z', backupSourceIds: ['first'] },
+    { id: 'backup', primarySourceId: 'first', backupSourceIds: ['Z'] },
+    { id: 'standby', primarySourceId: 'Z', backupSourceIds: ['first'] },
+    { id: 'redundant', primarySourceId: 'first', backupSourceIds: ['z', 'other'] },
+  ];
+  const sources = Object.fromEntries(['first', 'other', 'z', 'Z'].map(id => [id, obs(4, 4)]));
+  const report = planSourceFailover({ ...policy, groups }, { sources }, undefined, now);
+  const scenario = report.selectionLossScenarios.find(entry => entry.unavailableSourceId === 'first')!;
+  assert.deepEqual(scenario.projectedSelectionCoverage, { unselectedGroups: 1, singleSourceGroups: 5, redundantGroups: 1 });
+  assert.deepEqual(scenario.worstAdditionalLoss, { sourceId: 'Z', additionalUnselectedGroups: 2, tiedSources: 2 });
+  const reversed = planSourceFailover({ ...policy, groups: [...groups].reverse() }, { sources }, undefined, now);
+  assert.deepEqual(reversed.selectionLossScenarios, report.selectionLossScenarios);
 });

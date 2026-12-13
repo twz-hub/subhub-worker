@@ -86,7 +86,10 @@ test('pinned-first and configured source priority are explicit and cross-source 
   assert.equal(result.groups[0].keeperId, 'b');
   assert.equal(result.groups[0].membersWithConfiguredSourcePriority, 2);
   assert.deepEqual(result.conflicts, [{ ids: ['a', 'b', 'c'], identityCount: 2, distinctSources: 2, sharedSourceCount: 1,
-    identitiesWithMultipleSources: 1, sharedNameCount: 0, identitiesWithSharedNames: 0, sameSourceNameCount: 0, sourcesWithNameCollisions: 0,
+    commonSourceCount: 1, maxIdentitiesPerSource: 2,
+    identityPairSourceOverlap: { possiblePairs: 1, overlappingPairs: 1, disjointPairs: 0, overlappingPairPercent: 100 },
+    identitiesWithoutSource: 0, identitiesWithExactlyOneSource: 1, identitiesWithMultipleSources: 1,
+    sharedNameCount: 0, identitiesWithSharedNames: 0, sameSourceNameCount: 0, sourcesWithNameCollisions: 0,
     reason: 'same-endpoint-different-identity' }]);
   const output = JSON.stringify(result);
   for (const secret of ['edge.example', endpointFingerprint, fingerprint]) assert.ok(!output.includes(secret));
@@ -157,8 +160,81 @@ test('endpoint conflict review counts shared ownership once per affected endpoin
   assert.equal(plan.counts.conflictGroups, 2);
   assert.equal(plan.counts.conflictGroupsWithSharedSources, 1);
   assert.equal(plan.conflicts[1].sharedSourceCount, 2);
+  assert.equal(plan.counts.conflictGroupsWithCommonSources, 1);
+  assert.deepEqual(plan.conflicts.map(group => [group.commonSourceCount, group.maxIdentitiesPerSource]), [[0, 1], [2, 2]]);
   assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
   assert.doesNotMatch(JSON.stringify(plan), /"one"|"two"|[a-f]{64}/);
+});
+
+test('pairwise source overlap cannot imply a common source across every endpoint identity', () => {
+  const nodes = [
+    { id: 'first', fingerprint, endpointFingerprint, sourceIds: ['PRIVATE_A', 'PRIVATE_B'] },
+    { id: 'second', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_B', 'PRIVATE_C'] },
+    { id: 'third', fingerprint: 'd'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_C', 'PRIVATE_A'] },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  assert.equal(plan.counts.candidateGroups, 0);
+  assert.equal(plan.counts.conflictGroupsWithCommonSources, 0);
+  assert.equal(plan.conflicts[0].sharedSourceCount, 3);
+  assert.equal(plan.conflicts[0].commonSourceCount, 0);
+  assert.equal(plan.conflicts[0].maxIdentitiesPerSource, 2);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|[a-f0-9]{64}/);
+  const combined = buildDedupPolicyV2([...nodes,
+    { ...nodes[0], id: 'duplicate', sourceIds: ['PRIVATE_A', 'PRIVATE_C', 'PRIVATE_C'] },
+  ]);
+  assert.equal(combined.conflicts[0].commonSourceCount, 1);
+  assert.equal(combined.conflicts[0].maxIdentitiesPerSource, 3);
+  assert.doesNotMatch(JSON.stringify(combined.conflicts), /PRIVATE|[a-f0-9]{64}/);
+  const incomplete = buildDedupPolicyV2([...nodes, { id: 'unattributed', fingerprint: 'e'.repeat(64), endpointFingerprint }]);
+  assert.equal(incomplete.conflicts[0].identityCount, 4);
+  assert.equal(incomplete.conflicts[0].identitiesWithoutSource, 1);
+  assert.equal(incomplete.conflicts[0].commonSourceCount, 0);
+  assert.equal(incomplete.conflicts[0].maxIdentitiesPerSource, 2);
+  const unattributed = buildDedupPolicyV2(nodes.map(node => ({ ...node, sourceIds: [] })));
+  assert.equal(unattributed.conflicts[0].commonSourceCount, 0);
+  assert.equal(unattributed.conflicts[0].maxIdentitiesPerSource, 0);
+  assert.deepEqual([unattributed.conflicts[0].identitiesWithoutSource, unattributed.conflicts[0].identitiesWithExactlyOneSource,
+    unattributed.conflicts[0].identitiesWithMultipleSources], [3, 0, 0]);
+});
+
+test('endpoint conflict summarizes identity-pair source overlap without exposing source links', () => {
+  const nodes = [
+    { id: 'identity-a', fingerprint, endpointFingerprint, sourceIds: ['PRIVATE_SHARED'] },
+    { id: 'identity-b-one', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_SHARED'] },
+    { id: 'identity-b-two', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_SECOND'] },
+    { id: 'identity-c', fingerprint: 'd'.repeat(64), endpointFingerprint, sourceIds: ['PRIVATE_THIRD'] },
+    { id: 'identity-d', fingerprint: 'e'.repeat(64), endpointFingerprint },
+  ];
+  const plan = buildDedupPolicyV2(nodes), overlap = plan.conflicts[0].identityPairSourceOverlap;
+  assert.deepEqual(overlap, { possiblePairs: 6, overlappingPairs: 1, disjointPairs: 5, overlappingPairPercent: 16.7 });
+  assert.equal(overlap.overlappingPairs + overlap.disjointPairs, overlap.possiblePairs);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.doesNotMatch(JSON.stringify(overlap), /PRIVATE|[a-f0-9]{64}/);
+  assert.deepEqual(buildDedupPolicyV2([
+    { id: 'first', fingerprint, endpointFingerprint },
+    { id: 'second', fingerprint: 'c'.repeat(64), endpointFingerprint },
+  ]).conflicts[0].identityPairSourceOverlap,
+  { possiblePairs: 1, overlappingPairs: 0, disjointPairs: 1, overlappingPairPercent: 0 });
+});
+
+test('endpoint conflict source coverage partitions identities after combining all member links', () => {
+  const nodes = [
+    { id: 'unmapped', fingerprint, endpointFingerprint },
+    { id: 'single', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceId: 'PRIVATE_FIRST' },
+    { id: 'repeat', fingerprint: 'c'.repeat(64), endpointFingerprint, source: 'sub:PRIVATE_FIRST' },
+    { id: 'unknown', fingerprint: 'c'.repeat(64), endpointFingerprint, sourceIds: [] },
+    { id: 'multi', fingerprint: 'd'.repeat(64), endpointFingerprint, sourceId: 'PRIVATE_FIRST' },
+    { id: 'second', fingerprint: 'd'.repeat(64), endpointFingerprint, sourceId: 'PRIVATE_SECOND' },
+  ];
+  const [group] = buildDedupPolicyV2(nodes).conflicts;
+  assert.equal(group.identitiesWithoutSource, 1);
+  assert.equal(group.identitiesWithExactlyOneSource, 1);
+  assert.equal(group.identitiesWithMultipleSources, 1);
+  assert.equal(group.identitiesWithoutSource + group.identitiesWithExactlyOneSource + group.identitiesWithMultipleSources,
+    group.identityCount);
+  assert.deepEqual(buildDedupPolicyV2([...nodes].reverse()).conflicts, [group]);
+  assert.doesNotMatch(JSON.stringify(group), /PRIVATE|[a-f0-9]{64}/);
 });
 
 test('endpoint conflicts count equal names across identities without revealing names or counting an identity twice', () => {
@@ -191,7 +267,10 @@ test('endpoint conflicts count same-source name collisions without exposing name
   ];
   const plan = buildDedupPolicyV2(nodes);
   assert.deepEqual(plan.conflicts[0], { ids: ['different-name', 'one-a', 'one-b', 'two'], identityCount: 4,
-    distinctSources: 3, sharedSourceCount: 1, identitiesWithMultipleSources: 1, sharedNameCount: 1,
+    commonSourceCount: 0, maxIdentitiesPerSource: 3,
+    identityPairSourceOverlap: { possiblePairs: 6, overlappingPairs: 3, disjointPairs: 3, overlappingPairPercent: 50 },
+    distinctSources: 3, sharedSourceCount: 1, identitiesWithoutSource: 0, identitiesWithExactlyOneSource: 3,
+    identitiesWithMultipleSources: 1, sharedNameCount: 1,
     identitiesWithSharedNames: 3, sameSourceNameCount: 1, sourcesWithNameCollisions: 1,
     reason: 'same-endpoint-different-identity' });
   assert.equal(plan.counts.conflictGroupsWithSameSourceNameCollisions, 1);
@@ -437,6 +516,22 @@ test('keeper agreement fanout remains bounded at the full member and field limit
   assert.ok(first.fieldConflicts.every(conflict => conflict.distinctValueCount === 100 &&
     conflict.keeperValueMembers === 1 && conflict.otherValueMembers === 99 && conflict.keeperAgreementPercent === 1));
   assert.deepEqual(first, buildDedupPolicyV2([...nodes].reverse()).groups[0]);
+});
+
+test('global keeper conflict balance classifies the selected value against defined members only', () => {
+  const nodes = [
+    { id: 'keeper', fingerprint, source: 'manual', name: 'PRIVATE_MAJORITY', country: 'PRIVATE_TIE', server: 'PRIVATE_MINORITY' },
+    { id: 'same-country', fingerprint, name: 'PRIVATE_MAJORITY', country: 'PRIVATE_TIE', node_group: 'PRIVATE_GROUP_A', server: 'PRIVATE_OTHER' },
+    { id: 'other-country', fingerprint, name: 'PRIVATE_MAJORITY', country: 'PRIVATE_OTHER', node_group: 'PRIVATE_GROUP_B', server: 'PRIVATE_OTHER' },
+    { id: 'last', fingerprint, name: 'PRIVATE_OTHER', country: 'PRIVATE_OTHER', node_group: 'PRIVATE_GROUP_C', server: 'PRIVATE_OTHER' },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  assert.equal(plan.groups[0].keeperId, 'keeper');
+  assert.deepEqual(plan.counts.keeperConflictBalance, { missing: 1, minority: 1, tied: 1, majority: 1 });
+  assert.equal(Object.values(plan.counts.keeperConflictBalance).reduce((sum, count) => sum + count, 0),
+    plan.groups.reduce((sum, group) => sum + group.fieldConflicts.length, 0));
+  assert.deepEqual(plan.counts.keeperConflictBalance, buildDedupPolicyV2([...nodes].reverse()).counts.keeperConflictBalance);
+  assert.doesNotMatch(JSON.stringify(plan.counts.keeperConflictBalance), /PRIVATE/);
 });
 
 test('dedup v2 rejects hostile, oversized, and ambiguous inputs', () => {

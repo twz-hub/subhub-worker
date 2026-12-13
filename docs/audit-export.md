@@ -59,6 +59,32 @@ names and counts, `byStatus` contains sorted HTTP status/count pairs,
 per-outcome counts. Daily buckets are sorted by date and do not expose local
 timezone or actor data. The summary covers the same filtered records without
 adding any writes.
+`byActionOutcome` adds one sorted row per action present in the selection, with
+`success`, `rejected`, `failed`, and `total` counts. Each row's outcome counts
+sum to its total; the columns sum to `byOutcome`, and row totals sum to `count`.
+This cross-tab is bounded by the retained audit sample and exposes no request
+details or identities.
+`summary.longestFailureRunByAction` lists the longest run of `failed` outcomes
+for each action with at least one failure, sorted by action name. Each row
+contains `action`, `count`, `from`, and `through`. The calculation follows
+ascending audit IDs after filtering. A success or rejection interrupts the
+run for its own action only. Ties keep the first run. With `outcome=failed`,
+all failures for the same action in the selection form a single run.
+
+`summary.failureRunOutcomesByAction` uses the same order and selection. For
+each action with failures, `followedBySuccess` and `followedByRejection`
+count runs ended by a success or rejection of that action. If the last
+matching entry for that action failed, `trailing` gives the final run's
+`count`, `from` and `through`. Otherwise it is null. With `outcome=failed`,
+only trailing runs remain. A later success alone cannot establish that the
+same request was retried or that an incident was resolved.
+
+`summary.longestFailureRunElapsedByAction` selects the failure run with the
+widest time span for each action. `from` and `through` are the earliest and
+latest timestamps in that run, even if they occur out of order. `elapsedMs`
+is their difference, and `count` covers the whole run. Ties keep the first
+run in audit ID order. This span cannot establish incident duration.
+
 `summary.longestFailureRun` reports the longest sequence of consecutive
 `failed` outcomes in the filtered retained entries, with its count and first/
 last timestamps; it is null when the selection contains no failures. Sequence

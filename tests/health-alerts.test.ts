@@ -37,12 +37,16 @@ test('preview mirrors regular evaluation across suppression expiry and policy ch
     assert.deepEqual(preview.wouldNotify, actual.notifications);
     assert.deepEqual(preview.wouldNotify, delay >= 300_000 ? ['HEALTH_SUCCESS_RATE_LOW'] : []);
     assert.deepEqual(preview.evaluations, actual.evaluations);
+    assert.deepEqual(preview.summary, actual.summary);
     assert.deepEqual(preview.active.map(entry => entry.wouldNotify), [delay >= 300_000, delay >= 600_000]);
     assert.ok(preview.active.every(entry => entry.notify === false));
     assert.equal('state' in preview, false);
   }
   const empty = previewHealthAlerts(settings, buildHealthTrends([], 7, now), state, now);
   assert.ok(empty.evaluations.every(entry => entry.incidentStatus === 'recovery_pending'));
+  assert.deepEqual(empty.summary, { rules: 2, matchedRules: 0, matchedRuleNodePairs: 0, unknownRules: 0,
+    nodeImpact: { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
+    recoveryPendingRules: 2, suppressedRules: 0, notifyingRules: 0, notificationCodes: 0 });
   assert.deepEqual(empty.wouldNotify, []);
   const changed = previewHealthAlerts({ enabled: true, rules: [{ ...rule, threshold: 70 }] }, trends, state, now + 1);
   assert.equal(changed.evaluations[0].incidentResetByRuleChange, true);
@@ -53,6 +57,9 @@ test('preview mirrors regular evaluation across suppression expiry and policy ch
 test('suppression persists across restarts, is bounded and resets only on changed rule policy', () => {
   const first = evaluateHealthAlerts(config, report(), undefined, now);
   assert.deepEqual(first.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(first.report.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
+    nodeImpact: { matched: 1, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
+    recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
   assert.equal(first.report.active[0].matchedNodes, 1);
   assert.equal(first.report.active[0].suppressionRemainingMs, null);
   assert.equal(first.report.active[0].suppressionUntil, null);
@@ -72,6 +79,8 @@ test('suppression persists across restarts, is bounded and resets only on change
   const restarted = JSON.parse(JSON.stringify(first.state));
   const second = evaluateHealthAlerts(config, report(), restarted, now + 299_999);
   assert.equal(second.report.active[0].suppressed, true);
+  assert.equal(second.report.summary.suppressedRules, 1);
+  assert.equal(second.report.summary.notifyingRules, 0);
   assert.equal(second.report.active[0].suppressionRemainingMs, 1);
   assert.equal(second.report.active[0].suppressionUntil, new Date(now + 300_000).toISOString());
   assert.equal(second.report.evaluations[0].incidentStatus, 'ongoing');
@@ -118,6 +127,30 @@ test('suppression end counts only matched evidence and includes the exact 24-hou
   assert.deepEqual(boundary.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.deepEqual(boundary.report.active[0].suppressionEndProjection, { ...expected, matchedEvidenceValid: 0 });
   const expired = evaluateHealthAlerts(config, trends, boundary.state, now + 600_000);
+  assert.equal(expired.report.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(expired.report.notifications, []);
+});
+
+test('evidence expiry predicts the first lost measurement and one-hour losses per rule', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  const settings = { enabled: true, rules: [rule, { ...rule, id: 'no-match', threshold: 40 }] };
+  trends.nodes = [86_400_000, 82_800_001, 82_800_000, 86_400_001].map((age, index) => ({
+    ...measured, id: `PRIVATE_${index}`, successRatePercent: index === 1 ? 100 : 50,
+    coverage: { ...measured.coverage, lastMeasuredAt: new Date(now - age).toISOString() },
+  }));
+  const opened = evaluateHealthAlerts(settings, trends, undefined, now);
+  const [low, clear] = opened.report.evaluations;
+  assert.deepEqual(low.evidenceExpiry, { withinHour: 2, matchedWithinHour: 1, firstInMs: 1 });
+  assert.deepEqual(clear.evidenceExpiry, { withinHour: 2, matchedWithinHour: 0, firstInMs: 1 });
+  const preview = previewHealthAlerts(settings, trends, opened.state, now + 1);
+  assert.equal(preview.evaluations[0].eligibleNodes, low.eligibleNodes - 1);
+  assert.deepEqual(preview.evaluations[0].evidenceExpiry, { withinHour: 2, matchedWithinHour: 1, firstInMs: 3_599_999 });
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE/);
+  const later = evaluateHealthAlerts(settings, trends, opened.state, now + 3_600_000);
+  assert.equal(later.report.evaluations[0].eligibleNodes, low.eligibleNodes - low.evidenceExpiry.withinHour);
+  assert.equal(later.report.evaluations[0].matchedNodes, low.matchedNodes - low.evidenceExpiry.matchedWithinHour);
+  const expired = evaluateHealthAlerts(settings, trends, later.state, now + 3_600_001);
   assert.equal(expired.report.evaluations[0].incidentStatus, 'recovery_pending');
   assert.deepEqual(expired.report.notifications, []);
 });
@@ -180,7 +213,10 @@ test('recovery closes an incident and a later recurrence alerts immediately', ()
   assert.deepEqual(recovered.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovered.state.rules[0].active, false);
   assert.deepEqual(recovered.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 0, matchedNodes: 0,
+    retestPlan: { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] },
+    evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_330_001 },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovered', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 100, matchedPercent: 0, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: 70_000, medianEligibleEvidenceAgeMs: 70_000,
@@ -206,7 +242,10 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
   assert.equal(insufficient.state.rules[0].active, true);
   assert.equal(insufficient.state.rules[0].lastNotifiedAt, opened.state.rules[0].lastNotifiedAt);
   assert.deepEqual(insufficient.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+    retestPlan: { minimumMeasurements: 1, unestimatedNodes: 0, byMinimum: [{ measurements: 1, nodes: 1 }] },
+    evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
@@ -216,7 +255,10 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
   assert.deepEqual(empty.report.notifications, []);
   assert.equal(empty.state.rules[0].active, true);
   assert.deepEqual(empty.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 0, matchedNodes: 0,
+    retestPlan: { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] },
+    evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: null, matchedPercent: null, matchedSelectedPercent: null, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
@@ -273,8 +315,44 @@ test('threshold approach summarizes eligible nonmatches without exposing nodes o
     { margin: 1, approachingNodes: 1, closestGap: 1 },
   ]);
   assert.deepEqual(result.report.evaluations.map(entry => entry.matchedNodes), [1, 1, 2]);
+  assert.deepEqual(result.report.evaluations.map(entry => entry.matchedThresholdExcess), [
+    { max: 1, median: 1, p90: 1 }, { max: 1, median: 1, p90: 1 }, { max: 1, median: 0.5, p90: 1 },
+  ]);
   assert.deepEqual(result.report.notifications, ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING']);
+  assert.deepEqual(result.report.summary, { rules: 3, matchedRules: 3, matchedRuleNodePairs: 4, unknownRules: 0,
+    nodeImpact: { matched: 2, multipleRules: 1, unknownWithoutMatch: 1, clear: 2, unevaluated: 0 },
+    recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 3, notificationCodes: 3 });
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+});
+
+test('node impact counts a match even with incomplete evidence for another rule and distinguishes disabled checks', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  trends.nodes = [measured, { ...measured, id: 'PRIVATE_UNKNOWN', successRatePercent: 100 }];
+  const rules = [rule, { ...rule, id: 'latency', metric: 'latency-above', minSamples: 4 }];
+  const settings = { enabled: true, rules };
+  const opened = evaluateHealthAlerts(settings, trends, undefined, now);
+  const expected = { matched: 1, multipleRules: 0, unknownWithoutMatch: 1, clear: 0, unevaluated: 0 };
+  assert.deepEqual(opened.report.summary.nodeImpact, expected);
+  const preview = previewHealthAlerts({ ...settings, rules: [...rules].reverse() }, trends, opened.state, now + 1);
+  assert.equal(preview.summary.suppressedRules, 1);
+  assert.deepEqual(preview.summary.nodeImpact, expected);
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE/);
+  for (const disabled of [{ enabled: false, rules }, { enabled: true, rules: [] }]) {
+    assert.deepEqual(evaluateHealthAlerts(disabled, trends, undefined, now).report.summary.nodeImpact,
+      { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 2 });
+  }
+});
+
+test('overlapping rules count the same 100 selected nodes once even when notification codes coincide', () => {
+  const trends = report();
+  trends.nodes = Array.from({ length: 101 }, (_, index) => ({ ...trends.nodes[0], id: `PRIVATE_${index}` }));
+  const rules = Array.from({ length: 8 }, (_, index) => ({ ...rule, id: `rule-${index}` }));
+  const { summary, nodeCount } = evaluateHealthAlerts({ enabled: true, rules }, trends, undefined, now).report;
+  assert.equal(nodeCount, 100);
+  assert.equal(summary.matchedRuleNodePairs, 800);
+  assert.equal(summary.notificationCodes, 1);
+  assert.deepEqual(summary.nodeImpact, { matched: 100, multipleRules: 100, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 });
 });
 
 test('decimal gaps at the margin count as near without rounding the matching threshold', () => {
@@ -320,6 +398,48 @@ test('unknown-reason counts partition the selected page without changing alert m
   assert.deepEqual(unavailable.report.notifications, []);
 });
 
+test('retest plan estimates minimum missing observations by rule and leaves unknowable metrics unestimated', () => {
+  const trends = report([0, 0]);
+  const latencyRule = { ...rule, id: 'latency', metric: 'latency-above' as const, minSamples: 4 };
+  const declinedRule = { ...rule, id: 'decline', metric: 'decline-at-least' as const, minSamples: 6 };
+  const result = evaluateHealthAlerts({ enabled: true, rules: [rule, latencyRule, declinedRule] }, trends, undefined, now);
+  assert.deepEqual(result.report.evaluations.map(entry => entry.retestPlan), [
+    { minimumMeasurements: 1, unestimatedNodes: 0, byMinimum: [{ measurements: 1, nodes: 1 }] },
+    { minimumMeasurements: 4, unestimatedNodes: 0, byMinimum: [{ measurements: 4, nodes: 1 }] },
+    { minimumMeasurements: 4, unestimatedNodes: 0, byMinimum: [{ measurements: 4, nodes: 1 }] },
+  ]);
+
+  const missingSuccesses = evaluateHealthAlerts({ enabled: true, rules: [latencyRule] }, report([0, 0, 0, 0]), undefined, now);
+  assert.deepEqual(missingSuccesses.report.evaluations[0].retestPlan,
+    { minimumMeasurements: 4, unestimatedNodes: 0, byMinimum: [{ measurements: 4, nodes: 1 }] });
+  const unavailable = report([1, 0, 1, 0, 1, 0]);
+  unavailable.nodes[0].trend.deltaPercentagePoints = null;
+  const noEstimate = evaluateHealthAlerts({ enabled: true, rules: [declinedRule] }, unavailable, undefined, now);
+  assert.deepEqual(noEstimate.report.evaluations[0].retestPlan,
+    { minimumMeasurements: 0, unestimatedNodes: 1, byMinimum: [] });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+});
+
+test('retest plan groups stale and incomplete nodes by simultaneous latency and sample deficits', () => {
+  const trends = report([1, 0, 0]);
+  const latency = { ...rule, metric: 'latency-above' };
+  const measured = report([1, 1, 1]).nodes[0];
+  const stale = { ...measured.coverage, lastMeasuredAt: new Date(now - 86_400_001).toISOString() };
+  trends.nodes.push({ ...measured, coverage: stale }, { ...measured, successes: 1, coverage: stale },
+    report([0]).nodes[0], { ...measured, medianLatencyMs: null }, { ...measured, successes: -1 },
+    { ...measured, coverage: { ...stale, historyOversized: true } });
+  const settings = { enabled: true, rules: [latency] };
+  const result = evaluateHealthAlerts(settings, trends, undefined, now);
+  const evaluation = result.report.evaluations[0];
+  assert.equal(evaluation.unknownNodes, 7);
+  assert.deepEqual(evaluation.retestPlan, { minimumMeasurements: 8, unestimatedNodes: 3, byMinimum: [
+    { measurements: 1, nodes: 1 }, { measurements: 2, nodes: 2 }, { measurements: 3, nodes: 1 },
+  ] });
+  assert.deepEqual(previewHealthAlerts(settings, trends, undefined, now).evaluations[0].retestPlan, evaluation.retestPlan);
+  assert.deepEqual(result.state.rules, []);
+  assert.deepEqual(result.report.notifications, []);
+});
+
 test('a mixed page assigns the first unknown reason per node and preserves eligible matches', () => {
   const trends = report();
   const measured = trends.nodes[0];
@@ -354,7 +474,10 @@ test('recovery requires sufficient evidence for every node in the selected page'
   assert.deepEqual(result.report.notifications, []);
   assert.equal(result.state.rules[0].active, true);
   assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 1, matchedNodes: 0,
+    retestPlan: { minimumMeasurements: 2, unestimatedNodes: 0, byMinimum: [{ measurements: 2, nodes: 1 }] },
+    evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_330_001 },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 50, matchedPercent: 0, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: 70_000, medianEligibleEvidenceAgeMs: 70_000,
@@ -371,7 +494,10 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   assert.equal(staleResult.report.active.length, 0);
   assert.equal(staleResult.state.rules[0].active, true);
   assert.deepEqual(staleResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+    retestPlan: { minimumMeasurements: 1, unestimatedNodes: 0, byMinimum: [{ measurements: 1, nodes: 1 }] },
+    evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 1, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
@@ -383,7 +509,10 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   const futureResult = evaluateHealthAlerts(config, future, undefined, now + 10 * 60_000);
   assert.deepEqual(futureResult.report.notifications, []);
   assert.deepEqual(futureResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+    retestPlan: { minimumMeasurements: 3, unestimatedNodes: 0, byMinimum: [{ measurements: 3, nodes: 1 }] },
+    evidenceExpiry: { withinHour: 0, matchedWithinHour: 0, firstInMs: null },
     thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    matchedThresholdExcess: null,
     incidentStatus: 'unknown', incidentLastNotifiedAt: null, incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
@@ -392,6 +521,7 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   const futureTimestamp = report([0, 0, 0]);
   futureTimestamp.nodes[0].coverage.lastMeasuredAt = new Date(now + 1).toISOString();
   const timestampResult = evaluateHealthAlerts(config, futureTimestamp, undefined, now);
+  assert.deepEqual(timestampResult.report.evaluations[0].retestPlan, { minimumMeasurements: 0, unestimatedNodes: 1, byMinimum: [] });
   assert.deepEqual(timestampResult.report.evaluations[0].unknownReasons, {
     insufficient_samples: 0, unusable_evidence_time: 1, insufficient_successes: 0, metric_unavailable: 0,
   });

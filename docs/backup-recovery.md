@@ -65,6 +65,72 @@ reported as `merged_duplicate_nodes`. The summary does not expose the
 conflicting ID, identity or record data and does not change conflict handling
 or restore atomicity.
 
+Phase 23 adds `subscription_node_references` to a successful restore response.
+It summarizes node links in the restored subscription list (or the existing
+list when the backup omits that section): `total` is the input link count;
+`restored` counts unique links that resolve to a restored node;
+`missing_nodes` counts links with no node after normalization;
+`duplicates_removed` counts extra links after different old IDs map to the
+same restored node or the same link is repeated. These disjoint counts sum to
+`total`. The 5,000-node backup limit bounds unique resolved links, so the
+existing per-subscription cap cannot discard a further unique restored link.
+An older retained subscription can still contain more than 5,000 references;
+references with no node in the restored inventory are counted as missing.
+The aggregate reveals no subscription or node identifiers and does not change
+link repair or restore transactionality.
+
+Phase 24 adds `subscription_reference_coverage` to distinguish subscriptions
+that lost all their links during restore from those already empty. Its `total`
+counts subscriptions in the backup, or retained subscriptions if `subs` was
+omitted. Each contributes to exactly one of four counts.
+
+- `empty_input` counts subscriptions with no input links. Missing, null or
+  non-array `node_ids` in the backup still normalize to an empty list.
+- `fully_resolved` counts nonempty lists where every link resolved. Repeated
+  links and links to equivalent nodes folded into one keeper qualify.
+- `partially_missing` counts lists with both resolved and missing links.
+- `all_missing` counts nonempty lists where no link resolved.
+
+The four counts sum to `total`. An explicit `subs: []` returns all zeros.
+The summary contains no identifiers, URLs or node details. It adds no reads
+or writes and uses the same mapping that repairs subscription links.
+
+Phase 25 adds `restored_node_subscription_coverage` to successful restore
+responses. It counts each restored node once under `unreferenced`,
+`one_subscription` or `multiple_subscriptions`. These three counts sum to
+`restored_nodes`. `max_subscriptions_per_node` gives the highest number of
+distinct subscriptions linking to any one node, or zero when no links remain.
+Each subscription contributes at most once per node after equivalent nodes
+merge and missing or duplicate links are removed. The counts reveal no IDs
+and require no additional database operations. A node without links may be
+manually managed, so check ownership before removing it.
+
+### Phase 26 — Preview a stored business backup
+
+An administrator can send `POST /api/backups/restore-preview` with the JSON
+body `{"name":"subhub-auto-20261214.json"}`. Select an existing backup name
+from `GET /api/backups`. The preview verifies the stored chunks, size and
+available digest, then uses the same record normalization, identity merging,
+reference repair and settings validation as business restore. A missing or
+damaged backup or invalid business data cannot produce a successful preview.
+
+`dryRun` is true and `mutationsPerformed` is false. `impact` projects the
+restore counts and fixed warnings described above. `sections` identifies
+`replace` or `clear` for nodes, and `replace`, `clear` or `preserve` for
+tokens and subscriptions. Settings are rebuilt from defaults plus the
+supported overrides (`replace`), or `defaults` if no overrides survive.
+When `subs` is absent, restore retains and repairs the target subscriptions.
+Preview does not load them, so all three subscription coverage and link
+summaries are `null` and `TARGET_SUBSCRIPTIONS_UNCHECKED` requires review.
+
+Check `reviewReasons` for explicit clears, skipped or merged records,
+missing or duplicate links, subscriptions losing all nodes, settings resets
+and removal of invalid local controller addresses. `LEGACY_SIZE_ONLY` marks
+a stored backup without a digest. Even an empty list of reasons cannot
+guarantee a successful transaction. The preview omits credentials, raw rows
+and identifiers, skips target inventory comparisons, and does not exercise
+database writes, apply optional metadata or replace an isolated drill.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.
@@ -188,3 +254,13 @@ reject missing/reordered chunks, size mismatches and digest corruption. A
 transaction failure injected during restore verifies that the previous business
 inventory survives rollback. For detailed local test diagnostics, run
 `node --import tsx --test tests/backup-archive.test.mjs tests/backup-integrity.test.ts tests/backup-recovery-drill.test.ts`.
+
+## Restore observation coverage
+
+Restore previews and restore results include aggregate
+`impact.restored_node_observation_coverage`: node status counts, presence of a
+last-check timestamp, presence of retained history, and retained history-entry
+count. Status counts partition restored nodes; timestamp and history presence
+each partition them independently. Evidence is counted after normalization,
+deduplication and invalid-node filtering. This does not validate that a
+measurement is fresh or usable and includes no node identity or measurements.
