@@ -45,6 +45,11 @@ complete or the protocol has no known credential requirements. The count does
 not identify fields or expose values, and does not change compatibility status
 or exporter behavior.
 
+Phase 16 adds `credentialCoveragePercent`, the percentage of known required
+credential fields that are non-empty (one decimal place). It is `null` for
+protocols without a defined credential requirement and does not affect status
+or export behavior.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

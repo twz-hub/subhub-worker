@@ -34,3 +34,10 @@ fields where the selected keeper has a defined value that differs from at
 least one other defined member value. Undefined keeper fields and equal values
 are excluded; null is a defined value. It exposes no values and does not alter
 keeper ranking or merge behavior.
+
+Phase 15 adds `identitiesWithMultipleSources` to endpoint conflict summaries.
+It counts distinct endpoint identities whose members collectively reference
+more than one source. The count complements `sharedSourceCount`: it describes
+multi-source coverage within identities, while the latter counts sources
+shared across different identities. Neither field exposes source IDs or
+changes keeper selection.

@@ -57,3 +57,9 @@ failure rate, expressed in percentage points and rounded to two decimal places.
 It is `null` when no attempts are available and may be negative when the
 observed rate exceeds policy. This diagnostic does not alter eligibility or
 recommendation behavior.
+
+Phase 16 adds `successStaleAt` to each primary and backup health record. It is
+the absolute millisecond timestamp at which the configured successful-sync
+freshness boundary is reached, or `null` when no valid past success timestamp is
+available. The existing stale rule remains strictly greater-than this boundary;
+this field is explanatory only.

@@ -49,6 +49,7 @@ export interface DedupPolicyV2Plan {
     fieldCoverage: Array<{ field: string; presentNodes: number; missingNodes: number; state: 'complete' | 'partial' | 'absent' }>;
   }>;
   conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
+    identitiesWithMultipleSources: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; redundantNodes: number; conflictGroups: number };
 }
@@ -226,7 +227,9 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const identitySources = [...sourcesByIdentity.values()];
     const sharedSourceCount = new Set(identitySources.flatMap((sources, index) => [...sources].filter(sourceId =>
       identitySources.some((other, otherIndex) => otherIndex !== index && other.has(sourceId))))).size;
+    const identitiesWithMultipleSources = identitySources.filter(sources => sources.size > 1).length;
     conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources, sharedSourceCount,
+      identitiesWithMultipleSources,
       reason: 'same-endpoint-different-identity' });
   }
   if (groups.length + conflicts.length > DEDUP_POLICY_V2_LIMITS.groups) throw invalid('去重候选组超过数量上限');

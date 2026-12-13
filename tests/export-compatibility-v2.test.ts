@@ -55,8 +55,14 @@ test('reports absent required credentials without changing compatibility status 
   assert.equal(missingReport.status, 'lossless');
   assert.ok(missingReport.codes.includes('AUTHENTICATION_FIELD_EMPTY'));
   assert.equal(missingReport.missingCredentialCount, 1);
-  assert.equal(diagnoseExportCompatibility({ id: 'tuic', detail: { type: 'tuic', server: 'edge', port: 443, uuid: '', password: '' } }, 'links').missingCredentialCount, 2);
-  assert.equal(diagnoseExportCompatibility(complete, 'links').missingCredentialCount, 0);
+  assert.equal(missingReport.credentialCoveragePercent, 0);
+  const missingTuic = diagnoseExportCompatibility({ id: 'tuic', detail: { type: 'tuic', server: 'edge', port: 443, uuid: '', password: '' } }, 'links');
+  assert.equal(missingTuic.missingCredentialCount, 2);
+  assert.equal(missingTuic.credentialCoveragePercent, 0);
+  const completeReport = diagnoseExportCompatibility(complete, 'links');
+  assert.equal(completeReport.missingCredentialCount, 0);
+  assert.equal(completeReport.credentialCoveragePercent, 100);
+  assert.equal(diagnoseExportCompatibility({ id: 'http', detail: { type: 'http', server: 'edge', port: 443 } }, 'links').credentialCoveragePercent, null);
   assert.equal(diagnoseExportCompatibility(complete, 'links').codes.includes('AUTHENTICATION_FIELD_EMPTY'), false);
   assert.doesNotMatch(JSON.stringify(missingReport), /secret|uuid|edge/);
 });

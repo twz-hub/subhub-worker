@@ -10,7 +10,7 @@ test('audit retention is bounded, ordered, paginated and expiry removes old entr
   assert.equal(state.entries[0].id, 6);
   const first = auditLogPage(JSON.parse(JSON.stringify(state)), new URL('https://panel.invalid/api/audit?limit=2'), now + 205);
   assert.deepEqual(first.retention, { maxEntries: 200, maxAgeDays: 7, retainedEntries: 200, capacityPercent: 100,
-    expiringWithin24Hours: 0, oldestEntryAgeMs: 200 });
+    expiringWithin24Hours: 0, expiringByOutcome: { success: 0, rejected: 0, failed: 0 }, oldestEntryAgeMs: 200 });
   assert.deepEqual(first.entries.map(entry => entry.id), [205, 204]);
   assert.equal(first.nextCursor, '204');
   const second = auditLogPage(state, new URL('https://panel.invalid/api/audit?limit=2&before=204'), now + 205);
@@ -19,14 +19,16 @@ test('audit retention is bounded, ordered, paginated and expiry removes old entr
 });
 
 test('audit retention reports bounded evidence expiring within one day', () => {
-  const state = normalizeAuditLog({ version: 1, sequence: 2, entries: [
+  const state = normalizeAuditLog({ version: 1, sequence: 3, entries: [
     { id: 1, at: new Date(now - AUDIT_RETENTION_MS + 60_000).toISOString(), action: 'POST /api/settings', status: 200 },
-    { id: 2, at: new Date(now - AUDIT_RETENTION_MS + 24 * 60 * 60_000 + 60_000).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: 2, at: new Date(now - AUDIT_RETENTION_MS + 24 * 60 * 60_000 + 60_000).toISOString(), action: 'POST /api/settings', status: 403 },
+    { id: 3, at: new Date(now - AUDIT_RETENTION_MS + 24 * 60 * 60_000 + 60_000).toISOString(), action: 'POST /api/settings', status: 503 },
   ] }, now);
   const result = auditLogPage(state, new URL('https://panel.invalid/api/audit'), now);
   assert.equal(result.retention.expiringWithin24Hours, 1);
-  assert.equal(result.retention.retainedEntries, 2);
+  assert.equal(result.retention.retainedEntries, 3);
   assert.equal(result.retention.oldestEntryAgeMs, AUDIT_RETENTION_MS - 60_000);
+  assert.deepEqual(result.retention.expiringByOutcome, { success: 1, rejected: 0, failed: 0 });
 });
 
 test('empty audit retention reports unknown oldest-entry age', () => {

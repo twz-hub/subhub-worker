@@ -67,6 +67,7 @@ export interface SourceFailoverHealth {
   timestampOrder: 'consistent' | 'attempt_before_success' | 'unknown';
   lastSuccessAt: number | null;
   successAgeMs: number | null;
+  successStaleAt: number | null;
   successStaleRemainingMs: number | null;
   successStaleOverdueMs: number | null;
   lastErrorAgeMs: number | null;
@@ -153,6 +154,7 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   const attemptAgeMs = lastAttemptAt === null ? null : Math.max(0, nowMs - lastAttemptAt);
   const lastSuccessAt = finiteTimestamp(observation.lastSyncAt) && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
   const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
+  const successStaleAt = lastSuccessAt === null ? null : lastSuccessAt + policy.maxStaleSeconds * 1000;
   const successStaleRemainingMs = successAgeMs === null ? null : Math.max(0, policy.maxStaleSeconds * 1000 - successAgeMs);
   const successStaleOverdueMs = successAgeMs === null ? null : Math.max(0, successAgeMs - policy.maxStaleSeconds * 1000);
   const lastErrorAt = observation.lastError && finiteTimestamp(observation.lastError.at) && observation.lastError.at <= nowMs
@@ -171,7 +173,7 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
   return { sourceId: id, attempts, attemptsBelowMinimum: Math.max(0, policy.minAttempts - attempts), successes, failureRate,
     failureRateMarginPercentagePoints,
     failureCountHeadroom,
-    lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleRemainingMs,
+    lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleAt, successStaleRemainingMs,
     successStaleOverdueMs, lastErrorAgeMs,
     eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
 }
