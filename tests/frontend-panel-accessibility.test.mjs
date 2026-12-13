@@ -13,14 +13,20 @@ function fixture(options = {}) {
   let authorized = true, epoch = 1, page = 'nodes', language = 'zh-CN'; const dialogs = [];
   const html = element();
   const storage = new Map(options.saved);
-  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  let writes = 0;
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); } };
   const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
   const media = element(); media.matches = options.reduceMotion === true;
-  const context = { document, window: { matchMedia: query => query === '(prefers-reduced-motion: reduce)' ? media : null }, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
+  const listeners = {};
+  const context = { document, window: { matchMedia: query => query === '(prefers-reduced-motion: reduce)' ? media : null,
+    addEventListener(key, callback) { listeners[key] = callback; } }, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
   runInNewContext(source, context);
   const api = context.window.SubHubPanelAccessibility;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getPage: () => page }); api.mount(body);
-  return { api, body, section, heading, document, dialogs, element, storage, media, setAllowed(value) { authorized = value; }, setEpoch(value) { epoch = value; }, setPage(value) { page = value; }, setLanguage(value) { language = value; } };
+  return { api, body, section, heading, document, dialogs, element, storage, media, get writes() { return writes; },
+    storageChange(key, value) { if (value === null) storage.delete(key); else storage.set(key, value); listeners.storage({ storageArea: localStorage, key, newValue: value }); },
+    clearStorage() { storage.clear(); listeners.storage({ storageArea: localStorage, key: null, newValue: null }); },
+    setAllowed(value) { authorized = value; }, setEpoch(value) { epoch = value; }, setPage(value) { page = value; }, setLanguage(value) { language = value; } };
 }
 
 test('skip navigation focuses visible current heading only on explicit action', () => {
@@ -172,6 +178,34 @@ test('live system changes track motion without moving focus or persisting an ove
   motion.events.click();
   view.media.events.change({ matches: false });
   assert.equal(view.body.dataset.panelMotion, 'reduced');
+});
+
+test('cross-tab preference updates refresh controls without moving focus or writing back', () => {
+  const view = fixture(), root = view.body.children[0], contrast = root.children[2], motion = root.children[4];
+  motion.focus();
+  const writes = view.writes;
+  view.storageChange('subhub_a11y_display_v1', 'true');
+  view.storageChange('subhub_a11y_motion_v1', 'true');
+  assert.equal(view.body.dataset.panelContrast, 'high');
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  assert.equal(contrast.attributes['aria-pressed'], 'true');
+  assert.equal(motion.attributes['aria-pressed'], 'true');
+  assert.equal(view.document.activeElement, motion);
+  assert.equal(view.writes, writes);
+});
+
+test('removing stored preferences restores defaults and system motion following', () => {
+  const view = fixture({ saved: [['subhub_a11y_display_v1', 'true'], ['subhub_a11y_motion_v1', 'false']] });
+  const root = view.body.children[0], contrast = root.children[2], motion = root.children[4];
+  view.media.matches = true;
+  view.clearStorage();
+  assert.equal(view.body.dataset.panelContrast, undefined);
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  assert.equal(contrast.attributes['aria-pressed'], 'false');
+  assert.equal(motion.attributes['aria-pressed'], 'true');
+  view.media.matches = false;
+  view.media.events.change({ matches: false });
+  assert.equal(view.body.dataset.panelMotion, undefined);
 });
 
 test('an invalid preference does not discard the other saved setting', () => {

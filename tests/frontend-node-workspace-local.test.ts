@@ -75,6 +75,21 @@ test('thousands of nodes are processed without sorting, copying records or repea
   assert.equal(calls, 5001);
 });
 
+test('cached quality summaries refresh when probe freshness crosses a grading threshold', () => {
+  let now = Date.parse('2026-12-12T23:59:30Z');
+  class TestDate extends Date {
+    static now() { return now; }
+  }
+  const context: any = { Date: TestDate };
+  runInNewContext(quality + '\n' + source, context);
+  const node = { status: 'alive', latency_ms: 0, last_check: new Date(now - 24 * 3600000 + 30000).toISOString() };
+  const summarize = context.SubHubNodeWorkspace.summarize;
+  assert.equal(summarize([node]).quality.excellent, 1);
+  now += 60000;
+  assert.equal(summarize([node]).quality.good, 1);
+  assert.equal(summarize([node]).quality.excellent, 0);
+});
+
 test('summary rendering uses text nodes and clears stale content without network access', () => {
   const { module, context } = fixture();
   const parent: any = {

@@ -131,7 +131,7 @@
         return { error: label('未知筛选条件：' + token.split(':')[0] + '。支持 type、region、status、group。', 'Unknown filter: ' + token.split(':')[0] + '. Use type, region, status, or group.') };
       } else terms.push(token);
     }
-    return { terms, filters };
+    return { terms, filters, exactName: terms.join(' ') };
   }
 
   function nodeMatchScore(node, query) {
@@ -146,10 +146,9 @@
     if (filters.status && state !== filters.status) return -1;
     if (filters.group && group !== filters.group) return -1;
     const name = node.name.toLocaleLowerCase();
+    if (!query.terms.length || name === query.exactName) return 0;
     const fields = [name, type, region, state, group];
     if (!query.terms.every(term => fields.some(value => value.includes(term)))) return -1;
-    if (!query.terms.length) return 0;
-    if (query.terms.length === 1 && name === query.terms[0]) return 0;
     if (query.terms.every(term => name.includes(term))) return name.startsWith(query.terms[0]) ? 1 : 2;
     return 3;
   }

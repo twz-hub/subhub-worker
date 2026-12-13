@@ -1193,14 +1193,15 @@ function clearSortedNodeCache() {
 }
 
 function nodeQuality(node) {
-  if (!nodeQualityCache.has(node)) {
-    nodeQualityCache.set(node, globalThis.SubHubNodeQuality.scoreNodeQuality(node));
+  const cached = nodeQualityCache.get(node);
+  if (!cached || cached.expiresAt <= Date.now()) {
+    nodeQualityCache.set(node, { score: globalThis.SubHubNodeQuality.scoreNodeQuality(node), expiresAt: Date.now() + 60000 });
   }
-  return nodeQualityCache.get(node);
+  return nodeQualityCache.get(node).score;
 }
 
 function sortedNodes() {
-  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter && sortedNodeCache.protocol === state.protocolFilter && sortedNodeCache.origin === state.sourceFilter) {
+  if (sortedNodeCache.source === state.nodes && sortedNodeCache.mode === state.sortMode && sortedNodeCache.quality === state.qualityFilter && sortedNodeCache.protocol === state.protocolFilter && sortedNodeCache.origin === state.sourceFilter && sortedNodeCache.expiresAt > Date.now()) {
     return sortedNodeCache.nodes;
   }
   const latency = n => n.status === 'alive' && n.latency_ms != null ? n.latency_ms : Infinity;
@@ -1213,7 +1214,7 @@ function sortedNodes() {
     if (state.sortMode === 'quality') return (nodeQuality(b).score ?? -1) - (nodeQuality(a).score ?? -1);
     return 0;
   });
-  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, protocol: state.protocolFilter, origin: state.sourceFilter, nodes };
+  sortedNodeCache = { source: state.nodes, mode: state.sortMode, quality: state.qualityFilter, protocol: state.protocolFilter, origin: state.sourceFilter, nodes, expiresAt: Date.now() + 60000 };
   return nodes;
 }
 

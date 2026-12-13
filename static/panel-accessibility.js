@@ -35,6 +35,18 @@
     });
   }
 
+  function syncStoredPreferences(event) {
+    if (event.storageArea !== localStorage || (event.key !== null && event.key !== preferenceKey && event.key !== motionPreferenceKey)) return;
+    try {
+      highContrast = localStorage.getItem(preferenceKey) === 'true';
+      const savedMotion = localStorage.getItem(motionPreferenceKey);
+      followSystemMotion = savedMotion !== 'true' && savedMotion !== 'false';
+      reduceMotion = followSystemMotion ? motionQuery?.matches === true : savedMotion === 'true';
+    } catch { return; }
+    applyPreferences();
+    updateLabels();
+  }
+
   function applyPreferences() {
     if (!document.body) return;
     if (document.body.dataset) {
@@ -144,5 +156,6 @@
   }
 
   readPreferences(); applyPreferences();
+  window.addEventListener?.('storage', syncStoredPreferences);
   window.SubHubPanelAccessibility = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, jump });
 })();

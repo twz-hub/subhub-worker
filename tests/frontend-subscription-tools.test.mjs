@@ -216,6 +216,38 @@ test('source picker discloses when its bounded list omits additional sources', a
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
 });
 
+test('source export skips empty and oversized sources but permits the server limit', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [
+    { id: 'empty', name: 'Empty', node_count: 0 },
+    { id: 'max', name: 'Maximum', node_count: 5000 },
+    { id: 'over', name: 'Over limit', node_count: 5001 },
+  ] }) });
+  await loading;
+  assert.equal(view.download.disabled, true);
+  assert.match(view.status.textContent, /没有已关联节点.*刷新来源列表/);
+  await view.download.click();
+  assert.equal(view.requests.length, 1);
+  view.source.value = 'max';
+  view.source.dispatch('change');
+  assert.equal(view.download.disabled, false);
+  const exporting = view.download.click();
+  assert.match(view.requests.at(-1).url, /id=max/);
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => 'maximum config' }) });
+  await exporting;
+  assert.equal(view.downloads.length, 1);
+
+  view.source.value = 'over';
+  view.source.dispatch('change');
+  assert.equal(view.download.disabled, true);
+  assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /5001 个.*超过单次导出上限 5000 个.*减少关联节点/);
+  const requestCount = view.requests.length;
+  await view.download.click();
+  assert.equal(view.requests.length, requestCount);
+});
+
 test('generated config copy clears on source and format change and does not survive logout', async () => {
   const view = fixture();
   await load(view);

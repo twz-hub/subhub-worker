@@ -194,6 +194,20 @@ test('query relevance ranks exact node names ahead of earlier partial matches', 
   view.key('Enter'); assert.deepEqual(view.calls, [['node', 'exact']]);
 });
 
+test('multiword names rank first even when filters split the terms and partial matches fill the list', () => {
+  const view = fixture();
+  view.setNodes([
+    { id: 'excluded', name: 'Tokyo Edge West', country: 'US' },
+    ...Array.from({ length: 25 }, (_, index) => ({ id: 'partial-' + index, name: 'Tokyo Edge West ' + index, country: 'JP' })),
+    { id: 'exact', name: 'Tokyo Edge West', country: 'JP' },
+  ]);
+  view.api.open(); view.search('TOKYO  region:jp  "edge west"');
+  assert.equal(view.results.children.length, 20);
+  assert.equal(view.results.children[0].children[0].textContent, 'Tokyo Edge West');
+  assert.equal(view.results.children[1].children[0].textContent, 'Tokyo Edge West 0');
+  view.key('Enter'); assert.deepEqual(view.calls, [['node', 'exact']]);
+});
+
 test('invalid or unknown query filters explain errors and do not search broadly', () => {
   const view = fixture();
   view.setNodes([{ id: 'one', name: 'ordinary node', type: 'vless', country: 'jp', status: 'alive' }]);

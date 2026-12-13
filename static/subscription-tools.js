@@ -97,7 +97,9 @@
   let generated = null;
   let copying = null;
   const MAX_COPY_LENGTH = 2 * 1024 * 1024;
+  const MAX_EXPORT_NODES = 5000;
   const selected = () => sources.find(item => item.id === source.value);
+  const canExport = item => item?.node_count > 0 && item.node_count <= MAX_EXPORT_NODES;
 
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes < 0) return '';
@@ -124,7 +126,7 @@
   function controls() {
     const allowed = sameSession(session, currentSession());
     refresh.disabled = source.disabled = target.disabled = retry.disabled = !allowed || !!active;
-    download.disabled = !allowed || !!active || !selected() || selected().node_count < 1;
+    download.disabled = !allowed || !!active || !canExport(selected());
     copy.disabled = !allowed || !!active || !generated || !!copying || !sameSession(generated?.session, currentSession());
     forget.hidden = !generated;
     forget.disabled = !allowed || !!active || !generated;
@@ -215,12 +217,17 @@
     controls();
     retry.hidden = true;
     retryAction = null;
-    if (current) {
+    if (canExport(current)) {
       const format = target.value === 'singbox' ? 'sing-box JSON' : target.value === 'base64' ? 'Base64 链接文本' : 'Clash / Mihomo YAML';
-      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。格式可选 Clash / Mihomo YAML、sing-box JSON 或 Base64 链接文本。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
+      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。';
+    } else if (current) {
+      status.textContent = current.node_count
+        ? current.node_count + ' 个已关联节点超过单次导出上限 ' + MAX_EXPORT_NODES + ' 个。请减少关联节点后刷新来源列表。'
+        : '此来源没有已关联节点。请关联节点后刷新来源列表。';
+    } else {
+      status.textContent = sources.length ? '请选择订阅来源。' : '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。';
     }
-    else if (!sources.length) status.textContent = '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
-    else status.textContent = '选择来源后查看关联节点数和可导出状态。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
+    if (sourcesTruncated) status.textContent += ' 来源列表超过 100 项，仅显示前 100 项。';
     if (invalidated) status.textContent += ' 已下载配置对应旧的来源或格式；如需复制，请重新下载当前配置。';
   }
 
@@ -318,7 +325,7 @@
   download.addEventListener('click', async () => {
     if (!synchronize()) return;
     const current = selected();
-    if (!current || current.node_count < 1 || !['clash', 'singbox', 'base64'].includes(target.value)) return;
+    if (!canExport(current) || !['clash', 'singbox', 'base64'].includes(target.value)) return;
     const owner = begin();
     if (!owner) return;
     const format = target.value;

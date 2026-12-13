@@ -222,8 +222,9 @@ test('dashboard renders readable attention and trend evidence without leaking no
 
 test('quality and source shares use the loaded-node denominator and stay unknown for a source-only dashboard', () => {
   const api = fixture(); const parent = new Element();
+  const checked = new Date(Date.now() - 3600000).toISOString();
   api.bind({ authorized: () => true, getNodes: () => [
-    { status: 'alive', source: 'manual', latency_ms: 20, last_check: '2026-12-12T11:00:00Z', history: [{ t: '2026-12-12T10:00:00Z', ok: 1 }] },
+    { status: 'alive', source: 'manual', latency_ms: 20, last_check: checked, history: [{ t: checked, ok: 1 }] },
     { status: 'unknown', source: 'text' },
   ], getSubs: () => [{}] });
   const root = api.mount(parent); api.refresh();
