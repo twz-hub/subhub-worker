@@ -35,6 +35,26 @@ change the minimum-sample rule or report status.
 
 第十七期新增 `dailyCoverage.longestEmptyRunDays`，统计窗口内连续缺少有效 TCP 样本的最长 UTC 日数，包含窗口首尾和当天尚未结束的日桶。失败的有效测量也会中断空日序列。每天都有样本时为 0，全窗口无样本时等于窗口日数，最多 30。文本报告同步展示该值。连续空日仅描述所选页的采样缺口，不影响健康状态或建议。
 
+第十九期在 `dailyCoverage` 中补充采样空档和全失败日期。JSON 和文本均按当前所选页的 UTC 日桶统计，日期格式为 `YYYY-MM-DD`。当天只统计到报告生成时刻，当日结果可能随新样本变化。
+
+- `trailingEmptyDays` 从窗口末尾向前计数，表示截至生成时连续多少天没有有效 TCP 样本。当天已有样本时为 0。`latestSampledDay` 是窗口内最近有样本的日期。全窗口无样本时，前者等于 `windowDays`，后者为 `null`。
+- `longestEmptyRun` 给出最长连续空档的首日 `from` 和末日 `through`，两端都计入 `longestEmptyRunDays`。并列时取最近一段，当前空档也参与比较。每天都有样本时返回 `null`。
+- `allFailedDays` 统计至少有一次有效 TCP 测量且该日全部测量均失败的天数。`latestAllFailedDay` 是最近一个这样的日期，没有时为 `null`。判定使用实际失败数与样本数，避免成功率舍入为 0% 时误计。只有跳过或无效记录的日期计为空日。
+
+以上统计复用趋势查询结果，不改变健康状态或建议。
+
+## 二十期 节点成功率分布与完整日期比较
+
+`statistics.perMeasuredNodeSuccessRatePercent` 统计所选页中有至少 3 次有效 TCP 测量的节点。`nodes` 为参与数，`mean` 给每个节点相等权重。`p20` 和 `p80` 取升序排列后向上取整的百分位名次。`median` 取中间值，偶数个节点时取中间两项的均值。先按原始成功次数和样本数计算，最后将百分比保留一位小数。没有合格节点时这四个比例均为 `null`。
+
+`below50Nodes` 和 `below80Nodes` 分别统计成功率严格低于 50% 和 80% 的节点，前者包含在后者中。例如一个节点有 40 次成功，另一个节点有 3 次失败，按样本计算的 `statistics.successRatePercent` 为 93%，按节点等权计算的 `mean` 为 50%。原报告状态和建议继续使用原来的判定规则。
+
+`completedPeriodComparison` 取截至昨天的两个相邻、等长的 UTC 时段。7、14、30 天窗口的每段分别有 3、6、14 天。排除今天和无法配对的最早一天。1 天窗口返回 `null`。
+
+`previous` 和 `recent` 分别给出起止日 `from`、`through`，有测量的天数 `sampledDays`，总测量数 `samples`，成功数 `successes` 及按测量次数汇总的 `successRatePercent`。无样本的时段成功率为 `null`。两段每一天都至少有一次有效测量时，`complete` 为 `true`，`successRateDeltaPercentagePoints` 为近期减前期的显示成功率，保留一位小数。只要有一天缺测，变化量就为 `null`，仍可查看两段各自的统计。
+
+JSON 和文本共用相同结果。两段的采样节点和样本量可能不同，数据仅来自本页保留历史。`complete` 只描述日期覆盖情况。
+
 Phase 16 adds `dailyCoverage.sampledDayPercent`, the sampled-day share of this
 bounded window, rounded to one decimal place (null for an empty window). The
 text report carries the same percentage; it does not change completeness or

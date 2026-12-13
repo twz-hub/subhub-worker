@@ -49,6 +49,9 @@ export interface SourceFailoverDecision {
   cooldownRemainingMs: number | null;
   eligibleBackupCount: number;
   eligibleBackupPercent: number | null;
+  eligibleBackupAlternativesAfterSelection: number | null;
+  cooldownEndProjection: { afterMs: number; selectedBackupFresh: boolean; eligibleAlternatives: number } | null;
+  backupBlockerCounts: Record<SourceFailoverEligibilityReason, number>;
   primary: SourceFailoverHealth;
   backups: SourceFailoverHealth[];
   notification: boolean;
@@ -72,6 +75,8 @@ export interface SourceFailoverHealth {
   successStaleOverdueMs: number | null;
   lastErrorAgeMs: number | null;
   eligible: boolean;
+  consecutiveSuccessesToEligibility: number | null;
+  eligibilityRecoveryUnavailableReason: 'failure_rate_zero' | 'counter_limit' | null;
   eligibilityReasons: SourceFailoverEligibilityReason[];
   activeError: 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed' | null;
 }
@@ -85,6 +90,13 @@ export interface SourceFailoverPlan {
   generatedAt: number;
   automaticSwitching: false;
   decisions: SourceFailoverDecision[];
+  selectionDependencies: Array<{ sourceId: string; selectedAsPrimary: number; selectedAsBackup: number; groupsWithoutAlternative: number }>;
+  selectionLossScenarios: Array<{ unavailableSourceId: string; groupsWithoutAlternative: number;
+    replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number }> }>;
+  selectionConcentration: { selectedGroups: number; distinctSelectedSources: number; largestSourceSharePercent: number | null;
+    herfindahlIndex: number | null };
+  recoverySummary: { alreadyEligible: number; oneSuccess: number; multipleSuccesses: number;
+    failureRateZero: number; counterLimit: number };
   state: SourceFailoverState;
 }
 
@@ -144,7 +156,7 @@ function sourceObservation(input: unknown): SyncObservationsState {
   return normalizeSyncObservations({ sources: input });
 }
 
-function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
+function baseHealth(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
   const attempts = observation.attempts, successes = observation.successes;
   const failureRate = attempts ? Math.max(0, attempts - successes) / attempts : null;
   const failureRateMarginPercentagePoints = failureRate === null ? null
@@ -175,7 +187,35 @@ function health(id: string, observation: SourceSyncObservation, nowMs: number, p
     failureCountHeadroom,
     lastAttemptAt, attemptAgeMs, timestampOrder, lastSuccessAt, successAgeMs, successStaleAt, successStaleRemainingMs,
     successStaleOverdueMs, lastErrorAgeMs,
-    eligible: eligibilityReasons.length === 0, eligibilityReasons, activeError };
+    eligible: eligibilityReasons.length === 0, consecutiveSuccessesToEligibility: null,
+    eligibilityRecoveryUnavailableReason: null, eligibilityReasons, activeError };
+}
+
+function health(id: string, observation: SourceSyncObservation, nowMs: number, policy: SourceFailoverPolicy): SourceFailoverHealth {
+  const current = baseHealth(id, observation, nowMs, policy);
+  if (current.eligible) return { ...current, consecutiveSuccessesToEligibility: 0 };
+  if (policy.maxFailureRate === 0 && current.attempts > current.successes) {
+    return { ...current, consecutiveSuccessesToEligibility: null, eligibilityRecoveryUnavailableReason: 'failure_rate_zero' };
+  }
+  const maximumAdditional = Number.MAX_SAFE_INTEGER - current.attempts;
+  const reachesEligibility = (additional: number) => baseHealth(id, {
+    ...observation,
+    attempts: current.attempts + additional,
+    successes: current.successes + additional,
+    lastSyncAt: nowMs,
+    lastAttemptAt: nowMs,
+    lastError: null,
+  }, nowMs, policy).eligible;
+  if (maximumAdditional < 1 || !reachesEligibility(maximumAdditional)) {
+    return { ...current, consecutiveSuccessesToEligibility: null, eligibilityRecoveryUnavailableReason: 'counter_limit' };
+  }
+  let lower = Math.max(1, current.attemptsBelowMinimum), upper = maximumAdditional;
+  while (lower < upper) {
+    const middle = lower + Math.floor((upper - lower) / 2);
+    if (reachesEligibility(middle)) upper = middle;
+    else lower = middle + 1;
+  }
+  return { ...current, consecutiveSuccessesToEligibility: lower };
 }
 
 function primaryReason(primary: SourceFailoverHealth): SourceFailoverReason {
@@ -204,13 +244,22 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const backups = group.backupSourceIds.map(id => health(id, observations.sources[id] ?? {
       attempts: 0, successes: 0, lastHashHit: 0, lastSyncAt: null, lastAttemptAt: null, lastHashHitAt: null, observedSince: null, lastError: null,
     }, nowMs, policy));
-    const eligibleBackupCount = backups.filter(backup => backup.eligible).length;
+    const backupBlockerCounts: Record<SourceFailoverEligibilityReason, number> = {
+      INSUFFICIENT_ATTEMPTS: 0, NO_SUCCESS: 0, FAILURE_RATE_EXCEEDED: 0,
+      SUCCESS_TIME_UNKNOWN: 0, SUCCESS_STALE: 0, ACTIVE_SYNC_ERROR: 0,
+    };
+    let eligibleBackupCount = 0;
+    for (const backup of backups) {
+      if (backup.eligible) eligibleBackupCount++;
+      for (const blocker of backup.eligibilityReasons) backupBlockerCounts[blocker]++;
+    }
     const eligibleBackupPercent = backups.length
       ? Math.round(eligibleBackupCount * 1000 / backups.length) / 10 : null;
     const previous = nextState.groups[group.id];
     let status: SourceFailoverStatus = 'unknown', reason: SourceFailoverReason = primaryReason(primary);
     let selectedSourceId: string | null = primary.eligible ? primary.sourceId : null;
     let backupPriorityIndex: number | null = null;
+    let cooldownEndProjection: SourceFailoverDecision['cooldownEndProjection'] = null;
     let cooldownRemainingMs: number | null = null;
     let notification = false;
     if (!policy.enabled) { status = 'disabled'; reason = 'PRIMARY_UNKNOWN'; }
@@ -231,10 +280,69 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
           status = 'failover_recommended'; reason = 'FAILOVER_RECOMMENDED'; notification = true;
           Object.defineProperty(nextState.groups, group.id, { value: { lastRecommendedSourceId: candidate.sourceId, lastRecommendedAt: nowMs }, enumerable: true, writable: true, configurable: true });
         }
+        const afterMs = cooldownRemainingMs ?? policy.cooldownSeconds * 1000;
+        const staysFresh = (backup: SourceFailoverHealth) => backup.eligible &&
+          backup.successStaleRemainingMs !== null && backup.successStaleRemainingMs >= afterMs;
+        cooldownEndProjection = { afterMs, selectedBackupFresh: staysFresh(candidate),
+          eligibleAlternatives: backups.filter(backup => backup !== candidate && staysFresh(backup)).length };
       }
     }
     decisions.push({ groupId: group.id, primarySourceId: group.primarySourceId, status, reason, primaryReason: primaryReason(primary),
-      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, eligibleBackupCount, eligibleBackupPercent, primary, backups, notification });
+      selectedSourceId, backupPriorityIndex, cooldownRemainingMs, eligibleBackupCount, eligibleBackupPercent,
+      eligibleBackupAlternativesAfterSelection: backupPriorityIndex === null ? null : eligibleBackupCount - 1,
+      cooldownEndProjection, backupBlockerCounts, primary, backups, notification });
   }
-  return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false, decisions, state: nextState };
+  const sourceHealth = new Map<string, SourceFailoverHealth>();
+  const dependencies = new Map<string, SourceFailoverPlan['selectionDependencies'][number]>();
+  const replacementCounts = new Map<string, Map<string, number>>();
+  for (const decision of decisions) {
+    sourceHealth.set(decision.primary.sourceId, decision.primary);
+    for (const backup of decision.backups) sourceHealth.set(backup.sourceId, backup);
+    const selected = decision.selectedSourceId;
+    if (decision.status === 'disabled' || selected === null) continue;
+    const entry = dependencies.get(selected) ?? { sourceId: selected, selectedAsPrimary: 0, selectedAsBackup: 0, groupsWithoutAlternative: 0 };
+    if (decision.backupPriorityIndex === null) entry.selectedAsPrimary++;
+    else entry.selectedAsBackup++;
+    const replacement = decision.backups.find(backup => backup.eligible && backup.sourceId !== selected);
+    if (!replacement) entry.groupsWithoutAlternative++;
+    else {
+      const counts = replacementCounts.get(selected) ?? new Map<string, number>();
+      counts.set(replacement.sourceId, (counts.get(replacement.sourceId) ?? 0) + 1);
+      replacementCounts.set(selected, counts);
+    }
+    dependencies.set(selected, entry);
+  }
+  const recovery = { alreadyEligible: 0, oneSuccess: 0, multipleSuccesses: 0, failureRateZero: 0, counterLimit: 0 };
+  for (const item of sourceHealth.values()) {
+    if (item.eligible) recovery.alreadyEligible++;
+    else if (item.consecutiveSuccessesToEligibility === 1) recovery.oneSuccess++;
+    else if (item.consecutiveSuccessesToEligibility !== null) recovery.multipleSuccesses++;
+    else if (item.eligibilityRecoveryUnavailableReason === 'failure_rate_zero') recovery.failureRateZero++;
+    else recovery.counterLimit++;
+  }
+  const selectionDependencies = [...dependencies.values()].sort((left, right) =>
+    right.groupsWithoutAlternative - left.groupsWithoutAlternative ||
+    (right.selectedAsPrimary + right.selectedAsBackup) - (left.selectedAsPrimary + left.selectedAsBackup) ||
+    (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
+  const selectionLossScenarios = selectionDependencies.map(({ sourceId: unavailableSourceId, groupsWithoutAlternative }) => {
+    const replacements = Array.from(replacementCounts.get(unavailableSourceId) ?? [], ([sourceId, redirectedGroups]) => {
+      const current = dependencies.get(sourceId);
+      const totalSelectedGroups = redirectedGroups + (current?.selectedAsPrimary ?? 0) + (current?.selectedAsBackup ?? 0);
+      return { sourceId, redirectedGroups, totalSelectedGroups };
+    }).sort((left, right) => right.redirectedGroups - left.redirectedGroups ||
+      (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
+    return { unavailableSourceId, groupsWithoutAlternative, replacements };
+  });
+  const selectedGroups = selectionDependencies.reduce((sum, entry) => sum + entry.selectedAsPrimary + entry.selectedAsBackup, 0);
+  const largestSelectionCount = selectionDependencies.reduce((largest, entry) =>
+    Math.max(largest, entry.selectedAsPrimary + entry.selectedAsBackup), 0);
+  const herfindahlIndex = selectedGroups ? Math.round(selectionDependencies.reduce((sum, entry) => {
+    const count = entry.selectedAsPrimary + entry.selectedAsBackup;
+    return sum + count * count;
+  }, 0) * 100_000 / (selectedGroups * selectedGroups)) / 10 : null;
+  const selectionConcentration = { selectedGroups, distinctSelectedSources: selectionDependencies.length,
+    largestSourceSharePercent: selectedGroups ? Math.round(largestSelectionCount * 1000 / selectedGroups) / 10 : null,
+    herfindahlIndex };
+  return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false,
+    decisions, selectionDependencies, selectionLossScenarios, selectionConcentration, recoverySummary: recovery, state: nextState };
 }

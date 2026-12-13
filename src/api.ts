@@ -6,13 +6,13 @@ import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { normalizeSettings, readVerifiedBackup, restoreBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { healthTrends } from './health-trends';
-import { evaluateHealthAlerts, normalizeHealthAlertRules } from './health-alerts';
+import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
 import { evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { normalizeSourceLabelsValue } from './source-labels';
 import { parseRegionalProbeBatch } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
-import { explainHealthScores } from './score-explanations';
+import { explainHealthScores, SCORE_SNAPSHOT_LIMITS } from './score-explanations';
 import { parseDistributionOrderHints, orderDistributionNodes, validateDistributionOrderPolicy } from './distribution-order';
 import { normalizeRetentionPolicy, retentionLimits } from './retention-policy';
 import { protocolCompatibilityMatrix } from './protocol-matrix';
@@ -40,10 +40,10 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import { sourceHealthForecastReport } from './source-health-forecast';
-import { planNodePoolBatch } from './node-pool-optimizer';
+import { parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
-import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, type ExportCompatibilityFormat } from './export-compatibility-v2';
+import { buildExportCompatibilityPlan, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 export { nodeView } from './node-view';
 
@@ -116,19 +116,23 @@ export async function withDataLock<T>(env: Env, fn: () => Promise<T>, allowSeria
 
 const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
+    const params = ctx.url.searchParams;
     let invalid = false;
-    ctx.url.searchParams.forEach((_value, key) => { if (!['limit', 'after'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
-    const limit = ctx.url.searchParams.get('limit') ?? '3';
-    const after = ctx.url.searchParams.get('after');
-    if (invalid || !/^(?:[1-9]|[1-9]\d|100)$/.test(limit) || after !== null && !/^[\w-]{1,128}$/.test(after)) {
+    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
+    const limit = params.get('limit') ?? '3';
+    const after = params.get('after');
+    const wrap = params.get('wrap') ?? '1';
+    if (invalid || !/^(?:[1-9]|[1-9]\d|100)$/.test(limit) || after !== null && !/^[\w-]{1,128}$/.test(after) ||
+        wrap !== '0' && wrap !== '1') {
       throw new PublicError('节点池计划参数无效');
     }
+    const priority = parseNodePoolPriority(params.get('priority'));
     const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
     const nowMs = Date.now();
     return ok({ ...planNodePoolBatch(rows.results.map(row => {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
-    }), Number(limit), after), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
+    }), Number(limit), after, wrap === '1', priority), scope: 'read_only_pool_selection_plan', schedulerChanged: false });
   },
   'GET /api/subs/sla': async ctx => {
     if (ctx.url.search) throw new PublicError('来源 SLA 查询参数无效');
@@ -253,34 +257,44 @@ const routes: Record<string, Handler> = {
     return ok({ ...plan, scope: 'complete_bounded_inventory_dedup_plan', metrics: { inventoryNodeCount: rows.results.length } });
   },
   'GET /api/export/compatibility': async ctx => {
-    const format = ctx.url.searchParams.get('format');
-    let invalid = false;
-    ctx.url.searchParams.forEach((_value, key) => { if (!['format', 'limit'].includes(key) || ctx.url.searchParams.getAll(key).length !== 1) invalid = true; });
-    const limit = ctx.url.searchParams.get('limit') ?? '500';
-    if (invalid || (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
-        !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limit)) throw new PublicError('导出兼容性查询参数无效');
+    const params = ctx.url.searchParams;
+    const format = params.get('format');
+    const summaryOnly = params.get('summary') === '1';
+    const issuesOnly = params.get('issues') === '1';
+    const allowed = new Set(['format', 'limit', 'summary', 'issues']);
+    params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('导出兼容性查询参数无效'); });
+    const limitText = params.get('limit') ?? '500';
+    if ((params.has('summary') && !summaryOnly) || (params.has('issues') && !issuesOnly) || (issuesOnly && summaryOnly) ||
+        (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
+        !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limitText)) throw new PublicError('导出兼容性查询参数无效');
+    const limit = Number(limitText);
     const formats = format ? [format as ExportCompatibilityFormat] : EXPORT_COMPATIBILITY_FORMATS;
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
     const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
-    const plans = formats.map(target => {
+    const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
+    const summary = { lossless: 0, partial: 0, unsupported: 0 };
+    const byFormat = formats.map(target => {
       const templateTarget = target === 'mihomo' ? 'clash' : target;
-      const templated = template ? applyExportTemplate(inventory, template, templateTarget as ExportTemplateTarget) : inventory;
+      const templated = template ? applyExportTemplate(inventory, template, templateTarget) : inventory;
       const grouped = smartGroups ? applySmartGroups(templated, smartGroups) : templated;
       const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
-        !!node.detail?.server && !!node.detail?.port).slice(0, Number(limit)).map(node => ({ id: node.id, detail: node.detail }));
-      return buildExportCompatibilityPlan(selected, [target as ExportCompatibilityFormat]);
+        !!node.detail?.server && !!node.detail?.port);
+      const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
+      summary.lossless += plan.summary.lossless;
+      summary.partial += plan.summary.partial;
+      summary.unsupported += plan.summary.unsupported;
+      if (!summaryOnly) for (const node of plan.nodes) {
+        if (issuesOnly && !hasExportIssue(node.diagnostics[0])) continue;
+        const current = nodesById.get(node.id);
+        if (current) current.diagnostics.push(...node.diagnostics);
+        else nodesById.set(node.id, node);
+      }
+      return { ...plan.byFormat[0], selectedNodes: selected.length, truncated: selected.length > limit };
     });
-    const nodesById = new Map<string, { id: string; diagnostics: unknown[] }>();
-    const summary = { lossless: 0, partial: 0, unsupported: 0 };
-    for (const plan of plans) for (const node of plan.nodes) {
-      const current = nodesById.get(node.id) || { id: node.id, diagnostics: [] };
-      current.diagnostics.push(...node.diagnostics);
-      nodesById.set(node.id, current);
-    }
-    for (const plan of plans) Object.assign(summary, { lossless: summary.lossless + plan.summary.lossless,
-      partial: summary.partial + plan.summary.partial, unsupported: summary.unsupported + plan.summary.unsupported });
-    return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], nodes: [...nodesById.values()], summary,
-      limits: { perFormatNodes: Number(limit), truncated: inventory.length > Number(limit) } });
+    return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
+      ...(issuesOnly ? { issuesOnly: true } : {}),
+      ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
+      limits: { perFormatNodes: limit, truncated: inventory.length > limit } });
   },
   'POST /api/alerts/channels/preview': async ctx => {
     if (Object.keys(ctx.data).length !== 2 || !Object.hasOwn(ctx.data, 'policy') || !Object.hasOwn(ctx.data, 'events')) throw new PublicError('告警渠道预览参数无效');
@@ -391,8 +405,24 @@ const routes: Record<string, Handler> = {
     return ok({ policy, limits: retentionLimits(policy) });
   },
   'GET /api/health/scores': async ctx => {
-    const trends = await healthTrends(ctx.env, ctx.url);
-    return ok({ ...explainHealthScores(trends), history: ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null });
+    const selection = new URL(ctx.url);
+    const values = selection.searchParams.getAll('minDrops');
+    const minDrops = values.length ? Number(values[0]) : null;
+    if (minDrops !== null) {
+      if (values.length !== 1 || !/^[1-9]\d*$/.test(values[0]) || minDrops > SCORE_SNAPSHOT_LIMITS.maxPerNode) {
+        throw new PublicError('连续降分次数无效');
+      }
+      if (!ctx.env.CLOUD?.scoreSnapshots) return fail('连续降分筛选需要评分快照服务', 503);
+      selection.searchParams.delete('minDrops');
+    }
+    const trends = await healthTrends(ctx.env, selection);
+    const history = ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null;
+    const scores = explainHealthScores(trends, history);
+    if (minDrops === null) return ok({ ...scores, history, nextCursor: trends.nextCursor });
+    const nodes = scores.nodes.filter(node => (node.snapshotHistory?.consecutiveDrops ?? 0) >= minDrops);
+    const matches = new Set(nodes.map(node => node.id));
+    return ok({ ...scores, nodes, history: history && { ...history, nodes: history.nodes.filter(node => matches.has(node.id)) },
+      filter: { minDrops, selectedNodes: scores.nodes.length, matchingNodes: nodes.length }, nextCursor: trends.nextCursor });
   },
   'POST /api/health/scores/snapshot': async ctx => {
     if (!ctx.env.CLOUD?.captureScoreSnapshots) return fail('评分快照需要云端协调器', 503);
@@ -468,10 +498,18 @@ const routes: Record<string, Handler> = {
     return ok({ revoked: true });
   },
   'GET /api/health/alerts': async ctx => {
+    const selection = new URL(ctx.url);
+    const preview = selection.searchParams.get('preview') ?? '0';
+    if (selection.searchParams.getAll('preview').length > 1 || (preview !== '0' && preview !== '1')) {
+      throw new PublicError('健康告警预览参数无效');
+    }
+    selection.searchParams.delete('preview');
     const settings = await getSettings(ctx.env);
     const config = normalizeHealthAlertRules(settings.health_alert_rules);
-    if (config.enabled && !ctx.env.CLOUD?.evaluateHealthAlerts) return fail('健康告警需要云端协调器', 503);
-    const trends = await healthTrends(ctx.env, ctx.url);
+    const available = preview === '1' ? ctx.env.CLOUD?.previewHealthAlerts : ctx.env.CLOUD?.evaluateHealthAlerts;
+    if (config.enabled && !available) return fail('健康告警需要云端协调器', 503);
+    const trends = await healthTrends(ctx.env, selection);
+    if (preview === '1') return ok(ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends));
     return ok(ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report);
   },
   'POST /api/subs/preflight': async ctx => {

@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types.ts';
-import type { AdminAuditEvent } from '../src/audit-log.ts';
+import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -37,8 +37,46 @@ function fixture(role: 'admin' | 'user') {
     method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://panel.invalid', ...(authenticated ? { Cookie: cookie } : {}) },
     body: JSON.stringify(data),
   }), env);
-  return { env, events, request, failAudit: () => { failAudit = true; } };
+  const read = (path: string, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    headers: authenticated ? { Cookie: cookie } : {},
+  }), env);
+  return { env, events, request, read, failAudit: () => { failAudit = true; } };
 }
+
+test('audit query exposes inclusive since and matching counts only to administrators without recording reads', async () => {
+  const view = fixture('admin');
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  const since = new Date(now).toISOString();
+  const event = { action: 'POST /api/settings', status: 200 };
+  const state = appendAuditLog(appendAuditLog(null, event, now - 1), event, now);
+  view.env.CLOUD!.adminAuditLog = url => auditLogPage(state, url, now);
+  for (const prefix of ['/api', '/api/v1']) {
+    const path = `${prefix}/audit?since=${since}&until=${since}`;
+    assert.equal((await view.read(path, false)).status, 401);
+    assert.equal((await fixture('user').read(path)).status, 403);
+    const response = await view.read(path);
+    assert.equal(response.status, 200);
+    const body = await response.json() as ReturnType<typeof auditLogPage>;
+    assert.deepEqual(body.filters, { since, until: since, action: null, outcome: null });
+    assert.equal(body.matchingEntries, 1);
+    assert.deepEqual(body.matchingSummary, { byAction: [{ action: event.action, count: 1 }],
+      byStatus: [{ status: 200, count: 1 }], byOutcome: { success: 1, rejected: 0, failed: 0 },
+      byUtcDay: [{ day: '2026-12-12', count: 1, byOutcome: { success: 1, rejected: 0, failed: 0 } }],
+      longestFailureRun: null });
+    assert.equal(body.retention.retainedEntries, 2);
+    assert.deepEqual(body.retention.sequenceGaps, { adjacentGapCount: 0, omittedIdCount: 0, largestGap: null });
+    assert.deepEqual(body.retention.recentActivity, { since: '2026-12-11T12:00:00.000Z', until: since,
+      entries: 2, byOutcome: { success: 2, rejected: 0, failed: 0 },
+      byAction: [{ action: 'POST /api/settings', count: 2 }] });
+    assert.deepEqual(body.retention.expiringByAction, []);
+    assert.deepEqual(body.entries.map(entry => entry.id), [2]);
+    assert.doesNotMatch(JSON.stringify(body), /PRIVATE/);
+    const rejected = await view.read(`${prefix}/audit?since=PRIVATE_VALUE`);
+    assert.equal(rejected.status, 400);
+    assert.doesNotMatch(await rejected.text(), /PRIVATE/);
+  }
+  assert.deepEqual(view.events, []);
+});
 
 test('only authenticated admin actions are audited, without request bodies or identities', async () => {
   const view = fixture('admin');

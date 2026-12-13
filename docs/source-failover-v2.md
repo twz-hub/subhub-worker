@@ -1,5 +1,27 @@
 # Subscription source failover (phase 2)
 
+## Phase 20 eligibility recovery estimate
+
+Each decision's `primary` and `backups[]` now includes
+`consecutiveSuccessesToEligibility`. It is the smallest number of consecutive
+successful syncs at the report time after which that source meets the same
+attempt, failure-rate, success-timestamp, freshness and active-error rules used
+by the current eligibility decision. An already eligible source reports `0`.
+The projection advances attempts and successes, updates successful-sync time,
+and clears an active sync error for each hypothetical success. It reports
+`eligibilityRecoveryUnavailableReason: "failure_rate_zero"` when failures
+cannot be cleared under a zero failure-rate limit, and
+`eligibilityRecoveryUnavailableReason: "counter_limit"` when the maximum safe
+cumulative attempt counter is insufficient. Otherwise that reason is `null`.
+
+`recoverySummary` counts unique sources visible across the plan's configured
+groups, avoiding duplicate totals when a source is shared between groups. It
+includes already eligible sources, those needing one or multiple successes,
+and the two distinct unreachable conditions. It is diagnostic only: a
+projected success never clears observed errors or changes selection, cooldown,
+notification, subscription ownership or active traffic. `automaticSwitching`
+remains false.
+
 `src/source-failover-v2.ts` produces a bounded, deterministic administrator advisory from retained sync observations. A policy declares a primary source and up to eight ordered backup source IDs per group. A backup is eligible only when it has enough attempts, a bounded failure rate, a recent successful sync, and no active sync error.
 
 The planner never fetches a source, mutates subscriptions, changes node ownership, or switches traffic. It returns `automaticSwitching: false`; `failover_recommended` is a notification/selection suggestion for a separately authorized workflow. `quota_limited` and `parse_failed` primary errors are held rather than switching automatically, because they do not prove a provider outage. A cooldown suppresses duplicate notifications but retains the candidate in the decision.
@@ -63,3 +85,78 @@ the absolute millisecond timestamp at which the configured successful-sync
 freshness boundary is reached, or `null` when no valid past success timestamp is
 available. The existing stale rule remains strictly greater-than this boundary;
 this field is explanatory only.
+
+Phase 18 adds `decisions[].backupBlockerCounts`. For each of the six fixed
+`eligibilityReasons` codes, the count is the number of configured backups in
+that group reporting the code. Each count ranges from zero to the group's
+backup count (at most eight). A backup can report several blockers, so the sum
+can exceed the number of ineligible backups. The primary is excluded. All six
+keys are present even when the backup list is empty or every backup qualifies,
+in which case all counts are zero. These counts leave selection, notifications
+and cooldown state unchanged.
+
+Phase 19 adds `eligibleBackupAlternativesAfterSelection`. When an eligible
+backup is selected (including during cooldown), this reports how many eligible
+backups remain after it in the configured priority order. A value of zero means
+the selected backup is the last currently eligible fallback; a positive value
+counts later candidates only. It is `null` when the primary is selected, no
+backup qualifies, the primary decision is held, or failover is disabled. The
+count ranges from zero to seven, exposes no additional source data, and does
+not change candidate selection or cooldown state.
+
+`cooldownEndProjection` estimates how many options will remain if there are
+no new sync observations. It is `null` unless a backup is selected. `afterMs`
+is the full cooldown for a new recommendation or the remaining time for a
+suppressed one. `selectedBackupFresh` says whether the selected backup's
+last success will still meet the freshness limit then. `eligibleAlternatives`
+counts other currently eligible backups whose last success will still meet
+that limit. An observation exactly at the age limit still qualifies. These
+values help flag a fallback that may go stale before another notification
+can be sent. The preview does not schedule checks or save the returned state.
+
+## Phase 21 shared selection dependencies
+
+`selectionDependencies` shows how many groups rely on each selected source.
+`selectedAsPrimary` counts healthy primary selections. `selectedAsBackup`
+counts recommendations, including those in cooldown. Disabled groups and
+groups with no selection contribute nothing. The same source can have both
+roles across groups and appears only once, with at most 100 entries per plan.
+
+`groupsWithoutAlternative` counts groups that would have no eligible source
+left if this source became unavailable and every other observation stayed
+unchanged. A selected primary has an alternative if any backup qualifies.
+A selected backup needs at least one other eligible backup. The list sorts by
+groups without alternatives descending, then by total selections descending,
+then by source ID in ascending ASCII order. These counts describe the current
+preview. They do not measure traffic or change selection or notification state.
+
+## Phase 22 selection concentration
+
+`selectionConcentration` summarizes how concentrated current primary and
+backup selections are. `selectedGroups` counts enabled groups with a selected
+source, counting each group once. `distinctSelectedSources` is the number of
+selected sources. `largestSourceSharePercent` is the share of groups assigned
+to the most-used source, rounded to one decimal place. `herfindahlIndex` is the
+Herfindahl concentration index on a 0–10,000 scale, rounded to one decimal;
+it sums the squared source shares. No selected groups returns zero counts and
+`null` percentages/index. This supplements per-source dependency detail with
+one bounded concentration signal. It does not measure traffic or change
+selection, cooldown, notifications, or state.
+
+## Phase 23 single-source loss scenarios
+
+`selectionLossScenarios` considers each selected source unavailable in turn,
+in `selectionDependencies` order. Each scenario holds all other observations
+fixed. For each group currently selecting `unavailableSourceId`, it picks the
+first eligible backup other than that source, in the group's configured order.
+This includes groups with a recommendation in cooldown. Disabled groups and
+groups without a selection are excluded.
+
+Each `replacements` entry shows the `sourceId`, the number of affected groups
+that would redirect to it (`redirectedGroups`) and its resulting group count
+including current selections in either role (`totalSelectedGroups`). Entries
+sort by redirected count descending, then source ID in ascending ASCII order.
+The redirected counts plus `groupsWithoutAlternative` account for every group
+currently selecting the unavailable source. At most 100 groups contribute
+across all scenarios. This preview estimates group counts only. It neither
+predicts traffic or provider capacity nor changes recommendations or state.

@@ -30,8 +30,9 @@ unknown evidence; this is contextual only and does not change matching.
 
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
 Phase 16 adds `suppressionUntil`, the UTC instant when the active suppression
-window ends; it is null when notification is not suppressed. It corresponds
-to `suppressionRemainingMs` and does not change notification timing.
+window ends. It is null when notification is not suppressed or the deadline
+exceeds the supported date range. In the latter case `suppressed` and
+`suppressionRemainingMs` still describe the window.
 
 Phase 17 adds four fixed counts to `evaluations[].unknownReasons`.
 `insufficient_samples`, `unusable_evidence_time`, `insufficient_successes`, and
@@ -66,4 +67,52 @@ UDP 不支持、平台限制和无效历史不参与测量，样本不足不触�
 
 默认选择前 50 个节点。同一规则的抑制窗口跨节点选择共享，因此恢复仅表示当前所选观测窗口中未再匹配。活动事件持续未恢复时遵守 `suppressSeconds`，只有当前所选页证据完整并且无节点匹配时才会关闭既有事件。空选择或证据不足保持原活动状态，不发出虚假恢复通知。有效证据充足且所选观测恢复后输出固定恢复码（延迟规则为 `HEALTH_LATENCY_RECOVERED`，成功率规则为 `HEALTH_SUCCESS_RATE_RECOVERED`），随后同一规则再次命中可立即通知。历史 v1 DO 状态按活动事件迁移，避免升级瞬间重复通知。
 
+## 十八期 · 逐规则事件状态
+
+`active` 仅列出本次匹配的规则。即使 `active` 为空，仍可能有尚未确认恢复的事件。管理员可查看 `evaluations[].incidentStatus` 来区分以下情况。
+
+| `incidentStatus` | 当前所选页的评估结果 |
+| --- | --- |
+| `opened` | 本次命中，开启新事件。已恢复后再次命中也属于此类。 |
+| `ongoing` | 同一事件继续命中。`active[].suppressed` 和 `notify` 区分抑制和再次通知。 |
+| `recovery_pending` | 已有活动事件，本次无命中但页为空或证据不全。保留原事件，等待完整证据。 |
+| `recovered` | 本次证据完整且无命中，关闭此前活动事件并生成恢复码。 |
+| `clear` | 证据完整且无命中，无活动事件需要关闭。 |
+| `unknown` | 无活动事件，本次无命中且页为空或证据不全。 |
+
+`incidentLastNotifiedAt` 记录该事件最近一次未受抑制的问题通知时间（UTC ISO 8601）。抑制、等待恢复和本次确认恢复均保留原时间。`clear`、`unknown` 返回 `null`。相同通知码在 `notifications` 中合并，每条规则独立记录时间。该时间无法证明外部消息投递成功。
+
+`incidentResetByRuleChange` 只在同 ID 的旧活动事件因规则参数变化被舍弃的当次评估为 `true`。新规则独立计算状态和通知时间，旧事件不会生成恢复码。规则关闭时 `evaluations` 为空。以上字段复用现有 DO 状态，不增加持久化字段或 D1 写入。
+
 监控只有显式 `SUBHUB_MONITOR_HEALTH_ALERTS_ENABLED=true` 且提供管理员会话时才调用该 API，只转发固定通知码。轮询消费抑制窗口，投递失败不会撤销已消费窗口。
+
+## 十九期 · 预览告警与恢复
+
+管理员可用 `GET /api/health/alerts?preview=1&days=7&ids=node-a,node-b` 试算一次正式评估。预览沿用当前规则、协调器中的事件和抑制时间，以及同一节点选择的趋势缓存。它不会开启或关闭事件，也不会消费或延长通知抑制窗口。普通请求和 `preview=0` 保留正式评估行为。`/api/v1/health/alerts` 同样支持这两种用法。
+
+- `preview` 为 `true` 时，`notifications` 固定为空数组，`active[].notify` 固定为 `false`。`wouldNotify` 列出预计生成的问题或恢复码，相同码只出现一次。`active[].wouldNotify` 表示对应的命中规则是否会生成问题通知。
+- `evaluations[]` 显示假设此刻正式评估后的事件状态和通知时间。例如，活动事件在所选页证据完整且全部恢复时，预览显示 `recovered` 并列出预计恢复码。下一次正式评估仍会读取原活动事件，并根据当时的证据重新判定。
+- `preview` 只接受单个 `0` 或 `1`，空值、重复值和其他值均返回 400。启用规则时，缺少协调器预览能力将返回 503。关闭规则时可返回空预览。两种请求均按原规则计入重型读取限额。
+
+## 二十期 · 接近告警阈值的节点
+
+正式评估和预览均返回 `evaluations[].thresholdApproach`，只统计所选页中证据可用、当前未命中该规则的节点。管理员可以据此判断是否有节点接近阈值，无需逐个核对测量记录。
+
+- `margin` 取规则阈值的 10%，最小为 1。成功率和下降幅度的单位为百分点，延迟的单位为毫秒。
+- `approachingNodes` 统计与告警边界的距离小于或等于 `margin` 的节点。成功率阈值为 80% 时，80% 到 88% 均计入。延迟恰好等于阈值时也计入。下降幅度等于阈值时已经命中规则，排除在外。
+- `closestGap` 是所有可评估且未命中节点的最小距离，可能大于 `margin`。没有这类节点时返回 `null`。
+
+距离和 `margin` 四舍五入到小数点后六位再比较。提示只反映本次观测，未预测变化方向。实际规则按原精度判断，提示不触发告警，不改变恢复、抑制或通知状态。
+
+## 二十一期 · 抑制结束时的测量有效性
+
+正式评估和预览在 `active[].suppressionEndProjection` 中估算，若没有新测量，当前命中规则的节点在抑制窗口结束时还有多少符合 24 小时时效要求。
+
+- `afterMs` 是距窗口结束的毫秒数。已抑制的规则使用剩余时间，新通知或预览中预计通知的规则使用完整的 `suppressSeconds × 1000`。
+- `matchedEvidenceValid` 统计届时最新 TCP 测量年龄仍小于或等于 24 小时的命中节点数。`matchedEvidenceExpired` 统计届时超过 24 小时的命中节点数。两项之和为当前的 `matchedNodes`。
+
+这项估算只检查当前所选页的证据时间。它不会重算滚动历史窗口内的样本数或指标，也不会触发测量或安排通知。全部命中证据即将过期时，可优先复测。证据过期本身无法确认事件恢复。
+
+## 二十二期 · 命中告警的测量年龄
+
+`active[].matchedEvidenceAgeMs` 汇总当前命中节点最新 TCP 测量的年龄，按该告警命中节点单独统计。`oldest` 是最大年龄；`median` 是中位数（偶数样本取中间两值平均并四舍五入到毫秒）；`p90` 使用 nearest-rank P90。至少有一个命中节点时三个值均为非负毫秒数。此摘要只用于判断当前告警证据的陈旧程度，不改变证据有效性门槛、规则状态、抑制或通知。

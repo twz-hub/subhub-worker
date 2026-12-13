@@ -25,15 +25,47 @@ function sampleShares({ samples, coverage }: Trends['nodes'][number]) {
     skippedSampleSharePercent: share(coverage.skippedSamples) };
 }
 
-export function explainHealthScores(trends: Trends) {
-  return { version: 1, scope: 'selected_nodes_retained_tcp_score_explanations', generatedAt: trends.generatedAt,
-    window: { days: trends.window.days, from: trends.window.from, through: trends.window.through, timezone: 'UTC' },
-    method: { name: 'retained_tcp_success_percentage', expression: 'round(successes / samples * 100)',
-      minimumSamples: 3, maximumRetainedSamplesPerNode: 40, latencyAffectsScore: false,
-      regionalObservationsAffectScore: false, notAnSla: true },
-    nodes: trends.nodes.slice(0, 100).map(node => ({ id: node.id, score: node.score,
-      samplesUntilScored: Math.max(0, 3 - node.samples),
-      samplesUntilTrend: Math.max(0, 6 - node.samples),
+function scoreChange(current: number | null, previous: number | null) {
+  if (previous === null) return current === null ? 'bothUnscored' : 'newlyScored';
+  if (current === null) return 'noLongerScored';
+  return current > previous ? 'higher' : current < previous ? 'lower' : 'unchanged';
+}
+
+function summarizeSnapshotHistory(current: number | null, snapshots: ScoreSnapshot[]) {
+  const scores = snapshots.map(item => item.score).filter(score => score !== null);
+  let consecutiveDrops = 0, consecutiveGains = 0;
+  let newer = current;
+  for (const { score } of snapshots) {
+    if (newer === null || score === null || newer === score) break;
+    if (newer < score && !consecutiveGains) consecutiveDrops++;
+    else if (newer > score && !consecutiveDrops) consecutiveGains++;
+    else break;
+    newer = score;
+  }
+  return { priorSnapshots: snapshots.length, scoredSnapshots: scores.length,
+    minimumScore: scores.length ? Math.min(...scores) : null, maximumScore: scores.length ? Math.max(...scores) : null,
+    consecutiveDrops, consecutiveGains };
+}
+
+export function explainHealthScores(trends: Trends, history: ReturnType<typeof scoreSnapshotReport> | null = null) {
+  const observedThrough = Date.parse(trends.generatedAt);
+  const byNode = new Map(history?.nodes.map(node => [node.id, node.snapshots]));
+  const snapshotSummary = history ? { higher: 0, lower: 0, unchanged: 0, newlyScored: 0,
+    noLongerScored: 0, bothUnscored: 0, noBaseline: 0 } : null;
+  const nodes = trends.nodes.slice(0, SCORE_SNAPSHOT_LIMITS.maxNodes).map(node => {
+    const prior = byNode.get(node.id)?.slice(0, SCORE_SNAPSHOT_LIMITS.maxPerNode).filter(item =>
+      item.nodeId === node.id && item.windowDays === trends.window.days && item.observedThrough < observedThrough) ?? [];
+    const previous = prior[0];
+    const snapshotComparison = previous ? {
+      state: scoreChange(node.score, previous.score), previousObservedThrough: previous.observedThrough,
+      previousScore: previous.score, previousSamples: previous.samples, sampleDelta: node.samples - previous.samples,
+      scoreDelta: node.score === null || previous.score === null ? null : node.score - previous.score,
+    } as const : null;
+    if (snapshotSummary) snapshotSummary[snapshotComparison?.state ?? 'noBaseline']++;
+    return { id: node.id, score: node.score, snapshotComparison,
+      snapshotHistory: history ? summarizeSnapshotHistory(node.score, prior) : null,
+      samplesUntilScored: Math.max(0, trends.scoring.minimumSamples - node.samples),
+      samplesUntilTrend: Math.max(0, trends.scoring.trendMinimumSamples - node.samples),
       ...sampleShares(node),
       evidence: { samples: node.samples, successes: node.successes, failures: node.failures,
         successRatePercent: node.successRatePercent, skippedSamples: node.coverage.skippedSamples,
@@ -41,7 +73,14 @@ export function explainHealthScores(trends: Trends) {
         firstMeasuredAt: node.coverage.firstMeasuredAt, lastMeasuredAt: node.coverage.lastMeasuredAt },
       explanation: node.score === null ? 'INSUFFICIENT_MEASURED_SAMPLES' : 'RETAINED_TCP_SUCCESS_PERCENTAGE',
       trend: { direction: node.trend.direction, deltaPercentagePoints: node.trend.deltaPercentagePoints,
-        explanation: node.trend.deltaPercentagePoints === null ? 'INSUFFICIENT_TREND_SAMPLES' : 'EARLY_LATE_SUCCESS_RATE_COMPARISON' } })) };
+        explanation: node.trend.deltaPercentagePoints === null ? 'INSUFFICIENT_TREND_SAMPLES' : 'EARLY_LATE_SUCCESS_RATE_COMPARISON' } };
+  });
+  return { version: 1, scope: 'selected_nodes_retained_tcp_score_explanations', generatedAt: trends.generatedAt,
+    window: { days: trends.window.days, from: trends.window.from, through: trends.window.through, timezone: 'UTC' },
+    method: { name: trends.scoring.method, expression: 'round(round(successes / samples * 1000) / 10)',
+      minimumSamples: trends.scoring.minimumSamples, maximumRetainedSamplesPerNode: 40, latencyAffectsScore: false,
+      regionalObservationsAffectScore: false, notAnSla: true },
+    snapshotSummary, nodes };
 }
 
 function snapshot(value: unknown, nowMs: number): ScoreSnapshot | null {
@@ -103,6 +142,8 @@ export function scoreSnapshotReport(input: unknown, nodeIds: string[], nowMs = D
   if (!Array.isArray(nodeIds) || nodeIds.length > SCORE_SNAPSHOT_LIMITS.maxNodes || nodeIds.some(nodeId => !validId(nodeId)) ||
       new Set(nodeIds).size !== nodeIds.length) throw new PublicError('评分快照节点选择无效');
   const state = normalizeScoreSnapshots(input, nowMs);
+  const byNode = new Map<string, ScoreSnapshot[]>(nodeIds.map(id => [id, []]));
+  for (const item of state.snapshots) byNode.get(item.nodeId)?.push(item);
   return { version: 1, scope: 'explicit_retained_tcp_score_snapshots', limits: SCORE_SNAPSHOT_LIMITS,
-    nodes: nodeIds.map(nodeId => ({ id: nodeId, snapshots: state.snapshots.filter(item => item.nodeId === nodeId).map(item => ({ ...item })) })) };
+    nodes: [...byNode].map(([id, snapshots]) => ({ id, snapshots })) };
 }

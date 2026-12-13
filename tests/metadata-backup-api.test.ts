@@ -125,6 +125,30 @@ test('restore without opt-in validates but ignores metadata and legacy backup pr
   assert.equal((await view.call('/api/restore?metadata=1', backup)).status, 400);
 });
 
+test('restore accounts for every input node once without exposing rejected values', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup')).json() as any;
+  const original = backup.nodes[0];
+  backup.nodes.push({ ...original, id: 'duplicate' },
+    { ...original, detail: { ...original.detail, port: 8443 } }, { name: 'INVALID_PRIVATE_NODE' }, null,
+    { ...original, detail: { type: 'ss', password: 'INVALID_PRIVATE_NODE' } });
+  const response = await view.call('/api/restore', backup);
+  assert.equal(response.status, 200);
+  const result = await response.json() as any;
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.skipped_invalid_nodes, 3);
+  assert.deepEqual(result.skipped_invalid_node_reasons, { malformed_record: 1, missing_required_fields: 1, invalid_detail: 1 });
+  assert.equal(result.skipped_id_conflicts, 1);
+  assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 1 });
+  assert.equal(result.merged_duplicate_nodes, 1);
+  assert.equal(result.skipped_bad, result.skipped_invalid_nodes + result.skipped_id_conflicts + result.merged_duplicate_nodes);
+  assert.equal(result.restored_nodes + result.skipped_bad, backup.nodes.length);
+  assert.doesNotMatch(JSON.stringify(result), /INVALID_PRIVATE_NODE|synthetic-password|node\.example/);
+  view.restart();
+  const exported = await (await view.call('/api/backup')).json() as any;
+  assert.deepEqual(exported.nodes.map((row: any) => row.detail.port), [443]);
+});
+
 test('opt-in restore persists DO metadata across restart and filters non-restored business IDs', async context => {
   const view = fixture(context);
   const backup = await (await view.call('/api/backup?metadata=1')).json() as any;

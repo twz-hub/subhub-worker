@@ -4,7 +4,7 @@ import { applicationFetch, cancelledRequestResponse, preauthorizeApplicationRequ
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
-import { evaluateHealthAlerts, normalizeHealthAlertState, type HealthAlertState } from './health-alerts';
+import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } from './audit-log';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
@@ -133,6 +133,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.auditLog = normalizeAuditLog(stored.get('audit-log'));
       this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
       this.healthAlerts = normalizeHealthAlertState(stored.get('health-alerts'));
+      this.savedHealthAlerts = JSON.stringify(this.healthAlerts);
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined);
@@ -234,6 +235,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         registerSignedLink: claims => { this.signedLinks = registerSignedLink(this.signedLinks, claims); },
         revokeSignedLink: nonce => { this.signedLinks = revokeSignedLink(this.signedLinks, nonce); },
         isSignedLinkActive: claims => isSignedLinkActive(this.signedLinks, claims),
+        previewHealthAlerts: (config, trends) => previewHealthAlerts(config, trends, this.healthAlerts),
         evaluateHealthAlerts: (config, trends) => {
           const result = evaluateHealthAlerts(config, trends, this.healthAlerts);
           this.healthAlerts = result.state;

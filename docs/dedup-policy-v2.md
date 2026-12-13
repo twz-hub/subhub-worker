@@ -46,3 +46,46 @@ Phase 16 adds `sourceCoverage.multiSourceMemberPercent` to each candidate group:
 the percentage of members linked to more than one distinct source, rounded to
 one decimal place. Candidate groups always contain at least two members; this
 is an aggregate only and does not alter keeper selection.
+
+## 十七期 来源归属复核
+
+`counts.conflictGroupsWithSharedSources` 统计同端点、不同身份的冲突组中，至少有一个来源同时关联多个身份的组数。每组只计一次，即使有多个共享来源。当前 D1 库存对 `fingerprint` 设有唯一约束，即使没有重复身份候选组，仍可能出现此类端点冲突。
+
+`counts.groupsWithDuplicateOnlySources` 统计至少有一个来源尚未关联候选保留者的候选组数。审核这些组时，可查看 `groups[].sourceCoverage` 的两个计数。
+
+- `duplicateOnlySources` 统计组内仅关联非保留成员的不同来源数。来源同时关联候选保留者时不计入。
+- `singleDuplicateSources` 统计上述来源中仅关联一个非保留成员的来源数。同一来源关联多个非保留成员时仅计入前一项。
+
+每个成员的规范化来源标识先去重。API 将手动、粘贴及批次来源归为 `manual`，将没有可用归属的历史来源归为 `legacy`。这些标记参与计数，无法区分同一标记下的多个批次或历史来源。直接调用规划器时，来源标识列表为空的成员不贡献来源数。统计以当前候选组为范围，其他组的成员关系不影响本组计数。新增字段仅返回数量，规划器保持只读，不改变保留者选择或转移来源关系。
+
+## 十八期 同端点重名与保留者字段一致性
+
+在 `GET /api/nodes/dedup-plan-v2` 中，先看 `counts.conflictGroupsWithSharedNames`。它统计同一端点下存在多个身份使用相同名称的冲突组。`conflicts[].sharedNameCount` 统计组内由至少两个身份共用的不同名称数，`identitiesWithSharedNames` 统计涉及的不同身份数。可通过组内 `ids` 复核节点，再决定是否改名。接口不返回名称或指纹。
+
+名称按原字符串精确比较，区分大小写，忽略缺失、非字符串和纯空白名称。单一身份内部重名不计。名称统计只涵盖当前端点组，未应用导出模板或名称后缀。D1 库存中即使没有重复身份候选，也能排查这类冲突。
+
+每组的 `fieldConflicts` 按字段说明有多少成员与候选保留者取值一致。`keeperValuePresent` 表示保留者是否有该字段。当它为 `true` 时，`keeperValueMembers` 统计取值相同的成员数，包含保留者本人。`otherValueMembers` 统计取值不同的成员数。两者之和等于该字段的 `fieldCoverage.presentNodes`。`keeperAgreementPercent` 是取值相同成员占有值成员的百分比，四舍五入至一位小数。缺失字段的成员不计入分母。
+
+如果保留者缺少该冲突字段，`keeperValuePresent` 为 `false`，其余三个字段为 `null`。`null` 本身算作已定义的输入值。数字 `443` 与字符串 `"443"` 分别计数。直接调用规划器时，这六个字段仅接受缺失值、`null`、布尔值、有限数字或不超过 512 个 UTF-16 码元的字符串。每组仍最多 100 个成员，新增摘要不返回实际字段值，不更改保留者选择或来源归属。
+
+## 十九期 保留者的相邻决策依据
+
+每个重复组增加 `keeperDecision`，将选出的保留者与排序后紧随其后的唯一次选对照。`runnerUpId` 是该成员 ID，`comparedMembers` 固定为 2。`decisiveCriterion` 是此次比较中第一个产生差异的排序规则，沿用 `keeperReason` 的枚举。`precedingTieBreaks` 按原排序顺序列出此前两方取值相等的规则。它表示局部相邻决策，不表示保留者战胜组内每个其他成员所需的共同理由。
+
+单成员不形成候选重复组，API 不输出对应的 `keeperDecision`。内部计算保留对缺少次选成员的防御性处理。空候选计划的各原因计数均为零；`counts.keeperReasons` 统计实际重复组中各决定规则的数量，五项之和等于 `candidateGroups`。
+
+报告只返回相邻节点 ID 与规则类型，不返回排名字段的值、来源 ID 或指纹。排序规则、保留者、来源归属与规划器只读属性都不变；这些数值只用于人工复核 dry-run。
+
+## 二十期 字段信息互补性
+
+每个重复组新增 `fieldAvailability`，对六个固定字段报告保留者是否有值、其他重复成员中有值的成员数，以及信息是 `keeperOnly`（仅保留者有值）、`duplicateOnly`（仅重复成员有值）还是 `shared`（双方都有值）。未定义字段不算有值；`null` 按现有字段覆盖规则视为已定义。输出不包含字段内容或具体缺失成员 ID。
+
+全局 `groupsWithKeeperOnlyFields`、`groupsWithDuplicateOnlyFields` 分别统计至少有一个相应字段的候选组；`groupsWithComplementaryFields` 统计同一组同时包含保留者独有字段和重复成员独有字段的情况。这样可快速发现候选合并会丢失互补信息的组，再结合现有 `fieldGaps`、`fieldCoverage` 进行人工复核。此为只读提示，不改变保留者排序，也不表示系统会合并或迁移字段。
+
+二十一期在 `counts.fieldComplementarity` 中，按六个固定字段汇总 `keeperMissingGroups`（保留者缺失字段的候选组数）、`duplicateAvailableGroups`（至少一个重复成员有值的组数）以及 `fillableKeeperGaps`（两种情况同时成立的组数）。三项均以候选组为单位计数，不统计成员或输出字段值；`null` 按已定义字段计算，因此不会被误报为空缺。该摘要限定于当前最多 100 个候选组，不改变保留者选择或字段数据。
+
+## 二十二期 同来源同名身份冲突
+
+同端点不同身份冲突增加 `sameSourceNameCount` 与 `sourcesWithNameCollisions`。前者统计至少有两个身份在同一来源下共用名称的不同名称数；后者统计存在此类重名的来源数。`counts.conflictGroupsWithSameSourceNameCollisions` 统计至少出现一个此类重名的端点组数。必须由身份不同的成员在同一来源上共现同名才计入；跨来源同名或同来源异名不计。输出仅有计数，不返回名称、来源 ID 或指纹，不改变保留者选择与归属。
+
+这里的来源沿用 API 的归属分类。手动导入的不同批次可同属 `manual`，无法映射的旧记录可同属 `legacy`。这两类重名只能提示人工复核，不能据此认定节点来自同一份订阅。

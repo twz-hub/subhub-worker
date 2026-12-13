@@ -108,7 +108,10 @@ test('synthetic backup encrypts, decrypts and restores with current migrations w
   archiveBackup({ operation: 'decrypt', input: archive, output: decrypted, password });
   assert.equal(readFileSync(decrypted, 'utf8'), exported);
   const result = await restoreBackup(targetEnv, parseBackup(readFileSync(decrypted, 'utf8')));
-  assert.deepEqual(result, { restored_nodes: 1, skipped_bad: 0, warnings: [] });
+  assert.deepEqual(result, { restored_nodes: 1, skipped_bad: 0, skipped_invalid_nodes: 0,
+    skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
+    skipped_id_conflicts: 0, skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },
+    merged_duplicate_nodes: 0, warnings: [] });
   const [node] = target.rows('SELECT id,name,source,node_group,pinned,status,latency_ms,history FROM nodes');
   assert.equal(node.id, 'recovery-node');
   assert.equal(node.source, 'sub:recovery-provider');

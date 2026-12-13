@@ -34,6 +34,37 @@ same fixed invalid-backup error without exposing implementation details.
 Versionless backups remain accepted as legacy input. If `version` is present,
 it must be a safe integer from 1 through 3; malformed or newer versions are
 rejected before restore rather than being interpreted with older semantics.
+Phase 18 also checks the optional sections when parsing and serializing a
+backup. A present `tokens` array can contain up to 500 entries and a present
+`subs` array up to 100. Each must be an array even when empty. Omit either
+field to keep the corresponding target records on restore. An explicit empty
+array clears those records. `settings` accepts an object, `null` or omission.
+The last two use the existing restore defaults. A malformed section fails
+before the restore reads the target business inventory. Automatic backup
+downloads apply the same checks even if the stored size and digest match.
+Restore responses retain the aggregate `skipped_bad` count and also report
+`skipped_invalid_nodes`, `skipped_id_conflicts`, and `merged_duplicate_nodes`.
+These disjoint counts explain whether records were rejected as malformed,
+discarded because one backup ID named different node identities, or folded
+into an equivalent node. Duplicate folding remains part of `skipped_bad` for
+backwards compatibility; it is not itself a restore failure.
+
+Phase 21 adds `skipped_invalid_node_reasons` to successful restore responses.
+`malformed_record` counts nulls, primitives and arrays. `missing_required_fields`
+counts objects where either `name` or `detail` fails the existing truthiness
+check. `invalid_detail` covers failures during node normalization, fingerprint
+calculation or record conversion. These counts sum to `skipped_invalid_nodes`.
+They contain no node IDs, names, endpoints or exception messages. Restore still
+rejects a nonempty list with no valid nodes before loading the target inventory.
+
+Phase 22 adds `skipped_id_conflict_reasons` with the fixed key
+`backup_id_reused_with_different_identity`. Its count equals the existing
+`skipped_id_conflicts` total: an input record reused an ID already associated
+with a different normalized node identity. Equivalent nodes continue to be
+reported as `merged_duplicate_nodes`. The summary does not expose the
+conflicting ID, identity or record data and does not change conflict handling
+or restore atomicity.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.
@@ -63,9 +94,24 @@ The archive format `SUBHUB01` uses AES-256-GCM with an authenticated header,
 a fresh 16-byte salt and 12-byte IV for every archive, and a 16-byte tag. Scrypt
 parameters are fixed (`N=32768`, `r=8`, `p=1`, 64 MiB maximum working memory),
 rather than read from untrusted archives. Inputs are bounded to the application's
-32 MiB business-backup limit; archive overhead is 52 bytes. The local tool checks
-JSON syntax, supported top-level fields and the nodes array, but does not replace
-the application's full restore validation.
+32 MiB business-backup limit. Archive overhead is 52 bytes. `encrypt`, `verify`
+and `rekey` check the business version and optional section types and counts
+described above, along with JSON syntax, supported top-level fields and the
+5,000-node limit. Keep `src/json-structure.mjs` with the checkout when running
+the CLI offline. The CLI and Worker use this same scan before parsing the full
+JSON document. They reject duplicate top-level keys even when encoded with
+Unicode escapes. Both enforce a depth of 32, 250,000 containers, 2,500,000
+values including property names, 512 properties per object, 5,000 items per
+array, and 2,048 distinct property names of up to 256 UTF-16 units each.
+The scan checks duplicates only at the root. The Worker also validates metadata
+and individual records during restore. Use the isolated drill to test recovery.
+
+Older versions of the tool could archive JSON with an unsupported business
+version, malformed optional sections, duplicate root keys or excessive JSON
+complexity. If verification fails for one of these reasons,
+`decrypt` still authenticates the archive and can extract its original bytes
+under the previous format checks for local repair. Keep the original archive
+and verify the repaired copy separately before attempting a restore.
 
 Supply `SUBHUB_BACKUP_PASSPHRASE` through the process environment. Use a strong,
 random, unique passphrase stored in a password manager, kept separately from the

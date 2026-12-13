@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildHealthTrends } from '../src/health-trends.ts';
-import { evaluateHealthAlerts, normalizeHealthAlertRules, normalizeHealthAlertState } from '../src/health-alerts.ts';
+import { evaluateHealthAlerts, normalizeHealthAlertRules, normalizeHealthAlertState, previewHealthAlerts } from '../src/health-alerts.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
 const rule = { id: 'low-rate', metric: 'success-rate-below', threshold: 80, minSamples: 3, suppressSeconds: 300 };
@@ -24,12 +24,41 @@ test('health rules are disabled by default and enforce bounded strict configurat
   assert.equal(evaluateHealthAlerts(undefined, report(), undefined, now).report.active.length, 0);
 });
 
+test('preview mirrors regular evaluation across suppression expiry and policy changes without mutating retained state', () => {
+  const settings = { enabled: true, rules: [rule, { ...rule, id: 'second', suppressSeconds: 600 }] };
+  const trends = report();
+  const { state } = evaluateHealthAlerts(settings, trends, undefined, now);
+  const original = structuredClone(state);
+  for (const delay of [299_999, 300_000, 599_999, 600_000]) {
+    const preview = previewHealthAlerts(settings, trends, state, now + delay);
+    const actual = evaluateHealthAlerts(settings, trends, state, now + delay).report;
+    assert.equal(preview.preview, true);
+    assert.deepEqual(preview.notifications, []);
+    assert.deepEqual(preview.wouldNotify, actual.notifications);
+    assert.deepEqual(preview.wouldNotify, delay >= 300_000 ? ['HEALTH_SUCCESS_RATE_LOW'] : []);
+    assert.deepEqual(preview.evaluations, actual.evaluations);
+    assert.deepEqual(preview.active.map(entry => entry.wouldNotify), [delay >= 300_000, delay >= 600_000]);
+    assert.ok(preview.active.every(entry => entry.notify === false));
+    assert.equal('state' in preview, false);
+  }
+  const empty = previewHealthAlerts(settings, buildHealthTrends([], 7, now), state, now);
+  assert.ok(empty.evaluations.every(entry => entry.incidentStatus === 'recovery_pending'));
+  assert.deepEqual(empty.wouldNotify, []);
+  const changed = previewHealthAlerts({ enabled: true, rules: [{ ...rule, threshold: 70 }] }, trends, state, now + 1);
+  assert.equal(changed.evaluations[0].incidentResetByRuleChange, true);
+  assert.deepEqual(changed.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(state, original);
+});
+
 test('suppression persists across restarts, is bounded and resets only on changed rule policy', () => {
   const first = evaluateHealthAlerts(config, report(), undefined, now);
   assert.deepEqual(first.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(first.report.active[0].matchedNodes, 1);
   assert.equal(first.report.active[0].suppressionRemainingMs, null);
   assert.equal(first.report.active[0].suppressionUntil, null);
+  assert.equal(first.report.evaluations[0].incidentStatus, 'opened');
+  assert.equal(first.report.evaluations[0].incidentLastNotifiedAt, new Date(now).toISOString());
+  assert.equal(first.report.evaluations[0].incidentResetByRuleChange, false);
   assert.equal(first.report.evaluations[0].matchedNodes, 1);
   assert.equal(first.report.evaluations[0].matchedPercent, 100);
   assert.equal(first.report.evaluations[0].matchedSelectedPercent, 100);
@@ -45,6 +74,8 @@ test('suppression persists across restarts, is bounded and resets only on change
   assert.equal(second.report.active[0].suppressed, true);
   assert.equal(second.report.active[0].suppressionRemainingMs, 1);
   assert.equal(second.report.active[0].suppressionUntil, new Date(now + 300_000).toISOString());
+  assert.equal(second.report.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(second.report.evaluations[0].incidentLastNotifiedAt, new Date(now).toISOString());
   assert.equal(second.report.evaluations[0].matchedNodes, 1);
   assert.deepEqual(second.report.notifications, []);
   assert.deepEqual(second.state, first.state);
@@ -52,10 +83,95 @@ test('suppression persists across restarts, is bounded and resets only on change
   assert.equal(boundary.report.active[0].notify, true);
   assert.equal(boundary.report.active[0].suppressionRemainingMs, null);
   assert.equal(boundary.report.active[0].suppressionUntil, null);
+  assert.equal(boundary.report.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(boundary.report.evaluations[0].incidentLastNotifiedAt, new Date(now + 300_000).toISOString());
   const changed = evaluateHealthAlerts({ ...config, rules: [{ ...rule, threshold: 90 }] }, report(), second.state, now + 1000);
   assert.equal(changed.report.active[0].suppressed, false);
+  assert.equal(changed.report.evaluations[0].incidentStatus, 'opened');
+  assert.equal(changed.report.evaluations[0].incidentResetByRuleChange, true);
+  assert.equal(changed.report.evaluations[0].incidentLastNotifiedAt, new Date(now + 1000).toISOString());
   assert.doesNotMatch(JSON.stringify(first), /PRIVATE_NODE|password|server/);
   assert.deepEqual(evaluateHealthAlerts({ enabled: false, rules: [] }, report(), first.state, now).state.rules, []);
+});
+
+test('suppression end counts only matched evidence and includes the exact 24-hour freshness boundary', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  const boundaryAge = 86_400_000 - rule.suppressSeconds * 1000;
+  trends.nodes = [boundaryAge, boundaryAge + 1, 86_400_001, 0].map((age, index) => ({
+    ...measured, id: `PRIVATE_${index}`, successRatePercent: index === 3 ? 100 : 50,
+    coverage: { ...measured.coverage, lastMeasuredAt: new Date(now - age).toISOString() },
+  }));
+  const opened = evaluateHealthAlerts(config, trends, undefined, now);
+  const expected = { afterMs: 300_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 1 };
+  assert.equal(opened.report.active[0].matchedNodes, 2);
+  assert.deepEqual(opened.report.active[0].suppressionEndProjection, expected);
+  const preview = previewHealthAlerts(config, trends, opened.state, now + 299_999);
+  assert.deepEqual(preview.active[0].suppressionEndProjection, { ...expected, afterMs: 1 });
+  assert.deepEqual(preview.wouldNotify, []);
+  assert.doesNotMatch(JSON.stringify(preview), /PRIVATE/);
+  const repeated = evaluateHealthAlerts(config, trends, opened.state, now + 299_999);
+  assert.deepEqual(repeated.report.active[0].suppressionEndProjection, preview.active[0].suppressionEndProjection);
+  assert.deepEqual(repeated.state, opened.state);
+  const boundary = evaluateHealthAlerts(config, trends, repeated.state, now + 300_000);
+  assert.equal(boundary.report.active[0].matchedNodes, expected.matchedEvidenceValid);
+  assert.deepEqual(boundary.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(boundary.report.active[0].suppressionEndProjection, { ...expected, matchedEvidenceValid: 0 });
+  const expired = evaluateHealthAlerts(config, trends, boundary.state, now + 600_000);
+  assert.equal(expired.report.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(expired.report.notifications, []);
+});
+
+test('rule changes discard only the affected incident even when notification codes are shared', () => {
+  const shared = { enabled: true, rules: [rule, { ...rule, id: 'also-low' }] };
+  const opened = evaluateHealthAlerts(shared, report(), undefined, now);
+  assert.deepEqual(opened.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
+  const updated = { ...shared, rules: [{ ...rule, threshold: 10 }, shared.rules[1]] };
+  const pending = evaluateHealthAlerts(updated, report([1]), opened.state, now + 1000);
+  assert.deepEqual(pending.report.active, []);
+  assert.deepEqual(pending.report.notifications, []);
+  assert.deepEqual(pending.report.evaluations.map(row => row.incidentStatus), ['unknown', 'recovery_pending']);
+  assert.deepEqual(pending.report.evaluations.map(row => row.incidentResetByRuleChange), [true, false]);
+  assert.deepEqual(pending.report.evaluations.map(row => row.incidentLastNotifiedAt), [null, new Date(now).toISOString()]);
+  assert.deepEqual(pending.state.rules, [opened.state.rules[1]]);
+  const next = evaluateHealthAlerts(updated, report(), pending.state, now + 2000);
+  assert.deepEqual(next.report.evaluations.map(row => row.incidentStatus), ['clear', 'ongoing']);
+  assert.deepEqual(next.report.evaluations.map(row => row.incidentResetByRuleChange), [false, false]);
+  assert.deepEqual(next.report.notifications, []);
+});
+
+test('active alerts summarize evidence ages over matched nodes only', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  trends.nodes = [3_600_000, 7_200_000, 36_000_000, 86_200_000, 60_000].map((age, index) => ({
+    ...measured, id: `PRIVATE_${index}`, successRatePercent: index === 4 ? 100 : 50,
+    coverage: { ...measured.coverage, lastMeasuredAt: new Date(now - age).toISOString() },
+  }));
+  const result = evaluateHealthAlerts(config, trends, undefined, now);
+  assert.equal(result.report.active[0].matchedNodes, 4);
+  assert.deepEqual(result.report.active[0].matchedEvidenceAgeMs,
+    { oldest: 86_200_000, median: 21_600_000, p90: 86_200_000 });
+  assert.deepEqual(result.report.active[0].suppressionEndProjection,
+    { afterMs: 300_000, matchedEvidenceValid: 3, matchedEvidenceExpired: 1 });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+});
+
+test('suppression remains effective when its absolute deadline exceeds the supported date range', () => {
+  const latest = 8_640_000_000_000_000;
+  const trends = report();
+  trends.nodes[0].coverage.lastMeasuredAt = new Date(latest - 1).toISOString();
+  const opened = evaluateHealthAlerts(config, trends, undefined, latest - 1);
+  const suppressed = evaluateHealthAlerts(config, trends, opened.state, latest);
+  assert.equal(suppressed.report.active[0].suppressed, true);
+  assert.equal(suppressed.report.active[0].suppressionRemainingMs, 299_999);
+  assert.equal(suppressed.report.active[0].suppressionUntil, null);
+  assert.deepEqual(suppressed.report.active[0].suppressionEndProjection,
+    { afterMs: 299_999, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(suppressed.report.active[0].matchedEvidenceAgeMs, { oldest: 1, median: 1, p90: 1 });
+  assert.equal(suppressed.report.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(suppressed.report.evaluations[0].incidentLastNotifiedAt, new Date(latest - 1).toISOString());
+  assert.deepEqual(suppressed.report.notifications, []);
+  assert.deepEqual(suppressed.state, opened.state);
 });
 
 test('recovery closes an incident and a later recurrence alerts immediately', () => {
@@ -64,12 +180,23 @@ test('recovery closes an incident and a later recurrence alerts immediately', ()
   assert.deepEqual(recovered.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
   assert.equal(recovered.state.rules[0].active, false);
   assert.deepEqual(recovered.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 0, matchedNodes: 0,
+    thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
+    incidentStatus: 'recovered', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 100, matchedPercent: 0, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: 70_000, medianEligibleEvidenceAgeMs: 70_000,
     p90EligibleEvidenceAgeMs: 70_000, freshEligibleNodes: 1, freshEligiblePercent: 100, complete: true }]);
-  const recurred = evaluateHealthAlerts(config, report(), recovered.state, now + 11_000);
+  const cleared = evaluateHealthAlerts(config, report([1, 1, 1]), recovered.state, now + 10_001);
+  assert.equal(cleared.report.evaluations[0].incidentStatus, 'clear');
+  assert.equal(cleared.report.evaluations[0].incidentLastNotifiedAt, null);
+  assert.deepEqual(cleared.report.notifications, []);
+  const unknown = evaluateHealthAlerts(config, report([1]), cleared.state, now + 10_002);
+  assert.equal(unknown.report.evaluations[0].incidentStatus, 'unknown');
+  assert.equal(unknown.report.evaluations[0].incidentLastNotifiedAt, null);
+  const recurred = evaluateHealthAlerts(config, report(), unknown.state, now + 11_000);
   assert.deepEqual(recurred.report.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(recurred.report.active[0].suppressed, false);
+  assert.equal(recurred.report.evaluations[0].incidentStatus, 'opened');
+  assert.equal(recurred.report.evaluations[0].incidentLastNotifiedAt, new Date(now + 11_000).toISOString());
 });
 
 test('incomplete or empty evidence does not falsely close an active alert', () => {
@@ -79,6 +206,8 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
   assert.equal(insufficient.state.rules[0].active, true);
   assert.equal(insufficient.state.rules[0].lastNotifiedAt, opened.state.rules[0].lastNotifiedAt);
   assert.deepEqual(insufficient.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+    thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
     p90EligibleEvidenceAgeMs: null, freshEligibleNodes: 0, freshEligiblePercent: null, complete: false }]);
@@ -87,6 +216,8 @@ test('incomplete or empty evidence does not falsely close an active alert', () =
   assert.deepEqual(empty.report.notifications, []);
   assert.equal(empty.state.rules[0].active, true);
   assert.deepEqual(empty.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 0, matchedNodes: 0,
+    thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: null, matchedPercent: null, matchedSelectedPercent: null, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
     p90EligibleEvidenceAgeMs: null, freshEligibleNodes: 0, freshEligiblePercent: null, complete: false }]);
@@ -119,6 +250,53 @@ test('evaluation reports the fresh share of eligible evidence without changing e
   assert.equal(result.report.evaluations[0].eligibleNodes, 2);
   assert.equal(result.report.evaluations[0].freshEligibleNodes, 1);
   assert.equal(result.report.evaluations[0].freshEligiblePercent, 50);
+});
+
+test('threshold approach summarizes eligible nonmatches without exposing nodes or changing alert decisions', () => {
+  const trends = report();
+  const measured = trends.nodes[0];
+  trends.nodes = [
+    [80, 100, -10], [88, 90, -9], [89, 89, -8], [79, 101, -11],
+  ].map(([successRatePercent, medianLatencyMs, deltaPercentagePoints], index) => ({
+    ...measured, id: `PRIVATE_${index}`, successRatePercent, medianLatencyMs,
+    trend: { ...measured.trend, deltaPercentagePoints },
+  }));
+  trends.nodes.push({ ...trends.nodes[1], samples: 1 });
+  const settings = { enabled: true, rules: [rule,
+    { ...rule, id: 'latency', metric: 'latency-above', threshold: 100 },
+    { ...rule, id: 'decline', metric: 'decline-at-least', threshold: 10, minSamples: 6 },
+  ] };
+  const result = evaluateHealthAlerts(settings, trends, undefined, now);
+  assert.deepEqual(result.report.evaluations.map(entry => entry.thresholdApproach), [
+    { margin: 8, approachingNodes: 2, closestGap: 0 },
+    { margin: 10, approachingNodes: 2, closestGap: 0 },
+    { margin: 1, approachingNodes: 1, closestGap: 1 },
+  ]);
+  assert.deepEqual(result.report.evaluations.map(entry => entry.matchedNodes), [1, 1, 2]);
+  assert.deepEqual(result.report.notifications, ['HEALTH_SUCCESS_RATE_LOW', 'HEALTH_LATENCY_HIGH', 'HEALTH_SUCCESS_RATE_DECLINING']);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+});
+
+test('decimal gaps at the margin count as near without rounding the matching threshold', () => {
+  const trends = report();
+  trends.nodes[0].trend.deltaPercentagePoints = -1.2;
+  const decline = { ...rule, metric: 'decline-at-least', minSamples: 6, threshold: 2.2 };
+  const near = evaluateHealthAlerts({ enabled: true, rules: [decline] }, trends, undefined, now);
+  assert.deepEqual(near.report.evaluations[0].thresholdApproach, { margin: 1, approachingNodes: 1, closestGap: 1 });
+  const precise = { ...decline, threshold: 1.2000001 };
+  const result = evaluateHealthAlerts({ enabled: true, rules: [precise] }, trends, undefined, now);
+  assert.equal(result.report.evaluations[0].matchedNodes, 0);
+  assert.deepEqual(result.report.notifications, []);
+});
+
+test('threshold approach counts only the selected 100 nodes and does not itself trigger an alert', () => {
+  const trends = report([1, 1, 1, 1, 0]);
+  const measured = trends.nodes[0];
+  trends.nodes = Array.from({ length: 101 }, (_, index) => ({ ...measured, id: `PRIVATE_${index}` }));
+  const result = evaluateHealthAlerts(config, trends, undefined, now);
+  assert.deepEqual(result.report.evaluations[0].thresholdApproach, { margin: 8, approachingNodes: 100, closestGap: 0 });
+  assert.deepEqual(result.report.notifications, []);
+  assert.deepEqual(result.state.rules, []);
 });
 
 test('unknown-reason counts partition the selected page without changing alert matches', () => {
@@ -160,6 +338,7 @@ test('a mixed page assigns the first unknown reason per node and preserves eligi
   });
   assert.equal(evaluation.unknownNodes, 4);
   assert.equal(evaluation.matchedNodes, 1);
+  assert.equal(evaluation.incidentStatus, 'opened');
   assert.deepEqual(result.report.notifications, ['HEALTH_LATENCY_HIGH']);
 });
 
@@ -175,6 +354,8 @@ test('recovery requires sufficient evidence for every node in the selected page'
   assert.deepEqual(result.report.notifications, []);
   assert.equal(result.state.rules[0].active, true);
   assert.deepEqual(result.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 1, unknownNodes: 1, matchedNodes: 0,
+    thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: 20 },
+    incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 50, matchedPercent: 0, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: 70_000, medianEligibleEvidenceAgeMs: 70_000,
     p90EligibleEvidenceAgeMs: 70_000, freshEligibleNodes: 1, freshEligiblePercent: 100, complete: false }]);
@@ -190,6 +371,8 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   assert.equal(staleResult.report.active.length, 0);
   assert.equal(staleResult.state.rules[0].active, true);
   assert.deepEqual(staleResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+    thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    incidentStatus: 'recovery_pending', incidentLastNotifiedAt: new Date(now).toISOString(), incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 0, unusable_evidence_time: 1, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
     p90EligibleEvidenceAgeMs: null, freshEligibleNodes: 0, freshEligiblePercent: null, complete: false }]);
@@ -200,6 +383,8 @@ test('stale or future measurements neither trigger nor falsely recover an alert'
   const futureResult = evaluateHealthAlerts(config, future, undefined, now + 10 * 60_000);
   assert.deepEqual(futureResult.report.notifications, []);
   assert.deepEqual(futureResult.report.evaluations, [{ ruleId: 'low-rate', eligibleNodes: 0, unknownNodes: 1, matchedNodes: 0,
+    thresholdApproach: { margin: 8, approachingNodes: 0, closestGap: null },
+    incidentStatus: 'unknown', incidentLastNotifiedAt: null, incidentResetByRuleChange: false,
     unknownReasons: { insufficient_samples: 1, unusable_evidence_time: 0, insufficient_successes: 0, metric_unavailable: 0 },
     eligiblePercent: 0, matchedPercent: null, matchedSelectedPercent: 0, oldestEligibleEvidenceAgeMs: null, medianEligibleEvidenceAgeMs: null,
     p90EligibleEvidenceAgeMs: null, freshEligibleNodes: 0, freshEligiblePercent: null, complete: false }]);

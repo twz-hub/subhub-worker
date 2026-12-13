@@ -50,6 +50,127 @@ credential fields that are non-empty (one decimal place). It is `null` for
 protocols without a defined credential requirement and does not affect status
 or export behavior.
 
+## Phase 17 per-format summaries
+
+`GET /api/export/compatibility?summary=1&limit=100` returns `summaryOnly: true`
+and omits `nodes`, including their IDs and detail field names. Omit `summary`
+for the usual node diagnostics. The only accepted value is `1`, once. Both
+views accept the same optional `format` and `limit` (1–500 per format, default
+500). Both use the same administrator permission, heavy-read limit, inventory
+read and diagnostic checks. Summary mode reduces the response size.
+
+Both views include `byFormat` in the order of `formats`. For each format,
+`selectedNodes` counts the matches after templates and inventory filters,
+before applying `limit`. `evaluatedNodes` counts the nodes actually diagnosed.
+`truncated` indicates that some matches for this format were omitted. The
+existing `limits.truncated` still compares the entire inventory to `limit`.
+
+`lossless`, `partial` and `unsupported` sum to `evaluatedNodes`. The top-level
+`summary` adds these counts across formats, so a node evaluated for five
+formats contributes five results. `missingCredentialNodes` counts a node once
+per format even when several required fields are missing. `codeCounts` lists
+the observed fixed codes and their counts in code-point order. Several codes
+may apply to one node, including support notices. An empty selection returns
+zero counts and an empty list of codes for each requested format.
+
+The preview now uses the [protocol matrix](protocol-matrix.md) to check base
+format support before evaluating individual options. Snell is supported in
+Clash and Mihomo, with advisory `psk` presence checks. SSR is unsupported in
+sing-box. The actual exporters are unchanged.
+
+## Phase 18 bounded sample coverage
+
+Each `byFormat` row adds `losslessPercent`, `partialPercent`, and
+`unsupportedPercent`, each rounded to one decimal place, plus `coverageBand`.
+The denominator is that format's `evaluatedNodes`. Independent rounding can
+make the percentages sum to 99.9 or 100.1. All three are `null` for an empty
+sample. The band uses counts before rounding.
+
+| `coverageBand` | Evaluated sample |
+| --- | --- |
+| `no_samples` | Empty |
+| `all_lossless` | Every node rated lossless |
+| `all_exportable_with_loss` | At least one partial result and no unsupported nodes |
+| `mostly_exportable` | Some unsupported nodes, fewer than `lossless + partial` |
+| `evenly_split` | Unsupported and `lossless + partial` counts equal and positive |
+| `mostly_unsupported` | More than half but fewer than all nodes unsupported |
+| `all_unsupported` | Every node unsupported |
+
+Check `truncated` before comparing formats. Omitted nodes could change the
+overall distribution. `missingCredentialNodes` remains a separate advisory.
+The band does not verify credentials or change export behavior.
+
+### Finding nodes that need attention
+
+`GET /api/export/compatibility?issues=1` returns `issuesOnly: true` and only
+the node/format diagnostics rated `partial` or `unsupported` or missing a
+required credential. A `lossless` diagnostic can therefore qualify. Support
+notices alone do not qualify. A node with issues in several formats appears
+once with just the affected diagnostics. If none qualify, `nodes` is empty.
+
+`byFormat[].issueNodes` counts each affected node once per format, including
+when several problems apply. All views use the same `summary`, `byFormat`
+and `limits`. The per-format limit applies before filtering issues, so an
+empty list on a truncated sample leaves later nodes unchecked. Use `issues=1`
+once, optionally with `format` and `limit`. Combining it with `summary=1`
+returns 400.
+
+Phase 19 adds `nodes[].diagnostics[].issues`, which lists actionable issue codes
+with `fields`, the safe field names associated with that issue. It never
+includes field values. Missing-credential issues identify the required keys
+that are absent or blank; empty-field issues list the omitted keys. Protocol
+support notices such as `PIN_SHA256_SUPPORTED` remain in `codes` but are not
+issues and do not qualify a node for issue filtering. Protocol-level failures
+without a safe field-level cause have an empty `fields` list. The existing
+`preservedFields`, `droppedFields`, and `codes` keep their prior shapes and
+meaning.
+
+Each `byFormat` row adds `issueCounts`, unique node-format occurrences for
+each actionable code, sorted by code. The denominator is `issueNodes`, not
+`evaluatedNodes`; support notices are excluded. Thus counts may exceed
+`issueNodes` because a node can have multiple problems, while an empty issue
+sample always returns an empty list. Existing `codeCounts` still covers all
+diagnostic codes and uses `evaluatedNodes` as its sample.
+
+## Phase 20 actionable readiness
+
+Each per-format summary now partitions the evaluated sample into:
+
+- `readyNodes`: lossless diagnostics with all known required credentials present.
+- `degradedNodes`: partial diagnostics with all known required credentials present.
+- `blockedNodes`: unsupported diagnostics or any diagnostic missing a known required credential.
+
+The three counts sum to `evaluatedNodes`, including in summary and issues-only
+views. Unknown protocols have no known credential schema and are blocked when
+their format status is unsupported. These counts summarize the current
+filtered, bounded sample only; they do not inspect credential validity or
+guarantee client acceptance. They do not alter exporter output.
+
+## Phase 21 readiness issue breakdown
+
+Each format summary adds `blockedIssueCounts` and `degradedIssueCounts`.
+They partition actionable `issueCounts` by the mutually exclusive readiness
+class of the affected node-format diagnostic: blocked means unsupported or
+missing a required credential; degraded means partial with known credentials
+present. Each row is a fixed diagnostic code and its node-format occurrence
+count, sorted by code. One diagnostic may contribute multiple codes, so sums
+may exceed `blockedNodes` or `degradedNodes`. Their combined code counts equal
+`issueCounts`; support notices remain excluded. These counts expose no field
+values and do not alter status or export behavior.
+
+## Phase 22 single and multiple issues on blocked nodes
+
+For each format's evaluated sample, `singleBlockedIssueCounts` groups blocked
+nodes with exactly one actionable issue code by that code, in code-point
+order. `multipleBlockedIssueNodes` counts blocked nodes with two or more
+distinct issue codes once each. Adding this count to the sum of the single
+issue counts gives `blockedNodes`. An empty sample returns `[]` and `0`.
+
+Support notices do not count as issues. One issue code can identify several
+fields. For example, missing both a TUIC UUID and password produces one
+`AUTHENTICATION_FIELD_EMPTY` code. Check the affected fields and rerun the
+preview after edits, since resolving one issue may reveal another.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

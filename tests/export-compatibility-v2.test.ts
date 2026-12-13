@@ -13,6 +13,149 @@ test('reports supported formats without exposing values', () => {
   assert.doesNotMatch(JSON.stringify(plan), /secret\.example|private-uuid|\/x/);
 });
 
+test('per-format counts partition status and count each diagnostic code independently', () => {
+  const endpoint = { server: 'private.example.invalid', port: 443 };
+  const nodes = [
+    { id: 'plain', detail: { ...endpoint, type: 'http' } },
+    { id: 'omitted', detail: { ...endpoint, type: 'http', username: '' } },
+    { id: 'incomplete', detail: { ...endpoint, type: 'tuic', port: -1 } },
+  ];
+  const plan = buildExportCompatibilityPlan(nodes, ['links', 'clash']);
+  assert.deepEqual(plan.summary, { lossless: 1, partial: 1, unsupported: 4 });
+  assert.deepEqual(plan.byFormat, [
+    { format: 'clash', evaluatedNodes: 3, lossless: 1, partial: 1, unsupported: 1,
+      losslessPercent: 33.3, partialPercent: 33.3, unsupportedPercent: 33.3, coverageBand: 'mostly_exportable', issueNodes: 2, missingCredentialNodes: 1,
+      readyNodes: 1, degradedNodes: 1, blockedNodes: 1,
+      codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
+      issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
+      blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
+      singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 1,
+      degradedIssueCounts: [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }] },
+    { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
+      losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
+      readyNodes: 0, degradedNodes: 0, blockedNodes: 3,
+      codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
+      issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
+      blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 },
+        { code: 'PROTOCOL_UNSUPPORTED', count: 2 }], degradedIssueCounts: [],
+      singleBlockedIssueCounts: [{ code: 'PROTOCOL_UNSUPPORTED', count: 2 }], multipleBlockedIssueNodes: 1 },
+  ]);
+  assert.deepEqual(plan.byFormat, buildExportCompatibilityPlan([...nodes].reverse(), ['clash', 'links']).byFormat);
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
+  assert.deepEqual(buildExportCompatibilityPlan([], ['base64']).byFormat, [
+    { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
+      losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0,
+      readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [],
+      blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0 },
+  ]);
+});
+
+test('blocked diagnostics count distinct issues independently of credential fields and support notices', () => {
+  const endpoint = { server: 'private.invalid', port: 443 };
+  const plan = buildExportCompatibilityPlan([
+    { id: 'invalid', detail: { ...endpoint, type: 'vless', uuid: 'secret', port: -1 } },
+    { id: 'two-fields', detail: { ...endpoint, type: 'tuic' } },
+    { id: 'support-notice', detail: { ...pinDetail(), password: '' } },
+    { id: 'two-issues', detail: { ...endpoint, type: 'tuic', uuid: '' } },
+    { id: 'ready', detail: pinDetail() },
+  ]);
+  const links = plan.byFormat.find(row => row.format === 'links')!;
+  assert.deepEqual(links.singleBlockedIssueCounts, [
+    { code: 'AUTHENTICATION_FIELD_EMPTY', count: 2 }, { code: 'PORT_INVALID', count: 1 },
+  ]);
+  assert.equal(links.multipleBlockedIssueNodes, 1);
+  for (const row of plan.byFormat) {
+    const single = row.singleBlockedIssueCounts.reduce((total, item) => total + item.count, 0);
+    assert.equal(single + row.multipleBlockedIssueNodes, row.blockedNodes);
+  }
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /secret|private|support-notice|password|uuid/);
+});
+
+test('sample coverage buckets distinguish lossless, partial, unsupported and bounded rounding', () => {
+  const plain = { id: 'plain', detail: { type: 'http', server: 'edge.invalid', port: 443 } };
+  const partial = { id: 'partial', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } };
+  const unsupported = { id: 'unsupported', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } };
+  const singleLossless = buildExportCompatibilityPlan([plain], ['clash']).byFormat[0];
+  assert.equal(singleLossless.losslessPercent, 100);
+  assert.equal(singleLossless.partialPercent, 0);
+  assert.equal(singleLossless.unsupportedPercent, 0);
+  assert.equal(singleLossless.coverageBand, 'all_lossless');
+  const allPartial = buildExportCompatibilityPlan([partial], ['clash']).byFormat[0];
+  assert.equal(allPartial.coverageBand, 'all_exportable_with_loss');
+  const withLoss = buildExportCompatibilityPlan([plain, partial], ['clash']).byFormat[0];
+  assert.equal(withLoss.coverageBand, 'all_exportable_with_loss');
+  assert.equal(withLoss.issueNodes, 1);
+  const mixed = buildExportCompatibilityPlan([plain, partial, unsupported], ['clash']).byFormat[0];
+  assert.equal(mixed.losslessPercent, 33.3);
+  assert.equal(mixed.partialPercent, 33.3);
+  assert.equal(mixed.unsupportedPercent, 33.3);
+  assert.equal(mixed.coverageBand, 'mostly_exportable');
+  const tied = buildExportCompatibilityPlan([plain, partial, unsupported, unsupported], ['clash']).byFormat[0];
+  assert.equal(tied.unsupportedPercent, 50);
+  assert.equal(tied.coverageBand, 'evenly_split');
+  const mostlyUnsupported = buildExportCompatibilityPlan([plain, unsupported, unsupported], ['clash']).byFormat[0];
+  assert.equal(mostlyUnsupported.coverageBand, 'mostly_unsupported');
+  const mostlyExportable = buildExportCompatibilityPlan([plain, partial, partial, unsupported], ['clash']).byFormat[0];
+  assert.equal(mostlyExportable.coverageBand, 'mostly_exportable');
+  assert.deepEqual(buildExportCompatibilityPlan([unsupported, plain, partial], ['clash']).byFormat, [mixed]);
+  const inventory = Array.from({ length: 500 }, (_, index) => ({ ...(index % 2 ? unsupported : plain), id: `node-${index}` }));
+  const maximum = buildExportCompatibilityPlan(inventory, ['clash']).byFormat[0];
+  assert.equal(maximum.evaluatedNodes, 500);
+  assert.equal(maximum.unsupportedPercent, 50);
+  assert.equal(maximum.coverageBand, 'evenly_split');
+  const nearby = buildExportCompatibilityPlan(inventory.slice(1), ['clash']).byFormat[0];
+  assert.equal(nearby.unsupportedPercent, 50.1);
+  assert.equal(nearby.coverageBand, 'mostly_unsupported');
+  assert.throws(() => buildExportCompatibilityPlan([...inventory, plain], ['clash']), /范围无效/);
+});
+
+test('actionability counts partition the sample without treating missing credentials as ready', () => {
+  const plan = buildExportCompatibilityPlan([
+    { id: 'ready', detail: { type: 'http', server: 'edge.invalid', port: 443, username: 'user', password: 'secret' } },
+    { id: 'degraded', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } },
+    { id: 'missing-credential', detail: { type: 'trojan', server: 'edge.invalid', port: 443, password: '' } },
+    { id: 'unsupported', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } },
+  ], ['clash']).byFormat[0];
+  assert.deepEqual([plan.readyNodes, plan.degradedNodes, plan.blockedNodes], [1, 1, 2]);
+  assert.equal(plan.readyNodes + plan.degradedNodes + plan.blockedNodes, plan.evaluatedNodes);
+  assert.equal(plan.issueNodes, 3);
+  assert.equal(plan.missingCredentialNodes, 1);
+  assert.deepEqual(plan.blockedIssueCounts, [
+    { code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'NODE_UNEXPORTABLE', count: 1 },
+  ]);
+  assert.deepEqual(plan.degradedIssueCounts, [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }]);
+});
+
+test('readiness issue counts partition actionable reasons by blocked and degraded state', () => {
+  const result = buildExportCompatibilityPlan([
+    { id: 'blocked', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } },
+    { id: 'blocked-missing', detail: { type: 'trojan', server: 'edge.invalid', port: 443, password: '' } },
+    { id: 'degraded', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } },
+    { id: 'ready', detail: { type: 'http', server: 'edge.invalid', port: 443, username: 'user', password: 'secret' } },
+  ], ['clash']).byFormat[0];
+  assert.deepEqual([result.readyNodes, result.degradedNodes, result.blockedNodes], [1, 1, 2]);
+  assert.deepEqual(result.blockedIssueCounts, [
+    { code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'NODE_UNEXPORTABLE', count: 1 },
+  ]);
+  assert.deepEqual(result.degradedIssueCounts, [{ code: 'EMPTY_FIELDS_OMITTED', count: 1 }]);
+  assert.deepEqual(result.issueCounts, [...result.blockedIssueCounts, ...result.degradedIssueCounts]
+    .sort((left, right) => left.code < right.code ? -1 : left.code > right.code ? 1 : 0));
+});
+
+test('protocol coverage rejects unrecognized names and reports missing Snell keys without changing output', () => {
+  const detail = { type: 'snell', server: 'edge.invalid', port: 443 };
+  const snell = diagnoseExportCompatibility({ id: 'node', detail }, 'mihomo');
+  assert.equal(snell.status, 'lossless');
+  assert.equal(snell.missingCredentialCount, 1);
+  assert.deepEqual(snell.codes, ['AUTHENTICATION_FIELD_EMPTY']);
+  for (const type of ['unknown', 'constructor', 'toString', '__proto__']) {
+    const diagnostic = diagnoseExportCompatibility({ id: 'node', detail: { ...detail, type } }, 'clash');
+    assert.deepEqual(diagnostic.codes, ['NODE_UNEXPORTABLE']);
+    assert.equal(diagnostic.status, 'unsupported');
+    assert.equal(diagnostic.credentialCoveragePercent, null);
+  }
+});
+
 test('Clash diagnostics match fields emitted by the actual config builder', () => {
   const detail = { type: 'vless', server: 'edge.example', port: 443, uuid: 'private',
     'client-fingerprint': 'chrome', 'empty-option': '', 'missing-option': null, password: '' };
@@ -56,16 +199,42 @@ test('reports absent required credentials without changing compatibility status 
   assert.ok(missingReport.codes.includes('AUTHENTICATION_FIELD_EMPTY'));
   assert.equal(missingReport.missingCredentialCount, 1);
   assert.equal(missingReport.credentialCoveragePercent, 0);
+  assert.deepEqual(missingReport.issues, [{ code: 'AUTHENTICATION_FIELD_EMPTY', fields: ['uuid'] }]);
   const missingTuic = diagnoseExportCompatibility({ id: 'tuic', detail: { type: 'tuic', server: 'edge', port: 443, uuid: '', password: '' } }, 'links');
   assert.equal(missingTuic.missingCredentialCount, 2);
   assert.equal(missingTuic.credentialCoveragePercent, 0);
+  assert.deepEqual(missingTuic.issues, [
+    { code: 'AUTHENTICATION_FIELD_EMPTY', fields: ['password', 'uuid'] },
+    { code: 'EMPTY_FIELDS_OMITTED', fields: ['uuid'] },
+  ]);
   const completeReport = diagnoseExportCompatibility(complete, 'links');
   assert.equal(completeReport.missingCredentialCount, 0);
   assert.equal(completeReport.credentialCoveragePercent, 100);
   assert.equal(diagnoseExportCompatibility({ id: 'http', detail: { type: 'http', server: 'edge', port: 443 } }, 'links').credentialCoveragePercent, null);
   assert.equal(diagnoseExportCompatibility(complete, 'links').codes.includes('AUTHENTICATION_FIELD_EMPTY'), false);
-  assert.doesNotMatch(JSON.stringify(missingReport), /secret|uuid|edge/);
+  assert.match(JSON.stringify(missingReport), /"fields":\["uuid"\]/);
+  assert.doesNotMatch(JSON.stringify(missingReport), /secret|edge/);
+  assert.deepEqual(buildExportCompatibilityPlan([missing], ['links']).byFormat[0].issueCounts,
+    [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }]);
 });
+
+test('issue fields identify only safe keys while support notices stay out of issue buckets', () => {
+  const omitted = diagnoseExportCompatibility({ id: 'omitted', detail: {
+    type: 'vless', server: 'edge.invalid', port: 443, uuid: 'private', username: '', password: 'secret',
+  } }, 'clash');
+  assert.deepEqual(omitted.issues, [{ code: 'EMPTY_FIELDS_OMITTED', fields: ['username'] }]);
+  const pin = diagnoseExportCompatibility({ id: 'pin', detail: {
+    type: 'hysteria2', server: 'edge.invalid', port: 443, password: 'secret', fingerprint: 'ab'.repeat(32),
+  } }, 'links');
+  assert.deepEqual(pin.codes, ['PIN_SHA256_SUPPORTED']);
+  assert.deepEqual(pin.issues, []);
+  assert.equal(buildExportCompatibilityPlan([{ id: 'pin', detail: pinDetail() }], ['links']).byFormat[0].issueNodes, 0);
+  assert.doesNotMatch(JSON.stringify([omitted, pin]), /edge\.invalid|private|secret/);
+});
+
+function pinDetail() {
+  return { type: 'hysteria2', server: 'edge.invalid', port: 443, password: 'secret', fingerprint: 'ab'.repeat(32) };
+}
 
 test('reports fixed endpoint diagnostics aligned with actual exporter validation', () => {
   const base = { id: 'edge', detail: { type: 'vless', server: 'edge.example.invalid', port: 443, uuid: 'private' } };

@@ -136,14 +136,24 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   const validId = (value: unknown) => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
   const numberOrNull = (value: any) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   const timeOrNull = (value: any) => typeof value === 'string' ? value.slice(0, 32) : null;
-  let skipped = 0;
+  let skippedIdConflicts = 0, mergedDuplicateNodes = 0;
+  const idConflictReasons = { backup_id_reused_with_different_identity: 0 };
+  const invalidNodeReasons = { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 };
   for (const raw of payload.nodes) {
     try {
-      if (!raw || typeof raw !== 'object' || !raw.detail || !raw.name) throw new Error();
+      if (!raw || typeof raw !== 'object' || !raw.detail || !raw.name) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalidNodeReasons.malformed_record++;
+        else invalidNodeReasons.missing_required_fields++;
+        continue;
+      }
       const parsed = normalizeNode(raw.detail, str(raw.name)), fp = await fingerprint(parsed.detail);
       const nodeId = validId(raw.id) ? raw.id : id();
       const existing = ids.get(nodeId) || (typeof raw.id === 'string' ? originalFingerprints.get(raw.id) : undefined);
-      if (existing && existing !== fp) { skipped++; continue; }
+      if (existing && existing !== fp) {
+        skippedIdConflicts++;
+        idConflictReasons.backup_id_reused_with_different_identity++;
+        continue;
+      }
       const status = ['alive', 'dead'].includes(raw.status) ? raw.status : 'unknown';
       const node: NodeRecord = { id: nodeId, name: parsed.name, detail: parsed.detail, type: parsed.detail.type, server: parsed.detail.server,
         port: parsed.detail.port, fingerprint: fp, country: [...regionOrder, 'OTHER'].includes(raw.country) ? raw.country : detectCountry(parsed.name), status, latency_ms: numberOrNull(raw.latency_ms),
@@ -159,7 +169,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
       if (typeof raw.id === 'string') { originalFingerprints.set(raw.id, fp); originalIds.set(node, raw.id); }
       const group = groups.get(fp) || [];
       group.push(node); groups.set(fp, group);
-    } catch { skipped++; }
+    } catch { invalidNodeReasons.invalid_detail++; }
   }
   if (payload.nodes.length && !groups.size) throw new PublicError('备份中没有有效节点，已取消恢复');
   // Keep the current cloud login accounts and signing secret; restoring data must not lock out the operator.
@@ -178,14 +188,12 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     }
   };
   if ('tokens' in payload) {
-    if (!Array.isArray(payload.tokens) || payload.tokens.length > 500) throw new PublicError('备份密钥列表无效或超过 500 条');
     restoredTokens = payload.tokens.map((t: any) => {
       if (!t || typeof t.token !== 'string' || !/^sk-[\w-]{16,128}$/.test(t.token)) throw new PublicError('备份包含无效的订阅密钥');
       return { id: validId(t.id) ? t.id : id(), token: t.token, remark: str(t.remark).slice(0, 128), created: str(t.created || now()).slice(0, 32), hits: Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Math.max(0, Number(t.hits) || 0))), last_hit: timeOrNull(t.last_hit) };
     });
   }
   if ('subs' in payload) {
-    if (!Array.isArray(payload.subs) || payload.subs.length > 100) throw new PublicError('备份订阅源列表无效或超过 100 条');
     restoredSubs = payload.subs.map((s: any) => {
       if (!s || !s.url) throw new PublicError('备份包含无效订阅源');
       const subId = validId(s.id) ? s.id : id();
@@ -240,13 +248,12 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
         last_check: health.last_check, fail_streak: health.fail_streak,
         clash_delay_ms: clash.clash_delay_ms, clash_delay_at: clash.clash_delay_at,
         history: latestHistory(group) });
-      skipped += group.length - 1;
+      mergedDuplicateNodes += group.length - 1;
     }
     nodes.push(keeper); restoredIds.set(fp, keeper.id);
   }
   const nodeIdMap = new Map([...originalFingerprints].map(([oldId, fp]) => [oldId, restoredIds.get(fp)!]));
   restoredSubs = restoredSubs.map(sub => ({ ...sub, node_ids: [...new Set(sub.node_ids.map((oldId: string) => nodeIdMap.get(oldId)).filter(Boolean))].slice(0, 5000) }));
-  if (payload.settings != null && (typeof payload.settings !== 'object' || Array.isArray(payload.settings))) throw new PublicError('备份设置格式无效');
   const settings = { ...(payload.settings || {}) };
   // Local controller addresses cannot be reached from Cloudflare; leave that feature unconfigured.
   const warnings: string[] = [];
@@ -270,5 +277,10 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   ];
   for (const [key, value] of Object.entries(patch)) statements.push(env.DB.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key, JSON.stringify(value)));
   await env.DB.batch(statements);
-  return { restored_nodes: nodes.length, skipped_bad: skipped, warnings };
+  const skippedInvalidNodes = Object.values(invalidNodeReasons).reduce((sum, count) => sum + count, 0);
+  const skipped = skippedInvalidNodes + skippedIdConflicts + mergedDuplicateNodes;
+  return { restored_nodes: nodes.length, skipped_bad: skipped, skipped_invalid_nodes: skippedInvalidNodes,
+    skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
+    skipped_invalid_node_reasons: invalidNodeReasons,
+    merged_duplicate_nodes: mergedDuplicateNodes, warnings };
 }

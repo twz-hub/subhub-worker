@@ -308,6 +308,7 @@ test('maximum duplicate backup group normalizes each observation once and keeps 
   finally { Date.parse = parse; }
   assert.equal(result.restored_nodes, 1);
   assert.equal(result.skipped_bad, 4999);
+  assert.equal(result.merged_duplicate_nodes, 4999);
   assert.deepEqual(JSON.parse(db.rows('SELECT history FROM nodes')[0].history), expected);
   assert.ok(parsedTimes <= entries + nodes.length * 4,
     `normalization must run at most once per history entry or node observation, received ${parsedTimes}`);
@@ -333,7 +334,10 @@ for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
     const input = { ...payload(manualFirst ? [manual, provider] : [provider, manual], [
       { id: 'provider', url, node_ids: [provider.id, manual.id, provider.id] },
     ]), version: 2 };
-    assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, warnings: [] });
+    assert.deepEqual(await restoreBackup(env, input), { restored_nodes: 1, skipped_bad: 1, skipped_invalid_nodes: 0,
+      skipped_id_conflicts: 0, skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
+      skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },
+      merged_duplicate_nodes: 1, warnings: [] });
     const restored = db.rows('SELECT * FROM nodes')[0];
     assert.equal(restored.id, manual.id);
     assert.equal(restored.source, 'text');
@@ -393,6 +397,10 @@ test('regenerated legacy IDs map equivalent references without admitting a confl
   ]));
   assert.equal(result.restored_nodes, 1);
   assert.equal(result.skipped_bad, 2);
+  assert.equal(result.skipped_id_conflicts, 1);
+  assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 1 });
+  assert.equal(result.skipped_invalid_nodes, 0);
+  assert.equal(result.merged_duplicate_nodes, 1);
   const [restored] = db.rows('SELECT id,source,server,pinned,disabled FROM nodes');
   assert.match(restored.id, /^[\w-]{1,128}$/);
   assert.equal(restored.source, 'text');
@@ -434,6 +442,10 @@ for (const conflictFirst of [false, true]) {
     ]));
     assert.equal(result.restored_nodes, 2);
     assert.equal(result.skipped_bad, 1);
+    assert.equal(result.skipped_id_conflicts, 1);
+    assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 1 });
+    assert.equal(result.skipped_invalid_nodes, 0);
+    assert.equal(result.merged_duplicate_nodes, 0);
     const rows = db.rows('SELECT id,name,server,source,pinned,disabled,last_check FROM nodes ORDER BY id');
     const restoredOther = rows.find(row => row.id === other.id)!;
     assert.equal(restoredOther.name, other.name);
@@ -460,6 +472,23 @@ test('a malformed restore leaves existing data unchanged', async t => {
   assert.deepEqual(db.rows('SELECT * FROM nodes'), before);
 });
 
+test('restore summaries classify invalid nodes with fixed keys and preserve aggregate counts', async context => {
+  const { env } = fixture(context);
+  const invalidDetail = { ...node(2), id: 'invalid-detail-secret-id', name: 'PRIVATE_NAME', detail: { type: 'ss' } };
+  const input = { nodes: [node(0), null, [], 'PRIVATE_BAD_VALUE', { id: 'missing-detail-id', name: 'PRIVATE_MISSING_NAME' },
+    { ...node(1), name: '' }, invalidDetail] };
+  const result = await restoreBackup(env, input);
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.skipped_bad, 6);
+  assert.equal(result.skipped_invalid_nodes, 6);
+  assert.deepEqual(result.skipped_invalid_node_reasons,
+    { malformed_record: 3, missing_required_fields: 2, invalid_detail: 1 });
+  assert.deepEqual(result.skipped_id_conflict_reasons, { backup_id_reused_with_different_identity: 0 });
+  assert.equal(Object.values(result.skipped_invalid_node_reasons).reduce((sum, count) => sum + count, 0),
+    result.skipped_invalid_nodes);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|invalid-detail-secret-id|missing-detail-id/);
+});
+
 test('unknown or excessively nested restore fields reject before database reads or writes', async t => {
   const { db, env } = fixture(t);
   const nested: Record<string, any> = {};
@@ -467,6 +496,16 @@ test('unknown or excessively nested restore fields reject before database reads 
   for (let index = 0; index < 40; index++) cursor = cursor.next = {};
   for (const input of [{ ...payload([]), unused: [{}] }, { ...payload([]), settings: nested }]) {
     await assert.rejects(restoreBackup(env, input), /顶层字段|结构过于复杂/);
+  }
+  assert.equal(db.reads, 0);
+  assert.equal(db.writes, 0);
+});
+
+test('invalid optional backup sections fail before loading existing business data', async context => {
+  const { db, env } = fixture(context);
+  for (const fields of [{ tokens: null }, { tokens: Array(501).fill({}) }, { subs: {} },
+    { subs: Array(101).fill({}) }, { settings: 'PRIVATE_VALUE' }, { settings: [] }]) {
+    await assert.rejects(restoreBackup(env, { nodes: [], ...fields }), /^PublicError: 备份(密钥列表|订阅源列表|设置格式)无效/);
   }
   assert.equal(db.reads, 0);
   assert.equal(db.writes, 0);
