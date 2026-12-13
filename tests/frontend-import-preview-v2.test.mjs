@@ -71,6 +71,24 @@ test('local import preview search includes normalized region without revealing h
   assert.match(flatten(view.list), /edge-a/);
   assert.doesNotMatch(flatten(view.list), /edge-b|secret-a/);
 });
+test('Escape clears import preview search while preserving the selected status filter', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 2, items: [
+    { name: 'edge-a', type: 'ss', dup: true },
+    { name: 'edge-b', type: 'vless' },
+  ] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
+  const duplicate = controls.children.find(child => child.textContent.startsWith('重复'));
+  duplicate.click(); search.focus(); search.value = 'missing'; search.events.input();
+  assert.match(view.list.textContent, /当前筛选没有可展示/);
+  let prevented = 0, stopped = 0;
+  search.events.keydown({ key: 'Escape', preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+  assert.equal(search.value, ''); assert.equal(document.activeElement, search);
+  assert.equal(prevented, 1); assert.equal(stopped, 1);
+  assert.match(view.list.textContent, /edge-a/); assert.doesNotMatch(view.list.textContent, /edge-b/);
+  search.events.keydown({ key: 'Escape', preventDefault() { assert.fail('empty search should not consume Escape'); } });
+});
 test('local search never searches or reveals server-address data', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 1, new_count: 1, dup_count: 0, items: [{ name: 'edge', type: 'vless', server: 'private.example', port: 443 }] });

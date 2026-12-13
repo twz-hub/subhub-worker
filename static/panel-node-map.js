@@ -80,6 +80,11 @@
     reset.setAttribute('aria-label', text('清除地区搜索并恢复默认排序', 'Clear region search and restore default sorting'));
     controls.append(searchLabel, sortLabel, reset); body.appendChild(controls);
     search.addEventListener('input', () => { if (current()) { regionQuery = search.value.trim().slice(0, 12).toLowerCase(); render(data, 'search'); } });
+    search.addEventListener('keydown', event => {
+      if (!current() || event.key !== 'Escape' || !search.value) return;
+      event.preventDefault(); event.stopPropagation();
+      regionQuery = ''; render(data, 'search');
+    });
     sort.addEventListener('change', () => { if (current()) { order = ['quality', 'coverage', 'code'].includes(sort.value) ? sort.value : 'nodes'; render(data, 'sort'); } });
     reset.addEventListener('click', () => {
       if (!current()) return;

@@ -189,6 +189,26 @@ test('reset map view clears a no-result search, restores node order and returns 
   assert.deepEqual(find().filter(element => element.tag === 'tr').slice(1).map(row => row.children[0].textContent), ['FR', 'JP', 'US']);
 });
 
+test('Escape clears a region search without resetting the selected sort', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'US' }, { country: 'JP' }, { country: 'FR' }] });
+  const root = api.mount(parent), find = () => descendants(root);
+  let search = find().find(element => element.tag === 'input');
+  let sort = find().find(element => element.tag === 'select');
+  sort.value = 'code'; sort.events.change();
+  search = find().find(element => element.tag === 'input');
+  search.value = 'absent'; search.events.input();
+  search = find().find(element => element.tag === 'input');
+  let prevented = 0, stopped = 0;
+  search.events.keydown({ key: 'Escape', preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+  search = find().find(element => element.tag === 'input');
+  sort = find().find(element => element.tag === 'select');
+  assert.equal(prevented, 1); assert.equal(stopped, 1);
+  assert.equal(search.value, ''); assert.equal(search.focused, true);
+  assert.equal(sort.value, 'code');
+  assert.match(root.textContent, /3 \/ 3/);
+});
+
 test('regional probe availability excludes untested nodes and remains unknown without checks', () => {
   const api = fixture(), parent = new Element('main');
   api.bind({ authorized: () => true, getNodes: () => [
