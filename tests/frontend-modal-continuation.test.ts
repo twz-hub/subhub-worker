@@ -103,7 +103,7 @@ function harness() {
     section('let importPreviewOpen = false;', "$('#btnImportPaste').addEventListener") +
     section('async function openBackupManager()', "$('#backupList').addEventListener") +
     section('/* Escape only closes the top dialog', 'setInterval(() => {') +
-    ';({ openDetail, openBackupManager, closeDetail, closeDialogFocus, previewImport, confirmModal })', context);
+    ';({ openDetail, openBackupManager, closeDetail, closeDialogFocus, previewImport, confirmModal, promptModal })', context);
   opener.focus();
   return { ...actions, main, element, document, context, messages, keydown, focusin,
     replaceOpener() {
@@ -114,14 +114,37 @@ function harness() {
     },
     resolveBackup: () => backup.resolve({ backups: [] }), resolveDetail: () => detail.resolve({ node: syntheticNode }),
     resolvePreview: () => preview.resolve(previewData), resolveImport: () => importing.resolve({ added: 1, skipped: 0 }),
-    key(key: string, shiftKey = false) {
-      const event = { key, shiftKey, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    key(key: string, shiftKey = false, overrides = {}) {
+      const event = { key, shiftKey, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...overrides };
+      document.activeElement?.onkeydown?.(event);
       for (const callback of [...keydown]) if (keydown.has(callback)) callback(event);
       return event;
     },
     escape() { return this.key('Escape'); },
   };
 }
+
+test('prompt input ignores composition, repeated and handled keys before a fresh Escape closes the top dialog', async () => {
+  const view = harness();
+  const prompt = view.promptModal('分组', '设置分组', '分组名称', '草稿');
+  const input = view.element('#modalInput');
+  assert.equal(view.document.activeElement, input);
+  for (const key of ['Escape', 'Enter']) {
+    for (const overrides of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
+      view.key(key, false, overrides);
+      assert.equal(view.element('#modalMask').hidden, false);
+      assert.equal(input.value, '草稿');
+    }
+  }
+  assert.equal(view.key('Tab').defaultPrevented, true);
+  assert.equal(view.document.activeElement, view.element('#modalOk'));
+  view.key('Tab', true);
+  assert.equal(view.document.activeElement, input);
+  assert.equal(view.escape().defaultPrevented, true);
+  assert.equal(await prompt, null);
+  assert.equal(input.value, '');
+  assert.equal(view.document.activeElement, view.element('#opener'));
+});
 
 test('closing detail restores focus to the same node after a background list refresh replaces its button', async () => {
   const view = harness();

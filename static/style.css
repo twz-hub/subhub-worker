@@ -1209,6 +1209,10 @@ body.light .stat-card, body.light .card { box-shadow: none; }
   .type-badge { padding: 2px 6px; font-size: 9px; }
 }
 
+@media (max-width: 560px) {
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 /* 应用预算与云端任务状态 */
 .runtime-status-card .card-head { flex-wrap: wrap; gap: 8px; }
 .runtime-status-card .kv { flex-wrap: wrap; gap: 4px 14px; }
@@ -1436,4 +1440,9 @@ body.light .s-alive .status-dot { box-shadow: none; }
 @media (max-width: 1280px) {
   .quality-tooltip { inset-inline-start: 0; inset-inline-end: auto; }
   .quality-badge > summary { min-height: 36px; }
+}
+
+@media (max-width: 380px) {
+  .node-filters, .node-saved-views { grid-template-columns: minmax(0, 1fr); }
+  .node-filter-footer { grid-column: 1; }
 }

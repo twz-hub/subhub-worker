@@ -2,6 +2,7 @@
 
 (() => {
   const grades = ['excellent', 'good', 'fair', 'poor', 'unknown'];
+  const qualityCacheMs = 60000;
   const sourceLabels = { text: '粘贴导入', manual: '手动添加', subscription: '订阅来源',
     restore: '备份恢复', sample: '示例', demo: '演示', url: '链接导入' };
   const token = value => typeof value === 'string' && value.length > 0 && value.length <= 128 && !/[^a-zA-Z0-9:_-]/.test(value) ? value : '';
@@ -42,11 +43,12 @@
       if (item.status === 'alive') result.alive++;
       else if (item.status === 'dead') result.dead++;
       else result.unknown++;
-      let grade = qualityCache.get(item);
+      const cached = qualityCache.get(item);
+      let grade = cached && cached.expiresAt > Date.now() ? cached.grade : null;
       if (!grade) {
         const measured = engine?.scoreNodeQuality(item).grade;
         grade = grades.includes(measured) ? measured : 'unknown';
-        if (engine) qualityCache.set(item, grade);
+        if (engine) qualityCache.set(item, { grade, expiresAt: Date.now() + qualityCacheMs });
       }
       result.quality[grade]++;
     }
@@ -58,7 +60,11 @@
     const summary = summarize(nodes);
     if (!parent || typeof parent.replaceChildren !== 'function') return summary;
     const document = parent.ownerDocument || globalThis.document;
-    const values = [
+    const values = globalThis.SubHubI18n?.getLang?.() === 'en' ? [
+      `Current results ${summary.total}`,
+      summary.total ? `Alive ${summary.alive} · ${summary.alivePct}% of current results` : 'No node data',
+      `Unrated ${summary.quality.unknown}`,
+    ] : [
       `当前结果 ${summary.total} 个`,
       summary.total ? `存活 ${summary.alive} 个 · ${summary.alivePct}%（占当前结果）` : '暂无节点数据',
       `待评估 ${summary.quality.unknown} 个`,

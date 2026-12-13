@@ -58,6 +58,33 @@ test('stale callbacks and clipboard completions cannot revive cleared data', asy
   generate.events.click(); assert.equal(view.root.children[1].children.length, 0);
 });
 
+test('changing privacy scope or regenerating identical text retires pending clipboard feedback', async () => {
+  for (const regenerate of [false, true]) {
+    const requests = [];
+    const view = fixture(() => new Promise(done => requests.push(done)));
+    const body = view.root.children[1], quota = body.children[1].children[0], feedback = view.root.children[2];
+    const [generate, copy] = body.children[3].children;
+    generate.events.click();
+    const first = copy.events.click();
+    let second;
+    if (regenerate) {
+      generate.events.click();
+      second = copy.events.click();
+    } else {
+      quota.checked = true; quota.events.change();
+    }
+    const expected = feedback.textContent;
+    requests[0](regenerate); await first;
+    assert.equal(feedback.textContent, expected);
+    assert.equal(copy.disabled, true);
+    if (regenerate) {
+      requests[1](true); await second;
+      assert.match(feedback.textContent, /已复制/);
+      assert.equal(copy.disabled, false);
+    }
+  }
+});
+
 test('copy failure retains manual preview and authorization loss clears the card', async () => {
   const view = fixture(async () => false), body = view.root.children[1];
   const [generate, copy] = body.children[3].children;

@@ -3,7 +3,7 @@
 (() => {
   const key = 'subhub_theme_editor_v1';
   const defaults = () => ({ version: 1, palette: 'default', corners: 'default' });
-  let dependencies = {}, root = null, owner = null, revision = 0, draft = defaults(), applied = defaults(), previous = null, message = '', persisted = true;
+  let dependencies = {}, root = null, owner = null, revision = 0, draft = defaults(), applied = defaults(), previous = null, message = null, persisted = true;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const allowed = () => dependencies.authorized?.() === true;
   const normalize = value => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 3 &&
@@ -49,38 +49,38 @@
     else document.body.dataset.panelCorners = value.corners;
   }
   function clear() {
-    revision++; owner = null; draft = { ...applied }; previous = null; message = '';
+    revision++; owner = null; draft = { ...applied }; previous = null; message = null;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
   function current(captured, version) { return allowed() && owner === captured && dependencies.epoch?.() === captured && revision === version; }
   function preview(value) {
     const clean = normalize(value);
     if (!clean || !allowed() || owner !== dependencies.epoch?.()) return false;
-    draft = clean; message = ''; render(); return true;
+    draft = clean; message = null; render(); return true;
   }
   function apply() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
     if (!same(applied, draft)) previous = { ...applied };
     applied = { ...draft }; paint(applied);
     save();
-    message = text('已应用本地主题。', 'Local theme applied.'); render(); return true;
+    message = () => text('已应用本地主题。', 'Local theme applied.'); render(); return true;
   }
   function discard() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
     draft = { ...applied };
-    message = text('已放弃未应用的预览。', 'Unapplied preview discarded.'); render(); return true;
+    message = () => text('已放弃未应用的预览。', 'Unapplied preview discarded.'); render(); return true;
   }
   function undo() {
     if (!allowed() || owner !== dependencies.epoch?.() || !previous) return false;
     applied = { ...previous }; draft = { ...applied }; previous = null; paint(applied); save();
-    message = text('已撤销上一次本地主题操作。', 'Last local theme action undone.'); render(); return true;
+    message = () => text('已撤销上一次本地主题操作。', 'Last local theme action undone.'); render(); return true;
   }
   function reset() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
     if (!same(applied, defaults())) previous = { ...applied };
     draft = defaults(); applied = defaults(); paint(applied);
     save();
-    message = text('已恢复默认外观。', 'Default appearance restored.'); render(); return true;
+    message = () => text('已恢复默认外观。', 'Default appearance restored.'); render(); return true;
   }
   function syncStored(event) {
     if (event.key !== key && event.key !== null) return;
@@ -94,14 +94,16 @@
     if (unchangedDraft) draft = { ...applied };
     previous = null;
     paint(applied);
-    message = text('另一个标签页已更改已应用主题。', 'The applied theme changed in another tab.');
+    message = () => text('另一个标签页已更改已应用主题。', 'The applied theme changed in another tab.');
     render();
   }
   function render() {
     if (!root) return;
     if (!allowed() || owner !== dependencies.epoch?.()) { clear(); return; }
-    const activeDataset = document.activeElement?.dataset || {};
-    const focusField = activeDataset.themeField, focusPalette = activeDataset.palette, focusCorners = activeDataset.corners;
+    const activeDataset = root.contains(document.activeElement) ? document.activeElement.dataset : {};
+    const focusField = activeDataset.themeField;
+    const focusPalette = focusField === 'palette-choice' ? activeDataset.palette : draft.palette;
+    const focusCorners = focusField === 'corner-choice' ? activeDataset.corners : draft.corners;
     let focusTarget = null;
     const captured = owner, version = ++revision;
     root.replaceChildren(); root.hidden = false;
@@ -124,7 +126,7 @@
     const paletteChoices = create('div'); paletteChoices.className = 'theme-editor-palette-choices';
     paletteChoices.setAttribute('role', 'toolbar'); paletteChoices.setAttribute('aria-label', text('快速预览配色', 'Quick palette preview'));
     paletteChoices.addEventListener('keydown', event => {
-      if (!current(captured, version) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      if (!current(captured, version) || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       const choices = [...paletteChoices.children]; const index = choices.indexOf(document.activeElement);
       if (index < 0 || !choices.length) return;
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
@@ -138,7 +140,7 @@
     ]) {
       const choice = create('button', title); choice.type = 'button'; choice.className = 'theme-editor-palette-choice';
       choice.dataset.themeField = 'palette-choice'; choice.dataset.palette = value; choice.setAttribute('aria-pressed', String(draft.palette === value));
-      choice.tabIndex = draft.palette === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
+      choice.tabIndex = focusPalette === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
       choice.setAttribute('aria-label', title + text('，只更新本地预览', ', updates local preview only'));
       choice.style.setProperty('--theme-choice-color', color);
       if (focusField === 'palette-choice' && focusPalette === value) focusTarget = choice;
@@ -149,7 +151,7 @@
     const cornerChoices = create('div'); cornerChoices.className = 'theme-editor-corner-choices';
     cornerChoices.setAttribute('role', 'toolbar'); cornerChoices.setAttribute('aria-label', text('快速预览圆角', 'Quick corner preview'));
     cornerChoices.addEventListener('keydown', event => {
-      if (!current(captured, version) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      if (!current(captured, version) || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       const choices = [...cornerChoices.children]; const index = choices.indexOf(document.activeElement);
       if (index < 0 || !choices.length) return;
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
@@ -162,7 +164,7 @@
     ]) {
       const choice = create('button', title); choice.type = 'button'; choice.className = 'theme-editor-corner-choice';
       choice.dataset.themeField = 'corner-choice'; choice.dataset.corners = value;
-      choice.tabIndex = draft.corners === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
+      choice.tabIndex = focusCorners === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
       choice.setAttribute('aria-pressed', String(draft.corners === value));
       choice.addEventListener('click', () => { if (current(captured, version)) preview({ ...draft, corners: value }); });
       if (focusField === 'corner-choice' && focusCorners === value) focusTarget = choice;
@@ -190,6 +192,7 @@
     const actions = create('div'); actions.className = 'theme-editor-controls'; let applyButton = null;
     for (const [field, label, action] of [['apply', text('应用主题', 'Apply theme'), apply], ['discard', text('放弃预览', 'Discard preview'), discard], ['undo', text('撤销上次操作', 'Undo last action'), undo], ['reset', text('恢复默认', 'Restore defaults'), reset]]) {
       const button = create('button', label); button.type = 'button'; button.className = 'btn btn-ghost';
+      if (field === 'undo' && previous) button.textContent = text('撤销并恢复为', 'Undo and restore ') + describe(previous);
       button.disabled = field === 'undo' ? !previous : field === 'discard' && same(draft, applied);
       button.dataset.themeField = field;
       if (field === 'apply') applyButton = button;
@@ -199,7 +202,7 @@
     if (focusTarget?.disabled) focusTarget = applyButton;
     root.appendChild(actions);
     const pending = same(draft, applied) ? text('预览与已应用主题一致。', 'Preview matches the applied theme.') : text('有尚未应用的主题预览；页面外观未改变。', 'Theme preview has unapplied changes; page appearance is unchanged.');
-    const status = create('p', [message, pending, persisted ? '' : text('浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', 'Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')].filter(Boolean).join(' '));
+    const status = create('p', [message?.(), pending, persisted ? '' : text('浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', 'Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')].filter(Boolean).join(' '));
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
     focusTarget?.focus?.({ preventScroll: true });
   }

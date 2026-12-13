@@ -155,6 +155,55 @@ test('explicit shortcut recording accepts only a unique safe single key and save
   assert.equal(JSON.parse(view.storage.get('subhub_shortcuts_v1')).keys.search, 'q');
 });
 
+test('successive recordings validate the current draft and keep other edits until apply', () => {
+  let changes = 0;
+  const view = fixture({ onChange() { changes++; } });
+  const panel = view.api.mountSettings(view.parent);
+  const enabled = panel.children[2].children[0];
+  const [search, next, previous] = panel.children[3].children.map(field => field.children[0]);
+  enabled.checked = false;
+  previous.children[0].children[0].value = 'p';
+  search.children[1].click();
+  view.key('q');
+  next.children[1].click();
+  assert.equal(search.children[0].children[0].value, 'q');
+  assert.equal(previous.children[0].children[0].value, 'p');
+  assert.equal(enabled.checked, false);
+  for (const conflict of ['p', 'q']) {
+    view.key(conflict);
+    assert.match(panel.children[6].textContent, /已分配/);
+    assert.equal(next.children[1].attributes['aria-pressed'], 'true');
+  }
+  view.key('/');
+  assert.equal(next.children[0].children[0].value, '/');
+  view.setLanguage('en');
+  assert.equal(view.storage.size, 0);
+  assert.equal(changes, 0);
+  assert.equal(view.api.snapshot().keys.search, '/');
+  panel.children[4].click();
+  assert.equal(changes, 1);
+  assert.deepEqual(JSON.parse(view.storage.get('subhub_shortcuts_v1')), {
+    enabled: false, keys: { search: 'q', next: '/', previous: 'p', select: 'x', all: 'a' },
+  });
+});
+
+test('a storage update refreshes applied shortcuts without overwriting an unsaved draft', () => {
+  const applied = [];
+  const view = fixture({ onChange() { applied.push(view.api.snapshot().keys.next); } });
+  const panel = view.api.mountSettings(view.parent);
+  const next = panel.children[3].children[1].children[0].children[0].children[0];
+  next.value = 'n';
+  const stored = view.api.snapshot();
+  stored.keys.next = 'u';
+  view.storage.set('subhub_shortcuts_v1', JSON.stringify(stored));
+  view.storageListeners.get('storage')({ key: 'subhub_shortcuts_v1' });
+  assert.deepEqual(applied, ['u']);
+  assert.equal(next.value, 'n');
+  assert.match(panel.children[6].textContent, /保留了你的草稿/);
+  panel.children[4].click();
+  assert.deepEqual(applied, ['u', 'n']);
+});
+
 test('recording cancels on Escape, Tab, focus drift and session clear without capturing text input', () => {
   const view = fixture();
   const panel = view.api.mountSettings(view.parent);
@@ -173,7 +222,9 @@ test('recording cancels on Escape, Tab, focus drift and session clear without ca
   assert.equal(view.key('q').prevented, undefined);
   assert.equal(input.value, '/');
   assert.equal(record.attributes['aria-pressed'], 'false');
+  input.value = 'q';
   record.click(); view.api.clear();
+  assert.equal(input.value, '/');
   assert.equal(record.attributes['aria-pressed'], 'false');
   assert.equal(view.api.configure({ enabled: true, keys: { search: '/', next: 'j', previous: 'k', select: 'x', all: 'a' } }), true);
 });

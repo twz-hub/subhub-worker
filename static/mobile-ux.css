@@ -65,7 +65,7 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .nav-item .nav-label { display: block; max-width: 100%; line-height: 1.15; text-align: center; }
   .nav-item:focus-visible { z-index: 1; outline: 3px solid var(--accent); outline-offset: -3px; }
   .nav-badge { top: 1px; right: 12%; margin: 0; }
-  body.role-user .nav { grid-template-columns: minmax(0, 1fr); grid-auto-columns: minmax(0, 1fr); }
+  body.role-user .nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .node-row, .node-window-controls, .mobile-page-gesture-toggle { scroll-behavior: auto; transition: none; animation: none; }

@@ -21,6 +21,7 @@ function fixture() {
   const signedOut = [];
   const copied = [];
   const windowEvents = new Map();
+  const requestTimeouts = [];
   let clipboardError = false;
   let clipboardGate = null;
   let session = { epoch: 1, id: 'admin-a', admin: true };
@@ -59,7 +60,18 @@ function fixture() {
       if (clipboardError) throw new Error('Clipboard denied');
       copied.push(text);
     } } },
-    setTimeout: (callback, delay) => setTimeout(callback, delay === 1000 ? 0 : delay), clearTimeout,
+    setTimeout(callback, delay) {
+      if (delay === 30000) {
+        const timeout = { callback, cleared: false };
+        requestTimeouts.push(timeout);
+        return timeout;
+      }
+      return setTimeout(callback, delay === 1000 ? 0 : delay);
+    },
+    clearTimeout(timeout) {
+      if (timeout && typeof timeout === 'object') timeout.cleared = true;
+      else clearTimeout(timeout);
+    },
     URL: { createObjectURL(blob) { objectUrls.push(blob); return 'blob:synthetic-' + objectUrls.length; }, revokeObjectURL() {} },
     MutationObserver: class {
       constructor(callback) { observer = callback; }
@@ -90,6 +102,7 @@ function fixture() {
     hint: elements.find(item => item.className === 'source-export-format-hint'),
     safety: elements.find(item => item.className === 'source-export-safety'),
     status: elements.find(item => item.tag === 'p'),
+    expireRequest() { requestTimeouts.at(-1).callback(); },
     set clipboardGate(value) { clipboardGate = value; },
     setSession(value, synchronize = true) { session = value; if (synchronize) tools.sync(); },
   };
@@ -177,6 +190,19 @@ test('load and export failures offer safe retry actions with useful guidance', a
   assert.equal(view.downloads.length, 1);
 });
 
+test('source request timeouts explain that waiting stopped and can be retried', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.expireRequest();
+  const timeout = new Error('The operation was aborted');
+  timeout.name = 'AbortError';
+  view.requests.at(-1).reject(timeout);
+  await loading;
+  assert.match(view.status.textContent, /超过 30 秒.*停止等待.*检查网络后重试/);
+  assert.equal(view.retry.hidden, false);
+  assert.equal(view.downloads.length, 0);
+});
+
 test('source picker discloses when its bounded list omits additional sources', async () => {
   const view = fixture();
   const loading = view.tools.refresh();
@@ -188,6 +214,38 @@ test('source picker discloses when its bounded list omits additional sources', a
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
   await view.source.dispatch('change');
   assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+});
+
+test('source export skips empty and oversized sources but permits the server limit', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [
+    { id: 'empty', name: 'Empty', node_count: 0 },
+    { id: 'max', name: 'Maximum', node_count: 5000 },
+    { id: 'over', name: 'Over limit', node_count: 5001 },
+  ] }) });
+  await loading;
+  assert.equal(view.download.disabled, true);
+  assert.match(view.status.textContent, /没有已关联节点.*刷新来源列表/);
+  await view.download.click();
+  assert.equal(view.requests.length, 1);
+  view.source.value = 'max';
+  view.source.dispatch('change');
+  assert.equal(view.download.disabled, false);
+  const exporting = view.download.click();
+  assert.match(view.requests.at(-1).url, /id=max/);
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => 'maximum config' }) });
+  await exporting;
+  assert.equal(view.downloads.length, 1);
+
+  view.source.value = 'over';
+  view.source.dispatch('change');
+  assert.equal(view.download.disabled, true);
+  assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /5001 个.*超过单次导出上限 5000 个.*减少关联节点/);
+  const requestCount = view.requests.length;
+  await view.download.click();
+  assert.equal(view.requests.length, requestCount);
 });
 
 test('generated config copy clears on source and format change and does not survive logout', async () => {
@@ -305,6 +363,89 @@ test('a delayed clipboard failure cannot clear a newer generated config', async 
 
   await view.copy.click();
   assert.equal(view.copied.at(-1), 'new config');
+});
+
+test('a replacement export can be copied while an earlier clipboard request is pending', async () => {
+  const view = fixture();
+  await load(view);
+  const generate = async text => {
+    const exporting = view.download.click();
+    view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => text }) });
+    await exporting;
+  };
+  await generate('old config');
+  const firstGate = deferred(); view.clipboardGate = firstGate;
+  const first = view.copy.click();
+  view.forget.click();
+  await generate('new config');
+  assert.equal(view.copy.disabled, false);
+  assert.equal(view.copy['aria-busy'], 'false');
+  const secondGate = deferred(); view.clipboardGate = secondGate;
+  const second = view.copy.click();
+  const pending = view.status.textContent;
+  firstGate.reject(new Error('Old write denied')); await first;
+  assert.equal(view.copy.disabled, true);
+  assert.equal(view.copy['aria-busy'], 'true');
+  assert.equal(view.status.textContent, pending);
+  secondGate.resolve(); await second;
+  assert.deepEqual(view.copied, ['new config']);
+  assert.equal(view.requests.length, 3);
+});
+
+test('leaving the import page clears staged text and aborts late downloads while preserving the format', async () => {
+  const view = fixture();
+  view.page.hidden = false;
+  await load(view);
+  view.target.value = 'singbox'; view.target.dispatch('change');
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => 'old config' }) });
+  await exporting;
+  view.page.hidden = true; view.observer();
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.forget.hidden, true);
+  assert.equal(view.status.textContent, '');
+  assert.equal(view.requests.length, 2);
+  view.page.hidden = false;
+  view.observer();
+  assert.equal(view.requests.length, 3);
+  view.requests.at(-1).resolve({ ok: true, json: async () => ({ ok: true, sources: [
+    { id: 'source-b', name: 'Source B', node_count: 1 }, { id: 'source-a', name: 'Source A', node_count: 2 },
+  ] }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.source.value, 'source-a');
+  assert.equal(view.target.value, 'singbox');
+  assert.equal(view.copy.hidden, true);
+  const pending = view.download.click();
+  const request = view.requests.at(-1);
+  const blob = deferred();
+  request.resolve({ ok: true, blob: () => blob.promise });
+  await Promise.resolve();
+  view.page.hidden = true; view.observer();
+  assert.equal(request.options.signal.aborted, true);
+  blob.resolve({ text: async () => 'stale config' }); await pending;
+  assert.equal(view.objectUrls.length, 1);
+  assert.equal(view.downloads.length, 1);
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.status.textContent, '');
+});
+
+test('leaving during a source refresh ignores a late response after returning', async () => {
+  const view = fixture();
+  view.page.hidden = false; view.observer();
+  const first = view.requests[0];
+  view.page.hidden = true; view.observer();
+  assert.equal(first.options.signal.aborted, true);
+  assert.equal(view.panel.hidden, true);
+  view.page.hidden = false; view.observer();
+  assert.equal(view.requests.length, 2);
+  view.requests[1].resolve(sourceResponse('Current', 'current'));
+  await new Promise(resolve => setImmediate(resolve));
+  first.resolve(sourceResponse('Stale', 'stale'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.source.value, 'current');
+  assert.equal(view.panel.hidden, false);
+  assert.equal(view.download.disabled, false);
+  assert.equal(view.retry.hidden, true);
 });
 
 test('operator can clear the in-page sensitive export and pagehide clears it too', async () => {

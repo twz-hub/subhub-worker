@@ -6,23 +6,27 @@ import { runInNewContext } from 'node:vm';
 const script = readFileSync(new URL('../static/panel-data-wizard.js', import.meta.url), 'utf8');
 class Element {
   children = []; attributes = {}; events = {}; hidden = false; disabled = false; textContent = ''; parentNode = null; focused = false;
+  constructor(tagName, document) { this.tagName = tagName; this.document = document; }
   append(...children) { for (const child of children) this.appendChild(child); }
   appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
   replaceChildren(...children) { this.children = []; this.append(...children); }
   setAttribute(key, value) { this.attributes[key] = String(value); }
+  setSelectionRange(start, end, direction) { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   addEventListener(type, callback) { this.events[type] = callback; }
-  focus() { this.focused = true; }
+  focus() { this.focused = true; if (this.document) this.document.activeElement = this; }
   remove() { this.removed = true; if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
   querySelector(selector) {
     if (selector === '[aria-pressed="true"]') return this.children.find(child => child.attributes['aria-pressed'] === 'true') || null;
     if (selector === '[data-wizard-choice]') return this.children[0] || null;
     return null;
   }
+  querySelectorAll(selector) { return descendants(this).filter(child => selector.split(', ').includes(child.tagName)); }
 }
 function descendants(root) { return [root, ...root.children.flatMap(descendants)]; }
 function fixture(language = 'zh') {
   let admin = true, epoch = 4, navigation = [], actions = [];
-  const context = { window: {}, document: { createElement: () => new Element() },
+  const document = { activeElement: null, createElement: tag => new Element(tag, document) };
+  const context = { window: {}, document,
     SubHubI18n: { getLang: () => language },
     fetch() { assert.fail('wizard cannot make requests'); }, localStorage: { setItem() { assert.fail('wizard cannot persist data'); } },
   };
@@ -34,6 +38,7 @@ function fixture(language = 'zh') {
   return { api, root, parent, actions, navigation,
     nodes: () => root.children[3], details: () => root.children[4], status: () => root.children[2],
     changeSession(authorized = admin) { epoch++; admin = authorized; },
+    setLanguage(value) { language = value; api.update(); }, document,
   };
 }
 
@@ -190,6 +195,89 @@ test('English format feedback and session cleanup do not reveal sample text', ()
   assert.match(view.api.identify('x'.repeat(200001)), /too long/);
 });
 
+test('language changes preserve choice focus and export details while ignoring detached actions', () => {
+  const view = fixture();
+  view.nodes().children[2].events.click();
+  const oldNext = view.nodes().children.at(-1), oldChoice = view.nodes().children[0];
+  view.setLanguage('en');
+  assert.equal(view.document.activeElement, view.nodes().children[2]);
+  assert.equal(view.nodes().attributes['aria-label'], 'Choose a data task');
+  assert.match(view.status().textContent, /Selected Export client config/);
+  oldChoice.events.click(); oldNext.events.click();
+  assert.equal(view.api.getState().selected, 'export');
+  assert.equal(view.api.getState().step, 0);
+  view.nodes().children.at(-1).events.click();
+  const oldConfirm = view.details().children.at(-1);
+  assert.equal(view.document.activeElement, oldConfirm);
+  assert.ok(view.nodes().children.every(control => control.disabled));
+  assert.match(descendants(view.details()).map(node => node.textContent).join(' '), /Base64 node list/);
+  const outside = view.document.createElement('button'); outside.focus();
+  view.setLanguage('zh');
+  oldConfirm.events.click();
+  assert.deepEqual(view.actions, []);
+  assert.equal(view.document.activeElement, outside);
+  assert.ok(view.nodes().children.every(control => control.disabled));
+  assert.match(view.status().textContent, /第 2 步/);
+  assert.equal(view.nodes().children[2].textContent, '导出客户端配置');
+  assert.match(descendants(view.details()).map(node => node.textContent).join(' '), /Base64 节点列表/);
+  view.details().children.at(-1).events.click();
+  assert.deepEqual(view.actions, ['export']);
+  assert.equal(view.nodes().children[2].disabled, false);
+});
+
+test('language changes preserve the sample, recognition result, text selection, and keyboard focus', () => {
+  const view = fixture();
+  view.api.choose('paste');
+  view.api.showConfirmation();
+  const description = view.details().children[1];
+  const sample = description.children.find(child => child.id === 'dataWizardSample');
+  const identify = descendants(description).find(child => child.textContent === '识别格式');
+  sample.value = 'https://example.invalid/private';
+  identify.events.click();
+  const clear = descendants(description).find(child => child.textContent === '清除样例');
+  assert.equal(view.api.getState().hasSample, true);
+  sample.focus(); sample.setSelectionRange(4, 13, 'backward');
+  view.setLanguage('en');
+  assert.equal(sample.value, '');
+  clear.events.click(); sample.events.input();
+  assert.equal(view.root.children[0].textContent, 'Data import and export guide');
+  assert.equal(view.api.getState().selected, 'paste');
+  assert.equal(view.api.getState().hasSample, true);
+  const restored = view.details().children[1].children.find(child => child.id === 'dataWizardSample');
+  assert.equal(view.document.activeElement, restored);
+  assert.equal(restored.value, 'https://example.invalid/private');
+  assert.deepEqual([restored.selectionStart, restored.selectionEnd, restored.selectionDirection], [4, 13, 'backward']);
+  assert.match(view.details().children[1].children[2].textContent, /31 \/ 200000 characters/);
+  assert.match(view.details().children[1].children.at(-1).textContent, /URL detected/);
+  assert.doesNotMatch(descendants(view.root).map(node => node.textContent).join(' '), /private/);
+  view.details().children[2].focus();
+  view.setLanguage('zh');
+  assert.equal(view.document.activeElement, view.details().children[2]);
+  assert.match(view.details().children[1].children.at(-1).textContent, /检测到 URL/);
+  assert.equal(view.api.getState().hasSample, true);
+});
+
+test('switching languages never identifies an edited or cleared draft, or transfers it to another session', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const sample = () => descendants(view.details()).find(child => child.id === 'dataWizardSample');
+  sample().value = 'plain'; sample().events.input();
+  descendants(view.details()).find(child => child.textContent === '识别格式').events.click();
+  sample().value = 'https://example.invalid/private'; sample().events.input();
+  view.setLanguage('en');
+  assert.match(view.details().children[1].children.at(-1).textContent, /previous result was cleared/);
+  descendants(view.details()).find(child => child.textContent === 'Clear sample').events.click();
+  view.setLanguage('zh');
+  assert.equal(view.details().children[1].children.at(-1).textContent, '样例已清除。');
+  const previous = sample(); previous.value = 'private'; previous.events.input();
+  view.changeSession(); view.setLanguage('en');
+  assert.equal(previous.value, '');
+  assert.equal(sample(), undefined);
+  assert.equal(view.api.getState().step, 0);
+  assert.equal(view.api.getState().selected, '');
+  assert.equal(view.api.getState().hasSample, false);
+  assert.equal(view.nodes().children[0].textContent, 'Import node content');
+});
+
 test('mobile wizard buttons retain touch targets, visible focus and wrap safely', () => {
   const css = readFileSync(new URL('../static/panel-data-wizard.css', import.meta.url), 'utf8');
   assert.match(css, /min-height: 44px/);
@@ -217,6 +305,34 @@ test('sample edits invalidate old recognition and clear removes local text acces
   assert.equal(input.value, ''); assert.equal(clear.disabled, true); assert.equal(input.focused, true);
   assert.match(feedback.textContent, /样例已清除/);
   assert.match(counter.textContent, /0 \/ 200000/);
+});
+
+test('sample counts and local recognition count Unicode characters rather than UTF-16 code units', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const description = view.details().children[1];
+  const input = description.children.find(child => child.id === 'dataWizardSample');
+  const counter = description.children.find(child => child.id === 'dataWizardSampleCount');
+  input.value = 'x😀'; input.events.input();
+  assert.equal(counter.textContent, '2 / 200000 个字符。样例仅在此页内存。');
+  assert.equal(view.api.inspect('x😀').chars, 2);
+  assert.match(view.api.identify('x😀'), /2 个字符/);
+});
+
+test('oversized sample paste is rejected instead of being silently truncated', () => {
+  const view = fixture(); view.api.choose('paste'); view.api.showConfirmation();
+  const input = descendants(view.details()).find(child => child.id === 'dataWizardSample');
+  input.value = 'x'.repeat(199999);
+  input.selectionStart = 199999; input.selectionEnd = 199999;
+  let prevented = false;
+  input.events.paste({ clipboardData: { getData: () => 'too long' }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  const recognition = descendants(view.details()).find(child => child.attributes['aria-live'] === 'polite');
+  assert.match(recognition.textContent, /超过 200000 字符上限，未粘贴任何内容/);
+  assert.equal(input.value.length, 199999);
+  input.selectionStart = 0; input.selectionEnd = 1;
+  prevented = false;
+  input.events.paste({ clipboardData: { getData: () => 'y' }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
 });
 
 test('export guide explains existing formats and scopes without passing a selection or exporting', () => {

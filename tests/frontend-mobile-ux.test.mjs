@@ -28,7 +28,7 @@ function fixture(options = {}) {
     querySelector: selector => selector === '#nav' ? nav : actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
   const navigator = { onLine: true, ...options };
   if (navigator.connection) navigator.connection.addEventListener = (name, callback) => networkListeners.set(name, callback);
-  const window = { innerWidth: options.wide ? 1200 : 390, matchMedia: () => ({ matches: options.wide !== true }), addEventListener: (name, callback) => listeners.set(name, callback) };
+  const window = { innerWidth: options.wide ? 1200 : 390, matchMedia: query => ({ matches: query.includes('pointer: coarse') ? options.coarse === true : options.wide !== true }), addEventListener: (name, callback) => listeners.set(name, callback) };
   let language = 'zh-CN';
   runInNewContext(source, {
     document,
@@ -40,7 +40,7 @@ function fixture(options = {}) {
   const fire = (name, touches, changedTouches = [], startTarget = target) => documentListeners.get(name).callback({ touches, changedTouches, target: startTarget,
     preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
   return { banner, navigator, listeners, networkListeners, actions, nav, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
-    sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; } };
+    sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; }, window };
 }
 
 test('unsupported connection API leaves healthy online users without speculative weak-network warnings', () => {
@@ -92,6 +92,25 @@ test('touch and narrow-screen rules retain visible focus, 44px controls and wrap
   assert.match(css, /\.connection-notice \{ justify-content: flex-start; \}/);
   assert.match(css, /\.connection-notice \.btn \{ flex: 1 1 100%; \}/);
   assert.doesNotMatch(css, /body[^}]*overflow-x:\s*hidden/s);
+});
+
+test('pagination gesture controls are limited to narrow or coarse-pointer devices and reset on resize', () => {
+  const desktop = fixture({ wide: true });
+  const [toggle, hint, status] = desktop.actions.children;
+  assert.equal(toggle.hidden, true);
+  assert.equal(hint.hidden, true);
+  assert.equal(status.hidden, true);
+  desktop.window.innerWidth = 390;
+  desktop.listeners.get('resize')();
+  assert.equal(toggle.hidden, false);
+  toggle.events.click();
+  assert.equal(toggle.attributes['aria-pressed'], 'true');
+  desktop.window.innerWidth = 1200;
+  desktop.listeners.get('resize')();
+  assert.equal(toggle.hidden, true);
+  assert.equal(toggle.attributes['aria-pressed'], 'false');
+  const coarse = fixture({ wide: true, coarse: true });
+  assert.equal(coarse.actions.children[0].hidden, false);
 });
 
 test('opt-in swipe on pagination text invokes local page buttons with passive listeners', () => {

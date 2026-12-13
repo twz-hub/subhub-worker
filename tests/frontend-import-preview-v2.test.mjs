@@ -41,6 +41,9 @@ test('local name and protocol search composes with status filters without changi
   const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
   const search = controls.children.flatMap(child => child.children || []).find(child => child.tagName === 'input');
   const count = parent.children.find(child => child.className === 'import-preview-v2-result-count');
+  assert.equal(view.list.attributes.role, 'list');
+  assert.equal(view.list.attributes['aria-label'], '预览节点列表');
+  assert.ok(view.list.children.every(row => row.attributes.role === 'listitem'));
   assert.equal(view.list.attributes['aria-live'], undefined);
   assert.equal(count.attributes.role, 'status');
   assert.equal(search.type, 'search');
@@ -59,6 +62,8 @@ test('local name and protocol search composes with status filters without changi
   assert.match(count.textContent, /显示 1 \/ 3 个预览节点/);
   search.value = 'Osaka'; search.events.input();
   assert.match(flatten(view.list), /当前筛选没有可展示的节点/);
+  assert.equal(view.list.attributes.role, 'group');
+  assert.equal(view.list.children[0].attributes.role, undefined);
   assert.match(count.textContent, /显示 0 \/ 3 个预览节点/);
 });
 test('local import preview search includes normalized region without revealing hidden addresses', () => {
@@ -84,10 +89,16 @@ test('Escape clears import preview search while preserving the selected status f
   const duplicate = controls.children.find(child => child.textContent.startsWith('重复'));
   duplicate.click(); search.focus(); search.value = 'missing'; search.events.input();
   assert.match(view.list.textContent, /当前筛选没有可展示/);
+  for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+    search.events.keydown({ key: 'Escape', ...composing, preventDefault() { assert.fail('IME owns Escape'); } });
+    assert.equal(search.value, 'missing');
+  }
   let prevented = 0, stopped = 0;
   search.events.keydown({ key: 'Escape', preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
   assert.equal(search.value, ''); assert.equal(document.activeElement, search);
   assert.equal(prevented, 1); assert.equal(stopped, 1);
+  assert.equal(view.list.attributes.role, 'list');
+  assert.equal(view.list.children[0].attributes.role, 'listitem');
   assert.match(view.list.textContent, /edge-a/); assert.doesNotMatch(view.list.textContent, /edge-b/);
   search.events.keydown({ key: 'Escape', preventDefault() { assert.fail('empty search should not consume Escape'); } });
 });

@@ -29,8 +29,36 @@ test('reference uses current valid mappings and safely falls back on malformed m
   assert.equal(view.api.catalog({ keys: { next: '<script>' } })[1].key, 'j');
   assert.equal(view.api.catalog({ enabled: false })[0].enabled, false);
 });
+test('applying a new mapping updates filtered rows and practice without losing controls or reporting a stale copy', async () => {
+  let finish;
+  const view = fixture({ writeText: () => new Promise(resolve => { finish = resolve; }) });
+  const [, , controls, table, practice, , progress, , feedback] = view.root.children;
+  const [search, targetLabel, actions] = controls.children;
+  const target = targetLabel.children[0];
+  search.value = '下一个节点'; search.events.input();
+  view.document.activeElement = practice;
+  const press = key => practice.events.keydown({ key, preventDefault() {}, stopPropagation() {} });
+  press('p'); press('n');
+  assert.match(progress.textContent, /2\/5/);
+  target.value = 'next';
+  const visibleKeys = () => table.children[2].children.map(row => row.children[0].textContent);
+  assert.deepEqual(visibleKeys(), ['n']);
+  const copying = actions.children[2].events.click();
+  view.preferences.keys.next = 'j';
+  view.api.syncPreferences();
+  finish(); await copying;
+  assert.equal(feedback.textContent, '');
+  assert.equal(target.value, 'next');
+  assert.equal(view.root.children[2], controls);
+  assert.deepEqual(visibleKeys(), ['j']);
+  assert.match(progress.textContent, /1\/5/);
+  press('j');
+  assert.match(progress.textContent, /2\/5/);
+  view.api.clear(); view.api.syncPreferences();
+  assert.equal(view.root.children.length, 0);
+});
 test('practice handles only explicit focused input and blocks propagation without executing actions', () => {
-  const view = fixture(), practice = view.root.children[4], status = view.root.children[5];
+  const view = fixture(), practice = view.root.children[4], status = view.root.children[9];
   let blocked = 0;
   const event = { key: 'n', preventDefault() { blocked++; }, stopPropagation() { blocked++; } };
   practice.events.keydown(event); assert.equal(blocked, 0);
@@ -55,7 +83,7 @@ test('practice preserves modifiers, IME, repeated keys and Tab without cancellin
 });
 test('practice can focus one node action and reports mismatches without executing them', () => {
   const view = fixture(), target = view.root.children[2].children[1].children[0];
-  const practice = view.root.children[4], status = view.root.children[5];
+  const practice = view.root.children[4], status = view.root.children[9];
   target.value = 'next'; target.events.change();
   view.document.activeElement = practice;
   let prevented = 0;
@@ -67,15 +95,26 @@ test('practice can focus one node action and reports mismatches without executin
   assert.match(status.textContent, /下一个节点：仅练习/);
   assert.match(view.root.children[6].textContent, /1\/5/);
 });
+test('practice feedback does not overwrite the shortcut filter live region', () => {
+  const view = fixture(), filterStatus = view.root.children[5], practiceStatus = view.root.children[9];
+  const practice = view.root.children[4], search = view.root.children[2].children[0];
+  search.value = '下一个节点'; search.events.input();
+  const filteredAnnouncement = filterStatus.textContent;
+  view.document.activeElement = practice;
+  practice.events.keydown({ key: 'n', preventDefault() {}, stopPropagation() {} });
+  assert.equal(filterStatus.textContent, filteredAnnouncement);
+  assert.match(practiceStatus.textContent, /下一个节点：仅练习/);
+  assert.equal(practiceStatus.attributes['aria-live'], 'polite');
+});
 test('practice consumes only listed unmodified keys and never runs actions', () => {
   const view = fixture(); const practice = view.root.children[4]; view.document.activeElement = practice;
-  const status = view.root.children[5], originalStatus = status.textContent; let blocked = 0;
+  const status = view.root.children[5], practiceStatus = view.root.children[9], originalStatus = status.textContent; let blocked = 0;
   practice.events.keydown({ key: 'z', preventDefault() { blocked++; }, stopPropagation() { blocked++; } });
   assert.equal(blocked, 0);
   assert.equal(status.textContent, originalStatus);
   practice.events.keydown({ key: 'n', preventDefault() { blocked++; }, stopPropagation() { blocked++; } });
-  assert.equal(blocked, 2); assert.match(status.textContent, /仅练习/);
-  assert.doesNotMatch(status.textContent, /已执行|删除|测活|提交/);
+  assert.equal(blocked, 2); assert.match(practiceStatus.textContent, /仅练习/);
+  assert.doesNotMatch(practiceStatus.textContent, /已执行|删除|测活|提交/);
   assert.equal(view.api.matchPractice({ key: 'k', ctrlKey: true }, view.preferences), null);
 });
 test('practice leaves unlisted printable keys and reserved dialogs untouched', () => {
@@ -140,4 +179,21 @@ test('copy exports only the visible filtered shortcuts and reports clipboard fai
   await unavailable.root.children[2].children.find(child => child.className === 'shortcut-discovery-controls').children[2].events.click();
   assert.match(unavailable.root.children[8].textContent, /手动复制/);
   unavailable.api.clear();
+});
+
+test('copy blocks duplicate clipboard writes while pending and releases controls afterward', async () => {
+  let finish, writes = 0;
+  const view = fixture({ writeText: () => { writes++; return new Promise(resolve => { finish = resolve; }); } });
+  const controls = view.root.children[2].children.find(child => child.className === 'shortcut-discovery-controls');
+  const copy = controls.children[2];
+  const first = copy.events.click();
+  assert.equal(copy.disabled, true);
+  assert.equal(copy.attributes['aria-busy'], 'true');
+  await copy.events.click();
+  assert.equal(writes, 1);
+  finish();
+  await first;
+  assert.equal(copy.disabled, false);
+  assert.equal(copy.attributes['aria-busy'], 'false');
+  assert.match(view.root.children[8].textContent, /已复制 10 项/);
 });

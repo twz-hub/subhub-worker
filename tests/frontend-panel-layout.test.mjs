@@ -96,6 +96,20 @@ test('layout order controls remain usable after rendering', () => {
   list.children[0].children[2].events.click();
 });
 
+test('move buttons retain directional focus after reordering', () => {
+  const downView = fixture(); downView.enable();
+  downView.root.children[3].children[0].children[2].events.click();
+  assert.equal(downView.document.activeElement, downView.root.children[3].children[1].children[2]);
+
+  const upView = fixture(); upView.enable();
+  upView.root.children[3].children[3].children[1].events.click();
+  assert.equal(upView.document.activeElement, upView.root.children[3].children[2].children[1]);
+
+  const boundaryView = fixture(); boundaryView.enable();
+  boundaryView.root.children[3].children.at(-2).children[2].events.click();
+  assert.equal(boundaryView.document.activeElement, boundaryView.root.children[3].children.at(-1));
+});
+
 test('Alt+Arrow keys reorder a focused item and retain keyboard focus', () => {
   const view = fixture(); view.enable();
   const list = view.root.children[3];

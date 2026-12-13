@@ -91,10 +91,30 @@ test('trend aggregates only the last fourteen valid samples and matches skipped-
     { t: '2099-01-01T00:00:00Z', ok: 0 },
     { t: 'bad', ok: 0 },
   ] }], now, 14);
-  assert.equal(report.trend.length, 1);
-  assert.equal(report.trend[0].day, '2026-12-12');
-  assert.equal(report.trend[0].checks, 10);
-  assert.equal(report.trend[0].failures, 0);
+  assert.equal(report.trend.length, 14);
+  assert.equal(report.trend[0].day, '2026-11-29');
+  assert.equal(report.trend.at(-1).day, '2026-12-12');
+  const active = report.trend.find((point: any) => point.day === '2026-12-12');
+  assert.equal(active?.checks, 10);
+  assert.equal(active?.failures, 0);
+});
+
+test('trend fills each selected calendar window while keeping sample-free days disconnected', () => {
+  const { analytics } = fixture();
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const node = { ...healthy, history: [
+    { t: '2026-12-01 20:00:00', ok: 0 },
+    { t: '2026-12-12 20:00:00', ok: 1 },
+  ] };
+  for (const [period, firstDay] of [[7, '2026-12-06'], [14, '2026-11-29'], [30, '2026-11-13']] as const) {
+    const report = analytics.analyze([node], now, period);
+    assert.equal(report.trend.length, period);
+    assert.equal(report.trend[0].day, firstDay);
+    assert.equal(report.trend.at(-1).day, '2026-12-12');
+    assert.equal(report.trend.find((point: any) => point.day === '2026-12-11')?.checks, 0);
+    assert.equal(report.trend.find((point: any) => point.day === '2026-12-12')?.checks, 1);
+    assert.equal(report.trend.reduce((sum: number, point: any) => sum + point.checks, 0), period === 7 ? 1 : 2);
+  }
 });
 
 test('single-node history displays an SVG point and keyboard-accessible daily sample details', () => {
@@ -148,8 +168,21 @@ test('failure trend includes accessible sample totals and decorative sample-volu
   const { analytics, root } = fixture();
   analytics.updateNodes([healthy]);
   assert.match(root.textContent, /窗口内 3 次有效记录，0 次失败/);
+  assert.match(root.textContent, /所选窗口的有效历史未记录失败/);
   assert.match(root.textContent, /不代表完整每日可用率/);
   const volume = find(root, node => node.className === 'health-analytics-volumes');
   assert.equal(volume?.attributes.get('aria-hidden'), 'true');
-  assert.equal(volume?.children.length, 1);
+  assert.equal(volume?.children.length, 14);
+});
+
+test('failure trend names the highest observed failure day and explains sample limits', () => {
+  const { analytics, root } = fixture();
+  const day = new Date().toISOString().slice(0, 10);
+  analytics.updateNodes([{ ...healthy, history: [
+    { t: day + ' 08:00:00', ok: 0 }, { t: day + ' 09:00:00', ok: 1 },
+  ] }]);
+  assert.match(root.textContent, new RegExp(`样本内失败比例最高：${day} · 1/2 次失败（50%）`));
+  assert.match(root.textContent, /样本数量有限，不代表长期可用率/);
+  analytics.updateNodes([{ ...healthy, history: [] }]);
+  assert.match(root.textContent, /所选窗口内暂无有效测活历史/);
 });

@@ -27,7 +27,9 @@
     const quality = Object.fromEntries(Object.keys(grades).map(key => [key, 0]));
     const protocols = new Map(), origins = new Map(), countries = new Map(), trend = new Map(), sourceHealth = new Map();
     let alive = 0, checked = 0, latencyTotal = 0, latencyCount = 0;
-    const slow = [], cutoff = now - period * DAY;
+    const windowDays = [7, 14, 30].includes(period) ? period : 14;
+    const lastTrendStamp = Date.parse(dayLabel(now) + 'T00:00:00+08:00'), firstTrendStamp = lastTrendStamp - (windowDays - 1) * DAY;
+    const slow = [], cutoff = firstTrendStamp;
     for (const node of list) {
       const rating = globalThis.SubHubNodeQuality.scoreNodeQuality(node, now);
       quality[rating.grade]++;
@@ -60,8 +62,7 @@
     const breakdown = map => Array.from(map, ([key, count]) => ({ key, count })).sort((left, right) => right.count - left.count || left.key.localeCompare(right.key));
     const points = [];
     if (trend.size) {
-      const first = Array.from(trend.keys()).sort()[0], last = dayLabel(now);
-      for (let stamp = Date.parse(first + 'T00:00:00+08:00'); dayLabel(stamp) <= last; stamp += DAY) {
+      for (let stamp = firstTrendStamp; stamp <= lastTrendStamp; stamp += DAY) {
         const day = dayLabel(stamp); points.push(trend.get(day) || { day, checks: 0, failures: 0 });
       }
     }
@@ -133,6 +134,12 @@
     for (const point of points) list.appendChild(element('li', '', `${point.day} · ${point.checks ? point.failures + '/' + point.checks + ' 次失败' : '无样本'}`));
     details.appendChild(list); parent.appendChild(details);
     const checks = points.reduce((sum, point) => sum + point.checks, 0), failures = points.reduce((sum, point) => sum + point.failures, 0);
+    const observed = points.filter(point => point.checks > 0);
+    if (!failures) parent.appendChild(element('p', 'health-analytics-trend-summary', '所选窗口的有效历史未记录失败。'));
+    else {
+      const peak = observed.reduce((highest, point) => point.failures / point.checks > highest.failures / highest.checks ? point : highest);
+      parent.appendChild(element('p', 'health-analytics-trend-summary', `样本内失败比例最高：${peak.day} · ${peak.failures}/${peak.checks} 次失败（${Math.round(peak.failures / peak.checks * 100)}%）。样本数量有限，不代表长期可用率。`));
+    }
     parent.appendChild(element('p', 'health-analytics-note', `窗口内 ${checks} 次有效记录，${failures} 次失败；${points.filter(point => point.checks).length} 天有样本。点的比例以当天记录数为分母，不代表完整每日可用率。`));
     const volumes = element('div', 'health-analytics-volumes'); volumes.setAttribute('aria-hidden', 'true');
     const maximum = Math.max(...points.map(point => point.checks), 1);

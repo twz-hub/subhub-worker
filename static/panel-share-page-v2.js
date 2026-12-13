@@ -65,27 +65,44 @@
   function update() {
     if (!root || !content) return;
     if (!allowed()) { clear(); return; }
+    const focusTarget = (node, key) => {
+      if (node?.getAttribute?.('data-share-v2-focus') === key) return node;
+      for (const child of node?.children || []) {
+        const match = focusTarget(child, key);
+        if (match) return match;
+      }
+      return null;
+    };
+    let focusKey = null;
+    const active = document.activeElement;
+    if (active && content.contains?.(active)) focusKey = active.getAttribute?.('data-share-v2-focus') || null;
     const owner = dependencies.epoch?.(), version = ++revision;
     const current = () => allowed() && owner === dependencies.epoch?.() && version === revision;
     root.hidden = false; content.replaceChildren();
-    let preview = null, generatedAt = 0, previewInfo = null;
+    let preview = null, generatedAt = 0, previewInfo = null, generation = 0;
     const heading = create('h3', text('分享快照导出', 'Share snapshot export'));
     const note = create('p', text('先选择格式和隐私范围，再生成、检查和复制。不会创建公开分享地址，也不会保存快照。', 'Choose format and privacy scope, then generate, review and copy. No public share address is created and no snapshot is saved.'));
     const controls = create('div', undefined, 'panel-share-v2-controls');
     const formatLabel = create('label', text('导出格式 ', 'Export format ')), select = create('select');
+    select.setAttribute('data-share-v2-focus', 'format');
     for (const [value, label] of [['text', text('可读文本', 'Readable text')], ['json', text('匿名 JSON', 'Anonymous JSON')]]) {
       const option = create('option', label); option.value = value; select.appendChild(option);
     }
     select.value = format; formatLabel.appendChild(select);
     const quotaLabel = create('label', text('包含供应商配额快照 ', 'Include provider quota snapshots ')), checkbox = create('input');
     checkbox.type = 'checkbox'; checkbox.checked = includeQuota; quotaLabel.appendChild(checkbox);
+    checkbox.setAttribute('data-share-v2-focus', 'quota');
     const actions = create('div', undefined, 'panel-share-v2-actions');
     const generate = create('button', text('生成预览', 'Generate preview'), 'btn btn-ghost');
     const copy = create('button', text('复制已检查快照', 'Copy reviewed snapshot'), 'btn btn-ghost');
     const download = create('button', text('下载已检查快照', 'Download reviewed snapshot'), 'btn btn-ghost');
+    generate.setAttribute('data-share-v2-focus', 'generate');
+    copy.setAttribute('data-share-v2-focus', 'copy');
+    download.setAttribute('data-share-v2-focus', 'download');
     for (const button of [generate, copy, download]) button.type = 'button';
     copy.disabled = download.disabled = true;
     const output = create('pre', undefined, 'panel-share-v2-output'); output.tabIndex = 0;
+    output.setAttribute('data-share-v2-focus', 'preview');
     output.setAttribute('aria-label', text('匿名快照导出预览', 'Anonymous snapshot export preview'));
     previewInfo = create('p', undefined, 'panel-share-v2-preview-info');
     const privacy = create('p', text('隐私边界：始终移除来源名称、地址和凭证；来源节点数量仍可能透露库存规模。导出的文件或剪贴板内容无法撤回，也不会自动过期。', 'Privacy boundary: source names, addresses and credentials are always removed; source node counts can still reveal inventory size. Exported files and clipboard contents cannot be revoked and do not expire automatically.'), 'panel-share-v2-privacy');
@@ -93,8 +110,10 @@
     checkbox.setAttribute('aria-describedby', privacy.id);
     const reviewLabel = create('label', undefined, 'panel-share-v2-review');
     const reviewed = create('input'); reviewed.type = 'checkbox'; reviewed.disabled = true;
+    reviewed.setAttribute('data-share-v2-focus', 'review');
     reviewLabel.append(reviewed, create('span', text('我已检查当前预览，确认可以分享。', 'I reviewed the current preview and confirm it is safe to share.')));
     const clearPreview = create('button', text('清除预览', 'Clear preview'), 'btn btn-ghost'); clearPreview.type = 'button'; clearPreview.disabled = true;
+    clearPreview.setAttribute('data-share-v2-focus', 'clear');
     let busy = false, operation = 0;
     const enableActions = () => {
       copy.disabled = busy || !preview || !reviewed.checked;
@@ -117,13 +136,14 @@
     };
     const expireReview = captured => {
       const age = now() - generatedAt;
-      if (!current() || preview !== captured || !Number.isFinite(age) || age < 0) return;
+      if (!current() || !preview || generation !== captured || !Number.isFinite(age) || age < 0) return;
       if (age < reviewWindow) {
         (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow - age);
         return;
       }
+      operation++;
       reviewed.checked = false; reviewed.disabled = true;
-      copy.disabled = download.disabled = true;
+      setBusy(false);
       status.textContent = text('审核窗口已过期；快照仅供查看，请重新生成、检查并确认后再导出。',
         'The review window expired. This snapshot is view-only; regenerate, review and confirm before exporting.');
     };
@@ -154,7 +174,8 @@
         'Preview scope: ' + data.rows.length + ' loaded sources' + (data.truncated ? ' (truncated)' : '') + '; ' + preview.length + ' characters, ' + utf8Bytes(preview) + ' UTF-8 bytes. Counts describe this preview only.');
       generatedAt = now(); reviewed.checked = false; reviewed.disabled = clearPreview.disabled = false; enableActions();
       status.textContent = text('请检查预览并勾选确认。面板审核窗口为 10 分钟；来源数据变化后需重新生成。未知值保持未知，节点数不按来源求和。', 'Review the preview and confirm. The panel review window lasts 10 minutes; regenerate if source data changes. Unknown values stay unknown; source node counts are not summed.');
-      (dependencies.schedule || setTimeout)(() => expireReview(preview), reviewWindow);
+      const captured = ++generation;
+      (dependencies.schedule || setTimeout)(() => expireReview(captured), reviewWindow);
     });
     const run = async (kind, button) => {
       if (!current() || busy || !preview || !reviewed.checked || button.disabled) return;
@@ -178,6 +199,10 @@
     actions.append(clearPreview);
     content.append(heading, note, controls, actions, output, previewInfo, privacy, reviewLabel);
     status.textContent = text('尚未生成快照；导出只读取当前已加载来源。', 'No snapshot generated; exports read only currently loaded sources.');
+    if (focusKey) {
+      const target = focusTarget(content, focusKey);
+      (target && !target.disabled ? target : focusTarget(content, 'generate'))?.focus?.();
+    }
   }
 
   function mount(parent) {

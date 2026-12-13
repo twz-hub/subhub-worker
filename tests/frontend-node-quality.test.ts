@@ -36,6 +36,8 @@ test('quality badges expose the displayed score to assistive technology and dist
   assert.match(render(poor), /<summary aria-label="Quality: 0 Poor, scoring evidence">0 Poor<\/summary>/);
   assert.match(render(unknown), /<summary aria-label="Quality: Unrated, scoring evidence">— Unrated<\/summary>/);
   assert.match(render(excellent), /<summary aria-label="Quality: 100 Excellent, scoring evidence">100 Excellent<\/summary>/);
+  assert.doesNotMatch(render(excellent), /−0/);
+  assert.match(render(poor), /−55/);
 });
 
 test('quality ordering keeps pin tiers and puts unmeasured nodes last without changing inventory', () => {
@@ -51,6 +53,32 @@ test('quality ordering keeps pin tiers and puts unmeasured nodes last without ch
   assert.deepEqual(ids(), ['unknown']);
   state.qualityFilter = 'fair';
   assert.deepEqual(ids(), []);
+});
+
+test('quality filters and ordering refresh cached scores after evidence ages', () => {
+  let now = 1000, calls = 0;
+  class TestDate extends Date { static now() { return now; } }
+  const node = { id: 'changing', status: 'alive' };
+  const state = { nodes: [node], sortMode: 'quality', qualityFilter: 'excellent' };
+  const context = {
+    Date: TestDate,
+    state,
+    SubHubNodeQuality: { scoreNodeQuality() {
+      calls++;
+      return now < 61000 ? { grade: 'excellent', score: 100 } : { grade: 'good', score: 80 };
+    } },
+  };
+  const api = runInNewContext(section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗') +
+    ';({ sortedNodes, nodeQuality })', context) as { sortedNodes: () => any[]; nodeQuality: (item: unknown) => { score: number } };
+
+  assert.deepEqual(Array.from(api.sortedNodes()), [node]);
+  assert.equal(api.nodeQuality(node).score, 100);
+  now = 61001;
+  assert.deepEqual(Array.from(api.sortedNodes()), []);
+  state.qualityFilter = '';
+  assert.deepEqual(Array.from(api.sortedNodes()), [node]);
+  assert.equal(api.nodeQuality(node).score, 80);
+  assert.equal(calls, 2);
 });
 
 test('quality changes reuse loaded inventory, clear selection and reset pagination without a request', () => {

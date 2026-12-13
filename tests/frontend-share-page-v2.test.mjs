@@ -11,6 +11,8 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key] ?? null; }
+  contains(target) { return this === target || this.children.some(child => child.contains(target)); }
   addEventListener(name, callback) { this.events[name] = callback; }
   focus() { this.document.activeElement = this; }
   remove() { this.removed = true; }
@@ -114,6 +116,28 @@ test('sharing requires review and changed options reset confirmation', async () 
   assert.match(content.children[6].textContent, /无法撤回|cannot be revoked/);
 });
 
+test('rerendering after source changes restores focus to the equivalent share control', () => {
+  const view = fixture(), content = view.root.children[0];
+  const format = content.children[2].children[0].children[0];
+  format.focus();
+  view.setSubs([{ node_count: 8 }]);
+  view.api.update();
+  const replacement = view.root.children[0].children[2].children[0].children[0];
+  assert.equal(view.root.children[0].children[4].textContent, '');
+  assert.equal(replacement.getAttribute('data-share-v2-focus'), 'format');
+  assert.equal(replacement.document.activeElement, replacement);
+});
+
+test('rerendering after source changes moves focus off a disabled review control', () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click(); confirm(view);
+  const review = content.children[7].children[0]; review.focus();
+  view.setSubs([{ node_count: 99 }]); view.api.update();
+  const updated = view.root.children[0];
+  assert.equal(updated.children[7].children[0].disabled, true);
+  assert.equal(updated.children[3].children[0].document.activeElement, updated.children[3].children[0]);
+});
+
 test('expired or changed previews cannot be exported without renewed review', async () => {
   for (const change of [view => view.setClock(601000), view => view.setSubs([{ node_count: 99 }]), view => view.setClock(0)]) {
     const view = fixture(), actions = view.root.children[0].children[3].children;
@@ -139,6 +163,52 @@ test('review confirmation expires in the interface and requires a new checked pr
   assert.notEqual(content.children[4].textContent, '');
   actions[0].events.click(); confirm(view);
   assert.equal(actions[1].disabled, false);
+});
+
+test('old expiry callbacks leave cleared and regenerated previews alone, even with identical content', () => {
+  const view = fixture(), actions = view.root.children[0].children[3].children, status = view.root.children[1];
+  actions[0].events.click();
+  actions[3].events.click();
+  const cleared = status.textContent;
+  view.setClock(601000);
+  view.scheduled[0].callback();
+  assert.equal(status.textContent, cleared);
+  actions[0].events.click();
+  view.setClock(611000);
+  actions[0].events.click(); confirm(view);
+  view.setClock(1201000);
+  view.scheduled[1].callback();
+  assert.equal(view.scheduled.length, 3);
+  assert.equal(actions[1].disabled, false);
+  view.setClock(1211000);
+  view.scheduled[2].callback();
+  assert.equal(actions[1].disabled, true);
+  assert.match(status.textContent, /审核窗口已过期/);
+});
+
+test('review expiry releases the busy state and retires outstanding copy results', async () => {
+  for (const success of [true, false]) {
+    let resolve;
+    const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
+    const [content, status] = view.root.children, actions = content.children[3], review = content.children[7].children[0];
+    const [generate, copy, download] = actions.children;
+    generate.events.click(); confirm(view);
+    view.setClock(600999);
+    const pending = copy.events.click();
+    assert.equal(actions.attributes['aria-busy'], 'true');
+    view.setClock(601000);
+    view.scheduled[0].callback();
+    const expired = status.textContent;
+    assert.match(expired, /审核窗口已过期/);
+    assert.equal(actions.attributes['aria-busy'], 'false');
+    assert.equal(generate.disabled, false);
+    assert.equal(review.checked, false);
+    assert.equal(review.disabled, true);
+    resolve(success); await pending;
+    assert.equal(status.textContent, expired);
+    assert.equal(copy.disabled, true);
+    assert.equal(download.disabled, true);
+  }
 });
 
 test('review confirmation rejects expired or changed previews before enabling export', () => {

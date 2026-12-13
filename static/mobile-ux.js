@@ -87,6 +87,7 @@
   gestureParent.append(gestureToggle, gestureHint, gestureStatus);
   let enabled = false;
   let start = null;
+  const gestureAvailable = () => window.innerWidth <= 760 || window.matchMedia?.('(pointer: coarse)').matches === true;
   const visible = node => !!node && node.isConnected !== false && !node.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
     (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
   const editing = node => !!node?.closest?.('input, select, textarea, [contenteditable="true"], [contenteditable=""]');
@@ -95,6 +96,9 @@
   const cancel = () => { start = null; };
   const sync = () => {
     update(); cancel();
+    const available = gestureAvailable();
+    gestureToggle.hidden = gestureHint.hidden = gestureStatus.hidden = !available;
+    if (!available) enabled = false;
     gestureToggle.textContent = words('分页手势：', 'Page gestures: ') + (enabled ? words('开启', 'on') : words('关闭', 'off'));
     gestureToggle.setAttribute('aria-pressed', String(enabled));
     gestureHint.textContent = words('可选：在列表底部分页说明上左右滑动翻页。上下滚动不受影响，也可使用上一页 / 下一页按钮。', 'Optional: swipe left or right on the pagination text below the list. Vertical scrolling is preserved. Previous / Next buttons work without gestures.');
@@ -139,7 +143,8 @@
   document.addEventListener('visibilitychange', cancel);
   document.addEventListener('focusin', cancel);
   document.addEventListener('scroll', cancel, { capture: true, passive: true });
-  for (const name of ['blur', 'resize', 'orientationchange', 'pagehide']) window.addEventListener(name, cancel);
+  window.addEventListener('resize', sync);
+  for (const name of ['blur', 'orientationchange', 'pagehide']) window.addEventListener(name, cancel);
   window.SubHubMobileUX = Object.freeze({ sync, cancel });
   sync();
 })();

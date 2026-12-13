@@ -110,7 +110,8 @@
       for (const [caption, delta] of [[text('上移', 'Move up'), -1], [text('下移', 'Move down'), 1]]) {
         const button = create('button', caption); button.type = 'button'; button.className = 'btn btn-ghost'; button.disabled = !enabled || index + delta < 0 || index + delta >= ids.length;
         button.setAttribute('aria-label', caption + text('', ': ') + moduleLabel(id));
-        button.addEventListener('click', () => { if (valid()) move(id, index + delta); });
+        button.addEventListener('click', () => { if (valid()) move(id, index + delta, 'button:' + id + ':' + (delta < 0 ? 'up' : 'down')); });
+        if (focusId === 'button:' + id + ':' + (delta < 0 ? 'up' : 'down')) focus = button.disabled ? item : button;
         item.appendChild(button); if (id === focusId && !button.disabled && !focus) focus = button;
       }
       if (focusId === 'keyboard:' + id) focus = item;

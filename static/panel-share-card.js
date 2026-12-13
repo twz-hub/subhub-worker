@@ -50,15 +50,20 @@
     const generate = create('button', text('生成摘要预览', 'Generate summary preview')); generate.type = 'button'; generate.className = 'btn btn-ghost';
     const copy = create('button', text('复制已预览摘要', 'Copy previewed summary')); copy.type = 'button'; copy.className = 'btn btn-ghost'; copy.disabled = true;
     const output = create('pre'); output.tabIndex = 0; output.setAttribute('aria-label', text('匿名摘要预览', 'Anonymous summary preview'));
-    generate.addEventListener('click', () => { if (!current()) return; preview = summary(aggregate(dependencies.getSubs?.()), includeQuota); output.textContent = preview; copy.disabled = false; feedback.textContent = text('请检查预览；确认后可复制。', 'Inspect the preview, then copy when ready.'); });
+    generate.addEventListener('click', () => {
+      if (!current()) return;
+      preview = { text: summary(aggregate(dependencies.getSubs?.()), includeQuota) };
+      output.textContent = preview.text; copy.disabled = false;
+      feedback.textContent = text('请检查预览；确认后可复制。', 'Inspect the preview, then copy when ready.');
+    });
     copy.addEventListener('click', async () => {
       if (!current() || !preview || copy.disabled) return;
       const captured = preview; copy.disabled = true;
       try {
-        if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(captured) === false) throw new Error('copy');
+        if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(captured.text) === false) throw new Error('copy');
         if (current() && preview === captured) feedback.textContent = text('匿名摘要已复制；不包含订阅链接。', 'Anonymous summary copied; it contains no subscription link.');
-      } catch { if (current()) feedback.textContent = text('复制未完成，请选中预览文字手动复制。', 'Copy did not finish. Select the preview text and copy manually.'); }
-      finally { if (current()) copy.disabled = false; }
+      } catch { if (current() && preview === captured) feedback.textContent = text('复制未完成，请选中预览文字手动复制。', 'Copy did not finish. Select the preview text and copy manually.'); }
+      finally { if (current() && preview === captured) copy.disabled = false; }
     });
     actions.append(generate, copy); body.append(quotaLabel, quotaNote, actions, output);
     feedback.textContent = text('尚未生成摘要。', 'No summary generated.');

@@ -12,6 +12,7 @@ function fixture(blocked = false, initial = null) {
     set textContent(value) { this.text = String(value); this.children = []; }
     get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
     appendChild(child) { child.parent = this; this.children.push(child); return child; }
+    contains(node) { return descendants(this).includes(node); }
     replaceChildren() {
       if (descendants(this).includes(document.activeElement)) document.activeElement = document.body;
       this.children = []; this.text = '';
@@ -65,6 +66,8 @@ test('stored presets restore, stale buttons cannot cross logout and failed stora
   failed.api.preview({ version: 1, palette: 'ocean', corners: 'round' }); failed.api.apply();
   assert.match(failed.root.textContent, /存储不可用/);
   failed.english(); assert.match(failed.root.textContent, /Local theme editor/);
+  assert.match(failed.root.textContent, /Local theme applied\..*Browser storage is unavailable/);
+  assert.doesNotMatch(failed.root.textContent, /已应用本地主题/);
 });
 test('external theme changes sync the applied preset without overwriting an active draft', () => {
   const view = fixture();
@@ -132,6 +135,20 @@ test('preview can be discarded and applied theme can be undone locally', () => {
   assert.equal(view.document.body.dataset.panelPalette, undefined);
   assert.equal(view.document.body.dataset.panelCorners, undefined);
   assert.equal(view.api.undo(), false);
+});
+test('undo shows the preset it will restore even while previewing a different draft', () => {
+  const view = fixture(false, JSON.stringify({ version: 1, palette: 'forest', corners: 'square' }));
+  const undo = () => descendants(view.root).find(node => node.dataset.themeField === 'undo');
+  view.api.reset();
+  view.api.preview({ version: 1, palette: 'ocean', corners: 'round' });
+  assert.equal(undo().textContent, '撤销并恢复为森林 · 小圆角');
+  view.english();
+  assert.equal(undo().textContent, 'Undo and restore Forest · Small corners');
+  undo().events.click();
+  assert.equal(view.document.body.dataset.panelPalette, 'forest');
+  assert.equal(view.document.body.dataset.panelCorners, 'square');
+  assert.equal(undo().disabled, true);
+  assert.equal(undo().textContent, 'Undo last action');
 });
 test('discard and undo controls are disabled when there is nothing to change', () => {
   const view = fixture();
@@ -216,6 +233,12 @@ test('palette and corner toolbars use roving focus and retain activation for Ent
     assert.equal(toolbar.attributes.role, 'toolbar');
     assert.equal(toolbar.children.filter(node => node.tabIndex === 0).length, 1);
     const first = toolbar.children[0]; first.focus();
+    for (const extra of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }, { isComposing: true }, { keyCode: 229 }, { defaultPrevented: true }]) {
+      let ignored = false;
+      toolbar.events.keydown({ key: 'ArrowRight', ...extra, preventDefault() { ignored = true; } });
+      assert.equal(ignored, false);
+      assert.equal(view.document.activeElement, first);
+    }
     let prevented = false;
     toolbar.events.keydown({ key: 'ArrowRight', preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
@@ -247,6 +270,23 @@ test('default palette samples have contrast evidence and responsive comparison r
   assert.doesNotMatch(source, /fetch\s*\(|\.innerHTML\s*=/);
 });
 
+test('redrawing a theme toolbar keeps the keyboard stop on the focused unselected preset', () => {
+  for (const field of ['palette-choice', 'corner-choice']) {
+    const view = fixture();
+    const choices = () => descendants(view.root).filter(node => node.dataset.themeField === field);
+    const original = choices()[0];
+    original.focus();
+    original.parent.events.keydown({ key: 'End', preventDefault() {} });
+    view.english();
+    const updated = choices();
+    assert.equal(view.document.activeElement, updated.at(-1));
+    assert.deepEqual(updated.filter(node => node.tabIndex === 0), [updated.at(-1)]);
+    assert.equal(updated[0].attributes['aria-pressed'], 'true');
+    assert.equal(updated.at(-1).attributes['aria-pressed'], 'false');
+    assert.equal(view.storage.size, 0);
+  }
+});
+
 test('theme previews report calculated accent, button-label and body-text contrast for both modes', () => {
   const view = fixture();
   for (const palette of ['default', 'ocean', 'violet', 'forest']) {
@@ -263,4 +303,18 @@ test('theme previews report calculated accent, button-label and body-text contra
   assert.match(notes[0].textContent, /WCAG AA.*4\.5:1/);
   view.english();
   assert.match(descendants(view.root).find(node => node.className === 'theme-editor-contrast').textContent, /Contrast: accent/);
+});
+
+test('contrast notes inherit each sample foreground instead of the page theme', () => {
+  assert.match(css, /\.theme-editor-contrast\{[^}]*color:inherit/);
+  const view = fixture();
+  for (const mode of ['dark', 'light']) {
+    const sample = descendants(view.root).find(node => node.dataset.previewMode === mode);
+    const note = sample.children.find(node => node.className === 'theme-editor-contrast');
+    const rule = css.match(new RegExp(`\\[data-preview-mode="${mode}"\\]\\{([^}]+)\\}`))[1];
+    const { color, background } = Object.fromEntries(rule.split(';').map(declaration => declaration.split(':')));
+    const ratio = contrast(color, background);
+    assert.equal(ratio, view.api.contrastMetrics('default', mode).bodyText);
+    assert.ok(note.textContent.includes(`${ratio.toFixed(2)}:1`));
+  }
 });

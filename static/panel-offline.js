@@ -59,6 +59,8 @@
     }
     const currentRender = ++renderRevision;
     const renderedRoot = root, renderedLifecycle = lifecycle;
+    const focused = document.activeElement;
+    const focusSelector = focused && ['.offline-forget', '.offline-retry'].find(selector => root.querySelector?.(selector) === focused);
     root.replaceChildren();
     if (snapshot && (Date.now() - snapshot.at > MAX_AGE || Date.now() < snapshot.at)) snapshot = null;
     root.hidden = false;
@@ -86,7 +88,7 @@
       forget.type = 'button';
       forget.setAttribute('aria-label', text('清除当前页面内存中的本机参考快照', 'Forget the local reference snapshot held in this page'));
       forget.onclick = () => {
-        if (!authorized() || owner !== epoch() || retrying || snapshot !== rootSnapshot) return;
+        if (!authorized() || owner !== epoch() || retrying || currentRender !== renderRevision || snapshot !== rootSnapshot) return;
         snapshot = null; snapshotCleared = true; render(); root?.focus?.();
       };
       const rootSnapshot = snapshot;
@@ -104,18 +106,16 @@
     status.setAttribute('aria-atomic', 'true');
     root.appendChild(status);
     if (unavailable && !offline() && typeof dependencies.refresh === 'function') {
-      const retry = create('button', 'btn btn-ghost btn-sm offline-retry', retrying ? text('正在重试…', 'Retrying…') : text('重试读取总览', 'Retry overview'));
+      const retry = create('button', 'btn btn-ghost btn-sm offline-retry', text('重试读取总览', 'Retry overview'));
       retry.type = 'button';
-      retry.setAttribute('aria-label', retrying ? text('正在重试读取总览', 'Retrying overview') : text('重试读取总览', 'Retry overview'));
-      retry.disabled = retrying;
+      retry.setAttribute('aria-label', retry.textContent);
       retry.onclick = async () => {
         if (retrying || !authorized() || currentRender !== renderRevision || root !== renderedRoot || lifecycle !== renderedLifecycle || owner !== epoch()) return;
         const panelRoot = renderedRoot;
         const requestOwner = epoch();
         const requestLifecycle = lifecycle;
         retrying = true; retryFailed = false;
-        retry.disabled = true;
-        const previousLabel = retry.textContent;
+        retry.setAttribute('aria-disabled', 'true');
         retry.textContent = text('正在重试…', 'Retrying…');
         retry.setAttribute('aria-label', text('正在重试读取总览', 'Retrying overview'));
         root.dataset.state = 'retrying';
@@ -129,14 +129,7 @@
         retrying = false;
         retryFailed = !succeeded;
         unavailable = !succeeded;
-        if (!succeeded) { retry.textContent = previousLabel; retry.disabled = false; }
-        const restoreFocus = typeof document !== 'undefined' && document.activeElement === retry;
         render();
-        if (restoreFocus) {
-          const nextRetry = root.querySelector?.('.offline-retry');
-          if (nextRetry) nextRetry.focus?.();
-          else root.focus?.();
-        }
       };
       root.appendChild(retry);
     }
@@ -145,12 +138,18 @@
       const deadline = age < STALE_AGE ? STALE_AGE : age < VERY_STALE_AGE ? VERY_STALE_AGE : MAX_AGE + 1;
       freshnessTimer = window.setTimeout(render, Math.max(1, deadline - age));
     }
+    if (focusSelector) (root.querySelector(focusSelector) || root).focus?.({ preventScroll: true });
+  }
+
+  function prepareSession() {
+    if (!authorized()) { clear(); return false; }
+    const current = epoch();
+    if (owner !== current) { clear(); owner = current; }
+    return true;
   }
 
   function update(summary) {
-    if (!authorized()) { clear(); return false; }
-    if (owner !== epoch()) clear();
-    owner = epoch();
+    if (!prepareSession()) return false;
     const fields = ['total', 'alive', 'dead', 'unknown'];
     if (!summary || !fields.every(field => counter(summary[field])) || summary.alive + summary.dead + summary.unknown !== summary.total) {
       render();
@@ -176,8 +175,7 @@
     root.tabIndex = -1;
     root.hidden = true;
     parent.appendChild(root);
-    if (authorized()) owner = epoch();
-    render();
+    if (prepareSession()) render();
     return root;
   }
 
@@ -187,7 +185,7 @@
   window.SubHubPanelOffline = Object.freeze({
     bind(value) { clear(); dependencies = value || {}; },
     mount, update, clear,
-    markUnavailable() { if (authorized()) { unavailable = true; render(); } },
+    markUnavailable() { if (prepareSession()) { unavailable = true; render(); } },
     sync() { render(); },
   });
 })();
