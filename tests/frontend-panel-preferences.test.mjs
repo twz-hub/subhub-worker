@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../static/panel-preferences.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/panel-preferences.css', import.meta.url), 'utf8');
+
+function fixture(values = new Map(), blocked = false, system = null) {
+  const listeners = new Map();
+  const makeElement = () => ({ children: [], attributes: {}, value: '', textContent: '', events: {}, parentNode: null,
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+    append(...children) { for (const child of children) this.appendChild(child); },
+    setAttribute(key, value) { this.attributes[key] = value; },
+    addEventListener(key, handler) { this.events[key] = handler; },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
+  });
+  const buttons = [makeElement(), makeElement()];
+  const classes = new Set();
+  const body = { dataset: {}, classList: { toggle(name, on) { on ? classes.add(name) : classes.delete(name); } } };
+  const document = { body, documentElement: { style: {} }, querySelectorAll: () => buttons, createElement: makeElement };
+  let language = 'zh-CN';
+  const window = { addEventListener(key, handler) { listeners.set(key, handler); },
+    SubHubI18n: { getLang: () => language, setLang(value) { language = value; } } };
+  const media = new Map();
+  if (system) window.matchMedia = query => {
+    const result = { matches: query.includes('color-scheme') ? system.dark : system.reduce, events: [],
+      addEventListener(name, callback) { this.events.push(callback); } };
+    media.set(query, result); return result;
+  };
+  const localStorage = {
+    getItem(key) { if (blocked) throw new Error('blocked'); return values.get(key); },
+    setItem(key, value) { if (blocked) throw new Error('blocked'); values.set(key, value); },
+  };
+  runInNewContext(source, { window, document, localStorage });
+  const api = window.SubHubPanelPreferences;
+  api.bind({ iconHTML: name => name });
+  const parent = makeElement();
+  const root = api.mount(parent);
+  return { api, body, classes, buttons, root, parent, values, listeners, media, document };
+}
+
+test('preferences reuse the existing theme key and persist density without storing account data', () => {
+  const values = new Map([['subhub_theme', 'light'], ['subhub_density', 'compact']]);
+  const view = fixture(values);
+  assert.equal(view.classes.has('light'), true);
+  assert.equal(view.body.dataset.density, 'compact');
+  assert.equal(view.buttons[0].textContent, '');
+  assert.equal(view.buttons[0].innerHTML, 'sun');
+  assert.equal(view.buttons[0].attributes['aria-label'], '切换为深色主题');
+  view.api.toggleTheme();
+  view.api.setDensity('comfortable');
+  assert.equal(values.get('subhub_theme'), 'dark');
+  assert.equal(values.get('subhub_density'), 'comfortable');
+  const restored = fixture(values);
+  assert.equal(restored.classes.has('light'), false);
+  assert.equal(restored.body.dataset.density, 'comfortable');
+});
+
+test('unavailable storage keeps theme and density usable for the current page', () => {
+  const view = fixture(new Map(), true);
+  view.api.setTheme('light');
+  view.api.setDensity('compact');
+  assert.equal(view.classes.has('light'), true);
+  assert.equal(view.body.dataset.density, 'compact');
+  assert.match(view.root.children[2].textContent, /无法保存/);
+  assert.equal(view.api.setTheme('injected'), false);
+  assert.equal(view.api.setDensity('tiny'), false);
+});
+
+test('external preference changes update controls and invalid persisted values use safe defaults', () => {
+  const values = new Map([['subhub_theme', '<img>'], ['subhub_density', 'smallest']]);
+  const view = fixture(values);
+  assert.equal(view.body.dataset.density, 'comfortable');
+  values.set('subhub_theme', 'light');
+  values.set('subhub_density', 'compact');
+  view.listeners.get('storage')({ key: 'subhub_theme' });
+  assert.equal(view.classes.has('light'), true);
+  assert.equal(view.root.children[1].children[0].children[1].value, 'light');
+  assert.equal(view.body.dataset.density, 'compact');
+  view.values.clear();
+  view.listeners.get('storage')({ key: null });
+  assert.equal(view.classes.has('light'), false);
+  assert.equal(view.body.dataset.density, 'comfortable');
+});
+
+test('the module mounts into a caller-selected settings location without duplicating controls', () => {
+  const view = fixture();
+  const previous = view.root;
+  const next = view.api.mount(view.parent);
+  assert.notEqual(previous, next);
+  assert.equal(view.parent.children.length, 1);
+  assert.equal(next.children[0].textContent, '面板偏好中心');
+});
+
+test('preference JSON permits only a bounded versioned appearance schema', () => {
+  const view = fixture();
+  const valid = { version: 1, preferences: { theme: 'light', density: 'compact', language: 'en' } };
+  for (const invalid of [null, [], { ...valid, token: 'secret' }, { version: 2, preferences: valid.preferences },
+    { version: 1, preferences: { ...valid.preferences, api: 'secret' } },
+    { version: 1, preferences: { ...valid.preferences, theme: '<img>' } }]) {
+    assert.equal(view.api.normalize(invalid), null);
+  }
+  assert.equal(view.api.previewImport('x'.repeat(4097)), null);
+  assert.equal(view.api.previewImport('{bad json'), null);
+  assert.equal(view.api.applyImport(), false);
+  assert.equal(view.classes.has('light'), false);
+  assert.ok(view.api.previewImport(JSON.stringify(valid)));
+  assert.equal(view.classes.has('light'), false);
+  assert.equal(view.api.applyImport(), true);
+  assert.equal(view.classes.has('light'), true);
+  assert.equal(view.body.dataset.density, 'compact');
+  assert.deepEqual(JSON.parse(view.api.exportSettings()), { version: 2, preferences: { ...valid.preferences, motion: 'system' } });
+  assert.deepEqual([...view.values.keys()].sort(), ['subhub_density', 'subhub_motion', 'subhub_theme']);
+  assert.equal(view.api.applyImport(), false);
+});
+
+test('editing import JSON invalidates the captured preview before applying', () => {
+  const view = fixture();
+  const json = JSON.stringify({ version: 1, preferences: { theme: 'light', density: 'compact', language: 'en' } });
+  view.api.previewImport(json);
+  const input = view.root.children[3].children[1].children[1];
+  input.events.input();
+  assert.equal(view.api.applyImport(), false);
+  assert.equal(view.classes.has('light'), false);
+});
+
+test('export copy failure keeps a manual preview and stale clipboard completion cannot override new work', async () => {
+  const view = fixture();
+  view.api.bind({ copyText: async () => false });
+  assert.equal(await view.api.copySettings(), false);
+  const tools = view.root.children[3];
+  assert.match(tools.children[3].textContent, /手动复制/);
+  assert.match(tools.children[4].textContent, /"version": 2/);
+  let finish;
+  view.api.bind({ copyText: () => new Promise(resolve => { finish = resolve; }) });
+  const copying = view.api.copySettings();
+  view.api.previewImport('invalid');
+  finish(true);
+  await copying;
+  assert.match(tools.children[3].textContent, /无法预览/);
+});
+
+test('density styling preserves 44px touch controls and labeled preference controls', () => {
+  const view = fixture();
+  assert.equal(view.root.attributes['aria-labelledby'], 'panelPreferencesTitle');
+  assert.equal(view.root.children[2].attributes['aria-live'], 'polite');
+  assert.match(css, /body\[data-density\] \.node-check \{ min-height: 44px; min-width: 44px; \}/);
+  assert.match(css, /select \{ min-height: 44px/);
+});
+
+test('system theme resolves live changes once without replacing the chosen mode', () => {
+  const view = fixture(new Map([['subhub_theme', 'system']]), false, { dark: true, reduce: false });
+  const query = view.media.get('(prefers-color-scheme: dark)');
+  assert.equal(view.api.getEffectiveTheme(), 'dark');
+  assert.equal(view.document.documentElement.style.colorScheme, 'dark');
+  view.api.mount(view.parent); view.api.applyTheme();
+  assert.equal(query.events.length, 1);
+  query.matches = false; query.events[0]();
+  assert.equal(view.classes.has('light'), true);
+  assert.equal(view.api.snapshot().preferences.theme, 'system');
+  view.api.toggleTheme();
+  assert.equal(view.api.snapshot().preferences.theme, 'dark');
+  query.matches = true; query.events[0]();
+  assert.equal(view.api.getEffectiveTheme(), 'dark');
+});
+
+test('reduced motion honors system preference and an explicit reduction survives storage failure', () => {
+  const view = fixture(new Map(), true, { dark: false, reduce: true });
+  const query = view.media.get('(prefers-reduced-motion: reduce)');
+  assert.equal(view.body.dataset.motion, 'reduce');
+  query.matches = false; query.events[0]();
+  assert.equal(view.body.dataset.motion, 'normal');
+  assert.equal(view.api.setMotion('reduce'), true);
+  assert.equal(view.body.dataset.motion, 'reduce');
+  assert.equal(view.api.setMotion('unsafe'), false);
+  assert.match(view.root.children[2].textContent, /无法保存/);
+  const styles = readFileSync(new URL('../static/style.css', import.meta.url), 'utf8');
+  assert.match(styles, /body\[data-motion="reduce"\][^{]*\{[^}]*scroll-behavior: auto !important/s);
+});
+
+test('version two is strictly validated and version one imports reset motion to system', () => {
+  const view = fixture();
+  const preferences = { theme: 'system', density: 'compact', language: 'en', motion: 'reduce' };
+  assert.ok(view.api.previewImport(JSON.stringify({ version: 2, preferences })));
+  assert.equal(view.api.applyImport(), true);
+  assert.equal(view.api.getEffectiveTheme(), 'dark');
+  assert.equal(view.body.dataset.motion, 'reduce');
+  for (const invalid of [{ ...preferences, motion: 'normal' }, { ...preferences, account: 'secret' }, { theme: 'system', density: 'compact', language: 'en' }]) {
+    assert.equal(view.api.normalize({ version: 2, preferences: invalid }), null);
+  }
+  assert.ok(view.api.previewImport(JSON.stringify({ version: 1, preferences: { theme: 'light', density: 'comfortable', language: 'zh-CN' } })));
+  view.api.applyImport();
+  assert.equal(view.api.snapshot().preferences.motion, 'system');
+  view.values.set('subhub_theme', 'system'); view.values.set('subhub_motion', 'reduce');
+  view.listeners.get('storage')({ key: 'subhub_motion' });
+  assert.equal(view.body.dataset.motion, 'reduce');
+  view.values.clear(); view.listeners.get('storage')({ key: null });
+  assert.equal(view.api.snapshot().preferences.theme, 'dark');
+  assert.equal(view.body.dataset.motion, 'normal');
+});

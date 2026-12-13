@@ -17,7 +17,12 @@ function fixture() {
   const downloads = [];
   const objectUrls = [];
   const requests = [];
+  const clipboardCalls = [];
   const signedOut = [];
+  const copied = [];
+  const windowEvents = new Map();
+  let clipboardError = false;
+  let clipboardGate = null;
   let session = { epoch: 1, id: 'admin-a', admin: true };
   let observer;
   class Element {
@@ -45,9 +50,15 @@ function fixture() {
   const section = { before(panel) { this.panel = panel; } };
   const sourceList = { closest: () => section };
   const body = new Element('body');
-  const window = {};
+  const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
   runInNewContext(script, {
     window, AbortController, URLSearchParams,
+    navigator: { clipboard: { async writeText(text) {
+      clipboardCalls.push(text);
+      if (clipboardGate) await clipboardGate.promise;
+      if (clipboardError) throw new Error('Clipboard denied');
+      copied.push(text);
+    } } },
     setTimeout: (callback, delay) => setTimeout(callback, delay === 1000 ? 0 : delay), clearTimeout,
     URL: { createObjectURL(blob) { objectUrls.push(blob); return 'blob:synthetic-' + objectUrls.length; }, revokeObjectURL() {} },
     MutationObserver: class {
@@ -72,9 +83,14 @@ function fixture() {
   });
   const selects = elements.filter(item => item.tag === 'select');
   const buttons = elements.filter(item => item.tag === 'button');
-  return { tools, requests, downloads, objectUrls, signedOut, panel: section.panel, page, observer,
-    source: selects[0], target: selects[1], download: buttons[0], refresh: buttons[1],
+  return { tools, requests, downloads, objectUrls, signedOut, copied, clipboardCalls, panel: section.panel, page, observer,
+    forget: buttons[4], windowEvents,
+    set clipboardError(value) { clipboardError = value; },
+    source: selects[0], target: selects[1], download: buttons[0], copy: buttons[1], refresh: buttons[2], retry: buttons[3],
+    hint: elements.find(item => item.className === 'source-export-format-hint'),
+    safety: elements.find(item => item.className === 'source-export-safety'),
     status: elements.find(item => item.tag === 'p'),
+    set clipboardGate(value) { clipboardGate = value; },
     setSession(value, synchronize = true) { session = value; if (synchronize) tools.sync(); },
   };
 }
@@ -103,18 +119,225 @@ test('source tools do not request or display data without an authenticated admin
 
 test('source tools load and download the selected format in the current session', async () => {
   const view = fixture();
+  assert.match(view.safety.textContent, /地址、端口和连接参数/);
+  assert.match(view.safety.textContent, /不会删除下载文件或清空系统剪贴板/);
+  assert.equal(view.download['aria-describedby'], 'sourceExportSafety sourceExportFormatHint');
+  assert.equal(view.copy['aria-describedby'], 'sourceExportSafety');
   await load(view, 'Safe <source>');
+  assert.match(view.hint.textContent, /Clash \/ Mihomo：YAML；sing-box：JSON 配置；Base64：节点链接文本/);
+  assert.match(view.hint.textContent, /暂存上限 2 MiB；超限时仍可下载/);
+  assert.equal(view.target['aria-describedby'], 'sourceExportFormatHint');
   assert.equal(view.source.children[0].textContent, 'Safe <source> · 2 节点');
   assert.equal(view.download.disabled, false);
+  assert.match(view.status.textContent, /当前格式：Clash \/ Mihomo YAML/);
   view.target.value = 'singbox';
+  await view.target.dispatch('change');
+  assert.match(view.status.textContent, /当前格式：sing-box JSON/);
   const exporting = view.download.click();
   assert.match(view.requests.at(-1).url, /target=singbox/);
-  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true }) });
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, size: 1536, text: async () => 'sensitive singbox config' }) });
   await exporting;
   assert.equal(view.downloads.length, 1);
   assert.equal(view.downloads[0].name, 'subhub-source.json');
-  assert.match(view.status.textContent, /已导出/);
+  assert.match(view.status.textContent, /已下载/);
+  assert.match(view.status.textContent, /sing-box JSON/);
+  assert.match(view.status.textContent, /文件大小 1\.5 KiB/);
+  assert.match(view.status.textContent, /可复制刚生成的配置正文/);
+  assert.equal(view.copy.hidden, false);
+  const requestCount = view.requests.length;
+  await view.copy.click();
+  assert.deepEqual(view.copied, ['sensitive singbox config']);
+  assert.equal(view.requests.length, requestCount);
+  assert.match(view.status.textContent, /含敏感连接信息/);
+  assert.equal(view.status.getAttribute?.('aria-atomic') || view.status['aria-atomic'], 'true');
   assert.equal(view.source.disabled, false);
+});
+
+test('load and export failures offer safe retry actions with useful guidance', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '服务暂不可用' }) });
+  await loading;
+  assert.match(view.status.textContent, /服务暂不可用/);
+  assert.match(view.status.textContent, /管理员权限或网络后重试/);
+  assert.equal(view.retry.hidden, false);
+
+  await load(view);
+  const requestCount = view.requests.length;
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: false, status: 500, json: async () => ({ error: '格式生成失败' }) });
+  await exporting;
+  assert.match(view.status.textContent, /格式生成失败/);
+  assert.match(view.status.textContent, /检查来源仍可用/);
+  assert.equal(view.retry.hidden, false);
+  const retrying = view.retry.click();
+  assert.match(view.requests.at(-1).url, /\/api\/subs\/export/);
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, text: async () => 'retry config' }) });
+  await retrying;
+  assert.equal(view.downloads.length, 1);
+});
+
+test('source picker discloses when its bounded list omits additional sources', async () => {
+  const view = fixture();
+  const loading = view.tools.refresh();
+  const sources = Array.from({ length: 101 }, (_, index) => ({ id: 'source-' + index, name: 'Source ' + index, node_count: 1 }));
+  view.requests.at(-1).resolve({ ok: true, status: 200, json: async () => ({ ok: true, sources }) });
+  await loading;
+  assert.equal(view.source.children.length, 100);
+  assert.equal(view.source.children[99].value, 'source-99');
+  assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+  await view.source.dispatch('change');
+  assert.match(view.status.textContent, /来源列表超过 100 项，仅显示前 100 项/);
+});
+
+test('generated config copy clears on source and format change and does not survive logout', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'temporary secret' }) });
+  await exporting;
+  assert.equal(view.copy.hidden, false);
+  view.source.value = 'other-source';
+  await view.source.dispatch('change');
+  assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /旧的来源或格式.*重新下载/);
+  view.source.value = 'source-a';
+  await view.source.dispatch('change');
+
+  const exportAgain = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'format-sensitive config' }) });
+  await exportAgain;
+  assert.equal(view.copy.hidden, false);
+  view.target.value = 'base64';
+  await view.target.dispatch('change');
+  assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /旧的来源或格式.*重新下载/);
+  assert.match(view.status.textContent, /选择来源后|关联节点/);
+
+  view.target.value = 'clash';
+  const second = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'another secret' }) });
+  await second;
+  assert.equal(view.copy.hidden, false);
+  view.setSession({ epoch: 2, id: '', admin: false });
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.copy.disabled, true);
+  assert.deepEqual(view.copied, []);
+});
+
+test('clipboard rejection clears generated text and gives a safe recovery instruction', async () => {
+  const view = fixture();
+  await load(view);
+  const requestCount = view.requests.length;
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'private config' }) });
+  await exporting;
+  view.clipboardError = true;
+  await view.copy.click();
+  assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /复制失败.*重新下载/);
+  assert.equal(view.downloads.length, 1);
+  assert.equal(view.requests.length, requestCount + 1);
+});
+
+test('copy disables during a pending clipboard write and duplicate activation is ignored', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'one generated config' }) });
+  await exporting;
+  const gate = deferred(); view.clipboardGate = gate;
+  const firstCopy = view.copy.click();
+  assert.equal(view.copy.disabled, true);
+  assert.equal(view.copy['aria-busy'], 'true');
+  assert.match(view.copy.textContent, /正在复制/);
+  assert.match(view.status.textContent, /正在复制配置正文/);
+  await view.copy.click();
+  assert.equal(view.clipboardCalls.length, 1);
+  gate.resolve(); await firstCopy;
+  assert.deepEqual(view.copied, ['one generated config']);
+  assert.equal(view.copy.disabled, false);
+  assert.equal(view.copy['aria-busy'], 'false');
+  assert.equal(view.copy.textContent, '复制刚生成配置');
+});
+
+test('clearing or changing session while copy is pending does not repaint stale feedback', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'temporary config' }) });
+  await exporting;
+  const gate = deferred(); view.clipboardGate = gate;
+  const copying = view.copy.click();
+  view.tools.clear();
+  gate.resolve(); await copying;
+  assert.equal(view.panel.hidden, true);
+  assert.equal(view.status.textContent, '');
+});
+
+test('a delayed clipboard failure cannot clear a newer generated config', async () => {
+  const view = fixture();
+  await load(view);
+  const firstExport = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'old config' }) });
+  await firstExport;
+
+  const gate = deferred();
+  view.clipboardGate = gate;
+  const staleCopy = view.copy.click();
+  await Promise.resolve();
+  view.target.value = 'base64';
+  await view.target.dispatch('change');
+  view.target.value = 'clash';
+  await view.target.dispatch('change');
+
+  const secondExport = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'new config' }) });
+  await secondExport;
+  const freshStatus = view.status.textContent;
+  assert.equal(view.copy.hidden, false);
+
+  view.clipboardGate = null;
+  gate.reject(new Error('Clipboard denied'));
+  await staleCopy;
+  assert.equal(view.copy.hidden, false);
+  assert.equal(view.status.textContent, freshStatus);
+
+  await view.copy.click();
+  assert.equal(view.copied.at(-1), 'new config');
+});
+
+test('operator can clear the in-page sensitive export and pagehide clears it too', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'private config' }) });
+  await exporting;
+  assert.equal(view.copy.hidden, false);
+  assert.equal(view.forget.hidden, false);
+  view.forget.click();
+  assert.equal(view.copy.hidden, true);
+  assert.match(view.status.textContent, /暂存配置正文已从当前页面清除/);
+  assert.equal(view.download.disabled, false);
+
+  const second = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'second config' }) });
+  await second;
+  view.windowEvents.get('pagehide')();
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.panel.hidden, true);
+});
+
+test('exports over the local copy cap still download without retaining their body', async () => {
+  const view = fixture();
+  await load(view);
+  const exporting = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ size: 2 * 1024 * 1024 + 1, text: async () => { assert.fail('oversized export must not be read into page memory'); } }) });
+  await exporting;
+  assert.equal(view.downloads.length, 1);
+  assert.equal(view.copy.hidden, true);
+  assert.equal(view.forget.hidden, true);
+  assert.match(view.status.textContent, /超过 2 MiB 暂存上限/);
 });
 
 test('logout aborts a pending source list and ignores its delayed JSON', async () => {
@@ -148,6 +371,27 @@ test('an export blob delivered after session invalidation never creates or click
   assert.equal(view.downloads.length, 0);
   assert.equal(view.objectUrls.length, 0);
   assert.equal(view.source.children.length, 0);
+});
+
+test('a delayed text read failure leaves the next account’s downloaded config available to copy', async () => {
+  const view = fixture();
+  await load(view);
+  const reading = deferred(), oldText = deferred();
+  const oldExport = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text() { reading.resolve(); return oldText.promise; } }) });
+  await reading.promise;
+  view.setSession({ epoch: 2, id: 'admin-b', admin: true });
+  await load(view, 'Source B', 'source-b');
+  const nextExport = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => 'new config' }) });
+  await nextExport;
+  const freshStatus = view.status.textContent;
+  oldText.reject(new Error('Read failed'));
+  await oldExport;
+  assert.equal(view.copy.hidden, false);
+  assert.equal(view.status.textContent, freshStatus);
+  await view.copy.click();
+  assert.deepEqual(view.copied, ['new config']);
 });
 
 test('old export finally cannot release controls or replace metadata owned by the next account', async () => {

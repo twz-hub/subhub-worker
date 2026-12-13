@@ -121,7 +121,7 @@ test('direct URL preview cannot post through a manually re-enabled control', asy
   const view = harness();
   const preview = section('let importPreviewOpen = false;', "\n$('#btnImportPaste')");
   const previewImport = runInNewContext(section('function btnBusy(', '/* ---------------- 页面切换 ---------------- */') +
-    '\n' + preview + '\npreviewImport', view.context);
+    '\n' + preview + '\npreviewImport', { ...view.context, debounce: (callback: unknown) => callback });
   assert.equal(await previewImport({ mode: 'sub', value: 'https://provider.example.test/sub' }), null);
   assert.equal(view.requests.length, 0);
 });

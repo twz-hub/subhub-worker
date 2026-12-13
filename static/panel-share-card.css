@@ -1,0 +1,6 @@
+.panel-share-card { min-width:0; padding:16px; margin-block:16px; border:1px solid var(--border); border-radius:12px; overflow-wrap:anywhere; }
+.panel-share-card-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.panel-share-card button { min-height:44px; white-space:normal; }
+.panel-share-card pre { max-height:24rem; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+.panel-share-card :is(button,pre):focus-visible { outline:3px solid var(--accent); outline-offset:3px; }
+@media(max-width:480px) { .panel-share-card { padding:12px; } .panel-share-card-actions button { flex:1 1 100%; } }

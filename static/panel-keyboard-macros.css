@@ -1,0 +1,7 @@
+.panel-keyboard-macros { padding: 16px; margin-block: 16px; border: 1px solid var(--border); border-radius: 12px; min-width: 0; overflow-wrap: anywhere; }
+.panel-keyboard-macros label { display: grid; gap: 6px; margin-block: 12px; }
+.panel-keyboard-macros .input { width: 100%; min-width: 0; box-sizing: border-box; }
+.panel-keyboard-macros-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.panel-keyboard-macros button { min-height: 44px; white-space: normal; }
+.panel-keyboard-macros :is(button,input,select):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+@media(max-width:480px) { .panel-keyboard-macros { padding: 12px; } .panel-keyboard-macros-actions button { flex: 1 1 100%; } }

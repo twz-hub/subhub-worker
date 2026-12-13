@@ -16,16 +16,19 @@ function harness() {
   const elements = new Map<string, any>();
   const keyboardListeners = new Set<(event: any) => void>();
   const document = { activeElement: null as any,
+    createElement: (_tag: string): any => ({ children: [] as any[], textContent: '', style: {},
+      append(...items: any[]) { this.children.push(...items); }, appendChild(item: any) { this.children.push(item); return item; },
+      replaceChildren(...items: any[]) { this.children = items; }, setAttribute() {}, get childElementCount() { return this.children.length; } }),
     addEventListener(event: string, listener: (event: any) => void) { if (event === 'keydown') keyboardListeners.add(listener); },
     removeEventListener(event: string, listener: (event: any) => void) { if (event === 'keydown') keyboardListeners.delete(listener); } };
   function element(selector: string) {
     if (!elements.has(selector)) {
       const listeners = new Map<string, (event?: any) => Promise<unknown>>();
-      elements.set(selector, { hidden: selector === '#previewMask', disabled: false, value: '', innerHTML: 'Confirm', textContent: '',
+      elements.set(selector, Object.defineProperty({ ...document.createElement('div'), ownerDocument: document, hidden: selector === '#previewMask', disabled: false, value: '', innerHTML: 'Confirm', textContent: '',
         dataset: {}, listeners, onclick: null, isConnected: true, closest: () => null,
         focus() { if (!this.disabled) document.activeElement = this; }, getClientRects: () => [1],
         contains: (candidate: any) => ['#previewGroup', '#previewCancel', '#previewConfirm'].some(id => elements.get(id) === candidate),
-        hasAttribute: () => false, addEventListener: (event: string, fn: (event?: any) => Promise<unknown>) => listeners.set(event, fn) });
+        hasAttribute: () => false, addEventListener: (event: string, fn: (event?: any) => Promise<unknown>) => listeners.set(event, fn) }, 'childElementCount', { get() { return this.children.length; } }));
     }
     return elements.get(selector);
   }
@@ -37,11 +40,15 @@ function harness() {
   const requests: Array<{ path: string; complete: (data?: unknown) => void }> = [];
   let automaticPreview = true;
   const context = {
+    sourceSyncFeedback: new Map(),
+    SubHubPanelComponents: {}, SubHubImportPreviewV2: {},
     state, $: element, $$: (_selector: string, mask: any) => mask === element('#previewMask')
       ? ['#previewGroup', '#previewCancel', '#previewConfirm'].map(element).filter(item => !item.disabled) : [], Response, AbortSignal, URL,
     document,
+    SubHubPanelComponents: {}, SubHubImportPreviewV2: {},
     window: { SubHubRuntimeStatus: { clear() {} } },
     setTimeout,
+    debounce: (handler: unknown) => handler,
     isAdmin: () => state.me.authenticated && state.me.role === 'admin',
     requireRemoteHttp: () => state.me.authenticated && state.me.role === 'admin',
     applyRole() {}, applyRemoteHttpPolicy() {}, stopCheckPolling() {}, closeDetail() {}, closeDialogFocus() {}, resetScheduleForm() {},

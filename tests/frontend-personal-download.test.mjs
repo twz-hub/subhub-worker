@@ -3,14 +3,14 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
-const start = app.indexOf('async function downloadPersonalFile(');
-assert.ok(start >= 0);
+const source = readFileSync(new URL('../static/personal-download.js', import.meta.url), 'utf8');
 
 function fixture(fetcher) {
   const state = { active: true }, saved = [], revoked = [], timers = [], auth = [];
   let created = 0;
-  const download = runInNewContext(app.slice(start) + '\ndownloadPersonalFile;', {
+  const window = {};
+  const context = {
+    window,
     AbortSignal, Error,
     fetch: fetcher,
     URL: { createObjectURL() { created++; return 'blob:synthetic'; }, revokeObjectURL: value => revoked.push(value) },
@@ -19,9 +19,10 @@ function fixture(fetcher) {
       body: { appendChild() {} },
     },
     setTimeout: callback => timers.push(callback),
-    showAuthMask: setup => { auth.push(setup); state.active = false; },
-  });
-  const owner = { current: () => state.active, controller: new AbortController() };
+  };
+  runInNewContext(source, context);
+  const download = context.window.SubHubPersonalDownload.download;
+  const owner = { current: () => state.active, controller: new AbortController(), onAuth: setup => { auth.push(setup); state.active = false; } };
   return { state, saved, revoked, timers, auth, owner, download, get created() { return created; } };
 }
 

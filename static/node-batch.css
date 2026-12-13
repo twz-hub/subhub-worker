@@ -1,0 +1,44 @@
+#nodeBatch[aria-busy="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#nodeBatch[aria-busy="true"]::after {
+  content: "正在执行批量操作…";
+  flex: 1 0 100%;
+  color: var(--muted);
+  font-size: .875rem;
+}
+
+#nodeBatch :is(button, input):focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#nodeBatch > button {
+  min-height: 44px;
+}
+
+#nodeBatch :is(button, input, select):disabled {
+  cursor: not-allowed;
+}
+
+@media (max-width: 600px) {
+  #nodeBatch {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  #nodeBatch > button {
+    flex: 1 1 145px;
+    min-width: 0;
+    white-space: normal;
+  }
+
+  #nodeBatch .cb-label,
+  #nodeBatch #selInfo {
+    flex: 1 1 100%;
+  }
+}

@@ -1,0 +1,283 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+let activeElement = null;
+class Element {
+  children = []; attributes = {}; events = {}; hidden = false; content = '';
+  constructor(tag) { this.tag = tag; }
+  set textContent(value) { this.content = String(value); this.children = []; }
+  get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
+  append(...children) { this.children.push(...children); }
+  appendChild(child) { this.children.push(child); return child; }
+  replaceChildren(...children) { this.children = children; this.content = ''; }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  addEventListener(key, value) { this.events[key] = value; }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+  focus() { this.focused = true; activeElement = this; }
+  remove() {}
+}
+const descendants = root => [root, ...root.children.flatMap(descendants)];
+function fixture(options = {}) {
+  activeElement = null;
+  const document = { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag), get activeElement() { return activeElement; } };
+  const context = { window: {}, document, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.score }) }, fetch() { assert.fail('map must not request data'); } };
+  if (options.language) context.SubHubI18n = { getLang: options.language };
+  if (options.realQuality) runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
+  runInNewContext(readFileSync(new URL('../static/panel-node-map.js', import.meta.url), 'utf8'), context);
+  return context.window.SubHubPanelNodeMap;
+}
+
+test('map aggregates loaded labels, preserves zero quality and separates unknown/unmapped', () => {
+  const api = fixture();
+  const result = api.aggregate([{ country: 'US', status: 'alive', score: 0 }, { country: 'US', score: null }, { country: 'ZZ', status: 'dead', score: 90 }, { country: 'us' }, null, []]);
+  assert.equal(result.count, 4);
+  assert.equal(result.unknown, 1);
+  assert.equal(result.unmapped, 1);
+  assert.equal(result.visible.length, 1);
+  assert.equal(result.visible[0].averageScore, 0);
+  assert.equal(result.visible[0].coverage, 50);
+  assert.equal(result.visible[0].alive, 1);
+  assert.equal(result.visible[0].unknown, 1);
+  assert.equal(result.bands.excellent, 1); assert.equal(result.bands.good, 0);
+  assert.equal(result.bands.watch, 1); assert.equal(result.bands.unknown, 2);
+  assert.equal(api.aggregate(Array.from({ length: 6000 }, () => ({ country: 'US' }))).count, 5000);
+});
+
+test('map uses the production scorer and updates headings when language changes', () => {
+  let language = 'zh';
+  const api = fixture({ language: () => language, realQuality: true });
+  const nodes = [{ country: 'US', status: 'alive', latency_ms: 30, last_check: new Date().toISOString(), history: [] }, { country: 'US' }];
+  const data = api.aggregate(nodes);
+  assert.equal(data.regions[0].averageScore, 90);
+  assert.equal(data.regions[0].coverage, 50);
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(new Element('main'));
+  assert.match(root.children[0].textContent, /节点地区示意地图/);
+  language = 'en'; api.update();
+  assert.equal(root.children[0].textContent, 'Schematic node region map');
+});
+
+test('map limits anchored points to twenty and accounts for omitted nodes', () => {
+  const api = fixture();
+  const codes = ['US','CA','MX','BR','AR','CL','GB','FR','DE','NL','ES','IT','CH','SE','NO','FI','PL','UA','RU','TR','IL','AE'];
+  const result = api.aggregate(codes.map(country => ({ country })));
+  assert.equal(result.visible.length, 20);
+  assert.equal(result.omitted, 2);
+  assert.equal(result.count, result.visible.reduce((sum, row) => sum + row.total, 0) + result.omitted + result.unmapped + result.unknown);
+});
+
+test('map exposes aggregate text, native filter buttons and session-safe callbacks', () => {
+  const api = fixture(), parent = new Element('main');
+  let owner = 1, allowed = true;
+  const selected = [];
+  api.bind({ authorized: () => allowed, epoch: () => owner, getNodes: () => [{ country: 'JP', name: 'SECRET-NODE', server: 'secret.example', status: 'alive', score: 80 }], onCountry: code => selected.push(code) });
+  const root = api.mount(parent);
+  assert.match(root.textContent, /不是实际定位/);
+  assert.doesNotMatch(root.textContent, /SECRET|secret\.example/);
+  const button = descendants(root).find(element => element.tag === 'button' && element.className.includes('btn-sm'));
+  assert.equal(button.type, 'button');
+  button.events.click(); assert.deepEqual(selected, ['JP']);
+  owner++; button.events.click(); assert.equal(selected.length, 1);
+  api.update();
+  const fresh = descendants(root).find(element => element.tag === 'button');
+  api.update(); fresh.events.click(); assert.equal(selected.length, 1);
+  const latest = descendants(root).find(element => element.tag === 'button');
+  allowed = false; latest.events.click(); assert.equal(selected.length, 1);
+  api.update(); assert.equal(root.hidden, true);
+});
+
+test('empty and unscored map states remain usable and CSS supports touch/focus', () => {
+  const api = fixture(), parent = new Element('main');
+  let nodes = [];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(parent);
+  assert.match(root.textContent, /暂无节点/);
+  nodes = [{ country: 'OTHER' }]; api.update();
+  assert.match(root.textContent, /未知地区/);
+  assert.match(root.textContent, /—/);
+  assert.ok(descendants(root).some(element => element.attributes.role === 'img'));
+  assert.ok(descendants(root).some(element => element.tag === 'caption'));
+  assert.ok(descendants(root).some(element => element.attributes.role === 'list'));
+  const css = readFileSync(new URL('../static/panel-node-map.css', import.meta.url), 'utf8');
+  assert.match(css, /min-height:44px/); assert.match(css, /:focus-visible/); assert.match(css, /overflow-x:auto/);
+  assert.match(css, /\.panel-node-map-point:focus-visible/);
+});
+
+test('region search and sorting are local, bounded, accessible and preserve control focus', () => {
+  const api = fixture(), parent = new Element('main');
+  const nodes = [
+    ...Array.from({ length: 3 }, (_, index) => ({ country: 'JP', score: 90 - index, status: 'alive' })),
+    { country: 'US', score: 40, status: 'dead' },
+    { country: 'ZZ', score: 70 },
+    { score: 80 },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes, onCountry() { assert.fail('filtering and sorting do not select a region'); } });
+  const root = api.mount(parent);
+  const find = () => descendants(root);
+  let search = find().find(element => element.tag === 'input');
+  assert.equal(search.type, 'search');
+  assert.match(search.attributes['aria-label'], /查找地区标签/);
+  assert.match(find().find(element => element.tag === 'select').attributes['aria-label'], /地区排序/);
+  search.value = 'unknown'; search.events.input();
+  assert.equal(find().find(element => element.tag === 'input').focused, true);
+  assert.match(root.textContent, /未知地区|Unknown region/);
+  assert.match(root.textContent, /1 \/ 4/);
+  assert.doesNotMatch(root.textContent, /JP/);
+  const sort = find().find(element => element.tag === 'select');
+  sort.value = 'quality'; sort.events.change(); assert.equal(find().find(element => element.tag === 'select').focused, true);
+  const tableButtons = find().filter(element => element.tag === 'button' && element.className.includes('btn-sm'));
+  assert.equal(tableButtons.length, 1);
+  assert.equal(tableButtons[0].textContent, '未知地区');
+  search = find().find(element => element.tag === 'input'); search.value = 'not-a-region'; search.events.input();
+  assert.match(root.textContent, /没有匹配地区|No matching region/);
+  assert.match(root.textContent, /0 \/ 4/);
+});
+
+test('map points act as accessible keyboard and pointer region filters', () => {
+  const api = fixture(), parent = new Element('main');
+  let owner = 1;
+  const selected = [];
+  api.bind({ authorized: () => true, epoch: () => owner, getNodes: () => [{ country: 'JP', status: 'alive' }], onCountry: code => selected.push(code) });
+  const root = api.mount(parent);
+  const point = descendants(root).find(element => element.tag === 'circle');
+  assert.equal(point.attributes.role, 'button');
+  assert.equal(point.attributes.tabindex, '0');
+  assert.match(point.attributes['aria-label'], /筛选地区：JP/);
+  let prevented = false;
+  point.events.keydown({ type: 'keydown', key: 'Enter', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  point.events.click({ type: 'click' });
+  assert.deepEqual(selected, ['JP', 'JP']);
+  point.events.keydown({ type: 'keydown', key: 'Enter', repeat: true, preventDefault() {} });
+  point.events.keydown({ type: 'keydown', key: ' ', preventDefault() {} });
+  assert.equal(selected.length, 2);
+  point.events.keydown({ type: 'keydown', key: ' ', repeat: true, preventDefault() {} });
+  point.events.keyup({ type: 'keyup', key: ' ', preventDefault() {} });
+  assert.deepEqual(selected, ['JP', 'JP', 'JP']);
+  point.events.keydown({ type: 'keydown', key: ' ', preventDefault() {} });
+  point.events.blur();
+  point.events.keyup({ type: 'keyup', key: ' ', preventDefault() {} });
+  assert.equal(selected.length, 3);
+  owner++;
+  point.events.click({ type: 'click' });
+  assert.equal(selected.length, 3);
+});
+
+test('coverage sorting surfaces regions with the least rated evidence first', () => {
+  const api = fixture(), parent = new Element('main');
+  const nodes = [
+    { country: 'JP', score: 90 }, { country: 'JP', score: 80 },
+    { country: 'US', score: 50 }, { country: 'US' }, { country: 'US' }, { country: 'US' },
+    { country: 'FR' }, { country: 'FR' },
+  ];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(parent), find = () => descendants(root);
+  const sort = find().find(element => element.tag === 'select');
+  assert.ok(sort.children.some(option => option.value === 'coverage'));
+  sort.value = 'coverage'; sort.events.change();
+  assert.equal(find().find(element => element.tag === 'select').focused, true);
+  const rows = find().filter(element => element.tag === 'tr');
+  assert.match(rows[1].textContent, /FR/);
+  assert.match(rows[2].textContent, /US/);
+  assert.match(rows[3].textContent, /JP/);
+});
+
+test('reset map view clears a no-result search, restores node order and returns focus to search', () => {
+  const api = fixture(), parent = new Element('main');
+  const nodes = [{ country: 'US' }, { country: 'JP' }, { country: 'FR' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(parent), find = () => descendants(root);
+  let search = find().find(element => element.tag === 'input');
+  search.value = 'absent'; search.events.input();
+  assert.match(root.textContent, /没有匹配地区/);
+  let sort = find().find(element => element.tag === 'select'); sort.value = 'code'; sort.events.change();
+  const reset = find().find(element => element.tag === 'button' && element.className.includes('panel-node-map-reset'));
+  assert.ok(reset);
+  reset.events.click();
+  search = find().find(element => element.tag === 'input');
+  sort = find().find(element => element.tag === 'select');
+  assert.equal(search.value, ''); assert.equal(search.focused, true); assert.equal(sort.value, 'nodes');
+  assert.match(root.textContent, /3 \/ 3/);
+  assert.deepEqual(find().filter(element => element.tag === 'tr').slice(1).map(row => row.children[0].textContent), ['FR', 'JP', 'US']);
+});
+
+test('Escape clears a region search without resetting the selected sort', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'US' }, { country: 'JP' }, { country: 'FR' }] });
+  const root = api.mount(parent), find = () => descendants(root);
+  let search = find().find(element => element.tag === 'input');
+  let sort = find().find(element => element.tag === 'select');
+  sort.value = 'code'; sort.events.change();
+  search = find().find(element => element.tag === 'input');
+  search.value = 'absent'; search.events.input();
+  search = find().find(element => element.tag === 'input');
+  let prevented = 0, stopped = 0;
+  search.events.keydown({ key: 'Escape', preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+  search = find().find(element => element.tag === 'input');
+  sort = find().find(element => element.tag === 'select');
+  assert.equal(prevented, 1); assert.equal(stopped, 1);
+  assert.equal(search.value, ''); assert.equal(search.focused, true);
+  assert.equal(sort.value, 'code');
+  assert.match(root.textContent, /3 \/ 3/);
+});
+
+test('node refresh preserves focus within the active region search and sort controls', () => {
+  const api = fixture(), parent = new Element('main');
+  let nodes = [{ country: 'US' }, { country: 'JP' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(parent), find = () => descendants(root);
+  const search = find().find(element => element.tag === 'input');
+  search.value = 'JP'; search.events.input();
+  const activeSearch = find().find(element => element.tag === 'input');
+  activeSearch.focus();
+  nodes = [...nodes, { country: 'FR' }];
+  api.update();
+  const refreshedSearch = find().find(element => element.tag === 'input');
+  assert.notEqual(refreshedSearch, activeSearch);
+  assert.equal(refreshedSearch.value, 'jp');
+  assert.equal(refreshedSearch.focused, true);
+
+  const sort = find().find(element => element.tag === 'select');
+  sort.focus();
+  nodes = [...nodes, { country: 'CA' }];
+  api.update();
+  const refreshedSort = find().find(element => element.tag === 'select');
+  assert.notEqual(refreshedSort, sort);
+  assert.equal(refreshedSort.focused, true);
+});
+
+test('regional probe availability excludes untested nodes and remains unknown without checks', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [
+    { country: 'JP', status: 'alive' }, { country: 'JP', status: 'dead' }, { country: 'JP' },
+    { country: 'US' },
+  ] });
+  const root = api.mount(parent), tables = descendants(root).filter(element => element.tag === 'tr');
+  assert.match(tables[0].textContent, /测活可用率/);
+  assert.deepEqual(tables.slice(1).map(row => row.children[3].textContent), ['50% (1/2)', '— (0 次测活)']);
+  assert.match(tables[0].textContent, /测活可用率/);
+});
+
+test('regional probe availability identifies numerator and denominator in both languages', () => {
+  let language = 'zh';
+  const api = fixture({ language: () => language }), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'JP', status: 'alive' }, { country: 'JP' }] });
+  const root = api.mount(parent);
+  let rows = descendants(root).filter(element => element.tag === 'tr');
+  assert.equal(rows[1].children[3].textContent, '100% (1/1)');
+  language = 'en'; api.update();
+  rows = descendants(root).filter(element => element.tag === 'tr');
+  assert.equal(rows[1].children[3].textContent, '100% (1/1)');
+  assert.match(root.textContent, /Alive \/ dead \/ untested/);
+});
+
+test('map reports truncated input without fabricating geographical meaning', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => Array.from({ length: 5001 }, () => ({ country: 'US' })) });
+  const root = api.mount(parent);
+  assert.match(root.textContent, /仅汇总前 5,000|only the first 5,000/);
+  assert.match(root.textContent, /不是实际定位|not physical locations/);
+  assert.match(root.textContent, /最多展示 20|up to 20/);
+});

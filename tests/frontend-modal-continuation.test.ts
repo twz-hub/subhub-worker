@@ -23,6 +23,7 @@ function harness() {
   const focusin = new Set<(event: any) => void>();
   const document = {
     activeElement: null as any,
+    createElement: (tag: string) => node('generated-' + tag),
     addEventListener(type: string, callback: any) { (type === 'keydown' ? keydown : focusin).add(callback); },
     removeEventListener(type: string, callback: any) { (type === 'keydown' ? keydown : focusin).delete(callback); },
   };
@@ -30,7 +31,9 @@ function harness() {
   function node(id: string, parentElement: any = null) {
     const handlers = new Map<string, (event: any) => any>();
     const item: any = {
-      id, parentElement, children: [], hidden: false, inert: false, disabled: false, style: { zIndex: '' },
+      id, ownerDocument: document, parentElement, children: [], hidden: false, inert: false, disabled: false, style: { zIndex: '' },
+      append(...children: any[]) { item.children.push(...children); }, appendChild(child: any) { item.children.push(child); return child; },
+      replaceChildren(...children: any[]) { item.children = children; }, setAttribute() {}, get childElementCount() { return item.children.length; },
       isConnected: true, value: '', textContent: '', innerHTML: '',
       addEventListener(type: string, callback: any) { handlers.set(type, callback); },
       click() { if (!item.closest() && !item.disabled) return item.onclick?.() ?? handlers.get('click')?.({ target: item }); },
@@ -67,6 +70,7 @@ function harness() {
     'detailCopyJson', 'detailCopy', 'detailSaveGroup']) node(id, nodes.get('#detailMask'));
   for (const id of ['backupClose', 'backupList']) node(id, nodes.get('#backupMask'));
   node('btnManageBackups', main);
+  node('pasteBox', main); node('pasteResult', main);
   for (const id of ['previewTitle', 'previewSummary', 'previewErrors', 'previewList', 'previewGroup',
     'previewCancel', 'previewConfirm']) node(id, nodes.get('#previewMask'));
   for (const id of ['modalTitle', 'modalBody', 'modalOk', 'modalCancel', 'modalInputRow']) node(id, nodes.get('#modalMask'));
@@ -91,6 +95,7 @@ function harness() {
     toast: (message: string) => messages.push(message), fmtBytes: String, esc: String,
     loadSubs() {}, loadCountries() {}, refreshSummary() {}, showNodeResults() {},
     setTimeout, clearTimeout,
+    debounce: (handler: unknown) => handler,
   };
   const actions = runInNewContext(
     section('function confirmModal(', 'async function copyText(') +

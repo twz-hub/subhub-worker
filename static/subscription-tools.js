@@ -40,31 +40,72 @@
     target.append(option);
   }
   targetLabel.append(target);
+  const formatHint = document.createElement('span');
+  formatHint.className = 'source-export-format-hint';
+  formatHint.id = 'sourceExportFormatHint';
+  formatHint.textContent = 'Clash / Mihomo：YAML；sing-box：JSON 配置；Base64：节点链接文本。复制正文暂存上限 2 MiB；超限时仍可下载，需从文件复制。';
+  target.setAttribute('aria-describedby', 'sourceExportFormatHint');
+  targetLabel.append(formatHint);
 
   const download = document.createElement('button');
   download.className = 'btn btn-primary';
   download.type = 'button';
   download.textContent = '下载来源配置';
+  const safety = document.createElement('div');
+  safety.className = 'source-export-safety';
+  safety.id = 'sourceExportSafety';
+  safety.textContent = '配置可能包含服务器地址、端口和连接参数。“清除暂存正文”只清除页面内存，不会删除下载文件或清空系统剪贴板。';
+  download.setAttribute('aria-describedby', safety.id + ' ' + formatHint.id);
+  const copy = document.createElement('button');
+  copy.className = 'btn btn-ghost source-export-copy';
+  copy.type = 'button';
+  copy.textContent = '复制刚生成配置';
+  copy.hidden = true;
+  copy.setAttribute('aria-describedby', safety.id);
   const refresh = document.createElement('button');
   refresh.className = 'icon-btn';
   refresh.type = 'button';
   refresh.title = '刷新订阅来源';
   refresh.setAttribute('aria-label', refresh.title);
   refresh.textContent = '刷新';
-  form.append(sourceLabel, targetLabel, download, refresh);
+  const retry = document.createElement('button');
+  retry.className = 'btn btn-ghost source-export-retry';
+  retry.type = 'button';
+  retry.textContent = '重试';
+  retry.hidden = true;
+  const forget = document.createElement('button');
+  forget.className = 'btn btn-ghost source-export-forget';
+  forget.type = 'button';
+  forget.textContent = '清除暂存正文';
+  forget.hidden = true;
+  form.append(sourceLabel, targetLabel, download, copy, refresh, retry, forget);
 
   const status = document.createElement('p');
   status.className = 'hint source-export-status';
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
-  panel.append(heading, form, status);
+  status.setAttribute('aria-atomic', 'true');
+  panel.append(heading, safety, form, status);
   section.before(panel);
 
   let deps;
   let session = null;
   let active = null;
   let sources = [];
+  let sourcesTruncated = false;
+  let retryAction = null;
+  let generated = null;
+  let copying = null;
+  const MAX_COPY_LENGTH = 2 * 1024 * 1024;
   const selected = () => sources.find(item => item.id === source.value);
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '';
+    if (bytes < 1024) return bytes + ' B';
+    const kibibytes = bytes / 1024;
+    if (kibibytes < 1024) return kibibytes.toFixed(kibibytes < 10 ? 1 : 0) + ' KiB';
+    return (kibibytes / 1024).toFixed(1) + ' MiB';
+  }
 
   function currentSession() {
     const value = deps?.getSession();
@@ -82,8 +123,11 @@
 
   function controls() {
     const allowed = sameSession(session, currentSession());
-    refresh.disabled = source.disabled = target.disabled = !allowed || !!active;
+    refresh.disabled = source.disabled = target.disabled = retry.disabled = !allowed || !!active;
     download.disabled = !allowed || !!active || !selected() || selected().node_count < 1;
+    copy.disabled = !allowed || !!active || !generated || !!copying || !sameSession(generated?.session, currentSession());
+    forget.hidden = !generated;
+    forget.disabled = !allowed || !!active || !generated;
   }
 
   function clear() {
@@ -94,10 +138,18 @@
     active = null;
     session = null;
     sources = [];
+    sourcesTruncated = false;
     source.replaceChildren();
     source.value = '';
     target.value = 'clash';
     status.textContent = '';
+    retry.hidden = true;
+    retryAction = null;
+    generated = null;
+    copying = null;
+    copy.setAttribute('aria-busy', 'false');
+    copy.textContent = '复制刚生成配置';
+    copy.hidden = true;
     panel.hidden = true;
     controls();
   }
@@ -141,16 +193,30 @@
   function updateSelection() {
     if (!synchronize()) return;
     const current = selected();
+    const invalidated = !!generated && (generated.sourceId !== current?.id || generated.format !== target.value || !sameSession(generated.session, session));
+    if (invalidated) {
+      generated = null;
+      copy.hidden = true;
+    }
     controls();
-    if (current) status.textContent = current.node_count + ' 个已关联节点；未关联来源的节点不会包含在导出中。';
-    else if (!sources.length) status.textContent = '没有可导出的订阅来源。';
-    else status.textContent = '选择来源后查看关联节点数。';
+    retry.hidden = true;
+    retryAction = null;
+    if (current) {
+      const format = target.value === 'singbox' ? 'sing-box JSON' : target.value === 'base64' ? 'Base64 链接文本' : 'Clash / Mihomo YAML';
+      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。格式可选 Clash / Mihomo YAML、sing-box JSON 或 Base64 链接文本。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
+    }
+    else if (!sources.length) status.textContent = '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
+    else status.textContent = '选择来源后查看关联节点数和可导出状态。' + (sourcesTruncated ? ' 来源列表超过 100 项，仅显示前 100 项。' : '');
+    if (invalidated) status.textContent += ' 已下载配置对应旧的来源或格式；如需复制，请重新下载当前配置。';
   }
 
   async function loadSources() {
+    generated = null;
+    copy.hidden = true;
     const owner = begin();
     if (!owner) return;
     status.textContent = '正在读取订阅来源…';
+    retry.hidden = true;
     try {
       const response = await fetch('/api/subs/tools', { signal: owner.controller.signal });
       if (!ownsRequest(owner)) return;
@@ -160,6 +226,7 @@
         throw new Error(data?.error || '订阅来源加载失败');
       }
       const previous = source.value;
+      sourcesTruncated = data.sources.length > 100;
       sources = data.sources.slice(0, 100).filter(item => typeof item?.id === 'string' &&
         typeof item?.name === 'string' && Number.isSafeInteger(item?.node_count) && item.node_count >= 0);
       const options = sources.map(item => {
@@ -181,21 +248,76 @@
     } catch (error) {
       if (!ownsRequest(owner)) return;
       status.textContent = error instanceof Error ? error.message : '订阅来源加载失败';
+      status.textContent += ' 可检查管理员权限或网络后重试。';
+      retryAction = loadSources;
+      retry.hidden = false;
     } finally {
       finish(owner);
     }
   }
 
   refresh.addEventListener('click', loadSources);
+  retry.addEventListener('click', () => retryAction?.());
+  forget.addEventListener('click', () => {
+    if (!synchronize() || active || !generated) return;
+    generated = null;
+    copy.hidden = true;
+    status.textContent = '暂存配置正文已从当前页面清除；下载文件和系统剪贴板不会被删除。需要再次复制时请重新下载。';
+    controls();
+    download.focus?.();
+  });
+  window.addEventListener?.('pagehide', clear);
   source.addEventListener('change', updateSelection);
+  target.addEventListener('change', updateSelection);
+  copy.addEventListener('click', async () => {
+    if (copying) return;
+    if (!synchronize() || !generated || !sameSession(generated.session, session)) {
+      generated = null;
+      copy.hidden = true;
+      status.textContent = '复制内容已清除，请重新下载当前来源配置。';
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      status.textContent = '此浏览器不允许复制到剪贴板；配置仍已下载，请从下载文件中复制。';
+      return;
+    }
+    const owner = generated;
+    const attempt = { generated: owner, session };
+    copying = attempt;
+    copy.disabled = true;
+    copy.setAttribute('aria-busy', 'true');
+    copy.textContent = '正在复制…';
+    status.textContent = '正在复制配置正文；内容含敏感连接信息。';
+    try {
+      await navigator.clipboard.writeText(owner.text);
+      if (copying !== attempt || generated !== owner || !sameSession(owner.session, currentSession())) return;
+      status.textContent = '配置正文已复制到剪贴板。剪贴板内容包含敏感连接信息，请勿粘贴到不可信位置。';
+    } catch {
+      if (copying !== attempt || generated !== owner || !sameSession(owner.session, currentSession())) return;
+      generated = null;
+      copy.hidden = true;
+      status.textContent = '复制失败；为避免保留配置正文，请重新下载后从文件中复制。';
+    } finally {
+      if (copying === attempt) {
+        copying = null;
+        copy.setAttribute('aria-busy', 'false');
+        copy.textContent = '复制刚生成配置';
+        controls();
+      }
+    }
+  });
   download.addEventListener('click', async () => {
     if (!synchronize()) return;
     const current = selected();
     if (!current || current.node_count < 1 || !['clash', 'singbox', 'base64'].includes(target.value)) return;
     const owner = begin();
     if (!owner) return;
+    generated = null;
+    copy.hidden = true;
     const format = target.value;
     status.textContent = '正在生成来源配置…';
+    retry.hidden = true;
+    retryAction = null;
     try {
       const query = new URLSearchParams({ id: current.id, target: format });
       const response = await fetch('/api/subs/export?' + query, { signal: owner.controller.signal });
@@ -220,9 +342,31 @@
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已导出。';
+      let tooLarge = Number.isFinite(blob.size) && blob.size > MAX_COPY_LENGTH;
+      try {
+        const text = !tooLarge && typeof blob.text === 'function' ? await blob.text() : null;
+        if (typeof text === 'string' && text.length > MAX_COPY_LENGTH) tooLarge = true;
+        if (typeof text === 'string' && !tooLarge && ownsRequest(owner)) {
+          generated = { text, sourceId: current.id, format, session: owner.session };
+          copy.hidden = false;
+        }
+      } catch {
+        if (!ownsRequest(owner)) return;
+        generated = null;
+        copy.hidden = true;
+      }
+      if (!ownsRequest(owner)) return;
+      const size = formatBytes(blob.size);
+      status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已下载为 ' +
+        (format === 'clash' ? 'Clash / Mihomo YAML' : format === 'singbox' ? 'sing-box JSON' : 'Base64 链接文本') +
+        (size ? '，文件大小 ' + size : '') +
+        (generated ? '。可复制刚生成的配置正文；内容含敏感连接信息，可随时清除页面暂存。' : tooLarge ? '；配置超过 2 MiB 暂存上限，不在页面保留正文，请从下载文件中复制。' : '；此浏览器暂不能读取已下载正文，仍可从下载文件中复制。');
     } catch (error) {
-      if (ownsRequest(owner)) status.textContent = error instanceof Error ? error.message : '来源配置导出失败';
+      if (ownsRequest(owner)) {
+        status.textContent = (error instanceof Error ? error.message : '来源配置导出失败') + ' 请检查来源仍可用、确认有已关联节点后重试，或刷新来源列表。';
+        retryAction = () => download.click();
+        retry.hidden = false;
+      }
     } finally {
       finish(owner);
     }

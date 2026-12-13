@@ -1,0 +1,19 @@
+.node-detail-content { min-width: 0; }
+.node-detail-content h3 { margin: 16px 0 8px; font-size: 1rem; }
+.detail-metadata { display: grid; grid-template-columns: minmax(72px, auto) minmax(0, 1fr); gap: 8px 14px; }
+.detail-metadata dt { color: var(--text-dim); }
+.detail-metadata dd { margin: 0; overflow-wrap: anywhere; }
+.detail-history-note, .detail-quality, .detail-export-feedback { font-size: .85rem; line-height: 1.6; overflow-wrap: anywhere; }
+.node-detail-content svg { display: block; width: 100%; height: auto; }
+.detail-history-alive { fill: var(--ok); }
+.detail-history-dead { fill: var(--danger, #df4444); }
+.detail-history-line { fill: none; stroke: var(--ok); stroke-width: 2; }
+.detail-history-list { padding-left: 24px; font-size: .85rem; line-height: 1.8; overflow-wrap: anywhere; }
+.node-detail-content summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+.node-detail-content button { min-height: 44px; }
+.node-detail-content pre { max-width: 100%; max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+.node-detail-content :is(button, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 480px) {
+  .detail-metadata { grid-template-columns: 1fr; gap: 4px; }
+  .detail-metadata dd { margin-bottom: 8px; }
+}

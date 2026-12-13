@@ -1,0 +1,7 @@
+.panel-chart-png { margin-block: 1rem; min-width: 0; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+.panel-chart-png label { display: inline-flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.panel-chart-png select { min-width: 12rem; }
+.panel-chart-png button { min-height: 44px; margin-inline-start: .5rem; }
+.panel-chart-png [role=status] { margin-block: .75rem 0; overflow-wrap: anywhere; }
+.panel-chart-png :is(select, button):focus-visible { outline: 3px solid var(--accent, #729bff); outline-offset: 3px; }
+@media (max-width:480px) { .panel-chart-png { padding: .75rem; } .panel-chart-png label { display: grid; } .panel-chart-png select, .panel-chart-png button { width: 100%; margin-inline-start: 0; } }

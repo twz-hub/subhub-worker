@@ -1,0 +1,278 @@
+'use strict';
+
+(() => {
+  const choices = Object.freeze({
+    paste: { title: '导入节点正文', titleEn: 'Import node content', description: '粘贴订阅正文或节点分享链接，再预览确认。不会自动抓取订阅 URL。', descriptionEn: 'Paste subscription content or node links, then review in the existing import flow. Subscription URLs are never fetched automatically.', page: 'import', action: 'paste', button: '打开粘贴导入', buttonEn: 'Open paste import' },
+    file: { title: '从本地文件导入', titleEn: 'Import from file', description: '选择已有配置文件；文件读取与解析仍由现有导入页面完成。', descriptionEn: 'Choose a configuration file; the existing import page handles file reading and parsing.', page: 'import', action: 'file', button: '打开文件导入', buttonEn: 'Open file import' },
+    export: { title: '导出客户端配置', titleEn: 'Export client config', description: '前往订阅页选择客户端格式并使用现有导出流程。', descriptionEn: 'Choose a client format and use the existing export flow on the subscriptions page.', page: 'sub', action: 'export', button: '打开订阅导出', buttonEn: 'Open subscription export' },
+    preferences: { title: '迁移本地偏好', titleEn: 'Migrate local preferences', description: '导入主题、密度、语言与减少动态效果偏好。版本 2 兼容原版本 1；不包含账号、节点、凭证或云端设置。', descriptionEn: 'Import theme, density, language, and reduced-motion preferences. Version 2 accepts version 1; no accounts, nodes, credentials, or cloud settings.', page: 'settings', action: 'preferences', button: '打开偏好迁移', buttonEn: 'Open preference migration' },
+    backup: { title: '备份与恢复', titleEn: 'Backup and restore', description: '前往现有备份说明与管理入口；本向导不会创建、下载或恢复备份。', descriptionEn: 'Open existing backup guidance and management. This guide does not create, download, or restore backups.', page: 'settings', action: 'backup', button: '打开备份管理', buttonEn: 'Open backup management' },
+  });
+  let dependencies = {}, root = null, choicesNode = null, status = null, details = null;
+  let sampleInput = null, recognition = null;
+  let selected = '', step = 0, ownerEpoch = null, revision = 0;
+
+  const authorized = () => dependencies.authorized?.() === true;
+  const epoch = () => dependencies.epoch?.();
+  const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
+  const words = (zh, en) => english() ? en : zh;
+  const create = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+
+  function clear() {
+    revision++;
+    selected = '';
+    step = 0;
+    ownerEpoch = null;
+    if (sampleInput) sampleInput.value = '';
+    sampleInput = null;
+    recognition = null;
+    choicesNode?.replaceChildren();
+    details?.replaceChildren();
+    if (status) status.textContent = '';
+    if (root) root.hidden = !authorized();
+  }
+
+  function current(captured = ownerEpoch) {
+    return authorized() && captured !== null && captured === epoch() && captured === ownerEpoch;
+  }
+
+  function choose(key) {
+    if (!current() || !Object.hasOwn(choices, key)) return false;
+    selected = key;
+    revision++;
+    renderChoices();
+    status.textContent = words('已选择「' + choices[key].title + '」。请继续查看下一步。', 'Selected ' + choices[key].titleEn + '. Continue to the next step.');
+    return true;
+  }
+
+  function renderChoices() {
+    const capturedEpoch = ownerEpoch, capturedRevision = revision;
+    choicesNode.replaceChildren();
+    choicesNode.setAttribute('aria-current', 'step');
+    details.setAttribute('aria-current', 'false');
+    for (const [key, item] of Object.entries(choices)) {
+      const button = create('button', undefined, 'btn btn-ghost data-wizard-choice');
+      button.type = 'button';
+      button.textContent = words(item.title, item.titleEn);
+      button.setAttribute('data-wizard-choice', key);
+      button.setAttribute('aria-pressed', String(selected === key));
+      button.addEventListener('click', () => {
+        if (!current(capturedEpoch) || capturedRevision !== revision) return;
+        choose(key);
+        choicesNode.querySelector?.('[aria-pressed="true"]')?.focus?.();
+      });
+      choicesNode.appendChild(button);
+    }
+    details.replaceChildren();
+    const next = create('button', words('下一步', 'Next'), 'btn btn-primary');
+    next.type = 'button'; next.disabled = !selected;
+    next.addEventListener('click', () => {
+      if (current(capturedEpoch) && capturedRevision === revision) showConfirmation();
+    });
+    choicesNode.appendChild(next);
+  }
+
+  function showConfirmation() {
+    if (!current() || !Object.hasOwn(choices, selected)) return false;
+    if (sampleInput) sampleInput.value = '';
+    sampleInput = null; recognition = null; revision++;
+    step = 1;
+    const item = choices[selected], capturedEpoch = ownerEpoch, capturedRevision = revision;
+    details.replaceChildren();
+    choicesNode.setAttribute('aria-current', 'false');
+    details.setAttribute('aria-current', 'step');
+    const title = create('h3', words(item.title, item.titleEn));
+    const description = create('p', words(item.description, item.descriptionEn));
+    if (selected === 'paste') {
+      const label = create('label', words('可选：在此本地识别格式（内容只留在此页面内）', 'Optional: identify the format locally (text stays in this page)'));
+      label.htmlFor = 'dataWizardSample';
+      sampleInput = create('textarea'); sampleInput.id = 'dataWizardSample';
+      sampleInput.value = ''; sampleInput.rows = 4; sampleInput.maxLength = 200000;
+      sampleInput.setAttribute('autocomplete', 'off');
+      sampleInput.setAttribute('spellcheck', 'false');
+      sampleInput.setAttribute('aria-label', words('粘贴样例内容，仅本地识别', 'Paste sample text for local recognition only'));
+      sampleInput.setAttribute('aria-describedby', 'dataWizardSampleCount');
+      const recognize = create('button', words('识别格式', 'Identify format'), 'btn btn-ghost');
+      recognize.type = 'button';
+      const clearSample = create('button', words('清除样例', 'Clear sample'), 'btn btn-ghost');
+      clearSample.type = 'button'; clearSample.disabled = true;
+      const sampleActions = create('div', undefined, 'data-wizard-sample-actions');
+      recognition = create('p'); recognition.setAttribute('role', 'status'); recognition.setAttribute('aria-live', 'polite');
+      const sampleCount = create('p'); sampleCount.id = 'dataWizardSampleCount'; sampleCount.className = 'data-wizard-sample-count';
+      const updateCount = () => {
+        const length = sampleInput?.value.length || 0;
+        sampleCount.textContent = words(length + ' / 200000 个字符。样例仅在此页内存。', length + ' / 200000 characters. Sample stays in this page memory.');
+        clearSample.disabled = length === 0;
+      };
+      sampleInput.addEventListener('input', () => {
+        if (!current(capturedEpoch) || capturedRevision !== revision) return;
+        if (recognition.textContent) recognition.textContent = words('内容已变化；旧识别结论已清除，请重新识别。', 'Text changed; the previous result was cleared. Identify it again.');
+        updateCount();
+      });
+      const captured = ownerEpoch, capturedRevision = revision;
+      recognize.addEventListener('click', () => {
+        if (!current(captured) || capturedRevision !== revision || !sampleInput) return;
+        recognition.textContent = identify(sampleInput.value);
+      });
+      clearSample.addEventListener('click', () => {
+        if (!current(captured) || capturedRevision !== revision || !sampleInput) return;
+        sampleInput.value = ''; recognition.textContent = words('样例已清除。', 'Sample cleared.'); updateCount(); sampleInput.focus?.();
+      });
+      sampleActions.append(recognize, clearSample);
+      description.append(label, sampleInput, sampleCount, sampleActions, recognition);
+      updateCount();
+    }
+    if (selected === 'export') {
+      const formats = create('section', undefined, 'data-wizard-export-guide');
+      const formatTitle = create('h4', words('客户端格式速览', 'Client format guide'));
+      const formatNote = create('p', words('选择格式需在订阅页完成；此向导不会向导出页传入选择或发起下载。', 'Choose the format on the subscriptions page; this guide does not pass a selection or start a download.'));
+      const formatList = create('ul');
+      const entries = [
+        ['Clash / Mihomo YAML', words('完整配置；适合兼容 Clash/Mihomo 的客户端，可能包含分组。', 'Full config for Clash/Mihomo-compatible clients; may include groups.')],
+        ['sing-box JSON', words('完整配置；仅包含可转换的节点与规则结构。', 'Full config with supported nodes and rule structure.')],
+        ['Base64 节点列表', words('分享链接列表；不包含客户端分组。', 'Share-link list; client groups are not included.')],
+      ];
+      for (const [name, descriptionText] of entries) {
+        const entry = create('li'); entry.append(create('strong', name), create('span', ' · ' + descriptionText)); formatList.appendChild(entry);
+      }
+      const csvNote = create('p', words('需要导出所选节点清单时，请使用节点批量导出入口：CSV 可能包含名称、服务器和端口等资产信息；它不是客户端配置。', 'For selected-node inventory, use the node batch export. CSV may contain names, servers and ports; it is not a client configuration.'), 'data-wizard-export-scope');
+      const sensitiveNote = create('p', words('客户端配置可能包含可直接连接的敏感信息；下载后请妥善保管，分享前先检查内容。', 'Client configs may contain sensitive connection details. Store downloads carefully and review contents before sharing.'), 'data-wizard-export-safety');
+      formats.append(formatTitle, formatNote, formatList, csvNote, sensitiveNote);
+      description.appendChild(formats);
+    }
+    if (selected === 'file') {
+      const fileGuide = create('section', undefined, 'data-wizard-file-guide');
+      const fileTitle = create('h4', words('文件导入检查', 'File import checklist'));
+      const fileList = create('ul');
+      for (const item of [
+        words('选择 UTF-8 文本文件；单文件上限为 8 MiB，超出时请拆分后分别预览。', 'Choose a UTF-8 text file. The per-file limit is 8 MiB; split larger files and preview them separately.'),
+        words('支持 Clash YAML、Base64 与节点分享链接列表；格式是否有效以现有解析预览为准。', 'Clash YAML, Base64, and node share-link lists are supported; the existing parser preview determines validity.'),
+        words('此向导不会读取本地文件；进入现有导入页后，先检查预览与跳过原因，再确认写入。', 'This guide does not read local files. In the existing import page, review the preview and skip reasons before confirming changes.'),
+      ]) fileList.appendChild(create('li', item));
+      fileGuide.append(fileTitle, fileList);
+      description.appendChild(fileGuide);
+    }
+    const back = create('button', words('返回选择', 'Back to choices'), 'btn btn-ghost');
+    back.type = 'button';
+    back.addEventListener('click', () => {
+      if (!current(capturedEpoch) || capturedRevision !== revision) return;
+      if (sampleInput) sampleInput.value = '';
+      sampleInput = null; recognition = null;
+      step = 0; revision++; renderChoices(); status.textContent = words('返回选择；尚未离开向导。', 'Back to choices; you are still in the wizard.');
+      choicesNode.querySelector?.('[aria-pressed="true"]')?.focus?.();
+    });
+    const confirm = create('button', words(item.button, item.buttonEn), 'btn btn-primary');
+    confirm.type = 'button';
+    confirm.addEventListener('click', () => {
+      if (!current(capturedEpoch) || capturedRevision !== revision || step !== 1) return;
+      let result;
+      try {
+        result = typeof dependencies.onTarget === 'function'
+          ? dependencies.onTarget(item.action) : dependencies.goto?.(item.page);
+      } catch {
+        if (current(capturedEpoch)) status.textContent = words('无法打开该入口；请检查权限后重试。', 'Cannot open this feature. Check permissions and retry.');
+        return;
+      }
+      if (result === false || !current(capturedEpoch)) {
+        status.textContent = words('无法打开该入口；请检查权限后重试。', 'Cannot open this feature. Check permissions and retry.');
+        return;
+      }
+      status.textContent = words('已打开现有「' + item.title + '」页面；实际导入、导出或备份需在该页单独确认。', 'Opened the existing ' + item.titleEn + ' page. Confirm any import, export, or backup there.');
+      if (sampleInput) sampleInput.value = '';
+      sampleInput = null; recognition = null;
+      step = 0; selected = ''; revision++; renderChoices();
+    });
+    details.append(title, description, back, confirm);
+    status.textContent = selected === 'paste'
+      ? words('第 2 步，共 2 步。可选格式识别仅在本地执行；继续只会打开现有导入页，不会上传或抓取。', 'Step 2 of 2. Optional format recognition runs locally; continuing only opens the existing import page. Nothing is uploaded or fetched.')
+      : words('第 2 步，共 2 步。确认后只会跳转到现有功能，不会在此读取或传输数据。', 'Step 2 of 2. Continue only opens the existing feature; this wizard does not read or transmit data.');
+    confirm.focus?.();
+    return true;
+  }
+
+  function identify(value) {
+    const report = inspect(value);
+    const { text, kind } = report;
+    if (report.tooLong) return words('内容过长；请直接使用现有文件导入入口。', 'Text is too long. Use the existing file import instead.');
+    if (!text) return words('未输入内容；没有识别任何数据。', 'No text entered; nothing was identified.');
+    if (kind === 'mixed') return words('检测到混合内容（' + report.kinds.join('、') + '）；不会自动拆分或上传，请在现有导入预览中确认。', 'Mixed content detected (' + report.kinds.join(', ') + '); it will not be split or uploaded. Review it in the existing import preview.');
+    const labels = {
+      url: ['检测到 URL：它不是订阅正文，不会被抓取。请在现有页面按需处理。', 'URL detected. It is not subscription content and will not be fetched. Handle it in the existing page if needed.'],
+      share: ['检测到节点分享链接类型；未解析链接内容。请继续到现有导入预览。', 'Node share-link format detected; its content was not parsed. Continue to the existing import preview.'],
+      json: ['看起来是 JSON 文本；未解析或校验节点。请继续到现有导入预览。', 'Looks like JSON text; nodes were not parsed or validated. Continue to the existing import preview.'],
+      yaml: ['看起来是 YAML 配置；未解析或校验节点。请继续到现有导入预览。', 'Looks like YAML config; nodes were not parsed or validated. Continue to the existing import preview.'],
+      'base64?': ['可能是 Base64 文本；未解码或验证内容。请继续到现有导入预览确认。', 'This may be Base64 text; it was not decoded or validated. Confirm it in the existing import preview.'],
+      unknown: ['格式无法识别；内容未上传、保存或显示。可继续在现有导入页处理。', 'Format not recognized; text was not uploaded, saved, or displayed. Continue in the existing import page if appropriate.'],
+    };
+    const label = labels[kind] || labels.unknown;
+    const size = words('本地检查：' + report.lines + ' 行，' + report.chars + ' 个字符。', 'Local check: ' + report.lines + ' lines, ' + report.chars + ' characters.');
+    return words(label[0] + ' ' + size, label[1] + ' ' + size);
+  }
+
+  function inspect(value) {
+    const text = String(value || '').trim();
+    const tooLong = text.length > 200000;
+    if (tooLong || !text) return Object.freeze({ text, kind: tooLong ? 'unknown' : 'empty', kinds: [], lines: text ? 1 : 0, chars: text.length, tooLong });
+    const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const kinds = new Set();
+    const first = lines[0] || text;
+    if (lines.every(line => /^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(line))) kinds.add('share');
+    else if (lines.every(line => /^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line))) kinds.add('url');
+    else if (/^[{[]/.test(first)) {
+      try { JSON.parse(text); kinds.add('json'); } catch { }
+    } else if (/^(?:proxies|proxy-groups|proxy-providers|rules|outbounds|inbounds|listeners|route|dns|tun|experimental|mixed-port|socks-port|port|allow-lan|mode|log-level):(?:[ \t]*.*)?\s*$/m.test(text)) kinds.add('yaml');
+    // A long, alphabet-only token may be Base64, but is never decoded here.
+    else if (lines.length === 1 && text.length >= 32 && /^[A-Za-z0-9+/=_-]+$/.test(text)) kinds.add('base64?');
+    if (!kinds.size) {
+      const lineKinds = lines.map(line => {
+        if (/^(?:vmess|vless|trojan|ss|ssr|tuic|hysteria2?|socks5?):\/\//i.test(line)) return 'share';
+        if (/^(?:https?:\/\/|[a-z][a-z0-9+.-]*:\/\/)/i.test(line)) return 'url';
+        return 'text';
+      });
+      for (const kind of lineKinds) kinds.add(kind);
+    }
+    const values = [...kinds];
+    const kind = values.length > 1 ? 'mixed' : values[0] || 'unknown';
+    return Object.freeze({ text, kind, kinds: values, lines: lines.length, chars: text.length, tooLong: false });
+  }
+
+  function mount(parent) {
+    if (!parent || typeof parent.appendChild !== 'function') return null;
+    clear(); root?.remove();
+    ownerEpoch = epoch();
+    root = create('section', undefined, 'panel-data-wizard');
+    root.setAttribute('aria-labelledby', 'panelDataWizardTitle');
+    const title = create('h2', words('数据导入与导出向导', 'Data import and export guide')); title.id = 'panelDataWizardTitle';
+    const note = create('p', words('选择任务，可选识别样例格式。样例不上传或保存；节点解析和差异预览仍由现有导入页完成。', 'Choose a task and optionally identify a sample format locally. Samples are not uploaded or saved. Node parsing and change previews remain in the existing import page.'));
+    status = create('p'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
+    choicesNode = create('div', undefined, 'panel-data-wizard-choices');
+    choicesNode.setAttribute('role', 'group'); choicesNode.setAttribute('aria-label', words('选择数据任务', 'Choose a data task'));
+    details = create('div', undefined, 'panel-data-wizard-confirmation');
+    root.append(title, note, status, choicesNode, details); parent.appendChild(root);
+    root.hidden = !authorized();
+    renderChoices();
+    return root;
+  }
+
+  function update() {
+    if (!authorized()) { clear(); return false; }
+    if (ownerEpoch !== epoch()) {
+      clear(); ownerEpoch = epoch();
+      if (choicesNode && details) renderChoices();
+    }
+    if (root) root.hidden = false;
+    return true;
+  }
+
+  window.SubHubPanelDataWizard = Object.freeze({
+    bind(value) { clear(); dependencies = value || {}; ownerEpoch = epoch(); },
+    mount, update, clear, choose, showConfirmation,
+    getState: () => ({ selected, step, revision, hasSample: !!sampleInput?.value }), identify, inspect,
+    choices: Object.freeze(Object.keys(choices)),
+  });
+})();

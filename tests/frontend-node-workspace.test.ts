@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { scoreNodeQuality } from '../src/node-quality.ts';
 
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 function section(start: string, end: string) {
@@ -80,7 +81,7 @@ test('sort changes preserve loading and retry states and take effect when the re
     'loadNodes',
   ].join('\n'), {
     state, list, URLSearchParams, $:(key: string) => controls.get(key), updateBatchBar() {}, toast() {},
-    clearSortedNodeCache() {},
+    clearSortedNodeCache() {}, refreshNodeFacets() {},
     api:() => new Promise((ok, fail) => { resolve = ok; reject = fail; }),
   });
   const loading = load(true);
@@ -98,12 +99,12 @@ test('sort changes preserve loading and retry states and take effect when the re
   assert.equal(list.innerHTML, 'Z,A');
 });
 
-test('show more appends only the next rows and reuses the sorted snapshot', () => {
+test('5000 node inventory renders in bounded batches and reuses the sorted snapshot', () => {
   let sortCalls = 0;
   class MeasuredArray<T> extends Array<T> {
     sort(compare?: (a: T, b: T) => number) { sortCalls++; return super.sort(compare); }
   }
-  const nodes = MeasuredArray.from(Array.from({ length: 650 }, (_, index) => ({
+  const nodes = MeasuredArray.from(Array.from({ length: 5000 }, (_, index) => ({
     id: 'node-' + index, name: 'Node ' + index, type: 'vless', server: 'node.example.invalid', port: 443,
     country: 'US', status: 'unknown', disabled: false, pinned: false, history: [],
   })));
@@ -111,9 +112,11 @@ test('show more appends only the next rows and reuses the sorted snapshot', () =
     sortMode:'default', runtime:null };
   let html = '', renderedRows = 0, footerVisible = false, focused: unknown = null;
   const batches: number[] = [];
-  const button: any = { textContent:'', onclick:null as null | (() => void) };
+  const frames: Array<() => void> = [];
+  const button: any = { textContent:'', disabled:false, onclick:null as null | (() => void), setAttribute() {}, removeAttribute() {} };
   const lastName = { focus() { focused = this; } };
   const footer = {
+    setAttribute() {},
     insertAdjacentHTML(position: string, content: string) {
       assert.equal(position, 'beforebegin');
       const count = content.match(/class="node-row/g)?.length || 0;
@@ -139,7 +142,8 @@ test('show more appends only the next rows and reuses the sorted snapshot', () =
     section('function trendBars(node)', 'function hasAnyNode()'),
     ';renderNodes',
   ].join('\n'),
-    { state, document, updateBatchBar() {}, isAdmin:() => false,
+    { state, document, SubHubNodeQuality: { scoreNodeQuality }, updateBatchBar() {}, isAdmin:() => false,
+      window: { requestAnimationFrame(callback: () => void) { frames.push(callback); } },
       esc:String, flagSVG:() => '', iconHTML:() => '', countryLabel:() => 'US',
       statusBadge:() => '', trendBars:() => '', $:element });
 
@@ -148,13 +152,30 @@ test('show more appends only the next rows and reuses the sorted snapshot', () =
   assert.equal(sortCalls, 1);
   document.activeElement = button;
   button.onclick();
-  assert.equal(renderedRows, 500);
-  assert.deepEqual(batches, [300]);
-  assert.equal(sortCalls, 1);
-  assert.match(button.textContent, /500 \/ 650/);
+  assert.equal(button.disabled, true);
   button.onclick();
-  assert.equal(renderedRows, 650);
-  assert.deepEqual(batches, [300, 150]);
+  assert.equal(frames.length, 1, 'repeated activation must not schedule duplicate batches');
+  const flushFrame = () => {
+    const next = frames.shift();
+    assert.ok(next, 'a render frame should be queued');
+    next();
+  };
+  flushFrame();
+  assert.equal(renderedRows, 250);
+  assert.deepEqual(batches, [50]);
+  assert.match(button.textContent, /250 \/ 5000/);
+  while (state.renderLimit < 500) flushFrame();
+  assert.equal(renderedRows, 500);
+  assert.equal(button.disabled, false);
+  assert.equal(sortCalls, 1);
+  assert.match(button.textContent, /500 \/ 5000/);
+  while (footerVisible) {
+    button.onclick();
+    while (frames.length) flushFrame();
+  }
+  assert.equal(renderedRows, 5000);
+  assert.equal(batches.length, 96);
+  assert.ok(batches.every(count => count <= 50));
   assert.equal(sortCalls, 1);
   assert.equal(footerVisible, false);
   assert.equal(focused, lastName);

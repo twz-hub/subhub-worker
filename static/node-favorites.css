@@ -1,0 +1,9 @@
+.node-favorites { margin-block: 1rem; min-width: 0; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; }
+.node-favorites-note { color: var(--muted); line-height: 1.6; }
+.node-favorites-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.node-favorites-list { display: grid; gap: .5rem; padding: 0; list-style: none; }
+.node-favorites-list li { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.node-favorites-list li button:first-child { flex: 1; text-align: start; min-width: 0; overflow-wrap: anywhere; }
+.node-favorites button { min-height: 44px; white-space: normal; }
+.node-favorites button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 480px) { .node-favorites { padding: .75rem; } .node-favorites-controls button { flex: 1 1 100%; } .node-favorites-list li { flex-wrap: wrap; } }

@@ -62,6 +62,7 @@ function fixture(pauseSummary = false) {
     refreshPreview: () => effects.push('preview'),
     renderRuntime: (runtime: any) => { renders.push(runtime); state.runtime = runtime; },
     hasAnyNode: () => state.nodes.length > 0,
+    sortedNodes: () => state.nodes,
     setTimeout(handler: () => Promise<void>, delay: number) { timers.set(++timer, { handler, delay }); return timer; },
     clearTimeout(id: number) { timers.delete(id); }, summaryFetchedAt: 0, nodesFetchedAt: 0,
     closeDetail() {}, closeDialogFocus() {}, resetScheduleForm() {}, setNodeFilters() {},

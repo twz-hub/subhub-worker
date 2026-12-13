@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../static/mobile-ux.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../static/mobile-ux.css', import.meta.url), 'utf8');
+
+function fixture(options = {}) {
+  const listeners = new Map();
+  const networkListeners = new Map();
+  const documentListeners = new Map();
+  const makeElement = () => ({ hidden: false, disabled: false, isConnected: true, attributes: {}, dataset: {}, children: [], events: {}, textContent: '',
+    setAttribute(name, value) { this.attributes[name] = value; },
+    append(...children) { this.children.push(...children); },
+    addEventListener(name, callback) { this.events[name] = callback; },
+    focus() { document.activeElement = this; } });
+  let banner;
+  const actions = makeElement();
+  const nav = makeElement();
+  nav.buttons = Array.from({ length: 5 }, () => makeElement());
+  nav.querySelectorAll = () => nav.buttons;
+  const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; } } };
+  const controls = { isConnected: true, ariaHidden: false, closest(selector) { return this.ariaHidden && selector.includes('[aria-hidden="true"]') ? {} : null; }, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
+  const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
+  const dialogs = [];
+  const document = { visibilityState: 'visible', activeElement: null, createElement: makeElement, body: { prepend(element) { banner = element; } },
+    querySelector: selector => selector === '#nav' ? nav : actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
+  const navigator = { onLine: true, ...options };
+  if (navigator.connection) navigator.connection.addEventListener = (name, callback) => networkListeners.set(name, callback);
+  const window = { innerWidth: options.wide ? 1200 : 390, matchMedia: () => ({ matches: options.wide !== true }), addEventListener: (name, callback) => listeners.set(name, callback) };
+  let language = 'zh-CN';
+  runInNewContext(source, {
+    document,
+    navigator, window, SubHubI18n: { getLang: () => language },
+    fetch() { assert.fail('network notices must not fetch'); },
+    setInterval() { assert.fail('network notices must not poll'); },
+  });
+  const touch = (x, y = 0, identifier = 1) => ({ clientX: x, clientY: y, identifier });
+  const fire = (name, touches, changedTouches = [], startTarget = target) => documentListeners.get(name).callback({ touches, changedTouches, target: startTarget,
+    preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
+  return { banner, navigator, listeners, networkListeners, actions, nav, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
+    sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; } };
+}
+
+test('unsupported connection API leaves healthy online users without speculative weak-network warnings', () => {
+  const view = fixture();
+  assert.equal(view.banner.hidden, true);
+  assert.equal(view.banner.attributes.role, 'status');
+  assert.equal(view.banner.attributes['aria-live'], 'polite');
+  assert.equal(view.banner.attributes['aria-atomic'], 'true');
+});
+
+test('offline and restored notices never promise server availability or automatically replay mutations', () => {
+  const view = fixture({ onLine: false });
+  assert.equal(view.banner.hidden, false);
+  assert.equal(view.banner.dataset.state, 'offline');
+  assert.match(view.banner.children[0].textContent, /先刷新核对/);
+  view.navigator.onLine = true;
+  view.listeners.get('online')();
+  assert.equal(view.banner.dataset.state, 'restored');
+  assert.match(view.banner.children[0].textContent, /不代表服务器已可用/);
+  assert.match(view.banner.children[0].textContent, /没有自动重放/);
+  view.banner.children[1].events.click();
+  assert.equal(view.banner.hidden, true);
+  view.navigator.onLine = false;
+  view.listeners.get('offline')();
+  assert.equal(view.banner.hidden, false);
+});
+
+test('weak-network and data-saver notices use only supported browser signals', () => {
+  const view = fixture({ connection: { effectiveType: '2g' } });
+  assert.equal(view.banner.dataset.state, 'slow');
+  assert.match(view.banner.children[0].textContent, /浏览器报告/);
+  view.navigator.connection.effectiveType = '4g';
+  view.navigator.connection.saveData = true;
+  view.networkListeners.get('change')();
+  assert.equal(view.banner.dataset.state, 'save-data');
+  view.navigator.connection.saveData = false;
+  view.networkListeners.get('change')();
+  assert.equal(view.banner.hidden, true);
+});
+
+test('touch and narrow-screen rules retain visible focus, 44px controls and wrapping instead of clipping the page', () => {
+  assert.match(css, /@media \(max-width: 760px\) \{\s*:focus-visible \{ scroll-margin-block: 5rem; \}/);
+  assert.match(css, /\.node-actions \.icon-btn[^}]*min-height: 44px/s);
+  assert.match(css, /\.icon-btn[^}]*width: 44px; height: 44px/s);
+  assert.match(css, /summary:focus-visible[^}]*outline: 2px/s);
+  assert.match(css, /\.toolbar-batch \{ position: static; flex-wrap: wrap; \}/);
+  assert.match(css, /@media \(max-width: 380px\)/);
+  assert.match(css, /\.connection-notice > span \{ flex-basis: 100%; max-width: none; \}/);
+  assert.match(css, /\.connection-notice \{ justify-content: flex-start; \}/);
+  assert.match(css, /\.connection-notice \.btn \{ flex: 1 1 100%; \}/);
+  assert.doesNotMatch(css, /body[^}]*overflow-x:\s*hidden/s);
+});
+
+test('opt-in swipe on pagination text invokes local page buttons with passive listeners', () => {
+  const view = fixture();
+  const swipe = () => { view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]); };
+  swipe();
+  assert.equal(view.pageButtons.next.clicks, 0);
+  const toggle = view.actions.children[0];
+  assert.equal(toggle.attributes['aria-pressed'], 'false');
+  toggle.events.click(); swipe();
+  assert.equal(view.pageButtons.next.clicks, 1);
+  view.fire('touchstart', [view.touch(0)]); view.fire('touchend', [], [view.touch(90)]);
+  assert.equal(view.pageButtons.previous.clicks, 1);
+  for (const event of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) assert.equal(view.documentListeners.get(event).options.passive, true);
+});
+
+test('vertical movement, multitouch, interactive starts and disabled or detached pages never navigate', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  view.fire('touchstart', [view.touch(100)]);
+  view.fire('touchmove', [view.touch(90, 40)]);
+  view.fire('touchend', [], [view.touch(0)]);
+  view.fire('touchstart', [view.touch(100), view.touch(101, 0, 2)]);
+  view.fire('touchend', [], [view.touch(0)]);
+  view.fire('touchstart', [view.touch(100)], [], { closest: selector => selector === '#nodeWindowControls' ? view.controls : {} });
+  view.fire('touchend', [], [view.touch(0)]);
+  view.pageButtons.next.disabled = true;
+  view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]);
+  view.pageButtons.next.disabled = false;
+  view.fire('touchstart', [view.touch(100)]); view.controls.isConnected = false; view.fire('touchend', [], [view.touch(0)]);
+  assert.equal(view.pageButtons.next.clicks, 0);
+});
+
+test('cancel, visibility changes and gesture toggle reset pending swipes', () => {
+  const view = fixture(); const toggle = view.actions.children[0]; toggle.events.click();
+  for (const action of [() => view.fire('touchcancel', []), () => view.documentListeners.get('visibilitychange').callback(), () => { toggle.events.click(); toggle.events.click(); }]) {
+    view.fire('touchstart', [view.touch(100)]); action(); view.fire('touchend', [], [view.touch(0)]);
+  }
+  assert.equal(view.pageButtons.next.clicks, 0);
+  assert.match(css, /env\(safe-area-inset-bottom\)/);
+  assert.match(css, /prefers-reduced-motion: reduce/);
+  assert.match(css, /#nodeWindowControls \{ touch-action: pan-y; \}/);
+});
+
+test('modal and focused editing block gestures both before start and before completion', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  const swipe = () => { view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]); };
+  view.dialogs.push({ isConnected: true }); swipe();
+  view.dialogs.length = 0;
+  view.document.activeElement = { closest: () => ({}) }; swipe();
+  view.document.activeElement = null;
+  view.fire('touchstart', [view.touch(100)]);
+  view.dialogs.push({ isConnected: true }); view.fire('touchend', [], [view.touch(0)]);
+  assert.equal(view.pageButtons.next.clicks, 0);
+  view.dialogs[0] = { closest: () => ({ hidden: true }) };
+  swipe();
+  assert.equal(view.pageButtons.next.clicks, 1);
+});
+
+test('pagination swipe ignores controls hidden from assistive technology', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  view.controls.ariaHidden = true;
+  view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]);
+  assert.equal(view.pageButtons.next.clicks, 0);
+});
+
+test('scroll, page changes, focus and orientation cancel pending pagination without preventing default', () => {
+  const view = fixture(); view.actions.children[0].events.click();
+  const interruptions = [
+    () => view.documentListeners.get('scroll').callback(),
+    () => view.documentListeners.get('focusin').callback(),
+    () => view.listeners.get('orientationchange')(),
+    () => view.listeners.get('resize')(),
+    () => view.listeners.get('blur')(),
+    () => view.listeners.get('pagehide')(),
+    view.cancel,
+    () => { view.controls.textContent = 'Page 2 of 4'; },
+  ];
+  for (const interrupt of interruptions) {
+    view.fire('touchstart', [view.touch(100)]); interrupt(); view.fire('touchend', [], [view.touch(0)]);
+  }
+  assert.equal(view.pageButtons.next.clicks, 0);
+  assert.equal(view.documentListeners.get('scroll').options.passive, true);
+  assert.equal(view.documentListeners.get('scroll').options.capture, true);
+});
+
+test('language synchronization localizes notices, gesture guidance and boundary feedback without requests', () => {
+  const view = fixture({ onLine: false }); view.language('en'); view.sync();
+  assert.match(view.banner.children[0].textContent, /device is offline/);
+  assert.equal(view.banner.children[1].textContent, 'Dismiss notice');
+  const toggle = view.actions.children[0];
+  assert.equal(toggle.textContent, 'Page gestures: off');
+  toggle.events.click();
+  assert.equal(toggle.textContent, 'Page gestures: on');
+  assert.match(view.actions.children[1].textContent, /Previous \/ Next/);
+  view.pageButtons.next.disabled = true;
+  view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]);
+  assert.match(view.actions.children[2].textContent, /page boundary/);
+  assert.equal(view.actions.children[2].attributes.role, 'status');
+  assert.match(css, /orientation: landscape/);
+  assert.match(css, /@media \(orientation: landscape\) and \(max-height: 480px\) \{\s*\.modal \{ max-height: calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\)\); \}/);
+});

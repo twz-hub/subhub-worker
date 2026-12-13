@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../static/panel-share-page-v2.js', import.meta.url), 'utf8');
+
+class Element {
+  constructor(tag, document) { this.tagName = tag; this.document = document; this.children = []; this.events = {}; this.attributes = {}; this.textContent = ''; this.hidden = false; this.disabled = false; this.checked = false; this.value = ''; this.type = ''; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  addEventListener(name, callback) { this.events[name] = callback; }
+  focus() { this.document.activeElement = this; }
+  remove() { this.removed = true; }
+}
+
+function fixture(options = {}) {
+  const document = { activeElement: null, createElement: tag => new Element(tag, document) };
+  const context = { document, SubHubI18n: { getLang: () => options.language || 'zh-CN' } };
+  context.window = context;
+  runInNewContext(source, context);
+  let authorized = true, epoch = 1, clock = 1000, subs = options.subs || [{ name: 'private', url: 'https://secret.invalid/token', node_count: 4, traffic: { total: 100, upload: 2, download: 3 } }];
+  const copied = [], scheduled = [];
+  context.SubHubPanelSharePageV2.bind({ authorized: () => authorized, epoch: () => epoch, getSubs: () => subs,
+    copyText: options.copyText || (async value => { copied.push(value); return options.copyResult ?? true; }),
+    downloadText: options.downloadText || (async () => true), now: () => clock,
+    schedule: (callback, delay) => scheduled.push({ callback, delay }) });
+  const root = context.SubHubPanelSharePageV2.mount(new Element('main', document));
+  return { api: context.SubHubPanelSharePageV2, root, copied, scheduled, setAuth: value => { authorized = value; }, setEpoch: value => { epoch = value; }, setClock: value => { clock = value; }, setSubs: value => { subs = value; } };
+}
+
+function confirm(view) {
+  const checkbox = view.root.children[0].children[7].children[0];
+  checkbox.checked = true; checkbox.events.change();
+}
+
+test('aggregate and text serialization are bounded and redact source identity', () => {
+  const view = fixture();
+  const data = view.api.aggregate([{ name: 'secret', url: 'https://secret.invalid', node_count: 3, traffic: { total: 10, upload: 2, download: 1 } }, ...Array.from({ length: 101 }, () => ({ node_count: 1 }))]);
+  assert.equal(data.rows.length, 100);
+  assert.equal(data.truncated, true);
+  const output = view.api.serialize(data, 'text', true);
+  assert.match(output, /匿名订阅快照|Anonymous subscription snapshot/);
+  assert.match(output, /3\/10/);
+  assert.doesNotMatch(output, /secret|https|token/);
+});
+
+test('UTF-8 size accounting matches browser encoding for ASCII, Unicode, emoji and malformed surrogates', () => {
+  const view = fixture();
+  for (const value of ['', 'ASCII', '节点', '🛡️', '\ud800']) {
+    assert.equal(view.api.utf8Bytes(value), new TextEncoder().encode(value).byteLength);
+  }
+});
+
+test('json format is explicit anonymous metadata and quota is opt-in', () => {
+  const view = fixture();
+  const checkbox = view.root.children[0].children[2].children[1].children[0];
+  const privacy = view.root.children[0].children[6];
+  assert.equal(checkbox.attributes['aria-describedby'], privacy.id);
+  assert.match(privacy.textContent, /无法撤回|cannot be revoked/);
+  const data = view.api.aggregate([{ node_count: 2, traffic: { total: 100, upload: 4, download: 5 } }]);
+  const hidden = JSON.parse(view.api.serialize(data, 'json', false));
+  assert.equal(hidden.quotaIncluded, false);
+  assert.equal('quota' in hidden.sources[0], false);
+  const shown = JSON.parse(view.api.serialize(data, 'json', true));
+  assert.equal(shown.sources[0].quota.usedBytes, 9);
+  assert.equal(shown.kind, 'anonymous_subscription_snapshot');
+});
+
+test('preview must be generated before copy and copy failure is actionable', async () => {
+  const view = fixture({ copyResult: false });
+  const content = view.root.children[0];
+  const actions = content.children[3].children;
+  await actions[1].events.click();
+  assert.equal(view.copied.length, 0);
+  actions[0].events.click();
+  assert.match(content.children[5].textContent, /1 个已加载来源.*个字符，UTF-8 \d+ 字节。计数只代表当前预览/);
+  assert.equal(content.children[4].textContent.length, Number(content.children[5].textContent.match(/；(\d+) 个字符/)[1]));
+  assert.equal(new TextEncoder().encode(content.children[4].textContent).byteLength,
+    Number(content.children[5].textContent.match(/UTF-8 (\d+) 字节/)[1]));
+  confirm(view);
+  await actions[1].events.click();
+  assert.equal(view.copied.length, 1);
+  assert.match(view.root.children[1].textContent, /手动复制|manually/);
+});
+
+test('session changes hide the tool and do not leak stale copy completion', async () => {
+  let resolve;
+  const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
+  const content = view.root.children[0];
+  content.children[3].children[0].events.click();
+  confirm(view);
+  const pending = content.children[3].children[1].events.click();
+  view.setAuth(false); view.api.update(); resolve(true); await pending;
+  assert.equal(view.root.hidden, true);
+});
+
+test('source contains no network or persistent storage access', () => {
+  assert.doesNotMatch(source, /fetch\s*\(|localStorage|sessionStorage|URL\s*\(/);
+});
+
+test('sharing requires review and changed options reset confirmation', async () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click();
+  assert.equal(actions[1].disabled, true);
+  confirm(view); assert.equal(actions[1].disabled, false);
+  const format = content.children[2].children[0].children[0];
+  format.value = 'json'; format.events.change();
+  assert.equal(actions[1].disabled, true);
+  assert.equal(content.children[7].children[0].checked, false);
+  assert.equal(content.children[5].textContent, '');
+  assert.match(content.children[6].textContent, /无法撤回|cannot be revoked/);
+});
+
+test('expired or changed previews cannot be exported without renewed review', async () => {
+  for (const change of [view => view.setClock(601000), view => view.setSubs([{ node_count: 99 }]), view => view.setClock(0)]) {
+    const view = fixture(), actions = view.root.children[0].children[3].children;
+    actions[0].events.click(); confirm(view); change(view); await actions[1].events.click();
+    assert.equal(view.copied.length, 0);
+    assert.equal(actions[1].disabled, true);
+    assert.match(view.root.children[1].textContent, /重新生成|Regenerate/);
+  }
+});
+
+test('review confirmation expires in the interface and requires a new checked preview', () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click(); confirm(view);
+  const expiration = view.scheduled.at(-1);
+  assert.equal(expiration.delay, 10 * 60 * 1000);
+  view.setClock(601000);
+  expiration.callback();
+  assert.equal(content.children[7].children[0].checked, false);
+  assert.equal(content.children[7].children[0].disabled, true);
+  assert.equal(actions[1].disabled, true);
+  assert.equal(actions[2].disabled, true);
+  assert.match(view.root.children[1].textContent, /审核窗口已过期|review window expired/);
+  assert.notEqual(content.children[4].textContent, '');
+  actions[0].events.click(); confirm(view);
+  assert.equal(actions[1].disabled, false);
+});
+
+test('review confirmation rejects expired or changed previews before enabling export', () => {
+  for (const change of [view => view.setClock(601000), view => view.setSubs([{ node_count: 99 }])]) {
+    const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+    actions[0].events.click();
+    change(view);
+    confirm(view);
+    assert.equal(content.children[7].children[0].checked, false);
+    assert.equal(content.children[7].children[0].disabled, true);
+    assert.equal(actions[1].disabled, true);
+    assert.match(view.root.children[1].textContent, /尚未确认|Nothing was confirmed/);
+  }
+});
+
+test('clear removes the local preview and restores keyboard focus', () => {
+  const view = fixture(), content = view.root.children[0], actions = content.children[3].children;
+  actions[0].events.click(); confirm(view); actions[3].events.click();
+  assert.equal(content.children[4].textContent, '');
+  assert.equal(actions[1].disabled, true);
+  assert.equal(actions[0].document.activeElement, actions[0]);
+  assert.match(view.root.children[1].textContent, /不会被撤回|not revoked/);
+});
+
+test('copy and download share a busy lock and announce progress until completion', async () => {
+  let resolve;
+  const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
+  const content = view.root.children[0], actionGroup = content.children[3], actions = actionGroup.children;
+  actions[0].events.click(); confirm(view);
+  const pending = actions[1].events.click();
+  assert.equal(actions[1].disabled, true);
+  assert.equal(actions[2].disabled, true);
+  assert.equal(actions[3].disabled, false);
+  assert.equal(actionGroup.attributes['aria-busy'], 'true');
+  assert.match(view.root.children[1].textContent, /正在复制|Copying/);
+  resolve(true); await pending;
+  assert.equal(actionGroup.attributes['aria-busy'], 'false');
+  assert.equal(actions[1].disabled, false);
+  assert.match(view.root.children[1].textContent, /已复制|copied/);
+});
+
+test('an old completion cannot repaint after a new preview invalidates the operation', async () => {
+  let resolve;
+  const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
+  const content = view.root.children[0], actionGroup = content.children[3], actions = actionGroup.children;
+  actions[0].events.click(); confirm(view);
+  const pending = actions[1].events.click();
+  const format = content.children[2].children[0].children[0];
+  format.value = 'json'; format.events.change();
+  assert.equal(actions[1].disabled, true);
+  assert.match(view.root.children[1].textContent, /重新生成|generate/);
+  resolve(true); await pending;
+  assert.doesNotMatch(view.root.children[1].textContent, /已复制|copied/);
+});
