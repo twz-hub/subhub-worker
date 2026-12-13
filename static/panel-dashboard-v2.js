@@ -369,7 +369,7 @@
   function restoreWidgetFocus(widgetId, action) {
     if (!widgetId || !action) return;
     const widget = [...(content?.children || [])].find(item => item.dataset.dashboardWidget === widgetId);
-    if (!widget) return;
+    if (!widget) { resetLayoutButton?.focus?.({ preventScroll: true }); return; }
     const selector = action === 'drag' ? '.panel-dashboard-v2-drag' : `[data-layout-move="${action.slice(5)}"]`;
     let replacement = widget.querySelector?.(selector);
     if (replacement?.disabled) replacement = widget.querySelector?.('[data-layout-move="earlier"]:not(:disabled)') || widget.querySelector?.('[data-layout-move="later"]:not(:disabled)');

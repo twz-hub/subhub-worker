@@ -48,9 +48,12 @@
       const quality = globalThis.SubHubNodeQuality?.scoreNodeQuality?.(item);
       const score = Number.isFinite(quality?.score) && quality.score >= 0 && quality.score <= 100 ? quality.score : null;
       const latency = finite(item.latency_ms) ? item.latency_ms : null;
+      const name = typeof item.name === 'string'
+        ? item.name.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 256)
+        : '';
       return Object.freeze({
         id: typeof item.id === 'string' ? item.id.slice(0, 128) : String(index),
-        name: typeof item.name === 'string' && item.name.trim() ? item.name.slice(0, 256) : text('未命名节点', 'Unnamed node'),
+        name: name || text('未命名节点', 'Unnamed node'),
         protocol: typeof item.type === 'string' && item.type.length <= 32 ? item.type : null,
         region: typeof item.country === 'string' && item.country.length <= 32 ? (dependencies.countryLabel?.(item.country) || item.country) : null,
         status: ['alive', 'dead', 'checking', 'unknown'].includes(item.status) ? item.status : 'unknown',

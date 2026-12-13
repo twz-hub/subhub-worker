@@ -293,6 +293,19 @@ test('dashboard data refresh restores the same widget reorder control without st
   assert.equal(api.document.activeElement, outside);
 });
 
+test('dashboard data refresh moves focus to layout reset if its focused widget disappears', () => {
+  const api = fixture(); let nodes = [{ status: 'alive' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  const parent = new Element(), root = api.mount(parent), content = root.children[4], reset = root.children[5];
+  const widget = content.children.find(item => item.dataset.dashboardWidget === 'metrics');
+  const focused = widget.querySelector('[data-layout-move="later"]');
+  focused.focus();
+  nodes = [];
+  api.update();
+  assert.equal(content.children.some(item => item.dataset.dashboardWidget === 'metrics'), false);
+  assert.equal(api.document.activeElement, reset);
+});
+
 test('dashboard marks a missing seven-day probe window unknown rather than zero percent', () => {
   const api = fixture();
   const data = api.analyze([{ status: 'alive', history: [{ t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' }] }], [], now);

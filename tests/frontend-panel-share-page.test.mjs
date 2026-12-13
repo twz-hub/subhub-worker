@@ -94,3 +94,23 @@ test('late copy completion cannot cross a session and no data is persisted', asy
   assert.equal(view.reads(), 1);
   assert.doesNotMatch(source, /localStorage|sessionStorage|fetch\s*\(/);
 });
+
+test('pending copy locks regeneration and privacy changes until the captured summary settles', async () => {
+  let resolve;
+  const view = fixture({ copyText: () => new Promise(done => { resolve = done; }) });
+  const content = view.root.children[1], toggle = content.children[1].children[0];
+  const [generate, copy] = content.children[2].children;
+  generate.events.click();
+  const captured = content.children[3].textContent;
+  const pending = copy.events.click();
+  assert.equal(generate.disabled, true);
+  assert.equal(toggle.disabled, true);
+  assert.equal(copy.disabled, true);
+  generate.events.click();
+  assert.equal(content.children[3].textContent, captured);
+  resolve(false); await pending;
+  assert.equal(generate.disabled, false);
+  assert.equal(toggle.disabled, false);
+  assert.equal(copy.disabled, false);
+  assert.match(view.root.children[2].textContent, /手动复制|manually/);
+});
