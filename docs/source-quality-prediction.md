@@ -84,6 +84,9 @@ reason and apply an additional `unresolvedFailureMultiplier` of `0.5` to the
 conservative score; otherwise the multiplier is `1`. The legacy `score`,
 `status`, `confidence`, and version remain unchanged. This is a triage signal,
 not an automatic source disablement or proof that the provider is unavailable.
+Phase 13 adds `assessment.activeSyncErrorAgeMs`, the age of that unresolved
+fixed-code error in milliseconds. It is null when no active synchronization
+error exists and does not alter the conservative or legacy score.
 
 ## Phase 5 evidence integrity
 

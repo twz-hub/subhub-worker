@@ -128,3 +128,8 @@ It is `null` when no owner has a positive count for the class. This aggregate
 helps distinguish global traffic pressure from one account approaching its
 limit without exposing account keys or individual request counts; it does not
 change admission, retry, or persistence behavior.
+
+Phase 12 adds a per-class `activeOwners` count for owners with a positive
+current-window counter in that class. Owners with no request in the class are
+excluded; the count is zero when none are active. It discloses only a bounded
+aggregate over the registry and does not change admission, retry, or persistence.

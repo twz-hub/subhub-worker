@@ -32,6 +32,7 @@ export interface SourceQualityPrediction {
     sampleUncertaintyPoints: number | null;
     recencyMultiplier: number;
     activeSyncError: SourceSyncErrorCode | null;
+    activeSyncErrorAgeMs: number | null;
     unresolvedFailureMultiplier: number;
     dataQuality: SourceDataQuality[];
     reasons: QualityReason[];
@@ -69,10 +70,12 @@ function observation(value: unknown, nowMs: number): { value: SourceSyncObservat
   }, dataQuality };
 }
 
-function assessment(value: SourceSyncObservation, freshness: SourceQualityPrediction['freshness'], dataQuality: SourceDataQuality[]) {
+function assessment(value: SourceSyncObservation, freshness: SourceQualityPrediction['freshness'], dataQuality: SourceDataQuality[], nowMs: number) {
   const reasons: QualityReason[] = [];
   const activeSyncError = value.lastError && (value.lastSyncAt === null || value.lastError.at > value.lastSyncAt)
     ? value.lastError.code : null;
+  const activeSyncErrorAgeMs = activeSyncError !== null && value.lastError !== null
+    ? Math.max(0, nowMs - value.lastError.at) : null;
   if (!value.attempts) reasons.push('no_observations');
   else if (value.attempts < 10) reasons.push('limited_observations');
   if (freshness === 'stale') reasons.push('stale_success');
@@ -94,7 +97,7 @@ function assessment(value: SourceSyncObservation, freshness: SourceQualityPredic
     conservativeScore, conservativeHealthyMarginPoints: conservativeScore === null ? null : conservativeScore - 80,
     reliabilityLowerBoundPercent: lower === null ? null : Math.floor(lower * 1000) / 10,
     sampleUncertaintyPoints: lower === null ? null : Math.round((proportion * 100 - lower * 100) * 10) / 10,
-    recencyMultiplier, activeSyncError, unresolvedFailureMultiplier, dataQuality, reasons };
+    recencyMultiplier, activeSyncError, activeSyncErrorAgeMs, unresolvedFailureMultiplier, dataQuality, reasons };
 }
 
 export function predictSourceQuality(sourceId: string, input: unknown, nowMs = Date.now()): SourceQualityPrediction {
@@ -106,7 +109,7 @@ export function predictSourceQuality(sourceId: string, input: unknown, nowMs = D
   const attemptAgeMs = value.lastAttemptAt === null ? null : nowMs - value.lastAttemptAt;
   const successAgeMs = lastSuccessAt === null ? null : nowMs - lastSuccessAt;
   const freshness = lastSuccessAt === null ? 'unknown' : nowMs - lastSuccessAt <= SOURCE_QUALITY_LIMITS.staleAfterMs ? 'fresh' : 'stale';
-  const evidence = assessment(value, freshness, normalized.dataQuality);
+  const evidence = assessment(value, freshness, normalized.dataQuality, nowMs);
   if (!attempts) return { sourceId, status: 'unknown', score: null, confidence: 'none', attemptsToNextConfidence: 3,
     attemptsToHighConfidence: 10, attempts, successes,
     failureRate, hashHitRate, lastAttemptAt: value.lastAttemptAt, attemptAgeMs, lastSuccessAt, successAgeMs, freshness, assessment: evidence };

@@ -17,6 +17,12 @@ one attempt, `low` to `medium` reaches five cumulative attempts, and `medium`
 to `high` reaches ten. It is `null` once confidence is already high. This is a
 sample-count explanation only, not a calibration or prediction guarantee.
 
+Phase 13 adds `failureRateToHighRiskMarginPoints`, the percentage-point
+distance from the fixed 50% failure-rate high-risk boundary. It is `null` when
+there are no attempts, zero at the boundary, and negative above it. It describes
+only the failure-rate criterion; other conditions can still produce high risk,
+and the field does not change risk or findings.
+
 当前持久数据只保存累计计数和最后尝试/成功/错误时间，没有逐次趋势序列。故 `trend` 仅表示失败是否晚于成功，不是统计趋势；高 confidence 只说明尝试样本数较多，不是预测准确度。该工具没有模型训练、概率承诺、外部探测、重试、来源停用或写入行为。
 
 响应只暴露来源 ID、有限计数、固定代码和时间/风险字段；来源名称、URL、流量、错误文本及凭据不会被反射。无效对象安全回落为空观测；重复 ID 或超出上限整体拒绝。

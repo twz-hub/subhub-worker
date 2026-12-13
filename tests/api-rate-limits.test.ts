@@ -148,6 +148,9 @@ test('rate limit view reports peak owner utilization without exposing identities
     { key: 'c'.repeat(64), windows: { heavy: { at: current, count: 0 } } },
   ] };
   const view = apiRateLimitView(state, current);
+  assert.equal(view.classes.find(entry => entry.category === 'heavy')?.activeOwners, 2);
+  assert.equal(view.classes.find(entry => entry.category === 'write')?.activeOwners, 0);
+  assert.equal(apiRateLimitView(undefined, current).classes.find(entry => entry.category === 'heavy')?.activeOwners, 0);
   assert.equal(view.classes.find(entry => entry.category === 'heavy')?.maxOwnerUtilizationPercent, 95);
   assert.equal(view.classes.find(entry => entry.category === 'write')?.maxOwnerUtilizationPercent, null);
   assert.equal(apiRateLimitView(undefined, current).classes.find(entry => entry.category === 'heavy')?.maxOwnerUtilizationPercent, null);

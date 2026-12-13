@@ -45,6 +45,21 @@ test('forecast reports the bounded sample gap to the next confidence tier', () =
   assert.equal(forecastSourceHealth('high', { attempts: 10 }, now).confidenceSamplesToNext, null);
 });
 
+test('forecast reports distance to the high failure-rate boundary without changing risk', () => {
+  const now = 1_800_000_000_000;
+  const noAttempts = forecastSourceHealth('empty', {}, now);
+  const below = forecastSourceHealth('below', { attempts: 3, successes: 2 }, now);
+  const at = forecastSourceHealth('at', { attempts: 4, successes: 2 }, now);
+  const above = forecastSourceHealth('above', { attempts: 3, successes: 1 }, now);
+  assert.equal(noAttempts.failureRateToHighRiskMarginPoints, null);
+  assert.equal(below.failureRateToHighRiskMarginPoints, 16.7);
+  assert.equal(below.risk, 'moderate');
+  assert.equal(at.failureRateToHighRiskMarginPoints, 0);
+  assert.equal(at.risk, 'high');
+  assert.equal(above.failureRateToHighRiskMarginPoints, -16.7);
+  assert.equal(above.risk, 'high');
+});
+
 test('forecast reports time remaining to severe stale evidence without changing risk', () => {
   const now = 1_800_000_000_000;
   const before = forecastSourceHealth('before', { attempts: 3, successes: 3,
