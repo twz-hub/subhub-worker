@@ -35,6 +35,14 @@ change the minimum-sample rule or report status.
 
 第十七期新增 `dailyCoverage.longestEmptyRunDays`，统计窗口内连续缺少有效 TCP 样本的最长 UTC 日数，包含窗口首尾和当天尚未结束的日桶。失败的有效测量也会中断空日序列。每天都有样本时为 0，全窗口无样本时等于窗口日数，最多 30。文本报告同步展示该值。连续空日仅描述所选页的采样缺口，不影响健康状态或建议。
 
+第十九期在 `dailyCoverage` 中补充采样空档和全失败日期。JSON 和文本均按当前所选页的 UTC 日桶统计，日期格式为 `YYYY-MM-DD`。当天只统计到报告生成时刻，当日结果可能随新样本变化。
+
+- `trailingEmptyDays` 从窗口末尾向前计数，表示截至生成时连续多少天没有有效 TCP 样本。当天已有样本时为 0。`latestSampledDay` 是窗口内最近有样本的日期。全窗口无样本时，前者等于 `windowDays`，后者为 `null`。
+- `longestEmptyRun` 给出最长连续空档的首日 `from` 和末日 `through`，两端都计入 `longestEmptyRunDays`。并列时取最近一段，当前空档也参与比较。每天都有样本时返回 `null`。
+- `allFailedDays` 统计至少有一次有效 TCP 测量且该日全部测量均失败的天数。`latestAllFailedDay` 是最近一个这样的日期，没有时为 `null`。判定使用实际失败数与样本数，避免成功率舍入为 0% 时误计。只有跳过或无效记录的日期计为空日。
+
+以上统计复用趋势查询结果，不改变健康状态或建议。
+
 Phase 16 adds `dailyCoverage.sampledDayPercent`, the sampled-day share of this
 bounded window, rounded to one decimal place (null for an empty window). The
 text report carries the same percentage; it does not change completeness or

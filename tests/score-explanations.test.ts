@@ -59,6 +59,54 @@ test('skipped sample share distinguishes measured, skipped and empty histories',
   assert.equal(explainHealthScores(empty).nodes[0].skippedSampleSharePercent, null);
 });
 
+test('score explanation uses the same rounded success percentage as health trends', () => {
+  const history = Array.from({ length: 11 }, (_, index) => ({ t: new Date(now).toISOString(), ok: index < 5 }));
+  const result = explainHealthScores(buildHealthTrends([{ id: 'rounded', history }], 7, now));
+  assert.equal(result.nodes[0].evidence.successRatePercent, 45.5);
+  assert.equal(result.nodes[0].score, 46);
+  assert.equal(result.method.expression, 'round(round(successes / samples * 1000) / 10)');
+  assert.equal(result.snapshotSummary, null);
+  assert.equal(result.nodes[0].snapshotComparison, null);
+});
+
+test('snapshot comparisons use only the most recent strictly earlier report with matching node and window', () => {
+  const hour = SCORE_SNAPSHOT_LIMITS.minimumIntervalMs;
+  const baseline = now - 2 * hour;
+  const snapshot = (at: number, score: number, windowDays = 7) => ({ nodeId: 'measured', samples: 4,
+    coverage: 'measured', score, at, observedThrough: at - 1000, windowDays });
+  const state = { version: 1, snapshots: [snapshot(now - 3 * hour, 100), snapshot(baseline, 0),
+    snapshot(now - hour, 75, 1), { ...snapshot(now, 50), observedThrough: now }, snapshot(now + hour, 25)] };
+  const history = scoreSnapshotReport(state, ['skipped', 'measured'], now + hour);
+  const original = structuredClone(history);
+  const output = explainHealthScores(report(), history);
+  assert.deepEqual(output.nodes[0].snapshotComparison, { state: 'higher', previousObservedThrough: baseline - 1000,
+    previousScore: 0, previousSamples: 4, sampleDelta: -1, scoreDelta: 67 });
+  assert.equal(output.nodes[1].snapshotComparison, null);
+  assert.equal(output.snapshotSummary?.noBaseline, 1);
+  assert.deepEqual(history, original);
+  const oneDay = explainHealthScores(buildHealthTrends([{ id: 'measured', history: [] }], 1, now), history);
+  assert.equal(oneDay.nodes[0].snapshotComparison?.previousScore, 75);
+  assert.equal(oneDay.nodes[0].snapshotComparison?.scoreDelta, null);
+});
+
+test('snapshot summary separates integer score changes from changes in evidence and missing baselines', () => {
+  const earlier = now - SCORE_SNAPSHOT_LIMITS.minimumIntervalMs;
+  const rows = (at: number, samples: number[][]) => samples.map((values, index) => ({ id: `node-${index}`,
+    history: values.map(ok => ({ t: new Date(at).toISOString(), ok })) }));
+  const previous = buildHealthTrends(rows(earlier, [[0, 0, 0], [1, 1, 1], [0, 0, 0], [1], [0, 0, 0], []]), 7, earlier);
+  const current = buildHealthTrends(rows(now, [[0, 0, 1], [0, 0, 0], [0, 0, 0, 0], [0, 0, 0], [1], [], [1, 1, 1]]), 7, now);
+  const { state } = captureScoreSnapshots(null, previous, earlier);
+  const history = scoreSnapshotReport(state, current.nodes.map(node => node.id), now);
+  const output = explainHealthScores(current, history);
+  assert.deepEqual(output.snapshotSummary, { higher: 1, lower: 1, unchanged: 1, newlyScored: 1,
+    noLongerScored: 1, bothUnscored: 1, noBaseline: 1 });
+  assert.deepEqual(output.nodes.map(node => node.snapshotComparison?.scoreDelta), [33, -100, 0, null, null, null, undefined]);
+  assert.equal(output.nodes[2].snapshotComparison?.sampleDelta, 1);
+  assert.deepEqual(output.nodes.map(node => node.score), current.nodes.map(node => node.score));
+  const empty = explainHealthScores(buildHealthTrends([], 7, now), scoreSnapshotReport(state, [], now));
+  assert.equal(Object.values(empty.snapshotSummary!).reduce((total, count) => total + count, 0), 0);
+});
+
 test('explicit snapshots persist across JSON restart and enforce hourly capture without read mutation', () => {
   const first = captureScoreSnapshots(undefined, report(), now);
   assert.equal(first.captured, 2);

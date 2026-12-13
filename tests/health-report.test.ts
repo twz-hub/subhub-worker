@@ -85,6 +85,8 @@ test('health report compares adjacent sampled UTC days without inventing missing
   const report = buildHealthReport(trends);
   assert.deepEqual(report.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false,
     sampledDayPercent: 28.6, longestEmptyRunDays: 4,
+    longestEmptyRun: { from: '2026-12-06', through: '2026-12-09' }, trailingEmptyDays: 1,
+    latestSampledDay: '2026-12-11', allFailedDays: 0, latestAllFailedDay: null,
     minimumSamplesPerSampledDay: 3, medianSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
   assert.deepEqual(report.dailyChange, { previousDay: '2026-12-10', latestDay: '2026-12-11',
     successRateDeltaPercentagePoints: 33.3, sampleDelta: 0, reportOnly: true });
@@ -98,6 +100,8 @@ test('health report compares adjacent sampled UTC days without inventing missing
   assert.equal(gapReport.dailyChange, null);
   assert.deepEqual(gapReport.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false,
     sampledDayPercent: 28.6, longestEmptyRunDays: 4,
+    longestEmptyRun: { from: '2026-12-06', through: '2026-12-09' }, trailingEmptyDays: 0,
+    latestSampledDay: '2026-12-12', allFailedDays: 0, latestAllFailedDay: null,
     minimumSamplesPerSampledDay: 1, medianSamplesPerSampledDay: 2, maximumSamplesPerSampledDay: 3 });
 });
 
@@ -105,10 +109,54 @@ test('daily coverage counts consecutive empty UTC days including partial and ful
   const history = [6, 2].map(daysAgo => ({ t: new Date(now - daysAgo * 86_400_000).toISOString(), ok: 0 }));
   const report = buildHealthReport(buildHealthTrends([{ id: 'gap', history }], 7, now));
   assert.equal(report.dailyCoverage.longestEmptyRunDays, 3);
-  assert.match(healthReportText(report), /Longest run of empty UTC days: 3/);
+  assert.deepEqual(report.dailyCoverage.longestEmptyRun, { from: '2026-12-07', through: '2026-12-09' });
+  assert.equal(report.dailyCoverage.trailingEmptyDays, 2);
+  assert.equal(report.dailyCoverage.allFailedDays, 2);
+  assert.equal(report.dailyCoverage.latestAllFailedDay, '2026-12-10');
+  assert.equal(report.status, 'unknown');
+  assert.match(healthReportText(report), /Longest run of empty UTC days: 3 \(2026-12-07 through 2026-12-09\)/);
   const trailing = buildHealthReport(buildHealthTrends([{ id: 'gap', history: history.slice(0, 1) }], 7, now));
   assert.equal(trailing.dailyCoverage.longestEmptyRunDays, 6);
-  assert.equal(buildHealthReport(buildHealthTrends([], 30, now)).dailyCoverage.longestEmptyRunDays, 30);
+  assert.equal(trailing.dailyCoverage.trailingEmptyDays, 6);
+  const empty = buildHealthReport(buildHealthTrends([], 30, now));
+  assert.equal(empty.dailyCoverage.longestEmptyRunDays, 30);
+  assert.deepEqual(empty.dailyCoverage.longestEmptyRun, { from: '2026-11-13', through: '2026-12-12' });
+  assert.equal(empty.dailyCoverage.trailingEmptyDays, 30);
+  assert.equal(empty.dailyCoverage.latestSampledDay, null);
+  assert.equal(empty.dailyCoverage.allFailedDays, 0);
+  assert.equal(empty.dailyCoverage.latestAllFailedDay, null);
+  assert.match(healthReportText(empty), /Trailing empty UTC days: 30 \(latest sampled day: none\)/);
+  assert.match(healthReportText(empty), /UTC days with only failed TCP checks: 0 \(latest: none\)/);
+});
+
+test('daily coverage picks the latest tied gap and separates all-failure days from skipped or absent evidence', () => {
+  const history = [
+    { t: '2026-12-05T23:59:59.999Z', ok: 1 },
+    { t: '2026-12-06T00:00:00.000Z', ok: 0 },
+    { t: '2026-12-09T23:59:59.999Z', ok: 0 },
+    { t: '2026-12-10T00:00:00.000Z', ok: 1 },
+    { t: '2026-12-11T00:00:00.000Z', ok: 0, reason: 'platform_restricted' },
+    { t: '2026-12-12T12:00:00.001Z', ok: 0 },
+  ];
+  const report = buildHealthReport(buildHealthTrends([{ id: 'private-days', history }], 7, now));
+  assert.equal(report.dailyCoverage.longestEmptyRunDays, 2);
+  assert.deepEqual(report.dailyCoverage.longestEmptyRun, { from: '2026-12-11', through: '2026-12-12' });
+  assert.equal(report.dailyCoverage.latestSampledDay, '2026-12-10');
+  assert.equal(report.dailyCoverage.latestAllFailedDay, '2026-12-09');
+  assert.match(healthReportText(report), /Trailing empty UTC days: 2 \(latest sampled day: 2026-12-10\)/);
+  assert.match(healthReportText(report), /UTC days with only failed TCP checks: 2 \(latest: 2026-12-09\)/);
+  assert.deepEqual(report.recommendations, ['REVIEW_FAILED_TCP_CHECKS', 'REVIEW_UNSUPPORTED_PROBES', 'REVIEW_HISTORY_COVERAGE']);
+});
+
+test('all-failure days use exact counts across the selected page even when success rounds to zero', () => {
+  const rows = Array.from({ length: 51 }, (_, nodeIndex) => ({ id: `node-${nodeIndex}`,
+    history: Array.from({ length: 40 }, (_, sampleIndex) => sample(Number(nodeIndex === 0 && sampleIndex === 0))),
+  }));
+  const report = buildHealthReport(buildHealthTrends(rows, 1, now));
+  assert.equal(report.buckets[0].successes, 1);
+  assert.equal(report.buckets[0].successRatePercent, 0);
+  assert.equal(report.dailyCoverage.allFailedDays, 0);
+  assert.equal(report.dailyCoverage.latestAllFailedDay, null);
 });
 
 test('daily coverage identifies complete sampled windows without exposing node identities', () => {
@@ -118,6 +166,8 @@ test('daily coverage identifies complete sampled windows without exposing node i
   const report = buildHealthReport(buildHealthTrends([{ id: 'private-coverage-node', history }], 1, now));
   assert.deepEqual(report.dailyCoverage, { windowDays: 1, sampledDays: 1, emptyDays: 0, complete: true,
     sampledDayPercent: 100, longestEmptyRunDays: 0,
+    longestEmptyRun: null, trailingEmptyDays: 0, latestSampledDay: '2026-12-12',
+    allFailedDays: 0, latestAllFailedDay: null,
     minimumSamplesPerSampledDay: 3, medianSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
   assert.match(healthReportText(report), /Daily coverage: 1\/1 UTC days sampled \(100%\); 0 empty; complete=true; sample-count-min-median-max=3-3-3/);
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-coverage-node/);

@@ -398,7 +398,8 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/health/scores': async ctx => {
     const trends = await healthTrends(ctx.env, ctx.url);
-    return ok({ ...explainHealthScores(trends), history: ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null });
+    const history = ctx.env.CLOUD?.scoreSnapshots?.(trends.nodes.map(node => node.id)) ?? null;
+    return ok({ ...explainHealthScores(trends, history), history, nextCursor: trends.nextCursor });
   },
   'POST /api/health/scores/snapshot': async ctx => {
     if (!ctx.env.CLOUD?.captureScoreSnapshots) return fail('评分快照需要云端协调器', 503);

@@ -18,7 +18,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 const { SubHubCoordinator } = await import('../src/coordinator');
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
-const paths = ['/subs/quality', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
+const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
   '/distribution/template', '/config/history', '/usage'];
 
 function fixture(context: TestContext) {
@@ -205,6 +205,44 @@ test('audit page and export use the same filtered evidence across a coordinator 
   const afterExport = await (await view.call('/api/audit?limit=1', 'admin')).json() as any;
   assert.equal(afterExport.matchingEntries, 2);
   assert.equal(afterExport.entries[0].action, 'GET /api/audit/export');
+  assert.equal(view.changes(), before);
+});
+
+test('score and report reuse a page of evidence while forecast and rate diagnostics use coordinator counters', async context => {
+  const now = Date.parse('2026-12-13T12:00:00Z');
+  context.mock.timers.enable({ apis: ['Date'], now });
+  const view = fixture(context), before = view.changes();
+  view.stored.set('sync-observations', { sources: { 'source-a': { attempts: 4, successes: 3, lastSyncAt: now - 1000,
+    lastAttemptAt: now, lastError: { code: 'fetch_failed', at: now, message: 'PRIVATE' } } } });
+  view.restart();
+  const read = async (path: string) => {
+    const response = await view.call(path, 'admin');
+    assert.equal(response.status, 200, path);
+    const body = await response.json() as any;
+    assert.doesNotMatch(JSON.stringify(body), /PRIVATE|private\.invalid|[a-f0-9]{64}/);
+    return body;
+  };
+  const scores = await read('/api/health/scores?days=7&limit=1');
+  assert.equal(scores.snapshotSummary.noBaseline, 1);
+  assert.equal(scores.nextCursor, 'node-jp');
+  const report = await read('/api/v1/health/report?days=7&limit=1');
+  assert.equal(report.nextCursor, scores.nextCursor);
+  assert.equal(report.dailyCoverage.trailingEmptyDays, 7);
+  assert.equal(report.dailyCoverage.allFailedDays, 0);
+  const text = await view.call('/api/health/report?format=text&days=7&limit=1', 'admin');
+  assert.equal(text.status, 200);
+  assert.match(await text.text(), /Longest run of empty UTC days: 7 \(2026-12-07 through 2026-12-13\)/);
+  const forecast = await read('/api/v1/subs/forecast');
+  assert.equal(forecast.summary.highRiskBelowHighFailureRate, 1);
+  assert.equal(forecast.sources[0].consecutiveSuccessesToClearHighFailureRate, 0);
+  assert.equal(forecast.sources[0].consecutiveSuccessesToClearElevatedFailureRate, 1);
+  const limits = await read('/api/rate-limits');
+  const heavy = limits.classes.find((item: any) => item.category === 'heavy');
+  assert.equal(heavy.count, 2);
+  assert.equal(heavy.globalPressure, 'normal');
+  assert.equal(heavy.activeOwnerAdmission.allowed, 1);
+  assert.equal(view.queries.filter(query => query.includes('length(history)')).length, 1);
+  assert.equal(view.queries.filter(query => query.includes('FROM subscriptions')).length, 1);
   assert.equal(view.changes(), before);
 });
 

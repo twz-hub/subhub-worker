@@ -162,3 +162,27 @@ without activity contribute zero, and over-limit stored counts cannot make the
 sum negative. This bounded aggregate describes tracked owner headroom only; it
 does not include global or fairness capacity and changes no admission,
 fairness, retry, or persistence behavior.
+
+## Phase 19 admission pressure
+
+Each class reports `globalPressure` even when no accounts are active. Its value
+is `exhausted` at or above the coordinator limit, `fairness` while the class is
+using its reserve, and `normal` otherwise. Recovery and public reads have no
+reserve. Public reads can exhaust their coordinator window with zero tracked
+accounts.
+
+`activeOwnerAdmission` groups accounts with a positive count in this class
+by the outcome of one more request at the time of the report. Each account is
+counted once, using the first applicable rule in admission order.
+
+1. `blockedByGlobal` counts every active account if the coordinator limit is exhausted.
+2. `blockedByOwner` counts accounts at or above the per-account limit.
+3. `blockedByFairness` counts accounts held back by the fairness reserve.
+4. `allowed` counts the remaining accounts.
+
+The four counts sum to the class's `activeOwners`. Each hypothetical request
+uses the same current counters, so `allowed` can exceed `remaining`. The
+existing `ownerCappedOwners` and `fairnessGatedOwners` still report threshold
+counts even during global exhaustion. New and inactive accounts are excluded
+from this breakdown. These anonymous counts do not change admission, retries
+or stored windows.

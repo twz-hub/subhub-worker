@@ -57,3 +57,11 @@ does not change confidence, risk, or trend.
 响应只暴露来源 ID、有限计数、固定代码和时间/风险字段；来源名称、URL、流量、错误文本及凭据不会被反射。无效对象安全回落为空观测；重复 ID 或超出上限整体拒绝。
 
 管理员 `GET /api/subs/forecast` 返回最多100个现存来源的只读风险展望，不接受查询参数，不改变来源启停或调度。
+
+## 十九期 累计失败率回落
+
+每个来源的 `consecutiveSuccessesToClearHighFailureRate` 和 `consecutiveSuccessesToClearElevatedFailureRate` 分别表示累计失败率严格低于 50% 和 25% 还需要的最少连续成功次数。假设 4 次同步中有 2 次失败，接下来连续成功 1 次时失败率降至 40%，连续成功 4 次时恰好为 25%，连续成功 5 次才低于 25%。
+
+已低于相应阈值时返回 `0`。规范化后尝试次数为零，或跨过该阈值所需的累计尝试次数超过 `Number.MAX_SAFE_INTEGER` 时，对应字段返回 `null`。尝试只有 1 或 2 次时仍计算这两个值，风险仍为 `unknown`。
+
+`summary.highRiskBelowHighFailureRate` 统计风险为 `high` 且累计失败率已低于 50% 的来源数。最近失败后没有成功记录，或最后成功已超过 14 天，都可能造成这种情况。同一来源只计一次。这些字段仅供排查，不改变风险、趋势、置信度或同步调度。

@@ -19,6 +19,12 @@ function safeObservation(input: unknown, id: string): SourceSyncObservation {
   return normalizeSyncObservations({ sources: { [id]: value } }).sources[id] || emptyObservation();
 }
 
+function successesToClearRate(attempts: number, failures: number, threshold: number) {
+  if (!attempts) return null;
+  const minimumAttempts = Math.floor(failures / threshold) + 1;
+  return Number.isSafeInteger(minimumAttempts) ? Math.max(0, minimumAttempts - attempts) : null;
+}
+
 export function forecastSourceHealth(sourceId: string, input: unknown, nowMs = Date.now()) {
   if (typeof sourceId !== 'string' || !/^[\w-]{1,128}$/.test(sourceId) || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
       nowMs > 8_640_000_000_000_000) throw new PublicError('来源健康预测输入无效');
@@ -65,6 +71,10 @@ export function forecastSourceHealth(sourceId: string, input: unknown, nowMs = D
   return { sourceId, risk, trend, confidence: attempts === 0 ? 'none' : attempts < 5 ? 'low' : attempts < 10 ? 'medium' : 'high',
     attempts, successes, failures, failureRate, failureRateToHighRiskMarginPoints, consecutiveFailuresToElevatedRisk,
     consecutiveFailuresToHighRisk,
+    consecutiveSuccessesToClearHighFailureRate: successesToClearRate(attempts, failures,
+      SOURCE_HEALTH_FORECAST_LIMITS.highFailureRate),
+    consecutiveSuccessesToClearElevatedFailureRate: successesToClearRate(attempts, failures,
+      SOURCE_HEALTH_FORECAST_LIMITS.elevatedFailureRate),
     confidenceSamplesToNext, lastSuccessAt, lastAttemptAt, lastAttemptAgeMs, observationSpanMs, attemptsPerObservedDay,
     successAgeMs, lastErrorAgeMs, staleInMs,
     severeStaleInMs, findings };
@@ -87,5 +97,7 @@ export function sourceHealthForecastReport(rows: SourceHealthForecastInput[], no
     summary: { sourceCount: sources.length, unknown: sources.filter(source => source.risk === 'unknown').length,
       lowRisk: sources.filter(source => source.risk === 'low').length,
       moderateRisk: sources.filter(source => source.risk === 'moderate').length,
-      highRisk: sources.filter(source => source.risk === 'high').length } };
+      highRisk: sources.filter(source => source.risk === 'high').length,
+      highRiskBelowHighFailureRate: sources.filter(source => source.risk === 'high' &&
+        source.consecutiveSuccessesToClearHighFailureRate === 0).length } };
 }

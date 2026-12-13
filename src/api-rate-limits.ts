@@ -119,21 +119,31 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
       const category = rawCategory as ManagedClass;
       const window = state.global[category];
       const count = window?.count || 0;
-      const activeOwners = state.owners.filter(owner => (owner.windows[category]?.count || 0) > 0).length;
-      const ownersAtHalfLimit = state.owners.filter(owner =>
-        (owner.windows[category]?.count || 0) >= Math.ceil(limits.owner / 2)).length;
-      const ownersAtThreeQuarterLimit = state.owners.filter(owner =>
-        (owner.windows[category]?.count || 0) >= Math.ceil(limits.owner * 3 / 4)).length;
-      const ownerRemainingRequests = state.owners.reduce((total, owner) => {
+      const halfLimit = Math.ceil(limits.owner / 2), threeQuarterLimit = Math.ceil(limits.owner * 3 / 4);
+      let activeOwners = 0, ownersAtHalfLimit = 0, ownersAtThreeQuarterLimit = 0, ownerCappedOwners = 0;
+      let ownerRemainingRequests = 0, maxOwnerCount = 0;
+      for (const owner of state.owners) {
         const ownerCount = owner.windows[category]?.count || 0;
-        return total + (ownerCount > 0 ? Math.max(0, limits.owner - ownerCount) : 0);
-      }, 0);
-      const maxOwnerCount = state.owners.reduce((maximum, owner) =>
-        Math.max(maximum, owner.windows[category]?.count || 0), 0);
+        if (!ownerCount) continue;
+        activeOwners++;
+        if (ownerCount >= halfLimit) ownersAtHalfLimit++;
+        if (ownerCount >= threeQuarterLimit) ownersAtThreeQuarterLimit++;
+        if (ownerCount >= limits.owner) ownerCappedOwners++;
+        ownerRemainingRequests += Math.max(0, limits.owner - ownerCount);
+        maxOwnerCount = Math.max(maxOwnerCount, ownerCount);
+      }
       const reserved = fairnessReserve(category);
+      const fairnessStartsAtGlobalCount = reserved ? limits.global - reserved : null;
+      const inReserve = fairnessStartsAtGlobalCount !== null && count >= fairnessStartsAtGlobalCount;
+      const fairnessGatedOwners = inReserve ? ownersAtHalfLimit - ownerCappedOwners : 0;
+      const globalPressure = count >= limits.global ? 'exhausted' : inReserve ? 'fairness' : 'normal';
+      const activeOwnerAdmission = globalPressure === 'exhausted'
+        ? { blockedByGlobal: activeOwners, blockedByOwner: 0, blockedByFairness: 0, allowed: 0 }
+        : { blockedByGlobal: 0, blockedByOwner: ownerCappedOwners, blockedByFairness: fairnessGatedOwners,
+          allowed: activeOwners - ownerCappedOwners - fairnessGatedOwners };
       return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
         remaining: Math.max(0, limits.global - count), utilizationPercent: Math.round(count * 1000 / limits.global) / 10,
-        activeOwners,
+        globalPressure, activeOwners, activeOwnerAdmission,
         ownersAtHalfLimit,
         ownersAtThreeQuarterLimit,
         ownerRemainingRequests,
@@ -141,14 +151,8 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
         resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
         windowStartedAt: window?.at ?? null,
         fairnessReserved: reserved,
-        fairnessStartsAtGlobalCount: reserved ? limits.global - reserved : null,
-        fairnessPerOwnerThreshold: reserved ? Math.ceil(limits.owner / 2) : null,
-        fairnessGatedOwners: reserved && count >= limits.global - reserved
-          ? state.owners.filter(owner => {
-            const ownerCount = owner.windows[category]?.count || 0;
-            return ownerCount >= Math.ceil(limits.owner / 2) && ownerCount < limits.owner;
-          }).length
-          : 0,
-        ownerCappedOwners: state.owners.filter(owner => (owner.windows[category]?.count || 0) >= limits.owner).length };
+        fairnessStartsAtGlobalCount,
+        fairnessPerOwnerThreshold: reserved ? halfLimit : null,
+        fairnessGatedOwners, ownerCappedOwners };
     }) };
 }

@@ -110,6 +110,69 @@ test('forecast explains consecutive failures to the boundary without changing ri
   assert.equal(at.risk, 'high');
 });
 
+test('forecast counts the fewest consecutive successes that lower each failure rate strictly below its boundary', () => {
+  const now = 1_800_000_000_000;
+  for (let attempts = 1; attempts <= 12; attempts++) {
+    for (let successes = 0; successes <= attempts; successes++) {
+      const source = forecastSourceHealth('example', { attempts, successes }, now);
+      for (const [needed, threshold] of [
+        [source.consecutiveSuccessesToClearHighFailureRate, 0.5],
+        [source.consecutiveSuccessesToClearElevatedFailureRate, 0.25],
+      ] as const) {
+        assert.ok(needed !== null && Number.isSafeInteger(needed) && needed >= 0);
+        assert.ok(source.failures / (attempts + needed) < threshold);
+        if (needed > 0) assert.ok(source.failures / (attempts + needed - 1) >= threshold);
+      }
+    }
+  }
+  const limited = forecastSourceHealth('limited', { attempts: 2, successes: 1 }, now);
+  assert.equal(limited.consecutiveSuccessesToClearHighFailureRate, 1);
+  assert.equal(limited.consecutiveSuccessesToClearElevatedFailureRate, 3);
+  assert.equal(limited.risk, 'unknown');
+  assert.equal(limited.trend, 'insufficient');
+  assert.equal(limited.confidence, 'low');
+  assert.deepEqual(limited.findings, []);
+});
+
+test('forecast uses normalized counts and refuses recovery totals beyond the safe counter range', () => {
+  const now = 1_800_000_000_000;
+  for (const attempts of [0, -1, Number.MAX_SAFE_INTEGER + 1]) {
+    const empty = forecastSourceHealth('empty', { attempts, successes: 8 }, now);
+    assert.equal(empty.consecutiveSuccessesToClearHighFailureRate, null);
+    assert.equal(empty.consecutiveSuccessesToClearElevatedFailureRate, null);
+  }
+  const clamped = forecastSourceHealth('clamped', { attempts: 8, successes: 9 }, now);
+  assert.equal(clamped.consecutiveSuccessesToClearHighFailureRate, 0);
+  assert.equal(clamped.consecutiveSuccessesToClearElevatedFailureRate, 0);
+  const attempts = Number.MAX_SAFE_INTEGER - 1;
+  const atLimit = forecastSourceHealth('limit', { attempts, successes: attempts / 2 }, now);
+  assert.equal(atLimit.consecutiveSuccessesToClearHighFailureRate, 1);
+  assert.equal(atLimit.consecutiveSuccessesToClearElevatedFailureRate, null);
+  const overLimit = forecastSourceHealth('over', { attempts: attempts + 1, successes: attempts / 2 }, now);
+  assert.equal(overLimit.consecutiveSuccessesToClearHighFailureRate, null);
+  assert.equal(overLimit.risk, 'high');
+});
+
+test('forecast distinguishes high risk from stale success or recent failure below the high rate boundary', () => {
+  const now = 1_800_000_000_000;
+  const stale = now - SOURCE_HEALTH_FORECAST_LIMITS.severeStaleAfterMs - 1;
+  const lastError = { code: 'sync_failed', at: now };
+  const report = sourceHealthForecastReport([
+    { id: 'recent', observation: { attempts: 4, successes: 3, lastSyncAt: now - 1, lastError } },
+    { id: 'stale', observation: { attempts: 5, successes: 5, lastSyncAt: stale } },
+    { id: 'both', observation: { attempts: 5, successes: 4, lastSyncAt: stale, lastError } },
+    { id: 'high-rate', observation: { attempts: 4, successes: 2, lastSyncAt: stale, lastError } },
+    { id: 'unrated', observation: { attempts: 2, successes: 2, lastSyncAt: stale } },
+  ], now);
+  assert.equal(report.summary.highRisk, 4);
+  assert.equal(report.summary.highRiskBelowHighFailureRate, 3);
+  const recent = report.sources.find(source => source.sourceId === 'recent')!;
+  assert.equal(recent.consecutiveSuccessesToClearHighFailureRate, 0);
+  assert.equal(recent.consecutiveSuccessesToClearElevatedFailureRate, 1);
+  assert.equal(recent.trend, 'deteriorating');
+  assert.deepEqual(recent.findings, ['SYNC_FAILURE_RATE_ELEVATED', 'SYNC_FAILURE_AFTER_LAST_SUCCESS']);
+});
+
 test('forecast reports time remaining to severe stale evidence without changing risk', () => {
   const now = 1_800_000_000_000;
   const before = forecastSourceHealth('before', { attempts: 3, successes: 3,

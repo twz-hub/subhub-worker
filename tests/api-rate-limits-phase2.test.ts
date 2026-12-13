@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { admitApiRequest, apiRateLimitView, apiRateLimitClass, normalizeApiRateLimits } from '../src/api-rate-limits';
+import { admitApiRequest, apiRateLimitView, apiRateLimitClass, API_RATE_LIMITS, normalizeApiRateLimits } from '../src/api-rate-limits';
 
 const now = 1_800_000_000_000;
 const owner = (index: number) => index.toString(16).padStart(64, '0');
@@ -65,4 +65,44 @@ test('public-read traffic retains its documented global allowance', () => {
   const denied = admitApiRequest(state, 'GET', '/api/me', '', now + 1000);
   assert.equal(denied.retrySeconds, 59);
   assert.equal(denied.state.global.public_read?.count, 600);
+  const publicRead = apiRateLimitView(state, now + 1000).classes.find(item => item.category === 'public_read')!;
+  assert.equal(publicRead.globalPressure, 'exhausted');
+  assert.deepEqual(publicRead.activeOwnerAdmission, { blockedByGlobal: 0, blockedByOwner: 0, blockedByFairness: 0, allowed: 0 });
+});
+
+test('active owner counts match independent admissions at coordinator, owner and fairness boundaries', () => {
+  for (const [category, method, path, reserveStart] of [
+    ['read', 'GET', '/api/nodes', 1080], ['write', 'POST', '/api/retention', 240],
+    ['heavy', 'GET', '/api/v1/health/report', 80], ['recovery', 'POST', '/api/logout', null],
+  ] as const) {
+    const limits = API_RATE_LIMITS[category], half = Math.ceil(limits.owner / 2);
+    const counts = [1, half - 1, half, limits.owner - 1, limits.owner, limits.owner + 1];
+    const owners = [...counts, 0].map((count, index) => ({ key: owner(index), windows: { [category]: { at: now - 20_000, count } } }));
+    const boundaries = reserveStart === null ? [] : [reserveStart - 1, reserveStart];
+    for (const count of [...boundaries, limits.global - 1, limits.global]) {
+      const state = { version: 1, global: { [category]: { at: now - 30_000, count } }, owners };
+      const before = JSON.stringify(state);
+      const item = apiRateLimitView(state, now).classes.find(entry => entry.category === category)!;
+      const exhausted = count === limits.global, reserved = reserveStart !== null && count >= reserveStart;
+      assert.equal(item.globalPressure, exhausted ? 'exhausted' : reserved ? 'fairness' : 'normal');
+      assert.equal(item.activeOwners, counts.length);
+      assert.equal(item.ownerCappedOwners, 2);
+      assert.equal(item.fairnessGatedOwners, reserved ? 2 : 0);
+      const expected = { blockedByGlobal: 0, blockedByOwner: 0, blockedByFairness: 0, allowed: 0 };
+      for (const [index, ownerCount] of counts.entries()) {
+        const { retrySeconds } = admitApiRequest(state, method, path, owner(index), now);
+        if (!retrySeconds) expected.allowed++;
+        else if (retrySeconds === 40) expected.blockedByOwner++;
+        else {
+          assert.equal(retrySeconds, 30);
+          if (exhausted) expected.blockedByGlobal++;
+          else expected.blockedByFairness++;
+        }
+        assert.equal(retrySeconds, exhausted ? 30 : ownerCount >= limits.owner ? 40 : reserved && ownerCount >= half ? 30 : 0);
+      }
+      assert.deepEqual(item.activeOwnerAdmission, expected, `${category} at ${count}`);
+      assert.equal(JSON.stringify(state), before);
+      assert.doesNotMatch(JSON.stringify(item), /[a-f0-9]{64}|ownerKey/);
+    }
+  }
 });

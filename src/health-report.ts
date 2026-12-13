@@ -4,6 +4,23 @@ import { PublicError } from './util';
 
 type Trends = ReturnType<typeof buildHealthTrends>;
 
+function emptyDayRuns(buckets: Trends['buckets']) {
+  let trailingEmptyDays = 0, longestEmptyRunDays = 0;
+  let longestEmptyRun: { from: string; through: string } | null = null;
+  for (const [index, bucket] of buckets.entries()) {
+    if (bucket.samples > 0) {
+      trailingEmptyDays = 0;
+      continue;
+    }
+    trailingEmptyDays++;
+    if (trailingEmptyDays >= longestEmptyRunDays) {
+      longestEmptyRunDays = trailingEmptyDays;
+      longestEmptyRun = { from: buckets[index + 1 - trailingEmptyDays].day, through: bucket.day };
+    }
+  }
+  return { trailingEmptyDays, longestEmptyRunDays, longestEmptyRun };
+}
+
 export function buildHealthReport(trends: Trends) {
   const measuredNodes = trends.nodes.filter(node => node.coverage.state === 'measured').length;
   const measuredSampleCounts = trends.nodes.filter(node => node.coverage.state === 'measured')
@@ -32,13 +49,9 @@ export function buildHealthReport(trends: Trends) {
     ? Math.round(usablePredictions.reduce((sum, prediction) => sum + prediction.projectedSuccessRatePercent!, 0) /
       usablePredictions.length * 10) / 10 : null;
   const dailyBuckets = trends.buckets.slice(0, 30);
-  let consecutiveEmptyDays = 0;
-  let longestEmptyRunDays = 0;
-  for (const bucket of dailyBuckets) {
-    consecutiveEmptyDays = bucket.samples > 0 ? 0 : consecutiveEmptyDays + 1;
-    longestEmptyRunDays = Math.max(longestEmptyRunDays, consecutiveEmptyDays);
-  }
   const sampledDays = dailyBuckets.filter(bucket => bucket.samples > 0);
+  const latestDay = sampledDays.at(-1);
+  const allFailedDays = sampledDays.filter(bucket => bucket.failures === bucket.samples);
   const dailySampleCounts = sampledDays.map(bucket => bucket.samples);
   const sortedDailySampleCounts = dailySampleCounts.slice().sort((left, right) => left - right);
   const middleDailySampleCount = Math.floor(sortedDailySampleCounts.length / 2);
@@ -47,7 +60,8 @@ export function buildHealthReport(trends: Trends) {
       : (sortedDailySampleCounts[middleDailySampleCount - 1] + sortedDailySampleCounts[middleDailySampleCount]) / 2
     : null;
   const dailyCoverage = { windowDays: dailyBuckets.length, sampledDays: sampledDays.length,
-    longestEmptyRunDays,
+    latestSampledDay: latestDay?.day ?? null, ...emptyDayRuns(dailyBuckets),
+    allFailedDays: allFailedDays.length, latestAllFailedDay: allFailedDays.at(-1)?.day ?? null,
     emptyDays: dailyBuckets.length - sampledDays.length, complete: dailyBuckets.length > 0 && sampledDays.length === dailyBuckets.length,
     sampledDayPercent: dailyBuckets.length ? Math.round(sampledDays.length * 1000 / dailyBuckets.length) / 10 : null,
     minimumSamplesPerSampledDay: dailySampleCounts.length ? Math.min(...dailySampleCounts) : null,
@@ -56,7 +70,6 @@ export function buildHealthReport(trends: Trends) {
   const classifiedSamples = trends.summary.samples + trends.summary.skippedSamples + trends.summary.invalidSamples;
   const invalidSamplePercent = classifiedSamples
     ? Math.round(trends.summary.invalidSamples * 1000 / classifiedSamples) / 10 : null;
-  const latestDay = sampledDays.at(-1);
   const previousDay = sampledDays.at(-2);
   const consecutiveDays = latestDay && previousDay &&
     Date.parse(`${latestDay.day}T00:00:00.000Z`) - Date.parse(`${previousDay.day}T00:00:00.000Z`) === 86_400_000;
@@ -134,6 +147,8 @@ export async function healthReport(env: Env, url: URL, nowMs = Date.now()) {
 }
 
 export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
+  const { dailyCoverage } = report;
+  const { longestEmptyRun } = dailyCoverage;
   return [
     `SubHub health report ${report.generatedAt}`,
     `Status: ${report.status}`,
@@ -150,8 +165,10 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Forecast stale evidence: ${report.forecast.staleEvidenceNodes}`,
     `Forecast states: unknown=${report.forecast.states.unknown}; stable=${report.forecast.states.stable}; improving=${report.forecast.states.improving}; declining=${report.forecast.states.declining}`,
     `Forecast confidence: none=${report.forecast.confidence.none}; low=${report.forecast.confidence.low}; medium=${report.forecast.confidence.medium}; high=${report.forecast.confidence.high}`,
-    `Daily coverage: ${report.dailyCoverage.sampledDays}/${report.dailyCoverage.windowDays} UTC days sampled (${report.dailyCoverage.sampledDayPercent === null ? 'unknown' : report.dailyCoverage.sampledDayPercent + '%'}); ${report.dailyCoverage.emptyDays} empty; complete=${report.dailyCoverage.complete}; sample-count-min-median-max=${report.dailyCoverage.minimumSamplesPerSampledDay === null ? 'unknown' : `${report.dailyCoverage.minimumSamplesPerSampledDay}-${report.dailyCoverage.medianSamplesPerSampledDay}-${report.dailyCoverage.maximumSamplesPerSampledDay}`}`,
-    `Longest run of empty UTC days: ${report.dailyCoverage.longestEmptyRunDays}`,
+    `Daily coverage: ${dailyCoverage.sampledDays}/${dailyCoverage.windowDays} UTC days sampled (${dailyCoverage.sampledDayPercent === null ? 'unknown' : dailyCoverage.sampledDayPercent + '%'}); ${dailyCoverage.emptyDays} empty; complete=${dailyCoverage.complete}; sample-count-min-median-max=${dailyCoverage.minimumSamplesPerSampledDay === null ? 'unknown' : `${dailyCoverage.minimumSamplesPerSampledDay}-${dailyCoverage.medianSamplesPerSampledDay}-${dailyCoverage.maximumSamplesPerSampledDay}`}`,
+    `Trailing empty UTC days: ${dailyCoverage.trailingEmptyDays} (latest sampled day: ${dailyCoverage.latestSampledDay ?? 'none'})`,
+    `Longest run of empty UTC days: ${dailyCoverage.longestEmptyRunDays}${longestEmptyRun ? ` (${longestEmptyRun.from} through ${longestEmptyRun.through})` : ''}`,
+    `UTC days with only failed TCP checks: ${dailyCoverage.allFailedDays} (latest: ${dailyCoverage.latestAllFailedDay ?? 'none'})`,
     `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Invalid sample share: ${report.coverage.invalidSamplePercent === null ? 'unknown' : report.coverage.invalidSamplePercent + '%'}`,

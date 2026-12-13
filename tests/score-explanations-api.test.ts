@@ -87,6 +87,9 @@ test('score GET is read-only and explicit snapshots survive DO restart with hour
   assert.equal(first.status, 200);
   const result = await first.json() as any;
   assert.equal(result.nodes[0].score, 67);
+  assert.equal(result.nodes[0].snapshotComparison, null);
+  assert.equal(result.snapshotSummary.noBaseline, 1);
+  assert.equal(result.nextCursor, null);
   assert.deepEqual(result.history.nodes[0].snapshots, []);
   const afterRead = JSON.stringify(view.stored.get('score-snapshots'));
   assert.equal((await get()).status, 200);
@@ -102,5 +105,42 @@ test('score GET is read-only and explicit snapshots survive DO restart with hour
   assert.equal((await (await capture()).json() as any).captured, 0);
   assert.equal((await coordinator.fetch(view.request('/api/health/scores/snapshot', { unknown: true }, 'admin'))).status, 400);
   assert.doesNotMatch(JSON.stringify(restored), /PRIVATE|password|server/);
+  assert.equal(view.changes(), before);
+});
+
+test('administrator score pages compare only selected nodes across restart and reuse cached observations', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-13T12:00:00Z') });
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,history,created) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run('node-b', 'PRIVATE_NAME', '{}', 'trojan', 'PRIVATE_ENDPOINT', 443, 'fp-b', '[]', '2026-12-12');
+  const earlier = Date.now() - 3_600_000;
+  const snapshots = ['deleted-node', 'node-a', 'node-b'].map(nodeId => ({ nodeId, score: 100, samples: 3,
+    coverage: 'measured', at: earlier, observedThrough: earlier, windowDays: 7 }));
+  view.stored.set('score-snapshots', { version: 1, snapshots });
+  const before = view.changes();
+  let coordinator = view.restart();
+  const page = async (path: string) => {
+    const response = await coordinator.fetch(view.request(path, undefined, 'admin'));
+    assert.equal(response.status, 200);
+    return await response.json() as any;
+  };
+  const first = await page('/api/v1/health/scores?limit=1');
+  assert.equal(first.nextCursor, 'node-a');
+  assert.equal(first.snapshotSummary.lower, 1);
+  assert.equal(first.nodes[0].snapshotComparison.scoreDelta, -33);
+  assert.doesNotMatch(JSON.stringify(first), /node-b|deleted-node|PRIVATE/);
+  const cached = await page('/api/health/scores?limit=1');
+  assert.deepEqual(cached.nodes, first.nodes);
+  assert.equal(view.queries.filter(query => query.includes('length(history)')).length, 1);
+  coordinator = view.restart();
+  const second = await page(`/api/health/scores?limit=1&after=${first.nextCursor}`);
+  assert.equal(second.nextCursor, null);
+  assert.equal(second.snapshotSummary.noLongerScored, 1);
+  assert.equal(second.nodes[0].snapshotComparison.scoreDelta, null);
+  assert.doesNotMatch(JSON.stringify(second), /node-a|deleted-node|PRIVATE/);
+  const different = await page('/api/health/scores?ids=node-b&days=14');
+  assert.equal(different.snapshotSummary.noBaseline, 1);
+  assert.equal(different.nodes[0].snapshotComparison, null);
+  assert.deepEqual(view.stored.get('score-snapshots'), { version: 1, snapshots });
   assert.equal(view.changes(), before);
 });
