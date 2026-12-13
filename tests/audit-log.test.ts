@@ -4,6 +4,8 @@ import { auditExport } from '../src/audit-export.ts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_RETENTION_MS } from '../src/audit-log.ts';
 
 const now = Date.parse('2026-12-12T12:00:00Z');
+const recentWindow = { since: '2026-12-11T12:00:00.000Z', until: '2026-12-12T12:00:00.000Z' };
+const noRecentActivity = { ...recentWindow, entries: 0, byOutcome: { success: 0, rejected: 0, failed: 0 }, byAction: [] };
 test('audit retention is bounded, ordered, paginated and expiry removes old entries', () => {
   let state = normalizeAuditLog(undefined, now);
   for (let index = 0; index < 205; index++) state = appendAuditLog(state, { action: 'POST /api/settings', status: 200 }, now + index);
@@ -12,6 +14,9 @@ test('audit retention is bounded, ordered, paginated and expiry removes old entr
   const first = auditLogPage(JSON.parse(JSON.stringify(state)), new URL('https://panel.invalid/api/audit?limit=2'), now + 205);
   assert.deepEqual(first.retention, { maxEntries: 200, maxAgeDays: 7, retainedEntries: 200, capacityPercent: 100,
     expiringWithin24Hours: 0, expiringByOutcome: { success: 0, rejected: 0, failed: 0 }, expiringByAction: [],
+    recentActivity: { since: '2026-12-11T12:00:00.205Z', until: '2026-12-12T12:00:00.205Z',
+      entries: 200, byOutcome: { success: 200, rejected: 0, failed: 0 },
+      byAction: [{ action: 'POST /api/settings', count: 200 }] },
     expiryByAction: [{ action: 'POST /api/settings', retained: 200, expiringWithin24Hours: 0,
       nextExpiryAt: new Date(now + AUDIT_RETENTION_MS + 5).toISOString() }],
     expiringThrough: null, nextExpiryAt: null, oldestEntryAgeMs: 200 });
@@ -38,6 +43,7 @@ test('audit retention reports bounded evidence expiring within one day', () => {
   const result = auditLogPage(state, new URL('https://panel.invalid/api/audit'), now);
   assert.equal(result.retention.expiringWithin24Hours, 1);
   assert.equal(result.retention.retainedEntries, 3);
+  assert.deepEqual(result.retention.recentActivity, noRecentActivity);
   assert.equal(result.retention.oldestEntryAgeMs, AUDIT_RETENTION_MS - 60_000);
   assert.deepEqual(result.retention.expiringByOutcome, { success: 1, rejected: 0, failed: 0 });
   assert.equal(result.retention.nextExpiryAt, new Date(now + 60_000).toISOString());
@@ -64,6 +70,7 @@ test('expiring actions cover all retained evidence independently of pagination a
   assert.equal(page.matchingEntries, 2);
   const { retention } = page;
   assert.equal(retention.retainedEntries, 4);
+  assert.deepEqual(retention.recentActivity, noRecentActivity);
   assert.equal(retention.expiringWithin24Hours, 3);
   assert.equal(retention.nextExpiryAt, new Date(now + 1).toISOString());
   assert.equal(retention.expiringThrough, expiry(86_400_000));
@@ -98,7 +105,22 @@ test('empty audit retention reports unknown oldest-entry age', () => {
   assert.equal(result.retention.nextExpiryAt, null);
   assert.deepEqual(result.retention.expiringByAction, []);
   assert.deepEqual(result.retention.expiryByAction, []);
+  assert.deepEqual(result.retention.recentActivity, noRecentActivity);
   assert.equal(result.retention.expiringThrough, null);
+});
+
+test('recent audit activity covers the inclusive 24-hour window independently of filters and pagination', () => {
+  const state = { version: 1, sequence: 5, entries: [
+    { id: 1, at: new Date(now - 86_400_001).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: 2, at: new Date(now - 86_400_000).toISOString(), action: 'POST /api/settings', status: 403 },
+    { id: 3, at: new Date(now - 60_000).toISOString(), action: 'POST /api/restore', status: 503 },
+    { id: 4, at: new Date(now).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: 5, at: new Date(now + 1).toISOString(), action: 'POST /api/settings', status: 200 },
+  ] };
+  const page = auditLogPage(state, new URL('https://panel.invalid/api/audit?action=POST%20%2Fapi%2Fsettings&before=4&limit=1'), now);
+  assert.deepEqual(page.entries.map(entry => entry.id), [2]);
+  assert.deepEqual(page.retention.recentActivity, { ...recentWindow, entries: 3, byOutcome: { success: 1, rejected: 1, failed: 1 },
+    byAction: [{ action: 'POST /api/restore', count: 1 }, { action: 'POST /api/settings', count: 2 }] });
 });
 
 test('audit normalization strips arbitrary payload and only retains fixed actions and result metadata', () => {

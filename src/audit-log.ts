@@ -108,9 +108,16 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   let oldestAt: number | null = null, latestExpiringAt: number | null = null;
   const expiring: AuditEntry[] = [];
   const expiringByOutcome = { success: 0, rejected: 0, failed: 0 };
+  const recentActivityByOutcome = { success: 0, rejected: 0, failed: 0 };
+  const recentActivityEntries: AuditEntry[] = [];
+  const recentActivityStart = nowMs - 86_400_000;
   const expiryByAction = new Map<string, { retained: number; expiringWithin24Hours: number; nextExpiryAt: number }>();
   for (const entry of retained) {
     const at = Date.parse(entry.at);
+    if (at >= recentActivityStart) {
+      recentActivityEntries.push(entry);
+      recentActivityByOutcome[entry.outcome]++;
+    }
     if (oldestAt === null || at < oldestAt) oldestAt = at;
     const expiry = expiryByAction.get(entry.action) || { retained: 0, expiringWithin24Hours: 0, nextExpiryAt: at + AUDIT_RETENTION_MS };
     expiry.retained++;
@@ -129,6 +136,9 @@ export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
     retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10,
     expiringWithin24Hours: expiring.length, expiringByOutcome, expiringByAction: auditActionCounts(expiring),
+    recentActivity: { since: new Date(recentActivityStart).toISOString(), until: new Date(nowMs).toISOString(),
+      entries: recentActivityEntries.length, byOutcome: recentActivityByOutcome,
+      byAction: auditActionCounts(recentActivityEntries) },
     expiryByAction: [...expiryByAction].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([action, details]) => ({ action, retained: details.retained,
         expiringWithin24Hours: details.expiringWithin24Hours, nextExpiryAt: new Date(details.nextExpiryAt).toISOString() })),

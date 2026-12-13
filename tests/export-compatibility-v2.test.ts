@@ -25,10 +25,12 @@ test('per-format counts partition status and count each diagnostic code independ
   assert.deepEqual(plan.byFormat, [
     { format: 'clash', evaluatedNodes: 3, lossless: 1, partial: 1, unsupported: 1,
       losslessPercent: 33.3, partialPercent: 33.3, unsupportedPercent: 33.3, coverageBand: 'mostly_exportable', issueNodes: 2, missingCredentialNodes: 1,
+      readyNodes: 1, degradedNodes: 1, blockedNodes: 1,
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }] },
     { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
       losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
+      readyNodes: 0, degradedNodes: 0, blockedNodes: 3,
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }] },
   ]);
@@ -36,7 +38,8 @@ test('per-format counts partition status and count each diagnostic code independ
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|incomplete|plain|username|tuic/);
   assert.deepEqual(buildExportCompatibilityPlan([], ['base64']).byFormat, [
     { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
-      losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0, codeCounts: [], issueCounts: [] },
+      losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0,
+      readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [] },
   ]);
 });
 
@@ -76,6 +79,19 @@ test('sample coverage buckets distinguish lossless, partial, unsupported and bou
   assert.equal(nearby.unsupportedPercent, 50.1);
   assert.equal(nearby.coverageBand, 'mostly_unsupported');
   assert.throws(() => buildExportCompatibilityPlan([...inventory, plain], ['clash']), /范围无效/);
+});
+
+test('actionability counts partition the sample without treating missing credentials as ready', () => {
+  const plan = buildExportCompatibilityPlan([
+    { id: 'ready', detail: { type: 'http', server: 'edge.invalid', port: 443, username: 'user', password: 'secret' } },
+    { id: 'degraded', detail: { type: 'http', server: 'edge.invalid', port: 443, username: '' } },
+    { id: 'missing-credential', detail: { type: 'trojan', server: 'edge.invalid', port: 443, password: '' } },
+    { id: 'unsupported', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } },
+  ], ['clash']).byFormat[0];
+  assert.deepEqual([plan.readyNodes, plan.degradedNodes, plan.blockedNodes], [1, 1, 2]);
+  assert.equal(plan.readyNodes + plan.degradedNodes + plan.blockedNodes, plan.evaluatedNodes);
+  assert.equal(plan.issueNodes, 3);
+  assert.equal(plan.missingCredentialNodes, 1);
 });
 
 test('protocol coverage rejects unrecognized names and reports missing Snell keys without changing output', () => {

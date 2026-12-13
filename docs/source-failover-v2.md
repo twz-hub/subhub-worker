@@ -113,3 +113,19 @@ counts other currently eligible backups whose last success will still meet
 that limit. An observation exactly at the age limit still qualifies. These
 values help flag a fallback that may go stale before another notification
 can be sent. The preview does not schedule checks or save the returned state.
+
+## Phase 21 shared selection dependencies
+
+`selectionDependencies` shows how many groups rely on each selected source.
+`selectedAsPrimary` counts healthy primary selections. `selectedAsBackup`
+counts recommendations, including those in cooldown. Disabled groups and
+groups with no selection contribute nothing. The same source can have both
+roles across groups and appears only once, with at most 100 entries per plan.
+
+`groupsWithoutAlternative` counts groups that would have no eligible source
+left if this source became unavailable and every other observation stayed
+unchanged. A selected primary has an alternative if any backup qualifies.
+A selected backup needs at least one other eligible backup. The list sorts by
+groups without alternatives descending, then by total selections descending,
+then by source ID in ascending ASCII order. These counts describe the current
+preview. They do not measure traffic or change selection or notification state.

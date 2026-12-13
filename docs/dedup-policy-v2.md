@@ -75,3 +75,9 @@ is an aggregate only and does not alter keeper selection.
 单成员不形成候选重复组，API 不输出对应的 `keeperDecision`。内部计算保留对缺少次选成员的防御性处理。空候选计划的各原因计数均为零；`counts.keeperReasons` 统计实际重复组中各决定规则的数量，五项之和等于 `candidateGroups`。
 
 报告只返回相邻节点 ID 与规则类型，不返回排名字段的值、来源 ID 或指纹。排序规则、保留者、来源归属与规划器只读属性都不变；这些数值只用于人工复核 dry-run。
+
+## 二十期 字段信息互补性
+
+每个重复组新增 `fieldAvailability`，对六个固定字段报告保留者是否有值、其他重复成员中有值的成员数，以及信息是 `keeperOnly`（仅保留者有值）、`duplicateOnly`（仅重复成员有值）还是 `shared`（双方都有值）。未定义字段不算有值；`null` 按现有字段覆盖规则视为已定义。输出不包含字段内容或具体缺失成员 ID。
+
+全局 `groupsWithKeeperOnlyFields`、`groupsWithDuplicateOnlyFields` 分别统计至少有一个相应字段的候选组；`groupsWithComplementaryFields` 统计同一组同时包含保留者独有字段和重复成员独有字段的情况。这样可快速发现候选合并会丢失互补信息的组，再结合现有 `fieldGaps`、`fieldCoverage` 进行人工复核。此为只读提示，不改变保留者排序，也不表示系统会合并或迁移字段。

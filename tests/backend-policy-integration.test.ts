@@ -145,6 +145,9 @@ test('failover previews project the same backup freshness after restart without 
     const decision = body.decisions[0];
     assert.equal(decision.status, 'failover_recommended');
     assert.equal(decision.selectedSourceId, 'source-c');
+    assert.deepEqual(body.selectionDependencies, [
+      { sourceId: 'source-c', selectedAsPrimary: 0, selectedAsBackup: 1, groupsWithoutAlternative: 0 },
+    ]);
     assert.equal(decision.eligibleBackupAlternativesAfterSelection, 1);
     assert.equal(decision.primary.consecutiveSuccessesToEligibility, 3);
     assert.equal(decision.primary.eligibilityRecoveryUnavailableReason, null);
@@ -164,6 +167,9 @@ test('dedup finds same-name endpoint conflicts in a unique-fingerprint inventory
   assert.equal(result.status, 200);
   const body = await result.json() as any;
   assert.deepEqual(body.groups, []);
+  assert.equal(body.counts.groupsWithKeeperOnlyFields, 0);
+  assert.equal(body.counts.groupsWithDuplicateOnlyFields, 0);
+  assert.equal(body.counts.groupsWithComplementaryFields, 0);
   assert.equal(body.counts.conflictGroupsWithSharedNames, 1);
   assert.equal(body.conflicts[0].sharedNameCount, 1);
   assert.equal(body.conflicts[0].identitiesWithSharedNames, 2);
@@ -289,6 +295,7 @@ test('an otherwise lossless node with missing credentials is included once per a
   for (const item of issues.byFormat) {
     assert.equal(item.issueNodes, 1);
     assert.equal(item.missingCredentialNodes, 1);
+    assert.deepEqual([item.readyNodes, item.degradedNodes, item.blockedNodes], [1, 0, 1]);
   }
   assert.equal(view.changes(), before);
 });
@@ -310,6 +317,32 @@ test('audit page and export use the same filtered evidence across a coordinator 
   const afterExport = await (await view.call('/api/audit?limit=1', 'admin')).json() as any;
   assert.equal(afterExport.matchingEntries, 2);
   assert.equal(afterExport.entries[0].action, 'GET /api/audit/export');
+  assert.equal(view.changes(), before);
+});
+
+test('recent activity bounds reproduce the retained sample after restart without including newer operations', async context => {
+  const now = Date.parse('2026-12-13T12:00:00Z');
+  context.mock.timers.enable({ apis: ['Date'], now });
+  const view = fixture(context), before = view.changes();
+  view.stored.set('audit-log', { version: 1, entries: [
+    { id: 1, at: new Date(now).toISOString(), action: 'POST /api/restore', status: 503 },
+    { id: 2, at: new Date(now - 86_400_001).toISOString(), action: 'POST /api/settings', status: 200 },
+    { id: 3, at: new Date(now - 86_400_000).toISOString(), action: 'POST /api/settings', status: 403 },
+  ] });
+  view.restart();
+  const page = await (await view.call('/api/audit?outcome=success', 'admin')).json() as any;
+  assert.deepEqual(page.entries.map((entry: any) => entry.id), [2]);
+  const recent = page.retention.recentActivity;
+  const query = new URLSearchParams({ since: recent.since, until: recent.until });
+  context.mock.timers.tick(1);
+  for (const prefix of ['/api', '/api/v1']) {
+    view.restart();
+    const exported = await (await view.call(`${prefix}/audit/export?${query}`, 'admin')).json() as any;
+    assert.deepEqual(exported.entries.map((entry: any) => entry.id), [1, 3]);
+    assert.equal(exported.count, recent.entries);
+    assert.deepEqual(exported.summary.byOutcome, recent.byOutcome);
+    assert.deepEqual(exported.summary.byAction, recent.byAction);
+  }
   assert.equal(view.changes(), before);
 });
 

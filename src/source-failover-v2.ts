@@ -90,6 +90,7 @@ export interface SourceFailoverPlan {
   generatedAt: number;
   automaticSwitching: false;
   decisions: SourceFailoverDecision[];
+  selectionDependencies: Array<{ sourceId: string; selectedAsPrimary: number; selectedAsBackup: number; groupsWithoutAlternative: number }>;
   recoverySummary: { alreadyEligible: number; oneSuccess: number; multipleSuccesses: number;
     failureRateZero: number; counterLimit: number };
   state: SourceFailoverState;
@@ -288,9 +289,17 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
       cooldownEndProjection, backupBlockerCounts, primary, backups, notification });
   }
   const sourceHealth = new Map<string, SourceFailoverHealth>();
+  const dependencies = new Map<string, SourceFailoverPlan['selectionDependencies'][number]>();
   for (const decision of decisions) {
     sourceHealth.set(decision.primary.sourceId, decision.primary);
     for (const backup of decision.backups) sourceHealth.set(backup.sourceId, backup);
+    const selected = decision.selectedSourceId;
+    if (decision.status === 'disabled' || selected === null) continue;
+    const entry = dependencies.get(selected) ?? { sourceId: selected, selectedAsPrimary: 0, selectedAsBackup: 0, groupsWithoutAlternative: 0 };
+    if (decision.backupPriorityIndex === null) entry.selectedAsPrimary++;
+    else entry.selectedAsBackup++;
+    if ((decision.eligibleBackupAlternativesAfterSelection ?? decision.eligibleBackupCount) === 0) entry.groupsWithoutAlternative++;
+    dependencies.set(selected, entry);
   }
   const recovery = { alreadyEligible: 0, oneSuccess: 0, multipleSuccesses: 0, failureRateZero: 0, counterLimit: 0 };
   for (const item of sourceHealth.values()) {
@@ -300,6 +309,10 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     else if (item.eligibilityRecoveryUnavailableReason === 'failure_rate_zero') recovery.failureRateZero++;
     else recovery.counterLimit++;
   }
+  const selectionDependencies = [...dependencies.values()].sort((left, right) =>
+    right.groupsWithoutAlternative - left.groupsWithoutAlternative ||
+    (right.selectedAsPrimary + right.selectedAsBackup) - (left.selectedAsPrimary + left.selectedAsBackup) ||
+    (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0));
   return { version: 1, scope: 'advisory_source_failover_plan', generatedAt: nowMs, automaticSwitching: false,
-    decisions, recoverySummary: recovery, state: nextState };
+    decisions, selectionDependencies, recoverySummary: recovery, state: nextState };
 }

@@ -132,6 +132,20 @@ each actionable code, sorted by code. The denominator is `issueNodes`, not
 sample always returns an empty list. Existing `codeCounts` still covers all
 diagnostic codes and uses `evaluatedNodes` as its sample.
 
+## Phase 20 actionable readiness
+
+Each per-format summary now partitions the evaluated sample into:
+
+- `readyNodes`: lossless diagnostics with all known required credentials present.
+- `degradedNodes`: partial diagnostics with all known required credentials present.
+- `blockedNodes`: unsupported diagnostics or any diagnostic missing a known required credential.
+
+The three counts sum to `evaluatedNodes`, including in summary and issues-only
+views. Unknown protocols have no known credential schema and are blocked when
+their format status is unsupported. These counts summarize the current
+filtered, bounded sample only; they do not inspect credential validity or
+guarantee client acceptance. They do not alter exporter output.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

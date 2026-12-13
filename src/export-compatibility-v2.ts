@@ -36,6 +36,9 @@ export interface ExportCompatibilityPlan {
     coverageBand: 'no_samples' | 'all_lossless' | 'all_exportable_with_loss' | 'mostly_exportable' | 'evenly_split' | 'mostly_unsupported' | 'all_unsupported';
     issueNodes: number;
     missingCredentialNodes: number;
+    readyNodes: number;
+    degradedNodes: number;
+    blockedNodes: number;
     codeCounts: Array<{ code: string; count: number }>;
     issueCounts: Array<{ code: string; count: number }>;
   }>;
@@ -178,7 +181,7 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
   const byFormat = selected.map((format, index) => {
     const counts = { lossless: 0, partial: 0, unsupported: 0 };
     const codes = new Map<string, number>();
-    let issueNodes = 0, missingCredentialNodes = 0;
+    let issueNodes = 0, missingCredentialNodes = 0, readyNodes = 0, degradedNodes = 0, blockedNodes = 0;
     const issueCodes = new Map<string, number>();
     for (const node of nodes) {
       const item = node.diagnostics[index];
@@ -186,6 +189,9 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
       counts[item.status]++;
       if (hasExportIssue(item)) issueNodes++;
       if (item.missingCredentialCount > 0) missingCredentialNodes++;
+      if (item.status === 'unsupported' || item.missingCredentialCount > 0) blockedNodes++;
+      else if (item.status === 'partial') degradedNodes++;
+      else readyNodes++;
       for (const code of item.codes) codes.set(code, (codes.get(code) ?? 0) + 1);
       if (hasExportIssue(item)) for (const { code } of item.issues) issueCodes.set(code, (issueCodes.get(code) ?? 0) + 1);
     }
@@ -195,7 +201,7 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     return { format, evaluatedNodes: nodes.length, ...counts,
       losslessPercent: percentage(counts.lossless), partialPercent: percentage(counts.partial),
       unsupportedPercent: percentage(counts.unsupported), coverageBand: coverageBand(counts.lossless, counts.partial, counts.unsupported),
-      issueNodes, missingCredentialNodes, codeCounts, issueCounts };
+      issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes, codeCounts, issueCounts };
   });
   return { version: 1, scope: 'bounded_export_compatibility_preview', formats: selected, nodes, summary, byFormat };
 }

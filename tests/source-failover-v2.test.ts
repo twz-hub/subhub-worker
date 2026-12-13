@@ -376,3 +376,42 @@ test('strict policy validation rejects duplicate or unsafe groups and disabled p
   const disabled = planSourceFailover({ ...policy, enabled: false }, { sources: {} }, undefined, now);
   assert.equal(disabled.decisions[0].status, 'disabled');
 });
+
+test('shared selections count both roles and isolate groups losing their last option even in cooldown', () => {
+  const groups = [
+    { id: 'healthy', primarySourceId: 'shared', backupSourceIds: ['blocked'] },
+    { id: 'only', primarySourceId: 'bad', backupSourceIds: ['blocked', 'shared'] },
+    { id: 'spare', primarySourceId: 'bad', backupSourceIds: ['shared', 'other'] },
+    { id: 'other', primarySourceId: 'other', backupSourceIds: ['shared'] },
+    { id: 'held', primarySourceId: 'unknown', backupSourceIds: ['shared'] },
+    { id: 'none', primarySourceId: 'bad', backupSourceIds: ['blocked'] },
+  ];
+  const observations = { sources: { shared: obs(4, 4), bad: obs(4, 1), blocked: obs(1, 1), other: obs(4, 3) } };
+  const report = planSourceFailover({ ...policy, groups }, observations, undefined, now);
+  assert.deepEqual(report.selectionDependencies, [
+    { sourceId: 'shared', selectedAsPrimary: 1, selectedAsBackup: 2, groupsWithoutAlternative: 2 },
+    { sourceId: 'other', selectedAsPrimary: 1, selectedAsBackup: 0, groupsWithoutAlternative: 0 },
+  ]);
+  const cooling = planSourceFailover({ ...policy, groups }, observations, report.state, now + 1);
+  assert.equal(cooling.decisions[1].status, 'cooldown');
+  assert.deepEqual(cooling.selectionDependencies, report.selectionDependencies);
+  assert.deepEqual(cooling.state, report.state);
+  const disabled = planSourceFailover({ ...policy, groups, enabled: false }, observations, undefined, now);
+  assert.deepEqual(disabled.selectionDependencies, []);
+});
+
+test('selection dependency order prioritizes last options then frequency and ASCII ID across 100 groups', () => {
+  const groups = Array.from({ length: 100 }, (_, index) => ({
+    id: `group-${index}`, primarySourceId: ['z', 'Z', '__proto__', 'other'][index] ?? 'shared',
+    backupSourceIds: index < 3 ? [] : ['z'],
+  }));
+  const sources = Object.fromEntries(['shared', 'other', '__proto__', 'Z', 'z'].map(id => [id, obs(4, 4)]));
+  const report = planSourceFailover({ ...policy, groups }, { sources }, undefined, now);
+  assert.deepEqual(report.selectionDependencies, [
+    { sourceId: 'Z', selectedAsPrimary: 1, selectedAsBackup: 0, groupsWithoutAlternative: 1 },
+    { sourceId: '__proto__', selectedAsPrimary: 1, selectedAsBackup: 0, groupsWithoutAlternative: 1 },
+    { sourceId: 'z', selectedAsPrimary: 1, selectedAsBackup: 0, groupsWithoutAlternative: 1 },
+    { sourceId: 'shared', selectedAsPrimary: 96, selectedAsBackup: 0, groupsWithoutAlternative: 0 },
+    { sourceId: 'other', selectedAsPrimary: 1, selectedAsBackup: 0, groupsWithoutAlternative: 0 },
+  ]);
+});

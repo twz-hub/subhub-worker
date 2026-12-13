@@ -47,6 +47,8 @@ export interface DedupPolicyV2Plan {
     keeperMissingFieldCount: number;
     keeperConflictingFieldCount: number;
     fullyPopulatedConflictFields: number;
+    fieldAvailability: Array<{ field: string; keeperPresent: boolean; duplicatePresent: number;
+      keeperOnly: boolean; duplicateOnly: boolean; shared: boolean }>;
     fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number;
       keeperValuePresent: boolean; keeperValueMembers: number | null; otherValueMembers: number | null;
       keeperAgreementPercent: number | null }>;
@@ -57,6 +59,7 @@ export interface DedupPolicyV2Plan {
     identitiesWithMultipleSources: number; sharedNameCount: number; identitiesWithSharedNames: number;
     reason: 'same-endpoint-different-identity' }>;
   counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
+    groupsWithKeeperOnlyFields: number; groupsWithDuplicateOnlyFields: number; groupsWithComplementaryFields: number;
     redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number;
     keeperReasons: Record<DedupKeeperReason, number> };
 }
@@ -212,8 +215,13 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     const fieldConflicts: DedupPolicyV2Plan['groups'][number]['fieldConflicts'] = [];
     const fieldGaps: DedupPolicyV2Plan['groups'][number]['fieldGaps'] = [];
     const fieldCoverage: DedupPolicyV2Plan['groups'][number]['fieldCoverage'] = [];
+    const fieldAvailability: DedupPolicyV2Plan['groups'][number]['fieldAvailability'] = [];
     for (const field of fields) {
       const present = members.filter(node => node[field] !== undefined);
+      const keeperPresent = keeper[field] !== undefined;
+      const duplicatePresent = present.length - (keeperPresent ? 1 : 0);
+      fieldAvailability.push({ field, keeperPresent, duplicatePresent, keeperOnly: keeperPresent && duplicatePresent === 0,
+        duplicateOnly: !keeperPresent && duplicatePresent > 0, shared: keeperPresent && duplicatePresent > 0 });
       const missing = members.length - present.length;
       const values = new Map<unknown, number>();
       for (const node of present) values.set(node[field], (values.get(node[field]) ?? 0) + 1);
@@ -244,7 +252,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       keeperConflictingFieldCount: fieldConflicts.filter(conflict => conflict.keeperValuePresent).length,
       fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
         fieldCoverage.find(coverage => coverage.field === conflict.field)?.state === 'complete').length,
-      fieldConflicts, fieldGaps, fieldCoverage });
+      fieldConflicts, fieldGaps, fieldCoverage, fieldAvailability });
   }
   const conflicts: DedupPolicyV2Plan['conflicts'] = [];
   for (const members of endpoints.values()) {
@@ -284,6 +292,10 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
   return { version: 2, scope: 'non_destructive_cross_source_dedup_plan', policy, groups, conflicts,
     counts: { nodes: input.length, candidateGroups: groups.length,
       groupsWithDuplicateOnlySources: groups.filter(group => group.sourceCoverage.duplicateOnlySources > 0).length,
+      groupsWithKeeperOnlyFields: groups.filter(group => group.fieldAvailability.some(field => field.keeperOnly)).length,
+      groupsWithDuplicateOnlyFields: groups.filter(group => group.fieldAvailability.some(field => field.duplicateOnly)).length,
+      groupsWithComplementaryFields: groups.filter(group => group.fieldAvailability.some(field => field.keeperOnly) &&
+        group.fieldAvailability.some(field => field.duplicateOnly)).length,
       redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
       conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
       conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length, keeperReasons } };

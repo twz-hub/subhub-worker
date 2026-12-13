@@ -36,6 +36,17 @@ test('dedup v2 is deterministic, manual-first by default, and reports field conf
     { field: 'port', presentNodes: 0, missingNodes: 3, state: 'absent' },
     { field: 'type', presentNodes: 0, missingNodes: 3, state: 'absent' },
   ]);
+  assert.deepEqual(result.groups[0].fieldAvailability, [
+    { field: 'name', keeperPresent: true, duplicatePresent: 2, keeperOnly: false, duplicateOnly: false, shared: true },
+    { field: 'country', keeperPresent: false, duplicatePresent: 0, keeperOnly: false, duplicateOnly: false, shared: false },
+    { field: 'node_group', keeperPresent: true, duplicatePresent: 0, keeperOnly: true, duplicateOnly: false, shared: false },
+    { field: 'server', keeperPresent: true, duplicatePresent: 2, keeperOnly: false, duplicateOnly: false, shared: true },
+    { field: 'port', keeperPresent: false, duplicatePresent: 0, keeperOnly: false, duplicateOnly: false, shared: false },
+    { field: 'type', keeperPresent: false, duplicatePresent: 0, keeperOnly: false, duplicateOnly: false, shared: false },
+  ]);
+  assert.equal(result.counts.groupsWithKeeperOnlyFields, 1);
+  assert.equal(result.counts.groupsWithDuplicateOnlyFields, 0);
+  assert.equal(result.counts.groupsWithComplementaryFields, 0);
   assert.deepEqual(result, buildDedupPolicyV2([...nodes].reverse()));
   assert.deepEqual(nodes, snapshot);
 });
@@ -250,6 +261,31 @@ test('dedup summarizes only conflicts with complete field coverage', () => {
     { id: 'two', fingerprint, name: 'second' },
   ]);
   assert.equal(complete.groups[0].fullyPopulatedConflictFields, 1);
+});
+
+test('field availability identifies complementary information without exposing values or changing the keeper', () => {
+  const nodes = [
+    { id: 'manual', fingerprint, source: 'manual', name: 'PRIVATE_KEEPER', country: 'US' },
+    { id: 'feed-a', fingerprint, sourceId: 'feed-a', name: 'PRIVATE_DUPLICATE', server: 'PRIVATE_HOST' },
+    { id: 'feed-b', fingerprint, sourceId: 'feed-b', port: 443, type: 'trojan' },
+  ];
+  const plan = buildDedupPolicyV2(nodes);
+  const group = plan.groups[0];
+  assert.equal(group.keeperId, 'manual');
+  assert.deepEqual(group.fieldAvailability, [
+    { field: 'name', keeperPresent: true, duplicatePresent: 1, keeperOnly: false, duplicateOnly: false, shared: true },
+    { field: 'country', keeperPresent: true, duplicatePresent: 0, keeperOnly: true, duplicateOnly: false, shared: false },
+    { field: 'node_group', keeperPresent: false, duplicatePresent: 0, keeperOnly: false, duplicateOnly: false, shared: false },
+    { field: 'server', keeperPresent: false, duplicatePresent: 1, keeperOnly: false, duplicateOnly: true, shared: false },
+    { field: 'port', keeperPresent: false, duplicatePresent: 1, keeperOnly: false, duplicateOnly: true, shared: false },
+    { field: 'type', keeperPresent: false, duplicatePresent: 1, keeperOnly: false, duplicateOnly: true, shared: false },
+  ]);
+  assert.equal(plan.counts.groupsWithKeeperOnlyFields, 1);
+  assert.equal(plan.counts.groupsWithDuplicateOnlyFields, 1);
+  assert.equal(plan.counts.groupsWithComplementaryFields, 1);
+  assert.doesNotMatch(JSON.stringify(plan), /PRIVATE_KEEPER|PRIVATE_DUPLICATE|PRIVATE_HOST/);
+  assert.deepEqual(plan, buildDedupPolicyV2([...nodes].reverse()));
+  assert.equal(buildDedupPolicyV2(nodes, { keeperPriority: 'pinned-first' }).groups[0].keeperId, 'manual');
 });
 
 test('dedup source coverage counts cross-source links without exposing source payloads', () => {

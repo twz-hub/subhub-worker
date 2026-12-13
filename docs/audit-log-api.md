@@ -43,6 +43,10 @@ retained entry is due to expire within that window and does not change cleanup.
 
 十九期新增 `retention.expiryByAction`，按动作名升序列出所有当前保留动作及 `{ action, retained, expiringWithin24Hours, nextExpiryAt }`。`nextExpiryAt` 是该动作最早单条记录的七天过期时刻，即 `at + 7 * 24h`。未来 24 小时到期计数按保留记录计算，完整覆盖时间乱序及当前游标页之外的记录。它提供到期时刻估算，不冻结后续淘汰顺序。
 
+二十期新增 `retention.recentActivity`，统计查询时刻往前 24 小时内仍保留的操作。`entries` 为总数，`byOutcome` 固定包含三类结果，`byAction` 按固定动作名升序。统计覆盖最多 200 条保留记录，不受筛选、游标或分页影响。操作频繁时，较早的记录可能已被淘汰。
+
+`recentActivity.since` 和 `recentActivity.until` 为包含两端的 UTC 毫秒时间，可直接用作 `GET /api/audit/export` 的同名参数。保留记录不变时，导出的 `count`、`summary.byOutcome` 和 `summary.byAction` 分别与这三项统计一致。两次请求间仍可能发生容量淘汰，时间范围不会冻结记录。
+
 若 `expiringThrough` 有值，可将它作为 `GET /api/audit/export?until=<时间>` 的截止时间。只传 `until` 且保留记录未变时，导出的 `summary.byAction` 与 `retention.expiringByAction` 一致。可叠加 `action` 只下载一种操作。`nextExpiryAt` 表示全局最早清理时间；`expiryByAction[].nextExpiryAt` 表示对应动作最早清理时间，用作全局截止时间会选到其他记录。两次请求间仍可能发生过期或容量淘汰。
 
 这是有界运维留痕，不是不可篡改、不可抵赖或完整安全审计。记录处理异常只输出固定 `audit_record_deferred`，不得使已完成业务变成失败响应；DO 持久化整体失败仍沿用既有失败行为。原始错误不进入审计；异常响应沿应用已有错误脱敏逻辑处理。
