@@ -9,6 +9,7 @@
   const text = (value, fallback = '') => typeof value === 'string' && value.length <= MAX_TEXT ? value : fallback;
   const language = value => value === 'en' ? 'en' : 'zh';
   const words = (zh, en, lang) => language(lang) === 'en' ? en : zh;
+  const normalizeSearch = value => value.normalize('NFC').toLocaleLowerCase();
   const address = item => {
     if (!item.server) return item.port === null ? '—' : ':' + item.port;
     const host = item.server.includes(':') && !item.server.startsWith('[') ? '[' + item.server + ']' : item.server;
@@ -266,10 +267,10 @@
     const draw = () => {
       if (!current()) return;
       list.replaceChildren();
-      const terms = query.split(/\s+/).filter(Boolean);
+      const terms = query.split(/\s+/).filter(Boolean).map(normalizeSearch);
       const shown = data.items.filter(item => {
         if (active !== 'all' && active !== (item.duplicate ? 'duplicate' : 'new')) return false;
-        const fields = (item.name + ' ' + item.type + ' ' + item.country).toLocaleLowerCase();
+        const fields = normalizeSearch(item.name + ' ' + item.type + ' ' + item.country);
         return terms.every(term => fields.includes(term));
       });
       conflicts?.clear();
@@ -295,7 +296,7 @@
     };
     filters.forEach(([value, label]) => { const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label + ' (' + previewCounts[value] + ')'; button.setAttribute('aria-pressed', String(value === active)); button.addEventListener('click', () => { if (!current()) return; active = value; buttons.forEach((node, key) => node.setAttribute('aria-pressed', String(key === active))); draw(); }); buttons.set(value, button); controls.appendChild(button); });
     const updateSearch = () => {
-      const next = search.value.slice(0, search.maxLength).trim().toLocaleLowerCase();
+      const next = normalizeSearch(search.value.slice(0, search.maxLength).trim());
       if (next === query) return;
       query = next;
       draw();

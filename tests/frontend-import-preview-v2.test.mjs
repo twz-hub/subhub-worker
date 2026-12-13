@@ -330,6 +330,23 @@ test('local import preview search includes normalized region without revealing h
   assert.match(flatten(view.list), /edge-a/);
   assert.doesNotMatch(flatten(view.list), /edge-b|secret-a/);
 });
+
+test('local import preview search matches canonically equivalent composed and decomposed accents', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 2, items: [
+    { name: 'Café Tokyo', type: 'vless', country: 'JP', server: 'secret-a.invalid' },
+    { name: 'Cafe Osaka', type: 'ss', country: 'JP', server: 'secret-b.invalid' },
+  ] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children || []).find(child => child.type === 'search');
+  search.value = 'Cafe\u0301'; search.events.input();
+  assert.match(flatten(view.list), /Café Tokyo/);
+  assert.doesNotMatch(flatten(view.list), /Cafe Osaka/);
+  search.value = 'Café'; search.events.input();
+  assert.match(flatten(view.list), /Café Tokyo/);
+  assert.doesNotMatch(flatten(view.list), /Cafe Osaka/);
+  assert.doesNotMatch(flatten(view.list), /secret-/);
+});
 test('unordered preview keywords must all match the same name, protocol and region sample', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 4, items: [
