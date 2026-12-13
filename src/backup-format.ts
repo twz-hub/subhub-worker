@@ -25,6 +25,7 @@ export function parseBackup(text: string): Record<string, any> {
 }
 
 export function backupUtf8ByteLength(text: string, maximum = Number.POSITIVE_INFINITY): number | null {
+  if (maximum !== Number.POSITIVE_INFINITY && (!Number.isSafeInteger(maximum) || maximum < 0)) return null;
   let bytes = 0;
   for (let index = 0; index < text.length; index++) {
     const code = text.charCodeAt(index);

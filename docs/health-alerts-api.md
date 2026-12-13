@@ -29,6 +29,9 @@ empty selection). Unlike `matchedPercent`, its denominator includes nodes with
 unknown evidence; this is contextual only and does not change matching.
 
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
+Phase 16 adds `suppressionUntil`, the UTC instant when the active suppression
+window ends; it is null when notification is not suppressed. It corresponds
+to `suppressionRemainingMs` and does not change notification timing.
 
 管理员设置字段 `health_alert_rules` 默认 `{"enabled":false,"rules":[]}`。规则不开启时不产生异常通知，不改变测活频率或 D1 写入策略。规则基于 `/api/health/trends` 的有界 TCP 保留历史，不代表完整协议连通性或供应商 SLA。
 

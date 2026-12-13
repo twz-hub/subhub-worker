@@ -66,6 +66,9 @@ test('backup UTF-8 byte measurement matches TextEncoder without allocating a sec
   }
   assert.equal(backupUtf8ByteLength('🌏', 3), null);
   assert.equal(backupUtf8ByteLength('🌏', 4), 4);
+  assert.equal(backupUtf8ByteLength('ascii', -1), null);
+  assert.equal(backupUtf8ByteLength('ascii', 1.5), null);
+  assert.equal(backupUtf8ByteLength('ascii', Number.NaN), null);
 });
 
 test('backup parser enforces the UTF-8 byte limit before parsing oversized content', () => {

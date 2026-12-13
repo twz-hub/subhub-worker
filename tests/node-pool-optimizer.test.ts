@@ -57,6 +57,7 @@ test('pool plan reports selected and deferred priority coverage without changing
     { reason: 'pinned', eligible: 1, selected: 1, deferred: 0, selectedPercent: 100, deferredPercent: 0 },
     { reason: 'oldest_check', eligible: 2, selected: 0, deferred: 2, selectedPercent: 0, deferredPercent: 100 },
   ]);
+  assert.equal(plan.metrics.deferredPriorityBuckets, 1);
 });
 
 test('empty priority buckets use null coverage rather than a fabricated percentage', () => {
@@ -77,10 +78,12 @@ test('selected inventory coverage is rounded and unknown for an empty inventory'
   assert.equal(partial.metrics.selectedInventoryPercent, 33.3);
   assert.equal(partial.metrics.deferredCount, 2);
   assert.equal(partial.metrics.deferredInventoryPercent, 66.7);
+  assert.equal(partial.metrics.deferredPriorityBuckets, 1);
   assert.equal(partial.metrics.limitReached, true);
   assert.equal(planNodePoolBatch([], 1).metrics.selectedInventoryPercent, null);
   assert.equal(planNodePoolBatch([], 1).metrics.deferredCount, 0);
   assert.equal(planNodePoolBatch([], 1).metrics.deferredInventoryPercent, null);
+  assert.equal(planNodePoolBatch([], 1).metrics.deferredPriorityBuckets, 0);
   assert.equal(planNodePoolBatch([], 1).metrics.limitReached, false);
   assert.equal(planNodePoolBatch([], 1).metrics.cursorWrappedPercent, null);
   assert.equal(planNodePoolBatch([{ id: 'a', lastCheckAt: null, pinned: false }], 3).metrics.limitReached, false);
@@ -122,6 +125,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     cursorWrappedPercent: 0,
     selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null,
+    deferredPriorityBuckets: 3,
     priorityBuckets: [
       { reason: 'never_checked', eligible: 295, selected: 3, deferred: 292, selectedPercent: 1, deferredPercent: 99 },
       { reason: 'pinned', eligible: 128, selected: 0, deferred: 128, selectedPercent: 0, deferredPercent: 100 },

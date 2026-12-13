@@ -43,3 +43,7 @@ Phase 15 adds `deferredPercent` to each fixed priority bucket, reporting the
 share of currently eligible candidates in that bucket omitted from this plan,
 rounded to one decimal place. Empty buckets report `null`. It complements
 `selectedPercent` and does not affect candidate selection.
+
+Phase 16 adds `metrics.deferredPriorityBuckets`, the number of fixed priority
+categories with at least one deferred candidate (0–3). This compact summary
+does not expose identities or alter selection.

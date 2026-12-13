@@ -183,4 +183,5 @@ test('source SLA summary counts stale-success breaches separately from other bre
   ], { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 0.5 }, now);
   assert.equal(result.summary.breached, 2);
   assert.equal(result.summary.staleSuccesses, 1);
+  assert.equal(result.summary.failureRateBreaches, 1);
 });

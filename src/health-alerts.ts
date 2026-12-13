@@ -96,7 +96,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
   const previous = normalizeHealthAlertState(inputState, now);
   const state: HealthAlertState = { version: 2, rules: [] };
   const active: Array<{ ruleId: string; code: string; matchedNodes: number; suppressed: boolean;
-    suppressionRemainingMs: number | null; notify: boolean }> = [];
+    suppressionRemainingMs: number | null; suppressionUntil: string | null; notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
     eligiblePercent: number | null; matchedPercent: number | null; oldestEligibleEvidenceAgeMs: number | null;
     medianEligibleEvidenceAgeMs: number | null; p90EligibleEvidenceAgeMs: number | null;
@@ -143,7 +143,10 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       const suppressed = ongoing && now - retained.lastNotifiedAt < rule.suppressSeconds * 1000;
       const suppressionRemainingMs = suppressed
         ? Math.max(0, rule.suppressSeconds * 1000 - (now - retained.lastNotifiedAt)) : null;
-      active.push({ ruleId: rule.id, code: CODES[rule.metric], matchedNodes, suppressed, suppressionRemainingMs, notify: !suppressed });
+      const suppressionUntil = suppressed
+        ? new Date(retained.lastNotifiedAt + rule.suppressSeconds * 1000).toISOString() : null;
+      active.push({ ruleId: rule.id, code: CODES[rule.metric], matchedNodes, suppressed,
+        suppressionRemainingMs, suppressionUntil, notify: !suppressed });
       const lastNotifiedAt = suppressed ? retained.lastNotifiedAt : now;
       state.rules.push({ id: rule.id, signature: policySignature, lastNotifiedAt, active: true });
       if (!suppressed && !notifications.includes(CODES[rule.metric])) notifications.push(CODES[rule.metric]);

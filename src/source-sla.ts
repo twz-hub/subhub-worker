@@ -99,5 +99,6 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
       breached: sources.filter(row => row.status === 'breached').length,
       unknown: sources.filter(row => row.status === 'unknown').length,
-      staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length } };
+      staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length,
+      failureRateBreaches: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_FAILURE_RATE_EXCEEDED')).length } };
 }

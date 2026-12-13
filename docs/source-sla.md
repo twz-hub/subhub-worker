@@ -58,6 +58,11 @@ Phase 16 adds `summary.staleSuccesses`, the count of sources with the fixed
 `SLA_SYNC_SUCCESS_STALE` finding. It is a bounded subset of `summary.breached`
 and separates freshness breaches from failure-rate breaches without exposing
 additional source data or changing per-source evaluation.
+
+Phase 17 adds `summary.failureRateBreaches`, the count of sources with the
+fixed `SLA_SYNC_FAILURE_RATE_EXCEEDED` finding. A source may be counted in both
+breach summaries when both findings apply; the fields are diagnostic and do
+not change per-source evaluation.
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。
