@@ -82,10 +82,26 @@
     save();
     message = text('已恢复默认外观。', 'Default appearance restored.'); render(); return true;
   }
+  function syncStored(event) {
+    if (event.key !== key && event.key !== null) return;
+    let next = defaults();
+    if (event.key !== null && typeof event.newValue === 'string' && event.newValue.length <= 512) {
+      try { next = normalize(JSON.parse(event.newValue)) || defaults(); } catch {}
+    }
+    if (same(applied, next)) return;
+    const unchangedDraft = same(draft, applied);
+    applied = { ...next };
+    if (unchangedDraft) draft = { ...applied };
+    previous = null;
+    paint(applied);
+    message = text('另一个标签页已更改已应用主题。', 'The applied theme changed in another tab.');
+    render();
+  }
   function render() {
     if (!root) return;
     if (!allowed() || owner !== dependencies.epoch?.()) { clear(); return; }
-    const focusField = document.activeElement?.dataset?.themeField;
+    const activeDataset = document.activeElement?.dataset || {};
+    const focusField = activeDataset.themeField, focusPalette = activeDataset.palette, focusCorners = activeDataset.corners;
     let focusTarget = null;
     const captured = owner, version = ++revision;
     root.replaceChildren(); root.hidden = false;
@@ -112,7 +128,7 @@
       const choices = [...paletteChoices.children]; const index = choices.indexOf(document.activeElement);
       if (index < 0 || !choices.length) return;
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
-      event.preventDefault(); choices[next].focus();
+      event.preventDefault(); choices.forEach((choice, choiceIndex) => { choice.tabIndex = choiceIndex === next ? 0 : -1; }); choices[next].focus();
     });
     for (const [value, title, color] of [
       ['default', text('默认配色', 'Default palette'), '#347b50'],
@@ -125,7 +141,7 @@
       choice.tabIndex = draft.palette === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
       choice.setAttribute('aria-label', title + text('，只更新本地预览', ', updates local preview only'));
       choice.style.setProperty('--theme-choice-color', color);
-      if (focusField === 'palette-choice' && document.activeElement?.dataset?.palette === value) focusTarget = choice;
+      if (focusField === 'palette-choice' && focusPalette === value) focusTarget = choice;
       choice.addEventListener('click', () => { if (current(captured, version)) preview({ ...draft, palette: value }); });
       paletteChoices.appendChild(choice);
     }
@@ -137,7 +153,7 @@
       const choices = [...cornerChoices.children]; const index = choices.indexOf(document.activeElement);
       if (index < 0 || !choices.length) return;
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : Math.max(0, Math.min(choices.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
-      event.preventDefault(); choices[next].focus();
+      event.preventDefault(); choices.forEach((choice, choiceIndex) => { choice.tabIndex = choiceIndex === next ? 0 : -1; }); choices[next].focus();
     });
     for (const [value, title] of [
       ['default', text('默认圆角', 'Default corners')],
@@ -149,7 +165,7 @@
       choice.tabIndex = draft.corners === value ? 0 : -1; choice.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
       choice.setAttribute('aria-pressed', String(draft.corners === value));
       choice.addEventListener('click', () => { if (current(captured, version)) preview({ ...draft, corners: value }); });
-      if (focusField === 'corner-choice' && document.activeElement?.dataset?.corners === value) focusTarget = choice;
+      if (focusField === 'corner-choice' && focusCorners === value) focusTarget = choice;
       cornerChoices.appendChild(choice);
     }
     root.appendChild(cornerChoices);
@@ -171,14 +187,16 @@
     root.appendChild(comparison);
     root.appendChild(create('p', text('两种明暗样例仅供比较，不切换页面主题。预设强调文字与白字按钮在样例背景上的对比度至少为 4.5:1；不代表所有设备或自定义浏览器样式的验收。', 'Both mode samples are for comparison and do not switch the page theme. Preset accent text and white button labels have at least 4.5:1 contrast on sample backgrounds; this does not verify every device or browser customization.')));
     const summary = create('p', text('已应用：', 'Applied: ') + describe(applied) + text('；当前预览：', '; Preview: ') + describe(draft)); summary.className = 'theme-editor-summary'; root.appendChild(summary);
-    const actions = create('div'); actions.className = 'theme-editor-controls';
+    const actions = create('div'); actions.className = 'theme-editor-controls'; let applyButton = null;
     for (const [field, label, action] of [['apply', text('应用主题', 'Apply theme'), apply], ['discard', text('放弃预览', 'Discard preview'), discard], ['undo', text('撤销上次操作', 'Undo last action'), undo], ['reset', text('恢复默认', 'Restore defaults'), reset]]) {
       const button = create('button', label); button.type = 'button'; button.className = 'btn btn-ghost';
       button.disabled = field === 'undo' ? !previous : field === 'discard' && same(draft, applied);
       button.dataset.themeField = field;
+      if (field === 'apply') applyButton = button;
       if (focusField === field) focusTarget = button;
       button.addEventListener('click', () => { if (current(captured, version)) action(); }); actions.appendChild(button);
     }
+    if (focusTarget?.disabled) focusTarget = applyButton;
     root.appendChild(actions);
     const pending = same(draft, applied) ? text('预览与已应用主题一致。', 'Preview matches the applied theme.') : text('有尚未应用的主题预览；页面外观未改变。', 'Theme preview has unapplied changes; page appearance is unchanged.');
     const status = create('p', [message, pending, persisted ? '' : text('浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', 'Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')].filter(Boolean).join(' '));
@@ -198,6 +216,7 @@
     const saved = localStorage.getItem(key);
     if (saved && saved.length <= 512) applied = normalize(JSON.parse(saved)) || defaults();
   } catch { persisted = false; }
+  window.addEventListener('storage', syncStored);
   draft = { ...applied }; paint(applied);
   globalThis.SubHubPanelThemeEditor = Object.freeze({ bind(value) { clear(); dependencies = value || {}; }, mount, update, clear, normalize, preview, apply, reset, discard, undo, contrastMetrics });
 })();

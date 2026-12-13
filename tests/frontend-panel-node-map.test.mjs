@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
+let activeElement = null;
 class Element {
   children = []; attributes = {}; events = {}; hidden = false; content = '';
   constructor(tag) { this.tag = tag; }
@@ -13,12 +14,15 @@ class Element {
   replaceChildren(...children) { this.children = children; this.content = ''; }
   setAttribute(key, value) { this.attributes[key] = value; }
   addEventListener(key, value) { this.events[key] = value; }
-  focus() { this.focused = true; }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+  focus() { this.focused = true; activeElement = this; }
   remove() {}
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
 function fixture(options = {}) {
-  const context = { window: {}, document: { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag) }, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.score }) }, fetch() { assert.fail('map must not request data'); } };
+  activeElement = null;
+  const document = { createElement: tag => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag), get activeElement() { return activeElement; } };
+  const context = { window: {}, document, SubHubNodeQuality: { scoreNodeQuality: node => ({ score: node.score }) }, fetch() { assert.fail('map must not request data'); } };
   if (options.language) context.SubHubI18n = { getLang: options.language };
   if (options.realQuality) runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);
   runInNewContext(readFileSync(new URL('../static/panel-node-map.js', import.meta.url), 'utf8'), context);
@@ -146,9 +150,19 @@ test('map points act as accessible keyboard and pointer region filters', () => {
   assert.equal(prevented, true);
   point.events.click({ type: 'click' });
   assert.deepEqual(selected, ['JP', 'JP']);
+  point.events.keydown({ type: 'keydown', key: 'Enter', repeat: true, preventDefault() {} });
+  point.events.keydown({ type: 'keydown', key: ' ', preventDefault() {} });
+  assert.equal(selected.length, 2);
+  point.events.keydown({ type: 'keydown', key: ' ', repeat: true, preventDefault() {} });
+  point.events.keyup({ type: 'keyup', key: ' ', preventDefault() {} });
+  assert.deepEqual(selected, ['JP', 'JP', 'JP']);
+  point.events.keydown({ type: 'keydown', key: ' ', preventDefault() {} });
+  point.events.blur();
+  point.events.keyup({ type: 'keyup', key: ' ', preventDefault() {} });
+  assert.equal(selected.length, 3);
   owner++;
   point.events.click({ type: 'click' });
-  assert.equal(selected.length, 2);
+  assert.equal(selected.length, 3);
 });
 
 test('coverage sorting surfaces regions with the least rated evidence first', () => {
@@ -207,6 +221,31 @@ test('Escape clears a region search without resetting the selected sort', () => 
   assert.equal(search.value, ''); assert.equal(search.focused, true);
   assert.equal(sort.value, 'code');
   assert.match(root.textContent, /3 \/ 3/);
+});
+
+test('node refresh preserves focus within the active region search and sort controls', () => {
+  const api = fixture(), parent = new Element('main');
+  let nodes = [{ country: 'US' }, { country: 'JP' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(parent), find = () => descendants(root);
+  const search = find().find(element => element.tag === 'input');
+  search.value = 'JP'; search.events.input();
+  const activeSearch = find().find(element => element.tag === 'input');
+  activeSearch.focus();
+  nodes = [...nodes, { country: 'FR' }];
+  api.update();
+  const refreshedSearch = find().find(element => element.tag === 'input');
+  assert.notEqual(refreshedSearch, activeSearch);
+  assert.equal(refreshedSearch.value, 'jp');
+  assert.equal(refreshedSearch.focused, true);
+
+  const sort = find().find(element => element.tag === 'select');
+  sort.focus();
+  nodes = [...nodes, { country: 'CA' }];
+  api.update();
+  const refreshedSort = find().find(element => element.tag === 'select');
+  assert.notEqual(refreshedSort, sort);
+  assert.equal(refreshedSort.focused, true);
 });
 
 test('regional probe availability excludes untested nodes and remains unknown without checks', () => {

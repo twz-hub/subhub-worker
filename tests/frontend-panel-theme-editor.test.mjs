@@ -12,17 +12,22 @@ function fixture(blocked = false, initial = null) {
     set textContent(value) { this.text = String(value); this.children = []; }
     get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
     appendChild(child) { child.parent = this; this.children.push(child); return child; }
-    replaceChildren() { this.children = []; this.text = ''; }
+    replaceChildren() {
+      if (descendants(this).includes(document.activeElement)) document.activeElement = document.body;
+      this.children = []; this.text = '';
+    }
     setAttribute(key, value) { this.attributes[key] = value; }
     style = { values: {}, setProperty(key, value) { this.values[key] = value; } };
     addEventListener(key, value) { this.events[key] = value; }
-    focus() { document.activeElement = this; }
+    focus() { if (!this.disabled) document.activeElement = this; }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
   }
   const storage = new Map(initial ? [['subhub_theme_editor_v1', initial]] : []);
   const document = { body: new Element('body'), createElement: tag => new Element(tag) };
+  const listeners = new Map();
+  const window = { addEventListener(key, handler) { listeners.set(key, handler); } };
   let epoch = 1, authorized = true, lang = 'zh-CN';
-  const context = { document, SubHubI18n: { getLang: () => lang }, localStorage: {
+  const context = { document, window, SubHubI18n: { getLang: () => lang }, localStorage: {
     getItem(key) { if (blocked) throw Error('blocked'); return storage.get(key) || null; },
     setItem(key, value) { if (blocked) throw Error('blocked'); storage.set(key, value); },
     removeItem(key) { if (blocked) throw Error('blocked'); storage.delete(key); },
@@ -31,7 +36,7 @@ function fixture(blocked = false, initial = null) {
   const api = context.SubHubPanelThemeEditor;
   api.bind({ authorized: () => authorized, epoch: () => epoch });
   const root = api.mount(new Element('main'));
-  return { api, root, document, storage, logout() { epoch++; authorized = false; api.update(); }, english() { lang = 'en'; api.update(); } };
+  return { api, root, document, storage, listeners, logout() { epoch++; authorized = false; api.update(); }, english() { lang = 'en'; api.update(); } };
 }
 const descendants = node => [node, ...node.children.flatMap(descendants)];
 test('theme schema accepts only bounded presets and preview is local until explicit application', () => {
@@ -60,6 +65,23 @@ test('stored presets restore, stale buttons cannot cross logout and failed stora
   failed.api.preview({ version: 1, palette: 'ocean', corners: 'round' }); failed.api.apply();
   assert.match(failed.root.textContent, /存储不可用/);
   failed.english(); assert.match(failed.root.textContent, /Local theme editor/);
+});
+test('external theme changes sync the applied preset without overwriting an active draft', () => {
+  const view = fixture();
+  const sync = view.listeners.get('storage');
+  sync({ key: 'unrelated', newValue: 'ignored' });
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  view.api.preview({ version: 1, palette: 'violet', corners: 'round' });
+  sync({ key: 'subhub_theme_editor_v1', newValue: JSON.stringify({ version: 1, palette: 'ocean', corners: 'square' }) });
+  assert.equal(view.document.body.dataset.panelPalette, 'ocean');
+  assert.equal(view.document.body.dataset.panelCorners, 'square');
+  assert.match(view.root.textContent, /已应用：海蓝.*当前预览：紫罗兰/);
+  assert.equal(descendants(view.root).find(node => node.dataset.themeField === 'undo').disabled, true);
+  assert.equal(view.api.discard(), true);
+  assert.match(view.root.textContent, /已应用：海蓝.*当前预览：海蓝/);
+  sync({ key: 'subhub_theme_editor_v1', newValue: null });
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  assert.equal(view.document.body.dataset.panelCorners, undefined);
 });
 test('keyboard select focus survives preview redraw and old controls become inert', () => {
   const view = fixture();
@@ -120,6 +142,17 @@ test('discard and undo controls are disabled when there is nothing to change', (
   assert.equal(descendants(view.root).find(node => node.dataset.themeField === 'discard').disabled, false);
   view.api.discard();
   assert.equal(descendants(view.root).find(node => node.dataset.themeField === 'discard').disabled, true);
+});
+
+test('discard and undo return focus to apply when their replacement becomes disabled', () => {
+  const view = fixture();
+  for (const field of ['discard', 'undo']) {
+    view.api.preview({ version: 1, palette: 'ocean', corners: 'round' });
+    if (field === 'undo') view.api.apply();
+    const button = descendants(view.root).find(node => node.dataset.themeField === field);
+    button.focus(); button.events.click();
+    assert.equal(view.document.activeElement, descendants(view.root).find(node => node.dataset.themeField === 'apply'));
+  }
 });
 
 test('theme comparison previews both modes without painting the browser or changing the saved schema', () => {
@@ -187,8 +220,12 @@ test('palette and corner toolbars use roving focus and retain activation for Ent
     toolbar.events.keydown({ key: 'ArrowRight', preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
     assert.equal(view.document.activeElement, toolbar.children[1]);
+    assert.equal(toolbar.children[0].tabIndex, -1);
+    assert.equal(toolbar.children[1].tabIndex, 0);
     toolbar.events.keydown({ key: 'End', preventDefault() { prevented = true; } });
     assert.equal(view.document.activeElement, toolbar.children.at(-1));
+    assert.equal(toolbar.children.at(-1).tabIndex, 0);
+    assert.equal(toolbar.children[1].tabIndex, -1);
     toolbar.events.keydown({ key: 'Home', preventDefault() { prevented = true; } });
     assert.equal(view.document.activeElement, first);
     assert.equal(toolbar.children[selectedIndex].attributes['aria-pressed'], 'true');

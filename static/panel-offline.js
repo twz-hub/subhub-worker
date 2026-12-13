@@ -92,13 +92,17 @@
       const rootSnapshot = snapshot;
       root.appendChild(forget);
     }
-    root.appendChild(create('p', 'offline-snapshot-status', offline()
+    const status = create('p', 'offline-snapshot-status', offline()
       ? text('设备离线。快照不代表当前云端状态；未确认的操作请联网后先刷新核对，再手动重试。', 'Device is offline. This snapshot does not represent current server state; reconnect, refresh and verify before manually retrying unconfirmed actions.')
       : retrying ? text('正在手动读取最新总览；不会排队或自动重放任何操作。', 'Manually checking the latest overview; no actions are queued or replayed.')
       : retryFailed ? text('重试未能读取最新总览。请检查网络后再次手动重试；当前快照仍只是旧参考。', 'The retry could not load the latest overview. Check the network and retry manually; this snapshot remains reference-only.')
       : unavailable ? text('暂时无法连接服务。当前内容仅供参考，请确认网络后手动重试。', 'The service is temporarily unreachable. This content is reference-only; check the connection and retry manually.')
       : restored ? text('设备网络恢复，不代表服务器可用。请手动刷新核对；不会自动重放操作。', 'Device network returned, but the server may still be unavailable. Refresh manually to verify; no operations are replayed.')
-        : text('快照只保存在当前页面内存，刷新页面或退出登录后清除；不包含节点或订阅凭证。', 'Snapshot stays in this page memory and is cleared on reload or logout; it contains no node or subscription credentials.')));
+        : text('快照只保存在当前页面内存，刷新页面或退出登录后清除；不包含节点或订阅凭证。', 'Snapshot stays in this page memory and is cleared on reload or logout; it contains no node or subscription credentials.'));
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    status.setAttribute('aria-atomic', 'true');
+    root.appendChild(status);
     if (unavailable && !offline() && typeof dependencies.refresh === 'function') {
       const retry = create('button', 'btn btn-ghost btn-sm offline-retry', retrying ? text('正在重试…', 'Retrying…') : text('重试读取总览', 'Retry overview'));
       retry.type = 'button';
@@ -169,8 +173,6 @@
     root = document.createElement('section');
     root.className = 'offline-snapshot';
     root.setAttribute('aria-label', '当前会话脱敏参考快照');
-    root.setAttribute('role', 'status');
-    root.setAttribute('aria-live', 'polite');
     root.tabIndex = -1;
     root.hidden = true;
     parent.appendChild(root);

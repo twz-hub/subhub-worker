@@ -47,7 +47,11 @@ test('snapshot retains only copied aggregate counters with local capture time', 
   assert.match(view.text(), /节点 10 · 存活 5/);
   assert.match(view.text(), /本机保存时间/);
   assert.doesNotMatch(view.text(), /secret|password|https:/);
-  assert.equal(view.root.attributes['aria-live'], 'polite');
+  const status = view.root.children.find(node => node.className.includes('offline-snapshot-status'));
+  assert.equal(view.root.attributes['aria-live'], undefined);
+  assert.equal(status.attributes.role, 'status');
+  assert.equal(status.attributes['aria-live'], 'polite');
+  assert.equal(status.attributes['aria-atomic'], 'true');
   assert.equal(view.root.attributes['aria-label'], '当前会话脱敏参考快照');
   view.setLanguage('en'); view.api.sync();
   assert.equal(view.root.attributes['aria-label'], 'Redacted reference snapshot for this session');

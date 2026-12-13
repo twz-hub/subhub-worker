@@ -45,7 +45,12 @@
   function update() {
     if (!body || !root) return null;
     if (!authorized()) { clear(); return null; }
-    return render(aggregate(dependencies.getNodes?.()));
+    const active = document.activeElement;
+    const inside = active && (active === body || body.contains?.(active));
+    const focus = inside && active.type === 'search' ? 'search'
+      : inside && (active.tag === 'select' || active.tagName === 'SELECT') ? 'sort'
+        : inside && String(active.className || '').includes('panel-node-map-reset') ? 'reset-control' : undefined;
+    return render(aggregate(dependencies.getNodes?.()), focus);
   }
 
   function render(data, focus) {
@@ -90,7 +95,7 @@
       if (!current()) return;
       regionQuery = ''; order = 'nodes'; render(data, 'reset');
     });
-    if (focus === 'search' || focus === 'reset') search.focus?.(); else if (focus === 'sort') sort.focus?.();
+    if (focus === 'search' || focus === 'reset') search.focus?.(); else if (focus === 'sort') sort.focus?.(); else if (focus === 'reset-control') reset.focus?.();
     const result = create('p', text('显示地区 ', 'Regions shown: ') + regions.length + ' / ' + data.regions.length + text('；图例与上方计数保留完整快照口径，筛选和排序不发起请求。', '; the legend and totals above describe the full snapshot. Filtering and sorting make no requests.'));
     result.setAttribute('role', 'status'); body.appendChild(result);
     if (!regions.length) { body.appendChild(create('p', text('没有匹配地区。清空地区搜索以恢复全部标签。', 'No matching region. Clear the region search to restore all labels.'))); return data; }
@@ -104,16 +109,28 @@
       const regionName = row.code === 'OTHER' ? text('未知地区', 'Unknown region') : row.code;
       const point = svgElement('circle', { cx: horizontal, cy: vertical, r: 3 + 7 * Math.sqrt(row.total / largestVisible), class: 'panel-node-map-point quality-' + band,
         role: 'button', tabindex: '0', 'aria-label': text('筛选地区：', 'Filter region: ') + regionName + ' · ' + row.total + text(' 个节点', ' nodes') });
-      const selectRegion = event => {
-        if (!authorized() || owner !== dependencies.epoch?.() || revision !== generation) return;
-        if (event.type === 'keydown') {
-          if (event.key !== 'Enter' && event.key !== ' ') return;
-          event.preventDefault();
-        }
-        dependencies.onCountry?.(row.code);
+      let spacePressed = false;
+      const selectRegion = () => {
+        if (authorized() && owner === dependencies.epoch?.() && revision === generation) dependencies.onCountry?.(row.code);
       };
       point.addEventListener('click', selectRegion);
-      point.addEventListener('keydown', selectRegion);
+      point.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          if (!event.repeat) selectRegion();
+        } else if (event.key === ' ') {
+          event.preventDefault();
+          if (!event.repeat) spacePressed = true;
+        }
+      });
+      point.addEventListener('keyup', event => {
+        if (event.key !== ' ') return;
+        event.preventDefault();
+        if (!spacePressed) return;
+        spacePressed = false;
+        selectRegion();
+      });
+      point.addEventListener('blur', () => { spacePressed = false; });
       const title = svgElement('title', {}); title.textContent = row.code + ': ' + row.total + (row.averageScore === null ? '' : ' · ' + row.averageScore); point.appendChild(title); map.appendChild(point);
       const label = svgElement('text', { x: horizontal + 8, y: vertical - 7, class: 'panel-node-map-label' }); label.textContent = row.code; map.appendChild(label);
     }
