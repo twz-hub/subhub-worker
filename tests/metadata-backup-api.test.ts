@@ -151,6 +151,9 @@ test('restore accounts for every input node once without exposing rejected value
   assert.deepEqual(result.subscription_reference_coverage, {
     total: 1, empty_input: 0, fully_resolved: 0, partially_missing: 0, all_missing: 1,
   });
+  assert.deepEqual(result.restored_node_subscription_coverage, {
+    unreferenced: 1, one_subscription: 0, multiple_subscriptions: 0, max_subscriptions_per_node: 0,
+  });
   assert.doesNotMatch(JSON.stringify(result), /INVALID_PRIVATE_NODE|synthetic-password|node\.example/);
   view.restart();
   const exported = await (await view.call('/api/backup')).json() as any;

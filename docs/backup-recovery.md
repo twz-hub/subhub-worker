@@ -95,6 +95,16 @@ The four counts sum to `total`. An explicit `subs: []` returns all zeros.
 The summary contains no identifiers, URLs or node details. It adds no reads
 or writes and uses the same mapping that repairs subscription links.
 
+Phase 25 adds `restored_node_subscription_coverage` to successful restore
+responses. It counts each restored node once under `unreferenced`,
+`one_subscription` or `multiple_subscriptions`. These three counts sum to
+`restored_nodes`. `max_subscriptions_per_node` gives the highest number of
+distinct subscriptions linking to any one node, or zero when no links remain.
+Each subscription contributes at most once per node after equivalent nodes
+merge and missing or duplicate links are removed. The counts reveal no IDs
+and require no additional database operations. A node without links may be
+manually managed, so check ownership before removing it.
+
 Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
 backup is rejected with a fixed validation error; its content is never
 returned.

@@ -190,3 +190,17 @@ from the first batch. Keep the inventory, ranking, priority filter, wrap mode
 and limit fixed when following `nextCursorId`. These estimates describe
 preview pages only and imply no actual probe timing. The planner uses bucket
 positions without extra inventory reads or changes to selection or scheduling.
+
+## Phase 25 – next-page overlap
+
+`metrics.nextPageOverlap` estimates how many nodes on the next page also
+appear in this batch (`repeatedNodes`) and how many are absent from this
+batch (`newNodes`). A new node may have appeared on an earlier page. The
+estimate assumes the same inventory, order, filter, wrap mode and limit
+when following `nextCursorId`. It is `null` when there is no next page.
+
+For three matching nodes and `limit=2`, rotation repeats one node and adds
+one. With `wrap=0`, the next page contains only the one remaining node.
+Wrapping alone can still yield zero repeats when the pool is large enough
+for two disjoint batches. The planner uses existing counts and leaves
+candidate selection and scheduling unchanged.

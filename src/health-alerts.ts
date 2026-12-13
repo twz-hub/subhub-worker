@@ -23,7 +23,8 @@ const CODES: Record<HealthAlertMetric, string> = {
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const timestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
-const ALERT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const ALERT_EVIDENCE_MAX_AGE_MS = 24 * HOUR_MS;
 const diagnosticPrecision = (value: number) => Math.round(value * 1_000_000) / 1_000_000;
 type HealthAlertUnknownReason = 'insufficient_samples' | 'unusable_evidence_time' | 'insufficient_successes' | 'metric_unavailable';
 type HealthAlertIncidentStatus = 'opened' | 'ongoing' | 'recovery_pending' | 'recovered' | 'clear' | 'unknown';
@@ -111,6 +112,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     matchedEvidenceAgeMs: { oldest: number; median: number; p90: number };
     notify: boolean }> = [];
   const evaluations: Array<{ ruleId: string; eligibleNodes: number; unknownNodes: number; matchedNodes: number;
+    evidenceExpiry: { withinHour: number; matchedWithinHour: number; firstInMs: number | null };
     thresholdApproach: { margin: number; approachingNodes: number; closestGap: number | null };
     incidentStatus: HealthAlertIncidentStatus; incidentLastNotifiedAt: string | null; incidentResetByRuleChange: boolean;
     unknownReasons: Record<HealthAlertUnknownReason, number>;
@@ -168,7 +170,13 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
       : null;
     const p90EligibleEvidenceAgeMs = sortedEvidenceAges.length
       ? sortedEvidenceAges[Math.ceil(sortedEvidenceAges.length * 0.9) - 1] : null;
-    const freshEligibleCount = eligibleEvidenceAges.filter(age => age < 3_600_000).length;
+    const expiresWithinHour = (age: number) => age + HOUR_MS > ALERT_EVIDENCE_MAX_AGE_MS;
+    const evidenceExpiry = {
+      withinHour: eligibleEvidenceAges.filter(expiresWithinHour).length,
+      matchedWithinHour: matchedEvidenceAges.filter(expiresWithinHour).length,
+      firstInMs: oldestEligibleEvidenceAgeMs === null ? null : ALERT_EVIDENCE_MAX_AGE_MS - oldestEligibleEvidenceAgeMs + 1,
+    };
+    const freshEligibleCount = eligibleEvidenceAges.filter(age => age < HOUR_MS).length;
     const freshEligiblePercent = eligibleEvidenceAges.length
       ? Math.round(freshEligibleCount * 1000 / eligibleEvidenceAges.length) / 10 : null;
     const ongoing = retained?.active === true;
@@ -210,7 +218,7 @@ export function evaluateHealthAlerts(config: unknown, trends: TrendReport, input
     evaluations.push({ ruleId: rule.id, eligibleNodes, unknownNodes, matchedNodes, unknownReasons, eligiblePercent, matchedPercent, matchedSelectedPercent,
       thresholdApproach: { margin, approachingNodes, closestGap },
       incidentStatus, incidentLastNotifiedAt: lastNotifiedAt === null ? null : new Date(lastNotifiedAt).toISOString(), incidentResetByRuleChange,
-      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs,
+      oldestEligibleEvidenceAgeMs, medianEligibleEvidenceAgeMs, p90EligibleEvidenceAgeMs, evidenceExpiry,
       freshEligibleNodes: freshEligibleCount, freshEligiblePercent, complete });
   }
   const nodeImpact = { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 };

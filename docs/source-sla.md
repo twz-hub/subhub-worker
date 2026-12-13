@@ -137,6 +137,12 @@ These summaries do not change findings or schedule a sync.
 
 一个来源可同时解除两个违约码，也可能解除陈旧违约后仍因失败率过高而保持 `breached`。达到最少尝试次数时，即使下一次同步成功也可能新增失败率违约。例如默认策略下，前四次只成功一次，第五次成功后累计失败率为 3/5，状态从 `unknown` 变为 `breached`。这些计数只用于排查，不会执行同步或调整调度。
 
+## 二十六期 达标来源的两类风险
+
+`summary.withinSlaRisk` 将当前 `within_sla` 的来源分成四组。`oneFailureOnly` 只命中下一次失败将触发失败率违约的条件，`staleWithin24HoursOnly` 只命中若无新成功记录则未来 24 小时内将陈旧的条件，`both` 同时命中两项，`neither` 两项均未命中。陈旧阈值恰好在 24 小时后时，届时尚未严格超时，因此不计入近期陈旧。
+
+四组之和等于 `summary.withinSla`。`both` 已同时计入 `withinSlaOneFailureFromBreach` 和 `staleWithin24Hours`，统计至少命中一项的来源数可直接用 `withinSla` 减去 `neither`。两项预测独立计算。若计数已达上限，无法推演下一次失败，仍按陈旧条件计入 `staleWithin24HoursOnly` 或 `neither`。分组仅用于排查，不改变同步调度或 SLA 判定。
+
 # API 接入
 
 `GET /api/subs/sla` 为管理员只读摘要。启用状态仅在部署远程开关精确为 `true` 且 `auto_sync_min>0` 时成立；这不会打开开关。响应提供累计窗口及 fixed finding code，不返回来源名称、地址或错误正文。

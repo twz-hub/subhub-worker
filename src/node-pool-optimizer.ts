@@ -33,6 +33,7 @@ export interface NodePoolBatchPlan {
     remainingAfterPage: number | null;
     remainingTraversal: { pages: number; byPriority: Record<NodePoolPriority, number> } | null;
     nextPage: { byPriority: Record<NodePoolPriority, number>; cursorWrappedSelected: number } | null;
+    nextPageOverlap: { repeatedNodes: number; newNodes: number } | null;
     nextDeferredPriority: NodePoolPriority | null;
     deferredPageRanges: DeferredPageRanges;
     deferredPriorityBuckets: number;
@@ -221,6 +222,8 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const nextCursorId = candidates.length && (wrap || deferred !== null) ? candidates[candidates.length - 1].id : null;
   const nextOffset = cursorWrappedSelected > 0 ? cursorWrappedSelected : cursorEligibleBefore + candidates.length;
   const remainingAfterPage = wrap ? null : matchingNodes - nextOffset;
+  const pendingNodes = remainingAfterPage ?? matchingNodes - candidates.length;
+  const newNodes = Math.min(limit, pendingNodes);
   return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', wrap,
     ...(filter === null ? {} : { filter: { priority: filter, matchingNodes, excludedNodes: input.length - matchingNodes } }),
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
@@ -241,9 +244,9 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
         byPriority: projectPage(eligible, filter, matchingNodes, nextOffset, remainingAfterPage, false).byPriority,
       },
       nextPage: nextCursorId === null ? null : projectPage(eligible, filter, matchingNodes, nextOffset, limit, wrap),
+      nextPageOverlap: nextCursorId === null ? null : { repeatedNodes: wrap ? candidates.length - newNodes : 0, newNodes },
       nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
-      deferredPageRanges: projectDeferredPageRanges(eligible, filter, matchingNodes, nextOffset,
-        remainingAfterPage ?? matchingNodes - candidates.length, limit),
+      deferredPageRanges: projectDeferredPageRanges(eligible, filter, matchingNodes, nextOffset, pendingNodes, limit),
       deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
       priorityBuckets: priorityReasons.map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],

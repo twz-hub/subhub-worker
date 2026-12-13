@@ -184,7 +184,8 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     success: { introduced: emptyFindingCounts(), cleared: emptyFindingCounts() },
     failure: { introduced: emptyFindingCounts(), cleared: emptyFindingCounts() },
   };
-  let staleWithin24Hours = 0, nextStaleThresholdAt: number | null = null;
+  const withinSlaRisk = { oneFailureOnly: 0, staleWithin24HoursOnly: 0, both: 0, neither: 0 };
+  let nextStaleThresholdAt: number | null = null;
   for (const source of sources) {
     if (source.unknownReason !== null) unknownReasons[source.unknownReason]++;
     if (source.consecutiveSuccessesToMeetSla === 1) recovery.oneSuccess++;
@@ -214,10 +215,14 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
         }
       }
     }
+    if (source.status !== 'within_sla') continue;
+    const oneFailure = source.consecutiveFailuresToBreach === 1;
     const threshold = source.staleThresholdAt;
-    if (source.status === 'within_sla' && source.successes > 0 && threshold !== null && threshold < staleHorizon) {
-      staleWithin24Hours++;
+    if (source.successes > 0 && threshold !== null && threshold < staleHorizon) {
+      withinSlaRisk[oneFailure ? 'both' : 'staleWithin24HoursOnly']++;
       if (nextStaleThresholdAt === null || threshold < nextStaleThresholdAt) nextStaleThresholdAt = threshold;
+    } else {
+      withinSlaRisk[oneFailure ? 'oneFailureOnly' : 'neither']++;
     }
   }
   const latestAttemptOutcomesByStatus = {
@@ -232,10 +237,11 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     summary: { sourceCount: sources.length, enabledSources: sources.filter(row => row.enabled).length, recovery, nextAttempt,
       nextAttemptProjections, nextAttemptFindingChanges,
       withinSla: sources.filter(row => row.status === 'within_sla').length,
-      withinSlaOneFailureFromBreach: sources.filter(row => row.status === 'within_sla' && row.consecutiveFailuresToBreach === 1).length,
+      withinSlaRisk, withinSlaOneFailureFromBreach: withinSlaRisk.oneFailureOnly + withinSlaRisk.both,
       latestAttemptOutcomesByStatus,
       breached: sources.filter(row => row.status === 'breached').length,
-      unknown: sources.filter(row => row.status === 'unknown').length, unknownReasons, staleWithin24Hours, nextStaleThresholdAt,
+      unknown: sources.filter(row => row.status === 'unknown').length, unknownReasons,
+      staleWithin24Hours: withinSlaRisk.staleWithin24HoursOnly + withinSlaRisk.both, nextStaleThresholdAt,
       staleSuccesses: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_SUCCESS_STALE')).length,
       failureRateBreaches: sources.filter(row => row.findings.some(finding => finding.code === 'SLA_SYNC_FAILURE_RATE_EXCEEDED')).length,
       sourcesMissingSuccessTimestamp: sources.filter(row => row.dataQuality === 'missing_success_timestamp').length } };

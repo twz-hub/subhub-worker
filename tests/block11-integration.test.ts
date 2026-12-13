@@ -105,6 +105,7 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.equal(plan.nextCursorId, 'never');
   assert.equal(plan.wrap, true);
   assert.equal(plan.metrics.remainingAfterPage, null);
+  assert.deepEqual(plan.metrics.nextPageOverlap, { repeatedNodes: 1, newNodes: 1 });
   assert.deepEqual(plan.metrics.priorityBuckets.map((bucket: any) => bucket.selectedBatchPercent), [100, 0, 0]);
   assert.deepEqual(plan.metrics.priorityBuckets.map((bucket: any) => bucket.checkAtRanges), [
     { eligible: null, selected: null, deferred: null },
@@ -133,6 +134,7 @@ test('pool plan wrap=0 can finish across API aliases without replaying selected 
   const first = await (await view.call('/api/nodes/pool-plan?limit=2&wrap=0', 'admin')).json() as any;
   assert.equal(first.wrap, false);
   assert.equal(first.metrics.remainingAfterPage, 1);
+  assert.deepEqual(first.metrics.nextPageOverlap, { repeatedNodes: 0, newNodes: 1 });
   assert.deepEqual(first.metrics.nextPage, { byPriority: { never_checked: 0, pinned: 1, oldest_check: 0 }, cursorWrappedSelected: 0 });
   assert.deepEqual(first.metrics.deferredPageRanges, { never_checked: null, pinned: { first: 1, last: 1 }, oldest_check: null });
   assert.equal(first.nextCursorId, 'never');
@@ -141,11 +143,13 @@ test('pool plan wrap=0 can finish across API aliases without replaying selected 
   assert.deepEqual([...first.candidates, ...last.candidates].map(node => node.id), ['never-pin', 'never', 'checked']);
   assert.equal(last.metrics.remainingAfterPage, 0);
   assert.equal(last.metrics.nextPage, null);
+  assert.equal(last.metrics.nextPageOverlap, null);
   assert.deepEqual(last.metrics.deferredPageRanges, { never_checked: null, pinned: null, oldest_check: null });
   assert.equal(last.nextCursorId, null);
   assert.equal(last.schedulerChanged, false);
   const rotating = await (await view.call(path + '&wrap=1', 'admin')).json() as any;
   assert.deepEqual(rotating.candidates.map((node: any) => node.id), ['checked', 'never-pin']);
+  assert.deepEqual(rotating.metrics.nextPageOverlap, { repeatedNodes: 1, newNodes: 1 });
   assert.deepEqual(rotating.metrics.nextPage, { byPriority: { never_checked: 1, pinned: 1, oldest_check: 0 }, cursorWrappedSelected: 0 });
   assert.deepEqual(rotating.metrics.deferredPageRanges, { never_checked: { first: 1, last: 1 }, pinned: null, oldest_check: null });
   assert.equal(inventoryReads(), 3);

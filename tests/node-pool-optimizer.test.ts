@@ -163,6 +163,7 @@ test('bounded heap returns the same top batch as full deterministic ranking for 
     selectedInventoryPercent: 0.1,
     cursorEligibleAfter: null, cursorEligibleBefore: null, remainingAfterPage: null, remainingTraversal: null,
     nextPage: { byPriority: { never_checked: 3, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 0 },
+    nextPageOverlap: { repeatedNodes: 0, newNodes: 3 },
     nextDeferredPriority: 'never_checked',
     deferredPageRanges: { never_checked: { first: 1, last: 98 }, pinned: { first: 98, last: 140 },
       oldest_check: { first: 141, last: 1666 } },
@@ -349,9 +350,13 @@ test('next-page projection matches the next request across wrap, filter, singlet
           const page = planNodePoolBatch(nodes, limit, after, wrap, filter);
           if (page.nextCursorId === null) {
             assert.equal(page.metrics.nextPage, null);
+            assert.equal(page.metrics.nextPageOverlap, null);
             continue;
           }
           const next = planNodePoolBatch(nodes, limit, page.nextCursorId, wrap, filter);
+          const currentIds = new Set(page.candidates.map(node => node.id));
+          const repeatedNodes = next.candidates.filter(node => currentIds.has(node.id)).length;
+          assert.deepEqual(page.metrics.nextPageOverlap, { repeatedNodes, newNodes: next.candidates.length - repeatedNodes });
           assert.deepEqual(page.metrics.nextPage, {
             byPriority: Object.fromEntries(next.metrics.priorityBuckets.map(bucket => [bucket.reason, bucket.selected])),
             cursorWrappedSelected: next.metrics.cursorWrappedSelected,
@@ -361,6 +366,7 @@ test('next-page projection matches the next request across wrap, filter, singlet
     }
   }
   assert.equal(planNodePoolBatch([], 1).metrics.nextPage, null);
+  assert.equal(planNodePoolBatch([], 1).metrics.nextPageOverlap, null);
   const singleton = planNodePoolBatch(nodes.slice(0, 1), 1);
   assert.deepEqual(singleton.metrics.nextPage, { byPriority: { never_checked: 1, pinned: 0, oldest_check: 0 }, cursorWrappedSelected: 1 });
 });

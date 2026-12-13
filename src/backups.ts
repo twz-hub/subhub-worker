@@ -255,6 +255,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
   const nodeIdMap = new Map([...originalFingerprints].map(([oldId, fp]) => [oldId, restoredIds.get(fp)!]));
   const subscriptionNodeReferences = { total: 0, restored: 0, missing_nodes: 0, duplicates_removed: 0 };
   const subscriptionReferenceCoverage = { total: restoredSubs.length, empty_input: 0, fully_resolved: 0, partially_missing: 0, all_missing: 0 };
+  const subscriptionsByNode = new Map<string, number>();
   restoredSubs = restoredSubs.map(sub => {
     const unique = new Set<string>();
     let missingReferences = 0;
@@ -273,6 +274,7 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     }
     const nodeIds = [...unique];
     const retainedNodeIds = nodeIds.slice(0, 5000);
+    for (const nodeId of retainedNodeIds) subscriptionsByNode.set(nodeId, (subscriptionsByNode.get(nodeId) || 0) + 1);
     subscriptionNodeReferences.restored += retainedNodeIds.length;
     subscriptionNodeReferences.missing_nodes += missingReferences;
     if (sub.node_ids.length === 0) subscriptionReferenceCoverage.empty_input++;
@@ -281,6 +283,13 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     else subscriptionReferenceCoverage.partially_missing++;
     return { ...sub, node_ids: retainedNodeIds };
   });
+  const nodeSubscriptionCoverage = { unreferenced: nodes.length - subscriptionsByNode.size,
+    one_subscription: 0, multiple_subscriptions: 0, max_subscriptions_per_node: 0 };
+  for (const count of subscriptionsByNode.values()) {
+    if (count === 1) nodeSubscriptionCoverage.one_subscription++;
+    else nodeSubscriptionCoverage.multiple_subscriptions++;
+    nodeSubscriptionCoverage.max_subscriptions_per_node = Math.max(nodeSubscriptionCoverage.max_subscriptions_per_node, count);
+  }
   const settings = { ...(payload.settings || {}) };
   // Local controller addresses cannot be reached from Cloudflare; leave that feature unconfigured.
   const warnings: string[] = [];
@@ -310,5 +319,5 @@ export async function restoreBackup(env: Env, payload: Record<string, any>) {
     skipped_id_conflicts: skippedIdConflicts, skipped_id_conflict_reasons: idConflictReasons,
     skipped_invalid_node_reasons: invalidNodeReasons,
     merged_duplicate_nodes: mergedDuplicateNodes, subscription_node_references: subscriptionNodeReferences,
-    subscription_reference_coverage: subscriptionReferenceCoverage, warnings };
+    subscription_reference_coverage: subscriptionReferenceCoverage, restored_node_subscription_coverage: nodeSubscriptionCoverage, warnings };
 }

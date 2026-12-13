@@ -257,6 +257,31 @@ test('source SLA forecasts only currently healthy successes that become strictly
   assert.equal(next.summary.staleSuccesses, current.summary.staleSuccesses + 1);
 });
 
+test('source SLA counts overlapping failure and freshness risks once per compliant source', () => {
+  const day = 86_400_000;
+  const boundary = now - 7 * day;
+  const rows = [
+    { id: 'both', enabled: true, observation: success(6, 3, boundary) },
+    { id: 'failure', enabled: true, observation: success(6, 3, boundary + day) },
+    { id: 'freshness', enabled: true, observation: success(5, 3, boundary + day - 1) },
+    { id: 'freshness-again', enabled: true, observation: success(5, 5, boundary) },
+    { id: 'neither', enabled: true, observation: success(5, 3) },
+    { id: 'disabled', enabled: false, observation: success(6, 3, boundary) },
+    { id: 'insufficient', enabled: true, observation: success(4, 2, boundary) },
+    { id: 'already-stale', enabled: true, observation: success(6, 3, boundary - 1) },
+    { id: 'already-failed', enabled: true, observation: success(6, 2, boundary) },
+  ];
+  const { summary } = evaluateSourceSla(rows, undefined, now);
+  const risk = summary.withinSlaRisk;
+  assert.deepEqual(risk, { oneFailureOnly: 1, staleWithin24HoursOnly: 2, both: 1, neither: 1 });
+  assert.equal(Object.values(risk).reduce((sum, count) => sum + count, 0), summary.withinSla);
+  assert.equal(risk.oneFailureOnly + risk.both, summary.withinSlaOneFailureFromBreach);
+  assert.equal(risk.staleWithin24HoursOnly + risk.both, summary.staleWithin24Hours);
+  assert.deepEqual(evaluateSourceSla(rows.reverse(), undefined, now).summary.withinSlaRisk, risk);
+  assert.deepEqual(evaluateSourceSla(rows, undefined, now + 1).summary.withinSlaRisk,
+    { oneFailureOnly: 0, staleWithin24HoursOnly: 1, both: 1, neither: 1 });
+});
+
 test('source SLA omits stale forecasts without recorded successes or a representable breach instant', () => {
   const policy = { version: 1, staleAfterMs: 60_000, minimumAttempts: 1, maximumFailureRate: 1 };
   const zero = evaluateSourceSla([
@@ -264,6 +289,7 @@ test('source SLA omits stale forecasts without recorded successes or a represent
     { id: 'no-time', enabled: true, observation: { attempts: 1, successes: 0 } },
   ], policy, now);
   assert.equal(zero.summary.withinSla, 2);
+  assert.equal(zero.summary.withinSlaRisk.neither, 2);
   assert.equal(zero.summary.staleWithin24Hours, 0);
   assert.equal(zero.summary.nextStaleThresholdAt, null);
   const last = 8_640_000_000_000_000;
@@ -276,11 +302,13 @@ test('source SLA keeps fixed unknown counters and a bounded forecast on empty an
   const empty = evaluateSourceSla([], undefined, now);
   assert.deepEqual(empty.summary.unknownReasons, { disabled: 0, insufficient_attempts: 0, missing_success_timestamp: 0 });
   assert.equal(empty.summary.staleWithin24Hours, 0);
+  assert.deepEqual(empty.summary.withinSlaRisk, { oneFailureOnly: 0, staleWithin24HoursOnly: 0, both: 0, neither: 0 });
   assert.equal(empty.summary.nextStaleThresholdAt, null);
   const rows = Array.from({ length: 100 }, (_, index) => ({ id: `source-${index}`, enabled: true,
     observation: success(5, 5, now - 7 * 86_400_000 + 100 - index) }));
   const full = evaluateSourceSla(rows, undefined, now);
   assert.equal(full.summary.staleWithin24Hours, 100);
+  assert.equal(full.summary.withinSlaRisk.staleWithin24HoursOnly, 100);
   assert.equal(full.summary.nextStaleThresholdAt, now + 1);
   assert.deepEqual(full.summary.unknownReasons, empty.summary.unknownReasons);
 });

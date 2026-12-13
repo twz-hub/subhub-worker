@@ -110,6 +110,9 @@ test('all backup entry points support 5,000 normal nodes with 40 history results
   const posted = JSON.stringify(JSON.parse(download));
   const result = await restoreBackup(restored.env, parseBackup(posted));
   assert.equal(result.restored_nodes, 5000);
+  assert.deepEqual(result.restored_node_subscription_coverage, {
+    unreferenced: 5000, one_subscription: 0, multiple_subscriptions: 0, max_subscriptions_per_node: 0,
+  });
   assert.equal(result.skipped_bad, 0);
   assert.equal(restored.db.rows('SELECT COUNT(*) AS count FROM nodes')[0].count, 5000);
   assert.equal(JSON.parse(restored.db.rows("SELECT history FROM nodes WHERE id='node-4999'")[0].history).length, 40);
@@ -166,6 +169,9 @@ test('restore diagnoses more than 5,000 references retained from a subscription 
   assert.deepEqual(result.subscription_node_references, {
     total: 5001, restored: 1, missing_nodes: 5000, duplicates_removed: 0,
   });
+  assert.deepEqual(result.restored_node_subscription_coverage, {
+    unreferenced: 0, one_subscription: 1, multiple_subscriptions: 0, max_subscriptions_per_node: 1,
+  });
   assert.equal(result.subscription_node_references.total,
     result.subscription_node_references.restored + result.subscription_node_references.missing_nodes +
     result.subscription_node_references.duplicates_removed);
@@ -194,6 +200,28 @@ test('restore classifies per-subscription reference coverage without exposing id
   const cleared = await restoreBackup(env, payload([node(1)]));
   assert.deepEqual(cleared.subscription_reference_coverage, {
     total: 0, empty_input: 0, fully_resolved: 0, partially_missing: 0, all_missing: 0,
+  });
+});
+
+test('restore counts distinct subscriptions per surviving node after link repair', async t => {
+  const { db, env } = fixture(t);
+  const equivalent = { ...node(1), id: 'node-alias' };
+  const result = await restoreBackup(env, payload([node(1), equivalent, node(2), node(3)], [
+    { id: 'provider-a', url: 'https://subscriptions.example.com/a', node_ids: ['node-1', 'node-alias', 'node-2', 'node-2'] },
+    { id: 'provider-b', url: 'https://subscriptions.example.com/b', node_ids: ['node-alias', 'missing'] },
+    { id: 'provider-c', url: 'https://subscriptions.example.com/c', node_ids: ['node-1'] },
+  ]));
+  const coverage = result.restored_node_subscription_coverage;
+  assert.deepEqual(coverage, {
+    unreferenced: 1, one_subscription: 1, multiple_subscriptions: 1, max_subscriptions_per_node: 3,
+  });
+  assert.equal(coverage.unreferenced + coverage.one_subscription + coverage.multiple_subscriptions, result.restored_nodes);
+  assert.doesNotMatch(JSON.stringify(coverage), /provider-|node-|missing|subscriptions\.example/);
+  assert.deepEqual(db.rows('SELECT node_ids FROM subscriptions ORDER BY id').map(row => JSON.parse(row.node_ids)),
+    [['node-1', 'node-2'], ['node-1'], ['node-1']]);
+  const empty = await restoreBackup(env, payload([]));
+  assert.deepEqual(empty.restored_node_subscription_coverage, {
+    unreferenced: 0, one_subscription: 0, multiple_subscriptions: 0, max_subscriptions_per_node: 0,
   });
 });
 
@@ -402,7 +430,8 @@ for (const sameId of [false, true]) for (const manualFirst of [false, true]) {
       skipped_id_conflicts: 0, skipped_invalid_node_reasons: { malformed_record: 0, missing_required_fields: 0, invalid_detail: 0 },
       skipped_id_conflict_reasons: { backup_id_reused_with_different_identity: 0 },
       merged_duplicate_nodes: 1, subscription_node_references: { total: 3, restored: 1, missing_nodes: 0, duplicates_removed: 2 },
-      subscription_reference_coverage: { total: 1, empty_input: 0, fully_resolved: 1, partially_missing: 0, all_missing: 0 }, warnings: [] });
+      subscription_reference_coverage: { total: 1, empty_input: 0, fully_resolved: 1, partially_missing: 0, all_missing: 0 },
+      restored_node_subscription_coverage: { unreferenced: 0, one_subscription: 1, multiple_subscriptions: 0, max_subscriptions_per_node: 1 }, warnings: [] });
     const restored = db.rows('SELECT * FROM nodes')[0];
     assert.equal(restored.id, manual.id);
     assert.equal(restored.source, 'text');
