@@ -192,7 +192,7 @@ test('English format feedback and session cleanup do not reveal sample text', ()
   assert.equal(input.value, '');
   assert.equal(view.root.hidden, true);
   assert.deepEqual(view.actions, []);
-  assert.match(view.api.identify('x'.repeat(200001)), /too long/);
+  assert.match(view.api.identify('x'.repeat(200001)), /exceeds.*limit/);
 });
 
 test('language changes preserve choice focus and export details while ignoring detached actions', () => {
@@ -247,7 +247,7 @@ test('language changes preserve the sample, recognition result, text selection, 
   assert.equal(view.document.activeElement, restored);
   assert.equal(restored.value, 'https://example.invalid/private');
   assert.deepEqual([restored.selectionStart, restored.selectionEnd, restored.selectionDirection], [4, 13, 'backward']);
-  assert.match(view.details().children[1].children[2].textContent, /31 \/ 200000 characters/);
+  assert.match(view.details().children[1].children[2].textContent, /31 Unicode characters\. 199969 of 200000 UTF-16 code units remaining/);
   assert.match(view.details().children[1].children.at(-1).textContent, /URL detected/);
   assert.doesNotMatch(descendants(view.root).map(node => node.textContent).join(' '), /private/);
   view.details().children[2].focus();
@@ -296,7 +296,7 @@ test('sample edits invalidate old recognition and clear removes local text acces
   input.value = 'vless://sample'; input.events.input();
   assert.equal(input.attributes['aria-describedby'], 'dataWizardSampleCount');
   assert.equal(counter.attributes['aria-live'], undefined);
-  assert.match(counter.textContent, /14 \/ 200000/);
+  assert.match(counter.textContent, /14 个 Unicode 字符。共 200000 个 UTF-16 单元，剩余 199986 个/);
   recognize.events.click(); assert.match(feedback.textContent, /分享链接类型/);
   input.value = 'plain changed'; input.events.input();
   assert.match(feedback.textContent, /旧识别结论已清除/);
@@ -304,7 +304,7 @@ test('sample edits invalidate old recognition and clear removes local text acces
   clear.events.click();
   assert.equal(input.value, ''); assert.equal(clear.disabled, true); assert.equal(input.focused, true);
   assert.match(feedback.textContent, /样例已清除/);
-  assert.match(counter.textContent, /0 \/ 200000/);
+  assert.match(counter.textContent, /0 个 Unicode 字符。共 200000 个 UTF-16 单元，剩余 200000 个/);
 });
 
 test('sample counts and local recognition count Unicode characters rather than UTF-16 code units', () => {
@@ -313,9 +313,15 @@ test('sample counts and local recognition count Unicode characters rather than U
   const input = description.children.find(child => child.id === 'dataWizardSample');
   const counter = description.children.find(child => child.id === 'dataWizardSampleCount');
   input.value = 'x😀'; input.events.input();
-  assert.equal(counter.textContent, '2 / 200000 个字符。样例仅在此页内存。');
+  assert.equal(counter.textContent, '2 个 Unicode 字符。共 200000 个 UTF-16 单元，剩余 199997 个。样例仅在此页内存。');
   assert.equal(view.api.inspect('x😀').chars, 2);
   assert.match(view.api.identify('x😀'), /2 个字符/);
+  input.value = '😀'.repeat(100000); input.events.input();
+  assert.match(counter.textContent, /100000 个 Unicode 字符。共 200000 个 UTF-16 单元，剩余 0 个/);
+  assert.equal(view.api.inspect(input.value).tooLong, false);
+  assert.equal(view.api.inspect(input.value + '😀').tooLong, true);
+  view.setLanguage('en');
+  assert.match(view.details().children[1].children[2].textContent, /100000 Unicode characters\. 0 of 200000 UTF-16 code units remaining/);
 });
 
 test('oversized sample paste is rejected instead of being silently truncated', () => {
@@ -327,7 +333,7 @@ test('oversized sample paste is rejected instead of being silently truncated', (
   input.events.paste({ clipboardData: { getData: () => 'too long' }, preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
   const recognition = descendants(view.details()).find(child => child.attributes['aria-live'] === 'polite');
-  assert.match(recognition.textContent, /超过 200000 字符上限，未粘贴任何内容/);
+  assert.match(recognition.textContent, /超过 200000 个 UTF-16 单元上限，未粘贴任何内容/);
   assert.equal(input.value.length, 199999);
   input.selectionStart = 0; input.selectionEnd = 1;
   prevented = false;

@@ -84,6 +84,9 @@
   }
   function syncStored(event) {
     if (event.key !== key && event.key !== null) return;
+    try {
+      if (event.storageArea !== localStorage) return;
+    } catch { return; }
     let next = defaults();
     if (event.key !== null && typeof event.newValue === 'string' && event.newValue.length <= 512) {
       try { next = normalize(JSON.parse(event.newValue)) || defaults(); } catch {}

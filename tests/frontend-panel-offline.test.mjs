@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/panel-offline.js', import.meta.url), 'utf8');
+const stylesheet = readFileSync(new URL('../static/panel-offline.css', import.meta.url), 'utf8');
 function fixture(refresh) {
   let admin = true, epoch = 1, now = Date.parse('2026-12-12T12:00:00Z');
   let language = 'zh';
@@ -129,6 +130,11 @@ test('snapshot focus follows the forget control on timer and data updates until 
   view.advance(24 * 60 * 60 * 1000 + 1); view.api.sync();
   assert.equal(forget(), null);
   assert.equal(view.document.activeElement, view.root);
+});
+
+test('programmatically focused snapshot container keeps a visible keyboard focus indicator', () => {
+  assert.match(stylesheet, /\.offline-snapshot:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--accent\)/);
+  assert.match(stylesheet, /\.offline-snapshot:focus-visible\s*\{[^}]*outline-offset:\s*3px/);
 });
 
 test('retry focus follows translations, falls back offline and never takes focus from other controls', () => {

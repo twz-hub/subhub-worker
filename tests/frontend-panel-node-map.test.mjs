@@ -214,6 +214,9 @@ test('Escape clears a region search without resetting the selected sort', () => 
   search = find().find(element => element.tag === 'input');
   search.value = 'absent'; search.events.input();
   search = find().find(element => element.tag === 'input');
+  search.events.keydown({ key: 'Escape', defaultPrevented: true, preventDefault() { assert.fail('a prior handler owns Escape'); }, stopPropagation() { assert.fail('a prior handler owns Escape'); } });
+  assert.equal(search.value, 'absent');
+  assert.match(root.textContent, /没有匹配地区/);
   let prevented = 0, stopped = 0;
   search.events.keydown({ key: 'Escape', preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
   search = find().find(element => element.tag === 'input');

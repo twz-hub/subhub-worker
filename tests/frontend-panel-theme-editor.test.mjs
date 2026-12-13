@@ -37,7 +37,7 @@ function fixture(blocked = false, initial = null) {
   const api = context.SubHubPanelThemeEditor;
   api.bind({ authorized: () => authorized, epoch: () => epoch });
   const root = api.mount(new Element('main'));
-  return { api, root, document, storage, listeners, logout() { epoch++; authorized = false; api.update(); }, english() { lang = 'en'; api.update(); } };
+  return { api, root, document, storage, localStorage: context.localStorage, listeners, logout() { epoch++; authorized = false; api.update(); }, english() { lang = 'en'; api.update(); } };
 }
 const descendants = node => [node, ...node.children.flatMap(descendants)];
 test('theme schema accepts only bounded presets and preview is local until explicit application', () => {
@@ -71,7 +71,7 @@ test('stored presets restore, stale buttons cannot cross logout and failed stora
 });
 test('external theme changes sync the applied preset without overwriting an active draft', () => {
   const view = fixture();
-  const sync = view.listeners.get('storage');
+  const sync = event => view.listeners.get('storage')({ storageArea: view.localStorage, ...event });
   sync({ key: 'unrelated', newValue: 'ignored' });
   assert.equal(view.document.body.dataset.panelPalette, undefined);
   view.api.preview({ version: 1, palette: 'violet', corners: 'round' });
@@ -85,6 +85,25 @@ test('external theme changes sync the applied preset without overwriting an acti
   sync({ key: 'subhub_theme_editor_v1', newValue: null });
   assert.equal(view.document.body.dataset.panelPalette, undefined);
   assert.equal(view.document.body.dataset.panelCorners, undefined);
+});
+test('session storage events preserve the applied theme, draft and undo history', () => {
+  const view = fixture();
+  const sync = view.listeners.get('storage');
+  const sessionStorage = {};
+  view.api.preview({ version: 1, palette: 'ocean', corners: 'round' });
+  view.api.apply();
+  view.api.preview({ version: 1, palette: 'violet', corners: 'square' });
+  sync({ storageArea: sessionStorage, key: 'subhub_theme_editor_v1', newValue: JSON.stringify({ version: 1, palette: 'forest', corners: 'default' }) });
+  assert.equal(view.document.body.dataset.panelPalette, 'ocean');
+  sync({ storageArea: sessionStorage, key: null, newValue: null });
+  assert.match(view.root.textContent, /已应用：海蓝.*当前预览：紫罗兰/);
+  assert.equal(view.api.undo(), true);
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  view.api.preview({ version: 1, palette: 'forest', corners: 'round' });
+  view.api.apply();
+  sync({ storageArea: view.localStorage, key: null, newValue: null });
+  assert.equal(view.document.body.dataset.panelPalette, undefined);
+  assert.equal(view.api.undo(), false);
 });
 test('keyboard select focus survives preview redraw and old controls become inert', () => {
   const view = fixture();

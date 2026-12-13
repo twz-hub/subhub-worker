@@ -6,4 +6,5 @@
 .offline-retry { margin-top: 4px; }
 .offline-forget { margin-inline-start: 8px; min-height: 44px; }
 .offline-snapshot :is(.offline-retry, .offline-forget):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.offline-snapshot:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 560px) { .offline-snapshot { padding: 12px; } .offline-snapshot :is(.offline-retry, .offline-forget) { min-height: 48px; width: 100%; margin: 6px 0 0; } }

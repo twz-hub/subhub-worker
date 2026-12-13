@@ -99,7 +99,7 @@
     search.addEventListener('input', filterRegions);
     search.addEventListener('compositionend', filterRegions);
     search.addEventListener('keydown', event => {
-      if (!current() || event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || !search.value) return;
+      if (!current() || event.defaultPrevented || event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || !search.value) return;
       event.preventDefault(); event.stopPropagation();
       regionQuery = ''; render(data, 'search');
     });
