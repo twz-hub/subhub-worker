@@ -32,6 +32,10 @@ change the minimum-sample rule or report status.
 `dailyChange` 仅在最近两个 UTC 日相邻且各自至少有一个有效样本与成功率时返回，包含日成功率百分点差和样本数差；否则为 `null`。它只比较保留历史，不插补缺失日、不表示全库存变化，也不触发自动处置。
 
 `dailyCoverage` 在所选窗口中统计有样本的 UTC 日与空日，并报告所有窗口日是否均有样本。它基于当前页的保留证据，不代表全库存覆盖；空日不会被插补或判定为失败。
+Phase 16 adds `dailyCoverage.sampledDayPercent`, the sampled-day share of this
+bounded window, rounded to one decimal place (null for an empty window). The
+text report carries the same percentage; it does not change completeness or
+health status.
 It also exposes `minimumSamplesPerSampledDay` and
 `maximumSamplesPerSampledDay` for sampled days only; both are null when no day
 has samples. The text report includes the same range. These bounded counts help

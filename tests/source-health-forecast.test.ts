@@ -51,6 +51,13 @@ test('forecast reports age of the most recent valid attempt independently of suc
   assert.equal(future.lastAttemptAgeMs, null);
 });
 
+test('forecast reports the bounded age of its cumulative observation window', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(forecastSourceHealth('observed', { attempts: 3, observedSince: now - 86_400_000 }, now).observationSpanMs, 86_400_000);
+  assert.equal(forecastSourceHealth('now', { attempts: 1, observedSince: now + 1 }, now).observationSpanMs, null);
+  assert.equal(forecastSourceHealth('missing', { attempts: 0 }, now).observationSpanMs, null);
+});
+
 test('forecast reports the bounded sample gap to the next confidence tier', () => {
   const now = 1_800_000_000_000;
   assert.equal(forecastSourceHealth('empty', {}, now).confidenceSamplesToNext, 1);

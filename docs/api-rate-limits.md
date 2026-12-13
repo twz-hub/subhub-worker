@@ -149,3 +149,8 @@ Phase 15 adds per-class `ownersAtHalfLimit`, the count of normalized owner
 windows at or above `ceil(perOwnerLimit / 2)`. It is zero below the threshold
 and exposes neither identities nor individual counters; admission behavior
 continues to use the existing class-specific fairness policy.
+
+Phase 16 adds per-class `ownersAtThreeQuarterLimit`, counting normalized owner
+windows at or above `ceil(perOwnerLimit * 3 / 4)`. The aggregate is zero when no
+owner reaches the threshold and reveals neither identities nor counters. It is
+diagnostic only; admission, fairness, retry, and persistence are unchanged.

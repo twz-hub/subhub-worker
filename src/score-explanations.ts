@@ -31,6 +31,10 @@ export function explainHealthScores(trends: Trends) {
         : node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples
           ? Math.round(node.samples * 1000 / (node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples)) / 10
           : null,
+      invalidSampleSharePercent: node.coverage.historyOversized ? null
+        : node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples
+          ? Math.round(node.coverage.invalidSamples * 1000 / (node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples)) / 10
+          : null,
       evidence: { samples: node.samples, successes: node.successes, failures: node.failures,
         successRatePercent: node.successRatePercent, skippedSamples: node.coverage.skippedSamples,
         invalidSamples: node.coverage.invalidSamples, historyOversized: node.coverage.historyOversized,

@@ -43,8 +43,10 @@ test('measured sample share excludes skipped and invalid retained entries and is
     { t: new Date(now - 1000).toISOString(), ok: 'invalid', ms: 10 },
   ] }], 7, now);
   assert.equal(explainHealthScores(mixed).nodes[0].measuredSampleSharePercent, 33.3);
+  assert.equal(explainHealthScores(mixed).nodes[0].invalidSampleSharePercent, 33.3);
   const oversized = buildHealthTrends([{ id: 'large', history: [], history_oversized: 1 }], 7, now);
   assert.equal(explainHealthScores(oversized).nodes[0].measuredSampleSharePercent, null);
+  assert.equal(explainHealthScores(oversized).nodes[0].invalidSampleSharePercent, null);
 });
 
 test('explicit snapshots persist across JSON restart and enforce hourly capture without read mutation', () => {

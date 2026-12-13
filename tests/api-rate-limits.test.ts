@@ -193,6 +193,19 @@ test('rate limit view counts owners at the per-class halfway threshold without i
   assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
 });
 
+test('rate limit view counts owners at three quarters of class capacity without identities', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { heavy: { at: current, count: 15 } } },
+    { key: 'b'.repeat(64), windows: { heavy: { at: current, count: 14 } } },
+    { key: 'c'.repeat(64), windows: { read: { at: current, count: 180 } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.classes.find(entry => entry.category === 'heavy')?.ownersAtThreeQuarterLimit, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'read')?.ownersAtThreeQuarterLimit, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'write')?.ownersAtThreeQuarterLimit, 0);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
+});
+
 function fixture(denied = false) {
   let admissions = 0, identityReads = 0;
   const secret = 'synthetic-api-rate-secret-at-least-32-characters';
