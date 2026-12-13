@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../static/panel-accessibility.js', import.meta.url), 'utf8');
 function fixture(options = {}) {
   const element = () => ({ hidden: false, isConnected: true, children: [], attributes: {}, events: {}, dataset: {}, textContent: '', id: '',
-    setAttribute(key, value) { this.attributes[key] = value; }, removeAttribute(key) { delete this.attributes[key]; }, closest() { return this.ancestorHidden ? {} : null; }, getClientRects() { return this.cssHidden ? [] : [1]; },
+    setAttribute(key, value) { this.attributes[key] = value; }, removeAttribute(key) { delete this.attributes[key]; }, closest() { return this.ancestorHidden || this.ancestorAriaHidden || this.ancestorInert ? {} : null; }, getClientRects() { return this.cssHidden ? [] : [1]; },
     replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); }, prepend(child) { this.children.unshift(child); },
     addEventListener(key, callback) { this.events[key] = callback; }, focus() { document.activeElement = this; }, remove() { this.isConnected = false; } });
   const heading = element(), section = element(), body = element(); section.querySelector = () => heading;
@@ -72,6 +72,17 @@ test('skip navigation rejects CSS-hidden targets and falls back only to a visibl
   assert.equal(view.document.activeElement, view.section);
   view.document.activeElement = null;
   view.section.cssHidden = true;
+  assert.equal(view.api.jump(), false);
+  assert.equal(view.document.activeElement, null);
+});
+
+test('skip navigation never focuses content hidden from assistive technology', () => {
+  const view = fixture();
+  view.heading.ancestorAriaHidden = true;
+  assert.equal(view.api.jump(), true);
+  assert.equal(view.document.activeElement, view.section);
+  view.document.activeElement = null;
+  view.section.ancestorAriaHidden = true;
   assert.equal(view.api.jump(), false);
   assert.equal(view.document.activeElement, null);
 });

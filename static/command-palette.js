@@ -156,7 +156,7 @@
           const page = pages.find(candidate => candidate[0] === item.id);
           return page ? [{ ...item, name: label(page[1], page[2]) }] : [];
         }
-        const node = Array.isArray(nodes) ? nodes.find(candidate => candidate?.id === item.id && typeof candidate.name === 'string') : null;
+        const node = Array.isArray(nodes) ? nodes.slice(0, 5000).find(candidate => candidate?.id === item.id && typeof candidate.name === 'string') : null;
         return node ? [{ ...item, name: node.name.slice(0, 256) }] : [];
       });
     }

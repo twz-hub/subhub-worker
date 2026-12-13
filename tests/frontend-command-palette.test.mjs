@@ -300,3 +300,16 @@ test('empty search shows a recent page once before other destinations', () => {
   assert.match(settings[0].textContent, /最近打开/);
   assert.equal(view.results.children[0], settings[0]);
 });
+
+test('recent node restoration obeys the 5000-node local search window', () => {
+  const view = fixture();
+  view.setNodes([{ id: 'recent-node', name: 'Recent edge' }]);
+  view.api.open(); view.search('Recent'); view.key('Enter');
+  view.setNodes(Array.from({ length: 5001 }, (_, index) => ({
+    id: index === 5000 ? 'recent-node' : 'other-' + index,
+    name: index === 5000 ? 'Recent edge' : 'Other node ' + index,
+  })));
+  view.api.open();
+  assert.doesNotMatch(view.results.textContent, /Recent edge|最近打开/);
+  assert.equal(view.results.children.some(row => row.textContent.includes('节点详情')), false);
+});
