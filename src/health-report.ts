@@ -32,6 +32,12 @@ export function buildHealthReport(trends: Trends) {
     ? Math.round(usablePredictions.reduce((sum, prediction) => sum + prediction.projectedSuccessRatePercent!, 0) /
       usablePredictions.length * 10) / 10 : null;
   const dailyBuckets = trends.buckets.slice(0, 30);
+  let consecutiveEmptyDays = 0;
+  let longestEmptyRunDays = 0;
+  for (const bucket of dailyBuckets) {
+    consecutiveEmptyDays = bucket.samples > 0 ? 0 : consecutiveEmptyDays + 1;
+    longestEmptyRunDays = Math.max(longestEmptyRunDays, consecutiveEmptyDays);
+  }
   const sampledDays = dailyBuckets.filter(bucket => bucket.samples > 0);
   const dailySampleCounts = sampledDays.map(bucket => bucket.samples);
   const sortedDailySampleCounts = dailySampleCounts.slice().sort((left, right) => left - right);
@@ -41,6 +47,7 @@ export function buildHealthReport(trends: Trends) {
       : (sortedDailySampleCounts[middleDailySampleCount - 1] + sortedDailySampleCounts[middleDailySampleCount]) / 2
     : null;
   const dailyCoverage = { windowDays: dailyBuckets.length, sampledDays: sampledDays.length,
+    longestEmptyRunDays,
     emptyDays: dailyBuckets.length - sampledDays.length, complete: dailyBuckets.length > 0 && sampledDays.length === dailyBuckets.length,
     sampledDayPercent: dailyBuckets.length ? Math.round(sampledDays.length * 1000 / dailyBuckets.length) / 10 : null,
     minimumSamplesPerSampledDay: dailySampleCounts.length ? Math.min(...dailySampleCounts) : null,
@@ -144,6 +151,7 @@ export function healthReportText(report: ReturnType<typeof buildHealthReport>) {
     `Forecast states: unknown=${report.forecast.states.unknown}; stable=${report.forecast.states.stable}; improving=${report.forecast.states.improving}; declining=${report.forecast.states.declining}`,
     `Forecast confidence: none=${report.forecast.confidence.none}; low=${report.forecast.confidence.low}; medium=${report.forecast.confidence.medium}; high=${report.forecast.confidence.high}`,
     `Daily coverage: ${report.dailyCoverage.sampledDays}/${report.dailyCoverage.windowDays} UTC days sampled (${report.dailyCoverage.sampledDayPercent === null ? 'unknown' : report.dailyCoverage.sampledDayPercent + '%'}); ${report.dailyCoverage.emptyDays} empty; complete=${report.dailyCoverage.complete}; sample-count-min-median-max=${report.dailyCoverage.minimumSamplesPerSampledDay === null ? 'unknown' : `${report.dailyCoverage.minimumSamplesPerSampledDay}-${report.dailyCoverage.medianSamplesPerSampledDay}-${report.dailyCoverage.maximumSamplesPerSampledDay}`}`,
+    `Longest run of empty UTC days: ${report.dailyCoverage.longestEmptyRunDays}`,
     `Daily change: ${report.dailyChange === null ? 'unknown' : `${report.dailyChange.previousDay} to ${report.dailyChange.latestDay}; success-rate delta=${report.dailyChange.successRateDeltaPercentagePoints} percentage points; sample delta=${report.dailyChange.sampleDelta}`}`,
     `Skipped=${report.coverage.skippedSamples}; invalid=${report.coverage.invalidSamples}; oversized histories=${report.coverage.oversizedHistories}`,
     `Invalid sample share: ${report.coverage.invalidSamplePercent === null ? 'unknown' : report.coverage.invalidSamplePercent + '%'}`,

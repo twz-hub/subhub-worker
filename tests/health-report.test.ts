@@ -84,7 +84,7 @@ test('health report compares adjacent sampled UTC days without inventing missing
   const trends = buildHealthTrends([{ id: 'private-daily-node', history }], 7, now);
   const report = buildHealthReport(trends);
   assert.deepEqual(report.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false,
-    sampledDayPercent: 28.6,
+    sampledDayPercent: 28.6, longestEmptyRunDays: 4,
     minimumSamplesPerSampledDay: 3, medianSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
   assert.deepEqual(report.dailyChange, { previousDay: '2026-12-10', latestDay: '2026-12-11',
     successRateDeltaPercentagePoints: 33.3, sampleDelta: 0, reportOnly: true });
@@ -97,8 +97,18 @@ test('health report compares adjacent sampled UTC days without inventing missing
   const gapReport = buildHealthReport(withGap);
   assert.equal(gapReport.dailyChange, null);
   assert.deepEqual(gapReport.dailyCoverage, { windowDays: 7, sampledDays: 2, emptyDays: 5, complete: false,
-    sampledDayPercent: 28.6,
+    sampledDayPercent: 28.6, longestEmptyRunDays: 4,
     minimumSamplesPerSampledDay: 1, medianSamplesPerSampledDay: 2, maximumSamplesPerSampledDay: 3 });
+});
+
+test('daily coverage counts consecutive empty UTC days including partial and fully empty windows', () => {
+  const history = [6, 2].map(daysAgo => ({ t: new Date(now - daysAgo * 86_400_000).toISOString(), ok: 0 }));
+  const report = buildHealthReport(buildHealthTrends([{ id: 'gap', history }], 7, now));
+  assert.equal(report.dailyCoverage.longestEmptyRunDays, 3);
+  assert.match(healthReportText(report), /Longest run of empty UTC days: 3/);
+  const trailing = buildHealthReport(buildHealthTrends([{ id: 'gap', history: history.slice(0, 1) }], 7, now));
+  assert.equal(trailing.dailyCoverage.longestEmptyRunDays, 6);
+  assert.equal(buildHealthReport(buildHealthTrends([], 30, now)).dailyCoverage.longestEmptyRunDays, 30);
 });
 
 test('daily coverage identifies complete sampled windows without exposing node identities', () => {
@@ -107,7 +117,7 @@ test('daily coverage identifies complete sampled windows without exposing node i
   }));
   const report = buildHealthReport(buildHealthTrends([{ id: 'private-coverage-node', history }], 1, now));
   assert.deepEqual(report.dailyCoverage, { windowDays: 1, sampledDays: 1, emptyDays: 0, complete: true,
-    sampledDayPercent: 100,
+    sampledDayPercent: 100, longestEmptyRunDays: 0,
     minimumSamplesPerSampledDay: 3, medianSamplesPerSampledDay: 3, maximumSamplesPerSampledDay: 3 });
   assert.match(healthReportText(report), /Daily coverage: 1\/1 UTC days sampled \(100%\); 0 empty; complete=true; sample-count-min-median-max=3-3-3/);
   assert.doesNotMatch(JSON.stringify(report) + healthReportText(report), /private-coverage-node/);

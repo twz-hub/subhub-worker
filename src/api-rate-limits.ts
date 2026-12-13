@@ -124,6 +124,10 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
         (owner.windows[category]?.count || 0) >= Math.ceil(limits.owner / 2)).length;
       const ownersAtThreeQuarterLimit = state.owners.filter(owner =>
         (owner.windows[category]?.count || 0) >= Math.ceil(limits.owner * 3 / 4)).length;
+      const ownerRemainingRequests = state.owners.reduce((total, owner) => {
+        const ownerCount = owner.windows[category]?.count || 0;
+        return total + (ownerCount > 0 ? Math.max(0, limits.owner - ownerCount) : 0);
+      }, 0);
       const maxOwnerCount = state.owners.reduce((maximum, owner) =>
         Math.max(maximum, owner.windows[category]?.count || 0), 0);
       const reserved = fairnessReserve(category);
@@ -132,6 +136,7 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
         activeOwners,
         ownersAtHalfLimit,
         ownersAtThreeQuarterLimit,
+        ownerRemainingRequests,
         maxOwnerUtilizationPercent: maxOwnerCount ? Math.round(maxOwnerCount * 1000 / limits.owner) / 10 : null,
         resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
         windowStartedAt: window?.at ?? null,

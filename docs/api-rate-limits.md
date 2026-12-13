@@ -154,3 +154,11 @@ Phase 16 adds per-class `ownersAtThreeQuarterLimit`, counting normalized owner
 windows at or above `ceil(perOwnerLimit * 3 / 4)`. The aggregate is zero when no
 owner reaches the threshold and reveals neither identities nor counters. It is
 diagnostic only; admission, fairness, retry, and persistence are unchanged.
+
+Phase 17 adds per-class `ownerRemainingRequests`, the sum of remaining
+per-owner request slots across owners with a positive counter in that class's
+current window. Each owner contributes `max(0, perOwnerLimit - count)`; owners
+without activity contribute zero, and over-limit stored counts cannot make the
+sum negative. This bounded aggregate describes tracked owner headroom only; it
+does not include global or fairness capacity and changes no admission,
+fairness, retry, or persistence behavior.

@@ -25,6 +25,11 @@ invalid entries among that same classified retained-history denominator. It is
 null when no classified entries are available or history is oversized. This is
 a data-quality explanation only and does not affect scoring.
 
+Phase 18 adds `nodes[].skippedSampleSharePercent`, the share of skipped entries
+among the same classified samples. Empty or oversized histories return null.
+The three shares round independently to one decimal place, so their sum can
+differ slightly from 100%. Skipped entries remain excluded from scoring.
+
 快照必须由管理员显式 `POST /api/health/scores/snapshot` 触发，而不是 GET 副作用。正文必须为空对象 `{}`，节点/窗口选择沿 URL 查询 `days/limit/after/ids` 参数。应用读取最新有界健康报告，再调用 `captureScoreSnapshots`，将返回 state 保存进 DO；无 DO 返回 503，不回退 D1。响应 `captured/skipped` 表示本次采样数量。报告采样时间不得比提交时刻旧超过 5 分钟，也不能来自未来；报告缓存命中时快照的 `observedThrough` 仍保留真实报告生成时间，不虚构新测量。
 
 每节点最多每小时一条，无论所选窗口如何；至多 100 个节点、每节点 10 条、总共 500 条，最长 30 天。节点名额已满时跳过新节点，不淘汰现存节点以伪造采样成功；历史容量不足时按时间保留较新记录，低频节点可能失去旧证据。没有快照不代表故障。快照只存 nodeId、score、samples、coverage、at、observedThrough、windowDays；不同窗口的样本分数不可直接当作同一时间序列比较。`scoreSnapshotReport` 只读取当前请求选中的真实节点，不改变状态；删除节点历史必须由查询层过滤。

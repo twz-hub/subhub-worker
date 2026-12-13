@@ -32,6 +32,9 @@ change the minimum-sample rule or report status.
 `dailyChange` 仅在最近两个 UTC 日相邻且各自至少有一个有效样本与成功率时返回，包含日成功率百分点差和样本数差；否则为 `null`。它只比较保留历史，不插补缺失日、不表示全库存变化，也不触发自动处置。
 
 `dailyCoverage` 在所选窗口中统计有样本的 UTC 日与空日，并报告所有窗口日是否均有样本。它基于当前页的保留证据，不代表全库存覆盖；空日不会被插补或判定为失败。
+
+第十七期新增 `dailyCoverage.longestEmptyRunDays`，统计窗口内连续缺少有效 TCP 样本的最长 UTC 日数，包含窗口首尾和当天尚未结束的日桶。失败的有效测量也会中断空日序列。每天都有样本时为 0，全窗口无样本时等于窗口日数，最多 30。文本报告同步展示该值。连续空日仅描述所选页的采样缺口，不影响健康状态或建议。
+
 Phase 16 adds `dailyCoverage.sampledDayPercent`, the sampled-day share of this
 bounded window, rounded to one decimal place (null for an empty window). The
 text report carries the same percentage; it does not change completeness or

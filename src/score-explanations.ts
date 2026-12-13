@@ -18,6 +18,13 @@ const validId = (value: unknown): value is string => typeof value === 'string' &
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const days = [1, 7, 14, 30];
 
+function sampleShares({ samples, coverage }: Trends['nodes'][number]) {
+  const total = samples + coverage.skippedSamples + coverage.invalidSamples;
+  const share = (count: number) => coverage.historyOversized || !total ? null : Math.round(count * 1000 / total) / 10;
+  return { measuredSampleSharePercent: share(samples), invalidSampleSharePercent: share(coverage.invalidSamples),
+    skippedSampleSharePercent: share(coverage.skippedSamples) };
+}
+
 export function explainHealthScores(trends: Trends) {
   return { version: 1, scope: 'selected_nodes_retained_tcp_score_explanations', generatedAt: trends.generatedAt,
     window: { days: trends.window.days, from: trends.window.from, through: trends.window.through, timezone: 'UTC' },
@@ -27,14 +34,7 @@ export function explainHealthScores(trends: Trends) {
     nodes: trends.nodes.slice(0, 100).map(node => ({ id: node.id, score: node.score,
       samplesUntilScored: Math.max(0, 3 - node.samples),
       samplesUntilTrend: Math.max(0, 6 - node.samples),
-      measuredSampleSharePercent: node.coverage.historyOversized ? null
-        : node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples
-          ? Math.round(node.samples * 1000 / (node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples)) / 10
-          : null,
-      invalidSampleSharePercent: node.coverage.historyOversized ? null
-        : node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples
-          ? Math.round(node.coverage.invalidSamples * 1000 / (node.samples + node.coverage.skippedSamples + node.coverage.invalidSamples)) / 10
-          : null,
+      ...sampleShares(node),
       evidence: { samples: node.samples, successes: node.successes, failures: node.failures,
         successRatePercent: node.successRatePercent, skippedSamples: node.coverage.skippedSamples,
         invalidSamples: node.coverage.invalidSamples, historyOversized: node.coverage.historyOversized,

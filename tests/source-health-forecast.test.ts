@@ -58,6 +58,15 @@ test('forecast reports the bounded age of its cumulative observation window', ()
   assert.equal(forecastSourceHealth('missing', { attempts: 0 }, now).observationSpanMs, null);
 });
 
+test('forecast summarizes cumulative attempt cadence only when the observation span is measurable', () => {
+  const now = 1_800_000_000_000;
+  const observed = forecastSourceHealth('observed', { attempts: 4, observedSince: now - 2 * 86_400_000 }, now);
+  assert.equal(observed.attemptsPerObservedDay, 2);
+  assert.equal(forecastSourceHealth('zero-span', { attempts: 4, observedSince: now }, now).attemptsPerObservedDay, null);
+  assert.equal(forecastSourceHealth('future', { attempts: 4, observedSince: now + 1 }, now).attemptsPerObservedDay, null);
+  assert.equal(forecastSourceHealth('missing', { attempts: 0 }, now).attemptsPerObservedDay, null);
+});
+
 test('forecast reports the bounded sample gap to the next confidence tier', () => {
   const now = 1_800_000_000_000;
   assert.equal(forecastSourceHealth('empty', {}, now).confidenceSamplesToNext, 1);

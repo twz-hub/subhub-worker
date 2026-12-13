@@ -206,6 +206,22 @@ test('rate limit view counts owners at three quarters of class capacity without 
   assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
 });
 
+test('rate limit view aggregates remaining requests for active owners only', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { heavy: { at: current, count: 2 }, read: { at: current, count: 4 } } },
+    { key: 'b'.repeat(64), windows: { heavy: { at: current, count: 19 } } },
+    { key: 'c'.repeat(64), windows: { heavy: { at: current, count: API_RATE_LIMITS.heavy.owner } } },
+    { key: 'd'.repeat(64), windows: { heavy: { at: current, count: 1200 } } },
+    { key: 'e'.repeat(64), windows: { write: { at: current, count: 5 } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.classes.find(entry => entry.category === 'heavy')?.ownerRemainingRequests, 19);
+  assert.equal(view.classes.find(entry => entry.category === 'read')?.ownerRemainingRequests, API_RATE_LIMITS.read.owner - 4);
+  assert.equal(view.classes.find(entry => entry.category === 'write')?.ownerRemainingRequests, API_RATE_LIMITS.write.owner - 5);
+  assert.equal(apiRateLimitView(undefined, current).classes.find(entry => entry.category === 'heavy')?.ownerRemainingRequests, 0);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
+});
+
 function fixture(denied = false) {
   let admissions = 0, identityReads = 0;
   const secret = 'synthetic-api-rate-secret-at-least-32-characters';

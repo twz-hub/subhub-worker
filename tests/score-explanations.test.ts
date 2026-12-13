@@ -44,9 +44,19 @@ test('measured sample share excludes skipped and invalid retained entries and is
   ] }], 7, now);
   assert.equal(explainHealthScores(mixed).nodes[0].measuredSampleSharePercent, 33.3);
   assert.equal(explainHealthScores(mixed).nodes[0].invalidSampleSharePercent, 33.3);
+  assert.equal(explainHealthScores(mixed).nodes[0].skippedSampleSharePercent, 33.3);
   const oversized = buildHealthTrends([{ id: 'large', history: [], history_oversized: 1 }], 7, now);
   assert.equal(explainHealthScores(oversized).nodes[0].measuredSampleSharePercent, null);
   assert.equal(explainHealthScores(oversized).nodes[0].invalidSampleSharePercent, null);
+  assert.equal(explainHealthScores(oversized).nodes[0].skippedSampleSharePercent, null);
+});
+
+test('skipped sample share distinguishes measured, skipped and empty histories', () => {
+  const [measured, skipped] = explainHealthScores(report()).nodes;
+  assert.equal(measured.skippedSampleSharePercent, 0);
+  assert.equal(skipped.skippedSampleSharePercent, 100);
+  const empty = buildHealthTrends([{ id: 'empty', history: [] }], 7, now);
+  assert.equal(explainHealthScores(empty).nodes[0].skippedSampleSharePercent, null);
 });
 
 test('explicit snapshots persist across JSON restart and enforce hourly capture without read mutation', () => {
