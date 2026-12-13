@@ -26,6 +26,10 @@ test('conflict choices follow original line numbers across filters and bulk chan
   const second = view.list.children[1].children.at(-1);
   const unrelated = view.list.children[2].children.at(-1);
   assert.match(second.children.at(-1).textContent, /覆盖本批第 1 行/);
+  const diff = view.list.children[1].children.find(child => child.className === 'import-preview-v2-diff');
+  assert.equal(diff.children[0].textContent, '本批新增名称：Item-0');
+  assert.equal(diff.children[1].textContent, '重复项拟用名称：Item-1');
+  assert.doesNotMatch(diff.textContent, /private|ss:\/\//);
   assert.equal(unrelated.children.at(-1).disabled, true);
   selectOption(unrelated, 'overwrite'); assert.equal(unrelated.value, 'keep');
   selectOption(second, 'overwrite');
@@ -82,6 +86,33 @@ test('competing replacements use source order and report only the effective line
   selectOption(last, 'skip');
   assert.doesNotMatch(status.textContent, /line 4/);
   assert.equal(view.resolve(payload.value), 'ss://same#private2\r\nss://other#private3');
+});
+
+test('name diffs never expose duplicate URIs and batch replacement remains limited to visible matches', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://user:secret@host#Old%20Name\r\nss://user:secret@host#New%20Name\r\nss://other#Keep' };
+  const view = api.render(parent, duplicatePreview([false, true, false], { items: [
+    { name: 'Old Name', type: 'ss', dup: false },
+    { name: 'New Name', type: 'ss', dup: true },
+    { name: 'Keep', type: 'ss', dup: false },
+  ] }), { language: 'en' }, payload);
+  const row = view.list.children[1];
+  const diff = row.children.find(child => child.className === 'import-preview-v2-diff');
+  assert.equal(diff.children[0].textContent, 'Name in this batch: Old Name');
+  assert.equal(diff.children[1].textContent, 'Duplicate name to apply: New Name');
+  assert.doesNotMatch(parent.textContent, /user:secret|ss:\/\/|host/);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const batch = section.children[1], apply = section.children[2];
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children).find(node => node.type === 'search');
+  search.value = 'Item-2'; search.events.input();
+  batch.value = 'overwrite'; batch.events.change(); apply.click();
+  assert.equal(view.resolve(payload.value), payload.value);
+  search.value = 'New Name'; search.events.input();
+  batch.events.change(); apply.click();
+  assert.equal(view.resolve(payload.value), 'ss://user:secret@host#New%20Name\r\nss://other#Keep');
+  search.value = ''; search.events.input();
+  assert.equal(view.resolve(payload.value), 'ss://user:secret@host#New%20Name\r\nss://other#Keep');
 });
 
 test('conflict controls lock during confirmation and stale views cannot restore choices', () => {

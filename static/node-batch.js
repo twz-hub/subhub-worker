@@ -5,7 +5,7 @@
   const controls = ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected', 'btnExportSelected'];
   const csvFields = ['name', 'type', 'server', 'port', 'country', 'status', 'latency_ms', 'fail_streak', 'node_group'];
   let busy = false;
-  let undoStack = [], undoButton = null, undoStatus = null, undoTimer = null;
+  let undoStack = [], undoButton = null, undoStatus = null, undoTimer = null, undoHistory = null, undoHistorySummary = null, undoHistoryList = null;
   const undoWindow = 120000;
   const undoLimit = 10;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
@@ -23,6 +23,7 @@
     const focused = undoButton && document.activeElement === undoButton;
     if (undoButton) undoButton.disabled = true;
     if (undoStatus) undoStatus.textContent = '';
+    renderUndoHistory();
     if (focused && isAdmin()) focusBatch();
   }
   function scheduleUndoExpiry() {
@@ -41,6 +42,50 @@
     if (!isAdmin() || !undoStack.length) clearUndo();
     else if (undoTimer === null) scheduleUndoExpiry();
     return undoStack.length > 0;
+  }
+  function renderUndoHistory() {
+    if (!undoHistory && document.createElement) {
+      undoHistory = document.createElement('details');
+      undoHistory.className = 'batch-undo-history';
+      undoHistorySummary = document.createElement('summary');
+      undoHistoryList = document.createElement('ol');
+      undoHistoryList.className = 'batch-undo-history-list';
+      undoHistory.appendChild(undoHistorySummary);
+      undoHistory.appendChild(undoHistoryList);
+      document.getElementById('nodeBatch')?.appendChild(undoHistory);
+    }
+    if (!undoHistory) return;
+    const focused = document.activeElement;
+    const focusedIndex = undoHistoryList?.children?.findIndex(row => row.children?.[1] === focused) ?? -1;
+    undoHistorySummary.textContent = text(`分组历史（${undoStack.length}）`, `Group history (${undoStack.length})`);
+    undoHistoryList.replaceChildren();
+    const restoreButtons = [];
+    [...undoStack].reverse().forEach((record, index) => {
+      const row = document.createElement('li');
+      row.className = 'batch-undo-history-item';
+      const details = document.createElement('span');
+      const deadline = new Date(record.expires).toTimeString().slice(0, 8);
+      details.textContent = text(
+        `${record.ids.length} 个节点：${groupLabel(record.after)} → ${groupLabel(record.before)}；${deadline} 到期`,
+        `${record.ids.length} nodes: ${groupLabel(record.after)} → ${groupLabel(record.before)}; expires ${deadline}`,
+      );
+      const restore = document.createElement('button');
+      restore.type = 'button'; restore.className = 'btn btn-ghost btn-sm batch-undo-history-restore';
+      restore.textContent = text('恢复此项', 'Restore this change');
+      restore.disabled = busy;
+      restore.setAttribute('aria-label', text(`恢复第 ${undoStack.length - index} 项分组更改`, `Restore group change ${undoStack.length - index}`));
+      restore.addEventListener('click', () => undoGroup(record));
+      row.appendChild(details); row.appendChild(restore);
+      undoHistoryList.appendChild(row);
+      restoreButtons.push(restore);
+    });
+    undoHistory.hidden = undoStack.length === 0;
+    if (focusedIndex >= 0) {
+      const target = restoreButtons[Math.min(focusedIndex, restoreButtons.length - 1)];
+      if (target && !target.disabled) target.focus?.({ preventScroll: true });
+      else if (undoStack.length) undoHistorySummary.focus?.({ preventScroll: true });
+      else focusBatch();
+    }
   }
   function renderUndo() {
     const toolbar = document.getElementById('nodeBatch');
@@ -62,17 +107,19 @@
         ? text(`可恢复 ${undoStack.length} 项分组操作。最近一次涉及 ${latest.ids.length} 个节点，本地时间 ${deadline} 到期。每项保留 2 分钟，核对数据可能缓存最多 5 分钟。`, `${undoStack.length} group changes available, newest first. Latest change: ${latest.ids.length} nodes, expires at ${deadline} local time. Each expires after 2 minutes. Verification data may be cached for up to 5 minutes.`)
         : text('没有可恢复的分组操作。删除和测活不可撤销。', 'No group change can be restored. Deletion and probes cannot be undone.');
     }
+    renderUndoHistory();
   }
-  async function undoGroup() {
+  async function undoGroup(requestedRecord) {
     if (busy || !undoAvailable()) return false;
-    const record = undoStack.at(-1);
+    const record = requestedRecord || undoStack.at(-1);
+    if (!undoStack.includes(record)) return false;
     const current = () => {
       if (!isAdmin() || record.epoch !== authEpoch) return false;
       if (Date.now() >= record.expires) {
         toast(text('恢复期限已过，未提交恢复操作。', 'Restore window expired. No restore was submitted.'), 'warn');
         return false;
       }
-      return undoStack.at(-1) === record;
+      return undoStack.includes(record);
     };
     const focused = undoButton && document.activeElement === undoButton;
     busy = true; update();
@@ -103,8 +150,8 @@
       const result = await post('/api/nodes/batch-group', { ids: record.ids, group: record.before });
       if (!isAdmin() || record.epoch !== authEpoch) return false;
       const complete = result?.updated === record.ids.length;
-      if (complete && undoStack.at(-1) === record) {
-        undoStack.pop();
+      if (complete && undoStack.includes(record)) {
+        undoStack.splice(undoStack.indexOf(record), 1);
         scheduleUndoExpiry();
       } else clearUndo();
       toast(complete ? text('已恢复原分组；请核对节点结果。', 'Previous group restored. Check the resulting nodes.')

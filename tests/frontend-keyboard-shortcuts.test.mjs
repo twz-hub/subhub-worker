@@ -155,6 +155,34 @@ test('explicit shortcut recording accepts only a unique safe single key and save
   assert.equal(JSON.parse(view.storage.get('subhub_shortcuts_v1')).keys.search, 'q');
 });
 
+test('typed key conflicts and reserved keys are announced before apply and cannot be saved', () => {
+  const view = fixture();
+  const panel = view.api.mountSettings(view.parent);
+  const [searchField, nextField, previousField] = panel.children[3].children;
+  const search = searchField.children[0].children[0].children[0], next = nextField.children[0].children[0].children[0];
+  const save = panel.children[4], feedback = panel.children[6];
+  search.value = 'j'; search.events.input();
+  assert.equal(search.attributes['aria-invalid'], 'true');
+  assert.equal(next.attributes['aria-invalid'], 'true');
+  assert.equal(save.disabled, true);
+  assert.match(feedback.textContent, /“j”重复分配/);
+  save.click();
+  assert.equal(view.storage.size, 0);
+  assert.equal(view.api.snapshot().keys.search, '/');
+
+  search.value = '1'; search.events.input();
+  assert.equal(search.attributes['aria-invalid'], 'true');
+  assert.equal(next.attributes['aria-invalid'], 'false');
+  assert.match(feedback.textContent, /只支持未组合的小写字母/);
+  search.value = 'q'; search.events.input();
+  assert.equal(save.disabled, false);
+  assert.equal(search.attributes['aria-invalid'], 'false');
+  assert.equal(previousField.children[0].children[0].children[0].attributes['aria-invalid'], 'false');
+  assert.match(feedback.textContent, /草稿无冲突/);
+  save.click();
+  assert.equal(JSON.parse(view.storage.get('subhub_shortcuts_v1')).keys.search, 'q');
+});
+
 test('successive recordings validate the current draft and keep other edits until apply', () => {
   let changes = 0;
   const view = fixture({ onChange() { changes++; } });

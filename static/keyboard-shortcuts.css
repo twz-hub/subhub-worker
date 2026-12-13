@@ -16,4 +16,6 @@
 .keyboard-settings button { margin: 4px; }
 .keyboard-settings p { line-height: 1.7; }
 .keyboard-settings :is(input, button):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.keyboard-settings input[aria-invalid="true"] { border-color: var(--bad); }
+.keyboard-settings button:disabled { cursor: not-allowed; opacity: .65; }
 @media (max-width: 480px) { .keyboard-shortcut-controls { grid-template-columns: 1fr; } .keyboard-shortcut-controls button { width: 100%; } }

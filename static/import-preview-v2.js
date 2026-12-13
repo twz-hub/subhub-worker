@@ -139,7 +139,17 @@
       showScope,
       append(row, item) {
         const index = data.items.indexOf(item);
-        const first = targets.get(index) + 1;
+        const firstIndex = targets.get(index);
+        const first = targets.has(index) ? firstIndex + 1 : null;
+        if (first !== null) {
+          const diff = doc.createElement('div'); diff.className = 'import-preview-v2-diff';
+          const oldName = doc.createElement('span'); oldName.className = 'import-preview-v2-diff-old';
+          oldName.textContent = label('本批新增名称：', 'Name in this batch: ') + data.items[firstIndex].name;
+          const newName = doc.createElement('span'); newName.className = 'import-preview-v2-diff-new';
+          newName.textContent = label('重复项拟用名称：', 'Duplicate name to apply: ') + item.name;
+          diff.append(oldName, newName);
+          row.appendChild(diff);
+        }
         const select = choice(label(`处理第 ${index + 1} 行 · `, `Action for line ${index + 1} · `) + item.name,
           targets.has(index) && label(`用此名称覆盖本批第 ${first} 行`, `Replace the name on line ${first}`));
         select.value = choices.get(index) || 'keep';

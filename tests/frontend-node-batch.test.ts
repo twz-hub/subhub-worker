@@ -27,11 +27,13 @@ function fixture() {
   const document = { body, activeElement: body as unknown,
     getElementById: (id: string) => id === 'nodeBatch' ? toolbar : buttons.get(id),
     createElement(tag: string) {
-      return { tag, inactive: false, attributes: {} as Record<string, string>, textContent: '',
+      return { tag, inactive: false, hidden: false, open: false, className: '', attributes: {} as Record<string, string>, children: [] as any[], textContent: '',
         get disabled() { return this.inactive; },
         set disabled(value: boolean) { this.inactive = value; if (value && document.activeElement === this) document.activeElement = body; },
         setAttribute(name: string, value: string) { this.attributes[name] = value; },
         addEventListener(_event: string, callback: () => Promise<boolean>) { this.click = callback; },
+        appendChild(child: any) { this.children.push(child); return child; },
+        replaceChildren(...children: any[]) { this.children = children; },
         focus() { document.activeElement = this; }, click: undefined as (() => Promise<boolean>) | undefined };
     } };
   let admin = true, prompts = 0, confirmations = 0, refreshed = 0;
@@ -376,6 +378,77 @@ test('undo records expire independently and the last expiry restores keyboard fo
   assert.equal(view.document.activeElement, view.buttons.get('btnGroupSelected'));
   assert.equal(undoButton.disabled, true);
   assert.equal(view.timers.size, 0);
+  assert.equal(view.calls.length, 2);
+});
+
+test('group history exposes each safe summary and restores a selected independent record', async () => {
+  const view = fixture();
+  const groups = new Map([['node-a', 'Old'], ['node-b', 'Old'], ['node-c', 'Legacy']]);
+  const destinations = ['New', 'Custom'];
+  Object.assign(view.context, {
+    promptModal: async () => destinations.shift() || null,
+    post: async (_path: string, payload: { ids: string[]; group: string }) => {
+      view.calls.push({ path: '/api/nodes/batch-group', payload });
+      payload.ids.forEach(id => groups.set(id, payload.group));
+      return { updated: payload.ids.length };
+    },
+    api: async () => ({ nodes: [...groups].map(([id, group]) => ({ id, group })) }),
+    loadNodes: async () => {},
+  });
+  Object.assign(view.state.nodes[0], { group: 'Old' }); Object.assign(view.state.nodes[1], { group: 'Old' });
+  await view.buttons.get('btnGroupSelected')!.click!();
+  view.state.selected.clear(); view.state.selected.add('node-c');
+  view.state.nodes[2].group = 'Legacy';
+  await view.buttons.get('btnGroupSelected')!.click!();
+
+  const history = view.toolbar.children[2];
+  const historySummary = history.children[0];
+  const list = history.children[1];
+  assert.equal(history.hidden, false);
+  assert.match(historySummary.textContent, /分组历史（2）/);
+  assert.match(list.children[0].children[0].textContent, /1 个节点：“Custom” → “Legacy”/);
+  assert.match(list.children[1].children[0].textContent, /2 个节点：“New” → “Old”/);
+  assert.doesNotMatch(list.textContent, /Alpha|Beta|Gamma|node-a|node-b|node-c/);
+
+  view.confirmation.resolve(true);
+  const restoreOlder = list.children[1].children[1];
+  assert.equal(await restoreOlder.click!(), true);
+  assert.equal(groups.get('node-a'), 'Old');
+  assert.equal(groups.get('node-c'), 'Custom');
+  assert.equal(list.children.length, 1);
+  assert.match(historySummary.textContent, /分组历史（1）/);
+  assert.equal(view.calls.at(-1)?.payload && (view.calls.at(-1)?.payload as { group: string }).group, 'Old');
+});
+
+test('history expiry removes only expired entries and never submits writes', async () => {
+  const { view, change } = groupHistory();
+  await change(); view.advance(60000); await change();
+  const history = view.toolbar.children[2];
+  assert.equal(history.children[1].children.length, 2);
+  view.advance(60000);
+  assert.equal(history.children[1].children.length, 1);
+  assert.match(history.children[0].textContent, /分组历史（1）/);
+  view.advance(60000);
+  assert.equal(history.hidden, true);
+  assert.equal(history.children[1].children.length, 0);
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.timers.size, 0);
+});
+
+test('clearing undo history hides all entries on role loss and explicit invalidation', async () => {
+  const { view, batch, change } = groupHistory();
+  await change();
+  const history = view.toolbar.children[2];
+  assert.equal(history.hidden, false);
+  view.setAdmin(false);
+  assert.equal(history.hidden, true);
+  assert.equal(history.children[1].children.length, 0);
+  view.setAdmin(true);
+  assert.equal(batch.undoAvailable(), false);
+  await change();
+  batch.clearUndo();
+  assert.equal(history.hidden, true);
+  assert.equal(history.children[1].children.length, 0);
   assert.equal(view.calls.length, 2);
 });
 
