@@ -17,6 +17,10 @@ function fixture(options = {}) {
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); } };
   const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
   const media = element(); media.matches = options.reduceMotion === true;
+  if (options.legacyMediaListener) {
+    media.addEventListener = undefined;
+    media.addListener = callback => { media.events.change = callback; };
+  }
   const listeners = {};
   const context = { document, window: { matchMedia: query => query === '(prefers-reduced-motion: reduce)' ? media : null,
     addEventListener(key, callback) { listeners[key] = callback; } }, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
@@ -178,6 +182,17 @@ test('live system changes track motion without moving focus or persisting an ove
   motion.events.click();
   view.media.events.change({ matches: false });
   assert.equal(view.body.dataset.panelMotion, 'reduced');
+});
+
+test('system motion changes use the legacy media-query listener when needed', () => {
+  const view = fixture({ legacyMediaListener: true }), motion = view.body.children[0].children[4];
+  view.media.events.change({ matches: true });
+  assert.equal(motion.attributes['aria-pressed'], 'true');
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  view.media.events.change({ matches: false });
+  assert.equal(motion.attributes['aria-pressed'], 'false');
+  assert.equal(view.body.dataset.panelMotion, undefined);
+  assert.equal(view.storage.size, 0);
 });
 
 test('cross-tab preference updates refresh controls without moving focus or writing back', () => {

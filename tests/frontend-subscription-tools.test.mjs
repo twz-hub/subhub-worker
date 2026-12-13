@@ -12,7 +12,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture() {
+function fixture({ bind = true } = {}) {
   const elements = [];
   const downloads = [];
   const objectUrls = [];
@@ -89,7 +89,7 @@ function fixture() {
     },
   });
   const tools = window.SubHubSubscriptionTools;
-  tools.bind({
+  if (bind) tools.bind({
     getSession: () => session,
     signedOut(setup) { signedOut.push(setup); session = { epoch: session.epoch + 1, id: '', admin: false }; tools.clear(); },
   });
@@ -117,6 +117,67 @@ async function load(view, name, id) {
   view.requests.at(-1).resolve(sourceResponse(name, id));
   await promise;
 }
+
+function importNavigation() {
+  const view = fixture({ bind: false });
+  const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+  const assets = [], notices = [];
+  const state = { me: { id: 'admin-a', authenticated: true, role: 'admin' } };
+  view.page.id = 'page-import';
+  const context = {
+    state, authEpoch: 1, isAdmin: () => state.me.authenticated && state.me.role === 'admin',
+    $$: selector => selector === '.page' ? [view.page] : [], window: { scrollTo() {} },
+    location: {}, history: { pushState() {} }, loadSubs() {}, resetFileImport() {}, refreshSummary() {},
+    toast: message => notices.push(message), showAuthMask() {},
+    SubHubPanelDeferredAssets: { loadAsset(name) {
+      assert.equal(name, 'subscriptionTools');
+      const asset = deferred();
+      assets.push(asset);
+      return asset.promise;
+    } },
+  };
+  runInNewContext(app.slice(app.indexOf('const VALID_PAGES'), app.indexOf('function navigateFromLocation(')), context);
+  return { ...view, assets, notices, state, goto: context.goto, async finish(loaded) {
+    if (loaded) context.SubHubSubscriptionTools = view.tools;
+    assets.at(-1).resolve(loaded);
+    await new Promise(resolve => setImmediate(resolve));
+  } };
+}
+
+test('import retries failed assets on re-entry and binds once for concurrent visits', async () => {
+  const view = importNavigation();
+  view.goto('dashboard');
+  assert.equal(view.assets.length, 0);
+  view.goto('import');
+  await view.finish(false);
+  assert.match(view.notices[0], /重试/);
+  view.goto('dashboard');
+  view.goto('import');
+  view.goto('import');
+  assert.equal(view.assets.length, 2);
+  assert.equal(view.requests.length, 0);
+  await view.finish(true);
+  assert.deepEqual(view.requests.map(request => request.url), ['/api/subs/tools']);
+  view.goto('dashboard');
+  view.observer();
+  assert.equal(view.requests[0].options.signal.aborted, true);
+  view.goto('import');
+  view.observer();
+  assert.equal(view.assets.length, 2);
+  assert.equal(view.requests.length, 2);
+});
+
+test('late import assets do not read sources after leaving or losing admin access', async () => {
+  for (const leave of [true, false]) {
+    const view = importNavigation();
+    view.goto('import');
+    if (leave) view.goto('dashboard');
+    else view.state.me.role = 'user';
+    await view.finish(true);
+    assert.equal(view.requests.length, 0);
+    assert.equal(view.panel.hidden, true);
+  }
+});
 
 test('source tools do not request or display data without an authenticated administrator', async () => {
   const view = fixture();
@@ -188,6 +249,40 @@ test('load and export failures offer safe retry actions with useful guidance', a
   view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, text: async () => 'retry config' }) });
   await retrying;
   assert.equal(view.downloads.length, 1);
+});
+
+test('server failure messages are control-free and bounded before live announcement', async () => {
+  const view = fixture(), sourceError = '服务暂不可用\u0000\n' + '诊断'.repeat(200);
+  const loading = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: sourceError }) });
+  await loading;
+  const sourceMessage = view.status.textContent.split(' 可检查管理员权限')[0];
+  assert.match(sourceMessage, /服务暂不可用 诊断/);
+  assert.match(sourceMessage, /…$/);
+  assert.equal(sourceMessage.length, 240);
+  assert.doesNotMatch(sourceMessage, /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/);
+
+  await load(view);
+  const exporting = view.download.click();
+  const exportError = '格式生成失败\u202e\u0000' + 'x'.repeat(400);
+  view.requests.at(-1).resolve({ ok: false, status: 500, json: async () => ({ error: exportError }) });
+  await exporting;
+  const exportMessage = view.status.textContent.split(' 请检查来源仍可用')[0];
+  assert.match(exportMessage, /格式生成失败/);
+  assert.match(exportMessage, /…$/);
+  assert.equal(exportMessage.length, 240);
+  assert.doesNotMatch(exportMessage, /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/);
+});
+
+test('failure messages keep exactly 240 code points and never split a surrogate pair', async () => {
+  const view = fixture();
+  const prefix = '字'.repeat(238) + '🔔';
+  for (const [error, expected] of [[prefix + '末', prefix + '末'], [prefix + '末尾', prefix + '…'], ['\u202e\n', '订阅来源加载失败']]) {
+    const loading = view.tools.refresh();
+    view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error }) });
+    await loading;
+    assert.equal(view.status.textContent.split(' 可检查管理员权限')[0], expected);
+  }
 });
 
 test('source request timeouts explain that waiting stopped and can be retried', async () => {

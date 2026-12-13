@@ -659,6 +659,21 @@ const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
   'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
 const USER_PAGES = new Set([...VALID_PAGES].filter(page => !ADMIN_PAGES.has(page)));
+let subscriptionToolsStarted = false;
+
+async function ensureSubscriptionTools() {
+  if (subscriptionToolsStarted) return;
+  subscriptionToolsStarted = true;
+  if (!await globalThis.SubHubPanelDeferredAssets?.loadAsset('subscriptionTools')) {
+    subscriptionToolsStarted = false;
+    if (isAdmin() && state.page === 'import') toast('来源工具加载失败，请重新进入导入页重试', 'err');
+    return;
+  }
+  globalThis.SubHubSubscriptionTools?.bind({
+    getSession: () => ({ epoch: authEpoch, id: state.me.id, admin: isAdmin() }),
+    signedOut: showAuthMask,
+  });
+}
 
 function pageFromLocation() {
   const page = (location.hash || '').replace(/^#\/?/, '').trim();
@@ -702,7 +717,7 @@ function goto(page, options) {
     refreshSummary();
   }
   if (page === 'sub') { refreshPreview(); loadTokens(); }
-  if (page === 'import') { loadPageStyles('/subscription-tools.css'); loadSubs(); }
+  if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
   if (page === 'settings') loadSettings();
 }
 
@@ -3414,10 +3429,6 @@ globalThis.SubHubSelfSecurity?.bind({
   post, epoch: () => authEpoch, authenticated: () => state.me.authenticated,
   openDialogFocus, closeDialogFocus, confirmModal,
   signedOut: () => showAuthMask(),
-});
-globalThis.SubHubSubscriptionTools?.bind({
-  getSession: () => ({ epoch: authEpoch, id: state.me.id, admin: isAdmin() }),
-  signedOut: setup => showAuthMask(setup),
 });
 globalThis.SubHubNodeSavedViews?.bind({ getUser: () => isAdmin() ? state.me.id : null });
 globalThis.SubHubPanelPreferences?.bind({ iconHTML, copyText });

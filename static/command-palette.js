@@ -264,6 +264,8 @@
       return;
     }
     if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey) || event.shiftKey || String(event.key).toLowerCase() !== 'k') return;
+    const target = event.target || document.activeElement;
+    if (target?.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName)) return;
     if (open()) event.preventDefault();
   }
 

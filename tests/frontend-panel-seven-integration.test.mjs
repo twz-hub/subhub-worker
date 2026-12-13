@@ -18,7 +18,7 @@ test('seventh block preserves static copy capture and module dependency order', 
   assert.ok(app.includes("SubHubPanelDeferredAssets?.register('healthTrends'"));
 });
 
-test('node and import navigation load their styles once and retry failed styles on re-entry', () => {
+test('node navigation loads styles once and retries failed styles on re-entry', () => {
   assert.doesNotMatch(html, /href="\/(?:node-batch|node-compare|subscription-tools)\.css"/);
   const links = new Map(), requests = [];
   const document = {
@@ -42,12 +42,6 @@ test('node and import navigation load their styles once and retry failed styles 
   links.get('link[href="/node-compare.css"]').onerror();
   context.goto('nodes');
   assert.deepEqual(requests, ['/node-batch.css', '/node-compare.css', '/node-compare.css']);
-  context.goto('import');
-  context.goto('import');
-  assert.deepEqual(requests.slice(3), ['/subscription-tools.css']);
-  links.get('link[href="/subscription-tools.css"]').onerror();
-  context.goto('import');
-  assert.deepEqual(requests.slice(3), ['/subscription-tools.css', '/subscription-tools.css']);
 });
 
 test('shared Escape respects composition, held keys and earlier handlers before calling the top dialog', () => {

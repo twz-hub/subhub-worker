@@ -206,7 +206,13 @@
 
   function failureMessage(error, fallback, owner) {
     if (owner.timedOut && error?.name === 'AbortError') return '请求超过 30 秒仍未完成，已停止等待。请检查网络后重试。';
-    return error instanceof Error ? error.message : fallback;
+    return safeMessage(error instanceof Error ? error.message : '', fallback);
+  }
+
+  function safeMessage(value, fallback) {
+    const message = typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim() : '';
+    const truncated = message.match(/^(.{239}).{2}/u);
+    return truncated ? truncated[1] + '…' : message || fallback;
   }
 
   function updateSelection() {
@@ -391,7 +397,7 @@
   }).observe(page, { attributes: true, attributeFilter: ['hidden'] });
 
   window.SubHubSubscriptionTools = Object.freeze({
-    bind(options) { deps = options; clear(); },
+    bind(options) { deps = options; clear(); this.sync(); },
     clear,
     refresh: loadSources,
     sync() {

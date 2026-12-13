@@ -69,6 +69,24 @@ test('global Ctrl+K and Meta+K open local navigation and keyboard execution', ()
   view.key('Escape'); assert.equal(view.mask.hidden, true);
 });
 
+test('global search shortcut leaves editable controls and contenteditable regions alone', () => {
+  const view = fixture();
+  for (const tagName of ['input', 'textarea', 'select']) {
+    const target = new (view.parent.constructor)(tagName);
+    target.tagName = tagName.toUpperCase();
+    view.document.activeElement = target;
+    assert.equal(view.key('k', { ctrlKey: true }).defaultPrevented, undefined);
+    assert.equal(view.api.isOpen(), false);
+  }
+  const editor = new (view.parent.constructor)(); editor.isContentEditable = true;
+  view.document.activeElement = editor;
+  assert.equal(view.key('k', { metaKey: true }).defaultPrevented, undefined);
+  assert.equal(view.api.isOpen(), false);
+  view.parent.focus();
+  assert.equal(view.key('k', { ctrlKey: true }).defaultPrevented, true);
+  assert.equal(view.api.isOpen(), true);
+});
+
 test('Escape clears an active search before closing the palette', () => {
   const view = fixture();
   view.setNodes([{ id: 'tokyo', name: 'Tokyo edge' }]);

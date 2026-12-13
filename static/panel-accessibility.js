@@ -27,12 +27,14 @@
     try { savedMotion = localStorage.getItem(motionPreferenceKey); } catch { }
     followSystemMotion = savedMotion !== 'true' && savedMotion !== 'false';
     reduceMotion = followSystemMotion ? motionQuery?.matches === true : savedMotion === 'true';
-    motionQuery?.addEventListener?.('change', event => {
+    const updateSystemMotion = event => {
       if (!followSystemMotion) return;
       reduceMotion = event.matches;
       applyPreferences();
       updateLabels();
-    });
+    };
+    if (typeof motionQuery?.addEventListener === 'function') motionQuery.addEventListener('change', updateSystemMotion);
+    else motionQuery?.addListener?.(updateSystemMotion);
   }
 
   function syncStoredPreferences(event) {
