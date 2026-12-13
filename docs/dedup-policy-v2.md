@@ -93,3 +93,9 @@ is an aggregate only and does not alter keeper selection.
 ## 二十三期 保留者的冲突值占比
 
 `counts.keeperConflictBalance` 将所有候选组的冲突字段按保留者在已定义值成员中的位置分类：`missing` 表示保留者缺少该字段；否则以保留者取值成员数和取其他值成员数比较，分别归入 `minority`、`tied` 或 `majority`。四项之和等于所有 `groups[].fieldConflicts.length` 的总和。`null` 继续视为已定义值；未参与字段冲突的组不计。它提供全局复核排序线索，不泄露字段值，也不改变保留者选择或自动合并语义。
+
+## 二十四期 同端点冲突的共同来源
+
+`counts.conflictGroupsWithCommonSources` 统计至少有一个来源关联组内全部身份的端点冲突组数。管理员可以优先复核这些组的来源配置。每组的 `commonSourceCount` 表示覆盖全部身份的来源数，`maxIdentitiesPerSource` 表示单个来源最多关联的不同身份数。若三个身份分别属于 A 和 B、B 和 C、C 和 A，则 `sharedSourceCount` 为 3，`commonSourceCount` 为 0，`maxIdentitiesPerSource` 为 2。
+
+同一端点内，同一身份的成员先合并来源并去重。同一来源对该身份只计一次。直接调用规划器时，没有来源的身份仍计入身份总数，整组没有来源时两个新计数均为 0。API 中 `manual` 和 `legacy` 仍表示归属分类，无法证明属于同一订阅。新字段仅返回数量，不影响保留者选择。

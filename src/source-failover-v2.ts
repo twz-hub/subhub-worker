@@ -93,6 +93,7 @@ export interface SourceFailoverPlan {
   selectionDependencies: Array<{ sourceId: string; selectedAsPrimary: number; selectedAsBackup: number; groupsWithoutAlternative: number }>;
   selectionLossScenarios: Array<{ unavailableSourceId: string; groupsWithoutAlternative: number;
     replacements: Array<{ sourceId: string; redirectedGroups: number; totalSelectedGroups: number }>;
+    projectedSelectionCoverage: { unselectedGroups: number; singleSourceGroups: number; redundantGroups: number };
     projectedSelectionConcentration: SourceFailoverPlan['selectionConcentration'] }>;
   selectionConcentration: { selectedGroups: number; distinctSelectedSources: number; largestSourceSharePercent: number | null;
     herfindahlIndex: number | null };
@@ -296,11 +297,14 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
   const sourceHealth = new Map<string, SourceFailoverHealth>();
   const dependencies = new Map<string, SourceFailoverPlan['selectionDependencies'][number]>();
   const replacementCounts = new Map<string, Map<string, number>>();
+  const selectionOptions: Set<string>[] = [];
   for (const decision of decisions) {
     sourceHealth.set(decision.primary.sourceId, decision.primary);
     for (const backup of decision.backups) sourceHealth.set(backup.sourceId, backup);
     const selected = decision.selectedSourceId;
     if (decision.status === 'disabled' || selected === null) continue;
+    selectionOptions.push(new Set([decision.primary, ...decision.backups]
+      .filter(source => source.eligible).map(source => source.sourceId)));
     const entry = dependencies.get(selected) ?? { sourceId: selected, selectedAsPrimary: 0, selectedAsBackup: 0, groupsWithoutAlternative: 0 };
     if (decision.backupPriorityIndex === null) entry.selectedAsPrimary++;
     else entry.selectedAsBackup++;
@@ -348,7 +352,15 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const projectedCounts = new Map(selectionCounts);
     projectedCounts.delete(unavailableSourceId);
     for (const replacement of replacements) projectedCounts.set(replacement.sourceId, replacement.totalSelectedGroups);
+    const projectedSelectionCoverage = { unselectedGroups: 0, singleSourceGroups: 0, redundantGroups: 0 };
+    for (const options of selectionOptions) {
+      const remaining = options.size - (options.has(unavailableSourceId) ? 1 : 0);
+      if (remaining === 0) projectedSelectionCoverage.unselectedGroups++;
+      else if (remaining === 1) projectedSelectionCoverage.singleSourceGroups++;
+      else projectedSelectionCoverage.redundantGroups++;
+    }
     return { unavailableSourceId, groupsWithoutAlternative, replacements,
+      projectedSelectionCoverage,
       projectedSelectionConcentration: summarizeConcentration(projectedCounts) };
   });
   const selectionConcentration = summarizeConcentration(selectionCounts);

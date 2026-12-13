@@ -26,6 +26,7 @@ test('per-format counts partition status and count each diagnostic code independ
     { format: 'clash', evaluatedNodes: 3, lossless: 1, partial: 1, unsupported: 1,
       losslessPercent: 33.3, partialPercent: 33.3, unsupportedPercent: 33.3, coverageBand: 'mostly_exportable', issueNodes: 2, missingCredentialNodes: 1,
       readyNodes: 1, degradedNodes: 1, blockedNodes: 1,
+      multipleMissingCredentialNodes: 1, blockedCauses: { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 0, both: 1 },
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'EMPTY_FIELDS_OMITTED', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }],
@@ -35,6 +36,7 @@ test('per-format counts partition status and count each diagnostic code independ
     { format: 'links', evaluatedNodes: 3, lossless: 0, partial: 0, unsupported: 3,
       losslessPercent: 0, partialPercent: 0, unsupportedPercent: 100, coverageBand: 'all_unsupported', issueNodes: 3, missingCredentialNodes: 1,
       readyNodes: 0, degradedNodes: 0, blockedNodes: 3,
+      multipleMissingCredentialNodes: 1, blockedCauses: { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 2, both: 1 },
       codeCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       issueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 }, { code: 'PROTOCOL_UNSUPPORTED', count: 2 }],
       blockedIssueCounts: [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }, { code: 'PORT_INVALID', count: 1 },
@@ -48,6 +50,7 @@ test('per-format counts partition status and count each diagnostic code independ
     { format: 'base64', evaluatedNodes: 0, lossless: 0, partial: 0, unsupported: 0,
       losslessPercent: null, partialPercent: null, unsupportedPercent: null, coverageBand: 'no_samples', issueNodes: 0, missingCredentialNodes: 0,
       readyNodes: 0, degradedNodes: 0, blockedNodes: 0, codeCounts: [], issueCounts: [],
+      multipleMissingCredentialNodes: 0, blockedCauses: { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 0, both: 0 },
       blockedIssueCounts: [], degradedIssueCounts: [], singleBlockedIssueCounts: [], multipleBlockedIssueNodes: 0, droppedFieldCategories: [] },
   ]);
 });
@@ -71,6 +74,31 @@ test('blocked diagnostics count distinct issues independently of credential fiel
     assert.equal(single + row.multipleBlockedIssueNodes, row.blockedNodes);
   }
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /secret|private|support-notice|password|uuid/);
+});
+
+test('blocked causes count each node once and separate missing fields from unsupported diagnostics', () => {
+  const endpoint = { server: 'private.invalid', port: 443 };
+  const nodes = [
+    { id: 'missing-two', detail: { ...endpoint, type: 'tuic' } },
+    { id: 'missing-one', detail: { ...endpoint, type: 'tuic', uuid: 'secret' } },
+    { id: 'loss', detail: { ...endpoint, type: 'trojan', PRIVATE_KEY: '' } },
+    { id: 'unknown', detail: { ...endpoint, type: 'unknown' } },
+    { id: 'bad-port', detail: { ...endpoint, type: 'ss', port: -1 } },
+    { id: 'degraded', detail: { ...endpoint, type: 'http', username: '' } },
+    { id: 'ready', detail: { ...endpoint, type: 'trojan', password: 'secret' } },
+  ];
+  const plan = buildExportCompatibilityPlan(nodes);
+  const clash = plan.byFormat.find(row => row.format === 'clash')!;
+  assert.deepEqual(clash.blockedCauses, { credentialsOnly: 2, credentialsWithLoss: 1, unsupportedOnly: 1, both: 1 });
+  for (const row of plan.byFormat) {
+    const { credentialsOnly, credentialsWithLoss, unsupportedOnly, both } = row.blockedCauses;
+    assert.equal(credentialsOnly + credentialsWithLoss + both, row.missingCredentialNodes);
+    assert.equal(unsupportedOnly + both, row.unsupported);
+    assert.equal(row.missingCredentialNodes + unsupportedOnly, row.blockedNodes);
+    assert.equal(row.multipleMissingCredentialNodes, 2);
+  }
+  assert.deepEqual(buildExportCompatibilityPlan([...nodes].reverse()).byFormat, plan.byFormat);
+  assert.doesNotMatch(JSON.stringify(plan.byFormat), /private|secret|bad-port|missing-two|username|password|uuid/i);
 });
 
 test('sample coverage buckets distinguish lossless, partial, unsupported and bounded rounding', () => {

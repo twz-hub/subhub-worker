@@ -64,6 +64,13 @@ adding any writes.
 sum to its total; the columns sum to `byOutcome`, and row totals sum to `count`.
 This cross-tab is bounded by the retained audit sample and exposes no request
 details or identities.
+`summary.longestFailureRunByAction` lists the longest run of `failed` outcomes
+for each action with at least one failure, sorted by action name. Each row
+contains `action`, `count`, `from`, and `through`. The calculation follows
+ascending audit IDs after filtering. A success or rejection interrupts the
+run for its own action only. Ties keep the first run. With `outcome=failed`,
+all failures for the same action in the selection form a single run.
+
 `summary.longestFailureRun` reports the longest sequence of consecutive
 `failed` outcomes in the filtered retained entries, with its count and first/
 last timestamps; it is null when the selection contains no failures. Sequence

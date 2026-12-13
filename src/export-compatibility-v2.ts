@@ -37,9 +37,11 @@ export interface ExportCompatibilityPlan {
     coverageBand: 'no_samples' | 'all_lossless' | 'all_exportable_with_loss' | 'mostly_exportable' | 'evenly_split' | 'mostly_unsupported' | 'all_unsupported';
     issueNodes: number;
     missingCredentialNodes: number;
+    multipleMissingCredentialNodes: number;
     readyNodes: number;
     degradedNodes: number;
     blockedNodes: number;
+    blockedCauses: { credentialsOnly: number; credentialsWithLoss: number; unsupportedOnly: number; both: number };
     codeCounts: Array<{ code: string; count: number }>;
     issueCounts: Array<{ code: string; count: number }>;
     blockedIssueCounts: Array<{ code: string; count: number }>;
@@ -199,6 +201,8 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     const counts = { lossless: 0, partial: 0, unsupported: 0 };
     const codes = new Map<string, number>();
     let issueNodes = 0, missingCredentialNodes = 0, readyNodes = 0, degradedNodes = 0, blockedNodes = 0;
+    let multipleMissingCredentialNodes = 0;
+    const blockedCauses = { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 0, both: 0 };
     const issueCodes = new Map<string, number>();
     const blockedIssueCodes = new Map<string, number>();
     const degradedIssueCodes = new Map<string, number>();
@@ -207,13 +211,19 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     let multipleBlockedIssueNodes = 0;
     for (const node of nodes) {
       const item = node.diagnostics[index];
-      const blocked = item.status === 'unsupported' || item.missingCredentialCount > 0;
+      const missingCredentials = item.missingCredentialCount > 0;
+      const blocked = item.status === 'unsupported' || missingCredentials;
       summary[item.status]++;
       counts[item.status]++;
       if (hasExportIssue(item)) issueNodes++;
-      if (item.missingCredentialCount > 0) missingCredentialNodes++;
+      if (missingCredentials) missingCredentialNodes++;
+      if (item.missingCredentialCount > 1) multipleMissingCredentialNodes++;
       if (blocked) {
         blockedNodes++;
+        if (!missingCredentials) blockedCauses.unsupportedOnly++;
+        else if (item.status === 'unsupported') blockedCauses.both++;
+        else if (item.status === 'partial') blockedCauses.credentialsWithLoss++;
+        else blockedCauses.credentialsOnly++;
         if (item.issues.length === 1) {
           const code = item.issues[0].code;
           singleBlockedIssueCodes.set(code, (singleBlockedIssueCodes.get(code) ?? 0) + 1);
@@ -235,7 +245,7 @@ export function buildExportCompatibilityPlan(input: unknown, formats: readonly E
     return { format, evaluatedNodes: nodes.length, ...counts,
       losslessPercent: percentage(counts.lossless), partialPercent: percentage(counts.partial),
       unsupportedPercent: percentage(counts.unsupported), coverageBand: coverageBand(counts.lossless, counts.partial, counts.unsupported),
-      issueNodes, missingCredentialNodes, readyNodes, degradedNodes, blockedNodes,
+      issueNodes, missingCredentialNodes, multipleMissingCredentialNodes, readyNodes, degradedNodes, blockedNodes, blockedCauses,
       codeCounts: sortedCounts(codes), issueCounts: sortedCounts(issueCodes),
       blockedIssueCounts: sortedCounts(blockedIssueCodes), degradedIssueCounts: sortedCounts(degradedIssueCodes),
       singleBlockedIssueCounts: sortedCounts(singleBlockedIssueCodes), multipleBlockedIssueNodes,

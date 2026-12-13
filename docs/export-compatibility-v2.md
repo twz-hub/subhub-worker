@@ -185,6 +185,28 @@ The fixed categories cover `authentication` (credentials and cipher),
 including custom keys). The summary omits field names, values and node IDs.
 This preview does not change compatibility status or exporter behavior.
 
+## Phase 24 blocked node triage
+
+`byFormat[].blockedCauses` counts each blocked node once. The following four
+counts sum to `blockedNodes`. An empty sample has four zero counts.
+
+- `credentialsOnly` counts missing required credentials with `lossless` status.
+- `credentialsWithLoss` counts missing required credentials with `partial`
+  status. Review the omitted fields as well as the credential warning.
+- `unsupportedOnly` counts `unsupported` nodes with no known missing credentials.
+  This includes unknown protocols with no known credential schema.
+- `both` counts `unsupported` nodes that also lack required credentials.
+
+An `unsupported` result can indicate invalid host or port data as well as a
+format limitation. Check the issue codes before switching formats and rerun
+the preview after corrections. The preview checks presence only.
+
+`byFormat[].multipleMissingCredentialNodes` counts the subset of
+`missingCredentialNodes` missing at least two required fields. A TUIC node
+missing both UUID and password contributes one to this count even though it
+has a single credential issue code. All views use the same bounded sample
+and the new counts expose no field names or values.
+
 ## Phase 4 endpoint validation
 
 All structured and link exports now share one endpoint-port guard. Only integer ports from 1 through 65535 (including decimal strings from persisted legacy data) are emitted. Empty hosts, fractional values, zero, and out-of-range or malformed ports are skipped rather than serialized into YAML, sing-box JSON, or share links. This is a conservative output-only check: it does not rewrite stored node details or change parser acceptance, and the compatibility preview continues to report the affected node as unexportable.

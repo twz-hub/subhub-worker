@@ -172,3 +172,21 @@ conventions as the current `selectionConcentration`. This shows whether a
 fallback plan increases dependency on one remaining provider; it holds every
 other observation fixed and does not predict traffic, capacity, or perform a
 switch.
+
+## Phase 25 remaining selection coverage
+
+Each loss scenario adds `projectedSelectionCoverage`, describing the remaining
+eligible choices for all currently selected groups after removing the failed
+source. `unselectedGroups` have no choices left; `singleSourceGroups` have
+exactly one; `redundantGroups` still have at least two. These three counts sum
+to current `selectionConcentration.selectedGroups`. The last two sum to the
+scenario's projected selected groups, and `unselectedGroups` equals the
+scenario's `groupsWithoutAlternative`.
+
+The counts include unaffected selections whose unselected standby is the
+failed source. Held groups with no selection and disabled groups are excluded.
+Eligible primaries and backups use the existing checks, including current
+freshness, and every other observation stays fixed. The summary can reveal
+that successful redirection leaves no further backup; it does not estimate
+provider capacity or a later failure's effects, and changes no recommendation,
+cooldown, notification, or state.

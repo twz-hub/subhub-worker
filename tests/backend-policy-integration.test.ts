@@ -151,6 +151,7 @@ test('failover previews project the same backup freshness after restart without 
     assert.deepEqual(body.selectionLossScenarios, [
       { unavailableSourceId: 'source-c', groupsWithoutAlternative: 0,
         replacements: [{ sourceId: 'source-b', redirectedGroups: 1, totalSelectedGroups: 1 }],
+        projectedSelectionCoverage: { unselectedGroups: 0, singleSourceGroups: 1, redundantGroups: 0 },
         projectedSelectionConcentration: { selectedGroups: 1, distinctSelectedSources: 1,
           largestSourceSharePercent: 100, herfindahlIndex: 10_000 } },
     ]);
@@ -181,6 +182,9 @@ test('dedup finds same-name endpoint conflicts in a unique-fingerprint inventory
   assert.equal(body.counts.groupsWithDuplicateOnlyFields, 0);
   assert.equal(body.counts.groupsWithComplementaryFields, 0);
   assert.equal(body.counts.conflictGroupsWithSharedNames, 1);
+  assert.equal(body.counts.conflictGroupsWithCommonSources, 1);
+  assert.equal(body.conflicts[0].commonSourceCount, 1);
+  assert.equal(body.conflicts[0].maxIdentitiesPerSource, 2);
   assert.equal(body.counts.conflictGroupsWithSameSourceNameCollisions, 1);
   assert.equal(body.conflicts[0].sharedNameCount, 1);
   assert.equal(body.conflicts[0].identitiesWithSharedNames, 2);
@@ -290,6 +294,7 @@ test('compatibility issue view keeps sample totals and includes only affected no
   assert.equal(issues.byFormat[2].coverageBand, 'evenly_split');
   assert.deepEqual(issues.byFormat[2].singleBlockedIssueCounts, [{ code: 'TRANSPORT_UNSUPPORTED', count: 1 }]);
   assert.equal(issues.byFormat[2].multipleBlockedIssueNodes, 0);
+  assert.deepEqual(issues.byFormat[2].blockedCauses, { credentialsOnly: 0, credentialsWithLoss: 0, unsupportedOnly: 1, both: 0 });
   assert.deepEqual(issues.byFormat[2].droppedFieldCategories, [
     { category: 'authentication', count: 1 }, { category: 'endpoint', count: 1 },
     { category: 'protocol', count: 1 }, { category: 'transport', count: 1 },
@@ -322,6 +327,9 @@ test('an otherwise lossless node with missing credentials is included once per a
     assert.equal(item.missingCredentialNodes, 1);
     assert.deepEqual([item.readyNodes, item.degradedNodes, item.blockedNodes], [1, 0, 1]);
     const credentialOnly = item.format === 'clash' || item.format === 'mihomo';
+    assert.equal(item.multipleMissingCredentialNodes, 0);
+    assert.deepEqual(item.blockedCauses, { credentialsOnly: credentialOnly ? 1 : 0, credentialsWithLoss: 0,
+      unsupportedOnly: 0, both: credentialOnly ? 0 : 1 });
     assert.deepEqual(item.singleBlockedIssueCounts, credentialOnly ? [{ code: 'AUTHENTICATION_FIELD_EMPTY', count: 1 }] : []);
     assert.equal(item.multipleBlockedIssueNodes, credentialOnly ? 0 : 1);
   }
@@ -366,6 +374,9 @@ test('recent activity bounds reproduce the retained sample after restart without
   assert.deepEqual(preview.entries.map((entry: any) => entry.id), [1]);
   assert.equal(preview.matchingEntries, 2);
   assert.deepEqual(preview.matchingSummary.byStatus, [{ status: 403, count: 1 }, { status: 503, count: 1 }]);
+  assert.deepEqual(preview.matchingSummary.longestFailureRunByAction, [
+    { action: 'POST /api/restore', count: 1, from: recent.until, through: recent.until },
+  ]);
   assert.deepEqual(preview.matchingSummary.byActionOutcome, [
     { action: 'POST /api/restore', success: 0, rejected: 0, failed: 1, total: 1 },
     { action: 'POST /api/settings', success: 0, rejected: 1, failed: 0, total: 1 },

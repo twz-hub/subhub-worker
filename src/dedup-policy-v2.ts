@@ -56,6 +56,7 @@ export interface DedupPolicyV2Plan {
     fieldCoverage: Array<{ field: string; presentNodes: number; missingNodes: number; state: 'complete' | 'partial' | 'absent' }>;
   }>;
   conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
+    commonSourceCount: number; maxIdentitiesPerSource: number;
     identitiesWithMultipleSources: number; sharedNameCount: number; identitiesWithSharedNames: number;
     sameSourceNameCount: number; sourcesWithNameCollisions: number;
     reason: 'same-endpoint-different-identity' }>;
@@ -64,7 +65,7 @@ export interface DedupPolicyV2Plan {
     fieldComplementarity: Array<{ field: typeof fields[number]; keeperMissingGroups: number;
       duplicateAvailableGroups: number; fillableKeeperGaps: number }>;
     redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number;
-    conflictGroupsWithSameSourceNameCollisions: number;
+    conflictGroupsWithSameSourceNameCollisions: number; conflictGroupsWithCommonSources: number;
     keeperConflictBalance: { missing: number; minority: number; tied: number; majority: number };
     keeperReasons: Record<DedupKeeperReason, number> };
 }
@@ -295,9 +296,15 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       if (sources.size > 1) identitiesWithMultipleSources++;
       for (const source of sources) identitiesPerSource.set(source, (identitiesPerSource.get(source) ?? 0) + 1);
     }
+    let sharedSourceCount = 0, commonSourceCount = 0, maxIdentitiesPerSource = 0;
+    for (const count of identitiesPerSource.values()) {
+      if (count > 1) sharedSourceCount++;
+      if (count === identityCount) commonSourceCount++;
+      maxIdentitiesPerSource = Math.max(maxIdentitiesPerSource, count);
+    }
     const sharedNames = [...byName.values()].filter(named => named.identities.size > 1);
     conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources: identitiesPerSource.size,
-      sharedSourceCount: [...identitiesPerSource.values()].filter(count => count > 1).length, identitiesWithMultipleSources,
+      sharedSourceCount, commonSourceCount, maxIdentitiesPerSource, identitiesWithMultipleSources,
       sharedNameCount: sharedNames.length, identitiesWithSharedNames: new Set(sharedNames.flatMap(named => [...named.identities])).size,
       sameSourceNameCount: collidingNames.size, sourcesWithNameCollisions: collidingSources.size,
       reason: 'same-endpoint-different-identity' });
@@ -329,6 +336,7 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
       fieldComplementarity,
       redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
       conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
+      conflictGroupsWithCommonSources: conflicts.filter(conflict => conflict.commonSourceCount > 0).length,
       conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length,
       conflictGroupsWithSameSourceNameCollisions: conflicts.filter(conflict => conflict.sameSourceNameCount > 0).length,
       keeperConflictBalance, keeperReasons } };

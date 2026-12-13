@@ -16,6 +16,10 @@
 
 二十三期增加 `matchingSummary.byActionOutcome`，按固定动作名升序提供每种动作的 `success`、`rejected`、`failed` 与 `total` 数量。各行结果数量之和等于该行 `total`；每种结果列汇总等于 `byOutcome` 对应值，所有 `total` 之和等于 `matchingEntries`。这有助于在导出前定位具体失败操作类型。仅包含当前匹配样本中出现的动作，不暴露身份或请求详情。
 
+二十四期新增 `matchingSummary.longestFailureRunByAction`，按动作名升序列出每种动作最长的一段连续失败，便于识别穿插在其他操作之间的重复失败。每项包含 `action`、次数 `count`、首尾记录时间 `from` 和 `through`。仅列出有失败记录的动作，无失败时返回 `[]`。
+
+计算采用筛选后、分页前的记录，按审计 ID 升序统计。同一动作的成功或拒绝会中断该动作的连续失败，其他动作不影响计数。长度相同时保留第一段，时间戳可能倒序。使用 `outcome=failed` 会过滤掉全部成功和拒绝记录，使同一动作的所有匹配失败合并为一段。要检查连续性，请省略该筛选条件。
+
 用相同筛选条件导出时，去掉 `before` 和 `limit`。保留记录不变时，JSON 和 NDJSON 的 `summary` 均与 `matchingSummary` 一致。查询不会冻结审计窗口，两次请求之间可能有新增、到期或淘汰的记录。
 
 Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the
