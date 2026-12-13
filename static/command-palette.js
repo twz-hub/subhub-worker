@@ -66,8 +66,15 @@
   function highlight() {
     const rows = Array.from(results.children);
     for (const [index, row] of rows.entries()) row.setAttribute('aria-selected', String(index === active));
-    if (rows[active]) input.setAttribute('aria-activedescendant', rows[active].id);
-    else input.removeAttribute('aria-activedescendant');
+    const selected = rows[active];
+    if (!selected) { input.removeAttribute('aria-activedescendant'); return; }
+    input.setAttribute('aria-activedescendant', selected.id);
+    if (results.scrollHeight > results.clientHeight) {
+      const bounds = results.getBoundingClientRect();
+      const row = selected.getBoundingClientRect();
+      if (row.top < bounds.top || row.height > results.clientHeight) results.scrollTop += row.top - bounds.top;
+      else if (row.bottom > bounds.bottom) results.scrollTop += row.bottom - bounds.bottom;
+    }
   }
 
   function sync() {
@@ -180,6 +187,7 @@
     matches = matches.slice(0, 20);
     active = 0;
     results.replaceChildren();
+    results.scrollTop = 0;
     for (const [index, item] of matches.entries()) {
       const row = create('li', 'command-result');
       row.id = 'commandResult-' + index;
@@ -228,6 +236,8 @@
     if (mask && !mask.hidden) {
       if (!current()) { close(false); return; }
       if (event.defaultPrevented) return;
+      if (['Home', 'End', 'ArrowDown', 'ArrowUp'].includes(event.key) &&
+          (document.activeElement !== input || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return;
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation?.();
         if (input.value) { input.value = ''; search(); }

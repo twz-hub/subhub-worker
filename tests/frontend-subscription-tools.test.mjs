@@ -373,6 +373,27 @@ test('an export blob delivered after session invalidation never creates or click
   assert.equal(view.source.children.length, 0);
 });
 
+test('a delayed text read failure leaves the next account’s downloaded config available to copy', async () => {
+  const view = fixture();
+  await load(view);
+  const reading = deferred(), oldText = deferred();
+  const oldExport = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text() { reading.resolve(); return oldText.promise; } }) });
+  await reading.promise;
+  view.setSession({ epoch: 2, id: 'admin-b', admin: true });
+  await load(view, 'Source B', 'source-b');
+  const nextExport = view.download.click();
+  view.requests.at(-1).resolve({ ok: true, blob: async () => ({ text: async () => 'new config' }) });
+  await nextExport;
+  const freshStatus = view.status.textContent;
+  oldText.reject(new Error('Read failed'));
+  await oldExport;
+  assert.equal(view.copy.hidden, false);
+  assert.equal(view.status.textContent, freshStatus);
+  await view.copy.click();
+  assert.deepEqual(view.copied, ['new config']);
+});
+
 test('old export finally cannot release controls or replace metadata owned by the next account', async () => {
   const view = fixture();
   await load(view);

@@ -12,14 +12,15 @@ function fixture(options = {}) {
   const heading = element(), section = element(), body = element(); section.querySelector = () => heading;
   let authorized = true, epoch = 1, page = 'nodes', language = 'zh-CN'; const dialogs = [];
   const html = element();
-  const storage = new Map();
+  const storage = new Map(options.saved);
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
   const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
-  const context = { document, window: { matchMedia: query => ({ matches: query === '(prefers-reduced-motion: reduce)' && options.reduceMotion === true }) }, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
+  const media = element(); media.matches = options.reduceMotion === true;
+  const context = { document, window: { matchMedia: query => query === '(prefers-reduced-motion: reduce)' ? media : null }, localStorage, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('no requests'); } };
   runInNewContext(source, context);
   const api = context.window.SubHubPanelAccessibility;
   api.bind({ authorized: () => authorized, epoch: () => epoch, getPage: () => page }); api.mount(body);
-  return { api, body, section, heading, document, dialogs, element, storage, setAllowed(value) { authorized = value; }, setEpoch(value) { epoch = value; }, setPage(value) { page = value; }, setLanguage(value) { language = value; } };
+  return { api, body, section, heading, document, dialogs, element, storage, media, setAllowed(value) { authorized = value; }, setEpoch(value) { epoch = value; }, setPage(value) { page = value; }, setLanguage(value) { language = value; } };
 }
 
 test('skip navigation focuses visible current heading only on explicit action', () => {
@@ -131,6 +132,32 @@ test('reduced-motion control reflects the system default until the user chooses 
   motion.events.click();
   assert.equal(motion.attributes['aria-pressed'], 'false');
   assert.equal(view.storage.get('subhub_a11y_motion_v1'), 'false');
+});
+
+test('live system changes track motion without moving focus or persisting an override', () => {
+  const view = fixture(), motion = view.body.children[0].children[4];
+  motion.focus();
+  view.media.events.change({ matches: true });
+  assert.equal(motion.attributes['aria-pressed'], 'true');
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+  view.media.events.change({ matches: false });
+  assert.equal(motion.attributes['aria-pressed'], 'false');
+  assert.equal(view.body.dataset.panelMotion, undefined);
+  assert.equal(view.document.activeElement, motion);
+  assert.equal(view.storage.size, 0);
+  motion.events.click();
+  view.media.events.change({ matches: false });
+  assert.equal(view.body.dataset.panelMotion, 'reduced');
+});
+
+test('an invalid preference does not discard the other saved setting', () => {
+  const contrast = 'subhub_a11y_display_v1', motion = 'subhub_a11y_motion_v1';
+  const first = fixture({ saved: [[contrast, 'true'], [motion, '{']], reduceMotion: true });
+  assert.equal(first.body.dataset.panelContrast, 'high');
+  assert.equal(first.body.dataset.panelMotion, 'reduced');
+  const second = fixture({ saved: [[contrast, '{'], [motion, 'true']] });
+  second.media.events.change({ matches: false });
+  assert.equal(second.body.dataset.panelMotion, 'reduced');
 });
 
 test('saved accessibility preferences restore and stale controls cannot change a later session', () => {

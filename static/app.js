@@ -1349,6 +1349,7 @@ function renderNodeRow(n) {
   const rawQuality = nodeQuality(n);
   const quality = globalThis.SubHubI18n?.translateQuality(rawQuality) || rawQuality;
   const qualityLabel = globalThis.SubHubI18n?.t('quality.' + quality.grade) || quality.label;
+  const qualitySummary = quality.score == null ? qualityLabel : quality.score + ' ' + qualityLabel;
   const qualityEnglish = globalThis.SubHubI18n?.getLang?.() === 'en';
   const qualityExplanation = globalThis.SubHubNodeQuality?.explainQuality?.(rawQuality, globalThis.SubHubI18n?.getLang?.()) || null;
   const qualityDetails = qualityExplanation
@@ -1368,7 +1369,7 @@ function renderNodeRow(n) {
     '<div class="node-country-cell"><button class="country-chip" type="button" data-country="' + esc(n.group ? 'group:' + n.group : (n.country || 'OTHER')) + '" aria-label="' + esc(n.group ? '筛选分组：' + n.group : '筛选地区：' + countryLabel(n.country || 'OTHER')) + '">' +
     (n.group ? iconHTML('tag') + ' ' + esc(n.group) : flagSVG(n.country || 'OTHER') + ' ' + esc(countryLabel(n.country || 'OTHER'))) + '</button></div>' +
     '<div class="node-status-cell">' + statusBadge(n) + '</div>' +
-    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(globalThis.SubHubI18n?.getLang() === 'en' ? 'Quality: ' + qualityLabel + ', expand evidence' : '质量评分：' + qualityLabel + '，展开评分依据') + '">' + (quality.score == null ? '—' : quality.score) + ' ' + esc(qualityLabel) + '</summary><div class="quality-tooltip">' + esc(qualityDetails) + '<br>' + (globalThis.SubHubI18n?.getLang() === 'en' ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
+    '<div class="node-quality-cell"><details class="quality-badge quality-' + quality.grade + '"><summary aria-label="' + esc(qualityEnglish ? 'Quality: ' + qualitySummary + ', scoring evidence' : '质量评分：' + qualitySummary + '，评分依据') + '">' + (quality.score == null ? '— ' : '') + esc(qualitySummary) + '</summary><div class="quality-tooltip">' + esc(qualityDetails) + '<br>' + (qualityEnglish ? 'Recent TCP evidence only, not proxy connectivity or throughput.' : '基于近期 TCP 测活，不代表代理连通或实际网速。') + '</div></details></div>' +
     '<div class="node-trend-cell">' + trendBars(n) + '</div>' +
     '<div class="node-actions">' +
     '<button class="icon-btn" data-test="' + n.id + '" title="测活此节点" aria-label="测活 ' + esc(n.name) + '" ' + (state.runtime && state.runtime.checking ? 'disabled' : '') + '>' + iconHTML('zap') + '</button>' +

@@ -10,21 +10,25 @@
   const allowed = () => dependencies.authorized?.() === true;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const text = (chinese, translated) => english() ? translated : chinese;
-  const systemPrefersReducedMotion = () => {
-    try { return window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true; }
-    catch { return false; }
-  };
+  let motionQuery, followSystemMotion = true;
   const page = () => Object.hasOwn(pages, dependencies.getPage?.()) ? dependencies.getPage() : null;
   const visible = element => !!element && element.isConnected !== false && !element.hidden && !element.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
     (typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
   const create = (tag, className) => { const element = document.createElement(tag); element.className = className; return element; };
 
   function readPreferences() {
-    try {
-      highContrast = JSON.parse(localStorage.getItem(preferenceKey) || 'false') === true;
-      const savedMotion = localStorage.getItem(motionPreferenceKey);
-      reduceMotion = savedMotion === null ? systemPrefersReducedMotion() : JSON.parse(savedMotion) === true;
-    } catch { highContrast = false; reduceMotion = systemPrefersReducedMotion(); }
+    try { motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)'); } catch { }
+    try { highContrast = localStorage.getItem(preferenceKey) === 'true'; } catch { }
+    let savedMotion;
+    try { savedMotion = localStorage.getItem(motionPreferenceKey); } catch { }
+    followSystemMotion = savedMotion !== 'true' && savedMotion !== 'false';
+    reduceMotion = followSystemMotion ? motionQuery?.matches === true : savedMotion === 'true';
+    motionQuery?.addEventListener?.('change', event => {
+      if (!followSystemMotion) return;
+      reduceMotion = event.matches;
+      applyPreferences();
+      updateLabels();
+    });
   }
 
   function applyPreferences() {
@@ -42,6 +46,7 @@
   }
 
   function saveMotionPreference() {
+    followSystemMotion = false;
     applyPreferences();
     try { localStorage.setItem(motionPreferenceKey, JSON.stringify(reduceMotion)); } catch { }
     updateLabels();

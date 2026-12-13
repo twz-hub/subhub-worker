@@ -26,6 +26,18 @@ function inventory() {
 
 const sorting = section('let sortedNodeCache =', '/* ---------------- 节点详情弹窗');
 
+test('quality badges expose the displayed score to assistive technology and distinguish zero from unrated', () => {
+  const render = runInNewContext([quality, sorting, section('function renderNodeRow(n)', 'function renderNodeRows(nodes)'), 'renderNodeRow'].join('\n'), {
+    state: { selected: new Set() }, isAdmin: () => false, esc: String, flagSVG() {}, countryLabel() {}, statusBadge() {}, trendBars() {}, iconHTML() {},
+    SubHubI18n: { getLang: () => 'en', translateQuality: (result: unknown) => result,
+      t: (key: string) => ({ 'quality.excellent': 'Excellent', 'quality.poor': 'Poor', 'quality.unknown': 'Unrated' }[key]) },
+  });
+  const [poor, unknown, excellent] = inventory();
+  assert.match(render(poor), /<summary aria-label="Quality: 0 Poor, scoring evidence">0 Poor<\/summary>/);
+  assert.match(render(unknown), /<summary aria-label="Quality: Unrated, scoring evidence">— Unrated<\/summary>/);
+  assert.match(render(excellent), /<summary aria-label="Quality: 100 Excellent, scoring evidence">100 Excellent<\/summary>/);
+});
+
 test('quality ordering keeps pin tiers and puts unmeasured nodes last without changing inventory', () => {
   const nodes = inventory();
   const state = { nodes, sortMode: 'quality', qualityFilter: '' };

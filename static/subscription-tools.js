@@ -350,7 +350,11 @@
           generated = { text, sourceId: current.id, format, session: owner.session };
           copy.hidden = false;
         }
-      } catch { generated = null; copy.hidden = true; }
+      } catch {
+        if (!ownsRequest(owner)) return;
+        generated = null;
+        copy.hidden = true;
+      }
       if (!ownsRequest(owner)) return;
       const size = formatBytes(blob.size);
       status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已下载为 ' +

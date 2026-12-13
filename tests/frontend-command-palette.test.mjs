@@ -223,6 +223,38 @@ test('Home and End move the active result to the first or last option without mo
   assert.equal(view.input.attributes['aria-activedescendant'], undefined);
 });
 
+test('keyboard selection scrolls only the result list and a new search starts at the top', () => {
+  const view = fixture();
+  view.setNodes(Array.from({ length: 20 }, (_, index) => ({ id: String(index), name: 'Tokyo ' + index })));
+  view.api.open(); view.search('Tokyo');
+  const list = view.results;
+  list.clientHeight = 100; list.scrollHeight = 1000;
+  list.getBoundingClientRect = () => ({ top: 80, bottom: 180 });
+  for (const [index, row] of list.children.entries()) {
+    row.getBoundingClientRect = () => {
+      const top = 80 + index * 50 - list.scrollTop;
+      return { top, bottom: top + 50, height: 50 };
+    };
+  }
+  view.key('ArrowDown'); assert.equal(list.scrollTop, 0);
+  view.key('ArrowDown'); assert.equal(list.scrollTop, 50);
+  view.key('End'); assert.equal(list.scrollTop, 900);
+  view.key('ArrowDown'); assert.equal(list.scrollTop, 0);
+  view.key('ArrowUp'); assert.equal(list.scrollTop, 900);
+  assert.equal(view.document.activeElement, view.input);
+  view.search('no-match'); assert.equal(list.scrollTop, 0);
+});
+
+test('result navigation leaves modified editing keys and the close button alone', () => {
+  const view = fixture(); view.api.open();
+  for (const modifier of ['shiftKey', 'ctrlKey', 'metaKey', 'altKey']) {
+    assert.equal(view.key('End', { [modifier]: true }).defaultPrevented, undefined);
+  }
+  view.close.focus();
+  assert.equal(view.key('ArrowDown').defaultPrevented, undefined);
+  assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-0');
+});
+
 test('composition, repeat, modifiers, other dialogs and unauthorized sessions suppress opening', () => {
   const view = fixture();
   for (const options of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { altKey: true }, { shiftKey: true }, { defaultPrevented: true }]) {
