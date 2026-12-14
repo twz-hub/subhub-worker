@@ -69,6 +69,31 @@ test('global Ctrl+K and Meta+K open local navigation and keyboard execution', ()
   view.key('Escape'); assert.equal(view.mask.hidden, true);
 });
 
+test('advanced local filters parse latency ranges and freshness without network access', () => {
+  const view = fixture();
+  const parsed = view.api.parseQuery('type:ss region:us score:good latency:100-500 fresh:recent');
+  assert.equal(parsed.terms.length, 0);
+  assert.equal(parsed.filters.type, 'ss');
+  assert.equal(parsed.filters.score, 'good');
+  assert.equal(parsed.filters.latency.operator, 'range');
+  assert.equal(parsed.filters.latency.min, 100);
+  assert.equal(parsed.filters.latency.max, 500);
+  assert.equal(parsed.filters.fresh, 'recent');
+  assert.match(view.api.parseQuery('latency:500-100').error, /范围|range/);
+  assert.match(view.api.parseQuery('score:gold').error, /无效|Invalid/);
+  assert.match(view.api.parseQuery('unknown:value').error, /支持|Use/);
+});
+
+test('advanced node filters enforce latency and freshness boundaries', () => {
+  const view = fixture();
+  const query = view.api.parseQuery('latency:100-500 fresh:recent');
+  const current = new Date().toISOString();
+  assert.equal(view.api.nodeMatchScore({ id: 'a', name: 'A', latency_ms: 100, last_check: current }, query), 0);
+  assert.equal(view.api.nodeMatchScore({ id: 'b', name: 'B', latency_ms: 501, last_check: current }, query), -1);
+  assert.equal(view.api.nodeMatchScore({ id: 'c', name: 'C', latency_ms: 200, last_check: '2020-01-01T00:00:00Z' }, query), -1);
+  assert.equal(view.api.nodeMatchScore({ id: 'd', name: 'D', latency_ms: 200 }, view.api.parseQuery('fresh:missing')), 0);
+});
+
 test('global search shortcut leaves editable controls and contenteditable regions alone', () => {
   const view = fixture();
   for (const tagName of ['input', 'textarea', 'select']) {

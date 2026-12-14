@@ -93,7 +93,14 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .nav-item:focus-visible { z-index: 1; outline: 3px solid var(--accent); outline-offset: -3px; }
   .nav-badge { top: 1px; right: 12%; margin: 0; }
   body.role-user .nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .nav.mobile-bottom-nav { min-height: calc(58px + env(safe-area-inset-bottom)); }
+  .nav.mobile-bottom-nav .nav-item[tabindex="-1"] { outline: none; }
 }
+html body.light { color-scheme: light; }
+html body:not(.light) { color-scheme: dark; }
+html body[data-panel-contrast="high"] .nav.mobile-bottom-nav { border-top-width: 2px; box-shadow: none; }
+html body[data-panel-contrast="high"] .mobile-page-gesture-hint,
+html body[data-panel-contrast="high"] .mobile-page-gesture-status { color: var(--text); }
 @media (prefers-reduced-motion: reduce) {
   .node-row, .node-window-controls, .mobile-page-gesture-toggle { scroll-behavior: auto; transition: none; animation: none; }
 }

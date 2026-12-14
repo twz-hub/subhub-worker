@@ -362,6 +362,25 @@ test('dashboard peak trend summary stays honest for all-success and unsampled wi
   assert.match(walk(root), /所选窗口内没有有效测活样本/);
 });
 
+test('dashboard trend exposes a metric switch and per-day expandable evidence', () => {
+  const api = fixture(); const parent = new Element();
+  api.bind({ authorized: () => true, getNodes: () => [{ history: [
+    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-11T02:00:00Z', ok: 1 },
+  ] }], getSubs: () => [] });
+  const root = api.mount(parent);
+  const output = walk(root);
+  assert.match(output, /图表指标/);
+  assert.match(output, /失败比例/);
+  assert.match(output, /样本数量/);
+  assert.match(output, /点击日期查看该日样本详情/);
+  assert.match(output, /查看详情/);
+  const trend = [...root.children[4].children].find(widget => widget.dataset.dashboardWidget === 'evidence');
+  assert.ok(trend);
+  const all = node => [node, ...(node.children || []).flatMap(all)];
+  const details = all(trend).find(item => item.className === 'panel-dashboard-v2-trend-detail');
+  assert.ok(details);
+});
+
 test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {
   const api = fixture();
   const history = [{ t: '2026-12-12T11:00:00Z', ok: 0 }, ...Array.from({ length: 14 }, () => ({ t: '2026-12-12T11:00:00Z', ok: 1 }))];

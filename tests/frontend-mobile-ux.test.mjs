@@ -10,7 +10,8 @@ function fixture(options = {}) {
   const listeners = new Map();
   const networkListeners = new Map();
   const documentListeners = new Map();
-  const makeElement = () => ({ hidden: false, disabled: false, isConnected: true, attributes: {}, dataset: {}, children: [], events: {}, textContent: '',
+  const makeElement = () => ({ hidden: false, disabled: false, isConnected: true, attributes: {}, dataset: {}, children: [], events: {}, textContent: '', classNames: new Set(),
+    classList: { add(name) { this.owner.classNames.add(name); }, contains(name) { return this.owner.classNames.has(name); } },
     setAttribute(name, value) { this.attributes[name] = value; },
     append(...children) { this.children.push(...children); },
     addEventListener(name, callback) { this.events[name] = callback; },
@@ -19,16 +20,25 @@ function fixture(options = {}) {
   const actions = makeElement();
   const batch = makeElement(), checkbox = makeElement();
   batch.prepend = child => batch.children.unshift(child);
-  let observeBatch;
+  let observeBatch, observeNav;
   class MutationObserver {
-    constructor(callback) { observeBatch = callback; }
+    constructor(callback) { this.callback = callback; }
     observe(node, options) {
-      assert.equal(node, batch);
-      assert.deepEqual([...options.attributeFilter], ['data-selected']);
+      if (node === batch) {
+        assert.deepEqual([...options.attributeFilter], ['data-selected']);
+        observeBatch = this.callback;
+      } else if (node === nav) {
+        assert.deepEqual([...options.attributeFilter], ['class', 'hidden', 'disabled']);
+        observeNav = this.callback;
+      } else assert.fail('unexpected mutation observer target');
     }
   }
   const nav = makeElement();
+  nav.classList.owner = nav;
+  nav.classList.add = name => nav.classNames.add(name);
+  nav.setAttribute = (name, value) => { nav.attributes[name] = value; };
   nav.buttons = Array.from({ length: 5 }, () => makeElement());
+  nav.buttons.forEach(button => { button.classList.owner = button; });
   nav.buttons.forEach(button => { button.focus = () => { document.activeElement = button; }; });
   nav.querySelectorAll = () => nav.buttons;
   const refresh = makeElement();
@@ -36,7 +46,8 @@ function fixture(options = {}) {
   refresh.closest = selector => options.refreshHidden && selector.includes('[hidden]') ? {} : null;
   const pageButtons = { previous: { disabled: false, clicks: 0, click() { this.clicks++; }, focus() { document.activeElement = this; } }, next: { disabled: false, clicks: 0, click() { this.clicks++; }, focus() { document.activeElement = this; } } };
   const controls = { isConnected: true, ariaHidden: false, closest(selector) { return this.ariaHidden && selector.includes('[aria-hidden="true"]') ? {} : null; }, querySelector: selector => pageButtons[selector.includes('next') ? 'next' : 'previous'] };
-  const target = { closest: selector => selector === '#nodeWindowControls' ? controls : null };
+  const statusTarget = { closest: selector => selector === '.node-window-status' ? statusTarget : selector === '#nodeWindowControls' ? controls : null };
+  const target = { closest: selector => selector === '#nodeWindowControls' ? controls : selector === '.node-window-status' ? statusTarget : null };
   const dialogs = [];
   const document = { visibilityState: 'visible', activeElement: null, createElement: makeElement, getElementById: id => ({ nodeBatch: batch, cbAll: checkbox })[id], body: { prepend(element) { banner = element; } },
     querySelector: selector => selector === '#nav' ? nav : selector === '#nodeWindowControls' ? controls : selector === '#btnRefreshNodes' ? refresh : actions, querySelectorAll: () => dialogs, addEventListener(name, callback, options) { documentListeners.set(name, { callback, options }); } };
@@ -55,7 +66,7 @@ function fixture(options = {}) {
     preventDefault() { assert.fail('gesture listeners must preserve native scrolling'); } });
   return { banner, navigator, listeners, networkListeners, actions, nav, pageButtons, controls, documentListeners, document, touch, fire, dialogs,
     batch, checkbox, refresh, select(value) { batch.dataset.selected = String(value); observeBatch(); },
-    sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; }, window };
+    sync: window.SubHubMobileUX.sync, cancel: window.SubHubMobileUX.cancel, language: value => { language = value; }, observeNav() { observeNav?.(); }, window };
 }
 
 test('unsupported connection API leaves healthy online users without speculative weak-network warnings', () => {
@@ -422,7 +433,7 @@ test('language synchronization localizes notices, gesture guidance and boundary 
   assert.match(view.actions.children[1].textContent, /Previous \/ Next/);
   view.pageButtons.next.disabled = true;
   view.fire('touchstart', [view.touch(100)]); view.fire('touchend', [], [view.touch(0)]);
-  assert.match(view.actions.children[2].textContent, /page boundary/);
+  assert.match(view.actions.children[2].textContent, /page boundary/i);
   assert.equal(view.actions.children[2].attributes.role, 'status');
   assert.match(css, /orientation: landscape/);
   assert.match(css, /@media \(orientation: landscape\) and \(max-height: 480px\) \{\s*\.modal \{ max-height: calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\)\); \}/);

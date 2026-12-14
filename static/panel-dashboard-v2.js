@@ -284,14 +284,42 @@
         ? text('有样本日期均未记录失败。', 'No failures were recorded on sampled days.')
         : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + ' · ' + percentage(peak.failures, peak.samples) + text('；样本有限，不代表 SLA。', '. Limited samples, not an SLA.');
     section.appendChild(create('p', peakSummary, 'panel-dashboard-v2-peak-summary'));
+    const controls = create('div', undefined, 'panel-dashboard-v2-trend-controls');
+    const metricLabel = create('label', text('图表指标', 'Chart metric'));
+    const metricSelect = create('select'); metricSelect.setAttribute('aria-label', text('选择趋势图指标', 'Choose trend chart metric'));
+    [['failure', '失败比例', 'Failure rate'], ['samples', '样本数量', 'Sample count']].forEach(([value, zh, en]) => {
+      const option = create('option', label([zh, en])); option.value = value; metricSelect.appendChild(option);
+    });
+    metricLabel.appendChild(metricSelect); controls.appendChild(metricLabel);
+    const hint = create('span', text('点击日期查看该日样本详情。', 'Select a day to inspect its sample details.'), 'panel-dashboard-v2-trend-hint'); controls.appendChild(hint);
+    section.appendChild(controls);
     const list = create('ul', undefined, 'panel-dashboard-v2-trend');
+    const renderTrendRows = metric => {
+      [...list.children].forEach((item, index) => {
+        const day = data.recentTrend[index];
+        const value = metric === 'samples' ? (day.samples ? Math.min(100, day.samples) : 0) : (day.samples ? day.failures / day.samples * 100 : 0);
+        const labelValue = metric === 'samples'
+          ? text(day.samples + ' 个样本', day.samples + ' samples')
+          : day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples');
+        const strong = item.querySelector?.('strong'); if (strong) strong.textContent = labelValue;
+        const bar = item.querySelector?.('.panel-dashboard-v2-failure'); if (bar) bar.style.width = value + '%';
+        item.setAttribute('aria-label', day.day + ' ' + labelValue);
+      });
+    };
     for (const day of data.recentTrend) {
       const item = create('li');
       item.append(create('span', day.day), create('strong', day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples')));
       const track = create('div', undefined, 'panel-dashboard-v2-track'); track.setAttribute('aria-hidden', 'true');
       const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (day.samples ? day.failures / day.samples * 100 : 0) + '%';
-      track.appendChild(bar); item.appendChild(track); list.appendChild(item);
+      track.appendChild(bar); item.appendChild(track);
+      const detail = create('p', day.samples ? text('失败 ' + day.failures + ' 次，共 ' + day.samples + ' 次有效 TCP 样本。', day.failures + ' failures across ' + day.samples + ' valid TCP samples.') : text('该日没有有效 TCP 样本；不能解释为零失败。', 'No valid TCP samples; this is not zero failures.'));
+      detail.hidden = true; detail.className = 'panel-dashboard-v2-trend-detail';
+      const toggle = create('button', text('查看详情', 'View details'), 'btn btn-ghost btn-sm'); toggle.type = 'button'; toggle.setAttribute('aria-expanded', 'false');
+      toggle.addEventListener('click', () => { detail.hidden = !detail.hidden; toggle.setAttribute('aria-expanded', String(!detail.hidden)); toggle.textContent = detail.hidden ? text('查看详情', 'View details') : text('收起详情', 'Hide details'); });
+      item.append(toggle, detail); list.appendChild(item);
     }
+    metricSelect.addEventListener('change', () => renderTrendRows(metricSelect.value));
+    renderTrendRows('failure');
     section.appendChild(list);
     return section;
   }
