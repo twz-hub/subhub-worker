@@ -36,7 +36,10 @@
 - 协调器根据索引里最早的到期时间安排闹钟。重启会恢复清理时间，D1 配额暂停期间仍可清理。到期时用同一存储事务删除过期响应并更新索引，最后一条过期后删除索引及旧版本留下的空槽。失败后从一分钟开始指数退避，最长一小时。即使闹钟尚未触发，过期回执也不会重放，新的带键处置会在写入前清理过期槽位。
 - 管理员 `GET /api/ops/capacity-alerts/idempotency/cleanup` 只读取指标和索引。`alarm` 与 `request` 分别统计定时和写入前清理的累计成功事务数、失败次数和过期回执数。回执删除和成功计数同事务提交。失败计数及闹钟退避单独保存，存储整体不可用时可能只保留在内存中。`lastExpired` 是上次尝试实际回收的过期索引项数，`maxDelayMs` 是成功回收的最长逾期时间。`active`、`overdue`、`oldestOverdueMs`、`nextExpiryAt` 和 `nextCleanupAt` 反映当前积压和最早清理时间。索引损坏时 `indexValid` 为 `false`，数量为 `null`，保留槽位等待修复。响应不含键、摘要或处置内容。
 - `backlogAlert` 给出当前级别、触发原因、首次记录时间和阈值。满足任一条件即预警，包括连续失败 2 次、最早逾期 5 分钟，或最早逾期至少 1 分钟且积压至少 8 条。对应的严重阈值是连续失败 4 次、最早逾期 1 小时，或最早逾期至少 1 分钟且积压至少 24 条。索引损坏直接判为严重。查询时已经超限但尚未执行清理，`openedAt` 可以为 `null`。
-- 清理任务在开始积压、升级和成功清空积压时发出 `capacity_cleanup_backlog` 日志。`backlogEvents` 按新到旧保留最近 24 次状态变化，含触发途径、时间、原因和持续时间。持续失败不会重复打开同一告警。迟到的首次清理若已达阈值且一次成功，会在同一事务中记录 `opened` 和 `recovered`。事务回滚时不发恢复通知。
+- 清理任务在开始积压、升级、定时提醒和成功清空积压时发出 `capacity_cleanup_backlog` 日志。`backlogEvents` 按新到旧保留最近 24 次事件，含触发途径、时间、原因和持续时间。持续失败不会重复打开同一告警。迟到的首次清理若已达阈值且一次成功，会在同一事务中记录 `opened` 和 `recovered`。事务回滚时不发恢复通知。
+- `escalationPolicy` 为当前升级策略。管理员可向 `POST /api/ops/capacity-alerts/idempotency/cleanup` 提交 `{"expectedRevision":0,"escalateAfterMinutes":15,"reminderMinutes":60,"maxReminders":3}`，示例为初始配置。`expectedRevision` 填 GET 返回的 `escalationPolicy.revision`，版本不符返回 409。策略变更后版本递增，重复提交当前版本的相同设置保持原版本。请求写入管理员审计。
+- 警告持续 `escalateAfterMinutes` 分钟（整数 1–1440）自动升为严重，原因 `warning_timeout`。严重阈值仍可提前触发升级。此后每隔 `reminderMinutes` 分钟（整数 5–1440）记录一次 `reminder`，原因 `critical_reminder`。每次积压最多提醒 `maxReminders` 次（整数 0–6），设为 0 只关闭提醒。`timer` 记录策略版本、间隔分钟数和提醒序号，0 表示定时升级。
+- `backlogAlert.nextEscalationAt` 是下次升级或提醒时间，无计划时为 `null`。新策略按最近一次实际事件重新计算期限。闹钟迟到只发一次，清理同时到期时优先清理，恢复后不再提醒。单独执行升级或提醒不会增加清理次数或改变清理退避。
 - 同一接口接受 `{action:"apply_scale",id,limit,confirmed:true}`。`id` 和 `limit` 必须分别匹配当前活动建议的 `executionId` 与 `applicableLimit`。读写软预算默认分别为每日 400 万行和 4.5 万行，允许提升至最多 470 万行和 8.5 万行以预留应急空间。每种资源同时只允许一个生效目标，保存在 `targets` 中，重启或 UTC 换日后继续生效。该操作只调整本应用的 D1 用量保护，已经暂停的后台任务仍遵循原定恢复时间。
 - `{action:"rollback",id,confirmed:true}` 使用执行编号。指定 `targets[].executionId` 将该资源恢复至调整前的预算，即使告警已恢复或操作记录已轮出也可撤销。指定活动事件的 `lastActionId` 可撤销最近一次确认、静默或恢复，沿用原绝对到期时间。事件升级、恢复、相关静默到期、原记录被淘汰或已有更新操作时拒绝过期撤销。撤销一次有效，结果通过 `sourceExecutionId` 关联原处置，预算回滚另记 `fromLimit` 和 `toLimit`。
 - 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
@@ -94,7 +97,8 @@
 | POST | /api/ops/observability | admin | 配置有界慢请求和容量预警阈值 |
 | GET | /api/ops/capacity-alerts | admin | 查询 D1 容量告警事件、历史聚合和阈值建议 |
 | POST | /api/ops/capacity-alerts | admin | 处置 D1 容量告警、应用软预算建议或撤销处置 |
-| GET | /api/ops/capacity-alerts/idempotency/cleanup | admin | 查询幂等回执积压告警、清理结果与重试时间 |
+| GET | /api/ops/capacity-alerts/idempotency/cleanup | admin | 查询幂等回执积压、清理结果、升级策略和下次提醒时间 |
+| POST | /api/ops/capacity-alerts/idempotency/cleanup | admin | 按版本设置清理积压的自动升级时间、提醒间隔和次数 |
 | GET | /api/panel/status | public | 初始化状态 |
 | GET | /api/me | public | 当前会话，无会话 401 |
 | POST | /api/setup | public | 初始化管理员 |
@@ -127,7 +131,7 @@
 | GET | /api/health/probe-decisions | admin | 查询来源轮转测活调度决策 |
 | GET | /api/health/probe-fairness | admin | 查询探测公平性指标与长期饥饿告警 |
 | POST | /api/health/probe-fairness/emergency-recovery | admin | 确认当前回退决策并提前结束已满足恢复条件的探测权重冷却 |
-| GET | /api/health/probe-fairness/emergency-recovery/review | admin | 按标签和结果筛选紧急恢复复盘并统计后续探测表现 |
+| GET | /api/health/probe-fairness/emergency-recovery/review | admin | 筛选紧急恢复复盘并查询后续探测表现和标签变更趋势 |
 | POST | /api/health/probe-fairness/emergency-recovery/review | admin | 按审计编号和版本更新复盘结论标签 |
 | GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
@@ -136,8 +140,8 @@
 | GET | /api/subs/changes/delivery | admin | 查询来源变更通知投递状态 |
 | GET | /api/subs/changes/redrive-budget | admin | 查询死信重投全局预算、来源配额与熔断状态 |
 | GET | /api/subs/changes/redrive-budget/report | admin | 按 UTC 日查询死信重投效果及相邻周期的成功率变化 |
-| GET | /api/subs/changes/redrive-budget/subscriptions | admin | 读取重投报告订阅、待推送告警和站内合并消息 |
-| POST | /api/subs/changes/redrive-budget/subscriptions | admin | 管理重投报告订阅、告警静默和合并窗口 |
+| GET | /api/subs/changes/redrive-budget/subscriptions | admin | 读取重投报告订阅、待推送告警、摘要模板和站内合并消息 |
+| POST | /api/subs/changes/redrive-budget/subscriptions | admin | 管理重投报告订阅、静默及合并窗口，预览或设置摘要模板 |
 | GET | /api/subs/changes/dead-letters | admin | 分页查询来源变更死信 |
 | POST | /api/subs/changes/dead-letters/replay | admin | 确认重投来源变更死信或重试回执 |
 | POST | /api/subs/changes/dead-letters/discard | admin | 确认丢弃来源变更死信 |
@@ -237,6 +241,12 @@
 
 同一规则在投递前出现相反变化会相互抵消。一次闹钟内到期的所有订阅合成一条站内消息，`inbox` 倒序列出过去 30 个 UTC 日内最多 12 条消息。每条的 `deliveredAt` 为实际推送时间，`changes` 关联订阅 `id`、规则 `code`、状态变化 `transition` 和原报告 `scheduledAt`。待推送变化、报告和站内消息一起持久化，重启时只补发尚未投递的变化。取消订阅、替换策略或删除来源会移除相应的待推送变化与历史消息，保留同一消息内其他订阅的内容。
 
+向同一订阅接口提交 `{"action":"preview_template","template":{"title":"合并 {changes} 项变化，涉及 {subscriptions} 份订阅","line":"{id} {rule} {status}","maxLines":8}}`，用三条内置样例预览纯文本摘要，不改变订阅状态。将 `action` 改为 `set_template` 保存所有订阅共用的模板。两种操作均可传 `"template":null` 选择默认模板。
+
+- `title` 长 1–80 个 UTF-16 代码单元，至少引用一个变量。`{subscriptions}` 统计去重订阅数，`{changes}`、`{opened}`、`{recovered}` 分别为总变化、触发和恢复数，`{deliveredAt}` 为实际投递的 UTC 时间（ISO 8601）。
+- `line` 长 1–112 个 UTF-16 代码单元，须包含 `{id}`、`{status}` 和 `{rule}` 或 `{code}` 中的至少一个规则标识。`{rule}` 显示中文规则名，`{code}` 显示规则代码，`{through}` 表示报告最后一个 UTC 日。标题和明细均限单行，各自的变量不可重复，不接受未知变量、多余花括号、控制字符及尖括号。
+- `maxLines` 为 1–16 的整数，默认 8。GET 的 `template` 为当前模板，`inbox[].digest` 给出 `title`、`body` 和省略的条数 `omitted`。正文优先显示触发项，超限时另附省略提示，`changes` 保留完整明细。每条消息沿用投递时的模板，移除订阅后按剩余明细重新生成摘要。
+
 回执完成记成功，D1 重排事务失败、重投后再次进入死信或隔离记失败，每条重投只记最终结果。普通通知和中间重试不进入样本。协调器先持久化预留额度，再执行 D1 重排，重排失败仍消耗该次额度。降额不退还用量，剩余额度最低为零。丢弃死信不消耗额度。来源连续两个重排或重投批次失败后熔断 15 分钟，冷却后只允许一个半开探针。重投成功清零失败计数，半开探针失败重新熔断。已入队的重投继续按原退避重试，普通通知投递不影响熔断状态。来源的 `blockedUntil` 仅表示当前熔断截止时间，`nextAllowedAt` 综合熔断与全局、来源额度，当前可重投时为 `null`。两个时间均以毫秒计。重启保留预算及跨日熔断。
 
 `POST /api/subs/changes/dead-letters/replay` 和 `POST /api/subs/changes/dead-letters/discard` 都只接受 `{"deliveryId":1,"confirmed":true}`，各自写入固定管理员审计动作和结果。重投会将未入箱通知原子换为新编号排入队尾，已入箱通知沿用原编号重试回执；预算或来源熔断禁止时返回 HTTP 429 和 `Retry-After`。`requeued` 表示已重新排队，最终结果按返回的 `deliveryId` 查询投递状态。丢弃永久删除指定死信，已投递的站内通知不受影响。
@@ -269,6 +279,10 @@
 
 GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件各最多出现一次。`tag=untagged` 查询无标签记录。`statistics` 按本次筛选结果统计 `total`、`untagged`、`byOutcome` 及每个标签的 `byTag` 总数与结果分布。多标签复盘在总数中只算一次，分别计入各标签。
 
+可选 `?trendDays=7` 返回 `tagTrend`，接受 1–7 的整数。`series` 按 UTC 日升序列出含今天在内的 `days` 天，空日补零。每日 `edits` 只计成功改变标签集合的操作，`cleared` 为其中清空全部标签的次数，`byTag` 分标签统计新增 `added`、移除 `removed` 和净变化 `net`。一次替换多个标签只计一次编辑。筛选依据是复盘当前标签和结果，查看某标签的全部移除记录时请省略 `tag`。
+
+所有复盘共享最近 128 次修改的额度（`tagTrend.limit`），复盘过期或轮出时对应修改一起删除。筛选范围内的现存复盘若缺少查询期内的完整历史（含旧版本记录），`partial` 为 `true`，只统计可核实的变化。省略 `trendDays` 时不返回趋势。
+
 ## 导出预检
 
 `GET /api/protocols/matrix` 返回基础协议支持、分组、封装和回读能力，并列出 Clash 1.18、Mihomo 1.18/1.19 及 sing-box 1.11–1.13 的保守能力档案。档案具有独立的 v2 `schemaVersion`、稳定 `profileId` 和 `revision`，迁移只接受能力字段与内置档案完全一致的无版本/v1/v2 对象。`POST /api/export/profiles/migrate` 接受 `{profile}` 并返回规范 v2，不写数据库。档案表示后端可表示范围，不替代真实客户端运行验证。`GET /api/export/preflight` 接受可选 `format=clash|mihomo|singbox|links|base64`（默认全部）、`limit=1..50`（默认 20）、`offset=0..4999`，也可成对传入 `client` 与 `version` 选择档案。版本允许补丁号但不接受不完整、重复或冲突格式。`client=auto` 会根据不超过 512 字节的单一受支持 User-Agent 产品签名选择档案，明确返回检测来源且不会回显原始 User-Agent。未能唯一识别时拒绝请求。显式指定客户端版本优先于 User-Agent。按格式应用当前模板、智能分组、停用和失效筛选，最多处理 5000 个库存节点、2 MiB 节点详情。`nextOffset` 按格式分别续页。空页的 `pageVerified` 为 false。
@@ -291,7 +305,9 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 
 分段校验可运行 `node scripts/verify-negotiation-archive.mjs --manifest manifest.json --checkpoint batch.state --max-items 20`。`--checkpoint` 只创建新文件，每处理一份就原子更新检查点。用 `node scripts/verify-negotiation-archive.mjs --manifest manifest.json --resume batch.state` 续跑。两种命令均可设置 `--max-items` 为 1–320，限制本轮新增处理的份数。仍有剩余时返回 `BATCH_PAUSED` 和退出码 3。批量任务收到 `SIGINT` 或 `SIGTERM` 时会在附件之间取消，返回 `BATCH_CANCELLED`，退出码分别为 130 和 143。未开启检查点的任务取消后需从头运行。
 
-检查点从创建起 24 小时内有效，要求清单原始字节一致。续跑仍会读取之前的附件并核对 SHA-256，仅对已通过且字节未变的附件复用结构校验结果，`reused` 为复用数量。失败项和变更项重新校验，跨页连续性重新计算。检查点过期或损坏时请换新路径从头运行。仅使用本机可信的检查点，避免多个进程同时写同一文件。检查点摘要用于发现文件损坏，无法证明文件来源。
+检查点从创建起 24 小时内有效，要求清单原始字节一致。续跑仍会读取之前的附件并核对 SHA-256，仅对已通过且字节未变的附件复用结构校验结果，`reused` 为复用数量。失败项和变更项重新校验，跨页连续性重新计算。仅使用本机可信的检查点，避免多个进程同时写同一文件。检查点摘要用于发现文件损坏，无法证明文件来源。
+
+检查点满 24 小时（含运行中到期）时，工具保留最近一次保存的进度，返回 `CHECKPOINT_EXPIRED`、`expiresAt`（毫秒时间戳）、`total`、`completed` 和退出码 2。用 `node scripts/verify-negotiation-archive.mjs --manifest manifest.json --resume batch.state --restart-expired` 可在启动时原子重置已过期的有效检查点并从第一份附件重新校验，结果带 `restartedExpired:true`。未过期时正常续跑，原有效期不延长。运行中到期需重新启动。损坏、创建时间在未来、链接或清单不匹配时返回 `INVALID_OR_STALE_CHECKPOINT`，原文件不被覆盖，需核实后换新路径运行。
 
 默认 `strict` 遇到被拒绝的能力或不兼容节点会阻止整批下载。显式 `omit_unsupported` 仅保留通过声明、档案和回读检查的节点，整项跳过不兼容节点，保留认证和 TLS 选项。模板和状态筛选后上限 500 个节点。预览返回 `accepted`、`rejected`、`excluded`、`nodeIds` 和 `outcome`，不含节点正文。`download:true` 重新校验当前库存，返回 YAML 或 JSON 附件，以 `X-Subhub-Export-Selection` 和 `X-Subhub-Export-Excluded` 标明结果和排除数。被阻止或无可用节点时返回 HTTP 409 和 `report`。协商不改默认分发或订阅缓存。
 

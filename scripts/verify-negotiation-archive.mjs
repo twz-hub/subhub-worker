@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { tsImport } from 'tsx/esm/api';
 import { API_JSON_LIMITS, scanJsonText } from '../src/json-structure.mjs';
 
-const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE] [--max-items N])';
+const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE [--restart-expired]] [--max-items N])';
 const digestPattern = /^[a-f0-9]{64}$/i;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const checkpointLifetime = 24 * 60 * 60 * 1000;
@@ -67,17 +67,22 @@ function openCheckpoint(path, manifest, options) {
   }
   const text = readArchive(file, 1024, true).toString('utf8');
   const { createdAt, checked } = JSON.parse(text);
-  if (!Number.isSafeInteger(createdAt) || createdAt > now || now - createdAt >= checkpointLifetime ||
+  if (!Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > now ||
       typeof checked !== 'string' || !/^[01]*$/.test(checked) || checked.length > manifest.files.length ||
       text !== checkpointText(manifest, createdAt, checked)) throw new Error();
   return { file, text, createdAt, checked };
 }
 
-function persistItem(checkpoint, manifest, index, ok) {
-  const { file, checked, createdAt } = checkpoint;
-  const updated = checked.slice(0, index) + (ok ? '1' : '0') + checked.slice(index + 1);
-  if (updated === checked) return;
-  const text = checkpointText(manifest, createdAt, updated);
+function checkpointProblem(checkpoint, total, now = Date.now()) {
+  if (!checkpoint) return;
+  if (checkpoint.createdAt > now) return { ok: false, error: 'INVALID_OR_STALE_CHECKPOINT' };
+  const expiresAt = checkpoint.createdAt + checkpointLifetime;
+  if (now >= expiresAt) return { ok: false, error: 'CHECKPOINT_EXPIRED', expiresAt, total, completed: checkpoint.checked.length };
+}
+
+function replaceCheckpoint(checkpoint, manifest, createdAt, checked) {
+  const { file } = checkpoint;
+  const text = checkpointText(manifest, createdAt, checked);
   const temporary = join(dirname(file), `.checkpoint-${randomUUID()}`);
   const descriptor = openSync(temporary, 'wx', 0o600);
   try {
@@ -87,12 +92,19 @@ function persistItem(checkpoint, manifest, index, ok) {
       closeSync(descriptor);
     }
     if (readArchive(file, 1024, true).toString('utf8') !== checkpoint.text) throw new Error();
+    const problem = checkpointProblem({ createdAt, checked: checkpoint.checked }, manifest.files.length);
+    if (problem) return problem;
     renameSync(temporary, file);
   } finally {
     rmSync(temporary, { force: true });
   }
-  checkpoint.text = text;
-  checkpoint.checked = updated;
+  Object.assign(checkpoint, { text, createdAt, checked });
+}
+
+function persistItem(checkpoint, manifest, index, ok) {
+  const { checked, createdAt } = checkpoint;
+  const updated = checked.slice(0, index) + (ok ? '1' : '0') + checked.slice(index + 1);
+  if (updated !== checked) return replaceCheckpoint(checkpoint, manifest, createdAt, updated);
 }
 
 function validItem(item, seen) {
@@ -134,6 +146,22 @@ async function verifyBatch(path, verifier, options, cancellation) {
       return { ok: false, error: options.resume ? 'INVALID_OR_STALE_CHECKPOINT' : 'CHECKPOINT_CREATE_FAILED' };
     }
   }
+  const now = Date.now();
+  const problem = checkpointProblem(checkpoint, manifest.files.length, now);
+  if (problem) {
+    if (problem.error !== 'CHECKPOINT_EXPIRED' || !options['restart-expired']) return problem;
+    try {
+      const failure = replaceCheckpoint(checkpoint, manifest, now, '');
+      if (failure) return failure;
+    } catch {
+      return { ok: false, error: 'CHECKPOINT_WRITE_FAILED' };
+    }
+  }
+  const result = await verifyItems(path, manifest, verifier, options, cancellation, checkpoint);
+  return problem ? { ...result, restartedExpired: true } : result;
+}
+
+async function verifyItems(path, manifest, verifier, options, cancellation, checkpoint) {
   const stopAt = (checkpoint?.checked.length ?? 0) + Number(options['max-items']?.[0] ?? manifest.files.length);
   const seen = new Set([basename(path).toLowerCase()]);
   const items = [];
@@ -142,6 +170,8 @@ async function verifyBatch(path, verifier, options, cancellation) {
   let continuity = manifest.requireComplete ? { ok: true } : null;
   for (const [index, item] of manifest.files.entries()) {
     await setImmediate();
+    const problem = checkpointProblem(checkpoint, manifest.files.length);
+    if (problem) return problem;
     if (cancellation.signal || index === stopAt) {
       return { ok: false, error: cancellation.signal ? 'BATCH_CANCELLED' : 'BATCH_PAUSED', signal: cancellation.signal,
         total: manifest.files.length, completed: checkpoint?.checked.length ?? items.length };
@@ -178,12 +208,15 @@ async function verifyBatch(path, verifier, options, cancellation) {
     items.push({ itemNumber, ...result });
     if (checkpoint) {
       try {
-        persistItem(checkpoint, manifest, index, result.ok);
+        const failure = persistItem(checkpoint, manifest, index, result.ok);
+        if (failure) return failure;
       } catch {
         return { ok: false, error: 'CHECKPOINT_WRITE_FAILED', itemNumber };
       }
     }
   }
+  const problem = checkpointProblem(checkpoint, manifest.files.length);
+  if (problem) return problem;
   const passed = items.filter(item => item.ok).length;
   const ok = passed === items.length && continuity?.ok !== false;
   const error = items.some(item => item.error) ? 'BATCH_ITEM_ERROR' : undefined;
@@ -196,8 +229,9 @@ async function verify(args) {
   try {
     const flags = { type: 'string', multiple: true };
     options = parseArgs({ args, options: { input: flags, sha256: flags, manifest: flags,
-      checkpoint: flags, resume: flags, 'max-items': flags } }).values;
+      checkpoint: flags, resume: flags, 'max-items': flags, 'restart-expired': { type: 'boolean', multiple: true } } }).values;
     if (Object.values(options).some(values => values.length !== 1 || !values[0])) throw new Error();
+    if (options['restart-expired'] && !options.resume) throw new Error();
     const limit = options['max-items']?.[0];
     if (options.checkpoint && options.resume || (options.checkpoint || options.resume) && !options.manifest ||
         limit && (!(options.checkpoint || options.resume) || !/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > 320)) throw new Error();

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DAY_MS, utcDay } from '../src/free-policy';
 import { normalizeRedriveHistory, recordRedriveBatch } from '../src/redrive-history';
+import { previewRedriveDigest } from '../src/redrive-digest';
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions } from '../src/redrive-subscriptions';
 
@@ -14,6 +15,60 @@ function redriveDays(successes: number[]) {
     total: [10, count, 0, 0, 0, 0], sources: { source: [10, count, 0, 0, 0, 0] } }));
   return normalizeRedriveHistory({ version: 1, days }, monday + (successes.length - 2) * DAY_MS);
 }
+
+const template = {
+  title: '{deliveredAt} · {subscriptions} / {changes} · +{opened} -{recovered}',
+  line: '{id} {status} {rule} {code} 截至 {through}', maxLines: 1,
+};
+
+test('digest previews expose only supported values, put openings first and preserve all changes when lines are capped', () => {
+  const preview = previewRedriveDigest({ action: 'preview_template', template }, monday);
+  assert.deepEqual(preview.digest, { title: '2026-12-14T00:00:00.000Z · 2 / 3 · +2 -1',
+    body: 'daily 触发 成功率过低 REDRIVE_SUCCESS_LOW 截至 2026-12-13\n另有 2 项变化，详见消息明细', omitted: 2 });
+  const first = updateRedriveSubscriptions(empty, { ...subscribe, dropPercentagePoints: null }, monday - 1);
+  const history = redriveDays([10, 1, 9]);
+  const delivered = deliverRedriveReports(first, history, monday);
+  const another = updateRedriveSubscriptions(delivered, { ...subscribe, id: 'later', minSuccessPercent: 100 }, monday);
+  const custom = updateRedriveSubscriptions(another, { action: 'set_template', template }, monday);
+  assert.equal(custom.inbox, another.inbox);
+  assert.equal(custom.subscriptions, another.subscriptions);
+  assert.equal(updateRedriveSubscriptions(custom, { action: 'set_template', template }, monday), custom);
+  const next = deliverRedriveReports(custom, history, monday + DAY_MS);
+  const reset = updateRedriveSubscriptions(next, { action: 'set_template', template: null }, monday + DAY_MS);
+  const restarted = normalizeRedriveSubscriptions(reset, monday + DAY_MS);
+  const report = redriveSubscriptionView(restarted, monday + DAY_MS);
+  assert.deepEqual(report.template, empty.template);
+  const [latest, original] = report.inbox;
+  assert.equal(latest.changes.length, 2);
+  assert.equal(latest.changes[0].transition, 'recovered');
+  assert.equal(latest.digest.title, '2026-12-15T00:00:00.000Z · 2 / 2 · +1 -1');
+  assert.match(latest.digest.body, /^later 触发 成功率过低/);
+  assert.equal(latest.digest.omitted, 1);
+  assert.deepEqual(original, redriveSubscriptionView(delivered, monday).inbox[0]);
+  const forgotten = removeRedriveSubscriptions(restarted, item => item.id === 'later', monday + DAY_MS);
+  const [retained] = redriveSubscriptionView(forgotten, monday + DAY_MS).inbox;
+  assert.equal(retained.digest.title, '2026-12-15T00:00:00.000Z · 1 / 1 · +0 -1');
+  assert.equal(retained.digest.omitted, 0);
+  assert.match(retained.digest.body, /^daily 恢复/);
+  assert.doesNotMatch(JSON.stringify(retained), /later/);
+});
+
+test('digest templates fail closed on invalid placeholders, controls and oversized fields, restoring safe legacy defaults', () => {
+  for (const fields of [{ title: '{id}' }, { title: '  ' }, { title: '{changes}{changes}' }, { title: '{{opened}}' },
+    { title: '{opened}\n{changes}' }, { title: '\u202e{opened}' }, { title: '<a>{opened}' }, { title: 'x'.repeat(80) + '{opened}' },
+    { line: '{status}{rule}' }, { line: '{id}{status}' }, { line: '{status}{id}{rule}{sourceId}' }, { line: '{id}{status}{code}{__proto__}' },
+    { line: '{id}{status}{code}' + 'x'.repeat(112) }, { maxLines: 17 }, { maxLines: 0 }, { maxLines: 1.5 }, { extra: true }]) {
+    const input = { template: { ...template, ...fields } };
+    assert.throws(() => updateRedriveSubscriptions(empty, { ...input, action: 'set_template' }, monday), /模板/);
+    assert.throws(() => previewRedriveDigest({ ...input, action: 'preview_template' }, monday), /模板/);
+  }
+  const delivered = deliverRedriveReports(updateRedriveSubscriptions(empty, subscribe, monday - 1), redriveDays([10, 1]), monday);
+  const damaged = structuredClone(delivered) as any;
+  delete damaged.template;
+  damaged.inbox[0].template = { ...template, line: '{PRIVATE}' };
+  damaged.inbox[0].digest = { body: 'PRIVATE' };
+  assert.deepEqual(normalizeRedriveSubscriptions(damaged, monday), delivered);
+});
 
 test('alert windows merge two policies and two thresholds into one durable inbox push at the exact deadline', () => {
   const policy = { ...subscribe, mergeMinutes: 15 };

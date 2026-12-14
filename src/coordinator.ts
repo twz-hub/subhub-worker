@@ -50,7 +50,8 @@ import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redri
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
-import { CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView, cleanupAlarmAt, cleanupFailed,
+import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
+  cleanupAlarmAt, cleanupEscalationAt, cleanupFailed, updateCleanupEscalation,
   logCleanupTransitions, nextCapacityExpiry, normalizeCapacityCleanup, prepareCapacityRetry, pruneCapacityRetries,
   type CapacityCleanupMetrics, type CapacityRetryIdentity } from './capacity-retries';
 import { authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
@@ -117,6 +118,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private nextDeliveryAt = 0;
   private capacityExpiry = Infinity;
   private capacityCleanup!: CapacityCleanupMetrics;
+  private escalationRetryAt = 0;
   private guard!: D1UsageGuard;
   private application!: Env;
   private cache = new ApplicationCache();
@@ -384,7 +386,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return policy;
         },
         capacityAlerts: () => this.capacityAlertView(),
-        capacityCleanupMetrics: async () => capacityCleanupView(await this.ctx.storage.get(CAPACITY_RETRY_INDEX), this.capacityCleanup),
+        capacityCleanupMetrics: async () => capacityCleanupView(await this.ctx.storage.get(CAPACITY_RETRY_INDEX),
+          this.capacityCleanup, Date.now(), this.escalationRetryAt),
+        updateCleanupEscalation: async input => {
+          const next = updateCleanupEscalation(this.capacityCleanup, input);
+          if (!next) return null;
+          if (next !== this.capacityCleanup) {
+            await this.ctx.storage.put({ [CAPACITY_CLEANUP_METRICS]: next });
+            this.capacityCleanup = next;
+          }
+          return next.escalationPolicy;
+        },
         capacityAlertAction: (action, id, value, expected, identity) => this.capacityAlertAction(action, id, value, expected, identity),
         negotiationAudit: query => {
           this.negotiationAudit = pruneNegotiationAudit(this.negotiationAudit);
@@ -792,6 +804,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private maintenanceAt() {
     return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
+      cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt),
       Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)));
   }
 
@@ -815,7 +828,24 @@ export class SubHubCoordinator extends DurableObject<Env> {
         .catch(() => console.error('capacity_cleanup_metrics_failed'));
       throw error;
     } finally {
+      if (previous.backlogEvents !== this.capacityCleanup.backlogEvents) this.escalationRetryAt = 0;
       logCleanupTransitions(previous, this.capacityCleanup);
+    }
+  }
+
+  private async escalateCleanupBacklog(nowMs: number) {
+    const previous = this.capacityCleanup;
+    try {
+      const index = await this.ctx.storage.get(CAPACITY_RETRY_INDEX);
+      const next = advanceCleanupEscalation(previous, index, nowMs);
+      if (next === previous) return;
+      await this.ctx.storage.put({ [CAPACITY_CLEANUP_METRICS]: next });
+      this.capacityCleanup = next;
+      this.escalationRetryAt = 0;
+      logCleanupTransitions(previous, next);
+    } catch {
+      this.escalationRetryAt = nowMs + 60_000;
+      console.error('capacity_cleanup_escalation_failed');
     }
   }
 
@@ -1058,6 +1088,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
       if (this.maintenanceAt() <= startedAt) {
         if (cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup) <= startedAt) {
           await this.cleanCapacityRetries('alarm', startedAt).catch(() => console.error('capacity_retry_cleanup_failed'));
+        } else if (cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt) <= startedAt) {
+          await this.escalateCleanupBacklog(startedAt);
         }
         if (this.subscriptionRetryAt <= startedAt && nextSubscriptionAt(this.subscriptions) <= startedAt) {
           try {

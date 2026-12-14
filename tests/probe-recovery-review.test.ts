@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AUDIT_RETENTION_MS } from '../src/audit-log';
+import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, authorizeProbeRecovery, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
   updateProbeRecoveryTags } from '../src/probe-recovery-review';
@@ -216,4 +217,92 @@ test('tag normalization keeps legacy or malformed reviews intact without disclos
     assert.deepEqual(restored, review);
   }
   assert.deepEqual(normalizeProbeRecoveryReviews({ version: 1, entries: [{ ...tagged, text: 'PRIVATE' }] }, now).entries, [tagged]);
+});
+
+test('trend follows actual UTC-day edits, replacements, clears and retries through recovery rounds and restarts', () => {
+  const { review, approved } = fixture();
+  const midnight = Date.parse('2026-12-16T00:00:00Z');
+  const first = updateProbeRecoveryTags(review, { auditId: 20, tags: ['confirmed', 'policy_tuning'], expectedRevision: 0 }, midnight - 1)!;
+  const next = { auditId: 20, tags: ['resolved', 'policy_tuning'], expectedRevision: 1 };
+  const second = updateProbeRecoveryTags(first, next, midnight)!;
+  assert.equal(updateProbeRecoveryTags(second, next, midnight + 1), second);
+  assert.equal(updateProbeRecoveryTags(second, { ...next, tags: ['confirmed'] }, midnight + 1), null);
+  const cleared = updateProbeRecoveryTags(second, { auditId: 20, tags: [], expectedRevision: 2 }, midnight)!;
+  const round = allocateProbes(due, 6, midnight + 1, approved).fairness;
+  const observed = observeProbeRecovery(cleared, round, midnight + 1);
+  const restarted = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(observed)), midnight + DAY_MS);
+  assert.deepEqual(restarted, observed);
+  const query = (params: string) => probeRecoveryReviewView(restarted, midnight + DAY_MS, new URLSearchParams(params));
+  assert.equal(Object.hasOwn(query(''), 'tagTrend'), false);
+  const result = query('trendDays=3&tag=untagged&outcome=pending');
+  assert.deepEqual(result.entries, query('tag=untagged').entries);
+  assert.doesNotMatch(JSON.stringify(result), /private-|tagEdits|sourceId|nodeId/);
+  const trend = result.tagTrend!;
+  assert.equal(trend.partial, false);
+  assert.equal(trend.days, 3);
+  assert.deepEqual(trend.series.map(day => [day.day, day.edits, day.cleared]),
+    [['2026-12-15', 1, 0], ['2026-12-16', 2, 1], ['2026-12-17', 0, 0]]);
+  assert.deepEqual(trend.series[0].byTag.confirmed, { added: 1, removed: 0, net: 1 });
+  assert.deepEqual(trend.series[1].byTag.confirmed, { added: 0, removed: 1, net: -1 });
+  assert.deepEqual(trend.series[1].byTag.resolved, { added: 1, removed: 1, net: 0 });
+  assert.deepEqual(trend.series[1].byTag.policy_tuning, { added: 0, removed: 1, net: -1 });
+  assert.deepEqual(query('trendDays=1').tagTrend!.series, trend.series.slice(-1));
+  for (const filter of ['tag=confirmed', 'outcome=stable']) {
+    assert.deepEqual(query(`trendDays=3&${filter}`).tagTrend!.series.map(day => day.edits), [0, 0, 0]);
+  }
+  for (const invalid of ['trendDays=', 'trendDays=8', 'trendDays=01', 'trendDays=2&trendDays=2', 'trendDays=-1', 'trendDays=1.5']) {
+    assert.throws(() => query(invalid), PublicError);
+  }
+});
+
+test('legacy, corrupt and incomplete tag history is marked partial without inferring edits from current tags', () => {
+  const { review } = fixture();
+  const first = updateProbeRecoveryTags(review, { auditId: 20, expectedRevision: 0, tags: ['confirmed'] }, now)!;
+  const second = updateProbeRecoveryTags(first, { auditId: 20, expectedRevision: 1, tags: ['false_positive'] }, now + 1)!;
+  const current = second.tagEdits[1];
+  const trend = (history: unknown, time = now + 1, days = 1) => {
+    const restored = normalizeProbeRecoveryReviews({ ...second, tagEdits: history }, time);
+    return probeRecoveryReviewView(restored, time, new URLSearchParams(`trendDays=${days}`)).tagTrend!;
+  };
+  for (const damaged of [undefined, null, [first.tagEdits[0]], [[20, 2, now + 2, 1, 2]], [[20, 2, now + 1, 1, 4]],
+    [[20, 2, now + 1, 32, 2]], [[20, 2, now + 1, 2, 2]], [[20, 2, now + 1, 'PRIVATE_TEXT', 2]]]) {
+    const result = trend(damaged);
+    assert.equal(result.partial, true);
+    assert.equal(result.series[0].edits, 0);
+  }
+  const suffix = trend([null, [20, 1, , 0, 1], current, current]);
+  assert.equal(suffix.partial, true);
+  assert.equal(suffix.series[0].edits, 1);
+  assert.deepEqual(suffix.series[0].byTag.false_positive, { added: 1, removed: 0, net: 1 });
+  assert.equal(trend(undefined, now + DAY_MS).partial, false);
+  const plusDay = updateProbeRecoveryTags({ ...second, tagEdits: [current] },
+    { auditId: 20, expectedRevision: 2, tags: [] }, now + DAY_MS)!;
+  const query = (days: number) => probeRecoveryReviewView(plusDay, now + DAY_MS, new URLSearchParams(`trendDays=${days}`)).tagTrend!;
+  assert.equal(query(1).partial, false);
+  assert.equal(query(2).partial, true);
+  assert.equal(query(1).series[0].cleared, 1);
+});
+
+test('tag history is bounded and disappears with the associated review on expiry or eviction', () => {
+  const { review, latest, deadline, approved } = fixture();
+  const params = new URLSearchParams('trendDays=7');
+  const { limit } = probeRecoveryReviewView(review, now, params).tagTrend!;
+  let state = review;
+  for (let revision = 0; revision < limit + 4; revision++) {
+    state = updateProbeRecoveryTags(state, { auditId: 20, expectedRevision: revision,
+      tags: revision % 2 ? [] : ['policy_tuning'] }, now + revision)!;
+  }
+  const restored = normalizeProbeRecoveryReviews(state, now + 1000);
+  assert.deepEqual(restored, state);
+  const trend = probeRecoveryReviewView(restored, now + 1000, params).tagTrend!;
+  assert.equal(trend.partial, true);
+  assert.equal(trend.series.at(-1)!.edits, limit);
+  assert.deepEqual(observeProbeRecovery(restored, undefined, now + AUDIT_RETENTION_MS).tagEdits, []);
+  const latestRound = allocateProbes(due, 6, now + 500, approved).fairness;
+  const completed = observeProbeRecovery(restored, allocateProbes(due, 6, now + 600, latestRound).fairness, now + 1000);
+  const full = { ...completed, entries: Array.from({ length: 48 }, (_, index) => ({ ...completed.entries[0], auditId: index + 20 })) };
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) < 96 * 1024);
+  const evicted = recordProbeRecoveryReview(full, undefined, latest.at, deadline, false, 68, now + 1000);
+  assert.deepEqual(evicted.tagEdits, []);
+  assert.equal(evicted.entries.length, 48);
 });

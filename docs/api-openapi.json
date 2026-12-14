@@ -1799,7 +1799,7 @@
     "/api/health/probe-fairness/emergency-recovery/review": {
       "get": {
         "operationId": "getApiHealthProbeFairnessEmergencyRecoveryReview",
-        "summary": "按标签和结果筛选紧急恢复复盘并统计后续探测表现",
+        "summary": "筛选紧急恢复复盘并查询后续探测表现和标签变更趋势",
         "security": [
           {
             "PanelSession": []
@@ -3475,7 +3475,41 @@
     "/api/ops/capacity-alerts/idempotency/cleanup": {
       "get": {
         "operationId": "getApiOpsCapacityAlertsIdempotencyCleanup",
-        "summary": "查询幂等回执积压告警、清理结果与重试时间",
+        "summary": "查询幂等回执积压、清理结果、升级策略和下次提醒时间",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/ops/capacity-alerts/idempotency/cleanup"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      },
+      "post": {
+        "operationId": "postApiOpsCapacityAlertsIdempotencyCleanup",
+        "summary": "按版本设置清理积压的自动升级时间、提醒间隔和次数",
         "security": [
           {
             "PanelSession": []
@@ -4501,7 +4535,7 @@
     "/api/subs/changes/redrive-budget/subscriptions": {
       "get": {
         "operationId": "getApiSubsChangesRedriveBudgetSubscriptions",
-        "summary": "读取重投报告订阅、待推送告警和站内合并消息",
+        "summary": "读取重投报告订阅、待推送告警、摘要模板和站内合并消息",
         "security": [
           {
             "PanelSession": []
@@ -4535,7 +4569,7 @@
       },
       "post": {
         "operationId": "postApiSubsChangesRedriveBudgetSubscriptions",
-        "summary": "管理重投报告订阅、告警静默和合并窗口",
+        "summary": "管理重投报告订阅、静默及合并窗口，预览或设置摘要模板",
         "security": [
           {
             "PanelSession": []

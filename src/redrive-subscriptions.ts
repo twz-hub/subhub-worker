@@ -1,5 +1,6 @@
 import { DAY_MS, utcDay } from './free-policy';
 import { redriveReport, type RedriveHistory } from './redrive-history';
+import { normalizeDigestTemplate, renderRedriveDigest, requestedDigestTemplate, type DigestChange, type DigestTemplate } from './redrive-digest';
 import { compareRedriveRates, SOURCE_REDRIVE_MIN_SAMPLES } from './sync-observations';
 import { PublicError } from './util';
 
@@ -9,14 +10,10 @@ const INBOX_LIMIT = 12;
 const MAX_SILENCE_MINUTES = 7 * 1440;
 const LOW = 'REDRIVE_SUCCESS_LOW';
 const DROP = 'REDRIVE_SUCCESS_DROP';
-type AlertCode = typeof LOW | typeof DROP;
-interface AlertChange {
-  code: AlertCode;
-  transition: 'opened' | 'recovered';
-  scheduledAt: number;
-}
+type AlertCode = DigestChange['code'];
+type AlertChange = Omit<DigestChange, 'id'>;
 interface PendingChange extends AlertChange { queuedAt: number }
-interface AlertPush { deliveredAt: number; changes: (AlertChange & { id: string })[] }
+interface AlertPush { deliveredAt: number; changes: DigestChange[]; template: DigestTemplate }
 interface Policy {
   id: string;
   cadence: 'daily' | 'weekly';
@@ -40,7 +37,7 @@ interface Subscription extends Policy {
   silencedUntil: number | null;
   pending: PendingChange[];
 }
-export interface RedriveSubscriptions { version: 1; subscriptions: Subscription[]; inbox: AlertPush[] }
+export interface RedriveSubscriptions { version: 1; subscriptions: Subscription[]; inbox: AlertPush[]; template: DigestTemplate }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][\w-]{0,31}$/.test(value);
 const integer = (value: unknown, min: number, max: number): value is number =>
@@ -111,7 +108,7 @@ function readInbox(input: AlertPush[] | undefined, subscriptions: Subscription[]
       seen.add(key);
       changes.push({ id: policy.id, ...change });
     }
-    if (changes.length) inbox.push({ deliveredAt: push.deliveredAt, changes });
+    if (changes.length) inbox.push({ deliveredAt: push.deliveredAt, changes, template: normalizeDigestTemplate(push.template) });
   }
   return inbox;
 }
@@ -140,7 +137,7 @@ export function normalizeRedriveSubscriptions(input: unknown, nowMs = Date.now()
     item.pending = item.pending.filter(change => !inbox.some(push => push.changes.some(sent =>
       sent.id === item.id && sent.code === change.code && sent.scheduledAt >= change.scheduledAt)));
   }
-  return { version: 1, subscriptions, inbox };
+  return { version: 1, subscriptions, inbox, template: normalizeDigestTemplate(raw?.version === 1 ? raw.template : null) };
 }
 
 export function removeRedriveSubscriptions(state: RedriveSubscriptions, remove: (item: Policy) => boolean, nowMs = Date.now()) {
@@ -150,6 +147,10 @@ export function removeRedriveSubscriptions(state: RedriveSubscriptions, remove: 
 }
 
 export function updateRedriveSubscriptions(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs = Date.now()): RedriveSubscriptions {
+  if (input.action === 'set_template') {
+    const template = requestedDigestTemplate(input);
+    return JSON.stringify(template) === JSON.stringify(state.template) ? state : { ...state, template };
+  }
   if (!validId(input.id)) throw new PublicError('重投报告订阅标识无效');
   const existing = state.subscriptions.find(item => item.id === input.id);
   const fields = Object.keys(input).length;
@@ -247,13 +248,14 @@ export function deliverRedriveReports(state: RedriveSubscriptions, history: Redr
     return { ...item, pending: [], silencedUntil: null };
   });
   const inbox = readInbox(state.inbox, subscriptions, nowMs);
-  if (changes.length) inbox.push({ deliveredAt: nowMs, changes });
-  return { version: 1, subscriptions, inbox: inbox.slice(-INBOX_LIMIT) };
+  if (changes.length) inbox.push({ deliveredAt: nowMs, changes, template: { ...state.template } });
+  return { ...state, subscriptions, inbox: inbox.slice(-INBOX_LIMIT) };
 }
 
 export function redriveSubscriptionView(state: RedriveSubscriptions, nowMs = Date.now()) {
-  const inbox = readInbox(state.inbox, state.subscriptions, nowMs).reverse();
-  return { version: 1, generatedAt: nowMs, channel: 'inbox', limit: LIMIT, inbox, subscriptions: state.subscriptions.map(item => {
+  const inbox = readInbox(state.inbox, state.subscriptions, nowMs).reverse().map(({ deliveredAt, changes, template }) =>
+    ({ deliveredAt, changes, digest: renderRedriveDigest(template, changes, deliveredAt) }));
+  return { version: 1, generatedAt: nowMs, channel: 'inbox', limit: LIMIT, template: state.template, inbox, subscriptions: state.subscriptions.map(item => {
     const reports = item.reports.filter(record => record.scheduledAt >= oldestReport(nowMs))
       .map(record => evaluate(item, record)).reverse();
     const silencedUntil = item.silencedUntil && item.silencedUntil > nowMs ? item.silencedUntil : null;

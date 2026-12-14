@@ -275,13 +275,15 @@ test('batch cancellation finishes the current item and a restart resumes from th
   }
 });
 
-test('batch checkpoints reject conflicting options, existing files, different manifests and stale or damaged state', context => {
-  const { root, path, save, run, execute } = batchFixture(context);
+test('batch checkpoints reject conflicting options, existing files, different manifests and damaged state', context => {
+  const { root, path, save, run } = batchFixture(context);
   const first = save('PRIVATE_1.json', download());
   const missing = 'PRIVATE_missing.json';
   const manifest = { version: 1, files: [first, { ...first, file: missing }] };
   const checkpoint = join(root, 'PRIVATE_progress');
   for (const args of [['--max-items', '1'], ['--checkpoint', checkpoint, '--resume', checkpoint],
+    ['--restart-expired'], ['--checkpoint', checkpoint, '--restart-expired'],
+    ['--resume', checkpoint, '--restart-expired', '--restart-expired'],
     ['--resume', checkpoint, '--max-items', '0'], ['--checkpoint', checkpoint, '--max-items', '321']]) {
     assert.equal(run(2, manifest, ...args).error, 'INVALID_ARGUMENTS');
   }
@@ -292,8 +294,6 @@ test('batch checkpoints reject conflicting options, existing files, different ma
   }
   const stale = 'INVALID_OR_STALE_CHECKPOINT';
   assert.equal(run(2, { ...manifest, requireComplete: true }, '--resume', checkpoint).error, stale);
-  assert.equal(execute(['--import', 'data:text/javascript,Date.now=()=>86400000%2Bnew%20Date().getTime()'],
-    2, manifest, '--resume', checkpoint).error, stale);
   assert.deepEqual(readFileSync(checkpoint), original);
   assert.deepEqual(readFileSync(join(root, first.file)), download());
   for (const text of ['{', original.toString().replace('"checked":"1"', '"checked":"11"'), 'x'.repeat(1025)]) {
@@ -303,4 +303,78 @@ test('batch checkpoints reject conflicting options, existing files, different ma
   writeFileSync(checkpoint, original);
   linkSync(checkpoint, join(root, 'PRIVATE_alias'));
   assert.equal(run(2, manifest, '--resume', checkpoint).error, stale);
+});
+
+const expiresAt = now + 86_400_000;
+const clock = (instant: number, hook = '') => ['--import', `data:text/javascript,${encodeURIComponent(`Date.now=()=>${instant};${hook}`)}`];
+
+test('expired checkpoints require explicit restart and reset both cached items and the per-run allowance', context => {
+  const { root, save, execute } = batchFixture(context);
+  const checkpoint = join(root, 'PRIVATE_cache');
+  const files = [save('PRIVATE_one.json', download('limit=2')), save('PRIVATE_two.ndjson', download('format=ndjson&limit=2&before=2'))];
+  const manifest = { version: 1, files, requireComplete: true };
+  const resume = ['--resume', checkpoint], restart = [...resume, '--restart-expired'];
+  execute(clock(now), 0, manifest, '--checkpoint', checkpoint);
+  const original = readFileSync(checkpoint);
+  const fresh = execute(clock(expiresAt - 1), 0, manifest, ...restart);
+  assert.equal(fresh.reused, 2);
+  assert.equal(fresh.restartedExpired, undefined);
+  assert.deepEqual(execute(clock(expiresAt), 2, manifest, ...resume),
+    { ok: false, error: 'CHECKPOINT_EXPIRED', expiresAt, completed: 2, total: 2 });
+  assert.deepEqual(readFileSync(checkpoint), original);
+  const paused = execute(clock(expiresAt), 3, manifest, ...restart, '--max-items', '1');
+  assert.deepEqual(paused, { ok: false, error: 'BATCH_PAUSED', completed: 1, total: 2, restartedExpired: true });
+  const state = JSON.parse(readFileSync(checkpoint, 'utf8'));
+  assert.equal(state.createdAt, expiresAt);
+  assert.equal(state.checked, '1');
+  const completed = execute(clock(expiresAt + 1), 0, manifest, ...resume);
+  assert.equal(completed.reused, 1);
+  assert.equal(completed.continuity.ok, true);
+  const reset = execute(clock(expiresAt + 86_400_000), 0, manifest, ...restart);
+  assert.deepEqual(reset, { ...completed, reused: 0, restartedExpired: true });
+});
+
+test('restart rejects untrusted or mismatched checkpoints before replacing any file and handles atomic reset failure', context => {
+  const { root, save, execute } = batchFixture(context);
+  const checkpoint = join(root, 'PRIVATE_cache');
+  const manifest = { version: 1, files: [save('PRIVATE_page.json', download())] };
+  const restart = ['--resume', checkpoint, '--restart-expired'];
+  execute(clock(now), 0, manifest, '--checkpoint', checkpoint);
+  const original = readFileSync(checkpoint);
+  const invalid = 'INVALID_OR_STALE_CHECKPOINT';
+  assert.equal(execute(clock(now - 1), 2, manifest, ...restart).error, invalid);
+  assert.equal(execute(clock(expiresAt), 2, { ...manifest, requireComplete: true }, ...restart).error, invalid);
+  const fail = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+    fs.renameSync = () => { throw new Error('PRIVATE'); }; syncBuiltinESMExports();`;
+  assert.equal(execute(clock(expiresAt, fail), 2, manifest, ...restart).error, 'CHECKPOINT_WRITE_FAILED');
+  assert.deepEqual(readFileSync(checkpoint), original);
+  const damaged = original.toString().replace('"checked":"1"', '"checked":"0"');
+  writeFileSync(checkpoint, damaged);
+  assert.equal(execute(clock(expiresAt), 2, manifest, ...restart).error, invalid);
+  assert.equal(readFileSync(checkpoint, 'utf8'), damaged);
+  writeFileSync(checkpoint, original);
+  linkSync(checkpoint, join(root, 'PRIVATE_link'));
+  assert.equal(execute(clock(expiresAt), 2, manifest, ...restart).error, invalid);
+  assert.deepEqual(readFileSync(checkpoint), original);
+});
+
+test('crossing expiry during the last attachment blocks both writes and successful cache reuse', context => {
+  const { root, save, execute } = batchFixture(context);
+  const manifest = { version: 1, files: [save('PRIVATE_page.json', download())] };
+  const expire = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+    const open = fs.openSync;
+    fs.openSync = (path, ...args) => {
+      if (String(path).endsWith('PRIVATE_page.json')) Date.now = () => ${expiresAt};
+      return open(path, ...args);
+    };
+    syncBuiltinESMExports();`;
+  const checkpoint = join(root, 'PRIVATE_cache');
+  const expired = { ok: false, error: 'CHECKPOINT_EXPIRED', expiresAt, completed: 0, total: 1 };
+  assert.deepEqual(execute(clock(now, expire), 2, manifest, '--checkpoint', checkpoint), expired);
+  assert.equal(JSON.parse(readFileSync(checkpoint, 'utf8')).checked, '');
+  execute(clock(now), 0, manifest, '--resume', checkpoint);
+  const current = readFileSync(checkpoint);
+  assert.deepEqual(execute(clock(expiresAt - 1, expire), 2, manifest, '--resume', checkpoint, '--restart-expired'),
+    { ...expired, completed: 1 });
+  assert.deepEqual(readFileSync(checkpoint), current);
 });

@@ -260,6 +260,49 @@ test('only admins manage report subscriptions, with strict policies, persisted c
   assert.equal(view.changes(), before);
 });
 
+test('only administrators can preview or persist the inbox template, failed writes never change the delivery snapshot', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const midnight = Date.parse('2026-12-13T00:00:00Z');
+  view.stored.set('redrive-history', { version: 1, days: [
+    { day: '2026-12-12', total: [10, 1, 0, 0, 0, 0], sources: { source: [10, 1, 0, 0, 0, 0] } },
+  ] });
+  view.restart();
+  const template = { title: '合并 {changes} 项，{subscriptions} 份', line: '{id} {rule} {status}', maxLines: 2 };
+  const preview = { action: 'preview_template', template };
+  const update = { action: 'set_template', template };
+  for (const body of [preview, update]) {
+    assert.equal((await view.call(alias, body, null)).status, 401);
+    assert.equal((await view.call(subscriptionsPath, body, 'reader')).status, 403);
+    assert.equal((await view.call(subscriptionsPath, { ...body, id: 'no' })).status, 400);
+    assert.equal((await view.call(alias, { ...body, template: { ...template, line: '{sourceId}' } })).status, 400);
+  }
+  const sample = await (await view.call(alias, preview)).json() as any;
+  assert.equal(sample.digest.title, '合并 3 项，2 份');
+  assert.equal(view.stored.has('redrive-subscriptions'), false);
+  await view.call(subscriptionsPath, { action: 'subscribe', id: 'ops', cadence: 'daily', sourceId: 'source', minSuccessPercent: 80 });
+  const before = view.changes();
+  assert.equal((await view.call(alias, update)).status, 200);
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(alias, { ...update, template: null })).status, 500);
+  const read = async () => (await (await view.call(subscriptionsPath)).json() as any);
+  assert.deepEqual((await read()).template, template);
+  assert.equal(view.changes(), before);
+  await view.waitForAudit();
+  view.restart();
+  await view.tick(midnight - view.time());
+  const delivered = await read();
+  assert.deepEqual(delivered.inbox[0].digest, { title: '合并 1 项，1 份', body: 'ops 成功率过低 触发', omitted: 0 });
+  const reset = await (await view.call(alias, { ...update, template: null })).json() as any;
+  assert.notDeepEqual(reset.template, template);
+  assert.deepEqual(reset.inbox, delivered.inbox);
+  await view.waitForAudit();
+  const events = (view.stored.get('audit-log') as any).entries.filter((entry: any) => entry.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(events.slice(-3).map((entry: any) => entry.status), [200, 500, 200]);
+  assert.doesNotMatch(JSON.stringify(events), /合并|sourceId|\{id\}/);
+  view.restart();
+  assert.deepEqual((await read()).inbox, delivered.inbox);
+});
+
 test('silenced subscriptions merge due changes once across paused alarms, failed commits and explicit resumes', async context => {
   const view = fixture(context);
   const midnight = Date.parse('2026-12-13T00:00:00Z'), due = midnight + 10 * 60_000, until = due + 30 * 60_000;

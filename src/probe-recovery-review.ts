@@ -1,11 +1,14 @@
 import { AUDIT_RETENTION_MS } from './audit-log';
+import { DAY_MS, utcDay } from './free-policy';
 import { normalizeProbeFairness, PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS, type ProbeFairness } from './probe-fairness';
 import { PublicError } from './util';
 
 const REVIEW_LIMIT = 48;
 const REVIEW_ROUNDS = 2;
+const TAG_EDIT_LIMIT = 128;
 const REVIEW_TAGS = ['confirmed', 'false_positive', 'needs_follow_up', 'policy_tuning', 'resolved'] as const;
 type ReviewTag = typeof REVIEW_TAGS[number];
+type TagEdit = [auditId: number, revision: number, at: number, before: number, after: number];
 const outcomeCounts = () => ({ rejected: 0, pending: 0, stable: 0, regressed: 0, rolled_back: 0 });
 type ReviewOutcome = keyof ReturnType<typeof outcomeCounts>;
 type Decision = ProbeFairness['recent'][number];
@@ -29,6 +32,7 @@ interface RecoveryReview {
 export interface ProbeRecoveryReviews {
   version: 1;
   entries: RecoveryReview[];
+  tagEdits: TagEdit[];
 }
 
 function evidence(input: unknown): Evidence | null {
@@ -83,7 +87,12 @@ function retained(at: number, nowMs: number) {
 
 function prune(state: ProbeRecoveryReviews, nowMs: number): ProbeRecoveryReviews {
   if (state.entries.every(entry => retained(entry.at, nowMs))) return state;
-  return { version: 1, entries: state.entries.filter(entry => retained(entry.at, nowMs)) };
+  return retainEntries(state.entries.filter(entry => retained(entry.at, nowMs)), state.tagEdits);
+}
+
+function retainEntries(entries: RecoveryReview[], edits: TagEdit[]): ProbeRecoveryReviews {
+  const retainedIds = new Set(entries.map(entry => entry.auditId));
+  return { version: 1, entries, tagEdits: edits.filter(([auditId]) => retainedIds.has(auditId)) };
 }
 
 function readTags(value: unknown): ReviewTag[] | null {
@@ -102,6 +111,31 @@ function storedTags(item: RecoveryReview, nowMs: number) {
   return { tags, revision, taggedAt };
 }
 
+function tagMask(tags: ReviewTag[]) {
+  return tags.reduce((mask, tag) => mask | (1 << REVIEW_TAGS.indexOf(tag)), 0);
+}
+
+function normalizeTagEdits(input: unknown, entries: RecoveryReview[]) {
+  const edits: TagEdit[] = [];
+  if (!Array.isArray(input)) return edits;
+  const expected = new Map(entries.map(entry => [entry.auditId, { entry, revision: entry.revision,
+    latest: entry.taggedAt, mask: tagMask(entry.tags) }]));
+  for (const row of input.slice(-TAG_EDIT_LIMIT).reverse()) {
+    if (!Array.isArray(row) || row.length !== 5 || ![...row].every(Number.isSafeInteger)) continue;
+    const [auditId, revision, at, before, after] = row;
+    const cursor = expected.get(auditId);
+    if (!cursor || cursor.latest === null || revision < 1 || revision !== cursor.revision ||
+        at < cursor.entry.at || at > cursor.latest || revision === cursor.entry.revision && at !== cursor.latest ||
+        before < 0 || before >= 2 ** REVIEW_TAGS.length || revision === 1 && before !== 0 ||
+        after !== cursor.mask || before === after) continue;
+    edits.push([auditId, revision, at, before, after]);
+    cursor.latest = at;
+    cursor.mask = before;
+    cursor.revision--;
+  }
+  return edits.reverse();
+}
+
 export function normalizeProbeRecoveryReviews(input: unknown, nowMs = Date.now()): ProbeRecoveryReviews {
   const raw = input as Partial<ProbeRecoveryReviews> | undefined;
   const entries: RecoveryReview[] = [];
@@ -116,7 +150,8 @@ export function normalizeProbeRecoveryReviews(input: unknown, nowMs = Date.now()
     if ((reviewReason(entry) === 'approved') !== (status === 200)) continue;
     entries.push(observeRounds(entry, Array.isArray(item.rounds) ? item.rounds.slice(0, REVIEW_ROUNDS) : [], nowMs));
   }
-  return { version: 1, entries: entries.sort((left, right) => left.auditId - right.auditId) };
+  return { version: 1, entries: entries.sort((left, right) => left.auditId - right.auditId),
+    tagEdits: normalizeTagEdits(raw?.tagEdits, entries) };
 }
 
 export function recordProbeRecoveryReview(state: ProbeRecoveryReviews, fairnessBefore: ProbeFairness | undefined,
@@ -125,7 +160,7 @@ export function recordProbeRecoveryReview(state: ProbeRecoveryReviews, fairnessB
   if (!Number.isSafeInteger(auditId) || auditId < 1 || current.entries.some(entry => entry.auditId === auditId)) return current;
   const entry: RecoveryReview = { auditId, at: nowMs, status: approved ? 200 : 409, expectedDecisionAt, expectedCooldownUntil,
     decision: evidence(fairnessBefore?.recent.at(-1)), rounds: [], tags: [], revision: 0, taggedAt: null };
-  return { version: 1, entries: [...current.entries, entry].slice(-REVIEW_LIMIT) };
+  return retainEntries([...current.entries, entry].slice(-REVIEW_LIMIT), current.tagEdits);
 }
 
 export function observeProbeRecovery(state: ProbeRecoveryReviews, fairnessAfter: ProbeFairness | undefined,
@@ -139,7 +174,7 @@ export function observeProbeRecovery(state: ProbeRecoveryReviews, fairnessAfter:
     if (entry === observed) return current;
     const entries = current.entries.slice();
     entries[index] = observed;
-    return { version: 1, entries };
+    return { ...current, entries };
   }
   return current;
 }
@@ -157,18 +192,23 @@ export function updateProbeRecoveryTags(state: ProbeRecoveryReviews, input: Reco
   if (!entry) return null;
   const unchanged = entry.tags.length === tags.length && tags.every((tag, index) => tag === entry.tags[index]);
   if (unchanged && (expectedRevision === entry.revision || expectedRevision === entry.revision - 1)) return current;
-  if (expectedRevision !== entry.revision || entry.revision === Number.MAX_SAFE_INTEGER) return null;
+  if (expectedRevision !== entry.revision || entry.revision === Number.MAX_SAFE_INTEGER ||
+      entry.taggedAt !== null && entry.taggedAt > nowMs) return null;
   const updated = { ...entry, tags, revision: entry.revision + 1, taggedAt: nowMs };
-  return { version: 1, entries: current.entries.map(item => item === entry ? updated : item) };
+  const edit: TagEdit = [auditId, updated.revision, nowMs, tagMask(entry.tags), tagMask(tags)];
+  return { version: 1, entries: current.entries.map(item => item === entry ? updated : item),
+    tagEdits: [...current.tagEdits, edit].slice(-TAG_EDIT_LIMIT) };
 }
 
 function reviewFilters(params: URLSearchParams) {
-  const allowed = new Set(['tag', 'outcome']);
+  const allowed = new Set(['tag', 'outcome', 'trendDays']);
   params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('紧急恢复复盘查询参数无效'); });
   const tag = params.get('tag'), outcome = params.get('outcome');
   if (tag !== null && tag !== 'untagged' && !REVIEW_TAGS.some(value => value === tag) ||
       outcome !== null && !Object.hasOwn(outcomeCounts(), outcome)) throw new PublicError('紧急恢复复盘筛选条件无效');
-  return { tag, outcome };
+  const days = params.get('trendDays');
+  if (days !== null && !/^[1-7]$/.test(days)) throw new PublicError('复盘标签趋势天数无效');
+  return { filters: { tag, outcome }, trendDays: Number(days) };
 }
 
 function reviewStatistics(entries: { tags: ReviewTag[]; outcome: ReviewOutcome }[]) {
@@ -186,9 +226,38 @@ function reviewStatistics(entries: { tags: ReviewTag[]; outcome: ReviewOutcome }
   return { total: entries.length, untagged, byOutcome, byTag };
 }
 
+function reviewTagTrend(entries: RecoveryReview[], edits: TagEdit[], days: number, nowMs: number) {
+  const start = (Math.floor(nowMs / DAY_MS) - days + 1) * DAY_MS;
+  const series = Array.from({ length: days }, (_, index) => ({
+    day: utcDay(start + index * DAY_MS), edits: 0, cleared: 0,
+    byTag: Object.fromEntries(REVIEW_TAGS.map(tag => [tag, { added: 0, removed: 0, net: 0 }])),
+  }));
+  const selected = new Set(entries.filter(entry => entry.taggedAt !== null && entry.taggedAt >= start)
+    .map(entry => entry.auditId));
+  const missing = new Set(selected);
+  for (const [auditId, revision, at, before, after] of edits) {
+    if (!selected.has(auditId)) continue;
+    if (revision === 1 || at < start) missing.delete(auditId);
+    if (at < start) continue;
+    const bucket = series[Math.floor((at - start) / DAY_MS)];
+    bucket.edits++;
+    if (!after) bucket.cleared++;
+    for (const [index, tag] of REVIEW_TAGS.entries()) {
+      const bit = 1 << index;
+      if (!((before ^ after) & bit)) continue;
+      const counts = bucket.byTag[tag];
+      if (after & bit) counts.added++;
+      else counts.removed++;
+      counts.net = counts.added - counts.removed;
+    }
+  }
+  return { days, series, partial: missing.size > 0, limit: TAG_EDIT_LIMIT };
+}
+
 export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Date.now(), params = new URLSearchParams()) {
-  const filters = reviewFilters(params);
-  const entries = normalizeProbeRecoveryReviews(state, nowMs).entries.reverse().map(entry => ({ ...entry,
+  const { filters, trendDays } = reviewFilters(params);
+  const normalized = normalizeProbeRecoveryReviews(state, nowMs);
+  const entries = normalized.entries.reverse().map(entry => ({ ...entry,
     reason: reviewReason(entry), waivedMs: entry.status === 200 ? entry.expectedCooldownUntil - entry.at : 0,
     outcome: reviewOutcome(entry) })).filter(entry => {
       if (filters.outcome && filters.outcome !== entry.outcome) return false;
@@ -196,5 +265,6 @@ export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Dat
       return !filters.tag || entry.tags.some(tag => tag === filters.tag);
     });
   return { version: 1, generatedAt: nowMs, retentionMs: AUDIT_RETENTION_MS, limit: REVIEW_LIMIT,
-    availableTags: [...REVIEW_TAGS], filters, statistics: reviewStatistics(entries), entries };
+    availableTags: [...REVIEW_TAGS], filters, statistics: reviewStatistics(entries), entries,
+    ...(trendDays ? { tagTrend: reviewTagTrend(entries, normalized.tagEdits, trendDays, nowMs) } : {}) };
 }

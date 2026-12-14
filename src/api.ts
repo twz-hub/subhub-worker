@@ -7,6 +7,7 @@ import { migrateExportClientProfile, parseExportNegotiation } from './export-cli
 import { confirmedDeadLetterId, discardSourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
 import { CapacityRevisionConflict } from './capacity-alerts';
 import { CapacityKeyConflict, capacityRetryIdentity } from './capacity-retries';
+import { previewRedriveDigest } from './redrive-digest';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -609,6 +610,14 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.capacityCleanupMetrics) return fail('幂等清理指标需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.capacityCleanupMetrics());
   },
+  'POST /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('清理积压升级策略不接受查询参数');
+    if (!ctx.env.CLOUD?.updateCleanupEscalation) return fail('清理积压升级策略需要云端协调器', 503);
+    const escalationPolicy = await ctx.env.CLOUD.updateCleanupEscalation(ctx.data);
+    if (!escalationPolicy) return fail('清理积压升级策略版本冲突，请刷新后重试', 409);
+    return ok({ escalationPolicy });
+  },
   'POST /api/ops/capacity-alerts': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('容量告警操作不接受查询参数');
@@ -1166,6 +1175,7 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
     if (!ctx.env.CLOUD?.updateRedriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
+    if (ctx.data.action === 'preview_template') return ok(previewRedriveDigest(ctx.data));
     return ok(await ctx.env.CLOUD.updateRedriveSubscriptions(ctx.data));
   },
   'GET /api/subs/changes/dead-letters': async ctx => ok(await sourceDeadLetterQueue(ctx.env.DB, ctx.url.searchParams)),
@@ -1480,6 +1490,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
   'POST /api/nodes/failed-cleanup', 'POST /api/ops/capacity-alerts',
+  'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

@@ -240,6 +240,7 @@ export interface CloudRuntime {
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
   capacityAlerts?(): CapacityReport;
   capacityCleanupMetrics?(): Promise<ReturnType<typeof capacityCleanupView>>;
+  updateCleanupEscalation?(input: Record<string, unknown>): Promise<ReturnType<typeof capacityCleanupView>['escalationPolicy'] | null>;
   capacityAlertAction?(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number,
     identity?: CapacityRetryIdentity): Promise<CapacityReport & { replayed?: boolean }>;
   negotiationAudit?(query: URLSearchParams): ReturnType<typeof negotiationAuditView>;

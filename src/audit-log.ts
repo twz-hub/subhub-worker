@@ -25,6 +25,7 @@ const actions = new Set([
   'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
   'POST /api/ops/capacity-alerts',
+  'POST /api/ops/capacity-alerts/idempotency/cleanup',
   'POST /api/health/probe-fairness/emergency-recovery',
   'POST /api/health/probe-fairness/emergency-recovery/review',
   'POST /api/subs/changes/redrive-budget/subscriptions',

@@ -25,6 +25,18 @@ const BACKLOG_THRESHOLDS = {
   warning: { overdue: 8, oldestOverdueMs: 5 * 60_000, consecutiveFailures: 2 },
   critical: { overdue: 24, oldestOverdueMs: 60 * 60_000, consecutiveFailures: 4 },
 };
+interface EscalationPolicy {
+  revision: number;
+  escalateAfterMinutes: number;
+  reminderMinutes: number;
+  maxReminders: number;
+}
+const defaultEscalation: EscalationPolicy = { revision: 0, escalateAfterMinutes: 15, reminderMinutes: 60, maxReminders: 3 };
+interface TimedNotice {
+  policyRevision: number;
+  afterMinutes: number;
+  reminder: number;
+}
 interface BacklogSnapshot {
   indexValid: boolean | null;
   overdue: number | null;
@@ -34,8 +46,9 @@ interface BacklogSnapshot {
 interface BacklogEvent extends BacklogSnapshot {
   at: number;
   trigger: CleanupTrigger;
-  transition: 'opened' | 'escalated' | 'recovered';
+  transition: 'opened' | 'escalated' | 'reminder' | 'recovered';
   openedAt: number;
+  timer?: TimedNotice;
 }
 export interface CapacityCleanupMetrics {
   version: 1;
@@ -48,6 +61,7 @@ export interface CapacityCleanupMetrics {
   lastExpired: number;
   maxDelayMs: number;
   backlogEvents: BacklogEvent[];
+  escalationPolicy: EscalationPolicy;
 }
 const responseKey = (slot: number) => `capacity-retry-response:${slot}`;
 const validDigest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -119,6 +133,47 @@ function backlogSeverity(snapshot: BacklogSnapshot) {
   return { level: urgent ? 'critical' : reasons.length ? 'warning' : 'normal', reasons } as const;
 }
 
+function between(value: unknown, lower: number, upper: number): value is number {
+  return Number.isSafeInteger(value) && Number(value) >= lower && Number(value) <= upper;
+}
+
+function readEscalationPolicy(input: unknown): EscalationPolicy | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 4) return null;
+  const { revision, escalateAfterMinutes, reminderMinutes, maxReminders } = input as Partial<EscalationPolicy>;
+  if (!between(revision, 0, Number.MAX_SAFE_INTEGER) || !between(escalateAfterMinutes, 1, 1440) ||
+      !between(reminderMinutes, 5, 1440) || !between(maxReminders, 0, 6)) return null;
+  return { revision, escalateAfterMinutes, reminderMinutes, maxReminders };
+}
+
+export function updateCleanupEscalation(metrics: CapacityCleanupMetrics, input: Record<string, unknown>) {
+  const { expectedRevision, ...fields } = input;
+  const proposed = readEscalationPolicy({ ...fields, revision: expectedRevision });
+  if (!proposed || Object.keys(input).length !== 4) throw new PublicError('清理积压升级策略或版本无效');
+  const current = metrics.escalationPolicy;
+  if (current.revision !== proposed.revision) return null;
+  if (current.escalateAfterMinutes === proposed.escalateAfterMinutes && current.reminderMinutes === proposed.reminderMinutes &&
+      current.maxReminders === proposed.maxReminders) return metrics;
+  if (current.revision === Number.MAX_SAFE_INTEGER) return null;
+  return { ...metrics, escalationPolicy: { ...proposed, revision: current.revision + 1 } };
+}
+
+function timedNotice(raw: BacklogEvent): TimedNotice | null {
+  const timer = raw.timer;
+  if (!timer || raw.transition !== 'escalated' && raw.transition !== 'reminder' ||
+      !between(timer.policyRevision, 0, Number.MAX_SAFE_INTEGER) ||
+      !between(timer.afterMinutes, raw.transition === 'reminder' ? 5 : 1, 1440) ||
+      !between(timer.reminder, 0, 6) || (timer.reminder > 0) !== (raw.transition === 'reminder') ||
+      raw.at - raw.openedAt < timer.afterMinutes * 60_000) return null;
+  return { policyRevision: timer.policyRevision, afterMinutes: timer.afterMinutes, reminder: timer.reminder };
+}
+
+function eventSeverity(event: BacklogEvent) {
+  const observed = backlogSeverity(event);
+  if (!event.timer) return observed;
+  const reason = event.timer.reminder ? 'critical_reminder' : 'warning_timeout';
+  return { level: 'critical' as const, reasons: [...observed.reasons, reason] };
+}
+
 function normalizeBacklogEvents(input: BacklogEvent[] | undefined, nowMs: number) {
   const events: BacklogEvent[] = [];
   if (!Array.isArray(input)) return events;
@@ -126,7 +181,7 @@ function normalizeBacklogEvents(input: BacklogEvent[] | undefined, nowMs: number
     if (!raw || !Number.isSafeInteger(raw.at) || raw.at < (events.at(-1)?.at ?? 0) || raw.at > nowMs ||
         !Number.isSafeInteger(raw.openedAt) || raw.openedAt < 0 || raw.openedAt > raw.at ||
         raw.trigger !== 'alarm' && raw.trigger !== 'request' || !Number.isSafeInteger(raw.consecutiveFailures) || raw.consecutiveFailures < 0 ||
-        raw.transition !== 'opened' && raw.transition !== 'escalated' && raw.transition !== 'recovered') continue;
+        raw.transition !== 'opened' && raw.transition !== 'escalated' && raw.transition !== 'reminder' && raw.transition !== 'recovered') continue;
     const { indexValid, overdue, oldestOverdueMs, consecutiveFailures, transition, trigger, at, openedAt } = raw;
     if (indexValid === true) {
       if (overdue === null || !Number.isSafeInteger(overdue) || overdue < 0 || overdue > CAPACITY_RETRY_LIMIT ||
@@ -135,9 +190,11 @@ function normalizeBacklogEvents(input: BacklogEvent[] | undefined, nowMs: number
     } else if (indexValid !== null && indexValid !== false || overdue !== null || oldestOverdueMs !== null) continue;
     const snapshot = { indexValid, overdue, oldestOverdueMs, consecutiveFailures };
     const { level } = backlogSeverity(snapshot);
-    if ((transition === 'recovered') !== (level === 'normal') || transition === 'escalated' && level !== 'critical' ||
+    const timer = timedNotice(raw);
+    if ((raw.timer !== undefined || transition === 'reminder') && !timer ||
+        !timer && ((transition === 'recovered') !== (level === 'normal') || transition === 'escalated' && level !== 'critical') ||
         transition === 'opened' && openedAt !== at) continue;
-    events.push({ ...snapshot, transition, trigger, at, openedAt });
+    events.push({ ...snapshot, transition, trigger, at, openedAt, ...(timer && { timer }) });
   }
   return events;
 }
@@ -147,18 +204,54 @@ function activeBacklog(events: BacklogEvent[]) {
   return last?.transition === 'recovered' ? undefined : last;
 }
 
-function recordBacklog(events: BacklogEvent[], snapshot: BacklogSnapshot, trigger: CleanupTrigger, nowMs: number) {
+function nextNotice(open: BacklogEvent, policy: EscalationPolicy) {
+  const critical = eventSeverity(open).level === 'critical';
+  const reminder = critical ? (open.timer?.reminder ?? 0) + 1 : 0;
+  if (reminder > policy.maxReminders) return null;
+  const afterMinutes = critical ? policy.reminderMinutes : policy.escalateAfterMinutes;
+  return { dueAt: open.at + afterMinutes * 60_000, timer: { policyRevision: policy.revision, afterMinutes, reminder } };
+}
+
+export function cleanupEscalationAt(metrics: CapacityCleanupMetrics, retryAt = 0) {
+  const open = activeBacklog(metrics.backlogEvents);
+  const notice = open && nextNotice(open, metrics.escalationPolicy);
+  return notice ? Math.max(notice.dueAt, retryAt) : Infinity;
+}
+
+function recordBacklog(events: BacklogEvent[], snapshot: BacklogSnapshot, trigger: CleanupTrigger, nowMs: number,
+  policy: EscalationPolicy, phase: 'observe' | 'failed' | 'timer' | 'committed') {
   const previous = activeBacklog(events);
   const { level } = backlogSeverity(snapshot);
-  if (level === 'normal' && (!previous || snapshot.indexValid !== true || snapshot.consecutiveFailures)) return events;
-  if (level !== 'normal' && previous && (level === 'warning' || backlogSeverity(previous).level === 'critical')) return events;
+  let transition: BacklogEvent['transition'];
+  let timer: TimedNotice | undefined;
+  if (phase === 'committed') {
+    if (!previous) return events;
+    transition = 'recovered';
+  } else if (!previous) {
+    if (level === 'normal') return events;
+    transition = 'opened';
+  } else if (level === 'critical' && eventSeverity(previous).level !== 'critical') {
+    transition = 'escalated';
+  } else {
+    const notice = nextNotice(previous, policy);
+    if (!notice || notice.dueAt > nowMs || phase === 'observe' && notice.timer.reminder) return events;
+    timer = notice.timer;
+    transition = timer.reminder ? 'reminder' : 'escalated';
+  }
   const event: BacklogEvent = { ...snapshot, at: nowMs, trigger, openedAt: previous?.openedAt ?? nowMs,
-    transition: level === 'normal' ? 'recovered' : previous ? 'escalated' : 'opened' };
+    transition, ...(timer && { timer }) };
   return [...events, event].slice(-BACKLOG_HISTORY_LIMIT);
 }
 
+export function advanceCleanupEscalation(metrics: CapacityCleanupMetrics, index: unknown, nowMs: number) {
+  if (cleanupEscalationAt(metrics) > nowMs) return metrics;
+  const snapshot = backlogSnapshot(index, metrics.consecutiveFailures, nowMs);
+  const backlogEvents = recordBacklog(metrics.backlogEvents, snapshot, 'alarm', nowMs, metrics.escalationPolicy, 'timer');
+  return { ...metrics, backlogEvents };
+}
+
 function describeBacklogEvent(event: BacklogEvent) {
-  return { ...event, ...backlogSeverity(event), durationMs: event.at - event.openedAt };
+  return { ...event, ...eventSeverity(event), durationMs: event.at - event.openedAt };
 }
 
 export function logCleanupTransitions(previous: CapacityCleanupMetrics, current: CapacityCleanupMetrics) {
@@ -179,7 +272,8 @@ export function normalizeCapacityCleanup(input: unknown, nowMs = Date.now()): Ca
     lastSuccessAt: timestamp(state.lastSuccessAt), lastFailureAt: timestamp(state.lastFailureAt),
     lastTrigger: state.lastTrigger === 'alarm' || state.lastTrigger === 'request' ? state.lastTrigger : null,
     lastExpired: Math.min(CAPACITY_RETRY_LIMIT, counter(state.lastExpired)), maxDelayMs: counter(state.maxDelayMs),
-    backlogEvents: normalizeBacklogEvents(state.backlogEvents, nowMs) };
+    backlogEvents: normalizeBacklogEvents(state.backlogEvents, nowMs),
+    escalationPolicy: readEscalationPolicy(state.escalationPolicy) ?? { ...defaultEscalation } };
 }
 
 export function cleanupFailed(state: CapacityCleanupMetrics, trigger: CleanupTrigger, nowMs: number,
@@ -189,7 +283,8 @@ export function cleanupFailed(state: CapacityCleanupMetrics, trigger: CleanupTri
   const snapshot = observed ? backlogSnapshot(observed.index, consecutiveFailures, nowMs) :
     { indexValid: null, overdue: null, oldestOverdueMs: null, consecutiveFailures };
   return { ...state, [trigger]: { ...total, failures: total.failures + 1 }, lastTrigger: trigger, lastExpired: 0,
-    consecutiveFailures, lastFailureAt: nowMs, backlogEvents: recordBacklog(state.backlogEvents, snapshot, trigger, nowMs) };
+    consecutiveFailures, lastFailureAt: nowMs,
+    backlogEvents: recordBacklog(state.backlogEvents, snapshot, trigger, nowMs, state.escalationPolicy, 'failed') };
 }
 
 export function cleanupAlarmAt(expiry: number, metrics: CapacityCleanupMetrics) {
@@ -199,14 +294,18 @@ export function cleanupAlarmAt(expiry: number, metrics: CapacityCleanupMetrics) 
   return Math.max(due, metrics.lastFailureAt + delay);
 }
 
-export function capacityCleanupView(index: unknown, metrics: CapacityCleanupMetrics, nowMs = Date.now()) {
+export function capacityCleanupView(index: unknown, metrics: CapacityCleanupMetrics, nowMs = Date.now(), escalationRetryAt = 0) {
   const expiry = nextCapacityExpiry(index);
   const nextAlarm = cleanupAlarmAt(expiry, metrics);
   const snapshot = backlogSnapshot(index, metrics.consecutiveFailures, nowMs);
   const active = snapshot.overdue === null ? null : readIndex(index).length - snapshot.overdue;
   const open = activeBacklog(metrics.backlogEvents);
+  const nextEscalationAt = cleanupEscalationAt(metrics, escalationRetryAt);
+  const observed = backlogSeverity(snapshot);
+  const severity = open && eventSeverity(open).level === 'critical' && observed.level !== 'critical' ? eventSeverity(open) : observed;
   return { ...metrics, generatedAt: nowMs, active, ...snapshot,
-    backlogAlert: { ...backlogSeverity(snapshot), openedAt: open?.openedAt ?? null, thresholds: BACKLOG_THRESHOLDS },
+    backlogAlert: { ...severity, openedAt: open?.openedAt ?? null, thresholds: BACKLOG_THRESHOLDS,
+      nextEscalationAt: Number.isFinite(nextEscalationAt) ? nextEscalationAt : null },
     backlogEvents: metrics.backlogEvents.map(describeBacklogEvent).reverse(),
     nextExpiryAt: expiry && Number.isFinite(expiry) ? expiry : null,
     nextCleanupAt: Number.isFinite(nextAlarm) ? Math.max(nowMs, nextAlarm) : null };
@@ -220,8 +319,9 @@ export async function pruneCapacityRetries(storage: Pick<DurableObjectStorage, '
     const active = receipts.filter(item => item.expiresAt > nowMs);
     const expired = receipts.filter(item => item.expiresAt <= nowMs);
     const total = metrics[trigger];
-    const observed = recordBacklog(metrics.backlogEvents, backlogSnapshot(index, metrics.consecutiveFailures, nowMs), trigger, nowMs);
-    const backlogEvents = recordBacklog(observed, backlogSnapshot(active, 0, nowMs), trigger, nowMs);
+    const observed = recordBacklog(metrics.backlogEvents, backlogSnapshot(index, metrics.consecutiveFailures, nowMs),
+      trigger, nowMs, metrics.escalationPolicy, 'observe');
+    const backlogEvents = recordBacklog(observed, backlogSnapshot(active, 0, nowMs), trigger, nowMs, metrics.escalationPolicy, 'committed');
     const updated: CapacityCleanupMetrics = { ...metrics, [trigger]: { ...total, completed: total.completed + 1,
       expired: total.expired + expired.length }, consecutiveFailures: 0, lastSuccessAt: nowMs, lastTrigger: trigger, backlogEvents,
       lastExpired: expired.length, maxDelayMs: Math.max(metrics.maxDelayMs, ...expired.map(item => nowMs - item.expiresAt)) };
