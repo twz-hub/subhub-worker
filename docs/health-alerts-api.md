@@ -65,6 +65,18 @@ neither node identity nor raw measurements.
 
 每条规则可选 `minMatchedPercent`（0–100），限制本次选择中需命中规则的节点占比才开启或维持告警事件。分母是本次选择的全部节点（包括证据未知节点），因此证据不完整会保守地降低命中占比；不设置时保持原有“至少一个节点命中即触发”行为。该门槛同时用于确认恢复：仅当所选节点证据完整且命中占比低于门槛时关闭事件并发出恢复码。原始 `matchedNodes` 仍报告逐节点阈值命中数，不等同于规则级事件是否触发。修改该字段会重置同 ID 规则的现有事件状态。
 
+Phase 30 adds optional `recoveryThreshold` hysteresis. While an incident is
+active, it remains `recovery_pending` until complete eligible evidence crosses
+the recovery boundary; no recovery notification is emitted while it remains on
+the incident side of that boundary. For `success-rate-below`, recovery must be
+strictly greater than the trigger threshold and at most 100. For
+`latency-above`, it must be nonnegative and strictly lower than the trigger
+threshold. For `decline-at-least`, it must be positive and strictly lower than
+the trigger magnitude. Omitting the field preserves immediate recovery at the
+original trigger boundary. Changing it resets the incident signature. This
+changes incident lifecycle only; it does not alter threshold matching,
+evidence eligibility, suppression duration or measurement scheduling.
+
 | metric | 比较 | threshold |
 | --- | --- | --- |
 | `success-rate-below` | 有效历史成功百分比严格小于阈值 | 0–100 |

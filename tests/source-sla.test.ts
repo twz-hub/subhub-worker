@@ -103,6 +103,40 @@ test('source SLA recommends a bounded next action from the actual evaluation sta
   assert.doesNotMatch(JSON.stringify(result), /https?:|password|private/i);
 });
 
+test('source SLA policy preview applies strict per-source overrides and attributes the changed threshold', () => {
+  const rows = [
+    { id: 'critical', enabled: true, observation: success(5, 5, now - 60_001) },
+    { id: 'ordinary', enabled: true, observation: success(5, 5, now - 60_001) },
+  ];
+  const policy = { version: 1 as const, staleAfterMs: 7 * 86_400_000, minimumAttempts: 5,
+    maximumFailureRate: 0.5, sourceOverrides: { critical: { staleAfterMs: 60_000 } } };
+  const candidate = evaluateSourceSla(rows, policy, now);
+  assert.equal(candidate.sources.find(source => source.sourceId === 'critical')?.status, 'breached');
+  assert.equal(candidate.sources.find(source => source.sourceId === 'ordinary')?.status, 'within_sla');
+  assert.deepEqual(candidate.policy, policy);
+
+  const preview = compareSourceSla(rows, policy, now);
+  assert.deepEqual(preview.changes.map(change => change.sourceId), ['critical']);
+  assert.deepEqual(preview.changes[0].introducedFindings, ['SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['staleAfterMs']);
+  assert.equal(preview.baseline.withinSla, 2);
+  assert.equal(preview.candidate.breached, 1);
+});
+
+test('source SLA overrides are strict, bounded and must reference a supplied source', () => {
+  const valid = JSON.parse('{"version":1,"staleAfterMs":60000,"minimumAttempts":5,"maximumFailureRate":0.5,"sourceOverrides":{"__proto__":{"minimumAttempts":1}}}');
+  const normalized = validateSourceSlaPolicy(valid);
+  assert.equal(normalized.sourceOverrides?.['__proto__']?.minimumAttempts, 1);
+  assert.throws(() => evaluateSourceSla([], normalized, now), /未知来源/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: {} } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { staleAfterMs: 0 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { minimumAttempts: 101 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { maximumFailureRate: 1.1 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { attempts: 1 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: Object.fromEntries(
+    Array.from({ length: 101 }, (_, index) => [`source-${index}`, { minimumAttempts: 1 }])) }), /策略无效/);
+});
+
 test('source SLA exposes failure-rate margin as diagnostic headroom only', () => {
   const result = evaluateSourceSla([
     { id: 'no-attempts', enabled: true, observation: {} },

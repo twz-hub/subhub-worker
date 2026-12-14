@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NODE_POOL_LIMITS, parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, planNodePoolBatch } from '../src/node-pool-optimizer';
+import { NODE_POOL_LIMITS, parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from '../src/node-pool-optimizer';
 
 const compare = (left: any, right: any) => {
   const value = (item: any) => [item.lastCheckAt === null ? 0 : 1, item.pinned ? 0 : 1, item.lastCheckAt ?? 0, item.id] as const;
@@ -31,6 +31,46 @@ test('pool planning prioritizes never checked, pinned and stale nodes determinis
   assert.equal(plan.metrics.deferredInventoryPercent, 25);
   assert.equal(plan.metrics.limitReached, true);
   assert.equal(plan.metrics.nextDeferredPriority, 'oldest_check');
+});
+
+test('age-first strategy prevents recent pins from preempting older checks and paginates in that order', () => {
+  const nodes = [
+    { id: 'recent-pin', lastCheckAt: 90, pinned: true },
+    { id: 'never', lastCheckAt: null, pinned: false },
+    { id: 'old', lastCheckAt: 1, pinned: false },
+    { id: 'same-time-pin', lastCheckAt: 10, pinned: true },
+    { id: 'same-time-regular', lastCheckAt: 10, pinned: false },
+  ];
+  const plan = planNodePoolBatch(nodes, 3, null, true, null, undefined, null, 'age_first');
+  assert.deepEqual(plan.candidates.map(node => node.id), ['never', 'old', 'same-time-pin']);
+  assert.equal(plan.order, 'never-checked,oldest,pinned-tiebreak,cursor-id');
+  const first = planNodePoolBatch(nodes, 1, null, false, null, undefined, null, 'age_first');
+  const second = planNodePoolBatch(nodes, 1, first.nextCursorId, false, null, undefined, null, 'age_first');
+  assert.deepEqual([first.candidates[0].id, second.candidates[0].id], ['never', 'old']);
+  assert.equal(parseNodePoolStrategy(null), 'priority');
+  assert.equal(parseNodePoolStrategy('age_first'), 'age_first');
+  assert.throws(() => parseNodePoolStrategy('recent-first'), /节点池/);
+  assert.throws(() => planNodePoolBatch(nodes, 1, null, true, null, undefined, null, 'invalid' as never), /节点池/);
+});
+
+test('age-first cursor wrapping uses its own order and retains safe stale and input handling', () => {
+  const nodes = [
+    { id: 'old', lastCheckAt: 1, pinned: false },
+    { id: 'pin', lastCheckAt: 10, pinned: true },
+    { id: 'same', lastCheckAt: 10, pinned: false },
+    { id: 'recent', lastCheckAt: 90, pinned: true },
+  ];
+  const afterPin = planNodePoolBatch(nodes, 1, 'pin', true, null, undefined, null, 'age_first');
+  assert.deepEqual(afterPin.candidates.map(row => [row.id, row.cursorWrapped]), [['same', false]]);
+  const afterRecent = planNodePoolBatch(nodes, 1, 'recent', true, null, undefined, null, 'age_first');
+  assert.deepEqual(afterRecent.candidates.map(row => [row.id, row.cursorWrapped]), [['old', true]]);
+  const stale = planNodePoolBatch(nodes, 1, 'removed', true, null, undefined, null, 'age_first');
+  assert.equal(stale.cursorStatus, 'stale_restart');
+  assert.equal(stale.candidates[0].id, 'old');
+  assert.throws(() => planNodePoolBatch(nodes, 1, 'unsafe/id', true, null, undefined, null, 'age_first'), /节点池/);
+  const filteredCursor = planNodePoolBatch(nodes, 1, 'old', true, 'pinned', undefined, null, 'age_first');
+  assert.equal(filteredCursor.cursorStatus, 'stale_restart');
+  assert.equal(filteredCursor.candidates[0].id, 'pin');
 });
 
 test('pool plan gives fixed bounded reasons without exposing candidate input fields', () => {

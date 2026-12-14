@@ -125,7 +125,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   try {
   if (ctx.session) await ensureIdentity(env);
   if (request.signal.aborted) return record(cancelledRequestResponse(request));
-  if (ctx.session?.role === 'admin' && ['/api/restore', '/api/backup', '/api/backups/download', '/api/backups/refresh'].includes(url.pathname)) env.CLOUD?.invalidate();
+  if (ctx.session?.role === 'admin' && ['/api/restore', '/api/backups/restore', '/api/backup', '/api/backups/download', '/api/backups/refresh'].includes(url.pathname)) env.CLOUD?.invalidate();
   if (request.method === 'POST') {
     const data = preparedBodies.get(request) ?? await readRequestBody(request, url.pathname);
     if (data instanceof Response) return record(data);

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { previewBackupRestore, previewStoredBackupRestore, restoreBackup, saveAutoBackup } from '../src/backups.ts';
+import { previewBackupRestore, previewStoredBackupRestore, restoreBackup, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
 import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
@@ -209,6 +209,7 @@ test('stored preview reads only verified backup rows and flags legacy integrity'
   const preview = await previewStoredBackupRestore(env, name);
   assert.equal(db.reads - reads, 2);
   assert.equal(preview?.integrity, 'sha256');
+  assert.match(preview?.contentSha256 || '', /^[a-f0-9]{64}$/);
   assert.equal(preview?.reviewReasons.includes('LEGACY_SIZE_ONLY'), false);
   assert.equal(Object.hasOwn(preview!, 'body'), false);
   assert.equal(Object.hasOwn(preview!, 'payload'), false);
@@ -245,6 +246,27 @@ test('automatic backup refreshes the current day snapshot when business data cha
   const stableWrites = db.writes;
   await saveAutoBackup(env);
   assert.equal(db.writes, stableWrites, 'an unchanged daily snapshot remains write-free');
+});
+
+test('stored restore binds confirmation to the exact previewed snapshot', async context => {
+  const { db, env } = fixture(context);
+  await db.batch(nodeInsertStatements(env, [node(1)]));
+  await saveAutoBackup(env);
+  const [{ name }] = db.rows('SELECT name FROM backups');
+  const firstPreview = await previewStoredBackupRestore(env, name);
+  assert.ok(firstPreview);
+  await assert.rejects(restoreStoredBackup(env, name, { confirmed: false, expectedSha256: firstPreview.contentSha256 }), /确认无效/);
+
+  db.connection.prepare("UPDATE nodes SET status='alive' WHERE id='node-1'").run();
+  await saveAutoBackup(env);
+  await assert.rejects(restoreStoredBackup(env, name, { confirmed: true, expectedSha256: firstPreview.contentSha256 }), /内容已变化/);
+  assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'alive');
+
+  const refreshedPreview = await previewStoredBackupRestore(env, name);
+  assert.ok(refreshedPreview);
+  const result = await restoreStoredBackup(env, name, { confirmed: true, expectedSha256: refreshedPreview.contentSha256 });
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'alive');
 });
 
 test('preview rejects the same invalid business payloads as restore', async context => {

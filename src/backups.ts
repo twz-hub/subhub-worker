@@ -105,7 +105,7 @@ async function loadVerifiedBackup(env: Env, name: string) {
     if (!/^[a-f0-9]{64}$/.test(metadata.sha256) || await sha256(body) !== metadata.sha256) throw invalid();
   }
   const integrity = metadata.sha256 === null ? 'legacy-size' as const : 'sha256' as const;
-  try { return { body, payload: parseBackup(body), integrity }; }
+  try { return { body, payload: parseBackup(body), integrity, contentSha256: await sha256(body) }; }
   catch { throw invalid(); }
 }
 
@@ -372,7 +372,16 @@ export async function previewStoredBackupRestore(env: Env, name: string) {
   if (!backup) return null;
   const preview = await previewParsedBackupRestore(backup.payload);
   if (backup.integrity === 'legacy-size') preview.reviewReasons.push('LEGACY_SIZE_ONLY');
-  return { ...preview, integrity: backup.integrity };
+  return { ...preview, integrity: backup.integrity, contentSha256: backup.contentSha256 };
+}
+
+export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
+  if (confirmation?.confirmed !== true || typeof confirmation.expectedSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(confirmation.expectedSha256)) throw new PublicError('备份恢复确认无效，请重新预览并确认');
+  const backup = await loadVerifiedBackup(env, name);
+  if (!backup) throw new PublicError('备份不存在，请重新选择');
+  if (backup.contentSha256 !== confirmation.expectedSha256) throw new PublicError('备份内容已变化，请重新预览并确认');
+  return restoreBackup(env, backup.payload);
 }
 
 export async function restoreBackup(env: Env, payload: Record<string, any>) {

@@ -18,10 +18,39 @@ test('health rules are disabled by default and enforce bounded strict configurat
     { ...config, rules: Array.from({ length: 9 }, () => rule) }, { ...config, rules: [rule, rule] },
     ...[{ threshold: 101 }, { suppressSeconds: 0 }, { minSamples: 2 }, { metric: 'arbitrary' }, { metric: [rule.metric] }, { extra: 1 },
       { metric: 'decline-at-least', minSamples: 3 }, { metric: 'decline-at-least', threshold: 0, minSamples: 6 }]
-      .map(patch => ({ ...config, rules: [{ ...rule, ...patch }] }))]) {
+      .map(patch => ({ ...config, rules: [{ ...rule, ...patch }] })),
+    ...[
+      { metric: 'success-rate-below', threshold: 80, recoveryThreshold: 80 },
+      { metric: 'success-rate-below', threshold: 80, recoveryThreshold: 101 },
+      { metric: 'latency-above', threshold: 300, recoveryThreshold: 300 },
+      { metric: 'decline-at-least', threshold: 5, minSamples: 6, recoveryThreshold: 5 },
+    ].map(patch => ({ enabled: true, rules: [{ ...rule, ...patch }] }))]) {
     assert.throws(() => normalizeHealthAlertRules(input), /health_alert_rules/);
   }
   assert.equal(evaluateHealthAlerts(undefined, report(), undefined, now).report.active.length, 0);
+});
+
+test('recovery thresholds keep active incidents pending until the recovery boundary is crossed', () => {
+  const settings = { enabled: true, rules: [{ ...rule, recoveryThreshold: 85 }] };
+  const opened = evaluateHealthAlerts(settings, report(), undefined, now);
+  assert.equal(opened.report.evaluations[0].incidentStatus, 'opened');
+  const recovering = report();
+  recovering.nodes[0].successRatePercent = 82;
+  const pending = evaluateHealthAlerts(settings, recovering, opened.state, now + 1);
+  assert.equal(pending.report.evaluations[0].matchedNodes, 0);
+  assert.equal(pending.report.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(pending.report.notifications, []);
+  assert.equal(pending.state.rules[0].active, true);
+
+  recovering.nodes[0].successRatePercent = 85;
+  const boundary = evaluateHealthAlerts(settings, recovering, pending.state, now + 2);
+  assert.equal(boundary.report.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(boundary.report.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+
+  const reset = evaluateHealthAlerts({ enabled: true, rules: [{ ...rule, recoveryThreshold: 86 }] },
+    recovering, opened.state, now + 1);
+  assert.equal(reset.report.evaluations[0].incidentResetByRuleChange, true);
+  assert.equal(reset.report.evaluations[0].incidentStatus, 'clear');
 });
 
 test('minimum matched share gates incidents and changes reset retained incident state', () => {

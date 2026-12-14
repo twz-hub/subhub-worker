@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import type { Env } from '../src/types';
 import { FINGERPRINT_VERSION } from '../src/parser';
+import { saveAutoBackup } from '../src/backups';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -59,7 +60,7 @@ function fixture(context: TestContext) {
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { queries, changes, sqlite, stored, restart() { coordinator = new SubHubCoordinator(state, env); }, call(path: string, account?: string, body?: unknown) {
+  return { queries, changes, sqlite, stored, env, restart() { coordinator = new SubHubCoordinator(state, env); }, call(path: string, account?: string, body?: unknown) {
     const headers = new Headers();
     if (account) {
       const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
@@ -70,6 +71,31 @@ function fixture(context: TestContext) {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
   } };
 }
+
+test('stored restore API rejects a stale preview hash before applying backup data', async context => {
+  const view = fixture(context);
+  await saveAutoBackup(view.env);
+  const [{ name }] = view.sqlite.prepare('SELECT name FROM backups').all() as Array<{ name: string }>;
+  const previewResponse = await view.call('/api/backups/restore-preview', 'admin', { name });
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json() as { contentSha256: string };
+  assert.match(preview.contentSha256, /^[a-f0-9]{64}$/);
+
+  view.sqlite.prepare("UPDATE nodes SET status='alive' WHERE id='checked'").run();
+  await saveAutoBackup(view.env);
+  const stale = await view.call('/api/backups/restore', 'admin', { name, confirmed: true, expectedSha256: preview.contentSha256 });
+  assert.equal(stale.status, 400);
+  assert.equal(view.sqlite.prepare("SELECT status FROM nodes WHERE id='checked'").get()!.status, 'alive');
+
+  view.sqlite.prepare("UPDATE nodes SET status='dead' WHERE id='checked'").run();
+  await saveAutoBackup(view.env);
+  const latestResponse = await view.call('/api/backups/restore-preview', 'admin', { name });
+  const latest = await latestResponse.json() as { contentSha256: string };
+  view.sqlite.prepare("UPDATE nodes SET status='alive' WHERE id='checked'").run();
+  const restored = await view.call('/api/backups/restore', 'admin', { name, confirmed: true, expectedSha256: latest.contentSha256 });
+  assert.equal(restored.status, 200, JSON.stringify(await restored.json()));
+  assert.equal(view.sqlite.prepare("SELECT status FROM nodes WHERE id='checked'").get()!.status, 'dead');
+});
 
 test('source forecast authorizes before source reads and shares the versioned route contract', async context => {
   const view = fixture(context), before = view.changes();
@@ -125,14 +151,28 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.deepEqual(routine.filter, { priority: null, pinned: 'exclude', matchingNodes: 1, excludedNodes: 2 });
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
   assert.deepEqual((await nextPage.json() as any).candidates.map((node: any) => node.id), ['checked', 'never-pin']);
+  assert.equal(view.changes(), before);
   for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x',
     'maxAgeMinutes=0', 'maxAgeMinutes=43201', 'maxAgeMinutes=1&maxAgeMinutes=2', 'maxStaleMinutes=30',
     'maxAgeMinutes=10&maxStaleMinutes=10', 'maxAgeMinutes=10&maxStaleMinutes=43201',
     'pinned=invalid', 'pinned=only&pinned=exclude']) {
     assert.equal((await view.call('/api/nodes/pool-plan?' + query, 'admin')).status, 400, query);
   }
-  assert.equal(view.changes(), before);
   assert.ok(view.queries.filter(query => /FROM nodes/i.test(query)).every(query => query === 'SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001'));
+});
+
+test('node pool age-first strategy is available through the read-only API', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,created,last_check,pinned) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+    .run('older-unpinned', 'PRIVATE_NAME', JSON.stringify({ type: 'trojan', server: 'pool.private', port: 443, password: 'PRIVATE_PASSWORD' }),
+      'trojan', 'pool.private', 443, 'c'.repeat(64), 'US', '', '2026-11-30T00:00:00Z', 0);
+  const priorityOrder = await (await view.call('/api/nodes/pool-plan?limit=4&strategy=priority', 'admin')).json() as any;
+  const ageOrderResponse = await view.call('/api/nodes/pool-plan?limit=4&strategy=age_first', 'admin');
+  assert.equal(ageOrderResponse.status, 200);
+  const ageOrder = await ageOrderResponse.json() as any;
+  assert.deepEqual(priorityOrder.candidates.map((node: any) => node.id), ['never-pin', 'never', 'checked', 'older-unpinned']);
+  assert.deepEqual(ageOrder.candidates.map((node: any) => node.id), ['never-pin', 'never', 'older-unpinned', 'checked']);
+  assert.equal((await view.call('/api/nodes/pool-plan?strategy=unknown', 'admin')).status, 400);
 });
 
 test('pool age filter excludes the exact cutoff and combines with priority after a clock tick', async context => {

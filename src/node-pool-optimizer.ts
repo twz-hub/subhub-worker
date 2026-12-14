@@ -4,6 +4,7 @@ export const NODE_POOL_LIMITS = Object.freeze({ nodes: 5000, maxBatch: 100 });
 const priorityReasons = ['never_checked', 'pinned', 'oldest_check'] as const;
 const maxAgeLimit = 43_200;
 type NodePoolPriority = typeof priorityReasons[number];
+type NodePoolStrategy = 'priority' | 'age_first';
 type PinnedFilter = 'only' | 'exclude' | null;
 type CheckAtRange = { oldest: number; newest: number } | null;
 type DeferredPageRanges = Record<NodePoolPriority, { first: number; last: number } | null>;
@@ -23,7 +24,7 @@ export interface NodePoolCandidate {
 
 export interface NodePoolBatchPlan {
   version: 1;
-  order: 'never-checked,pinned,oldest,cursor-id';
+  order: 'never-checked,pinned,oldest,cursor-id' | 'never-checked,oldest,pinned-tiebreak,cursor-id';
   wrap: boolean;
   filter?: { priority: NodePoolPriority | null; pinned?: Exclude<PinnedFilter, null>; maxAgeMinutes?: number; cutoffAt?: number;
     maxStaleMinutes?: number; maxStaleCutoffAt?: number; matchingNodes: number; excludedNodes: number };
@@ -64,6 +65,12 @@ export function parseNodePoolPinned(input: string | null): PinnedFilter {
   throw invalid();
 }
 
+export function parseNodePoolStrategy(input: string | null): NodePoolStrategy {
+  if (input === null || input === 'priority') return 'priority';
+  if (input === 'age_first') return 'age_first';
+  throw invalid();
+}
+
 export function parseNodePoolMaxAge(input: string | null): number | null {
   if (input === null) return null;
   if (typeof input !== 'string' || !/^[1-9]\d{0,4}$/.test(input) || Number(input) > maxAgeLimit) throw invalid();
@@ -82,25 +89,26 @@ function selectionReason(row: NodePoolCandidate): NodePoolPriority {
   return row.lastCheckAt === null ? 'never_checked' : row.pinned ? 'pinned' : 'oldest_check';
 }
 
-function priority(candidate: NodePoolCandidate): readonly [number, number, number, string] {
-  return [candidate.lastCheckAt === null ? 0 : 1, candidate.pinned ? 0 : 1,
-    candidate.lastCheckAt ?? 0, candidate.id];
+function priority(candidate: NodePoolCandidate, strategy: NodePoolStrategy): readonly [number, number, number, string] {
+  return strategy === 'age_first'
+    ? [candidate.lastCheckAt === null ? 0 : 1, candidate.lastCheckAt ?? 0, candidate.pinned ? 0 : 1, candidate.id]
+    : [candidate.lastCheckAt === null ? 0 : 1, candidate.pinned ? 0 : 1, candidate.lastCheckAt ?? 0, candidate.id];
 }
 
-function compareBase(left: NodePoolCandidate, right: NodePoolCandidate): number {
-  const a = priority(left), b = priority(right);
+function compareBase(left: NodePoolCandidate, right: NodePoolCandidate, strategy: NodePoolStrategy): number {
+  const a = priority(left, strategy), b = priority(right, strategy);
   if (a[0] !== b[0]) return a[0] - b[0];
   if (a[1] !== b[1]) return a[1] - b[1];
   if (a[2] !== b[2]) return a[2] - b[2];
   return a[3] < b[3] ? -1 : a[3] > b[3] ? 1 : 0;
 }
 
-function compare(left: NodePoolCandidate, right: NodePoolCandidate, cursor: NodePoolCandidate | null): number {
-  if (!cursor) return compareBase(left, right);
-  const leftRank = compareBase(left, cursor) > 0 ? 0 : 1;
-  const rightRank = compareBase(right, cursor) > 0 ? 0 : 1;
+function compare(left: NodePoolCandidate, right: NodePoolCandidate, cursor: NodePoolCandidate | null, strategy: NodePoolStrategy): number {
+  if (!cursor) return compareBase(left, right, strategy);
+  const leftRank = compareBase(left, cursor, strategy) > 0 ? 0 : 1;
+  const rightRank = compareBase(right, cursor, strategy) > 0 ? 0 : 1;
   if (leftRank !== rightRank) return leftRank - rightRank;
-  return compareBase(left, right);
+  return compareBase(left, right, strategy);
 }
 
 function candidate(input: unknown): NodePoolCandidate {
@@ -111,25 +119,25 @@ function candidate(input: unknown): NodePoolCandidate {
   return { id: raw.id, lastCheckAt: raw.lastCheckAt as number | null, pinned: raw.pinned };
 }
 
-function heapPush(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null): void {
+function heapPush(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null, strategy: NodePoolStrategy): void {
   heap.push(value);
   let index = heap.length - 1;
   while (index > 0) {
     const parent = Math.floor((index - 1) / 2);
-    if (compare(heap[parent], heap[index], cursor) >= 0) break;
+    if (compare(heap[parent], heap[index], cursor, strategy) >= 0) break;
     [heap[parent], heap[index]] = [heap[index], heap[parent]];
     index = parent;
   }
 }
 
-function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null): void {
+function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cursor: NodePoolCandidate | null, strategy: NodePoolStrategy): void {
   heap[0] = value;
   let index = 0;
   while (true) {
     const left = index * 2 + 1, right = left + 1;
     let largest = index;
-    if (left < heap.length && compare(heap[left], heap[largest], cursor) > 0) largest = left;
-    if (right < heap.length && compare(heap[right], heap[largest], cursor) > 0) largest = right;
+    if (left < heap.length && compare(heap[left], heap[largest], cursor, strategy) > 0) largest = left;
+    if (right < heap.length && compare(heap[right], heap[largest], cursor, strategy) > 0) largest = right;
     if (largest === index) break;
     [heap[index], heap[largest]] = [heap[largest], heap[index]];
     index = largest;
@@ -193,11 +201,12 @@ function selectedBatchPercentages(selected: Record<NodePoolPriority, number>, se
 
 export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true,
   priorityFilter: NodePoolPriority | null = null, age?: { nowMs: number; maxAgeMinutes: number; maxStaleMinutes?: number },
-  pinnedFilter: PinnedFilter | 'any' = null): NodePoolBatchPlan {
+  pinnedFilter: PinnedFilter | 'any' = null, strategy: NodePoolStrategy = 'priority'): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
       limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter) || typeof wrap !== 'boolean') throw invalid();
   const filter = parseNodePoolPriority(priorityFilter);
   const pinned = parseNodePoolPinned(pinnedFilter);
+  if (strategy !== 'priority' && strategy !== 'age_first') throw invalid();
   if (age !== undefined && (!age || typeof age !== 'object' || Array.isArray(age) ||
       !Number.isSafeInteger(age.nowMs) || age.nowMs < 0 || age.nowMs > 8_640_000_000_000_000 ||
       !Number.isInteger(age.maxAgeMinutes) || age.maxAgeMinutes < 1 || age.maxAgeMinutes > maxAgeLimit ||
@@ -246,20 +255,20 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
     }
     matching[reason]++;
     if (cursor !== null) {
-      if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
+      if (compareBase(row, cursor, strategy) > 0) cursorEligibleAfter++;
       else {
         cursorEligibleBefore++;
         if (!wrap) continue;
       }
     }
-    if (heap.length < limit + 1) heapPush(heap, row, rotation);
-    else if (compare(row, heap[0], rotation) < 0) heapReplaceRoot(heap, row, rotation);
+    if (heap.length < limit + 1) heapPush(heap, row, rotation, strategy);
+    else if (compare(row, heap[0], rotation, strategy) < 0) heapReplaceRoot(heap, row, rotation, strategy);
   }
-  const ranked = heap.sort((left, right) => compare(left, right, rotation));
+  const ranked = heap.sort((left, right) => compare(left, right, rotation, strategy));
   const deferred = ranked.length > limit ? ranked[limit] : null;
   const candidates = ranked.slice(0, limit).map(row => ({ ...row,
     selectionReason: selectionReason(row),
-    cursorWrapped: rotation !== null && compareBase(row, rotation) <= 0 }));
+    cursorWrapped: rotation !== null && compareBase(row, rotation, strategy) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
   const selectedIds = new Set(candidates.map(row => row.id));
   for (const row of candidates) selected[row.selectionReason]++;
@@ -280,7 +289,7 @@ export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string
   const remainingAfterPage = wrap ? null : matchingNodes - nextOffset;
   const pendingNodes = remainingAfterPage ?? matchingNodes - candidates.length;
   const newNodes = Math.min(limit, pendingNodes);
-  return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', wrap,
+  return { version: 1, order: strategy === 'age_first' ? 'never-checked,oldest,pinned-tiebreak,cursor-id' : 'never-checked,pinned,oldest,cursor-id', wrap,
     ...(filter === null && !ageFilter && pinned === null ? {} : { filter: { priority: filter, ...(pinned === null ? {} : { pinned }), ...ageFilter, matchingNodes, excludedNodes: input.length - matchingNodes } }),
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
     nextCursorId,

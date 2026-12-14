@@ -164,6 +164,18 @@ investigated rather than silently discarded. This improves recovery point
 freshness without retaining multiple copies for one date; keep independent
 encrypted exports for protection against same-database loss.
 
+### Phase 30 — Bind stored restore to its preview
+
+Stored restore previews include `contentSha256`, a SHA-256 digest over the
+exact verified backup body used to build the preview. To restore that stored
+backup, send `POST /api/backups/restore` with
+`{"name":"subhub-auto-20261214.json","confirmed":true,"expectedSha256":"<contentSha256>"}`.
+The worker re-reads and validates the named backup immediately before preparing
+restore; if the snapshot has changed since preview, it fails closed and
+requires a new preview and confirmation. The digest binds confirmation to
+content; it is not an authorization token or a substitute for restore audit
+and data-lock controls.
+
 ## Archive a downloaded business backup
 
 Use Node 22.12 or later, an explicitly selected downloaded JSON file, and a new
