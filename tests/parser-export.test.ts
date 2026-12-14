@@ -112,6 +112,41 @@ test('AnyTLS sing-box export retains TLS and converts base64 ECH config to PEM',
   assert.equal(info.skipped, 0);
 });
 
+test('sing-box subscription JSON imports exported proxy outbounds and rejects malformed supported outbounds', async () => {
+  const details = [
+    { type: 'ss', cipher: 'aes-128-gcm', password: 'synthetic-password' },
+    { type: 'vmess', uuid, cipher: 'auto', tls: true, servername: 'tls.example.com' },
+    { type: 'vless', uuid, tls: true, servername: 'tls.example.com', network: 'ws', 'ws-opts': { path: '/ws', headers: { Host: 'cdn.example.com' } } },
+    { type: 'trojan', password: 'synthetic-password', tls: true, servername: 'tls.example.com' },
+    { type: 'hysteria', 'auth-str': 'synthetic-password', up: 20, down: 50 },
+    { type: 'hysteria2', password: 'synthetic-password', tls: true, servername: 'tls.example.com', obfs: 'salamander', 'obfs-password': 'obfs-secret' },
+    { type: 'anytls', password: 'synthetic-password', tls: true, servername: 'tls.example.com' },
+    { type: 'tuic', uuid, password: 'synthetic-password', tls: true, 'congestion-controller': 'bbr', 'udp-relay-mode': 'native' },
+    { type: 'http', username: 'reader', password: 'synthetic-password' },
+    { type: 'socks5', username: 'reader', password: 'synthetic-password' },
+  ].map((detail, index) => ({ ...endpoint, ...detail, name: `roundtrip-${index}` }));
+  const exported = toSingboxConfig(details.map(detail => ({ ...asNode(detail), name: detail.name }))).config;
+  const parsed = parsePayload(JSON.stringify(exported));
+  assert.equal(parsed.kind, 'singbox');
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.nodes.length, details.length);
+  for (const detail of details) {
+    const imported = parsed.nodes.find(node => node.name === detail.name);
+    assert.ok(imported, `missing ${detail.name}`);
+    assert.equal(await fingerprint(imported.detail), await fingerprint(detail));
+  }
+
+  const mixed = parsePayload(JSON.stringify({ outbounds: [
+    { type: 'vless', tag: 'broken', server: 'edge.example', server_port: 'invalid', uuid },
+    { type: 'direct', tag: 'DIRECT' },
+    { type: 'trojan', tag: 'valid', server: 'edge.example', server_port: 443, password: 'synthetic-password' },
+  ] }));
+  assert.equal(mixed.nodes.length, 1);
+  assert.equal(mixed.nodes[0].name, 'valid');
+  assert.deepEqual(mixed.errors, ['第 1 项 sing-box 出站配置无效']);
+  assert.equal(parsePayload('{"outbounds":[{"type":"vless","tag":"bad","server":"","server_port":443,"uuid":"x"}]}').nodes.length, 0);
+});
+
 test('AnyTLS exports refuse to drop unconverted certificate or transport protection', () => {
   const detail = { ...endpoint, type: 'anytls', password: 'synthetic-password' };
   for (const patch of [{ 'name-cert-verify': 'pinned.example.test' }, { fingerprint: 'synthetic-sha256' },
