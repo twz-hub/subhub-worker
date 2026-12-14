@@ -1,5 +1,5 @@
 import { DAY_MS } from './free-policy';
-import { normalizeChangeCounts, normalizeSyncObservations, recordRedriveSample, redriveAllowance, SOURCE_REDRIVE_CIRCUIT_MS,
+import { normalizeChangeCounts, normalizeSyncObservations, recordRedriveSample, redriveAllowance, redriveEffect, SOURCE_REDRIVE_CIRCUIT_MS,
   SOURCE_REDRIVE_FAILURE_LIMIT, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_HISTORY_MS, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT,
   SOURCE_REDRIVE_MAX_SOURCE_LIMIT, SOURCE_REDRIVE_MIN_SAMPLES, SOURCE_REDRIVE_SOURCE_LIMIT, SOURCE_REDRIVE_WINDOW,
   SOURCE_SYNC_LIMIT, type SourceChangeCounts, type SourceRedriveBudget, type SyncObservationsState } from './sync-observations';
@@ -17,6 +17,8 @@ const DEAD_SQL = `delivered_at IS NULL AND failure IN ${DEAD_FAILURES_SQL}`;
 const PENDING_SQL = `delivered_at IS NULL AND (failure IS NULL OR failure NOT IN ${DEAD_FAILURES_SQL})`;
 const AUTO_REDRIVE_FAILURES_SQL = "('DEAD_LETTER_INBOX_UNAVAILABLE','DEAD_LETTER_ACK_UNAVAILABLE')";
 const MANUAL_REDRIVE = 'MANUAL_REDRIVE_';
+const ADAPTIVE_GLOBAL = 1;
+const ADAPTIVE_SOURCE = 2;
 const REDRIVE_SQL = `failure IN ${AUTO_REDRIVE_FAILURES_SQL} AND delivered_at IS NULL AND redrive_next_at>0
   AND quarantined_at IS NULL AND redrive_attempts<${SOURCE_AUTO_REDRIVE_MAX_ATTEMPTS}`;
 type PersistInbox = (next: SyncObservationsState) => Promise<void>;
@@ -31,6 +33,7 @@ interface OutboxRow {
   delivered_at: number | null;
   failure: string | null;
   redrive_attempts: number;
+  redrive_policy: number | null;
   redrive_next_at: number;
   quarantined_at: number | null;
 }
@@ -72,6 +75,17 @@ function isRedriven(row: OutboxRow) {
   return row.redrive_attempts > 0 || row.failure?.startsWith(MANUAL_REDRIVE);
 }
 
+function reservationPolicy(budget: SourceRedriveBudget, sourceId: string) {
+  const global = redriveAllowance(budget, 'global').tier !== 'collecting';
+  const source = redriveAllowance(budget.sources[sourceId], 'source').tier !== 'collecting';
+  return (global ? ADAPTIVE_GLOBAL : 0) | (source ? ADAPTIVE_SOURCE : 0);
+}
+
+function readReservationPolicy(policy: number | null) {
+  if (typeof policy !== 'number' || !Number.isInteger(policy) || policy < 0 || policy > (ADAPTIVE_GLOBAL | ADAPTIVE_SOURCE)) return null;
+  return { globalAdaptive: !!(policy & ADAPTIVE_GLOBAL), sourceAdaptive: !!(policy & ADAPTIVE_SOURCE) };
+}
+
 async function recordRedriveOutcome(state: SyncObservationsState, rows: OutboxRow[],
   outcome: 'delivered' | 'delivery_failed' | 'requeue_failed' | 'quarantined', persist: PersistInbox, nowMs: number) {
   if (!rows.length) return;
@@ -80,8 +94,9 @@ async function recordRedriveOutcome(state: SyncObservationsState, rows: OutboxRo
   let changed = false;
   for (const row of rows) {
     if (outcome === 'delivery_failed' && row.attempts + 1 < SOURCE_DELIVERY_MAX_ATTEMPTS) continue;
-    recordRedriveSample(budget, success, nowMs);
-    recordRedriveSample(redriveEntry(budget, row.source_id), success, nowMs);
+    const policy = readReservationPolicy(row.redrive_policy);
+    recordRedriveSample(budget, success, nowMs, policy?.globalAdaptive);
+    recordRedriveSample(redriveEntry(budget, row.source_id), success, nowMs, policy?.sourceAdaptive);
     changed = true;
   }
   for (const sourceId of new Set(rows.map(row => row.source_id))) {
@@ -108,19 +123,20 @@ function redriveEligibility(budget: SourceRedriveBudget, nowMs: number) {
   return { sql, excluded, wakeAt };
 }
 
-export function sourceRedriveBudgetView(input: unknown, nowMs = Date.now()) {
+export function sourceRedriveBudgetView(input: unknown, nowMs = Date.now(), requestedSource?: string) {
   const budget = normalizeSyncObservations(input, nowMs).redriveBudget;
   const { limit, ...evidence } = redriveAllowance(budget, 'global');
-  const sources = Object.entries(budget.sources).sort(([left], [right]) => left.localeCompare(right)).map(([sourceId, entry]) => {
+  const matching = Object.entries(budget.sources).filter(([id]) => requestedSource === undefined || id === requestedSource);
+  const sources = matching.sort(([left], [right]) => left.localeCompare(right)).map(([sourceId, entry]) => {
     const allowance = redriveAllowance(entry, 'source');
-    return { sourceId, used: entry.used, ...allowance, remaining: Math.max(0, allowance.limit - entry.used),
+    return { sourceId, used: entry.used, ...allowance, effect: redriveEffect(entry), remaining: Math.max(0, allowance.limit - entry.used),
       failures: entry.failures, lastAttemptAt: entry.lastAttemptAt,
       circuit: entry.blockedUntil > nowMs ? 'open' : entry.blockedUntil ? 'half_open' : 'closed',
       blockedUntil: entry.blockedUntil > nowMs ? entry.blockedUntil : null,
       nextAllowedAt: redriveBlockedUntil(budget, sourceId, nowMs) };
   });
   return { day: budget.day, resetsAt: nextUtcDay(nowMs), globalUsed: budget.globalUsed, globalLimit: limit,
-    adaptation: { ...evidence, windowSize: SOURCE_REDRIVE_WINDOW, minimumSamples: SOURCE_REDRIVE_MIN_SAMPLES,
+    adaptation: { ...evidence, effect: redriveEffect(budget), windowSize: SOURCE_REDRIVE_WINDOW, minimumSamples: SOURCE_REDRIVE_MIN_SAMPLES,
       idleExpiryMs: SOURCE_REDRIVE_HISTORY_MS, baseline: SOURCE_REDRIVE_GLOBAL_LIMIT, ceiling: SOURCE_REDRIVE_MAX_GLOBAL_LIMIT },
     sourceLimit: SOURCE_REDRIVE_SOURCE_LIMIT, sourceCeiling: SOURCE_REDRIVE_MAX_SOURCE_LIMIT,
     failureLimit: SOURCE_REDRIVE_FAILURE_LIMIT, cooldownMs: SOURCE_REDRIVE_CIRCUIT_MS,
@@ -133,15 +149,18 @@ async function requeueReserved(database: D1Database, state: SyncObservationsStat
   const pending = automatic ? 'NULL' : `'${MANUAL_REDRIVE}PENDING'`;
   const match = `id=? AND source_id=? AND failure=? AND redrive_next_at=? AND delivered_at IS NULL${automatic ? ' AND quarantined_at IS NULL' : ''}`;
   const statements: D1PreparedStatement[] = [];
-  for (const row of reservations) {
+  const tagged = reservations.map(row => ({ ...row, redrive_policy: reservationPolicy(state.redriveBudget, row.source_id) }));
+  for (const row of tagged) {
     const bindings = [row.id, row.source_id, row.failure, row.redrive_next_at];
     if (row.failure === 'DEAD_LETTER_ACK_UNAVAILABLE') {
       statements.push(database.prepare(`UPDATE source_change_outbox SET attempts=0,next_at=0,failure=${pending},
-        redrive_attempts=${attempts},redrive_next_at=0,quarantined_at=NULL WHERE ${match} RETURNING id`).bind(...bindings));
+        redrive_attempts=${attempts},redrive_next_at=0,quarantined_at=NULL,redrive_policy=? WHERE ${match} RETURNING id`)
+        .bind(row.redrive_policy, ...bindings));
     } else {
       statements.push(
-        database.prepare(`INSERT INTO source_change_outbox(source_id,created_at,counts,redrive_attempts,failure)
-          SELECT source_id,created_at,counts,${attempts},${pending} FROM source_change_outbox WHERE ${match} RETURNING id`).bind(...bindings),
+        database.prepare(`INSERT INTO source_change_outbox(source_id,created_at,counts,redrive_attempts,failure,redrive_policy)
+          SELECT source_id,created_at,counts,${attempts},${pending},? FROM source_change_outbox WHERE ${match} RETURNING id`)
+          .bind(row.redrive_policy, ...bindings),
         database.prepare(`DELETE FROM source_change_outbox WHERE ${match} AND changes()=1`).bind(...bindings),
       );
     }
@@ -150,7 +169,7 @@ async function requeueReserved(database: D1Database, state: SyncObservationsStat
   try {
     return await database.batch<{ id: number }>(statements);
   } catch (error) {
-    await recordRedriveOutcome(state, reservations, 'requeue_failed', persist, nowMs);
+    await recordRedriveOutcome(state, tagged, 'requeue_failed', persist, nowMs);
     throw error;
   }
 }
@@ -181,7 +200,7 @@ export async function deliverSourceChanges(database: D1Database, input: SyncObse
   await autoRedriveDueDeadLetters(database, state, persist, nowMs);
   const wake = (fallbackAt: number) => nextDeliveryWakeAt(database, state.redriveBudget, nowMs, fallbackAt);
   const rows = (await database.prepare(`SELECT id,source_id,created_at,counts,attempts,next_at,failure,
-    redrive_attempts,redrive_next_at,quarantined_at FROM source_change_outbox
+    redrive_attempts,redrive_policy,redrive_next_at,quarantined_at FROM source_change_outbox
     WHERE ${PENDING_SQL} ORDER BY id LIMIT ?`).bind(PAGE_SIZE + 1).all<OutboxRow>()).results;
   if (!rows.length) return wake(nowMs + IDLE_POLL_MS);
   const batch: OutboxRow[] = [];
@@ -314,7 +333,8 @@ function publicDeliveryFailure(value: string | null) {
 export async function sourceDeliveryStatus(database: D1Database, params: URLSearchParams) {
   const sourceId = params.get('sourceId');
   if (params.size && (params.size !== 1 || !sourceId || !/^[\w-]{1,128}$/.test(sourceId))) throw new PublicError('投递状态筛选无效');
-  const projection = 'SELECT id,source_id,created_at,attempts,next_at,delivered_at,failure,redrive_attempts,redrive_next_at,quarantined_at FROM source_change_outbox';
+  const projection = `SELECT id,source_id,created_at,attempts,next_at,delivered_at,failure,redrive_attempts,redrive_next_at,
+    redrive_policy,quarantined_at FROM source_change_outbox`;
   const query = sourceId ? database.prepare(`${projection} WHERE source_id=? ORDER BY id DESC LIMIT 100`).bind(sourceId)
     : database.prepare(`${projection} ORDER BY id DESC LIMIT 100`);
   const rows = (await query.all<OutboxRow>()).results;
@@ -325,6 +345,7 @@ export async function sourceDeliveryStatus(database: D1Database, params: URLSear
         : DEAD_CODES.includes(row.failure ?? '') ? row.redrive_next_at ? 'retrying' : 'failed'
           : row.attempts ? 'retrying' : 'pending',
     failure: publicDeliveryFailure(row.failure),
+    redrivePolicy: readReservationPolicy(row.redrive_policy),
     automaticRedriveAttempts: row.redrive_attempts, nextAutomaticRedriveAt: row.redrive_next_at || null,
     quarantinedAt: row.quarantined_at,
   })) };

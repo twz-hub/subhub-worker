@@ -1,4 +1,5 @@
 import { exportClientProfiles, type ExportClientProfile } from './export-client-profiles';
+import { auditTimeRange } from './audit-log';
 import type { negotiateExport } from './export-preflight';
 import { PublicError, textEncoder } from './util';
 
@@ -193,8 +194,12 @@ export function recordNegotiation(input: NegotiationAuditState | null, report: N
   return boundAudit({ ...state, sequence: entry.id, entries: [...state.entries, entry] }, at);
 }
 
-function parseQuery(params: URLSearchParams) {
+function parseQuery(params: URLSearchParams, archive = false) {
   const allowed = new Set(['profileId', 'outcome', 'limit', 'before']);
+  if (archive) {
+    allowed.add('archivedSince');
+    allowed.add('archivedUntil');
+  }
   params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('导出协商审计查询无效'); });
   const profileId = params.get('profileId'), outcome = params.get('outcome');
   const limit = params.get('limit') ?? '50', before = params.get('before');
@@ -232,14 +237,43 @@ export function negotiationAuditView(input: unknown, params = new URLSearchParam
     nextBefore: older.length > limit ? entries.at(-1)!.id : null, summary: aggregate(matching) };
 }
 
-export function negotiationAuditArchiveView(input: unknown, params = new URLSearchParams(), nowMs = Date.now()) {
-  const filters = parseQuery(params);
+function archiveSelection(input: unknown, params: URLSearchParams, nowMs: number, exporting = false) {
+  const filters = parseQuery(params, true);
+  if (exporting && !params.has('limit')) filters.limit = NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES;
   const { profileId, outcome, before, limit } = filters;
+  const archivedSince = params.get('archivedSince');
+  const archivedUntil = params.get('archivedUntil');
+  const { sinceMs, untilMs } = auditTimeRange(archivedSince, archivedUntil, nowMs, () => new PublicError('协商归档时间范围无效'));
   const state = normalizeNegotiationAudit(input, nowMs);
-  const matching = (state.archive ?? []).filter(entry => (!profileId || entry.profileId === profileId) && (!outcome || entry.outcome === outcome));
+  const matching = (state.archive ?? []).filter(entry =>
+    (!profileId || entry.profileId === profileId) && (!outcome || entry.outcome === outcome) &&
+    (sinceMs === null || entry.archivedAt >= sinceMs) && (untilMs === null || entry.archivedAt <= untilMs));
   const older = matching.filter(entry => before === null || entry.id < before);
   const entries = older.slice(-limit).reverse();
-  return { version: 1, scope: 'bounded_export_negotiation_audit_archive', generatedAt: nowMs, filters, entries,
-    nextBefore: older.length > limit ? entries.at(-1)!.id : null, summary: aggregate(matching),
-    retentionMs: NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS };
+  const metadata = { version: 1, scope: 'bounded_export_negotiation_audit_archive', generatedAt: nowMs,
+    filters: { ...filters, ...(archivedSince ? { archivedSince } : {}), ...(archivedUntil ? { archivedUntil } : {}) },
+    nextBefore: older.length > limit ? entries.at(-1)!.id : null, retentionMs: NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS };
+  return { entries, metadata, matching };
+}
+
+export function negotiationAuditArchiveView(input: unknown, params = new URLSearchParams(), nowMs = Date.now()) {
+  const { entries, metadata, matching } = archiveSelection(input, params, nowMs);
+  return { ...metadata, entries, summary: aggregate(matching) };
+}
+
+export function negotiationAuditArchiveExport(input: unknown, params: URLSearchParams, nowMs = Date.now()) {
+  const format = params.get('format') ?? 'json';
+  if (params.getAll('format').length > 1 || format !== 'json' && format !== 'ndjson') {
+    throw new PublicError('协商归档导出格式无效');
+  }
+  const query = new URLSearchParams(params);
+  query.delete('format');
+  const { entries, metadata } = archiveSelection(input, query, nowMs, true);
+  const manifest = { ...metadata, count: entries.length };
+  const text = format === 'json' ? JSON.stringify({ ...manifest, entries }) : [
+    JSON.stringify({ type: 'metadata', ...manifest }),
+    ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry })),
+  ].join('\n') + '\n';
+  return { text, filename: `subhub-negotiation-archive.${format}`,
+    contentType: format === 'json' ? 'application/json' : 'application/x-ndjson' };
 }

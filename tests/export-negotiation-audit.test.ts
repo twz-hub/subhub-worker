@@ -7,6 +7,7 @@ import {
   NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS,
   NEGOTIATION_AUDIT_ARCHIVE_MAX_BYTES,
   NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES,
+  negotiationAuditArchiveExport,
   negotiationAuditArchiveView,
   negotiationAuditView,
   normalizeNegotiationAudit,
@@ -208,4 +209,91 @@ test('archive rejects invalid timestamps, resolves duplicates and keeps aggregat
   assert.deepEqual(older.entries.map(item => item.id), [2]);
   assert.equal(older.nextBefore, null);
   assert.deepEqual(older.summary, page.summary);
+});
+
+test('JSON and NDJSON downloads include the full retained archive by default and omit active records', () => {
+  const entry = recordNegotiation(null, report({ outcome: 'accepted', excluded: [], rejected: [] }), now).entries[0];
+  const archive = Array.from({ length: 160 }, (_, index) => ({ ...entry, id: index + 1, archivedAt: now }));
+  const state = { version: 1, entries: [{ ...entry, id: 161 }], archive };
+  const json = negotiationAuditArchiveExport(state, new URLSearchParams(), now);
+  assert.equal(json.contentType, 'application/json');
+  assert.equal(json.filename, 'subhub-negotiation-archive.json');
+  const { entries, ...manifest } = JSON.parse(json.text);
+  assert.equal(manifest.count, archive.length);
+  assert.equal(manifest.nextBefore, null);
+  assert.deepEqual(entries, archive.slice().reverse());
+  const params = new URLSearchParams('format=ndjson');
+  const ndjson = negotiationAuditArchiveExport(state, params, now);
+  assert.equal(params.get('format'), 'ndjson');
+  assert.equal(ndjson.contentType, 'application/x-ndjson');
+  assert.equal(ndjson.filename, 'subhub-negotiation-archive.ndjson');
+  assert.ok(ndjson.text.endsWith('\n'));
+  const [header, ...rows] = ndjson.text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(header, { type: 'metadata', ...manifest });
+  assert.deepEqual(rows, archive.slice().reverse().map(item => ({ type: 'entry', ...item })));
+});
+
+test('archive export applies both filters before the exclusive cursor and emits metadata for an empty page', () => {
+  const entry = { ...recordNegotiation(null, report(), now).entries[0], archivedAt: now };
+  const state = { version: 1, entries: [], archive: [entry, { ...entry, id: 2, outcome: 'blocked' },
+    { ...entry, id: 3 }, { ...entry, id: 4, format: 'mihomo', profileId: 'mihomo-1-18' }] };
+  const params = new URLSearchParams('format=json&profileId=singbox-1-12&outcome=degraded&limit=1');
+  for (const [id, next] of [[3, 3], [1, null]]) {
+    const page = JSON.parse(negotiationAuditArchiveExport(state, params, now).text);
+    assert.deepEqual(page.entries, [{ ...entry, id }]);
+    assert.equal(page.count, 1);
+    assert.equal(page.nextBefore, next);
+    params.set('before', String(id));
+  }
+  params.set('format', 'ndjson');
+  const empty = JSON.parse(negotiationAuditArchiveExport(state, params, now).text);
+  assert.equal(empty.type, 'metadata');
+  assert.equal(empty.count, 0);
+  assert.equal(empty.nextBefore, null);
+});
+
+test('archive export enforces expiry at the negotiation timestamp and rebuilds records from allowed fields', () => {
+  const entry = recordNegotiation(null, report(), now).entries[0];
+  const cutoff = now - NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS;
+  const retained = { ...entry, at: cutoff + 1, archivedAt: now };
+  const state = { version: 1, entries: [], archive: [{ ...retained, userAgent: 'PRIVATE_UA', nodeIds: ['PRIVATE_ID'],
+    nodeReasonCounts: [...entry.nodeReasonCounts, { code: 'PRIVATE_CODE', count: 1 }],
+    capabilityReasonCounts: [{ reason: 'PRIVATE_REASON', count: 1 }, ...entry.capabilityReasonCounts] },
+    { ...retained, id: 2, at: cutoff }] };
+  const exported = negotiationAuditArchiveExport(state, new URLSearchParams(), now);
+  assert.deepEqual(JSON.parse(exported.text).entries, [retained]);
+  assert.doesNotMatch(exported.text, /PRIVATE/);
+  assert.doesNotMatch(negotiationAuditArchiveExport(state, new URLSearchParams('format=ndjson'), now).text, /PRIVATE/);
+});
+
+test('archive export rejects duplicate, unknown and malformed format or selection parameters', () => {
+  for (const query of ['format=', 'format=csv', 'format=JSON', 'format=json&format=json', 'format=json&format=ndjson',
+    'limit=101', 'before=1e2', 'profileId=unknown', 'outcome=unknown', 'outcome=accepted&outcome=blocked', 'raw=1']) {
+    assert.throws(() => negotiationAuditArchiveExport(null, new URLSearchParams(query), now), /无效/);
+  }
+});
+
+test('archive query and download share inclusive migration times independent of negotiation time and page boundaries', () => {
+  const entry = recordNegotiation(null, report(), now - NEGOTIATION_AUDIT_RETENTION_MS).entries[0];
+  const state = { version: 1, entries: [], archive: [now - 3, now - 2, now - 1, now].map((archivedAt, index) =>
+    ({ ...entry, id: index + 1, archivedAt })) };
+  const archivedSince = new Date(now - 2).toISOString();
+  const archivedUntil = new Date(now - 1).toISOString();
+  const params = new URLSearchParams({ archivedSince, archivedUntil, limit: '1' });
+  const first = negotiationAuditArchiveView(state, params, now);
+  assert.equal(first.summary.total, 2);
+  assert.equal(first.nextBefore, 3);
+  assert.equal(first.entries[0].archivedAt, now - 1);
+  const download = () => JSON.parse(negotiationAuditArchiveExport(state, params, now).text);
+  assert.deepEqual(download().entries, first.entries);
+  assert.deepEqual(download().filters, first.filters);
+  params.set('before', '3');
+  assert.deepEqual(download().entries.map((row: any) => row.id), [2]);
+  assert.throws(() => negotiationAuditView(state, params, now), /无效/);
+  for (const query of [`archivedSince=${archivedUntil}&archivedUntil=${archivedSince}`, 'archivedSince=2026-12-01',
+    'archivedUntil=2026-11-31T00:00:00.000Z', `archivedUntil=${new Date(now + 1).toISOString()}`,
+    `archivedSince=${archivedSince}&archivedSince=${archivedSince}`]) {
+    assert.throws(() => negotiationAuditArchiveExport(state, new URLSearchParams(query), now), /无效/);
+    assert.throws(() => negotiationAuditArchiveView(state, new URLSearchParams(query), now), /无效/);
+  }
 });

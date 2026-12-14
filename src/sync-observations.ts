@@ -36,6 +36,8 @@ export interface SourceMutationWindow {
 interface RedriveWindow {
   outcomes: boolean[];
   lastOutcomeAt: number | null;
+  before?: string;
+  after?: string;
 }
 
 export interface SourceRedriveBudgetEntry extends RedriveWindow {
@@ -66,10 +68,30 @@ export function redriveAllowance(window: RedriveWindow, scope: keyof typeof redr
     successRate: samples ? successes / samples : null, lastOutcomeAt: window.lastOutcomeAt };
 }
 
-export function recordRedriveSample(window: RedriveWindow, success: boolean, nowMs: number) {
+function redriveCohort(history = '') {
+  const samples = history.length;
+  const successes = history.replaceAll('0', '').length;
+  return { samples, successes, successRate: samples ? successes / samples : null };
+}
+
+export function redriveEffect(window: RedriveWindow) {
+  const before = redriveCohort(window.before);
+  const after = redriveCohort(window.after);
+  const ready = Math.min(before.samples, after.samples) >= SOURCE_REDRIVE_MIN_SAMPLES;
+  const difference = after.successes * before.samples - before.successes * after.samples;
+  const deltaPercentagePoints = ready ? Math.round(difference * 10_000 / (after.samples * before.samples)) / 100 : null;
+  const verdict = !ready ? 'insufficient' : difference > 0 ? 'improved' : difference < 0 ? 'regressed' : 'unchanged';
+  return { before, after, deltaPercentagePoints, verdict };
+}
+
+export function recordRedriveSample(window: RedriveWindow, success: boolean, nowMs: number, adaptive?: boolean) {
   window.outcomes.push(success);
   if (window.outcomes.length > SOURCE_REDRIVE_WINDOW) window.outcomes.shift();
   window.lastOutcomeAt = nowMs;
+  if (adaptive !== undefined) {
+    const cohort = adaptive ? 'after' : 'before';
+    window[cohort] = ((window[cohort] ?? '') + (success ? '1' : '0')).slice(-SOURCE_REDRIVE_WINDOW);
+  }
 }
 
 const changeFields = ['added', 'removed', 'renamed', 'retained', 'linked', 'unlinked', 'nameConflicts'] as const;
@@ -111,7 +133,12 @@ function normalizeRedriveWindow(raw: Record<string, unknown>, nowMs: number): Re
       raw.lastOutcomeAt > nowMs || raw.lastOutcomeAt <= nowMs - SOURCE_REDRIVE_HISTORY_MS) {
     return { outcomes: [], lastOutcomeAt: null };
   }
-  return { outcomes, lastOutcomeAt: raw.lastOutcomeAt };
+  const window: RedriveWindow = { outcomes, lastOutcomeAt: raw.lastOutcomeAt };
+  for (const cohort of ['before', 'after'] as const) {
+    const samples = raw[cohort];
+    if (typeof samples === 'string' && samples.length <= SOURCE_REDRIVE_WINDOW && /^[01]+$/.test(samples)) window[cohort] = samples;
+  }
+  return window;
 }
 
 function normalizeRedriveBudget(value: unknown, nowMs: number): SourceRedriveBudget {

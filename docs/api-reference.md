@@ -31,6 +31,8 @@
 - `GET /api/ops/capacity-alerts?days=30` 返回 D1 读写用量、活动告警、最近 1–30 个 UTC 日的告警聚合和自适应阈值建议。活动告警的 `scaleRecommendations` 取应用软预算、当前用量及最近 30 日用量 P90 中的最大值，增加 20% 后按读 10 万行、写 1000 行向上取整。至少观测 3 个 UTC 日才采用 P90 并给出阈值建议。扩容需人工复核，不会自动调整 Cloudflare 账户额度、付费设置或部署。
 - `POST /api/ops/capacity-alerts` 接受 `{action:"acknowledge",id}`、`{action:"silence",id,minutes}` 或 `{action:"resume",id}`，其中 `id` 为事件编号。静默最长七天，严重升级会清除确认和静默。事件开启、升级、恢复、扩容目标变化和管理员操作均写入处置记录。目标不变时重复查询不会重复记账。协调器将 v1 状态迁移至 v2，持久保留最近 256 条记录，`executions` 返回其中最新 100 条。读取响应包含持久单调递增的 `revision`；处置请求可回传 `expectedRevision`，版本过期时返回 HTTP 409 和 `currentRevision`，拒绝并发覆盖。
 - 版本冲突时 `guidance.code` 为 `CAPACITY_REVISION_STALE`。按 `retry.method` 和 `retry.path` 调用 `GET /api/ops/capacity-alerts` 刷新。`guidance.retryable` 为 `true` 表示冲突时原操作仍适用，复核最新目标后将新响应的 `revision` 填入 `retry.expectedRevisionField` 指定的 `expectedRevision`，保留必要的显式确认。若为 `false`，操作已完成、目标已失效或参数不再适用，请按 `retry.instruction` 重新选择，勿直接重放。冲突不会提交处置变更。
+- 五种容量处置均可用请求头 `Idempotency-Key` 或 JSON 字段 `idempotencyKey`，二选一。键长 8–128 个字符，以英文字母或数字开头，其余可含英文字母、数字、点、下划线、冒号和短横线。每次新操作建议生成一个 UUID。按管理员账户隔离，`/api` 和 `/api/v1` 共用。协调器只保存键的摘要，首次成功将处置和响应原子写入，响应头为 `Idempotency-Replayed: false`。验证失败、版本冲突和写入失败均不占键。
+- 请求超时后用相同键和原参数（含 `expectedRevision` 和所需确认）重试。命中时先于版本校验返回首次成功的响应，`Idempotency-Replayed: true`，不再执行处置或延长静默。该响应可能早于后续回滚，最新状态请另行 GET。同键改参数返回 HTTP 409 和 `guidance.code=CAPACITY_IDEMPOTENCY_CONFLICT`。协调器最多保留最近 32 个成功键，24 小时到期，重放不续期。过期和淘汰后按新请求处理，建议始终带版本号。下次成功写入或定期清理时移除过期回执。已登记的回执丢失或校验失败时返回 500 并停止重放。
 - 同一接口接受 `{action:"apply_scale",id,limit,confirmed:true}`。`id` 和 `limit` 必须分别匹配当前活动建议的 `executionId` 与 `applicableLimit`。读写软预算默认分别为每日 400 万行和 4.5 万行，允许提升至最多 470 万行和 8.5 万行以预留应急空间。每种资源同时只允许一个生效目标，保存在 `targets` 中，重启或 UTC 换日后继续生效。该操作只调整本应用的 D1 用量保护，已经暂停的后台任务仍遵循原定恢复时间。
 - `{action:"rollback",id,confirmed:true}` 使用执行编号。指定 `targets[].executionId` 将该资源恢复至调整前的预算，即使告警已恢复或操作记录已轮出也可撤销。指定活动事件的 `lastActionId` 可撤销最近一次确认、静默或恢复，沿用原绝对到期时间。事件升级、恢复、相关静默到期、原记录被淘汰或已有更新操作时拒绝过期撤销。撤销一次有效，结果通过 `sourceExecutionId` 关联原处置，预算回滚另记 `fromLimit` 和 `toLimit`。
 - 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
@@ -78,6 +80,7 @@
 | POST | /api/export/profiles/negotiate | admin | 按客户端声明协商协议与传输能力，预览或下载兼容配置 |
 | GET | /api/export/profiles/audit | admin | 分页查询脱敏的导出能力协商结果和降级原因 |
 | GET | /api/export/profiles/audit/archive | admin | 分页查询已归档的导出能力协商审计 |
+| GET | /api/export/profiles/audit/archive/export | admin | 下载脱敏的协商审计归档，支持 JSON 和 NDJSON |
 | GET | /api/distribution/template | admin | 查询声明式导出模板 |
 | POST | /api/distribution/template | admin | 更新声明式导出模板 |
 | GET | /api/config/history | admin | 非密钥策略版本摘要 |
@@ -205,6 +208,10 @@
 
 `GET /api/subs/changes/redrive-budget` 返回每个 UTC 日自动和人工重投共用的预算。全局与各来源分别按最近 12 条重投结果调整日限额。少于 6 条时使用基准 24 次和 3 次。成功率低于 50% 时分别限 12 次和 1 次，达到 50% 但低于 75% 时限 18 次和 2 次，达到 75% 但未全成功时采用基准，全成功时升至 36 次和 6 次。`globalLimit` 和 `sources[].limit` 是实际限额，`sourceLimit` 是来源基准。全局 `adaptation` 和各来源返回 `tier`、`samples`、`successes`、`successRate` 和 `lastOutcomeAt`。无样本时成功率为 `null`。UTC 换日重置用量，样本跨日保留，连续七天无新结果时清空。
 
+可选 `sourceId` 只筛选 `sources`，全局数据保持不变。`adaptation.effect` 与 `sources[].effect` 分别比较各自采样期 `before` 和启用自适应后 `after` 的最终成功率。每组独立保留最近 12 条，按预留时的策略分组，启用后的 `normal` 档也计入 `after`。各组给出 `samples`、`successes`、`successRate`。两组各满 6 条后，`deltaPercentagePoints` 为后减前的百分点差，`verdict` 为 `improved`、`unchanged` 或 `regressed`。样本不足时差值为 `null`、结论为 `insufficient`。对比仅反映实际观测，无法排除来源构成和故障变化的影响。
+
+部署前需应用 `0011_source_redrive_policy.sql`。`GET /api/subs/changes/delivery` 的 `redrivePolicy.globalAdaptive`、`sourceAdaptive` 分别标明该次重投预留时全局和来源是否已启用自适应。普通通知和迁移前未标记的重投返回 `redrivePolicy: null`。旧样本继续参与预算控制，不追溯分组。升级时若已启用自适应且缺少基线，对比可能保持 `insufficient`，直到连续七天无结果后重新采样。
+
 回执完成记成功，D1 重排事务失败、重投后再次进入死信或隔离记失败，每条重投只记最终结果。普通通知和中间重试不进入样本。协调器先持久化预留额度，再执行 D1 重排，重排失败仍消耗该次额度。降额不退还用量，剩余额度最低为零。丢弃死信不消耗额度。来源连续两个重排或重投批次失败后熔断 15 分钟，冷却后只允许一个半开探针。重投成功清零失败计数，半开探针失败重新熔断。已入队的重投继续按原退避重试，普通通知投递不影响熔断状态。来源的 `blockedUntil` 仅表示当前熔断截止时间，`nextAllowedAt` 综合熔断与全局、来源额度，当前可重投时为 `null`。两个时间均以毫秒计。重启保留预算及跨日熔断。
 
 `POST /api/subs/changes/dead-letters/replay` 和 `POST /api/subs/changes/dead-letters/discard` 都只接受 `{"deliveryId":1,"confirmed":true}`，各自写入固定管理员审计动作和结果。重投会将未入箱通知原子换为新编号排入队尾，已入箱通知沿用原编号重试回执；预算或来源熔断禁止时返回 HTTP 429 和 `Retry-After`。`requeued` 表示已重新排队，最终结果按返回的 `deliveryId` 查询投递状态。丢弃永久删除指定死信，已投递的站内通知不受影响。
@@ -223,7 +230,9 @@
 
 `weightStability` 汇总最近四轮与各自上一轮都在台账中的来源。`targetMovement` 和 `appliedMovement` 分别累计目标权重和实际权重的绝对变化量。`waitingServiceRate` 是上一轮未获配额的来源在本轮获配的比例，没有可比较的等待记录时为 `null`。计算覆盖完整来源台账。
 
-调度器用同一批候选、首轮顺序和恢复配额模拟等权余量分配。若 `adaptive_starvation` 的 Jain 公平指数连续两轮低于等权方案超过 0.10，随后三个有实际分配的轮次采用 `equal_surplus`，余量权重统一为 1。空轮次不消耗回退次数。回退结束后恢复自适应。决策 `weightEffect` 保存两种分配的指数、连续退化轮数及剩余回退轮数。两个查询的 `weighting` 均为最近一次使用的策略，公平审计 `weightRollback.nextWeighting` 给出下一轮策略。
+调度器用同一批候选、首轮顺序和恢复配额模拟等权余量分配。若 `adaptive_starvation` 的 Jain 公平指数连续两轮低于等权方案超过 0.10，则回退至 `equal_surplus`，余量权重统一为 1。回退期间用相同候选和预算模拟自适应分配，不消耗额外探测名额。自触发起冷却 30 分钟、至少完成三个实际分配轮次且最近连续两个非空轮次的模拟指数落后等权不超过 0.10，下一轮才恢复自适应。冷却期间也累计合格轮次，模拟退化清零合格次数，空轮次不计数。重启保留进度，旧回退记录缺少恢复时间或合格次数时按该决策时间重新计算冷却并清零合格次数。
+
+决策 `weightEffect` 保存实际和等权指数、连续退化轮数及剩余回退轮数。`adaptiveShadowFairnessIndex` 给出回退期自适应模拟指数，无模拟时为 `null`。`rollbackCooldownUntil` 为冷却截止毫秒时间戳，`shadowRecoveryRounds` 给出连续合格轮数，最多计两轮。两个查询的 `weighting` 均为最近一次使用的策略。公平审计 `weightRollback` 返回 `nextWeighting`、`cooldownMs` 和 `requiredShadowRounds`。
 
 ## 导出预检
 
@@ -234,6 +243,10 @@
 每次有效协商都会记录固定档案、检测来源、策略、结果、符合资格的节点总数、排除数量和固定原因码计数。`download` 区分预览与下载请求，包含严格模式阻止的请求。审计不保存原始 User-Agent、用户声明能力、节点 ID、节点正文或凭证。管理员 `GET /api/export/profiles/audit` 可通过 `profileId`、`outcome`（`accepted`、`degraded` 或 `blocked`）、`limit`（默认 50、最大 100）和排他 `before` 游标筛选。`summary` 汇总所有匹配记录的结果及节点和能力原因，分页不会改变统计。每个排除节点的同一原因仅计一次。`entries` 按编号倒序分页，`nextBefore` 用于读取下一页。协商只表示后端检查结果，不证明客户端真实运行兼容。
 
 活跃记录满七天或超出 256 条、96 KiB 上限时，较早的记录转入归档。管理员 `GET /api/export/profiles/audit/archive` 使用相同的筛选和游标查询归档，返回迁移时间 `archivedAt`。归档另存一键，最多保留最新 320 条、96 KiB。从协商时间 `at` 起满 30 天即清理，迁移不会延长保留期。协调器在请求或闹钟保存状态时将两键的变化一起写入。
+
+管理员 `GET /api/export/profiles/audit/archive/export?format=ndjson` 下载脱敏归档附件。省略 `format` 默认 JSON，支持 `profileId`、`outcome` 和排他游标 `before`。省略 `limit` 导出全部匹配的保留归档，显式分页时 `limit` 为 1–100。JSON 包含 `entries`、本次导出条数 `count` 与 `nextBefore` 等元数据。NDJSON 第一行为 `type=metadata`，其后逐条为 `type=entry`，空页仍返回元数据。按 UTF-8 原文件字节（包括 NDJSON 末尾换行）计算 SHA-256 十六进制摘要，与 `X-Subhub-Archive-SHA256` 核对。下载响应禁止缓存，沿用导出限流，操作路径和状态写入管理员审计。
+
+归档查询与下载均可传 `archivedSince` 和 `archivedUntil`，按迁入归档的时间 `archivedAt` 筛选，包含两端。使用精确到毫秒的 UTC 时间，例如 `2026-12-15T00:00:00.000Z`。拒绝未来时间、逆序区间、重复参数。按时间分批下载时可保留上次的截止时间作为下次起点，按记录 `id` 去重。保留期仍从协商发生时间起算。
 
 默认 `strict` 遇到被拒绝的能力或不兼容节点会阻止整批下载。显式 `omit_unsupported` 仅保留通过声明、档案和回读检查的节点，整项跳过不兼容节点，保留认证和 TLS 选项。模板和状态筛选后上限 500 个节点。预览返回 `accepted`、`rejected`、`excluded`、`nodeIds` 和 `outcome`，不含节点正文。`download:true` 重新校验当前库存，返回 YAML 或 JSON 附件，以 `X-Subhub-Export-Selection` 和 `X-Subhub-Export-Excluded` 标明结果和排除数。被阻止或无可用节点时返回 HTTP 409 和 `report`。协商不改默认分发或订阅缓存。
 

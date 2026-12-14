@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'yaml';
 import { FINGERPRINT_VERSION } from '../src/parser';
+import { CAPACITY_RETRY_LIMIT } from '../src/capacity-retries';
 import { NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS, NEGOTIATION_AUDIT_RETENTION_MS } from '../src/export-negotiation-audit';
 import { allocateProbes, normalizeProbeFairness, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { createSchedulerState } from '../src/scheduler';
@@ -24,14 +25,15 @@ const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
   '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
-  '/subs/changes/delivery', '/subs/changes/redrive-budget', '/export/profiles/audit', '/export/profiles/audit/archive', '/ops/capacity-alerts',
+  '/subs/changes/delivery', '/subs/changes/redrive-budget', '/export/profiles/audit', '/export/profiles/audit/archive',
+  '/export/profiles/audit/archive/export', '/ops/capacity-alerts',
   '/health/probe-decisions', '/health/probe-fairness'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
   for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity', '0007_source_change_outbox',
-    '0008_health_probe_order', '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
+    '0008_health_probe_order', '0009_source_change_dead_letters', '0010_source_change_auto_redrive', '0011_source_redrive_policy']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -83,12 +85,14 @@ function fixture(context: TestContext) {
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
   return { sqlite, queries, changes, stored, restart() { coordinator = new SubHubCoordinator(state, env); },
+    tick: () => coordinator.alarm(),
     failCapacityWrite() { rejectCapacityWrite = true; },
     failArchiveWrite() { rejectArchiveWrite = true; },
     async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
-    call(path: string, account?: string, body?: unknown, requestOrigin = origin, userAgent?: string) {
+    call(path: string, account?: string, body?: unknown, requestOrigin = origin, userAgent?: string, retryKey?: string) {
       const headers = new Headers({ Origin: requestOrigin });
       if (userAgent) headers.set('User-Agent', userAgent);
+      if (retryKey !== undefined) headers.set('Idempotency-Key', retryKey);
       if (account) {
         const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
         headers.set('Cookie', '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex'));
@@ -293,6 +297,49 @@ test('negotiation archive and active records stay below the DO value limit after
   assert.equal(view.stored.get('export-negotiation-archive'), saved);
 });
 
+test('archive downloads are private, audited attachments across aliases and only include eligible retained rows', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context);
+  const negotiate = () => view.call('/api/export/profiles/negotiate', 'admin', {
+    client: 'auto', capabilities: { protocols: ['trojan'], networks: ['tcp'] },
+  }, origin, 'clash/1.18.2 PRIVATE_BUILD');
+  assert.equal((await negotiate()).status, 200);
+  now += NEGOTIATION_AUDIT_RETENTION_MS;
+  assert.equal((await negotiate()).status, 200);
+  view.restart();
+  const path = '/api/export/profiles/audit/archive/export';
+  const before = view.changes();
+  const response = await view.call(path + '?profileId=clash-1-18&outcome=accepted', 'admin');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="subhub-negotiation-archive.json"');
+  assert.match(response.headers.get('Cache-Control')!, /no-store/);
+  assert.match(response.headers.get('Content-Type')!, /^application\/json/);
+  const archiveText = await response.text();
+  assert.equal(response.headers.get('X-Subhub-Archive-SHA256'), createHash('sha256').update(archiveText).digest('hex'));
+  const report = JSON.parse(archiveText);
+  assert.equal(report.count, 1);
+  assert.deepEqual(report.entries.map((entry: any) => entry.id), [1]);
+  const alternate = await view.call('/api/v1/export/profiles/audit/archive/export?format=ndjson', 'admin');
+  assert.equal(alternate.status, 200);
+  assert.match(alternate.headers.get('Content-Type')!, /^application\/x-ndjson/);
+  assert.match(alternate.headers.get('Content-Disposition')!, /archive\.ndjson/);
+  const ndjson = await alternate.text();
+  assert.equal(alternate.headers.get('X-Subhub-Archive-SHA256'), createHash('sha256').update(ndjson).digest('hex'));
+  const lines = ndjson.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.deepEqual(lines[1], { type: 'entry', ...report.entries[0] });
+  assert.doesNotMatch(JSON.stringify([report, lines]), /PRIVATE|node-us|node-jp|\.invalid|password/i);
+  const invalid = await view.call(path + '?format=json&format=ndjson', 'admin');
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.headers.has('Content-Disposition'), false);
+  assert.equal(view.changes(), before);
+  await view.waitForAudit();
+  const audited = (view.stored.get('audit-log') as any).entries.filter((row: any) => row.action === 'GET ' + path);
+  assert.deepEqual(audited.map((row: any) => row.status), [200, 200, 400]);
+  assert.doesNotMatch(JSON.stringify(audited), /clash-1-18|format=|PRIVATE/);
+});
+
 test('capacity alert actions persist across coordinator restart and never expose threshold suggestions as mutations', async context => {
   const view = fixture(context);
   const day = new Date(Date.now()).toISOString().slice(0, 10);
@@ -421,6 +468,149 @@ test('capacity rollback rejects a stale view even when the target remains active
   assert.equal((await view.call(path, 'admin', { action: 'rollback', id: rollback.id, confirmed: true })).status, 400);
 });
 
+test('keyed capacity actions commit once, return the exact original result across aliases and never restore a rolled back target', async context => {
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  view.stored.set('usage', { day: new Date().toISOString().slice(0, 10), rows_read: 123, rows_written: 40_500 });
+  view.restart();
+  const get = async () => await (await view.call(path, 'admin')).json() as any;
+  const initial = await get();
+  const target = initial.scaleRecommendations[0];
+  const key = 'PRIVATE_RETRY_20261215';
+  const apply = { action: 'apply_scale', id: target.executionId, limit: target.applicableLimit, confirmed: true,
+    expectedRevision: initial.revision };
+  const retry = () => view.call(path, 'admin', apply, origin, undefined, key);
+  view.failCapacityWrite();
+  assert.equal((await retry()).status, 500);
+  assert.equal(view.stored.has('capacity-retry-index'), false);
+  view.restart();
+  const results = await Promise.all([retry(), view.call('/api/v1/ops/capacity-alerts', 'admin', { idempotencyKey: key, ...apply })]);
+  assert.deepEqual(results.map(result => result.status), [200, 200]);
+  assert.deepEqual(results.map(result => result.headers.get('Idempotency-Replayed')).sort(), ['false', 'true']);
+  const [original, duplicate] = await Promise.all(results.map(result => result.text()));
+  assert.equal(duplicate, original);
+  const increased = JSON.parse(original);
+  assert.equal(increased.executions.filter((entry: any) => entry.action === 'apply_scale').length, 1);
+  assert.equal((await get()).revision, increased.revision);
+  const rollback = { action: 'rollback', id: increased.targets[0].executionId, confirmed: true, expectedRevision: increased.revision,
+    idempotencyKey: 'PRIVATE_UNDO_20261215' };
+  const reverted = await (await view.call(path, 'admin', rollback)).json() as any;
+  assert.deepEqual(reverted.targets, []);
+  await view.waitForAudit();
+  view.restart();
+  const late = await retry();
+  assert.equal(late.headers.get('Idempotency-Replayed'), 'true');
+  assert.equal(await late.text(), original);
+  const undoAgain = await view.call(path, 'admin', rollback);
+  assert.equal(undoAgain.headers.get('Idempotency-Replayed'), 'true');
+  assert.deepEqual(await undoAgain.json(), reverted);
+  const latest = await get();
+  assert.equal(latest.revision, reverted.revision);
+  assert.equal(latest.resources[1].limit, 45_000);
+  assert.equal(latest.executions.filter((entry: any) => entry.action === 'rollback').length, 1);
+  assert.doesNotMatch(JSON.stringify([...view.stored]), /PRIVATE_(?:RETRY|UNDO)_20261215/);
+});
+
+test('capacity retries reject conflicting payloads and ambiguous keys without claiming keys on stale revisions', async context => {
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  view.stored.set('usage', { day: new Date().toISOString().slice(0, 10), rows_read: 3_600_000, rows_written: 40_500 });
+  view.restart();
+  const initial = await (await view.call(path, 'admin')).json() as any;
+  const action = { action: 'silence', id: initial.incidents[0].id, minutes: 5, expectedRevision: initial.revision };
+  const key = 'silence-request:01';
+  for (const idempotencyKey of [null, true, 'short', 'contains space', 'a'.repeat(129)]) {
+    assert.equal((await view.call(path, 'admin', { ...action, idempotencyKey })).status, 400);
+  }
+  assert.equal((await view.call(path, 'admin', { ...action, idempotencyKey: key }, origin, undefined, key)).status, 400);
+  const stale = await view.call(path, 'admin', { ...action, expectedRevision: 0, idempotencyKey: key });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json() as any).guidance.code, 'CAPACITY_REVISION_STALE');
+  assert.equal(view.stored.has('capacity-retry-index'), false);
+  const silenced = await (await view.call(path, 'admin', { ...action, idempotencyKey: key })).json() as any;
+  assert.equal(silenced.incidents[0].status, 'silenced');
+  for (const request of [{ ...action, minutes: 6 }, { ...action, id: initial.incidents[1].id },
+    { ...action, expectedRevision: silenced.revision }, { action: 'resume', id: action.id }]) {
+    const response = await view.call(path, 'admin', { ...request, idempotencyKey: key });
+    assert.equal(response.status, 409);
+    const conflict = await response.json() as any;
+    assert.deepEqual(conflict.guidance, { code: 'CAPACITY_IDEMPOTENCY_CONFLICT', retryable: false });
+    assert.doesNotMatch(JSON.stringify(conflict), /silence-request|d1_reads|execution-/);
+  }
+  const current = await (await view.call(path, 'admin')).json() as any;
+  assert.equal(current.revision, silenced.revision);
+  assert.deepEqual(current.incidents, silenced.incidents);
+});
+
+test('capacity keys are isolated per administrator and expire exactly at 24 hours without sliding on replay', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  view.sqlite.prepare('INSERT INTO users(id,username,password_sha,role,created,session_version) VALUES(?,?,?,?,?,?)')
+    .run('operator', 'operator', 'PRIVATE_PASSWORD_SHA', 'admin', '', 'v1');
+  view.stored.set('usage', { day: '2026-12-15', rows_read: 123, rows_written: 40_500 });
+  view.restart();
+  const initial = await (await view.call(path, 'admin')).json() as any;
+  const action = { action: 'silence', id: initial.incidents[0].id, minutes: 5, idempotencyKey: 'same-key-for-two-admins' };
+  const first = await view.call(path, 'admin', action);
+  assert.equal(first.headers.get('Idempotency-Replayed'), 'false');
+  const second = await view.call(path, 'operator', { ...action, minutes: 10 });
+  assert.equal(second.headers.get('Idempotency-Replayed'), 'false');
+  assert.equal((view.stored.get('capacity-retry-index') as any[]).length, 2);
+  now += 86_400_000 - 1;
+  const replay = await view.call(path, 'admin', action);
+  assert.equal(replay.headers.get('Idempotency-Replayed'), 'true');
+  assert.equal(await replay.text(), await first.text());
+  now++;
+  const expired = await view.call(path, 'admin', action);
+  assert.equal(expired.status, 400);
+  assert.equal(expired.headers.has('Idempotency-Replayed'), false);
+  await view.tick();
+  assert.deepEqual(view.stored.get('capacity-retry-index'), []);
+  for (const slot of [0, 1]) assert.equal(view.stored.get(`capacity-retry-response:${slot}`), null);
+});
+
+test('capacity receipt slots evict the oldest success without overwriting newer responses', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  view.stored.set('usage', { day: '2026-12-15', rows_read: 123, rows_written: 40_500 });
+  view.restart();
+  const initial = await (await view.call(path, 'admin')).json() as any;
+  const silence = (index: number) => view.call(path, 'admin', { action: 'silence', id: initial.incidents[0].id,
+    minutes: 60, idempotencyKey: `slot-key-${index}` });
+  const results: string[] = [];
+  for (let index = 0; index <= CAPACITY_RETRY_LIMIT; index++) {
+    now += 61_000;
+    const result = await silence(index);
+    assert.equal(result.status, 200);
+    results.push(await result.text());
+  }
+  await view.waitForAudit();
+  view.restart();
+  const slots = [...view.stored.keys()].filter(key => key.startsWith('capacity-retry-response:'));
+  assert.equal(slots.length, CAPACITY_RETRY_LIMIT);
+  assert.equal((view.stored.get('capacity-retry-index') as any[]).length, CAPACITY_RETRY_LIMIT);
+  assert.equal(await (await silence(1)).text(), results[1]);
+  assert.equal(await (await silence(CAPACITY_RETRY_LIMIT)).text(), results.at(-1));
+  const evicted = await silence(0);
+  assert.equal(evicted.headers.get('Idempotency-Replayed'), 'false');
+  assert.equal((await evicted.json() as any).revision, JSON.parse(results.at(-1)!).revision + 1);
+});
+
+test('a missing or damaged capacity receipt fails closed before another silence can run', async context => {
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  view.stored.set('usage', { day: new Date().toISOString().slice(0, 10), rows_read: 123, rows_written: 40_500 });
+  view.restart();
+  const initial = await (await view.call(path, 'admin')).json() as any;
+  const action = { action: 'silence', id: initial.incidents[0].id, minutes: 5, idempotencyKey: 'lost-response' };
+  const first = await (await view.call(path, 'admin', action)).json() as any;
+  for (const damage of [undefined, '{"revision":123}']) {
+    view.stored.set('capacity-retry-response:0', damage);
+    view.restart();
+    assert.equal((await view.call(path, 'admin', action)).status, 500);
+    assert.equal((view.stored.get('capacity-alerts') as any).revision, first.revision);
+  }
+});
+
 test('probe fairness audit is admin-only, query-free and reports the persisted scheduler state', async context => {
   const view = fixture(context);
   for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/health/probe-fairness', account)).status, account ? 403 : 401);
@@ -446,6 +636,10 @@ test('probe decisions and fairness agree on the latest applied rollback policy a
   const audit = await (await view.call('/api/health/probe-fairness', 'admin')).json() as any;
   assert.equal(audit.weighting, 'equal_surplus');
   assert.equal(audit.weightRollback.latest.rollbackRoundsRemaining, 2);
+  assert.equal(audit.weightRollback.latest.rollbackCooldownUntil, deadline + 1 + 30 * 60_000);
+  assert.equal(audit.weightRollback.latest.adaptiveShadowFairnessIndex, 0.9);
+  assert.equal(audit.weightRollback.latest.shadowRecoveryRounds, 1);
+  assert.equal(audit.weightRollback.nextWeighting, 'equal_surplus');
   view.restart();
   const history = await (await view.call('/api/v1/health/probe-decisions', 'admin')).json() as any;
   assert.equal(history.weighting, audit.weighting);

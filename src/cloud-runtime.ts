@@ -27,8 +27,9 @@ import type { evaluateAuditAlerts } from './audit-alerts';
 import type { compareConfigSnapshots } from './config-snapshot-diff';
 import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
-import type { CapacityAction, capacityAlertView } from './capacity-alerts';
-import type { NegotiationReport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
+import type { CapacityAction } from './capacity-alerts';
+import type { CapacityReport, CapacityRetryIdentity } from './capacity-retries';
+import type { NegotiationReport, negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
 import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 
 export const READ_SOFT_LIMIT = 4_000_000;
@@ -234,12 +235,14 @@ export interface CloudRuntime {
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
-  capacityAlerts?(): Omit<ReturnType<typeof capacityAlertView>, 'state'>;
-  capacityAlertAction?(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number): Promise<Omit<ReturnType<typeof capacityAlertView>, 'state'>>;
+  capacityAlerts?(): CapacityReport;
+  capacityAlertAction?(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number,
+    identity?: CapacityRetryIdentity): Promise<CapacityReport & { replayed?: boolean }>;
   negotiationAudit?(query: URLSearchParams): ReturnType<typeof negotiationAuditView>;
   negotiationAuditArchive?(query: URLSearchParams): ReturnType<typeof negotiationAuditArchiveView>;
+  exportNegotiationArchive?(query: URLSearchParams): ReturnType<typeof negotiationAuditArchiveExport>;
   recordNegotiationAudit?(report: NegotiationReport): void;
-  sourceRedriveBudget?(): ReturnType<typeof sourceRedriveBudgetView>;
+  sourceRedriveBudget?(sourceId?: string): ReturnType<typeof sourceRedriveBudgetView>;
   replaySourceDeadLetter?(id: number): ReturnType<typeof replaySourceDeadLetter>;
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;

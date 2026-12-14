@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SOURCE_MUTATION_LIMIT, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_SOURCE_LIMIT, SOURCE_REDRIVE_HISTORY_MS,
-  admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordRedriveSample, recordSourceSync, redriveAllowance,
+  admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordRedriveSample, recordSourceSync, redriveAllowance, redriveEffect,
   sourceSyncObservation } from '../src/sync-observations.ts';
 
 test('normalization bounds sources, sanitizes outcomes, and safely retains special identifiers', () => {
@@ -133,5 +133,48 @@ test('malformed, undated and future evidence cannot grant expanded budgets', () 
       sources: { source: evidence } } }, now).redriveBudget;
     assert.equal(redriveAllowance(budget, 'global').limit, 24);
     assert.equal(redriveAllowance(budget.sources.source, 'source').limit, 3);
+  }
+});
+
+test('redrive effect compares disjoint cohorts, waits for evidence and rolls the adaptive sample independently', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const state = normalizeSyncObservations(undefined, now);
+  const window = state.redriveBudget;
+  for (let index = 0; index < 6; index++) recordRedriveSample(window, index < 2, now, false);
+  for (let index = 0; index < 5; index++) recordRedriveSample(window, true, now, true);
+  assert.deepEqual(redriveEffect(window), {
+    before: { samples: 6, successes: 2, successRate: 1 / 3 },
+    after: { samples: 5, successes: 5, successRate: 1 }, deltaPercentagePoints: null, verdict: 'insufficient',
+  });
+  recordRedriveSample(window, true, now, true);
+  const restored = normalizeSyncObservations(JSON.parse(JSON.stringify(state)), now + 86_400_000);
+  const improved = redriveEffect(restored.redriveBudget);
+  assert.equal(improved.deltaPercentagePoints, 66.67);
+  assert.equal(improved.verdict, 'improved');
+  for (let index = 0; index < 8; index++) recordRedriveSample(restored.redriveBudget, false, now + 86_400_000, true);
+  const neutral = redriveEffect(restored.redriveBudget);
+  assert.equal(neutral.after.samples, 12);
+  assert.equal(neutral.after.successes, 4);
+  assert.equal(neutral.verdict, 'unchanged');
+  recordRedriveSample(restored.redriveBudget, false, now + 86_400_000, true);
+  const worse = redriveEffect(restored.redriveBudget);
+  assert.equal(worse.verdict, 'regressed');
+  assert.equal(worse.deltaPercentagePoints, -8.33);
+  assert.deepEqual(worse.before, improved.before);
+  const expired = normalizeSyncObservations(restored, now + 86_400_000 + SOURCE_REDRIVE_HISTORY_MS);
+  assert.deepEqual(redriveEffect(expired.redriveBudget), redriveEffect(normalizeSyncObservations(null).redriveBudget));
+});
+
+test('legacy results and malformed cohort histories never manufacture a before-after comparison', () => {
+  const now = Date.now();
+  const history = { outcomes: Array(12).fill(true), lastOutcomeAt: now };
+  for (const fields of [{}, { before: '1'.repeat(13), after: 'private' }, { before: [1], after: 100101 }]) {
+    const window = normalizeSyncObservations({ redriveBudget: { ...history, ...fields } }, now).redriveBudget;
+    recordRedriveSample(window, true, now);
+    assert.equal(redriveAllowance(window, 'global').tier, 'expanded');
+    const effect = redriveEffect(window);
+    assert.equal(effect.before.samples, 0);
+    assert.equal(effect.after.successRate, null);
+    assert.equal(effect.deltaPercentagePoints, null);
   }
 });

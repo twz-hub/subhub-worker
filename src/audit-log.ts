@@ -25,6 +25,7 @@ const actions = new Set([
   'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
   'POST /api/ops/capacity-alerts',
+  'GET /api/export/profiles/audit/archive/export',
   'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard',
 ]);
 
@@ -152,6 +153,19 @@ export function summarizeAuditEntries(entries: AuditEntry[]) {
   };
 }
 
+export function auditTimeRange(since: string | null, until: string | null, nowMs: number, invalid: () => PublicError) {
+  const parseBound = (text: string | null) => {
+    if (text === null) return null;
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(text)) throw invalid();
+    const timestamp = Date.parse(text);
+    if (!Number.isFinite(timestamp) || timestamp > nowMs || new Date(timestamp).toISOString() !== text) throw invalid();
+    return timestamp;
+  };
+  const sinceMs = parseBound(since), untilMs = parseBound(until);
+  if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) throw invalid();
+  return { sinceMs, untilMs };
+}
+
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
   const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring'])]);
@@ -162,15 +176,7 @@ export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode
   const action = url.searchParams.get('action'), outcome = url.searchParams.get('outcome');
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
   if (expiring !== null && expiring !== '24h') throw invalid();
-  const parseBound = (text: string | null) => {
-    if (text === null) return null;
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(text)) throw invalid();
-    const timestamp = Date.parse(text);
-    if (!Number.isFinite(timestamp) || timestamp > nowMs || new Date(timestamp).toISOString() !== text) throw invalid();
-    return timestamp;
-  };
-  const sinceMs = parseBound(since), untilMs = parseBound(until);
-  if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) throw invalid();
+  const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, invalid);
   if (action !== null && !actions.has(action) || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome)) throw invalid();
   const retained = normalizeAuditLog(input, nowMs).entries;
   const entries = retained.filter(entry => {

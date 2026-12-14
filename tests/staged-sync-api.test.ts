@@ -30,7 +30,8 @@ function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
   for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
-    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
+    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters', '0010_source_change_auto_redrive',
+    '0011_source_redrive_policy']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -127,6 +128,7 @@ test('D1 source changes left before coordinator delivery are replayed on alarm a
   assert.equal(changes[0].counts.added, 1);
   const status = await (await view.call(path + '?sourceId=source')).json() as any;
   assert.equal(status.deliveries[0].status, 'delivered');
+  assert.equal(status.deliveries[0].redrivePolicy, null);
   assert.equal(status.deliveries[0].deliveryId, changes[0].deliveryId);
   assert.doesNotMatch(JSON.stringify(status), /PRIVATE|TOKEN|example\.invalid|fingerprint|[a-f0-9]{64}/);
   assert.equal((await view.call(path + '?sourceId=a&sourceId=b')).status, 400);
@@ -223,6 +225,9 @@ test('daily redrive caps survive restart, skip the saturated front page and do n
   assert.equal(first.sources[0].circuit, 'closed');
   assert.equal(first.sources[0].remaining, 0);
   assert.equal((await view.call(budgetPath + '?limit=2')).status, 400);
+  for (const query of ['sourceId=', 'sourceId=bad%20id', 'sourceId=source&sourceId=other', 'sourceId=source&extra=1']) {
+    assert.equal((await view.call(`${budgetPath}?${query}`)).status, 400);
+  }
   const before = view.changes();
   const refused = await view.call(`${deadLetterPath}/replay`, { deliveryId: 4, confirmed: true });
   assert.equal(refused.status, 429);
@@ -232,6 +237,10 @@ test('daily redrive caps survive restart, skip the saturated front page and do n
   assert.equal(delivered(), SOURCE_REDRIVE_SOURCE_LIMIT + 1);
   const second = await budget();
   assert.equal(second.sources.find((entry: any) => entry.sourceId === '__proto__').used, 1);
+  const selected = await (await view.call(`${budgetPath}?sourceId=__proto__`)).json() as any;
+  assert.deepEqual(selected.adaptation, second.adaptation);
+  assert.deepEqual(selected.sources, second.sources.filter((entry: any) => entry.sourceId === '__proto__'));
+  assert.deepEqual((await (await view.call(`${budgetPath}?sourceId=missing`)).json() as any).sources, []);
   assert.doesNotMatch(JSON.stringify(second), /PRIVATE|\.invalid|counts/);
   assert.ok(view.alarm()! > view.time() + 1000);
   await view.waitForAudit();
@@ -255,6 +264,11 @@ test('manual and scheduled redrives share the expanded global limit, including a
   assert.equal(full.adaptation.tier, 'expanded');
   assert.equal(full.adaptation.samples, 12);
   assert.equal(full.adaptation.successRate, 1);
+  assert.deepEqual(full.adaptation.effect, {
+    before: { samples: 12, successes: 12, successRate: 1 },
+    after: { samples: 12, successes: 12, successRate: 1 }, deltaPercentagePoints: 0, verdict: 'unchanged',
+  });
+  assert.ok(full.sources.every((source: any) => source.effect.before.samples === 1 && !source.effect.after.samples));
   assert.equal(full.globalUsed, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT);
   assert.equal(full.globalLimit, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT);
   assert.equal(full.remaining, 0);
@@ -295,6 +309,11 @@ test('one source earns and spends a larger daily allowance across midnight and c
   const expanded = await budget();
   assert.equal(expanded.sources[0].used, SOURCE_REDRIVE_MAX_SOURCE_LIMIT);
   assert.equal(expanded.sources[0].successes, 9);
+  assert.equal(expanded.sources[0].effect.before.samples, 6);
+  assert.equal(expanded.sources[0].effect.after.samples, 3);
+  assert.equal(expanded.sources[0].effect.verdict, 'insufficient');
+  const delivery = await (await view.call('/api/subs/changes/delivery?sourceId=source')).json() as any;
+  assert.deepEqual(delivery.deliveries[0].redrivePolicy, { globalAdaptive: true, sourceAdaptive: true });
   assert.equal(expanded.sources[0].nextAllowedAt, expanded.resetsAt);
   const replay = await view.call(`${deadLetterPath}/replay`, { deliveryId: 10, confirmed: true });
   assert.equal(replay.status, 429);
@@ -314,6 +333,9 @@ test('a rolled-back requeue batch reduces the budget without refunding reservati
   assert.equal(reduced.globalLimit, 12);
   assert.equal(reduced.globalUsed, 16);
   assert.equal(reduced.remaining, 0);
+  assert.equal(reduced.adaptation.effect.before.samples, 12);
+  assert.equal(reduced.adaptation.effect.before.successRate, 0);
+  assert.equal(reduced.adaptation.effect.after.samples, 0);
   assert.ok(reduced.sources.every((source: any) => source.samples === 1 && source.successRate === 0));
   const denied = await view.call(`${deadLetterPath}/replay`, { deliveryId: 1, confirmed: true });
   assert.equal(denied.status, 429);
@@ -322,6 +344,39 @@ test('a rolled-back requeue batch reduces the budget without refunding reservati
   await view.tick(60_000);
   assert.deepEqual(await budget(), reduced);
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 16);
+  await view.tick(reduced.resetsAt - view.time());
+  view.restart();
+  const recovered = await budget();
+  assert.equal(recovered.adaptation.effect.verdict, 'improved');
+  assert.equal(recovered.adaptation.effect.deltaPercentagePoints, 100);
+  assert.deepEqual(recovered.adaptation.effect.after, { samples: 12, successes: 12, successRate: 1 });
+  assert.ok(recovered.sources.every((source: any) => source.effect.after.samples === 0));
+});
+
+test('delayed receipts retain the policy of their original reservation even after restart and threshold crossing', async context => {
+  const view = fixture(context);
+  for (let index = 0; index < 8; index++) seedDeadLetters(view, `deferred-${index}`, 1);
+  view.sqlite.exec("UPDATE source_change_outbox SET failure='DEAD_LETTER_ACK_UNAVAILABLE' WHERE id=8");
+  view.sqlite.exec("UPDATE source_change_outbox SET counts='invalid' WHERE id<=6");
+  view.failInboxOnce();
+  await view.tick(1000);
+  const budget = async () => (await (await view.call(budgetPath)).json() as any).adaptation;
+  const pending = await budget();
+  assert.equal(pending.tier, 'restricted');
+  assert.equal(pending.effect.before.samples, 6);
+  assert.equal(pending.effect.after.samples, 0);
+  assert.equal(view.sqlite.prepare('SELECT redrive_policy FROM source_change_outbox WHERE id=8').get()!.redrive_policy, 0);
+  view.restart();
+  await view.tick(30_000);
+  const complete = await budget();
+  assert.deepEqual(complete.effect.before, { samples: 8, successes: 2, successRate: 0.25 });
+  assert.equal(complete.effect.after.samples, 0);
+  seedDeadLetters(view, 'new-source', 1);
+  view.restart();
+  await view.tick(1000);
+  assert.equal((await budget()).effect.after.successes, 1);
+  const delivery = await (await view.call('/api/subs/changes/delivery?sourceId=new-source')).json() as any;
+  assert.deepEqual(delivery.deliveries[0].redrivePolicy, { globalAdaptive: true, sourceAdaptive: false });
 });
 
 test('a restricted source cannot spend a second slot while unrelated sources still process redrives', async context => {
@@ -343,6 +398,11 @@ test('a restricted source cannot spend a second slot while unrelated sources sti
   assert.equal(source.limit, 1);
   assert.equal(source.samples, 7);
   assert.equal(source.successes, 1);
+  assert.equal(source.effect.before.samples, 0);
+  assert.equal(source.effect.after.samples, 1);
+  assert.equal(budget.adaptation.effect.before.samples, 3);
+  const delivery = await (await view.call('/api/subs/changes/delivery?sourceId=source')).json() as any;
+  assert.deepEqual(delivery.deliveries[0].redrivePolicy, { globalAdaptive: false, sourceAdaptive: true });
   assert.equal(source.nextAllowedAt, budget.resetsAt);
   assert.equal((await view.call(`${deadLetterPath}/replay`, { deliveryId: 2, confirmed: true })).status, 429);
 });

@@ -46,8 +46,10 @@ import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservab
   type OperationsState } from './operations-observability';
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
+import { prepareCapacityRetry, pruneCapacityRetries, type CapacityRetryIdentity } from './capacity-retries';
 import { normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
-import { negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit, pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
+import { negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit,
+  pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
@@ -346,7 +348,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return policy;
         },
         capacityAlerts: () => this.capacityAlertView(),
-        capacityAlertAction: (action, id, value, expected) => this.capacityAlertAction(action, id, value, expected),
+        capacityAlertAction: (action, id, value, expected, identity) => this.capacityAlertAction(action, id, value, expected, identity),
         negotiationAudit: query => {
           this.negotiationAudit = pruneNegotiationAudit(this.negotiationAudit);
           return negotiationAuditView(this.negotiationAudit, query);
@@ -355,6 +357,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           this.negotiationAudit = pruneNegotiationAudit(this.negotiationAudit);
           return negotiationAuditArchiveView(this.negotiationAudit, query);
         },
+        exportNegotiationArchive: query => negotiationAuditArchiveExport(this.negotiationAudit, query),
         recordNegotiationAudit: report => { this.negotiationAudit = recordNegotiation(this.negotiationAudit, report); },
         smartGroups: () => ({ ...this.groupPolicy }),
         setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
@@ -468,7 +471,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),
         sourceChanges: () => [...this.syncObservations.changes].reverse(),
-        sourceRedriveBudget: () => sourceRedriveBudgetView(this.syncObservations),
+        sourceRedriveBudget: sourceId => sourceRedriveBudgetView(this.syncObservations, Date.now(), sourceId),
         replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, next => this.persistInbox(next)),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
         probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
@@ -718,13 +721,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return publicView;
   }
 
-  private async capacityAlertAction(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number) {
+  private async capacityAlertAction(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number,
+    identity?: CapacityRetryIdentity) {
+    const retry = identity && await prepareCapacityRetry(this.ctx.storage, identity, Date.now());
+    if (retry?.replay) return { ...retry.replay, replayed: true };
     this.capacityAlertView();
     const now = Date.now();
     const changed = applyCapacityAction(this.capacityState, action, id, value, now, expectedRevision);
     const usage = this.guard.view();
     const { state, ...report } = capacityAlertView(changed, usage, recordUsageSnapshot(this.usageHistory, usage), this.operationsState.policy, now);
-    await this.ctx.storage.put({ 'capacity-alerts': state });
+    const receipts = retry ? await retry.writes(report) : {};
+    await this.ctx.storage.put({ 'capacity-alerts': state, ...receipts });
     this.capacityState = state;
     this.savedCapacityState = JSON.stringify(state);
     return report;
@@ -942,6 +949,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         }
         const current = Date.now();
         if (this.cleanupState.metadataAt <= current) {
+          await pruneCapacityRetries(this.ctx.storage, current).catch(() => console.error('capacity_retry_cleanup_failed'));
           const pruned = pruneRetainedMetadata({ auditLog: this.auditLog, regionalProbes: this.regionalState,
             scoreSnapshots: this.scoreSnapshots, signedLinks: this.signedLinks, deviceSessions: this.deviceSessionState }, this.retention, current);
           this.auditLog = pruned.auditLog; this.regionalState = pruned.regionalProbes; this.scoreSnapshots = pruned.scoreSnapshots;

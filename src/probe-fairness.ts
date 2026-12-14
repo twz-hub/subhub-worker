@@ -9,8 +9,11 @@ interface WeightEffect {
   weighting: ProbeWeighting;
   appliedFairnessIndex: number | null;
   equalFairnessIndex: number | null;
+  adaptiveShadowFairnessIndex: number | null;
   regressionRounds: number;
   rollbackRoundsRemaining: number;
+  rollbackCooldownUntil: number;
+  shadowRecoveryRounds: number;
 }
 interface SourcePlan {
   key: string;
@@ -64,6 +67,8 @@ const NODE_SAMPLE_LIMIT = 16;
 const REGRESSION_THRESHOLD_BPS = 1000;
 const REGRESSION_ROUNDS = 2;
 const ROLLBACK_ROUNDS = 3;
+export const PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS = 30 * 60_000;
+export const PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS = 2;
 export const PROBE_STARVATION_ROUND_LIMIT = 3;
 export const PROBE_STARVATION_AGE_MS = 24 * 60 * 60_000;
 const MAX_WEIGHT = PROBE_STARVATION_ROUND_LIMIT + 1;
@@ -126,6 +131,10 @@ function regressed(applied: number | null, equal: number | null) {
   return applied !== null && equal !== null && Math.round((equal - applied) * 10_000) > REGRESSION_THRESHOLD_BPS;
 }
 
+function shadowQualifies(adaptive: number | null, equal: number | null) {
+  return adaptive !== null && equal !== null && !regressed(adaptive, equal);
+}
+
 function normalizeWeightEffect(value: WeightEffect | undefined, decision: ProbeDecision): WeightEffect | undefined {
   if (!value) return;
   const { weighting, appliedFairnessIndex, equalFairnessIndex, regressionRounds, rollbackRoundsRemaining } = value;
@@ -136,15 +145,32 @@ function normalizeWeightEffect(value: WeightEffect | undefined, decision: ProbeD
     if (!decision.sources ? index !== null : index === null || !Number.isFinite(index) || index < 0 || index > 1 ||
         (!decision.selected && index !== 0)) return;
   }
+  const cooldownDeadline = decision.at + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS;
   if (weighting === 'equal_surplus') {
     if (regressionRounds || appliedFairnessIndex !== equalFairnessIndex) return;
-  } else if (Boolean(regressionRounds) !== regressed(appliedFairnessIndex, equalFairnessIndex) ||
-      rollbackRoundsRemaining !== (regressionRounds === REGRESSION_ROUNDS ? ROLLBACK_ROUNDS : 0)) return;
-  return { weighting, appliedFairnessIndex, equalFairnessIndex, regressionRounds, rollbackRoundsRemaining };
+    const shadow = value.adaptiveShadowFairnessIndex;
+    const adaptiveShadowFairnessIndex = decision.selected && shadow !== null && Number.isFinite(shadow) && shadow >= 0 && shadow <= 1 ? shadow : null;
+    const validRecovery = validTime(value.rollbackCooldownUntil) && value.rollbackCooldownUntil > 0 &&
+      value.rollbackCooldownUntil <= cooldownDeadline && validCount(value.shadowRecoveryRounds) &&
+      value.shadowRecoveryRounds <= PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS;
+    const rollbackCooldownUntil = validRecovery ? value.rollbackCooldownUntil : cooldownDeadline;
+    const shadowRecoveryRounds = validRecovery && (!decision.selected || shadowQualifies(adaptiveShadowFairnessIndex, equalFairnessIndex))
+      ? value.shadowRecoveryRounds : 0;
+    return { weighting, appliedFairnessIndex, equalFairnessIndex, adaptiveShadowFairnessIndex,
+      regressionRounds, rollbackRoundsRemaining, rollbackCooldownUntil, shadowRecoveryRounds };
+  }
+  const triggered = regressionRounds === REGRESSION_ROUNDS;
+  if (Boolean(regressionRounds) !== regressed(appliedFairnessIndex, equalFairnessIndex) ||
+      rollbackRoundsRemaining !== (triggered ? ROLLBACK_ROUNDS : 0)) return;
+  return { weighting, appliedFairnessIndex, equalFairnessIndex, adaptiveShadowFairnessIndex: null,
+    regressionRounds, rollbackRoundsRemaining, rollbackCooldownUntil: triggered ? cooldownDeadline : 0, shadowRecoveryRounds: 0 };
 }
 
-function nextWeighting(previous?: WeightEffect): ProbeWeighting {
-  return previous?.rollbackRoundsRemaining ? 'equal_surplus' : 'adaptive_starvation';
+function nextWeighting(previous: WeightEffect | undefined, nowMs: number): ProbeWeighting {
+  if (!previous) return 'adaptive_starvation';
+  if (previous.rollbackRoundsRemaining || previous.rollbackCooldownUntil > nowMs) return 'equal_surplus';
+  return previous.weighting === 'equal_surplus' && previous.shadowRecoveryRounds < PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS
+    ? 'equal_surplus' : 'adaptive_starvation';
 }
 
 export function normalizeProbeFairness(input: unknown): ProbeFairness {
@@ -268,7 +294,7 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
   }).sort((left, right) => right.quota.targetWeight - left.quota.targetWeight || left.waitingSince - right.waitingSince);
   const recoveryLimit = budget === 0 ? 0 : Math.max(1, Math.floor(budget / 10));
   const priorEffect = state.recent.at(-1)?.weightEffect;
-  const weighting = nextWeighting(priorEffect);
+  const weighting = nextWeighting(priorEffect, nowMs);
   const applied = pickProbes(plans, weighting, budget, recoveryLimit, state.lastSource);
   const { sources, selected, recoverySelected, picks, fairnessIndex: appliedFairnessIndex } = applied;
   const compare = weighting === 'adaptive_starvation' && sources.some(source => source.quota.selected > 1) &&
@@ -277,7 +303,18 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
   const regressionRounds = regressed(appliedFairnessIndex, equalFairnessIndex) ? (priorEffect?.regressionRounds ?? 0) + 1 : 0;
   const rollbackRoundsRemaining = regressionRounds === REGRESSION_ROUNDS ? ROLLBACK_ROUNDS :
     Math.max(0, (priorEffect?.rollbackRoundsRemaining ?? 0) - Number(selected.length > 0));
-  const weightEffect = { weighting, appliedFairnessIndex, equalFairnessIndex, regressionRounds, rollbackRoundsRemaining };
+  const fallback = weighting === 'equal_surplus';
+  const rollbackCooldownUntil = regressionRounds === REGRESSION_ROUNDS ? nowMs + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS :
+    fallback ? priorEffect!.rollbackCooldownUntil : 0;
+  const adaptiveShadowFairnessIndex = fallback && selected.length
+    ? pickProbes(plans, 'adaptive_starvation', budget, recoveryLimit, state.lastSource).fairnessIndex : null;
+  let shadowRecoveryRounds = fallback ? priorEffect!.shadowRecoveryRounds : 0;
+  if (fallback && selected.length) {
+    shadowRecoveryRounds = shadowQualifies(adaptiveShadowFairnessIndex, equalFairnessIndex)
+      ? Math.min(PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS, shadowRecoveryRounds + 1) : 0;
+  }
+  const weightEffect = { weighting, appliedFairnessIndex, equalFairnessIndex, adaptiveShadowFairnessIndex,
+    regressionRounds, rollbackRoundsRemaining, rollbackCooldownUntil, shadowRecoveryRounds };
   const lastSource = sources.length && sources.every(source => source.quota.selected) ? keys[Math.max(0, start)] : applied.lastSource;
   const cursors = Object.fromEntries(sources.map(source => [source.key, source.cursor]));
   const evaluation = emptyEvaluation();
@@ -324,8 +361,9 @@ export function probeFairnessAudit(input: unknown, nowMs = Date.now()) {
   const dueTotal = quotas.reduce((sum, row) => sum + row.due, 0);
   const effect = latest?.weightEffect;
   return { version: 1, generatedAt: nowMs, strategy: 'source_round_robin', weighting: effect?.weighting ?? 'adaptive_starvation',
-    weightRollback: { latest: effect ?? null, nextWeighting: nextWeighting(effect), regressionThresholdBps: REGRESSION_THRESHOLD_BPS,
-      triggerRounds: REGRESSION_ROUNDS, fallbackRounds: ROLLBACK_ROUNDS },
+    weightRollback: { latest: effect ?? null, nextWeighting: nextWeighting(effect, nowMs), regressionThresholdBps: REGRESSION_THRESHOLD_BPS,
+      triggerRounds: REGRESSION_ROUNDS, fallbackRounds: ROLLBACK_ROUNDS, cooldownMs: PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS,
+      requiredShadowRounds: PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS },
     weightStability: weightStability(state.recent),
     thresholds: { deferredRounds: PROBE_STARVATION_ROUND_LIMIT, waitMs: PROBE_STARVATION_AGE_MS },
     metrics: { decisionsRetained: state.recent.length, activeSources: latest?.sources ?? quotas.length, complete,

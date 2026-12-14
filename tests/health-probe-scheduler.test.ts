@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { planHealthProbeBatch, type HealthProbeCandidate } from '../src/health-probe-scheduler.ts';
-import { allocateProbes, normalizeProbeFairness, probeFairnessAudit, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness.ts';
+import { allocateProbes, normalizeProbeFairness, probeFairnessAudit, PROBE_STARVATION_AGE_MS,
+  PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS, PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS } from '../src/probe-fairness.ts';
 import { markManualDisable } from '../src/node-health-history.ts';
 
 const now = 1_800_000_000_000;
@@ -306,7 +307,8 @@ test('stability uses all 256 sources over four rounds regardless of sample size,
   assert.ok(report.weightStability.appliedMovement < report.weightStability.targetMovement);
   assert.equal(report.weightRollback.nextWeighting, 'adaptive_starvation');
   assert.deepEqual(report.weightRollback.latest, { weighting: 'adaptive_starvation', appliedFairnessIndex: 0.0625,
-    equalFairnessIndex: 0.0625, regressionRounds: 0, rollbackRoundsRemaining: 0 });
+    equalFairnessIndex: 0.0625, regressionRounds: 0, rollbackRoundsRemaining: 0,
+    adaptiveShadowFairnessIndex: null, rollbackCooldownUntil: 0, shadowRecoveryRounds: 0 });
 });
 
 test('old weights remain valid while malformed evaluations cannot fabricate improved service', () => {
@@ -336,16 +338,21 @@ function unbalancedProbeRounds() {
   return { first, second, due, deadline };
 }
 
-test('two losses to equal surplus roll back actual probe picks across restarts and expire after three nonempty rounds', () => {
+test('two losses roll back probe picks across restarts until both the minimum rounds and cooldown expire', () => {
   const { first, second, due, deadline } = unbalancedProbeRounds();
   const firstReport = probeFairnessAudit(first.fairness, deadline);
   assert.equal(firstReport.weightRollback.nextWeighting, 'adaptive_starvation');
   assert.deepEqual(firstReport.weightRollback.latest, { weighting: 'adaptive_starvation',
-    appliedFairnessIndex: 0.7353, equalFairnessIndex: 0.9615, regressionRounds: 1, rollbackRoundsRemaining: 0 });
+    appliedFairnessIndex: 0.7353, equalFairnessIndex: 0.9615, regressionRounds: 1, rollbackRoundsRemaining: 0,
+    adaptiveShadowFairnessIndex: null, rollbackCooldownUntil: 0, shadowRecoveryRounds: 0 });
   const triggered = probeFairnessAudit(second.fairness, deadline + 1);
   assert.equal(triggered.weightRollback.nextWeighting, 'equal_surplus');
   assert.equal(triggered.weightRollback.latest?.regressionRounds, 2);
   assert.equal(triggered.weightRollback.latest?.rollbackRoundsRemaining, 3);
+  const cooldownUntil = deadline + 1 + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS;
+  assert.equal(triggered.weightRollback.latest?.rollbackCooldownUntil, cooldownUntil);
+  assert.equal(triggered.weightRollback.cooldownMs, 30 * 60_000);
+  assert.equal(triggered.weightRollback.requiredShadowRounds, 2);
   assert.equal(second.selected.filter(node => node.sourceId === 'zulu').length, 4);
 
   const control = structuredClone(second.fairness);
@@ -360,17 +367,85 @@ test('two losses to equal surplus roll back actual probe picks across restarts a
     assert.equal(report.weighting, 'equal_surplus');
     assert.equal(report.metrics.fairnessIndex, 1);
     assert.equal(report.weightRollback.latest?.rollbackRoundsRemaining, 2 - round);
-    assert.equal(report.weightRollback.nextWeighting, round === 2 ? 'adaptive_starvation' : 'equal_surplus');
+    assert.equal(report.weightRollback.latest?.rollbackCooldownUntil, cooldownUntil);
+    assert.equal(report.weightRollback.latest?.adaptiveShadowFairnessIndex, round === 0 ? 0.9 : 1);
+    assert.equal(report.weightRollback.latest?.shadowRecoveryRounds, Math.min(round + 1, PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS));
+    assert.equal(report.weightRollback.nextWeighting, 'equal_surplus');
+    if (round < 2) assert.equal(probeFairnessAudit(result.fairness, cooldownUntil).weightRollback.nextWeighting, 'equal_surplus');
     fairness = result.fairness;
   }
-  assert.equal(allocateProbes(due, 6, deadline + 5, fairness).fairness.recent.at(-1)?.weightEffect?.weighting, 'adaptive_starvation');
+  const held = allocateProbes(due, 6, cooldownUntil - 1, fairness);
+  assert.equal(held.fairness.recent.at(-1)?.weightEffect?.weighting, 'equal_surplus');
+  assert.equal(probeFairnessAudit(held.fairness, cooldownUntil).weightRollback.nextWeighting, 'adaptive_starvation');
+  const resumed = allocateProbes(due, 6, cooldownUntil, JSON.parse(JSON.stringify(held.fairness)));
+  const effect = resumed.fairness.recent.at(-1)?.weightEffect;
+  assert.equal(effect?.weighting, 'adaptive_starvation');
+  assert.equal(effect?.rollbackCooldownUntil, 0);
+  assert.equal(effect?.shadowRecoveryRounds, 0);
+  assert.equal(effect?.adaptiveShadowFairnessIndex, null);
+});
+
+test('regressing shadow allocations block re-enabling after cooldown until two nonempty healthy comparisons', () => {
+  const { second, due, deadline } = unbalancedProbeRounds();
+  const cooldownUntil = deadline + 1 + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS;
+  let fairness = second.fairness;
+  const step = (nodes: HealthProbeCandidate[], budget: number, time: number) => {
+    const result = allocateProbes(nodes, budget, time, JSON.parse(JSON.stringify(fairness)));
+    fairness = result.fairness;
+    return probeFairnessAudit(fairness, time).weightRollback;
+  };
+  assert.equal(step(due, 6, deadline + 2).latest?.shadowRecoveryRounds, 1);
+  assert.equal(step(due, 6, deadline + 3).latest?.shadowRecoveryRounds, 2);
+  const waiting = due.filter(node => node.sourceId === 'zulu');
+  for (let round = 0; round < 3; round++) {
+    const idle = step(waiting, 0, deadline + 4 + round);
+    assert.equal(idle.latest?.rollbackRoundsRemaining, 1);
+    assert.equal(idle.latest?.shadowRecoveryRounds, 2);
+    assert.equal(idle.latest?.adaptiveShadowFairnessIndex, null);
+  }
+  const bad = step(due, 5, cooldownUntil);
+  assert.equal(bad.latest?.rollbackRoundsRemaining, 0);
+  assert.equal(bad.latest?.appliedFairnessIndex, 0.9615);
+  assert.equal(bad.latest?.adaptiveShadowFairnessIndex, 0.7353);
+  assert.equal(bad.latest?.shadowRecoveryRounds, 0);
+  assert.equal(bad.nextWeighting, 'equal_surplus');
+  assert.equal(step(due, 6, cooldownUntil + 1).latest?.shadowRecoveryRounds, 1);
+  assert.equal(step([], 6, cooldownUntil + 2).nextWeighting, 'equal_surplus');
+  const eligible = step(due, 6, cooldownUntil + 3);
+  assert.equal(eligible.latest?.shadowRecoveryRounds, 2);
+  assert.equal(eligible.nextWeighting, 'adaptive_starvation');
+  assert.equal(step(due, 6, cooldownUntil + 4).latest?.weighting, 'adaptive_starvation');
+});
+
+test('legacy rollback history and invalid shadow evidence cannot claim recovery', () => {
+  const { second, due, deadline } = unbalancedProbeRounds();
+  let fairness = second.fairness;
+  for (let round = 0; round < 3; round++) fairness = allocateProbes(due, 6, deadline + 2 + round, fairness).fairness;
+  const legacy = JSON.parse(JSON.stringify(fairness));
+  const saved = legacy.recent.at(-1).weightEffect;
+  delete saved.rollbackCooldownUntil;
+  delete saved.shadowRecoveryRounds;
+  delete saved.adaptiveShadowFairnessIndex;
+  const migrated = probeFairnessAudit(legacy, deadline + 5).weightRollback;
+  assert.equal(migrated.latest?.rollbackCooldownUntil, deadline + 4 + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS);
+  assert.equal(migrated.latest?.shadowRecoveryRounds, 0);
+  assert.equal(migrated.nextWeighting, 'equal_surplus');
+  for (const corruption of [{ shadowRecoveryRounds: 200 }, { shadowRecoveryRounds: undefined }, { rollbackCooldownUntil: -1 },
+    { rollbackCooldownUntil: 0 }, { adaptiveShadowFairnessIndex: 0.5 }, { adaptiveShadowFairnessIndex: -1 }]) {
+    const stale = structuredClone(fairness);
+    Object.assign(stale.recent.at(-1)!.weightEffect!, corruption);
+    const audit = probeFairnessAudit(stale, deadline + 10 + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS).weightRollback;
+    assert.equal(audit.latest?.shadowRecoveryRounds, 0);
+    assert.equal(audit.nextWeighting, 'equal_surplus');
+  }
 });
 
 test('a loss of exactly 0.10 clears the regression streak and corrupted persisted evidence cannot trigger fallback', () => {
   const { first, second, due, deadline } = unbalancedProbeRounds();
   const boundary = allocateProbes(due, 6, deadline + 1, first.fairness);
   assert.deepEqual(probeFairnessAudit(boundary.fairness).weightRollback.latest, { weighting: 'adaptive_starvation',
-    appliedFairnessIndex: 0.9, equalFairnessIndex: 1, regressionRounds: 0, rollbackRoundsRemaining: 0 });
+    appliedFairnessIndex: 0.9, equalFairnessIndex: 1, regressionRounds: 0, rollbackRoundsRemaining: 0,
+    adaptiveShadowFairnessIndex: null, rollbackCooldownUntil: 0, shadowRecoveryRounds: 0 });
   for (const corruption of [{ regressionRounds: 3 }, { equalFairnessIndex: 0.5 }, { appliedFairnessIndex: -1 },
     { rollbackRoundsRemaining: 100 }, { weighting: 'forged' }]) {
     const stale = structuredClone(second.fairness);

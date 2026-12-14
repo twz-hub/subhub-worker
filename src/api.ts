@@ -6,6 +6,7 @@ import { exportPreflight, negotiateExport, parseExportPreflight, selectExportNod
 import { migrateExportClientProfile, parseExportNegotiation } from './export-client-profiles';
 import { confirmedDeadLetterId, discardSourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
 import { CapacityRevisionConflict } from './capacity-alerts';
+import { CapacityKeyConflict, capacityRetryIdentity } from './capacity-retries';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -484,6 +485,14 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.negotiationAuditArchive) return fail('导出协商审计归档需要云端协调器', 503);
     return ok(ctx.env.CLOUD.negotiationAuditArchive(ctx.url.searchParams));
   },
+  'GET /api/export/profiles/audit/archive/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.exportNegotiationArchive) return fail('导出协商审计归档需要云端协调器', 503);
+    const result = ctx.env.CLOUD.exportNegotiationArchive(ctx.url.searchParams);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Archive-SHA256', await sha256(result.text));
+    return response;
+  },
   'GET /api/export/compatibility': async ctx => {
     const params = ctx.url.searchParams;
     const format = params.get('format');
@@ -596,6 +605,7 @@ const routes: Record<string, Handler> = {
     return ok({ ...report, history: report.history.filter(row => row.day >= cutoff), requestedDays: Number(days) });
   },
   'POST /api/ops/capacity-alerts': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('容量告警操作不接受查询参数');
     if (!ctx.env.CLOUD?.capacityAlertAction) return fail('容量告警需要云端协调器', 503);
     const action = ctx.data.action;
@@ -608,7 +618,8 @@ const routes: Record<string, Handler> = {
       expected.push('confirmed');
       if (action === 'apply_scale') expected.push('limit');
     }
-    const { expectedRevision } = ctx.data;
+    const { expectedRevision, idempotencyKey } = ctx.data;
+    if (idempotencyKey !== undefined) expected.push('idempotencyKey');
     if (expectedRevision !== undefined) {
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new PublicError('容量处置版本无效');
       expected.push('expectedRevision');
@@ -617,9 +628,17 @@ const routes: Record<string, Handler> = {
       throw new PublicError('容量告警操作字段无效');
     }
     const value = action === 'apply_scale' ? ctx.data.limit : ctx.data.minutes;
+    const identity = await capacityRetryIdentity(ctx.session.id, ctx.request.headers.get('Idempotency-Key'), idempotencyKey,
+      action, id, value, expectedRevision);
     try {
-      return ok(await ctx.env.CLOUD.capacityAlertAction(action, id, value, expectedRevision));
+      const { replayed, ...report } = await ctx.env.CLOUD.capacityAlertAction(action, id, value, expectedRevision, identity);
+      const response = ok(report);
+      if (identity) response.headers.set('Idempotency-Replayed', replayed ? 'true' : 'false');
+      return response;
     } catch (error) {
+      if (error instanceof CapacityKeyConflict) return fail(error.message, 409, {
+        guidance: { code: 'CAPACITY_IDEMPOTENCY_CONFLICT', retryable: false },
+      });
       if (error instanceof CapacityRevisionConflict) return fail(error.message, 409, {
         currentRevision: error.currentRevision,
         guidance: { code: 'CAPACITY_REVISION_STALE', retryable: error.retryable },
@@ -1097,8 +1116,12 @@ const routes: Record<string, Handler> = {
   'GET /api/subs/changes/redrive-budget': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (!ctx.env.CLOUD?.sourceRedriveBudget) return fail('死信预算需要云端协调器', 503);
-    if (ctx.url.search) throw new PublicError('死信预算不接受查询参数');
-    return ok(ctx.env.CLOUD.sourceRedriveBudget());
+    const params = ctx.url.searchParams;
+    const sourceId = params.get('sourceId');
+    if (params.size && (params.size !== 1 || !sourceId || !/^[\w-]{1,128}$/.test(sourceId))) {
+      throw new PublicError('死信预算来源筛选无效');
+    }
+    return ok(ctx.env.CLOUD.sourceRedriveBudget(sourceId ?? undefined));
   },
   'GET /api/subs/changes/dead-letters': async ctx => ok(await sourceDeadLetterQueue(ctx.env.DB, ctx.url.searchParams)),
   'POST /api/subs/changes/dead-letters/replay': async ctx => {
