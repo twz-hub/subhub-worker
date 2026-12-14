@@ -20,6 +20,11 @@
 .import-preview-v2-diff { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; min-width: 0; color: var(--text-dim); font-size: .82rem; overflow-wrap: anywhere; }
 .import-preview-v2-diff-new { color: var(--text); }
 .import-preview-conflicts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.import-preview-resume { display: grid; grid-template-columns: 1fr auto auto auto; gap: 8px; align-items: center; margin: 10px 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.import-preview-resume-status { grid-column: 1 / -1; margin: 0; }
+.import-preview-resume-meter { width: 100%; min-height: 8px; }
+.import-preview-resume :is(button) { min-height: 44px; }
+@media (max-width: 560px) { .import-preview-resume { grid-template-columns: 1fr; } .import-preview-resume-meter { grid-column: 1; } }
 .import-preview-conflicts p { margin: 0; flex-basis: 100%; }
 .import-preview-v2 select { padding: 6px; max-width: 100%; min-height: 44px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
 .import-preview-v2-row:has(select) { opacity: 1; }

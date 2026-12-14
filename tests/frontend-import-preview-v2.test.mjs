@@ -219,6 +219,25 @@ test('skipping every duplicate blocks empty imports and keeps unlisted rows outs
   }
 });
 
+test('resumable import cursor advances only after accepted chunks and can reset', async () => {
+  const { api, document } = createApi();
+  const session = api.createResumeSession('a\nb\nc\nd\ne', { chunkSize: 2 });
+  assert.deepEqual(JSON.parse(JSON.stringify(session.snapshot())), { cursor: 0, committed: 0, total: 5, chunkSize: 2, progress: 0, done: false });
+  assert.deepEqual([...session.next().lines], ['a', 'b']);
+  assert.deepEqual([...session.retry().lines], ['a', 'b']);
+  session.commit();
+  assert.equal(session.snapshot().progress, 40);
+  assert.deepEqual([...session.next().lines], ['c', 'd']);
+  session.commit(); session.commit();
+  assert.equal(session.snapshot().done, true);
+  assert.equal(session.snapshot().progress, 100);
+  session.reset(); assert.equal(session.snapshot().cursor, 0);
+  const parent = new Element('main', document);
+  const rendered = api.render(parent, duplicatePreview([false]), { resumable: true, resumeSession: session }, { mode: 'text', value: 'ss://one' });
+  assert.ok(rendered.resume);
+  assert.match(parent.textContent, /断点|0%/);
+});
+
 test('empty-import block explains a manual keep-line recovery in English and for individual choices', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const payload = { mode: 'text', value: 'ss://one#one\nss://two#two' };

@@ -1142,6 +1142,12 @@ let nodeVirtualRowSize = 160;
 const nodeVirtualRowHeights = new Map();
 let nodeVirtualHeightOrder = null;
 let nodeVirtualHeightPrefix = null;
+function resetNodeVirtualMetrics() {
+  nodeVirtualRowHeights.clear();
+  nodeVirtualHeightOrder = null;
+  nodeVirtualHeightPrefix = null;
+  nodeVirtualStart = -1;
+}
 function buildNodeVirtualHeightPrefix(nodes) {
   if (nodeVirtualHeightOrder === nodes && nodeVirtualHeightPrefix) return nodeVirtualHeightPrefix;
   nodeVirtualHeightOrder = nodes;
@@ -1163,10 +1169,7 @@ function renderNodeVirtualWindow() {
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('scroll', renderNodeVirtualWindow, { passive: true });
   window.addEventListener('resize', () => {
-    nodeVirtualRowHeights.clear();
-    nodeVirtualHeightOrder = null;
-    nodeVirtualHeightPrefix = null;
-    nodeVirtualStart = -1;
+    resetNodeVirtualMetrics();
     renderNodeVirtualWindow();
   }, { passive: true });
 }
@@ -1184,6 +1187,7 @@ async function loadNodes(showLoading) {
       state.nodeQueryKey = null;
       state.nodes = []; state.selected.clear();
       clearSortedNodeCache();
+      resetNodeVirtualMetrics();
       globalThis.SubHubCommandPalette?.sync();
       globalThis.SubHubHealthAnalytics?.updateNodes([]);
       if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
@@ -1198,6 +1202,7 @@ async function loadNodes(showLoading) {
     state.nodeQueryKey = key;
     state.nodeTotal = d.total;
     state.nodes = d.nodes;
+    resetNodeVirtualMetrics();
     clearSortedNodeCache();
     globalThis.SubHubCommandPalette?.sync();
     globalThis.SubHubNodeWorkspace?.clearCache();
