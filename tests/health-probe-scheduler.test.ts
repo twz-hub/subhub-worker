@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { planHealthProbeBatch, type HealthProbeCandidate } from '../src/health-probe-scheduler.ts';
+import { markManualDisable } from '../src/node-health-history.ts';
+
+const now = 1_800_000_000_000;
+const candidate = (id: string, values: Partial<HealthProbeCandidate> = {}): HealthProbeCandidate => ({
+  id, status: 'alive', checkedAtMs: now - 60 * 60_000, failStreak: 0, disabled: false, pinned: false, ...values,
+});
+
+test('adaptive health cadence backs off failures, isolates them from healthy probes, and admits recovery probes', () => {
+  const plan = planHealthProbeBatch([
+    candidate('healthy'),
+    candidate('recent-failure', { status: 'dead', failStreak: 3, checkedAtMs: now - 30 * 60_000 }),
+    candidate('isolated-recovery', { status: 'dead', failStreak: 5, disabled: true, autoIsolated: true, checkedAtMs: now - 7 * 60 * 60_000 }),
+  ], 10, now, 3);
+  assert.deepEqual(plan.ids, ['isolated-recovery', 'healthy']);
+  assert.equal(plan.isolated, 0);
+  assert.equal(plan.recovery, 1);
+  assert.equal(plan.deferredByBudget, 0);
+});
+
+test('probe budget selects bounded fair batches and rotates tied candidates', () => {
+  const candidates = Array.from({ length: 6 }, (_, index) => candidate(`node-${index}`, {
+    pinned: index === 5,
+  }));
+  const first = planHealthProbeBatch(candidates, 10, now, 2);
+  const next = planHealthProbeBatch(candidates, 10, now + 60_000, 2);
+  assert.equal(first.ids[0], 'node-5');
+  assert.equal(first.ids.length, 2);
+  assert.equal(first.deferredByBudget, 4);
+  assert.equal(next.ids[0], 'node-5');
+  assert.notDeepEqual(first.ids, next.ids);
+});
+
+test('healthy nodes follow base interval while a failure backs off exponentially up to six hours', () => {
+  const result = planHealthProbeBatch([
+    candidate('healthy', { checkedAtMs: now - 11 * 60_000 }),
+    candidate('failed', { status: 'dead', failStreak: 4, checkedAtMs: now - 2 * 60 * 60_000 }),
+  ], 10, now, 10);
+  assert.deepEqual(result.ids, ['healthy']);
+  assert.equal(result.due, 1);
+});
+
+test('manual disable provenance overrides an automatic isolation marker', () => {
+  const history = markManualDisable([{ t: '2026-12-12', ok: 0, auto_disabled: true }]);
+  assert.deepEqual(history, [{ t: '2026-12-12', ok: 0, auto_disabled: true, manual_disabled: true }]);
+});

@@ -91,9 +91,12 @@ async function loadVerifiedBackup(env: Env, name: string) {
   if (!metadata) return null;
   const invalid = () => new PublicError('备份完整性校验失败，请选择其他备份');
   if (!Number.isSafeInteger(metadata.size) || metadata.size < 1 || metadata.size > BACKUP_MAX_BODY) throw invalid();
-  const chunks = await env.DB.prepare('SELECT part,body FROM backup_chunks WHERE name=? ORDER BY part LIMIT ?').bind(name, MAX_BACKUP_CHUNKS + 1).all<{ part: number; body: string }>();
+  const chunks = await env.DB.prepare('SELECT part,body,sha256 FROM backup_chunks WHERE name=? ORDER BY part LIMIT ?').bind(name, MAX_BACKUP_CHUNKS + 1).all<{ part: number; body: string; sha256: string | null }>();
   if (!chunks.results.length || chunks.results.length > MAX_BACKUP_CHUNKS || chunks.results.some((chunk, index) =>
     chunk.part !== index || typeof chunk.body !== 'string' || !chunk.body.length || chunk.body.length > BACKUP_CHUNK_SIZE)) throw invalid();
+  const hasChunkDigests = chunks.results.some(chunk => chunk.sha256 !== null);
+  if (hasChunkDigests && chunks.results.some(chunk => typeof chunk.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(chunk.sha256))) throw invalid();
+  if (hasChunkDigests) for (const chunk of chunks.results) if (await sha256(chunk.body) !== chunk.sha256) throw invalid();
   let length = 0;
   for (const chunk of chunks.results) {
     length += chunk.body.length;
@@ -105,7 +108,8 @@ async function loadVerifiedBackup(env: Env, name: string) {
     if (!/^[a-f0-9]{64}$/.test(metadata.sha256) || await sha256(body) !== metadata.sha256) throw invalid();
   }
   const integrity = metadata.sha256 === null ? 'legacy-size' as const : 'sha256' as const;
-  try { return { body, payload: parseBackup(body), integrity, contentSha256: await sha256(body) }; }
+  try { return { body, payload: parseBackup(body), integrity, chunkIntegrity: hasChunkDigests ? 'sha256' as const : 'legacy' as const,
+    contentSha256: await sha256(body) }; }
   catch { throw invalid(); }
 }
 
@@ -132,7 +136,9 @@ export async function saveAutoBackup(env: Env) {
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
-    statements.push(env.DB.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)').bind(name, part, payload.slice(start, end)));
+    const body = payload.slice(start, end);
+    statements.push(env.DB.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)')
+      .bind(name, part, body, await sha256(body)));
     start = end;
   }
   statements.push(env.DB.prepare('DELETE FROM backups WHERE name NOT IN(SELECT name FROM backups ORDER BY created DESC LIMIT 7)'));
@@ -340,9 +346,10 @@ async function prepareRestore(payload: Record<string, any>, env?: Env) {
 }
 
 async function previewParsedBackupRestore(payload: Record<string, any>) {
-  const { impact, useDefaults } = await prepareRestore(payload);
+  const compatiblePayload = normalizeBackupForRestore(payload);
+  const { impact, useDefaults } = await prepareRestore(compatiblePayload);
   const disposition = (rows?: unknown[]) => !rows ? 'preserve' : rows.length ? 'replace' : 'clear';
-  const sections = { nodes: disposition(payload.nodes), tokens: disposition(payload.tokens), subs: disposition(payload.subs),
+  const sections = { nodes: disposition(compatiblePayload.nodes), tokens: disposition(compatiblePayload.tokens), subs: disposition(compatiblePayload.subs),
     settings: useDefaults ? 'defaults' : 'replace' };
   const reviewReasons: string[] = [];
   if (sections.nodes === 'clear') reviewReasons.push('NODES_CLEARED');
@@ -372,7 +379,34 @@ export async function previewStoredBackupRestore(env: Env, name: string) {
   if (!backup) return null;
   const preview = await previewParsedBackupRestore(backup.payload);
   if (backup.integrity === 'legacy-size') preview.reviewReasons.push('LEGACY_SIZE_ONLY');
-  return { ...preview, integrity: backup.integrity, contentSha256: backup.contentSha256 };
+  return { ...preview, integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256 };
+}
+
+export function normalizeBackupForRestore(payload: Record<string, any>) {
+  const normalized = { ...payload };
+  if (normalized.version === undefined || normalized.version < 3) normalized.version = 3;
+  return normalized;
+}
+
+export async function inspectRecoveryPoints(env: Env) {
+  const listed = await env.DB.prepare('SELECT name,size,created FROM backups ORDER BY created DESC LIMIT 7').all<{
+    name: string; size: number; created: string;
+  }>();
+  const points = [];
+  for (const row of listed.results) {
+    try {
+      const backup = await loadVerifiedBackup(env, row.name);
+      if (!backup) continue;
+      const preview = await previewParsedBackupRestore(backup.payload);
+      points.push({ name: row.name, created: row.created, mtime: row.created, size: row.size, state: preview.reviewReasons.length ? 'review' : 'ready',
+        integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256,
+        reviewReasons: preview.reviewReasons, impact: preview.impact });
+    } catch {
+      points.push({ name: row.name, created: row.created, mtime: row.created, size: row.size, state: 'damaged',
+        integrity: 'invalid', chunkIntegrity: 'invalid', contentSha256: null, reviewReasons: ['BACKUP_INTEGRITY_OR_RESTORE_VALIDATION_FAILED'], impact: null });
+    }
+  }
+  return { points };
 }
 
 export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
@@ -386,7 +420,8 @@ export async function restoreStoredBackup(env: Env, name: string, confirmation: 
 
 export async function restoreBackup(env: Env, payload: Record<string, any>) {
   serializeBackup(payload);
-  const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(payload, env);
+  const compatiblePayload = normalizeBackupForRestore(payload);
+  const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(compatiblePayload, env);
   const statements: D1PreparedStatement[] = [
     env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
     env.DB.prepare('DELETE FROM nodes'), ...nodeInsertStatements(env, nodes),

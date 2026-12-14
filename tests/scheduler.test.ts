@@ -119,6 +119,23 @@ test('each health alarm advances only one bounded batch', async () => {
   assert.equal(result.changed, true);
 });
 
+test('automatic health queue plans adaptive candidates and reserves budget only for selected probes', async () => {
+  let observedInterval = 0, observedSlots = 0;
+  let queued: string[] | undefined;
+  const deps = dependencies({
+    planHealth: async (_env, interval, _now, slots) => {
+      observedInterval = interval; observedSlots = slots;
+      return { ids: ['node-a', 'node-b'], due: 5, selected: 2, deferredByBudget: 3, isolated: 1, recovery: 1, nextDueAt: START + 1_000 };
+    },
+    queueHealth: async (_env, ids) => { queued = ids; return { queued: true, checking: true }; },
+  });
+  const result = await runScheduledStep(env, only('health'), { nowMs: START, dependencies: deps });
+  assert.equal(observedInterval, getFreePolicy(100, defaults.check_interval_min, defaults.check_concurrency).effective_check_interval_min);
+  assert.ok(observedSlots > 2);
+  assert.deepEqual(queued, ['node-a', 'node-b']);
+  assert.equal(result.state.healthWrites, 22);
+});
+
 test('large jobs pause before the health allowance is exceeded and resume the next UTC day', async () => {
   let advances = 0;
   const deps = dependencies({

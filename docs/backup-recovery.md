@@ -142,6 +142,23 @@ that also replace the digest. No migration is run by the archive or drill tools.
 An existing backup for today's date is verified before automatic backup reports
 success; corruption is reported as failure rather than silently accepted.
 
+Migration `0007_backup_chunk_integrity.sql` adds a nullable digest to each
+chunk. Newly written recovery points record and verify both per-chunk and full
+body SHA-256 values, so partial or inconsistent chunk alterations are rejected
+before restore. These unkeyed digests detect corruption, not a database editor
+who rewrites both content and every related digest. Pre-migration points remain
+readable with `chunkIntegrity: "legacy"` when their existing size/body checks
+pass; their next changed daily snapshot receives chunk digests. The
+administrator backup-list inspection verifies up to the retained seven points
+and classifies each as ready, requiring review, or damaged using the same
+restore-preview normalization and integrity checks as actual restore.
+
+Versionless and versions 1–3 remain accepted. Restore canonicalizes the legacy
+version marker to version 3 before applying current normalization, while
+preserving omitted `tokens` and `subs` sections as “retain the target section”
+and explicit empty arrays as “clear it.” This avoids turning an older partial
+backup into an unintended clear during compatibility upgrades.
+
 Business JSON backups include nodes, provider sources, administrator subscription
 tokens and supported settings. They can contain provider URLs, node passwords,
 and other credentials. They do not include login accounts, password hashes,

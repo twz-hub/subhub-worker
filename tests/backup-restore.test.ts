@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { previewBackupRestore, previewStoredBackupRestore, restoreBackup, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
+import { inspectRecoveryPoints, normalizeBackupForRestore, previewBackupRestore, previewStoredBackupRestore, restoreBackup,
+  restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
 import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
@@ -11,7 +13,7 @@ import type { Env, NodeRecord } from '../src/types.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
-const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql']
+const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0007_backup_chunk_integrity.sql']
   .map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n');
 
 class MemoryStatement {
@@ -222,6 +224,47 @@ test('stored preview reads only verified backup rows and flags legacy integrity'
   db.connection.exec('DELETE FROM backup_chunks');
   await assert.rejects(previewStoredBackupRestore(env, name), /备份完整性/);
   assert.equal(db.writes, writes);
+});
+
+test('automatic backup stores per-chunk hashes and recovery-point inspection identifies completeness', async context => {
+  const { env, db } = fixture(context);
+  await saveAutoBackup(env);
+  const name = 'subhub-auto-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '.json';
+  const chunks = db.rows('SELECT part,body,sha256 FROM backup_chunks WHERE name=? ORDER BY part', name);
+  assert.ok(chunks.length > 0);
+  assert.ok(chunks.every(chunk => chunk.sha256 === createHash('sha256').update(chunk.body).digest('hex')));
+  const inspection = await inspectRecoveryPoints(env);
+  assert.equal(inspection.points.length, 1);
+  assert.equal(inspection.points[0].state, 'review');
+  assert.equal(inspection.points[0].chunkIntegrity, 'sha256');
+  db.connection.prepare('UPDATE backup_chunks SET body=? WHERE part=0').run('malformed');
+  assert.equal((await inspectRecoveryPoints(env)).points[0].state, 'damaged');
+});
+
+test('restore normalizes supported historical backup versions while preserving omitted sections', async () => {
+  for (const version of [undefined, 1, 2, 3]) {
+    const input = { ...(version === undefined ? {} : { version }), nodes: [] };
+    const normalized = normalizeBackupForRestore(input);
+    assert.equal(normalized.version, 3);
+    assert.equal(Object.hasOwn(normalized, 'subs'), false);
+    assert.equal(Object.hasOwn(normalized, 'tokens'), false);
+    assert.deepEqual(normalizeBackupForRestore({ version: 3, nodes: [], subs: [], tokens: [] }),
+      { version: 3, nodes: [], subs: [], tokens: [] });
+  }
+});
+
+test('versionless and version 1-2 restores preserve legacy omitted token and subscription sections', async context => {
+  for (const version of [undefined, 1, 2]) {
+    const { env, db } = fixture(context);
+    db.connection.prepare('INSERT INTO tokens(id,token,remark,created,hits) VALUES(?,?,?,?,?)')
+      .run('keep-token', 'sk-1234567890123456', 'kept', '2026-01-01', 0);
+    db.connection.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+      .run('keep-source', 'kept', 'https://source.example.invalid/feed', '[]', '2026-01-01');
+    const payload = { ...(version === undefined ? {} : { version }), nodes: [] };
+    await restoreBackup(env, payload);
+    assert.equal(db.rows('SELECT COUNT(*) AS count FROM tokens')[0].count, 1);
+    assert.equal(db.rows('SELECT COUNT(*) AS count FROM subscriptions')[0].count, 1);
+  }
 });
 
 test('automatic backup refreshes the current day snapshot when business data changes', async context => {

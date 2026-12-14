@@ -82,6 +82,16 @@ test('remote body ranges persist across engine restart and atomically commit onl
   assert.ok(view.ranges[1].startsWith('bytes=98304-'));
 });
 
+test('discarding a deleted source clears only its resumable job and chunks', async context => {
+  const view = fixture(context, body);
+  const sync = new ResumableSubscriptionSync(view.storage, () => Date.parse('2026-12-12T12:00:00Z'));
+  await sync.advance(view.env, view.source());
+  assert.ok(view.storage.values.has('remote-sync:job'));
+  assert.equal(await sync.discardSource('other-source'), false);
+  assert.equal(await sync.discardSource('source'), true);
+  assert.equal([...view.storage.values.keys()].some(key => key === 'remote-sync:job' || key.startsWith('remote-sync:part:')), false);
+});
+
 test('servers that ignore Range fall back to a bounded full response before one atomic commit', async context => {
   const view = fixture(context, body), baseline = view.mutations(), full = new TextEncoder().encode(body);
   view.setResponder(() => new Response(full, { status: 200, headers: { 'Content-Length': String(full.byteLength), ETag: '"v1"' } }));

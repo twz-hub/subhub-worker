@@ -132,6 +132,8 @@
 | GET | /api/analytics/health | admin | 面板健康分析 |
 | GET | /api/subs | admin | 来源列表 |
 | GET | /api/subs/status | admin | 来源同步观测 |
+| GET | /api/subs/governance | admin | 来源质量等级、自动暂停及恢复状态 |
+| POST | /api/subs/governance | admin | 预览重复来源并确认合并 |
 | GET | /api/subs/labels | admin | 来源分组/标签 |
 | POST | /api/subs/labels | admin | 更新 DO 来源元数据 |
 | POST | /api/subs/preflight | admin | 手动正文预检 |

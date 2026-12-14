@@ -2,8 +2,10 @@ import { connect } from 'cloudflare:sockets';
 import type { Env, NodeRecord } from './types';
 import { getSettings, parseNode } from './store';
 import { probeTcpHost } from './health-probe';
-import { id, now, PublicError, str, timestamp } from './util';
+import { id, now, parseJSON, PublicError, str, timestamp } from './util';
 import { remoteHttpEnabled } from './outbound-policy';
+import { planHealthProbeBatch } from './health-probe-scheduler';
+import { markManualDisable } from './node-health-history';
 
 export async function runtime(env: Env) {
   const st = await getSettings(env);
@@ -42,6 +44,23 @@ export async function queueChecks(env: Env, reason: string, ids?: string[]) {
   return { queued: true, checking: true, job_id: jobId, total: nodes.length };
 }
 
+export async function planScheduledHealthChecks(env: Env, intervalMinutes: number, nowMs: number, budgetSlots: number) {
+  const rows = (await env.DB.prepare(`SELECT id,status,last_check,history,fail_streak,disabled,pinned FROM nodes ORDER BY id LIMIT 5000`).all<any>()).results;
+  return planHealthProbeBatch(rows.map(row => {
+    const history = parseJSON<unknown>(row.history, null);
+    const latest = Array.isArray(history) ? history.at(-1) : null;
+    return { id: String(row.id), status: typeof row.status === 'string' ? row.status : null,
+      checkedAtMs: timestamp(str(row.last_check)) * 1000, failStreak: Number.isSafeInteger(row.fail_streak) ? row.fail_streak : 0,
+      disabled: Number(row.disabled) === 1, autoIsolated: latest?.auto_disabled === true && latest?.manual_disabled !== true,
+      pinned: Number(row.pinned) === 1 };
+  }), intervalMinutes, nowMs, budgetSlots);
+}
+
+export async function queueScheduledHealthChecks(env: Env, ids: string[]) {
+  if (!ids.length) return { queued: false, checking: false };
+  return queueChecks(env, 'auto', ids);
+}
+
 async function probe(node: NodeRecord, timeout: number): Promise<{ alive: boolean | null; ms: number | null; reason: string }> {
   // Workers expose outbound TCP, not UDP. Do not mark QUIC-only nodes dead using a TCP test.
   if (['hysteria', 'hysteria2', 'tuic'].includes(node.type)) return { alive: null, ms: null, reason: 'udp_unsupported' };
@@ -70,14 +89,21 @@ export async function advanceChecks(env: Env) {
       const streak = result.alive === null ? node.fail_streak : result.alive ? 0 : node.fail_streak + 1;
       const autoDisable = result.alive === false && st.auto_disable_n > 0 && streak >= st.auto_disable_n && !node.disabled;
       if (autoDisable) disabled++;
+      const latestHistory = node.history.at(-1) as any;
+      const wasAutoDisabled = node.disabled && latestHistory?.auto_disabled === true && latestHistory?.manual_disabled !== true;
+      const recovered = job.reason === 'auto' && result.alive === true && wasAutoDisabled;
       const history = result.alive === null ? node.history :
-        [...node.history, { t: now(), ok: result.alive ? 1 : 0, ms: result.ms, reason: result.reason }].slice(-40);
+        [...node.history, { t: now(), ok: result.alive ? 1 : 0, ms: result.ms, reason: result.reason,
+          ...(autoDisable || wasAutoDisabled && result.alive === false ? { auto_disabled: true } : {}),
+          ...(wasAutoDisabled && !recovered && result.alive === true ? { auto_disabled: true } : {}),
+          ...(recovered ? { auto_recovered: true } : {}) }].slice(-40);
       const staticSkip = result.alive === null && (result.reason === 'udp_unsupported' || node.port === 25);
       if (staticSkip && node.status === status && node.latency_ms === result.ms && node.fail_reason === result.reason) continue;
       statements.push(env.DB.prepare(`UPDATE nodes SET status=?,latency_ms=?,fail_reason=?,last_check=?,history=?,fail_streak=?,
-        disabled=CASE WHEN ? THEN 1 ELSE disabled END WHERE id=? AND fingerprint=?
+        disabled=CASE WHEN ? THEN 1 WHEN ? THEN 0 ELSE disabled END WHERE id=? AND fingerprint=?
         AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)`)
-        .bind(status, result.ms, result.reason || null, now(), JSON.stringify(history), streak, autoDisable ? 1 : 0, node.id, node.fingerprint, job.id, token));
+        .bind(status, result.ms, result.reason || null, now(), JSON.stringify(history), streak, autoDisable ? 1 : 0,
+          recovered ? 1 : 0, node.id, node.fingerprint, job.id, token));
     }
     statements.push(env.DB.prepare(`UPDATE health_items SET done=1 WHERE job_id=? AND node_id IN (SELECT value FROM json_each(?))
       AND EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running' AND lease_token=?)`).bind(job.id, JSON.stringify(items.map(i => i.node_id)), job.id, token));

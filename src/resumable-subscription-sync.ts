@@ -108,6 +108,17 @@ export class ResumableSubscriptionSync {
     if (validJob(value) && value.expiresAt <= this.clock()) await this.clear(value);
   }
 
+  async discardSource(sourceId: string): Promise<boolean> {
+    const pending = this.advanceTail.then(async () => {
+      const value = await this.storage.get<unknown>(JOB_KEY);
+      if (!validJob(value) || value.sourceId !== sourceId) return false;
+      await this.clear(value);
+      return true;
+    });
+    this.advanceTail = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+
   async advance(env: Env, sub: Record<string, any>): Promise<{ added: number; removed: number; skipped: number; unchanged?: boolean; retained?: boolean }> {
     const pending = this.advanceTail.then(() => this.advanceOnce(env, sub));
     this.advanceTail = pending.then(() => undefined, () => undefined);

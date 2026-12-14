@@ -225,6 +225,7 @@ export interface CloudRuntime {
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
   resumableSyncSourceId?(): Promise<string | null>;
   syncSubscriptionResumable?(env: import('./types').Env, sub: Record<string, any>): ReturnType<ResumableSubscriptionSync['advance']>;
+  discardResumableSyncSource?(sourceId: string): Promise<boolean>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
   createRecoveryDrill?(input: unknown): ReturnType<typeof createRecoveryDrill>;
@@ -250,6 +251,11 @@ export interface CloudRuntime {
   captureScoreSnapshots?(trends: ReturnType<typeof buildHealthTrends>): Pick<ReturnType<typeof captureScoreSnapshots>, 'captured' | 'skipped'>;
   syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
+  tokenPermissionTier?(id: string): string | undefined;
+  setTokenPermissionTier?(id: string, tier: string): void;
+  forgetTokenPermissionTier?(id: string): void;
+  resetTokenPermissionTiers?(tokenIds: string[]): void;
+  recordApiSecurityOutcome?(owner: string, status: number): void;
   adminAuditLog?(url: URL): Record<string, unknown>;
   exportAdminAudit?(url: URL): ReturnType<typeof auditExport>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
@@ -269,6 +275,10 @@ export interface CloudRuntime {
   recordSourceSync?(id: string, outcome: SourceSyncOutcome): void;
   forgetSourceSync?(id: string): void;
   sourceSyncStatus?(id: string): SourceSyncObservation & { scheduledAttemptAt: number | null; quotaPausedUntil: number };
+  sourceGovernanceStatus?(id: string): { tier: 'trusted' | 'normal' | 'degraded' | 'probation' | 'suspended'; qualityWeight: number;
+    intervalMultiplier: number; suspendedUntil: number | null; suspended: boolean; reliability: number | null;
+    attempts: number; successes: number; failures: number; consecutiveFailures: number; consecutiveSuccesses: number;
+    lastOutcomeAt: number | null; lastSuccessAt: number | null; suspensionCount: number };
   admitSourceMutation?(): number | null;
   reserveHealthQueue(count: number): Promise<void>;
   subscriptionDownload?(id: string, recordStatistics?: boolean, countGlobal?: boolean): Promise<Response | null>;

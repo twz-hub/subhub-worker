@@ -132,7 +132,7 @@ test('backup download verifies stored data and returns redacted failures for tam
       first: async () => integrity === 'missing' ? null : {
         size: textEncoder.encode(body).byteLength, sha256: integrity === 'legacy-size' ? null : digest,
       },
-      all: async () => ({ results: [{ part: 0, body: integrity === 'corrupt' ? body.replace('secret', 'SECRET') : body }] }),
+      all: async () => ({ results: [{ part: 0, body: integrity === 'corrupt' ? body.replace('secret', 'SECRET') : body, sha256: null }] }),
     }) } as unknown as Env['DB'];
     if (integrity === 'corrupt') {
       const response = await apiRoutes['GET /api/backups/download'](fixture.ctx).catch(errorResponse);

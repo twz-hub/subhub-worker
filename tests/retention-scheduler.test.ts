@@ -68,6 +68,7 @@ function fixture(context: TestContext, current: number) {
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
   return { sqlite, stored, oldHistory, restart() { coordinator = new SubHubCoordinator(state, env); },
+    async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
     failRollbackSnapshotOnce() { failRollbackSnapshotOnce = true; }, alarm: () => coordinator.alarm(),
     call(body: unknown, account = 'admin') {
       const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
@@ -83,6 +84,7 @@ test('scheduled retention persists a dry-run, applies on the next alarm, audits 
   const view = fixture(context, current);
   const original = view.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history;
   await view.alarm();
+  await view.waitForAudit();
   const pending = view.stored.get('retention-pending-plan') as any;
   assert.equal(pending.stage, 'scheduled-pending');
   assert.equal(view.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history, original);
@@ -90,14 +92,17 @@ test('scheduled retention persists a dry-run, applies on the next alarm, audits 
 
   view.failRollbackSnapshotOnce();
   current += 60_000;
+  await view.waitForAudit();
   view.restart();
   await view.alarm();
   assert.equal(JSON.parse(String(view.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history)).length, 1);
   assert.equal((view.stored.get('retention-pending-plan') as any).stage, 'applying');
 
   current += 60_000;
+  await view.waitForAudit();
   view.restart();
   await view.alarm();
+  await view.waitForAudit();
   assert.equal(view.stored.has('retention-pending-plan'), false);
   const rollback = view.stored.get('retention-rollback-plan') as any;
   assert.equal(rollback.stage, 'applied');

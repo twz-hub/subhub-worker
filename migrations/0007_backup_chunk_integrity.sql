@@ -1,0 +1,1 @@
+ALTER TABLE backup_chunks ADD COLUMN sha256 TEXT;

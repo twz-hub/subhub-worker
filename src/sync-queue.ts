@@ -1,6 +1,6 @@
 import { nextUtcDay } from './free-policy';
 
-export interface SyncQueueSource { id: string; lastAttemptAt: number; nodeCount: number }
+export interface SyncQueueSource { id: string; lastAttemptAt: number; nodeCount: number; qualityWeight?: number; intervalMultiplier?: number; suspendedUntil?: number | null }
 export interface SyncWriteBudget { remaining: number; limit: number }
 export interface SyncFairnessPolicy { strategy: 'equal_share' | 'weighted_share' | 'proportional_demand' | 'priority_first'; weights: Record<string, number> }
 export type SyncSelectionCounts = Record<string, number>;
@@ -21,8 +21,11 @@ export function selectSyncSource(sources: SyncQueueSource[], intervalMin: number
   let nextAt = Infinity, deferred = 0, oversized = 0;
   let selected: SyncQueueSource | null = null;
   for (const candidate of sources) {
-    const source = { ...candidate, lastAttemptAt: Number.isSafeInteger(candidate.lastAttemptAt) && candidate.lastAttemptAt >= 0 ? candidate.lastAttemptAt : 0 };
-    const dueAt = source.lastAttemptAt + interval;
+    const source = { ...candidate, lastAttemptAt: Number.isSafeInteger(candidate.lastAttemptAt) && candidate.lastAttemptAt >= 0 ? candidate.lastAttemptAt : 0,
+      qualityWeight: Number.isFinite(candidate.qualityWeight) ? Math.max(0.1, Math.min(2, Number(candidate.qualityWeight))) : 1,
+      intervalMultiplier: Number.isFinite(candidate.intervalMultiplier) ? Math.max(0.5, Math.min(12, Number(candidate.intervalMultiplier))) : 1 };
+    const dueAt = Math.max(source.lastAttemptAt + interval * source.intervalMultiplier,
+      Number.isSafeInteger(source.suspendedUntil) && Number(source.suspendedUntil) >= 0 ? Number(source.suspendedUntil) : 0);
     if (dueAt > nowMs) { nextAt = Math.min(nextAt, dueAt); continue; }
     const estimatedWrites = estimateSyncWrites(source.nodeCount);
     if (estimatedWrites > remaining) {
@@ -34,7 +37,8 @@ export function selectSyncSource(sources: SyncQueueSource[], intervalMin: number
       if (!Object.keys(selectionCounts).length) return item.lastAttemptAt;
       return (selectionCounts[item.id] || 0) /
         (policy.strategy === 'weighted_share' ? Math.max(1, policy.weights[item.id] ?? 1)
-          : policy.strategy === 'proportional_demand' ? Math.max(1, item.nodeCount) : 1);
+          : policy.strategy === 'proportional_demand' ? Math.max(1, item.nodeCount) : 1) /
+        Math.max(0.1, Math.min(2, Number(item.qualityWeight) || 1));
     };
     const candidatePriority = policy.strategy === 'priority_first' ? Math.max(1, policy.weights[source.id] ?? 1) : 0;
     const selectedPriority = selected && policy.strategy === 'priority_first' ? Math.max(1, policy.weights[selected.id] ?? 1) : 0;
