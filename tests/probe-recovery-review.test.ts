@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AUDIT_RETENTION_MS } from '../src/audit-log';
 import { allocateProbes, authorizeProbeRecovery, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
-import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview } from '../src/probe-recovery-review';
+import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
+  updateProbeRecoveryTags } from '../src/probe-recovery-review';
+import { PublicError } from '../src/util';
 
 const start = Date.parse('2026-12-15T09:00:00.000Z');
 const now = start + 10;
@@ -128,4 +130,90 @@ test('normalization removes injected fields, rejects forged approvals and rounds
   assert.equal(observeProbeRecovery(full, undefined, now + AUDIT_RETENTION_MS - 1), full);
   assert.deepEqual(observeProbeRecovery(full, undefined, now + AUDIT_RETENTION_MS).entries, []);
   assert.deepEqual(probeRecoveryReviewView(full, now + AUDIT_RETENTION_MS).entries, []);
+});
+
+test('review tags use optimistic revisions, preserve evidence and make reordered retries and clearing idempotent', () => {
+  const { review } = fixture();
+  const input = { auditId: 20, expectedRevision: 0, tags: ['policy_tuning', 'confirmed'] };
+  const tagged = updateProbeRecoveryTags(review, input, now + 1);
+  assert.ok(tagged);
+  assert.deepEqual(review.entries[0].tags, []);
+  assert.deepEqual(tagged.entries[0], { ...review.entries[0], tags: ['confirmed', 'policy_tuning'], revision: 1, taggedAt: now + 1 });
+  input.tags.reverse();
+  assert.equal(updateProbeRecoveryTags(tagged, input, now + 2), tagged);
+  assert.equal(updateProbeRecoveryTags(tagged, { ...input, expectedRevision: 1 }, now + 2), tagged);
+  assert.equal(updateProbeRecoveryTags(tagged, { ...input, expectedRevision: 2 }, now + 2), null);
+  assert.equal(updateProbeRecoveryTags(tagged, { ...input, tags: ['resolved'] }, now + 2), null);
+  assert.equal(updateProbeRecoveryTags(tagged, { ...input, auditId: 21 }, now + 2), null);
+  const clear = { ...input, expectedRevision: 1, tags: [] };
+  const cleared = updateProbeRecoveryTags(tagged, clear, now + 3);
+  assert.ok(cleared);
+  assert.deepEqual(cleared.entries[0], { ...review.entries[0], revision: 2, taggedAt: now + 3 });
+  assert.deepEqual(normalizeProbeRecoveryReviews(cleared, now + 4), cleared);
+  assert.equal(updateProbeRecoveryTags(cleared, clear, now + 4), cleared);
+  assert.equal(updateProbeRecoveryTags(cleared, { ...clear, expectedRevision: 0 }, now + 4), null);
+  assert.equal(updateProbeRecoveryTags(cleared, { ...input, expectedRevision: 2 }, now + AUDIT_RETENTION_MS), null);
+});
+
+test('tag statistics count each review once per label and follow outcomes across observations and restarts', () => {
+  const { review, approved, latest, deadline } = fixture();
+  const second = recordProbeRecoveryReview(review, approved, latest.at, deadline, false, 21, now);
+  const state = recordProbeRecoveryReview(second, undefined, latest.at, deadline, false, 22, now);
+  const firstTags = updateProbeRecoveryTags(state, { auditId: 20, expectedRevision: 0, tags: ['confirmed', 'needs_follow_up'] }, now);
+  assert.ok(firstTags);
+  const tagged = updateProbeRecoveryTags(firstTags, { auditId: 21, expectedRevision: 0, tags: ['needs_follow_up'] }, now);
+  assert.ok(tagged);
+  const initial = probeRecoveryReviewView(tagged, now);
+  assert.equal(initial.statistics.total, 3);
+  assert.equal(initial.statistics.untagged, 1);
+  assert.deepEqual(initial.statistics.byOutcome, { rejected: 2, pending: 1, stable: 0, regressed: 0, rolled_back: 0 });
+  assert.equal(initial.statistics.byTag.confirmed.total, 1);
+  assert.equal(initial.statistics.byTag.resolved.total, 0);
+  assert.deepEqual(initial.statistics.byTag.needs_follow_up, { total: 2,
+    byOutcome: { rejected: 1, pending: 1, stable: 0, regressed: 0, rolled_back: 0 } });
+  const first = allocateProbes(due, 6, now + 1, approved).fairness;
+  const next = allocateProbes(due, 6, now + 2, first).fairness;
+  const observed = observeProbeRecovery(normalizeProbeRecoveryReviews(structuredClone(tagged), now + 2), next, now + 2);
+  const query = (params: string) => probeRecoveryReviewView(observed, now + 2, new URLSearchParams(params));
+  assert.deepEqual(query('tag=untagged').entries.map(entry => entry.auditId), [22]);
+  assert.deepEqual(query('tag=needs_follow_up').entries.map(entry => entry.auditId), [21, 20]);
+  assert.deepEqual(query('outcome=rejected').entries.map(entry => entry.auditId), [22, 21]);
+  const result = query('tag=needs_follow_up&outcome=stable');
+  assert.deepEqual(result.filters, { tag: 'needs_follow_up', outcome: 'stable' });
+  assert.equal(result.statistics.total, 1);
+  assert.equal(result.statistics.byTag.needs_follow_up.byOutcome.stable, 1);
+  assert.equal(result.statistics.byTag.confirmed.byOutcome.stable, 1);
+  assert.equal(result.entries[0].revision, 1);
+  assert.equal(result.entries[0].taggedAt, now);
+  assert.equal(query('tag=confirmed&outcome=rejected').statistics.total, 0);
+  const expired = probeRecoveryReviewView(observed, now + AUDIT_RETENTION_MS);
+  assert.equal(expired.statistics.total, 0);
+  assert.equal(expired.statistics.byTag.confirmed.total, 0);
+});
+
+test('tag writes and queries reject unknown, duplicated or malformed fields without accepting free text', () => {
+  const { review } = fixture();
+  const request = { auditId: 20, expectedRevision: 0, tags: ['confirmed'] };
+  for (const fields of [{ auditId: '20' }, { auditId: 0 }, { expectedRevision: -1 }, { expectedRevision: '0' },
+    { expectedRevision: 1.1 }, { expectedRevision: Number.MAX_SAFE_INTEGER + 1 }, { tags: null }, { tags: 'confirmed' },
+    { tags: ['confirmed', 'confirmed'] }, { tags: ['confirmed', 'private-value'] }, { tags: ['untagged'] },
+    { tags: [{ tag: 'resolved' }] }, { tags: ['__proto__'] }, { outcome: 'stable' }]) {
+    assert.throws(() => updateProbeRecoveryTags(review, { ...request, ...fields }, now), PublicError);
+  }
+  for (const query of ['tag=', 'tag=PRIVATE', 'tag=confirmed&tag=confirmed', 'outcome=stable&outcome=rejected',
+    'outcome=__proto__', 'outcome=constructor', 'tag=confirmed&extra=1']) {
+    assert.throws(() => probeRecoveryReviewView(review, now, new URLSearchParams(query)), PublicError);
+  }
+});
+
+test('tag normalization keeps legacy or malformed reviews intact without disclosing untrusted annotations', () => {
+  const { review } = fixture();
+  const { tags, revision, taggedAt, ...legacy } = review.entries[0];
+  const tagged = { ...legacy, tags: ['confirmed'], revision: 1, taggedAt: now };
+  for (const item of [legacy, { ...tagged, tags: ['PRIVATE'] }, { ...tagged, tags: ['confirmed', 'confirmed'] },
+    { ...tagged, revision: -1 }, { ...tagged, taggedAt: now - 1 }, { ...tagged, taggedAt: now + 1 }]) {
+    const restored = normalizeProbeRecoveryReviews({ version: 1, entries: [item] }, now);
+    assert.deepEqual(restored, review);
+  }
+  assert.deepEqual(normalizeProbeRecoveryReviews({ version: 1, entries: [{ ...tagged, text: 'PRIVATE' }] }, now).entries, [tagged]);
 });

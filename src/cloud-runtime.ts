@@ -308,7 +308,8 @@ export interface CloudRuntime {
   sourceChanges?(): SourceChangeNotice[];
   probeDecisions?(): ProbeFairness['recent'];
   probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;
-  probeRecoveryReview?(): ReturnType<typeof probeRecoveryReviewView>;
+  probeRecoveryReview?(params?: URLSearchParams): ReturnType<typeof probeRecoveryReviewView>;
+  updateProbeRecoveryTags?(input: Record<string, unknown>): Promise<boolean>;
   authorizeProbeRecovery?(decisionAt: number, cooldownUntil: number): Promise<ReturnType<typeof probeFairnessAudit>['weightRollback'] | null>;
   deliverSourceChanges?(): Promise<void>;
   forgetSourceSync?(id: string): void;

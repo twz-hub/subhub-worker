@@ -48,14 +48,14 @@ import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView }
 import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redriveReport, type RedriveHistory,
   type RedriveResultBatch } from './redrive-history';
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redriveSubscriptionView,
-  updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
+  removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView, cleanupAlarmAt, cleanupFailed,
-  nextCapacityExpiry, normalizeCapacityCleanup, prepareCapacityRetry, pruneCapacityRetries,
+  logCleanupTransitions, nextCapacityExpiry, normalizeCapacityCleanup, prepareCapacityRetry, pruneCapacityRetries,
   type CapacityCleanupMetrics, type CapacityRetryIdentity } from './capacity-retries';
 import { authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
 import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
-  type ProbeRecoveryReviews } from './probe-recovery-review';
+  updateProbeRecoveryTags, type ProbeRecoveryReviews } from './probe-recovery-review';
 import { negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit,
   pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
 
@@ -518,8 +518,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, this.persistInbox),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
         probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
-        probeRecoveryReview: () => {
-          const report = probeRecoveryReviewView(this.recoveryReviews);
+        probeRecoveryReview: params => {
+          const report = probeRecoveryReviewView(this.recoveryReviews, Date.now(), params);
           const audit = new Map(this.auditLog.entries.map(entry => [entry.id, entry]));
           return { ...report, entries: report.entries.map(entry => {
             const event = audit.get(entry.auditId);
@@ -527,6 +527,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
               Date.parse(event.at) >= entry.at;
             return { ...entry, auditRetained };
           }) };
+        },
+        updateProbeRecoveryTags: async input => {
+          const reviews = updateProbeRecoveryTags(this.recoveryReviews, input);
+          if (!reviews) return false;
+          if (reviews !== this.recoveryReviews) await this.persistScheduledState({}, this.scheduler.probeFairness, reviews);
+          return true;
         },
         authorizeProbeRecovery: async (decisionAt, cooldownUntil) => {
           const now = Date.now();
@@ -547,8 +553,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         forgetSourceSync: (sourceId: string) => {
           this.syncObservations = forgetSourceSync(this.syncObservations, sourceId);
           this.sourceGovernance = forgetSourceGovernance(this.sourceGovernance, sourceId);
-          const subscriptions = this.subscriptions.subscriptions.filter(item => item.sourceId !== sourceId);
-          if (subscriptions.length !== this.subscriptions.subscriptions.length) this.subscriptions = { version: 1, subscriptions };
+          this.subscriptions = removeRedriveSubscriptions(this.subscriptions, item => item.sourceId === sourceId);
         },
         sourceGovernanceStatus: (sourceId: string) => sourceGovernanceProfile(this.sourceGovernance, sourceId),
         sourceSyncStatus: (sourceId: string) => ({ ...sourceSyncObservation(this.syncObservations, sourceId),
@@ -798,15 +803,19 @@ export class SubHubCoordinator extends DurableObject<Env> {
   }
 
   private async cleanCapacityRetries(trigger: 'alarm' | 'request', nowMs: number) {
+    const previous = this.capacityCleanup;
     try {
-      const result = await pruneCapacityRetries(this.ctx.storage, nowMs, trigger, this.capacityCleanup);
+      const result = await pruneCapacityRetries(this.ctx.storage, nowMs, trigger, previous);
       this.capacityCleanup = result.metrics;
       this.capacityExpiry = result.nextExpiry;
     } catch (error) {
-      this.capacityCleanup = cleanupFailed(this.capacityCleanup, trigger, nowMs);
+      const observed = await this.ctx.storage.get(CAPACITY_RETRY_INDEX).then(index => ({ index }), () => undefined);
+      this.capacityCleanup = cleanupFailed(previous, trigger, nowMs, observed);
       await this.ctx.storage.put({ [CAPACITY_CLEANUP_METRICS]: this.capacityCleanup })
         .catch(() => console.error('capacity_cleanup_metrics_failed'));
       throw error;
+    } finally {
+      logCleanupTransitions(previous, this.capacityCleanup);
     }
   }
 

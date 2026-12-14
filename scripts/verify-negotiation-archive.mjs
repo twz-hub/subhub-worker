@@ -1,11 +1,15 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { tsImport } from 'tsx/esm/api';
 import { API_JSON_LIMITS, scanJsonText } from '../src/json-structure.mjs';
 
-const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE)';
+const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE] [--max-items N])';
 const digestPattern = /^[a-f0-9]{64}$/i;
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const checkpointLifetime = 24 * 60 * 60 * 1000;
 const manifestLimits = { ...API_JSON_LIMITS, depth: 3, properties: 3, arrayItems: 320,
   rootKeys: new Set(['version', 'files', 'requireComplete']) };
 
@@ -40,7 +44,55 @@ function readManifest(path) {
   if (manifest?.version !== 1 || !Array.isArray(manifest.files) || !manifest.files.length ||
       manifest.requireComplete !== undefined && typeof manifest.requireComplete !== 'boolean' ||
       JSON.stringify(manifest) !== compact) throw new Error();
-  return manifest;
+  return { ...manifest, digest: digest(bytes) };
+}
+
+function checkpointText(manifest, createdAt, checked) {
+  const state = { version: 1, manifest: manifest.digest, createdAt, checked };
+  return JSON.stringify({ ...state, checksum: digest(JSON.stringify(state)) });
+}
+
+function openCheckpoint(path, manifest, options) {
+  const file = resolve((options.checkpoint ?? options.resume)[0]);
+  if (realpathSync(dirname(file)) === realpathSync(dirname(path))) {
+    const name = basename(file).toLowerCase();
+    if (name === basename(path).toLowerCase() || manifest.files.some(item =>
+      typeof item?.file === 'string' && item.file.toLowerCase() === name)) throw new Error();
+  }
+  const now = Date.now();
+  if (options.checkpoint) {
+    const text = checkpointText(manifest, now, '');
+    writeFileSync(file, text, { flag: 'wx', mode: 0o600, flush: true });
+    return { file, text, createdAt: now, checked: '' };
+  }
+  const text = readArchive(file, 1024, true).toString('utf8');
+  const { createdAt, checked } = JSON.parse(text);
+  if (!Number.isSafeInteger(createdAt) || createdAt > now || now - createdAt >= checkpointLifetime ||
+      typeof checked !== 'string' || !/^[01]*$/.test(checked) || checked.length > manifest.files.length ||
+      text !== checkpointText(manifest, createdAt, checked)) throw new Error();
+  return { file, text, createdAt, checked };
+}
+
+function persistItem(checkpoint, manifest, index, ok) {
+  const { file, checked, createdAt } = checkpoint;
+  const updated = checked.slice(0, index) + (ok ? '1' : '0') + checked.slice(index + 1);
+  if (updated === checked) return;
+  const text = checkpointText(manifest, createdAt, updated);
+  const temporary = join(dirname(file), `.checkpoint-${randomUUID()}`);
+  const descriptor = openSync(temporary, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(descriptor, text, { flush: true });
+    } finally {
+      closeSync(descriptor);
+    }
+    if (readArchive(file, 1024, true).toString('utf8') !== checkpoint.text) throw new Error();
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  checkpoint.text = text;
+  checkpoint.checked = updated;
 }
 
 function validItem(item, seen) {
@@ -51,9 +103,12 @@ function validItem(item, seen) {
   return true;
 }
 
-function pageLink(bytes, previous, last) {
+function readMetadata(bytes) {
   const newline = bytes.indexOf(10);
-  const page = JSON.parse(bytes.toString('utf8', 0, newline < 0 ? bytes.length : newline));
+  return JSON.parse(bytes.toString('utf8', 0, newline < 0 ? bytes.length : newline));
+}
+
+function pageLink(page, previous, last) {
   const { before, ...filters } = page.filters;
   const selection = JSON.stringify(filters);
   if (previous && previous.selection !== selection) return { error: 'FILTER_MISMATCH' };
@@ -64,18 +119,33 @@ function pageLink(bytes, previous, last) {
   return { selection, generatedAt: page.generatedAt, nextBefore: page.nextBefore };
 }
 
-async function verifyBatch(path, verifier) {
+async function verifyBatch(path, verifier, options, cancellation) {
   let manifest;
   try {
     manifest = readManifest(path);
   } catch {
     return { ok: false, error: 'INVALID_OR_UNREADABLE_MANIFEST' };
   }
+  let checkpoint;
+  if (options.checkpoint || options.resume) {
+    try {
+      checkpoint = openCheckpoint(path, manifest, options);
+    } catch {
+      return { ok: false, error: options.resume ? 'INVALID_OR_STALE_CHECKPOINT' : 'CHECKPOINT_CREATE_FAILED' };
+    }
+  }
+  const stopAt = (checkpoint?.checked.length ?? 0) + Number(options['max-items']?.[0] ?? manifest.files.length);
   const seen = new Set([basename(path).toLowerCase()]);
   const items = [];
+  let reused = 0;
   let previous;
   let continuity = manifest.requireComplete ? { ok: true } : null;
   for (const [index, item] of manifest.files.entries()) {
+    await setImmediate();
+    if (cancellation.signal || index === stopAt) {
+      return { ok: false, error: cancellation.signal ? 'BATCH_CANCELLED' : 'BATCH_PAUSED', signal: cancellation.signal,
+        total: manifest.files.length, completed: checkpoint?.checked.length ?? items.length };
+    }
     const itemNumber = index + 1;
     let result;
     if (!validItem(item, seen)) {
@@ -84,10 +154,20 @@ async function verifyBatch(path, verifier) {
       let bytes;
       try {
         bytes = readArchive(join(dirname(path), item.file), verifier.ARCHIVE_DOWNLOAD_MAX_BYTES, true);
-        const verified = await verifier.verifyNegotiationArchive(bytes, item.sha256);
-        result = { ok: verified.ok, format: verified.format, checksumMatches: verified.checksum.matches, integrity: verified.integrity };
-        if (verified.ok && continuity?.ok) {
-          previous = pageLink(bytes, previous, itemNumber === manifest.files.length);
+        let page;
+        if (checkpoint?.checked[index] === '1' && digest(bytes) === item.sha256.toLowerCase()) {
+          page = readMetadata(bytes);
+          if (!Number.isSafeInteger(page.count) || page.count < 0 || page.count > 320 ||
+              !Number.isSafeInteger(page.generatedAt) || page.generatedAt > Date.now()) throw new Error();
+          result = { ok: true, format: bytes.includes(10) ? 'ndjson' : 'json', checksumMatches: true,
+            integrity: { ok: true, entries: page.count, hasNextPage: page.nextBefore !== null } };
+          reused++;
+        } else {
+          const verified = await verifier.verifyNegotiationArchive(bytes, item.sha256);
+          result = { ok: verified.ok, format: verified.format, checksumMatches: verified.checksum.matches, integrity: verified.integrity };
+        }
+        if (result.ok && continuity?.ok) {
+          previous = pageLink(page ?? readMetadata(bytes), previous, itemNumber === manifest.files.length);
           if (previous.error) continuity = { ok: false, itemNumber, error: previous.error };
         }
       } catch {
@@ -96,27 +176,43 @@ async function verifyBatch(path, verifier) {
     }
     if (!result.ok && continuity?.ok) continuity = { ok: false, itemNumber, error: 'UNVERIFIED_PAGE' };
     items.push({ itemNumber, ...result });
+    if (checkpoint) {
+      try {
+        persistItem(checkpoint, manifest, index, result.ok);
+      } catch {
+        return { ok: false, error: 'CHECKPOINT_WRITE_FAILED', itemNumber };
+      }
+    }
   }
   const passed = items.filter(item => item.ok).length;
   const ok = passed === items.length && continuity?.ok !== false;
   const error = items.some(item => item.error) ? 'BATCH_ITEM_ERROR' : undefined;
-  return { ok, error, total: items.length, passed, failed: items.length - passed, continuity, items };
+  return { ok, error, total: items.length, passed, failed: items.length - passed, continuity, items,
+    ...(checkpoint && { reused }) };
 }
 
 async function verify(args) {
   let options;
   try {
     const flags = { type: 'string', multiple: true };
-    options = parseArgs({ args, options: { input: flags, sha256: flags, manifest: flags } }).values;
+    options = parseArgs({ args, options: { input: flags, sha256: flags, manifest: flags,
+      checkpoint: flags, resume: flags, 'max-items': flags } }).values;
+    if (Object.values(options).some(values => values.length !== 1 || !values[0])) throw new Error();
+    const limit = options['max-items']?.[0];
+    if (options.checkpoint && options.resume || (options.checkpoint || options.resume) && !options.manifest ||
+        limit && (!(options.checkpoint || options.resume) || !/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > 320)) throw new Error();
     if (options.manifest) {
-      if (options.manifest.length !== 1 || !options.manifest[0] || options.input || options.sha256) throw new Error();
-    } else if (options.input?.length !== 1 || !options.input[0] || options.sha256?.length !== 1 ||
-        !digestPattern.test(options.sha256[0])) throw new Error();
+      if (options.input || options.sha256) throw new Error();
+    } else if (!options.input || !options.sha256 || !digestPattern.test(options.sha256[0])) throw new Error();
   } catch {
     return { ok: false, error: 'INVALID_ARGUMENTS', usage };
   }
+  const cancellation = {};
+  if (options.manifest) {
+    for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => cancellation.signal ??= signal);
+  }
   const verifier = await tsImport('../src/verify-negotiation-archive.ts', import.meta.url);
-  if (options.manifest) return verifyBatch(resolve(options.manifest[0]), verifier);
+  if (options.manifest) return verifyBatch(resolve(options.manifest[0]), verifier, options, cancellation);
   let bytes;
   try {
     bytes = readArchive(options.input[0], verifier.ARCHIVE_DOWNLOAD_MAX_BYTES);
@@ -128,4 +224,5 @@ async function verify(args) {
 
 const report = await verify(process.argv.slice(2)).catch(() => ({ ok: false, error: 'VERIFICATION_FAILED' }));
 console.log(JSON.stringify(report));
-process.exitCode = report.ok ? 0 : report.error ? 2 : 1;
+const interrupted = { BATCH_CANCELLED: report.signal === 'SIGINT' ? 130 : 143, BATCH_PAUSED: 3 };
+process.exitCode = interrupted[report.error] ?? (report.ok ? 0 : report.error ? 2 : 1);

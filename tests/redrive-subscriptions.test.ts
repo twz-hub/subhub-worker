@@ -3,11 +3,114 @@ import test from 'node:test';
 import { DAY_MS, utcDay } from '../src/free-policy';
 import { normalizeRedriveHistory, recordRedriveBatch } from '../src/redrive-history';
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redriveSubscriptionView,
-  updateRedriveSubscriptions } from '../src/redrive-subscriptions';
+  removeRedriveSubscriptions, updateRedriveSubscriptions } from '../src/redrive-subscriptions';
 
 const monday = Date.parse('2026-12-14T00:00:00Z');
 const subscribe = { action: 'subscribe', id: 'daily', cadence: 'daily', minSuccessPercent: 80, dropPercentagePoints: 30 };
 const empty = normalizeRedriveSubscriptions(null, monday);
+
+function redriveDays(successes: number[]) {
+  const days = successes.map((count, index) => ({ day: utcDay(monday + (index - 2) * DAY_MS),
+    total: [10, count, 0, 0, 0, 0], sources: { source: [10, count, 0, 0, 0, 0] } }));
+  return normalizeRedriveHistory({ version: 1, days }, monday + (successes.length - 2) * DAY_MS);
+}
+
+test('alert windows merge two policies and two thresholds into one durable inbox push at the exact deadline', () => {
+  const policy = { ...subscribe, mergeMinutes: 15 };
+  const initial = updateRedriveSubscriptions(empty, policy, monday - 1);
+  const state = updateRedriveSubscriptions(initial, { ...policy, id: 'scoped', sourceId: 'source' }, monday - 1);
+  const history = redriveDays([10, 1]);
+  const queued = deliverRedriveReports(state, history, monday);
+  const due = monday + 15 * 60_000;
+  assert.deepEqual(queued.inbox, []);
+  assert.equal(queued.subscriptions[0].pending.length, 2);
+  assert.equal(nextSubscriptionAt(queued), due);
+  assert.equal(deliverRedriveReports(queued, history, due - 1), queued);
+  const restored = normalizeRedriveSubscriptions(queued, due);
+  assert.deepEqual(restored, queued);
+  const pushed = deliverRedriveReports(restored, history, due);
+  assert.equal(pushed.inbox.length, 1);
+  assert.equal(pushed.inbox[0].deliveredAt, due);
+  assert.deepEqual(pushed.inbox[0].changes.map(change => [change.id, change.code, change.transition, change.scheduledAt]), [
+    ['daily', 'REDRIVE_SUCCESS_LOW', 'opened', monday], ['daily', 'REDRIVE_SUCCESS_DROP', 'opened', monday],
+    ['scoped', 'REDRIVE_SUCCESS_LOW', 'opened', monday], ['scoped', 'REDRIVE_SUCCESS_DROP', 'opened', monday],
+  ]);
+  assert.equal(nextSubscriptionAt(pushed), monday + DAY_MS);
+  assert.ok(pushed.subscriptions.every(item => item.pending.length === 0 && item.reports.length === 1));
+  assert.deepEqual(deliverRedriveReports(normalizeRedriveSubscriptions(pushed, due), history, due), pushed);
+  const forgotten = removeRedriveSubscriptions(pushed, item => item.sourceId === 'source', due);
+  assert.deepEqual(forgotten.inbox[0].changes.map(item => item.id), ['daily', 'daily']);
+  const revised = updateRedriveSubscriptions(forgotten, { ...policy, minSuccessPercent: 70 }, due);
+  assert.deepEqual(revised.inbox, []);
+});
+
+test('silence holds pushes while reports continue, cancels reverted changes and releases only unresolved changes', () => {
+  const policy = { ...subscribe, mergeMinutes: 5 };
+  const initial = updateRedriveSubscriptions(empty, policy, monday - 1);
+  const silenced = updateRedriveSubscriptions(initial, { action: 'silence', id: 'daily', minutes: 3 * 1440 }, monday - 1);
+  assert.equal(updateRedriveSubscriptions(silenced, policy, monday), silenced);
+  const history = redriveDays([10, 1, 2, 10]);
+  const queued = deliverRedriveReports(silenced, history, monday);
+  assert.equal(nextSubscriptionAt(queued), monday + DAY_MS);
+  const afterDropRecovered = deliverRedriveReports(queued, history, monday + DAY_MS);
+  assert.equal(afterDropRecovered.subscriptions[0].reports.length, 2);
+  assert.deepEqual(afterDropRecovered.subscriptions[0].pending.map(change => change.code), ['REDRIVE_SUCCESS_LOW']);
+  const resumed = updateRedriveSubscriptions(afterDropRecovered, { action: 'resume', id: 'daily' }, monday + DAY_MS);
+  assert.equal(nextSubscriptionAt(resumed), monday + 5 * 60_000);
+  const pushed = deliverRedriveReports(resumed, history, monday + DAY_MS);
+  assert.deepEqual(pushed.inbox[0].changes, [{ id: 'daily', scheduledAt: monday, code: 'REDRIVE_SUCCESS_LOW', transition: 'opened' }]);
+  const mutedThroughRecovery = deliverRedriveReports(afterDropRecovered, history, monday + 2 * DAY_MS);
+  assert.deepEqual(mutedThroughRecovery.subscriptions[0].pending, []);
+  assert.deepEqual(mutedThroughRecovery.inbox, []);
+  assert.equal(mutedThroughRecovery.subscriptions[0].reports.length, 3);
+  const recovered = deliverRedriveReports(pushed, history, monday + 2 * DAY_MS);
+  assert.equal(recovered.subscriptions[0].pending[0].transition, 'recovered');
+  const reMuted = updateRedriveSubscriptions(recovered, { action: 'silence', id: 'daily', minutes: 20 }, monday + 2 * DAY_MS);
+  const until = monday + 2 * DAY_MS + 20 * 60_000;
+  assert.equal(nextSubscriptionAt(reMuted), until);
+  const delivered = deliverRedriveReports(normalizeRedriveSubscriptions(reMuted, until), history, until);
+  assert.deepEqual(delivered.inbox[1].changes.map(change => change.transition), ['recovered']);
+  assert.equal(redriveSubscriptionView(delivered, until).subscriptions[0].silencedUntil, null);
+});
+
+test('invalid silence and merge policies are rejected and legacy subscriptions do not resend delivered alerts', () => {
+  const initial = updateRedriveSubscriptions(empty, subscribe, monday - 1);
+  const silence = { id: 'daily', action: 'silence', minutes: 1 };
+  for (const fields of [{ minutes: 0 }, { minutes: 10081 }, { minutes: '5' }, { minutes: 1.5 }, { extra: 1 },
+    { id: 'missing' }, { action: 'resume' }]) {
+    assert.throws(() => updateRedriveSubscriptions(initial, { ...silence, ...fields }, monday - 1));
+  }
+  for (const mergeMinutes of [1441, '0', -1, null]) {
+    assert.throws(() => updateRedriveSubscriptions(initial, { ...subscribe, mergeMinutes }, monday - 1));
+  }
+  const history = redriveDays([10, 1]);
+  const delivered = deliverRedriveReports(initial, history, monday);
+  const damaged = structuredClone(delivered) as any;
+  damaged.inbox[0].changes.push({ ...damaged.inbox[0].changes[0], id: 'PRIVATE' }, damaged.inbox[0].changes[0]);
+  damaged.subscriptions[0].pending.push({ ...damaged.inbox[0].changes[0], queuedAt: monday }, { code: 'PRIVATE' });
+  damaged.subscriptions[0].silencedUntil = monday + 8 * DAY_MS;
+  assert.deepEqual(normalizeRedriveSubscriptions(damaged, monday), delivered);
+  delete damaged.inbox;
+  damaged.subscriptions[0].pending[0].queuedAt = monday + 1;
+  assert.deepEqual(normalizeRedriveSubscriptions(damaged, monday + 1).subscriptions[0].pending, []);
+  for (const field of ['mergeMinutes', 'pending', 'silencedUntil']) delete damaged.subscriptions[0][field];
+  const legacy = normalizeRedriveSubscriptions(damaged, monday);
+  assert.equal(legacy.subscriptions[0].mergeMinutes, 0);
+  assert.deepEqual(deliverRedriveReports(legacy, history, monday + DAY_MS).inbox, []);
+});
+
+test('push history is bounded even when every subscription changes every day', () => {
+  let state = empty;
+  for (let index = 0; index < 8; index++) state = updateRedriveSubscriptions(state, { ...subscribe,
+    id: `scope-${index}`.padEnd(32, 'a'), minSuccessPercent: 90 }, monday - 1);
+  const history = redriveDays(Array.from({ length: 22 }, (_, index) => index % 2 ? 0 : 10));
+  for (let day = 0; day < 21; day++) state = deliverRedriveReports(state, history, monday + day * DAY_MS);
+  assert.equal(state.inbox.length, 12);
+  assert.ok(state.inbox.every(push => push.changes.length === 16));
+  assert.ok(Buffer.byteLength(JSON.stringify(state)) < 96 * 1024);
+  assert.deepEqual(normalizeRedriveSubscriptions(state, monday + 20 * DAY_MS), state);
+  assert.deepEqual(redriveSubscriptionView(state, monday + 50 * DAY_MS).inbox, []);
+});
 
 test('subscriptions close complete UTC periods, keep independent scope and send only threshold transitions', () => {
   const global = updateRedriveSubscriptions(empty, subscribe, monday - 1);

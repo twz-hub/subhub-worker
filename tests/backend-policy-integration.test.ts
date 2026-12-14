@@ -6,7 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'yaml';
 import { FINGERPRINT_VERSION } from '../src/parser';
-import { CAPACITY_RETRY_INDEX, CAPACITY_RETRY_LIMIT } from '../src/capacity-retries';
+import { CAPACITY_RETRY_INDEX, CAPACITY_RETRY_LIMIT, capacityCleanupView, cleanupAlarmAt, cleanupFailed,
+  normalizeCapacityCleanup } from '../src/capacity-retries';
 import { NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS, NEGOTIATION_AUDIT_RETENTION_MS } from '../src/export-negotiation-audit';
 import { allocateProbes, normalizeProbeFairness, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
 import { createSchedulerState } from '../src/scheduler';
@@ -65,12 +66,17 @@ function fixture(context: TestContext) {
   let rejectCapacityWrite = false;
   let rejectArchiveWrite = false;
   let rejectFairnessWrite = false;
+  let rejectReviewWrite = false;
   let rejectCleanup = false;
   let alarm: number | null = null;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => {
+      if (rejectReviewWrite && values['probe-recovery-reviews']) {
+        rejectReviewWrite = false;
+        throw new Error('REVIEW_STORE_UNAVAILABLE');
+      }
       if (rejectFairnessWrite && values['probe-fairness']) {
         rejectFairnessWrite = false;
         throw new Error('PROBE_STORE_UNAVAILABLE');
@@ -114,6 +120,7 @@ function fixture(context: TestContext) {
     dropAlarm() { alarm = null; },
     failCleanup() { rejectCleanup = true; },
     failFairnessWrite() { rejectFairnessWrite = true; },
+    failReviewWrite() { rejectReviewWrite = true; },
     failCapacityWrite() { rejectCapacityWrite = true; },
     failArchiveWrite() { rejectArchiveWrite = true; },
     async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
@@ -705,8 +712,111 @@ test('damaged receipt index is visible to admins and failed cleanup never delete
   assert.equal(metrics.nextExpiryAt, null);
   assert.equal(metrics.nextCleanupAt, metrics.lastFailureAt + 60_000);
   assert.equal(metrics.consecutiveFailures, 1);
+  assert.equal(metrics.backlogAlert.level, 'critical');
+  assert.deepEqual(metrics.backlogEvents.map((event: any) => [event.transition, event.reasons]), [['opened', ['invalid_index']]]);
   assert.equal(view.stored.get('capacity-retry-response:0'), 'PRIVATE_RESPONSE');
   assert.doesNotMatch(JSON.stringify(metrics), /PRIVATE|keyHash|slot/);
+});
+
+test('unreadable cleanup state never reports a recovery or a fabricated count and damaged event data is discarded', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const initial = normalizeCapacityCleanup(undefined, now);
+  const failed = cleanupFailed(initial, 'request', now);
+  assert.deepEqual(failed.backlogEvents, []);
+  const warned = cleanupFailed(failed, 'request', now + 1);
+  assert.deepEqual(warned.backlogEvents, [{ transition: 'opened', trigger: 'request', indexValid: null,
+    openedAt: now + 1, at: now + 1, overdue: null, oldestOverdueMs: null, consecutiveFailures: 2 }]);
+  const previous = cleanupFailed(warned, 'alarm', now + 2);
+  assert.equal(previous.backlogEvents, warned.backlogEvents);
+  const damaged = { ...previous, backlogEvents: [null, { ...warned.backlogEvents[0], transition: 'recovered' },
+    { ...warned.backlogEvents[0], indexValid: true, overdue: 33, oldestOverdueMs: 0 },
+    { ...warned.backlogEvents[0], private: 'PRIVATE_VALUE' }, { ...warned.backlogEvents[0], at: now + 10 }] };
+  const restored = normalizeCapacityCleanup(damaged, now + 2);
+  assert.deepEqual(restored, previous);
+  const report = capacityCleanupView(undefined, restored, now + 2);
+  assert.equal(report.backlogAlert.level, 'warning');
+  assert.equal(report.backlogEvents[0].overdue, null);
+  assert.equal(report.nextCleanupAt, cleanupAlarmAt(Infinity, restored));
+  assert.equal(report.nextCleanupAt, now + 2 + 4 * 60_000);
+});
+
+test('cleanup backlog opens, escalates once and recovers only on a committed transaction across restarts', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const logs = context.mock.method(console, 'warn', () => {});
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  const read = async () => await (await view.call(path + '/idempotency/cleanup', 'admin')).json() as any;
+  const expiry = now + 86_400_000, until = expiry + 3_600_000;
+  view.stored.set('usage', { day: '2026-12-15', rows_read: 123, rows_written: 40_500 });
+  view.stored.set('scheduler', { ...createSchedulerState(now), quotaPausedUntil: until });
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  view.restart();
+  const initial = await (await view.call(path, 'admin')).json() as any;
+  const action = { action: 'silence', id: initial.incidents[0].id, minutes: 30, idempotencyKey: 'private-backlog' };
+  assert.equal((await view.call(path, 'admin', action)).status, 200);
+  now = expiry;
+  for (const attempts of [1, 2, 3, 4, 5]) {
+    view.failCleanup();
+    await view.tick();
+    const snapshot = await read();
+    assert.equal(snapshot.backlogAlert.level, attempts === 1 ? 'normal' : attempts < 4 ? 'warning' : 'critical');
+    assert.equal(snapshot.backlogAlert.openedAt, attempts === 1 ? null : expiry + 60_000);
+    assert.equal(snapshot.backlogEvents.length, attempts === 1 ? 0 : attempts < 4 ? 1 : 2);
+    assert.equal(snapshot.backlogEvents.some((event: any) => event.transition === 'recovered'), false);
+    assert.equal(snapshot.overdue, 1);
+    view.dropAlarm();
+    view.restart();
+    assert.deepEqual(await read(), snapshot);
+    assert.equal(view.alarm(), snapshot.nextCleanupAt);
+    now = snapshot.nextCleanupAt;
+  }
+  await view.tick();
+  view.restart();
+  const recovered = await read();
+  assert.equal(recovered.backlogAlert.level, 'normal');
+  assert.equal(recovered.backlogAlert.openedAt, null);
+  assert.deepEqual(recovered.backlogEvents.map((event: any) => [event.transition, event.level]),
+    [['recovered', 'normal'], ['escalated', 'critical'], ['opened', 'warning']]);
+  assert.equal(recovered.backlogEvents[0].durationMs, now - expiry - 60_000);
+  assert.equal(recovered.nextCleanupAt, null);
+  const notices = logs.mock.calls.map(call => call.arguments).filter(args => args[0] === 'capacity_cleanup_backlog');
+  assert.deepEqual(notices.map(([, event]) => event.transition), ['opened', 'escalated', 'recovered']);
+  assert.doesNotMatch(JSON.stringify([notices, recovered]), /private-backlog|[a-f0-9]{64}|slot|keyHash|incidents/);
+});
+
+test('overdue batch size and age trigger even on immediate catch-up without alerting for on-time batches', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), path = '/api/ops/capacity-alerts/idempotency/cleanup';
+  const read = async () => await (await view.call(path, 'admin')).json() as any;
+  const until = now + 3_600_000;
+  view.stored.set('scheduler', { ...createSchedulerState(now), quotaPausedUntil: until });
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  const seed = (count: number, delay: number) => {
+    view.stored.set(CAPACITY_RETRY_INDEX, Array.from({ length: count }, (_, slot) => ({ slot, expiresAt: now - delay,
+      keyHash: slot.toString(16).padStart(64, '0'), responseHash: 'c'.repeat(64), requestHash: 'd'.repeat(64) })));
+    view.restart();
+  };
+  seed(32, 59_999);
+  await view.tick();
+  assert.deepEqual((await read()).backlogEvents, []);
+  for (const [count, delay, level, reason] of [[8, 60_000, 'warning', 'overdue_count'], [24, 60_000, 'critical', 'overdue_count'],
+    [1, 300_000, 'warning', 'overdue_age'], [1, 3_600_000, 'critical', 'overdue_age']] as const) {
+    now += 1000;
+    seed(count, delay);
+    const before = await read();
+    assert.equal(before.backlogAlert.level, level);
+    assert.deepEqual(before.backlogAlert.reasons, [reason]);
+    assert.equal(before.backlogAlert.openedAt, null);
+    await view.tick();
+    const snapshot = await read();
+    assert.equal(snapshot.backlogAlert.level, 'normal');
+    assert.equal(snapshot.backlogEvents.length, before.backlogEvents.length + 2);
+    assert.equal(snapshot.backlogEvents[0].transition, 'recovered');
+    assert.equal(snapshot.backlogEvents[1].overdue, count);
+    assert.equal(snapshot.backlogEvents[1].oldestOverdueMs, delay);
+    assert.deepEqual(snapshot.backlogEvents[1].reasons, [reason]);
+  }
 });
 
 test('expired capacity slots are physically reclaimed before a successful key reuse even without an alarm', async context => {
@@ -880,6 +990,57 @@ test('emergency recovery requires a live confirmed decision, is atomic across al
   assert.ok(review.entries.every((entry: any) => entry.auditRetained));
   assert.doesNotMatch(JSON.stringify(review), /alpha|zulu|nodeId|sourceId|PRIVATE/);
   assert.equal((await view.call(approve + '/review?actor=admin', 'admin')).status, 400);
+});
+
+test('review tags enforce revisions across aliases, isolate failed writes and audit changes without free text', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), path = '/api/health/probe-fairness/emergency-recovery', review = path + '/review';
+  const alias = review.replace('/api/', '/api/v1/');
+  const read = async (suffix = '') => await (await view.call(review + suffix, 'admin')).json() as any;
+  const approval = { expectedDecisionAt: now - 1000, expectedCooldownUntil: now + 60_000, confirmed: true };
+  assert.equal((await view.call(path, 'admin', approval)).status, 409);
+  const initial = await read();
+  const { auditId, revision: expectedRevision } = initial.entries[0];
+  const body = { auditId, expectedRevision, tags: ['needs_follow_up', 'policy_tuning'] };
+  for (const route of [alias, review]) {
+    assert.equal((await view.call(route, undefined, body)).status, 401);
+    assert.equal((await view.call(route, 'reader', body)).status, 403);
+    assert.equal((await view.call(route + '?tag=confirmed', 'admin', body)).status, 400);
+  }
+  assert.equal((await view.call(alias, 'admin', { ...body, tags: ['PRIVATE_FREE_TEXT'] })).status, 400);
+  assert.equal((await view.call(alias, 'admin', { ...body, reason: 'PRIVATE_FREE_TEXT' })).status, 400);
+  view.failReviewWrite();
+  assert.equal((await view.call(alias, 'admin', body)).status, 500);
+  assert.deepEqual(await read(), initial);
+  const alternatives = [body, { ...body, tags: ['confirmed'] }];
+  const attempts = await Promise.all(alternatives.map((input, index) => view.call(index ? alias : review, 'admin', input)));
+  assert.deepEqual(attempts.map(response => response.status).sort(), [200, 409]);
+  const winner = attempts.findIndex(response => response.ok);
+  const result = await attempts[winner].json() as any;
+  const [entry] = result.entries;
+  assert.equal(entry.revision, 1);
+  assert.equal(entry.auditId, auditId);
+  assert.equal(entry.auditRetained, true);
+  assert.deepEqual(entry.tags, alternatives[winner].tags);
+  await view.waitForAudit();
+  view.restart();
+  now += 1000;
+  const retry = await view.call(alias, 'admin', alternatives[winner]);
+  assert.deepEqual((await retry.json() as any).entries, [entry]);
+  const filtered = await read(`?tag=${entry.tags[0]}&outcome=rejected`);
+  assert.deepEqual(filtered.entries, [entry]);
+  assert.equal(filtered.statistics.byTag[entry.tags[0]].byOutcome.rejected, 1);
+  assert.equal((await read('?tag=untagged')).statistics.total, 0);
+  assert.equal((await view.call(review, 'admin', { ...body, expectedRevision: 1, tags: [] })).status, 200);
+  assert.equal((await read('?tag=untagged')).statistics.total, 1);
+  await view.waitForAudit();
+  const edits = (view.stored.get('audit-log') as any).entries.filter((item: any) => item.action === `POST ${review}`);
+  assert.deepEqual(edits.slice(-5).map((item: any) => item.status), [500, 200, 409, 200, 200]);
+  assert.doesNotMatch(JSON.stringify([edits, view.stored.get('probe-recovery-reviews')]), /PRIVATE_FREE_TEXT/);
+  now += 7 * 86_400_000;
+  assert.equal((await view.call(review, 'admin', { ...body, expectedRevision: 2 })).status, 409);
+  assert.deepEqual((await read()).entries, []);
 });
 
 test('an interrupted asynchronous audit write cannot link an older recovery review to a later decision', async context => {

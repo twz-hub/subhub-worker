@@ -260,6 +260,68 @@ test('only admins manage report subscriptions, with strict policies, persisted c
   assert.equal(view.changes(), before);
 });
 
+test('silenced subscriptions merge due changes once across paused alarms, failed commits and explicit resumes', async context => {
+  const view = fixture(context);
+  const midnight = Date.parse('2026-12-13T00:00:00Z'), due = midnight + 10 * 60_000, until = due + 30 * 60_000;
+  view.stored.set('scheduler', { ...createSchedulerState(view.time()), quotaPausedUntil: until });
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  view.stored.set('redrive-history', { version: 1, days: [
+    { day: '2026-12-12', total: [10, 1, 0, 0, 0, 0], sources: { source: [10, 1, 0, 0, 0, 0] } },
+  ] });
+  view.dropAlarm();
+  view.restart();
+  const read = async () => (await (await view.call(subscriptionsPath)).json() as any);
+  const policy = { action: 'subscribe', minSuccessPercent: 80, cadence: 'daily' };
+  const mute = { action: 'silence', minutes: 730, id: 'all' };
+  const alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  for (const [id, mergeMinutes] of [['all', 5], ['source', 10], ['manual', 0]]) {
+    assert.equal((await view.call(subscriptionsPath, { ...policy, id, mergeMinutes })).status, 200);
+  }
+  assert.equal((await view.call(alias, mute, 'reader')).status, 403);
+  assert.equal((await view.call(alias, { ...mute, minutes: 0 })).status, 400);
+  assert.equal((await view.call(alias, mute)).status, 200);
+  assert.equal((await view.call(alias, { ...mute, id: 'manual', minutes: 750 })).status, 200);
+  assert.equal(view.alarm(), midnight);
+  await view.step();
+  const queued = await read();
+  assert.deepEqual(queued.inbox, []);
+  assert.deepEqual(queued.subscriptions.map((item: any) => item.nextPushAt), [due, due, due + 20 * 60_000]);
+  assert.ok(queued.subscriptions.every((item: any) => item.reports.length === 1 && item.pending.length === 1));
+  await view.waitForAudit();
+  view.dropAlarm();
+  view.restart();
+  assert.deepEqual(await read(), queued);
+  assert.equal(view.alarm(), due);
+  const before = view.queries.length;
+  view.failSubscriptionOnce();
+  await view.step();
+  assert.equal(view.alarm(), due + 60_000);
+  assert.deepEqual((view.stored.get('redrive-subscriptions') as any).inbox, []);
+  await view.step();
+  assert.equal(view.queries.length, before);
+  const delivered = await read();
+  assert.equal(delivered.inbox.length, 1);
+  assert.deepEqual(delivered.inbox[0].changes.map((item: any) => item.id), ['all', 'source']);
+  assert.equal(delivered.inbox[0].deliveredAt, due + 60_000);
+  assert.equal(view.alarm(), due + 20 * 60_000);
+  const resume = { action: 'resume', id: 'manual' };
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(alias, resume)).status, 500);
+  assert.deepEqual(await read(), delivered);
+  assert.equal((await view.call(alias, resume)).status, 200);
+  assert.ok(view.alarm()! <= view.time() + 1000);
+  await view.step();
+  view.restart();
+  const final = await read();
+  assert.equal(final.inbox.length, 2);
+  assert.deepEqual(final.inbox[0].changes.map((item: any) => item.id), ['manual']);
+  assert.ok(final.subscriptions.every((item: any) => item.nextPushAt === null));
+  assert.doesNotMatch(JSON.stringify(final.inbox), /PRIVATE|\.invalid|sourceId/);
+  assert.equal((await view.call(alias, resume)).status, 200);
+  await view.tick(1000);
+  assert.deepEqual((await read()).inbox, final.inbox);
+});
+
 test('alarms deliver final redrive outcomes once across quota pauses, failed inbox commits and restarts', async context => {
   const view = fixture(context);
   const midnight = Date.parse('2026-12-13T00:00:00Z');

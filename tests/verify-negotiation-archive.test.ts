@@ -135,16 +135,17 @@ function batchFixture(context: TestContext) {
     writeFileSync(join(root, file), bytes);
     return { file, sha256: checksum(bytes) };
   };
-  const run = (status: number, manifest: unknown, ...args: string[]) => {
+  const execute = (nodeArgs: string[], status: number, manifest: unknown, ...args: string[]) => {
     const body = Buffer.isBuffer(manifest) ? manifest : Buffer.from(JSON.stringify(manifest, null, 2));
     writeFileSync(path, body);
-    const result = spawnSync(process.execPath, [cli, '--manifest', path, ...args], { encoding: 'utf8', timeout: 30_000 });
+    const result = spawnSync(process.execPath, [...nodeArgs, cli, '--manifest', path, ...args], { encoding: 'utf8', timeout: 30_000 });
     assert.equal(result.status, status, result.stderr + result.stdout);
     assert.deepEqual(readFileSync(path), body);
     assert.doesNotMatch(result.stderr + result.stdout, /PRIVATE|singbox|PROTOCOL_NOT_NEGOTIATED|[a-f0-9]{64}/i);
     return JSON.parse(result.stdout);
   };
-  return { root, path, save, run };
+  const run = (status: number, manifest: unknown, ...args: string[]) => execute([], status, manifest, ...args);
+  return { root, path, save, run, execute };
 }
 
 test('batch CLI can validate a full JSON and NDJSON cursor chain and identify individually valid but incomplete sets', context => {
@@ -225,4 +226,81 @@ test('batch CLI rejects malformed manifests, aliases, path traversal and linked 
   assert.equal(result.items.at(-3).error, 'INVALID_MANIFEST_ITEM');
   assert.equal(result.items.at(-2).ok, true);
   assert.equal(result.items.at(-1).error, 'INVALID_MANIFEST_ITEM');
+});
+
+test('batch checkpoints preserve cursor continuity across process restarts and reuse only successful pages', context => {
+  const { root, save, run } = batchFixture(context);
+  const checkpoint = join(root, 'PRIVATE_resume');
+  const first = save('PRIVATE_1.json', download('limit=1'));
+  const middle = save('PRIVATE_2.ndjson', download('format=ndjson&limit=1&before=3'));
+  const last = save('PRIVATE_3.json', download('limit=1&before=2'));
+  const manifest = { version: 1, files: [first, middle, last], requireComplete: true };
+  assert.deepEqual(run(3, manifest, '--checkpoint', checkpoint, '--max-items', '1'),
+    { ok: false, error: 'BATCH_PAUSED', total: 3, completed: 1 });
+  assert.doesNotMatch(readFileSync(checkpoint, 'utf8'), /PRIVATE|singbox|degraded|PROTOCOL_NOT_NEGOTIATED/);
+  assert.equal(run(3, manifest, '--resume', checkpoint, '--max-items', '1').completed, 2);
+  const completed = run(0, manifest, '--resume', checkpoint);
+  assert.deepEqual(completed, { ...run(0, manifest), reused: 2 });
+  save(first.file, download());
+  const changed = run(1, manifest, '--resume', checkpoint);
+  assert.equal(changed.reused, 2);
+  assert.equal(changed.items[0].checksumMatches, false);
+  assert.deepEqual(changed.continuity, { ok: false, itemNumber: 1, error: 'UNVERIFIED_PAGE' });
+  save(first.file, download('limit=1'));
+  assert.deepEqual(run(0, manifest, '--resume', checkpoint), completed);
+  const missing = { ...manifest, files: [first, last] };
+  const another = join(root, 'PRIVATE_other');
+  run(3, missing, '--checkpoint', another, '--max-items', '1');
+  assert.deepEqual(run(1, missing, '--resume', another).continuity, { ok: false, itemNumber: 2, error: 'CURSOR_MISMATCH' });
+});
+
+test('batch cancellation finishes the current item and a restart resumes from the last atomic checkpoint', context => {
+  const { root, save, execute, run } = batchFixture(context);
+  const files = [save('PRIVATE_a.json', download()), save('PRIVATE_b.json', download())];
+  const manifest = { version: 1, files };
+  for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143], ['writeFailure', 2]] as const) {
+    const checkpoint = join(root, `PRIVATE_${signal}`);
+    const hook = `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if ('${signal}' === 'writeFailure') throw new Error('PRIVATE_ERROR');
+        rename(from, to);
+        process.emit('${signal}');
+      };
+      syncBuiltinESMExports();`;
+    const result = execute(['--import', `data:text/javascript,${encodeURIComponent(hook)}`], status, manifest, '--checkpoint', checkpoint);
+    if (status === 2) assert.deepEqual(result, { ok: false, error: 'CHECKPOINT_WRITE_FAILED', itemNumber: 1 });
+    else assert.deepEqual(result, { ok: false, error: 'BATCH_CANCELLED', signal, total: 2, completed: 1 });
+    assert.equal(run(0, manifest, '--resume', checkpoint).reused, status === 2 ? 0 : 1);
+  }
+});
+
+test('batch checkpoints reject conflicting options, existing files, different manifests and stale or damaged state', context => {
+  const { root, path, save, run, execute } = batchFixture(context);
+  const first = save('PRIVATE_1.json', download());
+  const missing = 'PRIVATE_missing.json';
+  const manifest = { version: 1, files: [first, { ...first, file: missing }] };
+  const checkpoint = join(root, 'PRIVATE_progress');
+  for (const args of [['--max-items', '1'], ['--checkpoint', checkpoint, '--resume', checkpoint],
+    ['--resume', checkpoint, '--max-items', '0'], ['--checkpoint', checkpoint, '--max-items', '321']]) {
+    assert.equal(run(2, manifest, ...args).error, 'INVALID_ARGUMENTS');
+  }
+  run(3, manifest, '--checkpoint', checkpoint, '--max-items', '1');
+  const original = readFileSync(checkpoint);
+  for (const existing of [path, checkpoint, join(root, first.file), join(root, missing)]) {
+    assert.equal(run(2, manifest, '--checkpoint', existing).error, 'CHECKPOINT_CREATE_FAILED');
+  }
+  const stale = 'INVALID_OR_STALE_CHECKPOINT';
+  assert.equal(run(2, { ...manifest, requireComplete: true }, '--resume', checkpoint).error, stale);
+  assert.equal(execute(['--import', 'data:text/javascript,Date.now=()=>86400000%2Bnew%20Date().getTime()'],
+    2, manifest, '--resume', checkpoint).error, stale);
+  assert.deepEqual(readFileSync(checkpoint), original);
+  assert.deepEqual(readFileSync(join(root, first.file)), download());
+  for (const text of ['{', original.toString().replace('"checked":"1"', '"checked":"11"'), 'x'.repeat(1025)]) {
+    writeFileSync(checkpoint, text);
+    assert.equal(run(2, manifest, '--resume', checkpoint).error, stale);
+  }
+  writeFileSync(checkpoint, original);
+  linkSync(checkpoint, join(root, 'PRIVATE_alias'));
+  assert.equal(run(2, manifest, '--resume', checkpoint).error, stale);
 });

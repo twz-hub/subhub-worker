@@ -685,8 +685,14 @@ const routes: Record<string, Handler> = {
     return ok(ctx.env.CLOUD.probeFairnessAudit());
   },
   'GET /api/health/probe-fairness/emergency-recovery/review': async ctx => {
-    if (ctx.url.search) throw new PublicError('紧急恢复复盘不接受查询参数');
     if (!ctx.env.CLOUD?.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.probeRecoveryReview(ctx.url.searchParams));
+  },
+  'POST /api/health/probe-fairness/emergency-recovery/review': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('复盘标签更新不接受查询参数');
+    if (!ctx.env.CLOUD?.updateProbeRecoveryTags || !ctx.env.CLOUD.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
+    if (!await ctx.env.CLOUD.updateProbeRecoveryTags(ctx.data)) return fail('复盘已过期或标签版本已变更，请刷新后重试', 409);
     return ok(ctx.env.CLOUD.probeRecoveryReview());
   },
   'POST /api/health/probe-fairness/emergency-recovery': async ctx => {
@@ -1469,6 +1475,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
   'POST /api/health/probe-fairness/emergency-recovery',
+  'POST /api/health/probe-fairness/emergency-recovery/review',
   'POST /api/subs/changes/redrive-budget/subscriptions',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
