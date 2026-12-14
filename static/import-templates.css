@@ -117,7 +117,29 @@ body.light .template-warning { color: #814200; }
 .template-batch-groups label .input { display: block; width: 100%; min-width: 0; min-height: 44px; margin-top: 4px; }
 .template-batch-groups button { min-height: 44px; white-space: normal; }
 .template-batch-groups #templateBatchGroupStatus:not(:empty) { flex: 1 1 100%; margin: 0; color: var(--text-dim); }
-.template-batch-groups [hidden] { display: none; }
+.template-batch-renewal [hidden] { display: none; }
+.template-group-renewal:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 8px;
+  border-inline-start: 3px solid var(--accent);
+  padding: 10px;
+  background: var(--panel);
+}
+.template-group-renewal #templateBatchGroupSummary {
+  flex: 1 1 100%;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.template-group-renewal button, #templateBatchGroupStart { max-width: 100%; margin-inline-end: 0; }
+.template-batch-renewal:has(.template-group-renewal:not([hidden])) #templateBatchList {
+  border-inline-start: 3px solid var(--accent);
+  padding-inline-start: 8px;
+}
 #templateBatchEmpty { flex: 1 1 100%; margin: 0; color: var(--text-dim); }
 #templateImportPreview { flex: 1 0 100%; min-width: 0; }
 .template-transfer-list { list-style: none; margin: 0; padding: 0; }
@@ -156,6 +178,7 @@ body.light .template-warning { color: #814200; }
   outline-offset: 2px;
 }
 @media (max-width: 480px) {
+  .template-group-renewal button { flex: 1 1 100%; }
   .template-transfer-choice { flex-basis: 100%; }
   :is(.template-transfer, .template-versions) :is(select, button), .template-transfer input::file-selector-button { min-height: 44px; }
 }

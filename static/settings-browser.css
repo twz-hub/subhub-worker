@@ -118,6 +118,20 @@
   margin: 0;
   font-size: .875rem;
 }
+.settings-audit-presets { display: flex; flex-wrap: wrap; gap: .5rem; }
+.settings-audit-presets button[aria-pressed="true"] {
+  border-color: var(--accent);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: .25em;
+}
+.settings-audit-policy summary .settings-audit-reminder:not(:empty) {
+  display: block;
+  margin: .375rem 0 0;
+  padding-inline-start: .625rem;
+  border-inline-start: 4px solid var(--warn);
+  font-weight: 600;
+}
 .settings-alert-trend:not([hidden]) {
   margin-block: 1rem;
   padding: .75rem;
@@ -130,6 +144,34 @@
 .settings-alert-trend .select + .select { flex-basis: 300px; }
 .settings-alert-trend :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-alert-trend [role="status"] { margin-bottom: 0; font-size: .875rem; }
+.settings-alert-comparison { border-block-start: 1px solid var(--border); margin-block-start: .75rem; }
+.settings-alert-comparison h4 { margin: 0; font-size: .9375rem; }
+.settings-alert-comparison .select { flex-basis: 320px; }
+.settings-alert-periods {
+  display: grid;
+  gap: .5rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  margin-top: .5rem;
+}
+.settings-alert-periods button {
+  display: grid;
+  align-content: start;
+  justify-content: start;
+  gap: .25rem;
+  padding: .75rem;
+  text-align: start;
+  background: var(--bg);
+  min-height: 44px;
+  height: auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.settings-alert-periods button:disabled { opacity: 1; color: var(--text-dim); cursor: default; }
+.settings-alert-periods button[aria-pressed="true"] { border-color: var(--accent); }
+.settings-alert-periods button[aria-pressed="true"] strong { text-decoration: underline; text-underline-offset: .25em; }
+.settings-alert-comparison .hint { margin-bottom: 0; }
 .settings-alert-bars {
   display: grid;
   grid-auto-flow: column;
@@ -150,7 +192,7 @@
   font-size: .8rem;
   cursor: pointer;
 }
-.settings-alert-bars button:disabled { cursor: default; opacity: 1; color: var(--muted); }
+.settings-alert-bars button:disabled { cursor: default; opacity: 1; color: var(--text-dim); }
 .settings-alert-bars button:enabled:hover { border-color: var(--accent); }
 .settings-alert-bars button[aria-pressed="true"] {
   border-color: var(--accent);

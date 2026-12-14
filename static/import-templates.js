@@ -13,7 +13,7 @@
   const shareHour = 3600000;
   const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
   let generatedShare = null, deadlineTimer = null, registryLabels = [];
-  let batchShares = [], batchIssuedAt = null;
+  let batchShares = [], batchIssuedAt = null, batchGroupPlan = null;
   const batchGroups = new Map();
   let batchGroupSequence = 0, batchFilter = 'all', dissolvingGroup = null;
   let previewedShare = null, copySequence = 0;
@@ -829,6 +829,7 @@
     const name = batchGroups.get(batchFilter);
     const entries = visibleBatch();
     if (dissolvingGroup !== batchFilter) {
+      if (batchGroupPlan) reviseBatch();
       dissolvingGroup = batchFilter;
       controls.BatchDissolve.textContent = '确认解散当前组';
       controls.BatchKeepGroup.hidden = false;
@@ -899,6 +900,55 @@
     add('p', 'BatchEmpty', '当前组还没有分享码。切回全部分组，勾选后移入此组。');
   }
 
+  function renewableGroupMembers() {
+    if (!storageKey || batchFilter === 'all' || controls.BatchFilter.value !== batchFilter ||
+        (batchFilter && !batchGroups.has(batchFilter)) || !durations.has(controls.BatchDuration.value)) return [];
+    return visibleBatch().filter(entry => saved.includes(entry.template) && !renewalBlocked(entry.id));
+  }
+
+  function previewGroupRenewal() {
+    const entries = renewableGroupMembers();
+    if (!entries.length || batchGroupPlan) return;
+    cancelDissolve();
+    resetBatchOutput();
+    batchGroupPlan = {
+      folder: batchFilter, name: batchGroups.get(batchFilter) || '未分组',
+      entries, duration: controls.BatchDuration.value, time: Date.now(),
+    };
+    refreshDeadlines();
+    if (batchGroupPlan) controls.BatchGroupSummary.focus();
+  }
+
+  function groupPlanCurrent(plan, now) {
+    if (plan.folder !== batchFilter || plan.duration !== controls.BatchDuration.value) return false;
+    const members = renewableGroupMembers();
+    return members.length === plan.entries.length && members.every((entry, index) =>
+      entry === plan.entries[index] && (entry.expiresAt <= plan.time) === (entry.expiresAt <= now));
+  }
+
+  function confirmGroupRenewal() {
+    if (!batchGroupPlan || batchIssuedAt !== null) return;
+    const now = Date.now();
+    if (!groupPlanCurrent(batchGroupPlan, now)) return refreshDeadlines();
+    return issueBatch(batchGroupPlan.entries, now, batchGroupPlan);
+  }
+
+  function buildGroupPreview(add) {
+    const panel = add('div', 'BatchGroupPreview');
+    panel.className = 'template-group-renewal';
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', '整组续期');
+    const summary = add('p', 'BatchGroupSummary', '', null, panel);
+    summary.tabIndex = -1;
+    summary.setAttribute('aria-live', 'polite');
+    add('button', 'BatchGroupConfirm', '确认整组续期并复制', confirmGroupRenewal, panel)
+      .setAttribute('aria-describedby', 'templateBatchGroupSummary');
+    add('button', 'BatchGroupCancel', '', () => {
+      reviseBatch();
+      controls.BatchGroupStart.focus();
+    }, panel);
+  }
+
   function buildBatchRenewal() {
     const section = document.createElement('details');
     section.id = 'templateBatchRenewal';
@@ -918,9 +968,10 @@
       return node;
     }
     add('summary', 'BatchTitle');
-    add('p', 'BatchHelp', `仅列出本页生成的最近 ${limit} 个限时码，不含收到的分享码。新码默认未分组。分组仅在本页管理，不写入分享码。刷新或切换账号后清空。`);
+    add('p', 'BatchHelp', `仅列出本页生成的最近 ${limit} 个限时码，不含收到的分享码。筛选单个组后可直接预览整组续期，无需勾选。新码默认未分组。分组仅在本页管理，不写入分享码。刷新或切换账号后清空。`);
     buildBatchGroups(add);
     renewalDuration(section, 'BatchDuration', '统一续期时长', reviseBatch);
+    add('button', 'BatchGroupStart', '', previewGroupRenewal).setAttribute('aria-controls', 'templateBatchList templateBatchGroupPreview');
     add('button', 'BatchAll', '', () => {
       const rows = visibleBatch();
       const select = rows.some(entry => !entry.box.disabled && !entry.box.checked);
@@ -935,6 +986,7 @@
       controls.Picker.focus();
     });
     add('ul', 'BatchList').setAttribute('aria-labelledby', 'templateBatchTitle');
+    buildGroupPreview(add);
     add('p', 'BatchPreview').setAttribute('aria-live', 'polite');
     add('button', 'BatchCopy', '批量续期并复制新码', copyBatch).setAttribute('aria-describedby', 'templateBatchPreview');
     add('p', 'BatchResult').setAttribute('role', 'status');
@@ -959,6 +1011,7 @@
   function resetBatchOutput() {
     if (batchIssuedAt !== null) copySequence++;
     batchIssuedAt = null;
+    batchGroupPlan = null;
     controls.BatchResult.textContent = '';
     controls.BatchOutput.value = '';
     controls.BatchOutput.hidden = true;
@@ -1007,18 +1060,27 @@
   }
 
   function renderBatchRenewal(now, reminder) {
+    const stale = batchGroupPlan && batchIssuedAt === null && !groupPlanCurrent(batchGroupPlan, now);
+    const returnFocus = stale && [controls.BatchGroupSummary, controls.BatchGroupConfirm, controls.BatchGroupCancel].includes(document.activeElement);
+    if (stale) {
+      resetBatchOutput();
+      controls.BatchResult.textContent = '分组、时长或到期状态已变化，请重新预览整组续期。本次未复制。';
+    }
     const duration = controls.BatchDuration.value;
-    let available = 0, selected = 0, expired = 0;
-    for (const { template, id, expiresAt, note, box, text, folder } of visibleBatch()) {
+    const rows = visibleBatch();
+    let available = 0, checked = 0, selected = 0, expired = 0;
+    for (const entry of rows) {
+      const { template, id, expiresAt, note, box, text, folder } = entry;
       box.disabled = renewalBlocked(id);
       if (box.disabled) box.checked = false;
       else available++;
+      if (box.checked) checked++;
       const warning = box.disabled ? (registryInvalid ? ' · 记录异常' : ' · 本机已停用') :
         reminder ? reminder(expiresAt) : expiresAt <= now ? ' · 已过期' : '';
       let content = `${batchGroups.get(folder) || '未分组'} · 「${template.name}」 · 原码${shareDetails({ expiresAt, note })}${warning}`;
-      if (box.checked) {
+      if (batchGroupPlan ? batchGroupPlan.entries.includes(entry) : box.checked) {
         selected++;
-        if (expiresAt <= now) expired++;
+        if (expiresAt <= (batchGroupPlan && batchIssuedAt !== null ? batchIssuedAt : now)) expired++;
         const deadline = renewalDeadline(expiresAt, duration, batchIssuedAt ?? now);
         if (deadline) content += ` → 第 ${selected} 行 · 新码${batchIssuedAt === null ? '预计' : ''}${shareDeadline(deadline)}` +
           (batchIssuedAt !== null && reminder ? reminder(deadline) : '');
@@ -1027,45 +1089,67 @@
       text.className = warning ? 'template-warning' : '';
     }
     controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}`;
-    controls.BatchAll.textContent = available && selected === available ? '取消全选' : '全选可续期';
+    controls.BatchAll.textContent = available && checked === available ? '取消全选' : '全选可续期';
     controls.BatchAll.disabled = !available;
     controls.BatchMove.disabled = !movableShares().length;
-    controls.BatchCopy.disabled = !selected || !durations.has(duration);
+    controls.BatchGroupStart.hidden = batchFilter === 'all' || !!batchGroupPlan;
+    controls.BatchGroupStart.disabled = !renewableGroupMembers().length;
+    controls.BatchGroupStart.textContent = `预览整组续期（${available}）`;
+    controls.BatchGroupPreview.hidden = !batchGroupPlan;
+    controls.BatchGroupConfirm.hidden = batchIssuedAt !== null;
+    controls.BatchGroupCancel.textContent = batchIssuedAt === null ? '取消整组预览' : '关闭结果并返回勾选';
+    const summary = batchGroupPlan ?
+      `「${batchGroupPlan.name}」整组${batchIssuedAt === null ? '预览' : '结果'} · 续期 ${selected}/${rows.length}，跳过 ${rows.length - selected} 个不可续期码。` +
+      `延长 ${durations.get(duration)}，其中 ${expired} 个已过期码从复制时起算，其余从原截止时间延长。` +
+      '按上方行号生成，与勾选无关。保留备注，原码不变。' : '';
+    if (controls.BatchGroupSummary.textContent !== summary) controls.BatchGroupSummary.textContent = summary;
+    if (returnFocus) (controls.BatchGroupStart.disabled ? controls.BatchDuration : controls.BatchGroupStart).focus();
+    controls.BatchCopy.hidden = controls.BatchPreview.hidden = !!batchGroupPlan;
+    controls.BatchCopy.disabled = !!batchGroupPlan || !checked || !durations.has(duration);
     const preview = !durations.has(duration) ? '请选择有效的续期时长。' :
-      `已选 ${selected}/${available} · 已过期 ${expired}。从原截止时间延长 ${durations.get(duration)}，已过期的从复制时起算。保留备注，原码不变。`;
+      `已选 ${checked}/${available} · 已过期 ${expired}。从原截止时间延长 ${durations.get(duration)}，已过期的从复制时起算。保留备注，原码不变。`;
     if (controls.BatchPreview.textContent !== preview) controls.BatchPreview.textContent = preview;
   }
 
-  async function copyBatch() {
-    const selected = visibleBatch().filter(entry => entry.box.checked);
+  function copyBatch() {
+    if (batchGroupPlan) return;
+    return issueBatch(visibleBatch().filter(entry => entry.box.checked), Date.now());
+  }
+
+  async function issueBatch(selected, now, plan = null) {
     const duration = controls.BatchDuration.value;
     if (!storageKey || !selected.length || !durations.has(duration)) return reviseBatch();
     resetBatchOutput();
     if (!templatesCurrent() || !registryCurrent()) {
+      refreshDeadlines();
       controls.BatchResult.textContent = controls.Status.textContent;
+      if (plan) controls.BatchGroupStart.focus();
       return;
     }
-    const now = Date.now();
     const codes = selected.map(({ template, id, expiresAt, note }) =>
       saved.includes(template) && !renewalBlocked(id) && encodeShare(template, renewalDeadline(expiresAt, duration, now), note));
     if (codes.some(code => !code)) {
       refreshDeadlines();
       controls.BatchResult.textContent = '所选分享码已失效、停用或无法生成，请重新核对。本次未复制。';
+      if (plan) controls.BatchGroupStart.focus();
       return;
     }
     const request = ++copySequence;
     const output = controls.BatchOutput;
+    const scope = plan ? `「${plan.name}」整组续期 · ` : '';
+    batchGroupPlan = plan;
     batchIssuedAt = now;
     output.value = codes.join('\n');
     output.rows = Math.min(6, codes.length);
     output.hidden = false;
     refreshDeadlines();
+    if (plan) controls.BatchGroupCancel.focus();
     try {
       await navigator.clipboard.writeText(output.value);
-      if (request === copySequence) controls.BatchResult.textContent = `已复制 ${codes.length} 个续期新码，按列表顺序每行一个。请分别发送给接收方。`;
+      if (request === copySequence) controls.BatchResult.textContent = `${scope}已复制 ${codes.length} 个续期新码，按列表顺序每行一个。请分别发送给接收方。`;
     } catch {
       if (request !== copySequence) return;
-      controls.BatchResult.textContent = `无法自动复制，请手动复制 ${codes.length} 个续期新码，每行一个。`;
+      controls.BatchResult.textContent = `${scope}无法自动复制，请手动复制 ${codes.length} 个续期新码，每行一个。`;
       output.focus();
       output.select();
     }

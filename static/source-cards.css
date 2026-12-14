@@ -52,6 +52,9 @@
 .source-card-trend-reader ol { display: grid; flex: 1 1 100%; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 6px; margin: 0; padding: 0; }
 .source-card-trend-reader li { display: grid; gap: 2px; min-width: 0; padding: 8px; border-radius: var(--radius-sm); background: var(--panel); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-trend-reader li :is(strong, :last-child) { color: var(--text); }
+.source-card-trend-report { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding-block-start: 6px; border-top: 1px solid var(--border); }
+.source-card-trend-report > span { flex: 1 1 100%; min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-trend-report [role="status"] { color: var(--text); }
 .source-card-trend-reader :is([hidden], ol:empty, div:empty) { display: none; }
 .source-card-series-0 { color: var(--accent); }
 .source-card-series-1 { color: var(--warn); }
@@ -109,6 +112,7 @@
   .source-card-overview summary { min-height: 44px; line-height: 28px; }
   .source-card-trend-export .btn { min-height: 44px; flex: 1 1 auto; }
   .source-card-trend-reader .btn, .source-card-trend-reader select, .source-card-trend-reader input::file-selector-button { min-height: 44px; }
+  .source-card-trend-report .btn { min-height: 44px; flex: 1 1 auto; }
   .source-card-group-manager-label { align-items: stretch; }
   .source-card-group-manager-label .source-card-group-name { flex: 1 1 100%; min-width: 0; }
   .source-card-group-manager-label .btn { flex: 1 1 auto; min-height: 44px; }

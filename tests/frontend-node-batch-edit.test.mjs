@@ -732,6 +732,76 @@ test('a per-account undo window changes the retention preview and confirmation w
   assert.equal(view.storage.data.size, 1);
 });
 
+test('cleanup-window presets persist safe values and the recovery reminder appears near expiry only', async () => {
+  const view = recoverableHistory();
+  const presets = view.root.descendants().filter(item => item.className === 'node-history-presets');
+  assert.equal(presets.length, 1);
+  const buttons = presets[0].descendants().filter(item => item.tag === 'button');
+  assert.deepEqual(buttons.map(button => button.text), ['快速 · 15 秒', '均衡 · 1 分钟', '从容 · 5 分钟']);
+  assert.equal(buttons[1].attributes['aria-pressed'], 'true');
+  buttons[0].events.click();
+  assert.equal(view.input('清理撤销时长').value, '15');
+  assert.equal(buttons[0].attributes['aria-pressed'], 'true');
+  assert.equal(view.storage.getItem('subhub.node-cleanup-seconds.v1.one'), '15');
+  await prefixBatch(view, 'first');
+  await prefixBatch(view, 'second');
+  const reminder = view.root.descendants().find(item => item.className === 'node-history-reminder');
+  assert.equal(reminder.attributes.role, 'status');
+  view.type('保留批次数上限', '1');
+  view.state.confirm = async () => {
+    assert.equal(buttons[2].disabled, true);
+    buttons[2].events.click();
+    assert.equal(view.input('清理撤销时长').value, '15');
+    return true;
+  };
+  await view.button('应用历史保留策略').events.click();
+  const deadline = new Date(view.clock.now() + 15000).toLocaleTimeString();
+  assert.equal(view.timers.size, 1);
+  view.advance(4999);
+  assert.equal(reminder.textContent, '');
+  view.advance(1);
+  assert.match(reminder.textContent, /即将到期/);
+  assert.ok(reminder.textContent.includes(deadline));
+  assert.doesNotMatch(reminder.textContent, /first|second|HK\.1/);
+  buttons[2].events.click();
+  assert.equal(view.input('清理撤销时长').value, '300');
+  assert.equal(view.box.hidden, false);
+  view.advance(10000);
+  assert.equal(view.box.hidden, true);
+  assert.match(reminder.textContent, /撤销窗口已结束/);
+  assert.equal(view.timers.size, 0);
+  assert.equal(view.storage.read().stack.length, 1);
+});
+
+test('selection cleanup reminders are cancelled by undo, dismissal or another login without lingering timers', async () => {
+  for (const action of ['undo', 'discard', 'login']) {
+    const view = recoverableHistory();
+    const button = view.button('均衡 · 1 分钟');
+    filterHistory(view, '清理撤销时长', '30');
+    assert.equal(button.attributes['aria-pressed'], 'false');
+    await prefixBatch(view, 'private');
+    selectBatch(view);
+    await view.button('清理所选历史').events.click();
+    const reminder = view.root.descendants().find(item => item.className === 'node-history-reminder');
+    const [notify] = view.timers.keys();
+    view.advance(22000);
+    assert.match(reminder.textContent, /即将到期/);
+    if (action === 'undo') await view.restore.events.click();
+    if (action === 'discard') await view.button('放弃恢复').events.click();
+    if (action === 'login') {
+      view.state.user = 'next';
+      view.state.epoch++;
+      view.api.update();
+      button.events.click();
+      assert.equal(view.storage.getItem('subhub.node-cleanup-seconds.v1.one'), '30');
+    }
+    notify();
+    assert.equal(reminder.textContent, '');
+    assert.equal(view.timers.size, 0);
+    assert.equal(view.box.hidden, true);
+  }
+});
+
 test('selection cleanup uses the saved window, and invalid or unwritable preferences cannot erase history', async () => {
   const view = recoverableHistory();
   const key = 'subhub.node-cleanup-seconds.v1.one';

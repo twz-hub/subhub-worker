@@ -7,6 +7,12 @@
   const reportLimit = 20;
   const dayMs = 86400000;
   const recoveryOptions = ['15', '30', '60', '120', '300'];
+  const recoveryPresets = [
+    ['15', '快速 · 15 秒', 'Quick · 15 seconds'],
+    ['60', '均衡 · 1 分钟', 'Standard · 1 minute'],
+    ['300', '从容 · 5 分钟', 'Extended · 5 minutes'],
+  ];
+  const recoveryWarningMs = 10000;
   const defaultRetention = Object.freeze({ batches: historyLimit, reports: reportLimit, days: 30 });
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const printable = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
@@ -210,6 +216,7 @@
     for (const control of Object.values(view.filters)) control.disabled = busy;
     for (const control of Object.values(view.retentionFields)) control.disabled = busy;
     view.recoverySelect.disabled = busy;
+    for (const preset of view.recoveryPresets.values()) preset.disabled = busy;
     view.selectHistory.disabled = busy;
     for (const row of view.historyRows) row.checkbox.disabled = busy;
     for (const button of view.buttons) button.disabled = busy;
@@ -249,10 +256,25 @@
       option.value = seconds;
       select.appendChild(option);
     }
+    const presets = element('div', undefined, 'node-history-presets');
+    presets.setAttribute('role', 'group');
+    presets.setAttribute('aria-label', text('清理撤销时长预设', 'Cleanup undo presets'));
+    presets.setAttribute('aria-describedby', hint.id);
+    view.recoveryPresets = new Map();
+    for (const [seconds, name, englishName] of recoveryPresets) {
+      const button = element('button', text(name, englishName), 'btn btn-ghost btn-sm');
+      button.type = 'button';
+      button.addEventListener('click', () => save(seconds));
+      presets.appendChild(button);
+      view.recoveryPresets.set(seconds, button);
+    }
     const describe = message => {
       select.value = view.recoverySeconds;
-      hint.textContent = message + text('适用于下次按策略或按选择清理，不改变当前恢复期限。',
-        'Applies to the next policy or selection cleanup. Existing deadlines stay unchanged.');
+      for (const [seconds, button] of view.recoveryPresets) {
+        button.setAttribute('aria-pressed', String(seconds === view.recoverySeconds));
+      }
+      hint.textContent = message + text('适用于下次按策略或按选择清理，不改变当前恢复期限。截止前 10 秒在本页提醒。',
+        'Applies to the next policy or selection cleanup. Existing deadlines stay unchanged. This page warns 10 seconds before expiry.');
     };
     view.recoverySeconds = '60';
     try {
@@ -262,28 +284,30 @@
     } catch {
       describe(text('本机存储不可用，时长仅本页有效。', 'Storage unavailable. This page only. '));
     }
-    select.addEventListener('change', () => {
+    function save(value) {
       if (!current(view)) return;
-      if (view.busy || !recoveryOptions.includes(select.value)) {
+      if (view.busy || !recoveryOptions.includes(value)) {
         select.value = view.recoverySeconds;
         return;
       }
-      view.recoverySeconds = select.value;
+      view.recoverySeconds = value;
       try {
-        if (select.value === '60') globalThis.localStorage.removeItem(key);
-        else globalThis.localStorage.setItem(key, select.value);
-        describe(text('已保存撤销时长。', 'Undo window saved. '));
+        if (value === '60') globalThis.localStorage.removeItem(key);
+        else globalThis.localStorage.setItem(key, value);
+        describe(text(`已保存撤销时长：${value} 秒。`, `Undo window saved: ${value} seconds. `));
       } catch {
         describe(text('无法保存，时长仅本页有效。', 'Could not save. This page only. '));
       }
       renderRetention(view);
-    });
+    }
+    select.addEventListener('change', () => save(select.value));
     view.recoverySelect = select;
     label.appendChild(select);
-    return { label, hint };
+    return { label, hint, presets };
   }
 
   function forgetRecovery(view) {
+    if (view?.recoveryReminder) view.recoveryReminder.textContent = '';
     if (!view?.recovery) return;
     clearTimeout(view.recovery.timer);
     view.recovery = null;
@@ -305,10 +329,25 @@
       `已清理 ${steps} 批、${reports} 条报告。本页可在 ${until} 前恢复${policy ? '并还原原保留策略' : ''}。刷新或历史变动后失效。`,
       `Removed ${steps} batches and ${reports} reports. Restore here before ${until}${policy ? ' with the previous limits' : ''}. Reloading or changing history ends recovery.`);
     view.recoveryBox.hidden = false;
-    const timer = setTimeout(() => {
-      if (view.recovery?.timer === timer) forgetRecovery(view);
-    }, deadline - created);
-    view.recovery = { previous, created, deadline, timer };
+    const recovery = { previous, created, deadline, timer: null };
+    view.recovery = recovery;
+    function notify() {
+      if (view.recovery !== recovery) return;
+      clearTimeout(recovery.timer);
+      const now = Date.now();
+      if (!current(view) || now < created || now >= deadline) {
+        forgetRecovery(view);
+        if (current(view)) view.recoveryReminder.textContent = text('上次历史清理的撤销窗口已结束。', 'The last history cleanup can no longer be undone.');
+        return;
+      }
+      const remaining = deadline - now;
+      if (remaining <= recoveryWarningMs) {
+        view.recoveryReminder.textContent = text(`即将到期：如需恢复改名历史，请在 ${until} 前撤销清理。`,
+          `Ending soon: undo cleanup before ${until} to restore rename history.`);
+        recovery.timer = setTimeout(notify, remaining);
+      } else recovery.timer = setTimeout(notify, remaining - recoveryWarningMs);
+    }
+    notify();
     view.focusOrigin = view.recover;
   }
 
@@ -489,7 +528,7 @@
       renderRetention(view);
       view.retentionFields.batches.focus();
     }, 'btn-ghost', actions);
-    panel.append(view.retentionSummary, controls, duration.hint, view.retentionPreview, view.cleanupList, actions);
+    panel.append(view.retentionSummary, controls, duration.hint, duration.presets, view.retentionPreview, view.cleanupList, actions);
     return panel;
   }
 
@@ -969,12 +1008,14 @@
     view.log = element('ul');
     log.append(view.logTitle, view.log);
     const retention = retentionControls(view, action);
+    view.recoveryReminder = element('p', undefined, 'node-history-reminder');
+    view.recoveryReminder.setAttribute('role', 'status');
     view.recoveryBox = recoveryControls(view, action);
     history.append(view.historyTitle, element('p', text(
       '按最新批次逐步恢复。本浏览器按账号保存节点 ID、改名前后名称和统计；可在保留策略中缩短保存期限和条数。',
       'Undo newest first. This browser stores node IDs, old and new names, and statistics per account. Reduce the limits below to keep less local history.')),
       view.storageWarning, filters, element('p', text('名称仅匹配待恢复的节点，已撤销的操作可用 #批次号 查询。',
-        'Names match pending restores. Use #batch to look up completed actions.')), view.matches, view.batchPicker, view.history, historyActions, log, retention, view.recoveryBox);
+        'Names match pending restores. Use #batch to look up completed actions.')), view.matches, view.batchPicker, view.history, historyActions, log, retention, view.recoveryReminder, view.recoveryBox);
     renderHistory(view);
     root.append(element('h2', text('批量编辑所选节点', 'Edit selected nodes')),
       element('p', text('先替换全部匹配文字，再添加前后缀。留空查找可仅添加前后缀。',

@@ -39,6 +39,7 @@
   const frequencyWindow = frequencyMinutes * 60000;
   const dayMs = 86400000;
   const recoveryOptions = ['15', '30', '60', '120', '300'];
+  const recoveryWarningMs = 10000;
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
   let policy = null, cleanupTimer = null, cleanupList, alertLog;
@@ -227,11 +228,13 @@
     cancelCleanup();
     if (!policy || !window.setTimeout || !isAdmin() || policy.owner !== authEpoch) return;
     const expiry = policy.days ? Math.min(...auditHistory.map(entry => entry.time)) + policy.days * dayMs : Infinity;
-    const earliest = Math.min(expiry, auditHistory.length ? nextAlertChange : Infinity, policy.recovery?.deadline ?? Infinity);
+    const recovery = policy.recovery;
+    const nextReminder = recovery ? recovery.deadline - (recovery.warned ? 0 : recoveryWarningMs) : Infinity;
+    const earliest = Math.min(expiry, auditHistory.length ? nextAlertChange : Infinity, nextReminder);
     if (!Number.isFinite(earliest)) return;
     const active = policy;
     cleanupTimer = window.setTimeout(() => {
-      if (active === policy && active.owner === authEpoch && isAdmin()) renderAudit();
+      if (active === policy && active.owner === authEpoch && isAdmin() && active.alertKey === alertKey()) renderAudit();
     }, Math.max(1, Math.min(dayMs, earliest - Date.now())));
   }
 
@@ -440,7 +443,13 @@
     const panel = element('settingsAuditPolicy');
     if (!panel) return;
     panel.querySelector('.settings-audit-duration')?.remove();
+    panel.querySelector('.settings-audit-reminder')?.remove();
     const active = policy;
+    const reminder = document.createElement('span');
+    reminder.className = 'settings-audit-reminder';
+    reminder.setAttribute('role', 'status');
+    panel.querySelector('summary').appendChild(reminder);
+    active.reminder = reminder;
     const key = `subhub.audit-cleanup-seconds.v1.${encodeURIComponent(state.me?.id || '')}`;
     const controls = document.createElement('div');
     controls.className = 'settings-audit-controls settings-audit-duration';
@@ -460,9 +469,27 @@
       option.textContent = `${seconds} 秒${seconds === '60' ? '（默认）' : ''}`;
       select.appendChild(option);
     }
+    const presets = document.createElement('div');
+    presets.className = 'settings-audit-presets';
+    presets.setAttribute('role', 'group');
+    presets.setAttribute('aria-label', '审计清理撤销时长预设');
+    presets.setAttribute('aria-describedby', hint.id);
+    active.presets = new Map();
+    for (const [seconds, title] of [['15', '快速 · 15 秒'], ['60', '均衡 · 1 分钟'], ['300', '从容 · 5 分钟']]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.textContent = title;
+      button.addEventListener('click', () => save(seconds));
+      presets.appendChild(button);
+      active.presets.set(seconds, button);
+    }
     const describe = message => {
       select.value = active.recoverySeconds;
-      hint.textContent = `${message}适用于下次缩短保留期限时的清理，不改变当前恢复期限。`;
+      for (const [seconds, button] of active.presets) {
+        button.setAttribute('aria-pressed', String(seconds === active.recoverySeconds));
+      }
+      hint.textContent = `${message}适用于下次缩短保留期限时的清理，不改变当前恢复期限。截止前 10 秒在本页提醒。`;
     };
     if (active.key) {
       try {
@@ -473,28 +500,30 @@
         describe('本机存储不可用，时长仅本页有效。');
       }
     } else describe('未取得账号标识。');
-    select.addEventListener('change', () => {
+    function save(value) {
       if (policy !== active || !sameAuditAccount()) return;
-      if (auditBusy() || !recoveryOptions.includes(select.value)) {
+      if (auditBusy() || !recoveryOptions.includes(value)) {
         select.value = active.recoverySeconds;
         return;
       }
-      active.recoverySeconds = select.value;
+      active.recoverySeconds = value;
       try {
-        if (select.value === '60') globalThis.localStorage.removeItem(key);
-        else globalThis.localStorage.setItem(key, select.value);
-        describe('已保存撤销时长。');
+        if (value === '60') globalThis.localStorage.removeItem(key);
+        else globalThis.localStorage.setItem(key, value);
+        describe(`已保存撤销时长 ${value} 秒。`);
       } catch {
         describe('无法保存，时长仅本页有效。');
       }
       renderPolicy();
-    });
-    controls.append(label, select, hint);
+    }
+    select.addEventListener('change', () => save(select.value));
+    controls.append(label, select, hint, presets);
     panel.insertBefore(controls, element('settingsAuditPolicyPreview'));
     active.duration = select;
   }
 
   function discardAuditRecovery() {
+    if (policy?.reminder) policy.reminder.textContent = '';
     if (!policy?.recovery) return;
     const { box } = policy.recovery;
     policy.recovery = null;
@@ -506,8 +535,16 @@
     const restore = policy?.recovery;
     if (!restore) return false;
     const now = Date.now();
-    if (sameAuditAccount() && now >= restore.created && now < restore.deadline) return true;
+    const current = sameAuditAccount();
+    if (current && now >= restore.created && now < restore.deadline) {
+      if (!restore.warned && restore.deadline - now <= recoveryWarningMs) {
+        restore.warned = true;
+        policy.reminder.textContent = `即将到期，请在 ${new Date(restore.deadline).toLocaleTimeString()} 前撤销审计清理。`;
+      }
+      return true;
+    }
     discardAuditRecovery();
+    if (current) policy.reminder.textContent = '上次审计清理的撤销窗口已结束。';
     return false;
   }
 
@@ -591,6 +628,7 @@
     capacity.textContent = `${period} · ${count}/${auditLimit} 条` + (count === auditLimit ? ' · 已满，下次将移除最早一条' : ` · 还可保留 ${auditLimit - count} 条`);
     select.disabled = !policy.key || auditBusy();
     policy.duration.disabled = select.disabled;
+    for (const button of policy.presets.values()) button.disabled = select.disabled;
     const days = Number(select.value);
     const changing = days !== policy.days && (days === 0 || retentionDays.includes(days));
     apply.disabled = select.disabled || !changing;
@@ -663,6 +701,113 @@
     return auditFilter === 'all' ? entry.changes : { [auditFilter]: entry.changes[auditFilter] };
   }
 
+  function buildAlertComparison() {
+    const section = document.createElement('section');
+    section.className = 'settings-alert-comparison';
+    const heading = document.createElement('h4');
+    heading.id = 'settingsAlertComparisonHeading';
+    heading.textContent = '告警周期对比';
+    section.setAttribute('aria-labelledby', heading.id);
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const baseline = document.createElement('select');
+    baseline.className = 'input select';
+    baseline.setAttribute('aria-label', '对比周期（UTC）');
+    baseline.addEventListener('change', () => {
+      if (!sameAuditAccount() || alertLog.trend.section.hidden) return;
+      alertLog.trend.selected = null;
+      renderAudit();
+    });
+    controls.append(heading, baseline);
+    const periods = document.createElement('div');
+    periods.className = 'settings-alert-periods';
+    const difference = document.createElement('p');
+    difference.setAttribute('role', 'status');
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = '本期为上图时段，默认对比紧邻上期。占比为匹配告警数 ÷ 该期保留记录数。仅统计本机仍保留的记录，未记录时段不补零。点有告警的周期查看历史。';
+    section.append(controls, periods, difference, hint);
+    return { section, baseline, periods, difference };
+  }
+
+  function clearAlertComparison(comparison) {
+    comparison.baseline.value = '';
+    comparison.baseline.replaceChildren();
+    comparison.periods.replaceChildren();
+    comparison.difference.textContent = '';
+  }
+
+  function alertPeriod(entries, matches, end, unit, size) {
+    const start = end - (size - 1) * unit;
+    const inPeriod = entry => entry.time >= start && entry.time < end + unit;
+    const records = entries.filter(inPeriod);
+    const alerts = matches.filter(alert => inPeriod(alert.entry));
+    const total = records.length;
+    const covered = new Set(records.map(entry => Math.floor(entry.time / unit))).size;
+    const rate = total ? 100 * alerts.length / total : null;
+    return { start, end, total, covered, alerts, rate };
+  }
+
+  function renderAlertComparison(entries, matches, { end, unit, size, label, windows, category }) {
+    const { trend } = alertLog;
+    const { periods, baseline, difference } = trend.comparison;
+    const focused = periods.contains(document.activeElement) && document.activeElement.dataset.alertPeriod;
+    const adjacent = end - size * unit;
+    const earlier = windows.filter(time => time < adjacent);
+    const chosen = baseline.value && earlier.includes(Number(baseline.value)) ? baseline.value : '';
+    const dates = time => `${label(time - (size - 1) * unit)} 至 ${label(time)}`;
+    baseline.replaceChildren();
+    for (const time of [adjacent, ...earlier]) {
+      const option = document.createElement('option');
+      option.value = time === adjacent ? '' : String(time);
+      option.textContent = (time === adjacent ? '紧邻上期 · ' : '更早 · ') + dates(time);
+      baseline.appendChild(option);
+    }
+    baseline.disabled = !earlier.length;
+    baseline.value = chosen;
+    const current = alertPeriod(entries, matches, end, unit, size);
+    const previous = alertPeriod(entries, matches, Number(chosen || adjacent), unit, size);
+    const reference = chosen ? '对比期' : '上期';
+    let selected;
+    periods.replaceChildren();
+    for (const [name, period] of [['本期', current], [reference, previous]]) {
+      const key = `${name}:${period.start}:${period.end}`;
+      const pressed = trend.selected === key && period.alerts.length > 0;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost';
+      button.dataset.alertPeriod = key;
+      button.disabled = !period.alerts.length;
+      button.setAttribute('aria-pressed', String(pressed));
+      const heading = document.createElement('strong');
+      heading.textContent = `${name} · ` + (period.total ? `${category} ${period.alerts.length} 条` : '没有保留记录');
+      const range = document.createElement('span');
+      range.textContent = `${dates(period.end)} UTC`;
+      const sample = document.createElement('span');
+      sample.textContent = period.total ? `共 ${period.total} 条记录 · 占比 ${Math.round(period.rate * 10) / 10}% · 覆盖 ${period.covered}/${size} ${unit === dayMs ? '天' : '小时'}` : '占比 —';
+      button.append(heading, range, sample);
+      button.addEventListener('click', () => {
+        if (!periods.contains(button) || button.disabled || !sameAuditAccount()) return;
+        trend.selected = pressed ? null : key;
+        alertLog.details.open = true;
+        renderAudit();
+      });
+      periods.appendChild(button);
+      if (pressed) selected = { title: `${name} ${dates(period.end)}`, alerts: period.alerts };
+    }
+    if (current.total && previous.total) {
+      const signed = value => value > 0 ? `+${value}` : String(value);
+      const delta = current.alerts.length - previous.alerts.length;
+      const points = Math.round((current.rate - previous.rate) * 10) / 10;
+      difference.textContent = `本期较${reference}：${category} ${signed(delta)} 条 · 占比 ${signed(points)} 个百分点。`;
+    } else difference.textContent = `${reference}没有保留记录，无法计算差值。`;
+    if (focused) {
+      const target = periods.querySelector(`[data-alert-period="${focused}"]`);
+      (target && !target.disabled ? target : trend.axis).focus({ preventScroll: true });
+    }
+    return selected;
+  }
+
   function buildAlertTrend() {
     const section = document.createElement('section');
     section.className = 'settings-alert-trend';
@@ -697,14 +842,15 @@
     reset.className = 'btn btn-ghost btn-sm';
     reset.textContent = '取消时段筛选';
     controls.append(axis, range, reset);
-    section.append(heading, controls, note, chart, result);
-    const trend = { section, axis, range, chart, result, reset, selected: null };
+    const comparison = buildAlertComparison();
+    section.append(heading, controls, note, chart, result, comparison.section);
+    const trend = { section, axis, range, chart, result, reset, comparison, selected: null };
     const update = () => {
       trend.selected = null;
       if (sameAuditAccount()) renderAudit();
     };
-    axis.addEventListener('change', () => { range.value = ''; update(); });
-    range.addEventListener('change', update);
+    axis.addEventListener('change', () => { range.value = ''; comparison.baseline.value = ''; update(); });
+    range.addEventListener('change', () => { comparison.baseline.value = ''; update(); });
     reset.addEventListener('click', () => {
       update();
       if (!section.hidden) axis.focus();
@@ -723,6 +869,7 @@
     trend.section.hidden = !entries.length;
     if (!entries.length) {
       trend.selected = null;
+      clearAlertComparison(trend.comparison);
       return [];
     }
     const hourly = axis.value === 'hours';
@@ -732,7 +879,8 @@
     const label = time => new Date(time).toISOString().slice(0, hourly ? 13 : 10).replace('T', ' ') + (hourly ? ':00' : '');
     const latest = bucket(Math.max(...entries.map(entry => entry.time)));
     const windows = new Set(entries.map(entry => latest - Math.floor((latest - bucket(entry.time)) / (size * unit)) * size * unit));
-    for (const end of [...windows].sort((left, right) => right - left)) {
+    const ordered = [...windows].sort((left, right) => right - left);
+    for (const end of ordered) {
       const option = document.createElement('option');
       option.value = end === latest ? '' : String(end);
       option.textContent = `${label(end - (size - 1) * unit)} 至 ${label(end)}` + (end === latest ? '（最近）' : '');
@@ -741,18 +889,15 @@
     range.disabled = windows.size < 2;
     range.value = previous && windows.has(Number(previous)) && Number(previous) !== latest ? previous : '';
     const end = Number(range.value || latest);
-    const bins = Array.from({ length: size }, (_, index) => {
-      const start = end - (size - 1 - index) * unit;
-      const total = entries.filter(entry => bucket(entry.time) === start).length;
-      const alerts = matches.filter(alert => bucket(alert.entry.time) === start);
-      return { start, total, alerts };
-    });
+    const category = alertKinds.get(filter.value);
+    const period = renderAlertComparison(entries, matches, { end, unit, size, label, windows: ordered, category });
+    const bins = Array.from({ length: size }, (_, index) =>
+      alertPeriod(entries, matches, end - (size - 1 - index) * unit, unit, 1));
     const selected = bins.find(bin => bin.start === trend.selected && bin.alerts.length);
-    if (!selected) trend.selected = null;
-    reset.hidden = !selected;
+    if (!selected && !period) trend.selected = null;
+    reset.hidden = !selected && !period;
     const peak = Math.max(...bins.map(bin => bin.alerts.length));
     const count = bins.reduce((sum, bin) => sum + bin.alerts.length, 0);
-    const category = alertKinds.get(filter.value);
     chart.setAttribute('aria-label', `${category}，${hourly ? '逐小时' : '逐日'}记录数，UTC`);
     for (const bin of bins) {
       const value = bin.alerts.length;
@@ -783,12 +928,14 @@
       chart.appendChild(bar);
     }
     result.textContent = `${category} · 图中 ${count} 条，峰值 ${peak} 条。` + (selected ?
-      `历史仅显示 ${label(selected.start)} UTC 的 ${selected.alerts.length} 条。` : `历史显示所有时段，共 ${matches.length} 条。`);
+      `历史仅显示 ${label(selected.start)} UTC 的 ${selected.alerts.length} 条。` : period ?
+        `历史仅显示${period.title} UTC 的 ${period.alerts.length} 条。` :
+        `历史显示所有时段，共 ${matches.length} 条。`);
     if (focused) {
       const target = chart.querySelector(`[data-alert-time="${focused}"]`);
       (target && !target.disabled ? target : axis).focus({ preventScroll: true });
     }
-    return selected ? selected.alerts : matches;
+    return selected?.alerts ?? period?.alerts ?? matches;
   }
 
   function buildAlertLog(panel, records) {
@@ -839,6 +986,7 @@
     trend.axis.value = 'days';
     trend.range.value = '';
     trend.range.replaceChildren();
+    clearAlertComparison(trend.comparison);
     trend.chart.replaceChildren();
     trend.chart.setAttribute('aria-label', '');
     trend.result.textContent = '';
@@ -877,6 +1025,7 @@
     }
     alertLog.trend.selected = null;
     alertLog.trend.range.value = '';
+    alertLog.trend.comparison.baseline.value = '';
     alertLog.filter.value = kind;
     alertLog.details.open = true;
     renderAudit();
@@ -1250,6 +1399,7 @@
         auditFilter = auditSelect.value;
         alertLog.trend.selected = null;
         alertLog.trend.range.value = '';
+        alertLog.trend.comparison.baseline.value = '';
         element('settingsAuditStatus').textContent = '';
         renderAudit();
       });
@@ -1286,6 +1436,7 @@
     cancelCleanup();
     discardAuditRecovery();
     element('settingsAuditPolicy')?.querySelector('.settings-audit-duration')?.remove();
+    policy?.reminder?.remove();
     policy = null;
     auditHistory.length = auditSequence = 0;
     auditNotice('');

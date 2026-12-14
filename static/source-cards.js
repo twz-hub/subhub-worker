@@ -11,9 +11,11 @@
   const COMPARE_WINDOWS = new Map([[0, '本页全部快照'], [15, '近 15 分钟'], [60, '近 1 小时'], [1440, '近 24 小时']]);
   const COMPARE_LINES = [['实线', 'none'], ['长虚线', '8 4'], ['点线', '2 3'], ['点划线', '7 3 2 3']];
   const TREND_EXPORT_SCHEMA = 'subhub.group-health-trend.v1';
+  const TREND_REPORT_SCHEMA = 'subhub.group-health-comparison.v1';
   const TREND_SAMPLING = `从最新快照回看，限本页最近 ${TREND_LIMIT} 次刷新。按刷新顺序对齐，组内去重，成员变化重置。`;
   const TREND_METRIC = '健康率为健康来源数除以已评估来源数，按百分比四舍五入至整数（0–100%）。待评估不计入分母。';
-  const TREND_FIELDS = ['group', 'group_type', 'sample_index', 'observed_at_utc', 'status', 'healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percent'];
+  const SNAPSHOT_FIELDS = ['status', 'healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percent'];
+  const TREND_FIELDS = ['group', 'group_type', 'sample_index', 'observed_at_utc', ...SNAPSHOT_FIELDS];
   const TREND_COLUMNS = [...TREND_FIELDS, 'window', 'sampling', 'metric'];
   const TREND_FILE_LIMIT = 64 * 1024;
   let groupSequence = 0;
@@ -432,13 +434,14 @@
   function downloadTrend(format, data) {
     const anchor = create('a');
     if (!('download' in anchor) || typeof Blob !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function' || typeof URL.revokeObjectURL !== 'function') return false;
-    const text = format === 'csv' ? trendExportCsv(data) : JSON.stringify(data, null, 2);
+    const report = data.schema === TREND_REPORT_SCHEMA;
+    const text = format === 'json' ? JSON.stringify(data, null, 2) : report ? comparisonReportCsv(data) : trendExportCsv(data);
     const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
     const url = URL.createObjectURL(new Blob([text], { type }));
     if (!url) return false;
     try {
       anchor.href = url;
-      anchor.download = `subhub-group-health-trend.${format}`;
+      anchor.download = `subhub-group-health-${report ? 'comparison' : 'trend'}.${format}`;
       anchor.hidden = true;
       document.body.appendChild(anchor);
       anchor.click();
@@ -449,21 +452,57 @@
     }
   }
 
+  function comparisonReportCsv(report) {
+    const sides = ['file', 'current'];
+    const metadata = ['window', 'sample_index', 'observed_at_utc'];
+    const differences = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
+    const fields = ['group', 'group_type', 'comparison_status', 'file_format',
+      ...sides.flatMap(side => [...metadata, ...SNAPSHOT_FIELDS].map(field => `${side}_${field}`)),
+      ...differences.map(field => `delta_${field}`), 'direction'];
+    const rows = report.groups.map(row => [row.group, row.group_type, row.status, report.file.format,
+      ...sides.flatMap(side => [...metadata.map(field => report[side][field]), ...SNAPSHOT_FIELDS.map(field => row[side]?.[field])]),
+      ...differences.map(field => row.delta?.[field]), report.direction].map(csvCell).join(','));
+    return `\ufeff${fields.join(',')}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
+  function comparisonRow(group, baseline, sample) {
+    const status = group === null ? '组名歧义' : !group ? '未匹配' : !group.members.size ? '空分组' : !sample ? '未勾选'
+      : baseline.status === '缺测' || sample.status === '缺测' ? '缺测'
+      : baseline.health_percent === null || sample.health_percent === null ? '待评估' : '已评估';
+    const values = point => Object.fromEntries(SNAPSHOT_FIELDS.map(field => [field, point[field]]));
+    return {
+      group: group?.name ?? baseline.group,
+      group_type: baseline.group_type,
+      status,
+      file: values(baseline),
+      current: sample ? values(sample) : null,
+      delta: !sample || status === '缺测' ? null : {
+        healthy_sources: sample.healthy_sources - baseline.healthy_sources,
+        assessed_sources: sample.assessed_sources - baseline.assessed_sources,
+        unknown_sources: sample.unknown_sources - baseline.unknown_sources,
+        health_percentage_points: status === '待评估' ? null : sample.health_percent - baseline.health_percent,
+      },
+    };
+  }
+
   function snapshotLabel(sample) {
     if (!sample || sample.status === '缺测') return '缺测';
     const percent = sample.health_percent === null ? '待评估' : `${sample.health_percent}%`;
     return `${percent}（健康 ${sample.healthy_sources} / 已评估 ${sample.assessed_sources}，待评估 ${sample.unknown_sources}）`;
   }
 
-  function snapshotDifference(before, after) {
-    if (!after || before.status === '缺测' || after.status === '缺测') return '缺少快照，无法计算差值。';
-    function delta(field) {
-      const value = after[field] - before[field];
-      return value > 0 ? `+${value}` : String(value);
-    }
-    const rate = before.health_percent === null || after.health_percent === null
-      ? '健康率待评估' : `健康率 ${delta('health_percent')} 个百分点`;
-    return `${rate} · 健康 ${delta('healthy_sources')} · 已评估 ${delta('assessed_sources')} · 待评估 ${delta('unknown_sources')}`;
+  function snapshotDifference({ status, delta }) {
+    if (!delta) return {
+      '缺测': '缺少快照，无法计算差值。',
+      '组名歧义': 'CSV 组名有歧义，请改用 JSON 文件。',
+      '未匹配': '本页没有同名同类型分组。',
+      '空分组': '本页对应分组为空。',
+      '未勾选': '勾选本页对应分组后可对比。',
+    }[status];
+    const signed = value => value > 0 ? `+${value}` : String(value);
+    const rate = delta.health_percentage_points === null
+      ? '健康率待评估' : `健康率 ${signed(delta.health_percentage_points)} 个百分点`;
+    return `${rate} · 健康 ${signed(delta.healthy_sources)} · 已评估 ${signed(delta.assessed_sources)} · 待评估 ${signed(delta.unknown_sources)}`;
   }
 
   function trendReader(panel, layout, groups, box) {
@@ -485,15 +524,57 @@
     status.setAttribute('role', 'status');
     const selectors = create('div');
     selectors.className = 'source-card-trend-selectors';
+    const reportActions = create('div');
+    reportActions.className = 'source-card-trend-report';
+    const reportHint = create('span');
+    reportHint.id = `source-card-report-scope-${++groupSequence}`;
+    reportActions.appendChild(reportHint);
+    const reportStatus = create('span');
+    reportStatus.setAttribute('role', 'status');
     const rows = create('ol');
     rows.setAttribute('aria-label', '当前快照相对文件快照的变化');
     rows.setAttribute('aria-live', 'polite');
-    section.append(label, clear, status, selectors, rows);
+    section.append(label, clear, status, selectors, rows, reportActions);
     panel.appendChild(section);
     let request = 0;
     let pending = false;
     let comparison;
     const current = () => box.isConnected && layoutStates.get(box) === layout && section.isConnected && panel.contains(section);
+    const reportButtons = [];
+    let selectedReport;
+    for (const format of ['csv', 'json']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardRead = `report-${format}`;
+      button.textContent = `导出 ${format.toUpperCase()} 对比报告`;
+      button.setAttribute('aria-describedby', reportHint.id);
+      button.addEventListener('click', () => {
+        if (!current() || pending || button.disabled || !section.contains(button) || !selectedReport) return;
+        try {
+          const started = downloadTrend(format, selectedReport);
+          reportStatus.textContent = started ? `已发起 ${format.toUpperCase()} 对比报告下载。` : '当前浏览器不支持文件下载。';
+        } catch {
+          reportStatus.textContent = '对比报告导出失败，请检查浏览器下载权限后重试。';
+        }
+      });
+      reportActions.appendChild(button);
+      reportButtons.push(button);
+    }
+    reportActions.appendChild(reportStatus);
+
+    function updateReport(report) {
+      selectedReport = report;
+      reportActions.hidden = !layout.trendFile;
+      reportStatus.textContent = '';
+      for (const button of reportButtons) button.disabled = !report || pending;
+      if (!report) {
+        reportHint.textContent = '请先勾选本页分组，再导出对比报告。';
+        return;
+      }
+      const paired = report.groups.filter(row => row.delta).length;
+      reportHint.textContent = `文件第 ${report.file.sample_index} 次 → 本页第 ${report.current.sample_index} 次 · ${report.groups.length} 组中 ${paired} 组可计算数量差。报告含组名、快照统计和无法对比的原因，不含来源明细。`;
+    }
 
     function selector(kind, title, times, index, change) {
       const field = create('label');
@@ -527,7 +608,7 @@
       clear.hidden = !data && !pending;
       selectors.replaceChildren();
       rows.replaceChildren();
-      if (!data) return;
+      if (!data) return updateReport(null);
       const local = trendExportData(comparison, groups);
       const times = local.samples.slice(0, comparison.times.length).map(sample => sample.observed_at_utc);
       let localIndex = times.length;
@@ -539,29 +620,36 @@
       }
       function compare() {
         rows.replaceChildren();
+        const reportGroups = [];
         for (const [key, series] of data.series) {
           const group = matches.get(key);
           const baseline = series.samples.get(data.index);
           const sample = group && local.samples.find(row => row.sample_index === localIndex && row.group === group.name && row.group_type === baseline.group_type);
-          const row = create('li');
+          const row = comparisonRow(group, baseline, sample);
+          reportGroups.push(row);
+          const item = create('li');
           const heading = create('strong');
           heading.textContent = groupLabel(group || series);
           const past = create('span');
           past.textContent = `文件 · ${snapshotLabel(baseline)}`;
           const result = create('span');
-          row.append(heading, past);
-          if (!sample) {
-            result.textContent = group === null ? 'CSV 组名有歧义，请改用 JSON 文件。' : !group ? '本页没有同名同类型分组。'
-              : !group.members.size ? '本页对应分组为空。' : '勾选本页对应分组后可对比。';
-          } else {
+          item.append(heading, past);
+          if (sample) {
             const present = create('span');
             present.textContent = `本页 · ${snapshotLabel(sample)}`;
-            row.appendChild(present);
-            result.textContent = snapshotDifference(baseline, sample);
+            item.appendChild(present);
           }
-          row.appendChild(result);
-          rows.appendChild(row);
+          result.textContent = snapshotDifference(row);
+          item.appendChild(result);
+          rows.appendChild(item);
         }
+        updateReport(!localIndex ? null : {
+          schema: TREND_REPORT_SCHEMA,
+          direction: '本页减文件',
+          file: { format: data.csv ? 'csv' : 'json', window: data.window, sample_index: data.index, observed_at_utc: data.times[data.index - 1] },
+          current: { window: local.window, sample_index: localIndex, observed_at_utc: times[localIndex - 1] },
+          groups: reportGroups,
+        });
       }
       selector('baseline', `${data.csv ? 'CSV' : 'JSON'} 文件 · ${data.window}`, data.times, data.index, index => { data.index = index; compare(); });
       selector('current', `本页 · ${local.window}`, times, localIndex, index => { localIndex = index; compare(); });
@@ -586,6 +674,7 @@
       const token = ++request;
       file.value = '';
       pending = true;
+      updateReport(selectedReport);
       clear.hidden = false;
       status.textContent = '正在读取文件…';
       let data;
@@ -607,6 +696,7 @@
         status.textContent = `已读取 ${data.series.size} 组、${data.times.length} 次快照。`;
       } else {
         clear.hidden = !layout.trendFile;
+        updateReport(selectedReport);
         status.textContent = message + (layout.trendFile ? '仍显示上次读取的文件。' : '');
       }
     });

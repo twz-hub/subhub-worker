@@ -804,9 +804,12 @@ function alertTrend(view) {
   const [axis, range] = section.querySelectorAll('select');
   const result = section.querySelector('[role="status"]');
   const reset = section.querySelector('button');
+  const comparison = section.querySelector('.settings-alert-comparison');
   const bars = () => section.querySelectorAll('[data-alert-time]');
   const values = () => bars().map(bar => bar.querySelector('strong').textContent);
-  return { section, result, axis, range, log, reset, bars, values, list: log.querySelector('ol') };
+  return { section, result, axis, range, log, reset, comparison,
+    baseline: comparison.querySelector('select'), difference: comparison.querySelector('[role="status"]'),
+    periods: () => comparison.querySelectorAll('[data-alert-period]'), bars, values, list: log.querySelector('ol') };
 }
 
 test('alert trend counts each retained record once, distinguishes missing days and zeroes, and drills into masked history', () => {
@@ -926,6 +929,128 @@ test('trend uses retained alert snapshots, clears expired selections and cannot 
   assert.deepEqual(view.calls, []);
 });
 
+test('alert comparison shows adjacent UTC periods, true zero rates, signed deltas, and period drilldown', () => {
+  const view = auditFixture({ storage: auditStorage(), now: Date.UTC(2026, 3, 25, 8) });
+  view.setThreshold(2);
+  view.saveAlerts.dispatch('click');
+  view.save({ check_interval_min: 15 });
+  view.advance(6 * 86400000);
+  view.save({ auto_backup: false });
+  view.advance(86400000);
+  view.save({ auto_sync_min: 10 });
+  view.save({ auto_sync_min: 20 });
+
+  const graph = alertTrend(view);
+  const periods = graph.periods();
+  assert.equal(periods.length, 2);
+  assert.match(periods[0].textContent, /本期.*全部告警 1 条.*占比 33\.3%.*覆盖 2\/7 天/);
+  assert.match(periods[1].textContent, /上期.*全部告警 0 条.*2026-04-19 至 2026-04-25 UTC.*占比 0%.*覆盖 1\/7 天/);
+  assert.equal(periods[1].disabled, true);
+  assert.match(graph.difference.textContent, /较上期：全部告警 \+1 条 · 占比 \+33\.3 个百分点/);
+  assert.equal(graph.baseline.disabled, true);
+  assert.match(graph.baseline.children[0].textContent, /紧邻上期/);
+  assert.doesNotMatch(graph.comparison.textContent, /PRIVATE|10 → 20|#4/);
+  periods[0].focus();
+  periods[0].dispatch('click');
+  assert.equal(graph.log.open, true);
+  assert.equal(graph.list.children.length, 1);
+  assert.match(graph.result.textContent, /历史仅显示本期 2026-04-26 至 2026-05-02 UTC 的 1 条/);
+  assert.equal(graph.bars().at(-1).getAttribute('aria-pressed'), 'false');
+  assert.equal(view.document.activeElement, graph.periods()[0]);
+  assert.equal(graph.periods()[0].getAttribute('aria-pressed'), 'true');
+  graph.list.querySelector('button').dispatch('click');
+  const record = view.audit.querySelector('[data-audit-record="4"]');
+  assert.equal(record.tabIndex, -1);
+  assert.equal(view.document.activeElement, record);
+  assert.deepEqual(view.calls, []);
+});
+
+test('alert comparison keeps hourly UTC windows aligned over midnight and marks empty periods', () => {
+  const view = auditFixture({ storage: auditStorage(), now: Date.UTC(2026, 3, 2, 0) });
+  view.setThreshold(2);
+  view.saveAlerts.dispatch('click');
+  view.advance(23 * 3600000);
+  view.save({ clash_api_url: 'PRIVATE' });
+  view.advance(9 * 3600000);
+  view.save({ auto_sync_min: 10 });
+  view.save({ auto_sync_min: 20 });
+
+  const graph = alertTrend(view);
+  graph.axis.value = 'hours';
+  graph.axis.dispatch('change');
+  const periods = graph.periods();
+  assert.equal(periods.length, 2);
+  assert.match(periods[0].textContent, /本期.*1 条.*2026-04-03 03:00 至 2026-04-03 08:00 UTC.*占比 50%/);
+  assert.match(periods[1].textContent, /上期.*1 条.*2026-04-02 21:00 至 2026-04-03 02:00 UTC.*占比 100%/);
+  assert.match(graph.difference.textContent, /占比 -50 个百分点/);
+  periods[1].dispatch('click');
+  assert.equal(graph.list.children.length, 1);
+  assert.match(graph.list.textContent, /#1.*Clash 接口地址/);
+  assert.doesNotMatch(graph.comparison.textContent + graph.list.textContent, /PRIVATE|auto_sync_min：/);
+
+  view.advance(20 * 86400000);
+  view.save({ auto_backup: false });
+  graph.axis.value = 'days';
+  graph.axis.dispatch('change');
+  const updated = graph.periods();
+  assert.match(updated[0].textContent, /本期.*全部告警 0 条.*占比 0%/);
+  assert.match(updated[1].textContent, /上期.*没有保留记录.*占比 —/);
+  assert.match(graph.difference.textContent, /上期没有保留记录，无法计算差值/);
+  assert.equal(graph.baseline.disabled, false);
+  graph.baseline.value = graph.baseline.children[1].value;
+  graph.baseline.dispatch('change');
+  assert.match(graph.periods()[1].textContent, /对比期.*1 条.*2026-04-03 至 2026-04-09 UTC.*占比 50%/);
+  assert.match(graph.difference.textContent, /较对比期：全部告警 -1 条 · 占比 -50 个百分点/);
+  assert.doesNotMatch(graph.comparison.textContent, /NaN|Infinity/);
+});
+
+test('period and bar drilldowns are exclusive, resettable and never revive a stale selection', () => {
+  const view = auditFixture({ storage: auditStorage() });
+  view.save({ clash_secret_set: true });
+  view.save({ auto_sync_min: 10 });
+  view.save({ auto_backup: false });
+  view.advance(7 * 86400000);
+  view.save({ clash_secret_set: true });
+  view.save({ clash_secret_set: true });
+  view.save({ auto_sync_min: 15 });
+  const graph = alertTrend(view);
+  assert.match(graph.difference.textContent, /全部告警 \+1 条 · 占比 \+33\.3 个百分点/);
+  graph.bars().at(-1).dispatch('click');
+  assert.equal(graph.list.children.length, 2);
+  const previous = graph.periods()[1];
+  previous.dispatch('click');
+  assert.equal(graph.list.children.length, 1);
+  assert.match(graph.list.textContent, /#1/);
+  assert.equal(graph.reset.hidden, false);
+  assert.equal(graph.bars().at(-1).getAttribute('aria-pressed'), 'false');
+  graph.bars().at(-1).dispatch('click');
+  assert.equal(graph.periods()[1].getAttribute('aria-pressed'), 'false');
+  assert.equal(graph.list.children.length, 2);
+  graph.periods()[1].dispatch('click');
+  graph.reset.dispatch('click');
+  assert.equal(view.document.activeElement, graph.axis);
+  assert.equal(graph.reset.hidden, true);
+  assert.equal(graph.list.children.length, 3);
+  previous.dispatch('click');
+  assert.equal(graph.list.children.length, 3);
+  graph.periods()[1].dispatch('click');
+  const category = graph.log.querySelector('select');
+  category.value = 'sensitive';
+  category.dispatch('change');
+  assert.equal(graph.reset.hidden, true);
+  assert.equal(graph.list.children.length, 3);
+  assert.match(graph.difference.textContent, /敏感项变更 \+1 条/);
+  const stale = graph.periods()[0];
+  view.context.authEpoch++;
+  view.SubHubSettingsBrowser.clear();
+  stale.dispatch('click');
+  assert.equal(graph.log.open, false);
+  assert.equal(graph.periods().length, 0);
+  assert.equal(graph.difference.textContent, '');
+  assert.equal(graph.baseline.children.length, 0);
+  assert.deepEqual(view.calls, []);
+});
+
 test('audit cleanup requires confirmation for all affected entries and keeps a cancelled preview read-only', async () => {
   const storage = auditStorage();
   const view = auditFixture({ storage });
@@ -999,6 +1124,39 @@ test('audit cleanup duration persists per account separately from retention and 
   undo.dispatch('click');
   assert.equal(view.policy.querySelector('.settings-audit-recovery'), null);
   assert.deepEqual(storage.read().entries, []);
+  assert.deepEqual(view.calls, []);
+});
+
+test('audit cleanup presets are accessible buttons and near-expiry reminders preserve the recovery deadline', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const duration = view.policy.querySelector('#settingsAuditDuration');
+  const buttons = view.policy.querySelector('.settings-audit-presets').querySelectorAll('button');
+  assert.deepEqual(buttons.map(button => button.textContent), ['快速 · 15 秒', '均衡 · 1 分钟', '从容 · 5 分钟']);
+  assert.equal(buttons[1].getAttribute('aria-pressed'), 'true');
+  buttons[2].dispatch('click');
+  assert.equal(duration.value, '300');
+  assert.equal(buttons[2].getAttribute('aria-pressed'), 'true');
+  assert.equal(storage.getItem('subhub.audit-cleanup-seconds.v1.admin%20one'), '300');
+  view.chooseDays(7);
+  view.applyPolicy.dispatch('click');
+  view.save({ auto_sync_min: 10 });
+  view.advance(86400000);
+  view.chooseDays(1);
+  await view.applyPolicy.events.click();
+  assert.equal(view.policy.querySelector('.settings-audit-recovery') !== null, true);
+  buttons[0].dispatch('click');
+  assert.equal(duration.value, '15');
+  assert.equal(view.policy.querySelector('.settings-audit-recovery') !== null, true);
+  view.advance(290000);
+  const reminder = view.policy.querySelector('summary').querySelector('.settings-audit-reminder');
+  assert.match(reminder.textContent, /即将到期/);
+  assert.equal(view.policy.querySelector('.settings-audit-recovery') !== null, true);
+  view.advance(10000);
+  assert.equal(view.policy.querySelector('.settings-audit-recovery'), null);
+  assert.match(reminder.textContent, /窗口已结束/);
+  assert.equal(view.timers.size, 0);
+  assert.equal(storage.read().entries.length, 0);
   assert.deepEqual(view.calls, []);
 });
 
