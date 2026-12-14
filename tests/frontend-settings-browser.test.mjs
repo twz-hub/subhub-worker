@@ -19,6 +19,7 @@ class Element {
     this.parentNode = null;
     this.attributes = {};
     this.dataset = {};
+    this.style = {};
     this.events = {};
     this.hidden = false;
     this.value = '';
@@ -797,6 +798,134 @@ test('overview keeps keyboard focus and trigger-time counts as live thresholds c
   assert.equal(overview.textContent, '');
 });
 
+function alertTrend(view) {
+  const section = view.audit.querySelector('.settings-alert-trend');
+  const log = view.audit.querySelector('.settings-alert-log');
+  const [axis, range] = section.querySelectorAll('select');
+  const result = section.querySelector('[role="status"]');
+  const reset = section.querySelector('button');
+  const bars = () => section.querySelectorAll('[data-alert-time]');
+  const values = () => bars().map(bar => bar.querySelector('strong').textContent);
+  return { section, result, axis, range, log, reset, bars, values, list: log.querySelector('ol') };
+}
+
+test('alert trend counts each retained record once, distinguishes missing days and zeroes, and drills into masked history', () => {
+  const view = auditFixture({ storage: auditStorage(), now: Date.UTC(2026, 3, 30, 23, 58) });
+  const graph = alertTrend(view);
+  assert.equal(graph.section.hidden, true);
+  view.save({ auto_sync_min: 9 });
+  view.advance(2 * 60000);
+  view.save({ clash_api_url: 'PRIVATE_A', clash_secret_set: true });
+  view.save({ clash_api_url: 'PRIVATE_B', clash_secret_set: true });
+  view.advance(2 * 86400000);
+  view.save({ clash_secret_set: true });
+  assert.equal(graph.section.hidden, false);
+  assert.equal(graph.range.disabled, true);
+  assert.match(graph.range.textContent, /2026-04-27 至 2026-05-03/);
+  assert.deepEqual(graph.values(), ['—', '—', '—', '0', '2', '—', '1']);
+  const bars = graph.bars();
+  assert.equal(bars[3].disabled, true);
+  assert.match(bars[3].getAttribute('aria-label'), /2026-04-30 UTC.*1 条记录.*0 条/);
+  assert.match(bars[5].getAttribute('aria-label'), /没有保留记录/);
+  assert.equal(bars[4].querySelector('.settings-alert-track').children[0].style.height, '100%');
+  assert.equal(bars[6].querySelector('.settings-alert-track').children[0].style.height, '50%');
+  assert.match(graph.result.textContent, /图中 3 条，峰值 2 条/);
+  bars[4].focus();
+  bars[4].dispatch('click');
+  assert.equal(graph.log.open, true);
+  assert.equal(view.document.activeElement, graph.bars()[4]);
+  assert.equal(graph.bars()[4].getAttribute('aria-pressed'), 'true');
+  assert.equal(graph.list.children.length, 2);
+  assert.match(graph.result.textContent, /2026-05-01 UTC 的 2 条/);
+  assert.doesNotMatch(graph.section.textContent + graph.list.textContent, /PRIVATE|已设置|#4/);
+  assert.equal(view.list.children.length, 4);
+  graph.list.querySelector('button').dispatch('click');
+  assert.equal(view.document.activeElement, view.list.querySelector('[data-audit-record="3"]'));
+  graph.reset.dispatch('click');
+  assert.equal(view.document.activeElement, graph.axis);
+  assert.equal(graph.list.children.length, 3);
+  bars[4].dispatch('click');
+  assert.equal(graph.list.children.length, 3);
+  assert.deepEqual(view.calls, []);
+});
+
+test('hourly alert trend jumps across empty intervals, preserves UTC boundaries and follows category and field filters', () => {
+  const view = auditFixture({ storage: auditStorage(), now: Date.UTC(2026, 1, 28, 23, 59) });
+  view.setThreshold(2);
+  view.saveAlerts.dispatch('click');
+  view.save({ check_interval_min: 10, clash_api_url: 'PRIVATE' });
+  view.advance(60000);
+  view.save({ check_interval_min: 20, clash_secret_set: true });
+  view.advance(30 * 3600000);
+  view.save({ clash_secret_set: true });
+  const graph = alertTrend(view);
+  graph.axis.value = 'hours';
+  graph.axis.dispatch('change');
+  assert.equal(graph.range.children.length, 2);
+  assert.equal(graph.range.disabled, false);
+  assert.deepEqual(graph.values(), ['—', '—', '—', '—', '—', '1']);
+  graph.range.value = graph.range.children[1].value;
+  graph.range.dispatch('change');
+  assert.deepEqual(graph.values(), ['—', '—', '—', '—', '1', '1']);
+  assert.match(graph.bars()[4].title, /2026-02-28 23:00 UTC/);
+  assert.match(graph.bars()[5].title, /2026-03-01 00:00 UTC/);
+  graph.bars()[4].dispatch('click');
+  assert.match(graph.list.textContent, /#1/);
+  const category = graph.log.querySelector('select');
+  category.value = 'frequent';
+  category.dispatch('change');
+  assert.equal(graph.reset.hidden, true);
+  assert.deepEqual(graph.values(), ['—', '—', '—', '—', '0', '1']);
+  assert.match(graph.list.textContent, /#2/);
+  view.chooseField('clash_secret_set');
+  assert.equal(graph.range.value, '');
+  assert.match(graph.result.textContent, /频繁变更 · 图中 0 条/);
+  view.audit.querySelector('[data-alert-stat="sensitive"]').dispatch('click');
+  assert.equal(graph.list.children.length, 2);
+  graph.bars()[5].dispatch('click');
+  assert.equal(graph.list.children.length, 1);
+  graph.bars()[5].dispatch('click');
+  assert.equal(graph.list.children.length, 2);
+  view.chooseField('auto_backup');
+  assert.equal(graph.section.hidden, true);
+  assert.deepEqual(graph.bars(), []);
+  assert.equal(graph.range.children.length, 0);
+});
+
+test('trend uses retained alert snapshots, clears expired selections and cannot reopen across accounts', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  view.chooseDays(7);
+  view.applyPolicy.dispatch('click');
+  view.setThreshold(2);
+  view.saveAlerts.dispatch('click');
+  view.save({ auto_sync_min: 10 });
+  view.save({ auto_sync_min: 20 });
+  view.advance(86400000);
+  view.save({ clash_api_url: 'PRIVATE' });
+  const graph = alertTrend(view);
+  graph.bars()[5].dispatch('click');
+  view.setThreshold(10);
+  view.saveAlerts.dispatch('click');
+  assert.equal(graph.list.children.length, 1);
+  assert.match(graph.list.textContent, /#2/);
+  assert.equal(storage.read().entries.length, 3);
+  view.advance(6 * 86400000);
+  assert.equal(graph.reset.hidden, true);
+  assert.equal(graph.bars()[5].disabled, true);
+  assert.match(graph.list.textContent, /#3/);
+  const button = graph.bars()[6];
+  view.context.authEpoch++;
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(graph.section.hidden, true);
+  assert.equal(graph.range.textContent, '');
+  assert.equal(graph.result.textContent, '');
+  assert.deepEqual(graph.bars(), []);
+  button.dispatch('click');
+  assert.equal(graph.log.open, false);
+  assert.deepEqual(view.calls, []);
+});
+
 test('audit cleanup requires confirmation for all affected entries and keeps a cancelled preview read-only', async () => {
   const storage = auditStorage();
   const view = auditFixture({ storage });
@@ -833,6 +962,81 @@ test('audit cleanup requires confirmation for all affected entries and keeps a c
   await view.applyPolicy.events.click();
   assert.equal(view.list.children.length, 1);
   assert.equal(storage.read(), null);
+});
+
+test('audit cleanup duration persists per account separately from retention and only affects new recoveries', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const duration = view.policy.querySelector('#settingsAuditDuration');
+  assert.equal(view.policy.querySelectorAll('.settings-audit-duration').length, 1);
+  assert.equal(duration.value, '60');
+  assert.deepEqual(duration.children.map(option => option.value), ['15', '30', '60', '120', '300']);
+  assert.equal(duration.getAttribute('aria-describedby'), 'settingsAuditDurationHint');
+  view.save({ auto_sync_min: 22, clash_secret_set: true });
+  view.advance(86400000);
+  view.chooseDays(1);
+  duration.value = '15';
+  duration.dispatch('change');
+  assert.match(view.preview.textContent, /15 秒内可撤销/);
+  assert.equal(storage.read(), null);
+  assert.deepEqual([...storage.data.values()], ['15']);
+  assert.equal(auditFixture({ storage }).policy.querySelector('#settingsAuditDuration').value, '15');
+  assert.equal(auditFixture({ storage, user: 'other' }).policy.querySelector('#settingsAuditDuration').value, '60');
+  view.options.confirm = async (_title, message) => {
+    assert.match(message, /15 秒内可撤销/);
+    assert.equal(duration.disabled, true);
+    duration.value = '300';
+    duration.dispatch('change');
+    assert.equal(duration.value, '15');
+    return true;
+  };
+  await view.applyPolicy.events.click();
+  assert.equal(duration.disabled, false);
+  const undo = view.policy.querySelector('.settings-audit-recovery').querySelector('button');
+  duration.value = '120';
+  duration.dispatch('change');
+  view.advance(15000, false);
+  undo.dispatch('click');
+  assert.equal(view.policy.querySelector('.settings-audit-recovery'), null);
+  assert.deepEqual(storage.read().entries, []);
+  assert.deepEqual(view.calls, []);
+});
+
+test('audit recovery ignores invalid preferences, tolerates quota errors and keeps long-window restoration in memory', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.audit-cleanup-seconds.v1.admin%20one';
+  storage.setItem(key, '99999');
+  const save = storage.setItem;
+  storage.setItem = (name, value) => {
+    if (name === key) throw Error('quota');
+    save(name, value);
+  };
+  const view = auditFixture({ storage });
+  const duration = view.policy.querySelector('#settingsAuditDuration');
+  assert.equal(duration.value, '60');
+  duration.value = '0';
+  duration.dispatch('change');
+  assert.equal(duration.value, '60');
+  duration.value = '300';
+  duration.dispatch('change');
+  assert.match(view.policy.textContent, /无法保存，时长仅本页有效/);
+  view.save({ clash_secret_set: true });
+  view.advance(86400000);
+  view.chooseDays(1);
+  await view.applyPolicy.events.click();
+  assert.match(view.messages[0].description, /300 秒/);
+  assert.equal(view.audit.hidden, true);
+  view.advance(299999);
+  view.policy.querySelector('.settings-audit-recovery').querySelector('button').dispatch('click');
+  assert.equal(storage.read(), null);
+  assert.match(alertTrend(view).result.textContent, /图中 1 条/);
+  assert.equal(duration.value, '300');
+  view.context.authEpoch++;
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.policy.querySelector('#settingsAuditDuration'), null);
+  duration.value = '60';
+  duration.dispatch('change');
+  assert.equal(storage.getItem(key), '99999');
 });
 
 async function trimmedAudit({ days = 7, age = 86400000 } = {}) {

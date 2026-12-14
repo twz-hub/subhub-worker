@@ -38,7 +38,7 @@
   const frequencyMinutes = 10;
   const frequencyWindow = frequencyMinutes * 60000;
   const dayMs = 86400000;
-  const recoverySeconds = 60;
+  const recoveryOptions = ['15', '30', '60', '120', '300'];
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
   let policy = null, cleanupTimer = null, cleanupList, alertLog;
@@ -386,8 +386,9 @@
     discardAuditRecovery();
     resetAlertLog();
     auditHistory.length = auditSequence = 0;
-    policy = { key, owner: authEpoch, days: 0, snapshot: null };
+    policy = { key, owner: authEpoch, days: 0, snapshot: null, recoverySeconds: '60' };
     loadAlerts();
+    mountRecoveryPreference();
     auditNotice('');
     const days = element('settingsAuditDays');
     if (days) days.value = '0';
@@ -435,6 +436,64 @@
     return policy?.key && policy.owner === authEpoch && isAdmin() && policy.alertKey === alertKey();
   }
 
+  function mountRecoveryPreference() {
+    const panel = element('settingsAuditPolicy');
+    if (!panel) return;
+    panel.querySelector('.settings-audit-duration')?.remove();
+    const active = policy;
+    const key = `subhub.audit-cleanup-seconds.v1.${encodeURIComponent(state.me?.id || '')}`;
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls settings-audit-duration';
+    const label = document.createElement('label');
+    label.textContent = '审计清理撤销时长';
+    const select = document.createElement('select');
+    select.className = 'input select';
+    select.id = 'settingsAuditDuration';
+    label.setAttribute('for', select.id);
+    const hint = document.createElement('p');
+    hint.id = 'settingsAuditDurationHint';
+    hint.setAttribute('role', 'status');
+    select.setAttribute('aria-describedby', hint.id);
+    for (const seconds of recoveryOptions) {
+      const option = document.createElement('option');
+      option.value = seconds;
+      option.textContent = `${seconds} 秒${seconds === '60' ? '（默认）' : ''}`;
+      select.appendChild(option);
+    }
+    const describe = message => {
+      select.value = active.recoverySeconds;
+      hint.textContent = `${message}适用于下次缩短保留期限时的清理，不改变当前恢复期限。`;
+    };
+    if (active.key) {
+      try {
+        const saved = globalThis.localStorage.getItem(key);
+        if (recoveryOptions.includes(saved)) active.recoverySeconds = saved;
+        describe('时长按账号保存在本机。');
+      } catch {
+        describe('本机存储不可用，时长仅本页有效。');
+      }
+    } else describe('未取得账号标识。');
+    select.addEventListener('change', () => {
+      if (policy !== active || !sameAuditAccount()) return;
+      if (auditBusy() || !recoveryOptions.includes(select.value)) {
+        select.value = active.recoverySeconds;
+        return;
+      }
+      active.recoverySeconds = select.value;
+      try {
+        if (select.value === '60') globalThis.localStorage.removeItem(key);
+        else globalThis.localStorage.setItem(key, select.value);
+        describe('已保存撤销时长。');
+      } catch {
+        describe('无法保存，时长仅本页有效。');
+      }
+      renderPolicy();
+    });
+    controls.append(label, select, hint);
+    panel.insertBefore(controls, element('settingsAuditPolicyPreview'));
+    active.duration = select;
+  }
+
   function discardAuditRecovery() {
     if (!policy?.recovery) return;
     const { box } = policy.recovery;
@@ -471,7 +530,7 @@
 
   function offerAuditRecovery(removed) {
     const created = Date.now();
-    const deadline = created + recoverySeconds * 1000;
+    const deadline = created + policy.recoverySeconds * 1000;
     const box = document.createElement('div');
     box.className = 'settings-audit-recovery settings-audit-controls';
     const message = document.createElement('p');
@@ -531,6 +590,7 @@
     const period = policy.days ? `${policy.days} 天` : '仅本页';
     capacity.textContent = `${period} · ${count}/${auditLimit} 条` + (count === auditLimit ? ' · 已满，下次将移除最早一条' : ` · 还可保留 ${auditLimit - count} 条`);
     select.disabled = !policy.key || auditBusy();
+    policy.duration.disabled = select.disabled;
     const days = Number(select.value);
     const changing = days !== policy.days && (days === 0 || retentionDays.includes(days));
     apply.disabled = select.disabled || !changing;
@@ -538,7 +598,7 @@
     if (!policy.key) preview.textContent = '未取得账号标识，记录仅本页可见。';
     else if (changing) {
       preview.textContent = days ? `应用后本机保留 ${count - removed} 条，立即清理 ${removed} 条过期记录。包含筛选外的记录。` +
-        (removed ? `本页 ${recoverySeconds} 秒内可撤销本次清理，刷新或历史变动后失效。` : '') :
+        (removed ? `本页 ${policy.recoverySeconds} 秒内可撤销本次清理，刷新或历史变动后失效。` : '') :
         `应用后将删除本机保存的 ${removed} 条审计记录，包含筛选外的记录。仅在当前页面保留，刷新即清空。`;
     } else if (days && count) {
       const expiry = Math.min(...auditHistory.map(entry => entry.time)) + days * dayMs;
@@ -603,6 +663,134 @@
     return auditFilter === 'all' ? entry.changes : { [auditFilter]: entry.changes[auditFilter] };
   }
 
+  function buildAlertTrend() {
+    const section = document.createElement('section');
+    section.className = 'settings-alert-trend';
+    const heading = document.createElement('h3');
+    heading.id = 'settingsAlertTrendHeading';
+    heading.textContent = '审计告警趋势';
+    section.setAttribute('aria-labelledby', heading.id);
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const axis = document.createElement('select');
+    axis.className = 'input select';
+    axis.setAttribute('aria-label', '告警趋势粒度');
+    for (const [value, title] of [['days', '按日 · 7 天'], ['hours', '按小时 · 6 小时']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = title;
+      axis.appendChild(option);
+    }
+    const range = document.createElement('select');
+    range.className = 'input select';
+    range.setAttribute('aria-label', '有本机记录的时间段（UTC）');
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = '从最近一条匹配的本机记录向前分段，按 UTC 统计。— 表示没有保留记录，0 表示有记录但无匹配告警。点柱子可筛选下方告警历史。';
+    const chart = document.createElement('div');
+    chart.className = 'settings-alert-bars';
+    chart.setAttribute('role', 'group');
+    const result = document.createElement('p');
+    result.setAttribute('role', 'status');
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'btn btn-ghost btn-sm';
+    reset.textContent = '取消时段筛选';
+    controls.append(axis, range, reset);
+    section.append(heading, controls, note, chart, result);
+    const trend = { section, axis, range, chart, result, reset, selected: null };
+    const update = () => {
+      trend.selected = null;
+      if (sameAuditAccount()) renderAudit();
+    };
+    axis.addEventListener('change', () => { range.value = ''; update(); });
+    range.addEventListener('change', update);
+    reset.addEventListener('click', () => {
+      update();
+      if (!section.hidden) axis.focus();
+    });
+    return trend;
+  }
+
+  function renderAlertTrend(entries, matches) {
+    const { trend, filter } = alertLog;
+    const { chart, result, range, axis, reset } = trend;
+    const focused = chart.contains(document.activeElement) && document.activeElement.dataset.alertTime;
+    const previous = range.value;
+    range.replaceChildren();
+    chart.replaceChildren();
+    result.textContent = '';
+    trend.section.hidden = !entries.length;
+    if (!entries.length) {
+      trend.selected = null;
+      return [];
+    }
+    const hourly = axis.value === 'hours';
+    const unit = hourly ? dayMs / 24 : dayMs;
+    const size = hourly ? 6 : 7;
+    const bucket = time => Math.floor(time / unit) * unit;
+    const label = time => new Date(time).toISOString().slice(0, hourly ? 13 : 10).replace('T', ' ') + (hourly ? ':00' : '');
+    const latest = bucket(Math.max(...entries.map(entry => entry.time)));
+    const windows = new Set(entries.map(entry => latest - Math.floor((latest - bucket(entry.time)) / (size * unit)) * size * unit));
+    for (const end of [...windows].sort((left, right) => right - left)) {
+      const option = document.createElement('option');
+      option.value = end === latest ? '' : String(end);
+      option.textContent = `${label(end - (size - 1) * unit)} 至 ${label(end)}` + (end === latest ? '（最近）' : '');
+      range.appendChild(option);
+    }
+    range.disabled = windows.size < 2;
+    range.value = previous && windows.has(Number(previous)) && Number(previous) !== latest ? previous : '';
+    const end = Number(range.value || latest);
+    const bins = Array.from({ length: size }, (_, index) => {
+      const start = end - (size - 1 - index) * unit;
+      const total = entries.filter(entry => bucket(entry.time) === start).length;
+      const alerts = matches.filter(alert => bucket(alert.entry.time) === start);
+      return { start, total, alerts };
+    });
+    const selected = bins.find(bin => bin.start === trend.selected && bin.alerts.length);
+    if (!selected) trend.selected = null;
+    reset.hidden = !selected;
+    const peak = Math.max(...bins.map(bin => bin.alerts.length));
+    const count = bins.reduce((sum, bin) => sum + bin.alerts.length, 0);
+    const category = alertKinds.get(filter.value);
+    chart.setAttribute('aria-label', `${category}，${hourly ? '逐小时' : '逐日'}记录数，UTC`);
+    for (const bin of bins) {
+      const value = bin.alerts.length;
+      const time = label(bin.start);
+      const bar = document.createElement('button');
+      bar.type = 'button';
+      bar.dataset.alertTime = String(bin.start);
+      bar.disabled = value === 0;
+      bar.title = `${time} UTC · ` + (bin.total ? `${bin.total} 条记录 · ${category} ${value} 条` : '没有保留记录');
+      bar.setAttribute('aria-label', bar.title);
+      bar.setAttribute('aria-pressed', String(bin === selected));
+      const number = document.createElement('strong');
+      number.textContent = bin.total ? String(value) : '—';
+      const track = document.createElement('span');
+      track.className = 'settings-alert-track';
+      const fill = document.createElement('span');
+      fill.style.height = `${peak ? 100 * value / peak : 0}%`;
+      track.appendChild(fill);
+      const tick = document.createElement('span');
+      tick.textContent = hourly ? time.slice(-5, -3) + '时' : time.slice(-2) + '日';
+      bar.append(number, track, tick);
+      bar.addEventListener('click', () => {
+        if (!chart.contains(bar) || !value || !sameAuditAccount()) return;
+        trend.selected = bin === selected ? null : bin.start;
+        alertLog.details.open = true;
+        renderAudit();
+      });
+      chart.appendChild(bar);
+    }
+    result.textContent = `${category} · 图中 ${count} 条，峰值 ${peak} 条。` + (selected ?
+      `历史仅显示 ${label(selected.start)} UTC 的 ${selected.alerts.length} 条。` : `历史显示所有时段，共 ${matches.length} 条。`);
+    if (focused) {
+      const target = chart.querySelector(`[data-alert-time="${focused}"]`);
+      (target && !target.disabled ? target : axis).focus({ preventScroll: true });
+    }
+    return selected ? selected.alerts : matches;
+  }
+
   function buildAlertLog(panel, records) {
     const overview = document.createElement('section');
     overview.className = 'settings-alert-overview';
@@ -624,15 +812,20 @@
       option.value = key;
       filter.appendChild(option);
     }
-    filter.addEventListener('change', renderAudit);
+    const trend = buildAlertTrend();
+    filter.addEventListener('change', () => {
+      trend.selected = null;
+      renderAudit();
+    });
     label.appendChild(filter);
     const list = document.createElement('ol');
     list.setAttribute('aria-label', '审计告警历史，最新在前');
     const empty = document.createElement('p');
     details.append(summary, hint, label, list, empty);
     panel.insertBefore(overview, records);
+    panel.insertBefore(trend.section, records);
     panel.insertBefore(details, records);
-    alertLog = { overview, details, summary, list, empty, filter };
+    alertLog = { overview, details, summary, list, empty, filter, trend };
     resetAlertLog();
   }
 
@@ -641,6 +834,15 @@
     alertLog.details.open = false;
     alertLog.overview.replaceChildren();
     alertLog.filter.value = 'all';
+    const { trend } = alertLog;
+    trend.selected = null;
+    trend.axis.value = 'days';
+    trend.range.value = '';
+    trend.range.replaceChildren();
+    trend.chart.replaceChildren();
+    trend.chart.setAttribute('aria-label', '');
+    trend.result.textContent = '';
+    trend.section.hidden = true;
     alertLog.list.replaceChildren();
     alertLog.summary.textContent = alertLog.empty.textContent = '';
   }
@@ -673,6 +875,8 @@
       element('settingsAuditFilter').value = field;
       element('settingsAuditStatus').textContent = '';
     }
+    alertLog.trend.selected = null;
+    alertLog.trend.range.value = '';
     alertLog.filter.value = kind;
     alertLog.details.open = true;
     renderAudit();
@@ -743,11 +947,11 @@
     const { list, summary, filter, empty } = alertLog;
     const alerts = entries.map(describeAlert).filter(Boolean);
     renderAlertOverview(alerts, entries.length);
+    const matches = renderAlertTrend(entries, alerts.filter(alert => alert.kinds.includes(filter.value)));
     const focused = list.contains(document.activeElement) && document.activeElement.dataset.alertEntry;
     list.replaceChildren();
     let count = 0;
-    for (const { entry, reasons, kinds } of alerts) {
-      if (!kinds.includes(filter.value)) continue;
+    for (const { entry, reasons } of matches) {
       const item = document.createElement('li');
       const header = document.createElement('strong');
       const mode = entry.alert ? (entry.alert.muted ? '静默留痕' : '已触发') : '旧记录，静默状态未知';
@@ -1044,6 +1248,8 @@
       const auditSelect = element('settingsAuditFilter');
       auditSelect?.addEventListener('change', () => {
         auditFilter = auditSelect.value;
+        alertLog.trend.selected = null;
+        alertLog.trend.range.value = '';
         element('settingsAuditStatus').textContent = '';
         renderAudit();
       });
@@ -1079,6 +1285,7 @@
     editingClash = false;
     cancelCleanup();
     discardAuditRecovery();
+    element('settingsAuditPolicy')?.querySelector('.settings-audit-duration')?.remove();
     policy = null;
     auditHistory.length = auditSequence = 0;
     auditNotice('');

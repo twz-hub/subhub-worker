@@ -72,6 +72,8 @@
 .node-history-retention summary { padding-inline: 0; font-weight: 600; }
 .node-history-retention .node-batch-edit-actions { padding-bottom: .75rem; }
 .node-history-retention input { min-width: 0; min-height: 44px; }
+.node-history-retention select { display: block; width: 100%; min-width: 0; min-height: 44px; margin-top: 4px; }
+#nodeCleanupDurationHint { color: var(--muted); }
 .node-history-retention .node-history-cleanup {
   padding: .75rem;
   list-style: none;

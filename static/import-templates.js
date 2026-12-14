@@ -14,6 +14,8 @@
   const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
   let generatedShare = null, deadlineTimer = null, registryLabels = [];
   let batchShares = [], batchIssuedAt = null;
+  const batchGroups = new Map();
+  let batchGroupSequence = 0, batchFilter = 'all', dissolvingGroup = null;
   let previewedShare = null, copySequence = 0;
   let controls, storageKey = null, saved = [];
   let pending = null, readSequence = 0, storedText;
@@ -755,12 +757,154 @@
     return registryInvalid || importedShares.some(entry => entry.disabled && entry.id === id);
   }
 
+  function visibleBatch() {
+    return batchFilter === 'all' ? batchShares : batchShares.filter(entry => entry.folder === batchFilter);
+  }
+
+  function cancelDissolve() {
+    if (dissolvingGroup !== null) controls.BatchGroupStatus.textContent = '';
+    dissolvingGroup = null;
+    controls.BatchDissolve.textContent = '解散当前组';
+    controls.BatchKeepGroup.hidden = true;
+  }
+
+  function listBatchGroups(target = controls.BatchTarget.value) {
+    cancelDissolve();
+    const choices = () => [['', '未分组'], ...batchGroups].map(([key, name]) => {
+      const count = batchShares.filter(entry => entry.folder === key).length;
+      return new Option(`${name}（${count}）`, key);
+    });
+    controls.BatchFilter.replaceChildren(new Option(`全部分组（${batchShares.length}）`, 'all'), ...choices());
+    controls.BatchFilter.value = batchFilter;
+    controls.BatchTarget.replaceChildren(...choices());
+    controls.BatchTarget.value = batchGroups.has(target) ? target : '';
+    controls.BatchRename.disabled = controls.BatchDissolve.disabled = !batchGroups.has(batchFilter);
+    controls.BatchClear.disabled = batchFilter !== 'all';
+    const rows = visibleBatch();
+    controls.BatchList.replaceChildren(...rows.map(entry => entry.row));
+    controls.BatchEmpty.hidden = rows.length > 0;
+  }
+
+  function changeBatchGroup(folder, message) {
+    batchFilter = folder;
+    for (const { box } of batchShares) box.checked = false;
+    controls.BatchGroupName.value = '';
+    listBatchGroups();
+    controls.BatchGroupStatus.textContent = message;
+    reviseBatch();
+  }
+
+  function saveBatchGroup(rename) {
+    if (!batchShares.length || (rename && !batchGroups.has(batchFilter))) return;
+    const input = controls.BatchGroupName;
+    const name = input.value.normalize('NFKC').trim().replace(/ +/g, ' ');
+    const reserved = ['全部分组', '未分组', ...[...batchGroups]
+      .filter(([key]) => !rename || key !== batchFilter)
+      .map(([, value]) => value)];
+    cancelDissolve();
+    let error = '';
+    if (!name || !validText(name, 32) || /[\ud800-\udfff]/u.test(name)) {
+      error = '请输入 1–32 字的组名，请勿填写链接、密钥或控制字符。';
+    } else if (reserved.some(value => value.toLowerCase() === name.toLowerCase())) {
+      error = '该组名已存在，请换一个名称。';
+    } else if (!rename && batchGroups.size >= limit) {
+      error = `本页最多 ${limit} 个自定义分组，请先解散不用的组。`;
+    }
+    if (error) {
+      controls.BatchGroupStatus.textContent = error;
+      input.focus();
+      return;
+    }
+    const folder = rename ? batchFilter : String(++batchGroupSequence);
+    batchGroups.set(folder, name);
+    input.value = '';
+    listBatchGroups(rename ? controls.BatchTarget.value : folder);
+    reviseBatch();
+    controls.BatchGroupStatus.textContent = rename ? `当前组已更名为「${name}」。` : `已新建「${name}」，可将勾选的分享码移入此组。`;
+    (rename ? controls.BatchFilter : controls.BatchTarget).focus();
+  }
+
+  function dissolveBatchGroup() {
+    if (!batchGroups.has(batchFilter)) return;
+    const name = batchGroups.get(batchFilter);
+    const entries = visibleBatch();
+    if (dissolvingGroup !== batchFilter) {
+      dissolvingGroup = batchFilter;
+      controls.BatchDissolve.textContent = '确认解散当前组';
+      controls.BatchKeepGroup.hidden = false;
+      controls.BatchGroupStatus.textContent = `解散「${name}」后，全部 ${entries.length} 个码将移到未分组，不会改变原码有效期。`;
+      return;
+    }
+    for (const entry of entries) entry.folder = '';
+    batchGroups.delete(batchFilter);
+    changeBatchGroup('', `已解散「${name}」，${entries.length} 个码已移到未分组。`);
+    controls.BatchFilter.focus();
+  }
+
+  function movableShares() {
+    const target = controls.BatchTarget.value;
+    if (target && !batchGroups.has(target)) return [];
+    return visibleBatch().filter(entry => entry.box.checked && !renewalBlocked(entry.id) && entry.folder !== target);
+  }
+
+  function moveBatchShares() {
+    const entries = movableShares();
+    if (!entries.length) return;
+    const target = controls.BatchTarget.value;
+    for (const entry of entries) entry.folder = target;
+    changeBatchGroup(target, `已移动 ${entries.length} 个分享码，当前显示「${batchGroups.get(target) || '未分组'}」。`);
+    controls.BatchFilter.focus();
+  }
+
+  function buildBatchGroups(add) {
+    const panel = add('div', 'BatchGroups');
+    panel.className = 'template-batch-groups';
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', '分享码分组管理');
+    const field = (name, title, tag = 'select') => {
+      const label = document.createElement('label');
+      label.textContent = title;
+      panel.appendChild(label);
+      const input = add(tag, name, '', null, label);
+      input.className = tag === 'select' ? 'input select' : 'input';
+      input.autocomplete = 'off';
+      return input;
+    };
+    const filter = field('BatchFilter', '按组筛选');
+    filter.setAttribute('aria-controls', 'templateBatchList');
+    filter.addEventListener('change', () => {
+      if (!batchShares.length || (!['all', ''].includes(filter.value) && !batchGroups.has(filter.value))) {
+        filter.value = batchFilter;
+        return;
+      }
+      changeBatchGroup(filter.value, '已切换分组并取消勾选。');
+    });
+    field('BatchTarget', '移动目标').addEventListener('change', () => {
+      cancelDissolve();
+      controls.BatchMove.disabled = !movableShares().length;
+    });
+    add('button', 'BatchMove', '移动所选', moveBatchShares, panel);
+    const name = field('BatchGroupName', '新组名或当前组的新名称', 'input');
+    name.type = 'text';
+    name.maxLength = 32;
+    name.addEventListener('input', cancelDissolve);
+    add('button', 'BatchCreate', '新建分组', () => saveBatchGroup(false), panel);
+    add('button', 'BatchRename', '重命名当前组', () => saveBatchGroup(true), panel);
+    add('button', 'BatchDissolve', '解散当前组', dissolveBatchGroup, panel).setAttribute('aria-describedby', 'templateBatchGroupStatus');
+    add('button', 'BatchKeepGroup', '取消解散', () => {
+      cancelDissolve();
+      controls.BatchDissolve.focus();
+    }, panel);
+    add('p', 'BatchGroupStatus', '', null, panel).setAttribute('role', 'status');
+    add('p', 'BatchEmpty', '当前组还没有分享码。切回全部分组，勾选后移入此组。');
+  }
+
   function buildBatchRenewal() {
     const section = document.createElement('details');
     section.id = 'templateBatchRenewal';
     section.className = 'template-share-registry template-batch-renewal';
     controls.BatchRenewal = section;
-    function add(tag, name, text = '', handler) {
+    function add(tag, name, text = '', handler, parent = section) {
       const node = document.createElement(tag);
       node.id = 'template' + name;
       node.textContent = text;
@@ -770,18 +914,21 @@
         node.addEventListener('click', handler);
       }
       controls[name] = node;
-      section.appendChild(node);
+      parent.appendChild(node);
       return node;
     }
     add('summary', 'BatchTitle');
-    add('p', 'BatchHelp', `仅列出本页生成的最近 ${limit} 个限时码。可切换模板继续生成。刷新或切换账号后清空，不含收到的分享码。`);
+    add('p', 'BatchHelp', `仅列出本页生成的最近 ${limit} 个限时码，不含收到的分享码。新码默认未分组。分组仅在本页管理，不写入分享码。刷新或切换账号后清空。`);
+    buildBatchGroups(add);
     renewalDuration(section, 'BatchDuration', '统一续期时长', reviseBatch);
     add('button', 'BatchAll', '', () => {
-      const select = batchShares.some(entry => !entry.box.disabled && !entry.box.checked);
-      for (const { box } of batchShares) box.checked = select && !box.disabled;
+      const rows = visibleBatch();
+      const select = rows.some(entry => !entry.box.disabled && !entry.box.checked);
+      for (const { box } of rows) box.checked = select && !box.disabled;
       reviseBatch();
     });
-    add('button', 'BatchClear', '清空本页列表', () => {
+    add('button', 'BatchClear', '清空本页全部码和分组', () => {
+      if (batchFilter !== 'all') return;
       setBatchShares([]);
       refreshDeadlines();
       controls.Status.textContent = '本页批量续期列表已清空，已发出的分享码不受影响。';
@@ -825,27 +972,33 @@
   function setBatchShares(entries) {
     resetBatchOutput();
     batchShares = entries;
-    controls.BatchList.replaceChildren(...entries.map(entry => entry.row));
     controls.BatchRenewal.hidden = !entries.length;
+    controls.BatchGroupStatus.textContent = '';
     if (!entries.length) {
+      batchGroups.clear();
+      batchFilter = 'all';
+      controls.BatchGroupName.value = '';
       controls.BatchRenewal.open = false;
       controls.BatchDuration.value = '24';
     }
+    listBatchGroups();
   }
 
   function rememberTimedShare(share) {
     if (!share.expiresAt) return;
-    const others = batchShares.filter(entry => entry.template !== share.template ||
-      entry.expiresAt !== share.expiresAt || entry.note !== share.note);
+    const duplicate = batchShares.find(entry => entry.template === share.template &&
+      entry.expiresAt === share.expiresAt && entry.note === share.note);
+    const others = batchShares.filter(entry => entry !== duplicate);
     const row = document.createElement('li');
     const label = document.createElement('label');
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.autocomplete = 'off';
     const text = document.createElement('span');
-    const entry = { ...share, id: shareFingerprint(share.template), row, box, text };
+    const entry = { ...share, id: shareFingerprint(share.template), folder: duplicate?.folder || '', row, box, text };
     box.addEventListener('change', () => {
-      if (batchShares.includes(entry)) reviseBatch();
+      if (visibleBatch().includes(entry)) reviseBatch();
+      else box.checked = false;
     });
     label.appendChild(box);
     label.appendChild(text);
@@ -856,13 +1009,13 @@
   function renderBatchRenewal(now, reminder) {
     const duration = controls.BatchDuration.value;
     let available = 0, selected = 0, expired = 0;
-    for (const { template, id, expiresAt, note, box, text } of batchShares) {
+    for (const { template, id, expiresAt, note, box, text, folder } of visibleBatch()) {
       box.disabled = renewalBlocked(id);
       if (box.disabled) box.checked = false;
       else available++;
       const warning = box.disabled ? (registryInvalid ? ' · 记录异常' : ' · 本机已停用') :
         reminder ? reminder(expiresAt) : expiresAt <= now ? ' · 已过期' : '';
-      let content = `「${template.name}」 · 原码${shareDetails({ expiresAt, note })}${warning}`;
+      let content = `${batchGroups.get(folder) || '未分组'} · 「${template.name}」 · 原码${shareDetails({ expiresAt, note })}${warning}`;
       if (box.checked) {
         selected++;
         if (expiresAt <= now) expired++;
@@ -876,6 +1029,7 @@
     controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}`;
     controls.BatchAll.textContent = available && selected === available ? '取消全选' : '全选可续期';
     controls.BatchAll.disabled = !available;
+    controls.BatchMove.disabled = !movableShares().length;
     controls.BatchCopy.disabled = !selected || !durations.has(duration);
     const preview = !durations.has(duration) ? '请选择有效的续期时长。' :
       `已选 ${selected}/${available} · 已过期 ${expired}。从原截止时间延长 ${durations.get(duration)}，已过期的从复制时起算。保留备注，原码不变。`;
@@ -883,7 +1037,7 @@
   }
 
   async function copyBatch() {
-    const selected = batchShares.filter(entry => entry.box.checked);
+    const selected = visibleBatch().filter(entry => entry.box.checked);
     const duration = controls.BatchDuration.value;
     if (!storageKey || !selected.length || !durations.has(duration)) return reviseBatch();
     resetBatchOutput();

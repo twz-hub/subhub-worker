@@ -1050,3 +1050,204 @@ test('trend export restores focus after refresh and rejects detached controls af
   const data = JSON.parse(await view.files[0].blob.text());
   assert.equal(data.samples.length, 1);
 });
+
+function trendReader(view) {
+  const control = kind => view.body.querySelector(`[data-source-card-read="${kind}"]`);
+  const read = async file => {
+    const input = control('file');
+    input.files = [file];
+    input.dispatch('change');
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const select = (kind, index) => {
+    const field = control(kind);
+    field.value = String(index);
+    field.dispatch('change');
+  };
+  const rows = () => view.body.querySelector('.source-card-trend-reader').querySelectorAll('li');
+  return { control, read, select, rows };
+}
+
+test('JSON readback compares two selectable snapshots in refresh order and respects current selections and time windows', async () => {
+  const storage = new Map();
+  const view = trendDownloads({ localStorage: { setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const reader = trendReader(view);
+  const now = Date.parse('2026-12-15T00:00:00.123Z');
+  const source = { id: 'a', group: '日常' };
+  const update = (extra, time) => view.api.update(box, [{ ...source, ...extra }], { now: time, user: 'alice' });
+  update({}, now);
+  update({ traffic: { total: 10, upload: 10, download: 0 } }, now);
+  view.button('json').click();
+  update({ last_sync: now }, now + 20 * 60000);
+  await reader.read(view.files[0].blob);
+  assert.match(view.body.textContent, /已读取 1 组、2 次快照/);
+  assert.equal(reader.control('baseline').value, '2');
+  assert.equal(reader.control('current').value, '3');
+  assert.match(reader.control('baseline').textContent, /第 1 次 · 2026-12-15 00:00:00.123 UTC.*第 2 次 · 2026-12-15 00:00:00.123 UTC/);
+  const value = () => reader.rows()[0].textContent;
+  assert.match(value(), /日常 · 自动.*文件 · 0%.*本页 · 100%.*健康率 \+100 个百分点 · 健康 \+1 · 已评估 0 · 待评估 0/);
+  reader.select('current', 2);
+  assert.match(value(), /健康率 0 个百分点/);
+  reader.select('baseline', 1);
+  assert.match(value(), /文件 · 待评估.*健康率待评估 · 健康 0 · 已评估 \+1 · 待评估 -1/);
+  const period = view.body.querySelector('[data-source-card-window]');
+  period.value = '15';
+  period.dispatch('change');
+  assert.equal(reader.control('current').children.length, 1);
+  assert.equal(reader.control('baseline').value, '1');
+  assert.match(value(), /本页 · 100%/);
+  const pick = view.body.querySelector('[data-source-card-compare]');
+  pick.checked = false;
+  pick.dispatch('change');
+  assert.equal(reader.control('current').disabled, true);
+  assert.match(value(), /勾选本页对应分组后可对比/);
+  pick.checked = true;
+  pick.dispatch('change');
+  assert.match(value(), /本页 · 100%/);
+  view.body.querySelector('[data-source-card-overview]').open = true;
+  reader.control('baseline').focus();
+  update({}, now + 21 * 60000);
+  assert.equal(view.document.activeElement, reader.control('baseline'));
+  assert.match(value(), /本页 · 待评估/);
+  reader.control('clear').click();
+  assert.equal(reader.rows().length, 0);
+  assert.equal(view.document.activeElement, reader.control('file'));
+  assert.equal(reader.control('clear').hidden, true);
+  assert.equal(storage.size, 0);
+});
+
+test('CSV readback accepts escaped group names and separates absent samples from unknown counts and real zero', async () => {
+  const group = '=SUM("1",2)';
+  const layout = JSON.stringify({ groups: [group], assignments: { a: group } });
+  const view = trendDownloads({ localStorage: { getItem: () => layout } });
+  const box = sourceRows(view);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a' }, { id: 'b', group, last_sync: now }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, [...sources, { id: 'c', group }], { now: now + 60000 });
+  view.button('csv').click();
+  view.api.update(box, [{ id: 'a' }, { id: 'b', group, last_sync: now - 10 * 86400000 }, { id: 'c', group }], { now: now + 120000 });
+  const reader = trendReader(view);
+  await reader.read(view.files[0].blob);
+  assert.equal(reader.rows().length, 2);
+  assert.match(reader.rows()[0].textContent, /自定义.*文件 · 待评估.*本页 · 待评估/);
+  assert.ok(reader.rows()[1].textContent.includes(`${group} · 自动`));
+  assert.match(reader.rows()[1].textContent, /文件 · 100%.*本页 · 0%.*健康率 -100 个百分点/);
+  reader.select('baseline', 1);
+  assert.match(reader.rows()[1].textContent, /文件 · 缺测.*缺少快照/);
+  assert.doesNotMatch(reader.rows()[1].textContent, /百分点/);
+  reader.select('baseline', 2);
+  reader.select('current', 1);
+  assert.match(reader.rows()[1].textContent, /本页 · 缺测.*缺少快照/);
+});
+
+test('CSV group collisions never guess a match, and JSON names stay distinct even as groups disappear', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a', 'b']);
+  const first = { id: 'a', group: '+测试' };
+  const second = { id: 'b', group: "'+测试" };
+  view.api.update(box, [first]);
+  view.button('csv').click();
+  view.button('json').click();
+  view.api.update(box, [first, second]);
+  const reader = trendReader(view);
+  await reader.read(view.files[0].blob);
+  assert.match(reader.rows()[0].textContent, /CSV 组名有歧义.*JSON/);
+  await reader.read(view.files[1].blob);
+  assert.match(reader.rows()[0].textContent, /本页 · 待评估/);
+  view.api.update(box, [second]);
+  assert.match(reader.rows()[0].textContent, /没有同名同类型分组/);
+});
+
+test('trend readback accepts a valid empty-group sample with zero assessed and unknown sources', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  view.api.update(box, [{ id: 'a', group: '空组' }]);
+  view.button('json').click();
+  const data = JSON.parse(await view.files[0].blob.text());
+  assert.equal(data.samples[0].status, '待评估');
+  data.samples[0] = { ...data.samples[0], healthy_sources: 0, assessed_sources: 0, unknown_sources: 0 };
+
+  const reader = trendReader(view);
+  await reader.read(new Blob([JSON.stringify(data)]));
+  assert.match(view.body.textContent, /已读取 1 组、1 次快照/);
+  assert.match(reader.rows()[0].textContent, /文件 · 待评估（健康 0 \/ 已评估 0，待评估 0）/);
+});
+
+test('readback rejects malformed, inconsistent, duplicate or oversized input without replacing a valid comparison', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  view.api.update(box, [{ id: 'a', group: '一', last_sync: now }, { id: 'b', group: '二' }], { now });
+  view.button('json').click();
+  view.button('csv').click();
+  const reader = trendReader(view);
+  await reader.read(view.files[0].blob);
+  const original = JSON.parse(await view.files[0].blob.text());
+  const csv = await view.files[1].blob.text();
+  const [first, second] = original.samples;
+  const values = [
+    { ...original, schema: 'not-this-module' }, { ...original, metric: 'other' }, { ...original, samples: [] },
+    { ...original, samples: [first, first] }, { ...original, samples: new Array(29).fill(first) },
+    { ...original, samples: [first, { ...second, observed_at_utc: new Date(now + 1).toISOString() }] },
+    ...[{ health_percent: 72 }, { assessed_sources: -1 }, { unknown_sources: Number.MAX_SAFE_INTEGER }, { status: '缺测' },
+      { sample_index: 2 }, { observed_at_utc: '2026-02-30T00:00:00.000Z' }, { group_type: '未知' }, { group: 'x'.repeat(161) }]
+      .map(changes => ({ ...original, samples: [{ ...first, ...changes }] })),
+  ];
+  for (const invalid of ['{', 'secret-filename,山', csv.replace('"一"', '"一'), csv.replace(',100,', ',99,'), ...values.map(value => JSON.stringify(value))]) {
+    await reader.read(new Blob([invalid]));
+    assert.match(view.body.textContent, /趋势文件格式不符.*仍显示上次读取的文件/);
+    assert.doesNotMatch(view.body.textContent, /secret-filename/);
+    assert.equal(reader.rows().length, 2);
+  }
+  let reads = 0;
+  for (const size of [0, 65537]) {
+    await reader.read({ size, text: () => reads++ });
+    assert.match(view.body.textContent, /非空且不超过 64 KiB/);
+  }
+  assert.equal(reads, 0);
+  await reader.read({ size: 200, text: async () => { throw new Error('sensitive-detail'); } });
+  assert.match(view.body.textContent, /读取失败/);
+  assert.doesNotMatch(view.body.textContent, /sensitive-detail/);
+  assert.equal(reader.rows().length, 2);
+});
+
+test('late file reads cannot overwrite a replacement, survive clearing, cross account changes or repopulate a closed session', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  const update = user => view.api.update(box, [{ id: 'a', group: user }], { user });
+  update('alice');
+  view.button('json').click();
+  const text = await view.files[0].blob.text();
+  const reader = trendReader(view);
+  const pending = async () => {
+    const request = Promise.withResolvers();
+    await reader.read({ size: text.length, text: () => request.promise });
+    return async () => { request.resolve(text); await request.promise; };
+  };
+  const replaced = await pending();
+  await reader.read(new Blob([text.replace('alice', 'new-group')]));
+  await replaced();
+  assert.match(reader.rows()[0].textContent, /new-group/);
+  const cleared = await pending();
+  reader.control('clear').click();
+  await cleared();
+  assert.equal(reader.rows().length, 0);
+  const refreshed = await pending();
+  update('alice');
+  await refreshed();
+  assert.equal(reader.rows().length, 0);
+  await reader.read(view.files[0].blob);
+  assert.equal(reader.rows().length, 1);
+  const changed = await pending();
+  update('bob');
+  await changed();
+  assert.equal(reader.rows().length, 0);
+  assert.doesNotMatch(view.body.textContent, /alice/);
+  const signedOut = await pending();
+  view.api.clear();
+  await signedOut();
+  assert.equal(reader.control('file'), null);
+  assert.equal(view.body.querySelector('.source-card-comparison').textContent, '');
+});

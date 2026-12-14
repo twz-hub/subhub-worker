@@ -11,6 +11,11 @@
   const COMPARE_WINDOWS = new Map([[0, '本页全部快照'], [15, '近 15 分钟'], [60, '近 1 小时'], [1440, '近 24 小时']]);
   const COMPARE_LINES = [['实线', 'none'], ['长虚线', '8 4'], ['点线', '2 3'], ['点划线', '7 3 2 3']];
   const TREND_EXPORT_SCHEMA = 'subhub.group-health-trend.v1';
+  const TREND_SAMPLING = `从最新快照回看，限本页最近 ${TREND_LIMIT} 次刷新。按刷新顺序对齐，组内去重，成员变化重置。`;
+  const TREND_METRIC = '健康率为健康来源数除以已评估来源数，按百分比四舍五入至整数（0–100%）。待评估不计入分母。';
+  const TREND_FIELDS = ['group', 'group_type', 'sample_index', 'observed_at_utc', 'status', 'healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percent'];
+  const TREND_COLUMNS = [...TREND_FIELDS, 'window', 'sampling', 'metric'];
+  const TREND_FILE_LIMIT = 64 * 1024;
   let groupSequence = 0;
   let active = null;
   let menu = null;
@@ -341,24 +346,87 @@
     return {
       schema: TREND_EXPORT_SCHEMA,
       window: COMPARE_WINDOWS.get(minutes),
-      sampling: `从最新快照回看，限本页最近 ${TREND_LIMIT} 次刷新。按刷新顺序对齐，组内去重，成员变化重置。`,
-      metric: '健康率为健康来源数除以已评估来源数，按百分比四舍五入至整数（0–100%）。待评估不计入分母。',
+      sampling: TREND_SAMPLING,
+      metric: TREND_METRIC,
       samples,
     };
   }
 
-  function csvCell(value) {
-    if (typeof value !== 'string') return value ?? '';
+  function csvText(value) {
     const text = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').trim();
     const prefix = /^[=+@\-＝＋＠－]/.test(text) ? "'" : '';
-    return `"${prefix}${text.replace(/"/g, '""')}"`;
+    return prefix + text;
+  }
+
+  function csvCell(value) {
+    if (typeof value !== 'string') return value ?? '';
+    return `"${csvText(value).replace(/"/g, '""')}"`;
   }
 
   function trendExportCsv({ samples, window, sampling, metric }) {
-    const fields = Object.keys(samples[0]);
-    const header = [...fields, 'window', 'sampling', 'metric'].join(',');
-    const rows = samples.map(sample => [...fields.map(field => sample[field]), window, sampling, metric].map(csvCell).join(','));
+    const header = TREND_COLUMNS.join(',');
+    const rows = samples.map(sample => [...TREND_FIELDS.map(field => sample[field]), window, sampling, metric].map(csvCell).join(','));
     return `\ufeff${header}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
+  function parseTrendCsv(text) {
+    const [header, ...rows] = text.split(/\r?\n/);
+    if (header !== TREND_COLUMNS.join(',') || rows.length > TREND_LIMIT * COMPARE_LINES.length) return null;
+    const data = { schema: TREND_EXPORT_SCHEMA, sampling: TREND_SAMPLING, metric: TREND_METRIC, samples: [] };
+    for (const row of rows) {
+      const cell = /(?:"((?:[^"\r\n]|"")*)"|(\d*))(,|$)/y;
+      const entry = {};
+      for (const [index, field] of TREND_COLUMNS.entries()) {
+        const match = cell.exec(row);
+        if (!match || match[3] !== (index === TREND_COLUMNS.length - 1 ? '' : ',')) return null;
+        entry[field] = match[1] !== undefined ? match[1].replace(/""/g, '"') : match[2] ? Number(match[2]) : null;
+        if (String(csvCell(entry[field])) + match[3] !== match[0]) return null;
+      }
+      const { window, sampling, metric, ...sample } = entry;
+      if (sampling !== data.sampling || metric !== data.metric || data.samples.length && window !== data.window) return null;
+      data.window = window;
+      data.samples.push(sample);
+    }
+    return data;
+  }
+
+  function validTrendSample(sample, csv) {
+    if (!sample || Object.keys(sample).length !== TREND_FIELDS.length || !TREND_FIELDS.every(field => Object.hasOwn(sample, field))) return false;
+    const { group, group_type: type, sample_index: index, observed_at_utc: time, status,
+      healthy_sources: healthy, assessed_sources: assessed, unknown_sources: unknown, health_percent: percent } = sample;
+    if (!['自动', '自定义'].includes(type) || typeof group !== 'string' || !group.trim() || /[\u0000-\u001f\u007f]/.test(group)) return false;
+    if (group.length > (type === '自动' ? 160 : 40) + Number(csv) || !integer(index) || index < 1 || index > TREND_LIMIT) return false;
+    if (time !== null && (typeof time !== 'string' || !integer(Date.parse(time)) || new Date(time).toISOString() !== time)) return false;
+    if (status === '缺测') return [healthy, assessed, unknown, percent].every(value => value === null);
+    if (![healthy, assessed, unknown, assessed + unknown].every(integer) || healthy > assessed) return false;
+    return assessed ? status === '已评估' && percent === Math.round(healthy / assessed * 100) : status === '待评估' && percent === null;
+  }
+
+  function parseTrendFile(text) {
+    const csv = !text.startsWith('{');
+    const data = csv ? parseTrendCsv(text) : JSON.parse(text);
+    if (data?.schema !== TREND_EXPORT_SCHEMA || data.metric !== TREND_METRIC || data.sampling !== TREND_SAMPLING ||
+        ![...COMPARE_WINDOWS.values()].includes(data.window) || !Array.isArray(data.samples) || !data.samples.length ||
+        data.samples.length > TREND_LIMIT * COMPARE_LINES.length) return null;
+    const times = new Map();
+    const series = new Map();
+    for (const sample of data.samples) {
+      if (!validTrendSample(sample, csv)) return null;
+      const { sample_index: index, observed_at_utc: time, group: name } = sample;
+      if (times.has(index) && times.get(index) !== time) return null;
+      times.set(index, time);
+      const custom = sample.group_type === '自定义';
+      const key = custom ? customGroupKey(name) : autoGroupKey(name);
+      if (!series.has(key)) series.set(key, { name, custom, samples: new Map() });
+      const { samples } = series.get(key);
+      if (samples.has(index)) return null;
+      samples.set(index, sample);
+    }
+    if (series.size > COMPARE_LINES.length || Math.max(...times.keys()) !== times.size) return null;
+    for (const { samples } of series.values()) {
+      if (samples.size !== times.size || samples.get(times.size).status === '缺测') return null;
+    }
+    return { csv, series, window: data.window, times: Array.from({ length: times.size }, (_, index) => times.get(index + 1)), index: times.size };
   }
 
   function downloadTrend(format, data) {
@@ -379,6 +447,170 @@
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
+  }
+
+  function snapshotLabel(sample) {
+    if (!sample || sample.status === '缺测') return '缺测';
+    const percent = sample.health_percent === null ? '待评估' : `${sample.health_percent}%`;
+    return `${percent}（健康 ${sample.healthy_sources} / 已评估 ${sample.assessed_sources}，待评估 ${sample.unknown_sources}）`;
+  }
+
+  function snapshotDifference(before, after) {
+    if (!after || before.status === '缺测' || after.status === '缺测') return '缺少快照，无法计算差值。';
+    function delta(field) {
+      const value = after[field] - before[field];
+      return value > 0 ? `+${value}` : String(value);
+    }
+    const rate = before.health_percent === null || after.health_percent === null
+      ? '健康率待评估' : `健康率 ${delta('health_percent')} 个百分点`;
+    return `${rate} · 健康 ${delta('healthy_sources')} · 已评估 ${delta('assessed_sources')} · 待评估 ${delta('unknown_sources')}`;
+  }
+
+  function trendReader(panel, layout, groups, box) {
+    const section = create('div');
+    section.className = 'source-card-trend-reader';
+    const label = create('label');
+    label.textContent = '回读对比 · 选择本面板导出的 CSV 或 JSON（最多 64 KiB，仅本页读取）';
+    const file = create('input');
+    file.dataset.sourceCardRead = 'file';
+    file.type = 'file';
+    file.accept = '.csv,.json';
+    label.appendChild(file);
+    const clear = create('button');
+    clear.type = 'button';
+    clear.className = 'btn btn-ghost btn-sm';
+    clear.dataset.sourceCardRead = 'clear';
+    clear.textContent = '清除对比文件';
+    const status = create('span');
+    status.setAttribute('role', 'status');
+    const selectors = create('div');
+    selectors.className = 'source-card-trend-selectors';
+    const rows = create('ol');
+    rows.setAttribute('aria-label', '当前快照相对文件快照的变化');
+    rows.setAttribute('aria-live', 'polite');
+    section.append(label, clear, status, selectors, rows);
+    panel.appendChild(section);
+    let request = 0;
+    let pending = false;
+    let comparison;
+    const current = () => box.isConnected && layoutStates.get(box) === layout && section.isConnected && panel.contains(section);
+
+    function selector(kind, title, times, index, change) {
+      const field = create('label');
+      field.textContent = title;
+      const select = create('select');
+      select.className = 'input source-card-layout-select';
+      select.dataset.sourceCardRead = kind;
+      for (const [offset, time] of times.entries()) {
+        const option = create('option');
+        option.value = String(offset + 1);
+        option.textContent = `第 ${offset + 1} 次 · ${time ? time.replace('T', ' ').replace('Z', ' UTC') : '时间未知'}`;
+        select.appendChild(option);
+      }
+      if (!times.length) {
+        const empty = create('option');
+        empty.textContent = '请先勾选分组';
+        select.appendChild(empty);
+        select.disabled = true;
+      } else select.value = String(index);
+      select.addEventListener('change', () => {
+        const next = Number(select.value);
+        if (current() && selectors.contains(select) && integer(next) && next > 0 && next <= times.length) change(next);
+      });
+      field.appendChild(select);
+      selectors.appendChild(field);
+    }
+
+    function redraw(next = comparison) {
+      comparison = next;
+      const data = layout.trendFile;
+      clear.hidden = !data && !pending;
+      selectors.replaceChildren();
+      rows.replaceChildren();
+      if (!data) return;
+      const local = trendExportData(comparison, groups);
+      const times = local.samples.slice(0, comparison.times.length).map(sample => sample.observed_at_utc);
+      let localIndex = times.length;
+      const matches = new Map();
+      for (const group of groups.values()) {
+        const name = data.csv ? csvText(group.name) : group.name;
+        const key = group.custom ? customGroupKey(name) : autoGroupKey(name);
+        matches.set(key, matches.has(key) ? null : group);
+      }
+      function compare() {
+        rows.replaceChildren();
+        for (const [key, series] of data.series) {
+          const group = matches.get(key);
+          const baseline = series.samples.get(data.index);
+          const sample = group && local.samples.find(row => row.sample_index === localIndex && row.group === group.name && row.group_type === baseline.group_type);
+          const row = create('li');
+          const heading = create('strong');
+          heading.textContent = groupLabel(group || series);
+          const past = create('span');
+          past.textContent = `文件 · ${snapshotLabel(baseline)}`;
+          const result = create('span');
+          row.append(heading, past);
+          if (!sample) {
+            result.textContent = group === null ? 'CSV 组名有歧义，请改用 JSON 文件。' : !group ? '本页没有同名同类型分组。'
+              : !group.members.size ? '本页对应分组为空。' : '勾选本页对应分组后可对比。';
+          } else {
+            const present = create('span');
+            present.textContent = `本页 · ${snapshotLabel(sample)}`;
+            row.appendChild(present);
+            result.textContent = snapshotDifference(baseline, sample);
+          }
+          row.appendChild(result);
+          rows.appendChild(row);
+        }
+      }
+      selector('baseline', `${data.csv ? 'CSV' : 'JSON'} 文件 · ${data.window}`, data.times, data.index, index => { data.index = index; compare(); });
+      selector('current', `本页 · ${local.window}`, times, localIndex, index => { localIndex = index; compare(); });
+      const hint = create('span');
+      hint.textContent = '差值为本页减去文件。按组名和类型匹配，成员可能已改变。';
+      selectors.appendChild(hint);
+      compare();
+    }
+
+    clear.addEventListener('click', () => {
+      if (!current()) return;
+      request++;
+      pending = false;
+      delete layout.trendFile;
+      redraw();
+      status.textContent = '已清除对比文件。';
+      file.focus();
+    });
+    file.addEventListener('change', async () => {
+      const selected = file.files?.[0];
+      if (!selected || !current()) return;
+      const token = ++request;
+      file.value = '';
+      pending = true;
+      clear.hidden = false;
+      status.textContent = '正在读取文件…';
+      let data;
+      let message = '读取失败，请重新选择文件。';
+      if (!integer(selected.size) || !selected.size || selected.size > TREND_FILE_LIMIT) message = '请选择非空且不超过 64 KiB 的趋势文件。';
+      else {
+        try {
+          const text = await selected.text();
+          if (!current() || token !== request) return;
+          message = '趋势文件格式不符、分组重复或数据不一致，请重新导出 CSV 或 JSON。';
+          if (typeof text === 'string' && text.length <= TREND_FILE_LIMIT) data = parseTrendFile(text.trim());
+        } catch {}
+      }
+      if (!current() || token !== request) return;
+      pending = false;
+      if (data) {
+        layout.trendFile = data;
+        redraw();
+        status.textContent = `已读取 ${data.series.size} 组、${data.times.length} 次快照。`;
+      } else {
+        clear.hidden = !layout.trendFile;
+        status.textContent = message + (layout.trendFile ? '仍显示上次读取的文件。' : '');
+      }
+    });
+    return redraw;
   }
 
   function drawComparison(result, groups, { times, lines, minutes }) {
@@ -490,6 +722,7 @@
       buttons.set(format, button);
     }
     panel.replaceChildren(title, period, picks, result, actions, status);
+    const updateReader = trendReader(panel, layout, groups, box);
     function redraw() {
       for (const [key, input] of inputs) {
         input.checked = selected.has(key);
@@ -497,6 +730,7 @@
       }
       comparison = compareSeries(layout, selected, layout.compareMinutes || 0);
       drawComparison(result, groups, comparison);
+      updateReader(comparison);
       status.textContent = '';
       const count = comparison.times.length;
       for (const button of buttons.values()) button.disabled = !count;
@@ -522,8 +756,9 @@
     });
     redraw();
     if (previous && overview.open) {
-      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport);
-      (control && !control.disabled ? control : select).focus();
+      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport)
+        || [...panel.querySelectorAll('[data-source-card-read]')].find(node => node.dataset.sourceCardRead === previous.dataset.sourceCardRead);
+      (control && !control.disabled && !control.hidden ? control : select).focus();
     }
   }
 

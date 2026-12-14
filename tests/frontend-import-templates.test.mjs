@@ -116,6 +116,147 @@ function batchFixture() {
   return { ...panel, clock, copies, clipboard, issue, item };
 }
 
+test('batch share groups scope moves and renewals without changing shared codes or storage', async () => {
+  const { api, fields, issue, item, save, storage, copies } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('24', '甲');
+  await issue('24', '乙');
+  save({ ...template, name: '另一个' });
+  await issue('24', '丙');
+  const stored = [...storage];
+
+  fields.templateBatchAll.events.click();
+  item(2).box.checked = false;
+  item(2).box.events.change();
+  fields.templateBatchGroupName.value = '  工作   组  ';
+  fields.templateBatchCreate.events.click();
+  const group = fields.templateBatchTarget.value;
+  assert.ok(group);
+  assert.equal(fields.templateBatchFilter.value, 'all');
+  assert.match(fields.templateBatchPreview.textContent, /已选 2\/3/);
+  fields.templateBatchMove.events.click();
+  assert.equal(fields.templateBatchFilter.value, group);
+  assert.equal(fields.templateBatchList.children.length, 2);
+  assert.match(item(0).text.textContent, /^工作 组/);
+  assert.match(fields.templateBatchGroupStatus.textContent, /已移动 2 个/);
+  assert.deepEqual([item(0).box.checked, item(1).box.checked], [false, false]);
+
+  fields.templateBatchFilter.value = 'all';
+  fields.templateBatchFilter.events.change();
+  const ungrouped = item(2).box;
+  fields.templateBatchFilter.value = group;
+  fields.templateBatchFilter.events.change();
+  ungrouped.checked = true;
+  ungrouped.events.change();
+  assert.equal(ungrouped.checked, false);
+  fields.templateBatchAll.events.click();
+  assert.match(fields.templateBatchPreview.textContent, /已选 2\/2/);
+  await fields.templateBatchCopy.events.click();
+  const renewed = copies.at(-1).split('\n').map(code => JSON.parse(Buffer.from(code.slice(5), 'base64url').toString()));
+  assert.deepEqual(renewed.map(row => row.note), ['甲', '乙']);
+  assert.equal(renewed.length, 2);
+  assert.ok(renewed.every(row => !Object.hasOwn(row, 'group') && !Object.hasOwn(row, 'folder')));
+  assert.deepEqual([...storage], stored);
+
+  api.mount('bob');
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.deepEqual(fields.templateBatchFilter.children.map(option => option.textContent), ['全部分组（0）', '未分组（0）']);
+});
+
+test('batch share groups support empty groups, safe rename, and deliberate dissolution', async () => {
+  const { api, fields, issue, item, save } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('24', '要保留');
+
+  fields.templateBatchGroupName.value = '项目组';
+  fields.templateBatchCreate.events.click();
+  const group = fields.templateBatchTarget.value;
+  fields.templateBatchFilter.value = group;
+  fields.templateBatchFilter.events.change();
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.equal(fields.templateBatchEmpty.hidden, false);
+
+  fields.templateBatchFilter.value = 'all';
+  fields.templateBatchFilter.events.change();
+  fields.templateBatchAll.events.click();
+  fields.templateBatchMove.events.click();
+  assert.equal(fields.templateBatchFilter.value, group);
+  assert.equal(fields.templateBatchList.children.length, 1);
+  fields.templateBatchGroupName.value = '项目组重命名';
+  fields.templateBatchRename.events.click();
+  assert.match(fields.templateBatchFilter.children.at(-1).textContent, /项目组重命名（1）/);
+
+  fields.templateBatchGroupName.value = '空组';
+  fields.templateBatchCreate.events.click();
+  const emptyGroup = fields.templateBatchTarget.value;
+  fields.templateBatchFilter.value = emptyGroup;
+  fields.templateBatchFilter.events.change();
+  assert.equal(fields.templateBatchEmpty.hidden, false);
+  fields.templateBatchDissolve.events.click();
+  assert.match(fields.templateBatchGroupStatus.textContent, /全部 0 个码/);
+  fields.templateBatchKeepGroup.events.click();
+  assert.equal(fields.templateBatchDissolve.textContent, '解散当前组');
+  fields.templateBatchGroupName.value = '空组已改名';
+  fields.templateBatchRename.events.click();
+  assert.match(fields.templateBatchFilter.children.at(-1).textContent, /空组已改名（0）/);
+  fields.templateBatchDissolve.events.click();
+  fields.templateBatchDissolve.events.click();
+  assert.equal(fields.templateBatchFilter.value, '');
+  assert.equal(fields.templateBatchEmpty.hidden, false);
+
+  fields.templateBatchFilter.value = group;
+  fields.templateBatchFilter.events.change();
+  fields.templateBatchDissolve.events.click();
+  assert.match(fields.templateBatchGroupStatus.textContent, /不会改变原码有效期/);
+  fields.templateBatchKeepGroup.events.click();
+  assert.equal(fields.templateBatchList.children.length, 1);
+  fields.templateBatchDissolve.events.click();
+  fields.templateBatchDissolve.events.click();
+  assert.equal(fields.templateBatchFilter.value, '');
+  assert.equal(fields.templateBatchList.children.length, 1);
+  assert.match(item(0).text.textContent, /^未分组/);
+  assert.equal(fields.templateBatchClear.disabled, true);
+  fields.templateBatchFilter.value = 'all';
+  fields.templateBatchFilter.events.change();
+  assert.equal(fields.templateBatchClear.disabled, false);
+  assert.equal(fields.templateBatchList.children.length, 1);
+});
+
+test('batch share group names are normalized, validated, and capped at twenty', async () => {
+  const { api, fields, issue, save } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('24', '组名验证');
+  const initialChoices = fields.templateBatchFilter.children.length;
+
+  for (const name of ['', '全部分组', '未分组', 'https://example.com', 'token=private', '组\n名', '组'.repeat(33)]) {
+    fields.templateBatchGroupName.value = name;
+    fields.templateBatchCreate.events.click();
+    assert.equal(fields.templateBatchFilter.children.length, initialChoices, `rejected group name: ${JSON.stringify(name)}`);
+  }
+
+  fields.templateBatchGroupName.value = '  Work   Group  ';
+  fields.templateBatchCreate.events.click();
+  assert.equal(fields.templateBatchFilter.children.length, initialChoices + 1);
+  assert.match(fields.templateBatchFilter.children.at(-1).textContent, /Work Group（0）/);
+  fields.templateBatchGroupName.value = 'work group';
+  fields.templateBatchCreate.events.click();
+  assert.equal(fields.templateBatchFilter.children.length, initialChoices + 1);
+  assert.match(fields.templateBatchGroupStatus.textContent, /组名已存在/);
+
+  for (let index = 1; index < 20; index++) {
+    fields.templateBatchGroupName.value = `组${index}`;
+    fields.templateBatchCreate.events.click();
+  }
+  assert.equal(fields.templateBatchFilter.children.length, initialChoices + 20);
+  fields.templateBatchGroupName.value = '第 21 组';
+  fields.templateBatchCreate.events.click();
+  assert.equal(fields.templateBatchFilter.children.length, initialChoices + 20);
+  assert.match(fields.templateBatchGroupStatus.textContent, /最多 20 个自定义分组/);
+});
+
 test('batch renewal previews the selected rows in list order and rechecks the clock once at issue time', async () => {
   const { api, fields, clock, copies, issue, item, save, storage, document, timers, tick } = batchFixture();
   const hour = 3600000;

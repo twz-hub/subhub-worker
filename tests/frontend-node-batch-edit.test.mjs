@@ -696,6 +696,78 @@ function recoverableHistory() {
   };
 }
 
+test('a per-account undo window changes the retention preview and confirmation without extending existing recovery', async () => {
+  const view = recoverableHistory();
+  const caption = '清理撤销时长';
+  const select = view.input(caption);
+  assert.deepEqual(select.children.map(option => option.value), ['15', '30', '60', '120', '300']);
+  assert.equal(select.value, '60');
+  assert.equal(select.attributes['aria-describedby'], 'nodeCleanupDurationHint');
+  for (const prefix of ['first', 'second']) await prefixBatch(view, prefix);
+  const before = view.storage.read();
+  view.type('保留批次数上限', '1');
+  filterHistory(view, caption, '15');
+  assert.match(view.root.textContent, /15 秒内可恢复/);
+  assert.deepEqual(view.storage.read(), before);
+  const setup = { storage: view.storage, clock: view.clock };
+  assert.equal(fixture(setup).input(caption).value, '15');
+  assert.equal(fixture({ ...setup, user: 'another' }).input(caption).value, '60');
+  view.state.confirm = async (_title, message) => {
+    assert.match(message, /15 秒内可恢复/);
+    assert.equal(select.disabled, true);
+    filterHistory(view, caption, '300');
+    assert.equal(select.value, '15');
+    return true;
+  };
+  await view.button('应用历史保留策略').events.click();
+  assert.equal(select.disabled, false);
+  filterHistory(view, caption, '300');
+  view.advance(14999);
+  assert.equal(view.box.hidden, false);
+  view.advance(1);
+  assert.equal(view.box.hidden, true);
+  assert.equal(view.storage.read().stack.length, 1);
+  assert.equal(fixture(setup).input(caption).value, '300');
+  filterHistory(view, caption, '60');
+  assert.equal(view.storage.data.size, 1);
+});
+
+test('selection cleanup uses the saved window, and invalid or unwritable preferences cannot erase history', async () => {
+  const view = recoverableHistory();
+  const key = 'subhub.node-cleanup-seconds.v1.one';
+  const caption = '清理撤销时长';
+  await prefixBatch(view, 'first');
+  view.storage.setItem(key, '3600000');
+  const reload = fixture({ storage: view.storage, clock: view.clock });
+  assert.equal(reload.input(caption).value, '60');
+  const save = view.storage.setItem;
+  view.storage.setItem = (name, value) => {
+    if (name === key) throw Error('quota');
+    save(name, value);
+  };
+  filterHistory(view, caption, '120');
+  assert.match(view.root.textContent, /无法保存，时长仅本页有效/);
+  filterHistory(view, caption, '3000');
+  assert.equal(view.input(caption).value, '120');
+  selectBatch(view);
+  view.state.confirm = async (_title, message) => {
+    assert.match(message, /120 秒内可撤销/);
+    return true;
+  };
+  await view.button('清理所选历史').events.click();
+  view.advance(119999);
+  await view.restore.events.click();
+  assert.equal(view.storage.read().stack.length, 1);
+  const stale = view.input(caption);
+  view.state.epoch++;
+  view.state.user = 'next';
+  view.api.update();
+  stale.value = '60';
+  stale.events.change();
+  assert.equal(view.storage.getItem(key), '3600000');
+  assert.equal(view.input(caption).value, '60');
+});
+
 test('policy cleanup undo restores the limits and original order, retaining filters without touching any node', async () => {
   const view = recoverableHistory();
   for (const name of ['private', 'second', 'third']) await prefixBatch(view, name);
