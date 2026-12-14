@@ -15,6 +15,8 @@ export interface HealthProbePlan {
   deferredByBudget: number;
   isolated: number;
   recovery: number;
+  recoverySelected: number;
+  recoveryDeferred: number;
   nextDueAt: number | null;
 }
 
@@ -56,9 +58,19 @@ export function planHealthProbeBatch(
   const offset = Math.floor(nowMs / 60_000);
   const queues = [pinned, recovery, ordinary, isolated].map(values => rotate(values, offset));
   const priority: HealthProbeCandidate[] = [];
+  const recoveryLimit = limit === 0 ? 0 : Math.max(1, Math.floor(limit / 10));
+  let recoverySelected = 0;
   for (let cursor = 0; queues.some(queue => queue.length); cursor++) {
     const queue = queues[cursor % queues.length];
-    if (queue.length) priority.push(queue.shift()!);
+    if (!queue.length) continue;
+    const candidate = queue[0];
+    if (queue === queues[1] && recoverySelected >= recoveryLimit) {
+      queue.shift();
+      if (cursor + 1 >= 100_000) break;
+      continue;
+    }
+    priority.push(queue.shift()!);
+    if (queue === queues[1] || candidate.disabled && candidate.autoIsolated) recoverySelected++;
   }
   const selected = priority.slice(0, limit);
   const selectedIds = new Set(selected.map(candidate => candidate.id));
@@ -68,5 +80,7 @@ export function planHealthProbeBatch(
     deferredByBudget: Math.max(0, due.length - selected.length), isolated: due.filter(candidate =>
       !candidate.disabled && (candidate.failStreak >= 3 || candidate.status === 'dead')).length,
     recovery: due.filter(candidate => candidate.disabled && candidate.autoIsolated && candidate.status === 'dead' && candidate.failStreak > 0).length,
+    recoverySelected: selected.filter(candidate => candidate.disabled && candidate.autoIsolated).length,
+    recoveryDeferred: Math.max(0, recovery.length - selected.filter(candidate => candidate.disabled && candidate.autoIsolated).length),
     nextDueAt: selectedIds.size ? nextDueAt : null };
 }

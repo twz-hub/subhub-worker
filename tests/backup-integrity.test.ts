@@ -11,7 +11,7 @@ import type { Env } from '../src/types.ts';
 test('backup integrity validates digest, UTF8 length, contiguous chunks and legacy data', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
-  for (const name of ['0001_initial.sql', '0005_backup_integrity.sql', '0007_backup_chunk_integrity.sql']) db.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
+  for (const name of ['0001_initial.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql']) db.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
   const env = { DB: { prepare(sql: string) {
     let values: any[] = [];
     const prepared = { bind(...bound: any[]) { values = bound; return prepared; },

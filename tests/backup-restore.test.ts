@@ -13,7 +13,7 @@ import type { Env, NodeRecord } from '../src/types.ts';
 import { syntheticEgress } from './helpers/synthetic-egress.ts';
 
 type Row = Record<string, any>;
-const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0007_backup_chunk_integrity.sql']
+const schema = ['0001_initial.sql', '0004_subscription_content_hash.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql']
   .map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n');
 
 class MemoryStatement {
@@ -238,7 +238,9 @@ test('automatic backup stores per-chunk hashes and recovery-point inspection ide
   assert.equal(inspection.points[0].state, 'review');
   assert.equal(inspection.points[0].chunkIntegrity, 'sha256');
   db.connection.prepare('UPDATE backup_chunks SET body=? WHERE part=0').run('malformed');
-  assert.equal((await inspectRecoveryPoints(env)).points[0].state, 'damaged');
+  const damaged = (await inspectRecoveryPoints(env)).points[0];
+  assert.equal(damaged.state, 'damaged');
+  assert.deepEqual(damaged.failure, { code: 'BACKUP_CHUNK_DIGEST_MISMATCH', part: 0 });
 });
 
 test('restore normalizes supported historical backup versions while preserving omitted sections', async () => {

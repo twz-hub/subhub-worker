@@ -369,6 +369,18 @@ export class SubHubCoordinator extends DurableObject<Env> {
           this.securityState = result.state;
         },
         adminAuditLog: url => ({ ...auditLogPage(this.auditLog, url), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' }),
+        verifyAuditChain: async () => {
+          const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
+            this.auditChainEntries.length <= 200 &&
+            (this.auditLog.entries.length > 0 || this.auditChainEntries.length === 0 && this.auditChainHead === this.auditChainAnchor) &&
+            this.auditLog.entries.every((entry, index) => {
+              const chained = this.auditChainEntries[this.auditChainEntries.length - this.auditLog.entries.length + index];
+              return chained && chained.id === entry.id && chained.action === entry.action && chained.status === entry.status &&
+                chained.at === entry.at && chained.actor === entry.actor && chained.outcome === entry.outcome;
+            });
+          return { integrity: consistent ? 'verified' : 'invalid', chainEntries: this.auditChainEntries.length,
+            retainedEntries: this.auditLog.entries.length, head: this.auditChainHead };
+        },
         exportAdminAudit: url => auditExport(this.auditLog, url),
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
         setSourceLabels: (id, value, existingIds) => {

@@ -690,6 +690,10 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+  'GET /api/audit/chain/verify': async ctx => {
+    if (ctx.url.search) throw new PublicError('审计链校验不接受查询参数');
+    return ctx.env.CLOUD?.verifyAuditChain ? ok(await ctx.env.CLOUD.verifyAuditChain()) : fail('审计链校验需要云端协调器', 503);
+  },
   'GET /api/audit/alerts/policy': async ctx => ctx.env.CLOUD?.auditAlertPolicy
     ? ok({ policy: ctx.env.CLOUD.auditAlertPolicy() }) : fail('审计告警需要云端协调器', 503),
   'POST /api/audit/alerts/policy': async ctx => {

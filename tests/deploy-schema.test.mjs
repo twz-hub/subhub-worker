@@ -1,14 +1,27 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { inspectRemoteSchema } from '../scripts/deploy-schema-check.mjs';
 import { deploy } from '../scripts/deploy.mjs';
 import { migrateRemote } from '../scripts/migrate-remote.mjs';
 
 const migrations = ['0001_initial.sql', '0002_free_indexes.sql', '0003_subscription_access.sql', '0004_subscription_quota.sql'];
+
+test('repository migration SQL inventory is contiguous and exactly checksummed', () => {
+  const root = resolve(dirname(new URL(import.meta.url).pathname), '..');
+  const directory = join(root, 'migrations');
+  const sqlNames = readdirSync(directory).filter(name => /^\d+_.+\.sql$/.test(name)).sort();
+  const checksums = JSON.parse(readFileSync(join(directory, 'checksums.json'), 'utf8')).sha256;
+  assert.deepEqual(sqlNames, Object.keys(checksums).sort());
+  assert.deepEqual(sqlNames.map(name => Number(name.slice(0, 4))), sqlNames.map((_, index) => index + 1));
+  for (const name of sqlNames) {
+    const contents = readFileSync(join(directory, name), 'utf8').replace(/\r\n/g, '\n');
+    assert.equal(createHash('sha256').update(contents).digest('hex'), checksums[name], name);
+  }
+});
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'subhub-deploy-schema-'));

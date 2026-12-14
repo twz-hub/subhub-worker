@@ -24,7 +24,7 @@ const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/node
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0007_backup_chunk_integrity']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -700,6 +700,24 @@ test('audit chain reports invalid when all retained audit events disappear', asy
   view.restart();
   const page = await (await view.call('/api/audit', 'admin')).json() as any;
   assert.equal(page.chainIntegrity, 'invalid');
+});
+
+test('audit chain verification is admin-only, live and rejects parameters', async context => {
+  const view = fixture(context);
+  view.restart();
+  await view.call('/api/settings', 'admin', {});
+  await view.waitForAudit();
+  const route = '/api/audit/chain/verify';
+  assert.equal((await view.call(route)).status, 401);
+  assert.equal((await view.call(route, 'reader')).status, 403);
+  const verified = await (await view.call(route, 'admin')).json() as any;
+  assert.equal(verified.integrity, 'verified');
+  assert.ok(verified.chainEntries > 0);
+  view.stored.set('audit-log', { version: 1, sequence: 100, entries: [] });
+  view.restart();
+  const invalid = await (await view.call(route, 'admin')).json() as any;
+  assert.equal(invalid.integrity, 'invalid');
+  assert.equal((await view.call(route + '?debug=1', 'admin')).status, 400);
 });
 
 test('audit expiry cutoff retrieves the same evidence in JSON and NDJSON despite later export events', async context => {

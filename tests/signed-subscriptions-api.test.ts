@@ -138,6 +138,7 @@ test('basic API tokens only read Clash and keep their tier across coordinator re
   assert.equal(created.status, 200);
   const { token } = await created.json() as { token: { token: string; permissionTier: string } };
   assert.equal(token.permissionTier, 'basic');
+  assert.equal((await coordinator.fetch(new Request(`${origin}/api/tokens`, { headers: { Authorization: `Bearer ${token.token}` } }))).status, 401);
   assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=clash`))).status, 200);
   assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=singbox`))).status, 403);
   coordinator = view.restart();

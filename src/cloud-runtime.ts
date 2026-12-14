@@ -257,6 +257,7 @@ export interface CloudRuntime {
   resetTokenPermissionTiers?(tokenIds: string[]): void;
   recordApiSecurityOutcome?(owner: string, status: number): void;
   adminAuditLog?(url: URL): Record<string, unknown>;
+  verifyAuditChain?(): Promise<{ integrity: 'verified' | 'invalid'; chainEntries: number; retainedEntries: number; head: string }>;
   exportAdminAudit?(url: URL): ReturnType<typeof auditExport>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;

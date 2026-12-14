@@ -6,6 +6,6 @@
     "0003_subscription_access.sql": "ad5eb7c5074cba44b06a7598589ceff74e1e8991e65cc043c22fa8b4f973899b",
     "0004_subscription_content_hash.sql": "e28ceb0b08feb5528a60e0db1e840cb63a36321c30df791ba9b956bfdd2dba6d",
     "0005_backup_integrity.sql": "4c230ca810ad3854202697afd0fd0d4d036b6245efd858fac71fd00e26a344a6",
-    "0007_backup_chunk_integrity.sql": "912c11fb59afb00cf2307919c31d5cab962a3e0fdb37bf402b01ecf2cd2a1fe3"
+    "0006_backup_chunk_integrity.sql": "912c11fb59afb00cf2307919c31d5cab962a3e0fdb37bf402b01ecf2cd2a1fe3"
   }
 }

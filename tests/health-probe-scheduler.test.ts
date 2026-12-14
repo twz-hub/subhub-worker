@@ -46,3 +46,14 @@ test('manual disable provenance overrides an automatic isolation marker', () => 
   const history = markManualDisable([{ t: '2026-12-12', ok: 0, auto_disabled: true }]);
   assert.deepEqual(history, [{ t: '2026-12-12', ok: 0, auto_disabled: true, manual_disabled: true }]);
 });
+
+test('recovery probes have a hard per-batch quota and leave capacity for live service', () => {
+  const recovery = Array.from({ length: 30 }, (_, index) => candidate(`recovery-${index}`, {
+    status: 'dead', disabled: true, autoIsolated: true, failStreak: 5, checkedAtMs: now - 8 * 60 * 60_000,
+  }));
+  const ordinary = Array.from({ length: 30 }, (_, index) => candidate(`ordinary-${index}`, { checkedAtMs: now - 20 * 60_000 }));
+  const plan = planHealthProbeBatch([...recovery, ...ordinary], 10, now, 20);
+  assert.equal(plan.recoverySelected, 2);
+  assert.equal(plan.recoveryDeferred, 28);
+  assert.equal(plan.ids.filter(id => id.startsWith('ordinary-')).length, 18);
+});

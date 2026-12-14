@@ -142,7 +142,7 @@ that also replace the digest. No migration is run by the archive or drill tools.
 An existing backup for today's date is verified before automatic backup reports
 success; corruption is reported as failure rather than silently accepted.
 
-Migration `0007_backup_chunk_integrity.sql` adds a nullable digest to each
+Migration `0006_backup_chunk_integrity.sql` adds a nullable digest to each
 chunk. Newly written recovery points record and verify both per-chunk and full
 body SHA-256 values, so partial or inconsistent chunk alterations are rejected
 before restore. These unkeyed digests detect corruption, not a database editor

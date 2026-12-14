@@ -104,6 +104,7 @@
 | GET | /api/protocols/matrix | admin | 实际协议转换兼容矩阵 |
 | GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
+| GET | /api/audit/chain/verify | admin | 现场校验持久化审计链与保留记录的一致性 |
 | GET | /api/audit/export | admin | JSON/NDJSON 保留审计导出 |
 | GET | /api/nodes | admin | 面板节点投影 |
 | GET | /api/nodes/full | admin | 完整节点详情，含敏感连接字段 |
