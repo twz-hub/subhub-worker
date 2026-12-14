@@ -858,3 +858,17 @@ PNG 工具只导出当前已渲染的健康分析/趋势 SVG 图形，用户须�
 节点对比对话框将状态说明通过 `aria-describedby` 关联到标题，状态区使用原子化 live region；触发按钮明确声明 `aria-haspopup=dialog`，选择不足或超过 4 个节点时禁用而非静默截断。无应用焦点栈时仍提供 Shift+Tab/Tab 环回和 Escape 关闭；接入应用焦点栈时交由统一栈管理，账号 epoch 变化会立即清理内容。雷达图始终提供列表和图注文本等价，未知指标不绘制为零。
 
 本轮仅修改静态模块、静态交互测试和本 UX 说明；未新增 API、网络请求、存储字段或依赖。Node 详情/对比专项测试共 25 项，覆盖键盘、焦点、ARIA、异步过期、授权变化、脱敏、缺失证据和 SVG 文本替代。
+
+## Import validation and offline queue recovery
+
+The static helper `static/import-recovery-core.mjs` keeps import checks and offline recovery deterministic and local-only. `detectImportFormat` identifies Clash YAML, sing-box JSON, Base64 node lists, and share-link lists without fetching URLs. `validateImport` returns a structured report (`valid`, confidence, summary counts, and line/field-level issues) suitable for a preview panel. Files larger than 8 MiB are rejected before parser work; unknown formats require explicit review.
+
+Offline write attempts must not be replayed silently. `OfflineQueueRecovery` tracks records by id, revision, attempt count, status, and an audit event list. When a remote revision differs, the record enters `conflict` and stores the remote candidate. The user chooses `keep-local`, `keep-remote`, or object-level `merge`; non-object payloads remain `manual-required`. A successful recovery returns the record to `pending`, after which the caller may retry and mark it `completed` or `failed`. `snapshot()` intentionally omits the remote candidate so a UI can display a redacted queue summary.
+
+Recommended panel copy:
+
+- “检测报告：错误 X、警告 Y；请在确认写入前查看跳过原因。”
+- “检测到离线冲突。服务器版本与本机版本不同；请选择保留版本或手动合并。”
+- “恢复完成但尚未写入服务器；请联网后手动重试。”
+
+The helper has no persistence or network dependency. Callers should clear queue state on sign-out and avoid placing credentials in payloads or reports.
