@@ -4,9 +4,11 @@
   const themeKey = 'subhub_theme';
   const densityKey = 'subhub_density';
   const motionKey = 'subhub_motion';
+  const layoutKey = 'subhub_layout_mode';
   let theme = 'dark';
   let density = 'comfortable';
   let motion = 'system';
+  let layout = 'auto';
   let persisted = true;
   let root = null;
   let themeControl = null;
@@ -21,6 +23,13 @@
   let transferRevision = 0;
   let status = null;
   let dependencies = {};
+  const layoutProfiles = Object.freeze({
+    auto: { maxWidth: '', nav: 'expanded', columns: 'auto' },
+    wide: { maxWidth: '96rem', nav: 'expanded', columns: 'wide' },
+    focus: { maxWidth: '72rem', nav: 'compact', columns: 'single' },
+  });
+  let layoutControl = null;
+  let layoutStatus = null;
   const languages = ['zh-CN', 'en'];
   const languageApi = () => globalThis.SubHubI18n || window.SubHubI18n;
   const language = () => languages.includes(languageApi()?.getLang?.()) ? languageApi().getLang() : 'zh-CN';
@@ -125,6 +134,11 @@
     const resolvedTheme = effectiveTheme();
     document.body.classList.toggle('light', resolvedTheme === 'light');
     document.body.dataset.density = density;
+    document.body.dataset.layout = layout;
+    const profile = layoutProfiles[layout] || layoutProfiles.auto;
+    document.body.dataset.layoutNav = profile.nav;
+    document.body.dataset.layoutColumns = profile.columns;
+    document.documentElement.style?.setProperty?.('--panel-max-width', profile.maxWidth || '');
     document.body.dataset.motion = motion === 'reduce' || motionQuery?.matches ? 'reduce' : 'normal';
     document.documentElement.style.colorScheme = resolvedTheme;
     for (const button of document.querySelectorAll('#btnTheme, #btnAuthTheme')) {
@@ -136,6 +150,8 @@
     if (densityControl) densityControl.value = density;
     if (languageControl) languageControl.value = language();
     if (motionControl) motionControl.value = motion;
+    if (layoutControl) layoutControl.value = layout;
+    if (layoutStatus) layoutStatus.textContent = '布局模式：' + ({ auto: '自适应', wide: '宽屏', focus: '专注' }[layout] || '自适应') + '。仅保存在当前浏览器。';
     if (status) status.textContent = persisted
       ? '外观偏好保存在当前浏览器，对所有页面生效。' + (theme === 'system' ? ' 主题跟随系统，当前为' + (resolvedTheme === 'light' ? '浅色。' : '深色。') : '')
       : '当前浏览器无法保存偏好；本次页面内仍可使用，刷新后可能恢复默认。';
@@ -162,6 +178,24 @@
     motion = value;
     save(motionKey, value);
     render();
+    return true;
+  }
+  function setLayout(value) {
+    if (!['auto', 'wide', 'focus'].includes(value)) return false;
+    layout = value; save(layoutKey, value); render(); return true;
+  }
+
+  function cycleLayout(step = 1) {
+    const values = Object.keys(layoutProfiles);
+    const index = Math.max(0, values.indexOf(layout));
+    return setLayout(values[(index + step + values.length) % values.length]);
+  }
+
+  function resetPreferences() {
+    setTheme('dark'); setDensity('comfortable'); setMotion('system'); setLayout('auto');
+    try { languageApi()?.setLang?.('zh-CN'); } catch {}
+    render();
+    if (status) status.textContent = '已恢复本浏览器默认外观偏好。';
     return true;
   }
 
@@ -201,9 +235,12 @@
       render();
     });
     motionControl = control('动态效果', [['system', '跟随系统'], ['reduce', '始终减少动态效果']], setMotion);
+    layoutControl = control('布局模式', [['auto', '自适应'], ['wide', '宽屏'], ['focus', '专注']], setLayout);
     status = document.createElement('p');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
+    layoutStatus = document.createElement('p'); layoutStatus.setAttribute('role', 'status'); layoutStatus.setAttribute('aria-live', 'polite');
+    status.appendChild(layoutStatus);
     root.append(fields, status);
     const tools = document.createElement('div');
     tools.className = 'panel-preferences-transfer';
@@ -228,6 +265,7 @@
     action('导出偏好 JSON', exportSettings);
     action('复制偏好 JSON', copySettings);
     action('预览恢复默认', () => previewImport(JSON.stringify({ version: 2, preferences: { theme: 'dark', density: 'comfortable', language: 'zh-CN', motion: 'system' } })));
+    action('立即恢复默认', resetPreferences);
     transferStatus = document.createElement('p'); transferStatus.setAttribute('role', 'status'); transferStatus.setAttribute('aria-live', 'polite');
     transferPreview = document.createElement('pre'); transferPreview.tabIndex = 0; transferPreview.setAttribute('aria-label', '偏好导入或导出 JSON 预览');
     tools.append(note, inputLabel, actions, transferStatus, transferPreview); root.appendChild(tools);
@@ -240,24 +278,32 @@
   theme = read(themeKey, 'dark', ['dark', 'light', 'system']);
   density = read(densityKey, 'comfortable', ['comfortable', 'compact']);
   motion = read(motionKey, 'system', ['system', 'reduce']);
+  layout = read(layoutKey, 'auto', ['auto', 'wide', 'focus']);
   for (const query of [darkQuery, motionQuery]) {
     if (typeof query?.addEventListener === 'function') query.addEventListener('change', render);
     else if (typeof query?.addListener === 'function') query.addListener(render);
   }
   window.addEventListener('storage', event => {
-    if (event.key !== null && ![themeKey, densityKey, motionKey].includes(event.key)) return;
+    if (event.key !== null && ![themeKey, densityKey, motionKey, layoutKey].includes(event.key)) return;
     const themeFallback = event.key === null ? 'dark' : theme;
     const densityFallback = event.key === null ? 'comfortable' : density;
     theme = read(themeKey, themeFallback, ['dark', 'light', 'system']);
     density = read(densityKey, densityFallback, ['comfortable', 'compact']);
     motion = read(motionKey, event.key === null ? 'system' : motion, ['system', 'reduce']);
+    layout = read(layoutKey, event.key === null ? 'auto' : layout, ['auto', 'wide', 'focus']);
     render();
+  });
+  window.addEventListener('keydown', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'l') return;
+    if (event.target?.matches?.('input,textarea,select,[contenteditable="true"]')) return;
+    event.preventDefault(); cycleLayout();
+    if (status) status.textContent = '已切换布局模式；可在偏好中心查看当前值。';
   });
   window.SubHubPanelPreferences = Object.freeze({
     bind(value) { dependencies = value || {}; render(); },
     applyTheme: render,
     toggleTheme: () => setTheme(effectiveTheme() === 'light' ? 'dark' : 'light'),
-    setTheme, setDensity, setMotion, getEffectiveTheme: effectiveTheme, mount, snapshot, normalize, previewImport, applyImport, exportSettings, copySettings,
+    setTheme, setDensity, setMotion, setLayout, cycleLayout, resetPreferences, getLayout: () => layout, getEffectiveTheme: effectiveTheme, mount, snapshot, normalize, previewImport, applyImport, exportSettings, copySettings,
   });
   render();
 })();

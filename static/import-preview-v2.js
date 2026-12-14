@@ -20,6 +20,49 @@
     return item.port === null ? host : host + ':' + item.port;
   };
 
+  // A resumable import cursor is deliberately local-only: it never stores input
+  // and only advances after the caller confirms a chunk was accepted.
+  function createResumeSession(value, options = {}) {
+    if (typeof value !== 'string') return null;
+    const lines = value.split(/\r?\n/);
+    const size = Math.max(1, Math.min(100, Number.isSafeInteger(options.chunkSize) ? options.chunkSize : 25));
+    let cursor = 0;
+    let committed = 0;
+    const snapshot = () => ({ cursor, committed, total: lines.length, chunkSize: size, progress: lines.length ? Math.round(committed * 100 / lines.length) : 100, done: cursor >= lines.length });
+    const next = () => {
+      const start = cursor;
+      const end = Math.min(lines.length, start + size);
+      return { start, end, total: lines.length, lines: lines.slice(start, end), done: start >= lines.length };
+    };
+    return Object.freeze({
+      next,
+      commit() { const chunk = next(); cursor = chunk.end; committed = Math.max(committed, cursor); return snapshot(); },
+      retry() { return next(); },
+      reset() { cursor = 0; committed = 0; return snapshot(); },
+      snapshot,
+    });
+  }
+
+  function renderResume(parent, session, options = {}) {
+    if (!parent || !session || typeof parent.appendChild !== 'function') return null;
+    const doc = parent.ownerDocument || document;
+    const section = doc.createElement('section'); section.className = 'import-preview-resume';
+    section.setAttribute('aria-label', options.language === 'en' ? 'Resumable import progress' : '导入断点续传进度');
+    const status = doc.createElement('p'); status.className = 'import-preview-resume-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    const meter = doc.createElement('progress'); meter.className = 'import-preview-resume-meter'; meter.max = 100;
+    const next = doc.createElement('button'); next.type = 'button'; next.className = 'btn btn-primary import-preview-resume-next';
+    const retry = doc.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-ghost import-preview-resume-retry';
+    const reset = doc.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-ghost import-preview-resume-reset';
+    const label = options.language === 'en' ? { next: 'Continue import', retry: 'Retry this batch', reset: 'Reset checkpoint' } : { next: '继续导入', retry: '重试本批', reset: '重置断点' };
+    next.textContent = label.next; retry.textContent = label.retry; reset.textContent = label.reset;
+    const update = (message = '') => { const view = session.snapshot(); meter.value = view.progress; status.textContent = message || (options.language === 'en' ? `${view.progress}% · ${view.committed}/${view.total} lines committed` : `${view.progress}% · 已确认 ${view.committed}/${view.total} 行`); next.disabled = view.done; retry.disabled = view.done; };
+    next.onclick = async () => { const chunk = session.next(); if (chunk.done) return; next.disabled = retry.disabled = true; try { const accepted = await options.onChunk?.(chunk); if (accepted !== false) { session.commit(); update(); } else update(options.language === 'en' ? 'Batch not accepted; retry it.' : '本批未确认，可重试。'); } catch { update(options.language === 'en' ? 'Batch failed; retry it.' : '本批失败，可重试。'); } finally { next.disabled = session.snapshot().done; retry.disabled = session.snapshot().done; } };
+    retry.onclick = () => { const chunk = session.retry(); if (!chunk.done) options.onRetry?.(chunk); update(options.language === 'en' ? 'Retrying current batch.' : '正在重试当前批次。'); };
+    reset.onclick = () => { session.reset(); update(options.language === 'en' ? 'Checkpoint reset.' : '断点已重置。'); };
+    section.append(status, meter, next, retry, reset); parent.appendChild(section); update();
+    return { section, update, destroy: () => section.remove?.() };
+  }
+
   function normalize(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
     const count = number(input.count);
@@ -348,14 +391,16 @@
     });
     controls.appendChild(reset);
     parent.append(controls, count);
+    const resume = options.resumeSession || (options.resumable ? createResumeSession(payload?.value || '', options) : null);
+    if (resume) renderResume(parent, resume, options);
     const conflicts = data.duplicates || previewCounts.duplicate
       ? conflictControls(parent, data, conflictTargets(input, data, payload), options.confirm, lang, current, resetFilters) : null;
     parent.appendChild(list); draw();
     if (data.errors.length) { const errors = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = words('跳过原因（最多 50 项）', 'Skip reasons (up to 50)', lang); const errorList = doc.createElement('ul'); data.errors.forEach(value => { const item = doc.createElement('li'); item.textContent = value; errorList.appendChild(item); }); errors.append(summary, errorList); parent.appendChild(errors); }
-    return { data, list, resolve: conflicts?.resolve, setBusy: conflicts?.setBusy,
+    return { data, list, resume, resolve: conflicts?.resolve, setBusy: conflicts?.setBusy,
       setFilter(value) { if (current() && buttons.has(value)) buttons.get(value).click(); },
       destroy() { if (current()) { owners.delete(parent); parent.replaceChildren(); } } };
   }
 
-  globalThis.SubHubImportPreviewV2 = Object.freeze({ normalize, render, MAX_ITEMS });
+  globalThis.SubHubImportPreviewV2 = Object.freeze({ normalize, render, createResumeSession, renderResume, MAX_ITEMS });
 })();

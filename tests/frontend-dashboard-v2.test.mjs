@@ -49,6 +49,15 @@ test('empty dashboard is bounded and explicitly unknown', () => {
   assert.equal(data.total, 0); assert.equal(data.sources, 0); assert.equal(data.availability, null); assert.equal(data.averageScore, null); assert.equal(data.remaining, null);
 });
 
+test('safe dashboard summary exposes aggregate counts without node or source details', () => {
+  const api = fixture();
+  const data = api.analyze([{ id: 'SECRET_NODE', host: 'private.example', status: 'alive' }], [{ name: 'SECRET_SOURCE' }], now);
+  const summary = api.summaryText(data);
+  assert.match(summary, /节点：1/);
+  assert.match(summary, /来源：1/);
+  assert.doesNotMatch(summary, /SECRET_NODE|private\.example|SECRET_SOURCE/);
+});
+
 test('quota snapshots format exact byte amounts with readable binary units', () => {
   const api = fixture();
   assert.equal(api.formatBytes(0), '0 B');
@@ -351,6 +360,25 @@ test('dashboard peak trend summary stays honest for all-success and unsampled wi
   assert.match(walk(root), /有样本日期均未记录失败/);
   nodes = [{ history: [] }]; api.update();
   assert.match(walk(root), /所选窗口内没有有效测活样本/);
+});
+
+test('dashboard trend exposes a metric switch and per-day expandable evidence', () => {
+  const api = fixture(); const parent = new Element();
+  api.bind({ authorized: () => true, getNodes: () => [{ history: [
+    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-11T02:00:00Z', ok: 1 },
+  ] }], getSubs: () => [] });
+  const root = api.mount(parent);
+  const output = walk(root);
+  assert.match(output, /图表指标/);
+  assert.match(output, /失败比例/);
+  assert.match(output, /样本数量/);
+  assert.match(output, /点击日期查看该日样本详情/);
+  assert.match(output, /查看详情/);
+  const trend = [...root.children[4].children].find(widget => widget.dataset.dashboardWidget === 'evidence');
+  assert.ok(trend);
+  const all = node => [node, ...(node.children || []).flatMap(all)];
+  const details = all(trend).find(item => item.className === 'panel-dashboard-v2-trend-detail');
+  assert.ok(details);
 });
 
 test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {

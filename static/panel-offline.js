@@ -15,6 +15,7 @@
   let retryFailed = false;
   let readResult = null;
   const queue = new Map();
+  const attempts = new Map();
   let pendingSource = false;
   let freshnessTimer = null;
   let lifecycle = 0;
@@ -45,6 +46,7 @@
     retryFailed = false;
     readResult = null;
     queue.clear();
+    attempts.clear();
     pendingSource = false;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
@@ -127,6 +129,7 @@
       pendingSource = task === 'sources';
       readResult = null;
       retrying = true;
+      attempts.set(task, (attempts.get(task) || 0) + 1);
       for (const control of root.querySelectorAll('button')) {
         if (control !== button) control.disabled = true;
       }
@@ -194,7 +197,18 @@
     list.setAttribute('aria-label', heading.textContent);
     for (const [task, state] of queue) {
       const row = create('li', 'offline-queue-item', '');
+      row.dataset.queueState = state;
       row.appendChild(create('span', 'offline-queue-label', tasks[task]));
+      const attemptCount = attempts.get(task) || 0;
+      const attempt = create('span', 'offline-queue-attempts', attemptCount
+        ? text(`第 ${attemptCount} 次尝试`, `Attempt ${attemptCount}`)
+        : text('尚未尝试', 'Not attempted'));
+      attempt.setAttribute('aria-label', attempt.textContent);
+      row.appendChild(attempt);
+      const stateLabel = create('span', 'offline-queue-state', state === 'pending'
+        ? text('等待手动读取', 'Waiting for manual read')
+        : state === 'offline' ? text('设备离线', 'Device offline') : text('读取失败', 'Read failed'));
+      row.appendChild(stateLabel);
       if (state !== 'pending') row.appendChild(create('span', 'offline-queue-error', state === 'offline'
         ? text('上次读取时设备离线。', 'The device was offline during the last attempt.')
         : text('上次手动尝试未成功，未取得最新数据。请检查连接后重试。', 'No updated data was received. Check the connection and retry.')));

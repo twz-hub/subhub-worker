@@ -26,11 +26,14 @@ test('narrow navigation wraps labels and retains separate user-role layout', () 
 test('narrow navigation wraps arrow focus without activating routes', () => {
   const source = readFileSync(new URL('../static/mobile-ux.js', import.meta.url), 'utf8');
   const listeners = {};
-  const buttons = Array.from({ length: 6 }, (_, index) => ({ hidden: index === 1, disabled: false, isConnected: true,
+  const buttons = Array.from({ length: 6 }, (_, index) => ({ hidden: index === 1, disabled: false, isConnected: true, attributes: {}, active: false,
+    classList: { contains(name) { return name === 'active' && this.owner.active; } }, setAttribute(name, value) { this.attributes[name] = value; },
     getClientRects() { return index === 4 ? [] : [{}]; },
     closest(selector) { return index === 5 && selector.includes('[inert]') ? {} : null; },
     focus() { document.activeElement = this; } }));
   const nav = { addEventListener: (name, handler) => { listeners[name] = handler; }, querySelectorAll: () => buttons.filter(button => !button.hidden && !button.disabled) };
+  nav.setAttribute = (name, value) => { nav[name] = value; };
+  buttons.forEach(button => { button.classList.owner = button; });
   const document = { activeElement: buttons[0], body: { prepend() {} }, createElement: () => ({ hidden: false, dataset: {}, append() {}, setAttribute() {}, addEventListener() {} }),
     querySelector: selector => selector === '#nav' ? nav : null, addEventListener() {} };
   const window = { innerWidth: 400, addEventListener() {} };
@@ -63,7 +66,7 @@ test('narrow navigation wraps arrow focus without activating routes', () => {
 test('desktop navigation leaves arrow key behavior to the browser', () => {
   const source = readFileSync(new URL('../static/mobile-ux.js', import.meta.url), 'utf8');
   let handler, prevented = false;
-  const nav = { addEventListener: (_name, value) => { handler = value; }, querySelectorAll: () => [] };
+  const nav = { addEventListener: (_name, value) => { handler = value; }, querySelectorAll: () => [], setAttribute() {} };
   const document = { body: { prepend() {} }, createElement: () => ({ hidden: false, dataset: {}, append() {}, setAttribute() {}, addEventListener() {} }),
     querySelector: selector => selector === '#nav' ? nav : null, addEventListener() {} };
   runInNewContext(source, { document, window: { innerWidth: 1024, addEventListener() {} },

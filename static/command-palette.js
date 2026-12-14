@@ -137,7 +137,7 @@
     if (token) tokens.push(token);
     if (tokens.length > 12) return { error: label('最多输入 12 个关键词。', 'Use at most 12 query terms.') };
     for (const token of tokens) {
-      const match = /^(type|region|status|group):(.*)$/.exec(token);
+      const match = /^(type|region|status|group|score|latency|fresh):(.*)$/.exec(token);
       if (match) {
         const [, key, raw] = match;
         if (!raw) return { error: label(key + ': 后需要填写筛选值。', 'Add a value after ' + key + ':') };
@@ -146,12 +146,21 @@
         const valid = key === 'type' ? /^[a-z0-9_-]+$/.test(value)
           : key === 'region' ? /^(?:[a-z]{2}|other)$/.test(value)
             : key === 'status' ? ['alive', 'dead', 'unknown', 'checking'].includes(value)
-              : value.trim().length > 0;
+            : key === 'group' ? value.trim().length > 0
+              : key === 'score' ? ['excellent', 'good', 'fair', 'poor', 'unknown'].includes(value)
+                : key === 'fresh' ? ['recent', 'stale', 'missing'].includes(value)
+                  : /^(?:[<>]=?|[0-9]{1,5}(?:-[0-9]{1,5})?)$/.test(value);
         if (!valid) return { error: label('无效的 ' + key + ' 筛选值。', 'Invalid ' + key + ' filter value.') };
         if (filters[key] && filters[key] !== value) return { error: label('同一筛选条件只能指定一个值。', 'Use only one value per filter.') };
-        filters[key] = value;
+        if (key === 'latency') {
+          const latency = /^(<=|>=|<|>)?([0-9]{1,5})(?:-([0-9]{1,5}))?$/.exec(value);
+          if (!latency) return { error: label('latency 需要毫秒数或范围，例如 latency:<300、latency:100-500。', 'latency requires milliseconds or a range, e.g. latency:<300 or latency:100-500.') };
+          const first = Number(latency[2]), second = latency[3] === undefined ? null : Number(latency[3]);
+          if (second !== null && first > second) return { error: label('latency 范围起点不能大于终点。', 'latency range start cannot exceed its end.') };
+          filters[key] = second === null ? { operator: latency[1] === '<' ? 'lt' : latency[1] === '<=' ? 'lte' : latency[1] === '>' ? 'gt' : latency[1] === '>=' ? 'gte' : 'lte', value: first } : { operator: 'range', min: first, max: second };
+        } else filters[key] = value;
       } else if (/^[a-z][a-z0-9_-]*:/.test(token)) {
-        return { error: label('未知筛选条件：' + token.split(':')[0] + '。支持 type、region、status、group。', 'Unknown filter: ' + token.split(':')[0] + '. Use type, region, status, or group.') };
+        return { error: label('未知筛选条件：' + token.split(':')[0] + '。支持 type、region、status、group、score、latency、fresh。', 'Unknown filter: ' + token.split(':')[0] + '. Use type, region, status, group, score, latency, or fresh.') };
       } else terms.push(token);
     }
     return { terms, filters, exactName: terms.join(' ') };
@@ -168,6 +177,26 @@
     if (filters.region && region !== filters.region) return -1;
     if (filters.status && state !== filters.status) return -1;
     if (filters.group && group !== filters.group) return -1;
+    if (filters.score) {
+      const scored = globalThis.SubHubNodeQuality?.scoreNodeQuality?.(node, Date.now());
+      if ((scored?.grade || 'unknown') !== filters.score) return -1;
+    }
+    if (filters.latency) {
+      const latency = Number(node.latency_ms), rule = filters.latency;
+      if (!Number.isFinite(latency)) return -1;
+      if (rule.operator === 'lt' && !(latency < rule.value)) return -1;
+      if (rule.operator === 'lte' && !(latency <= rule.value)) return -1;
+      if (rule.operator === 'gt' && !(latency > rule.value)) return -1;
+      if (rule.operator === 'gte' && !(latency >= rule.value)) return -1;
+      if (rule.operator === 'range' && (latency < rule.min || latency > rule.max)) return -1;
+    }
+    if (filters.fresh) {
+      const stamp = Date.parse(node.last_check || ''), age = Number.isFinite(stamp) ? Date.now() - stamp : Infinity;
+      const recent = age >= 0 && age <= 24 * 60 * 60 * 1000;
+      if (filters.fresh === 'recent' && !recent) return -1;
+      if (filters.fresh === 'stale' && recent) return -1;
+      if (filters.fresh === 'missing' && Number.isFinite(stamp)) return -1;
+    }
     const name = normalizeSearch(node.name);
     if (!query.terms.length || name === query.exactName) return 0;
     const fields = [name, type, region, state, group];
@@ -317,6 +346,7 @@
     if (!parent || mask) return trigger;
     trigger = create('button', 'btn btn-ghost btn-sm', label('搜索跳转 Ctrl+K', 'Search Ctrl+K'));
     trigger.type = 'button'; trigger.setAttribute('aria-haspopup', 'dialog'); trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-keyshortcuts', 'Control+K Meta+K');
     trigger.addEventListener('click', open); parent.appendChild(trigger);
     mask = create('div', 'command-palette-mask'); mask.id = 'commandPaletteMask'; mask.hidden = true;
     const dialog = create('section', 'command-palette');
@@ -327,8 +357,9 @@
     input.setAttribute('aria-controls', 'commandPaletteResults'); input.setAttribute('aria-label', label('搜索页面或节点名称', 'Search page or node names'));
     input.addEventListener('input', () => search());
     results = create('ul', 'command-results'); results.id = 'commandPaletteResults'; results.setAttribute('role', 'listbox');
-    status = create('p', 'command-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    status = create('p', 'command-status'); status.id = 'commandPaletteStatus'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
     closeButton = create('button', 'btn btn-ghost', label('关闭', 'Close')); closeButton.type = 'button'; closeButton.addEventListener('click', () => close());
+    dialog.setAttribute('aria-describedby', 'commandPaletteStatus');
     dialog.append(heading, input, results, status, closeButton); mask.appendChild(dialog); document.body.appendChild(mask);
     mask.addEventListener('click', event => { if (event.target === mask) close(); });
     document.addEventListener('keydown', keydown);
@@ -339,5 +370,6 @@
   window.SubHubCommandPalette = Object.freeze({
     bind(value) { close(false); const stored = loadRecent(); if (stored.length) recent = stored; dependencies = value || {}; sync(); }, mount, open, sync,
     clear() { close(false); recent = []; sync(); }, isOpen: () => !!mask && !mask.hidden,
+    parseQuery, nodeMatchScore,
   });
 })();

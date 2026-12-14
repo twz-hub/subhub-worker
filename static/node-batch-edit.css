@@ -1,0 +1,37 @@
+.node-batch-edit {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel, var(--bg));
+  overflow-wrap: anywhere;
+}
+
+.node-batch-edit h2 { margin: 0; font-size: 1rem; }
+.node-batch-edit p { margin: .5rem 0; font-size: .875rem; }
+.node-batch-edit [hidden] { display: none; }
+.node-batch-edit progress { max-width: 100%; accent-color: var(--accent); }
+
+.node-batch-edit-controls {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+}
+
+.node-batch-edit-controls label { font-size: .875rem; }
+.node-batch-edit-controls input { display: block; margin-top: 4px; width: 100%; }
+.node-batch-edit-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.node-batch-edit button { min-height: 44px; white-space: normal; }
+.node-batch-edit :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+.node-batch-edit-results {
+  padding: .75rem .75rem .75rem 2rem;
+  margin: .5rem 0;
+  background: var(--bg);
+  border-radius: 8px;
+  max-height: 14rem;
+  overflow: auto;
+}
+
+.node-batch-edit-results li + li { margin-top: .375rem; }
+.node-batch-edit-results ins { font-weight: 600; text-decoration: none; }

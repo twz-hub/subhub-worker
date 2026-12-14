@@ -168,6 +168,32 @@
     return `${point.day} · ${point.latency} ms`;
   }
 
+  function pointAnnouncement(point, metric) {
+    if (metric === 'latency') return latencyPointDescription(point);
+    return point.day + ' · ' + (point.rate === null ? label('暂无成功率', 'No success rate') : point.rate + '%') +
+      label(' · 样本 ', ' · Samples ') + point.samples + label(' · 失败 ', ' · Failed ') + point.failures;
+  }
+
+  function attachPointInteraction(svg, points, metric) {
+    if (!points.length) return null;
+    const hint = create('p', label('提示：聚焦或悬停图表点可查看该日详情。', 'Tip: focus or hover a chart point to inspect that day.'), 'health-trends-point-hint');
+    hint.setAttribute('role', 'status');
+    const show = point => {
+      const text = pointAnnouncement(point, metric);
+      hint.textContent = text;
+      points.forEach(item => item.circle.classList.toggle('is-selected', item.point === point));
+    };
+    points.forEach(({ circle, point }) => {
+      circle.addEventListener('mouseenter', () => show(point));
+      circle.addEventListener('focus', () => show(point));
+      circle.addEventListener('click', () => show(point));
+      circle.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); show(point); }
+      });
+    });
+    return hint;
+  }
+
   function renderLatency(data) {
     const series = latencySeries(data).filter(point => point.latency !== null);
     const heading = create('h4', label('成功样本延迟中位数', 'Median latency of successful observations'));
@@ -183,12 +209,13 @@
       tick.setAttribute('x', '20'); tick.setAttribute('y', String(y));
       tick.setAttribute('class', 'health-trends-rate-tick'); tick.textContent = `${value} ms`; svg.appendChild(tick);
     }
+    const pathSegments = [];
     const points = [];
     data.buckets.forEach((bucket, index) => {
       if (bucket.latency === null) return;
       const x = data.buckets.length === 1 ? 300 : 20 + index * 560 / (data.buckets.length - 1);
       const y = 140 - bucket.latency * 120 / maximum;
-      points.push(`${points.length && data.buckets[index - 1]?.latency !== null ? 'L' : 'M'}${x} ${y}`);
+      pathSegments.push(`${pathSegments.length && data.buckets[index - 1]?.latency !== null ? 'L' : 'M'}${x} ${y}`);
       const circle = document.createElementNS(namespace, 'circle');
       circle.setAttribute('cx', String(x)); circle.setAttribute('cy', String(y)); circle.setAttribute('r', '4');
       circle.setAttribute('tabindex', '0');
@@ -196,9 +223,11 @@
       const title = document.createElementNS(namespace, 'title');
       title.textContent = latencyPointDescription(bucket);
       circle.appendChild(title); svg.appendChild(circle);
+      points.push({ circle, point: bucket });
     });
-    const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', points.join(' ')); svg.appendChild(path);
-    return [heading, note, svg];
+    const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', pathSegments.join(' ')); svg.appendChild(path);
+    const hint = attachPointInteraction(svg, points, 'latency');
+    return [heading, note, svg, hint];
   }
 
   function render(data) {
@@ -239,6 +268,7 @@
       tick.setAttribute('class', 'health-trends-rate-tick'); tick.textContent = rate + '%'; svg.appendChild(tick);
     }
     let segment = '';
+    const points = [];
     for (const [index, bucket] of data.buckets.entries()) {
       if (bucket.rate === null) { segment += ' '; continue; }
       const horizontal = data.buckets.length === 1 ? 300 : 20 + index * 560 / (data.buckets.length - 1);
@@ -250,9 +280,12 @@
       const title = document.createElementNS(namespace, 'title');
       title.textContent = bucket.day + ' · ' + bucket.rate + '% · ' + bucket.samples + label(' 个样本，失败 ', ' samples, failed ') + bucket.failures;
       point.appendChild(title); svg.appendChild(point);
+      points.push({ circle: point, point: bucket });
       segment += (index > 0 && data.buckets[index - 1].rate !== null ? 'L' : 'M') + horizontal + ' ' + vertical;
     }
     const path = document.createElementNS(namespace, 'path'); path.setAttribute('d', segment); svg.appendChild(path); content.appendChild(svg);
+    const hint = attachPointInteraction(svg, points, 'rate');
+    if (hint) content.appendChild(hint);
     content.append(...renderVolume(data));
     content.append(...renderLatency(data));
     const details = create('details'), summary = create('summary', label('查看每日样本与成功延迟中位数', 'View daily samples and median successful latency'));

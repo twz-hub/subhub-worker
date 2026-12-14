@@ -1,5 +1,15 @@
 'use strict';
 
+// Small, dependency-free geometry helpers are exported for device/VM regression
+// tests and kept identical to the thresholds used by the touch controller.
+const mobileSwipeDirection = (deltaX, deltaY, elapsedMs, threshold = 60) => {
+  if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY) || !Number.isFinite(elapsedMs) || elapsedMs > 1000) return null;
+  if (Math.abs(deltaY) > 30 || Math.abs(deltaX) < threshold || Math.abs(deltaX) < Math.abs(deltaY) * 2) return null;
+  return deltaX < 0 ? 'next' : 'previous';
+};
+const mobileSwipeStartAllowed = (target, enabled, blocked) => Boolean(enabled && !blocked && target?.closest?.('.node-window-status'));
+globalThis.SubHubMobileGesture = Object.freeze({ direction: mobileSwipeDirection, startAllowed: mobileSwipeStartAllowed });
+
 (() => {
   if (typeof document === 'undefined' || !document.body) return;
   const words = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
@@ -55,18 +65,41 @@
   const nav = document.querySelector?.('#nav');
   if (nav) {
     nav.classList?.add?.('mobile-bottom-nav');
+    nav.setAttribute?.('aria-orientation', 'horizontal');
+    for (const item of nav.querySelectorAll?.('.nav-item') || []) {
+      item.setAttribute?.('tabindex', item.classList?.contains?.('active') ? '0' : '-1');
+    }
   }
+  const navButtons = () => [...(nav?.querySelectorAll?.('.nav-item:not([hidden]):not(:disabled)') || [])].filter(button =>
+    button.isConnected !== false && !button.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
+    (typeof button.getClientRects !== 'function' || button.getClientRects().length > 0));
+  const focusNavButton = (button) => {
+    const buttons = navButtons(); if (!button || !buttons.includes(button)) return;
+    buttons.forEach(item => item.setAttribute('tabindex', item === button ? '0' : '-1'));
+    button.focus({ preventScroll: true });
+  };
+  const syncNavTabs = () => {
+    const buttons = navButtons();
+    if (!buttons.length) return;
+    const active = buttons.find(item => item.classList?.contains?.('active')) || buttons[0];
+    buttons.forEach(item => item.setAttribute('tabindex', item === active ? '0' : '-1'));
+  };
+  if (nav && typeof MutationObserver === 'function') {
+    new MutationObserver(syncNavTabs).observe(nav, { subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'disabled'] });
+  }
+  nav?.addEventListener('click', event => {
+    const button = event.target?.closest?.('.nav-item');
+    if (button) focusNavButton(button);
+  });
   nav?.addEventListener('keydown', event => {
     if (window.innerWidth > 760 || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-    const buttons = [...nav.querySelectorAll('.nav-item:not([hidden]):not(:disabled)')].filter(button =>
-      button.isConnected !== false && !button.closest?.('[hidden], [inert], [aria-hidden="true"]') &&
-      (typeof button.getClientRects !== 'function' || button.getClientRects().length > 0));
+    const buttons = navButtons();
     let index = buttons.indexOf(document.activeElement), key = event.key;
     if (index < 0) return;
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(key)) return;
     index = key === 'Home' ? 0 : key === 'End' ? buttons.length - 1 : (index + (key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
     event.preventDefault();
-    buttons[index].focus();
+    focusNavButton(buttons[index]);
   });
 
   const gestureParent = document.querySelector?.('#page-nodes .page-head-actions');
@@ -165,7 +198,10 @@
     if (onHandle) ignoreClickUntil = Date.now() + 500;
     if ((onHandle ? !selected() : !enabled) || event.touches?.length !== 1 || blocked()) return;
     if (!onHandle && target?.closest?.('button, a, input, select, textarea, summary, [contenteditable], [role="button"]')) return;
-    const controls = onHandle ? handle : target?.closest?.('#nodeWindowControls');
+    // Only the explanatory status line starts a page swipe. Buttons and labels
+    // must retain native activation and scrolling must remain vertical.
+    const statusTarget = target?.closest?.('.node-window-status');
+    const controls = onHandle ? handle : statusTarget?.closest?.('#nodeWindowControls');
     if (!visible(controls)) return;
     const touch = event.touches[0];
     start = { controls, content: controls.textContent, identifier: touch.identifier, x: touch.clientX, y: touch.clientY, at: Date.now(), moved: false };
@@ -194,11 +230,12 @@
       renderBatch(touch.clientY > gesture.y);
       return;
     }
-    if (!enabled || vertical > 30 || Math.abs(horizontal) < 60 || Math.abs(horizontal) < vertical * 2) return;
-    const button = gesture.controls.querySelector('[data-node-window="' + (horizontal < 0 ? 'next' : 'previous') + '"]');
+    const direction = globalThis.SubHubMobileGesture.direction(horizontal, touch.clientY - gesture.y, Date.now() - gesture.at);
+    if (!enabled || !direction) return;
+    const button = gesture.controls.querySelector('[data-node-window="' + direction + '"]');
     if (visible(button) && !button.disabled) {
       button.click();
-      gestureStatus.textContent = horizontal < 0 ? words('已请求下一页。', 'Next page requested.') : words('已请求上一页。', 'Previous page requested.');
+      gestureStatus.textContent = direction === 'next' ? words('已请求下一页。', 'Next page requested.') : words('已请求上一页。', 'Previous page requested.');
     } else gestureStatus.textContent = words('已到分页边界，或当前页暂不可切换。', 'At a page boundary, or page navigation is unavailable.');
   }, { passive: true });
   document.addEventListener('touchcancel', event => {

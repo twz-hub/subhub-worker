@@ -1,0 +1,36 @@
+#settingsSearchBar, #settingsPending {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+#settingsSearch { flex: 1 1 220px; min-width: 0; }
+#settingsSearchBar label { font-weight: 600; }
+#settingsPending {
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-inline-start: 4px solid var(--warn);
+  background: var(--panel-strong);
+  border-radius: var(--radius-sm);
+}
+.settings-group > h3 { margin: 18px 0 10px; }
+.settings-group > h3 button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 4px;
+  font: inherit;
+  color: var(--text);
+  text-align: start;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border-strong);
+  cursor: pointer;
+}
+.settings-group > h3 button::before { content: '▾'; }
+.settings-group > h3 button[aria-expanded="false"]::before { content: '▸'; }
+.settings-group > h3 button:hover { background: var(--panel-strong); }
+.settings-group > div > div { min-width: 0; margin-block-end: 10px; }
+.settings-group [data-settings-section] { scroll-margin-top: 6rem; }

@@ -98,6 +98,9 @@ function showAuthMask(setup = false) {
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
   // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
+  globalThis.SubHubImportTemplates?.clear();
+  globalThis.SubHubSettingsBrowser?.clear();
+  globalThis.SubHubSourceCards?.clear?.();
   healthAnalyticsStarted = false;
   healthAnalyticsRequest = null;
   window.SubHubRuntimeStatus?.clear();
@@ -125,6 +128,7 @@ function showAuthMask(setup = false) {
   globalThis.SubHubPanelNodeMap?.clear();
   globalThis.SubHubPanelSubHealth?.clear();
   globalThis.SubHubPanelNodeTags?.clear();
+  globalThis.SubHubNodeBatchEdit?.clear();
   globalThis.SubHubPanelPwa?.clear();
   globalThis.SubHubPanelSubCalendar?.clear();
   globalThis.SubHubPanelBatchExport?.clear();
@@ -744,8 +748,15 @@ function goto(page, options) {
     refreshSummary();
   }
   if (page === 'sub') { refreshPreview(); loadTokens(); }
-  if (page === 'import') { ensureSubscriptionTools(); if (typeof loadImportPreviewEnhancements === 'function') void loadImportPreviewEnhancements(); loadSubs(); } // if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
+  if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
+  if (page === 'import' && typeof loadImportPreviewEnhancements === 'function') void loadImportPreviewEnhancements();
   if (page === 'settings') loadSettings();
+  globalThis.SubHubPanelDeferredAssets?.loadPage?.(page, name => {
+    if (page !== state.page || !isAdmin()) return;
+    if (name === 'settingsBrowser') globalThis.SubHubSettingsBrowser?.mount();
+    if (name === 'importTemplates') globalThis.SubHubImportTemplates?.mount(state.me.id);
+    if (name === 'sourceCards') globalThis.SubHubSourceCards?.update($('#subSourceList'), state.subs);
+  });
 }
 
 function loadPageStyles(...styles) {
@@ -788,17 +799,18 @@ document.addEventListener('click', e => {
   }
 });
 
-function setSettingsCategory(category) {
+function setSettingsCategory(category, reveal = true) {
   $$('#settingsFilter [data-category]').forEach(btn => {
     btn.setAttribute('aria-pressed', String(btn.dataset.category === category));
   });
   $$('[data-settings-section]').forEach(section => {
     section.hidden = category !== 'all' && section.dataset.settingsSection !== category;
   });
+  globalThis.SubHubSettingsBrowser?.filter(category, reveal);
 }
 $('#settingsFilter').addEventListener('click', e => {
   const btn = e.target?.closest?.('[data-category]');
-  if (btn) setSettingsCategory(btn.dataset.category);
+  if (btn) setSettingsCategory(btn.dataset.category, false);
 });
 $('#btnRegionBreakdown').addEventListener('click', () => {
   const title = $('#distTitle');
@@ -1142,6 +1154,12 @@ let nodeVirtualRowSize = 160;
 const nodeVirtualRowHeights = new Map();
 let nodeVirtualHeightOrder = null;
 let nodeVirtualHeightPrefix = null;
+function resetNodeVirtualMetrics() {
+  nodeVirtualRowHeights.clear();
+  nodeVirtualHeightOrder = null;
+  nodeVirtualHeightPrefix = null;
+  nodeVirtualStart = -1;
+}
 function buildNodeVirtualHeightPrefix(nodes) {
   if (nodeVirtualHeightOrder === nodes && nodeVirtualHeightPrefix) return nodeVirtualHeightPrefix;
   nodeVirtualHeightOrder = nodes;
@@ -1163,10 +1181,7 @@ function renderNodeVirtualWindow() {
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('scroll', renderNodeVirtualWindow, { passive: true });
   window.addEventListener('resize', () => {
-    nodeVirtualRowHeights.clear();
-    nodeVirtualHeightOrder = null;
-    nodeVirtualHeightPrefix = null;
-    nodeVirtualStart = -1;
+    resetNodeVirtualMetrics();
     renderNodeVirtualWindow();
   }, { passive: true });
 }
@@ -1184,6 +1199,7 @@ async function loadNodes(showLoading) {
       state.nodeQueryKey = null;
       state.nodes = []; state.selected.clear();
       clearSortedNodeCache();
+      resetNodeVirtualMetrics();
       globalThis.SubHubCommandPalette?.sync();
       globalThis.SubHubHealthAnalytics?.updateNodes([]);
       if (state.page === 'dashboard') globalThis.SubHubPanelDashboardV2?.update();
@@ -1198,6 +1214,7 @@ async function loadNodes(showLoading) {
     state.nodeQueryKey = key;
     state.nodeTotal = d.total;
     state.nodes = d.nodes;
+    resetNodeVirtualMetrics();
     clearSortedNodeCache();
     globalThis.SubHubCommandPalette?.sync();
     globalThis.SubHubNodeWorkspace?.clearCache();
@@ -1623,6 +1640,7 @@ function updateBatchBar() {
   globalThis.SubHubNodeFavorites?.update();
   globalThis.SubHubPanelBatchSpeed?.update();
   globalThis.SubHubPanelNodeTags?.update();
+  globalThis.SubHubNodeBatchEdit?.update();
   globalThis.SubHubPanelBatchExport?.update();
 }
 
@@ -2157,6 +2175,7 @@ async function previewImport(payload, origin) {
   if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
   if (importPreviewOpen || !isAdmin()) return null;
   const owner = { epoch: authEpoch, origin };
+  const template = payload.mode === 'text' && globalThis.SubHubImportTemplates?.snapshot();
   importPreviewOwner = owner;
   importPreviewOpen = true;
   let dismissed = false;
@@ -2218,7 +2237,7 @@ async function previewImport(payload, origin) {
       const previousFocus = origin || document.activeElement;
       const cancel = $('#previewCancel');
       const group = $('#previewGroup');
-      group.value = '';
+      group.value = template ? globalThis.SubHubImportTemplates.preview(template, d, $('#previewSummary')) : '';
       group.placeholder = payload.mode === 'sub'
         ? '自定义分组（可选，留空按订阅来源分组）'
         : '批次名称（可选，留空自动生成）';
@@ -2466,6 +2485,7 @@ function renderSubs() {
   globalThis.SubHubPanelSubscriptionTraffic?.update();
   if (!state.subs.length) {
     box.innerHTML = '<div class="empty-mini">暂无已保存的订阅源</div>';
+    globalThis.SubHubSourceCards?.update(box, state.subs);
     globalThis.SubHubSourceSyncStatus?.update(state.subs);
     globalThis.SubHubPanelOnboarding?.update();
     return;
@@ -2486,6 +2506,7 @@ function renderSubs() {
     '<button class="icon-btn danger" data-delsub="' + esc(s.id) + '" title="删除订阅源" aria-label="删除订阅源 ' + esc(s.name) + '">' + iconHTML('trash') + '</button>' +
     '</div></div>'
   ).join('');
+  globalThis.SubHubSourceCards?.update(box, state.subs);
   for (const sub of state.subs) {
     const feedback = sourceSyncFeedback.get(sub.id);
     if (feedback?.epoch === authEpoch) showSourceFeedback(sub.id, feedback.kind, feedback.message);
@@ -2746,15 +2767,18 @@ $('#optClashDns').addEventListener('change', async e => {
 
 $('#btnSaveClash').addEventListener('click', async () => {
   if (!requireRemoteHttp()) return;
+  const epoch = authEpoch;
   try {
     const payload = { clash_api_url: $('#clashApiUrl').value.trim() };
     const secret = $('#clashApiSecret').value.trim();
     if (secret) payload.clash_api_secret = secret;   // 留空 = 保持原 secret
     payload.clash_sync_min = parseInt($('#clashSyncMin').value, 10);
     await post('/api/settings', payload);
+    if (epoch !== authEpoch || !isAdmin()) return;
+    globalThis.SubHubSettingsBrowser?.savedClash(payload);
     toast('✅ Clash API 配置已保存');
     loadSettings();
-  } catch (e) { toast(e.message, 'err'); }
+  } catch (e) { if (epoch === authEpoch && isAdmin()) toast(e.message, 'err'); }
 });
 
 $('#btnSyncClash').addEventListener('click', async () => {
@@ -3011,6 +3035,7 @@ function setScheduleControls(disabled, message = '', retry = false) {
   for (const id of ['setInterval', 'setTimeout', 'setAutoDisable', 'btnSaveSettings']) $('#' + id).disabled = disabled;
   $('#scheduleLoadStatus').textContent = message;
   $('#btnRetrySchedule').hidden = !retry;
+  globalThis.SubHubSettingsBrowser?.changes();
 }
 function resetScheduleForm() {
   scheduleBaseline = null;
@@ -3065,11 +3090,13 @@ async function loadSettings() {
     loadUsers();
     globalThis.SubHubAccountSecurity?.refresh();
     globalThis.SubHubSubscriptionAccess?.loadRequests();
-    $('#clashApiUrl').value = d.settings.clash_api_url || '';
+    if (!globalThis.SubHubSettingsBrowser?.keepClash()) {
+      $('#clashApiUrl').value = d.settings.clash_api_url || '';
+      $('#clashApiSecret').value = '';
+      $('#clashSyncMin').value = String(d.settings.clash_sync_min || 0);
+    }
     const hasSecret = !!d.settings.clash_secret_set;
-    $('#clashApiSecret').value = '';   // 脱敏：不回显明文
     $('#clashApiSecret').placeholder = hasSecret ? '已设置（留空保持不变）' : 'secret（没有可留空）';
-    $('#clashSyncMin').value = String(d.settings.clash_sync_min || 0);
     $('#clashLastSync').textContent = d.settings.last_clash_sync
       ? ('上次同步 ' + d.settings.last_clash_sync) : '尚未同步';
     updateClashChip();
@@ -3313,6 +3340,9 @@ function applyRole() {
   window.SubHubUserWorkspace?.sync?.();
   if (!admin) {
     globalThis.SubHubNodeBatch?.clearUndo();
+    globalThis.SubHubImportTemplates?.clear();
+    globalThis.SubHubSettingsBrowser?.clear();
+    globalThis.SubHubSourceCards?.clear?.();
     globalThis.SubHubPanelSubTemplates?.clear();
     globalThis.SubHubPanelPerformanceBudget?.clear();
     globalThis.SubHubHealthAnalytics?.clear();
@@ -3336,6 +3366,7 @@ function applyRole() {
     globalThis.SubHubPanelNodeMap?.clear();
     globalThis.SubHubPanelSubHealth?.clear();
     globalThis.SubHubPanelNodeTags?.clear();
+    globalThis.SubHubNodeBatchEdit?.clear();
     globalThis.SubHubPanelPwa?.clear();
     globalThis.SubHubPanelSubCalendar?.clear();
     globalThis.SubHubPanelBatchExport?.clear();
@@ -3563,6 +3594,11 @@ globalThis.SubHubSubLinksUX?.bind({
   copyText: text => copyText(text),
 });
 globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
+globalThis.SubHubPanelDeferredAssets?.register('nodeBatchEdit', parent => {
+  globalThis.SubHubNodeBatchEdit?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id,
+    getNodes: () => state.nodes, getSelected: () => state.selected, post, confirm: confirmModal, refresh: () => loadNodes(true) });
+  globalThis.SubHubNodeBatchEdit?.mount(parent);
+}, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('offlinePanel', parent => {
   globalThis.SubHubPanelOffline?.bind({ authorized: isAdmin, epoch: () => authEpoch,
     refresh: () => refreshSummary(), sources: () => loadSubs(), getLanguage: () => globalThis.SubHubI18n?.getLang?.(),
@@ -3748,29 +3784,7 @@ globalThis.SubHubPanelDeferredAssets?.register('panelLayout', parent => {
   globalThis.SubHubPanelLayout?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('chartPng', parent => {
-  globalThis.SubHubPanelChartPng?.bind({ authorized: isAdmin, epoch: () => authEpoch, getCharts: () => {
-    const charts = [];
-    for (const [selector, label, filename] of [
-      ['#healthAnalyticsMount svg', '健康分析', 'health-analytics'],
-      ['#healthTrendsMount svg', '健康趋势', 'health-trends'],
-    ]) {
-      const svg = $(selector);
-      if (svg?.cloneNode) {
-        const copy = svg.cloneNode(true);
-        const originals = [svg, ...svg.querySelectorAll('*')];
-        const copies = [copy, ...copy.querySelectorAll('*')];
-        for (let index = 0; index < originals.length; index++) {
-          const style = getComputedStyle(originals[index]);
-          for (const property of ['fill', 'stroke', 'stroke-width', 'font-size', 'font-family']) {
-            const value = style.getPropertyValue(property);
-            if (value && !/url\s*\(/i.test(value)) copies[index].setAttribute(property, value);
-          }
-        }
-        charts.push({ svg: copy.outerHTML, label, filename });
-      }
-    }
-    return charts;
-  }});
+  globalThis.SubHubPanelChartPng?.bind({ authorized: isAdmin, epoch: () => authEpoch });
   globalThis.SubHubPanelChartPng?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubI18n?.bind({ onChange: () => {

@@ -5,7 +5,7 @@
   const gradeLabels = { excellent: ['优秀', 'Excellent'], good: ['良好', 'Good'], fair: ['一般', 'Fair'], poor: ['较差', 'Poor'], unknown: ['待评估', 'Unrated'] };
   const origins = { text: ['粘贴导入', 'Paste'], url: ['链接导入', 'URL'], manual: ['手动添加', 'Manual'], subscription: ['订阅来源', 'Subscription'], restore: ['恢复', 'Restore'], sample: ['示例', 'Sample'], demo: ['示例', 'Sample'] };
   const DAY = 86400000;
-  let dependencies = {}, root, heading, note, button, content, status, resetLayoutButton, draggedWidget = null;
+  let dependencies = {}, root, heading, note, button, copyButton, content, status, resetLayoutButton, draggedWidget = null;
   const layoutKey = 'subhub_dashboard_layout_v1';
   const defaultWidgetOrder = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
   let widgetOrder = defaultWidgetOrder.slice();
@@ -284,14 +284,42 @@
         ? text('有样本日期均未记录失败。', 'No failures were recorded on sampled days.')
         : text('样本日失败比例最高：', 'Highest sampled-day failure share: ') + peak.day + ' · ' + peak.failures + ' / ' + peak.samples + ' · ' + percentage(peak.failures, peak.samples) + text('；样本有限，不代表 SLA。', '. Limited samples, not an SLA.');
     section.appendChild(create('p', peakSummary, 'panel-dashboard-v2-peak-summary'));
+    const controls = create('div', undefined, 'panel-dashboard-v2-trend-controls');
+    const metricLabel = create('label', text('图表指标', 'Chart metric'));
+    const metricSelect = create('select'); metricSelect.setAttribute('aria-label', text('选择趋势图指标', 'Choose trend chart metric'));
+    [['failure', '失败比例', 'Failure rate'], ['samples', '样本数量', 'Sample count']].forEach(([value, zh, en]) => {
+      const option = create('option', label([zh, en])); option.value = value; metricSelect.appendChild(option);
+    });
+    metricLabel.appendChild(metricSelect); controls.appendChild(metricLabel);
+    const hint = create('span', text('点击日期查看该日样本详情。', 'Select a day to inspect its sample details.'), 'panel-dashboard-v2-trend-hint'); controls.appendChild(hint);
+    section.appendChild(controls);
     const list = create('ul', undefined, 'panel-dashboard-v2-trend');
+    const renderTrendRows = metric => {
+      [...list.children].forEach((item, index) => {
+        const day = data.recentTrend[index];
+        const value = metric === 'samples' ? (day.samples ? Math.min(100, day.samples) : 0) : (day.samples ? day.failures / day.samples * 100 : 0);
+        const labelValue = metric === 'samples'
+          ? text(day.samples + ' 个样本', day.samples + ' samples')
+          : day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples');
+        const strong = item.querySelector?.('strong'); if (strong) strong.textContent = labelValue;
+        const bar = item.querySelector?.('.panel-dashboard-v2-failure'); if (bar) bar.style.width = value + '%';
+        item.setAttribute('aria-label', day.day + ' ' + labelValue);
+      });
+    };
     for (const day of data.recentTrend) {
       const item = create('li');
       item.append(create('span', day.day), create('strong', day.samples ? day.failures + ' / ' + day.samples + ' · ' + percentage(day.failures, day.samples) : text('无样本', 'No samples')));
       const track = create('div', undefined, 'panel-dashboard-v2-track'); track.setAttribute('aria-hidden', 'true');
       const bar = create('div', undefined, 'panel-dashboard-v2-failure'); bar.style.width = (day.samples ? day.failures / day.samples * 100 : 0) + '%';
-      track.appendChild(bar); item.appendChild(track); list.appendChild(item);
+      track.appendChild(bar); item.appendChild(track);
+      const detail = create('p', day.samples ? text('失败 ' + day.failures + ' 次，共 ' + day.samples + ' 次有效 TCP 样本。', day.failures + ' failures across ' + day.samples + ' valid TCP samples.') : text('该日没有有效 TCP 样本；不能解释为零失败。', 'No valid TCP samples; this is not zero failures.'));
+      detail.hidden = true; detail.className = 'panel-dashboard-v2-trend-detail';
+      const toggle = create('button', text('查看详情', 'View details'), 'btn btn-ghost btn-sm'); toggle.type = 'button'; toggle.setAttribute('aria-expanded', 'false');
+      toggle.addEventListener('click', () => { detail.hidden = !detail.hidden; toggle.setAttribute('aria-expanded', String(!detail.hidden)); toggle.textContent = detail.hidden ? text('查看详情', 'View details') : text('收起详情', 'Hide details'); });
+      item.append(toggle, detail); list.appendChild(item);
     }
+    metricSelect.addEventListener('change', () => renderTrendRows(metricSelect.value));
+    renderTrendRows('failure');
     section.appendChild(list);
     return section;
   }
@@ -366,6 +394,42 @@
     restoreWidgetFocus(focusedWidgetId, focusedAction);
   }
 
+  function summaryText(data) {
+    if (!data || typeof data !== 'object') return '';
+    const nodes = data.nodesLoaded ? String(data.total) : text('未加载', 'not loaded');
+    const sources = data.sourcesLoaded ? String(data.sources) : text('未加载', 'not loaded');
+    const availability = data.availability === null || data.availability === undefined
+      ? text('未知', 'unknown') : percentage(data.alive, data.alive + data.dead);
+    const failure = data.recentEvidence?.failureRate === null || data.recentEvidence?.failureRate === undefined
+      ? text('无样本', 'no samples') : percentage(data.recentEvidence.failures, data.recentEvidence.samples);
+    return text(
+      `SubHub 面板摘要\n节点：${nodes}\n来源：${sources}\n可用率：${availability}\n7 日测活失败率：${failure}\n生成时间：${data.generatedAt}`,
+      `SubHub dashboard summary\nNodes: ${nodes}\nSources: ${sources}\nAvailability: ${availability}\n7-day probe failure rate: ${failure}\nGenerated: ${data.generatedAt}`
+    );
+  }
+
+  async function copySummary() {
+    if (!copyButton || dependencies.authorized?.() !== true) return false;
+    const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.());
+    const value = summaryText(data);
+    let copied = false;
+    try {
+      if (globalThis.navigator?.clipboard?.writeText) {
+        await globalThis.navigator.clipboard.writeText(value);
+        copied = true;
+      } else if (globalThis.document?.execCommand) {
+        const area = document.createElement('textarea'); area.value = value; area.setAttribute('readonly', '');
+        area.style.position = 'fixed'; area.style.opacity = '0'; document.body?.appendChild(area); area.select();
+        copied = document.execCommand('copy'); area.remove();
+      }
+    } catch { copied = false; }
+    status.textContent = copied
+      ? text('已复制安全摘要（不包含节点地址或订阅内容）。', 'Safe summary copied (no node addresses or subscription content).')
+      : text('无法访问剪贴板；请检查浏览器权限。', 'Clipboard unavailable; check browser permissions.');
+    copyButton.focus?.({ preventScroll: true });
+    return copied;
+  }
+
   function restoreWidgetFocus(widgetId, action) {
     if (!widgetId || !action) return;
     const widget = [...(content?.children || [])].find(item => item.dataset.dashboardWidget === widgetId);
@@ -387,6 +451,8 @@
     heading.textContent = text('面板仪表盘', 'Panel dashboard');
     note.textContent = text('刷新只汇总本页已加载的节点和来源，无需额外请求。', 'Refresh uses nodes and sources already loaded on this page. No extra requests.');
     button.textContent = text('刷新仪表盘', 'Refresh dashboard');
+    copyButton.textContent = text('复制安全摘要', 'Copy safe summary');
+    copyButton.disabled = false;
     const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.());
     render(data, dependencies.filtered?.());
     status.textContent = '';
@@ -406,15 +472,18 @@
     clear(); root?.remove(); root = create('section', undefined, 'panel-dashboard-v2');
     heading = create('h2'); note = create('p');
     button = create('button', undefined, 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', () => refresh(true));
+    copyButton = create('button', undefined, 'btn btn-ghost'); copyButton.type = 'button'; copyButton.addEventListener('click', () => { void copySummary(); });
     status = create('p', undefined, 'panel-dashboard-v2-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
     loadLayout();
     resetLayoutButton = create('button', undefined, 'btn btn-ghost btn-sm panel-dashboard-v2-reset-layout'); resetLayoutButton.type = 'button';
     resetLayoutButton.addEventListener('click', resetLayout);
-    content = create('div'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, button, status, content);
+    const actions = create('div', undefined, 'panel-dashboard-v2-actions'); actions.append(button, copyButton);
+    actions.addEventListener('click', event => { if (!event || event.target === actions) refresh(true); });
+    content = create('div'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, actions, status, content);
     root.appendChild(resetLayoutButton);
     resetLayoutButton.textContent = text('恢复默认看板顺序', 'Reset dashboard order');
     refresh(); parent.appendChild(root); return root;
   }
   function bind(value) { clear(); dependencies = value || {}; }
-  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes, moveWidget, resetLayout });
+  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes, moveWidget, resetLayout, summaryText, copySummary });
 })();

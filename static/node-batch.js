@@ -4,7 +4,7 @@
 (() => {
   const controls = ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected', 'btnExportSelected'];
   const csvFields = ['name', 'type', 'server', 'port', 'country', 'status', 'latency_ms', 'fail_streak', 'node_group'];
-  let busy = false;
+  let busy = false, batchProgressValue = null, batchProgress = null, batchProgressText = null;
   let undoStack = [], redoStack = [], undoButton = null, undoStatus = null, undoTimer = null, undoHistory = null, undoHistorySummary = null, undoHistoryList = null, redoHistoryList = null;
   const historyButtons = new Map();
   const undoWindow = 120000;
@@ -133,6 +133,29 @@
           : text('没有可撤销或重做的分组操作。删除和测活不可撤销。', 'No group change can be undone or redone. Deletions and probes cannot be undone.');
     }
     renderUndoHistory();
+  }
+  function renderBatchProgress() {
+    const toolbar = document.getElementById('nodeBatch');
+    if (!toolbar?.appendChild || !document.createElement) return;
+    if (!batchProgress) {
+      batchProgress = document.createElement('progress');
+      batchProgress.className = 'batch-progress';
+      batchProgress.max = 100;
+      batchProgress.setAttribute('aria-label', text('批量操作进度', 'Bulk operation progress'));
+      batchProgressText = document.createElement('p');
+      batchProgressText.className = 'batch-progress-text';
+      batchProgressText.setAttribute('role', 'status');
+      batchProgressText.setAttribute('aria-live', 'polite');
+      toolbar.appendChild(batchProgress);
+      toolbar.appendChild(batchProgressText);
+    }
+    const visible = busy && batchProgressValue !== null;
+    batchProgress.hidden = !visible;
+    batchProgressText.hidden = !visible;
+    if (visible) {
+      batchProgress.value = Math.max(0, Math.min(100, Number(batchProgressValue) || 0));
+      batchProgressText.textContent = text(`批量操作进行中：${batchProgress.value}%`, `Bulk operation in progress: ${batchProgress.value}%`);
+    }
   }
   async function transitionGroup(requestedRecord, direction) {
     if (busy) return false;
@@ -269,6 +292,7 @@
   }
   function update() {
     renderUndo();
+    renderBatchProgress();
     const count = selectedIds().length;
     for (const id of controls) {
       const button = document.getElementById(id);
@@ -305,6 +329,7 @@
     const epoch = authEpoch;
     const current = () => epoch === authEpoch && isAdmin();
     busy = true;
+    batchProgressValue = 5;
     update();
     try {
       let path, payload, message, previousGroup = null;
@@ -314,6 +339,7 @@
         const yes = await confirmAction('export', ids);
         if (!yes || !current()) return;
         downloadCsv(csv, count);
+        batchProgressValue = 100; update();
         return;
       }
       if (action === 'group') {
@@ -331,8 +357,13 @@
         message = input.trim() ? '已更新分组：' : '已清除自定义分组：';
       } else {
         const disabled = action === 'disable';
+        const selected = nodesFor(ids);
+        const inactive = selected.filter(node => node.disabled).length;
+        const reset = selected.filter(node => Number(node.fail_streak) > 0).length;
+        const impact = ` 当前启用 ${selected.length - inactive} 个、禁用 ${inactive} 个。` +
+          (!disabled && reset ? `其中 ${reset} 个节点的连续失效次数将归零。` : '');
         const yes = await confirmModal(disabled ? '批量禁用节点' : '批量启用节点',
-          preview(ids) + ' 将' + (disabled ? '禁用' : '启用') + '这些节点。' +
+          preview(ids) + impact + ' 将' + (disabled ? '禁用' : '启用') + '这些节点。' +
             (disabled ? '禁用后将从订阅中排除，仍会保留节点数据；可通过批量启用恢复。' : '启用后恢复进入订阅，并清零连续失效次数；可再次批量禁用。'),
           disabled ? '禁用' : '启用');
         if (!yes || !current()) return;
@@ -341,7 +372,9 @@
         message = disabled ? '已禁用 ' : '已启用 ';
       }
       if (action !== 'group') clearUndo();
+      batchProgressValue = 35; update();
       const result = await post(path, payload);
+      batchProgressValue = 75; update();
       if (!current()) return;
       const updated = Number.isSafeInteger(result?.updated) && result.updated >= 0 && result.updated <= ids.length ? result.updated : null;
       if (updated === null) throw new Error('操作结果格式无效，请刷新节点确认状态');
@@ -353,11 +386,13 @@
       } else if (action === 'group') clearUndo();
       toast(updated === ids.length ? message + updated + ' 个节点' : '仅更新 ' + updated + ' / ' + ids.length + ' 个节点；部分节点可能已删除或不再可用，请刷新核对', updated === ids.length ? 'ok' : 'warn');
       await Promise.allSettled([loadNodes(true), loadCountries(), refreshSummary(), refreshPreview()]);
+      batchProgressValue = 100; update();
     } catch (error) {
       if (action === 'group') clearUndo();
       if (current()) toast(error.message, 'err');
     } finally {
       busy = false;
+      batchProgressValue = null;
       update();
     }
   }
@@ -366,6 +401,7 @@
     const button = document.getElementById(id);
     if (button) button.addEventListener('click', () => run(action));
   }
-  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, downloadCsv, groupState, exportPreview, clearUndo, undoGroup, redoGroup, undoAvailable, redoAvailable, csvFields: [...csvFields] });
+  const toggleSelected = disabled => run(disabled ? 'disable' : 'enable');
+  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toggleSelected, toCsv, downloadCsv, groupState, exportPreview, clearUndo, undoGroup, redoGroup, undoAvailable, redoAvailable, csvFields: [...csvFields] });
   update();
 })();

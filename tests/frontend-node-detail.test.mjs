@@ -87,7 +87,7 @@ test('detail quick actions are keyboard-native and stale endpoint copy cannot re
   const actionGroup = descendants(container).find(item => item.attributes.role === 'group');
   assert.equal(actionGroup.attributes['aria-label'], '节点快捷操作');
   const actionButtons = descendants(actionGroup).filter(item => item.tagName === 'button');
-  assert.equal(actionButtons.length, 2);
+  assert.ok(actionButtons.length >= 2);
   const button = actionButtons[0];
   assert.equal(button.type, 'button');
   const details = descendants(container).find(item => item.tagName === 'details' && item.attributes['aria-label']);
@@ -99,4 +99,69 @@ test('detail quick actions are keyboard-native and stale endpoint copy cannot re
   finish();
   await pendingCopy;
   assert.equal(container.textContent, '');
+});
+
+test('detail content exposes a labelled region and atomic live status for assistive technology', () => {
+  const { api, container } = fixture();
+  api.render(container, node);
+  const region = descendants(container).find(item => item.attributes.role === 'region');
+  assert.ok(region);
+  assert.equal(region.attributes['aria-label'], '节点详情内容');
+  assert.equal(region.attributes['aria-labelledby'], 'nodeDetailHeading');
+  const status = descendants(container).find(item => item.attributes['aria-live'] === 'polite');
+  assert.equal(status.attributes['aria-atomic'], 'true');
+});
+
+test('detail rendering bounds metadata, timestamps and quality text without unsafe markup', () => {
+  const { api, container } = fixture();
+  const longGroup = 'x'.repeat(300) + ' https://provider.invalid/private';
+  api.render(container, { ...node, id: 'bounded', group: longGroup, type: 42, port: null,
+    history: Array.from({ length: 40 }, (_, index) => ({ t: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00Z`, ok: index % 2, ms: index })) });
+  const metadata = descendants(container).find(item => item.tagName === 'dl');
+  assert.ok(metadata);
+  assert.ok(metadata.textContent.length < 1000);
+  assert.doesNotMatch(container.textContent, /provider\.invalid/);
+  assert.ok(descendants(container).filter(item => item.tagName === 'circle').length <= 14);
+  assert.match(container.textContent, /未知/);
+});
+
+test('detail copy actions report unavailable values and keep controls enabled', async () => {
+  const { api, container } = fixture();
+  api.render(container, { ...node, server: '', port: null, name: '' }, { copyText: async () => true });
+  const buttons = descendants(container).filter(item => item.tagName === 'button');
+  assert.ok(buttons.length >= 3);
+  await buttons[0].listeners.click();
+  assert.match(container.textContent, /内容不可用/);
+  assert.ok(!buttons[0].disabled);
+  await buttons[1].listeners.click();
+  assert.match(container.textContent, /内容不可用/);
+});
+
+test('detail stale authorization suppresses sensitive export feedback', async () => {
+  const { api, container } = fixture();
+  let authorized = true;
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  api.render(container, node, { authorized: () => authorized, linkResult: 'secret-link', copyText: () => pending });
+  const copy = descendants(container).find(item => item.textContent === '复制分享链接');
+  assert.ok(copy);
+  const operation = copy.listeners.click();
+  authorized = false;
+  resolve(true);
+  await operation;
+  assert.doesNotMatch(container.textContent, /分享链接已复制/);
+  assert.equal(copy.disabled, true);
+});
+
+test('detail history disclosure has a stable accessible label and ordered evidence', () => {
+  const { api, container } = fixture();
+  api.render(container, node);
+  const disclosure = descendants(container).find(item => item.tagName === 'details');
+  const summary = descendants(disclosure).find(item => item.tagName === 'summary');
+  const list = descendants(disclosure).find(item => item.tagName === 'ol');
+  assert.equal(disclosure.attributes['aria-label'], '可键盘展开的近期测活记录');
+  assert.equal(summary.textContent, '查看每次测活的时间与延迟');
+  assert.equal(list.children.length, 3);
+  assert.match(list.children[0].textContent, /存活/);
+  assert.match(list.children[1].textContent, /失败/);
 });

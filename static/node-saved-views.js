@@ -11,7 +11,7 @@
   const $ = id => document.getElementById(id);
   const controls = {
     list: $('savedNodeViews'), name: $('savedNodeViewName'), status: $('savedNodeViewStatus'),
-    save: $('btnSaveNodeView'), apply: $('btnApplyNodeView'), update: $('btnUpdateNodeView'),
+    save: $('btnSaveNodeView'), apply: $('btnApplyNodeView'), update: $('btnUpdateNodeView'), share: $('btnShareNodeView'),
     remove: $('btnDeleteNodeView'),
   };
   let deps;
@@ -31,7 +31,7 @@
     controls.list.value = '';
     controls.name.value = '';
     controls.status.textContent = '';
-    for (const key of ['list', 'name', 'save', 'apply', 'update', 'remove']) controls[key].disabled = true;
+    for (const key of ['list', 'name', 'save', 'apply', 'update', 'share', 'remove']) if (controls[key]) controls[key].disabled = true;
   }
 
   function sync() {
@@ -100,6 +100,7 @@
     controls.list.value = views.some((_, index) => String(index) === selected) ? selected : '';
     controls.list.disabled = controls.name.disabled = controls.save.disabled = false;
     controls.apply.disabled = controls.update.disabled = controls.remove.disabled = selectedIndex() < 0;
+    if (controls.share) controls.share.disabled = selectedIndex() < 0;
     const selectedView = views[selectedIndex()];
     controls.name.value = selectedView?.name || '';
   }
@@ -154,6 +155,42 @@
     controls.status.textContent = '已更新（搜索关键词不保存）';
   });
 
+  const encode = value => {
+    try { return btoa(unescape(encodeURIComponent(JSON.stringify(value)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+    catch { return ''; }
+  };
+  const decode = value => {
+    try {
+      const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((value.length + 3) % 4);
+      return JSON.parse(decodeURIComponent(escape(atob(padded))));
+    } catch { return null; }
+  };
+  controls.share?.addEventListener('click', async () => {
+    if (!sync()) return;
+    const view = readViews()[selectedIndex()];
+    if (!view) return;
+    const token = encode({ version: 1, view: { ...view, name: undefined } });
+    if (!token) return;
+    const url = new URL(location.href); url.hash = 'node-view=' + token;
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(url.href);
+      controls.status.textContent = '分享链接已复制（不包含搜索关键词）';
+    } catch { controls.status.textContent = '分享链接已生成：' + url.href; }
+  });
+
+  function restoreFromLocation() {
+    if (typeof location === 'undefined' || typeof location.hash !== 'string') return;
+    const match = location.hash.match(/^#node-view=([A-Za-z0-9_-]+)$/);
+    if (!match) return;
+    const payload = decode(match[1]);
+    const view = payload?.version === 1 && payload.view && typeof payload.view === 'object' ? payload.view : null;
+    if (!view || !validStatuses.has(view.status) || !validSorts.has(view.sort) || !validQualities.has(view.quality ?? '') ||
+      typeof view.country !== 'string' || !validFacet(view.protocol ?? '') || !validFacet(view.source ?? '')) return;
+    document.dispatchEvent(new CustomEvent('subhub:apply-node-view', { detail: { ...view, name: '分享视图' } }));
+    controls.status.textContent = '已从分享链接恢复筛选视图';
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+
   controls.remove.addEventListener('click', () => {
     if (!sync()) return;
     const index = selectedIndex(), views = readViews();
@@ -171,6 +208,7 @@
       try { localStorage.removeItem(LEGACY_KEY); } catch { /* Storage may be unavailable. */ }
       clear();
       sync();
+      restoreFromLocation();
     },
     clear,
     sync,

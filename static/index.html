@@ -486,6 +486,7 @@
         <button class="btn btn-ghost btn-sm" id="btnSaveNodeView" type="button">保存当前筛选</button>
         <button class="btn btn-ghost btn-sm" id="btnApplyNodeView" type="button" disabled>应用</button>
         <button class="btn btn-ghost btn-sm" id="btnUpdateNodeView" type="button" disabled>更新</button>
+        <button class="btn btn-ghost btn-sm" id="btnShareNodeView" type="button" disabled aria-describedby="savedNodeViewStatus">分享</button>
         <button class="icon-btn" id="btnDeleteNodeView" type="button" title="删除筛选视图" aria-label="删除筛选视图" disabled><svg class="ic" aria-hidden="true"><use href="#t-trash"/></svg></button>
         <span class="muted" id="savedNodeViewStatus" role="status" aria-live="polite"></span>
       </div>
@@ -508,6 +509,10 @@
       <button class="icon-btn" id="btnClearSelection" type="button" title="清除选择" aria-label="清除选择" disabled><svg class="ic" aria-hidden="true"><use href="#t-x"/></svg></button>
       <span id="nodeCompareV2Mount" class="role-admin-only"><button id="nodeCompareV2Load" class="btn btn-ghost btn-sm panel-deferred-trigger" type="button" aria-controls="nodeCompareV2Mount" aria-describedby="nodeCompareV2LoadStatus">加载对比二期</button><span id="nodeCompareV2LoadStatus" role="status">对比 2–4 个已选节点；只用当前已加载数据。</span></span>
       <span class="muted" id="selInfo"></span>
+    </div>
+    <div id="nodeBatchEditMount" class="role-admin-only">
+      <button id="nodeBatchEditLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="nodeBatchEditMount" aria-describedby="nodeBatchEditLoadStatus">批量编辑节点</button>
+      <span id="nodeBatchEditLoadStatus" role="status">预览改名规则、管理本地标签或核对启停范围。</span>
     </div>
     <div id="panelBatchExportMount">
       <button id="panelBatchExportLoad" class="btn btn-ghost panel-deferred-trigger" type="button" aria-controls="panelBatchExportMount" aria-describedby="panelBatchExportLoadStatus">打开批量导出向导</button>
@@ -555,6 +560,22 @@
         <button class="import-tab active" id="importTabPaste" type="button" role="tab" aria-selected="true" aria-controls="importPanelPaste" data-import-mode="paste" tabindex="0"><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>粘贴配置</button>
         <button class="import-tab" id="importTabFile" type="button" role="tab" aria-selected="false" aria-controls="importPanelFile" data-import-mode="file" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#t-folder"/></svg>本地文件</button>
       </div>
+      <details id="importTemplates" class="import-templates" hidden>
+        <summary>导入模板库 <span id="templateActive"></span></summary>
+        <p class="hint">适用于粘贴和本地文件。模板仅在本机保存名称、格式、分组与新增预期，请勿填写密钥。不会保存正文或自动导入。</p>
+        <div class="template-fields">
+          <label>复用模板<select class="input select" id="templatePicker"></select></label>
+          <label>预期格式<select class="input select" id="templateFormat"></select></label>
+          <label>默认分组<input class="input" id="templateGroup" maxlength="40" placeholder="留空自动生成" autocomplete="off"></label>
+          <label>预期至少新增<input type="number" class="input" id="templateMinimum" min="0" max="5000" step="1" value="0"></label>
+        </div>
+        <div class="template-controls">
+          <input class="input" id="templateName" maxlength="32" placeholder="新模板名称" aria-label="新模板名称" autocomplete="off">
+          <button type="button" class="btn btn-ghost" id="templateSave">另存模板</button>
+          <button type="button" class="btn btn-ghost" id="templateDelete" disabled>删除所选模板</button>
+        </div>
+        <p class="hint" id="templateStatus" role="status"></p>
+      </details>
       <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl" hidden>
         <div class="import-panel-head">
           <div class="card-title">订阅链接</div>
@@ -688,6 +709,25 @@
   <!-- ============ 设置 ============ -->
   <section class="page" id="page-settings" hidden>
     <div class="page-head"><h2>设置</h2></div>
+    <div id="settingsSearchBar" hidden>
+      <label for="settingsSearch">搜索设置</label>
+      <input class="input" id="settingsSearch" type="search" maxlength="80" placeholder="例如 超时、快捷键、备份" autocomplete="off" aria-describedby="settingsMatches">
+      <button type="button" class="btn btn-ghost" id="settingsReset">清除筛选</button>
+      <span class="muted" id="settingsMatches" role="status"></span>
+    </div>
+    <div class="choice-strip settings-filter" id="settingsFilter" role="group" aria-label="设置分类">
+      <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
+      <button class="chip" type="button" data-category="runtime" aria-pressed="false">运行与调度</button>
+      <button class="chip" type="button" data-category="data" aria-pressed="false">数据与备份</button>
+      <button class="chip" type="button" data-category="access" aria-pressed="false">用户与审批</button>
+    </div>
+    <div id="settingsPending" hidden>
+      <strong id="settingsPendingText" role="status"></strong>
+      <button type="button" class="btn btn-ghost btn-sm" data-review="schedule" hidden>查看定时测活</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-review="shortcuts" hidden>查看快捷键</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-review="clash" hidden>查看 Clash 配置</button>
+    </div>
+    <p class="outbound-policy-notice" id="settingsPolicyNotice" role="status">当前部署已暂停订阅抓取、订阅同步和 Clash 远程调用。原有源记录与设置会保留，备份、导出和 TCP 测活可继续使用。</p>
     <div class="card" id="panelLanguageMount" hidden></div>
     <div class="card" data-settings-section="all" id="panelPreferencesMount"></div>
     <div class="card" data-settings-section="all" id="panelShortcutSettingsMount"></div>
@@ -717,14 +757,6 @@
       <button id="healthAlertRulesLoad" class="btn btn-ghost panel-deferred-trigger" type="button" data-panel-deferred="healthAlertRules" aria-controls="healthAlertRulesMount" aria-describedby="healthAlertRulesLoadStatus">按需加载健康告警规则</button>
       <span id="healthAlertRulesLoadStatus" class="panel-deferred-status" role="status" aria-live="polite">点击后加载本地草稿工具；不会自动读取告警报告。</span>
     </div>
-    <div class="choice-strip settings-filter" id="settingsFilter" role="group" aria-label="设置分类">
-      <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
-      <button class="chip" type="button" data-category="runtime" aria-pressed="false">运行与调度</button>
-      <button class="chip" type="button" data-category="data" aria-pressed="false">数据与备份</button>
-      <button class="chip" type="button" data-category="access" aria-pressed="false">用户与审批</button>
-    </div>
-    <p class="outbound-policy-notice" id="settingsPolicyNotice" role="status">当前部署已暂停订阅抓取、订阅同步和 Clash 远程调用。原有源记录与设置会保留，备份、导出和 TCP 测活可继续使用。</p>
-
     <div class="card runtime-status-card" data-settings-section="runtime">
       <div class="card-head"><div class="card-title"><svg class="ic ic-t" aria-hidden="true"><use href="#t-database"/></svg>D1 应用用量</div><span class="chip chip-dim" id="cloudBudgetLevel">等待用量数据</span></div>
       <div class="kv-list">

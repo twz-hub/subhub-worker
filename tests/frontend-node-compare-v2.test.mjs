@@ -160,6 +160,17 @@ test('render creates accessible side-by-side table and marks known best values',
   assert.equal(table.attributes['aria-label'], '节点并排比较');
 });
 
+test('render explains visual best and unknown markers for quick scanning', () => {
+  const view = fixture('en');
+  const parent = view.document.createElement('div');
+  view.api.render(parent, view.nodes.slice(0, 2));
+  const legend = descendants(parent).find(node => node.className === 'node-compare-v2-legend');
+  assert.ok(legend);
+  assert.match(legend.textContent, /Best available/);
+  assert.match(legend.textContent, /Unknown/);
+  assert.ok(descendants(parent).some(node => node.className === 'node-compare-v2-best-badge'));
+});
+
 test('duplicate node names receive distinct labels in columns, baseline and coverage', () => {
   const view = fixture(), parent = view.document.createElement('div');
   const nodes = [{ ...view.nodes[0], name: 'Same' }, { ...view.nodes[1], name: 'Same' }];

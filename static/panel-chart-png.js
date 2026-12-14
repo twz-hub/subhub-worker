@@ -105,8 +105,31 @@
     });
   }
 
+  function pageCharts() {
+    const items = [];
+    for (const [selector, label, filename] of [
+      ['#healthAnalyticsMount svg', '健康分析', 'health-analytics'],
+      ['#healthTrendsMount svg', '健康趋势', 'health-trends'],
+    ]) {
+      const svg = document.querySelector(selector);
+      if (!svg?.cloneNode) continue;
+      const copy = svg.cloneNode(true);
+      const originals = [svg, ...svg.querySelectorAll('*')];
+      const copies = [copy, ...copy.querySelectorAll('*')];
+      for (let index = 0; index < originals.length; index++) {
+        const style = getComputedStyle(originals[index]);
+        for (const property of ['fill', 'stroke', 'stroke-width', 'font-size', 'font-family']) {
+          const value = style.getPropertyValue(property);
+          if (value && !/url\s*\(/i.test(value)) copies[index].setAttribute(property, value);
+        }
+      }
+      items.push({ svg: copy.outerHTML, label, filename });
+    }
+    return items;
+  }
+
   function charts() {
-    const value = dependencies.getCharts?.();
+    const value = (dependencies.getCharts || pageCharts)();
     return (Array.isArray(value) ? value : []).slice(0, MAX_CHARTS).map((item, index) => {
       if (!item || typeof item !== 'object') return null;
       const clean = sanitize(item.svg); if (!clean) return null;

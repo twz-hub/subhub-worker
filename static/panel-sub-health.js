@@ -104,6 +104,36 @@
     }
     parent.appendChild(section);
   }
+  function renderScoreDrilldown(sources, cards) {
+    const section = create('section', undefined, 'panel-sub-health-drilldown');
+    const heading = create('h3', text('健康下钻筛选', 'Health drill-down filters'));
+    heading.id = 'subHealthDrilldownTitle'; section.setAttribute('aria-labelledby', heading.id); section.appendChild(heading);
+    section.appendChild(create('p', text('按证据评分快速聚焦来源；筛选只影响当前视图，不会触发网络请求。', 'Focus sources by evidence score; filtering is local and does not make network requests.')));
+    const controls = create('div', undefined, 'panel-sub-health-drilldown-controls');
+    const groups = [
+      ['all', text('全部', 'All'), () => true],
+      ['attention', text('需关注（<80）', 'Attention (<80)'), source => source.score !== null && source.score < 80],
+      ['unrated', text('待评估', 'Unrated'), source => source.score === null],
+      ['expiring', text('14 天内到期', 'Expiring in 14 days'), source => source.expiryDays !== null && source.expiryDays <= 14],
+    ];
+    const status = create('p', text('当前显示全部来源。', 'Showing all sources.'), 'panel-sub-health-drilldown-status');
+    status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    groups.forEach(([key, label, predicate], index) => {
+      const button = create('button', label, 'btn btn-ghost btn-sm'); button.type = 'button';
+      button.setAttribute('aria-pressed', String(index === 0)); if (button.dataset) button.dataset.filter = key;
+      button.addEventListener('click', () => {
+        controls.querySelectorAll?.('[aria-pressed="true"]')?.forEach(item => item.setAttribute('aria-pressed', 'false'));
+        button.setAttribute('aria-pressed', 'true');
+        let visible = 0;
+        cards.querySelectorAll?.('.panel-sub-health-card')?.forEach((card, cardIndex) => {
+          const show = predicate(sources[cardIndex]); card.hidden = !show; if (show) visible++;
+        });
+        status.textContent = text(`当前显示 ${visible} / ${sources.length} 个来源。`, `Showing ${visible} of ${sources.length} sources.`);
+      });
+      controls.appendChild(button);
+    });
+    section.appendChild(controls); section.appendChild(status); return section;
+  }
   function update() {
     if (!root || !body) return null;
     if (dependencies.authorized?.() !== true) { clear(); return null; }
@@ -202,6 +232,7 @@
       card.appendChild(details); cards.appendChild(card);
     }
     body.appendChild(cards);
+    body.appendChild(renderScoreDrilldown(data.sources, cards));
     renderExpiryCalendar(data.sources, body);
     renderTrend(subscriptions, body);
     const trend = create('a', text('查看健康趋势', 'View health trends'), 'btn btn-ghost panel-sub-health-trend-link');
