@@ -479,6 +479,11 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.negotiationAudit) return fail('导出协商审计需要云端协调器', 503);
     return ok(ctx.env.CLOUD.negotiationAudit(ctx.url.searchParams));
   },
+  'GET /api/export/profiles/audit/archive': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.negotiationAuditArchive) return fail('导出协商审计归档需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.negotiationAuditArchive(ctx.url.searchParams));
+  },
   'GET /api/export/compatibility': async ctx => {
     const params = ctx.url.searchParams;
     const format = params.get('format');
@@ -615,7 +620,12 @@ const routes: Record<string, Handler> = {
     try {
       return ok(await ctx.env.CLOUD.capacityAlertAction(action, id, value, expectedRevision));
     } catch (error) {
-      if (error instanceof CapacityRevisionConflict) return fail(error.message, 409, { currentRevision: error.currentRevision });
+      if (error instanceof CapacityRevisionConflict) return fail(error.message, 409, {
+        currentRevision: error.currentRevision,
+        guidance: { code: 'CAPACITY_REVISION_STALE', retryable: error.retryable },
+        retry: { method: 'GET', path: '/api/ops/capacity-alerts', expectedRevisionField: 'expectedRevision',
+          instruction: error.retryable ? '刷新并复核处置目标，仍适用时使用最新 revision 重试' : '刷新并重新选择处置目标，请勿重放原请求' },
+      });
       throw error;
     }
   },
@@ -641,8 +651,9 @@ const routes: Record<string, Handler> = {
   'GET /api/health/probe-decisions': async ctx => {
     if (ctx.url.search) throw new PublicError('探测决策查询不接受参数');
     if (!ctx.env.CLOUD?.probeDecisions) return fail('探测决策需要云端协调器', 503);
-    return ok({ strategy: 'source_round_robin', weighting: 'adaptive_starvation', withinSource: 'rotating_lanes_oldest_first',
-      decisions: ctx.env.CLOUD.probeDecisions() });
+    const decisions = ctx.env.CLOUD.probeDecisions();
+    return ok({ strategy: 'source_round_robin', weighting: decisions[0]?.weightEffect?.weighting ?? 'adaptive_starvation',
+      withinSource: 'rotating_lanes_oldest_first', decisions });
   },
   'GET /api/health/probe-fairness': async ctx => {
     if (ctx.url.search) throw new PublicError('探测公平性查询不接受参数');

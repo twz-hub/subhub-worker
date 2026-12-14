@@ -28,7 +28,7 @@ import type { compareConfigSnapshots } from './config-snapshot-diff';
 import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import type { CapacityAction, capacityAlertView } from './capacity-alerts';
-import type { NegotiationReport, negotiationAuditView } from './export-negotiation-audit';
+import type { NegotiationReport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
 import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 
 export const READ_SOFT_LIMIT = 4_000_000;
@@ -237,6 +237,7 @@ export interface CloudRuntime {
   capacityAlerts?(): Omit<ReturnType<typeof capacityAlertView>, 'state'>;
   capacityAlertAction?(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number): Promise<Omit<ReturnType<typeof capacityAlertView>, 'state'>>;
   negotiationAudit?(query: URLSearchParams): ReturnType<typeof negotiationAuditView>;
+  negotiationAuditArchive?(query: URLSearchParams): ReturnType<typeof negotiationAuditArchiveView>;
   recordNegotiationAudit?(report: NegotiationReport): void;
   sourceRedriveBudget?(): ReturnType<typeof sourceRedriveBudgetView>;
   replaySourceDeadLetter?(id: number): ReturnType<typeof replaySourceDeadLetter>;

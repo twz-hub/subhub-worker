@@ -6,7 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { FINGERPRINT_VERSION } from '../src/parser';
 import { createSchedulerState } from '../src/scheduler';
-import { SOURCE_REDRIVE_CIRCUIT_MS, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_SOURCE_LIMIT } from '../src/sync-observations';
+import { SOURCE_REDRIVE_CIRCUIT_MS, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT,
+  SOURCE_REDRIVE_MAX_SOURCE_LIMIT, SOURCE_REDRIVE_SOURCE_LIMIT } from '../src/sync-observations';
 import type { Env } from '../src/types';
 import { sha256 } from '../src/util';
 
@@ -241,16 +242,21 @@ test('daily redrive caps survive restart, skip the saturated front page and do n
   assert.equal((await budget()).globalUsed, second.globalUsed);
 });
 
-test('manual and scheduled redrives share the global limit, including at UTC rollover', async context => {
+test('manual and scheduled redrives share the expanded global limit, including at UTC rollover', async context => {
   const view = fixture(context);
   const budget = async () => await (await view.call('/api/v1/subs/changes/redrive-budget')).json() as any;
-  const count = SOURCE_REDRIVE_GLOBAL_LIMIT + 2;
+  const count = SOURCE_REDRIVE_MAX_GLOBAL_LIMIT + 2;
   for (let index = 0; index < count; index++) seedDeadLetters(view, `s-${index}`, 1);
   const replay = (deliveryId: number) => view.call(`${deadLetterPath}/replay`, { deliveryId, confirmed: true });
   assert.equal((await replay(1)).status, 200);
   await view.tick(1000);
   const full = await budget();
-  assert.equal(full.globalUsed, SOURCE_REDRIVE_GLOBAL_LIMIT);
+  assert.equal(full.adaptation.baseline, SOURCE_REDRIVE_GLOBAL_LIMIT);
+  assert.equal(full.adaptation.tier, 'expanded');
+  assert.equal(full.adaptation.samples, 12);
+  assert.equal(full.adaptation.successRate, 1);
+  assert.equal(full.globalUsed, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT);
+  assert.equal(full.globalLimit, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT);
   assert.equal(full.remaining, 0);
   assert.ok(full.sources.every((source: any) => source.blockedUntil === null && source.nextAllowedAt === full.resetsAt));
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 2);
@@ -264,8 +270,103 @@ test('manual and scheduled redrives share the global limit, including at UTC rol
   const fresh = await budget();
   assert.notEqual(fresh.day, full.day);
   assert.equal(fresh.globalUsed, 2);
-  assert.equal(fresh.sources.length, 2);
+  assert.equal(fresh.sources.filter((source: any) => source.used).length, 2);
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NOT NULL').get()!.n, count);
+});
+
+test('one source earns and spends a larger daily allowance across midnight and coordinator restarts', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 15);
+  const budget = async () => (await (await view.call(budgetPath)).json() as any);
+  await view.tick(1000);
+  const first = await budget();
+  assert.equal(first.sources[0].tier, 'collecting');
+  assert.equal(first.sources[0].samples, 3);
+  assert.equal(first.sources[0].limit, SOURCE_REDRIVE_SOURCE_LIMIT);
+  view.restart();
+  await view.tick(first.resetsAt - view.time());
+  const next = await budget();
+  assert.equal(next.sources[0].used, 3);
+  assert.equal(next.sources[0].samples, 6);
+  assert.equal(next.sources[0].limit, SOURCE_REDRIVE_MAX_SOURCE_LIMIT);
+  assert.equal(next.sources[0].remaining, 3);
+  view.restart();
+  await view.tick(1000);
+  const expanded = await budget();
+  assert.equal(expanded.sources[0].used, SOURCE_REDRIVE_MAX_SOURCE_LIMIT);
+  assert.equal(expanded.sources[0].successes, 9);
+  assert.equal(expanded.sources[0].nextAllowedAt, expanded.resetsAt);
+  const replay = await view.call(`${deadLetterPath}/replay`, { deliveryId: 10, confirmed: true });
+  assert.equal(replay.status, 429);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 6);
+});
+
+test('a rolled-back requeue batch reduces the budget without refunding reservations or blocking ordinary delivery', async context => {
+  const view = fixture(context);
+  for (let index = 0; index < 16; index++) seedDeadLetters(view, `failed-${index}`, 1);
+  view.sqlite.exec(`CREATE TRIGGER fail_requeue BEFORE DELETE ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'rolled_back'); END`);
+  await view.tick(1000);
+  view.sqlite.exec('DROP TRIGGER fail_requeue');
+  view.restart();
+  const budget = async () => (await (await view.call(budgetPath)).json() as any);
+  const reduced = await budget();
+  assert.equal(reduced.adaptation.tier, 'restricted');
+  assert.equal(reduced.globalLimit, 12);
+  assert.equal(reduced.globalUsed, 16);
+  assert.equal(reduced.remaining, 0);
+  assert.ok(reduced.sources.every((source: any) => source.samples === 1 && source.successRate === 0));
+  const denied = await view.call(`${deadLetterPath}/replay`, { deliveryId: 1, confirmed: true });
+  assert.equal(denied.status, 429);
+  assert.equal((await denied.json() as any).retryAt, reduced.resetsAt);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  await view.tick(60_000);
+  assert.deepEqual(await budget(), reduced);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NULL').get()!.n, 16);
+});
+
+test('a restricted source cannot spend a second slot while unrelated sources still process redrives', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 4);
+  seedDeadLetters(view, 'other', 2);
+  view.stored.set('sync-observations', { redriveBudget: { day: '2026-12-11', sources: {
+    source: { used: 1, outcomes: Array(6).fill(false), lastOutcomeAt: view.time() - 86_400_000 },
+  } } });
+  view.restart();
+  await view.tick(1000);
+  const budget = await (await view.call(budgetPath)).json() as any;
+  const [other, source] = budget.sources;
+  assert.equal(budget.globalUsed, 3);
+  assert.equal(budget.adaptation.samples, 3);
+  assert.equal(other.successes, 2);
+  assert.equal(other.limit, 3);
+  assert.equal(source.used, 1);
+  assert.equal(source.limit, 1);
+  assert.equal(source.samples, 7);
+  assert.equal(source.successes, 1);
+  assert.equal(source.nextAllowedAt, budget.resetsAt);
+  assert.equal((await view.call(`${deadLetterPath}/replay`, { deliveryId: 2, confirmed: true })).status, 429);
+});
+
+test('quarantine and final delivery failure count once per redrive while intermediate retries only affect the circuit', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 2);
+  view.sqlite.exec("UPDATE source_change_outbox SET counts='invalid' WHERE id=1");
+  view.failInboxOnce();
+  await view.tick(1000);
+  const budget = async () => (await (await view.call(budgetPath)).json() as any);
+  const pending = await budget();
+  assert.equal(pending.adaptation.samples, 1);
+  assert.equal(pending.sources[0].samples, 1);
+  assert.equal(pending.sources[0].circuit, 'open');
+  view.sqlite.exec("UPDATE source_change_outbox SET attempts=7 WHERE failure='INBOX_UNAVAILABLE'");
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const failed = await budget();
+  assert.equal(failed.adaptation.samples, 2);
+  assert.equal(failed.adaptation.successes, 0);
+  assert.equal(failed.sources[0].samples, 2);
+  assert.equal(failed.sources[0].used, 2);
+  assert.doesNotMatch(JSON.stringify(failed), /counts|PRIVATE|outcomes/);
 });
 
 test('budget reservation fails closed, and two failed transactions open a durable source circuit with one half-open slot', async context => {
@@ -314,6 +415,7 @@ test('ordinary same-source delivery failures and successes leave a manual redriv
   const replay = await view.call(`${deadLetterPath}/replay`, { deliveryId: 1, confirmed: true });
   assert.equal(replay.status, 200);
   assert.equal((await budget()).failures, 1);
+  assert.equal((await budget()).samples, 0);
   const [pending] = (await (await view.call('/api/subs/changes/delivery')).json() as any).deliveries;
   assert.equal(pending.automaticRedriveAttempts, 0);
   assert.equal(pending.failure, 'INBOX_UNAVAILABLE');
@@ -324,8 +426,10 @@ test('ordinary same-source delivery failures and successes leave a manual redriv
   const opened = await budget();
   assert.equal(opened.circuit, 'open');
   assert.equal(opened.used, 1);
+  assert.equal(opened.samples, 0);
   await view.tick(60_000);
   assert.equal((await budget()).circuit, 'closed');
+  assert.equal((await budget()).successes, 1);
   view.sqlite.exec(`CREATE TRIGGER fail_redrive BEFORE DELETE ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'rolled_back'); END`);
   assert.equal((await view.call(`${deadLetterPath}/replay`, { deliveryId: 2, confirmed: true })).status, 503);
   view.sqlite.exec('DROP TRIGGER fail_redrive');

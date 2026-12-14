@@ -5,6 +5,11 @@ export const SOURCE_MUTATION_LIMIT = 20;
 export const SOURCE_MUTATION_WINDOW_MS = 60_000;
 export const SOURCE_REDRIVE_GLOBAL_LIMIT = 24;
 export const SOURCE_REDRIVE_SOURCE_LIMIT = 3;
+export const SOURCE_REDRIVE_WINDOW = 12;
+export const SOURCE_REDRIVE_MIN_SAMPLES = 6;
+export const SOURCE_REDRIVE_MAX_GLOBAL_LIMIT = 36;
+export const SOURCE_REDRIVE_MAX_SOURCE_LIMIT = 6;
+export const SOURCE_REDRIVE_HISTORY_MS = 7 * DAY_MS;
 export const SOURCE_REDRIVE_FAILURE_LIMIT = 2;
 export const SOURCE_REDRIVE_CIRCUIT_MS = 15 * 60_000;
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
@@ -28,17 +33,43 @@ export interface SourceMutationWindow {
   count: number;
 }
 
-export interface SourceRedriveBudgetEntry {
+interface RedriveWindow {
+  outcomes: boolean[];
+  lastOutcomeAt: number | null;
+}
+
+export interface SourceRedriveBudgetEntry extends RedriveWindow {
   used: number;
   failures: number;
   blockedUntil: number;
   lastAttemptAt: number | null;
 }
 
-export interface SourceRedriveBudget {
+export interface SourceRedriveBudget extends RedriveWindow {
   day: string;
   globalUsed: number;
   sources: Record<string, SourceRedriveBudgetEntry>;
+}
+
+const redriveLimits = {
+  global: { normal: SOURCE_REDRIVE_GLOBAL_LIMIT, restricted: 12, reduced: 18, expanded: SOURCE_REDRIVE_MAX_GLOBAL_LIMIT },
+  source: { normal: SOURCE_REDRIVE_SOURCE_LIMIT, restricted: 1, reduced: 2, expanded: SOURCE_REDRIVE_MAX_SOURCE_LIMIT },
+};
+
+export function redriveAllowance(window: RedriveWindow, scope: keyof typeof redriveLimits) {
+  const limits = redriveLimits[scope];
+  const samples = window.outcomes.length;
+  const successes = window.outcomes.filter(Boolean).length;
+  const tier = samples < SOURCE_REDRIVE_MIN_SAMPLES ? 'collecting' : successes * 2 < samples ? 'restricted' :
+    successes * 4 < samples * 3 ? 'reduced' : successes === samples ? 'expanded' : 'normal';
+  return { limit: tier === 'collecting' ? limits.normal : limits[tier], tier, samples, successes,
+    successRate: samples ? successes / samples : null, lastOutcomeAt: window.lastOutcomeAt };
+}
+
+export function recordRedriveSample(window: RedriveWindow, success: boolean, nowMs: number) {
+  window.outcomes.push(success);
+  if (window.outcomes.length > SOURCE_REDRIVE_WINDOW) window.outcomes.shift();
+  window.lastOutcomeAt = nowMs;
 }
 
 const changeFields = ['added', 'removed', 'renamed', 'retained', 'linked', 'unlinked', 'nameConflicts'] as const;
@@ -74,6 +105,15 @@ function safeObject<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }
 
+function normalizeRedriveWindow(raw: Record<string, unknown>, nowMs: number): RedriveWindow {
+  const outcomes = Array.isArray(raw.outcomes) ? raw.outcomes.slice(-SOURCE_REDRIVE_WINDOW) : [];
+  if (!outcomes.length || !outcomes.every(item => typeof item === 'boolean') || !validTimestamp(raw.lastOutcomeAt) ||
+      raw.lastOutcomeAt > nowMs || raw.lastOutcomeAt <= nowMs - SOURCE_REDRIVE_HISTORY_MS) {
+    return { outcomes: [], lastOutcomeAt: null };
+  }
+  return { outcomes, lastOutcomeAt: raw.lastOutcomeAt };
+}
+
 function normalizeRedriveBudget(value: unknown, nowMs: number): SourceRedriveBudget {
   const current = validTimestamp(nowMs) ? nowMs : Date.now();
   const today = utcDay(current);
@@ -81,22 +121,31 @@ function normalizeRedriveBudget(value: unknown, nowMs: number): SourceRedriveBud
   const raw = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const currentDay = raw.day === today;
   const globalUsed = currentDay ? safeCounter(raw.globalUsed) : 0;
+  const window = normalizeRedriveWindow(raw, current);
+  const globalCeiling = window.outcomes.length >= SOURCE_REDRIVE_MIN_SAMPLES ? SOURCE_REDRIVE_MAX_GLOBAL_LIMIT : SOURCE_REDRIVE_GLOBAL_LIMIT;
   const rawSources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources)
     ? raw.sources as Record<string, unknown> : {};
-  const sources = safeObject<SourceRedriveBudgetEntry>();
+  const entries: [string, SourceRedriveBudgetEntry][] = [];
   let accounted = 0;
-  for (const [sourceId, item] of Object.entries(rawSources).slice(-2 * SOURCE_REDRIVE_GLOBAL_LIMIT)) {
+  for (const [sourceId, item] of Object.entries(rawSources)) {
     if (!validSourceId(sourceId) || !item || typeof item !== 'object' || Array.isArray(item)) continue;
     const row = item as Record<string, unknown>;
-    const used = currentDay ? Math.min(SOURCE_REDRIVE_SOURCE_LIMIT, safeCounter(row.used)) : 0;
-    const blockedUntil = validTimestamp(row.blockedUntil) ? Math.min(current + SOURCE_REDRIVE_CIRCUIT_MS, row.blockedUntil) : 0;
-    if (!currentDay && (!blockedUntil || blockedUntil < midnight)) continue;
-    const failures = blockedUntil ? SOURCE_REDRIVE_FAILURE_LIMIT : Math.min(SOURCE_REDRIVE_FAILURE_LIMIT - 1, safeCounter(row.failures));
+    const history = normalizeRedriveWindow(row, current);
+    const sourceCeiling = history.outcomes.length >= SOURCE_REDRIVE_MIN_SAMPLES ? SOURCE_REDRIVE_MAX_SOURCE_LIMIT : SOURCE_REDRIVE_SOURCE_LIMIT;
+    const used = currentDay ? Math.min(sourceCeiling, safeCounter(row.used)) : 0;
+    const blockedUntil = validTimestamp(row.blockedUntil) && row.blockedUntil >= midnight
+      ? Math.min(current + SOURCE_REDRIVE_CIRCUIT_MS, row.blockedUntil) : 0;
+    if (!currentDay && !blockedUntil && !history.outcomes.length) continue;
+    const failures = blockedUntil ? SOURCE_REDRIVE_FAILURE_LIMIT : currentDay ? Math.min(SOURCE_REDRIVE_FAILURE_LIMIT - 1, safeCounter(row.failures)) : 0;
     const lastAttemptAt = validTimestamp(row.lastAttemptAt) ? row.lastAttemptAt : null;
-    sources[sourceId] = { used, failures, blockedUntil, lastAttemptAt };
+    entries.push([sourceId, { used, failures, blockedUntil, lastAttemptAt, ...history }]);
     accounted += used;
   }
-  return { day: today, globalUsed: Math.min(SOURCE_REDRIVE_GLOBAL_LIMIT, Math.max(globalUsed, accounted)), sources };
+  const sources = safeObject<SourceRedriveBudgetEntry>();
+  entries.sort(([, left], [, right]) => Number(!!(right.used || right.blockedUntil)) - Number(!!(left.used || left.blockedUntil)) ||
+    (right.lastOutcomeAt ?? 0) - (left.lastOutcomeAt ?? 0));
+  for (const [sourceId, entry] of entries.slice(0, SOURCE_SYNC_LIMIT)) sources[sourceId] = entry;
+  return { day: today, globalUsed: Math.min(globalCeiling, Math.max(globalUsed, accounted)), ...window, sources };
 }
 
 export function normalizeChangeCounts(value: unknown): SourceChangeCounts | null {

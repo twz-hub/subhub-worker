@@ -1,6 +1,8 @@
 import { DAY_MS } from './free-policy';
-import { normalizeChangeCounts, normalizeSyncObservations, SOURCE_REDRIVE_CIRCUIT_MS, SOURCE_REDRIVE_FAILURE_LIMIT, SOURCE_REDRIVE_GLOBAL_LIMIT,
-  SOURCE_REDRIVE_SOURCE_LIMIT, SOURCE_SYNC_LIMIT, type SourceChangeCounts, type SourceRedriveBudget, type SyncObservationsState } from './sync-observations';
+import { normalizeChangeCounts, normalizeSyncObservations, recordRedriveSample, redriveAllowance, SOURCE_REDRIVE_CIRCUIT_MS,
+  SOURCE_REDRIVE_FAILURE_LIMIT, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_HISTORY_MS, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT,
+  SOURCE_REDRIVE_MAX_SOURCE_LIMIT, SOURCE_REDRIVE_MIN_SAMPLES, SOURCE_REDRIVE_SOURCE_LIMIT, SOURCE_REDRIVE_WINDOW,
+  SOURCE_SYNC_LIMIT, type SourceChangeCounts, type SourceRedriveBudget, type SyncObservationsState } from './sync-observations';
 import { parseJSON, PublicError } from './util';
 
 const PAGE_SIZE = 20;
@@ -43,9 +45,14 @@ function nextUtcDay(nowMs: number) {
   return (Math.floor(nowMs / DAY_MS) + 1) * DAY_MS;
 }
 
+function redriveEntry(budget: SourceRedriveBudget, sourceId: string) {
+  return budget.sources[sourceId] ??= { used: 0, failures: 0, blockedUntil: 0, lastAttemptAt: null, outcomes: [], lastOutcomeAt: null };
+}
+
 function redriveBlockedUntil(budget: SourceRedriveBudget, sourceId: string, nowMs: number) {
   const entry = budget.sources[sourceId];
-  const exhausted = budget.globalUsed >= SOURCE_REDRIVE_GLOBAL_LIMIT || entry?.used >= SOURCE_REDRIVE_SOURCE_LIMIT;
+  const exhausted = budget.globalUsed >= redriveAllowance(budget, 'global').limit ||
+    entry && entry.used >= redriveAllowance(entry, 'source').limit;
   const blockedUntil = Math.max(exhausted ? nextUtcDay(nowMs) : 0, entry?.blockedUntil ?? 0);
   return blockedUntil > nowMs ? blockedUntil : null;
 }
@@ -53,7 +60,7 @@ function redriveBlockedUntil(budget: SourceRedriveBudget, sourceId: string, nowM
 function reserveRedrive(budget: SourceRedriveBudget, sourceId: string, nowMs: number) {
   const retryAt = redriveBlockedUntil(budget, sourceId, nowMs);
   if (retryAt !== null) return retryAt;
-  const entry = budget.sources[sourceId] ??= { used: 0, failures: 0, blockedUntil: 0, lastAttemptAt: null };
+  const entry = redriveEntry(budget, sourceId);
   if (entry.blockedUntil) entry.blockedUntil = nowMs + SOURCE_REDRIVE_CIRCUIT_MS;
   budget.globalUsed++;
   entry.used++;
@@ -61,16 +68,29 @@ function reserveRedrive(budget: SourceRedriveBudget, sourceId: string, nowMs: nu
   return null;
 }
 
-async function recordRedriveOutcome(state: SyncObservationsState, rows: OutboxRow[], success: boolean,
-  persist: PersistInbox, nowMs: number) {
+function isRedriven(row: OutboxRow) {
+  return row.redrive_attempts > 0 || row.failure?.startsWith(MANUAL_REDRIVE);
+}
+
+async function recordRedriveOutcome(state: SyncObservationsState, rows: OutboxRow[],
+  outcome: 'delivered' | 'delivery_failed' | 'requeue_failed' | 'quarantined', persist: PersistInbox, nowMs: number) {
+  if (!rows.length) return;
   const budget = state.redriveBudget;
+  const success = outcome === 'delivered';
   let changed = false;
-  for (const sourceId of new Set(rows.map(row => row.source_id))) {
-    const entry = budget.sources[sourceId];
-    if (!entry || success && !entry.failures) continue;
-    entry.failures = success ? 0 : Math.min(SOURCE_REDRIVE_FAILURE_LIMIT, entry.failures + 1);
-    entry.blockedUntil = entry.failures >= SOURCE_REDRIVE_FAILURE_LIMIT ? nowMs + SOURCE_REDRIVE_CIRCUIT_MS : 0;
+  for (const row of rows) {
+    if (outcome === 'delivery_failed' && row.attempts + 1 < SOURCE_DELIVERY_MAX_ATTEMPTS) continue;
+    recordRedriveSample(budget, success, nowMs);
+    recordRedriveSample(redriveEntry(budget, row.source_id), success, nowMs);
     changed = true;
+  }
+  for (const sourceId of new Set(rows.map(row => row.source_id))) {
+    const entry = redriveEntry(budget, sourceId);
+    const failures = success ? 0 : Math.min(SOURCE_REDRIVE_FAILURE_LIMIT, entry.failures + 1);
+    const blockedUntil = failures >= SOURCE_REDRIVE_FAILURE_LIMIT ? nowMs + SOURCE_REDRIVE_CIRCUIT_MS : 0;
+    if (entry.failures !== failures || entry.blockedUntil !== blockedUntil) changed = true;
+    entry.failures = failures;
+    entry.blockedUntil = blockedUntil;
   }
   if (changed) await persist(state);
 }
@@ -90,16 +110,21 @@ function redriveEligibility(budget: SourceRedriveBudget, nowMs: number) {
 
 export function sourceRedriveBudgetView(input: unknown, nowMs = Date.now()) {
   const budget = normalizeSyncObservations(input, nowMs).redriveBudget;
-  const sources = Object.entries(budget.sources).sort(([left], [right]) => left.localeCompare(right)).map(([sourceId, entry]) => ({
-    sourceId, used: entry.used, limit: SOURCE_REDRIVE_SOURCE_LIMIT, remaining: Math.max(0, SOURCE_REDRIVE_SOURCE_LIMIT - entry.used),
-    failures: entry.failures, lastAttemptAt: entry.lastAttemptAt,
-    circuit: entry.blockedUntil > nowMs ? 'open' : entry.blockedUntil ? 'half_open' : 'closed',
-    blockedUntil: entry.blockedUntil > nowMs ? entry.blockedUntil : null,
-    nextAllowedAt: redriveBlockedUntil(budget, sourceId, nowMs),
-  }));
-  return { day: budget.day, resetsAt: nextUtcDay(nowMs), globalUsed: budget.globalUsed, globalLimit: SOURCE_REDRIVE_GLOBAL_LIMIT,
-    sourceLimit: SOURCE_REDRIVE_SOURCE_LIMIT, failureLimit: SOURCE_REDRIVE_FAILURE_LIMIT, cooldownMs: SOURCE_REDRIVE_CIRCUIT_MS,
-    remaining: Math.max(0, SOURCE_REDRIVE_GLOBAL_LIMIT - budget.globalUsed), sources };
+  const { limit, ...evidence } = redriveAllowance(budget, 'global');
+  const sources = Object.entries(budget.sources).sort(([left], [right]) => left.localeCompare(right)).map(([sourceId, entry]) => {
+    const allowance = redriveAllowance(entry, 'source');
+    return { sourceId, used: entry.used, ...allowance, remaining: Math.max(0, allowance.limit - entry.used),
+      failures: entry.failures, lastAttemptAt: entry.lastAttemptAt,
+      circuit: entry.blockedUntil > nowMs ? 'open' : entry.blockedUntil ? 'half_open' : 'closed',
+      blockedUntil: entry.blockedUntil > nowMs ? entry.blockedUntil : null,
+      nextAllowedAt: redriveBlockedUntil(budget, sourceId, nowMs) };
+  });
+  return { day: budget.day, resetsAt: nextUtcDay(nowMs), globalUsed: budget.globalUsed, globalLimit: limit,
+    adaptation: { ...evidence, windowSize: SOURCE_REDRIVE_WINDOW, minimumSamples: SOURCE_REDRIVE_MIN_SAMPLES,
+      idleExpiryMs: SOURCE_REDRIVE_HISTORY_MS, baseline: SOURCE_REDRIVE_GLOBAL_LIMIT, ceiling: SOURCE_REDRIVE_MAX_GLOBAL_LIMIT },
+    sourceLimit: SOURCE_REDRIVE_SOURCE_LIMIT, sourceCeiling: SOURCE_REDRIVE_MAX_SOURCE_LIMIT,
+    failureLimit: SOURCE_REDRIVE_FAILURE_LIMIT, cooldownMs: SOURCE_REDRIVE_CIRCUIT_MS,
+    remaining: Math.max(0, limit - budget.globalUsed), sources };
 }
 
 async function requeueReserved(database: D1Database, state: SyncObservationsState, persist: PersistInbox,
@@ -125,14 +150,14 @@ async function requeueReserved(database: D1Database, state: SyncObservationsStat
   try {
     return await database.batch<{ id: number }>(statements);
   } catch (error) {
-    await recordRedriveOutcome(state, reservations, false, persist, nowMs);
+    await recordRedriveOutcome(state, reservations, 'requeue_failed', persist, nowMs);
     throw error;
   }
 }
 
 async function autoRedriveDueDeadLetters(database: D1Database, state: SyncObservationsState, persist: PersistInbox, nowMs: number) {
   const budget = state.redriveBudget;
-  if (budget.globalUsed >= SOURCE_REDRIVE_GLOBAL_LIMIT) return;
+  if (budget.globalUsed >= redriveAllowance(budget, 'global').limit) return;
   const { sql, excluded } = redriveEligibility(budget, nowMs);
   const rows = (await database.prepare(`SELECT id,source_id,failure,redrive_next_at FROM source_change_outbox
     WHERE ${REDRIVE_SQL} AND redrive_next_at<=?${sql} ORDER BY redrive_next_at,id LIMIT ?`)
@@ -142,7 +167,7 @@ async function autoRedriveDueDeadLetters(database: D1Database, state: SyncObserv
 }
 
 async function nextDeliveryWakeAt(database: D1Database, budget: SourceRedriveBudget, nowMs: number, fallbackAt: number) {
-  if (budget.globalUsed >= SOURCE_REDRIVE_GLOBAL_LIMIT) return Math.min(fallbackAt, nextUtcDay(nowMs));
+  if (budget.globalUsed >= redriveAllowance(budget, 'global').limit) return Math.min(fallbackAt, nextUtcDay(nowMs));
   const { sql, excluded, wakeAt } = redriveEligibility(budget, nowMs);
   const redrive = await database.prepare(`SELECT MIN(redrive_next_at) AS next_at FROM source_change_outbox WHERE ${REDRIVE_SQL}${sql}`)
     .bind(...excluded).first<{ next_at: number | null }>();
@@ -174,11 +199,12 @@ export async function deliverSourceChanges(database: D1Database, input: SyncObse
     await database.batch(invalid.map(row => database.prepare(`UPDATE source_change_outbox
       SET attempts=attempts+1,next_at=0,failure='INVALID_NOTICE',redrive_next_at=0,quarantined_at=?
       WHERE id=? AND delivered_at IS NULL`).bind(nowMs, row.id)));
+    await recordRedriveOutcome(state, invalid.filter(isRedriven), 'quarantined', persist, nowMs);
   }
   const deliverable = batch.filter(row => !invalid.includes(row));
   const nextPending = rows.length > batch.length ? Math.max(nowMs + 1000, rows[batch.length].next_at) : nowMs + IDLE_POLL_MS;
   if (!deliverable.length) return wake(nextPending);
-  const redriven = deliverable.filter(row => row.redrive_attempts > 0 || row.failure?.startsWith(MANUAL_REDRIVE));
+  const redriven = deliverable.filter(isRedriven);
   const lastId = deliverable.at(-1)!.id;
   let failure = 'INBOX_UNAVAILABLE';
   try {
@@ -203,7 +229,6 @@ export async function deliverSourceChanges(database: D1Database, input: SyncObse
         .bind(SOURCE_SYNC_LIMIT - 1),
     ]);
   } catch {
-    await recordRedriveOutcome(state, redriven, false, persist, nowMs);
     const failures = deliverable.map(row => {
       const attempts = row.attempts + 1;
       const deadLetter = attempts >= SOURCE_DELIVERY_MAX_ATTEMPTS;
@@ -219,10 +244,11 @@ export async function deliverSourceChanges(database: D1Database, input: SyncObse
     await database.batch(failures.map(({ row, attempts, nextAt, failureCode, redriveNextAt, quarantinedAt }) => database.prepare(`UPDATE source_change_outbox
       SET attempts=?,next_at=?,failure=?,redrive_next_at=?,quarantined_at=? WHERE id=? AND ${PENDING_SQL}`)
       .bind(attempts, nextAt, failureCode, redriveNextAt, quarantinedAt, row.id)));
+    await recordRedriveOutcome(state, redriven, 'delivery_failed', persist, nowMs);
     const pending = failures.find(entry => entry.nextAt > nowMs);
     return wake(pending?.nextAt ?? nextPending);
   }
-  await recordRedriveOutcome(state, redriven, true, persist, nowMs);
+  await recordRedriveOutcome(state, redriven, 'delivered', persist, nowMs);
   return wake(nextPending);
 }
 

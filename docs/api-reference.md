@@ -30,6 +30,7 @@
 - `POST /api/retention` 保留 `{policy:{mode:"standard"|"compact"}}` 更新策略；管理员也可提交 `{action:"plan"}` 获取有界 dry-run 摘要和有效期内 digest，再用 `{action:"apply",confirmed:true,digest}` 执行，或用 `{action:"rollback",confirmed:true,digest}` 在 24 小时内回滚最近一次执行。计划最多扫描 50 个节点，回滚快照上限 96 KiB；响应不包含历史正文。调度器也会先持久化并审计计划，再于下一次 alarm 条件执行；并发数据变化会阻止整个批次提交。
 - `GET /api/ops/capacity-alerts?days=30` 返回 D1 读写用量、活动告警、最近 1–30 个 UTC 日的告警聚合和自适应阈值建议。活动告警的 `scaleRecommendations` 取应用软预算、当前用量及最近 30 日用量 P90 中的最大值，增加 20% 后按读 10 万行、写 1000 行向上取整。至少观测 3 个 UTC 日才采用 P90 并给出阈值建议。扩容需人工复核，不会自动调整 Cloudflare 账户额度、付费设置或部署。
 - `POST /api/ops/capacity-alerts` 接受 `{action:"acknowledge",id}`、`{action:"silence",id,minutes}` 或 `{action:"resume",id}`，其中 `id` 为事件编号。静默最长七天，严重升级会清除确认和静默。事件开启、升级、恢复、扩容目标变化和管理员操作均写入处置记录。目标不变时重复查询不会重复记账。协调器将 v1 状态迁移至 v2，持久保留最近 256 条记录，`executions` 返回其中最新 100 条。读取响应包含持久单调递增的 `revision`；处置请求可回传 `expectedRevision`，版本过期时返回 HTTP 409 和 `currentRevision`，拒绝并发覆盖。
+- 版本冲突时 `guidance.code` 为 `CAPACITY_REVISION_STALE`。按 `retry.method` 和 `retry.path` 调用 `GET /api/ops/capacity-alerts` 刷新。`guidance.retryable` 为 `true` 表示冲突时原操作仍适用，复核最新目标后将新响应的 `revision` 填入 `retry.expectedRevisionField` 指定的 `expectedRevision`，保留必要的显式确认。若为 `false`，操作已完成、目标已失效或参数不再适用，请按 `retry.instruction` 重新选择，勿直接重放。冲突不会提交处置变更。
 - 同一接口接受 `{action:"apply_scale",id,limit,confirmed:true}`。`id` 和 `limit` 必须分别匹配当前活动建议的 `executionId` 与 `applicableLimit`。读写软预算默认分别为每日 400 万行和 4.5 万行，允许提升至最多 470 万行和 8.5 万行以预留应急空间。每种资源同时只允许一个生效目标，保存在 `targets` 中，重启或 UTC 换日后继续生效。该操作只调整本应用的 D1 用量保护，已经暂停的后台任务仍遵循原定恢复时间。
 - `{action:"rollback",id,confirmed:true}` 使用执行编号。指定 `targets[].executionId` 将该资源恢复至调整前的预算，即使告警已恢复或操作记录已轮出也可撤销。指定活动事件的 `lastActionId` 可撤销最近一次确认、静默或恢复，沿用原绝对到期时间。事件升级、恢复、相关静默到期、原记录被淘汰或已有更新操作时拒绝过期撤销。撤销一次有效，结果通过 `sourceExecutionId` 关联原处置，预算回滚另记 `fromLimit` 和 `toLimit`。
 - 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
@@ -76,6 +77,7 @@
 | POST | /api/export/profiles/migrate | admin | 将受支持的旧版导出档案规范迁移至 v2 |
 | POST | /api/export/profiles/negotiate | admin | 按客户端声明协商协议与传输能力，预览或下载兼容配置 |
 | GET | /api/export/profiles/audit | admin | 分页查询脱敏的导出能力协商结果和降级原因 |
+| GET | /api/export/profiles/audit/archive | admin | 分页查询已归档的导出能力协商审计 |
 | GET | /api/distribution/template | admin | 查询声明式导出模板 |
 | POST | /api/distribution/template | admin | 更新声明式导出模板 |
 | GET | /api/config/history | admin | 非密钥策略版本摘要 |
@@ -201,7 +203,9 @@
 
 `GET /api/subs/changes/dead-letters` 按投递编号倒序分页，可选 `sourceId`、`limit`（默认 50，范围 1–100）和排他游标 `before`（取上页的 `nextBefore`）。收件或回执失败按指数退避重试，每累计 8 次失败进入死信。协调器对可恢复死信最多自动重投三轮，分别等待 30、60、120 秒，每轮重新执行普通投递重试，每批最多重排 20 条。收件重投原子换号，回执重试保持编号。迁移 `0010` 为已有可恢复死信安排首次退避。`automaticRedriveAttempts`、`nextAutomaticRedriveAt` 和 `quarantinedAt` 标明死信进度，时间为毫秒时间戳或 `null`。自动轮次耗尽后隔离，人工显式重投仍受预算限制。`INVALID_NOTICE` 立即隔离，只可丢弃。
 
-`GET /api/subs/changes/redrive-budget` 返回每个 UTC 日自动和人工重投共用的预算。全局最多 24 次，每来源最多 3 次。协调器先持久化预留额度，再执行 D1 重排，重排失败仍消耗该次额度。丢弃死信不消耗额度。来源连续两个重排或重投批次失败后熔断 15 分钟，冷却后只允许一个半开探针。重投成功清零失败计数，半开探针失败重新熔断。已入队的重投继续按原退避重试，普通通知投递不影响熔断状态。来源的 `blockedUntil` 仅表示当前熔断截止时间，`nextAllowedAt` 综合熔断与全局、来源额度，当前可重投时为 `null`。两个时间均以毫秒计。重启保留预算，UTC 换日重置用量并保留跨日熔断。
+`GET /api/subs/changes/redrive-budget` 返回每个 UTC 日自动和人工重投共用的预算。全局与各来源分别按最近 12 条重投结果调整日限额。少于 6 条时使用基准 24 次和 3 次。成功率低于 50% 时分别限 12 次和 1 次，达到 50% 但低于 75% 时限 18 次和 2 次，达到 75% 但未全成功时采用基准，全成功时升至 36 次和 6 次。`globalLimit` 和 `sources[].limit` 是实际限额，`sourceLimit` 是来源基准。全局 `adaptation` 和各来源返回 `tier`、`samples`、`successes`、`successRate` 和 `lastOutcomeAt`。无样本时成功率为 `null`。UTC 换日重置用量，样本跨日保留，连续七天无新结果时清空。
+
+回执完成记成功，D1 重排事务失败、重投后再次进入死信或隔离记失败，每条重投只记最终结果。普通通知和中间重试不进入样本。协调器先持久化预留额度，再执行 D1 重排，重排失败仍消耗该次额度。降额不退还用量，剩余额度最低为零。丢弃死信不消耗额度。来源连续两个重排或重投批次失败后熔断 15 分钟，冷却后只允许一个半开探针。重投成功清零失败计数，半开探针失败重新熔断。已入队的重投继续按原退避重试，普通通知投递不影响熔断状态。来源的 `blockedUntil` 仅表示当前熔断截止时间，`nextAllowedAt` 综合熔断与全局、来源额度，当前可重投时为 `null`。两个时间均以毫秒计。重启保留预算及跨日熔断。
 
 `POST /api/subs/changes/dead-letters/replay` 和 `POST /api/subs/changes/dead-letters/discard` 都只接受 `{"deliveryId":1,"confirmed":true}`，各自写入固定管理员审计动作和结果。重投会将未入箱通知原子换为新编号排入队尾，已入箱通知沿用原编号重试回执；预算或来源熔断禁止时返回 HTTP 429 和 `Retry-After`。`requeued` 表示已重新排队，最终结果按返回的 `deliveryId` 查询投递状态。丢弃永久删除指定死信，已投递的站内通知不受影响。
 
@@ -219,13 +223,17 @@
 
 `weightStability` 汇总最近四轮与各自上一轮都在台账中的来源。`targetMovement` 和 `appliedMovement` 分别累计目标权重和实际权重的绝对变化量。`waitingServiceRate` 是上一轮未获配额的来源在本轮获配的比例，没有可比较的等待记录时为 `null`。计算覆盖完整来源台账。
 
+调度器用同一批候选、首轮顺序和恢复配额模拟等权余量分配。若 `adaptive_starvation` 的 Jain 公平指数连续两轮低于等权方案超过 0.10，随后三个有实际分配的轮次采用 `equal_surplus`，余量权重统一为 1。空轮次不消耗回退次数。回退结束后恢复自适应。决策 `weightEffect` 保存两种分配的指数、连续退化轮数及剩余回退轮数。两个查询的 `weighting` 均为最近一次使用的策略，公平审计 `weightRollback.nextWeighting` 给出下一轮策略。
+
 ## 导出预检
 
 `GET /api/protocols/matrix` 返回基础协议支持、分组、封装和回读能力，并列出 Clash 1.18、Mihomo 1.18/1.19 及 sing-box 1.11–1.13 的保守能力档案。档案具有独立的 v2 `schemaVersion`、稳定 `profileId` 和 `revision`，迁移只接受能力字段与内置档案完全一致的无版本/v1/v2 对象。`POST /api/export/profiles/migrate` 接受 `{profile}` 并返回规范 v2，不写数据库。档案表示后端可表示范围，不替代真实客户端运行验证。`GET /api/export/preflight` 接受可选 `format=clash|mihomo|singbox|links|base64`（默认全部）、`limit=1..50`（默认 20）、`offset=0..4999`，也可成对传入 `client` 与 `version` 选择档案。版本允许补丁号但不接受不完整、重复或冲突格式。`client=auto` 会根据不超过 512 字节的单一受支持 User-Agent 产品签名选择档案，明确返回检测来源且不会回显原始 User-Agent。未能唯一识别时拒绝请求。显式指定客户端版本优先于 User-Agent。按格式应用当前模板、智能分组、停用和失效筛选，最多处理 5000 个库存节点、2 MiB 节点详情。`nextOffset` 按格式分别续页。空页的 `pageVerified` 为 false。
 
 `POST /api/export/profiles/negotiate` 仅接受 JSON 正文，例如 `{"client":"singbox","version":"1.12","capabilities":{"protocols":["trojan","anytls"],"networks":["tcp","ws"]},"strategy":"omit_unsupported","download":false}`。使用 `client:"auto"` 时省略 `version`。声明的两个数组均需非空、无重复。协议取自矩阵，传输可选 `tcp`、`ws`、`grpc`、`http`、`h2`、`xhttp`、`native`。未指定网络的 Hysteria、Hysteria2、TUIC 按 `native`，其他按 `tcp`。档案中需复核或转换器不支持的传输无法通过声明启用。
 
-每次有效协商都会记录固定档案、检测来源、策略、结果、符合资格的节点总数、排除数量和固定原因码计数。`download` 区分预览与下载请求，包含严格模式阻止的请求。审计不保存原始 User-Agent、用户声明能力、节点 ID、节点正文或凭证。管理员 `GET /api/export/profiles/audit` 可通过 `profileId`、`outcome`（`accepted`、`degraded` 或 `blocked`）、`limit`（默认 50、最大 100）和排他 `before` 游标筛选。`summary` 汇总所有匹配记录的结果及节点和能力原因，分页不会改变统计。每个排除节点的同一原因仅计一次。`entries` 按编号倒序分页，`nextBefore` 用于读取下一页。记录最多保留七天、256 条并受 96 KiB 存储上限约束，优先保留最新记录。协调器在下一次请求或闹钟保存状态时清除过期记录。协商只表示后端检查结果，不证明客户端真实运行兼容。
+每次有效协商都会记录固定档案、检测来源、策略、结果、符合资格的节点总数、排除数量和固定原因码计数。`download` 区分预览与下载请求，包含严格模式阻止的请求。审计不保存原始 User-Agent、用户声明能力、节点 ID、节点正文或凭证。管理员 `GET /api/export/profiles/audit` 可通过 `profileId`、`outcome`（`accepted`、`degraded` 或 `blocked`）、`limit`（默认 50、最大 100）和排他 `before` 游标筛选。`summary` 汇总所有匹配记录的结果及节点和能力原因，分页不会改变统计。每个排除节点的同一原因仅计一次。`entries` 按编号倒序分页，`nextBefore` 用于读取下一页。协商只表示后端检查结果，不证明客户端真实运行兼容。
+
+活跃记录满七天或超出 256 条、96 KiB 上限时，较早的记录转入归档。管理员 `GET /api/export/profiles/audit/archive` 使用相同的筛选和游标查询归档，返回迁移时间 `archivedAt`。归档另存一键，最多保留最新 320 条、96 KiB。从协商时间 `at` 起满 30 天即清理，迁移不会延长保留期。协调器在请求或闹钟保存状态时将两键的变化一起写入。
 
 默认 `strict` 遇到被拒绝的能力或不兼容节点会阻止整批下载。显式 `omit_unsupported` 仅保留通过声明、档案和回读检查的节点，整项跳过不兼容节点，保留认证和 TLS 选项。模板和状态筛选后上限 500 个节点。预览返回 `accepted`、`rejected`、`excluded`、`nodeIds` 和 `outcome`，不含节点正文。`download:true` 重新校验当前库存，返回 YAML 或 JSON 附件，以 `X-Subhub-Export-Selection` 和 `X-Subhub-Export-Excluded` 标明结果和排除数。被阻止或无可用节点时返回 HTTP 409 和 `report`。协商不改默认分发或订阅缓存。
 

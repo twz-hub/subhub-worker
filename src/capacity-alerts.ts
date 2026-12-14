@@ -93,8 +93,8 @@ const validLimit = (value: unknown): value is number => Number.isSafeInteger(val
 const validRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= Number.MAX_SAFE_INTEGER;
 
 export class CapacityRevisionConflict extends PublicError {
-  constructor(readonly currentRevision: number) {
-    super('容量处置版本冲突，请刷新后重试');
+  constructor(readonly currentRevision: number, readonly retryable: boolean) {
+    super(retryable ? '容量处置版本冲突，请刷新后重试' : '容量处置版本冲突，原操作已不可用');
   }
 }
 
@@ -360,15 +360,25 @@ function rollbackCapacityAction(state: CapacityAlertState, id: string, nowMs: nu
 
 export function applyCapacityAction(input: unknown, action: CapacityAction, id: string, value: unknown,
   nowMs = Date.now(), expectedRevision?: number): CapacityAlertState {
-  const state = normalizeCapacityAlertState(input, nowMs);
-  if (expectedRevision !== undefined && expectedRevision !== state.revision) {
-    throw new CapacityRevisionConflict(state.revision);
+  const snapshot = normalizeCapacityAlertState(input, nowMs);
+  const currentRevision = snapshot.revision;
+  const stale = expectedRevision !== undefined && expectedRevision !== currentRevision;
+  try {
+    prepareCapacityChange(snapshot, action, id, value, nowMs);
+  } catch (error) {
+    if (stale && error instanceof PublicError) throw new CapacityRevisionConflict(currentRevision, false);
+    throw error;
   }
+  if (stale) throw new CapacityRevisionConflict(currentRevision, true);
+  return snapshot;
+}
+
+function prepareCapacityChange(state: CapacityAlertState, action: CapacityAction, id: string, value: unknown, nowMs: number) {
   if (!/^[a-z0-9_-]{1,96}$/.test(id)) throw new PublicError('容量告警编号无效');
   if (action === 'apply_scale' || action === 'rollback') {
     if (action === 'apply_scale') applyScale(state, id, value, nowMs);
     else rollbackCapacityAction(state, id, nowMs);
-    return state;
+    return;
   }
   const index = state.incidents.findIndex(row => row.id === id && row.resolvedAt === null);
   if (index < 0) throw new PublicError('容量告警不存在或已恢复');
@@ -385,7 +395,6 @@ export function applyCapacityAction(input: unknown, action: CapacityAction, id: 
   } else throw new PublicError('容量告警操作无效');
   const executionId = appendExecution(state, current, action, nowMs);
   state.incidents[index].undo = { executionId, acknowledgedAt: current.acknowledgedAt, silencedUntil: current.silencedUntil };
-  return state;
 }
 
 function recommendScaleUps(state: CapacityAlertState, usage: Usage, rollup: UsageRollup, nowMs: number) {

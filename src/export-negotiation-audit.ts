@@ -5,6 +5,9 @@ import { PublicError, textEncoder } from './util';
 export const NEGOTIATION_AUDIT_RETENTION_MS = 7 * 86_400_000;
 export const NEGOTIATION_AUDIT_MAX_ENTRIES = 256;
 export const NEGOTIATION_AUDIT_MAX_BYTES = 96 * 1024;
+export const NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS = 30 * 86_400_000;
+export const NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES = 320;
+export const NEGOTIATION_AUDIT_ARCHIVE_MAX_BYTES = 96 * 1024;
 
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
 const MAX_NODES = 500;
@@ -39,10 +42,15 @@ export interface NegotiationAuditEntry {
   capabilityReasonCounts: NegotiationCapabilityReasonCount[];
 }
 
+export interface NegotiationAuditArchiveEntry extends NegotiationAuditEntry {
+  archivedAt: number;
+}
+
 export interface NegotiationAuditState {
   version: 1;
   sequence: number;
   entries: NegotiationAuditEntry[];
+  archive?: NegotiationAuditArchiveEntry[];
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -51,8 +59,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const safeInteger = (value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value is number =>
   Number.isSafeInteger(value) && Number(value) >= min && Number(value) <= max;
 
-const validTimestamp = (value: unknown, nowMs: number): value is number =>
-  safeInteger(value, 0, MAX_TIMESTAMP) && Number(value) <= nowMs && Number(value) > nowMs - NEGOTIATION_AUDIT_RETENTION_MS;
+const validTimestamp = (value: unknown, nowMs: number, retentionMs = NEGOTIATION_AUDIT_RETENTION_MS): value is number =>
+  safeInteger(value, 0, MAX_TIMESTAMP) && Number(value) <= nowMs && Number(value) > nowMs - retentionMs;
 
 const validOutcome = (value: unknown): value is NegotiationAuditEntry['outcome'] =>
   value === 'accepted' || value === 'blocked' || value === 'degraded';
@@ -91,8 +99,8 @@ function dimensions(value: Record<string, unknown>) {
   return { profileId: profile.profileId, revision: profile.revision, format: profile.format, source, download, strategy, outcome } as const;
 }
 
-function normalizeEntry(value: unknown, nowMs: number): NegotiationAuditEntry | null {
-  if (!isRecord(value) || !safeInteger(value.id, 1) || !validTimestamp(value.at, nowMs) ||
+function normalizeEntry(value: unknown, nowMs: number, retentionMs = NEGOTIATION_AUDIT_RETENTION_MS): NegotiationAuditEntry | null {
+  if (!isRecord(value) || !safeInteger(value.id, 1) || !validTimestamp(value.at, nowMs, retentionMs) ||
       !safeInteger(value.nodeCount, 0, MAX_NODES) || !safeInteger(value.excludedCount, 0, MAX_NODES) ||
       value.excludedCount > value.nodeCount) return null;
   const fields = dimensions(value);
@@ -102,39 +110,65 @@ function normalizeEntry(value: unknown, nowMs: number): NegotiationAuditEntry | 
     capabilityReasonCounts: capabilityReasons(reasonCounts(value.capabilityReasonCounts, 'reason', capabilityReasonCodes, MAX_NODES)) };
 }
 
-function boundEntries(state: NegotiationAuditState) {
+function retainedStart(entries: NegotiationAuditEntry[], maxEntries: number, maxBytes: number) {
   let bytes = 128;
-  let start = state.entries.length;
-  while (start && state.entries.length - start < NEGOTIATION_AUDIT_MAX_ENTRIES) {
-    bytes += textEncoder.encode(JSON.stringify(state.entries[start - 1])).length + 1;
-    if (bytes > NEGOTIATION_AUDIT_MAX_BYTES) break;
+  let start = entries.length;
+  while (start && entries.length - start < maxEntries) {
+    bytes += textEncoder.encode(JSON.stringify(entries[start - 1])).length + 1;
+    if (bytes > maxBytes) break;
     start--;
   }
-  state.entries = state.entries.slice(start);
-  return state;
+  return start;
+}
+
+function boundAudit(state: NegotiationAuditState, nowMs: number, restoring = false): NegotiationAuditState {
+  const start = retainedStart(state.entries, NEGOTIATION_AUDIT_MAX_ENTRIES, NEGOTIATION_AUDIT_MAX_BYTES);
+  if (!start && !restoring) return state;
+  const overflow = state.entries.slice(0, start).map(entry => ({ ...entry, archivedAt: nowMs }));
+  const archive = [...(state.archive ?? []), ...overflow].sort((left, right) => left.id - right.id);
+  const archiveStart = retainedStart(archive, NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES, NEGOTIATION_AUDIT_ARCHIVE_MAX_BYTES);
+  const next: NegotiationAuditState = { version: 1, sequence: state.sequence, entries: state.entries.slice(start) };
+  if (archive.length > archiveStart) next.archive = archive.slice(archiveStart);
+  return next;
+}
+
+function archiveEntry(value: unknown, nowMs: number): NegotiationAuditArchiveEntry | null {
+  const entry = normalizeEntry(value, nowMs, NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS);
+  if (!entry || !isRecord(value) || !validTimestamp(value.archivedAt, nowMs, NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS) ||
+      value.archivedAt < entry.at) return null;
+  return { ...entry, archivedAt: value.archivedAt };
 }
 
 export function normalizeNegotiationAudit(input: unknown, nowMs = Date.now()): NegotiationAuditState {
   const state: NegotiationAuditState = { version: 1, sequence: 0, entries: [] };
   if (!safeInteger(nowMs, 0, MAX_TIMESTAMP) || !isRecord(input) || input.version !== 1 || !Array.isArray(input.entries)) return state;
   const entries: NegotiationAuditEntry[] = [];
+  const archive: NegotiationAuditArchiveEntry[] = [];
   const seen = new Set<number>();
   for (const candidate of input.entries.slice(-NEGOTIATION_AUDIT_MAX_ENTRIES * 4)) {
-    const entry = normalizeEntry(candidate, nowMs);
+    const entry = normalizeEntry(candidate, nowMs, NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS);
     if (!entry || seen.has(entry.id)) continue;
     seen.add(entry.id);
-    entries.push(entry);
+    if (validTimestamp(entry.at, nowMs)) entries.push(entry);
+    else archive.push({ ...entry, archivedAt: nowMs });
+  }
+  if (Array.isArray(input.archive)) {
+    for (const candidate of input.archive.slice(-NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES * 4)) {
+      const entry = archiveEntry(candidate, nowMs);
+      if (!entry || seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      archive.push(entry);
+    }
   }
   entries.sort((left, right) => left.id - right.id);
   const sequence = safeInteger(input.sequence, 0) ? Number(input.sequence) : 0;
-  state.sequence = Math.max(sequence, entries.at(-1)?.id ?? 0);
-  state.entries = entries;
-  return boundEntries(state);
+  return boundAudit({ version: 1, sequence: Math.max(sequence, ...seen), entries, archive }, nowMs, true);
 }
 
 export function pruneNegotiationAudit(state: NegotiationAuditState, nowMs = Date.now()): NegotiationAuditState {
-  if (state.entries.every(entry => validTimestamp(entry.at, nowMs))) return state;
-  return { ...state, entries: state.entries.filter(entry => validTimestamp(entry.at, nowMs)) };
+  if (state.entries.every(entry => validTimestamp(entry.at, nowMs)) &&
+      !state.archive?.some(entry => !validTimestamp(entry.at, nowMs, NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS))) return state;
+  return normalizeNegotiationAudit(state, nowMs);
 }
 
 function reportEntry(report: NegotiationReport, id: number, at: number): NegotiationAuditEntry | null {
@@ -150,13 +184,13 @@ function reportEntry(report: NegotiationReport, id: number, at: number): Negotia
 }
 
 export function recordNegotiation(input: NegotiationAuditState | null, report: NegotiationReport, at = Date.now()): NegotiationAuditState {
-  const state = input ?? normalizeNegotiationAudit(null, at);
-  if (!safeInteger(at, 0, MAX_TIMESTAMP) || state.sequence >= Number.MAX_SAFE_INTEGER) return state;
+  const previous = input ?? normalizeNegotiationAudit(null, at);
+  if (!safeInteger(at, 0, MAX_TIMESTAMP)) return previous;
+  const state = pruneNegotiationAudit(previous, at);
+  if (state.sequence >= Number.MAX_SAFE_INTEGER) return state;
   const entry = reportEntry(report, state.sequence + 1, at);
   if (!entry) return state;
-  const entries = state.entries.filter(item => validTimestamp(item.at, at));
-  entries.push(entry);
-  return boundEntries({ version: 1, sequence: entry.id, entries });
+  return boundAudit({ ...state, sequence: entry.id, entries: [...state.entries, entry] }, at);
 }
 
 function parseQuery(params: URLSearchParams) {
@@ -196,4 +230,16 @@ export function negotiationAuditView(input: unknown, params = new URLSearchParam
   const entries = older.slice(-limit).reverse();
   return { version: 1, scope: 'bounded_export_negotiation_audit', generatedAt: nowMs, filters, entries,
     nextBefore: older.length > limit ? entries.at(-1)!.id : null, summary: aggregate(matching) };
+}
+
+export function negotiationAuditArchiveView(input: unknown, params = new URLSearchParams(), nowMs = Date.now()) {
+  const filters = parseQuery(params);
+  const { profileId, outcome, before, limit } = filters;
+  const state = normalizeNegotiationAudit(input, nowMs);
+  const matching = (state.archive ?? []).filter(entry => (!profileId || entry.profileId === profileId) && (!outcome || entry.outcome === outcome));
+  const older = matching.filter(entry => before === null || entry.id < before);
+  const entries = older.slice(-limit).reverse();
+  return { version: 1, scope: 'bounded_export_negotiation_audit_archive', generatedAt: nowMs, filters, entries,
+    nextBefore: older.length > limit ? entries.at(-1)!.id : null, summary: aggregate(matching),
+    retentionMs: NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS };
 }

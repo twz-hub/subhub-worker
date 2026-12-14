@@ -4,8 +4,13 @@ import {
   NEGOTIATION_AUDIT_MAX_ENTRIES,
   NEGOTIATION_AUDIT_MAX_BYTES,
   NEGOTIATION_AUDIT_RETENTION_MS,
+  NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS,
+  NEGOTIATION_AUDIT_ARCHIVE_MAX_BYTES,
+  NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES,
+  negotiationAuditArchiveView,
   negotiationAuditView,
   normalizeNegotiationAudit,
+  pruneNegotiationAudit,
   recordNegotiation,
   type NegotiationReport,
 } from '../src/export-negotiation-audit';
@@ -85,6 +90,7 @@ test('normalization drops malformed, stale, future and duplicate records', () =>
   ] }, now);
   assert.equal(state.sequence, 88);
   assert.deepEqual(state.entries, [entry]);
+  assert.deepEqual(state.archive?.map(item => item.id), [2]);
 });
 
 test('query supports profile, outcome, bounded pages and before cursor', () => {
@@ -110,6 +116,8 @@ test('retains a bounded newest window and rejects untrusted report dimensions', 
   }
   assert.equal(state.entries.length, NEGOTIATION_AUDIT_MAX_ENTRIES);
   assert.equal(state.entries[0].id, 13);
+  assert.deepEqual(state.archive?.map(entry => entry.id), Array.from({ length: 12 }, (_, index) => index + 1));
+  assert.equal(state.archive?.[0].archivedAt, now + NEGOTIATION_AUDIT_MAX_ENTRIES);
   const before = state;
   const invalid = recordNegotiation(state, report({ profileId: 'arbitrary-user-value' }), now + NEGOTIATION_AUDIT_MAX_ENTRIES + 12);
   assert.deepEqual(invalid, before);
@@ -125,7 +133,12 @@ test('large audit entries keep the newest evidence within the storage budget and
   const next = recordNegotiation(restored, input, now + 1);
   assert.ok(next.entries.length < 256);
   assert.equal(next.entries.at(-1)?.id, 257);
-  assert.ok(Buffer.byteLength(JSON.stringify(next)) <= NEGOTIATION_AUDIT_MAX_BYTES);
+  const { archive, ...active } = next;
+  assert.ok(Buffer.byteLength(JSON.stringify(active)) <= NEGOTIATION_AUDIT_MAX_BYTES);
+  assert.ok(archive?.length);
+  assert.equal(archive.length + active.entries.length, 257);
+  assert.equal(archive.at(-1)!.id + 1, active.entries[0].id);
+  assert.ok(Buffer.byteLength(JSON.stringify(archive)) <= NEGOTIATION_AUDIT_ARCHIVE_MAX_BYTES);
   assert.doesNotMatch(JSON.stringify(next), /PRIVATE/);
   assert.equal(next.entries[0].nodeReasonCounts.find(item => item.code === 'PROTOCOL_UNSUPPORTED')?.count, 1);
   assert.equal(negotiationAuditView(next, undefined, now + 1 + NEGOTIATION_AUDIT_RETENTION_MS).summary.total, 0);
@@ -136,5 +149,63 @@ test('URL query rejects invalid, duplicate or unknown parameters', () => {
   for (const query of ['limit=2&limit=3', 'ua=singbox', 'profileId=user-value', 'outcome=', 'limit=101', 'before=1e2',
     'before=9007199254740992', 'before=0', 'limit=']) {
     assert.throws(() => negotiationAuditView(state, new URLSearchParams(query), now), /无效/);
+    assert.throws(() => negotiationAuditArchiveView(state, new URLSearchParams(query), now), /无效/);
   }
+});
+
+test('moves expired active evidence into a bounded archive and pages it separately', () => {
+  let state = recordNegotiation(null, report(), now);
+  state = recordNegotiation(state, report({ outcome: 'accepted', excluded: [], rejected: [] }), now + 1);
+  const archiveAt = now + NEGOTIATION_AUDIT_RETENTION_MS;
+  const pruned = normalizeNegotiationAudit(state, archiveAt);
+  assert.equal(pruned.entries.length, 1);
+  assert.deepEqual(pruned.archive?.map(item => item.id), [1]);
+  const page = negotiationAuditArchiveView(pruned, new URLSearchParams('limit=1'), archiveAt);
+  assert.equal(page.scope, 'bounded_export_negotiation_audit_archive');
+  assert.deepEqual(page.entries.map(item => [item.id, item.archivedAt]), [[1, archiveAt]]);
+  assert.equal(page.summary.total, 1);
+  assert.equal(pruneNegotiationAudit(pruned, archiveAt), pruned);
+  const expired = pruneNegotiationAudit(pruned, now + NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS);
+  assert.deepEqual(expired.archive?.map(entry => entry.id), [2]);
+  const cleared = pruneNegotiationAudit(expired, now + NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS + 1);
+  assert.deepEqual(cleared, { version: 1, sequence: 2, entries: [] });
+  assert.equal(recordNegotiation(cleared, report(), now + NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS + 2).entries[0].id, 3);
+});
+
+test('archive enforces count and byte caps independently, keeping the newest sanitized evidence', () => {
+  const small = recordNegotiation(null, report({ excluded: [], rejected: [], outcome: 'accepted' }), now).entries[0];
+  const large = recordNegotiation(null, report(), now).entries[0];
+  for (const template of [small, large]) {
+    const archive = Array.from({ length: 600 }, (_, index) => ({ ...template, id: index + 1, archivedAt: now, raw: 'PRIVATE' }));
+    const state = normalizeNegotiationAudit({ version: 1, entries: [], archive }, now);
+    assert.equal(state.sequence, 600);
+    assert.equal(state.archive?.at(-1)?.id, 600);
+    const retained = state.archive!.length;
+    if (template === small) assert.equal(retained, NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES);
+    else assert.ok(retained > 0 && retained < NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES);
+    assert.equal(state.archive![0].id, 601 - retained);
+    assert.ok(Buffer.byteLength(JSON.stringify(state.archive)) <= NEGOTIATION_AUDIT_ARCHIVE_MAX_BYTES);
+    assert.doesNotMatch(JSON.stringify(state.archive), /PRIVATE/);
+    assert.deepEqual(normalizeNegotiationAudit(JSON.parse(JSON.stringify(state)), now), state);
+  }
+});
+
+test('archive rejects invalid timestamps, resolves duplicates and keeps aggregate counts stable across cursors', () => {
+  const entry = recordNegotiation(null, report(), now).entries[0];
+  const old = { ...entry, at: now - NEGOTIATION_AUDIT_RETENTION_MS, archivedAt: now };
+  const state = normalizeNegotiationAudit({ version: 1, entries: [entry], archive: [old,
+    { ...old, id: 2 }, { ...old, id: 2 }, { ...old, id: 3, outcome: 'blocked' }, { ...old, id: 4 },
+    { ...old, id: 5, archivedAt: old.at - 1 }, { ...old, id: 6, archivedAt: now + 1 },
+    { ...old, id: 7, profileId: 'mihomo-1-18', format: 'mihomo' },
+  ] }, now);
+  assert.deepEqual(state.archive?.map(item => item.id), [2, 3, 4, 7]);
+  const params = new URLSearchParams('profileId=singbox-1-12&outcome=degraded&limit=1');
+  const page = negotiationAuditArchiveView(state, params, now);
+  assert.equal(page.summary.total, 2);
+  assert.equal(page.nextBefore, 4);
+  params.set('before', String(page.nextBefore));
+  const older = negotiationAuditArchiveView(state, params, now);
+  assert.deepEqual(older.entries.map(item => item.id), [2]);
+  assert.equal(older.nextBefore, null);
+  assert.deepEqual(older.summary, page.summary);
 });
