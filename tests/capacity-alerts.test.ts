@@ -51,6 +51,67 @@ test('capacity view returns suggestions only after enough observed days and keep
   assert.equal(report.suggestions[0].recommendedWarningPercent, 95 - 1);
   const normalized = normalizeCapacityAlertState({ version: 1, sequence: 'bad', incidents: [{ id: 'bad' }] });
   assert.deepEqual(normalized.incidents, []);
+  assert.equal(normalized.version, 2);
+});
+
+test('active capacity alerts create bounded scale-up recommendations and one durable execution record', () => {
+  const now = Date.parse('2026-12-14T12:00:00.000Z');
+  const first = capacityAlertView({ version: 1, sequence: 0, incidents: [], history: [] }, usage, rollup, policy, now);
+  assert.equal(first.scaleRecommendations.length, 2);
+  assert.equal(first.scaleRecommendations[0].recommendedApplicationLimit, 4_800_000);
+  assert.equal(first.scaleRecommendations[1].recommendedApplicationLimit, 54_000);
+  assert.ok(first.scaleRecommendations.every(item => item.automaticScaling === false && item.requiresOperatorReview));
+  assert.equal(first.executions.filter(item => item.action === 'scale_recommendation').length, 2);
+  const repeated = capacityAlertView(JSON.parse(JSON.stringify(first.state)), usage, rollup, policy, now + 60_000);
+  assert.equal(repeated.executions.length, first.executions.length);
+  assert.deepEqual(repeated.scaleRecommendations, first.scaleRecommendations);
+});
+
+test('scale history only affects the target after three days and changed targets are recorded exactly once', () => {
+  const start = Date.parse('2026-12-14T12:00:00.000Z');
+  const days = rollup.days.map((day, index) => index === 0 ? { ...day, rows_read: 4_500_000 } : day);
+  const first = capacityAlertView(undefined, usage, { version: 1, days: days.slice(0, 2) }, policy, start);
+  assert.equal(first.scaleRecommendations[0].basis, 'current_usage_only');
+  assert.equal(first.scaleRecommendations[0].historicalP90, null);
+  assert.equal(first.scaleRecommendations[0].recommendedApplicationLimit, 4_800_000);
+  const changed = capacityAlertView(first.state, usage, { version: 1, days }, policy, start + 1);
+  const target = changed.scaleRecommendations[0];
+  assert.equal(target.historicalP90, 4_500_000);
+  assert.equal(target.additionalRowsPerDay, 1_400_000);
+  assert.equal(target.recommendedApplicationLimit, 5_400_000);
+  assert.equal(changed.executions.length, first.executions.length + 1);
+  assert.equal(changed.executions.at(-1)?.recommendedLimit, target.recommendedApplicationLimit);
+  const repeated = capacityAlertView(structuredClone(changed.state), usage, { version: 1, days }, policy, start + 2);
+  assert.deepEqual(repeated.executions, changed.executions);
+});
+
+test('capacity automation records escalation and UTC reset once, including a previously silenced alert', () => {
+  const start = Date.parse('2026-12-14T23:59:00.000Z');
+  const opened = capacityAlertView(undefined, usage, rollup, policy, start);
+  const incident = opened.incidents[0];
+  const silenced = applyCapacityAction(opened.state, 'silence', incident.id, 60, start + 1);
+  const escalated = capacityAlertView(silenced, { ...usage, rows_read: 3_900_000 }, rollup, policy, start + 2);
+  assert.equal(escalated.incidents[0].status, 'open');
+  assert.equal(escalated.executions.at(-1)?.action, 'incident_escalated');
+  const reset = { day: '2026-12-15', rows_read: 0, rows_written: 0 };
+  const restored = capacityAlertView(escalated.state, reset, rollup, policy, start + 60_000);
+  assert.deepEqual(restored.scaleRecommendations, []);
+  assert.deepEqual(restored.executions.filter(row => row.incidentId === incident.id).map(row => row.action),
+    ['incident_opened', 'scale_recommendation', 'silence', 'incident_escalated', 'incident_resolved']);
+  assert.deepEqual(capacityAlertView(restored.state, reset, rollup, policy, start + 120_000).executions, restored.executions);
+});
+
+test('capacity execution actions survive v1 state migration and restart normalization', () => {
+  const now = Date.parse('2026-12-14T12:00:00.000Z');
+  const legacy = refreshCapacityAlerts({ version: 1, sequence: 1, incidents: [{ id: 'd1_reads-1', resource: 'd1_reads',
+    level: 'warning', openedAt: now, updatedAt: now, lastPercent: 90, acknowledgedAt: null, silencedUntil: null, resolvedAt: null }], history: [] },
+  capacityResources(usage, policy), now);
+  const acted = applyCapacityAction(legacy, 'silence', 'd1_reads-1', 10, now + 1);
+  const restored = normalizeCapacityAlertState(JSON.parse(JSON.stringify(acted)), now + 2);
+  assert.equal(restored.version, 2);
+  assert.equal(restored.incidents[0].silencedUntil, now + 10 * 60_000 + 1);
+  assert.equal(restored.executions.at(-1)?.action, 'silence');
+  assert.equal(restored.executions.at(-1)?.outcome, 'silenced');
 });
 
 test('capacity suggestions stay provisional and respect bounded policy thresholds', () => {

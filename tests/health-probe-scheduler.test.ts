@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { planHealthProbeBatch, type HealthProbeCandidate } from '../src/health-probe-scheduler.ts';
+import { allocateProbes, normalizeProbeFairness, probeFairnessAudit, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness.ts';
 import { markManualDisable } from '../src/node-health-history.ts';
 
 const now = 1_800_000_000_000;
@@ -93,4 +94,102 @@ test('lane rotation keeps pinned and recovery work visible while bounding recove
   assert.deepEqual(new Set(plan.ids), new Set(['pinned', 'recovery', 'ordinary']));
   assert.equal(plan.fairness.recent.at(-1)?.picks.some(pick => pick.lane === 'pinned'), true);
   assert.equal(plan.fairness.recent.at(-1)?.picks.some(pick => pick.lane === 'recovery'), true);
+});
+
+test('probe fairness audit reports proportional service and a bounded Jain index', () => {
+  const due = ['source-a', 'source-b'].flatMap(source => [0, 1].map(index => candidate(`${source}-${index}`, {
+    sourceId: source, checkedAtMs: now - 60 * 60_000,
+  })));
+  const plan = planHealthProbeBatch(due, 10, now, 2);
+  const report = probeFairnessAudit(plan.fairness, now);
+  assert.equal(report.metrics.activeSources, 2);
+  assert.equal(report.metrics.servicedSources, 2);
+  assert.equal(report.metrics.deferredSources, 2);
+  assert.equal(report.metrics.fairnessIndex, 1);
+  assert.deepEqual(report.sources.map(row => [row.sourceId, row.selected, row.dueShare, row.serviceRate]), [
+    ['source-a', 1, 0.5, 0.5], ['source-b', 1, 0.5, 0.5],
+  ]);
+  assert.deepEqual(report.alerts, []);
+});
+
+test('persistent probe ledger alerts on repeated or age-based source starvation', () => {
+  const due = ['source-a', 'source-b'].map(source => candidate(`${source}-node`, {
+    sourceId: source, checkedAtMs: now - 60 * 60_000,
+  }));
+  let fairness = normalizeProbeFairness(undefined);
+  for (let round = 0; round < 3; round++) fairness = allocateProbes(due, 0, now + round * 60_000, fairness).fairness;
+  const repeated = probeFairnessAudit(fairness, now + 3 * 60_000);
+  assert.equal(repeated.metrics.maxConsecutiveDeferredRounds, 3);
+  assert.equal(repeated.alerts.length, 2);
+  assert.ok(repeated.alerts.every(alert => alert.reason === 'deferred_round_limit'));
+  const aged = probeFairnessAudit(fairness, now + PROBE_STARVATION_AGE_MS);
+  assert.ok(aged.alerts.every(alert => alert.waitMs >= PROBE_STARVATION_AGE_MS));
+  const restarted = normalizeProbeFairness(JSON.parse(JSON.stringify(fairness)));
+  assert.deepEqual(probeFairnessAudit(restarted, now + PROBE_STARVATION_AGE_MS).alerts, aged.alerts);
+
+  const served = allocateProbes(due, 2, now + 4 * 60_000, fairness).fairness;
+  const cleared = probeFairnessAudit(served, now + 4 * 60_000);
+  assert.deepEqual(cleared.alerts, []);
+  const noDue = allocateProbes([], 2, now + 5 * 60_000, served).fairness;
+  assert.deepEqual(noDue.sourceLedger, []);
+});
+
+test('fairness audit retains all sources in a 250-source round-robin sample', () => {
+  const due = Array.from({ length: 250 }, (_, index) => candidate(`node-${index}`, {
+    sourceId: `source-${String(index).padStart(3, '0')}`, checkedAtMs: now - 60 * 60_000,
+  }));
+  const plan = planHealthProbeBatch(due, 10, now, due.length);
+  const restored = normalizeProbeFairness(JSON.parse(JSON.stringify(plan.fairness)));
+  const report = probeFairnessAudit(restored, now);
+  assert.equal(report.metrics.activeSources, 250);
+  assert.equal(report.metrics.complete, true);
+  assert.equal(restored.recent[0].quotas.length, 32);
+  const legacy = probeFairnessAudit({ recent: restored.recent }, now);
+  assert.equal(legacy.metrics.complete, false);
+  assert.equal(legacy.metrics.fairnessIndex, null);
+  assert.equal(report.metrics.servicedSources, 250);
+  assert.equal(report.metrics.fairnessIndex, 1);
+  assert.equal(report.sources.length, 250);
+  assert.ok(Math.abs(report.sources.reduce((total, row) => total + (row.dueShare ?? 0), 0) - 1) < 1e-9);
+  assert.deepEqual(report.alerts, []);
+});
+
+test('24-hour wait triggers independently of the round limit and clears on the next allocation', () => {
+  const due = ['alpha', 'beta'].map(sourceId => candidate(sourceId, { sourceId }));
+  const initial = allocateProbes(due, 1, now).fairness;
+  const deadline = now + PROBE_STARVATION_AGE_MS;
+  assert.deepEqual(probeFairnessAudit(initial, deadline - 1).alerts, []);
+  assert.deepEqual(probeFairnessAudit(initial, deadline).alerts, [{ code: 'PROBE_SOURCE_STARVATION', sourceId: 'beta',
+    reason: 'wait_age_limit', consecutiveDeferredRounds: 1, waitMs: PROBE_STARVATION_AGE_MS, due: 1 }]);
+  const resumed = allocateProbes(due, 1, deadline, initial);
+  assert.equal(resumed.selected[0].sourceId, 'beta');
+  assert.deepEqual(probeFairnessAudit(resumed.fairness, deadline).alerts, []);
+});
+
+test('fair probing rotates a 250-source backlog and flags deferred sources across real rounds', () => {
+  const due = Array.from({ length: 250 }, (_, index) => candidate(`queued-${index}`, {
+    sourceId: `source-${String(index).padStart(3, '0')}`, checkedAtMs: now - 60 * 60_000,
+  }));
+  let fairness = normalizeProbeFairness(undefined);
+  for (let round = 0; round < 3; round++) fairness = allocateProbes(due, 10, now + round * 60_000, fairness).fairness;
+  const report = probeFairnessAudit(JSON.parse(JSON.stringify(fairness)), now + 3 * 60_000);
+  assert.equal(report.metrics.activeSources, 250);
+  assert.equal(report.metrics.servicedSources, 10);
+  assert.equal(report.metrics.deferredSources, 240);
+  assert.equal(report.alerts.length, 220);
+  assert.ok(report.alerts.every(alert => alert.reason === 'deferred_round_limit'));
+  assert.equal(report.sources.slice(0, 10).every(row => row.selected === 1), true);
+});
+
+test('probe fairness state migrates legacy records and rejects malformed persisted counters', () => {
+  const legacy = normalizeProbeFairness({ lastSource: 'source-a', cursors: { 'source-a': 1 }, recent: [] });
+  assert.deepEqual(legacy.sourceLedger, []);
+  const repaired = normalizeProbeFairness({ sourceLedger: [
+    { sourceId: 'source-a', firstDeferredAt: 20, lastSelectedAt: null, consecutiveDeferredRounds: 2,
+      serviceRounds: 0, due: 1, selected: 0, deferredNodes: 2 },
+    { sourceId: 'source-b', firstDeferredAt: null, lastSelectedAt: null, consecutiveDeferredRounds: 2_000_000,
+      serviceRounds: 0, due: 1, selected: 0, deferredNodes: 1 },
+  ] });
+  assert.equal(repaired.sourceLedger.length, 1);
+  assert.equal(probeFairnessAudit(repaired, 30).alerts.length, 0);
 });

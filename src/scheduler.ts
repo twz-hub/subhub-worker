@@ -415,6 +415,7 @@ export async function runScheduledStep(
             }
             const plan = deps.planHealth ? await deps.planHealth(env, policy.effective_check_interval_min, nowMs, maxNodes, state.probeFairness) : null;
             if (plan && !plan.ids.length) {
+              if (plan.fairness) state.probeFairness = plan.fairness;
               state.due.health = plan.nextDueAt && plan.nextDueAt > nowMs ? plan.nextDueAt : nowMs + IDLE_INTERVAL;
               state.failures[phase] = 0;
               return { state, nextAlarmMs: nextAlarm(state, nowMs), changed: false, phase };

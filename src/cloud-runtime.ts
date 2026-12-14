@@ -19,7 +19,7 @@ import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
-import type { ProbeFairness } from './probe-fairness';
+import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
 import type { apiRateLimitView } from './api-rate-limits';
 import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
@@ -284,6 +284,7 @@ export interface CloudRuntime {
   recordSourceSync?(id: string, outcome: SourceSyncOutcome, counts?: SourceChangeCounts): void;
   sourceChanges?(): SourceChangeNotice[];
   probeDecisions?(): ProbeFairness['recent'];
+  probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;
   deliverSourceChanges?(): Promise<void>;
   forgetSourceSync?(id: string): void;
   sourceSyncStatus?(id: string): SourceSyncObservation & { scheduledAttemptAt: number | null; quotaPausedUntil: number };

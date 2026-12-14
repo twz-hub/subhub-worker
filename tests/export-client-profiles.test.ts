@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { detectExportClientProfile, exportClientProfiles, migrateExportClientProfile } from '../src/export-client-profiles';
 import { exportPreflight, parseExportPreflight } from '../src/export-preflight';
 import { protocolCompatibilityMatrix } from '../src/protocol-matrix';
 import type { NodeRecord } from '../src/types';
@@ -39,6 +40,52 @@ test('profile selection rejects incomplete, ambiguous, malformed and unknown req
   }
   assert.equal(preflight('').reports.length, 5);
   assert.equal(preflight('format=singbox').reports[0].pageVerified, true);
+});
+
+test('legacy profile archives migrate to a canonical versioned profile without changing capabilities', () => {
+  const current = exportClientProfiles()[0];
+  const old = { client: current.client, version: current.version, format: current.format, scope: current.scope,
+    protocols: [...current.protocols], reviewNetworks: [...current.reviewNetworks] };
+  const schemaV1 = { schemaVersion: 1, ...old };
+  assert.deepEqual(migrateExportClientProfile(old), current);
+  assert.deepEqual(migrateExportClientProfile(schemaV1), current);
+  assert.deepEqual(migrateExportClientProfile(current), current);
+  assert.notEqual(migrateExportClientProfile(old).protocols, old.protocols);
+
+  for (const tampered of [
+    { ...current, profileId: 'mihomo-1-18' },
+    { ...current, revision: 2 },
+    { ...current, protocols: [...current.protocols, 'unsupported'] },
+    { ...current, reviewNetworks: [] },
+    { ...current, undocumented: true },
+    { ...current, schemaVersion: 3 },
+    { ...old, client: 'clash', version: '1.19' },
+  ]) {
+    assert.throws(() => migrateExportClientProfile(tampered), /档案结构无效/);
+  }
+});
+
+test('client version detection accepts one known signature and never echoes user-agent data', () => {
+  assert.equal(detectExportClientProfile('Mihomo/1.19.2 (linux; amd64)')?.profileId, 'mihomo-1-19');
+  assert.equal(detectExportClientProfile('clash.meta/v1.18.0')?.client, 'mihomo');
+  assert.equal(detectExportClientProfile('sing-box/1.12.0')?.client, 'singbox');
+  assert.equal(detectExportClientProfile('singbox/v1.13')?.profileId, 'singbox-1-13');
+  assert.equal(detectExportClientProfile('clash/1.18.4')?.client, 'clash');
+  assert.equal(detectExportClientProfile('mihomo/1.19.0 clash/1.18.0'), undefined);
+  assert.equal(detectExportClientProfile('mihomo/1.19.0 mihomo/1.19.0'), undefined);
+  assert.equal(detectExportClientProfile('mihomo/1.19.0;singbox/1.12.0'), undefined);
+  assert.equal(detectExportClientProfile('mihomo/1.19.0 Clash/unknown'), undefined);
+  assert.equal(detectExportClientProfile(`mihomo/1.19.0 ${'测'.repeat(170)}`), undefined);
+  assert.equal(detectExportClientProfile(`mihomo/1.19.0 ${'x'.repeat(512)}`), undefined);
+  assert.throws(() => detectExportClientProfile('mihomo/1.20.0'), /客户端或版本档案无效/);
+
+  const userAgent = 'Mihomo/1.19.2 PRIVATE_BUILD_TOKEN';
+  const report = exportPreflight([trojan], parseExportPreflight(new URLSearchParams('client=auto'), userAgent), settings);
+  assert.deepEqual(report.clientDetection, { source: 'user_agent_signature', verified: false });
+  assert.equal(report.clientProfile?.client, 'mihomo');
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_BUILD_TOKEN|Mihomo/);
+  assert.throws(() => parseExportPreflight(new URLSearchParams('client=auto')),
+    /无法从客户端版本签名识别/);
 });
 
 test('the sing-box 1.12 AnyTLS boundary affects one node without marking its neighbors incompatible', () => {

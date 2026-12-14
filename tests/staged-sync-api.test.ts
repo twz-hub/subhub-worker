@@ -27,7 +27,8 @@ function fixture(context: TestContext) {
   context.mock.method(Date, 'now', () => time);
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0007_source_change_outbox']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
+    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -86,6 +87,7 @@ function fixture(context: TestContext) {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
   };
   return { sqlite, stored, queries, changes, call,
+    async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
     failInboxOnce() { failInbox = true; },
     async interruptAfterCommit() {
       const internal = coordinator as any;
@@ -181,6 +183,114 @@ test('a malformed outbox row is quarantined without blocking later valid notices
   const deliveries = (await (await view.call('/api/subs/changes/delivery')).json() as any).deliveries;
   assert.deepEqual(deliveries.map((row: any) => row.status), ['delivered', 'failed']);
   assert.equal(deliveries[1].failure, 'INVALID_NOTICE');
+});
+
+const deadLetterPath = '/api/subs/changes/dead-letters';
+
+test('dead letter actions and queries require admin before reading or mutating the queue', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const base of [deadLetterPath, '/api/v1/subs/changes/dead-letters']) {
+    for (const account of [null, 'reader']) {
+      for (const action of ['', '/replay', '/discard']) {
+        const body = action ? { deliveryId: 1, confirmed: true } : undefined;
+        assert.equal((await view.call(base + action, body, account)).status, account ? 403 : 401);
+      }
+    }
+  }
+  assert.ok(view.queries.every(sql => !sql.includes('source_change_outbox')));
+  assert.equal(view.changes(), before);
+});
+
+test('dead letter pages use an exclusive cursor and only confirmed discard can remove a malformed notice', async context => {
+  const view = fixture(context);
+  const insert = view.sqlite.prepare('INSERT INTO source_change_outbox(source_id,created_at,counts) VALUES(?,?,?)');
+  for (let index = 0; index < 3; index++) insert.run('source', view.time(), 'PRIVATE_NOTICE');
+  await view.tick(1000);
+  const before = view.changes();
+  const page = await (await view.call(`${deadLetterPath}?sourceId=source&limit=2`)).json() as any;
+  assert.deepEqual(page.deadLetters.map((row: any) => row.deliveryId), [3, 2]);
+  assert.ok(page.deadLetters.every((row: any) => !row.replayable && row.failure === 'INVALID_NOTICE'));
+  assert.equal(page.nextBefore, 2);
+  assert.doesNotMatch(JSON.stringify(page), /PRIVATE|TOKEN|example\.invalid|counts/);
+  const last = await (await view.call(`${deadLetterPath}?limit=2&before=${page.nextBefore}`)).json() as any;
+  assert.deepEqual(last.deadLetters.map((row: any) => row.deliveryId), [1]);
+  assert.equal(last.nextBefore, null);
+  for (const query of ['unknown=1', 'limit=0', 'limit=101', 'limit=1&limit=1', 'before=1e3', 'sourceId=']) {
+    assert.equal((await view.call(`${deadLetterPath}?${query}`)).status, 400);
+  }
+  const confirmed = { deliveryId: 1, confirmed: true };
+  for (const body of [{ deliveryId: 1 }, { ...confirmed, confirmed: 'true' }, { ...confirmed, extra: 1 }, { ...confirmed, deliveryId: '1' }]) {
+    assert.equal((await view.call(`${deadLetterPath}/discard`, body)).status, 400);
+  }
+  assert.equal((await view.call(`${deadLetterPath}/replay`, confirmed)).status, 400);
+  assert.equal(view.changes(), before);
+  assert.equal((await view.call('/api/v1/subs/changes/dead-letters/discard', confirmed)).status, 200);
+  assert.equal((await view.call(`${deadLetterPath}/discard`, confirmed)).status, 400);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 2);
+  await view.waitForAudit();
+  view.restart();
+  const audit = await (await view.call('/api/audit')).json() as any;
+  assert.equal(audit.chainIntegrity, 'verified');
+  assert.ok(audit.entries.some((entry: any) => entry.action === `POST ${deadLetterPath}/discard` && entry.status === 200));
+  assert.ok(audit.entries.some((entry: any) => entry.action === `POST ${deadLetterPath}/replay` && entry.status === 400));
+  assert.doesNotMatch(JSON.stringify(audit.entries), /PRIVATE|deliveryId|confirmed/);
+});
+
+test('inbox dead letters requeue atomically beyond the receipt watermark and cannot replay twice', async context => {
+  const view = fixture(context);
+  const sync = (size: number) => view.call('/api/subs/sync', { id: 'source', value: links(size) });
+  const notices = async () => (await (await view.call('/api/subs/changes')).json() as any).changes;
+  view.failInboxOnce();
+  assert.equal((await sync(1)).status, 200);
+  for (let retry = 1; retry <= 7; retry++) {
+    view.failInboxOnce();
+    await view.tick(30_000 * 2 ** (retry - 1));
+  }
+  const queue = await (await view.call(deadLetterPath)).json() as any;
+  assert.equal(queue.deadLetters.length, 1);
+  const [dead] = queue.deadLetters;
+  assert.equal(dead.attempts, 8);
+  assert.equal(dead.failure, 'DEAD_LETTER_INBOX_UNAVAILABLE');
+  assert.equal(dead.replayable, true);
+  assert.equal((await sync(3)).status, 200);
+  const [later] = await notices();
+  assert.ok(later.deliveryId > dead.deliveryId);
+  const body = { deliveryId: dead.deliveryId, confirmed: true };
+  const replay = `${deadLetterPath}/replay`;
+  assert.equal((await view.call(replay, { ...body, confirmed: false })).status, 400);
+  assert.equal((await view.call(`${replay}?confirm=1`, body)).status, 400);
+  view.sqlite.exec(`CREATE TRIGGER fail_delete BEFORE DELETE ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'rolled_back'); END`);
+  assert.ok((await view.call(replay, body)).status >= 500);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 2);
+  view.sqlite.exec('DROP TRIGGER fail_delete');
+  const result = await (await view.call(replay, body)).json() as any;
+  assert.equal(result.originalDeliveryId, dead.deliveryId);
+  assert.ok(result.deliveryId > later.deliveryId);
+  assert.equal(result.status, 'requeued');
+  assert.deepEqual((await notices()).map((row: any) => [row.deliveryId, row.counts.added]), [[result.deliveryId, 1], [later.deliveryId, 2]]);
+  assert.equal((await view.call(replay, body)).status, 400);
+  assert.equal((await view.call(`${deadLetterPath}/discard`, { ...body, deliveryId: later.deliveryId })).status, 400);
+  assert.deepEqual((await (await view.call(deadLetterPath)).json() as any).deadLetters, []);
+  const audit = await (await view.call('/api/audit')).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.action === `POST ${replay}` && entry.status === 200));
+});
+
+test('replaying an exhausted acknowledgment keeps its identifier and never inserts a second inbox notice', async context => {
+  const view = fixture(context);
+  view.sqlite.exec(`CREATE TRIGGER fail_ack BEFORE UPDATE OF delivered_at ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'lost_ack'); END`);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(2) })).status, 200);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  await view.tick(30_000);
+  const [dead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(dead.failure, 'DEAD_LETTER_ACK_UNAVAILABLE');
+  const before = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.equal(before.length, 1);
+  view.sqlite.exec('DROP TRIGGER fail_ack');
+  view.restart();
+  const response = await view.call(`${deadLetterPath}/replay`, { deliveryId: dead.deliveryId, confirmed: true });
+  assert.equal((await response.json() as any).deliveryId, dead.deliveryId);
+  assert.deepEqual((await (await view.call('/api/subs/changes')).json() as any).changes, before);
+  assert.equal(view.sqlite.prepare('SELECT delivered_at FROM source_change_outbox').get()!.delivered_at, view.time());
 });
 
 test('staged sync API rejects anonymous and ordinary users before reading source or staging body', async context => {

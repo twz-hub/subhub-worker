@@ -7,11 +7,14 @@ import { applySmartGroups, type SmartGroupsPolicy } from './smart-groups';
 import type { NodeRecord, Settings } from './types';
 import { PublicError } from './util';
 
-export function parseExportPreflight(params: URLSearchParams) {
+export function parseExportPreflight(params: URLSearchParams, userAgent: string | null = null) {
   const allowed = new Set(['format', 'limit', 'offset', 'client', 'version']);
   const invalid = () => new PublicError('导出预检参数无效');
   params.forEach((_value, key) => { if (!allowed.delete(key)) throw invalid(); });
-  const clientProfile = selectClientProfile(params.get('client'), params.get('version'));
+  const client = params.get('client'), version = params.get('version');
+  if (version !== null && client === null || client !== null && version === null && client !== 'auto' ||
+      client === 'auto' && version !== null) throw invalid();
+  const clientProfile = selectClientProfile(client, version, userAgent);
   const format = (params.get('format') ?? clientProfile?.format) as ExportCompatibilityFormat | undefined;
   const limit = params.get('limit') ?? '20';
   const offset = params.get('offset') ?? '0';
@@ -19,7 +22,8 @@ export function parseExportPreflight(params: URLSearchParams) {
       !/^(?:[1-9]|[1-4]\d|50)$/.test(limit) ||
       !/^(?:0|[1-9]\d{0,2}|[1-4]\d{3})$/.test(offset)) throw invalid();
   return { formats: format ? [format] : EXPORT_COMPATIBILITY_FORMATS, limit: Number(limit), offset: Number(offset),
-    ...(clientProfile ? { clientProfile } : {}) };
+    ...(clientProfile ? { clientProfile, clientDetection: { source: client === 'auto' ? 'user_agent_signature' as const : 'explicit' as const,
+      verified: false as const } } : {}) };
 }
 
 export function selectExportNodes(inventory: NodeRecord[], format: ExportCompatibilityFormat,
@@ -163,5 +167,6 @@ export function exportPreflight(inventory: NodeRecord[], query: ReturnType<typeo
   });
   return { version: 1, scope: 'selected_node_connections', clientRuntimeVerified: false,
     ...(query.clientProfile ? { clientProfile: query.clientProfile } : {}),
+    ...(query.clientDetection ? { clientDetection: query.clientDetection } : {}),
     offset: query.offset, limit: query.limit, reports };
 }

@@ -3,7 +3,8 @@ import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettin
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { exportPreflight, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
-import { sourceDeliveryStatus } from './source-change-delivery';
+import { migrateExportClientProfile } from './export-client-profiles';
+import { confirmedDeadLetterId, discardSourceDeadLetter, replaySourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -447,9 +448,15 @@ const routes: Record<string, Handler> = {
     return ok({ ...plan, scope: 'complete_bounded_inventory_dedup_plan', metrics: { inventoryNodeCount: rows.results.length } });
   },
   'GET /api/export/preflight': async ctx => {
-    const query = parseExportPreflight(ctx.url.searchParams);
+    const query = parseExportPreflight(ctx.url.searchParams, ctx.request.headers.get('User-Agent'));
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
     return ok(exportPreflight(inventory, query, settings, ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.()));
+  },
+  'POST /api/export/profiles/migrate': async ctx => {
+    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'profile')) {
+      throw new PublicError('导出档案迁移参数无效');
+    }
+    return ok({ clientProfile: migrateExportClientProfile(ctx.data.profile) });
   },
   'GET /api/export/compatibility': async ctx => {
     const params = ctx.url.searchParams;
@@ -598,6 +605,11 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.probeDecisions) return fail('探测决策需要云端协调器', 503);
     return ok({ strategy: 'source_round_robin', withinSource: 'rotating_lanes_oldest_first',
       decisions: ctx.env.CLOUD.probeDecisions() });
+  },
+  'GET /api/health/probe-fairness': async ctx => {
+    if (ctx.url.search) throw new PublicError('探测公平性查询不接受参数');
+    if (!ctx.env.CLOUD?.probeFairnessAudit) return fail('探测公平性审计需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.probeFairnessAudit());
   },
   'GET /api/health/budget': async ctx => {
     if (ctx.url.search) throw new PublicError('测活预算查询参数无效');
@@ -1033,6 +1045,19 @@ const routes: Record<string, Handler> = {
     throw new PublicError('来源治理请求无效');
   },
   'GET /api/subs/changes/delivery': async ctx => ok(await sourceDeliveryStatus(ctx.env.DB, ctx.url.searchParams)),
+  'GET /api/subs/changes/dead-letters': async ctx => ok(await sourceDeadLetterQueue(ctx.env.DB, ctx.url.searchParams)),
+  'POST /api/subs/changes/dead-letters/replay': async ctx => {
+    const id = confirmedDeadLetterId(ctx.data, ctx.url.search);
+    if (!ctx.env.CLOUD?.deliverSourceChanges || !ctx.env.CLOUD.recordAdminAudit) return fail('死信重投需要云端协调器', 503);
+    const result = await replaySourceDeadLetter(ctx.env.DB, id);
+    await ctx.env.CLOUD.deliverSourceChanges();
+    return ok(result);
+  },
+  'POST /api/subs/changes/dead-letters/discard': async ctx => {
+    const id = confirmedDeadLetterId(ctx.data, ctx.url.search);
+    if (!ctx.env.CLOUD?.recordAdminAudit) return fail('死信丢弃需要云端协调器', 503);
+    return ok(await discardSourceDeadLetter(ctx.env.DB, id));
+  },
   'GET /api/subs/changes': async ctx => {
     const params = ctx.url.searchParams, sourceId = params.get('sourceId');
     if (params.size && (params.size !== 1 || !sourceId || !/^[\w-]{1,128}$/.test(sourceId))) throw new PublicError('来源变更筛选无效');
@@ -1310,6 +1335,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+  'POST /api/export/profiles/migrate',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',
@@ -1319,6 +1345,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
-  'POST /api/nodes/failed-cleanup', 'POST /api/ops/capacity-alerts']);
+  'POST /api/nodes/failed-cleanup', 'POST /api/ops/capacity-alerts',
+  'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

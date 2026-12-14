@@ -6,6 +6,8 @@ import { PublicError } from './util';
 export type CapacityResourceId = 'd1_reads' | 'd1_writes';
 export type CapacityLevel = 'normal' | 'warning' | 'critical';
 export type CapacityAction = 'acknowledge' | 'silence' | 'resume';
+export type CapacityExecutionAction = CapacityAction | 'incident_opened' | 'incident_escalated' |
+  'incident_resolved' | 'scale_recommendation';
 
 export interface CapacityResource {
   id: CapacityResourceId;
@@ -37,31 +39,50 @@ export interface CapacityHistoryEntry {
   lastLevel: CapacityLevel;
 }
 
+export interface CapacityExecutionRecord {
+  id: string;
+  at: number;
+  action: CapacityExecutionAction;
+  incidentId: string;
+  resource: CapacityResourceId;
+  outcome: 'opened' | 'escalated' | 'resolved' | 'suggested' | 'acknowledged' | 'silenced' | 'resumed';
+  fromLimit?: number;
+  recommendedLimit?: number;
+}
+
 export interface CapacityAlertState {
-  version: 1;
+  version: 2;
   sequence: number;
+  executionSequence: number;
   incidents: CapacityIncident[];
   history: CapacityHistoryEntry[];
+  executions: CapacityExecutionRecord[];
 }
 
 const RESOURCE_IDS: CapacityResourceId[] = ['d1_reads', 'd1_writes'];
 const MAX_INCIDENTS = 64;
 const MAX_HISTORY = 180;
+const MAX_EXECUTIONS = 256;
 const MAX_SILENCE_MINUTES = 7 * 24 * 60;
+const executionOutcomes: Record<CapacityExecutionAction, CapacityExecutionRecord['outcome']> = {
+  acknowledge: 'acknowledged', silence: 'silenced', resume: 'resumed', incident_opened: 'opened',
+  incident_escalated: 'escalated', incident_resolved: 'resolved', scale_recommendation: 'suggested',
+};
 const validResource = (value: unknown): value is CapacityResourceId => RESOURCE_IDS.includes(value as CapacityResourceId);
 const validLevel = (value: unknown): value is CapacityLevel => value === 'normal' || value === 'warning' || value === 'critical';
 const validTimestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
 const validCount = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000;
+const validLimit = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000_000;
 
 function finitePercent(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1000, value)) : 0;
 }
 
 export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()): CapacityAlertState {
-  const state: CapacityAlertState = { version: 1, sequence: 0, incidents: [], history: [] };
+  const state: CapacityAlertState = { version: 2, sequence: 0, executionSequence: 0, incidents: [], history: [], executions: [] };
   if (!input || typeof input !== 'object' || Array.isArray(input)) return state;
   const raw = input as Record<string, unknown>;
-  if (raw.version !== 1) return state;
+  if (raw.version !== 1 && raw.version !== 2) return state;
   state.sequence = validCount(raw.sequence) ? Number(raw.sequence) : 0;
   const seen = new Set<string>();
   if (Array.isArray(raw.incidents)) for (const value of raw.incidents.slice(-MAX_INCIDENTS * 2)) {
@@ -94,7 +115,38 @@ export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()):
   }
   state.incidents = state.incidents.slice(-MAX_INCIDENTS);
   state.history = state.history.slice(-MAX_HISTORY);
+  const seenExecutions = new Set<number>();
+  if (raw.version === 2 && Array.isArray(raw.executions)) for (const value of raw.executions.slice(-MAX_EXECUTIONS * 2)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const row = value as Record<string, unknown>;
+    const action = row.action as CapacityExecutionAction;
+    const idMatch = typeof row.id === 'string' ? /^execution-([1-9]\d{0,15})$/.exec(row.id) : null;
+    const executionId = idMatch ? Number(idMatch[1]) : NaN;
+    if (!Number.isSafeInteger(executionId) || executionId < 1 || !validTimestamp(row.at) ||
+        typeof row.incidentId !== 'string' || !/^[a-z0-9_-]{1,96}$/.test(row.incidentId) ||
+        !validResource(row.resource) || typeof action !== 'string' || !Object.hasOwn(executionOutcomes, action) ||
+        row.outcome !== executionOutcomes[action] || seenExecutions.has(executionId)) continue;
+    if (action === 'scale_recommendation' && (!validLimit(row.fromLimit) || !validLimit(row.recommendedLimit) ||
+        row.recommendedLimit <= row.fromLimit)) continue;
+    const id = `execution-${executionId}`;
+    seenExecutions.add(executionId);
+    state.executions.push({ id, at: Number(row.at), action, incidentId: row.incidentId,
+      resource: row.resource, outcome: executionOutcomes[action],
+      ...(action === 'scale_recommendation' ? { fromLimit: Number(row.fromLimit), recommendedLimit: Number(row.recommendedLimit) } : {}) });
+    state.executionSequence = Math.max(state.executionSequence, executionId);
+  }
+  state.executions.sort((left, right) => Number(left.id.slice('execution-'.length)) - Number(right.id.slice('execution-'.length)));
+  state.executions = state.executions.slice(-MAX_EXECUTIONS);
+  state.executionSequence = Math.max(state.executionSequence, validCount(raw.executionSequence) ? Number(raw.executionSequence) : 0);
   return state;
+}
+
+function appendExecution(state: CapacityAlertState, incident: CapacityIncident, action: CapacityExecutionAction,
+  at: number, limits?: { fromLimit: number; recommendedLimit: number }) {
+  if (state.executionSequence >= Number.MAX_SAFE_INTEGER) return;
+  state.executions.push({ id: `execution-${++state.executionSequence}`, at, action, incidentId: incident.id,
+    resource: incident.resource, outcome: executionOutcomes[action], ...limits });
+  state.executions = state.executions.slice(-MAX_EXECUTIONS);
 }
 
 export function capacityResources(usage: Usage, policy: OperationsPolicy): CapacityResource[] {
@@ -138,21 +190,28 @@ export function refreshCapacityAlerts(input: unknown, resources: CapacityResourc
   for (const resource of resources) {
     const activeIndex = incidents.findIndex(row => row.resource === resource.id && row.resolvedAt === null);
     if (resource.level === 'normal') {
-      if (activeIndex >= 0) incidents[activeIndex] = { ...incidents[activeIndex], updatedAt: nowMs, resolvedAt: nowMs,
-        silencedUntil: null };
+      if (activeIndex >= 0) {
+        const incident = incidents[activeIndex];
+        incidents[activeIndex] = { ...incident, updatedAt: nowMs, resolvedAt: nowMs, silencedUntil: null };
+        appendExecution(state, incident, 'incident_resolved', nowMs);
+      }
       continue;
     }
     if (activeIndex < 0) {
       state.sequence = Math.min(Number.MAX_SAFE_INTEGER, state.sequence + 1);
-      incidents.push({ id: `${resource.id}-${state.sequence}`, resource: resource.id, level: resource.level,
+      const incident: CapacityIncident = { id: `${resource.id}-${state.sequence}`, resource: resource.id, level: resource.level,
         openedAt: nowMs, updatedAt: nowMs, lastPercent: resource.usagePercent,
-        acknowledgedAt: null, silencedUntil: null, resolvedAt: null });
+        acknowledgedAt: null, silencedUntil: null, resolvedAt: null };
+      incidents.push(incident);
+      appendExecution(state, incident, 'incident_opened', nowMs);
       continue;
     }
     const current = incidents[activeIndex];
     const escalated = current.level !== 'critical' && resource.level === 'critical';
-    incidents[activeIndex] = { ...current, level: resource.level, updatedAt: nowMs, lastPercent: resource.usagePercent,
+    const changed = current.level !== resource.level || current.lastPercent !== resource.usagePercent;
+    if (changed) incidents[activeIndex] = { ...current, level: resource.level, updatedAt: nowMs, lastPercent: resource.usagePercent,
       ...(escalated ? { acknowledgedAt: null, silencedUntil: null } : {}) };
+    if (escalated) appendExecution(state, current, 'incident_escalated', nowMs);
   }
   state = { ...state, incidents: incidents.slice(-MAX_INCIDENTS) };
   return updateHistory(state, resources, dayFrom(nowMs));
@@ -200,7 +259,35 @@ export function applyCapacityAction(input: unknown, action: CapacityAction, id: 
     if (current.silencedUntil === null || current.silencedUntil <= nowMs) throw new PublicError('容量告警当前未静默');
     state.incidents[index] = { ...current, silencedUntil: null, updatedAt: nowMs };
   } else throw new PublicError('容量告警操作无效');
+  appendExecution(state, current, action, nowMs);
   return state;
+}
+
+function recommendScaleUps(state: CapacityAlertState, usage: Usage, rollup: UsageRollup, nowMs: number) {
+  const active = state.incidents.filter(incident => incident.resolvedAt === null);
+  const days = rollup.days.slice(-30);
+  const recommendations = active.map(incident => {
+    const currentLimit = incident.resource === 'd1_reads' ? READ_SOFT_LIMIT : WRITE_SOFT_LIMIT;
+    const observed = incident.resource === 'd1_reads' ? usage.rows_read : usage.rows_written;
+    const historical = days.map(day => incident.resource === 'd1_reads' ? day.rows_read : day.rows_written)
+      .filter(value => Number.isSafeInteger(value) && value >= 0);
+    const historicalP90 = historical.length >= 3 ? p90(historical) : null;
+    const reserveBasis = Math.max(observed, historicalP90 ?? 0, currentLimit);
+    const unit = incident.resource === 'd1_reads' ? 100_000 : 1000;
+    const recommendedLimit = Math.ceil(reserveBasis * 1.2 / unit) * unit;
+    if (!validLimit(recommendedLimit) || recommendedLimit <= currentLimit) return null;
+    const previous = [...state.executions].reverse().find(record => record.action === 'scale_recommendation' && record.incidentId === incident.id);
+    if (previous?.recommendedLimit !== recommendedLimit || previous.fromLimit !== currentLimit) {
+      appendExecution(state, incident, 'scale_recommendation', nowMs, { fromLimit: currentLimit, recommendedLimit });
+    }
+    return { incidentId: incident.id, resource: incident.resource, level: incident.level, observed, currentApplicationLimit: currentLimit,
+      recommendedApplicationLimit: recommendedLimit, additionalRowsPerDay: recommendedLimit - currentLimit,
+      headroomPercent: 20, historicalDays: historical.length, historicalP90,
+      basis: historical.length >= 3 ? 'max_current_and_p90_usage' as const : 'current_usage_only' as const,
+      scope: 'application_guard_only' as const, automaticScaling: false as const,
+      requiresOperatorReview: true as const };
+  }).filter((item): item is NonNullable<typeof item> => item !== null);
+  return recommendations;
 }
 
 function incidentView(incident: CapacityIncident, nowMs: number) {
@@ -215,6 +302,8 @@ export function capacityAlertView(input: unknown, usage: Usage, rollup: UsageRol
   const resources = capacityResources(usage, policy);
   const state = refreshCapacityAlerts(input, resources, nowMs);
   const active = state.incidents.filter(row => row.resolvedAt === null).map(row => incidentView(row, nowMs));
-  return { version: 1, scope: 'coordinator_d1_capacity_incidents', generatedAt: nowMs, day: usage.day,
-    resources, incidents: active, history: state.history.slice(-60), suggestions: capacitySuggestions(rollup, policy, nowMs), state };
+  const scaleRecommendations = recommendScaleUps(state, usage, rollup, nowMs);
+  return { version: 2, scope: 'coordinator_d1_capacity_incidents', generatedAt: nowMs, day: usage.day,
+    resources, incidents: active, history: state.history.slice(-60), suggestions: capacitySuggestions(rollup, policy, nowMs),
+    scaleRecommendations, executions: state.executions.slice(-100), state };
 }

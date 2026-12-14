@@ -1,8 +1,11 @@
-import { PublicError } from './util';
+import { PublicError, textEncoder } from './util';
 
 type Client = 'clash' | 'mihomo' | 'singbox';
 
 export interface ExportClientProfile {
+  schemaVersion: 2;
+  profileId: string;
+  revision: number;
   client: Client;
   version: string;
   format: Client;
@@ -11,12 +14,17 @@ export interface ExportClientProfile {
   reviewNetworks: string[];
 }
 
+interface LegacyExportClientProfile extends Omit<ExportClientProfile, 'schemaVersion' | 'profileId' | 'revision'> {
+  schemaVersion?: 1;
+}
+
 const basic = ['ss', 'vmess', 'trojan', 'http', 'socks5'];
 const extended = [...basic, 'vless', 'hysteria', 'hysteria2', 'tuic'];
+const clients: Client[] = ['clash', 'mihomo', 'singbox'];
 
-export function exportClientProfiles(): ExportClientProfile[] {
-  const profile = (client: Client, version: string, protocols: string[]): ExportClientProfile => ({
-    client, version, format: client, scope: 'conservative_backend_policy', protocols: [...protocols],
+function buildClientProfiles(): LegacyExportClientProfile[] {
+  const profile = (client: Client, version: string, protocols: string[]): LegacyExportClientProfile => ({
+    schemaVersion: 1, client, version, format: client, scope: 'conservative_backend_policy', protocols: [...protocols],
     reviewNetworks: client === 'singbox' ? [] : ['xhttp'],
   });
   return [
@@ -27,8 +35,66 @@ export function exportClientProfiles(): ExportClientProfile[] {
   ];
 }
 
-export function selectClientProfile(client: string | null, version: string | null) {
+const registeredProfiles = buildClientProfiles();
+
+function canonicalProfileId(client: Client, version: string) {
+  return `${client}-${version.replace('.', '-')}`;
+}
+
+function sameStringArray(value: unknown, expected: string[]) {
+  return Array.isArray(value) && value.length === expected.length &&
+    value.every((item, index) => item === expected[index]);
+}
+
+function hasOnlyKeys(raw: Record<string, unknown>, allowed: string[]) {
+  return Object.keys(raw).every(key => allowed.includes(key));
+}
+
+export function migrateExportClientProfile(input: unknown): ExportClientProfile {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PublicError('导出档案结构无效');
+  const raw = input as Record<string, unknown>;
+  const legacy = raw.schemaVersion === undefined || raw.schemaVersion === 1;
+  const versioned = raw.schemaVersion === 2;
+  const expectedKeys = legacy
+    ? ['schemaVersion', 'client', 'version', 'format', 'scope', 'protocols', 'reviewNetworks']
+    : ['schemaVersion', 'profileId', 'revision', 'client', 'version', 'format', 'scope', 'protocols', 'reviewNetworks'];
+  if ((!legacy && !versioned) || !hasOnlyKeys(raw, expectedKeys) || !clients.includes(raw.client as Client) ||
+      typeof raw.version !== 'string' || !/^1\.\d{1,3}$/.test(raw.version)) {
+    throw new PublicError('导出档案结构无效');
+  }
+  const canonical = registeredProfiles.find(profile => profile.client === raw.client && profile.version === raw.version);
+  if (!canonical || raw.format !== canonical.format || raw.scope !== canonical.scope ||
+      !sameStringArray(raw.protocols, canonical.protocols) || !sameStringArray(raw.reviewNetworks, canonical.reviewNetworks)) {
+    throw new PublicError('导出档案结构无效');
+  }
+  const profileId = canonicalProfileId(canonical.client, canonical.version);
+  if (versioned && (raw.profileId !== profileId || raw.revision !== 1)) throw new PublicError('导出档案结构无效');
+  return { schemaVersion: 2, profileId, revision: 1, client: canonical.client, version: canonical.version,
+    format: canonical.format, scope: canonical.scope, protocols: [...canonical.protocols],
+    reviewNetworks: [...canonical.reviewNetworks] };
+}
+
+export function exportClientProfiles(): ExportClientProfile[] {
+  return registeredProfiles.map(migrateExportClientProfile);
+}
+
+export function detectExportClientProfile(userAgent: string | null): ExportClientProfile | undefined {
+  if (!userAgent || userAgent.length > 512 || textEncoder.encode(userAgent).byteLength > 512) return undefined;
+  const signature = /(?:^|[\s(;,])(mihomo|clash[.-]meta|clash|sing[.-]?box)\/v?([^\s();,]*)/gi;
+  const matches = [...userAgent.matchAll(signature)];
+  if (matches.length !== 1) return undefined;
+  const product = matches[0][1].toLowerCase();
+  const client = product.startsWith('sing') ? 'singbox' : product === 'clash' ? 'clash' : 'mihomo';
+  return selectClientProfile(client, matches[0][2]);
+}
+
+export function selectClientProfile(client: string | null, version: string | null, userAgent: string | null = null) {
   if (client === null && version === null) return undefined;
+  if (client === 'auto' && version === null) {
+    const detected = detectExportClientProfile(userAgent);
+    if (!detected) throw new PublicError('无法从客户端版本签名识别支持的导出档案');
+    return detected;
+  }
   const match = version?.match(/^(\d{1,3}\.\d{1,3})(?:\.(?:0|[1-9]\d{0,4}))?$/);
   const profile = match && exportClientProfiles().find(item => item.client === client && item.version === match[1]);
   if (!profile) throw new PublicError('导出客户端或版本档案无效');

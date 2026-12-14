@@ -6,6 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'yaml';
 import { FINGERPRINT_VERSION } from '../src/parser';
+import { allocateProbes, normalizeProbeFairness } from '../src/probe-fairness';
+import { createSchedulerState } from '../src/scheduler';
 import type { Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -21,7 +23,7 @@ const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
   '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
-  '/subs/changes/delivery', '/ops/capacity-alerts', '/health/probe-decisions'];
+  '/subs/changes/delivery', '/ops/capacity-alerts', '/health/probe-decisions', '/health/probe-fairness'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -66,8 +68,9 @@ function fixture(context: TestContext) {
   let coordinator = new SubHubCoordinator(state, env);
   return { sqlite, queries, changes, stored, restart() { coordinator = new SubHubCoordinator(state, env); },
     async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
-    call(path: string, account?: string, body?: unknown, requestOrigin = origin) {
+    call(path: string, account?: string, body?: unknown, requestOrigin = origin, userAgent?: string) {
       const headers = new Headers({ Origin: requestOrigin });
+      if (userAgent) headers.set('User-Agent', userAgent);
       if (account) {
         const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
         headers.set('Cookie', '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex'));
@@ -86,6 +89,7 @@ test('backend policy APIs authorize legacy and v1 aliases before reading invento
   for (const path of ['/api/distribution/template', '/api/config/rollback', '/api/alerts/channels/preview']) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, {})).status, account ? 403 : 401);
   }
+  for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/export/profiles/migrate', account, { profile: {} })).status, account ? 403 : 401);
   for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/subs/failover/preview', account, { policy: {} })).status, account ? 403 : 401);
   assert.ok(view.queries.every(query => !/FROM (nodes|subscriptions)/.test(query)));
   assert.equal(view.changes(), before);
@@ -115,9 +119,29 @@ test('export preflight uses actual template selection, rejects ambiguous paginat
   const profile = await view.call(path + '?client=singbox&version=1.12.3', 'admin');
   assert.equal(profile.status, 200);
   const profileReport = await profile.json() as any;
-  assert.deepEqual(profileReport.clientProfile, { client: 'singbox', version: '1.12', format: 'singbox',
+  assert.deepEqual(profileReport.clientProfile, { schemaVersion: 2, profileId: 'singbox-1-12', revision: 1,
+    client: 'singbox', version: '1.12', format: 'singbox',
     scope: 'conservative_backend_policy', protocols: ['ss', 'vmess', 'trojan', 'http', 'socks5', 'vless', 'hysteria', 'hysteria2', 'tuic', 'anytls'], reviewNetworks: [] });
   assert.doesNotMatch(JSON.stringify(profileReport), /PRIVATE|endpoint|\.invalid|password|fingerprint/);
+  const detected = await view.call(path + '?client=auto', 'admin', undefined, origin, 'Clash/1.18.0');
+  assert.equal(detected.status, 200);
+  const detectedReport = await detected.json() as any;
+  assert.equal(detectedReport.clientProfile.profileId, 'clash-1-18');
+  assert.deepEqual(detectedReport.clientDetection, { source: 'user_agent_signature', verified: false });
+  assert.equal((await view.call(path + '?client=auto', 'admin', undefined, origin, 'UnknownClient/1.18')).status, 400);
+  const explicit = await view.call(path + '?client=singbox&version=1.12', 'admin', undefined, origin, 'Clash/1.18.0');
+  assert.equal((await explicit.json() as any).clientProfile.profileId, 'singbox-1-12');
+  const legacyProfile = { client: 'singbox', version: '1.12', format: 'singbox', scope: 'conservative_backend_policy',
+    protocols: ['ss', 'vmess', 'trojan', 'http', 'socks5', 'vless', 'hysteria', 'hysteria2', 'tuic', 'anytls'], reviewNetworks: [] };
+  const migrated = await view.call('/api/export/profiles/migrate', 'admin', { profile: legacyProfile });
+  assert.equal(migrated.status, 200);
+  const migratedProfile = (await migrated.json() as any).clientProfile;
+  assert.equal(migratedProfile.schemaVersion, 2);
+  assert.equal(migratedProfile.profileId, 'singbox-1-12');
+  assert.deepEqual((await (await view.call('/api/export/profiles/migrate', 'admin', { profile: migratedProfile })).json() as any).clientProfile,
+    migratedProfile);
+  assert.equal((await view.call('/api/export/profiles/migrate?extra=1', 'admin', { profile: legacyProfile })).status, 400);
+  assert.equal((await view.call('/api/export/profiles/migrate', 'admin', { profile: { ...legacyProfile, protocols: ['ss'] } })).status, 400);
   assert.equal(view.changes(), before);
 });
 
@@ -130,6 +154,9 @@ test('capacity alert actions persist across coordinator restart and never expose
   assert.equal(initial.status, 200);
   const report = await initial.json() as any;
   assert.equal(report.incidents.length, 2);
+  assert.equal(report.scaleRecommendations.length, 2);
+  assert.ok(report.scaleRecommendations.every((item: any) => !item.automaticScaling && item.requiresOperatorReview));
+  assert.equal(report.executions.filter((item: any) => item.action === 'scale_recommendation').length, 2);
   assert.equal(report.requestedDays, 7);
   const incidentId = report.incidents[0].id;
   const incidentResource = report.incidents[0].resource;
@@ -139,6 +166,9 @@ test('capacity alert actions persist across coordinator restart and never expose
   view.restart();
   const restored = await (await view.call('/api/ops/capacity-alerts', 'admin')).json() as any;
   assert.equal(restored.incidents.find((row: any) => row.id === incidentId).status, 'silenced');
+  assert.equal(restored.executions.length, report.executions.length + 1);
+  assert.equal(restored.executions.at(-1).action, 'silence');
+  assert.equal(restored.executions.at(-1).incidentId, incidentId);
   assert.equal((await view.call('/api/ops/capacity-alerts?days=1&days=2', 'admin')).status, 400);
   assert.equal((await view.call('/api/ops/capacity-alerts?unknown=1', 'admin')).status, 400);
   const observability = await (await view.call('/api/ops/observability', 'admin')).json() as any;
@@ -148,8 +178,50 @@ test('capacity alert actions persist across coordinator restart and never expose
   const resume = await view.call('/api/ops/capacity-alerts', 'admin', { action: 'resume', id: incidentId });
   assert.equal(resume.status, 200);
   const resumed = await resume.json() as any;
+  assert.equal(resumed.executions.at(-1).action, 'resume');
   assert.equal(resumed.incidents.find((row: any) => row.id === incidentId).status, 'open');
   assert.equal(resumed.suggestions[0].actionable, false);
+});
+
+test('probe fairness audit is admin-only, query-free and reports the persisted scheduler state', async context => {
+  const view = fixture(context);
+  for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/health/probe-fairness', account)).status, account ? 403 : 401);
+  const response = await view.call('/api/v1/health/probe-fairness', 'admin');
+  assert.equal(response.status, 200);
+  const report = await response.json() as any;
+  assert.equal(report.strategy, 'source_round_robin');
+  assert.equal(report.metrics.activeSources, 0);
+  assert.deepEqual(report.alerts, []);
+  assert.equal((await view.call('/api/health/probe-fairness?source=source-a', 'admin')).status, 400);
+});
+
+test('coordinator splits probe history and the full source ledger below the storage limit and restores both', async context => {
+  const view = fixture(context);
+  const start = Date.now() - 4 * 60_000;
+  const due = Array.from({ length: 256 }, (_, index) => ({ id: String(index).padStart(128, 'n'),
+    sourceId: String(index).padStart(128, 's'), status: 'alive', checkedAtMs: 0, failStreak: 0, disabled: false, pinned: false }));
+  let fairness = normalizeProbeFairness(undefined);
+  for (let round = 0; round < 4; round++) fairness = allocateProbes(due, 16, start + round * 60_000, fairness).fairness;
+  view.stored.set('scheduler', { ...createSchedulerState(start), probeFairness: fairness,
+    syncAttempts: Object.fromEntries(due.map(node => [node.sourceId, start])),
+    syncSelections: Object.fromEntries(due.map(node => [node.sourceId, 1])) });
+  view.restart();
+  const audit = async () => (await (await view.call('/api/health/probe-fairness', 'admin')).json() as any);
+  const initial = await audit();
+  assert.equal(initial.metrics.activeSources, 256);
+  assert.equal(initial.metrics.fairnessIndex, 0.0625);
+  assert.equal(initial.alerts.length, 256 - 3 * 16);
+  for (const key of ['scheduler', 'probe-fairness', 'probe-source-ledger']) {
+    assert.ok(view.stored.has(key));
+    assert.ok(Buffer.byteLength(JSON.stringify(view.stored.get(key))) < 128 * 1024, key);
+  }
+  view.restart();
+  const restored = await audit();
+  assert.deepEqual(restored.sources, initial.sources);
+  assert.deepEqual(restored.alerts.map((row: any) => row.sourceId), initial.alerts.map((row: any) => row.sourceId));
+  const history = await (await view.call('/api/health/probe-decisions', 'admin')).json() as any;
+  assert.equal(history.decisions.length, 4);
+  assert.ok(history.decisions.every((decision: any) => decision.quotas.length === 32 && decision.picks.length === 16));
 });
 
 test('new second-phase preview routes remain administrator-only, bounded and non-mutating', async context => {

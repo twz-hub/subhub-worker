@@ -46,6 +46,7 @@ import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservab
   type OperationsState } from './operations-observability';
 import { deliverSourceChanges } from './source-change-delivery';
 import { applyCapacityAction, capacityAlertView, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
+import { normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
@@ -102,6 +103,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private application!: Env;
   private cache = new ApplicationCache();
   private savedScheduler = '';
+  private savedProbeFairness = '';
   private savedUsage = '';
   private downloads!: SubscriptionDownloads;
   private resumableSync!: ResumableSubscriptionSync;
@@ -162,11 +164,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan', 'operation-observations', 'capacity-alerts']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan', 'operation-observations', 'capacity-alerts']);
       this.operationsState = normalizeOperationsState(stored.get('operation-observations'), isApplicationRoute);
       this.savedOperationsState = this.operationsState;
       this.capacityState = normalizeCapacityAlertState(stored.get('capacity-alerts'));
-      this.savedCapacityState = JSON.stringify(this.capacityState);
+      this.savedCapacityState = JSON.stringify(stored.get('capacity-alerts') ?? this.capacityState);
       this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
       this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
       this.savedHistory = JSON.stringify(this.policyHistory);
@@ -242,6 +244,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.savedHealthAlerts = JSON.stringify(this.healthAlerts);
       const persistedScheduler = stored.get('scheduler') as SchedulerState | undefined;
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
+      const fairness = stored.get('probe-fairness');
+      if (persistedScheduler?.version === 1 && !this.scheduler.probeFairness && fairness && typeof fairness === 'object') {
+        this.scheduler.probeFairness = normalizeProbeFairness({ ...fairness, sourceLedger: stored.get('probe-source-ledger') });
+        this.savedProbeFairness = JSON.stringify(this.scheduler.probeFairness);
+      }
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined);
       this.syncObservations = normalizeSyncObservations(stored.get('sync-observations'));
       this.sourceGovernance = normalizeSourceGovernance(stored.get('source-governance'));
@@ -438,6 +445,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         status: settings => this.status(settings),
         sourceChanges: () => [...this.syncObservations.changes].reverse(),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
+        probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
         deliverSourceChanges: () => this.flushSourceChanges(),
         recordSourceSync: (sourceId, outcome, counts) => {
           this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, Date.now(), counts);
@@ -463,8 +471,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         reserveHealthQueue: async count => {
           const reservation = reserveHealthQueue(this.scheduler, count);
           this.scheduler = reservation.state;
-          await this.ctx.storage.put('scheduler', this.scheduler);
-          this.savedScheduler = JSON.stringify(this.scheduler);
+          await this.persistScheduledState({});
           if (!reservation.allowed) throw new AppSignal('FREE_HEALTH_BUDGET');
         },
       } };
@@ -689,6 +696,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return this.capacityAlertView();
   }
 
+  private async persistScheduledState(update: Record<string, unknown>) {
+    const { probeFairness, ...scheduler } = this.scheduler;
+    const serialized = JSON.stringify(scheduler);
+    const fairness = probeFairness ? JSON.stringify(probeFairness) : '';
+    if (serialized !== this.savedScheduler) update.scheduler = scheduler;
+    if (fairness !== this.savedProbeFairness) {
+      const { sourceLedger, ...decisions } = probeFairness ?? normalizeProbeFairness(undefined);
+      update['probe-fairness'] = decisions;
+      update['probe-source-ledger'] = sourceLedger;
+    }
+    if (Object.keys(update).length) await this.ctx.storage.put(update);
+    this.savedScheduler = serialized;
+    this.savedProbeFairness = fairness;
+  }
+
   private async saveState() {
     this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view());
     this.capacityAlertView();
@@ -712,7 +734,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       await this.ctx.storage.put({ 'api-rate-limits': this.rateLimits });
       this.savedRateLimits = serializedLimits;
     }
-    const scheduler = JSON.stringify(this.scheduler), usage = JSON.stringify(this.guard.usage);
+    const usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
     const syncObservations = JSON.stringify(this.syncObservations);
     const sourceGovernance = JSON.stringify(this.sourceGovernance);
@@ -733,7 +755,6 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
-    if (scheduler !== this.savedScheduler) update.scheduler = this.scheduler;
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
     if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
@@ -744,8 +765,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (operationsState !== this.savedOperationsState) update['operation-observations'] = operationsState;
     const capacityState = JSON.stringify(this.capacityState);
     if (capacityState !== this.savedCapacityState) update['capacity-alerts'] = this.capacityState;
-    if (Object.keys(update).length) await this.ctx.storage.put(update);
-    this.savedScheduler = scheduler; this.savedUsage = usage;
+    await this.persistScheduledState(update);
+    this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
     this.savedSyncObservations = syncObservations;
     this.savedSourceGovernance = sourceGovernance;
