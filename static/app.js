@@ -1108,6 +1108,42 @@ async function loadCountries() {
 let nodeLoadFailNotified = false;
 let nodeLoadRequest = 0;
 let nodesFetchedAt = 0;
+let nodeVirtualStart = -1;
+let nodeVirtualFrame = 0;
+let nodeVirtualScrollOnly = false;
+let nodeVirtualRowSize = 160;
+const nodeVirtualRowHeights = new Map();
+let nodeVirtualHeightOrder = null;
+let nodeVirtualHeightPrefix = null;
+function buildNodeVirtualHeightPrefix(nodes) {
+  if (nodeVirtualHeightOrder === nodes && nodeVirtualHeightPrefix) return nodeVirtualHeightPrefix;
+  nodeVirtualHeightOrder = nodes;
+  nodeVirtualHeightPrefix = [0];
+  for (const node of nodes) nodeVirtualHeightPrefix.push(nodeVirtualHeightPrefix.at(-1) + (nodeVirtualRowHeights.get(String(node.id)) || nodeVirtualRowSize));
+  return nodeVirtualHeightPrefix;
+}
+function renderNodeVirtualWindow() {
+  if (nodeVirtualFrame) return;
+  const schedule = window.requestAnimationFrame?.bind(window) || (callback => setTimeout(callback, 16));
+  nodeVirtualFrame = schedule(() => {
+    nodeVirtualFrame = 0;
+    if (state.nodeQueryKey !== null) {
+      nodeVirtualScrollOnly = true;
+      renderNodes();
+    }
+  });
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('scroll', renderNodeVirtualWindow, { passive: true });
+  window.addEventListener('resize', () => {
+    nodeVirtualRowHeights.clear();
+    nodeVirtualHeightOrder = null;
+    nodeVirtualHeightPrefix = null;
+    nodeVirtualStart = -1;
+    renderNodeVirtualWindow();
+  }, { passive: true });
+}
+$('#nodeList')?.addEventListener?.('focusout', renderNodeVirtualWindow);
 async function loadNodes(showLoading) {
   const requestId = ++nodeLoadRequest;
   const list = $('#nodeList');
@@ -1458,6 +1494,8 @@ function restoreNodeListFocus(list, focus) {
 }
 
 function renderNodes() {
+  const scrollOnly = nodeVirtualScrollOnly;
+  nodeVirtualScrollOnly = false;
   const list = $('#nodeList');
   const focus = captureNodeListFocus(list);
   const activePagingControl = document.activeElement?.closest?.('#nodeWindowControls') ? document.activeElement : null;
@@ -1480,20 +1518,36 @@ function renderNodes() {
     globalThis.SubHubPanelOnboarding?.update();
     return;
   }
-  const visible = Math.min(state.renderLimit, nodes.length);
   if (globalThis.SubHubNodeWindow) {
-    const page = globalThis.SubHubNodeWindow.plan(nodes.length, state.nodeOffset, 100);
-    state.nodeOffset = page.offset;
-    list.innerHTML = renderNodeRows(nodes.slice(page.offset, page.end)) + '<div id="nodeWindowControls"></div>';
-    const controls = $('#nodeWindowControls');
-    globalThis.SubHubNodeWindow.renderControls(controls, { total: nodes.length, offset: page.offset, size: 100,
-      onPage: offset => { state.nodeOffset = offset; renderNodes(); } });
+    const rect = list.getBoundingClientRect();
+    const localScroll = Math.max(0, window.scrollY - (rect.top + window.scrollY));
+    const viewport = Math.max(window.innerHeight || 700, 500);
+    const prefix = buildNodeVirtualHeightPrefix(nodes);
+    const virtual = globalThis.SubHubNodeWindow.range(nodes.length, localScroll, viewport, nodeVirtualRowSize, 8, prefix);
+    if (virtual.start === nodeVirtualStart && scrollOnly && !focus) return;
+    const focusedRow = document.activeElement?.closest?.('.node-row');
+    if (scrollOnly && focusedRow && list.contains(focusedRow)) return;
+    nodeVirtualStart = virtual.start;
+    const rows = renderNodeRows(nodes.slice(virtual.start, virtual.end));
+    list.innerHTML = '<div class="node-window-spacer" aria-hidden="true" style="height:' + virtual.top + 'px"></div>' + rows +
+      '<div class="node-window-spacer" aria-hidden="true" style="height:' + virtual.bottom + 'px"></div>';
+    const measuredHeights = $$('#nodeList .node-row').map(row => ({ id: row.dataset.id, height: row.getBoundingClientRect().height }));
+    let heightsChanged = false;
+    for (const item of measuredHeights) if (item.height > 0 && nodeVirtualRowHeights.get(item.id) !== item.height) {
+      nodeVirtualRowHeights.set(item.id, item.height);
+      heightsChanged = true;
+    }
+    if (measuredHeights.length) nodeVirtualRowSize = measuredHeights.reduce((sum, item) => sum + item.height, 0) / measuredHeights.length;
+    if (heightsChanged || measuredHeights.length) {
+      nodeVirtualHeightOrder = null;
+      nodeVirtualHeightPrefix = null;
+    }
     updateBatchBar();
     restoreNodeListFocus(list, focus);
-    if (pagingAction) (controls.querySelector('[data-node-window="' + pagingAction + '"]:not(:disabled)') || controls.querySelector('button:not(:disabled)'))?.focus({ preventScroll: true });
     globalThis.SubHubPanelOnboarding?.update();
     return;
   }
+  const visible = Math.min(state.renderLimit, nodes.length);
   const footer = visible < nodes.length
     ? '<div id="nodeRenderFooter" style="text-align:center;padding:12px"><button class="btn btn-ghost btn-sm" id="btnRenderMore">显示更多（已显示 ' +
       visible + ' / ' + nodes.length + '）</button></div>' : '';

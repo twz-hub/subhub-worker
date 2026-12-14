@@ -5,7 +5,7 @@
   const controls = ['btnGroupSelected', 'btnEnableSelected', 'btnDisableSelected', 'btnExportSelected'];
   const csvFields = ['name', 'type', 'server', 'port', 'country', 'status', 'latency_ms', 'fail_streak', 'node_group'];
   let busy = false;
-  let undoStack = [], undoButton = null, undoStatus = null, undoTimer = null, undoHistory = null, undoHistorySummary = null, undoHistoryList = null;
+  let undoStack = [], redoStack = [], undoButton = null, undoStatus = null, undoTimer = null, undoHistory = null, undoHistorySummary = null, undoHistoryList = null, redoHistoryList = null;
   const historyButtons = new Map();
   const undoWindow = 120000;
   const undoLimit = 10;
@@ -19,6 +19,7 @@
   }
   function clearUndo() {
     undoStack = [];
+    redoStack = [];
     if (undoTimer !== null) clearTimeout(undoTimer);
     undoTimer = null;
     const focused = undoButton && document.activeElement === undoButton;
@@ -30,19 +31,29 @@
   function scheduleUndoExpiry() {
     if (undoTimer !== null) clearTimeout(undoTimer);
     undoTimer = null;
-    if (!undoStack.length || typeof setTimeout !== 'function') return;
+    const records = [...undoStack, ...redoStack];
+    if (!records.length || typeof setTimeout !== 'function') return;
     undoTimer = setTimeout(() => {
       undoTimer = null;
       renderUndo();
-    }, Math.max(1, Math.min(...undoStack.map(record => record.expires)) - Date.now()));
+    }, Math.max(1, Math.min(...records.map(record => record.expires)) - Date.now()));
   }
-  function undoAvailable() {
-    if (!undoStack.length) return false;
+  function pruneHistory() {
+    if (!undoStack.length && !redoStack.length) return false;
     const now = Date.now();
     undoStack = undoStack.filter(record => record.expires > now && record.epoch === authEpoch);
-    if (!isAdmin() || !undoStack.length) clearUndo();
+    redoStack = redoStack.filter(record => record.expires > now && record.epoch === authEpoch);
+    if (!isAdmin() || (!undoStack.length && !redoStack.length)) clearUndo();
     else if (undoTimer === null) scheduleUndoExpiry();
+    return undoStack.length > 0 || redoStack.length > 0;
+  }
+  function undoAvailable() {
+    pruneHistory();
     return undoStack.length > 0;
+  }
+  function redoAvailable() {
+    pruneHistory();
+    return redoStack.length > 0;
   }
   function renderUndoHistory() {
     if (!undoHistory && document.createElement) {
@@ -51,37 +62,48 @@
       undoHistorySummary = document.createElement('summary');
       undoHistoryList = document.createElement('ol');
       undoHistoryList.className = 'batch-undo-history-list';
+      redoHistoryList = document.createElement('ol');
+      redoHistoryList.className = 'batch-redo-history-list';
       undoHistory.appendChild(undoHistorySummary);
       undoHistory.appendChild(undoHistoryList);
+      undoHistory.appendChild(redoHistoryList);
       document.getElementById('nodeBatch')?.appendChild(undoHistory);
     }
     if (!undoHistory) return;
     const focused = document.activeElement;
     const focusedRecord = [...historyButtons.keys()].find(record => historyButtons.get(record) === focused);
     historyButtons.clear();
-    undoHistorySummary.textContent = text(`分组历史（${undoStack.length}）`, `Group history (${undoStack.length})`);
+    undoHistorySummary.textContent = text(`分组历史：${undoStack.length} 项可撤销，${redoStack.length} 项可重做`, `Group history: ${undoStack.length} undo, ${redoStack.length} redo`);
     undoHistoryList.replaceChildren();
-    [...undoStack].reverse().forEach((record, index) => {
+    redoHistoryList.replaceChildren();
+    const renderRecord = (record, index, direction, list) => {
       const row = document.createElement('li');
       row.className = 'batch-undo-history-item';
       const details = document.createElement('span');
       const deadline = new Date(record.expires).toTimeString().slice(0, 8);
-      details.textContent = text(
+      details.textContent = direction === 'undo' ? text(
+        `${record.ids.length} 个节点：${groupLabel(record.before)} → ${groupLabel(record.after)}；${deadline} 到期`,
+        `${record.ids.length} nodes: ${groupLabel(record.before)} → ${groupLabel(record.after)}; expires ${deadline}`,
+      ) : text(
         `${record.ids.length} 个节点：${groupLabel(record.after)} → ${groupLabel(record.before)}；${deadline} 到期`,
         `${record.ids.length} nodes: ${groupLabel(record.after)} → ${groupLabel(record.before)}; expires ${deadline}`,
       );
       const restore = document.createElement('button');
       restore.type = 'button'; restore.className = 'btn btn-ghost btn-sm batch-undo-history-restore';
-      restore.textContent = text('恢复此项', 'Restore this change');
+      restore.textContent = direction === 'undo' ? text('撤销此项', 'Undo this change') : text('重做此项', 'Redo this change');
       restore.disabled = busy;
-      restore.setAttribute('aria-label', text(`恢复第 ${undoStack.length - index} 项分组更改`, `Restore group change ${undoStack.length - index}`));
-      restore.addEventListener('click', () => undoGroup(record));
+      restore.setAttribute('aria-label', direction === 'undo'
+        ? text(`撤销第 ${undoStack.length - index} 项分组更改`, `Undo group change ${undoStack.length - index}`)
+        : text(`重做第 ${redoStack.length - index} 项分组更改`, `Redo group change ${redoStack.length - index}`));
+      restore.addEventListener('click', () => direction === 'undo' ? undoGroup(record) : redoGroup(record));
       row.appendChild(details); row.appendChild(restore);
-      undoHistoryList.appendChild(row);
+      list.appendChild(row);
       historyButtons.set(record, restore);
-    });
-    undoHistory.hidden = undoStack.length === 0;
-    if (focusedRecord || (focused === undoHistorySummary && !undoStack.length)) {
+    };
+    [...undoStack].reverse().forEach((record, index) => renderRecord(record, index, 'undo', undoHistoryList));
+    [...redoStack].reverse().forEach((record, index) => renderRecord(record, index, 'redo', redoHistoryList));
+    undoHistory.hidden = undoStack.length + redoStack.length === 0;
+    if (focusedRecord || (focused === undoHistorySummary && undoHistory.hidden)) {
       const target = historyButtons.get(focusedRecord);
       if (target && !target.disabled) target.focus?.({ preventScroll: true });
       else if (undoStack.length) undoHistorySummary.focus?.({ preventScroll: true });
@@ -100,20 +122,25 @@
       toolbar.appendChild(undoButton); toolbar.appendChild(undoStatus);
     }
     const latest = undoAvailable() && undoStack.at(-1);
+    const redos = redoAvailable();
     if (undoButton) {
       undoButton.textContent = text('恢复上次分组', 'Restore previous group');
       undoButton.disabled = busy || !latest;
       const deadline = latest && new Date(latest.expires).toTimeString().slice(0, 8);
       undoStatus.textContent = latest
-        ? text(`可恢复 ${undoStack.length} 项分组操作。最近一次涉及 ${latest.ids.length} 个节点，本地时间 ${deadline} 到期。每项保留 2 分钟，核对数据可能缓存最多 5 分钟。`, `${undoStack.length} group changes available, newest first. Latest change: ${latest.ids.length} nodes, expires at ${deadline} local time. Each expires after 2 minutes. Verification data may be cached for up to 5 minutes.`)
-        : text('没有可恢复的分组操作。删除和测活不可撤销。', 'No group change can be restored. Deletion and probes cannot be undone.');
+        ? text(`可撤销 ${undoStack.length} 项分组操作${redos ? `，另有 ${redoStack.length} 项可重做` : ''}。最近一次涉及 ${latest.ids.length} 个节点，本地时间 ${deadline} 到期。每项保留 2 分钟，核对数据可能缓存最多 5 分钟。`, `${undoStack.length} group changes can be undone${redos ? `; ${redoStack.length} can be redone` : ''}. Latest change: ${latest.ids.length} nodes, expires at ${deadline} local time. Each expires after 2 minutes. Verification data may be cached for up to 5 minutes.`)
+        : redos ? text(`没有可撤销的分组操作；${redoStack.length} 项可重做。删除和测活不可撤销。`, `No group change can be undone; ${redoStack.length} can be redone. Deletions and probes cannot be undone.`)
+          : text('没有可撤销或重做的分组操作。删除和测活不可撤销。', 'No group change can be undone or redone. Deletions and probes cannot be undone.');
     }
     renderUndoHistory();
   }
-  async function undoGroup(requestedRecord) {
+  async function transitionGroup(requestedRecord, direction) {
     if (busy) return false;
-    const record = requestedRecord || undoStack.at(-1);
-    if (!undoAvailable() || !undoStack.includes(record)) {
+    const available = direction === 'undo' ? undoAvailable() : redoAvailable();
+    let source = direction === 'undo' ? undoStack : redoStack;
+    let destination = direction === 'undo' ? redoStack : undoStack;
+    const record = requestedRecord || source.at(-1);
+    if (!available || !source.includes(record)) {
       renderUndo();
       if (record && record.epoch === authEpoch && Date.now() >= record.expires) {
         toast(text('恢复期限已过，未提交恢复操作。', 'Restore window expired. No restore was submitted.'), 'warn');
@@ -126,16 +153,21 @@
         toast(text('恢复期限已过，未提交恢复操作。', 'Restore window expired. No restore was submitted.'), 'warn');
         return false;
       }
-      return undoStack.includes(record);
+      return source.includes(record);
     };
     const focused = undoButton && document.activeElement === undoButton;
     const historyFocused = historyButtons.get(record) === document.activeElement;
     busy = true; update();
+    source = direction === 'undo' ? undoStack : redoStack;
+    destination = direction === 'undo' ? redoStack : undoStack;
     try {
-      const from = groupLabel(record.after), to = groupLabel(record.before);
-      const yes = await confirmModal(text('恢复上次统一分组', 'Restore previous uniform group'),
-        text(`将 ${record.ids.length} 个节点从 ${from} 恢复到 ${to}。确认后会读取节点核对，但数据可能缓存最多5分钟，不保证最新。服务器没有条件写入，可能覆盖其他会话的修改。请避免并发编辑。`, `Restore ${record.ids.length} nodes from ${from} to ${to}. Confirmation rereads nodes, but data may be cached for up to 5 minutes and is not guaranteed current. The server has no conditional write, so changes from another session could be overwritten. Avoid concurrent edits.`),
-        text('核对并恢复', 'Verify and restore'));
+      const expectedGroup = direction === 'undo' ? record.after : record.before;
+      const targetGroup = direction === 'undo' ? record.before : record.after;
+      const from = groupLabel(expectedGroup), to = groupLabel(targetGroup);
+      const action = direction === 'undo' ? text('撤销', 'Undo') : text('重做', 'Redo');
+      const yes = await confirmModal(text(`${action}分组更改`, `${action} group change`),
+        text(`将 ${record.ids.length} 个节点从 ${from} 改为 ${to}。确认后会读取节点核对，但数据可能缓存最多5分钟，不保证最新。服务器没有条件写入，可能覆盖其他会话的修改。请避免并发编辑。`, `${action} ${record.ids.length} nodes from ${from} to ${to}. Confirmation rereads nodes, but data may be cached for up to 5 minutes and is not guaranteed current. The server has no conditional write, so changes from another session could be overwritten. Avoid concurrent edits.`),
+        text('核对并继续', 'Verify and continue'));
       if (!yes || !current()) return false;
       const inventory = await api('/api/nodes');
       if (!current()) return false;
@@ -148,22 +180,23 @@
       }
       const exact = Array.isArray(rows) && rows.length <= 5000 && record.ids.every(id => {
         const node = indexed.get(id), group = node?.node_group ?? node?.group;
-        return !duplicateIds.has(id) && typeof group === 'string' && group.trim() === record.after;
+        return !duplicateIds.has(id) && typeof group === 'string' && group.trim() === expectedGroup;
       });
       if (!exact) {
         clearUndo();
         toast(text('节点已变化或缺失，已取消恢复。请刷新核对后手动调整。', 'Nodes changed or are missing. Restore cancelled; refresh and adjust manually.'), 'warn');
         return false;
       }
-      const result = await post('/api/nodes/batch-group', { ids: record.ids, group: record.before });
+      const result = await post('/api/nodes/batch-group', { ids: record.ids, group: targetGroup });
       if (!isAdmin() || record.epoch !== authEpoch) return false;
       const complete = result?.updated === record.ids.length;
-      if (complete && undoStack.includes(record)) {
-        undoStack.splice(undoStack.indexOf(record), 1);
+      if (complete && source.includes(record)) {
+        source.splice(source.indexOf(record), 1);
+        destination.push(record);
         scheduleUndoExpiry();
       } else clearUndo();
-      toast(complete ? text('已恢复原分组；请核对节点结果。', 'Previous group restored. Check the resulting nodes.')
-        : text('恢复结果不完整，无法再次自动恢复。请刷新核对并手动调整。', 'Restore result is incomplete. Refresh and adjust manually; no automatic retry is available.'), complete ? 'ok' : 'warn');
+      toast(complete ? text(direction === 'undo' ? '已撤销分组更改；请核对节点结果。' : '已重做分组更改；请核对节点结果。', direction === 'undo' ? 'Group change undone. Check the resulting nodes.' : 'Group change redone. Check the resulting nodes.')
+        : text('操作结果不完整，无法安全继续撤销/重做。请刷新核对并手动调整。', 'The operation was incomplete. Further undo/redo is unsafe; refresh and adjust manually.'), complete ? 'ok' : 'warn');
       await Promise.allSettled([loadNodes(true), loadCountries(), refreshSummary(), refreshPreview()]);
       return complete;
     } catch {
@@ -184,6 +217,8 @@
       }
     }
   }
+  const undoGroup = record => transitionGroup(record, 'undo');
+  const redoGroup = record => transitionGroup(record, 'redo');
   const selectedIds = () => [...new Set(state.nodes.filter(node => state.selected.has(node.id)).map(node => node.id))].slice(0, 5000);
   const nodesFor = ids => {
     const wanted = new Set(ids);
@@ -311,6 +346,7 @@
       const updated = Number.isSafeInteger(result?.updated) && result.updated >= 0 && result.updated <= ids.length ? result.updated : null;
       if (updated === null) throw new Error('操作结果格式无效，请刷新节点确认状态');
       if (action === 'group' && previousGroup !== null && previousGroup !== payload.group && updated === ids.length) {
+        redoStack = [];
         undoStack.push({ ids: ids.slice(), before: previousGroup, after: payload.group, epoch, expires: Date.now() + undoWindow });
         if (undoStack.length > undoLimit) undoStack.shift();
         scheduleUndoExpiry();
@@ -330,6 +366,6 @@
     const button = document.getElementById(id);
     if (button) button.addEventListener('click', () => run(action));
   }
-  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, downloadCsv, groupState, exportPreview, clearUndo, undoGroup, undoAvailable, csvFields: [...csvFields] });
+  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, downloadCsv, groupState, exportPreview, clearUndo, undoGroup, redoGroup, undoAvailable, redoAvailable, csvFields: [...csvFields] });
   update();
 })();

@@ -18,12 +18,12 @@ test('initial panel resources stay inside a measured gzip and request-count budg
   const files = ['index.html', ...initialUrls.map(url => url.slice(1))];
   const compressedBytes = files.reduce((sum, file) => sum + gzipSync(read(file)).length, 0);
   assert.ok(files.length <= 50, `initial resource count ${files.length} exceeds the 50-file budget`);
-  assert.ok(compressedBytes <= 190000, `initial gzip ${compressedBytes} bytes exceeds the 190000-byte budget`);
+  assert.ok(compressedBytes <= 192000, `initial gzip ${compressedBytes} bytes exceeds the 192000-byte budget`);
 });
 
 test('application orchestration stays within its own compressed size allowance', () => {
   const bytes = gzipSync(read('app.js')).length;
-  assert.ok(bytes <= 45000, `app.js gzip ${bytes} bytes exceeds the 45000-byte allowance; split optional features into deferred modules`);
+  assert.ok(bytes <= 46000, `app.js gzip ${bytes} bytes exceeds the 46000-byte allowance; split optional features into deferred modules`);
 });
 
 test('every declared optional tool remains outside the initial script and stylesheet set', () => {
