@@ -26,7 +26,9 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
   '/api/nodes/history/replay', '/api/health/report', '/api/health/trends', '/api/health/alerts', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
-  '/api/restore', '/api/backup', '/api/backups/download', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
+  '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
+  '/api/backups/restore-preview', '/api/subs/sla/preview',
+  '/api/nodes/pool-fairness', '/api/alerts/dedup/preview', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
 function fairnessReserve(category: ManagedClass) {
   return Math.ceil(API_RATE_LIMITS[category].global * (FAIRNESS_RESERVE_PERCENT[category] || 0));
@@ -106,32 +108,74 @@ export function admitApiRequest(input: unknown, method: string, path: string, ow
 
 export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
   const state = normalizeApiRateLimits(input, nowMs);
+  const expiresIn = (window?: RateWindow) => window ? API_RATE_WINDOW_MS - (nowMs - window.at) : 0;
+  const ownerSlotWaitMs = state.owners.length < API_RATE_OWNER_LIMIT ? 0 : Math.min(...state.owners.map(owner =>
+    Math.max(...Object.values(owner.windows).map(expiresIn))));
+  const ownersWithMultipleActiveClasses = state.owners.filter(owner =>
+    Object.values(owner.windows).filter(window => (window?.count || 0) > 0).length > 1).length;
+  const ownersCappedInAnyClass = state.owners.filter(owner =>
+    (Object.keys(API_RATE_LIMITS) as ManagedClass[]).some(category =>
+      (owner.windows[category]?.count || 0) >= API_RATE_LIMITS[category].owner)).length;
   return { version: 1, scope: 'coordinator_api_admission', windowMs: API_RATE_WINDOW_MS,
     activeOwners: state.owners.length, maxOwners: API_RATE_OWNER_LIMIT,
-    ownerSlotsRemaining: Math.max(0, API_RATE_OWNER_LIMIT - state.owners.length),
+    ownersWithMultipleActiveClasses, ownersCappedInAnyClass,
+    ownerSlotsRemaining: Math.max(0, API_RATE_OWNER_LIMIT - state.owners.length), ownerSlotWaitMs,
     classes: Object.entries(API_RATE_LIMITS).map(([rawCategory, limits]) => {
       const category = rawCategory as ManagedClass;
       const window = state.global[category];
       const count = window?.count || 0;
-      const activeOwners = state.owners.filter(owner => (owner.windows[category]?.count || 0) > 0).length;
-      const maxOwnerCount = state.owners.reduce((maximum, owner) =>
-        Math.max(maximum, owner.windows[category]?.count || 0), 0);
       const reserved = fairnessReserve(category);
+      const fairnessStartsAtGlobalCount = reserved ? limits.global - reserved : null;
+      const inReserve = fairnessStartsAtGlobalCount !== null && count >= fairnessStartsAtGlobalCount;
+      const globalPressure = count >= limits.global ? 'exhausted' : inReserve ? 'fairness' : 'normal';
+      const globalWaitMs = globalPressure === 'exhausted' ? expiresIn(window) : 0;
+      const registryWaitMs = category === 'recovery' ? 0 : ownerSlotWaitMs;
+      const newOwnerAdmission = category === 'public_read' ? null : {
+        state: globalWaitMs ? 'blockedByGlobal' : registryWaitMs ? 'blockedByRegistry' : 'allowed',
+        waitMs: Math.max(globalWaitMs, registryWaitMs),
+      } as const;
+      const halfLimit = Math.ceil(limits.owner / 2), threeQuarterLimit = Math.ceil(limits.owner * 3 / 4);
+      let activeOwners = 0, ownersAtHalfLimit = 0, ownersAtThreeQuarterLimit = 0, ownerCappedOwners = 0;
+      let ownerRemainingRequests = 0, maxOwnerCount = 0;
+      let firstWaitMs = Infinity, firstOwners = 0, allWaitMs = 0;
+      for (const owner of state.owners) {
+        const ownerWindow = owner.windows[category];
+        if (!ownerWindow?.count) continue;
+        const ownerCount = ownerWindow.count;
+        activeOwners++;
+        if (ownerCount >= halfLimit) ownersAtHalfLimit++;
+        if (ownerCount >= threeQuarterLimit) ownersAtThreeQuarterLimit++;
+        if (ownerCount >= limits.owner) ownerCappedOwners++;
+        ownerRemainingRequests += Math.max(0, limits.owner - ownerCount);
+        maxOwnerCount = Math.max(maxOwnerCount, ownerCount);
+        const waitMs = ownerCount >= limits.owner ? Math.max(globalWaitMs, expiresIn(ownerWindow))
+          : globalPressure === 'fairness' && ownerCount >= halfLimit ? Math.min(expiresIn(window), expiresIn(ownerWindow))
+          : globalWaitMs;
+        if (!waitMs) continue;
+        if (waitMs < firstWaitMs) {
+          firstWaitMs = waitMs;
+          firstOwners = 1;
+        } else if (waitMs === firstWaitMs) firstOwners++;
+        allWaitMs = Math.max(allWaitMs, waitMs);
+      }
+      const blockedOwnerRecovery = firstOwners ? { firstWaitMs, firstOwners, allWaitMs } : null;
+      const fairnessGatedOwners = inReserve ? ownersAtHalfLimit - ownerCappedOwners : 0;
+      const activeOwnerAdmission = globalPressure === 'exhausted'
+        ? { blockedByGlobal: activeOwners, blockedByOwner: 0, blockedByFairness: 0, allowed: 0 }
+        : { blockedByGlobal: 0, blockedByOwner: ownerCappedOwners, blockedByFairness: fairnessGatedOwners,
+          allowed: activeOwners - ownerCappedOwners - fairnessGatedOwners };
       return { category, count, limit: limits.global, perOwnerLimit: limits.owner,
         remaining: Math.max(0, limits.global - count), utilizationPercent: Math.round(count * 1000 / limits.global) / 10,
-        activeOwners,
+        globalPressure, activeOwners, activeOwnerAdmission, blockedOwnerRecovery, newOwnerAdmission,
+        ownersAtHalfLimit,
+        ownersAtThreeQuarterLimit,
+        ownerRemainingRequests,
         maxOwnerUtilizationPercent: maxOwnerCount ? Math.round(maxOwnerCount * 1000 / limits.owner) / 10 : null,
         resetAt: window ? window.at + API_RATE_WINDOW_MS : null,
         windowStartedAt: window?.at ?? null,
         fairnessReserved: reserved,
-        fairnessStartsAtGlobalCount: reserved ? limits.global - reserved : null,
-        fairnessPerOwnerThreshold: reserved ? Math.ceil(limits.owner / 2) : null,
-        fairnessGatedOwners: reserved && count >= limits.global - reserved
-          ? state.owners.filter(owner => {
-            const ownerCount = owner.windows[category]?.count || 0;
-            return ownerCount >= Math.ceil(limits.owner / 2) && ownerCount < limits.owner;
-          }).length
-          : 0,
-        ownerCappedOwners: state.owners.filter(owner => (owner.windows[category]?.count || 0) >= limits.owner).length };
+        fairnessStartsAtGlobalCount,
+        fairnessPerOwnerThreshold: reserved ? halfLimit : null,
+        fairnessGatedOwners, ownerCappedOwners };
     }) };
 }

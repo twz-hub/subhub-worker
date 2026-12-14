@@ -4,8 +4,67 @@
 
 记录只包含递增 `id`、UTC `at`、固定 `action`（方法和静态路径）、HTTP `status`、`outcome: success|rejected|failed` 和固定 `actor: admin`。不保存用户名、账户 ID、IP、查询字符串、节点/来源名称、URL、token、nonce、请求体、响应体或原始错误。所有管理员共享 actor，不能据此追责具体账号；`success` 表示 HTTP 状态小于 400，不等于业务内容必然变化。
 
-状态存于当前 coordinator 的 DO，最多保留 200 条且最长 7 天，过期在读取/追加时清理，不为清理单独调度。新增 D1 写入为零；备份不包含 DO 审计记录。GET 不产生审计记录。DO 状态必须由 owning coordinator 持久化以支持跨重启；不同实例或对象不是集中审计系统。
+当前 coordinator 在 DO 中持久化审计状态，最多保留 200 条且最长 7 天，读取和追加时清理过期记录，无需单独调度。审计不增加 D1 写入，业务备份不包含这些记录。`GET /api/audit` 查询本身不产生记录。`GET /api/audit/export` 与业务备份下载属于白名单操作，管理员导出后会新增一条操作记录，后续查询的匹配数可能因此变化。各 coordinator 的记录彼此独立。
 
-管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`，未知、重复或不在审计白名单中的参数拒绝。过滤先于最新优先分页，游标仍为匹配项的递增 ID；响应额外回显非敏感且已校验的 `filters`。继续分页时必须沿用相同 `action`/`outcome` 过滤条件；更换过滤条件后旧游标不再代表同一结果集。分页游标之前被保留策略删除的记录不会恢复，序列号允许有缺口。普通用户和匿名请求不能读取。无 coordinator 时应返回 503 而不是虚构空日志。
+管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
+
+查询与[审计导出](audit-export.md)共用时间和动作筛选规则。`GET /api/audit?since=2026-12-12T12:00:00.000Z&outcome=failed&limit=10` 返回指定时刻及之后的失败记录，每页最多 10 条。十八期新增 `until`，可单独使用，也可与 `since` 合用。两端均包含指定毫秒，相等时只选该毫秒。时间必须是有效的 UTC 时间，精确到三位毫秒并以 `Z` 结尾。未来时间、空值、无效日历日期和起点晚于终点均返回 400。查询响应的 `filters` 仅在显式传入时包含对应的时间字段。
+
+顶层 `matchingEntries` 是当前保留记录中同时符合 `since`、`until`、`action` 和 `outcome` 的条数，在应用 `before` 和 `limit` 前计算。`retention` 始终统计全部保留记录，最老记录按事件时间 `at` 确定。响应按审计 ID 倒序分页。继续翻页时沿用相同筛选条件，把 `nextCursor` 作为下一次的 `before`，仅获取 ID 小于游标的匹配项。每次请求都读取当前保留窗口，新增或过期记录可能改变总数，分页无法恢复已清理的记录。
+
+二十二期新增顶层 `matchingSummary`，便于下载前核对与 `matchingEntries` 对应的全部匹配记录。即使当前页为空，汇总仍按应用 `before` 和 `limit` 之前的样本计算。`byAction`、`byStatus`、`byOutcome`、`byUtcDay` 分别按固定动作、HTTP 状态码、操作结果和 UTC 日期统计。`longestFailureRun` 按筛选后审计 ID 升序查找最长连续失败，长度相同时取第一段，无失败时为 `null`。若事件时间乱序，起止时间也可能倒序。
+
+二十三期增加 `matchingSummary.byActionOutcome`，按固定动作名升序提供每种动作的 `success`、`rejected`、`failed` 与 `total` 数量。各行结果数量之和等于该行 `total`；每种结果列汇总等于 `byOutcome` 对应值，所有 `total` 之和等于 `matchingEntries`。这有助于在导出前定位具体失败操作类型。仅包含当前匹配样本中出现的动作，不暴露身份或请求详情。
+
+二十四期新增 `matchingSummary.longestFailureRunByAction`，按动作名升序列出每种动作最长的一段连续失败，便于识别穿插在其他操作之间的重复失败。每项包含 `action`、次数 `count`、首尾记录时间 `from` 和 `through`。仅列出有失败记录的动作，无失败时返回 `[]`。
+
+计算采用筛选后、分页前的记录，按审计 ID 升序统计。同一动作的成功或拒绝会中断该动作的连续失败，其他动作不影响计数。长度相同时保留第一段，时间戳可能倒序。使用 `outcome=failed` 会过滤掉全部成功和拒绝记录，使同一动作的所有匹配失败合并为一段。要检查连续性，请省略该筛选条件。
+
+二十五期新增 `matchingSummary.failureRunOutcomesByAction`，按动作名升序列出出现过失败的动作。每段连续失败只计一次。下一条同动作记录为成功时计入 `followedBySuccess`，为拒绝时计入 `followedByRejection`。若该动作在匹配样本中以失败结束，`trailing` 给出末段的 `count`、`from` 和 `through`，否则为 `null`。其他动作不会中断连续失败。
+
+二十六期新增 `matchingSummary.longestFailureRunElapsedByAction`，按动作名升序列出事件时间跨度最大的连续失败段。每项包含 `count`、事件时间范围 `from`、`through` 和 `elapsedMs`。跨度取该段所有事件时间的最早与最晚值；跨度相同时保留按审计 ID 升序遇到的第一段，单个失败事件跨度为零。审计 ID 定义连续段，事件时间可能乱序，因此该字段只描述观测到的时间范围，不代表请求耗时或故障持续时间。查询过滤和分页语义不变。
+
+统计沿用筛选后、分页前的审计 ID 顺序。`outcome=failed` 会隐藏后续成功和拒绝，各动作只剩一段末尾失败。单凭匹配样本无法判断操作是否为同一次请求的重试，也无法确认故障是否已恢复。
+
+用相同筛选条件导出时，去掉 `before` 和 `limit`。保留记录不变时，JSON 和 NDJSON 的 `summary` 均与 `matchingSummary` 一致。查询不会冻结审计窗口，两次请求之间可能有新增、到期或淘汰的记录。
+
+Phase 12 adds `retention.retainedEntries` and `retention.capacityPercent` to the
+response. They report the current normalized, unfiltered retained entry count
+and its percentage of the fixed 200-entry cap, rounded to one decimal place.
+This is bounded retention-pressure context, not a completeness signal; the
+seven-day expiry and pagination behavior are unchanged.
+
+Phase 13 adds `retention.expiringWithin24Hours`, the count of currently
+retained entries whose seven-day expiry is within the next 24 hours. It is
+bounded by the same 200-entry cap and reports retention turnover context only;
+it does not extend, reorder, or otherwise change retention.
+
+Phase 14 adds `retention.oldestEntryAgeMs`, the age of the oldest currently
+retained entry at response time, clamped to zero for clock skew and null when
+the log is empty. It describes retained-window span only and does not change
+retention or pagination.
+
+Phase 15 adds `retention.expiringByOutcome`, a fixed-key breakdown of entries
+within 24 hours of the seven-day expiry by `success`, `rejected`, and `failed`.
+Its counts sum to `expiringWithin24Hours`; it exposes no identities and does
+not change expiry or pagination.
+
+Phase 16 adds `retention.nextExpiryAt`, the UTC expiry instant of the oldest
+entry currently within the next-24-hour expiry window. It is null when no
+retained entry is due to expire within that window and does not change cleanup.
+
+## 十八期 到期前导出
+
+`retention.expiringByAction` 按固定动作名升序列出 `{ action, count }`，各项数量之和等于 `expiringWithin24Hours`。只列出有记录的动作。`retention.expiringThrough` 是这些记录中最晚的事件时间 `at`，包含恰好在 24 小时后到期的记录。无待到期记录时分别返回 `[]` 和 `null`。
+
+十九期新增 `retention.expiryByAction`，按动作名升序列出所有当前保留动作及 `{ action, retained, expiringWithin24Hours, nextExpiryAt }`。`nextExpiryAt` 是该动作最早单条记录的七天过期时刻，即 `at + 7 * 24h`。未来 24 小时到期计数按保留记录计算，完整覆盖时间乱序及当前游标页之外的记录。它提供到期时刻估算，不冻结后续淘汰顺序。
+
+二十期新增 `retention.recentActivity`，统计查询时刻往前 24 小时内仍保留的操作。`entries` 为总数，`byOutcome` 固定包含三类结果，`byAction` 按固定动作名升序。统计覆盖最多 200 条保留记录，不受筛选、游标或分页影响。操作频繁时，较早的记录可能已被淘汰。
+
+`recentActivity.since` 和 `recentActivity.until` 为包含两端的 UTC 毫秒时间，可直接用作 `GET /api/audit/export` 的同名参数。保留记录不变时，导出的 `count`、`summary.byOutcome` 和 `summary.byAction` 分别与这三项统计一致。两次请求间仍可能发生容量淘汰，时间范围不会冻结记录。
+
+二十一期新增 `retention.sequenceGaps`，按审计 ID 升序扫描当前规范化保留项，仅统计相邻保留 ID 之间的间隔。`adjacentGapCount` 为存在间隔的相邻对数量；`omittedIdCount` 为这些 ID 差中间的 ID 数量总和；`largestGap` 为最大的相邻 ID 差（没有间隔时为 `null`）。不推断第一个保留 ID 之前或最后一个之后的间隔。该摘要不受查询筛选、游标或分页影响，且只描述最多 200 条当前保留记录。间隔可能由七天留存淘汰、容量截断或非审计操作造成，不能证明日志丢失或完整性。
+
+若 `expiringThrough` 有值，可将它作为 `GET /api/audit/export?until=<时间>` 的截止时间。只传 `until` 且保留记录未变时，导出的 `summary.byAction` 与 `retention.expiringByAction` 一致。可叠加 `action` 只下载一种操作。`nextExpiryAt` 表示全局最早清理时间；`expiryByAction[].nextExpiryAt` 表示对应动作最早清理时间，用作全局截止时间会选到其他记录。两次请求间仍可能发生过期或容量淘汰。
 
 这是有界运维留痕，不是不可篡改、不可抵赖或完整安全审计。记录处理异常只输出固定 `audit_record_deferred`，不得使已完成业务变成失败响应；DO 持久化整体失败仍沿用既有失败行为。原始错误不进入审计；异常响应沿应用已有错误脱敏逻辑处理。

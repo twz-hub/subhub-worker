@@ -10,6 +10,9 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   const input = { ...state, entries: state.entries.map(entry => ({ ...entry, password: 'PRIVATE_PASSWORD' })) };
   const json = JSON.parse(auditExport(input, new URL('https://panel.invalid/api/audit/export'), now).text);
   assert.equal(json.count, 2);
+  assert.deepEqual(json.summary.longestFailureRunByAction, []);
+  assert.deepEqual(json.summary.longestFailureRunElapsedByAction, []);
+  assert.deepEqual(json.summary.failureRunOutcomesByAction, []);
   assert.equal(json.completeHistory, false);
   assert.deepEqual(json.timeRange, { from: new Date(now - 1000).toISOString(), through: new Date(now).toISOString() });
   assert.deepEqual(json.timeRangeAgeMs, { oldest: 1000, newest: 0 });
@@ -23,6 +26,10 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   assert.deepEqual(json.summary.byAction, [
     { action: 'POST /api/nodes/import', count: 1 },
     { action: 'POST /api/users/delete', count: 1 },
+  ]);
+  assert.deepEqual(json.summary.byActionOutcome, [
+    { action: 'POST /api/nodes/import', success: 1, rejected: 0, failed: 0, total: 1 },
+    { action: 'POST /api/users/delete', success: 0, rejected: 1, failed: 0, total: 1 },
   ]);
   assert.doesNotMatch(JSON.stringify(json), /PRIVATE_PASSWORD|password/);
   const lines = auditExport(input, new URL('https://panel.invalid/api/audit/export?format=ndjson&since=2026-12-12T12%3A00%3A00.000Z'), now)
@@ -46,6 +53,13 @@ test('audit export summary follows since filter and remains bounded and determin
   assert.deepEqual(result.ageDistribution, { underOneHour: 1, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0 });
   assert.deepEqual(result.summary, {
     byAction: [{ action: 'POST /api/restore', count: 1 }],
+    byActionOutcome: [{ action: 'POST /api/restore', success: 0, rejected: 0, failed: 1, total: 1 }],
+    longestFailureRunByAction: [{ action: 'POST /api/restore', count: 1,
+      from: new Date(now).toISOString(), through: new Date(now).toISOString() }],
+    longestFailureRunElapsedByAction: [{ action: 'POST /api/restore', count: 1, elapsedMs: 0,
+      from: new Date(now).toISOString(), through: new Date(now).toISOString() }],
+    failureRunOutcomesByAction: [{ action: 'POST /api/restore', followedBySuccess: 0, followedByRejection: 0,
+      trailing: { count: 1, from: new Date(now).toISOString(), through: new Date(now).toISOString() } }],
     byStatus: [{ status: 500, count: 1 }],
     byOutcome: { success: 0, rejected: 0, failed: 1 },
     byUtcDay: [{ day: '2026-12-12', count: 1, byOutcome: { success: 0, rejected: 0, failed: 1 } }],
@@ -66,6 +80,9 @@ test('audit export applies exact fixed action and outcome filters to entries and
   assert.deepEqual(result.summary.byOutcome, { success: 0, rejected: 1, failed: 0 });
   assert.deepEqual(result.summary.byStatus, [{ status: 403, count: 1 }]);
   assert.deepEqual(result.summary.byAction, [{ action: 'POST /api/settings', count: 1 }]);
+  assert.deepEqual(result.summary.byActionOutcome, [
+    { action: 'POST /api/settings', success: 0, rejected: 1, failed: 0, total: 1 },
+  ]);
   assert.deepEqual(result.summary.byUtcDay, [{ day: '2026-12-12', count: 1, byOutcome: { success: 0, rejected: 1, failed: 0 } }]);
 });
 
@@ -92,6 +109,20 @@ test('audit export summarizes the longest consecutive failed-operation run withi
   assert.deepEqual(result.summary.longestFailureRun, {
     count: 2, from: new Date(now - 5000).toISOString(), through: new Date(now - 4000).toISOString(),
   });
+  assert.deepEqual(result.summary.longestFailureRunByAction, [{ action: 'POST /api/settings', ...result.summary.longestFailureRun }]);
+  const ndjson = auditExport(state, new URL('https://panel.invalid/api/audit/export?format=ndjson'), now);
+  const metadata = JSON.parse(ndjson.text.split('\n')[0]);
+  assert.deepEqual(metadata.summary.failureRunOutcomesByAction, [
+    { action: 'POST /api/restore', followedBySuccess: 0, followedByRejection: 0,
+      trailing: { count: 1, from: new Date(now - 1000).toISOString(), through: new Date(now - 1000).toISOString() } },
+    { action: 'POST /api/settings', followedBySuccess: 1, followedByRejection: 0,
+      trailing: { count: 1, from: new Date(now - 2000).toISOString(), through: new Date(now - 2000).toISOString() } },
+  ]);
+  assert.deepEqual(result.summary.failureRunOutcomesByAction, metadata.summary.failureRunOutcomesByAction.slice(1));
+  assert.deepEqual(metadata.summary.longestFailureRunByAction, [
+    { action: 'POST /api/restore', count: 1, from: new Date(now - 1000).toISOString(), through: new Date(now - 1000).toISOString() },
+    ...result.summary.longestFailureRunByAction,
+  ]);
   const empty = JSON.parse(auditExport(null, new URL('https://panel.invalid/api/audit/export'), now).text);
   assert.equal(empty.summary.longestFailureRun, null);
 });

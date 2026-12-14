@@ -35,20 +35,41 @@ export interface DedupPolicyV2Plan {
     duplicateIds: string[];
     memberCount: number;
     sourceIds: string[];
-    sourceCoverage: { distinctSources: number; sourceLinks: number; singleSourceMembers: number;
-      multiSourceMembers: number; unattributedMembers: number };
+    sourceCoverage: { distinctSources: number; sourceLinks: number; duplicateOnlySources: number;
+      singleDuplicateSources: number; singleSourceMembers: number;
+      multiSourceMembers: number; multiSourceMemberPercent: number; unattributedMembers: number };
     keeperSourceCount: number;
     membersWithConfiguredSourcePriority: number;
     keeperPinned: boolean;
     keeperReason: DedupKeeperReason;
+    keeperDecision: { runnerUpId: string | null; comparedMembers: number; decisiveCriterion: DedupKeeperReason | null;
+      precedingTieBreaks: DedupKeeperReason[] };
+    keeperMissingFieldCount: number;
+    keeperConflictingFieldCount: number;
     fullyPopulatedConflictFields: number;
-    fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number }>;
+    fieldAvailability: Array<{ field: string; keeperPresent: boolean; duplicatePresent: number;
+      keeperOnly: boolean; duplicateOnly: boolean; shared: boolean }>;
+    fieldConflicts: Array<{ field: string; nodeIds: string[]; distinctValueCount: number;
+      keeperValuePresent: boolean; keeperValueMembers: number | null; otherValueMembers: number | null;
+      keeperAgreementPercent: number | null }>;
     fieldGaps: Array<{ field: string; presentNodeIds: string[]; missingNodeIds: string[] }>;
     fieldCoverage: Array<{ field: string; presentNodes: number; missingNodes: number; state: 'complete' | 'partial' | 'absent' }>;
   }>;
-  conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number;
+  conflicts: Array<{ ids: string[]; identityCount: number; distinctSources: number; sharedSourceCount: number;
+    commonSourceCount: number; maxIdentitiesPerSource: number;
+    identityPairSourceOverlap: { possiblePairs: number; overlappingPairs: number; disjointPairs: number; overlappingPairPercent: number };
+    identitiesWithoutSource: number; identitiesWithExactlyOneSource: number; identitiesWithMultipleSources: number;
+    sharedNameCount: number; identitiesWithSharedNames: number;
+    sameSourceNameCount: number; sourcesWithNameCollisions: number;
     reason: 'same-endpoint-different-identity' }>;
-  counts: { nodes: number; candidateGroups: number; redundantNodes: number; conflictGroups: number };
+  counts: { nodes: number; candidateGroups: number; groupsWithDuplicateOnlySources: number;
+    groupsWithKeeperOnlyFields: number; groupsWithDuplicateOnlyFields: number; groupsWithComplementaryFields: number;
+    fieldComplementarity: Array<{ field: typeof fields[number]; keeperMissingGroups: number;
+      duplicateAvailableGroups: number; fillableKeeperGaps: number }>;
+    redundantNodes: number; conflictGroups: number; conflictGroupsWithSharedSources: number; conflictGroupsWithSharedNames: number;
+    conflictGroupsWithSameSourceNameCollisions: number; conflictGroupsWithCommonSources: number;
+    keeperConflictBalance: { missing: number; minority: number; tied: number; majority: number };
+    keeperReasons: Record<DedupKeeperReason, number> };
 }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
@@ -97,20 +118,14 @@ function normalizeNode(value: unknown): Node {
       raw.sourceIds !== undefined && (!Array.isArray(raw.sourceIds) || raw.sourceIds.some(value => !validId(value)))) throw invalid('去重节点标识无效');
   for (const field of fields) {
     const fieldValue = raw[field];
-    if (fieldValue !== undefined && (typeof fieldValue === 'object' && fieldValue !== null || typeof fieldValue === 'string' && fieldValue.length > DEDUP_POLICY_V2_LIMITS.fieldValueLength)) {
+    if (fieldValue != null && typeof fieldValue !== 'boolean' && !Number.isFinite(fieldValue) &&
+        !(typeof fieldValue === 'string' && fieldValue.length <= DEDUP_POLICY_V2_LIMITS.fieldValueLength)) {
       throw invalid('去重节点字段无效');
     }
   }
   const normalized = raw as unknown as DedupPolicyV2Input;
   return { ...normalized, sourceIds: sourceIds(normalized),
     fingerprint: raw.fingerprint.toLowerCase(), endpointFingerprint: raw.endpointFingerprint?.toLowerCase() };
-}
-
-function fieldKey(value: unknown): string {
-  if (value === undefined) return 'undefined';
-  if (value === null) return 'null';
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return typeof value + ':' + String(value);
-  return 'object';
 }
 
 function keeperRank(node: Node, policy: DedupPolicyV2): [number, number, number, string, string] {
@@ -142,12 +157,31 @@ function compareNode(left: Node, right: Node, policy: DedupPolicyV2): number {
 
 function keeperReason(keeper: Node, runnerUp: Node, policy: DedupPolicyV2): DedupKeeperReason {
   const keeperRank = keeperRankValue(keeper, policy), runnerUpRank = keeperRankValue(runnerUp, policy);
-  const firstDifference = keeperRank.findIndex((value, index) => value !== runnerUpRank[index]);
-  if (firstDifference === 0) return policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority';
-  if (firstDifference === 1) return policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority';
-  if (firstDifference === 2) return 'configured_source_priority';
-  if (firstDifference === 3) return 'created_order';
+  const firstDifference = keeperRank.findIndex((value, criterionIndex) => value !== runnerUpRank[criterionIndex]);
+  return keeperCriterion(firstDifference, policy);
+}
+
+function keeperCriterion(criterionIndex: number, policy: DedupPolicyV2): DedupKeeperReason {
+  if (criterionIndex === 0) return policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority';
+  if (criterionIndex === 1) return policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority';
+  if (criterionIndex === 2) return 'configured_source_priority';
+  if (criterionIndex === 3) return 'created_order';
   return 'stable_id';
+}
+
+function keeperCriteria(policy: DedupPolicyV2): DedupKeeperReason[] {
+  return [policy.keeperPriority === 'pinned-first' ? 'pinned_priority' : 'manual_priority',
+    policy.keeperPriority === 'pinned-first' ? 'manual_priority' : 'pinned_priority',
+    'configured_source_priority', 'created_order', 'stable_id'];
+}
+
+function keeperDecision(keeper: Node, runnerUp: Node | undefined, policy: DedupPolicyV2) {
+  if (!runnerUp) return { runnerUpId: null, comparedMembers: 1, decisiveCriterion: null, precedingTieBreaks: [] };
+  const keeperRank = keeperRankValue(keeper, policy), runnerUpRank = keeperRankValue(runnerUp, policy);
+  const firstDifference = keeperRank.findIndex((value, criterionIndex) => value !== runnerUpRank[criterionIndex]);
+  const criteria = keeperCriteria(policy);
+  const precedingTieBreaks = criteria.slice(0, firstDifference);
+  return { runnerUpId: runnerUp.id, comparedMembers: 2, decisiveCriterion: keeperCriterion(firstDifference, policy), precedingTieBreaks };
 }
 
 export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): DedupPolicyV2Plan {
@@ -168,53 +202,159 @@ export function buildDedupPolicyV2(input: unknown, policyInput?: unknown): Dedup
     }
   }
   const groups: DedupPolicyV2Plan['groups'] = [];
+  const keeperConflictBalance = { missing: 0, minority: 0, tied: 0, majority: 0 };
   for (const members of identities.values()) {
     if (members.length < 2) continue;
     const ordered = [...members].sort((a, b) => compareNode(a, b, policy));
     const keeper = ordered[0];
     const duplicateIds = ordered.slice(1).map(node => node.id).sort(compareText);
-    const sourceIds = [...new Set(members.flatMap(node => node.sourceIds))].sort(compareText);
+    const membersPerSource = new Map<string, number>();
+    for (const member of members) for (const sourceId of member.sourceIds) {
+      membersPerSource.set(sourceId, (membersPerSource.get(sourceId) ?? 0) + 1);
+    }
+    const sourceIds = [...membersPerSource.keys()].sort(compareText);
+    const keeperSources = new Set(keeper.sourceIds);
+    const duplicateOnly = sourceIds.filter(sourceId => !keeperSources.has(sourceId));
     const sourceLinks = members.reduce((sum, node) => sum + node.sourceIds.length, 0);
     const singleSourceMembers = members.filter(node => node.sourceIds.length === 1).length;
     const multiSourceMembers = members.filter(node => node.sourceIds.length > 1).length;
     const unattributedMembers = members.filter(node => node.sourceIds.length === 0).length;
     const membersWithConfiguredSourcePriority = members.filter(node =>
       node.sourceIds.some(sourceId => policy.sourcePriority.includes(sourceId))).length;
-    const fieldConflicts: Array<{ field: typeof fields[number]; nodeIds: string[]; distinctValueCount: number }> = [];
+    const fieldConflicts: DedupPolicyV2Plan['groups'][number]['fieldConflicts'] = [];
     const fieldGaps: DedupPolicyV2Plan['groups'][number]['fieldGaps'] = [];
     const fieldCoverage: DedupPolicyV2Plan['groups'][number]['fieldCoverage'] = [];
+    const fieldAvailability: DedupPolicyV2Plan['groups'][number]['fieldAvailability'] = [];
     for (const field of fields) {
-      const present = members.filter(node => (node as unknown as Record<string, unknown>)[field] !== undefined);
+      const present = members.filter(node => node[field] !== undefined);
+      const keeperPresent = keeper[field] !== undefined;
+      const duplicatePresent = present.length - (keeperPresent ? 1 : 0);
+      fieldAvailability.push({ field, keeperPresent, duplicatePresent, keeperOnly: keeperPresent && duplicatePresent === 0,
+        duplicateOnly: !keeperPresent && duplicatePresent > 0, shared: keeperPresent && duplicatePresent > 0 });
       const missing = members.length - present.length;
-      const values = new Set(present.map(node => fieldKey((node as unknown as Record<string, unknown>)[field])));
-      if (values.size > 1) fieldConflicts.push({ field, nodeIds: present.map(node => node.id).sort(compareText), distinctValueCount: values.size });
+      const values = new Map<unknown, number>();
+      for (const node of present) values.set(node[field], (values.get(node[field]) ?? 0) + 1);
+      if (values.size > 1) {
+        const keeperValueMembers = values.get(keeper[field]) ?? null;
+        const otherValueMembers = keeperValueMembers === null ? null : present.length - keeperValueMembers;
+        if (keeperValueMembers === null || otherValueMembers === null) keeperConflictBalance.missing++;
+        else if (keeperValueMembers < otherValueMembers) keeperConflictBalance.minority++;
+        else if (keeperValueMembers === otherValueMembers) keeperConflictBalance.tied++;
+        else keeperConflictBalance.majority++;
+        fieldConflicts.push({ field, nodeIds: present.map(node => node.id).sort(compareText), distinctValueCount: values.size,
+          keeperValuePresent: keeperValueMembers !== null, keeperValueMembers, otherValueMembers,
+          keeperAgreementPercent: keeperValueMembers === null ? null : Math.round(keeperValueMembers * 1000 / present.length) / 10 });
+      }
       fieldCoverage.push({ field, presentNodes: present.length, missingNodes: missing,
         state: present.length === 0 ? 'absent' : missing === 0 ? 'complete' : 'partial' });
       if (present.length && present.length < members.length) fieldGaps.push({ field,
         presentNodeIds: present.map(node => node.id).sort(compareText),
-        missingNodeIds: members.filter(node => (node as unknown as Record<string, unknown>)[field] === undefined)
+        missingNodeIds: members.filter(node => node[field] === undefined)
           .map(node => node.id).sort(compareText) });
     }
     groups.push({ keeperId: keeper.id, duplicateIds, memberCount: members.length, sourceIds,
-      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, singleSourceMembers, multiSourceMembers, unattributedMembers },
+      sourceCoverage: { distinctSources: sourceIds.length, sourceLinks, duplicateOnlySources: duplicateOnly.length,
+        singleDuplicateSources: duplicateOnly.filter(sourceId => membersPerSource.get(sourceId) === 1).length,
+        singleSourceMembers,
+        multiSourceMembers, multiSourceMemberPercent: Math.round(multiSourceMembers * 1000 / members.length) / 10,
+        unattributedMembers },
       keeperSourceCount: keeper.sourceIds.length, membersWithConfiguredSourcePriority, keeperPinned: !!keeper.pinned,
       keeperReason: keeperReason(keeper, ordered[1], policy),
+      keeperDecision: keeperDecision(keeper, ordered[1], policy),
+      keeperMissingFieldCount: fields.filter(field => keeper[field] === undefined).length,
+      keeperConflictingFieldCount: fieldConflicts.filter(conflict => conflict.keeperValuePresent).length,
       fullyPopulatedConflictFields: fieldConflicts.filter(conflict =>
         fieldCoverage.find(coverage => coverage.field === conflict.field)?.state === 'complete').length,
-      fieldConflicts, fieldGaps, fieldCoverage });
+      fieldConflicts, fieldGaps, fieldCoverage, fieldAvailability });
   }
   const conflicts: DedupPolicyV2Plan['conflicts'] = [];
   for (const members of endpoints.values()) {
     const identityCount = new Set(members.map(node => node.fingerprint)).size;
     if (identityCount < 2) continue;
-    const distinctSources = new Set(members.flatMap(node => node.sourceIds)).size;
-    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources,
+    const sourcesByIdentity = new Map<string, Set<string>>();
+    const byName = new Map<string, { identities: Set<string>; firstBySource: Map<string, string> }>();
+    const collidingNames = new Set<string>(), collidingSources = new Set<string>();
+    for (const member of members) {
+      const sources = sourcesByIdentity.get(member.fingerprint) || new Set<string>();
+      for (const sourceId of member.sourceIds) sources.add(sourceId);
+      sourcesByIdentity.set(member.fingerprint, sources);
+      if (typeof member.name === 'string' && member.name.trim()) {
+        const named = byName.get(member.name) ?? { identities: new Set<string>(), firstBySource: new Map<string, string>() };
+        named.identities.add(member.fingerprint);
+        byName.set(member.name, named);
+        for (const source of member.sourceIds) {
+          const first = named.firstBySource.get(source);
+          if (first === undefined) named.firstBySource.set(source, member.fingerprint);
+          else if (first !== member.fingerprint) {
+            collidingNames.add(member.name);
+            collidingSources.add(source);
+          }
+        }
+      }
+    }
+    const identitiesPerSource = new Map<string, number>();
+    let identitiesWithoutSource = 0, identitiesWithExactlyOneSource = 0, identitiesWithMultipleSources = 0;
+    for (const sources of sourcesByIdentity.values()) {
+      if (sources.size === 0) identitiesWithoutSource++;
+      else if (sources.size === 1) identitiesWithExactlyOneSource++;
+      else identitiesWithMultipleSources++;
+      for (const source of sources) identitiesPerSource.set(source, (identitiesPerSource.get(source) ?? 0) + 1);
+    }
+    let sharedSourceCount = 0, commonSourceCount = 0, maxIdentitiesPerSource = 0;
+    for (const count of identitiesPerSource.values()) {
+      if (count > 1) sharedSourceCount++;
+      if (count === identityCount) commonSourceCount++;
+      maxIdentitiesPerSource = Math.max(maxIdentitiesPerSource, count);
+    }
+    let overlappingPairs = 0;
+    const identitySources = [...sourcesByIdentity.values()];
+    for (let leftIndex = 0; leftIndex < identitySources.length; leftIndex++) {
+      for (let rightIndex = leftIndex + 1; rightIndex < identitySources.length; rightIndex++) {
+        if ([...identitySources[leftIndex]].some(source => identitySources[rightIndex].has(source))) overlappingPairs++;
+      }
+    }
+    const possiblePairs = identityCount * (identityCount - 1) / 2;
+    const disjointPairs = possiblePairs - overlappingPairs;
+    const sharedNames = [...byName.values()].filter(named => named.identities.size > 1);
+    conflicts.push({ ids: members.map(node => node.id).sort(compareText), identityCount, distinctSources: identitiesPerSource.size,
+      sharedSourceCount, commonSourceCount, maxIdentitiesPerSource,
+      identityPairSourceOverlap: { possiblePairs, overlappingPairs, disjointPairs,
+        overlappingPairPercent: possiblePairs === 0 ? 0 : Math.round(overlappingPairs * 1000 / possiblePairs) / 10 },
+      identitiesWithMultipleSources,
+      identitiesWithoutSource, identitiesWithExactlyOneSource,
+      sharedNameCount: sharedNames.length, identitiesWithSharedNames: new Set(sharedNames.flatMap(named => [...named.identities])).size,
+      sameSourceNameCount: collidingNames.size, sourcesWithNameCollisions: collidingSources.size,
       reason: 'same-endpoint-different-identity' });
   }
   if (groups.length + conflicts.length > DEDUP_POLICY_V2_LIMITS.groups) throw invalid('去重候选组超过数量上限');
   groups.sort((a, b) => compareText(a.keeperId, b.keeperId));
   conflicts.sort((a, b) => compareText(a.ids[0], b.ids[0]));
+  const keeperReasons: Record<DedupKeeperReason, number> = {
+    manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0,
+  };
+  for (const group of groups) keeperReasons[group.keeperReason]++;
+  const fieldComplementarity = fields.map(field => {
+    let keeperMissingGroups = 0, duplicateAvailableGroups = 0, fillableKeeperGaps = 0;
+    for (const group of groups) {
+      const availability = group.fieldAvailability.find(item => item.field === field)!;
+      if (!availability.keeperPresent) keeperMissingGroups++;
+      if (availability.duplicatePresent > 0) duplicateAvailableGroups++;
+      if (!availability.keeperPresent && availability.duplicatePresent > 0) fillableKeeperGaps++;
+    }
+    return { field, keeperMissingGroups, duplicateAvailableGroups, fillableKeeperGaps };
+  });
   return { version: 2, scope: 'non_destructive_cross_source_dedup_plan', policy, groups, conflicts,
     counts: { nodes: input.length, candidateGroups: groups.length,
-      redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length } };
+      groupsWithDuplicateOnlySources: groups.filter(group => group.sourceCoverage.duplicateOnlySources > 0).length,
+      groupsWithKeeperOnlyFields: groups.filter(group => group.fieldAvailability.some(field => field.keeperOnly)).length,
+      groupsWithDuplicateOnlyFields: groups.filter(group => group.fieldAvailability.some(field => field.duplicateOnly)).length,
+      groupsWithComplementaryFields: groups.filter(group => group.fieldAvailability.some(field => field.keeperOnly) &&
+        group.fieldAvailability.some(field => field.duplicateOnly)).length,
+      fieldComplementarity,
+      redundantNodes: groups.reduce((sum, group) => sum + group.duplicateIds.length, 0), conflictGroups: conflicts.length,
+      conflictGroupsWithSharedSources: conflicts.filter(conflict => conflict.sharedSourceCount > 0).length,
+      conflictGroupsWithCommonSources: conflicts.filter(conflict => conflict.commonSourceCount > 0).length,
+      conflictGroupsWithSharedNames: conflicts.filter(conflict => conflict.sharedNameCount > 0).length,
+      conflictGroupsWithSameSourceNameCollisions: conflicts.filter(conflict => conflict.sameSourceNameCount > 0).length,
+      keeperConflictBalance, keeperReasons } };
 }

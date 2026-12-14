@@ -19,8 +19,121 @@ external storage, retention, or a production backup schedule.
 
 Migration `0005_backup_integrity.sql` adds a nullable SHA-256 digest to automatic
 backup metadata. New backups store the digest in the same transaction as their
-UTF-8 size and ordered chunks. Download checks consecutive chunk indexes, size,
-valid bounded backup JSON (a top-level object with a `nodes` array) and the digest before releasing the body. The same root shape is enforced before serialization so malformed internal payloads are not emitted as downloadable backups. Serialization also validates its produced JSON against that bounded parser, so inherited or custom `toJSON` hooks cannot emit a malformed root or omit the backup body. A damaged backup is rejected with a fixed validation error; its content is never returned.
+UTF-8 size and ordered chunks of at most 100,000 JavaScript characters (at most
+`ceil(32 MiB / 100,000)` chunks). Download bounds the number of fetched chunks
+and rejects oversized individual chunks before joining them, then checks
+consecutive chunk indexes, size, valid bounded backup JSON (a top-level object
+with a `nodes` array) and the digest before releasing the body. UTF-8 size is
+counted directly from UTF-16 code units, avoiding a second full-size encoded
+buffer during integrity checks. The same root shape is enforced before
+serialization so malformed internal payloads are not emitted as downloadable
+backups. Serialization also validates its produced JSON against that bounded
+parser, so inherited or custom `toJSON` hooks cannot emit a malformed root or
+omit the backup body. Exceptions from custom serialization hooks map to the
+same fixed invalid-backup error without exposing implementation details.
+Versionless backups remain accepted as legacy input. If `version` is present,
+it must be a safe integer from 1 through 3; malformed or newer versions are
+rejected before restore rather than being interpreted with older semantics.
+Phase 18 also checks the optional sections when parsing and serializing a
+backup. A present `tokens` array can contain up to 500 entries and a present
+`subs` array up to 100. Each must be an array even when empty. Omit either
+field to keep the corresponding target records on restore. An explicit empty
+array clears those records. `settings` accepts an object, `null` or omission.
+The last two use the existing restore defaults. A malformed section fails
+before the restore reads the target business inventory. Automatic backup
+downloads apply the same checks even if the stored size and digest match.
+Restore responses retain the aggregate `skipped_bad` count and also report
+`skipped_invalid_nodes`, `skipped_id_conflicts`, and `merged_duplicate_nodes`.
+These disjoint counts explain whether records were rejected as malformed,
+discarded because one backup ID named different node identities, or folded
+into an equivalent node. Duplicate folding remains part of `skipped_bad` for
+backwards compatibility; it is not itself a restore failure.
+
+Phase 21 adds `skipped_invalid_node_reasons` to successful restore responses.
+`malformed_record` counts nulls, primitives and arrays. `missing_required_fields`
+counts objects where either `name` or `detail` fails the existing truthiness
+check. `invalid_detail` covers failures during node normalization, fingerprint
+calculation or record conversion. These counts sum to `skipped_invalid_nodes`.
+They contain no node IDs, names, endpoints or exception messages. Restore still
+rejects a nonempty list with no valid nodes before loading the target inventory.
+
+Phase 22 adds `skipped_id_conflict_reasons` with the fixed key
+`backup_id_reused_with_different_identity`. Its count equals the existing
+`skipped_id_conflicts` total: an input record reused an ID already associated
+with a different normalized node identity. Equivalent nodes continue to be
+reported as `merged_duplicate_nodes`. The summary does not expose the
+conflicting ID, identity or record data and does not change conflict handling
+or restore atomicity.
+
+Phase 23 adds `subscription_node_references` to a successful restore response.
+It summarizes node links in the restored subscription list (or the existing
+list when the backup omits that section): `total` is the input link count;
+`restored` counts unique links that resolve to a restored node;
+`missing_nodes` counts links with no node after normalization;
+`duplicates_removed` counts extra links after different old IDs map to the
+same restored node or the same link is repeated. These disjoint counts sum to
+`total`. The 5,000-node backup limit bounds unique resolved links, so the
+existing per-subscription cap cannot discard a further unique restored link.
+An older retained subscription can still contain more than 5,000 references;
+references with no node in the restored inventory are counted as missing.
+The aggregate reveals no subscription or node identifiers and does not change
+link repair or restore transactionality.
+
+Phase 24 adds `subscription_reference_coverage` to distinguish subscriptions
+that lost all their links during restore from those already empty. Its `total`
+counts subscriptions in the backup, or retained subscriptions if `subs` was
+omitted. Each contributes to exactly one of four counts.
+
+- `empty_input` counts subscriptions with no input links. Missing, null or
+  non-array `node_ids` in the backup still normalize to an empty list.
+- `fully_resolved` counts nonempty lists where every link resolved. Repeated
+  links and links to equivalent nodes folded into one keeper qualify.
+- `partially_missing` counts lists with both resolved and missing links.
+- `all_missing` counts nonempty lists where no link resolved.
+
+The four counts sum to `total`. An explicit `subs: []` returns all zeros.
+The summary contains no identifiers, URLs or node details. It adds no reads
+or writes and uses the same mapping that repairs subscription links.
+
+Phase 25 adds `restored_node_subscription_coverage` to successful restore
+responses. It counts each restored node once under `unreferenced`,
+`one_subscription` or `multiple_subscriptions`. These three counts sum to
+`restored_nodes`. `max_subscriptions_per_node` gives the highest number of
+distinct subscriptions linking to any one node, or zero when no links remain.
+Each subscription contributes at most once per node after equivalent nodes
+merge and missing or duplicate links are removed. The counts reveal no IDs
+and require no additional database operations. A node without links may be
+manually managed, so check ownership before removing it.
+
+### Phase 26 — Preview a stored business backup
+
+An administrator can send `POST /api/backups/restore-preview` with the JSON
+body `{"name":"subhub-auto-20261214.json"}`. Select an existing backup name
+from `GET /api/backups`. The preview verifies the stored chunks, size and
+available digest, then uses the same record normalization, identity merging,
+reference repair and settings validation as business restore. A missing or
+damaged backup or invalid business data cannot produce a successful preview.
+
+`dryRun` is true and `mutationsPerformed` is false. `impact` projects the
+restore counts and fixed warnings described above. `sections` identifies
+`replace` or `clear` for nodes, and `replace`, `clear` or `preserve` for
+tokens and subscriptions. Settings are rebuilt from defaults plus the
+supported overrides (`replace`), or `defaults` if no overrides survive.
+When `subs` is absent, restore retains and repairs the target subscriptions.
+Preview does not load them, so all three subscription coverage and link
+summaries are `null` and `TARGET_SUBSCRIPTIONS_UNCHECKED` requires review.
+
+Check `reviewReasons` for explicit clears, skipped or merged records,
+missing or duplicate links, subscriptions losing all nodes, settings resets
+and removal of invalid local controller addresses. `LEGACY_SIZE_ONLY` marks
+a stored backup without a digest. Even an empty list of reasons cannot
+guarantee a successful transaction. The preview omits credentials, raw rows
+and identifiers, skips target inventory comparisons, and does not exercise
+database writes, apply optional metadata or replace an isolated drill.
+
+Parsing enforces the same 32 MiB UTF-8 limit before JSON allocation. A damaged
+backup is rejected with a fixed validation error; its content is never
+returned.
 `X-Backup-Integrity: sha256` identifies full digest verification. Older records
 with no digest remain readable with `X-Backup-Integrity: legacy-size`; their
 size, chunk sequence and JSON are checked, but same-size valid JSON tampering
@@ -47,9 +160,24 @@ The archive format `SUBHUB01` uses AES-256-GCM with an authenticated header,
 a fresh 16-byte salt and 12-byte IV for every archive, and a 16-byte tag. Scrypt
 parameters are fixed (`N=32768`, `r=8`, `p=1`, 64 MiB maximum working memory),
 rather than read from untrusted archives. Inputs are bounded to the application's
-32 MiB business-backup limit; archive overhead is 52 bytes. The local tool checks
-JSON syntax, supported top-level fields and the nodes array, but does not replace
-the application's full restore validation.
+32 MiB business-backup limit. Archive overhead is 52 bytes. `encrypt`, `verify`
+and `rekey` check the business version and optional section types and counts
+described above, along with JSON syntax, supported top-level fields and the
+5,000-node limit. Keep `src/json-structure.mjs` with the checkout when running
+the CLI offline. The CLI and Worker use this same scan before parsing the full
+JSON document. They reject duplicate top-level keys even when encoded with
+Unicode escapes. Both enforce a depth of 32, 250,000 containers, 2,500,000
+values including property names, 512 properties per object, 5,000 items per
+array, and 2,048 distinct property names of up to 256 UTF-16 units each.
+The scan checks duplicates only at the root. The Worker also validates metadata
+and individual records during restore. Use the isolated drill to test recovery.
+
+Older versions of the tool could archive JSON with an unsupported business
+version, malformed optional sections, duplicate root keys or excessive JSON
+complexity. If verification fails for one of these reasons,
+`decrypt` still authenticates the archive and can extract its original bytes
+under the previous format checks for local repair. Keep the original archive
+and verify the repaired copy separately before attempting a restore.
 
 Supply `SUBHUB_BACKUP_PASSPHRASE` through the process environment. Use a strong,
 random, unique passphrase stored in a password manager, kept separately from the
@@ -126,3 +254,13 @@ reject missing/reordered chunks, size mismatches and digest corruption. A
 transaction failure injected during restore verifies that the previous business
 inventory survives rollback. For detailed local test diagnostics, run
 `node --import tsx --test tests/backup-archive.test.mjs tests/backup-integrity.test.ts tests/backup-recovery-drill.test.ts`.
+
+## Restore observation coverage
+
+Restore previews and restore results include aggregate
+`impact.restored_node_observation_coverage`: node status counts, presence of a
+last-check timestamp, presence of retained history, and retained history-entry
+count. Status counts partition restored nodes; timestamp and history presence
+each partition them independently. Evidence is counted after normalization,
+deduplication and invalid-node filtering. This does not validate that a
+measurement is fresh or usable and includes no node identity or measurements.

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
-import { API_RATE_LIMITS, type ApiRateLimitState } from '../src/api-rate-limits';
+import { API_RATE_LIMITS, type apiRateLimitView, type ApiRateLimitState } from '../src/api-rate-limits';
 import { FINGERPRINT_VERSION } from '../src/parser';
 import type { Env } from '../src/types';
 
@@ -104,4 +104,36 @@ test('DO normal API saturation preserves staged cancellation and device recovery
   assert.equal((await view.call('/api/me/sessions')).status, 200);
   assert.equal(view.changes(), before);
   assert.equal((view.stored.get('api-rate-limits') as ApiRateLimitState).global.recovery?.count, 2);
+});
+
+test('admin pressure view follows independent owner and global expiries across coordinator restarts', async context => {
+  const view = fixture(context), before = view.changes();
+  view.stored.set('api-rate-limits', { version: 1, global: { heavy: { at: Date.now() - 30_000, count: 80 } },
+    owners: [9, 10, 20].map((count, index) => ({ key: String(index).repeat(64), windows: {
+      heavy: { at: Date.now() - 20_000, count },
+    } })) });
+  const readHeavy = async (path: string) => {
+    view.restart();
+    const response = await view.call(path);
+    assert.equal(response.status, 200);
+    const result = await response.json() as ReturnType<typeof apiRateLimitView>;
+    assert.doesNotMatch(JSON.stringify(result), /private-|[a-f0-9]{64}/);
+    return result.classes.find(item => item.category === 'heavy')!;
+  };
+  const reserved = await readHeavy('/api/rate-limits');
+  assert.equal(reserved.globalPressure, 'fairness');
+  assert.deepEqual(reserved.activeOwnerAdmission, { blockedByGlobal: 0, blockedByOwner: 1, blockedByFairness: 1, allowed: 1 });
+  assert.deepEqual(reserved.blockedOwnerRecovery, { firstWaitMs: 30_000, firstOwners: 1, allWaitMs: 40_000 });
+  assert.deepEqual(reserved.newOwnerAdmission, { state: 'allowed', waitMs: 0 });
+  context.mock.timers.tick(30_000);
+  const reset = await readHeavy('/api/v1/rate-limits');
+  assert.equal(reset.globalPressure, 'normal');
+  assert.deepEqual(reset.activeOwnerAdmission, { blockedByGlobal: 0, blockedByOwner: 1, blockedByFairness: 0, allowed: 2 });
+  assert.deepEqual(reset.blockedOwnerRecovery, { firstWaitMs: 10_000, firstOwners: 1, allWaitMs: 10_000 });
+  context.mock.timers.tick(10_000);
+  const empty = await readHeavy('/api/rate-limits');
+  assert.deepEqual(empty.activeOwnerAdmission, { blockedByGlobal: 0, blockedByOwner: 0, blockedByFairness: 0, allowed: 0 });
+  assert.equal(empty.blockedOwnerRecovery, null);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('api-rate-limits')), /globalPressure|activeOwnerAdmission|blockedOwnerRecovery|newOwnerAdmission|ownerSlotWaitMs/);
+  assert.equal(view.changes(), before);
 });

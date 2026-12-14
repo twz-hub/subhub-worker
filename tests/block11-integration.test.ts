@@ -59,7 +59,7 @@ function fixture(context: TestContext) {
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
-  return { queries, changes, call(path: string, account?: string) {
+  return { queries, changes, sqlite, stored, restart() { coordinator = new SubHubCoordinator(state, env); }, call(path: string, account?: string) {
     const headers = new Headers();
     if (account) {
       const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
@@ -103,13 +103,191 @@ test('node pool plans are bounded read-only selections with strict queries and n
   assert.equal(plan.metrics.inventorySize, 3);
   assert.equal(plan.metrics.retained, 2);
   assert.equal(plan.nextCursorId, 'never');
+  assert.equal(plan.wrap, true);
+  assert.equal(plan.metrics.remainingAfterPage, null);
+  assert.deepEqual(plan.metrics.nextPageOverlap, { repeatedNodes: 1, newNodes: 1 });
+  assert.deepEqual(plan.metrics.priorityBuckets.map((bucket: any) => bucket.selectedBatchPercent), [100, 0, 0]);
+  assert.deepEqual(plan.metrics.priorityBuckets.map((bucket: any) => bucket.checkAtRanges), [
+    { eligible: null, selected: null, deferred: null },
+    { eligible: { oldest: Date.parse('2026-12-01T00:00:00Z'), newest: Date.parse('2026-12-01T00:00:00Z') }, selected: null,
+      deferred: { oldest: Date.parse('2026-12-01T00:00:00Z'), newest: Date.parse('2026-12-01T00:00:00Z') } },
+    { eligible: null, selected: null, deferred: null },
+  ]);
   assert.equal(plan.schedulerChanged, false);
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|pool\.private|password|detail|server/i);
   const nextPage = await view.call('/api/nodes/pool-plan?limit=2&after=never', 'admin');
   assert.deepEqual((await nextPage.json() as any).candidates.map((node: any) => node.id), ['checked', 'never-pin']);
-  for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x']) {
+  for (const query of ['limit=0', 'limit=101', 'limit=2&limit=3', 'limit=', 'after=bad%2Fid', 'after=a&after=b', 'unknown=x',
+    'maxAgeMinutes=0', 'maxAgeMinutes=43201', 'maxAgeMinutes=1&maxAgeMinutes=2']) {
     assert.equal((await view.call('/api/nodes/pool-plan?' + query, 'admin')).status, 400, query);
   }
   assert.equal(view.changes(), before);
   assert.ok(view.queries.filter(query => /FROM nodes/i.test(query)).every(query => query === 'SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001'));
+});
+
+test('pool age filter excludes the exact cutoff and combines with priority after a clock tick', async context => {
+  const checkedAt = Date.parse('2026-12-01T00:00:00Z');
+  context.mock.timers.enable({ apis: ['Date'], now: checkedAt + 86_400_000 });
+  const view = fixture(context), before = view.changes();
+  const path = '/nodes/pool-plan?maxAgeMinutes=1440&wrap=0';
+  const first = await (await view.call('/api' + path, 'admin')).json() as any;
+  assert.deepEqual(first.filter, { priority: null, maxAgeMinutes: 1440, cutoffAt: checkedAt, matchingNodes: 2, excludedNodes: 1 });
+  assert.deepEqual(first.metrics.ageEligibilityForecast, {
+    nextAt: checkedAt + 86_400_001, inMs: 1, nodes: 1,
+    byPriority: { never_checked: 0, pinned: 1, oldest_check: 0 },
+  });
+  assert.deepEqual(first.candidates.map((row: any) => row.id), ['never-pin', 'never']);
+  context.mock.timers.tick(1);
+  const expired = await (await view.call('/api/v1' + path + '&priority=pinned', 'admin')).json() as any;
+  assert.deepEqual(expired.candidates.map((row: any) => row.id), ['checked']);
+  assert.equal(expired.metrics.ageEligibilityForecast, null);
+  assert.equal(expired.filter.cutoffAt, checkedAt + 1);
+  assert.equal(view.changes(), before);
+});
+
+test('pool plan wrap=0 can finish across API aliases without replaying selected rows', async context => {
+  const view = fixture(context), before = view.changes();
+  const inventoryReads = () => view.queries.filter(query => /FROM nodes/i.test(query)).length;
+  for (const query of ['wrap=', 'wrap=00', 'wrap=true', 'wrap=2', 'wrap=0&wrap=1', 'wrap=0&wrap=0']) {
+    assert.equal((await view.call('/api/v1/nodes/pool-plan?' + query, 'admin')).status, 400, query);
+  }
+  assert.equal(inventoryReads(), 0);
+  const first = await (await view.call('/api/nodes/pool-plan?limit=2&wrap=0', 'admin')).json() as any;
+  assert.equal(first.wrap, false);
+  assert.equal(first.metrics.remainingAfterPage, 1);
+  assert.deepEqual(first.metrics.nextPageOverlap, { repeatedNodes: 0, newNodes: 1 });
+  assert.deepEqual(first.metrics.nextPage, { byPriority: { never_checked: 0, pinned: 1, oldest_check: 0 }, cursorWrappedSelected: 0 });
+  assert.deepEqual(first.metrics.deferredPageRanges, { never_checked: null, pinned: { first: 1, last: 1 }, oldest_check: null });
+  assert.equal(first.nextCursorId, 'never');
+  const path = '/api/v1/nodes/pool-plan?limit=2&after=' + first.nextCursorId;
+  const last = await (await view.call(path + '&wrap=0', 'admin')).json() as any;
+  assert.deepEqual([...first.candidates, ...last.candidates].map(node => node.id), ['never-pin', 'never', 'checked']);
+  assert.equal(last.metrics.remainingAfterPage, 0);
+  assert.equal(last.metrics.nextPage, null);
+  assert.equal(last.metrics.nextPageOverlap, null);
+  assert.deepEqual(last.metrics.deferredPageRanges, { never_checked: null, pinned: null, oldest_check: null });
+  assert.equal(last.nextCursorId, null);
+  assert.equal(last.schedulerChanged, false);
+  const rotating = await (await view.call(path + '&wrap=1', 'admin')).json() as any;
+  assert.deepEqual(rotating.candidates.map((node: any) => node.id), ['checked', 'never-pin']);
+  assert.deepEqual(rotating.metrics.nextPageOverlap, { repeatedNodes: 1, newNodes: 1 });
+  assert.deepEqual(rotating.metrics.nextPage, { byPriority: { never_checked: 1, pinned: 1, oldest_check: 0 }, cursorWrappedSelected: 0 });
+  assert.deepEqual(rotating.metrics.deferredPageRanges, { never_checked: { first: 1, last: 1 }, pinned: null, oldest_check: null });
+  assert.equal(inventoryReads(), 3);
+  assert.equal(view.changes(), before);
+});
+
+test('pool priority selection pages only matching candidates and rejects invalid filters before inventory reads', async context => {
+  const view = fixture(context), before = view.changes();
+  const path = '/api/nodes/pool-plan?priority=';
+  assert.equal((await view.call(path + 'pinned')).status, 401);
+  assert.equal((await view.call(path + 'pinned', 'reader')).status, 403);
+  for (const value of ['', 'PINNED', 'pinned%20', 'other', 'pinned&priority=pinned', 'pinned&priority=never_checked']) {
+    assert.equal((await view.call(path + value, 'admin')).status, 400, value);
+  }
+  const reads = () => view.queries.filter(query => /FROM nodes/i.test(query));
+  assert.equal(reads().length, 0);
+  const page = async (query: string, prefix = '/api') => {
+    const response = await view.call(`${prefix}/nodes/pool-plan?wrap=0&limit=1&priority=${query}`, 'admin');
+    assert.equal(response.status, 200);
+    const result = await response.json() as any;
+    assert.equal(result.schedulerChanged, false);
+    assert.equal(result.metrics.inventorySize, 3);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|pool\.private|password|detail|server/i);
+    return result;
+  };
+  const first = await page('never_checked');
+  assert.deepEqual(first.filter, { priority: 'never_checked', matchingNodes: 2, excludedNodes: 1 });
+  assert.deepEqual(first.metrics.remainingTraversal, { pages: 1, byPriority: { never_checked: 1, pinned: 0, oldest_check: 0 } });
+  assert.equal(first.nextCursorId, 'never-pin');
+  assert.equal(first.metrics.remainingAfterPage, 1);
+  const last = await page('never_checked&after=' + first.nextCursorId, '/api/v1');
+  assert.deepEqual(first.metrics.nextPage, {
+    byPriority: Object.fromEntries(last.metrics.priorityBuckets.map((bucket: any) => [bucket.reason, bucket.selected])),
+    cursorWrappedSelected: last.metrics.cursorWrappedSelected,
+  });
+  assert.equal(last.candidates[0].id, 'never');
+  assert.deepEqual(last.metrics.remainingTraversal, { pages: 0, byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } });
+  assert.deepEqual(last.metrics.priorityBuckets.map((bucket: any) => bucket.deferredInventoryPercent), [33.3, 33.3, 0]);
+  assert.deepEqual(last.metrics.priorityBuckets.map((bucket: any) => bucket.selectedBatchPercent), [100, 0, 0]);
+  assert.equal(last.nextCursorId, null);
+  assert.equal(last.metrics.remainingAfterPage, 0);
+  const pinned = await page('pinned&after=' + first.nextCursorId);
+  assert.equal(pinned.cursorStatus, 'stale_restart');
+  assert.equal(pinned.candidates[0].id, 'checked');
+  const empty = await page('oldest_check');
+  assert.deepEqual(empty.candidates, []);
+  assert.equal(empty.metrics.nextPage, null);
+  assert.equal(empty.filter.excludedNodes, 3);
+  assert.equal(reads().length, 4);
+  assert.equal(view.changes(), before);
+});
+
+test('alert incident evidence survives coordinator restarts and empty selections without D1 writes', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-13T12:00:00Z') });
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('health_alert_rules', JSON.stringify({ enabled: true,
+    rules: [{ id: 'low-rate', metric: 'success-rate-below', threshold: 80, minSamples: 3, suppressSeconds: 3600 }] }));
+  const history = (outcomes: number[]) => JSON.stringify(outcomes.map((ok, index) => ({
+    t: new Date(Date.now() - (index + 1) * 1000).toISOString(), ok, ms: ok ? 20 : null,
+  })));
+  view.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run(history([0, 0, 0]), 'checked');
+  view.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run(history([1, 1, 1, 1, 0]), 'never');
+  const before = view.changes();
+  const evaluate = async (selection: string) => {
+    const response = await view.call('/api/v1/health/alerts?ids=' + selection, 'admin');
+    assert.equal(response.status, 200);
+    return await response.json() as any;
+  };
+  const preview = await evaluate('checked&preview=1');
+  assert.deepEqual(preview.notifications, []);
+  assert.deepEqual(preview.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.equal(preview.active[0].notify, false);
+  assert.deepEqual(preview.active[0].suppressionEndProjection,
+    { afterMs: 3_600_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(preview.active[0].matchedEvidenceAgeMs, { oldest: 1000, median: 1000, p90: 1000 });
+  assert.equal(view.stored.has('health-alerts'), false);
+  const opened = await evaluate('checked');
+  assert.deepEqual(opened.notifications, preview.wouldNotify);
+  assert.equal(view.queries.filter(query => query.includes('length(history)')).length, 1);
+  assert.equal(opened.evaluations[0].incidentStatus, 'opened');
+  assert.deepEqual(opened.active[0].suppressionEndProjection, preview.active[0].suppressionEndProjection);
+  const saved = structuredClone(view.stored.get('health-alerts'));
+  context.mock.timers.tick(1000);
+  view.restart();
+  const suppressed = await evaluate('checked&preview=1');
+  assert.deepEqual(suppressed.wouldNotify, []);
+  assert.equal(suppressed.active[0].suppressed, true);
+  assert.deepEqual(suppressed.active[0].suppressionEndProjection,
+    { afterMs: 3_599_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(suppressed.active[0].matchedEvidenceAgeMs, { oldest: 2000, median: 2000, p90: 2000 });
+  const projected = await evaluate('never&preview=1');
+  assert.deepEqual(projected.notifications, []);
+  assert.deepEqual(projected.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(projected.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(projected.evaluations[0].thresholdApproach, { margin: 8, approachingNodes: 1, closestGap: 0 });
+  assert.deepEqual(view.stored.get('health-alerts'), saved);
+  view.restart();
+  const pending = await evaluate('absent');
+  assert.equal(pending.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(pending.evaluations[0].thresholdApproach, { margin: 8, approachingNodes: 0, closestGap: null });
+  assert.deepEqual(pending.notifications, []);
+  assert.deepEqual(view.stored.get('health-alerts'), saved);
+  view.restart();
+  const ongoing = await evaluate('checked');
+  assert.equal(ongoing.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(ongoing.active[0].suppressed, true);
+  assert.deepEqual(ongoing.active[0].suppressionEndProjection, suppressed.active[0].suppressionEndProjection);
+  assert.deepEqual(ongoing.notifications, []);
+  const recovered = await evaluate('never');
+  assert.equal(recovered.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(recovered.evaluations[0].thresholdApproach, projected.evaluations[0].thresholdApproach);
+  assert.deepEqual(recovered.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  for (const report of [pending, ongoing, recovered]) assert.equal(report.evaluations[0].incidentLastNotifiedAt, opened.evaluatedAt);
+  view.restart();
+  const clear = await evaluate('never');
+  assert.equal(clear.evaluations[0].incidentStatus, 'clear');
+  assert.equal(clear.evaluations[0].incidentLastNotifiedAt, null);
+  assert.deepEqual(clear.notifications, []);
+  assert.equal(view.changes(), before);
 });

@@ -1,6 +1,18 @@
 import { PublicError } from './util';
 
 export const NODE_POOL_LIMITS = Object.freeze({ nodes: 5000, maxBatch: 100 });
+const priorityReasons = ['never_checked', 'pinned', 'oldest_check'] as const;
+const maxAgeLimit = 43_200;
+type NodePoolPriority = typeof priorityReasons[number];
+type CheckAtRange = { oldest: number; newest: number } | null;
+type DeferredPageRanges = Record<NodePoolPriority, { first: number; last: number } | null>;
+type AgeEligibilityForecast = { nextAt: number; inMs: number; nodes: number; byPriority: Record<NodePoolPriority, number> } | null;
+
+function addCheckAt(range: CheckAtRange, timestamp: number): CheckAtRange {
+  return range === null ? { oldest: timestamp, newest: timestamp } : {
+    oldest: Math.min(range.oldest, timestamp), newest: Math.max(range.newest, timestamp),
+  };
+}
 
 export interface NodePoolCandidate {
   id: string;
@@ -11,17 +23,47 @@ export interface NodePoolCandidate {
 export interface NodePoolBatchPlan {
   version: 1;
   order: 'never-checked,pinned,oldest,cursor-id';
+  wrap: boolean;
+  filter?: { priority: NodePoolPriority | null; maxAgeMinutes?: number; cutoffAt?: number; matchingNodes: number; excludedNodes: number };
   cursorStatus: 'initial' | 'continued' | 'stale_restart';
-  candidates: Array<NodePoolCandidate & { selectionReason: 'never_checked' | 'pinned' | 'oldest_check'; cursorWrapped: boolean }>;
+  candidates: Array<NodePoolCandidate & { selectionReason: NodePoolPriority; cursorWrapped: boolean }>;
   nextCursorId: string | null;
-  metrics: { inventorySize: number; examined: number; retained: number; maxBatch: number; limitReached: boolean; cursorWrappedSelected: number;
+  metrics: { inventorySize: number; examined: number; retained: number; deferredCount: number; deferredInventoryPercent: number | null; maxBatch: number; limitReached: boolean; cursorWrappedSelected: number;
+    cursorWrappedPercent: number | null;
     selectedInventoryPercent: number | null;
     cursorEligibleAfter: number | null; cursorEligibleBefore: number | null;
-    priorityBuckets: Array<{ reason: 'never_checked' | 'pinned' | 'oldest_check'; eligible: number; selected: number; deferred: number; selectedPercent: number | null }> };
+    remainingAfterPage: number | null;
+    remainingTraversal: { pages: number; byPriority: Record<NodePoolPriority, number> } | null;
+    nextPage: { byPriority: Record<NodePoolPriority, number>; cursorWrappedSelected: number } | null;
+    nextPageOverlap: { repeatedNodes: number; newNodes: number } | null;
+    nextDeferredPriority: NodePoolPriority | null;
+    ageEligibilityForecast: AgeEligibilityForecast;
+    deferredPageRanges: DeferredPageRanges;
+    deferredPriorityBuckets: number;
+    priorityBuckets: Array<{ reason: NodePoolPriority; eligible: number; selected: number;
+      deferred: number; selectedPercent: number | null; deferredPercent: number | null; selectedBatchPercent: number | null;
+      deferredInventoryPercent: number | null; checkAtRanges: { eligible: CheckAtRange; selected: CheckAtRange; deferred: CheckAtRange } }> };
 }
 
 const invalid = () => new PublicError('节点池计划输入无效');
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,128}$/.test(value);
+
+export function parseNodePoolPriority(input: string | null): NodePoolPriority | null {
+  if (input === null) return null;
+  const priority = priorityReasons.find(reason => reason === input);
+  if (!priority) throw invalid();
+  return priority;
+}
+
+export function parseNodePoolMaxAge(input: string | null): number | null {
+  if (input === null) return null;
+  if (typeof input !== 'string' || !/^[1-9]\d{0,4}$/.test(input) || Number(input) > maxAgeLimit) throw invalid();
+  return Number(input);
+}
+
+function selectionReason(row: NodePoolCandidate): NodePoolPriority {
+  return row.lastCheckAt === null ? 'never_checked' : row.pinned ? 'pinned' : 'oldest_check';
+}
 
 function priority(candidate: NodePoolCandidate): readonly [number, number, number, string] {
   return [candidate.lastCheckAt === null ? 0 : 1, candidate.pinned ? 0 : 1,
@@ -77,44 +119,172 @@ function heapReplaceRoot(heap: NodePoolCandidate[], value: NodePoolCandidate, cu
   }
 }
 
-export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null): NodePoolBatchPlan {
+function projectPage(matching: Record<NodePoolPriority, number>,
+  matchingNodes: number, offset: number, limit: number, wrap: boolean) {
+  const byPriority = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  const end = Math.min(offset + limit, matchingNodes);
+  const cursorWrappedSelected = wrap ? Math.min(limit, matchingNodes) - (end - offset) : 0;
+  let bucketStart = 0;
+  for (const reason of priorityReasons) {
+    const bucketEnd = bucketStart + matching[reason];
+    const afterCursor = Math.max(0, Math.min(bucketEnd, end) - Math.max(bucketStart, offset));
+    const wrapped = Math.max(0, Math.min(bucketEnd, cursorWrappedSelected) - bucketStart);
+    byPriority[reason] = afterCursor + wrapped;
+    bucketStart = bucketEnd;
+  }
+  return { byPriority, cursorWrappedSelected };
+}
+
+function projectDeferredPageRanges(matching: Record<NodePoolPriority, number>,
+  matchingNodes: number, offset: number, remaining: number, limit: number): DeferredPageRanges {
+  const ranges: DeferredPageRanges = { never_checked: null, pinned: null, oldest_check: null };
+  const end = offset + remaining;
+  for (const cycleStart of [0, matchingNodes]) {
+    if (cycleStart >= end) break;
+    let bucketStart = cycleStart;
+    for (const reason of priorityReasons) {
+      const bucketEnd = bucketStart + matching[reason];
+      const first = Math.max(bucketStart, offset), afterLast = Math.min(bucketEnd, end);
+      if (first < afterLast) {
+        ranges[reason] = { first: ranges[reason]?.first ?? Math.floor((first - offset) / limit) + 1,
+          last: Math.ceil((afterLast - offset) / limit) };
+      }
+      bucketStart = bucketEnd;
+    }
+  }
+  return ranges;
+}
+
+function selectedBatchPercentages(selected: Record<NodePoolPriority, number>, selectedCount: number) {
+  const percentages: Record<NodePoolPriority, number | null> = { never_checked: null, pinned: null, oldest_check: null };
+  if (!selectedCount) return percentages;
+  const shares = priorityReasons.map(reason => ({ reason, tenths: selected[reason] * 1000 / selectedCount }));
+  let assigned = 0;
+  for (const share of shares) {
+    const roundedDown = Math.floor(share.tenths);
+    percentages[share.reason] = roundedDown / 10;
+    assigned += roundedDown;
+  }
+  const remainderOrder = shares.slice().sort((first, second) =>
+    (second.tenths - Math.floor(second.tenths)) - (first.tenths - Math.floor(first.tenths)) ||
+    priorityReasons.indexOf(first.reason) - priorityReasons.indexOf(second.reason));
+  for (const share of remainderOrder.slice(0, 1000 - assigned)) {
+    percentages[share.reason] = (percentages[share.reason]! * 10 + 1) / 10;
+  }
+  return percentages;
+}
+
+export function planNodePoolBatch(input: unknown, limit = 3, cursorAfter: string | null = null, wrap = true,
+  priorityFilter: NodePoolPriority | null = null, age?: { nowMs: number; maxAgeMinutes: number }): NodePoolBatchPlan {
   if (!Array.isArray(input) || input.length > NODE_POOL_LIMITS.nodes || !Number.isSafeInteger(limit) ||
-      limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter)) throw invalid();
+      limit < 1 || limit > NODE_POOL_LIMITS.maxBatch || cursorAfter !== null && !validId(cursorAfter) || typeof wrap !== 'boolean') throw invalid();
+  const filter = parseNodePoolPriority(priorityFilter);
+  if (age !== undefined && (!age || typeof age !== 'object' || Array.isArray(age) ||
+      !Number.isSafeInteger(age.nowMs) || age.nowMs < 0 || age.nowMs > 8_640_000_000_000_000 ||
+      !Number.isInteger(age.maxAgeMinutes) || age.maxAgeMinutes < 1 || age.maxAgeMinutes > maxAgeLimit)) throw invalid();
+  const ageFilter = age && { maxAgeMinutes: age.maxAgeMinutes, cutoffAt: age.nowMs - age.maxAgeMinutes * 60_000 };
+  const matches = (row: NodePoolCandidate) => (filter === null || selectionReason(row) === filter) &&
+    (!ageFilter || row.lastCheckAt === null || row.lastCheckAt < ageFilter.cutoffAt);
   const cursorInput = cursorAfter === null ? undefined : input.find(value => !!value && typeof value === 'object' &&
     !Array.isArray(value) && (value as Record<string, unknown>).id === cursorAfter);
-  const cursor = cursorInput === undefined ? null : candidate(cursorInput);
+  const cursorRow = cursorInput === undefined ? null : candidate(cursorInput);
+  const cursor = cursorRow && matches(cursorRow) ? cursorRow : null;
+  const rotation = wrap ? cursor : null;
   const seen = new Set<string>(), heap: NodePoolCandidate[] = [];
   const eligible = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  const matching = { ...eligible };
+  let ageEligibilityForecast: AgeEligibilityForecast = null;
+  const eligibleCheckAtRanges: Record<NodePoolPriority, CheckAtRange> = { never_checked: null, pinned: null, oldest_check: null };
   let cursorEligibleAfter = 0, cursorEligibleBefore = 0;
   for (const value of input) {
     const row = candidate(value);
     if (seen.has(row.id)) throw invalid();
     seen.add(row.id);
-    if (row.lastCheckAt === null) eligible.never_checked++;
-    else if (row.pinned) eligible.pinned++;
-    else eligible.oldest_check++;
+    const reason = selectionReason(row);
+    eligible[reason]++;
+    if (row.lastCheckAt !== null) eligibleCheckAtRanges[reason] = addCheckAt(eligibleCheckAtRanges[reason], row.lastCheckAt);
+    if (filter !== null && reason !== filter) continue;
+    if (age && row.lastCheckAt !== null && !matches(row)) {
+      const nextAt = row.lastCheckAt + age.maxAgeMinutes * 60_000 + 1;
+      if (nextAt > 8_640_000_000_000_000) continue;
+      if (!ageEligibilityForecast || nextAt < ageEligibilityForecast.nextAt) {
+        ageEligibilityForecast = { nextAt, inMs: nextAt - age.nowMs, nodes: 0,
+          byPriority: { never_checked: 0, pinned: 0, oldest_check: 0 } };
+      }
+      if (nextAt === ageEligibilityForecast.nextAt) {
+        ageEligibilityForecast.nodes++;
+        ageEligibilityForecast.byPriority[reason]++;
+      }
+      continue;
+    }
+    matching[reason]++;
     if (cursor !== null) {
       if (compareBase(row, cursor) > 0) cursorEligibleAfter++;
-      else cursorEligibleBefore++;
+      else {
+        cursorEligibleBefore++;
+        if (!wrap) continue;
+      }
     }
-    if (heap.length < limit) heapPush(heap, row, cursor);
-    else if (compare(row, heap[0], cursor) < 0) heapReplaceRoot(heap, row, cursor);
+    if (heap.length < limit + 1) heapPush(heap, row, rotation);
+    else if (compare(row, heap[0], rotation) < 0) heapReplaceRoot(heap, row, rotation);
   }
-  const candidates = heap.sort((left, right) => compare(left, right, cursor)).map(row => ({ ...row,
-    selectionReason: row.lastCheckAt === null ? 'never_checked' as const : row.pinned ? 'pinned' as const : 'oldest_check' as const,
-    cursorWrapped: cursor !== null && compareBase(row, cursor) <= 0 }));
+  const ranked = heap.sort((left, right) => compare(left, right, rotation));
+  const deferred = ranked.length > limit ? ranked[limit] : null;
+  const candidates = ranked.slice(0, limit).map(row => ({ ...row,
+    selectionReason: selectionReason(row),
+    cursorWrapped: rotation !== null && compareBase(row, rotation) <= 0 }));
   const selected = { never_checked: 0, pinned: 0, oldest_check: 0 };
+  const selectedIds = new Set(candidates.map(row => row.id));
   for (const row of candidates) selected[row.selectionReason]++;
-  return { version: 1, order: 'never-checked,pinned,oldest,cursor-id',
+  const selectedCheckAtRanges: Record<NodePoolPriority, CheckAtRange> = { never_checked: null, pinned: null, oldest_check: null };
+  const deferredCheckAtRanges: Record<NodePoolPriority, CheckAtRange> = { never_checked: null, pinned: null, oldest_check: null };
+  for (const value of input) {
+    const row = candidate(value);
+    if (row.lastCheckAt === null) continue;
+    const reason = selectionReason(row);
+    if (selectedIds.has(row.id)) selectedCheckAtRanges[reason] = addCheckAt(selectedCheckAtRanges[reason], row.lastCheckAt);
+    else deferredCheckAtRanges[reason] = addCheckAt(deferredCheckAtRanges[reason], row.lastCheckAt);
+  }
+  const batchPercentages = selectedBatchPercentages(selected, candidates.length);
+  const cursorWrappedSelected = candidates.filter(row => row.cursorWrapped).length;
+  const matchingNodes = matching.never_checked + matching.pinned + matching.oldest_check;
+  const nextCursorId = candidates.length && (wrap || deferred !== null) ? candidates[candidates.length - 1].id : null;
+  const nextOffset = cursorWrappedSelected > 0 ? cursorWrappedSelected : cursorEligibleBefore + candidates.length;
+  const remainingAfterPage = wrap ? null : matchingNodes - nextOffset;
+  const pendingNodes = remainingAfterPage ?? matchingNodes - candidates.length;
+  const newNodes = Math.min(limit, pendingNodes);
+  return { version: 1, order: 'never-checked,pinned,oldest,cursor-id', wrap,
+    ...(filter === null && !ageFilter ? {} : { filter: { priority: filter, ...ageFilter, matchingNodes, excludedNodes: input.length - matchingNodes } }),
     cursorStatus: cursorAfter === null ? 'initial' : cursor ? 'continued' : 'stale_restart', candidates,
-    nextCursorId: candidates.length ? candidates[candidates.length - 1].id : null,
-    metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length, maxBatch: limit,
+    nextCursorId,
+    metrics: { inventorySize: input.length, examined: input.length, retained: candidates.length,
+      deferredCount: input.length - candidates.length,
+      deferredInventoryPercent: input.length ? Math.round((input.length - candidates.length) * 1000 / input.length) / 10 : null,
+      maxBatch: limit,
       limitReached: candidates.length === limit,
-      cursorWrappedSelected: candidates.filter(row => row.cursorWrapped).length,
+      cursorWrappedSelected,
+      cursorWrappedPercent: candidates.length ? Math.round(cursorWrappedSelected * 1000 / candidates.length) / 10 : null,
       selectedInventoryPercent: input.length ? Math.round(candidates.length * 1000 / input.length) / 10 : null,
       cursorEligibleAfter: cursor === null ? null : cursorEligibleAfter,
       cursorEligibleBefore: cursor === null ? null : cursorEligibleBefore,
-      priorityBuckets: (['never_checked', 'pinned', 'oldest_check'] as const).map(reason => ({ reason,
+      remainingAfterPage,
+      remainingTraversal: remainingAfterPage === null ? null : {
+        pages: Math.ceil(remainingAfterPage / limit),
+        byPriority: projectPage(matching, matchingNodes, nextOffset, remainingAfterPage, false).byPriority,
+      },
+      nextPage: nextCursorId === null ? null : projectPage(matching, matchingNodes, nextOffset, limit, wrap),
+      nextPageOverlap: nextCursorId === null ? null : { repeatedNodes: wrap ? candidates.length - newNodes : 0, newNodes },
+      nextDeferredPriority: deferred === null ? null : selectionReason(deferred),
+      ageEligibilityForecast,
+      deferredPageRanges: projectDeferredPageRanges(matching, matchingNodes, nextOffset, pendingNodes, limit),
+      deferredPriorityBuckets: priorityReasons.filter(reason => eligible[reason] > selected[reason]).length,
+      priorityBuckets: priorityReasons.map(reason => ({ reason,
         eligible: eligible[reason], selected: selected[reason], deferred: eligible[reason] - selected[reason],
-        selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null })) } };
+        selectedPercent: eligible[reason] ? Math.round(selected[reason] * 1000 / eligible[reason]) / 10 : null,
+        deferredPercent: eligible[reason] ? Math.round((eligible[reason] - selected[reason]) * 1000 / eligible[reason]) / 10 : null,
+        selectedBatchPercent: batchPercentages[reason],
+        deferredInventoryPercent: input.length
+          ? Math.round((eligible[reason] - selected[reason]) * 1000 / input.length) / 10 : null,
+        checkAtRanges: { eligible: eligibleCheckAtRanges[reason], selected: selectedCheckAtRanges[reason],
+          deferred: deferredCheckAtRanges[reason] } })) } };
 }

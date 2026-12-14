@@ -36,6 +36,12 @@ test('matrix classifies every composed route with a bounded default for future r
   assert.equal(apiRateLimitClass('GET', '/api/health/trends'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/v1/health/trends'), 'heavy');
   assert.equal(apiRateLimitClass('GET', '/api/health/alerts'), 'heavy');
+  for (const prefix of ['/api', '/api/v1']) {
+    assert.equal(apiRateLimitClass('GET', `${prefix}/ops/consistency-audit`), 'heavy');
+    for (const path of ['/backups/recovery-plan', '/alerts/dedup/preview', '/nodes/pool-fairness', '/backups/restore-preview', '/subs/sla/preview']) {
+      assert.equal(apiRateLimitClass('POST', prefix + path), 'heavy');
+    }
+  }
   assert.equal(apiRateLimitClass('POST', '/api/future'), 'write');
 });
 
@@ -155,6 +161,71 @@ test('rate limit view reports peak owner utilization without exposing identities
   assert.equal(view.classes.find(entry => entry.category === 'write')?.maxOwnerUtilizationPercent, null);
   assert.equal(apiRateLimitView(undefined, current).classes.find(entry => entry.category === 'heavy')?.maxOwnerUtilizationPercent, null);
   assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}/);
+});
+
+test('rate limit view counts owners active in multiple classes without exposing identities', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { read: { at: current, count: 1 }, heavy: { at: current, count: 1 } } },
+    { key: 'b'.repeat(64), windows: { write: { at: current, count: 2 }, recovery: { at: current, count: 1 } } },
+    { key: 'c'.repeat(64), windows: { read: { at: current, count: 3 } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.ownersWithMultipleActiveClasses, 2);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
+});
+
+test('rate limit view counts owners capped in any class once across categories', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { read: { at: current, count: API_RATE_LIMITS.read.owner }, heavy: { at: current, count: API_RATE_LIMITS.heavy.owner } } },
+    { key: 'b'.repeat(64), windows: { write: { at: current, count: API_RATE_LIMITS.write.owner - 1 } } },
+    { key: 'c'.repeat(64), windows: { recovery: { at: current, count: API_RATE_LIMITS.recovery.owner } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.ownersCappedInAnyClass, 2);
+  assert.equal(apiRateLimitView(undefined, current).ownersCappedInAnyClass, 0);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
+});
+
+test('rate limit view counts owners at the per-class halfway threshold without identities', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { heavy: { at: current, count: 10 } } },
+    { key: 'b'.repeat(64), windows: { heavy: { at: current, count: 9 } } },
+    { key: 'c'.repeat(64), windows: { read: { at: current, count: 120 } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.classes.find(entry => entry.category === 'heavy')?.ownersAtHalfLimit, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'read')?.ownersAtHalfLimit, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'write')?.ownersAtHalfLimit, 0);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
+});
+
+test('rate limit view counts owners at three quarters of class capacity without identities', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { heavy: { at: current, count: 15 } } },
+    { key: 'b'.repeat(64), windows: { heavy: { at: current, count: 14 } } },
+    { key: 'c'.repeat(64), windows: { read: { at: current, count: 180 } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.classes.find(entry => entry.category === 'heavy')?.ownersAtThreeQuarterLimit, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'read')?.ownersAtThreeQuarterLimit, 1);
+  assert.equal(view.classes.find(entry => entry.category === 'write')?.ownersAtThreeQuarterLimit, 0);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
+});
+
+test('rate limit view aggregates remaining requests for active owners only', () => {
+  const state = { version: 1, global: {}, owners: [
+    { key: 'a'.repeat(64), windows: { heavy: { at: current, count: 2 }, read: { at: current, count: 4 } } },
+    { key: 'b'.repeat(64), windows: { heavy: { at: current, count: 19 } } },
+    { key: 'c'.repeat(64), windows: { heavy: { at: current, count: API_RATE_LIMITS.heavy.owner } } },
+    { key: 'd'.repeat(64), windows: { heavy: { at: current, count: 1200 } } },
+    { key: 'e'.repeat(64), windows: { write: { at: current, count: 5 } } },
+  ] };
+  const view = apiRateLimitView(state, current);
+  assert.equal(view.classes.find(entry => entry.category === 'heavy')?.ownerRemainingRequests, 19);
+  assert.equal(view.classes.find(entry => entry.category === 'read')?.ownerRemainingRequests, API_RATE_LIMITS.read.owner - 4);
+  assert.equal(view.classes.find(entry => entry.category === 'write')?.ownerRemainingRequests, API_RATE_LIMITS.write.owner - 5);
+  assert.equal(apiRateLimitView(undefined, current).classes.find(entry => entry.category === 'heavy')?.ownerRemainingRequests, 0);
+  assert.doesNotMatch(JSON.stringify(view), /[a-f0-9]{64}|ownerKey/);
 });
 
 function fixture(denied = false) {

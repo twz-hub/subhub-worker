@@ -4,7 +4,7 @@ import { register } from 'node:module';
 import test from 'node:test';
 import type { Env } from '../src/types.ts';
 import { FINGERPRINT_VERSION } from '../src/parser.ts';
-import { evaluateHealthAlerts, type HealthAlertState } from '../src/health-alerts.ts';
+import { evaluateHealthAlerts, previewHealthAlerts, type HealthAlertState } from '../src/health-alerts.ts';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -20,6 +20,7 @@ const validConfig = { enabled: true, rules: [{ id: 'low-rate', metric: 'success-
 
 function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoordinator = true) {
   let healthReads = 0;
+  let samples = [0, 0, 0];
   let state: HealthAlertState | undefined;
   const statements: string[] = [];
   const env = { SESSION_SECRET: secret, DB: { prepare(sql: string) {
@@ -35,14 +36,16 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
         if (sql === 'SELECT key, value FROM settings') return { results: [{ key: 'health_alert_rules', value: JSON.stringify(config) }] };
         assert.match(sql, /^SELECT id,CASE WHEN length\(history\)/);
         healthReads++;
-        return { results: [{ id: 'PRIVATE_NODE', history: JSON.stringify(Array.from({ length: 3 }, (_, index) => ({
-          t: new Date(Date.now() - (index + 1) * 1000).toISOString(), ok: 0, ms: null,
+        if (!samples.length) return { results: [] };
+        return { results: [{ id: 'PRIVATE_NODE', history: JSON.stringify(samples.map((ok, index) => ({
+          t: new Date(Date.now() - (index + 1) * 1000).toISOString(), ok, ms: null,
         }))), history_oversized: 0, password: 'PRIVATE_PASSWORD', server: 'PRIVATE_HOST' }] };
       } };
     return statement;
   } } } as unknown as Env;
   if (withCoordinator) env.CLOUD = {
     memo: async (key, ttl, load) => load(),
+    previewHealthAlerts: (rules, trends) => previewHealthAlerts(rules, trends, state),
     evaluateHealthAlerts: (rules, trends) => {
       const result = evaluateHealthAlerts(rules, trends, state);
       state = JSON.parse(JSON.stringify(result.state));
@@ -51,10 +54,10 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   } as Env['CLOUD'];
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
   const signature = createHmac('sha256', secret).update(payload).digest('hex');
-  const request = (authorized = true) => applicationFetch(new Request('https://panel.example.invalid/api/health/alerts', {
+  const request = (authorized = true, query = '', prefix = '/api') => applicationFetch(new Request(`https://panel.example.invalid${prefix}/health/alerts${query}`, {
     headers: authorized ? { Cookie: `__Host-subhub_panel=${payload}.${signature}` } : {},
   }), env);
-  return { request, reads: () => healthReads, statements, state: () => state };
+  return { request, env, reads: () => healthReads, statements, state: () => state, setSamples(values: number[]) { samples = values; } };
 }
 
 test('health alert route denies anonymous and ordinary users before history reads', async () => {
@@ -62,8 +65,100 @@ test('health alert route denies anonymous and ordinary users before history read
     const view = fixture('user');
     const response = await view.request(authorized);
     assert.equal(response.status, authorized ? 403 : 401);
+    assert.equal((await view.request(authorized, '?preview=1', '/api/v1')).status, authorized ? 403 : 401);
     assert.equal(view.reads(), 0);
   }
+});
+
+test('preview shows prospective alerts and recoveries without consuming them or updating incidents', async () => {
+  const view = fixture('admin');
+  const preview = async () => {
+    const response = await view.request(true, '?ids=PRIVATE_NODE&preview=1&days=7', '/api/v1');
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('Cache-Control') || '', /no-store/);
+    const result = await response.json() as any;
+    assert.equal(result.preview, true);
+    assert.deepEqual(result.notifications, []);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|password|server|signature/);
+    return result;
+  };
+  const prospective = await preview();
+  assert.deepEqual(prospective.wouldNotify, ['HEALTH_SUCCESS_RATE_LOW']);
+  assert.deepEqual(prospective.summary, { rules: 1, matchedRules: 1, matchedRuleNodePairs: 1, unknownRules: 0,
+    nodeImpact: { matched: 1, multipleRules: 0, unknownWithoutMatch: 0, clear: 0, unevaluated: 0 },
+    recoveryPendingRules: 0, suppressedRules: 0, notifyingRules: 1, notificationCodes: 1 });
+  assert.equal(prospective.active[0].notify, false);
+  assert.equal(prospective.active[0].wouldNotify, true);
+  assert.deepEqual(prospective.active[0].suppressionEndProjection,
+    { afterMs: 300_000, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  assert.deepEqual(Object.keys(prospective.active[0].matchedEvidenceAgeMs).sort(), ['median', 'oldest', 'p90']);
+  assert.ok(prospective.active[0].matchedEvidenceAgeMs.oldest >= prospective.active[0].matchedEvidenceAgeMs.p90);
+  assert.deepEqual(prospective.evaluations[0].thresholdApproach,
+    { margin: 8, approachingNodes: 0, closestGap: null });
+  assert.deepEqual(prospective.evaluations[0].evidenceExpiry,
+    { withinHour: 0, matchedWithinHour: 0, firstInMs: 86_400_001 - prospective.evaluations[0].oldestEligibleEvidenceAgeMs });
+  assert.deepEqual(prospective.evaluations[0].retestPlan,
+    { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] });
+  assert.deepEqual(prospective.evaluations[0].matchedThresholdExcess, { max: 80, median: 80, p90: 80 });
+  assert.equal(view.state(), undefined);
+  const opened = await (await view.request(true, '?preview=0')).json() as any;
+  assert.deepEqual(opened.notifications, prospective.wouldNotify);
+  assert.deepEqual(opened.summary.nodeImpact, prospective.summary.nodeImpact);
+  assert.equal(opened.evaluations[0].evidenceExpiry.firstInMs, 86_400_001 - opened.evaluations[0].oldestEligibleEvidenceAgeMs);
+  assert.deepEqual(opened.evaluations[0].retestPlan, prospective.evaluations[0].retestPlan);
+  assert.deepEqual(opened.evaluations[0].matchedThresholdExcess, prospective.evaluations[0].matchedThresholdExcess);
+  assert.equal(opened.active[0].notify, true);
+  assert.deepEqual(opened.active[0].suppressionEndProjection, prospective.active[0].suppressionEndProjection);
+  assert.equal('preview' in opened || 'wouldNotify' in opened.active[0], false);
+  const original = structuredClone(view.state());
+  const repeated = await preview();
+  assert.deepEqual(repeated.wouldNotify, []);
+  assert.equal(repeated.active[0].suppressed, true);
+  assert.equal(repeated.summary.suppressedRules, 1);
+  assert.deepEqual(repeated.summary.nodeImpact, opened.summary.nodeImpact);
+  assert.equal(repeated.summary.notifyingRules, 0);
+  assert.equal(repeated.active[0].wouldNotify, false);
+  assert.deepEqual(repeated.active[0].suppressionEndProjection,
+    { afterMs: repeated.active[0].suppressionRemainingMs, matchedEvidenceValid: 1, matchedEvidenceExpired: 0 });
+  view.setSamples([1]);
+  const incomplete = await preview();
+  assert.equal(incomplete.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.deepEqual(incomplete.evaluations[0].retestPlan,
+    { minimumMeasurements: 2, unestimatedNodes: 0, byMinimum: [{ measurements: 2, nodes: 1 }] });
+  assert.deepEqual((await (await view.request()).json() as any).evaluations[0].retestPlan, incomplete.evaluations[0].retestPlan);
+  assert.deepEqual(view.state(), original);
+  view.setSamples([1, 1, 1]);
+  const recovery = await preview();
+  assert.deepEqual(recovery.wouldNotify, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(recovery.evaluations[0].incidentStatus, 'recovered');
+  assert.deepEqual(recovery.evaluations[0].retestPlan,
+    { minimumMeasurements: 0, unestimatedNodes: 0, byMinimum: [] });
+  assert.deepEqual(recovery.summary.nodeImpact, { matched: 0, multipleRules: 0, unknownWithoutMatch: 0, clear: 1, unevaluated: 0 });
+  assert.deepEqual(recovery.evaluations[0].thresholdApproach, { margin: 8, approachingNodes: 0, closestGap: 20 });
+  assert.deepEqual(view.state(), original);
+  assert.deepEqual((await (await view.request()).json() as any).notifications, recovery.wouldNotify);
+  assert.equal(view.state()?.rules[0].active, false);
+  assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
+});
+
+test('preview validates selection and never falls back to a stateful coordinator method', async () => {
+  const view = fixture('admin');
+  for (const query of ['preview=', 'preview=01', 'preview=2', 'preview=true', 'preview=1&preview=1', 'preview=0&preview=1',
+    'preview=1&limit=101', 'preview=1&days=2', 'preview=1&extra=1', 'preview=1&ids=node&after=node']) {
+    assert.equal((await view.request(true, '?' + query)).status, 400, query);
+  }
+  delete view.env.CLOUD!.previewHealthAlerts;
+  assert.equal((await view.request(true, '?preview=1')).status, 503);
+  assert.equal(view.reads(), 0);
+  assert.equal(view.state(), undefined);
+  const offline = fixture('admin', validConfig, false);
+  assert.equal((await offline.request(true, '?preview=1')).status, 503);
+  assert.equal(offline.reads(), 0);
+  const disabled = fixture('admin', { enabled: false, rules: [] }, false);
+  const body = await (await disabled.request(true, '?preview=1')).json() as any;
+  assert.equal(body.enabled, false);
+  assert.equal(body.preview, true);
+  assert.deepEqual([body.notifications, body.wouldNotify, body.active, body.evaluations], [[], [], [], []]);
 });
 
 test('administrator alert evaluation persists suppression without exposing nodes or D1 writes', async () => {
@@ -75,11 +170,43 @@ test('administrator alert evaluation persists suppression without exposing nodes
   assert.deepEqual(firstBody.notifications, ['HEALTH_SUCCESS_RATE_LOW']);
   assert.equal(firstBody.active[0].notify, true);
   assert.equal(firstBody.active[0].matchedNodes, 1);
+  assert.equal(firstBody.evaluations[0].incidentStatus, 'opened');
+  assert.equal(firstBody.evaluations[0].incidentLastNotifiedAt, firstBody.evaluatedAt);
+  assert.deepEqual(firstBody.evaluations[0].thresholdApproach,
+    { margin: 8, approachingNodes: 0, closestGap: null });
   const second = await (await view.request()).json() as any;
   assert.deepEqual(second.notifications, []);
   assert.equal(second.active[0].suppressed, true);
+  assert.equal(second.evaluations[0].incidentStatus, 'ongoing');
+  assert.equal(second.evaluations[0].incidentLastNotifiedAt, firstBody.evaluatedAt);
   assert.equal(view.state()?.rules.length, 1);
   assert.doesNotMatch(JSON.stringify([firstBody, second, view.state()]), /PRIVATE|password|server/);
+  assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
+});
+
+test('administrator can distinguish an empty alert page from confirmed recovery', async () => {
+  const view = fixture('admin');
+  const opened = await (await view.request()).json() as any;
+  const initialState = view.state();
+  view.setSamples([]);
+  const pending = await (await view.request()).json() as any;
+  assert.equal(pending.nodeCount, 0);
+  assert.deepEqual(pending.active, []);
+  assert.deepEqual(pending.notifications, []);
+  assert.equal(pending.evaluations[0].incidentStatus, 'recovery_pending');
+  assert.equal(pending.evaluations[0].incidentLastNotifiedAt, opened.evaluatedAt);
+  assert.equal(pending.evaluations[0].incidentResetByRuleChange, false);
+  assert.deepEqual(view.state(), initialState);
+
+  view.setSamples([1, 1, 1]);
+  const recovered = await (await view.request()).json() as any;
+  assert.equal(recovered.evaluations[0].incidentStatus, 'recovered');
+  assert.equal(recovered.evaluations[0].incidentLastNotifiedAt, opened.evaluatedAt);
+  assert.deepEqual(recovered.active, []);
+  assert.deepEqual(recovered.notifications, ['HEALTH_SUCCESS_RATE_RECOVERED']);
+  assert.equal(view.state()?.rules[0].active, false);
+  assert.doesNotMatch(JSON.stringify([pending, recovered]), /PRIVATE|password|server|signature/);
+  assert.equal(view.reads(), 3);
   assert.ok(view.statements.every(sql => sql.startsWith('SELECT ')));
 });
 

@@ -58,22 +58,180 @@ export function appendAuditLog(input: unknown, event: AdminAuditEvent, nowMs = D
   return state;
 }
 
-export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
+export function auditActionCounts(entries: AuditEntry[]) {
+  const counts = new Map<string, number>();
+  for (const entry of entries) counts.set(entry.action, (counts.get(entry.action) ?? 0) + 1);
+  return [...counts].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+    .map(([action, count]) => ({ action, count }));
+}
+
+type FailureRun = { count: number; from: string; through: string };
+type FailureRuns = { current: FailureRun | null; longest: FailureRun | null };
+type TimedFailureRun = { count: number; from: string; through: string; elapsedMs: number };
+type TimedFailureRuns = { current: TimedFailureRun | null; longest: TimedFailureRun | null };
+
+function trackFailureRun(runs: FailureRuns, entry: AuditEntry) {
+  if (entry.outcome !== 'failed') {
+    runs.current = null;
+    return;
+  }
+  runs.current = { count: (runs.current?.count ?? 0) + 1, from: runs.current?.from ?? entry.at, through: entry.at };
+  if (!runs.longest || runs.current.count > runs.longest.count) runs.longest = runs.current;
+}
+
+function trackTimedFailureRun(runs: TimedFailureRuns, entry: AuditEntry) {
+  if (entry.outcome !== 'failed') {
+    runs.current = null;
+    return;
+  }
+  const current = runs.current ??= { count: 0, from: entry.at, through: entry.at, elapsedMs: 0 };
+  current.count++;
+  const at = Date.parse(entry.at);
+  if (at < Date.parse(current.from)) current.from = entry.at;
+  if (at > Date.parse(current.through)) current.through = entry.at;
+  current.elapsedMs = Date.parse(current.through) - Date.parse(current.from);
+  if (!runs.longest || current.elapsedMs > runs.longest.elapsedMs) runs.longest = current;
+}
+
+export function summarizeAuditEntries(entries: AuditEntry[]) {
+  const byStatus = new Map<number, number>();
+  const byOutcome = { success: 0, rejected: 0, failed: 0 };
+  const byAction = new Map<string, { outcomes: typeof byOutcome; runs: FailureRuns; timedRuns: TimedFailureRuns;
+    followedBySuccess: number; followedByRejection: number }>();
+  const byUtcDay = new Map<string, { count: number; byOutcome: typeof byOutcome }>();
+  const runs: FailureRuns = { current: null, longest: null };
+  for (const entry of entries) {
+    byStatus.set(entry.status, (byStatus.get(entry.status) || 0) + 1);
+    byOutcome[entry.outcome]++;
+    const actionStats = byAction.get(entry.action) ?? {
+      outcomes: { success: 0, rejected: 0, failed: 0 }, runs: { current: null, longest: null },
+      timedRuns: { current: null, longest: null },
+      followedBySuccess: 0, followedByRejection: 0,
+    };
+    actionStats.outcomes[entry.outcome]++;
+    if (actionStats.runs.current) {
+      if (entry.outcome === 'success') actionStats.followedBySuccess++;
+      if (entry.outcome === 'rejected') actionStats.followedByRejection++;
+    }
+    trackFailureRun(actionStats.runs, entry);
+    trackTimedFailureRun(actionStats.timedRuns, entry);
+    trackFailureRun(runs, entry);
+    byAction.set(entry.action, actionStats);
+    const day = entry.at.slice(0, 10);
+    const daily = byUtcDay.get(day) || { count: 0, byOutcome: { success: 0, rejected: 0, failed: 0 } };
+    daily.count++;
+    daily.byOutcome[entry.outcome]++;
+    byUtcDay.set(day, daily);
+  }
+  const sortedActions = [...byAction].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0);
+  const byActionOutcome = sortedActions.map(([action, { outcomes }]) =>
+    ({ action, ...outcomes, total: outcomes.success + outcomes.rejected + outcomes.failed }));
+  return {
+    byAction: byActionOutcome.map(({ action, total }) => ({ action, count: total })),
+    byActionOutcome,
+    byStatus: [...byStatus.entries()].sort(([first], [second]) => first - second)
+      .map(([status, count]) => ({ status, count })),
+    byOutcome,
+    byUtcDay: [...byUtcDay.entries()].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+      .map(([day, totals]) => ({ day, ...totals })),
+    longestFailureRun: runs.longest,
+    longestFailureRunByAction: sortedActions.flatMap(([action, stats]) =>
+      stats.runs.longest ? [{ action, ...stats.runs.longest }] : []),
+    longestFailureRunElapsedByAction: sortedActions.flatMap(([action, stats]) =>
+      stats.timedRuns.longest ? [{ action, ...stats.timedRuns.longest }] : []),
+    failureRunOutcomesByAction: sortedActions.flatMap(([action, stats]) => stats.runs.longest ? [{ action,
+      followedBySuccess: stats.followedBySuccess, followedByRejection: stats.followedByRejection,
+      trailing: stats.runs.current }] : []),
+  };
+}
+
+export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
+  const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
+  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before'] : ['format'])]);
   url.searchParams.forEach((_value, key) => {
-    if (!['limit', 'before', 'action', 'outcome'].includes(key) || url.searchParams.getAll(key).length !== 1) throw new PublicError('审计查询参数无效');
+    if (!allowed.delete(key)) throw invalid();
   });
+  const since = url.searchParams.get('since'), until = url.searchParams.get('until');
+  const action = url.searchParams.get('action'), outcome = url.searchParams.get('outcome');
+  const parseBound = (text: string | null) => {
+    if (text === null) return null;
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(text)) throw invalid();
+    const timestamp = Date.parse(text);
+    if (!Number.isFinite(timestamp) || timestamp > nowMs || new Date(timestamp).toISOString() !== text) throw invalid();
+    return timestamp;
+  };
+  const sinceMs = parseBound(since), untilMs = parseBound(until);
+  if (sinceMs !== null && untilMs !== null && sinceMs > untilMs) throw invalid();
+  if (action !== null && !actions.has(action) || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome)) throw invalid();
+  const retained = normalizeAuditLog(input, nowMs).entries;
+  const entries = retained.filter(entry => {
+    if (action !== null && entry.action !== action || outcome !== null && entry.outcome !== outcome) return false;
+    if (sinceMs === null && untilMs === null) return true;
+    const at = Date.parse(entry.at);
+    return (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
+  });
+  const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action, outcome };
+  return { retained, entries, filters };
+}
+
+export function auditLogPage(input: unknown, url: URL, nowMs = Date.now()) {
   const limitText = url.searchParams.get('limit') ?? '50', beforeText = url.searchParams.get('before');
-  const action = url.searchParams.get('action'), selectedOutcome = url.searchParams.get('outcome');
-  if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) || beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) ||
-      action !== null && !actions.has(action) || selectedOutcome !== null && !['success', 'rejected', 'failed'].includes(selectedOutcome)) {
+  if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) || beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText)) {
     throw new PublicError('审计查询参数无效');
   }
-  const before = beforeText === null ? Number.MAX_SAFE_INTEGER : Number(beforeText);
-  if (!Number.isSafeInteger(before)) throw new PublicError('审计查询参数无效');
-  const selected = normalizeAuditLog(input, nowMs).entries.filter(entry => entry.id < before &&
-    (action === null || entry.action === action) && (selectedOutcome === null || entry.outcome === selectedOutcome)).reverse();
+  const before = beforeText === null ? null : Number(beforeText);
+  if (before !== null && !Number.isSafeInteger(before)) throw new PublicError('审计查询参数无效');
+  const { retained, entries: matching, filters } = selectAuditEntries(input, url, nowMs, 'page');
+  const selected = matching.filter(entry => before === null || entry.id < before).reverse();
   const entries = selected.slice(0, Number(limitText));
-  return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7 },
-    filters: { action, outcome: selectedOutcome },
+  const retainedEntries = retained.length;
+  let oldestAt: number | null = null, latestExpiringAt: number | null = null;
+  const expiring: AuditEntry[] = [];
+  const expiringByOutcome = { success: 0, rejected: 0, failed: 0 };
+  const recentActivityByOutcome = { success: 0, rejected: 0, failed: 0 };
+  const recentActivityEntries: AuditEntry[] = [];
+  const recentActivityStart = nowMs - 86_400_000;
+  const expiryByAction = new Map<string, { retained: number; expiringWithin24Hours: number; nextExpiryAt: number }>();
+  for (const entry of retained) {
+    const at = Date.parse(entry.at);
+    if (at >= recentActivityStart) {
+      recentActivityEntries.push(entry);
+      recentActivityByOutcome[entry.outcome]++;
+    }
+    if (oldestAt === null || at < oldestAt) oldestAt = at;
+    const expiry = expiryByAction.get(entry.action) || { retained: 0, expiringWithin24Hours: 0, nextExpiryAt: at + AUDIT_RETENTION_MS };
+    expiry.retained++;
+    expiry.nextExpiryAt = Math.min(expiry.nextExpiryAt, at + AUDIT_RETENTION_MS);
+    if (nowMs - at >= AUDIT_RETENTION_MS - 86_400_000) {
+      expiring.push(entry);
+      expiringByOutcome[entry.outcome]++;
+      expiry.expiringWithin24Hours++;
+      if (latestExpiringAt === null || at > latestExpiringAt) latestExpiringAt = at;
+    }
+    expiryByAction.set(entry.action, expiry);
+  }
+  const nextExpiryAt = oldestAt !== null && expiring.length ? new Date(oldestAt + AUDIT_RETENTION_MS).toJSON() : null;
+  const expiringThrough = latestExpiringAt === null ? null : new Date(latestExpiringAt).toISOString();
+  const oldestEntryAgeMs = oldestAt === null ? null : Math.max(0, nowMs - oldestAt);
+  let adjacentGapCount = 0, omittedIdCount = 0, largestGap: number | null = null;
+  for (let index = 1; index < retained.length; index++) {
+    const gap = retained[index].id - retained[index - 1].id;
+    if (gap <= 1) continue;
+    adjacentGapCount++;
+    omittedIdCount += gap - 1;
+    largestGap = largestGap === null ? gap : Math.max(largestGap, gap);
+  }
+  return { scope: 'this_coordinator_admin_operations', retention: { maxEntries: AUDIT_MAX_ENTRIES, maxAgeDays: 7,
+    retainedEntries, capacityPercent: Math.round(retainedEntries * 1000 / AUDIT_MAX_ENTRIES) / 10,
+    sequenceGaps: { adjacentGapCount, omittedIdCount, largestGap },
+    expiringWithin24Hours: expiring.length, expiringByOutcome, expiringByAction: auditActionCounts(expiring),
+    recentActivity: { since: new Date(recentActivityStart).toISOString(), until: new Date(nowMs).toISOString(),
+      entries: recentActivityEntries.length, byOutcome: recentActivityByOutcome,
+      byAction: auditActionCounts(recentActivityEntries) },
+    expiryByAction: [...expiryByAction].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+      .map(([action, details]) => ({ action, retained: details.retained,
+        expiringWithin24Hours: details.expiringWithin24Hours, nextExpiryAt: new Date(details.nextExpiryAt).toISOString() })),
+    expiringThrough, nextExpiryAt, oldestEntryAgeMs },
+    filters, matchingEntries: matching.length, matchingSummary: summarizeAuditEntries(matching),
     entries, nextCursor: selected.length > entries.length ? String(entries[entries.length - 1].id) : null };
 }

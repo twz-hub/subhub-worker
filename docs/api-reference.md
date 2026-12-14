@@ -12,6 +12,17 @@
 - 新增 DO 功能在缺少协调器时可返回 503。只读 API 仍可能经统一身份入口执行旧数据迁移，不能把 HTTP GET 当作绝对零数据库写承诺。
 - 下表列出 canonical 路径；`/api/v1/*` 是同一路由的版本别名，在鉴权、限流与正文处理前规范化，API 响应带 `X-Subhub-API-Version: 1`。未知版本返回 404，不跳转；详见 `api-versioning.md`。
 
+## 监控方案预览
+
+- `GET /api/ops/consistency-audit` 有界读取最多 100 个订阅和 5,000 个节点，关联 SLA 观测、订阅节点引用、24 小时测活、备份清单/调度器状态和最多 100 个节点的告警证据。超出库存不会静默截断；告警范围为趋势 API 选出的首批节点。只返回固定问题码、数量、修复说明和固定请求建议，不返回节点/来源标识。快照时间使用应用统一的上海本地时间解析；没有可读时间与没有快照分别报告。建议只读请求可复核数据，恢复演练建议指向合成数据 dry-run，不自动执行修复。
+- `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
+- `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，并可与优先级及游标组合。以请求时刻计算边界；恰在边界上的测活仍视为新鲜，未测节点符合年龄筛选。
+- `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响。缺摘要、显式清空或跳过无效数据均需复核；不读目标库存、不写业务库、不应用可选元数据，亦不保证后续事务可成功。
+- `POST /api/backups/recovery-plan` 接受版本化检查子集及可选 `failAt`，补齐依赖并返回失败位置、后续未执行步骤和回滚点。仅计划演练，不读取备份正文或修改数据。
+- `POST /api/alerts/dedup/preview` 接受最多 200 条最近七天的告警事件和去重/冷却/升级窗口，返回逐事件匿名决策与汇总；策略只作用于本次请求，不持久化状态或投递通知。
+- `POST /api/nodes/pool-fairness` 接受 1–100 个订阅需求和池容量，对比均分、权重分配与按需求比例分配。结果不应用到现有调度器。
+- 三个 POST 拒绝查询参数，要求精确版本/字段集合，适用统一的管理员鉴权、重负载速率预算和 JSON 限制。接口联测验证审计返回的固定建议路径/正文可被实际端点接受。
+
 ## 完整路由表
 
 | Method | Path | 权限 | 用途 |
@@ -20,7 +31,13 @@
 | POST | /api/subs/failover/preview | admin | 来源故障转移只读建议 |
 | POST | /api/alerts/channels/preview | admin | 告警渠道路由只读预览，不投递 |
 | GET | /api/nodes/pool-plan | admin | 只读有界节点池批次规划 |
+| POST | /api/nodes/pool-fairness | admin | 多订阅节点池配额公平性模拟 |
+| GET | /api/ops/consistency-audit | admin | SLA、节点池、备份及告警跨域一致性审计 |
+| POST | /api/backups/recovery-plan | admin | 合成数据隔离恢复演练计划，不执行 |
+| POST | /api/backups/restore-preview | admin | 校验已存备份并预检业务恢复影响 |
+| POST | /api/alerts/dedup/preview | admin | 同源告警去重、抑制与升级预览 |
 | GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |
+| POST | /api/subs/sla/preview | admin | 对比默认与候选 SLA 策略，不保存 |
 | GET | /api/nodes/tag-rules | admin | 查询默认关闭的节点标签规则 |
 | POST | /api/nodes/tag-rules | admin | 更新节点标签规则 |
 | GET | /api/nodes/tag-rules/preview | admin | 有界只读节点规则标签预览 |

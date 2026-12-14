@@ -3,7 +3,7 @@ import { nextUtcDay, utcDay } from './free-policy';
 import { AppSignal } from './util';
 import type { SourceSyncOutcome, SourceSyncObservation } from './sync-observations';
 import type { SignedSubscriptionClaims } from './signed-subscriptions';
-import type { evaluateHealthAlerts } from './health-alerts';
+import type { evaluateHealthAlerts, previewHealthAlerts } from './health-alerts';
 import type { buildHealthTrends } from './health-trends';
 import type { RegionalProbe, regionalProbeReport } from './regional-probes';
 import type { sourceLabelsView } from './source-labels';
@@ -249,6 +249,7 @@ export interface CloudRuntime {
   revokeSignedLink?(nonce: string): void;
   isSignedLinkActive?(claims: SignedSubscriptionClaims): boolean;
   evaluateHealthAlerts?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): ReturnType<typeof evaluateHealthAlerts>['report'];
+  previewHealthAlerts?(config: unknown, trends: ReturnType<typeof buildHealthTrends>): ReturnType<typeof previewHealthAlerts>;
   dataWriteSerialized?: true;
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;
   invalidate(key?: string): void;

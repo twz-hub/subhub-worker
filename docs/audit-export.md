@@ -4,13 +4,26 @@ Administrators can download the retained, redacted operation log with
 `GET /api/audit/export`. The default JSON response is an object containing
 `version`, `generatedAt`, `scope`, `count`, `completeHistory:false`, and an
 `entries` array. `?format=ndjson` emits one metadata record followed by one
-entry per line for streaming consumers. `?since=<UTC ISO millisecond>` filters
-entries at or after the supplied timestamp.
+entry per line for streaming consumers. `since` selects entries at or after a
+timestamp and `until` selects entries at or before a timestamp. Either bound
+can be used alone. Both require `YYYY-MM-DDTHH:mm:ss.sssZ` in UTC and cannot
+be in the future. Equal bounds select one millisecond. Reversed bounds return
+400. Export metadata retains `since: null` when no lower bound is supplied and
+includes `until` only when supplied.
+
+To download evidence due to expire within 24 hours, read `retention.expiringThrough`
+from `GET /api/audit`. If present, use this event time as `until`, for example
+`GET /api/audit/export?format=ndjson&until=2026-12-07T12:00:00.000Z`. With an
+unchanged retained log, `summary.byAction` matches `retention.expiringByAction`.
+An export request records its own audit event after the download is prepared.
+
 Optional `action=<fixed audited action>` and `outcome=success|rejected|failed`
-filters compose with `since`; all filters are validated against fixed allowlists
+filters compose with both time bounds. All filters are validated against fixed allowlists
 and are included in the export metadata. The summary reflects exactly the
-filtered entry set. Filtered exports remain a view over the same retained log,
-not a completeness guarantee.
+filtered entry set. With the same retained records and filters, `count` equals
+`matchingEntries` from [GET /api/audit](audit-log-api.md), independently of
+the page size and cursor. The export lists entries in ascending audit ID order,
+while the query returns the highest IDs first.
 
 Metadata `timeRange.from` and `timeRange.through` identify the oldest and newest
 timestamps in the filtered entries; both are null when no retained entry
@@ -44,8 +57,34 @@ names and counts, `byStatus` contains sorted HTTP status/count pairs,
 `byOutcome` always contains `success`, `rejected`, and `failed` counters, and
 `byUtcDay` groups the same filtered entries by UTC calendar date with
 per-outcome counts. Daily buckets are sorted by date and do not expose local
-timezone or actor data. The summary follows the `since` filter and is bounded
-by the same retained entries; it does not add a database or coordinator write.
+timezone or actor data. The summary covers the same filtered records without
+adding any writes.
+`byActionOutcome` adds one sorted row per action present in the selection, with
+`success`, `rejected`, `failed`, and `total` counts. Each row's outcome counts
+sum to its total; the columns sum to `byOutcome`, and row totals sum to `count`.
+This cross-tab is bounded by the retained audit sample and exposes no request
+details or identities.
+`summary.longestFailureRunByAction` lists the longest run of `failed` outcomes
+for each action with at least one failure, sorted by action name. Each row
+contains `action`, `count`, `from`, and `through`. The calculation follows
+ascending audit IDs after filtering. A success or rejection interrupts the
+run for its own action only. Ties keep the first run. With `outcome=failed`,
+all failures for the same action in the selection form a single run.
+
+`summary.failureRunOutcomesByAction` uses the same order and selection. For
+each action with failures, `followedBySuccess` and `followedByRejection`
+count runs ended by a success or rejection of that action. If the last
+matching entry for that action failed, `trailing` gives the final run's
+`count`, `from` and `through`. Otherwise it is null. With `outcome=failed`,
+only trailing runs remain. A later success alone cannot establish that the
+same request was retried or that an incident was resolved.
+
+`summary.longestFailureRunElapsedByAction` selects the failure run with the
+widest time span for each action. `from` and `through` are the earliest and
+latest timestamps in that run, even if they occur out of order. `elapsedMs`
+is their difference, and `count` covers the whole run. Ties keep the first
+run in audit ID order. This span cannot establish incident duration.
+
 `summary.longestFailureRun` reports the longest sequence of consecutive
 `failed` outcomes in the filtered retained entries, with its count and first/
 last timestamps; it is null when the selection contains no failures. Sequence

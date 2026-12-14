@@ -133,3 +133,84 @@ Phase 12 adds a per-class `activeOwners` count for owners with a positive
 current-window counter in that class. Owners with no request in the class are
 excluded; the count is zero when none are active. It discloses only a bounded
 aggregate over the registry and does not change admission, retry, or persistence.
+
+Phase 13 adds `ownersWithMultipleActiveClasses` to the top-level view. It counts
+normalized owners with positive counters in more than one class during the
+current window. This bounded aggregate can show cross-class traffic overlap but
+does not expose identities or counters, and does not change admission, retry,
+or persistence.
+
+Phase 14 adds the top-level `ownersCappedInAnyClass` union count. An owner is
+counted once if any normalized class window has reached that class's per-owner
+limit; using the union avoids double-counting an owner capped in several
+classes. It is diagnostic only and exposes no account identity or counter.
+
+Phase 15 adds per-class `ownersAtHalfLimit`, the count of normalized owner
+windows at or above `ceil(perOwnerLimit / 2)`. It is zero below the threshold
+and exposes neither identities nor individual counters; admission behavior
+continues to use the existing class-specific fairness policy.
+
+Phase 16 adds per-class `ownersAtThreeQuarterLimit`, counting normalized owner
+windows at or above `ceil(perOwnerLimit * 3 / 4)`. The aggregate is zero when no
+owner reaches the threshold and reveals neither identities nor counters. It is
+diagnostic only; admission, fairness, retry, and persistence are unchanged.
+
+Phase 17 adds per-class `ownerRemainingRequests`, the sum of remaining
+per-owner request slots across owners with a positive counter in that class's
+current window. Each owner contributes `max(0, perOwnerLimit - count)`; owners
+without activity contribute zero, and over-limit stored counts cannot make the
+sum negative. This bounded aggregate describes tracked owner headroom only; it
+does not include global or fairness capacity and changes no admission,
+fairness, retry, or persistence behavior.
+
+## Phase 19 admission pressure
+
+Each class reports `globalPressure` even when no accounts are active. Its value
+is `exhausted` at or above the coordinator limit, `fairness` while the class is
+using its reserve, and `normal` otherwise. Recovery and public reads have no
+reserve. Public reads can exhaust their coordinator window with zero tracked
+accounts.
+
+`activeOwnerAdmission` groups accounts with a positive count in this class
+by the outcome of one more request at the time of the report. Each account is
+counted once, using the first applicable rule in admission order.
+
+1. `blockedByGlobal` counts every active account if the coordinator limit is exhausted.
+2. `blockedByOwner` counts accounts at or above the per-account limit.
+3. `blockedByFairness` counts accounts held back by the fairness reserve.
+4. `allowed` counts the remaining accounts.
+
+The four counts sum to the class's `activeOwners`. Each hypothetical request
+uses the same current counters, so `allowed` can exceed `remaining`. The
+existing `ownerCappedOwners` and `fairnessGatedOwners` still report threshold
+counts even during global exhaustion. New and inactive accounts are excluded
+from this breakdown. These anonymous counts do not change admission, retries
+or stored windows.
+
+## Phase 20 recovery estimates
+
+`ownerSlotWaitMs` estimates how long until one slot in the owner registry opens,
+assuming no new requests. It is zero when the registry has space. When full,
+the first slot opens as soon as all class windows for any one owner expire.
+Recovery requests from an untracked owner bypass a full registry.
+
+Each class reports `blockedOwnerRecovery: null` when no active owner is
+currently blocked. Otherwise `firstWaitMs` gives the shortest wait among
+blocked owners, `firstOwners` counts owners with that wait, and `allWaitMs`
+gives the longest wait. An owner at the per-owner cap must wait for its own
+window to expire. If the global cap is also exhausted, both windows must expire.
+A fairness hold alone ends when either window resets. Public-read traffic has
+no identified owners and returns `null`. Denied requests do not create active
+owner windows.
+
+Each class also reports `newOwnerAdmission` for a valid owner with no prior
+requests. Its `state` is `allowed`, `blockedByGlobal`, or `blockedByRegistry`.
+When both limits apply, `state` is `blockedByGlobal` and `waitMs` uses the
+later expiry. Recovery bypasses the registry. Public-read returns `null`
+because its routes do not resolve or track owner identity.
+
+All waits are in milliseconds from report time. A fixed window becomes
+available exactly at its 60-second expiry. Other traffic can change the
+estimates. Reading the endpoint consumes the usual read allowance. Computing
+the estimates uses existing DO counters without extra D1 writes, admissions,
+or changes to `Retry-After`.

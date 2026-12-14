@@ -2,11 +2,11 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 import { closeSync, fstatSync, fsyncSync, linkSync, openSync, readSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { BACKUP_JSON_LIMITS, scanJsonText } from '../src/json-structure.mjs';
 
 export const MAX_BACKUP_BYTES = 32 * 1024 * 1024;
 const MAGIC = Buffer.from('SUBHUB01');
 const HEADER_BYTES = 52;
-const ROOT_KEYS = new Set(['version', 'exported', 'exported_at', 'nodes', 'tokens', 'subs', 'settings', 'metadata']);
 const USAGE = 'Usage: node scripts/backup-archive.mjs encrypt|decrypt|rekey --input FILE --output NEW_FILE; verify --input FILE';
 
 function validatePassword(password) {
@@ -15,15 +15,22 @@ function validatePassword(password) {
   }
 }
 
-function validateBackup(input) {
+function validateBackup(input, extractLegacy = false) {
   if (!Buffer.isBuffer(input) || input.length > MAX_BACKUP_BYTES) throw new Error('Backup size exceeds 32 MiB.');
   try {
-    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input));
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(input);
+    if (!extractLegacy) scanJsonText(text, BACKUP_JSON_LIMITS);
+    const payload = JSON.parse(text);
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
         !Array.isArray(payload.nodes) || payload.nodes.length > 5000 ||
-        Object.keys(payload).some(key => !ROOT_KEYS.has(key))) throw new Error();
+        Object.keys(payload).some(key => !BACKUP_JSON_LIMITS.rootKeys.has(key))) throw new Error();
+    if (extractLegacy) return;
+    if (Object.hasOwn(payload, 'version') && ![1, 2, 3].includes(payload.version)) throw new Error();
+    if ('tokens' in payload && (!Array.isArray(payload.tokens) || payload.tokens.length > 500)) throw new Error();
+    if ('subs' in payload && (!Array.isArray(payload.subs) || payload.subs.length > 100)) throw new Error();
+    if (payload.settings != null && (typeof payload.settings !== 'object' || Array.isArray(payload.settings))) throw new Error();
   } catch {
-    throw new Error('Input must be backup JSON with a nodes array and supported root fields.');
+    throw new Error('Input must be backup JSON with a supported version, nodes array and valid root fields.');
   }
 }
 
@@ -35,6 +42,10 @@ function deriveKey(password, salt) {
 
 export function encryptBackup(input, password) {
   validateBackup(input);
+  return encryptValidatedBackup(input, password);
+}
+
+function encryptValidatedBackup(input, password) {
   const salt = randomBytes(16), iv = randomBytes(12);
   const header = Buffer.concat([MAGIC, salt, iv]);
   const key = deriveKey(password, salt);
@@ -48,7 +59,7 @@ export function encryptBackup(input, password) {
   }
 }
 
-export function decryptBackup(input, password) {
+function openArchive(input, password, extractLegacy) {
   if (!Buffer.isBuffer(input) || input.length > MAX_BACKUP_BYTES + HEADER_BYTES) {
     throw new Error('Archive size exceeds its limit.');
   }
@@ -65,8 +76,17 @@ export function decryptBackup(input, password) {
   } finally {
     key.fill(0);
   }
-  validateBackup(plaintext);
-  return plaintext;
+  try {
+    validateBackup(plaintext, extractLegacy);
+    return plaintext;
+  } catch (error) {
+    plaintext.fill(0);
+    throw error;
+  }
+}
+
+export function decryptBackup(input, password) {
+  return openArchive(input, password, true);
 }
 
 function readBoundedFile(path, maximum) {
@@ -111,9 +131,9 @@ export function archiveBackup({ operation, input, output, password, newPassword 
   try {
     if (operation === 'encrypt') result = encryptBackup(source, password);
     else {
-      plaintext = decryptBackup(source, password);
+      plaintext = openArchive(source, password, operation === 'decrypt');
       if (operation === 'verify') return { operation, format: 'SUBHUB01', inputBytes: source.length, verified: true };
-      result = operation === 'rekey' ? encryptBackup(plaintext, newPassword) : plaintext;
+      result = operation === 'rekey' ? encryptValidatedBackup(plaintext, newPassword) : plaintext;
     }
     writeNewFile(outputPath, result);
     return { operation, format: 'SUBHUB01', inputBytes: source.length, outputBytes: result.length };
