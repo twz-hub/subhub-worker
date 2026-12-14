@@ -53,6 +53,9 @@
   update();
 
   const nav = document.querySelector?.('#nav');
+  if (nav) {
+    nav.classList?.add?.('mobile-bottom-nav');
+  }
   nav?.addEventListener('keydown', event => {
     if (window.innerWidth > 760 || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
     const buttons = [...nav.querySelectorAll('.nav-item:not([hidden]):not(:disabled)')].filter(button =>
@@ -110,6 +113,14 @@
     handle.textContent = collapsed ? words('点按或上滑展开批量操作', 'Tap or swipe up to show bulk actions')
       : words('点按或下滑收起批量操作', 'Tap or swipe down to hide bulk actions');
   }
+  document.addEventListener('keydown', event => {
+    const active = document.activeElement;
+    if (event.key !== 'Escape' || !selected() || batch?.dataset.collapsed === 'true' || blocked() ||
+      !(active === handle || active?.closest?.('#nodeBatch'))) return;
+    event.preventDefault();
+    handle.focus({ preventScroll: true });
+    renderBatch(true);
+  });
   if (batch && typeof MutationObserver === 'function') {
     handle.type = 'button';
     handle.className = 'btn btn-ghost mobile-batch-handle';

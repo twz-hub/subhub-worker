@@ -1,6 +1,3 @@
-/* ============================================================
-   WZ PROXY · 订阅管家 — 前端逻辑
-   ============================================================ */
 'use strict';
 
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -32,11 +29,13 @@ const state = {
   pollTimer: null,
 };
 let authEpoch = 0;
+let healthAnalyticsStarted = false;
+let healthAnalyticsRequest = null;
 let cancelActiveModal = null;
 let cancelImportPreview = null;
 
-/* ---------------- 基础工具 ---------------- */
 
+/* ---------------- 基础工具 ---------------- */
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -87,8 +86,8 @@ async function api(path, opts) {
   return data;
 }
 
-/* ---------------- 面板登录 ---------------- */
 
+/* ---------------- 面板登录 ---------------- */
 let setupRequired = false;
 function showAuthMask(setup = false) {
   globalThis.SubHubNodeBatch?.clearUndo();
@@ -99,6 +98,8 @@ function showAuthMask(setup = false) {
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
   // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
+  healthAnalyticsStarted = false;
+  healthAnalyticsRequest = null;
   window.SubHubRuntimeStatus?.clear();
   window.SubHubSubscriptionAccess?.clear();
   window.SubHubUserWorkspace?.clear();
@@ -655,6 +656,7 @@ function applyRemoteHttpPolicy() {
 
 /* ---------------- 页面切换 ---------------- */
 
+
 const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
   'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
 const ADMIN_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']);
@@ -673,6 +675,30 @@ async function ensureSubscriptionTools() {
     getSession: () => ({ epoch: authEpoch, id: state.me.id, admin: isAdmin() }),
     signedOut: showAuthMask,
   });
+}
+
+function ensureHealthAnalytics() {
+  if (typeof healthAnalyticsStarted === 'undefined' || typeof healthAnalyticsRequest === 'undefined' ||
+      healthAnalyticsStarted || healthAnalyticsRequest || !isAdmin()) return healthAnalyticsRequest || Promise.resolve(false);
+  const epoch = authEpoch;
+  const pending = (async () => {
+    const loaded = await globalThis.SubHubPanelDeferredAssets?.loadAsset('healthAnalytics');
+    if (!loaded || epoch !== authEpoch || !isAdmin()) return false;
+    const analytics = globalThis.SubHubHealthAnalytics;
+    if (!analytics) return false;
+    analytics.bind({
+      getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
+      onCountry: country => showNodeResults('', country),
+      onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
+    });
+    analytics.mount($('#healthAnalyticsMount'));
+    analytics.updateNodes(state.nodes);
+    healthAnalyticsStarted = true;
+    return true;
+  })();
+  const request = pending.finally(() => { if (healthAnalyticsRequest === request) healthAnalyticsRequest = null; });
+  healthAnalyticsRequest = request;
+  return healthAnalyticsRequest;
 }
 
 function pageFromLocation() {
@@ -714,10 +740,11 @@ function goto(page, options) {
   if (page === 'nodes') { loadPageStyles('/node-batch.css', '/node-compare.css'); loadNodes(true); }
   if (page === 'dashboard') {
     globalThis.SubHubPanelDashboardV2?.update();
+    if (typeof healthAnalyticsStarted !== 'undefined' && typeof ensureHealthAnalytics === 'function') void ensureHealthAnalytics();
     refreshSummary();
   }
   if (page === 'sub') { refreshPreview(); loadTokens(); }
-  if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
+  if (page === 'import') { ensureSubscriptionTools(); if (typeof loadImportPreviewEnhancements === 'function') void loadImportPreviewEnhancements(); loadSubs(); } // if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
   if (page === 'settings') loadSettings();
 }
 
@@ -745,14 +772,14 @@ function navigateFromLocation() {
   goto(pageFromLocation(), { push: false });
 }
 
-window.addEventListener('popstate', navigateFromLocation);
+if (typeof window !== 'undefined') window.addEventListener('popstate', navigateFromLocation);
 
 $('#nav').addEventListener('click', e => {
-  const btn = e.target.closest('.nav-item');
+  const btn = e.target?.closest?.('.nav-item');
   if (btn) goto(btn.dataset.page);
 });
 document.addEventListener('click', e => {
-  const g = e.target.closest('[data-goto]');
+  const g = e.target?.closest?.('[data-goto]');
   if (!g) return;
   goto(g.dataset.goto);
   if (state.page === 'settings' && g.hasAttribute('data-schedule-shortcut')) {
@@ -770,7 +797,7 @@ function setSettingsCategory(category) {
   });
 }
 $('#settingsFilter').addEventListener('click', e => {
-  const btn = e.target.closest('[data-category]');
+  const btn = e.target?.closest?.('[data-category]');
   if (btn) setSettingsCategory(btn.dataset.category);
 });
 $('#btnRegionBreakdown').addEventListener('click', () => {
@@ -779,8 +806,8 @@ $('#btnRegionBreakdown').addEventListener('click', () => {
   title.scrollIntoView({ block: 'start' });
 });
 
-/* ---------------- 总览 ---------------- */
 
+/* ---------------- 总览 ---------------- */
 let summaryRequest = null;
 let summaryFetchedAt = 0;
 async function refreshSummary(showError) {
@@ -1103,11 +1130,47 @@ async function loadCountries() {
   } catch (e) { /* ignore */ }
 }
 
-/* ---------------- 节点列表 ---------------- */
 
+/* ---------------- 节点列表 ---------------- */
 let nodeLoadFailNotified = false;
 let nodeLoadRequest = 0;
 let nodesFetchedAt = 0;
+let nodeVirtualStart = -1;
+let nodeVirtualFrame = 0;
+let nodeVirtualScrollOnly = false;
+let nodeVirtualRowSize = 160;
+const nodeVirtualRowHeights = new Map();
+let nodeVirtualHeightOrder = null;
+let nodeVirtualHeightPrefix = null;
+function buildNodeVirtualHeightPrefix(nodes) {
+  if (nodeVirtualHeightOrder === nodes && nodeVirtualHeightPrefix) return nodeVirtualHeightPrefix;
+  nodeVirtualHeightOrder = nodes;
+  nodeVirtualHeightPrefix = [0];
+  for (const node of nodes) nodeVirtualHeightPrefix.push(nodeVirtualHeightPrefix.at(-1) + (nodeVirtualRowHeights.get(String(node.id)) || nodeVirtualRowSize));
+  return nodeVirtualHeightPrefix;
+}
+function renderNodeVirtualWindow() {
+  if (nodeVirtualFrame) return;
+  const schedule = window.requestAnimationFrame?.bind(window) || (callback => setTimeout(callback, 16));
+  nodeVirtualFrame = schedule(() => {
+    nodeVirtualFrame = 0;
+    if (state.nodeQueryKey !== null) {
+      nodeVirtualScrollOnly = true;
+      renderNodes();
+    }
+  });
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('scroll', renderNodeVirtualWindow, { passive: true });
+  window.addEventListener('resize', () => {
+    nodeVirtualRowHeights.clear();
+    nodeVirtualHeightOrder = null;
+    nodeVirtualHeightPrefix = null;
+    nodeVirtualStart = -1;
+    renderNodeVirtualWindow();
+  }, { passive: true });
+}
+$('#nodeList')?.addEventListener?.('focusout', renderNodeVirtualWindow);
 async function loadNodes(showLoading) {
   const requestId = ++nodeLoadRequest;
   const list = $('#nodeList');
@@ -1166,6 +1229,7 @@ async function loadNodes(showLoading) {
     }
   }
 }
+
 
 const FAIL_REASON_LABELS = {
   timeout: '超时', dns: '解析失败', refused: '端口拒绝',
@@ -1233,8 +1297,8 @@ function sortedNodes() {
   return nodes;
 }
 
-/* ---------------- 节点详情弹窗 ---------------- */
 
+/* ---------------- 节点详情弹窗 ---------------- */
 let detailNodeId = null;
 let detailRequest = 0;
 
@@ -1458,6 +1522,8 @@ function restoreNodeListFocus(list, focus) {
 }
 
 function renderNodes() {
+  const scrollOnly = nodeVirtualScrollOnly;
+  nodeVirtualScrollOnly = false;
   const list = $('#nodeList');
   const focus = captureNodeListFocus(list);
   const activePagingControl = document.activeElement?.closest?.('#nodeWindowControls') ? document.activeElement : null;
@@ -1480,20 +1546,36 @@ function renderNodes() {
     globalThis.SubHubPanelOnboarding?.update();
     return;
   }
-  const visible = Math.min(state.renderLimit, nodes.length);
   if (globalThis.SubHubNodeWindow) {
-    const page = globalThis.SubHubNodeWindow.plan(nodes.length, state.nodeOffset, 100);
-    state.nodeOffset = page.offset;
-    list.innerHTML = renderNodeRows(nodes.slice(page.offset, page.end)) + '<div id="nodeWindowControls"></div>';
-    const controls = $('#nodeWindowControls');
-    globalThis.SubHubNodeWindow.renderControls(controls, { total: nodes.length, offset: page.offset, size: 100,
-      onPage: offset => { state.nodeOffset = offset; renderNodes(); } });
+    const rect = list.getBoundingClientRect();
+    const localScroll = Math.max(0, window.scrollY - (rect.top + window.scrollY));
+    const viewport = Math.max(window.innerHeight || 700, 500);
+    const prefix = buildNodeVirtualHeightPrefix(nodes);
+    const virtual = globalThis.SubHubNodeWindow.range(nodes.length, localScroll, viewport, nodeVirtualRowSize, 8, prefix);
+    if (virtual.start === nodeVirtualStart && scrollOnly && !focus) return;
+    const focusedRow = document.activeElement?.closest?.('.node-row');
+    if (scrollOnly && focusedRow && list.contains(focusedRow)) return;
+    nodeVirtualStart = virtual.start;
+    const rows = renderNodeRows(nodes.slice(virtual.start, virtual.end));
+    list.innerHTML = '<div class="node-window-spacer" aria-hidden="true" style="height:' + virtual.top + 'px"></div>' + rows +
+      '<div class="node-window-spacer" aria-hidden="true" style="height:' + virtual.bottom + 'px"></div>';
+    const measuredHeights = $$('#nodeList .node-row').map(row => ({ id: row.dataset.id, height: row.getBoundingClientRect().height }));
+    let heightsChanged = false;
+    for (const item of measuredHeights) if (item.height > 0 && nodeVirtualRowHeights.get(item.id) !== item.height) {
+      nodeVirtualRowHeights.set(item.id, item.height);
+      heightsChanged = true;
+    }
+    if (measuredHeights.length) nodeVirtualRowSize = measuredHeights.reduce((sum, item) => sum + item.height, 0) / measuredHeights.length;
+    if (heightsChanged || measuredHeights.length) {
+      nodeVirtualHeightOrder = null;
+      nodeVirtualHeightPrefix = null;
+    }
     updateBatchBar();
     restoreNodeListFocus(list, focus);
-    if (pagingAction) (controls.querySelector('[data-node-window="' + pagingAction + '"]:not(:disabled)') || controls.querySelector('button:not(:disabled)'))?.focus({ preventScroll: true });
     globalThis.SubHubPanelOnboarding?.update();
     return;
   }
+  const visible = Math.min(state.renderLimit, nodes.length);
   const footer = visible < nodes.length
     ? '<div id="nodeRenderFooter" style="text-align:center;padding:12px"><button class="btn btn-ghost btn-sm" id="btnRenderMore">显示更多（已显示 ' +
       visible + ' / ' + nodes.length + '）</button></div>' : '';
@@ -1897,8 +1979,8 @@ function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 
-/* ---------------- 测活 ---------------- */
 
+/* ---------------- 测活 ---------------- */
 async function runTestAll() {
   if (!isAdmin()) return;
   const epoch = authEpoch;
@@ -1973,10 +2055,10 @@ function startCheckPolling() {
   ensureCheckPolling();
 }
 
+
+
 /* ---------------- 导入 ---------------- */
-
 /* ---------------- 导入前预览 ---------------- */
-
 let importPreviewOpen = false;
 let importPreviewOwner = null;
 function importCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
@@ -2015,10 +2097,6 @@ function classifyPasteContent(value) {
   else if (text.length >= 16 && /^[A-Za-z0-9+/_=\s-]+$/.test(text)) { kind = 'base64'; label = '可能是 Base64 编码订阅'; }
   return { kind, message: label + (kind === 'empty' || kind === 'url' ? '' : '；本地识别仅作提示，最终以服务端预览为准。') };
 }
-
-$('#pasteBox').addEventListener('input', debounce(() => {
-  $('#pasteResult').textContent = classifyPasteContent($('#pasteBox').value).message;
-}, 250));
 
 function renderImportDiff(data, skippedErrors) {
   const summary = $('#previewSummary');
@@ -2070,6 +2148,10 @@ function renderImportErrors(box, errors, parsedCount) {
   box.hidden = box.childElementCount === 0;
   box.setAttribute('role', 'alert'); box.setAttribute('aria-live', 'assertive');
 }
+
+$('#pasteBox').addEventListener('input', debounce(() => {
+  $('#pasteResult').textContent = classifyPasteContent($('#pasteBox').value).message;
+}, 250));
 
 async function previewImport(payload, origin) {
   if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
@@ -2492,8 +2574,8 @@ $('#subSourceList').addEventListener('click', async e => {
   }
 });
 
-/* ---------------- 订阅生成 ---------------- */
 
+/* ---------------- 订阅生成 ---------------- */
 const EXPORT_FORMATS = {
   clash: {
     label: 'Clash / Mihomo',
@@ -2702,8 +2784,8 @@ $('#optAutoBackup').addEventListener('change', async e => {
   });
 });
 
-/* ---------------- 自动备份管理 ---------------- */
 
+/* ---------------- 自动备份管理 ---------------- */
 async function openBackupManager() {
   const mask = $('#backupMask');
   const epoch = authEpoch;
@@ -2855,7 +2937,6 @@ $('#tokenList').addEventListener('click', async e => {
 });
 
 /* ---------------- 设置 ---------------- */
-
 let settingsLoadRequest = 0;
 const settingWrites = new Map();
 function settingWriteState(key) {
@@ -3116,8 +3197,8 @@ $('#restoreFile').addEventListener('change', async e => {
   }
 });
 
-/* ---------------- 全局轮询 ---------------- */
 
+/* ---------------- 全局轮询 ---------------- */
 /* 主题切换 */
 function applyTheme() {
   if (globalThis.SubHubPanelPreferences) {
@@ -3146,12 +3227,13 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
 /* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen() || globalThis.SubHubCommandPalette?.isOpen()) return;
-  if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
-  const map = isAdmin()
+  if (e.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
+  const admin = typeof isAdmin === 'function' ? isAdmin() : true;
+  const map = admin
     ? { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' }
     : { '1': 'my-home', '2': 'my-subscription', '3': 'my-nodes', '4': 'my-tools', '5': 'my-account' };
   if (!map[e.key] || !$('#authMask').hidden) return;
-  if (!isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
+  if (typeof isAdmin === 'function' && !isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
   for (const id of ['modalMask', 'detailMask', 'previewMask', 'backupMask', 'selfSecurityMask']) {
     const m = $('#' + id);
     if (m && !m.hidden) return;
@@ -3196,8 +3278,8 @@ document.addEventListener('visibilitychange', () => {
   } else if (Date.now() - summaryFetchedAt >= 60000) refreshSummary();
 });
 
-/* ---------------- 角色 / 用户管理 ---------------- */
 
+/* ---------------- 角色 / 用户管理 ---------------- */
 function isAdmin() { return state.me.authenticated && state.me.role === 'admin'; }
 
 async function loadMe() {
@@ -3390,8 +3472,8 @@ $('#userList').addEventListener('click', async e => {
   }
 });
 
-/* ---------------- 启动 ---------------- */
 
+/* ---------------- 启动 ---------------- */
 async function init() {
   const epoch = authEpoch;
   applyTheme();
@@ -3419,12 +3501,6 @@ window.SubHubSubscriptionAccess?.bind({
   },
   getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
 });
-globalThis.SubHubHealthAnalytics?.bind({
-  getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
-  onCountry: country => showNodeResults('', country),
-  onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
-});
-globalThis.SubHubHealthAnalytics?.mount($('#healthAnalyticsMount'));
 globalThis.SubHubAccountSecurity?.bind({
   api, post, isAdmin, epoch: () => authEpoch, confirmModal,
   shouldShow: () => ['all', 'access'].includes($('#settingsFilter [aria-pressed="true"]')?.dataset.category),
@@ -3551,7 +3627,9 @@ globalThis.SubHubPanelDeferredAssets?.register('performanceBudget', parent => {
   globalThis.SubHubPanelPerformanceBudget?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('subHealth', parent => {
-  globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs });
+  globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs,
+    updateSource: (id, patch) => post('/api/subs/update', { id, ...patch }),
+    onBatchUpdated: async () => { await loadSubs(true); await refreshSummary(); } });
   globalThis.SubHubPanelSubHealth?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('nodeTags', parent => {

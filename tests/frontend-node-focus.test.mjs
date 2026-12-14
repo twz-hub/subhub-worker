@@ -80,7 +80,7 @@ function fixture() {
     },
     get innerHTML() { return this.html; },
   };
-  const render = runInNewContext(`${renderSource};renderNodes`, {
+  const render = runInNewContext(`let nodeVirtualScrollOnly = false; let nodeVirtualStart = -1; let nodeVirtualRowSize = 160; ${renderSource};renderNodes`, {
     state, document,
     $: selector => selector === '#nodeList' ? list : selector === '#nodeSearch' ? search : null,
     sortedNodes: () => state.nodes,

@@ -19,11 +19,13 @@ test('effective faint text meets normal-text contrast on every solid theme surfa
     for (const match of css.matchAll(pattern)) {
       for (const token of match[1].matchAll(/(--[\w-]+):\s*(#[\da-f]{3}(?:[\da-f]{3})?)\s*;/gi)) tokens.set(token[1], token[2]);
     }
-    const foreground = luminance(tokens.get('--text-faint'));
-    for (const surface of ['--bg', '--panel', '--panel-strong']) {
-      const background = luminance(tokens.get(surface));
-      const ratio = (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
-      assert.ok(ratio >= 4.5, `${selector} ${surface}: ${ratio.toFixed(2)}:1`);
+    for (const textToken of ['--text', '--text-dim', '--text-faint']) {
+      const foreground = luminance(tokens.get(textToken));
+      for (const surface of ['--bg', '--panel', '--panel-strong']) {
+        const background = luminance(tokens.get(surface));
+        const ratio = (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
+        assert.ok(ratio >= 4.5, `${selector} ${textToken} on ${surface}: ${ratio.toFixed(2)}:1`);
+      }
     }
   }
 });
@@ -39,6 +41,16 @@ test('static ARIA ID references resolve to unique nonempty elements', () => {
       for (const reference of references) assert.ok(available.has(reference), `${attribute} references missing #${reference}`);
     }
   }
+});
+
+test('static keyboard order avoids positive tabindex and icon-only buttons have names', () => {
+  assert.doesNotMatch(html, /\btabindex="[1-9]\d*"/);
+  for (const match of html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/gi)) {
+    const attributes = match[1];
+    const visibleText = match[2].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    assert.ok(/\baria-label=|\btitle=/.test(attributes) || visibleText, `button requires an accessible name: ${match[0].slice(0, 120)}`);
+  }
+  assert.match(css, /:where\(a\[href\], button, input, select, textarea, summary, \[tabindex\]\):focus-visible\s*\{[^}]*outline:/);
 });
 
 test('static tabs and tab panels have reciprocal accessible relationships', () => {

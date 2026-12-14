@@ -21,17 +21,38 @@ function fixture() {
   return { api: window.SubHubNodeWindow, container: new Element(), document };
 }
 
-test('five thousand nodes use fifty bounded windows instead of accumulating DOM rows', () => {
+test('five thousand nodes use bounded continuous-scroll windows covering the inventory', () => {
   const { api } = fixture();
-  let offset = 0, pages = 0, covered = 0;
-  do {
-    const page = api.plan(5000, offset);
-    assert.ok(page.end - page.offset <= 100);
-    covered += page.end - page.offset; pages++;
-    if (page.next === null) break;
-    offset = page.next;
-  } while (pages < 100);
-  assert.equal(pages, 50); assert.equal(covered, 5000);
+  const seen = new Set();
+  const heights = Array(5001).fill(0).map((_, index) => index * 160);
+  for (let scroll = 0; scroll < 5000 * 160; scroll += 500) {
+    const range = api.range(5000, scroll, 800, 160, 8, heights);
+    assert.ok(range.end - range.start <= 22);
+    for (let index = range.start; index < range.end; index++) seen.add(index);
+  }
+  assert.equal(seen.size, 5000);
+  assert.equal(api.range(5000, 0, 800, 160, 8).top, 0);
+  assert.equal(api.range(5000, 0, 800, 160, 8).bottom > 0, true);
+});
+
+test('range clamps invalid measurements while preserving spacer accounting', () => {
+  const { api } = fixture();
+  const range = api.range(200, 1e9, NaN, 0, 1000);
+  assert.equal(range.end, 200);
+  assert.equal(range.bottom, 0);
+  assert.ok(range.end - range.start <= 200);
+  assert.equal(api.range(-1).total, 0);
+});
+
+test('variable measured row heights determine visible range and spacer totals', () => {
+  const { api } = fixture();
+  const heights = [20, 100, 30, 70, 40];
+  const range = api.range(heights.length, 20, 100, 50, 0, index => heights[index]);
+  assert.equal(range.start, 1);
+  assert.equal(range.end, 2);
+  assert.equal(range.top, 20);
+  assert.equal(range.bottom, 140);
+  assert.equal(range.top + heights.slice(range.start, range.end).reduce((sum, height) => sum + height, 0) + range.bottom, 260);
 });
 
 test('empty, invalid and extreme page arguments clamp to valid ranges and maximum size', () => {

@@ -89,10 +89,42 @@
     if (history.length) {
       section.appendChild(buildHistorySvg(history));
       const list = element(documentRef, 'ol', 'detail-history-list');
-      for (const item of history) list.appendChild(element(documentRef, 'li', '', item.t + ' · ' + (item.ok === 1 ? '存活 · ' + (latency(item.ms) === null ? '延迟未提供' : item.ms + ' ms') : '失败')));
+      for (const item of history) {
+        const delay = latency(item.ms);
+        const outcome = item.ok === 1 ? '存活 · ' + (delay === null ? '延迟未提供' : delay + ' ms') : '失败';
+        list.appendChild(element(documentRef, 'li', '', item.t + ' · ' + outcome));
+      }
       const details = element(documentRef, 'details', 'detail-history-details');
+      details.setAttribute('aria-label', '可键盘展开的近期测活记录');
       details.append(element(documentRef, 'summary', '', '查看每次测活的时间与延迟'), list); section.appendChild(details);
     }
+    const actions = element(documentRef, 'div', 'detail-quick-actions');
+    actions.setAttribute('role', 'group');
+    actions.setAttribute('aria-label', '节点快捷操作');
+    const feedback = element(documentRef, 'p', 'detail-quick-feedback', '');
+    feedback.setAttribute('role', 'status');
+    feedback.setAttribute('aria-live', 'polite');
+    const addCopyAction = (label, getValue, success) => {
+      const button = element(documentRef, 'button', 'btn btn-ghost', label);
+      button.type = 'button';
+      button.addEventListener('click', async () => {
+        if (!current()) return;
+        const value = getValue();
+        if (!value) { feedback.textContent = '内容不可用。'; return; }
+        button.disabled = true;
+        try {
+          const write = options.copyText || (typeof navigator !== 'undefined' ? navigator.clipboard?.writeText?.bind(navigator.clipboard) : null);
+          if (!write || await write(value) === false) throw new Error('clipboard_unavailable');
+          if (current()) feedback.textContent = success;
+        } catch {
+          if (current()) feedback.textContent = '复制未完成，请检查浏览器剪贴板权限。';
+        } finally { if (current()) button.disabled = false; }
+      });
+      actions.appendChild(button);
+    };
+    addCopyAction('复制服务器地址', () => text(node.server) + (node.port == null ? '' : ':' + String(node.port)), '服务器地址已复制。');
+    addCopyAction('复制节点名称', () => text(node.name), '节点名称已复制。');
+    actions.appendChild(feedback);
     if (authorized()) {
       const link = typeof options.linkResult === 'string' ? options.linkResult : text(options.linkResult?.link);
       const exports = element(documentRef, 'section', 'detail-export-preview');
@@ -125,6 +157,7 @@
       raw.append(element(documentRef, 'summary', '', '查看原始连接参数（可能含凭证）'), element(documentRef, 'pre', '', serialized));
       exports.append(raw, feedback); section.appendChild(exports);
     }
+    section.appendChild(actions);
     container.appendChild(section);
     return section;
   }

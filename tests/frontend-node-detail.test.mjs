@@ -77,3 +77,26 @@ test('clipboard false is actionable failure and subscription ownership is anonym
   assert.match(container.textContent, /复制未完成.*手动复制/);
   assert.doesNotMatch(container.textContent, /private-provider-id|分享链接已复制/);
 });
+
+test('detail quick actions are keyboard-native and stale endpoint copy cannot repaint a cleared drawer', async () => {
+  const { api, container } = fixture();
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const copied = [];
+  api.render(container, node, { copyText: value => { copied.push(value); return pending; } });
+  const actionGroup = descendants(container).find(item => item.attributes.role === 'group');
+  assert.equal(actionGroup.attributes['aria-label'], '节点快捷操作');
+  const actionButtons = descendants(actionGroup).filter(item => item.tagName === 'button');
+  assert.equal(actionButtons.length, 2);
+  const button = actionButtons[0];
+  assert.equal(button.type, 'button');
+  const details = descendants(container).find(item => item.tagName === 'details' && item.attributes['aria-label']);
+  assert.ok(details, 'history has a native keyboard-operable disclosure');
+  assert.equal(descendants(details).find(item => item.tagName === 'summary').textContent, '查看每次测活的时间与延迟');
+  const pendingCopy = button.listeners.click();
+  assert.deepEqual(copied, ['safe.invalid:443']);
+  api.clear(container);
+  finish();
+  await pendingCopy;
+  assert.equal(container.textContent, '');
+});
