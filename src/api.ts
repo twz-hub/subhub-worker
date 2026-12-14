@@ -1,10 +1,12 @@
 import type { Context, Env, Handler } from './types';
 import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, syncSubscriptionContent, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
-import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
+import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
+import { exportPreflight, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
+import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
+import { markManualDisable } from './node-health-history';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
 import { isSignedSubscriptionRequest, issueSignedSubscription, verifySignedSubscription } from './signed-subscriptions';
@@ -36,6 +38,8 @@ import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
+import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
+import { canTokenReadTarget, normalizeTokenTier, tokenAllowedTargets } from './token-permissions';
 import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
@@ -206,8 +210,8 @@ const routes: Record<string, Handler> = {
     if (!cloud?.createRecoveryDrill || !cloud.confirmRecoveryDrill || !cloud.advanceRecoveryDrill || !cloud.getRecoveryDrill) {
       return fail('恢复演练需要可用协调器', 503);
     }
-    if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan'].includes(key)) && ctx.data.plan !== undefined) {
-      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan) });
+    if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan', 'requestId'].includes(key)) && ctx.data.plan !== undefined) {
+      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan, ctx.data.requestId) });
     }
     if (ctx.data.action === 'confirm' && Object.keys(ctx.data).every(key => ['action', 'id', 'confirmed'].includes(key)) && typeof ctx.data.id === 'string') {
       return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) });
@@ -441,6 +445,11 @@ const routes: Record<string, Handler> = {
     const plan = buildDedupPolicyV2(nodes);
     return ok({ ...plan, scope: 'complete_bounded_inventory_dedup_plan', metrics: { inventoryNodeCount: rows.results.length } });
   },
+  'GET /api/export/preflight': async ctx => {
+    const query = parseExportPreflight(ctx.url.searchParams);
+    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
+    return ok(exportPreflight(inventory, query, settings, ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.()));
+  },
   'GET /api/export/compatibility': async ctx => {
     const params = ctx.url.searchParams;
     const format = params.get('format');
@@ -474,9 +483,7 @@ const routes: Record<string, Handler> = {
     const samples: Array<{ format: ExportCompatibilityFormat; ready: Map<string, boolean> }> = [];
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
-      const templateTarget = target === 'mihomo' ? 'clash' : target;
-      const templated = template ? applyExportTemplate(inventory, template, templateTarget) : inventory;
-      const grouped = smartGroups ? applySmartGroups(templated, smartGroups) : templated;
+      const grouped = selectExportNodes(inventory, target, template, smartGroups);
       const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
         !!node.detail?.server && !!node.detail?.port);
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
@@ -537,6 +544,19 @@ const routes: Record<string, Handler> = {
     ctx.url.searchParams.forEach((_value, key) => { if (key !== 'days') unknown = true; });
     if (!/^(?:[1-9]|[12][0-9]|30)$/.test(days) || unknown || ctx.url.searchParams.getAll('days').length > 1) throw new PublicError('用量查询参数无效');
     return ctx.env.CLOUD?.usageReport ? ok(ctx.env.CLOUD.usageReport(Number(days))) : fail('用量统计需要云端协调器', 503);
+  },
+  'GET /api/ops/observability': async ctx => {
+    const params = ctx.url.searchParams;
+    const minutes = params.size ? params.get('windowMinutes') : '60';
+    if (params.size > 1 || !minutes || !/^[1-9]\d{0,3}$/.test(minutes) || Number(minutes) > 1440) throw new PublicError('运维观测窗口无效');
+    return ctx.env.CLOUD?.operationsObservability ? ok(ctx.env.CLOUD.operationsObservability(Number(minutes) * 60_000)) : fail('运维观测需要云端协调器', 503);
+  },
+  'POST /api/ops/observability': async ctx => {
+    if (ctx.url.search) throw new PublicError('运维策略不接受查询参数');
+    if (!ctx.env.CLOUD?.setOperationsPolicy) return fail('运维策略需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('运维策略参数无效');
+    try { return ok({ policy: ctx.env.CLOUD.setOperationsPolicy(ctx.data.policy) }); }
+    catch { throw new PublicError('运维阈值策略无效'); }
   },
   'GET /api/distribution/groups': async ctx => ctx.env.CLOUD?.smartGroups
     ? ok({ policy: ctx.env.CLOUD.smartGroups() }) : fail('智能分组需要云端协调器', 503),
@@ -687,6 +707,10 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
+  'GET /api/audit/chain/verify': async ctx => {
+    if (ctx.url.search) throw new PublicError('审计链校验不接受查询参数');
+    return ctx.env.CLOUD?.verifyAuditChain ? ok(await ctx.env.CLOUD.verifyAuditChain()) : fail('审计链校验需要云端协调器', 503);
+  },
   'GET /api/audit/alerts/policy': async ctx => ctx.env.CLOUD?.auditAlertPolicy
     ? ok({ policy: ctx.env.CLOUD.auditAlertPolicy() }) : fail('审计告警需要云端协调器', 503),
   'POST /api/audit/alerts/policy': async ctx => {
@@ -704,11 +728,15 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.registerSignedLink) return fail('签名订阅需要云端协调器', 503);
     const { token, target, ttlSeconds } = ctx.data;
     if (typeof token !== 'string' || typeof target !== 'string' || typeof ttlSeconds !== 'number') throw new PublicError('签名订阅参数无效');
-    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as 'clash', ttlSeconds);
     const allowed = token.startsWith('uk-')
-      ? await ctx.env.DB.prepare("SELECT s.user_id FROM user_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.status='approved' AND u.role='user'").bind(token).first()
-      : await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first();
+      ? Boolean(await ctx.env.DB.prepare("SELECT s.user_id FROM user_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.status='approved' AND u.role='user'").bind(token).first())
+      : await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first<{ id: string }>();
     if (!allowed) return fail('无效的订阅密钥', 403);
+    if (token.startsWith('sk-') && typeof allowed === 'object' &&
+        !canTokenReadTarget(ctx.env.CLOUD?.tokenPermissionTier?.(allowed.id) || 'full', target)) {
+      return fail('订阅密钥权限不允许所选格式', 403);
+    }
+    const signed = await issueSignedSubscription(ctx.env.SESSION_SECRET, token, target as 'clash', ttlSeconds);
     ctx.env.CLOUD.registerSignedLink(signed);
     return ok({ ...signed });
   },
@@ -871,7 +899,11 @@ const routes: Record<string, Handler> = {
   'POST /api/nodes/toggle-disable': async ctx => {
     if (typeof ctx.data.disabled !== 'boolean') return fail('禁用状态必须为布尔值');
     if (!await findNode(ctx.env, str(ctx.data.id))) return fail('节点不存在', 404);
-    await updateNode(ctx.env, str(ctx.data.id), { disabled: ctx.data.disabled, ...(!ctx.data.disabled ? { fail_streak: 0 } : {}) }); return ok({ disabled: ctx.data.disabled });
+    const nodeId = str(ctx.data.id);
+    const row = ctx.data.disabled ? await ctx.env.DB.prepare('SELECT history FROM nodes WHERE id=?').bind(nodeId).first<{ history: string }>() : null;
+    await updateNode(ctx.env, nodeId, { disabled: ctx.data.disabled,
+      ...(ctx.data.disabled ? { history: markManualDisable(parseJSON<unknown>(row?.history, null)) } : { fail_streak: 0 }) });
+    return ok({ disabled: ctx.data.disabled });
   },
   'GET /api/subs': async ctx => {
     const [subs, nodes] = await Promise.all([subscriptions(ctx.env), ctx.env.DB.prepare('SELECT id FROM nodes').all()]);
@@ -911,6 +943,72 @@ const routes: Record<string, Handler> = {
     });
     return ok({ sources });
   },
+  'GET /api/subs/governance': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('来源治理不接受查询参数');
+    const rows = await ctx.env.DB.prepare('SELECT id FROM subscriptions ORDER BY created,id LIMIT 101').all<{ id: string }>();
+    if (rows.results.length > 100) throw new PublicError('来源治理超出库存上限');
+    const nowMs = Date.now();
+    return ok({ version: 1, generatedAt: new Date(nowMs).toISOString(), sources: rows.results.map(row => ({ id: row.id,
+      ...(ctx.env.CLOUD?.sourceGovernanceStatus?.(row.id) || sourceGovernanceProfile({ version: 1, sources: {} }, row.id, nowMs)) })) });
+  },
+  'POST /api/subs/governance': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('来源治理不接受查询参数');
+    if (ctx.data.action === 'suggest' && Object.keys(ctx.data).length === 1) {
+      const rows = await ctx.env.DB.prepare('SELECT id,name,url,node_ids FROM subscriptions ORDER BY created,id LIMIT 101').all<any>();
+      if (rows.results.length > 100) throw new PublicError('来源治理超出库存上限');
+      return ok({ version: 1, dryRun: true, suggestions: duplicateSourcePairs(rows.results.map(row => ({ id: str(row.id),
+        name: str(row.name), url: str(row.url), node_ids: str(row.node_ids) }))) });
+    }
+    if (ctx.data.action === 'plan' && Object.keys(ctx.data).length === 3 && typeof ctx.data.keepId === 'string' && typeof ctx.data.removeId === 'string') {
+      if (!ctx.env.SESSION_SECRET) throw new PublicError('来源合并暂不可用');
+      const rows = await ctx.env.DB.prepare('SELECT id,name,url,node_ids FROM subscriptions WHERE id IN(?,?) ORDER BY id')
+        .bind(ctx.data.keepId, ctx.data.removeId).all<any>();
+      if (rows.results.length !== 2) throw new PublicError('来源已变化，请重新生成建议');
+      const [keep, remove] = [ctx.data.keepId, ctx.data.removeId].map(id => rows.results.find(row => row.id === id));
+      const pairs = duplicateSourcePairs(rows.results.map(row => ({ id: str(row.id), name: str(row.name), url: str(row.url), node_ids: str(row.node_ids) })));
+      if (!pairs.some(pair => pair.sources.some(source => source.id === keep.id) && pair.sources.some(source => source.id === remove.id))) {
+        throw new PublicError('所选来源并非重复来源');
+      }
+      const planToken = await sealDuplicateSourcePlan(keep, remove, ctx.env.SESSION_SECRET);
+      return ok({ version: 1, dryRun: true, keepId: keep.id, removeId: remove.id, planToken });
+    }
+    if (ctx.data.action === 'apply' && Object.keys(ctx.data).length === 3 && ctx.data.confirmed === true && typeof ctx.data.planToken === 'string') {
+      if (!ctx.env.SESSION_SECRET) throw new PublicError('来源合并暂不可用');
+      const plan = await readDuplicateSourcePlan(ctx.data.planToken, ctx.env.SESSION_SECRET);
+      const rows = await ctx.env.DB.prepare('SELECT id,name,url,node_ids FROM subscriptions WHERE id IN(?,?) ORDER BY id')
+        .bind(plan.keepId, plan.removeId).all<any>();
+      const keep = rows.results.find(row => row.id === plan.keepId), remove = rows.results.find(row => row.id === plan.removeId);
+      if (!keep || !remove || keep.node_ids !== plan.beforeKeep || remove.node_ids !== plan.beforeRemove) {
+        throw new PublicError('订阅来源已变化，请重新生成合并计划');
+      }
+      const pairs = duplicateSourcePairs(rows.results.map(row => ({ id: str(row.id), name: str(row.name), url: str(row.url), node_ids: str(row.node_ids) })));
+      if (!pairs.some(pair => pair.sources.some(source => source.id === keep.id) && pair.sources.some(source => source.id === remove.id))) {
+        throw new PublicError('来源不再重复，请重新生成建议');
+      }
+      const statements = [
+        ctx.env.DB.prepare('UPDATE subscriptions SET node_ids=?,content_hash=NULL WHERE id=? AND node_ids=?').bind(plan.afterKeep, plan.keepId, plan.beforeKeep),
+        ctx.env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('source merge update conflict') END AS valid"),
+        ctx.env.DB.prepare('UPDATE nodes SET source=? WHERE source=?').bind('sub:' + plan.keepId, 'sub:' + plan.removeId),
+        ctx.env.DB.prepare('DELETE FROM subscriptions WHERE id=? AND node_ids=?').bind(plan.removeId, plan.beforeRemove),
+        ctx.env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('source merge delete conflict') END AS valid"),
+      ];
+      await ctx.env.DB.batch(statements);
+      await ctx.env.CLOUD?.discardResumableSyncSource?.(plan.removeId);
+      ctx.env.CLOUD?.forgetSourceSync?.(plan.removeId);
+      ctx.env.CLOUD?.forgetSourceLabels?.(plan.removeId);
+      return ok({ applied: true, keepId: plan.keepId, removedSourceId: plan.removeId,
+        mergedNodeReferences: JSON.parse(plan.afterKeep).length });
+    }
+    throw new PublicError('来源治理请求无效');
+  },
+  'GET /api/subs/changes': async ctx => {
+    const params = ctx.url.searchParams, sourceId = params.get('sourceId');
+    if (params.size && (params.size !== 1 || !sourceId || !/^[\w-]{1,128}$/.test(sourceId))) throw new PublicError('来源变更筛选无效');
+    if (!ctx.env.CLOUD?.sourceChanges) return fail('来源变更通知需要云端协调器', 503);
+    return ok({ changes: ctx.env.CLOUD.sourceChanges().filter(change => !sourceId || change.sourceId === sourceId) });
+  },
   'POST /api/subs/sync': async ctx => {
     if (ctx.env.CLOUD?.admitSourceMutation) {
       const retry = ctx.env.CLOUD.admitSourceMutation();
@@ -947,14 +1045,22 @@ const routes: Record<string, Handler> = {
     if (!Object.keys(patch).length) return fail('没有可更新的设置');
     await setSettings(ctx.env, patch); return routes['GET /api/settings'](ctx);
   },
-  'GET /api/tokens': async ctx => ok({ tokens: (await ctx.env.DB.prepare('SELECT * FROM tokens ORDER BY created DESC,id').all()).results }),
+  'GET /api/tokens': async ctx => {
+    const rows = (await ctx.env.DB.prepare('SELECT * FROM tokens ORDER BY created DESC,id').all<any>()).results;
+    return ok({ tokens: rows.map(token => ({ ...token, permissionTier: normalizeTokenTier(ctx.env.CLOUD?.tokenPermissionTier?.(token.id)) })) });
+  },
   'POST /api/tokens/create': async ctx => {
+    if (Object.hasOwn(ctx.data, 'permissionTier') && !['basic', 'standard', 'full'].includes(String(ctx.data.permissionTier))) {
+      throw new PublicError('密钥权限等级无效');
+    }
+    const permissionTier = normalizeTokenTier(ctx.data.permissionTier);
     const token = { id: id(), token: 'sk-' + randomHex(24), remark: str(ctx.data.remark).trim().slice(0, 128), created: now(), hits: 0, last_hit: null };
     const result = await ctx.env.DB.prepare('INSERT INTO tokens(id,token,remark,created) SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM tokens)<500')
       .bind(token.id, token.token, token.remark, token.created).run();
-    return result.meta.changes ? ok({ token }) : fail('密钥上限为 500 条');
+    if (result.meta.changes) ctx.env.CLOUD?.setTokenPermissionTier?.(token.id, permissionTier);
+    return result.meta.changes ? ok({ token: { ...token, permissionTier, allowedTargets: tokenAllowedTargets(permissionTier) } }) : fail('密钥上限为 500 条');
   },
-  'POST /api/tokens/delete': async ctx => { await ctx.env.DB.prepare('DELETE FROM tokens WHERE id=?').bind(str(ctx.data.id)).run(); return ok(); },
+  'POST /api/tokens/delete': async ctx => { const tokenId = str(ctx.data.id); await ctx.env.DB.prepare('DELETE FROM tokens WHERE id=?').bind(tokenId).run(); ctx.env.CLOUD?.forgetTokenPermissionTier?.(tokenId); return ok(); },
   'GET /api/preview': async ctx => {
     const target = ctx.url.searchParams.get('target');
     const load = async () => {
@@ -1031,9 +1137,14 @@ const routes: Record<string, Handler> = {
           { businessRestored: !rollbackComplete, metadataApplied: false, rollbackComplete });
       }
     }
+    const restoredTokens = await ctx.env.DB.prepare('SELECT id FROM tokens ORDER BY id LIMIT 501').all<{ id: string }>();
+    if (restoredTokens.results.length <= 500) ctx.env.CLOUD?.resetTokenPermissionTiers?.(restoredTokens.results.map(token => token.id));
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
-  'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
+  'GET /api/backups': async ctx => {
+    const { points } = await inspectRecoveryPoints(ctx.env);
+    return ok({ backups: points, recoveryPoints: points });
+  },
   'POST /api/backups/refresh': async ctx => {
     if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
     if (Object.keys(ctx.data).length !== 1 || ctx.data.confirmed !== true) throw new PublicError('必须明确确认备份刷新');
@@ -1054,6 +1165,8 @@ const routes: Record<string, Handler> = {
         !/^subhub-[\w-]{1,128}\.json$/.test(ctx.data.name)) throw new PublicError('恢复预检确认参数无效');
     const result = await restoreStoredBackup(ctx.env, ctx.data.name,
       { confirmed: ctx.data.confirmed, expectedSha256: ctx.data.expectedSha256 });
+    const restoredTokens = await ctx.env.DB.prepare('SELECT id FROM tokens ORDER BY id LIMIT 501').all<{ id: string }>();
+    if (restoredTokens.results.length <= 500) ctx.env.CLOUD?.resetTokenPermissionTiers?.(restoredTokens.results.map(token => token.id));
     return ok(result);
   },
   'GET /api/backups/download': async ctx => {
@@ -1093,14 +1206,11 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const policy = ctx.env.CLOUD?.distributionOrder?.();
   const groups = ctx.env.CLOUD?.smartGroups?.();
   const template = ctx.env.CLOUD?.exportTemplate?.();
-  const templated = template ? applyExportTemplate(inventory, template, target as ExportTemplateTarget) : inventory;
-  const grouped = groups ? applySmartGroups(templated, groups) : templated;
+  const grouped = selectExportNodes(inventory, target as ExportTemplateTarget, template, groups);
   const selectedNodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
   const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
   const nodes = readiness?.nodes ?? selectedNodes;
-  const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
-    : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
-    : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
+  const text = serializeExport(nodes, target as ExportTemplateTarget, st);
   return { text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
     bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };
@@ -1138,7 +1248,7 @@ export async function subscriptionResponse(ctx: Context) {
   if (!/^uk-[a-f0-9]{48}$/.test(token) && !/^sk-[\w-]{16,128}$/.test(token)) {
     record?.('denied'); return fail('无效的订阅密钥', 403);
   }
-  let row: unknown;
+  let row: { id?: string; user_id?: string } | null = null;
   if (/^uk-[a-f0-9]{48}$/.test(token)) {
     // Authorization must be checked before serving any shared export cache.
     const access = await ctx.env.DB.prepare(`SELECT s.user_id FROM user_subscriptions s JOIN users u ON u.id=s.user_id
@@ -1151,11 +1261,14 @@ export async function subscriptionResponse(ctx: Context) {
     }
   } else if (/^sk-[\w-]{16,128}$/.test(token)) {
     row = await ctx.env.DB.prepare('SELECT id FROM tokens WHERE token=?').bind(token).first<{ id: string }>();
-    if (row) await ctx.env.CLOUD?.recordSubscriptionDownload?.((row as { id: string }).id);
+    if (row) await ctx.env.CLOUD?.recordSubscriptionDownload?.(row.id!);
   }
   if (!row) { record?.('denied'); return fail('无效的订阅密钥', 403); }
-  await ensureIdentity(ctx.env);
   const target = subscriptionTarget(ctx.url, ctx.request.headers.get('User-Agent'));
+  if (token.startsWith('sk-') && row.id && !canTokenReadTarget(ctx.env.CLOUD?.tokenPermissionTier?.(row.id) || 'full', target)) {
+    record?.('denied'); return fail('订阅密钥权限不允许所选格式', 403);
+  }
+  await ensureIdentity(ctx.env);
   const response = await exportResponse(ctx, target, true);
   response.headers.set('Vary', 'User-Agent');
   record?.('served', target, { bytes: response.status === 304 ? 0 : Number(response.headers.get('Content-Length')),

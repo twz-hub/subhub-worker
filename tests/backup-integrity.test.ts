@@ -11,7 +11,7 @@ import type { Env } from '../src/types.ts';
 test('backup integrity validates digest, UTF8 length, contiguous chunks and legacy data', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
-  for (const name of ['0001_initial.sql', '0005_backup_integrity.sql']) db.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
+  for (const name of ['0001_initial.sql', '0005_backup_integrity.sql', '0006_backup_chunk_integrity.sql']) db.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
   const env = { DB: { prepare(sql: string) {
     let values: any[] = [];
     const prepared = { bind(...bound: any[]) { values = bound; return prepared; },
@@ -22,15 +22,16 @@ test('backup integrity validates digest, UTF8 length, contiguous chunks and lega
   const body = JSON.stringify({ version: 3, nodes: [], settings: { last_check: '完整 🌏' } });
   const name = 'subhub-auto-synthetic.json';
   const digest = await sha256(body);
-  const reset = () => {
+  const reset = async () => {
     db.exec('DELETE FROM backup_chunks; DELETE FROM backups');
     db.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)').run(name, textEncoder.encode(body).byteLength, '2026-12-12', digest);
-    db.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)').run(name, 0, body);
+    db.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)').run(name, 0, body, await sha256(body));
   };
-  reset();
+  await reset();
   assert.deepEqual(await readVerifiedBackup(env, name), { body, integrity: 'sha256' });
   assert.equal(await readVerifiedBackup(env, 'missing'), null);
   db.prepare('UPDATE backups SET sha256=NULL').run();
+  db.prepare('UPDATE backup_chunks SET sha256=NULL').run();
   assert.deepEqual(await readVerifiedBackup(env, name), { body, integrity: 'legacy-size' });
   const mutations = [
     () => db.prepare('UPDATE backup_chunks SET body=?').run(body.replace('完整', '损坏')),
@@ -49,12 +50,17 @@ test('backup integrity validates digest, UTF8 length, contiguous chunks and lega
     },
   ];
   for (const mutate of mutations) {
-    reset(); mutate();
+    await reset(); mutate();
     await assert.rejects(readVerifiedBackup(env, name), error => error instanceof Error && error.message === '备份完整性校验失败，请选择其他备份');
   }
+  await reset();
+  const changed = body.replace('完整', '损坏');
+  db.prepare('UPDATE backup_chunks SET body=?,sha256=?').run(changed, await sha256(body));
+  db.prepare('UPDATE backups SET size=?,sha256=?').run(Buffer.byteLength(changed), await sha256(changed));
+  await assert.rejects(readVerifiedBackup(env, name), { message: '备份完整性校验失败，请选择其他备份' });
   const malformed = JSON.stringify({ nodes: [], subs: 'PRIVATE_VALUE' });
   for (const hash of [null, await sha256(malformed)]) {
-    reset();
+    await reset();
     db.prepare('UPDATE backup_chunks SET body=?').run(malformed);
     db.prepare('UPDATE backups SET size=?,sha256=?').run(Buffer.byteLength(malformed), hash);
     await assert.rejects(readVerifiedBackup(env, name), { message: '备份完整性校验失败，请选择其他备份' });

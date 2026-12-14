@@ -4,6 +4,8 @@
     "0001_initial.sql": "610e73895c2101fb0bc23fb46a566bcc7b25e91037e108c2aeb989b00acd192d",
     "0002_free_indexes.sql": "d61854b1b695d6e3c1bbba01285acf5dde2df074324910390bbd11b6812acf38",
     "0003_subscription_access.sql": "ad5eb7c5074cba44b06a7598589ceff74e1e8991e65cc043c22fa8b4f973899b",
-    "0004_subscription_content_hash.sql": "e28ceb0b08feb5528a60e0db1e840cb63a36321c30df791ba9b956bfdd2dba6d"
+    "0004_subscription_content_hash.sql": "e28ceb0b08feb5528a60e0db1e840cb63a36321c30df791ba9b956bfdd2dba6d",
+    "0005_backup_integrity.sql": "4c230ca810ad3854202697afd0fd0d4d036b6245efd858fac71fd00e26a344a6",
+    "0006_backup_chunk_integrity.sql": "912c11fb59afb00cf2307919c31d5cab962a3e0fdb37bf402b01ecf2cd2a1fe3"
   }
 }

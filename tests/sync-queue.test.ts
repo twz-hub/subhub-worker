@@ -65,6 +65,22 @@ test('sync contention uses configured quota strategy and stable persisted servic
     { strategy: 'equal_share', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'light');
 });
 
+test('source governance applies suspension, adaptive intervals and quality-weighted service', () => {
+  const suspended = selectSyncSource([{ id: 'suspended', lastAttemptAt: now - 60_000, nodeCount: 1,
+    suspendedUntil: now + 10_000 }], 1, now);
+  assert.equal(suspended.sourceId, null);
+  assert.equal(suspended.nextAt, now + 10_000);
+  const degraded = selectSyncSource([{ id: 'degraded', lastAttemptAt: now - 60_000, nodeCount: 1,
+    intervalMultiplier: 2, qualityWeight: 0.5 }], 1, now);
+  assert.equal(degraded.sourceId, null);
+  assert.equal(degraded.nextAt, now + 60_000);
+  const fair = selectSyncSource([
+    { id: 'degraded', lastAttemptAt: 0, nodeCount: 1, qualityWeight: 0.5 },
+    { id: 'trusted', lastAttemptAt: 0, nodeCount: 1, qualityWeight: 1.25 },
+  ], 1, now, undefined, undefined, { degraded: 1, trusted: 1 });
+  assert.equal(fair.sourceId, 'trusted');
+});
+
 test('250-source benchmark compares throttling intervals and priority-weighted service under a daily write budget', () => {
   const simulate = (intervalMin: number, strategy: 'equal_share' | 'priority_first', dailyLimit = 1_000_000) => {
     const sources = Array.from({ length: 250 }, (_, index) => ({

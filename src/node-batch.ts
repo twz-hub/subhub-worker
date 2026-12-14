@@ -28,9 +28,16 @@ export async function batchDisable(ctx: Context): Promise<Response> {
   if (!ids) return fail('请选择 1–5000 个有效节点');
   if (typeof ctx.data.disabled !== 'boolean') return fail('禁用状态必须为布尔值');
   const disabled = ctx.data.disabled;
-  const result = await ctx.env.DB.prepare(disabled
-    ? 'UPDATE nodes SET disabled=1 WHERE id IN(SELECT value FROM json_each(?))'
-    : 'UPDATE nodes SET disabled=0,fail_streak=0 WHERE id IN(SELECT value FROM json_each(?))')
-    .bind(JSON.stringify(ids)).run();
+  if (!disabled) {
+    const result = await ctx.env.DB.prepare('UPDATE nodes SET disabled=0,fail_streak=0 WHERE id IN(SELECT value FROM json_each(?))')
+      .bind(JSON.stringify(ids)).run();
+    return ok({ updated: result.meta.changes, requested: ids.length, disabled });
+  }
+  const result = await ctx.env.DB.prepare(`UPDATE nodes SET disabled=1,history=CASE WHEN json_valid(history) THEN CASE
+    WHEN json_type(history)='array' AND json_array_length(history)>0 THEN json_set(history,'$[#-1].manual_disabled',1)
+    WHEN json_type(history)='array' THEN json_insert('[]','$[#]',json_object('manual_disabled',1))
+    ELSE json_insert('[]','$[#]',json_object('manual_disabled',1)) END
+    ELSE json_insert('[]','$[#]',json_object('manual_disabled',1)) END
+    WHERE id IN(SELECT value FROM json_each(?))`).bind(JSON.stringify(ids)).run();
   return ok({ updated: result.meta.changes, requested: ids.length, disabled });
 }

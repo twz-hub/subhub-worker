@@ -22,9 +22,19 @@ export interface SourceMutationWindow {
   count: number;
 }
 
+const changeFields = ['added', 'removed', 'renamed', 'retained', 'linked', 'unlinked', 'nameConflicts'] as const;
+export type SourceChangeCounts = Record<typeof changeFields[number], number>;
+export interface SourceChangeNotice {
+  type: 'source_content_changed';
+  sourceId: string;
+  at: number;
+  counts: SourceChangeCounts;
+}
+
 export interface SyncObservationsState {
   sources: Record<string, SourceSyncObservation>;
   mutationWindow: SourceMutationWindow;
+  changes: SourceChangeNotice[];
 }
 
 const outcomes = new Set<SourceSyncOutcome>(['changed', 'unchanged', 'parse_failed', 'fetch_failed', 'quota_limited', 'sync_failed']);
@@ -76,13 +86,22 @@ export function normalizeSyncObservations(input: unknown): SyncObservationsState
   }
   const rawWindow = state.mutationWindow && typeof state.mutationWindow === 'object' && !Array.isArray(state.mutationWindow)
     ? state.mutationWindow as Record<string, unknown> : {};
-  return { sources, mutationWindow: {
+  const changes: SourceChangeNotice[] = [];
+  if (Array.isArray(state.changes)) for (const item of state.changes.slice(-SOURCE_SYNC_LIMIT)) {
+    if (item?.type !== 'source_content_changed' || typeof item.sourceId !== 'string' || !validSourceId(item.sourceId) ||
+        !validTimestamp(item.at) || !item.counts || !changeFields.every(key => Number.isSafeInteger(item.counts[key]) &&
+          item.counts[key] >= 0 && item.counts[key] <= 5000)) continue;
+    const counts = Object.fromEntries(changeFields.map(key => [key, item.counts[key]])) as SourceChangeCounts;
+    changes.push({ type: 'source_content_changed', sourceId: item.sourceId, at: item.at, counts });
+  }
+  return { sources, changes, mutationWindow: {
     startedAt: validTimestamp(rawWindow.startedAt) ? rawWindow.startedAt : 0,
     count: Math.min(SOURCE_MUTATION_LIMIT, safeCounter(rawWindow.count)),
   } };
 }
 
-export function recordSourceSync(stateInput: SyncObservationsState, sourceId: string, outcome: SourceSyncOutcome, at = Date.now()): SyncObservationsState {
+export function recordSourceSync(stateInput: SyncObservationsState, sourceId: string, outcome: SourceSyncOutcome, at = Date.now(),
+  counts?: SourceChangeCounts): SyncObservationsState {
   if (!validSourceId(sourceId) || !outcomes.has(outcome) || !validTimestamp(at)) return stateInput;
   const state = normalizeSyncObservations(stateInput);
   const observation = Object.hasOwn(state.sources, sourceId) ? state.sources[sourceId] : emptyObservation();
@@ -93,6 +112,7 @@ export function recordSourceSync(stateInput: SyncObservationsState, sourceId: st
     observation.successes++;
     observation.lastSyncAt = at;
     observation.lastError = null;
+    if (outcome === 'changed' && counts) state.changes.push({ type: 'source_content_changed', sourceId, at, counts });
     if (outcome === 'unchanged') {
       observation.lastHashHit++;
       observation.lastHashHitAt = at;
@@ -113,6 +133,7 @@ export function forgetSourceSync(stateInput: SyncObservationsState, sourceId: st
   if (!validSourceId(sourceId)) return stateInput;
   const state = normalizeSyncObservations(stateInput);
   if (Object.hasOwn(state.sources, sourceId)) delete state.sources[sourceId];
+  state.changes = state.changes.filter(change => change.sourceId !== sourceId);
   return state;
 }
 

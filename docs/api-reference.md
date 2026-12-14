@@ -20,7 +20,7 @@
 - `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响。缺摘要、显式清空或跳过无效数据均需复核；不读目标库存、不写业务库、不应用可选元数据，亦不保证后续事务可成功。
 - `POST /api/backups/restore` 接受 `{ "name": "subhub-auto-20261214.json", "confirmed": true, "expectedSha256": "<contentSha256>" }`，对预览中完全相同的已存快照做二次完整性校验后再恢复；快照变化时拒绝并要求重新预览。使用此端点恢复的哈希须来自 `/api/backups/restore-preview`。原始上传恢复仍使用 `POST /api/restore`。
 - `POST /api/backups/refresh` 仅接受 `{ "confirmed": true }`，在写锁内生成或刷新当天滚动快照。每日自动调度频率不变；若当天数据变更需要立即推进恢复点，可由管理员显式调用。相同内容不会写库，校验损坏的既有快照会失败关闭。
-- `POST /api/backups/recovery-plan` 保留纯预览。`POST /api/backups/recovery-drill` 创建合成恢复演练，需显式确认后逐步推进；`GET /api/backups/recovery-drill?id=...` 查询状态。检查、恢复、检查点和回滚均仅操作内存合成目标，不读取备份或修改业务库；最多保留 16 次。
+- `POST /api/backups/recovery-plan` 保留纯预览。`POST /api/backups/recovery-drill` 创建合成恢复演练，需显式确认后逐步推进；可用稳定 UUID `requestId` 对创建请求幂等去重，同一 ID 配不同计划会拒绝；`GET /api/backups/recovery-drill?id=...` 查询持久化状态/结果。检查、恢复、检查点和回滚均仅操作内存合成目标，不读取备份或修改业务库；最多保留 16 次。
 - `POST /api/alerts/dedup/preview` 保留纯预览。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
@@ -68,11 +68,14 @@
 | GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
 | GET | /api/nodes/dedup-plan-v2 | admin | 跨来源去重字段冲突只读计划 |
 | GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览与无损格式分配 |
+| GET | /api/export/preflight | admin | 按当前分发策略分页导出并回读校验节点连接字段 |
 | GET | /api/distribution/template | admin | 查询声明式导出模板 |
 | POST | /api/distribution/template | admin | 更新声明式导出模板 |
 | GET | /api/config/history | admin | 非密钥策略版本摘要 |
 | POST | /api/config/rollback | admin | 乐观版本校验回滚策略 |
 | GET | /api/usage | admin | 应用观测的有界每日用量 |
+| GET | /api/ops/observability | admin | 请求慢操作与 D1 容量阈值告警 |
+| POST | /api/ops/observability | admin | 配置有界慢请求和容量预警阈值 |
 | GET | /api/panel/status | public | 初始化状态 |
 | GET | /api/me | public | 当前会话，无会话 401 |
 | POST | /api/setup | public | 初始化管理员 |
@@ -104,6 +107,7 @@
 | GET | /api/protocols/matrix | admin | 实际协议转换兼容矩阵 |
 | GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
+| GET | /api/audit/chain/verify | admin | 现场校验持久化审计链与保留记录的一致性 |
 | GET | /api/audit/export | admin | JSON/NDJSON 保留审计导出 |
 | GET | /api/nodes | admin | 面板节点投影 |
 | GET | /api/nodes/full | admin | 完整节点详情，含敏感连接字段 |
@@ -130,12 +134,16 @@
 | GET | /api/health/regional | admin | 管理员报告的多地区结果聚合 |
 | POST | /api/health/regional | admin | 手动提交结果，不启动探针 |
 | GET | /api/analytics/health | admin | 面板健康分析 |
+| GET | /api/analytics/probes | admin | 按日、国家或原因聚合保留的节点探测结果 |
 | GET | /api/subs | admin | 来源列表 |
 | GET | /api/subs/status | admin | 来源同步观测 |
+| GET | /api/subs/governance | admin | 来源质量等级、自动暂停及恢复状态 |
+| POST | /api/subs/governance | admin | 预览重复来源并确认合并 |
 | GET | /api/subs/labels | admin | 来源分组/标签 |
 | POST | /api/subs/labels | admin | 更新 DO 来源元数据 |
 | POST | /api/subs/preflight | admin | 手动正文预检 |
 | POST | /api/subs/sync | admin | 正文/受开关保护的远程同步 |
+| GET | /api/subs/changes | admin | 查询协调器保留的来源正文变更通知 |
 | GET | /api/subs/sync/staged | admin | 分片正文同步状态 |
 | POST | /api/subs/sync/staged | admin | 创建分片正文同步任务 |
 | POST | /api/subs/sync/staged/cancel | admin | 取消分片正文同步 |
@@ -168,6 +176,26 @@
 | GET | /api/clash/status | admin | 受出站开关保护的控制器状态 |
 | POST | /api/clash/sync | admin | 受出站开关保护的延迟同步 |
 | POST | /api/sample/load | admin | 加载合成示例 |
+
+## 同步变更通知
+
+`POST /api/subs/sync` 接受新正文后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`。每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。
+
+`GET /api/subs/changes` 按新到旧返回最近 100 条站内通知。可选 `sourceId` 只筛选已保留的通知。直接、定时、续抓和分片同步共用提交逻辑，仅在新正文成功写入后记录时间、来源 ID、差异计数和名称冲突数。仅空白变化也可能产生通知。哈希命中、预检保留或提交失败不发通知。删除来源同步清除其记录。通知随协调器状态持久化，D1 提交和协调器保存之间发生故障可能丢失通知。无外发请求。
+
+## 健康与运维观测
+
+`GET /api/analytics/probes` 接受 `days=7|14|30`（默认 14）和 `group=day|country|reason`（默认 day）。按北京时间自然日读取最多 5000 个节点各最近 40 条历史，返回最多 100 个桶。成功率排除跳过项，延迟均值与 P95 仅取有效成功样本。`GET /api/analytics/health` 的日趋势按节点等权平均质量分，节点质量分以可用率占 80%、P95 延迟分占 20% 计算，少于 10 样本向 50 分收缩。漂移比较按时间排列的前后等长样本，两边各至少两条。自动隔离后的恢复探测间隔 6 小时，仍受恢复配额限制，连续两次自动探测成功才恢复。手动停用不会自动恢复。
+
+`GET /api/ops/observability?windowMinutes=60` 查询最近 1 至 1440 分钟内协调器保留的请求（最多 512 条）。从应用分发开始计时，排除排队与请求体预读。返回错误数、延迟 P50/P95/最大值、最慢的 50 条超阈值样本和当前 UTC 日 D1 读写软预算预警。仅记录注册路由或固定占位路径，订阅路径统一为 `/sub/{token}`。累计慢请求按发生时策略计数，窗口按当前策略重新筛选。D1 计量范围限本协调器。
+
+`POST /api/ops/observability` 传入 `{"policy":{"slowMs":750,"warningPercent":80,"criticalPercent":95}}` 覆盖默认阈值并记录管理审计。三个整数依次限 100–60000、50–95、75–100，严重阈值必须高于预警阈值。达到阈值即触发对应状态。
+
+## 导出预检
+
+`GET /api/protocols/matrix` 返回基础协议支持、分组、封装和回读能力。`GET /api/export/preflight` 接受可选 `format=clash|mihomo|singbox|links|base64`（默认全部）、`limit=1..50`（默认 20）、`offset=0..4999`。按格式应用当前模板、智能分组、停用和失效筛选，最多处理 5000 个库存节点、2 MiB 节点详情。`nextOffset` 按格式分别续页。空页的 `pageVerified` 为 false。
+
+每项按节点 ID 报告 `blocked`（不可表示或认证字段缺失）、`lossy`（字段丢失或变化）、`unverified`（无法可靠回读）或 `verified`（本页实际导出并回读后连接身份和显式 UDP 选项一致）。发生解析错误或数量不符时整页候选保留未验证状态。Mihomo 复用 Clash YAML。检查范围仅覆盖后端节点转换，不验证客户端运行、路由、名称和策略组的往返一致性。
 
 ## 路由表外的入口
 

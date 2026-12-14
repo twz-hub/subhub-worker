@@ -8,6 +8,7 @@ export interface RecoveryDrillStore {
 
 export interface RecoveryDrillState {
   id: string;
+  requestId: string | null;
   phase: 'awaiting_confirmation' | 'ready' | 'running' | 'completed' | 'failed';
   plan: ReturnType<typeof buildRecoveryPlan>;
   nextStep: number;
@@ -20,19 +21,45 @@ export interface RecoveryDrillState {
 }
 
 const drillKey = (id: string) => `recovery-drill:${id}`;
+const drillRequestKey = (id: string) => `recovery-drill:request:${id}`;
 const drillIndexKey = 'recovery-drill:index';
 const drillId = () => crypto.randomUUID();
 const DRILL_HISTORY_LIMIT = 16;
 
-export async function createRecoveryDrill(store: RecoveryDrillStore, input: unknown, now = Date.now()) {
-  const state: RecoveryDrillState = { id: drillId(), phase: 'awaiting_confirmation',
-    plan: buildRecoveryPlan(input), nextStep: 0, completedSteps: [], activeStep: null, startedAt: null, updatedAt: now,
+export async function createRecoveryDrill(store: RecoveryDrillStore, input: unknown, requestIdOrNow?: unknown, now = Date.now()) {
+  const plan = buildRecoveryPlan(input);
+  if (requestIdOrNow !== undefined && typeof requestIdOrNow !== 'string' && typeof requestIdOrNow !== 'number') {
+    throw new PublicError('恢复演练请求编号无效');
+  }
+  const requestId = typeof requestIdOrNow === 'string' ? requestIdOrNow : undefined;
+  if (typeof requestIdOrNow === 'number') now = requestIdOrNow;
+  if (requestId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId)) {
+    throw new PublicError('恢复演练请求编号无效');
+  }
+  if (typeof requestId === 'string') {
+    const existingId = await store.get<string>(drillRequestKey(requestId));
+    if (existingId) {
+      const existing = await store.get<RecoveryDrillState>(drillKey(existingId));
+      if (existing && JSON.stringify(existing.plan) === JSON.stringify(plan)) return existing;
+      if (existing) throw new PublicError('恢复演练请求编号已用于其他计划');
+    }
+  }
+  const state: RecoveryDrillState = { id: drillId(), requestId: typeof requestId === 'string' ? requestId : null, phase: 'awaiting_confirmation',
+    plan, nextStep: 0, completedSteps: [], activeStep: null, startedAt: null, updatedAt: now,
     rollbackPoint: null, errorCode: null };
   const previous = await store.get<string[]>(drillIndexKey) ?? [];
   const ids = [...previous.filter(value => value !== state.id), state.id].slice(-DRILL_HISTORY_LIMIT);
   const removed = previous.filter(value => !ids.includes(value));
-  if (removed.length && store.delete) await store.delete(removed.map(drillKey));
-  await store.put({ [drillIndexKey]: ids, [drillKey(state.id)]: state });
+  if (removed.length && store.delete) {
+    const keys = removed.map(drillKey);
+    for (const removedId of removed) {
+      const old = await store.get<RecoveryDrillState>(drillKey(removedId));
+      if (old?.requestId) keys.push(drillRequestKey(old.requestId));
+    }
+    await store.delete(keys);
+  }
+  await store.put({ [drillIndexKey]: ids, [drillKey(state.id)]: state,
+    ...(state.requestId ? { [drillRequestKey(state.requestId)]: state.id } : {}) });
   return state;
 }
 

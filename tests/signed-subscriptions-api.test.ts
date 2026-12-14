@@ -83,7 +83,11 @@ function fixture(context: TestContext) {
     method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin, ...(account ? { Cookie: cookie(account) } : {}) },
     body: JSON.stringify(body),
   });
-  return { db, env, stored, post, restart: () => new SubHubCoordinator(state, env) };
+  const get = (path: string, account?: string) => new Request(origin + path, {
+    headers: { ...(account ? { Cookie: cookie(account) } : {}) },
+  });
+  return { db, env, stored, post, get, restart: () => new SubHubCoordinator(state, env),
+    async waitForAudit(coordinator: any) { await coordinator.auditPersistence; } };
 }
 
 test('signed-link administration rejects anonymous and ordinary accounts before registry mutation', async context => {
@@ -124,6 +128,116 @@ test('DO signed link issuance, 304, durable revocation and original token revoca
   const afterExternalRevocation = view.db.changes();
   assert.equal((await coordinator.fetch(conditional(second.urlPath))).status, 403);
   assert.equal(view.db.changes(), afterExternalRevocation);
+});
+
+test('basic API tokens only read Clash and keep their tier across coordinator restarts', async context => {
+  const view = fixture(context);
+  let coordinator = view.restart();
+  assert.equal((await coordinator.fetch(view.post('/api/tokens/create', { permissionTier: 'basci' }, 'admin'))).status, 400);
+  const created = await coordinator.fetch(view.post('/api/tokens/create', { permissionTier: 'basic' }, 'admin'));
+  assert.equal(created.status, 200);
+  const { token } = await created.json() as { token: { token: string; permissionTier: string } };
+  assert.equal(token.permissionTier, 'basic');
+  assert.equal((await coordinator.fetch(new Request(`${origin}/api/tokens`, { headers: { Authorization: `Bearer ${token.token}` } }))).status, 401);
+  assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=clash`))).status, 200);
+  assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=singbox`))).status, 403);
+  coordinator = view.restart();
+  assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=clash`))).status, 200);
+  assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=singbox`))).status, 403);
+});
+
+test('token permission matrix is enforced by direct and signed subscription endpoints', async context => {
+  const view = fixture(context);
+  const coordinator = view.restart();
+  const matrix = {
+    basic: ['clash'],
+    standard: ['clash', 'base64', 'links'],
+    full: ['clash', 'base64', 'links', 'singbox'],
+  } as const;
+  for (const [tier, allowed] of Object.entries(matrix)) {
+    const created = await coordinator.fetch(view.post('/api/tokens/create', { permissionTier: tier }, 'admin'));
+    assert.equal(created.status, 200, tier);
+    const { token: apiToken } = await created.json() as { token: { token: string } };
+    for (const target of ['clash', 'base64', 'links', 'singbox']) {
+      const expected = allowed.includes(target as never) ? 200 : 403;
+      assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${apiToken.token}?target=${target}`))).status, expected,
+        `${tier} direct ${target}`);
+      const issued = await coordinator.fetch(view.post('/api/subscriptions/signed-link',
+        { token: apiToken.token, target, ttlSeconds: 600 }, 'admin'));
+      assert.equal(issued.status, expected, `${tier} signed issuance ${target}`);
+      if (expected === 200) {
+        const signed = await issued.json() as { urlPath: string };
+        assert.equal((await coordinator.fetch(new Request(origin + signed.urlPath))).status, 200, `${tier} signed fetch ${target}`);
+      }
+    }
+  }
+});
+
+test('API tokens cannot authenticate any protected documented endpoint', async context => {
+  const view = fixture(context);
+  const apiToken = 'sk-' + 'c'.repeat(48);
+  view.db.sqlite.prepare('INSERT INTO tokens(id,token,remark,created) VALUES(?,?,?,?)')
+    .run('matrix-token', apiToken, 'synthetic', '2026-12-12');
+  const documented = readFileSync(new URL('../docs/api-reference.md', import.meta.url), 'utf8');
+  const routes = [...documented.matchAll(/^\| (GET|POST) \| (\/api\/[^ |]+) \| (session|user|admin) \|/gm)];
+  assert.ok(routes.length > 50, 'endpoint permission matrix should cover the API surface');
+  const coordinator = view.restart();
+  for (const [, method, path] of routes) {
+    const request = new Request(origin + path, {
+      method,
+      headers: { Authorization: `Bearer ${apiToken}`, ...(method === 'POST' ? {
+        'Content-Type': 'application/json', Origin: origin,
+      } : {}) },
+      ...(method === 'POST' ? { body: '{}' } : {}),
+    });
+    assert.equal((await coordinator.fetch(request)).status, 401, `${method} ${path}`);
+  }
+});
+
+test('repeated authenticated forbidden calls trigger a hashed per-principal block across restart', async context => {
+  const view = fixture(context);
+  let coordinator = view.restart();
+  for (let index = 0; index < 5; index++) {
+    assert.equal((await coordinator.fetch(view.get('/api/retention', 'reader'))).status, 403);
+  }
+  const saved = JSON.stringify(view.stored.get('api-security-anomalies'));
+  assert.match(saved, /[a-f0-9]{64}/);
+  assert.doesNotMatch(saved, /reader|private-username/);
+  coordinator = view.restart();
+  assert.equal((await coordinator.fetch(view.get('/api/me/sessions', 'reader'))).status, 429);
+});
+
+test('audit API verifies its durable chain and flags log tampering after restart', async context => {
+  const view = fixture(context);
+  let coordinator = view.restart();
+  assert.equal((await coordinator.fetch(view.post('/api/retention', { policy: { mode: 'standard' } }, 'admin'))).status, 200);
+  await view.waitForAudit(coordinator);
+  const audit = await coordinator.fetch(view.get('/api/audit', 'admin'));
+  assert.equal(audit.status, 200);
+  assert.equal((await audit.json() as any).chainIntegrity, 'verified');
+  const log = structuredClone(view.stored.get('audit-log') as any);
+  log.entries[0].status = 201;
+  view.stored.set('audit-log', log);
+  coordinator = view.restart();
+  const tampered = await coordinator.fetch(view.get('/api/audit', 'admin'));
+  assert.equal((await tampered.json() as any).chainIntegrity, 'invalid');
+});
+
+test('successful backup restore assigns conservative basic access to restored token IDs', async context => {
+  const view = fixture(context);
+  let coordinator = view.restart();
+  const created = await coordinator.fetch(view.post('/api/tokens/create', { permissionTier: 'full' }, 'admin'));
+  assert.equal(created.status, 200);
+  const { token } = await created.json() as { token: { token: string } };
+  assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=singbox`))).status, 200);
+  const backupResponse = await coordinator.fetch(view.get('/api/backup', 'admin'));
+  assert.equal(backupResponse.status, 200);
+  const backup = JSON.parse(await backupResponse.text());
+  const restored = await coordinator.fetch(view.post('/api/restore', backup, 'admin'));
+  assert.equal(restored.status, 200);
+  coordinator = view.restart();
+  assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=clash`))).status, 200);
+  assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=singbox`))).status, 403);
 });
 
 test('expired, unregistered and format-tampered signed URLs cannot return a conditional 304', async context => {

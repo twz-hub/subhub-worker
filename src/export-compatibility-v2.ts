@@ -1,10 +1,10 @@
 import { PublicError } from './util';
 import { normalizeExportPort, supportedConnectionFields, toLink, toSingboxConfig } from './exporter';
 import { hasValidTlsFlags } from './parser';
-import { protocolCompatibilityMatrix } from './protocol-matrix';
+import { EXPORT_COMPATIBILITY_FORMATS, protocolCompatibilityMatrix } from './protocol-matrix';
 
 export const EXPORT_COMPATIBILITY_LIMITS = Object.freeze({ nodes: 500, fields: 80 });
-export const EXPORT_COMPATIBILITY_FORMATS = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
+export { EXPORT_COMPATIBILITY_FORMATS };
 export type ExportCompatibilityFormat = typeof EXPORT_COMPATIBILITY_FORMATS[number];
 export type ExportCompatibilityStatus = 'lossless' | 'partial' | 'unsupported';
 type DroppedFieldCategory = 'authentication' | 'endpoint' | 'other' | 'protocol' | 'tls' | 'transport';

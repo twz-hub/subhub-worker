@@ -23,6 +23,8 @@ for (const route of Object.keys(routes)) {
   methods.set(path, [...(methods.get(path) || []), method]);
 }
 
+export const isApplicationRoute = (path: string) => methods.has(path);
+
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
 const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
 
@@ -37,7 +39,12 @@ async function prepareApiDispatch(request: Request, env: Env): Promise<{ ctx: Co
     if (origin && origin !== url.origin) return fail('不允许跨站请求', 403);
   }
   const authError = await authorize(ctx);
-  if (authError) return authError;
+  if (authError) {
+    if (ctx.session && env.CLOUD?.recordApiSecurityOutcome && (authError.status === 403 || authError.status === 404)) {
+      env.CLOUD.recordApiSecurityOutcome(await sha256('api-owner:' + ctx.session.id), authError.status);
+    }
+    return authError;
+  }
   if (env.CLOUD?.admitApiRequest) {
     const owner = ctx.session ? await sha256('api-owner:' + ctx.session.id) : '';
     const admitted = admittedRequests.get(request);
@@ -115,7 +122,11 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (dispatch instanceof Response) return dispatch;
   const { ctx, route } = dispatch;
   const action = request.method + ' ' + url.pathname;
-  const record = (response: Response) => {
+  const record = async (response: Response) => {
+    if (ctx.session && env.CLOUD?.recordApiSecurityOutcome) {
+      const owner = await sha256('api-owner:' + ctx.session.id);
+      env.CLOUD.recordApiSecurityOutcome(owner, response.status);
+    }
     if (ctx.session?.role === 'admin' && isAuditedAction(action)) {
       try {
         void Promise.resolve(env.CLOUD?.recordAdminAudit?.({ action, status: response.status }))

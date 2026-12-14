@@ -89,23 +89,40 @@ const MAX_BACKUP_CHUNKS = Math.ceil(BACKUP_MAX_BODY / BACKUP_CHUNK_SIZE);
 async function loadVerifiedBackup(env: Env, name: string) {
   const metadata = await env.DB.prepare('SELECT size,sha256 FROM backups WHERE name=?').bind(name).first<{ size: number; sha256: string | null }>();
   if (!metadata) return null;
-  const invalid = () => new PublicError('备份完整性校验失败，请选择其他备份');
-  if (!Number.isSafeInteger(metadata.size) || metadata.size < 1 || metadata.size > BACKUP_MAX_BODY) throw invalid();
-  const chunks = await env.DB.prepare('SELECT part,body FROM backup_chunks WHERE name=? ORDER BY part LIMIT ?').bind(name, MAX_BACKUP_CHUNKS + 1).all<{ part: number; body: string }>();
-  if (!chunks.results.length || chunks.results.length > MAX_BACKUP_CHUNKS || chunks.results.some((chunk, index) =>
-    chunk.part !== index || typeof chunk.body !== 'string' || !chunk.body.length || chunk.body.length > BACKUP_CHUNK_SIZE)) throw invalid();
+  const invalid = (integrityCode = 'BACKUP_INVALID', part?: number) => Object.assign(
+    new PublicError('备份完整性校验失败，请选择其他备份'), { integrityCode, ...(part === undefined ? {} : { part }) });
+  if (!Number.isSafeInteger(metadata.size) || metadata.size < 1 || metadata.size > BACKUP_MAX_BODY) throw invalid('BACKUP_METADATA_INVALID');
+  const chunks = await env.DB.prepare('SELECT part,body,sha256 FROM backup_chunks WHERE name=? ORDER BY part LIMIT ?').bind(name, MAX_BACKUP_CHUNKS + 1).all<{ part: number; body: string; sha256: string | null }>();
+  if (!chunks.results.length) throw invalid('BACKUP_CHUNK_MISSING', 0);
+  if (chunks.results.length > MAX_BACKUP_CHUNKS) throw invalid('BACKUP_CHUNK_LIMIT');
+  const missing = chunks.results.findIndex((chunk, index) => chunk.part !== index);
+  if (missing >= 0) throw invalid('BACKUP_CHUNK_MISSING', missing);
+  const malformed = chunks.results.findIndex(chunk => typeof chunk.body !== 'string' || !chunk.body.length || chunk.body.length > BACKUP_CHUNK_SIZE);
+  if (malformed >= 0) throw invalid('BACKUP_CHUNK_INVALID', malformed);
+  const hasChunkDigests = chunks.results.some(chunk => chunk.sha256 !== null);
+  if (hasChunkDigests) {
+    const missingDigest = chunks.results.findIndex(chunk => typeof chunk.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(chunk.sha256));
+    if (missingDigest >= 0) throw invalid('BACKUP_CHUNK_DIGEST_MISSING', missingDigest);
+    for (let part = 0; part < chunks.results.length; part++) if (await sha256(chunks.results[part].body) !== chunks.results[part].sha256) {
+      throw invalid('BACKUP_CHUNK_DIGEST_MISMATCH', part);
+    }
+  }
   let length = 0;
   for (const chunk of chunks.results) {
     length += chunk.body.length;
-    if (length > BACKUP_MAX_BODY) throw invalid();
+    if (length > BACKUP_MAX_BODY) throw invalid('BACKUP_SIZE_LIMIT');
   }
   const body = chunks.results.map(chunk => chunk.body).join('');
-  if (backupUtf8ByteLength(body, BACKUP_MAX_BODY) !== metadata.size) throw invalid();
+  if (backupUtf8ByteLength(body, BACKUP_MAX_BODY) !== metadata.size) {
+    const expectedParts = Math.ceil(Math.min(metadata.size, BACKUP_MAX_BODY) / BACKUP_CHUNK_SIZE);
+    throw invalid(chunks.results.length < expectedParts ? 'BACKUP_CHUNK_MISSING' : 'BACKUP_SIZE_MISMATCH', chunks.results.length < expectedParts ? chunks.results.length : undefined);
+  }
   if (metadata.sha256 !== null) {
-    if (!/^[a-f0-9]{64}$/.test(metadata.sha256) || await sha256(body) !== metadata.sha256) throw invalid();
+    if (!/^[a-f0-9]{64}$/.test(metadata.sha256) || await sha256(body) !== metadata.sha256) throw invalid('BACKUP_CONTENT_DIGEST_MISMATCH');
   }
   const integrity = metadata.sha256 === null ? 'legacy-size' as const : 'sha256' as const;
-  try { return { body, payload: parseBackup(body), integrity, contentSha256: await sha256(body) }; }
+  try { return { body, payload: parseBackup(body), integrity, chunkIntegrity: hasChunkDigests ? 'sha256' as const : 'legacy' as const,
+    contentSha256: await sha256(body) }; }
   catch { throw invalid(); }
 }
 
@@ -132,7 +149,9 @@ export async function saveAutoBackup(env: Env) {
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
-    statements.push(env.DB.prepare('INSERT INTO backup_chunks(name,part,body) VALUES(?,?,?)').bind(name, part, payload.slice(start, end)));
+    const body = payload.slice(start, end);
+    statements.push(env.DB.prepare('INSERT INTO backup_chunks(name,part,body,sha256) VALUES(?,?,?,?)')
+      .bind(name, part, body, await sha256(body)));
     start = end;
   }
   statements.push(env.DB.prepare('DELETE FROM backups WHERE name NOT IN(SELECT name FROM backups ORDER BY created DESC LIMIT 7)'));
@@ -340,9 +359,10 @@ async function prepareRestore(payload: Record<string, any>, env?: Env) {
 }
 
 async function previewParsedBackupRestore(payload: Record<string, any>) {
-  const { impact, useDefaults } = await prepareRestore(payload);
+  const compatiblePayload = normalizeBackupForRestore(payload);
+  const { impact, useDefaults } = await prepareRestore(compatiblePayload);
   const disposition = (rows?: unknown[]) => !rows ? 'preserve' : rows.length ? 'replace' : 'clear';
-  const sections = { nodes: disposition(payload.nodes), tokens: disposition(payload.tokens), subs: disposition(payload.subs),
+  const sections = { nodes: disposition(compatiblePayload.nodes), tokens: disposition(compatiblePayload.tokens), subs: disposition(compatiblePayload.subs),
     settings: useDefaults ? 'defaults' : 'replace' };
   const reviewReasons: string[] = [];
   if (sections.nodes === 'clear') reviewReasons.push('NODES_CLEARED');
@@ -372,13 +392,52 @@ export async function previewStoredBackupRestore(env: Env, name: string) {
   if (!backup) return null;
   const preview = await previewParsedBackupRestore(backup.payload);
   if (backup.integrity === 'legacy-size') preview.reviewReasons.push('LEGACY_SIZE_ONLY');
-  return { ...preview, integrity: backup.integrity, contentSha256: backup.contentSha256 };
+  return { ...preview, integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256 };
+}
+
+export function normalizeBackupForRestore(payload: Record<string, any>) {
+  const normalized = { ...payload };
+  if (normalized.version === undefined || normalized.version < 3) normalized.version = 3;
+  return normalized;
+}
+
+export async function inspectRecoveryPoints(env: Env) {
+  const listed = await env.DB.prepare('SELECT name,size,created FROM backups ORDER BY created DESC LIMIT 7').all<{
+    name: string; size: number; created: string;
+  }>();
+  const points = [];
+  for (const row of listed.results) {
+    try {
+      const backup = await loadVerifiedBackup(env, row.name);
+      if (!backup) continue;
+      const preview = await previewParsedBackupRestore(backup.payload);
+      points.push({ name: row.name, created: row.created, mtime: row.created, size: row.size, state: preview.reviewReasons.length ? 'review' : 'ready',
+        integrity: backup.integrity, chunkIntegrity: backup.chunkIntegrity, contentSha256: backup.contentSha256,
+        reviewReasons: preview.reviewReasons, impact: preview.impact });
+    } catch (error) {
+      const failure = error && typeof error === 'object' ? error as { integrityCode?: unknown; part?: unknown } : {};
+      const code = typeof failure.integrityCode === 'string' && /^BACKUP_[A-Z_]+$/.test(failure.integrityCode)
+        ? failure.integrityCode : 'BACKUP_RESTORE_VALIDATION_FAILED';
+      points.push({ name: row.name, created: row.created, mtime: row.created, size: row.size, state: 'damaged',
+        integrity: 'invalid', chunkIntegrity: 'invalid', contentSha256: null,
+        failure: { code, ...(Number.isSafeInteger(failure.part) ? { part: failure.part } : {}) },
+        reviewReasons: [code], impact: null });
+    }
+  }
+  return { points };
 }
 
 export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
   if (confirmation?.confirmed !== true || typeof confirmation.expectedSha256 !== 'string' ||
     !/^[a-f0-9]{64}$/.test(confirmation.expectedSha256)) throw new PublicError('备份恢复确认无效，请重新预览并确认');
-  const backup = await loadVerifiedBackup(env, name);
+  let backup: Awaited<ReturnType<typeof loadVerifiedBackup>>;
+  try { backup = await loadVerifiedBackup(env, name); }
+  catch (error) {
+    if (error && typeof error === 'object' && 'integrityCode' in error) {
+      throw new PublicError('备份完整性校验失败，请重新预览并选择有效恢复点');
+    }
+    throw error;
+  }
   if (!backup) throw new PublicError('备份不存在，请重新选择');
   if (backup.contentSha256 !== confirmation.expectedSha256) throw new PublicError('备份内容已变化，请重新预览并确认');
   return restoreBackup(env, backup.payload);
@@ -386,7 +445,8 @@ export async function restoreStoredBackup(env: Env, name: string, confirmation: 
 
 export async function restoreBackup(env: Env, payload: Record<string, any>) {
   serializeBackup(payload);
-  const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(payload, env);
+  const compatiblePayload = normalizeBackupForRestore(payload);
+  const { nodes, restoredTokens, restoredSubs, patch, impact } = await prepareRestore(compatiblePayload, env);
   const statements: D1PreparedStatement[] = [
     env.DB.prepare("UPDATE health_jobs SET state='cancelled',lease_token=NULL,lease_until=0 WHERE state='running'"),
     env.DB.prepare('DELETE FROM nodes'), ...nodeInsertStatements(env, nodes),

@@ -9,6 +9,7 @@ const smallJsonPaths = new Set([
   '/api/my/subscription/request', '/api/my/subscription/rotate', '/api/users/create', '/api/users/password', '/api/logout',
   '/api/me/password', '/api/me/sessions/revoke-all', '/api/me/sessions/revoke',
   '/api/security/revoke-sessions',
+  '/api/subs/governance',
 ]);
 
 export function isSmallJsonPost(request: Request): boolean {

@@ -22,7 +22,7 @@ const secret = 'synthetic-phase11-session-secret-at-least-32-characters';
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(

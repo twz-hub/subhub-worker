@@ -82,7 +82,9 @@ function fixture(context: TestContext) {
     return new Request(origin + path, { method: body === undefined ? 'GET' : 'POST', headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   };
-  return { db, stored, request, restart: () => new SubHubCoordinator(state, env) };
+  let current = new SubHubCoordinator(state, env);
+  return { db, stored, request, restart: () => current = new SubHubCoordinator(state, env),
+    async waitForAudit() { await (current as unknown as { auditPersistence: Promise<void> }).auditPersistence; } };
 }
 
 test('source-label API rejects anonymous and ordinary callers before source inventory reads', async context => {
@@ -171,6 +173,7 @@ test('audit metadata records source label and regional operations without their 
   assert.equal((await coordinator.fetch(view.request('/api/health/regional', {
     observations: [{ nodeId: 'missing', region: 'ap-east', observedAt: Date.now() - 1000, status: 'dead', latencyMs: null }],
   }, 'admin'))).status, 404);
+  await view.waitForAudit();
   for (const account of [undefined, 'reader']) assert.equal(
     (await coordinator.fetch(view.request('/api/audit', undefined, account))).status, account ? 403 : 401);
   const response = await view.restart().fetch(view.request('/api/audit', undefined, 'admin'));

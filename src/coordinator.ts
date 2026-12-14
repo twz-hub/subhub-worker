@@ -1,11 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, Settings } from './types';
-import { applicationFetch, cancelledRequestResponse, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
+import { applicationFetch, cancelledRequestResponse, isApplicationRoute, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
-import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } from './audit-log';
+import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -36,12 +36,35 @@ import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQue
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
 import { AppSignal, json, PublicError } from './util';
 import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
-  type SourceSyncOutcome, type SyncObservationsState } from './sync-observations';
+  type SyncObservationsState } from './sync-observations';
+import { forgetSourceGovernance, normalizeSourceGovernance, recordSourceGovernance, sourceGovernanceProfile,
+  type SourceGovernanceState } from './source-governance';
+import { normalizeTokenTier } from './token-permissions';
+import { admitSecurityPrincipal, normalizeApiSecurityState, recordApiSecurityOutcome, type ApiSecurityState } from './api-security-anomalies';
+import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAuditChain, type ChainedAuditEntry } from './audit-chain';
+import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservabilityView, recordOperationObservation,
+  type OperationsState } from './operations-observability';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
 const BUFFERED_BODY_REQUEST_LIMIT = 1;
 const RETENTION_ROLLBACK_TTL_MS = 24 * 60 * 60_000;
+const AUDIT_CHAIN_MAX_ENTRIES = 4096;
+
+function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now()) {
+  const offset = chain.length - auditLog.entries.length;
+  if (offset < 0) return false;
+  const expiredBefore = nowMs - AUDIT_RETENTION_MS;
+  for (let index = 0; index < offset; index++) {
+    const at = Date.parse(chain[index]?.at);
+    if (auditLog.entries.length < AUDIT_MAX_ENTRIES && (!Number.isFinite(at) || at > expiredBefore)) return false;
+  }
+  return auditLog.entries.every((entry, index) => {
+    const chained = chain[offset + index];
+    return chained && chained.id === entry.id && chained.action === entry.action && chained.status === entry.status &&
+      chained.at === entry.at && chained.actor === entry.actor && chained.outcome === entry.outcome;
+  });
+}
 
 interface StoredRetentionPlan {
   plan: RetentionHistoryPlan;
@@ -81,6 +104,14 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private resumableSync!: ResumableSubscriptionSync;
   private savedDownloadBudget = '';
   private savedSyncObservations = '';
+  private sourceGovernance!: SourceGovernanceState;
+  private savedSourceGovernance = '';
+  private tokenPermissionTiers: Record<string, string> = {};
+  private savedTokenPermissionTiers = '';
+  private securityState!: ApiSecurityState;
+  private savedApiSecurity = '';
+  private operationsState!: OperationsState;
+  private savedOperationsState!: OperationsState;
   private signedLinks!: SignedLinksState;
   private healthAlerts!: HealthAlertState;
   private savedSignedLinks = '';
@@ -88,7 +119,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private auditLog!: AuditLogState;
   private savedAuditLog = '';
   private auditPersistence: Promise<void> = Promise.resolve();
+  private auditPendingWrite: Promise<void> = Promise.resolve();
   private queuedAuditLog = '';
+  private auditChainEntries: ChainedAuditEntry[] = [];
+  private auditChainAnchor = AUDIT_CHAIN_GENESIS;
+  private auditChainHead = AUDIT_CHAIN_GENESIS;
+  private auditChainHealthy = true;
   private sourceLabelState!: SourceLabelsState;
   private regionalState!: RegionalProbesState;
   private savedSourceLabels = '';
@@ -121,7 +157,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan', 'operation-observations']);
+      this.operationsState = normalizeOperationsState(stored.get('operation-observations'), isApplicationRoute);
+      this.savedOperationsState = this.operationsState;
       this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
       this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
       this.savedHistory = JSON.stringify(this.policyHistory);
@@ -154,6 +192,44 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
       this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
       this.auditLog = normalizeAuditLog(stored.get('audit-log'));
+      const storedChain = stored.get('audit-chain') as { anchor?: unknown; entries?: unknown } | undefined;
+      const expectedHead = stored.get('audit-chain-head');
+      if (storedChain && typeof storedChain.anchor === 'string' && Array.isArray(storedChain.entries) &&
+          typeof expectedHead === 'string' && /^[a-f0-9]{64}$/.test(expectedHead)) {
+        this.auditChainAnchor = storedChain.anchor;
+        this.auditChainEntries = storedChain.entries as ChainedAuditEntry[];
+        this.auditChainHead = expectedHead;
+        this.auditChainHealthy = await verifyAuditChain(this.auditChainEntries, expectedHead, this.auditChainAnchor) &&
+          this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+          retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+        if (this.auditChainHealthy) {
+          if (!this.auditLog.entries.length) {
+            this.auditChainAnchor = this.auditChainEntries.at(-1)?.hash ?? this.auditChainAnchor;
+            this.auditChainEntries = [];
+          }
+          await ctx.storage.put({ 'audit-chain': { anchor: this.auditChainAnchor, entries: this.auditChainEntries },
+            'audit-chain-head': this.auditChainHead, 'audit-chain-initialized': true });
+        }
+      } else if (storedChain || expectedHead !== undefined || stored.get('audit-chain-initialized') === true) {
+        this.auditChainHealthy = false;
+      } else {
+        for (const entry of this.auditLog.entries) {
+          const chained = await appendChainedAuditEntry(this.auditChainEntries, entry, this.auditChainAnchor);
+          this.auditChainEntries.push(chained);
+        }
+        this.auditChainHead = this.auditChainEntries.at(-1)?.hash ?? AUDIT_CHAIN_GENESIS;
+        await ctx.storage.put({ 'audit-chain': { anchor: this.auditChainAnchor, entries: this.auditChainEntries },
+          'audit-chain-head': this.auditChainHead, 'audit-chain-initialized': true });
+      }
+      const tokenTiers = stored.get('token-permission-tiers');
+      if (tokenTiers && typeof tokenTiers === 'object' && !Array.isArray(tokenTiers)) {
+        this.tokenPermissionTiers = Object.fromEntries(Object.entries(tokenTiers as Record<string, unknown>)
+          .filter(([id]) => /^[\w-]{1,128}$/.test(id))
+          .map(([id, tier]) => [id, tier === 'basic' || tier === 'standard' || tier === 'full' ? tier : 'basic']));
+      }
+      this.securityState = normalizeApiSecurityState(stored.get('api-security-anomalies'));
+      this.savedTokenPermissionTiers = JSON.stringify(this.tokenPermissionTiers);
+      this.savedApiSecurity = JSON.stringify(this.securityState);
       this.signedLinks = normalizeSignedLinks(stored.get('signed-links'));
       this.healthAlerts = normalizeHealthAlertState(stored.get('health-alerts'));
       this.savedHealthAlerts = JSON.stringify(this.healthAlerts);
@@ -161,6 +237,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.scheduler = normalizeSchedulerState(stored.has('scheduler') ? persistedScheduler ?? {} : undefined);
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined);
       this.syncObservations = normalizeSyncObservations(stored.get('sync-observations'));
+      this.sourceGovernance = normalizeSourceGovernance(stored.get('source-governance'));
+      if (stored.has('source-governance')) this.savedSourceGovernance = JSON.stringify(this.sourceGovernance);
       if (stored.has('scheduler')) this.savedScheduler = JSON.stringify(stored.get('scheduler'));
       if (stored.has('usage')) this.savedUsage = JSON.stringify(stored.get('usage'));
       if (stored.has('download-budget')) this.savedDownloadBudget = JSON.stringify(stored.get('download-budget'));
@@ -185,10 +263,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
-        createRecoveryDrill: input => createRecoveryDrill({
+        createRecoveryDrill: (input, requestId) => createRecoveryDrill({
           get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
           put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
-        }, input),
+        }, input, requestId),
         confirmRecoveryDrill: (id, confirmed) => confirmRecoveryDrill({
           get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
           put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
@@ -209,6 +287,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
             ['fetching', 'committing'].includes(String(job.phase)) ? job.sourceId : null;
         },
         syncSubscriptionResumable: (env, sub) => this.resumableSync.advance(env, sub),
+        discardResumableSyncSource: sourceId => this.resumableSync.discardSource(sourceId),
         enqueueStagedSync: async (sub, value, userinfo) => {
           const result = await this.staged.enqueue(sub, value, userinfo);
           await this.ensureAlarm(Date.now() + 1000, true);
@@ -226,6 +305,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return configHistoryView(this.policyHistory);
         },
         usageReport: days => usageRollupView(recordUsageSnapshot(this.usageHistory, this.guard.view()), days),
+        operationsObservability: windowMs => operationsObservabilityView(this.operationsState, this.guard.view(), Date.now(), windowMs),
+        setOperationsPolicy: input => {
+          const policy = normalizeOperationsPolicy(input);
+          this.operationsState = { ...this.operationsState, policy };
+          return policy;
+        },
         smartGroups: () => ({ ...this.groupPolicy }),
         setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
         setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
@@ -235,6 +320,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
         applyRetentionCleanup: digest => this.applyRetentionCleanup(digest),
         rollbackRetentionCleanup: digest => this.rollbackRetentionCleanup(digest),
         admitApiRequest: (method, path, owner) => {
+          if (owner) {
+            const security = admitSecurityPrincipal(this.securityState, owner);
+            this.securityState = security.state;
+            if (!security.allowed) return security.retryAfterSeconds;
+          }
           const result = admitApiRequest(this.rateLimits, method, path, owner);
           this.rateLimits = result.state;
           return result.retrySeconds;
@@ -288,7 +378,26 @@ export class SubHubCoordinator extends DurableObject<Env> {
           this.auditLog = appendAuditLog(this.auditLog, event);
           this.persistAuditLog();
         },
-        adminAuditLog: url => auditLogPage(this.auditLog, url),
+        tokenPermissionTier: id => this.tokenPermissionTiers[id],
+        setTokenPermissionTier: (id, tier) => { this.tokenPermissionTiers[id] = normalizeTokenTier(tier); },
+        forgetTokenPermissionTier: id => { delete this.tokenPermissionTiers[id]; },
+        resetTokenPermissionTiers: tokenIds => {
+          this.tokenPermissionTiers = Object.fromEntries(tokenIds.slice(0, 500).filter(id => /^[\w-]{1,128}$/.test(id)).map(id => [id, 'basic']));
+        },
+        recordApiSecurityOutcome: (owner, status) => {
+          if (!owner) return;
+          const result = recordApiSecurityOutcome(this.securityState, owner, status);
+          this.securityState = result.state;
+        },
+        adminAuditLog: url => ({ ...auditLogPage(this.auditLog, url), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' }),
+        verifyAuditChain: async () => {
+          const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
+            this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+            (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
+            retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+          return { integrity: consistent ? 'verified' : 'invalid', chainEntries: this.auditChainEntries.length,
+            retainedEntries: this.auditLog.entries.length, head: this.auditChainHead };
+        },
         exportAdminAudit: url => auditExport(this.auditLog, url),
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
         setSourceLabels: (id, value, existingIds) => {
@@ -310,12 +419,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),
-        recordSourceSync: (sourceId: string, outcome: SourceSyncOutcome) => {
-          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome);
+        sourceChanges: () => [...this.syncObservations.changes].reverse(),
+        recordSourceSync: (sourceId, outcome, counts) => {
+          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, Date.now(), counts);
+          this.sourceGovernance = recordSourceGovernance(this.sourceGovernance, sourceId, outcome);
         },
         forgetSourceSync: (sourceId: string) => {
           this.syncObservations = forgetSourceSync(this.syncObservations, sourceId);
+          this.sourceGovernance = forgetSourceGovernance(this.sourceGovernance, sourceId);
         },
+        sourceGovernanceStatus: (sourceId: string) => sourceGovernanceProfile(this.sourceGovernance, sourceId),
         sourceSyncStatus: (sourceId: string) => ({ ...sourceSyncObservation(this.syncObservations, sourceId),
           scheduledAttemptAt: Object.hasOwn(this.scheduler.syncAttempts || {}, sourceId)
             ? this.scheduler.syncAttempts![sourceId] : null,
@@ -464,18 +577,54 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.applyPolicies(policies);
   }
 
-  private persistAuditLog() {
+  private persistAuditLog(): Promise<void> {
     const snapshot = structuredClone(this.auditLog);
     const serialized = JSON.stringify(snapshot);
-    if (serialized === this.savedAuditLog || serialized === this.queuedAuditLog) return;
+    if (serialized === this.savedAuditLog) return Promise.resolve();
+    if (serialized === this.queuedAuditLog) return this.auditPendingWrite;
     this.queuedAuditLog = serialized;
     const write = this.auditPersistence.then(async () => {
       try {
         if (serialized === this.savedAuditLog) return;
+        let chainEntries = [...this.auditChainEntries];
+        let chainAnchor = this.auditChainAnchor;
+        let chainHealthy = this.auditChainHealthy;
+        if (chainHealthy) {
+          for (const entry of snapshot.entries) {
+            const existing = chainEntries.find(candidate => candidate.id === entry.id);
+            if (existing) {
+              if (existing.hash !== await hashAuditEntry(entry, existing.previousHash)) {
+                chainHealthy = false;
+                break;
+              }
+            } else if (entry.id > (chainEntries.at(-1)?.id ?? 0)) {
+              chainEntries.push(await appendChainedAuditEntry(chainEntries, entry, chainAnchor));
+            } else {
+              chainHealthy = false;
+              break;
+            }
+          }
+          while (chainEntries.length > AUDIT_CHAIN_MAX_ENTRIES) chainAnchor = chainEntries.shift()!.hash;
+          const expected = chainEntries.at(-1)?.hash ?? chainAnchor;
+          chainHealthy = chainHealthy && await verifyAuditChain(chainEntries, expected, chainAnchor) &&
+            retainedAuditChainMatches(chainEntries, { ...this.auditLog, entries: snapshot.entries });
+          if (chainHealthy) {
+            this.auditChainEntries = chainEntries;
+            this.auditChainAnchor = chainAnchor;
+            this.auditChainHead = expected;
+          }
+        }
+        this.auditChainHealthy = chainHealthy;
         let failure: unknown;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            await this.ctx.storage.put({ 'audit-log': snapshot });
+            const update: Record<string, unknown> = { 'audit-log': snapshot };
+            if (chainHealthy) {
+              update['audit-chain'] = { anchor: chainAnchor, entries: chainEntries };
+              update['audit-chain-head'] = this.auditChainHead;
+              update['audit-chain-initialized'] = true;
+            }
+            await this.ctx.storage.put(update);
             this.savedAuditLog = serialized;
             return;
           } catch (error) {
@@ -483,14 +632,15 @@ export class SubHubCoordinator extends DurableObject<Env> {
             if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
           }
         }
-        console.error('audit_persistence_failed', failure);
+        throw failure ?? new Error('audit_persistence_failed');
       } finally {
         if (this.queuedAuditLog === serialized) this.queuedAuditLog = '';
       }
     });
+    this.auditPendingWrite = write;
     this.auditPersistence = write.catch(error => { console.error('audit_persistence_failed', error); });
     if (typeof this.ctx.waitUntil === 'function') this.ctx.waitUntil(this.auditPersistence);
-    else void this.auditPersistence;
+    return write;
   }
 
   private async saveState() {
@@ -518,6 +668,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const scheduler = JSON.stringify(this.scheduler), usage = JSON.stringify(this.guard.usage);
     const downloadBudget = JSON.stringify(this.downloads.budget);
     const syncObservations = JSON.stringify(this.syncObservations);
+    const sourceGovernance = JSON.stringify(this.sourceGovernance);
+    const tokenPermissionTiers = JSON.stringify(this.tokenPermissionTiers);
+    const apiSecurity = JSON.stringify(this.securityState);
     const signedLinks = JSON.stringify(this.signedLinks), healthAlerts = JSON.stringify(this.healthAlerts);
     const auditLog = JSON.stringify(this.auditLog);
     const auditSuppression = JSON.stringify(this.auditAlertSuppression);
@@ -529,7 +682,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (scoreSnapshots !== this.savedScoreSnapshots) update['score-snapshots'] = this.scoreSnapshots;
     if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
     if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
-    if (auditLog !== this.savedAuditLog) this.persistAuditLog();
+    if (auditLog !== this.savedAuditLog) void this.persistAuditLog().catch(error => console.error('audit_persistence_failed', error));
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
@@ -537,10 +690,19 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
     if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
+    if (sourceGovernance !== this.savedSourceGovernance) update['source-governance'] = this.sourceGovernance;
+    if (tokenPermissionTiers !== this.savedTokenPermissionTiers) update['token-permission-tiers'] = this.tokenPermissionTiers;
+    if (apiSecurity !== this.savedApiSecurity) update['api-security-anomalies'] = this.securityState;
+    const operationsState = this.operationsState;
+    if (operationsState !== this.savedOperationsState) update['operation-observations'] = operationsState;
     if (Object.keys(update).length) await this.ctx.storage.put(update);
     this.savedScheduler = scheduler; this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
     this.savedSyncObservations = syncObservations;
+    this.savedSourceGovernance = sourceGovernance;
+    this.savedTokenPermissionTiers = tokenPermissionTiers;
+    this.savedApiSecurity = apiSecurity;
+    this.savedOperationsState = operationsState;
     this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
     this.savedAuditAlertSuppression = auditSuppression;
@@ -619,11 +781,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const beforeScheduler = this.guard.schedulerGeneration;
           // Recovery mutations still pass normal administrator authorization.
           this.guard.essential = essentialPaths.has(path);
+          const operationStarted = Date.now();
+          let operationStatus = 500;
           try {
             this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view(), 1);
             const response = await applicationFetch(request, this.application);
+            operationStatus = response.status;
             return response;
           } finally {
+            this.operationsState = recordOperationObservation(this.operationsState, { at: Date.now(),
+              method: request.method, path, status: operationStatus, durationMs: Math.min(3_600_000, Math.max(0, Date.now() - operationStarted)) }, isApplicationRoute);
             this.guard.essential = false;
             if (this.guard.viewGeneration !== beforeViews) this.cache.clear();
             else if (this.guard.summaryGeneration !== beforeSummary) this.cache.delete('summary');

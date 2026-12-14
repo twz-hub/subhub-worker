@@ -1,14 +1,22 @@
 export const PROTOCOL_MATRIX_VERSION = 1;
+export const EXPORT_COMPATIBILITY_FORMATS = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
 
 export function protocolCompatibilityMatrix() {
   return {
     version: PROTOCOL_MATRIX_VERSION,
     scope: 'implemented_backend_conversion',
     clientRuntimeVerified: false,
-    formats: ['clash', 'singbox', 'links', 'base64'],
+    formats: [...EXPORT_COMPATIBILITY_FORMATS],
+    capabilities: EXPORT_COMPATIBILITY_FORMATS.map(format => ({ format,
+      importer: format === 'mihomo' ? 'clash' : format,
+      grouped: format !== 'links' && format !== 'base64',
+      explicitUdp: format === 'clash' || format === 'mihomo',
+      envelope: format === 'base64' ? 'base64' : 'plain',
+    })),
     limitations: {
       clash: 'Preserves supported imported fields; client kernel capabilities are not validated.',
-      singbox: 'Export only; no sing-box configuration importer. Unrepresentable connection fields skip the node.',
+      mihomo: 'Uses the Clash YAML representation and importer.',
+      singbox: 'Imports supported JSON outbounds. Routing and selectors are not imported as nodes.',
       links: 'URI subscription, not a native Surge or Quantumult X configuration.',
       base64: 'UTF-8 link subscription envelope; same conversion rules as links.',
     },
@@ -25,7 +33,7 @@ export function protocolCompatibilityMatrix() {
       { type: 'http', singbox: true, links: false, notes: ['HTTP TLS and independent username/password supported.'] },
       { type: 'socks5', singbox: true, links: false, notes: ['TLS is not converted.'] },
       { type: 'snell', singbox: false, links: false, notes: [] },
-    ].map(row => ({ ...row, clash: true, base64: row.links, structuredImport: true,
+    ].map(row => ({ ...row, clash: true, mihomo: true, base64: row.links, structuredImport: true,
       supportMeaning: 'Basic representable node; options are checked individually.' })),
   };
 }

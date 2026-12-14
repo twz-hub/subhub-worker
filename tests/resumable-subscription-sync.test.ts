@@ -82,6 +82,16 @@ test('remote body ranges persist across engine restart and atomically commit onl
   assert.ok(view.ranges[1].startsWith('bytes=98304-'));
 });
 
+test('discarding a deleted source clears only its resumable job and chunks', async context => {
+  const view = fixture(context, body);
+  const sync = new ResumableSubscriptionSync(view.storage, () => Date.parse('2026-12-12T12:00:00Z'));
+  await sync.advance(view.env, view.source());
+  assert.ok(view.storage.values.has('remote-sync:job'));
+  assert.equal(await sync.discardSource('other-source'), false);
+  assert.equal(await sync.discardSource('source'), true);
+  assert.equal([...view.storage.values.keys()].some(key => key === 'remote-sync:job' || key.startsWith('remote-sync:part:')), false);
+});
+
 test('servers that ignore Range fall back to a bounded full response before one atomic commit', async context => {
   const view = fixture(context, body), baseline = view.mutations(), full = new TextEncoder().encode(body);
   view.setResponder(() => new Response(full, { status: 200, headers: { 'Content-Length': String(full.byteLength), ETag: '"v1"' } }));
@@ -228,7 +238,8 @@ test('three upstream failures open a source circuit and one half-open success cl
   const encoded = new TextEncoder().encode(body);
   view.setResponder(() => new Response(encoded, { status: 200, headers: { 'Content-Length': String(encoded.length), ETag: '"recovered"' } }));
   await engine.advance(view.env, view.source());
-  assert.equal(view.storage.values.has(key), false);
+  assert.deepEqual(view.storage.values.get(key), { version: 1, failures: 0, openUntil: 0, probeUntil: 0,
+    lastProbeAt: nowMs, lastProbeResult: 'success' });
   assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
   const committed = await engine.advance(view.env, view.source());
   assert.equal(committed.added, 1800);
@@ -255,7 +266,7 @@ test('half-open probe lease blocks concurrent probes but expires after worker in
   await assert.rejects(() => new ResumableSubscriptionSync(view.storage, () => nowMs).advance(view.env, view.source()), /恢复探测/);
   release?.();
   await probe;
-  assert.equal(view.storage.values.has(key), false);
+  assert.equal((view.storage.values.get(key) as any).lastProbeResult, 'success');
 
   for (const storageKey of [...view.storage.values.keys()]) {
     if (storageKey.startsWith('remote-sync:')) view.storage.values.delete(storageKey);
@@ -264,7 +275,22 @@ test('half-open probe lease blocks concurrent probes but expires after worker in
   nowMs += 30_001;
   const resumed = new ResumableSubscriptionSync(view.storage, () => nowMs);
   await resumed.advance(view.env, view.source());
-  assert.equal(view.storage.values.has(key), false);
+  assert.equal((view.storage.values.get(key) as any).lastProbeResult, 'success');
+});
+
+test('a failed half-open probe persists its result and reopens the source circuit', async context => {
+  const view = fixture(context, body);
+  let nowMs = Date.parse('2026-12-12T12:00:00Z');
+  const key = 'remote-sync:circuit:source';
+  view.storage.values.set(key, { version: 1, failures: 3, openUntil: nowMs, probeUntil: 0 });
+  view.setResponder(() => new Response('temporarily unavailable', { status: 503 }));
+  const engine = new ResumableSubscriptionSync(view.storage, () => nowMs);
+  await assert.rejects(() => engine.advance(view.env, view.source()), /HTTP 503/);
+  const result = view.storage.values.get(key) as any;
+  assert.equal(result.failures, 3);
+  assert.equal(result.openUntil, nowMs + 5 * 60_000);
+  assert.equal(result.lastProbeAt, nowMs);
+  assert.equal(result.lastProbeResult, 'failure');
 });
 
 test('stored chunk corruption is detected before any D1 mutation and clears the checkpoint', async context => {

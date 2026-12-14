@@ -1,7 +1,7 @@
 import type { Settings } from './types';
 import { nextUtcDay, utcDay } from './free-policy';
 import { AppSignal } from './util';
-import type { SourceSyncOutcome, SourceSyncObservation } from './sync-observations';
+import type { SourceChangeCounts, SourceChangeNotice, SourceSyncOutcome, SourceSyncObservation } from './sync-observations';
 import type { SignedSubscriptionClaims } from './signed-subscriptions';
 import type { evaluateHealthAlerts, previewHealthAlerts } from './health-alerts';
 import type { buildHealthTrends } from './health-trends';
@@ -18,6 +18,7 @@ import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { usageRollupView } from './usage-rollup';
+import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
 import type { apiRateLimitView } from './api-rate-limits';
 import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
@@ -203,6 +204,7 @@ const HEALTH_VIEW_CACHE_KEYS = ['settings', 'nodes-list', 'summary', 'preview', 
 
 export function invalidateHealthViews(cache: ApplicationCache): void {
   cache.deletePrefix('health-trends:');
+  cache.deletePrefix('probe-analytics-');
   cache.delete(HEALTH_VIEW_CACHE_KEYS[0], ...HEALTH_VIEW_CACHE_KEYS.slice(1));
 }
 
@@ -220,14 +222,17 @@ export interface CloudRuntime {
   configHistory?(): ReturnType<typeof configHistoryView>;
   rollbackConfig?(target: unknown, expected: unknown): ReturnType<typeof configHistoryView>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
+  operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
+  setOperationsPolicy?(policy: unknown): OperationsPolicy;
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
   resumableSyncSourceId?(): Promise<string | null>;
   syncSubscriptionResumable?(env: import('./types').Env, sub: Record<string, any>): ReturnType<ResumableSubscriptionSync['advance']>;
+  discardResumableSyncSource?(sourceId: string): Promise<boolean>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
-  createRecoveryDrill?(input: unknown): ReturnType<typeof createRecoveryDrill>;
+  createRecoveryDrill?(input: unknown, requestId?: unknown): ReturnType<typeof createRecoveryDrill>;
   confirmRecoveryDrill?(id: string, confirmed: unknown): ReturnType<typeof confirmRecoveryDrill>;
   getRecoveryDrill?(id: string): ReturnType<typeof getRecoveryDrill>;
   advanceRecoveryDrill?(id: string): ReturnType<typeof advanceRecoveryDrill>;
@@ -250,7 +255,13 @@ export interface CloudRuntime {
   captureScoreSnapshots?(trends: ReturnType<typeof buildHealthTrends>): Pick<ReturnType<typeof captureScoreSnapshots>, 'captured' | 'skipped'>;
   syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
+  tokenPermissionTier?(id: string): string | undefined;
+  setTokenPermissionTier?(id: string, tier: string): void;
+  forgetTokenPermissionTier?(id: string): void;
+  resetTokenPermissionTiers?(tokenIds: string[]): void;
+  recordApiSecurityOutcome?(owner: string, status: number): void;
   adminAuditLog?(url: URL): Record<string, unknown>;
+  verifyAuditChain?(): Promise<{ integrity: 'verified' | 'invalid'; chainEntries: number; retainedEntries: number; head: string }>;
   exportAdminAudit?(url: URL): ReturnType<typeof auditExport>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
@@ -266,9 +277,14 @@ export interface CloudRuntime {
   memo<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T>;
   invalidate(key?: string): void;
   status(settings: Settings): Record<string, unknown>;
-  recordSourceSync?(id: string, outcome: SourceSyncOutcome): void;
+  recordSourceSync?(id: string, outcome: SourceSyncOutcome, counts?: SourceChangeCounts): void;
+  sourceChanges?(): SourceChangeNotice[];
   forgetSourceSync?(id: string): void;
   sourceSyncStatus?(id: string): SourceSyncObservation & { scheduledAttemptAt: number | null; quotaPausedUntil: number };
+  sourceGovernanceStatus?(id: string): { tier: 'trusted' | 'normal' | 'degraded' | 'probation' | 'suspended'; qualityWeight: number;
+    intervalMultiplier: number; suspendedUntil: number | null; suspended: boolean; reliability: number | null;
+    attempts: number; successes: number; failures: number; consecutiveFailures: number; consecutiveSuccesses: number;
+    lastOutcomeAt: number | null; lastSuccessAt: number | null; suspensionCount: number };
   admitSourceMutation?(): number | null;
   reserveHealthQueue(count: number): Promise<void>;
   subscriptionDownload?(id: string, recordStatistics?: boolean, countGlobal?: boolean): Promise<Response | null>;

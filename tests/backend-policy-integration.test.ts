@@ -16,15 +16,16 @@ register('data:text/javascript,' + encodeURIComponent(`
   }
 `), import.meta.url);
 const { SubHubCoordinator } = await import('../src/coordinator');
+const { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS } = await import('../src/audit-chain');
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
-  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit'];
+  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -63,6 +64,7 @@ function fixture(context: TestContext) {
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
   return { sqlite, queries, changes, stored, restart() { coordinator = new SubHubCoordinator(state, env); },
+    async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
     call(path: string, account?: string, body?: unknown, requestOrigin = origin) {
       const headers = new Headers({ Origin: requestOrigin });
       if (account) {
@@ -85,6 +87,30 @@ test('backend policy APIs authorize legacy and v1 aliases before reading invento
   }
   for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/subs/failover/preview', account, { policy: {} })).status, account ? 403 : 401);
   assert.ok(view.queries.every(query => !/FROM (nodes|subscriptions)/.test(query)));
+  assert.equal(view.changes(), before);
+});
+
+test('export preflight uses actual template selection, rejects ambiguous pagination and returns no node content', async context => {
+  const view = fixture(context);
+  const path = '/api/v1/export/preflight';
+  for (const query of ['limit=0', 'limit=51', 'offset=-1', 'offset=5000', 'format=', 'format=links&format=links', 'raw=1']) {
+    assert.equal((await view.call(`${path}?${query}`, 'admin')).status, 400, query);
+  }
+  assert.equal(view.queries.some(sql => sql.includes('FROM nodes')), false);
+  const policy = { version: 1, enabled: true, target: 'clash', includeCountries: ['US'], includeProtocols: [], namePrefix: 'PRIVATE_PREFIX' };
+  assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
+  const before = view.changes();
+  const response = await view.call(path + '?limit=1', 'admin');
+  assert.equal(response.status, 200);
+  const report = await response.json() as any;
+  assert.deepEqual(report.reports.map((item: any) => [item.format, item.selectedNodes, item.nextOffset, item.pageVerified]), [
+    ['clash', 1, null, true], ['mihomo', 1, null, true], ['singbox', 2, 1, true], ['links', 2, 1, true], ['base64', 2, 1, true],
+  ]);
+  assert.equal(report.reports[0].checks[0].id, 'node-us');
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|endpoint|\.invalid|password|fingerprint/);
+  const next = await (await view.call(path + '?format=links&offset=1', 'admin')).json() as any;
+  assert.equal(next.reports[0].nextOffset, null);
+  assert.equal(next.reports[0].checks[0].id, 'node-us');
   assert.equal(view.changes(), before);
 });
 
@@ -120,6 +146,60 @@ test('new second-phase preview routes remain administrator-only, bounded and non
   assert.equal(alertBody.notifications, 1);
   assert.doesNotMatch(JSON.stringify(alertBody), /hooks\.invalid|private-token|a{64}/);
   assert.equal(view.changes(), before);
+});
+
+test('source change notifications survive restart, exclude retries and errors, and expire with the source', async context => {
+  const view = fixture(context), path = '/api/subs/changes';
+  const input = { id: 'source-a', value: 'trojan://PRIVATE_PASSWORD@secret.invalid:443#PRIVATE_LABEL' };
+  const committed = await (await view.call('/api/subs/sync', 'admin', input)).json() as any;
+  assert.equal(committed.added, 1);
+  assert.equal((await (await view.call('/api/subs/sync', 'admin', input)).json() as any).unchanged, true);
+  assert.equal((await view.call('/api/subs/sync', 'admin', { ...input, value: 'broken!' })).status, 400);
+  view.restart();
+  const changes = await (await view.call(path + '?sourceId=source-a', 'admin')).json() as any;
+  assert.equal(changes.changes.length, 1);
+  assert.equal(changes.changes[0].type, 'source_content_changed');
+  assert.deepEqual(changes.changes[0].counts, { ...committed.change.counts, nameConflicts: 0 });
+  assert.doesNotMatch(JSON.stringify(view.stored.get('sync-observations')), /PRIVATE|secret\.invalid|[0-9a-f]{64}/);
+  assert.equal((await view.call(path + '?sourceId=&sourceId=source-a', 'admin')).status, 400);
+  assert.deepEqual((await (await view.call(path + '?sourceId=other', 'admin')).json() as any).changes, []);
+  assert.equal((await view.call('/api/subs/delete', 'admin', { id: 'source-a' })).status, 200);
+  view.restart();
+  assert.deepEqual((await (await view.call(path, 'admin')).json() as any).changes, []);
+});
+
+test('source governance exposes quality-based suspension and merges duplicate feeds only after signed confirmation', async context => {
+  const view = fixture(context);
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call('/api/subs/governance', account)).status, account ? 403 : 401);
+    assert.equal((await view.call('/api/subs/governance', account, { action: 'suggest' })).status, account ? 403 : 401);
+  }
+  const now = Date.now();
+  view.stored.set('source-governance', { version: 1, sources: { 'source-a': { attempts: 5, successes: 0, failures: 5,
+    consecutiveFailures: 5, consecutiveSuccesses: 0, lastOutcomeAt: now, lastSuccessAt: null,
+    suspendedUntil: now + 30_000, suspensionCount: 1 } } });
+  view.restart();
+  const governance = await (await view.call('/api/subs/governance', 'admin')).json() as any;
+  assert.equal(governance.sources[0].tier, 'suspended');
+  assert.equal(governance.sources[0].suspended, true);
+
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('["node-us"]', 'source-a');
+  view.sqlite.prepare('INSERT INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
+    .run('source-b', 'duplicate', 'https://source.private.invalid/PRIVATE_TOKEN#mirror', '["node-jp"]', '2026-12-02');
+  view.sqlite.prepare('UPDATE nodes SET source=? WHERE id=?').run('sub:source-b', 'node-jp');
+  const suggestions = await (await view.call('/api/subs/governance', 'admin', { action: 'suggest' })).json() as any;
+  assert.equal(suggestions.dryRun, true);
+  assert.equal(suggestions.suggestions.length, 1);
+  const planResponse = await view.call('/api/subs/governance', 'admin', { action: 'plan', keepId: 'source-a', removeId: 'source-b' });
+  assert.equal(planResponse.status, 200);
+  const plan = await planResponse.json() as any;
+  assert.equal((await view.call('/api/subs/governance', 'admin', { action: 'apply', planToken: plan.planToken })).status, 400);
+  const applied = await view.call('/api/subs/governance', 'admin', { action: 'apply', confirmed: true, planToken: plan.planToken });
+  assert.equal(applied.status, 200, await applied.clone().text());
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM subscriptions WHERE id=?').get('source-b')!.count, 0);
+  assert.deepEqual(JSON.parse(view.sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids as string), ['node-us', 'node-jp']);
+  assert.equal(view.sqlite.prepare('SELECT source FROM nodes WHERE id=?').get('node-jp')!.source, 'sub:source-a');
+  assert.ok((view.stored.get('audit-log') as any).entries.some((entry: any) => entry.action === 'POST /api/subs/governance' && entry.status === 200));
 });
 
 test('SLA and stored restore previews authenticate and reject invalid input before reading business data', async context => {
@@ -290,10 +370,18 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   assert.equal((await view.call('/api/backups/recovery-drill', undefined, { action: 'create', plan: { version: 1 } })).status, 401);
   assert.equal((await view.call('/api/backups/recovery-drill', 'reader', { action: 'create', plan: { version: 1 } })).status, 403);
   const created = await (await view.call('/api/v1/backups/recovery-drill', 'admin', {
-    action: 'create', plan: { version: 1, failAt: 'business_restore' },
+    action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, failAt: 'business_restore' },
   })).json() as any;
   assert.equal(created.phase, 'awaiting_confirmation');
   assert.equal(created.plan.mutationsPerformed, false);
+  view.restart();
+  const duplicate = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, failAt: 'business_restore' },
+  })).json() as any;
+  assert.equal(duplicate.id, created.id);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, checks: ['backup_integrity'] },
+  })).status, 400);
   const queryPath = `/api/backups/recovery-drill?id=${created.id}`;
   assert.equal((await view.call(queryPath, 'admin')).status, 200);
   assert.equal((await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).status, 400);
@@ -314,6 +402,10 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   assert.equal(failed.rollbackPoint, 'restore_transaction');
   const queried = await (await view.call(queryPath, 'admin')).json() as any;
   assert.equal(queried.phase, 'failed');
+  view.restart();
+  const afterRestart = await (await view.call(queryPath, 'admin')).json() as any;
+  assert.equal(afterRestart.phase, 'failed');
+  assert.equal(afterRestart.errorCode, 'STEP_FAILED');
   assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
 });
 
@@ -442,6 +534,7 @@ test('export template changes invalidate format cache and rollback survives rest
   assert.equal(history.revision, 1);
   assert.doesNotMatch(JSON.stringify(history), /namePrefix|PRIVATE|password|private\.invalid/);
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
+  await view.waitForAudit();
   assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 1);
   view.restart();
   assert.deepEqual((await (await view.call('/api/distribution/template', 'admin')).json() as any).policy, policy);
@@ -653,6 +746,108 @@ test('recent activity bounds reproduce the retained sample after restart without
   assert.equal(view.changes(), before);
 });
 
+test('audit chain reports invalid when all retained audit events disappear', async context => {
+  const view = fixture(context);
+  view.restart();
+  await view.call('/api/settings', 'admin', {});
+  await view.waitForAudit();
+  const chained = view.stored.get('audit-chain') as { entries: unknown[] };
+  assert.ok(chained.entries.length > 0);
+  view.stored.set('audit-log', { version: 1, sequence: 100, entries: [] });
+  view.restart();
+  const page = await (await view.call('/api/audit', 'admin')).json() as any;
+  assert.equal(page.chainIntegrity, 'invalid');
+});
+
+test('audit chain rejects a shortened retained suffix while tolerating expired leading entries', async context => {
+  const view = fixture(context);
+  view.restart();
+  await view.call('/api/settings', 'admin', {});
+  await view.waitForAudit();
+  await view.call('/api/settings', 'admin', {});
+  await view.waitForAudit();
+  const log = view.stored.get('audit-log') as { version: number; sequence: number; entries: unknown[] };
+  assert.equal(log.entries.length, 2);
+  view.stored.set('audit-log', { ...log, entries: log.entries.slice(0, -1) });
+  view.restart();
+  const verified = await (await view.call('/api/audit/chain/verify', 'admin')).json() as any;
+  assert.equal(verified.integrity, 'invalid');
+});
+
+test('live audit verification retains and checks a large segmented chain beyond the displayed log window', async context => {
+  const view = fixture(context);
+  const count = 1031, at = new Date().toISOString();
+  const chain: any[] = [];
+  for (let id = 1; id <= count; id++) chain.push(await appendChainedAuditEntry(chain, {
+    id, at, action: 'POST /api/settings', status: 200, actor: 'admin', outcome: 'success',
+  }));
+  const entries = chain.slice(-200).map(({ id, at: timestamp, action, status, actor, outcome }) => ({
+    id, at: timestamp, action, status, actor, outcome,
+  }));
+  view.stored.set('audit-log', { version: 1, sequence: count, entries });
+  view.stored.set('audit-chain', { anchor: AUDIT_CHAIN_GENESIS, entries: chain });
+  view.stored.set('audit-chain-head', chain.at(-1).hash);
+  view.stored.set('audit-chain-initialized', true);
+  view.restart();
+  const verified = await (await view.call('/api/audit/chain/verify', 'admin')).json() as any;
+  assert.equal(verified.integrity, 'verified', JSON.stringify(verified));
+  assert.equal(verified.chainEntries, count);
+  const truncated = chain.slice(0, -1);
+  view.stored.set('audit-chain', { anchor: AUDIT_CHAIN_GENESIS, entries: truncated });
+  view.restart();
+  const invalid = await (await view.call('/api/audit/chain/verify', 'admin')).json() as any;
+  assert.equal(invalid.integrity, 'invalid');
+});
+
+test('audit chain verification is admin-only, live and rejects parameters', async context => {
+  const view = fixture(context);
+  view.restart();
+  await view.call('/api/settings', 'admin', {});
+  await view.waitForAudit();
+  const route = '/api/audit/chain/verify';
+  assert.equal((await view.call(route)).status, 401);
+  assert.equal((await view.call(route, 'reader')).status, 403);
+  const verified = await (await view.call(route, 'admin')).json() as any;
+  assert.equal(verified.integrity, 'verified');
+  assert.ok(verified.chainEntries > 0);
+  view.stored.set('audit-log', { version: 1, sequence: 100, entries: [] });
+  view.restart();
+  const invalid = await (await view.call(route, 'admin')).json() as any;
+  assert.equal(invalid.integrity, 'invalid');
+  assert.equal((await view.call(route + '?debug=1', 'admin')).status, 400);
+});
+
+test('operations observability tracks actual request latency and applies bounded capacity warning policy', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/ops/observability')).status, 401);
+  assert.equal((await view.call('/api/ops/observability', 'reader')).status, 403);
+  assert.equal((await view.call('/api/ops/observability', 'admin', { policy: {
+    slowMs: 100, warningPercent: 60, criticalPercent: 90,
+  } })).status, 200);
+  assert.equal((await view.call('/api/ops/observability?windowMinutes=0', 'admin')).status, 400);
+  assert.equal((await view.call('/api/ops/observability?windowMinutes=1441', 'admin')).status, 400);
+  assert.equal((await view.call('/api/ops/observability?windowMinutes=1&windowMinutes=1', 'admin')).status, 400);
+  assert.equal((await view.call('/api/ops/observability', 'admin', { policy: null })).status, 400);
+  await view.call('/sub/sk-PRIVATE_SUB_KEY?signature=PRIVATE_SIGNATURE');
+  await view.call('/api/PRIVATE_ROUTE');
+  const stored = view.stored.get('operation-observations') as any;
+  assert.doesNotMatch(JSON.stringify(stored), /PRIVATE/);
+  assert.deepEqual(stored.recent.slice(-2).map((row: any) => row.path), ['/sub/{token}', '/{unknown}']);
+  assert.equal((await view.call('/api/settings', 'admin')).status, 200);
+  view.restart();
+  const report = await (await view.call('/api/ops/observability?windowMinutes=60', 'admin')).json() as any;
+  assert.ok(report.window.observedRequests >= 4);
+  assert.ok(report.totals.observedRequests >= report.window.observedRequests);
+  assert.equal(report.capacity.policy.slowMs, 100);
+  assert.ok(Array.isArray(report.window.slowSamples));
+  assert.ok(report.window.slowSamples.every((sample: any) => !Object.hasOwn(sample, 'url') && !Object.hasOwn(sample, 'body')));
+  assert.equal((await view.call('/api/ops/observability', 'admin', { policy: {
+    slowMs: 10, warningPercent: 95, criticalPercent: 90,
+  } })).status, 400);
+  const audit = await (await view.call('/api/audit', 'admin')).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.action === 'POST /api/ops/observability'));
+});
+
 test('audit expiry cutoff retrieves the same evidence in JSON and NDJSON despite later export events', async context => {
   const now = Date.parse('2026-12-13T12:00:00Z');
   context.mock.timers.enable({ apis: ['Date'], now });
@@ -671,6 +866,7 @@ test('audit expiry cutoff retrieves the same evidence in JSON and NDJSON despite
   ]);
   const query = new URLSearchParams({ until: page.retention.expiringThrough });
   const exported = await (await view.call(`/api/audit/export?${query}`, 'admin')).json() as any;
+  await view.waitForAudit();
   assert.equal(exported.count, 1);
   assert.equal(exported.entries[0].id, 1);
   assert.deepEqual(exported.summary.byAction, page.retention.expiringByAction);
@@ -678,6 +874,7 @@ test('audit expiry cutoff retrieves the same evidence in JSON and NDJSON despite
   view.restart();
   const download = await view.call(`/api/v1/audit/export?format=ndjson&${query}`, 'admin');
   assert.equal(download.status, 200);
+  await view.waitForAudit();
   const lines = (await download.text()).trim().split('\n').map(line => JSON.parse(line));
   assert.equal(lines.length, 2);
   assert.deepEqual(lines[0].summary, exported.summary);
@@ -685,7 +882,10 @@ test('audit expiry cutoff retrieves the same evidence in JSON and NDJSON despite
   const after = await (await view.call(`/api/v1/audit?${query}`, 'admin')).json() as any;
   assert.deepEqual(after.entries, exported.entries);
   assert.deepEqual(after.matchingSummary, lines[0].summary);
-  assert.equal(after.retention.retainedEntries, 4);
+  await view.waitForAudit();
+  view.restart();
+  const afterPersist = await (await view.call(`/api/v1/audit?${query}`, 'admin')).json() as any;
+  assert.equal(afterPersist.retention.retainedEntries, 4);
   assert.equal(view.changes(), before);
 });
 

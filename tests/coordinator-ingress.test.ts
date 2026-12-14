@@ -91,7 +91,9 @@ async function fixture(t: TestContext, initialized = true) {
     },
   } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: 'synthetic-ingress-session-secret-at-least-32-characters', SETUP_TOKEN: setupToken } as unknown as Env;
-  return { db, env, state, coordinator: new SubHubCoordinator(state, env) };
+  const coordinator = new SubHubCoordinator(state, env);
+  await (coordinator as unknown as { ready: Promise<void> }).ready;
+  return { db, env, state, coordinator };
 }
 
 function post(path: string, data: Record<string, unknown>, cookie?: string, options: { ip?: string; signal?: AbortSignal } = {}) {

@@ -335,7 +335,7 @@ function canonical(value: any): any {
   if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])]));
   return value;
 }
-export async function fingerprint(detail: Record<string, any>): Promise<string> {
+export function connectionIdentity(detail: Record<string, any>): Record<string, unknown> {
   const normalized = normalize(detail).detail;
   // Keep all connection options, including future protocol fields. A whitelist here
   // previously merged nodes that differed in TLS, certificate checks or VMess aid.
@@ -361,7 +361,11 @@ export async function fingerprint(detail: Record<string, any>): Promise<string> 
   identity['grpc-opts'] = { ...grpc, 'grpc-service-name': str(grpc['grpc-service-name']) };
   identity['reality-opts'] = { ...reality, 'public-key': str(reality['public-key']), 'short-id': str(reality['short-id']) };
   for (const key of ['h2-opts', 'http-opts', 'plugin-opts']) identity[key] = normalized[key] || {};
-  return sha256(JSON.stringify(canonical({ version: FINGERPRINT_VERSION, identity })));
+  return canonical(identity);
+}
+
+export async function fingerprint(detail: Record<string, any>): Promise<string> {
+  return sha256(JSON.stringify({ identity: connectionIdentity(detail), version: FINGERPRINT_VERSION }));
 }
 
 export const FINGERPRINT_VERSION = 2;

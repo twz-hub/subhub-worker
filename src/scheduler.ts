@@ -58,7 +58,8 @@ export interface SchedulerDependencies {
   settings(env: Env): Promise<Settings>;
   inventory(env: Env): Promise<number>;
   runningHealth(env: Env): Promise<{ total: number; done: number } | null>;
-  queueHealth(env: Env): Promise<{ queued: boolean; checking: boolean }>;
+  queueHealth(env: Env, ids?: string[]): Promise<{ queued: boolean; checking: boolean }>;
+  planHealth?(env: Env, intervalMinutes: number, nowMs: number, budgetSlots: number): Promise<{ ids: string[]; due: number; selected: number; deferredByBudget: number; isolated: number; recovery: number; nextDueAt: number | null }>;
   advanceHealth(env: Env): Promise<{ advanced: boolean; progress?: { done: number; total: number } | null }>;
   sync(env: Env, intervalMin: number, nowMs: number, attempts?: Record<string, number>, selections?: Record<string, number>): Promise<{ nextAt: number; changed: boolean }>;
   backup(env: Env): Promise<void>;
@@ -81,10 +82,13 @@ const productionDependencies: SchedulerDependencies = {
     return env.DB.prepare("SELECT total,done FROM health_jobs WHERE state='running' LIMIT 1")
       .first<{ total: number; done: number }>();
   },
-  async queueHealth(env) {
+  async queueHealth(env, ids) {
     const { withDataLock } = await import('./api');
-    const { queueChecks } = await import('./health');
-    return withDataLock(env, () => queueChecks(env, 'auto'));
+    const { queueChecks, queueScheduledHealthChecks } = await import('./health');
+    return withDataLock(env, () => ids ? queueScheduledHealthChecks(env, ids) : queueChecks(env, 'auto'));
+  },
+  async planHealth(env, intervalMinutes, nowMs, budgetSlots) {
+    return (await import('./health')).planScheduledHealthChecks(env, intervalMinutes, nowMs, budgetSlots);
   },
   async advanceHealth(env) { return (await import('./health')).advanceChecks(env); },
   async sync(env, intervalMin, nowMs, attempts = {}, selections = {}) {
@@ -99,7 +103,10 @@ const productionDependencies: SchedulerDependencies = {
     };
     const queued = selectSyncSource(subscriptions.map(sub => {
       const nodeIds = parseJSON<unknown>(sub.node_ids, null);
-      return { id: str(sub.id), lastAttemptAt: lastAttempt(sub), nodeCount: Array.isArray(nodeIds) ? nodeIds.length : 5000 };
+      const id = str(sub.id), governance = env.CLOUD?.sourceGovernanceStatus?.(id);
+      return { id, lastAttemptAt: lastAttempt(sub), nodeCount: Array.isArray(nodeIds) ? nodeIds.length : 5000,
+        qualityWeight: governance?.qualityWeight, intervalMultiplier: governance?.intervalMultiplier,
+        suspendedUntil: governance?.suspendedUntil };
     }), intervalMin, nowMs, env.CLOUD?.syncWriteBudget?.(), settings.pool_fairness_policy as import('./sync-queue').SyncFairnessPolicy, selections);
     const resumableId = await env.CLOUD?.resumableSyncSourceId?.();
     const due = resumableId ? subscriptions.find(sub => str(sub.id) === resumableId)
@@ -392,11 +399,28 @@ export async function runScheduledStep(
           if (!policy.effective_check_interval_min || !state.nodeCount) state.due.health = nowMs + IDLE_INTERVAL;
           else if (dueAt > nowMs) state.due.health = dueAt;
           else {
-            const reserved = reserveHealthQueue(state, state.nodeCount, nowMs);
+            const maxNodes = Math.max(0, Math.min(state.nodeCount,
+              Math.floor(Math.max(0, FREE_HEALTH_DAILY_WRITES - state.healthWrites - HEALTH_QUEUE_OVERHEAD_WRITES) / HEALTH_QUEUE_WRITES_PER_NODE)));
+            if (!maxNodes) {
+              const reserved = reserveHealthQueue(state, 1, nowMs);
+              state = reserved.state;
+              state.due.health = reserved.allowed ? nowMs + IDLE_INTERVAL : reserved.nextAvailableMs;
+              state.failures[phase] = 0;
+              return { state, nextAlarmMs: nextAlarm(state, nowMs), changed: false, phase };
+            }
+            const plan = deps.planHealth ? await deps.planHealth(env, policy.effective_check_interval_min, nowMs, maxNodes) : null;
+            if (plan && !plan.ids.length) {
+              state.due.health = plan.nextDueAt && plan.nextDueAt > nowMs ? plan.nextDueAt : nowMs + IDLE_INTERVAL;
+              state.failures[phase] = 0;
+              return { state, nextAlarmMs: nextAlarm(state, nowMs), changed: false, phase };
+            }
+            const plannedIds = plan?.ids;
+            const plannedCount = plannedIds?.length ?? state.nodeCount;
+            const reserved = reserveHealthQueue(state, plannedCount, nowMs);
             state = reserved.state;
             if (!reserved.allowed) state.due.health = reserved.nextAvailableMs;
             else {
-              const result = await deps.queueHealth(env);
+              const result = await deps.queueHealth(env, plannedIds);
               changed = result.queued;
               state.due.health = nowMs + HEALTH_BATCH_INTERVAL;
             }

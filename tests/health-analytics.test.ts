@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildHealthAnalytics, healthAnalyticsRoutes } from '../src/health-analytics.ts';
+import { buildHealthAnalytics, buildProbeAggregates, healthAnalyticsRoutes } from '../src/health-analytics.ts';
 import type { Context, Env } from '../src/types';
 
 const NOW = Date.parse('2026-12-05T12:00:00.000Z');
@@ -126,4 +126,77 @@ test('health analytics never processes more than the inventory safety bound', ()
   assert.equal(report.total, 5000);
   assert.equal(report.latency.count, 5000);
   assert.equal(report.days, 30);
+});
+
+test('quality scoring trends use confidence, detect declining nodes and recommend fixed actions', () => {
+  const history = [
+    ...Array.from({ length: 8 }, (_, index) => ({ t: `2026-12-01 0${index}:00:00`, ok: 1, ms: 50 })),
+    ...Array.from({ length: 4 }, (_, index) => ({ t: `2026-12-04 0${index}:00:00`, ok: 0, ms: null })),
+  ];
+  const report = buildHealthAnalytics([
+    { id: 'declining', name: 'edge-a', country: 'SG', status: 'dead', fail_streak: 4, history: [...history].reverse() },
+    { id: 'isolated', name: 'edge-b', country: 'JP', status: 'unknown', disabled: 1,
+      history: [{ t: '2026-12-04 08:00:00', ok: 1, ms: 20, auto_disabled: true }] },
+    { id: 'manual', country: 'JP', status: 'dead', disabled: 1,
+      history: [{ t: '2026-12-04 08:00:00', ok: 0, auto_disabled: true, manual_disabled: 1 }] },
+    { id: 'new', name: 'edge-c', country: 'US', status: 'alive', history: [{ t: '2026-12-04 08:00:00', ok: 1, ms: 20 }] },
+  ], 7, NOW);
+  assert.equal(report.quality_nodes.find(item => item.id === 'declining')?.action, 'review_isolation');
+  assert.ok(report.quality_nodes.find(item => item.id === 'declining')!.drift! < -15);
+  assert.equal(report.quality_nodes.find(item => item.id === 'isolated')?.action, 'recovery_probe');
+  assert.equal(report.quality_nodes.find(item => item.id === 'manual')?.action, 'observe');
+  assert.equal(report.quality_nodes.find(item => item.id === 'new')?.confidence, 10);
+  assert.ok(report.trend.some(point => point.quality_score !== null && point.quality_nodes > 0));
+  assert.doesNotMatch(JSON.stringify(report.quality_nodes), /server|password|fingerprint|detail/);
+});
+
+test('probe aggregation reports bounded day, country and reason buckets without raw node details', () => {
+  const rows = [
+    { country: 'JP', history: [{ t: '2026-12-04 08:00:00', ok: 1, ms: 12 },
+      { t: '2026-12-04 09:00:00', ok: 0, reason: 'timeout' }, { t: '2026-11-01 08:00:00', ok: 0, reason: 'refused' }] },
+    { country: 'US', history: '[{"t":"2026-12-04 10:00:00","ok":0,"reason":"dns"}]' },
+  ];
+  const days = buildProbeAggregates(rows, 7, 'day', NOW);
+  assert.equal(days.scanned_probes, 3);
+  assert.equal(days.older_samples_ignored, 1);
+  assert.equal(days.buckets.find(item => item.key === '2026-12-04')?.probes, 3);
+  const reasons = buildProbeAggregates(rows, 7, 'reason', NOW);
+  assert.ok(reasons.buckets.some(item => item.key === 'timeout' && item.dead === 1));
+  assert.ok(reasons.buckets.some(item => item.key === 'dns' && item.dead === 1));
+  assert.doesNotMatch(JSON.stringify(days), /name|server|detail|password/);
+});
+
+test('probe aggregate route is admin-only, bounded and validates grouping parameters', async () => {
+  const rows = [{ country: 'JP', history: '[{"t":"2026-12-04 08:00:00","ok":1,"ms":25}]' }];
+  const env = { DB: { prepare: () => ({ all: async () => ({ results: rows }) }) } } as unknown as Env;
+  const url = new URL('https://panel.example.invalid/api/analytics/probes?days=7&group=country');
+  const unauthenticated = await healthAnalyticsRoutes['GET /api/analytics/probes']({ env, url,
+    request: new Request(url), data: {} } as Context);
+  assert.equal(unauthenticated.status, 401);
+  const admin = { env, url, request: new Request(url), data: {},
+    session: { id: 'admin-id', username: 'admin', role: 'admin', version: 'synthetic-version' } } as Context;
+  const response = await healthAnalyticsRoutes['GET /api/analytics/probes'](admin);
+  assert.equal(response.status, 200);
+  const payload = await response.json() as any;
+  assert.deepEqual(payload, { ok: true, probes: payload.probes });
+  assert.equal(payload.probes.group, 'country');
+  assert.ok(Array.isArray(payload.probes.buckets));
+  for (const query of ['raw=1', 'days=7&days=7', 'group=day&group=country', 'group=', 'days=', 'days=1']) {
+    const invalid = { ...admin, url: new URL('?' + query, url) } as Context;
+    assert.equal((await healthAnalyticsRoutes['GET /api/analytics/probes'](invalid)).status, 400);
+  }
+});
+
+test('quality and probe windows agree at Beijing midnight and exclude unmeasurable probes', () => {
+  const rows = [{ history: [
+    { t: '2026-11-28 23:59:59', ok: 0 }, { t: '2026-11-29 00:00:00', ok: 1, ms: 25 },
+    { t: '2026-11-29 00:00:01', ok: 0, reason: 'udp_unsupported' }, { t: '2026-12-05 20:00:01', ok: 0 },
+  ] }];
+  const analytics = buildHealthAnalytics(rows, 7, NOW);
+  assert.equal(analytics.quality_nodes[0].samples, 1);
+  const report = buildProbeAggregates(rows, 7, 'day', NOW);
+  assert.equal(report.scanned_probes, 2);
+  assert.equal(report.buckets[0].alive_pct, 100);
+  assert.equal(report.buckets[0].skipped, 1);
+  assert.equal(report.buckets[0].key, analytics.trend[0].day);
 });
