@@ -48,6 +48,13 @@ class Element {
 
   appendChild(node) { this.append(node); return node; }
 
+  insertBefore(node, sibling) {
+    node.parentNode = this;
+    this.children.splice(this.children.indexOf(sibling), 0, node);
+    this.childNodes.splice(this.childNodes.indexOf(sibling), 0, node);
+    return node;
+  }
+
   replaceChildren(...nodes) {
     this.children = [];
     this.childNodes = [];
@@ -603,6 +610,183 @@ test('audit alert deadlines reuse the retention timer and do not alter the persi
   assert.deepEqual(storage.read().entries, []);
 });
 
+test('alert log snapshots the triggering event, stays stable across preference and clock changes and locates the original', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const log = view.audit.querySelector('.settings-alert-log');
+  const list = log.querySelector('ol');
+  assert.equal(view.audit.querySelectorAll('.settings-alert-log').length, 1);
+  view.save({ check_interval_min: 10 });
+  view.save({ check_interval_min: 12 });
+  assert.equal(list.children.length, 0);
+  view.save({ check_interval_min: 15, auto_backup: false });
+  assert.equal(list.children.length, 1);
+  assert.match(list.textContent, /#3.*已触发.*频繁变更.*检查间隔 3 次（阈值 3 次）/);
+  assert.doesNotMatch(list.textContent, /备份|12 → 15/);
+  const locate = list.querySelector('button');
+  locate.focus();
+  view.advance(600000);
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.document.activeElement, list.querySelector('button'));
+  view.setThreshold(6);
+  view.saveAlerts.dispatch('click');
+  assert.match(list.textContent, /阈值 3 次/);
+  view.save({ auto_backup: true });
+  list.querySelector('button').dispatch('click');
+  const located = view.list.querySelector('[data-audit-record="3"]');
+  assert.equal(view.document.activeElement, located);
+  assert.equal(located.tabIndex, -1);
+  assert.deepEqual(view.calls, []);
+  assert.equal(storage.read(), null);
+  view.chooseField('auto_backup');
+  assert.equal(list.children.length, 0);
+  assert.match(log.textContent, /没有告警历史/);
+  view.chooseField('all');
+  assert.equal(list.children.length, 1);
+  view.download.dispatch('click');
+  assert.doesNotMatch(await view.downloads[0].blob.text(), /threshold|counts|alert|muted/);
+});
+
+test('alert history separates quiet changes and filters mixed fields without retaining or exposing sensitive values', () => {
+  const storage = auditStorage();
+  const start = new Date(2026, 4, 1, 23, 0).getTime();
+  const view = auditFixture({ storage, now: start });
+  view.chooseDays(1);
+  view.applyPolicy.dispatch('click');
+  view.setThreshold(2);
+  view.setQuiet('22:00', '07:00');
+  view.saveAlerts.dispatch('click');
+  for (const check_interval_min of [15, 18]) {
+    view.save({ check_interval_min, clash_api_url: `PRIVATE_${check_interval_min}`, clash_api_secret: 'PRIVATE', clash_secret_set: true });
+  }
+  assert.equal(view.alerts.hidden, true);
+  assert.deepEqual(storage.read().entries[1].alert, {
+    threshold: 2, muted: true, counts: { check_interval_min: 2, clash_api_url: 2, clash_secret_set: 2 },
+  });
+  const reload = auditFixture({ storage, now: start + 9 * 3600000 });
+  reload.save({ clash_secret_set: true });
+  const log = reload.audit.querySelector('.settings-alert-log');
+  const list = log.querySelector('ol');
+  const category = log.querySelector('select');
+  const choose = kind => { category.value = kind; category.dispatch('change'); };
+  assert.equal(list.children.length, 3);
+  assert.match(list.children[0].textContent, /#3.*已触发.*敏感项变更/);
+  choose('muted');
+  assert.equal(list.children.length, 2);
+  assert.match(list.children[0].textContent, /#2.*静默留痕.*敏感项变更.*频繁变更/);
+  assert.doesNotMatch(list.textContent + JSON.stringify(storage.read()), /PRIVATE|clash_api_secret/);
+  choose('frequent');
+  assert.equal(list.children.length, 1);
+  reload.chooseField('check_interval_min');
+  assert.doesNotMatch(list.textContent, /敏感项|Clash|接口|密钥/);
+  choose('sensitive');
+  assert.equal(list.children.length, 0);
+  reload.chooseField('clash_secret_set');
+  assert.equal(list.children.length, 3);
+  assert.doesNotMatch(list.textContent, /检查间隔|接口地址/);
+  reload.advance(15 * 3600000);
+  assert.equal(list.children.length, 1);
+  assert.match(list.textContent, /#3/);
+  const previous = list.querySelector('button');
+  reload.SubHubSettingsBrowser.clear();
+  assert.equal(category.value, 'all');
+  assert.equal(list.textContent, '');
+  assert.equal(log.open, false);
+  previous.dispatch('click');
+  assert.deepEqual(reload.calls, []);
+  const other = auditFixture({ storage, user: 'other' });
+  assert.equal(other.audit.querySelector('.settings-alert-log ol')?.textContent ?? '', '');
+});
+
+test('legacy and invalid alert snapshots keep the masked audit entry but never fabricate frequency history', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  view.chooseDays(7);
+  view.applyPolicy.dispatch('click');
+  for (const check_interval_min of [10, 11, 12]) view.save({ check_interval_min, clash_secret_set: true });
+  const raw = storage.read();
+  delete raw.entries[0].alert;
+  raw.entries[1].alert = { threshold: 3, muted: false, counts: { check_interval_min: 21 } };
+  raw.entries[2].alert = { threshold: 2, muted: true, counts: { PRIVATE: 2 } };
+  storage.setItem('subhub.settings-audit.v1.admin%20one', JSON.stringify(raw));
+  const next = auditFixture({ storage });
+  const log = next.audit.querySelector('.settings-alert-log');
+  assert.equal(next.list.children.length, 3);
+  assert.match(log.querySelector('ol').textContent, /旧记录，静默状态未知/);
+  assert.doesNotMatch(log.querySelector('ol').textContent, /PRIVATE|频繁变更|静默留痕/);
+  assert.match(next.alerts.textContent, /检查间隔 3 次/);
+  next.chooseField('check_interval_min');
+  assert.equal(log.querySelector('ol').children.length, 0);
+});
+
+test('audit cleanup requires confirmation for all affected entries and keeps a cancelled preview read-only', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  view.chooseDays(30);
+  view.applyPolicy.dispatch('click');
+  view.save({ clash_api_url: 'PRIVATE', auto_backup: false });
+  view.advance(86400000);
+  view.save({ check_interval_min: 25 });
+  view.chooseField('check_interval_min');
+  const before = storage.read();
+  view.chooseDays(1);
+  const cleanup = view.policy.querySelector('.settings-audit-cleanup');
+  assert.equal(cleanup.children.length, 1);
+  assert.match(cleanup.textContent, /#1.*Clash 接口地址.*每日自动备份.*超过 1 天/);
+  assert.doesNotMatch(cleanup.textContent, /PRIVATE|#2|已设置/);
+  view.options.confirm = async (title, message) => {
+    assert.equal(view.days.disabled, true);
+    assert.equal(view.applyPolicy.disabled, true);
+    assert.match(title, /清理审计记录/);
+    assert.match(message, /涉及 #1/);
+    assert.doesNotMatch(message, /PRIVATE|#2/);
+    return false;
+  };
+  await view.applyPolicy.events.click();
+  assert.equal(view.days.disabled, false);
+  assert.equal(cleanup.hidden, false);
+  assert.deepEqual(storage.read(), before);
+  view.options.confirm = async () => true;
+  await view.applyPolicy.events.click();
+  assert.equal(cleanup.hidden, true);
+  assert.deepEqual(storage.read().entries.map(item => item.id), [2]);
+  view.chooseDays(0);
+  assert.match(cleanup.textContent, /#2.*仅移除本机存档/);
+  await view.applyPolicy.events.click();
+  assert.equal(view.list.children.length, 1);
+  assert.equal(storage.read(), null);
+});
+
+test('a changed deletion set, different account, or competing tab blocks a stale audit cleanup confirmation', async () => {
+  for (const change of ['time', 'account', 'tab']) {
+    const storage = auditStorage();
+    const view = auditFixture({ storage });
+    view.chooseDays(7);
+    view.applyPolicy.dispatch('click');
+    view.save({ auto_sync_min: 10 });
+    view.advance(2000);
+    view.save({ auto_sync_min: 15 });
+    view.advance(86400000 - 2000);
+    const previous = storage.read();
+    view.chooseDays(1);
+    view.options.confirm = async () => {
+      if (change === 'time') view.advance(2000, false);
+      if (change === 'account') {
+        view.context.authEpoch++;
+        view.SubHubSettingsBrowser.clear();
+      }
+      if (change === 'tab') storage.removeItem('subhub.settings-audit.v1.admin%20one');
+      return true;
+    };
+    await view.applyPolicy.events.click();
+    assert.deepEqual(storage.read(), change === 'tab' ? null : previous);
+    if (change === 'time') assert.match(view.notice.textContent, /重新核对清单/);
+    if (change === 'account') assert.equal(view.policy.querySelector('.settings-audit-cleanup').textContent, '');
+    if (change === 'tab') assert.match(view.notice.textContent, /未覆盖/);
+    assert.deepEqual(view.calls, []);
+  }
+});
+
 test('audit retention is opt-in, account scoped and reloads only masked, restorable fields', async () => {
   const storage = auditStorage();
   const view = auditFixture({ storage });
@@ -636,14 +820,14 @@ test('audit retention is opt-in, account scoped and reloads only masked, restora
   assert.deepEqual(storage.read().entries.map(entry => entry.id), [1, 2]);
   fresh.chooseDays(0);
   assert.match(fresh.preview.textContent, /删除本机/);
-  fresh.applyPolicy.dispatch('click');
+  await fresh.applyPolicy.events.click();
   assert.equal(storage.data.size, 0);
   assert.equal(fresh.list.children.length, 2);
   assert.equal(fresh.timers.size, 0);
   assert.equal(auditFixture({ storage }).audit.hidden, true);
 });
 
-test('audit policy previews global expiry and prunes on the deadline or next mount even with an empty filter', () => {
+test('audit policy previews global expiry and prunes on the deadline or next mount even with an empty filter', async () => {
   const storage = auditStorage();
   const view = auditFixture({ storage });
   const day = 86400000;
@@ -657,7 +841,7 @@ test('audit policy previews global expiry and prunes on the deadline or next mou
   view.chooseDays(1);
   assert.match(view.preview.textContent, /立即清理 1 条/);
   assert.equal(storage.read().entries.length, 2);
-  view.applyPolicy.dispatch('click');
+  await view.applyPolicy.events.click();
   assert.match(view.count.textContent, /0\/1 条记录/);
   assert.equal(storage.read().entries[0].id, 2);
   view.advance(day - 1);

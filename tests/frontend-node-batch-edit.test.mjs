@@ -751,3 +751,77 @@ test('an account change or more entries expiring during retention confirmation r
   assert.equal(view.input('保留天数上限').value, '30');
   assert.equal(view.button('撤销上一步改名').disabled, true);
 });
+
+test('cleanup preview separates age, batch and report limits and names all affected batches even outside filters', async () => {
+  const storage = historyStorage();
+  let now = Date.UTC(2026, 4, 1);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
+  const view = fixture({ storage, clock: Clock });
+  const list = view.root.descendants().find(node => node.className === 'node-history-cleanup');
+  assert.equal(list.hidden, true);
+  await prefixBatch(view, 'private');
+  now += 86400000;
+  for (const prefix of ['red', 'green', 'blue']) await prefixBatch(view, prefix);
+  view.type('搜索改名历史', '#4');
+  view.type('保留天数上限', '1');
+  view.type('保留批次数上限', '1');
+  view.type('保留报告条数上限', '2');
+  assert.equal(list.hidden, false);
+  assert.equal(list.tabIndex, 0);
+  assert.equal(list.attributes['aria-label'], '按新策略将删除的记录');
+  assert.equal(list.children.length, 5);
+  assert.match(list.children[0].textContent, /撤销步骤 #1 · 待恢复 2 个.*超过保留天数/);
+  assert.match(list.children[1].textContent, /撤销步骤 #2.*超过批次数/);
+  assert.match(list.children[2].textContent, /撤销步骤 #3.*超过批次数/);
+  assert.match(list.children[3].textContent, /报告 · 改名 #1.*超过保留天数/);
+  assert.match(list.children[4].textContent, /报告 · 改名 #2 · 成功 2，失败 0，未提交 0.*超过报告条数/);
+  assert.doesNotMatch(list.textContent, /private|HK\.1|#4/);
+  const previous = storage.read();
+  view.state.confirm = async (_title, message) => {
+    assert.match(message, /涉及批次 #1, #2, #3$/);
+    assert.doesNotMatch(message, /private|HK\.1|#4/);
+    return false;
+  };
+  await view.button('应用历史保留策略').events.click();
+  assert.deepEqual(storage.read(), previous);
+  assert.equal(list.children.length, 5);
+  view.type('保留批次数上限', '0');
+  assert.equal(list.hidden, true);
+  assert.equal(list.textContent, '');
+  view.type('保留批次数上限', '1');
+  view.state.confirm = async () => true;
+  await view.button('应用历史保留策略').events.click();
+  assert.equal(list.hidden, true);
+  assert.deepEqual(storage.read().stack.map(record => record.batch), [4]);
+  assert.deepEqual(storage.read().report.map(item => item.batch), [3, 4]);
+  assert.equal(view.calls.length, 8);
+});
+
+test('a new expiry before apply refreshes the preview first and includes completed undo reports', async () => {
+  const storage = historyStorage();
+  let now = Date.UTC(2026, 4, 1);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
+  const view = fixture({ storage, clock: Clock });
+  await prefixBatch(view, 'home');
+  await view.button('撤销上一步改名').events.click();
+  const before = storage.read();
+  const list = view.root.descendants().find(node => node.className === 'node-history-cleanup');
+  view.type('保留天数上限', '1');
+  assert.equal(list.hidden, true);
+  now += 86400000;
+  view.state.confirm = async () => assert.fail('outdated preview should be refreshed before asking for confirmation');
+  await view.button('应用历史保留策略').events.click();
+  assert.deepEqual(storage.read(), before);
+  assert.match(view.root.textContent, /重新检查预览/);
+  assert.equal(list.children.length, 2);
+  assert.match(list.textContent, /报告 · 改名 #1.*报告 · 撤销 #1/);
+  view.state.confirm = async () => true;
+  await view.button('应用历史保留策略').events.click();
+  assert.deepEqual(storage.read().report, []);
+});

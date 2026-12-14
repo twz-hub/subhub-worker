@@ -10,6 +10,9 @@
   const fileLimit = 64 * 1024;
   const versionLimit = 10;
   const shareLimit = 1024;
+  const shareHour = 3600000;
+  const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
+  let generatedShare = null, deadlineTimer = null, registryLabels = [];
   let previewedShare = null, copySequence = 0;
   let controls, storageKey = null, saved = [];
   let pending = null, readSequence = 0, storedText;
@@ -373,9 +376,13 @@
 
   function resetShareOutput() {
     copySequence++;
+    generatedShare = null;
     controls.ShareOutput.value = '';
     controls.ShareDeadline.textContent = '';
     controls.ShareGenerated.hidden = true;
+    controls.Renewal.hidden = true;
+    controls.RenewPreview.textContent = '';
+    refreshDeadlines();
   }
 
   function reviseShare() {
@@ -397,6 +404,7 @@
     controls.ImportPreview.replaceChildren();
     controls.ImportPreview.hidden = controls.ImportCancel.hidden = controls.ImportApply.hidden = true;
     controls.ImportApply.disabled = true;
+    controls.ImportApply.textContent = '确认合并';
   }
 
   function validateFile(data) {
@@ -436,6 +444,57 @@
 
   function shareDetails({ expiresAt, note }) {
     return shareDeadline(expiresAt) + (note ? ` · 备注「${note}」` : '');
+  }
+
+  function previewBlock(share) {
+    return shareExpired(share) ? '分享码已过期，模板库未修改。请向发送者索取新的分享码。' : shareBlocked(shareFingerprint(share.template));
+  }
+
+  function refreshDeadlines() {
+    if (deadlineTimer !== null) window.clearTimeout(deadlineTimer);
+    deadlineTimer = null;
+    const now = Date.now();
+    let next = Infinity;
+    function reminder(expiresAt) {
+      if (!expiresAt) return '';
+      if (expiresAt <= now) return ' · 已过期';
+      const threshold = expiresAt - 24 * shareHour;
+      const soon = now >= threshold;
+      next = Math.min(next, soon ? expiresAt : threshold);
+      return soon ? ' · 24 小时内到期' : '';
+    }
+    if (generatedShare) {
+      const warning = reminder(generatedShare.expiresAt);
+      controls.ShareDeadline.textContent = shareDeadline(generatedShare.expiresAt) + warning;
+      controls.ShareDeadline.className = warning ? 'template-warning' : '';
+      renderRenewal();
+    }
+    if (previewedShare) {
+      const { template, expiresAt } = previewedShare;
+      const warning = reminder(expiresAt);
+      const reason = previewBlock(previewedShare);
+      const message = `只读预览 · 「${template.name}」 · ${describe(template)} · ${shareDetails(previewedShare)}` +
+        (shareExpired(previewedShare) ? '' : warning) + '。' + (reason || '请确认来源后再合并。');
+      if (controls.SharePreview.textContent !== message) controls.SharePreview.textContent = message;
+      controls.SharePreview.className = warning ? 'template-warning' : '';
+      if (pending && reason) {
+        controls.ImportApply.disabled = true;
+        controls.Status.textContent = reason;
+      }
+    }
+    let soon = 0, expired = 0;
+    for (const { entry, label, content, matches } of registryLabels) {
+      const warning = reminder(entry.expiresAt);
+      label.textContent = content + warning;
+      label.className = entry.disabled || !matches || warning ? 'template-warning' : '';
+      if (!warning || entry.disabled) continue;
+      if (entry.expiresAt <= now) expired++;
+      else soon++;
+    }
+    const title = '已导入分享码 · ' + (registryInvalid ? '记录异常' : `${importedShares.length}/${limit}`) +
+      (soon ? ` · 24 小时内到期 ${soon}` : '') + (expired ? ` · 已过期 ${expired}` : '');
+    if (controls.RegistryTitle.textContent !== title) controls.RegistryTitle.textContent = title;
+    if (Number.isFinite(next)) deadlineTimer = window.setTimeout(refreshDeadlines, Math.min(next - now, 2147483647));
   }
 
   function encodeShare(template, expiresAt, note) {
@@ -552,24 +611,23 @@
   function renderRegistry() {
     const list = controls.RegistryList;
     list.replaceChildren();
+    registryLabels = [];
     controls.Registry.hidden = !registryKey;
     controls.RegistryReset.hidden = !registryInvalid || registryText === undefined;
-    controls.RegistryTitle.textContent = '已导入分享码 · ' + (registryInvalid ? '记录异常' : `${importedShares.length}/${limit}`);
     controls.RegistryHelp.textContent = registryInvalid
       ? '无法读取记录。请检查本机存储。重置会清空本账号的分享码记录和停用标记。'
-      : '只记录成功合并的分享码名称、指纹、备注和有效期，不保存原码。有效期按本机时间检查，过期不删除已导入模板。同内容停用仅限本机当前账号，无法远程撤销。移除记录会同时解除停用。列表满时替换最早的未停用记录。';
+      : '只记录成功合并的分享码名称、指纹、备注和有效期，不保存原码。到期前 24 小时按本机时间提醒，过期不删除已导入模板。续期请向发送者索取新码并重新预览。同内容停用仅限本机当前账号，无法远程撤销。移除记录会同时解除停用。列表满时替换最早的未停用记录。';
     const active = importedShares;
     importedShares.forEach((entry, index) => {
       const current = saved.find(row => row.name === entry.name);
       const matches = current && shareFingerprint(current) === entry.id;
       const state = !current ? '关联失效 · 模板已删除' : matches ? '与本机模板一致' : '关联失效 · 模板已变更';
-      const expired = shareExpired(entry);
       const row = document.createElement('li');
       const label = document.createElement('span');
       const identity = `「${entry.name}」#${entry.id.slice(0, 8)}`;
-      label.textContent = `${identity} · ${new Date(entry.time).toLocaleString()} · ${entry.disabled ? '本机已停用 · ' : ''}${state} · ` +
-        shareDetails({ expiresAt: entry.expiresAt || 0, note: entry.note || '' }) + (expired ? ' · 已过期' : '');
-      if (entry.disabled || !matches || expired) label.className = 'template-warning';
+      const content = `${identity} · ${new Date(entry.time).toLocaleString()} · ${entry.disabled ? '本机已停用 · ' : ''}${state} · ` +
+        shareDetails({ expiresAt: entry.expiresAt || 0, note: entry.note || '' });
+      registryLabels.push({ entry, label, content, matches });
       row.appendChild(label);
       function action(title, handler) {
         const button = document.createElement('button');
@@ -589,6 +647,7 @@
       action('移除记录', () => updateRegistry(active.filter(item => item !== entry), '已移除记录及其停用标记。', index));
       list.appendChild(row);
     });
+    refreshDeadlines();
   }
 
   function buildRegistry() {
@@ -601,6 +660,7 @@
       controls.Registry.appendChild(node);
     }
     controls.RegistryList.setAttribute('aria-labelledby', 'templateRegistryTitle');
+    controls.RegistryTitle.setAttribute('aria-live', 'polite');
     controls.RegistryReset.type = 'button';
     controls.RegistryReset.className = 'btn btn-danger-ghost';
     controls.RegistryReset.textContent = '重置损坏的记录并解除全部停用';
@@ -610,26 +670,102 @@
     controls.root.appendChild(controls.Registry);
   }
 
-  async function copyShare() {
+  function buildRenewal() {
+    const section = document.createElement('div');
+    section.className = 'template-renewal';
+    section.id = 'templateRenewal';
+    controls.Renewal = section;
+    const label = document.createElement('label');
+    label.textContent = '续期时长';
+    const duration = document.createElement('select');
+    duration.id = 'templateRenewDuration';
+    duration.className = 'input select';
+    duration.replaceChildren(...Array.from(durations, ([hours, text]) => new Option(text, hours)));
+    duration.addEventListener('change', renderRenewal);
+    controls.RenewDuration = duration;
+    label.appendChild(duration);
+    section.appendChild(label);
+    const preview = document.createElement('p');
+    preview.id = 'templateRenewPreview';
+    preview.setAttribute('aria-live', 'polite');
+    controls.RenewPreview = preview;
+    section.appendChild(preview);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'templateRenewCopy';
+    button.className = 'btn btn-ghost';
+    button.setAttribute('aria-describedby', 'templateRenewPreview');
+    button.addEventListener('click', renewShare);
+    controls.RenewCopy = button;
+    section.appendChild(button);
+    controls.ShareGenerated.after(section);
+  }
+
+  function renderRenewal() {
+    if (!generatedShare?.expiresAt) return 0;
+    const now = Date.now();
+    const expired = generatedShare.expiresAt <= now;
+    const duration = controls.RenewDuration.value;
+    const deadline = Math.max(now, generatedShare.expiresAt) + Number(duration) * shareHour;
+    controls.Renewal.hidden = false;
+    controls.RenewCopy.textContent = expired ? '重新生成并复制' : '续期并复制新码';
+    controls.RenewCopy.disabled = !durations.has(duration);
+    controls.RenewPreview.textContent = controls.RenewCopy.disabled ? '请选择续期时长。' :
+      (expired ? '原码已过期，从复制时起算' : '从原截止时间延长') +
+      `，新码预计${shareDeadline(deadline)}。保留备注，原码不变，请将新码发给接收方。`;
+    return controls.RenewCopy.disabled ? 0 : deadline;
+  }
+
+  function templatesCurrent() {
+    try {
+      if (storedText !== undefined && localStorage.getItem(storageKey) === storedText) return true;
+    } catch {}
+    controls.Status.textContent = '本机模板已变更或无法读取，未续期。请刷新后重试。';
+    return false;
+  }
+
+  function renewShare() {
+    const deadline = renderRenewal();
+    if (!deadline || !storageKey || generatedShare.template !== selectedTemplate()) return;
+    const { template, note } = generatedShare;
+    if (!templatesCurrent() || !registryCurrent()) return;
+    const id = shareFingerprint(template);
+    if (registryInvalid || importedShares.some(entry => entry.disabled && entry.id === id)) {
+      controls.Status.textContent = '分享码记录异常或本机已停用，请检查「已导入分享码」。';
+      return;
+    }
+    return publishShare(template, deadline, note, true);
+  }
+
+  function copyShare() {
     const row = selectedTemplate();
     if (!storageKey || !saved.includes(row)) return;
     resetShareOutput();
     const duration = controls.ShareDuration.value;
-    const hours = Number(duration);
-    const expiresAt = hours ? Date.now() + hours * 60 * 60 * 1000 : 0;
-    const note = controls.ShareNote.value.trim();
-    const code = ['0', '1', '24', '168', '720'].includes(duration) ? encodeShare(row, expiresAt, note) : '';
+    if (duration !== '0' && !durations.has(duration)) {
+      controls.Status.textContent = '无法生成分享码，请选择有效期。';
+      return;
+    }
+    const expiresAt = duration === '0' ? 0 : Date.now() + Number(duration) * shareHour;
+    controls.RenewDuration.value = duration;
+    return publishShare(row, expiresAt, controls.ShareNote.value.trim(), false);
+  }
+
+  async function publishShare(row, expiresAt, note, renewed) {
+    const code = encodeShare(row, expiresAt, note);
     if (!code) {
       controls.Status.textContent = '无法生成分享码，请检查模板、有效期与备注。备注最多 80 字，不得含链接、密钥或特殊控制字符。';
       return;
     }
-    const request = copySequence;
+    const request = ++copySequence;
+    generatedShare = { template: row, expiresAt, note };
     controls.ShareOutput.value = code;
-    controls.ShareDeadline.textContent = shareDeadline(expiresAt);
     controls.ShareGenerated.hidden = false;
+    refreshDeadlines();
     try {
       await navigator.clipboard.writeText(code);
-      if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的分享码 · ${shareDeadline(expiresAt)}。不含草稿和历史版本。`;
+      if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的${renewed ? '续期新码' : '分享码'} · ${controls.ShareDeadline.textContent}。` +
+        (renewed ? '请将新码发给接收方，原码不变。' : '不含草稿和历史版本。');
     } catch {
       if (request !== copySequence) return;
       controls.Status.textContent = '无法自动复制，请手动复制已生成的分享码。';
@@ -651,18 +787,23 @@
     }
     previewedShare = share;
     const row = share.template;
-    const expired = shareExpired(share);
-    const reason = expired ? '分享码已过期，模板库未修改。请向发送者索取新的分享码。' : shareBlocked(shareFingerprint(row));
-    controls.SharePreview.textContent = `只读预览 · 「${row.name}」 · ${describe(row)} · ${shareDetails(share)}。` + (reason || '请确认来源后再合并。');
+    const reason = previewBlock(share);
     controls.SharePreview.hidden = controls.ImportCancel.hidden = false;
     if (reason) {
       controls.Status.textContent = reason;
-      if (!expired) controls.Registry.open = true;
+      if (!shareExpired(share)) controls.Registry.open = true;
     } else renderTransfer([row], '分享码');
+    refreshDeadlines();
     controls.SharePreview.focus();
   }
 
   function mergePlan() {
+    if (pending[0]?.renew) {
+      controls.ImportApply.textContent = '确认更新分享码记录';
+      controls.ImportApply.disabled = Boolean(previewBlock(previewedShare));
+      controls.Status.textContent = '只更新本机分享码记录的期限、备注和接收时间，原码及已保存模板不变。';
+      return saved;
+    }
     const next = saved.slice();
     let replaced = 0;
     for (const { row, index, choice } of pending) {
@@ -698,10 +839,18 @@
       const item = document.createElement('li');
       item.className = 'template-transfer-row';
       const summary = document.createElement('span');
-      summary.textContent = `${row.name} · ` + (same ? '内容相同，自动跳过' : local
-        ? `同名冲突：本机 ${describe(local)} → ${source} ${describe(row)}` : `新增：${describe(row)}`);
       item.appendChild(summary);
       list.appendChild(item);
+      if (same && previewedShare?.expiresAt) {
+        const id = shareFingerprint(row);
+        const renew = importedShares.find(entry => entry.id === id && !entry.disabled && entry.expiresAt && entry.expiresAt < previewedShare.expiresAt);
+        if (renew) {
+          summary.textContent = `${row.name} · 收到续期码，模板内容相同。原记录：${shareDetails(renew)} → 新记录：${shareDetails(previewedShare)}`;
+          return { row, index, renew };
+        }
+      }
+      summary.textContent = `${row.name} · ` + (same ? '内容相同，自动跳过' : local
+        ? `同名冲突：本机 ${describe(local)} → ${source} ${describe(row)}` : `新增：${describe(row)}`);
       if (same) return { row, index };
       const choice = document.createElement('select');
       choice.className = 'input select template-transfer-choice';
@@ -775,6 +924,14 @@
     }
     const next = mergePlan();
     if (controls.ImportApply.disabled) return;
+    if (pending[0]?.renew) {
+      if (!templatesCurrent()) return;
+      const entries = nextShares(previewedShare);
+      if (!entries) return;
+      controls.Registry.open = true;
+      updateRegistry(entries, '已更新本机分享码记录，原码有效期不变。', 0);
+      return;
+    }
     const index = controls.Picker.value;
     const selected = selectedTemplate();
     const edited = hasDraft(selected);
@@ -805,6 +962,7 @@
       controls.Format.replaceChildren(...Array.from(formats, ([format, label]) => new Option(label, format)));
       buildVersions();
       buildRegistry();
+      buildRenewal();
       controls.Name.addEventListener('input', disarmRollback);
       controls.Picker.addEventListener('change', apply);
       controls.Save.addEventListener('click', save);

@@ -8,6 +8,8 @@
   const layoutStates = new WeakMap();
   const STORAGE_KEY = 'subhub.source-card-layout.v2';
   const TREND_LIMIT = 7;
+  const COMPARE_WINDOWS = new Map([[0, '本页全部快照'], [15, '近 15 分钟'], [60, '近 1 小时'], [1440, '近 24 小时']]);
+  const COMPARE_LINES = [['实线', 'none'], ['长虚线', '8 4'], ['点线', '2 3'], ['点划线', '7 3 2 3']];
   let groupSequence = 0;
   let active = null;
   let menu = null;
@@ -214,7 +216,7 @@
       if (trend.version === layout.snapshotVersion) continue;
       const assessed = group.members.size - group.unknown;
       trend.points.push({
-        at: layout.snapshotAt, healthy: group.healthy, assessed, unknown: group.unknown,
+        at: layout.snapshotAt, version: layout.snapshotVersion, healthy: group.healthy, assessed, unknown: group.unknown,
         percent: assessed ? Math.round(group.healthy / assessed * 100) : null,
       });
       trend.points = trend.points.slice(-TREND_LIMIT);
@@ -247,26 +249,41 @@
     note.textContent = trend.points.length === 1
       ? `${trend.changed ? '分组成员改变，已重置趋势。' : ''}本页 1 次快照，刷新来源后可比较。`
       : `本页最近 ${trend.points.length} 次快照 · ${change}`;
+    const description = trend.points.map((point, index) => {
+      return `第 ${index + 1} 点 ${trendTime(point.at)}：${point.percent === null ? '待评估' : `健康 ${point.percent}%（${point.healthy}/${point.assessed}）`}，待评估 ${point.unknown}`;
+    }).join('；');
+    const svg = trendPlot(`${group.name}组健康趋势，纵轴 0 至 100%，横轴为刷新顺序，时间间隔不等。${description}`);
+    plotSeries(svg, trend.points);
+    figure.append(svg, note);
+    return figure;
+  }
+
+  function trendTime(timestamp) {
+    return integer(timestamp) && timestamp <= MAX_DATE
+      ? `${new Date(timestamp).toISOString().slice(5, 16).replace('T', ' ')} UTC` : '时间未知';
+  }
+
+  function trendPlot(description) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 224 64');
     svg.setAttribute('role', 'img');
-    const description = trend.points.map((point, index) => {
-      const time = integer(point.at) && point.at <= MAX_DATE
-        ? `${new Date(point.at).toISOString().slice(5, 16).replace('T', ' ')} UTC` : '时间未知';
-      return `第 ${index + 1} 点 ${time}：${point.percent === null ? '待评估' : `健康 ${point.percent}%（${point.healthy}/${point.assessed}）`}，待评估 ${point.unknown}`;
-    }).join('；');
-    svg.setAttribute('aria-label', `${group.name}组健康趋势，纵轴 0 至 100%，横轴为刷新顺序，时间间隔不等。${description}`);
+    svg.setAttribute('aria-label', description);
     const axis = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     axis.setAttribute('d', 'M 8 8 H 216 M 8 56 H 216');
     axis.setAttribute('class', 'source-card-trend-axis');
     svg.appendChild(axis);
+    return svg;
+  }
+
+  function plotSeries(svg, points, dash) {
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     path.setAttribute('class', 'source-card-trend-line');
+    if (dash) path.setAttribute('stroke-dasharray', dash);
     const commands = [];
     let connected = false;
-    for (const [index, point] of trend.points.entries()) {
-      if (point.percent === null) { connected = false; continue; }
-      const horizontal = trend.points.length === 1 ? 112 : 8 + index * 208 / (trend.points.length - 1);
+    for (const [index, point] of points.entries()) {
+      if (!point || point.percent === null) { connected = false; continue; }
+      const horizontal = points.length === 1 ? 112 : 8 + index * 208 / (points.length - 1);
       const vertical = 56 - point.percent * 0.48;
       commands.push(`${connected ? 'L' : 'M'} ${horizontal.toFixed(1)} ${vertical.toFixed(1)}`);
       connected = true;
@@ -279,8 +296,136 @@
     }
     path.setAttribute('d', commands.join(' '));
     svg.appendChild(path);
-    figure.append(svg, note);
-    return figure;
+  }
+
+  function groupLabel(group) {
+    return `${group.name} · ${group.custom ? '自定义' : '自动'}`;
+  }
+
+  function compareSeries(layout, selected, minutes) {
+    const times = new Map();
+    const series = [...selected].map(key => {
+      const points = new Map();
+      for (const point of layout.trends.get(key).points) {
+        const age = layout.snapshotAt - point.at;
+        if (minutes && (age < 0 || age > minutes * 60000)) continue;
+        times.set(point.version, point.at);
+        points.set(point.version, point);
+      }
+      return { key, points };
+    });
+    const versions = [...times.keys()].sort((left, right) => left - right);
+    return {
+      timestamps: versions.map(version => trendTime(times.get(version))),
+      lines: series.map(({ key, points }) => ({ key, samples: versions.map(version => points.get(version)) })),
+    };
+  }
+
+  function drawComparison(result, groups, layout, selected, minutes) {
+    const summary = create('figcaption');
+    result.replaceChildren(summary);
+    if (selected.size < 2) {
+      summary.textContent = [...groups.values()].filter(group => group.members.size).length < 2
+        ? '有来源的分组不足两个，添加或分配来源后可对比。' : '请选择至少两个有来源的分组进行对比。';
+      return;
+    }
+    const { timestamps, lines } = compareSeries(layout, selected, minutes);
+    const available = lines.filter(line => line.samples.some(point => point && point.percent !== null));
+    const period = `${COMPARE_WINDOWS.get(minutes)} · ${timestamps.length} 次快照`;
+    if (!available.length) {
+      summary.textContent = `${period} · 所选分组都没有已评估的来源。`;
+      return;
+    }
+    const guidance = timestamps.length === 1 ? '仅 1 次快照，可扩大时间窗或刷新来源。' : '按刷新顺序等距对齐，缺测和待评估处断线。';
+    summary.textContent = `${period} · ${available.length}/${lines.length} 组有数据。纵轴为健康率 0–100%。${guidance}`;
+    const svg = trendPlot(`分组健康对比，纵轴 0 至 100%，横轴依次为 ${timestamps.join('、')}。各组数值见图例。`);
+    const range = create('p');
+    range.textContent = timestamps.length === 1 ? timestamps[0] : `${timestamps[0]} → ${timestamps.at(-1)}`;
+    result.append(svg, range);
+    for (const [index, { key, samples }] of lines.entries()) {
+      const [style, dash] = COMPARE_LINES[index];
+      const legend = create('p');
+      const label = create('strong');
+      label.className = `source-card-series-${index}`;
+      label.textContent = `${style} · ${groupLabel(groups.get(key))}`;
+      const values = create('span');
+      values.textContent = samples.map(point => !point ? '缺测' : point.percent === null ? '待评估' : `${point.percent}%`).join(' → ');
+      legend.append(label, values);
+      result.appendChild(legend);
+      const series = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      series.setAttribute('class', label.className);
+      series.dataset.sourceCardSeries = key;
+      plotSeries(series, samples, dash);
+      svg.appendChild(series);
+    }
+  }
+
+  function renderComparison(overview, layout, groups) {
+    const panel = overview.querySelector('.source-card-comparison');
+    const keys = [...groups.values()].filter(group => group.members.size).map(group => group.key);
+    const previous = panel.contains(document.activeElement) ? document.activeElement : null;
+    panel.hidden = !groups.size;
+    const title = create('legend');
+    title.textContent = `健康趋势对比 · 选择 2–${COMPARE_LINES.length} 组`;
+    const period = create('label');
+    period.className = 'source-card-layout-label';
+    period.textContent = '从最新快照回看';
+    const select = create('select');
+    select.className = 'input source-card-layout-select';
+    select.dataset.sourceCardWindow = 'true';
+    for (const [minutes, label] of COMPARE_WINDOWS) {
+      const option = create('option');
+      option.value = String(minutes);
+      option.textContent = label;
+      select.appendChild(option);
+    }
+    select.value = String(layout.compareMinutes || 0);
+    period.appendChild(select);
+    const picks = create('div');
+    picks.className = 'source-card-compare-choices';
+    const inputs = new Map();
+    const selected = layout.compareKeys || new Set(keys.slice(0, 2));
+    for (const key of selected) if (!groups.get(key)?.members.size) selected.delete(key);
+    if (selected.size >= 2) layout.compareKeys = selected;
+    for (const key of keys) {
+      const label = create('label');
+      label.className = 'source-card-pick';
+      const input = create('input');
+      input.type = 'checkbox';
+      input.dataset.sourceCardCompare = key;
+      const text = create('span');
+      text.textContent = groupLabel(groups.get(key));
+      label.append(input, text);
+      picks.appendChild(label);
+      inputs.set(key, input);
+    }
+    const result = create('figure');
+    result.setAttribute('aria-live', 'polite');
+    panel.replaceChildren(title, period, picks, result);
+    function redraw() {
+      for (const [key, input] of inputs) {
+        input.checked = selected.has(key);
+        input.disabled = !input.checked && selected.size >= COMPARE_LINES.length;
+      }
+      drawComparison(result, groups, layout, selected, layout.compareMinutes || 0);
+    }
+    picks.addEventListener('change', event => {
+      const input = event.target;
+      const key = input.dataset.sourceCardCompare;
+      if (inputs.get(key) !== input || !panel.contains(picks)) return;
+      if (!input.checked) selected.delete(key);
+      else if (selected.size < COMPARE_LINES.length) selected.add(key);
+      layout.compareKeys = selected;
+      redraw();
+    });
+    select.addEventListener('change', () => {
+      const minutes = Number(select.value);
+      if (!panel.contains(select) || !COMPARE_WINDOWS.has(minutes)) return;
+      layout.compareMinutes = minutes;
+      redraw();
+    });
+    redraw();
+    if (previous && overview.open) (inputs.get(previous.dataset.sourceCardCompare) || select).focus();
   }
 
   function renderGroupOverview(box, layout, byId) {
@@ -289,13 +434,14 @@
     const rows = overview.querySelector('.source-card-overview-rows');
     const groups = groupStatistics(layout, byId);
     sampleGroupTrends(layout, groups);
+    renderComparison(overview, layout, groups);
     overview.querySelector('summary').textContent = `分组统计概览 · ${groups.size} 组`;
     rows.replaceChildren();
     for (const group of groups.values()) {
       const row = create('li');
       row.dataset.sourceCardStats = group.key;
       const label = create('strong');
-      label.textContent = `${group.name} · ${group.custom ? '自定义' : '自动'}`;
+      label.textContent = groupLabel(group);
       row.appendChild(label);
       const counts = create('span');
       const size = group.members.size;
@@ -763,7 +909,9 @@
     const rows = create('ul');
     rows.className = 'source-card-overview-rows';
     rows.setAttribute('aria-label', '各组来源健康与流量配额');
-    overview.append(create('summary'), note, rows);
+    const comparison = create('fieldset');
+    comparison.className = 'source-card-comparison';
+    overview.append(create('summary'), note, comparison, rows);
     label.appendChild(select); toolbar.append(status, label, reset, overview, manager);
     parent.insertBefore(toolbar, box);
     toolbar.addEventListener('change', event => {
@@ -1178,6 +1326,7 @@
         const overview = toolbar.querySelector('[data-source-card-overview]');
         overview.open = false;
         overview.querySelector('summary').textContent = '';
+        overview.querySelector('.source-card-comparison').replaceChildren();
         overview.querySelector('.source-card-overview-rows').replaceChildren();
       }
       layoutStates.delete(box);

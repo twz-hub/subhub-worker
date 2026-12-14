@@ -9,11 +9,19 @@ const template = { name: '办公', format: 'clash', group: '工作', minimum: 12
 
 function fixture(clipboard, clock = Date) {
   const download = {};
+  const timers = new Map();
+  let sequence = 0;
+  function tick() {
+    for (const [id, timer] of [...timers]) {
+      if (timer.at <= clock.now() && timers.delete(id)) timer.callback();
+    }
+  }
   class Element {
     children = []; events = {}; hidden = false;
     constructor(text = '', value = '') { this.textContent = text; this.value = value; }
     replaceChildren(...items) { this.children = items; }
     appendChild(item) { this.children.push(item); return item; }
+    after(item) { this.nextElementSibling = item; }
     set id(value) { fields[value] = this; }
     addEventListener(type, listener) { this.events[type] = listener; }
     setAttribute(name, value) { this[name] = value; }
@@ -27,6 +35,14 @@ function fixture(clipboard, clock = Date) {
   const storage = new Map();
   const context = {
     document, Option: Element, localStorage: storage, Blob, TextEncoder, TextDecoder, btoa, atob, Date: clock, navigator: { clipboard },
+    window: {
+      setTimeout(callback, delay) {
+        assert.ok(delay > 0 && delay <= 2147483647);
+        timers.set(++sequence, { callback, at: clock.now() + delay });
+        return sequence;
+      },
+      clearTimeout(id) { timers.delete(id); },
+    },
     setTimeout: callback => callback(),
     URL: {
       createObjectURL(blob) { download.content = blob; return 'blob:templates'; },
@@ -60,7 +76,7 @@ function fixture(clipboard, clock = Date) {
     fields.templateShareInput.events.input();
     fields.templateShareRead.events.click();
   };
-  return { api, fields, storage, document, pick, save, openFile, openCode, preview, download };
+  return { api, fields, storage, document, pick, save, openFile, openCode, preview, download, timers, tick };
 }
 
 const shareCode = row => 'SHT1.' + Buffer.from(JSON.stringify(row)).toString('base64url');
@@ -77,6 +93,198 @@ function shareClock() {
     advance(milliseconds) { now += milliseconds; },
   };
 }
+
+test('sender can extend a timed code from its deadline, then reissue from the local clock after expiry', async () => {
+  const clock = shareClock();
+  const copies = [];
+  const { api, fields, storage, save, timers, tick } = fixture({ writeText: async code => copies.push(code) }, clock.Date);
+  const hour = 3600000;
+  const started = clock.Date.now();
+  api.mount('alice');
+  save();
+  const before = [...storage];
+  fields.templateShareDuration.value = '1';
+  fields.templateShareNote.value = '留存备注';
+  await fields.templateShareExport.events.click();
+  assert.equal(fields.templateShareGenerated.nextElementSibling, fields.templateRenewal);
+  assert.equal(fields.templateRenewal.hidden, false);
+  assert.match(fields.templateShareDeadline.textContent, /24 小时内到期/);
+  assert.equal(timers.size, 1);
+  clock.advance(hour / 2);
+  fields.templateRenewDuration.value = '24';
+  fields.templateRenewDuration.events.change();
+  const expiresAt = started + 25 * hour;
+  assert.ok(fields.templateRenewPreview.textContent.includes(new Date(expiresAt).toLocaleString()));
+  assert.match(fields.templateRenewPreview.textContent, /原码不变/);
+  await fields.templateRenewCopy.events.click();
+  assert.equal(copies[0], timedShareCode({ template, expiresAt: started + hour, note: '留存备注' }));
+  assert.equal(copies[1], timedShareCode({ template, expiresAt, note: '留存备注' }));
+  assert.equal(fields.templateShareOutput.value, copies[1]);
+  assert.match(fields.templateStatus.textContent, /续期新码.*原码不变/);
+  assert.doesNotMatch(fields.templateShareDeadline.textContent, /24 小时内到期/);
+  assert.equal(timers.size, 1);
+  clock.advance(hour / 2);
+  tick();
+  assert.match(fields.templateShareDeadline.textContent, /24 小时内到期/);
+  clock.advance(24 * hour);
+  tick();
+  assert.match(fields.templateShareDeadline.textContent, /已过期/);
+  assert.match(fields.templateRenewCopy.textContent, /重新生成/);
+  assert.equal(timers.size, 0);
+  clock.advance(3 * hour);
+  await fields.templateRenewCopy.events.click();
+  assert.equal(copies[2], timedShareCode({ template, expiresAt: clock.Date.now() + 24 * hour, note: '留存备注' }));
+  assert.deepEqual([...storage], before);
+  assert.equal(timers.size, 1);
+  api.mount('bob');
+  assert.equal(timers.size, 0);
+  assert.equal(fields.templateRenewal.hidden, true);
+  assert.equal(fields.templateRenewPreview.textContent, '');
+  await fields.templateRenewCopy.events.click();
+  assert.equal(copies.length, 3);
+});
+
+test('unlimited output, invalid durations, stale templates and changed notes cannot renew a timed code', async () => {
+  const clock = shareClock();
+  const copies = [];
+  const { api, fields, storage, save, timers } = fixture({ writeText: async code => copies.push(code) }, clock.Date);
+  api.mount('alice');
+  save();
+  await fields.templateShareExport.events.click();
+  assert.equal(fields.templateRenewal.hidden, true);
+  await fields.templateRenewCopy.events.click();
+  assert.deepEqual(copies, [shareCode(template)]);
+  fields.templateShareDuration.value = '720';
+  await fields.templateShareExport.events.click();
+  assert.equal(timers.size, 1);
+  fields.templateRenewDuration.value = '0';
+  fields.templateRenewDuration.events.change();
+  assert.equal(fields.templateRenewCopy.disabled, true);
+  await fields.templateRenewCopy.events.click();
+  fields.templateRenewDuration.value = '1';
+  storage.delete('subhub.import-templates.v1.alice');
+  await fields.templateRenewCopy.events.click();
+  assert.match(fields.templateStatus.textContent, /本机模板已变更.*未续期/);
+  fields.templateShareNote.events.input();
+  assert.equal(fields.templateRenewal.hidden, true);
+  await fields.templateRenewCopy.events.click();
+  assert.equal(timers.size, 0);
+  assert.equal(copies.length, 2);
+});
+
+test('one local timer warns in registry and preview without disturbing focus, and disables pending acceptance at expiry', () => {
+  const clock = shareClock();
+  const { api, fields, timers, tick, storage, openCode, document } = fixture(undefined, clock.Date);
+  const hour = 3600000;
+  api.mount('alice');
+  const expiresAt = clock.Date.now() + 25 * hour;
+  openCode(timedShareCode({ template, expiresAt, note: '' }));
+  fields.templateImportApply.events.click();
+  const before = [...storage];
+  const row = fields.templateRegistryList.children[0];
+  openCode(timedShareCode({ template: { ...template, name: '另一个' }, expiresAt, note: '' }));
+  assert.equal(timers.size, 1);
+  row.children[1].focus();
+  clock.advance(hour - 1);
+  tick();
+  assert.doesNotMatch(fields.templateRegistryTitle.textContent, /24 小时内/);
+  clock.advance(1);
+  tick();
+  assert.match(fields.templateRegistryTitle.textContent, /24 小时内到期 1/);
+  assert.match(row.children[0].textContent, /24 小时内到期/);
+  assert.match(fields.templateSharePreview.textContent, /24 小时内到期/);
+  assert.equal(fields.templateImportApply.disabled, false);
+  assert.equal(timers.size, 1);
+  clock.advance(24 * hour);
+  tick();
+  assert.equal(document.activeElement, row.children[1]);
+  assert.equal(row, fields.templateRegistryList.children[0]);
+  assert.match(fields.templateRegistryTitle.textContent, /已过期 1/);
+  assert.match(row.children[0].textContent, /已过期/);
+  assert.match(fields.templateSharePreview.textContent, /已过期/);
+  assert.equal(fields.templateImportApply.disabled, true);
+  assert.equal(timers.size, 0);
+  fields.templateImportApply.events.click();
+  assert.deepEqual([...storage], before);
+  openCode(timedShareCode({ template, expiresAt: expiresAt + hour, note: '' }));
+  assert.equal(timers.size, 1);
+  api.clear();
+  assert.equal(timers.size, 0);
+  assert.doesNotMatch(fields.templateRegistryTitle.textContent, /已过期/);
+});
+
+test('a matching longer code updates the local record only after explicit confirmation without changing drafts or versions', () => {
+  const clock = shareClock();
+  const { api, fields, storage, openCode, preview, pick } = fixture(undefined, clock.Date);
+  api.mount('alice');
+  const expiresAt = clock.Date.now() + 3600000;
+  const initial = timedShareCode({ template, expiresAt, note: '原备注' });
+  const renewed = timedShareCode({ template, expiresAt: expiresAt + 3600000, note: '新备注' });
+  openCode(initial);
+  fields.templateImportApply.events.click();
+  pick(6);
+  fields.templateGroup.value = '未保存草稿';
+  const before = [...storage];
+  for (const deadline of [expiresAt, expiresAt - 1]) {
+    openCode(timedShareCode({ template, expiresAt: deadline, note: '只改变备注' }));
+    assert.equal(fields.templateImportApply.disabled, true);
+  }
+  clock.advance(3600000);
+  openCode(renewed);
+  assert.match(preview()[0].children[0].textContent, /收到续期码.*原备注.*新备注/);
+  assert.equal(fields.templateImportApply.textContent, '确认更新分享码记录');
+  assert.equal(fields.templateImportApply.disabled, false);
+  fields.templateImportCancel.events.click();
+  assert.deepEqual([...storage], before);
+  openCode(renewed);
+  fields.templateImportApply.events.click();
+  assert.equal(fields.templateImportApply.textContent, '确认合并');
+  const entries = JSON.parse(storage.get(registryKey));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].expiresAt, expiresAt + 3600000);
+  assert.equal(entries[0].note, '新备注');
+  assert.equal(fields.templateGroup.value, '未保存草稿');
+  assert.deepEqual([...storage].filter(([key]) => key !== registryKey), before.filter(([key]) => key !== registryKey));
+  assert.doesNotMatch(storage.get(registryKey), /SHT2/);
+  assert.doesNotMatch(fields.templateRegistryTitle.textContent, /已过期/);
+  openCode(initial);
+  assert.match(fields.templateSharePreview.textContent, /已过期/);
+  assert.equal(fields.templateImportApply.disabled, true);
+});
+
+test('renewal checks disabled records, expiry and competing writes even after preview', async () => {
+  const clock = shareClock();
+  const copies = [];
+  const { api, fields, storage, openCode, pick } = fixture({ writeText: async code => copies.push(code) }, clock.Date);
+  api.mount('alice');
+  const started = clock.Date.now();
+  const timed = duration => timedShareCode({ template, expiresAt: started + duration, note: '' });
+  openCode(timed(1000));
+  fields.templateImportApply.events.click();
+  const initial = storage.get(registryKey);
+  openCode(timed(2000));
+  assert.equal(fields.templateImportApply.disabled, false);
+  clock.advance(2000);
+  fields.templateImportApply.events.click();
+  assert.match(fields.templateStatus.textContent, /已过期/);
+  assert.equal(storage.get(registryKey), initial);
+  fields.templateRegistryList.children[0].children[1].events.click();
+  openCode(timed(3000));
+  assert.equal(fields.templateImportApply.disabled, true);
+  assert.match(fields.templateSharePreview.textContent, /已在本机停用/);
+  pick(6);
+  fields.templateShareDuration.value = '1';
+  await fields.templateShareExport.events.click();
+  await fields.templateRenewCopy.events.click();
+  assert.match(fields.templateStatus.textContent, /本机已停用/);
+  assert.equal(copies.length, 1);
+  fields.templateRegistryList.children[0].children[1].events.click();
+  openCode(timed(3000));
+  storage.set(registryKey, '[]');
+  fields.templateImportApply.events.click();
+  assert.match(fields.templateStatus.textContent, /刷新后核对/);
+  assert.equal(storage.get(registryKey), '[]');
+});
 
 test('timed template codes include saved values, readonly expiry and Unicode notes while keeping the raw code out of storage', async () => {
   const clock = shareClock();

@@ -28,6 +28,23 @@
 .source-card-trend-axis { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 3; }
 .source-card-trend-line { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
 .source-card-trend-point { fill: var(--accent); stroke: var(--panel); stroke-width: 1; }
+.source-card-comparison { min-width: 0; margin: 0 0 10px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-comparison legend, .source-card-comparison figcaption { font-weight: 650; color: var(--text); }
+.source-card-comparison .source-card-layout-label { display: flex; flex-wrap: wrap; justify-content: start; }
+.source-card-comparison select { max-width: 100%; }
+.source-card-compare-choices { display: flex; flex-wrap: wrap; column-gap: 14px; margin-block: 4px; max-height: 136px; overflow-y: auto; }
+.source-card-compare-choices label { min-width: 0; }
+.source-card-compare-choices input { flex-shrink: 0; }
+.source-card-comparison figure { margin: 0; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.source-card-comparison svg { display: block; width: min(100%, 540px); margin-inline: auto; }
+.source-card-comparison svg + p { text-align: center; }
+.source-card-comparison strong { margin-inline-end: 10px; }
+.source-card-series-0 { color: var(--accent); }
+.source-card-series-1 { color: var(--warn); }
+.source-card-series-2 { color: var(--text); }
+.source-card-series-3 { color: var(--bad); }
+.source-card-comparison .source-card-trend-line { stroke: currentColor; }
+.source-card-comparison .source-card-trend-point { fill: currentColor; }
 @media (forced-colors: active) {
   .source-card-trend-axis { stroke: GrayText; }
   .source-card-trend-line { stroke: CanvasText; }

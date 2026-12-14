@@ -721,3 +721,135 @@ test('trend data is cleared across accounts and logout and never persists source
   view.api.update(box, sources, { user: 'alice', now: now + 240000 });
   assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
 });
+
+test('comparison aligns refreshes by observation even at identical times and breaks lines at unknown samples', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const good = { last_sync: now };
+  const bad = { traffic: { total: 20, upload: 20, download: 0 } };
+  for (const evidence of [good, {}, bad]) {
+    view.api.update(box, [{ id: 'a', group: '日常', ...evidence }, { id: 'b', group: '备份', ...good }], { now });
+  }
+  const panel = view.body.querySelector('.source-card-comparison');
+  assert.equal(panel.tagName, 'FIELDSET');
+  assert.match(panel.querySelector('legend').textContent, /选择 2–4 组/);
+  assert.equal(panel.querySelector('figure').getAttribute('aria-live'), 'polite');
+  assert.match(panel.textContent, /3 次快照 · 2\/2 组有数据/);
+  const svg = panel.querySelector('svg');
+  assert.equal(svg.querySelectorAll('[data-source-card-series]').length, 2);
+  assert.equal(svg.getAttribute('role'), 'img');
+  assert.match(svg.getAttribute('aria-label'), /纵轴 0 至 100%.*12-15 00:00 UTC/);
+  const primary = svg.querySelector('[data-source-card-series="auto:日常"]');
+  const backup = svg.querySelector('[data-source-card-series="auto:备份"]');
+  assert.equal(primary.querySelector('path').getAttribute('d'), 'M 8.0 8.0 M 216.0 56.0');
+  assert.equal(backup.querySelector('path').getAttribute('d'), 'M 8.0 8.0 L 112.0 8.0 L 216.0 8.0');
+  assert.equal(primary.querySelector('path').getAttribute('stroke-dasharray'), 'none');
+  assert.equal(backup.querySelector('path').getAttribute('stroke-dasharray'), '8 4');
+  assert.match(panel.textContent, /实线 · 日常 · 自动.*100% → 待评估 → 0%/);
+  assert.match(panel.textContent, /长虚线 · 备份 · 自动.*100% → 100% → 100%/);
+});
+
+test('comparison filters from the latest refresh with inclusive time boundaries without resampling', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const rows = [{ id: 'a', group: '甲', last_sync: now - 1441 * 60000 }, { id: 'b', group: '乙', last_sync: now - 1441 * 60000 }];
+  for (const minutes of [1441, 1440, 61, 60, 16, 15, 0]) {
+    view.api.update(box, rows, { now: now - minutes * 60000 });
+  }
+  const overview = view.body.querySelector('[data-source-card-overview]');
+  overview.open = true;
+  const panel = overview.querySelector('.source-card-comparison');
+  const select = panel.querySelector('[data-source-card-window]');
+  select.focus();
+  for (const [window, count] of [['15', 2], ['60', 4], ['1440', 6], ['0', 7], ['15', 2]]) {
+    select.value = window;
+    select.dispatch('change');
+    assert.equal(panel.querySelectorAll('circle').length, count * 2);
+    assert.equal(view.document.activeElement, select);
+  }
+  assert.match(panel.textContent, /近 15 分钟 · 2 次快照/);
+  assert.match(panel.textContent, /12-15 11:45 UTC → 12-15 12:00 UTC/);
+  assert.match(overview.querySelector('[data-source-card-trend]').querySelector('svg').getAttribute('aria-label'), /第 1 点 12-14 11:59 UTC/);
+  view.api.update(box, rows, { now: now + 3600000 });
+  assert.equal(panel.querySelector('[data-source-card-window]').value, '15');
+  assert.equal(view.document.activeElement, panel.querySelector('select'));
+  assert.match(panel.textContent, /仅 1 次快照/);
+  assert.equal(panel.querySelector('circle').getAttribute('cx'), '112.0');
+});
+
+test('comparison selections cap at four, keep keyboard focus and remain local to this account and page', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const box = sourceRows(view, ids);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = ids.map(id => ({ id, group: id, last_sync: now, url: 'https://private.example/secret' }));
+  view.api.update(box, sources, { now, user: 'alice' });
+  const overview = view.body.querySelector('[data-source-card-overview]');
+  overview.open = true;
+  const panel = overview.querySelector('.source-card-comparison');
+  const pick = id => panel.querySelector(`[data-source-card-compare="auto:${id}"]`);
+  function toggle(id) {
+    const input = pick(id);
+    input.checked = !input.checked;
+    input.dispatch('change');
+  }
+  toggle('c');
+  toggle('d');
+  assert.equal(pick('e').disabled, true);
+  toggle('e');
+  assert.equal(pick('e').checked, false);
+  assert.equal(panel.querySelectorAll('[data-source-card-series]').length, 4);
+  toggle('a');
+  assert.equal(pick('e').disabled, false);
+  pick('e').focus();
+  toggle('e');
+  assert.equal(view.document.activeElement, pick('e'));
+  const select = panel.querySelector('select');
+  select.value = '60';
+  select.dispatch('change');
+  assert.equal(overview.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
+  view.api.update(box, sources, { user: 'alice', now: now + 60000 });
+  assert.equal(view.document.activeElement, pick('e'));
+  assert.equal(pick('e').checked, true);
+  assert.equal(pick('a').checked, false);
+  assert.equal(panel.querySelectorAll('circle').length, 8);
+  view.api.update(box, sources, { user: 'bob', now: now + 120000 });
+  assert.equal(pick('e').checked, false);
+  assert.equal(pick('a').checked, true);
+  assert.equal(panel.querySelector('select').value, '0');
+  assert.equal(panel.querySelectorAll('circle').length, 2);
+  assert.doesNotMatch(panel.textContent, /secret|private\.example/);
+  assert.equal(storage.size, 0);
+  toggle('b');
+  assert.match(panel.textContent, /请选择至少两个/);
+  assert.equal(panel.querySelector('svg'), null);
+  view.api.clear();
+  assert.equal(panel.textContent, '');
+});
+
+test('comparison separates namesakes, excludes empty groups and leaves gaps before membership changes', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', JSON.stringify({ groups: ['同名', '空'], assignments: { a: '同名' } })]]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a' }, { id: 'b', group: '同名' }, { id: 'c', group: '第三' }];
+  view.api.update(box, sources, { now });
+  const panel = view.body.querySelector('.source-card-comparison');
+  assert.match(panel.textContent, /都没有已评估的来源/);
+  assert.equal(panel.querySelector('svg'), null);
+  assert.equal(panel.querySelector('[data-source-card-compare="custom:空"]'), null);
+  for (const source of sources) source.last_sync = now;
+  view.api.update(box, sources, { now: now + 60000 });
+  const select = box.querySelector('[data-id="c"]').querySelector('[data-source-card-group-select]');
+  select.value = '同名';
+  select.dispatch('change');
+  assert.equal(panel.querySelector('[data-source-card-series="custom:同名"]').querySelector('path').getAttribute('d'), 'M 216.0 8.0');
+  assert.match(panel.textContent, /同名 · 自定义.*缺测 → 100%/);
+  assert.match(panel.textContent, /同名 · 自动.*待评估 → 100%/);
+  view.api.update(box, [sources[0]], { now: now + 120000 });
+  assert.equal(panel.querySelector('svg'), null);
+  assert.match(panel.textContent, /有来源的分组不足两个/);
+});

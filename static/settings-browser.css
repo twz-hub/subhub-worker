@@ -84,3 +84,24 @@
 .settings-audit-flag { font-size: .875rem; }
 .settings-audit-sensitive .settings-audit-flag { text-decoration: underline; text-underline-offset: .2em; }
 .settings-audit button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings-audit-cleanup, .settings-alert-log ol {
+  max-height: min(22rem, 55vh);
+  overflow-y: auto;
+  padding: .5rem .75rem;
+  background: var(--bg);
+  list-style: none;
+}
+.settings-audit-cleanup { border-inline-start: 3px solid var(--warn); }
+.settings-audit-cleanup li + li { padding-block-start: .5rem; }
+.settings-alert-log li {
+  display: grid;
+  gap: .375rem;
+  justify-items: start;
+  font-size: .875rem;
+}
+.settings-alert-log ol:empty { display: none; }
+.settings-audit-item:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  scroll-margin-block: 6rem;
+}

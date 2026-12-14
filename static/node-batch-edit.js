@@ -81,8 +81,7 @@
     return Object.fromEntries(Object.keys(defaultRetention).map(key => [key, value[key]]));
   }
 
-  function retainedHistory(view, retention = view.retention) {
-    const cutoff = Date.now() - retention.days * dayMs;
+  function retainedHistory(view, retention = view.retention, cutoff = Date.now() - retention.days * dayMs) {
     return { stack: view.stack.filter(record => record.time > cutoff).slice(-retention.batches),
       report: view.report.filter(item => Date.parse(item.time) > cutoff).slice(-retention.reports) };
   }
@@ -232,6 +231,49 @@
     return readRetention(Object.fromEntries(Object.entries(view.retentionFields).map(([key, input]) => [key, Number(input.value)])));
   }
 
+  function retentionPlan(view, draft) {
+    const cutoff = Date.now() - draft.days * dayMs;
+    const retained = retainedHistory(view, draft, cutoff);
+    const dropped = [];
+    for (const kind of ['stack', 'report']) {
+      for (const item of view[kind]) {
+        if (retained[kind].includes(item)) continue;
+        const time = kind === 'stack' ? item.time : Date.parse(item.time);
+        dropped.push({ item, kind, expired: time <= cutoff, time });
+      }
+    }
+    return { draft, retained, dropped };
+  }
+
+  function samePlan(previous, next) {
+    return previous && Object.keys(defaultRetention).every(key => previous.draft[key] === next.draft[key]) &&
+      previous.dropped.length === next.dropped.length && previous.dropped.every(({ item, expired }, index) =>
+        item === next.dropped[index].item && expired === next.dropped[index].expired);
+  }
+
+  function reportLabel(result) {
+    const label = result.operation === 'undo' ? text('撤销', 'Undo') : text('改名', 'Rename');
+    return `${label} #${result.batch} · ` + text(
+      `成功 ${result.succeeded}，失败 ${result.failed}，未提交 ${result.unsubmitted}`,
+      `Succeeded ${result.succeeded}, failed ${result.failed}, unsubmitted ${result.unsubmitted}`);
+  }
+
+  function renderCleanupList(view, plan) {
+    const list = view.cleanupList;
+    list.replaceChildren();
+    list.hidden = !plan?.dropped.length;
+    if (list.hidden) return;
+    for (const { item, kind, expired, time } of plan.dropped) {
+      const line = element('li');
+      const batch = kind === 'stack';
+      const reason = expired ? text('超过保留天数', 'Age limit') : batch ? text('超过批次数', 'Batch limit') : text('超过报告条数', 'Report limit');
+      const description = batch ? text(`撤销步骤 #${item.batch} · 待恢复 ${item.rows.length} 个`,
+        `Undo step #${item.batch} · ${item.rows.length} to restore`) : text('报告 · ', 'Report · ') + reportLabel(item);
+      line.append(element('strong', description), element('span', `${new Date(time).toLocaleString()} · ${reason}`));
+      list.appendChild(line);
+    }
+  }
+
   function renderRetention(view) {
     const { batches, reports, days } = view.retention;
     view.retentionSummary.textContent = text(`当前最多 ${batches} 批 / ${reports} 条报告 / ${days} 天；清理在打开或使用面板时执行。`,
@@ -239,16 +281,21 @@
     const draft = retentionDraft(view);
     const changed = draft && Object.keys(defaultRetention).some(key => draft[key] !== view.retention[key]);
     view.applyRetention.disabled = view.busy || !changed;
+    view.cleanupPlan = changed ? retentionPlan(view, draft) : null;
+    renderCleanupList(view, view.cleanupPlan);
     if (!draft) {
       view.retentionPreview.textContent = text('请输入范围内的整数：1–10 批、1–20 条报告、1–30 天。', 'Enter whole numbers: 1–10 batches, 1–20 reports, 1–30 days.');
       return;
     }
-    const retained = retainedHistory(view, draft);
-    const batchesRemoved = view.stack.length - retained.stack.length;
-    const reportsRemoved = view.report.length - retained.report.length;
-    view.retentionPreview.textContent = changed ? text(`应用将清理 ${batchesRemoved} 批撤销步骤、${reportsRemoved} 条报告。节点保持不变；清理无法撤销。`,
-      `Applying removes ${batchesRemoved} undo batches and ${reportsRemoved} reports. Nodes stay unchanged; removed history cannot be recovered.`) :
-      text('策略按账号保存在本浏览器；清空历史不重置策略，其他设备不受影响。', 'Policy is saved per account in this browser. Clearing history keeps the policy. Other devices are unaffected.');
+    if (!changed) {
+      view.retentionPreview.textContent = text('策略按账号保存在本浏览器；清空历史不重置策略，其他设备不受影响。', 'Policy is saved per account in this browser. Clearing history keeps the policy. Other devices are unaffected.');
+      return;
+    }
+    const { stack, report } = view.cleanupPlan.retained;
+    const batchesRemoved = view.stack.length - stack.length;
+    const reportsRemoved = view.report.length - report.length;
+    view.retentionPreview.textContent = text(`应用将清理 ${batchesRemoved} 批撤销步骤、${reportsRemoved} 条报告。保留 ${stack.length} 批、${report.length} 条报告。清单包含筛选外的记录。节点保持不变，清理无法撤销。`,
+      `Applying removes ${batchesRemoved} undo batches and ${reportsRemoved} reports. Keeping ${stack.length} batches and ${report.length} reports. Includes filtered-out entries. Nodes stay unchanged. Removed history cannot be recovered.`);
   }
 
   async function applyHistoryRetention(view) {
@@ -256,21 +303,22 @@
     if (!draft || !Object.keys(defaultRetention).some(key => draft[key] !== view.retention[key])) return;
     lock(view, true);
     try {
-      const retained = retainedHistory(view, draft);
-      const removed = view.stack.length - retained.stack.length + view.report.length - retained.report.length;
-      if (removed) {
-        renderRetention(view);
-        const accepted = await dependencies.confirm(text('更改撤销历史保留策略', 'Change undo history retention'),
-          view.retentionPreview.textContent, text('应用并清理', 'Apply and remove'));
-        if (!accepted || !current(view)) return;
-      }
-      const latest = retainedHistory(view, draft);
-      if (latest.stack.length !== retained.stack.length || latest.report.length !== retained.report.length) {
+      const plan = view.cleanupPlan;
+      const recheck = () => {
+        const latest = retentionDraft(view);
+        if (latest && samePlan(plan, retentionPlan(view, latest))) return true;
         view.status.textContent = text('待清理的历史有变化，请重新检查预览。', 'History changed. Review the preview again.');
-        return;
+        return false;
+      };
+      if (!recheck()) return;
+      if (plan.dropped.length) {
+        const batches = [...new Set(plan.dropped.map(({ item }) => `#${item.batch}`))];
+        const accepted = await dependencies.confirm(text('更改撤销历史保留策略', 'Change undo history retention'),
+          view.retentionPreview.textContent + text(' 涉及批次 ', ' Affected batches ') + batches.join(', '), text('应用并清理', 'Apply and remove'));
+        if (!accepted || !current(view) || !recheck()) return;
       }
       const previous = { stack: view.stack, report: view.report, retention: view.retention };
-      Object.assign(view, retained, { retention: draft });
+      Object.assign(view, plan.retained, { retention: draft });
       if (!persistHistory(view)) {
         Object.assign(view, previous);
         view.status.textContent = text('无法保存策略，未清理历史。其他页面可能已更新记录，请刷新核对。',
@@ -300,6 +348,9 @@
     }
     view.retentionSummary = element('p');
     view.retentionPreview = element('p'); view.retentionPreview.setAttribute('role', 'status');
+    view.cleanupList = element('ul', undefined, 'node-history-cleanup');
+    view.cleanupList.setAttribute('aria-label', text('按新策略将删除的记录', 'Records removed by the proposed policy'));
+    view.cleanupList.tabIndex = 0;
     const actions = element('div', undefined, 'node-batch-edit-actions');
     view.applyRetention = action(text('应用历史保留策略', 'Apply history retention'), () => applyHistoryRetention(view), 'btn-ghost', actions);
     action(text('恢复默认保留上限', 'Use default retention limits'), () => {
@@ -307,7 +358,7 @@
       renderRetention(view);
       view.retentionFields.batches.focus();
     }, 'btn-ghost', actions);
-    panel.append(view.retentionSummary, controls, view.retentionPreview, actions);
+    panel.append(view.retentionSummary, controls, view.retentionPreview, view.cleanupList, actions);
     return panel;
   }
 
@@ -547,10 +598,7 @@
     view.log.replaceChildren();
     for (const result of [...reports].reverse()) {
       const stamp = new Date(result.time).toLocaleString();
-      const label = result.operation === 'undo' ? text('撤销', 'Undo') : text('改名', 'Rename');
-      view.log.appendChild(element('li', `${stamp} · ${label} #${result.batch} · ` + text(
-        `成功 ${result.succeeded}，失败 ${result.failed}，未提交 ${result.unsubmitted}`,
-        `Succeeded ${result.succeeded}, failed ${result.failed}, unsubmitted ${result.unsubmitted}`)));
+      view.log.appendChild(element('li', `${stamp} · ${reportLabel(result)}`));
     }
   }
 
@@ -729,7 +777,13 @@
       button.type = 'button';
       button.addEventListener('click', () => {
         if (!current(view) || view.busy) return;
-        if (pruneHistory(view)) renderHistory(view);
+        if (pruneHistory(view)) {
+          renderHistory(view);
+          if (button === view.applyRetention) {
+            view.status.textContent = text('历史已自动清理，请重新检查预览。', 'History was automatically trimmed. Review the preview again.');
+            return;
+          }
+        }
         if (!button.disabled) return callback();
       });
       view.buttons.push(button);
