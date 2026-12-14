@@ -73,7 +73,7 @@ test('remote body ranges persist across engine restart and atomically commit onl
   assert.equal(view.ranges.length, 2);
   assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
 
-  const committed = await new ResumableSubscriptionSync(view.storage).advance(view.env, sub);
+  const committed = await new ResumableSubscriptionSync(view.storage, () => Date.parse('2026-12-12T12:02:00Z')).advance(view.env, sub);
   assert.equal(committed.added, 1800);
   assert.equal(view.source().content_hash, await sha256(body));
   assert.deepEqual(JSON.parse(view.source().traffic), { upload: 10, download: 20, total: 1000 });

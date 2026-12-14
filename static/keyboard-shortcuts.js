@@ -30,6 +30,10 @@
     preferences = value || { enabled: true, keys: { ...defaults } };
   }
   function snapshot() { return normalize(preferences); }
+  function hasDraft() {
+    return !!settings && (settings.enabled.checked !== preferences.enabled ||
+      Object.entries(settings.inputs).some(([action, input]) => input.value !== preferences.keys[action]));
+  }
   function validateDraft(announce = false) {
     if (!settings) return true;
     const values = Object.fromEntries(Object.keys(defaults).map(action => [action, settings.inputs[action].value]));
@@ -89,6 +93,7 @@
       : persisted ? copy('快捷键偏好仅保存在当前浏览器，不包含账号或节点数据。', 'Shortcut preferences are stored only in this browser; no account or node data is included.')
         : copy('浏览器无法保存快捷键；本页仍可使用，刷新后可能恢复默认。', 'Shortcuts work on this page, but storage is unavailable and settings may reset after reload.');
     validateDraft();
+    globalThis.SubHubSettingsBrowser?.changes();
   }
   function configure(value) {
     cancelRecording();
@@ -181,6 +186,8 @@
         return;
       }
       settings.inputs[recording.action].value = event.key;
+      validateDraft();
+      globalThis.SubHubSettingsBrowser?.changes();
       const action = recording.action;
       cancelRecording();
       if (settings) settings.feedback.textContent = copy('已录入“' + names[action] + '”按键草稿；点击“应用快捷键”保存。', 'Shortcut draft recorded for “' + action + '”. Select Apply shortcuts to save.');
@@ -314,8 +321,7 @@
   globalThis.addEventListener?.('blur', cancelRecording);
   globalThis.addEventListener?.('storage', event => {
     if (event.key !== null && event.key !== storageKey) return;
-    const editingDraft = settings && (settings.enabled.checked !== preferences.enabled ||
-      Object.entries(settings.inputs).some(([action, input]) => input.value !== preferences.keys[action]));
+    const editingDraft = hasDraft();
     readPreferences();
     renderPreferences(!editingDraft);
     if (editingDraft && !recording) settings.feedback.textContent = copy(
@@ -323,5 +329,5 @@
       'Another tab updated the shortcuts. Your draft is preserved. Applying it will replace the latest settings.');
     dependencies.onChange?.();
   });
-  globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, mountSettings, normalize, configure, snapshot, clear() { cancelRecording(); close(false); renderPreferences(); }, open, isOpen: () => !!mask && !mask.hidden });
+  globalThis.SubHubKeyboardShortcuts = Object.freeze({ bind(value) { dependencies = value || {}; }, mount, mountSettings, normalize, configure, snapshot, hasDraft, clear() { cancelRecording(); close(false); renderPreferences(); }, open, isOpen: () => !!mask && !mask.hidden });
 })();

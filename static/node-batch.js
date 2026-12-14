@@ -357,8 +357,13 @@
         message = input.trim() ? '已更新分组：' : '已清除自定义分组：';
       } else {
         const disabled = action === 'disable';
+        const selected = nodesFor(ids);
+        const inactive = selected.filter(node => node.disabled).length;
+        const reset = selected.filter(node => Number(node.fail_streak) > 0).length;
+        const impact = ` 当前启用 ${selected.length - inactive} 个、禁用 ${inactive} 个。` +
+          (!disabled && reset ? `其中 ${reset} 个节点的连续失效次数将归零。` : '');
         const yes = await confirmModal(disabled ? '批量禁用节点' : '批量启用节点',
-          preview(ids) + ' 将' + (disabled ? '禁用' : '启用') + '这些节点。' +
+          preview(ids) + impact + ' 将' + (disabled ? '禁用' : '启用') + '这些节点。' +
             (disabled ? '禁用后将从订阅中排除，仍会保留节点数据；可通过批量启用恢复。' : '启用后恢复进入订阅，并清零连续失效次数；可再次批量禁用。'),
           disabled ? '禁用' : '启用');
         if (!yes || !current()) return;
@@ -396,6 +401,7 @@
     const button = document.getElementById(id);
     if (button) button.addEventListener('click', () => run(action));
   }
-  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toCsv, downloadCsv, groupState, exportPreview, clearUndo, undoGroup, redoGroup, undoAvailable, redoAvailable, csvFields: [...csvFields] });
+  const toggleSelected = disabled => run(disabled ? 'disable' : 'enable');
+  window.SubHubNodeBatch = Object.freeze({ update, selectedIds, preview, confirmAction, toggleSelected, toCsv, downloadCsv, groupState, exportPreview, clearUndo, undoGroup, redoGroup, undoAvailable, redoAvailable, csvFields: [...csvFields] });
   update();
 })();

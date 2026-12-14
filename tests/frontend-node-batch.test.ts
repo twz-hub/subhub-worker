@@ -145,6 +145,19 @@ test('batch confirmations preview a bounded readable selection and explain rever
   assert.deepEqual(many.calls, []);
 });
 
+test('editor and toolbar share the enable confirmation, state totals, and busy lock', async () => {
+  const view = fixture();
+  Object.assign(view.state.nodes[0], { disabled: true, fail_streak: 2 });
+  const batch = view.context.window.SubHubNodeBatch as unknown as { toggleSelected: (disabled: boolean) => Promise<void> };
+  const pending = batch.toggleSelected(false);
+  await view.buttons.get('btnDisableSelected')!.click!();
+  assert.equal(view.confirmations, 1);
+  assert.match(view.dialogBodies[0], /当前启用 1 个、禁用 1 个/);
+  assert.match(view.dialogBodies[0], /其中 1 个节点的连续失效次数将归零/);
+  view.confirmation.resolve(false); await pending;
+  assert.deepEqual(view.calls, []);
+});
+
 test('batch selection preview strips control characters and limits names', () => {
   const view = fixture();
   view.state.nodes[0].name = ' Alpha\n\u0000';

@@ -5,6 +5,10 @@
     userWorkspace: { mount: '', button: '', label: '个人工作区', script: 'user-workspace', style: 'user-workspace' },
     personalDownload: { mount: '', button: '', label: '个人订阅下载', script: 'personal-download', style: 'user-workspace' },
     healthAnalytics: { mount: '', button: '', label: '节点健康分析', script: 'health-analytics', style: 'health-analytics' },
+    sourceCards: { script: 'source-cards', style: 'source-cards' },
+    importTemplates: { script: 'import-templates', style: 'import-templates' },
+    settingsBrowser: { script: 'settings-browser', style: 'settings-browser' },
+    nodeBatchEdit: { mount: 'nodeBatchEditMount', button: 'nodeBatchEditLoad', label: '批量编辑节点', script: 'node-batch-edit', style: 'node-batch-edit' },
     panelLayout: { mount: 'panelLayoutMount', button: 'panelLayoutLoad', label: '加载布局设置', script: 'panel-layout', style: 'panel-layout' },
     sharePage: { mount: 'panelSharePageMount', button: 'panelSharePageLoad', label: '订阅分享页二期', script: 'panel-share-page-v2', style: 'panel-share-page-v2' },
     panelKeyboardMacros: { mount: 'panelKeyboardMacrosMount', button: 'panelKeyboardMacrosLoad', label: '打开导航宏', script: 'panel-keyboard-macros', style: 'panel-keyboard-macros' },
@@ -192,5 +196,12 @@
     }
   }
 
-  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, loadAsset, snapshot, names: Object.freeze(Object.keys(definitions)) });
+  async function loadPage(page, ready) {
+    const modules = page === 'import' ? ['importTemplates', 'sourceCards'] : page === 'settings' ? ['settingsBrowser'] : [];
+    await Promise.all(modules.map(async name => {
+      if (await loadAsset(name)) ready(name);
+    }));
+  }
+
+  window.SubHubPanelDeferredAssets = Object.freeze({ register, ensure, loadAsset, loadPage, snapshot, names: Object.freeze(Object.keys(definitions)) });
 })();

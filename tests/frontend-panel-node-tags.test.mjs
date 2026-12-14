@@ -82,3 +82,24 @@ test('capacity is reported, blocked storage remains actionable, English and nati
   const add = descendants(view.root).find(node => node.tagFocusKey === 'add');
   assert.equal(add.type, 'button'); add.events.click(); assert.match(view.root.textContent, /skipped due to limits 2/);
 });
+
+test('multiple labels update as a unit per node and reusable labels show selection counts', () => {
+  const view = fixture();
+  const control = key => descendants(view.root).find(node => node.tagFocusKey === key);
+  const type = value => { const input = control('input'); input.value = value; input.events.input(); };
+  view.selected(['n1']);
+  for (let index = 0; index < 7; index++) { view.api.preview('add', 'tag' + index); view.api.commit(); }
+  view.selected(['n1', 'n2']);
+  type('alpha'); control('stage').events.click();
+  type('beta'); control('add').events.click();
+  assert.match(view.root.textContent, /将更改 1，超出容量跳过 1/);
+  control('confirm').events.click();
+  const saved = () => JSON.parse(view.storage.get('subhub_node_tags_v1:one')).entries;
+  assert.equal(saved()[0][1].length, 7);
+  assert.deepEqual(saved()[1], ['n2', ['alpha', 'beta']]);
+  assert.match(control('reuse:alpha').textContent, /所选 1 \/ 全部 1/);
+  control('reuse:alpha').events.click(); control('reuse:beta').events.click();
+  control('remove').events.click();
+  control('confirm').events.click();
+  assert.equal(saved().length, 1);
+});
