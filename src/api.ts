@@ -679,6 +679,19 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.probeFairnessAudit) return fail('探测公平性审计需要云端协调器', 503);
     return ok(ctx.env.CLOUD.probeFairnessAudit());
   },
+  'POST /api/health/probe-fairness/emergency-recovery': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.authorizeProbeRecovery) return fail('探测权重紧急恢复需要云端协调器', 503);
+    const { expectedDecisionAt, expectedCooldownUntil, confirmed } = ctx.data;
+    if (ctx.url.search || Object.keys(ctx.data).length !== 3 || confirmed !== true ||
+        !Number.isSafeInteger(expectedDecisionAt) || expectedDecisionAt < 0 ||
+        !Number.isSafeInteger(expectedCooldownUntil) || expectedCooldownUntil <= expectedDecisionAt) {
+      throw new PublicError('紧急恢复需要最新决策时间、冷却截止时间和显式确认');
+    }
+    const weightRollback = await ctx.env.CLOUD.authorizeProbeRecovery(expectedDecisionAt, expectedCooldownUntil);
+    if (!weightRollback) return fail('探测决策已变化或不满足紧急恢复条件，请刷新公平性审计', 409);
+    return ok({ weightRollback });
+  },
   'GET /api/health/budget': async ctx => {
     if (ctx.url.search) throw new PublicError('测活预算查询参数无效');
     const [settings, row] = await Promise.all([getSettings(ctx.env),
@@ -1123,6 +1136,11 @@ const routes: Record<string, Handler> = {
     }
     return ok(ctx.env.CLOUD.sourceRedriveBudget(sourceId ?? undefined));
   },
+  'GET /api/subs/changes/redrive-budget/report': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.sourceRedriveReport) return fail('重投预算报告需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.sourceRedriveReport(ctx.url.searchParams));
+  },
   'GET /api/subs/changes/dead-letters': async ctx => ok(await sourceDeadLetterQueue(ctx.env.DB, ctx.url.searchParams)),
   'POST /api/subs/changes/dead-letters/replay': async ctx => {
     const id = confirmedDeadLetterId(ctx.data, ctx.url.search);
@@ -1429,6 +1447,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
+  'POST /api/health/probe-fairness/emergency-recovery',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
   'POST /api/nodes/failed-cleanup', 'POST /api/ops/capacity-alerts',

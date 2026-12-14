@@ -15,7 +15,7 @@ interface CapacityReceipt extends CapacityRetryIdentity {
 }
 
 export const CAPACITY_RETRY_LIMIT = 32;
-const INDEX_KEY = 'capacity-retry-index';
+export const CAPACITY_RETRY_INDEX = 'capacity-retry-index';
 const responseKey = (slot: number) => `capacity-retry-response:${slot}`;
 const validDigest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
@@ -42,7 +42,7 @@ function readIndex(input: unknown): CapacityReceipt[] {
   const keys = new Set<string>();
   for (const record of input) {
     if (!record || !Number.isSafeInteger(record.slot) || record.slot < 0 || record.slot >= CAPACITY_RETRY_LIMIT ||
-        !Number.isSafeInteger(record.expiresAt) || record.expiresAt <= 0 || !validDigest(record.keyHash) ||
+        !Number.isSafeInteger(record.expiresAt) || record.expiresAt <= 0 || record.expiresAt > 8_640_000_000_000_000 || !validDigest(record.keyHash) ||
         !validDigest(record.requestHash) || !validDigest(record.responseHash) || slots.has(record.slot) || keys.has(record.keyHash)) {
       throw new Error('INVALID_CAPACITY_RETRY_INDEX');
     }
@@ -52,22 +52,36 @@ function readIndex(input: unknown): CapacityReceipt[] {
   return input;
 }
 
-async function activeReceipts(storage: Pick<DurableObjectStorage, 'get'>, nowMs: number) {
-  const stored = readIndex(await storage.get(INDEX_KEY));
-  const active = stored.filter(item => item.expiresAt > nowMs);
-  const expired = stored.filter(item => item.expiresAt <= nowMs);
-  const cleanup: Record<string, unknown> = {};
-  for (const item of expired) cleanup[responseKey(item.slot)] = null;
-  return { active, cleanup };
+export function nextCapacityExpiry(input: unknown) {
+  if (input === undefined) return Infinity;
+  try {
+    const records = readIndex(input);
+    return records.length ? Math.min(...records.map(record => record.expiresAt)) : 0;
+  } catch {
+    return 0;
+  }
 }
 
-export async function pruneCapacityRetries(storage: Pick<DurableObjectStorage, 'get' | 'put'>, nowMs: number) {
-  const { active, cleanup } = await activeReceipts(storage, nowMs);
-  if (Object.keys(cleanup).length) await storage.put({ ...cleanup, [INDEX_KEY]: active });
+export async function pruneCapacityRetries(storage: Pick<DurableObjectStorage, 'transaction'>, nowMs: number) {
+  return storage.transaction(async transaction => {
+    const index = await transaction.get(CAPACITY_RETRY_INDEX);
+    const receipts = readIndex(index);
+    const active = receipts.filter(item => item.expiresAt > nowMs);
+    const expired = receipts.filter(item => item.expiresAt <= nowMs);
+    if (!active.length && index !== undefined) {
+      const slots = Array.from({ length: CAPACITY_RETRY_LIMIT }, (_, index) => responseKey(index));
+      await transaction.delete([CAPACITY_RETRY_INDEX, ...slots]);
+    } else if (expired.length) {
+      await transaction.delete(expired.map(item => responseKey(item.slot)));
+      await transaction.put({ [CAPACITY_RETRY_INDEX]: active });
+    }
+    return Math.min(...active.map(item => item.expiresAt));
+  });
 }
 
-export async function prepareCapacityRetry(storage: Pick<DurableObjectStorage, 'get'>, identity: CapacityRetryIdentity, nowMs: number) {
-  const { active, cleanup } = await activeReceipts(storage, nowMs);
+export async function prepareCapacityRetry(storage: Pick<DurableObjectStorage, 'get' | 'transaction'>, identity: CapacityRetryIdentity, nowMs: number) {
+  const receipts = readIndex(await storage.get(CAPACITY_RETRY_INDEX));
+  const active = receipts.filter(item => item.expiresAt > nowMs);
   const existing = active.find(item => item.keyHash === identity.keyHash);
   if (existing) {
     if (existing.requestHash !== identity.requestHash) throw new CapacityKeyConflict();
@@ -76,12 +90,13 @@ export async function prepareCapacityRetry(storage: Pick<DurableObjectStorage, '
     return { replay: JSON.parse(text) as CapacityReport };
   }
   return { async writes(report: CapacityReport) {
+    if (active.length !== receipts.length) await pruneCapacityRetries(storage, nowMs);
     const retained = active.length === CAPACITY_RETRY_LIMIT ? active.slice(1) : active;
     const used = new Set(retained.map(item => item.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
     const text = JSON.stringify(report);
     const receipt: CapacityReceipt = { ...identity, slot, expiresAt: nowMs + DAY_MS, responseHash: await sha256(text) };
-    return { ...cleanup, [INDEX_KEY]: [...retained, receipt], [responseKey(slot)]: text };
+    return { [CAPACITY_RETRY_INDEX]: [...retained, receipt], [responseKey(slot)]: text };
   } };
 }

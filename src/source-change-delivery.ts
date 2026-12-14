@@ -1,4 +1,5 @@
 import { DAY_MS } from './free-policy';
+import type { RedriveResultBatch } from './redrive-history';
 import { normalizeChangeCounts, normalizeSyncObservations, recordRedriveSample, redriveAllowance, redriveEffect, SOURCE_REDRIVE_CIRCUIT_MS,
   SOURCE_REDRIVE_FAILURE_LIMIT, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_HISTORY_MS, SOURCE_REDRIVE_MAX_GLOBAL_LIMIT,
   SOURCE_REDRIVE_MAX_SOURCE_LIMIT, SOURCE_REDRIVE_MIN_SAMPLES, SOURCE_REDRIVE_SOURCE_LIMIT, SOURCE_REDRIVE_WINDOW,
@@ -21,7 +22,7 @@ const ADAPTIVE_GLOBAL = 1;
 const ADAPTIVE_SOURCE = 2;
 const REDRIVE_SQL = `failure IN ${AUTO_REDRIVE_FAILURES_SQL} AND delivered_at IS NULL AND redrive_next_at>0
   AND quarantined_at IS NULL AND redrive_attempts<${SOURCE_AUTO_REDRIVE_MAX_ATTEMPTS}`;
-type PersistInbox = (next: SyncObservationsState) => Promise<void>;
+type PersistInbox = (next: SyncObservationsState, batch?: RedriveResultBatch) => Promise<void>;
 
 interface OutboxRow {
   id: number;
@@ -91,10 +92,12 @@ async function recordRedriveOutcome(state: SyncObservationsState, rows: OutboxRo
   if (!rows.length) return;
   const budget = state.redriveBudget;
   const success = outcome === 'delivered';
+  const results: RedriveResultBatch['results'] = [];
   let changed = false;
   for (const row of rows) {
     if (outcome === 'delivery_failed' && row.attempts + 1 < SOURCE_DELIVERY_MAX_ATTEMPTS) continue;
     const policy = readReservationPolicy(row.redrive_policy);
+    results.push({ sourceId: row.source_id, ...policy });
     recordRedriveSample(budget, success, nowMs, policy?.globalAdaptive);
     recordRedriveSample(redriveEntry(budget, row.source_id), success, nowMs, policy?.sourceAdaptive);
     changed = true;
@@ -107,7 +110,7 @@ async function recordRedriveOutcome(state: SyncObservationsState, rows: OutboxRo
     entry.failures = failures;
     entry.blockedUntil = blockedUntil;
   }
-  if (changed) await persist(state);
+  if (changed) await persist(state, results.length ? { at: nowMs, success, results } : undefined);
 }
 
 function redriveEligibility(budget: SourceRedriveBudget, nowMs: number) {

@@ -31,6 +31,7 @@ import type { CapacityAction } from './capacity-alerts';
 import type { CapacityReport, CapacityRetryIdentity } from './capacity-retries';
 import type { NegotiationReport, negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
 import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
+import type { redriveReport } from './redrive-history';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -243,6 +244,7 @@ export interface CloudRuntime {
   exportNegotiationArchive?(query: URLSearchParams): ReturnType<typeof negotiationAuditArchiveExport>;
   recordNegotiationAudit?(report: NegotiationReport): void;
   sourceRedriveBudget?(sourceId?: string): ReturnType<typeof sourceRedriveBudgetView>;
+  sourceRedriveReport?(params: URLSearchParams): ReturnType<typeof redriveReport>;
   replaySourceDeadLetter?(id: number): ReturnType<typeof replaySourceDeadLetter>;
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;
@@ -301,6 +303,7 @@ export interface CloudRuntime {
   sourceChanges?(): SourceChangeNotice[];
   probeDecisions?(): ProbeFairness['recent'];
   probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;
+  authorizeProbeRecovery?(decisionAt: number, cooldownUntil: number): Promise<ReturnType<typeof probeFairnessAudit>['weightRollback'] | null>;
   deliverSourceChanges?(): Promise<void>;
   forgetSourceSync?(id: string): void;
   sourceSyncStatus?(id: string): SourceSyncObservation & { scheduledAttemptAt: number | null; quotaPausedUntil: number };

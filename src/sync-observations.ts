@@ -74,14 +74,18 @@ function redriveCohort(history = '') {
   return { samples, successes, successRate: samples ? successes / samples : null };
 }
 
-export function redriveEffect(window: RedriveWindow) {
-  const before = redriveCohort(window.before);
-  const after = redriveCohort(window.after);
+export function compareRedriveRates(before: ReturnType<typeof redriveCohort>, after: ReturnType<typeof redriveCohort>) {
   const ready = Math.min(before.samples, after.samples) >= SOURCE_REDRIVE_MIN_SAMPLES;
   const difference = after.successes * before.samples - before.successes * after.samples;
   const deltaPercentagePoints = ready ? Math.round(difference * 10_000 / (after.samples * before.samples)) / 100 : null;
   const verdict = !ready ? 'insufficient' : difference > 0 ? 'improved' : difference < 0 ? 'regressed' : 'unchanged';
-  return { before, after, deltaPercentagePoints, verdict };
+  return { deltaPercentagePoints, verdict };
+}
+
+export function redriveEffect(window: RedriveWindow) {
+  const before = redriveCohort(window.before);
+  const after = redriveCohort(window.after);
+  return { before, after, ...compareRedriveRates(before, after) };
 }
 
 export function recordRedriveSample(window: RedriveWindow, success: boolean, nowMs: number, adaptive?: boolean) {

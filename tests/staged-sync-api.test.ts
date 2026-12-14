@@ -64,10 +64,15 @@ function fixture(context: TestContext) {
   const stored = new Map<string, unknown>([['scheduler', scheduler]]);
   let alarm: number | null = null;
   let failInbox = false, interruptDelivery = false, failReservation = false;
+  let failReport = false;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => {
+      if (failReport && values['redrive-history']) {
+        failReport = false;
+        throw new Error('synthetic_report_failure');
+      }
       if (failReservation && (values['sync-observations'] as any)?.redriveBudget?.globalUsed) {
         failReservation = false;
         throw new Error('synthetic_budget_failure');
@@ -97,6 +102,7 @@ function fixture(context: TestContext) {
     async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
     failInboxOnce() { failInbox = true; },
     failReservationOnce() { failReservation = true; },
+    failReportOnce() { failReport = true; },
     async interruptAfterCommit() {
       const internal = coordinator as any;
       await internal.ready;
@@ -200,6 +206,7 @@ test('a malformed outbox row is quarantined without blocking later valid notices
 
 const deadLetterPath = '/api/subs/changes/dead-letters';
 const budgetPath = '/api/subs/changes/redrive-budget';
+const reportPath = `${budgetPath}/report`;
 
 function seedDeadLetters(view: ReturnType<typeof fixture>, sourceId: string, count: number, dueAt = view.time()) {
   view.sqlite.prepare('INSERT OR IGNORE INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
@@ -351,6 +358,23 @@ test('a rolled-back requeue batch reduces the budget without refunding reservati
   assert.equal(recovered.adaptation.effect.deltaPercentagePoints, 100);
   assert.deepEqual(recovered.adaptation.effect.after, { samples: 12, successes: 12, successRate: 1 });
   assert.ok(recovered.sources.every((source: any) => source.effect.after.samples === 0));
+  const priorWrites = view.changes();
+  const report = await (await view.call('/api/v1/subs/changes/redrive-budget/report?days=1')).json() as any;
+  assert.equal(report.previous.totals.before.samples, 16);
+  assert.equal(report.previous.totals.before.successes, 0);
+  assert.equal(report.current.totals.after.samples, 12);
+  assert.deepEqual(report.trend.overall, { verdict: 'improved', deltaPercentagePoints: 100 });
+  assert.equal(report.trend.adaptive.verdict, 'insufficient');
+  const source = await (await view.call(`${reportPath}?days=2&sourceId=failed-1`)).json() as any;
+  assert.equal(source.current.totals.before.samples, 2);
+  assert.equal(source.current.totals.before.successes, 1);
+  assert.equal(source.current.totals.after.samples, 0);
+  assert.equal((await view.call(`${reportPath}?through=2026-12-12&days=15`)).status, 400);
+  assert.equal((await view.call(`${reportPath}?days=1&days=1`)).status, 400);
+  assert.equal(view.changes(), priorWrites);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|failed-|\.invalid|deliveryId|counts/);
+  view.restart();
+  assert.deepEqual(await (await view.call(`${reportPath}?days=1`)).json(), report);
 });
 
 test('delayed receipts retain the policy of their original reservation even after restart and threshold crossing', async context => {
@@ -365,18 +389,40 @@ test('delayed receipts retain the policy of their original reservation even afte
   assert.equal(pending.tier, 'restricted');
   assert.equal(pending.effect.before.samples, 6);
   assert.equal(pending.effect.after.samples, 0);
+  const report = async () => (await (await view.call(`${reportPath}?days=1`)).json() as any).current.totals;
+  assert.equal((await report()).samples, 6);
   assert.equal(view.sqlite.prepare('SELECT redrive_policy FROM source_change_outbox WHERE id=8').get()!.redrive_policy, 0);
   view.restart();
   await view.tick(30_000);
   const complete = await budget();
   assert.deepEqual(complete.effect.before, { samples: 8, successes: 2, successRate: 0.25 });
   assert.equal(complete.effect.after.samples, 0);
+  assert.deepEqual((await report()).before, { samples: 8, successes: 2, successRate: 0.25 });
   seedDeadLetters(view, 'new-source', 1);
   view.restart();
   await view.tick(1000);
   assert.equal((await budget()).effect.after.successes, 1);
+  assert.equal((await report()).after.successes, 1);
   const delivery = await (await view.call('/api/subs/changes/delivery?sourceId=new-source')).json() as any;
   assert.deepEqual(delivery.deliveries[0].redrivePolicy, { globalAdaptive: true, sourceAdaptive: false });
+});
+
+test('one failed history write retries the committed outcome and budget together without repeating delivery', async context => {
+  const view = fixture(context);
+  seedDeadLetters(view, 'source', 3);
+  view.failReportOnce();
+  await view.tick(1000);
+  assert.equal((view.stored.get('sync-observations') as any).redriveBudget.outcomes.length, 3);
+  assert.equal((view.stored.get('redrive-history') as any).days.length, 1);
+  view.restart();
+  await view.tick(60_000);
+  const report = await (await view.call(reportPath)).json() as any;
+  assert.equal(report.current.totals.samples, 3);
+  assert.equal(report.current.totals.successes, 3);
+  assert.equal((view.stored.get('sync-observations') as any).changes.length, 3);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox WHERE delivered_at IS NOT NULL').get()!.n, 3);
+  await view.tick(30 * 86_400_000);
+  assert.deepEqual((view.stored.get('redrive-history') as any).days, []);
 });
 
 test('a restricted source cannot spend a second slot while unrelated sources still process redrives', async context => {

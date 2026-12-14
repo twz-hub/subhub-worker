@@ -261,6 +261,11 @@ export function negotiationAuditArchiveView(input: unknown, params = new URLSear
   return { ...metadata, entries, summary: aggregate(matching) };
 }
 
+export function negotiationAuditArchivePage(input: unknown, query: URLSearchParams, nowMs: number) {
+  const { entries, metadata } = archiveSelection(input, query, nowMs, true);
+  return { ...metadata, count: entries.length, entries };
+}
+
 export function negotiationAuditArchiveExport(input: unknown, params: URLSearchParams, nowMs = Date.now()) {
   const format = params.get('format') ?? 'json';
   if (params.getAll('format').length > 1 || format !== 'json' && format !== 'ndjson') {
@@ -268,8 +273,7 @@ export function negotiationAuditArchiveExport(input: unknown, params: URLSearchP
   }
   const query = new URLSearchParams(params);
   query.delete('format');
-  const { entries, metadata } = archiveSelection(input, query, nowMs, true);
-  const manifest = { ...metadata, count: entries.length };
+  const { entries, ...manifest } = negotiationAuditArchivePage(input, query, nowMs);
   const text = format === 'json' ? JSON.stringify({ ...manifest, entries }) : [
     JSON.stringify({ type: 'metadata', ...manifest }),
     ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry })),

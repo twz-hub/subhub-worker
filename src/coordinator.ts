@@ -45,9 +45,11 @@ import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAud
 import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservabilityView, recordOperationObservation,
   type OperationsState } from './operations-observability';
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
+import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redriveReport, type RedriveHistory,
+  type RedriveResultBatch } from './redrive-history';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
-import { prepareCapacityRetry, pruneCapacityRetries, type CapacityRetryIdentity } from './capacity-retries';
-import { normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
+import { CAPACITY_RETRY_INDEX, nextCapacityExpiry, prepareCapacityRetry, pruneCapacityRetries, type CapacityRetryIdentity } from './capacity-retries';
+import { authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
 import { negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit,
   pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
 
@@ -101,7 +103,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private tail: Promise<unknown> = Promise.resolve();
   private scheduler!: SchedulerState;
   private syncObservations!: SyncObservationsState;
+  private redriveHistory!: RedriveHistory;
+  private savedRedriveHistory?: RedriveHistory;
   private nextDeliveryAt = 0;
+  private capacityExpiry = Infinity;
+  private capacityCleanupDelay = 60_000;
   private guard!: D1UsageGuard;
   private application!: Env;
   private cache = new ApplicationCache();
@@ -169,7 +175,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan', 'operation-observations', 'capacity-alerts', 'export-negotiation-audit', 'export-negotiation-archive']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'probe-fairness', 'probe-source-ledger', 'download-budget',
+        'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
+        'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes',
+        'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
+        'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, 'export-negotiation-audit', 'export-negotiation-archive']);
+      this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.operationsState = normalizeOperationsState(stored.get('operation-observations'), isApplicationRoute);
       this.savedOperationsState = this.operationsState;
       this.capacityState = normalizeCapacityAlertState(stored.get('capacity-alerts'));
@@ -265,6 +276,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }
       this.guard = new D1UsageGuard(stored.get('usage') as Usage | undefined, Date.now, () => capacityLimits(this.capacityState));
       this.syncObservations = normalizeSyncObservations(stored.get('sync-observations'));
+      const history = stored.get('redrive-history');
+      this.redriveHistory = normalizeRedriveHistory(history);
+      if (history === undefined || JSON.stringify(history) === JSON.stringify(this.redriveHistory)) this.savedRedriveHistory = this.redriveHistory;
       this.sourceGovernance = normalizeSourceGovernance(stored.get('source-governance'));
       if (stored.has('source-governance')) this.savedSourceGovernance = JSON.stringify(this.sourceGovernance);
       if (stored.has('scheduler')) this.savedScheduler = JSON.stringify(stored.get('scheduler'));
@@ -281,9 +295,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
       const startupAlarm = stagedStatus.active && stagedStatus.job?.nextAt
         ? stagedStatus.job.nextAt : pendingRetention?.stage === 'scheduled-pending' || pendingRetention?.stage === 'applying'
           ? Date.now() + 1000 : this.cleanupState.nextAt > 0 ? this.cleanupState.nextAt : null;
-      if (startupAlarm !== null) {
+      const nextStartupAlarm = Math.min(startupAlarm ?? Infinity, this.capacityExpiry);
+      if (Number.isFinite(nextStartupAlarm)) {
         const alarm = await ctx.storage.getAlarm();
-        if (alarm === null || alarm > startupAlarm) await ctx.storage.setAlarm(safeAlarmTimestamp(startupAlarm));
+        if (alarm === null || alarm > nextStartupAlarm) await ctx.storage.setAlarm(safeAlarmTimestamp(nextStartupAlarm));
       }
       const database = meteredDatabase(env.DB, this.guard);
       this.downloads = new SubscriptionDownloads(async (id, count, at) => {
@@ -472,9 +487,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
         status: settings => this.status(settings),
         sourceChanges: () => [...this.syncObservations.changes].reverse(),
         sourceRedriveBudget: sourceId => sourceRedriveBudgetView(this.syncObservations, Date.now(), sourceId),
-        replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, next => this.persistInbox(next)),
+        sourceRedriveReport: params => redriveReport(this.redriveHistory, params),
+        replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, this.persistInbox),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
         probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
+        authorizeProbeRecovery: async (decisionAt, cooldownUntil) => {
+          const approved = authorizeProbeRecovery(this.scheduler.probeFairness, decisionAt, cooldownUntil);
+          if (!approved) return null;
+          await this.persistScheduledState({}, approved);
+          this.scheduler.probeFairness = approved;
+          return probeFairnessAudit(approved).weightRollback;
+        },
         deliverSourceChanges: () => this.flushSourceChanges(),
         recordSourceSync: (sourceId, outcome, counts) => {
           this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, Date.now(), counts);
@@ -698,15 +721,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return write;
   }
 
-  private async persistInbox(next: SyncObservationsState) {
-    await this.ctx.storage.put({ 'sync-observations': next });
-    this.syncObservations = next;
+  private persistInbox = async (next: SyncObservationsState, batch?: RedriveResultBatch) => {
+    if (batch) {
+      this.redriveHistory = recordRedriveBatch(this.redriveHistory, batch);
+      this.syncObservations = next;
+      await this.ctx.storage.put({ 'sync-observations': next, 'redrive-history': this.redriveHistory });
+      this.savedRedriveHistory = this.redriveHistory;
+    } else {
+      await this.ctx.storage.put({ 'sync-observations': next });
+      this.syncObservations = next;
+    }
     this.savedSyncObservations = JSON.stringify(next);
-  }
+  };
 
   private async flushSourceChanges() {
     try {
-      this.nextDeliveryAt = await deliverSourceChanges(this.application.DB, this.syncObservations, next => this.persistInbox(next));
+      this.nextDeliveryAt = await deliverSourceChanges(this.application.DB, this.syncObservations, this.persistInbox);
     } catch {
       this.nextDeliveryAt = Date.now() + 60_000;
     }
@@ -730,15 +760,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
     const changed = applyCapacityAction(this.capacityState, action, id, value, now, expectedRevision);
     const usage = this.guard.view();
     const { state, ...report } = capacityAlertView(changed, usage, recordUsageSnapshot(this.usageHistory, usage), this.operationsState.policy, now);
-    const receipts = retry ? await retry.writes(report) : {};
+    const receipts = retry ? await retry.writes(report) : undefined;
     await this.ctx.storage.put({ 'capacity-alerts': state, ...receipts });
+    if (receipts) this.capacityExpiry = nextCapacityExpiry(receipts[CAPACITY_RETRY_INDEX]);
     this.capacityState = state;
     this.savedCapacityState = JSON.stringify(state);
     return report;
   }
 
-  private async persistScheduledState(update: Record<string, unknown>) {
-    const { probeFairness, ...scheduler } = this.scheduler;
+  private async persistScheduledState(update: Record<string, unknown>, probeFairness = this.scheduler.probeFairness) {
+    const { probeFairness: _previous, ...scheduler } = this.scheduler;
     const serialized = JSON.stringify(scheduler);
     const fairness = probeFairness ? JSON.stringify(probeFairness) : '';
     if (serialized !== this.savedScheduler) update.scheduler = scheduler;
@@ -799,6 +830,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (usage !== this.savedUsage) update.usage = this.guard.usage;
     if (downloadBudget !== this.savedDownloadBudget) update['download-budget'] = this.downloads.budget;
     if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
+    this.redriveHistory = pruneRedriveHistory(this.redriveHistory);
+    if (this.redriveHistory !== this.savedRedriveHistory) update['redrive-history'] = this.redriveHistory;
     if (sourceGovernance !== this.savedSourceGovernance) update['source-governance'] = this.sourceGovernance;
     if (tokenPermissionTiers !== this.savedTokenPermissionTiers) update['token-permission-tiers'] = this.tokenPermissionTiers;
     if (apiSecurity !== this.savedApiSecurity) update['api-security-anomalies'] = this.securityState;
@@ -818,6 +851,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
     this.savedSyncObservations = syncObservations;
+    this.savedRedriveHistory = this.redriveHistory;
     this.savedSourceGovernance = sourceGovernance;
     this.savedTokenPermissionTiers = tokenPermissionTiers;
     this.savedApiSecurity = apiSecurity;
@@ -835,10 +869,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {
     const alarm = await this.ctx.storage.getAlarm();
-    const safeAt = safeAlarmTimestamp(at);
     const repaired = schedulerAlarmRepairAt(this.scheduler, alarm);
-    if (repaired !== null || expedite && alarm !== null && alarm > safeAt) {
-      await this.ctx.storage.setAlarm(expedite ? Math.min(repaired ?? safeAt, safeAt) : repaired!);
+    const next = Math.min(repaired ?? Infinity, expedite ? at : Infinity, this.capacityExpiry);
+    if (Number.isFinite(next)) {
+      const scheduledAt = safeAlarmTimestamp(next);
+      if (repaired !== null || alarm === null || alarm > scheduledAt) await this.ctx.storage.setAlarm(scheduledAt);
     }
   }
 
@@ -934,6 +969,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     return this.serialized(async () => {
+      const startedAt = Date.now();
+      if (this.capacityExpiry <= startedAt) {
+        try {
+          this.capacityExpiry = await pruneCapacityRetries(this.ctx.storage, startedAt);
+          this.capacityCleanupDelay = 60_000;
+        } catch {
+          console.error('capacity_retry_cleanup_failed');
+          this.capacityExpiry = startedAt + this.capacityCleanupDelay;
+          this.capacityCleanupDelay = Math.min(3600_000, this.capacityCleanupDelay * 2);
+        }
+        if (this.scheduler.quotaPausedUntil > startedAt) {
+          await this.ctx.storage.setAlarm(safeAlarmTimestamp(Math.min(this.scheduler.quotaPausedUntil, this.capacityExpiry)));
+          return;
+        }
+      }
       const beforeViews = this.guard.viewGeneration;
       const beforeSummary = this.guard.summaryGeneration;
       let cacheInvalidated = false;
@@ -949,7 +999,6 @@ export class SubHubCoordinator extends DurableObject<Env> {
         }
         const current = Date.now();
         if (this.cleanupState.metadataAt <= current) {
-          await pruneCapacityRetries(this.ctx.storage, current).catch(() => console.error('capacity_retry_cleanup_failed'));
           const pruned = pruneRetainedMetadata({ auditLog: this.auditLog, regionalProbes: this.regionalState,
             scoreSnapshots: this.scoreSnapshots, signedLinks: this.signedLinks, deviceSessions: this.deviceSessionState }, this.retention, current);
           this.auditLog = pruned.auditLog; this.regionalState = pruned.regionalProbes; this.scoreSnapshots = pruned.scoreSnapshots;
@@ -1011,7 +1060,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         const fallbackAt = Math.max(now + 60_000, this.scheduler.quotaPausedUntil);
         const requestedAt = Math.max(isValidSchedulerTimestamp(next) ? next : fallbackAt,
           this.scheduler.quotaPausedUntil);
-        await this.ctx.storage.setAlarm(safeAlarmTimestamp(requestedAt, now));
+        await this.ctx.storage.setAlarm(safeAlarmTimestamp(Math.min(requestedAt, this.capacityExpiry), now));
       }
     });
   }

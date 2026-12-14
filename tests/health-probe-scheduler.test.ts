@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { planHealthProbeBatch, type HealthProbeCandidate } from '../src/health-probe-scheduler.ts';
-import { allocateProbes, normalizeProbeFairness, probeFairnessAudit, PROBE_STARVATION_AGE_MS,
+import { allocateProbes, authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit, PROBE_STARVATION_AGE_MS,
   PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS, PROBE_WEIGHT_SHADOW_RECOVERY_ROUNDS } from '../src/probe-fairness.ts';
 import { markManualDisable } from '../src/node-health-history.ts';
 
@@ -383,6 +383,66 @@ test('two losses roll back probe picks across restarts until both the minimum ro
   assert.equal(effect?.rollbackCooldownUntil, 0);
   assert.equal(effect?.shadowRecoveryRounds, 0);
   assert.equal(effect?.adaptiveShadowFairnessIndex, null);
+});
+
+test('emergency approval waives only the remaining cooldown and cannot be replayed across a fresh regression', () => {
+  const { second, due, deadline } = unbalancedProbeRounds();
+  const cooldownUntil = deadline + 1 + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS;
+  let fairness = second.fairness;
+  for (let round = 0; round < 4; round++) {
+    const at = deadline + 2 + round;
+    fairness = allocateProbes(due, 6, at, fairness).fairness;
+    const audit = probeFairnessAudit(fairness, at).weightRollback;
+    assert.equal(audit.decisionAt, at);
+    assert.equal(audit.emergencyEligible, round >= 2);
+    if (round < 2) assert.equal(authorizeProbeRecovery(fairness, at, cooldownUntil, at), null);
+  }
+  const waiting = due.filter(node => node.sourceId === 'zulu');
+  for (let round = 0; round < 3; round++) fairness = allocateProbes(waiting, 0, deadline + 6 + round, fairness).fairness;
+  const at = deadline + 8;
+  assert.equal(authorizeProbeRecovery(fairness, at - 1, cooldownUntil, at), null);
+  assert.equal(authorizeProbeRecovery(fairness, at, cooldownUntil - 1, at), null);
+  assert.equal(authorizeProbeRecovery(fairness, at, cooldownUntil, at - 1), null);
+  assert.equal(authorizeProbeRecovery(fairness, at, cooldownUntil, cooldownUntil), null);
+  const approved = authorizeProbeRecovery(fairness, at, cooldownUntil, at + 1);
+  assert.ok(approved);
+  assert.equal(authorizeProbeRecovery(approved, at, cooldownUntil, at + 2), null);
+  const restarted = normalizeProbeFairness(JSON.parse(JSON.stringify(approved)));
+  const audit = probeFairnessAudit(restarted, at + 2).weightRollback;
+  assert.equal(audit.emergencyEligible, false);
+  assert.equal(audit.latest?.emergencyApprovedAt, at + 1);
+  assert.equal(audit.latest?.rollbackCooldownUntil, cooldownUntil);
+  assert.equal(audit.nextWeighting, 'adaptive_starvation');
+  assert.equal(probeFairnessAudit(restarted, at).weightRollback.nextWeighting, 'equal_surplus');
+  const control = allocateProbes(due, 5, at + 2, fairness);
+  const resumed = allocateProbes(due, 5, at + 2, restarted);
+  assert.equal(control.selected.filter(node => node.sourceId === 'zulu').length, 3);
+  assert.equal(resumed.selected.filter(node => node.sourceId === 'zulu').length, 4);
+  const retriggered = allocateProbes(due, 5, at + 3, resumed.fairness);
+  const rollback = probeFairnessAudit(retriggered.fairness, at + 3).weightRollback;
+  assert.equal(rollback.latest?.rollbackCooldownUntil, at + 3 + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS);
+  assert.equal(rollback.latest?.emergencyApprovedAt, undefined);
+  assert.equal(rollback.nextWeighting, 'equal_surplus');
+});
+
+test('emergency approval rejects missing shadow evidence and invalid persisted approval times', () => {
+  const { first, second, due, deadline } = unbalancedProbeRounds();
+  assert.equal(authorizeProbeRecovery(null, 0, 0, deadline), null);
+  assert.equal(authorizeProbeRecovery(first.fairness, deadline, 0, deadline), null);
+  const cooldownUntil = deadline + 1 + PROBE_WEIGHT_ROLLBACK_COOLDOWN_MS;
+  let fairness = second.fairness;
+  for (let round = 0; round < 3; round++) fairness = allocateProbes(due, 6, deadline + 2 + round, fairness).fairness;
+  const at = deadline + 4;
+  for (const corruption of [{ emergencyApprovedAt: at - 1 }, { emergencyApprovedAt: cooldownUntil },
+    { emergencyApprovedAt: 'approved' }, { emergencyApprovedAt: at, shadowRecoveryRounds: 1 },
+    { emergencyApprovedAt: at, adaptiveShadowFairnessIndex: 0.5 }, { emergencyApprovedAt: at, rollbackRoundsRemaining: 1 }]) {
+    const stale = structuredClone(fairness);
+    Object.assign(stale.recent.at(-1)!.weightEffect!, corruption);
+    const audit = probeFairnessAudit(stale, at + 1).weightRollback;
+    assert.equal(audit.latest?.emergencyApprovedAt, undefined);
+    assert.equal(audit.nextWeighting, 'equal_surplus');
+    if (corruption.emergencyApprovedAt === at) assert.equal(authorizeProbeRecovery(stale, at, cooldownUntil, at + 1), null);
+  }
 });
 
 test('regressing shadow allocations block re-enabling after cooldown until two nonempty healthy comparisons', () => {
