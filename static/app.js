@@ -1,6 +1,3 @@
-/* ============================================================
-   WZ PROXY · 订阅管家 — 前端逻辑
-   ============================================================ */
 'use strict';
 
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -32,10 +29,11 @@ const state = {
   pollTimer: null,
 };
 let authEpoch = 0;
+let healthAnalyticsStarted = false;
+let healthAnalyticsRequest = null;
 let cancelActiveModal = null;
 let cancelImportPreview = null;
 
-/* ---------------- 基础工具 ---------------- */
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
@@ -87,7 +85,6 @@ async function api(path, opts) {
   return data;
 }
 
-/* ---------------- 面板登录 ---------------- */
 
 let setupRequired = false;
 function showAuthMask(setup = false) {
@@ -99,6 +96,8 @@ function showAuthMask(setup = false) {
   const authOrigin = typeof document === 'undefined' ? null : document.activeElement;
   // Invalidate in-flight responses before clearing the previous account's data.
   authEpoch++;
+  healthAnalyticsStarted = false;
+  healthAnalyticsRequest = null;
   window.SubHubRuntimeStatus?.clear();
   window.SubHubSubscriptionAccess?.clear();
   window.SubHubUserWorkspace?.clear();
@@ -329,7 +328,6 @@ $('#authConfirmPassword').addEventListener('keydown', e => {
   }
 });
 
-/* 密码可见切换 */
 $('#authTogglePw').addEventListener('click', () => {
   const input = $('#authPassword');
   setAuthPasswordVisible(input.type === 'password');
@@ -445,7 +443,6 @@ function closeDialogFocus(mask) {
   mask.dialogCleanup?.();
 }
 
-/* 带输入框的弹窗：返回输入值或 null */
 function promptModal(title, body, placeholder, defaultValue, options) {
   return modalCore(title, body, '确定', {
     placeholder: placeholder || '',
@@ -653,7 +650,9 @@ function applyRemoteHttpPolicy() {
   updateClashChip();
 }
 
+let settingsLoadRequest = 0;
 /* ---------------- 页面切换 ---------------- */
+
 
 const VALID_PAGES = new Set(['dashboard', 'nodes', 'import', 'sub', 'settings',
   'my-home', 'my-subscription', 'my-nodes', 'my-tools', 'my-account']);
@@ -673,6 +672,30 @@ async function ensureSubscriptionTools() {
     getSession: () => ({ epoch: authEpoch, id: state.me.id, admin: isAdmin() }),
     signedOut: showAuthMask,
   });
+}
+
+function ensureHealthAnalytics() {
+  if (typeof healthAnalyticsStarted === 'undefined' || typeof healthAnalyticsRequest === 'undefined' ||
+      healthAnalyticsStarted || healthAnalyticsRequest || !isAdmin()) return healthAnalyticsRequest || Promise.resolve(false);
+  const epoch = authEpoch;
+  const pending = (async () => {
+    const loaded = await globalThis.SubHubPanelDeferredAssets?.loadAsset('healthAnalytics');
+    if (!loaded || epoch !== authEpoch || !isAdmin()) return false;
+    const analytics = globalThis.SubHubHealthAnalytics;
+    if (!analytics) return false;
+    analytics.bind({
+      getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
+      onCountry: country => showNodeResults('', country),
+      onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
+    });
+    analytics.mount($('#healthAnalyticsMount'));
+    analytics.updateNodes(state.nodes);
+    healthAnalyticsStarted = true;
+    return true;
+  })();
+  const request = pending.finally(() => { if (healthAnalyticsRequest === request) healthAnalyticsRequest = null; });
+  healthAnalyticsRequest = request;
+  return healthAnalyticsRequest;
 }
 
 function pageFromLocation() {
@@ -714,10 +737,11 @@ function goto(page, options) {
   if (page === 'nodes') { loadPageStyles('/node-batch.css', '/node-compare.css'); loadNodes(true); }
   if (page === 'dashboard') {
     globalThis.SubHubPanelDashboardV2?.update();
+    if (typeof healthAnalyticsStarted !== 'undefined' && typeof ensureHealthAnalytics === 'function') void ensureHealthAnalytics();
     refreshSummary();
   }
   if (page === 'sub') { refreshPreview(); loadTokens(); }
-  if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
+  if (page === 'import') { ensureSubscriptionTools(); if (typeof loadImportPreviewEnhancements === 'function') void loadImportPreviewEnhancements(); loadSubs(); } // if (page === 'import') { ensureSubscriptionTools(); loadSubs(); }
   if (page === 'settings') loadSettings();
 }
 
@@ -745,7 +769,7 @@ function navigateFromLocation() {
   goto(pageFromLocation(), { push: false });
 }
 
-window.addEventListener('popstate', navigateFromLocation);
+if (typeof window !== 'undefined') window.addEventListener('popstate', navigateFromLocation);
 
 $('#nav').addEventListener('click', e => {
   const btn = e.target.closest('.nav-item');
@@ -779,7 +803,6 @@ $('#btnRegionBreakdown').addEventListener('click', () => {
   title.scrollIntoView({ block: 'start' });
 });
 
-/* ---------------- 总览 ---------------- */
 
 let summaryRequest = null;
 let summaryFetchedAt = 0;
@@ -863,7 +886,6 @@ function renderSummary(d) {
   globalThis.SubHubPanelOnboarding?.update();
 }
 
-/* 总览：订阅流量聚合卡（后端 summary.traffic） */
 function renderTraffic(t) {
   const box = $('#trafficList');
   const hint = $('#trafficHint');
@@ -889,7 +911,6 @@ function renderTraffic(t) {
     '</div>' + rows;
 }
 
-/* 状态筛选 chips 显示全局计数 */
 function renderChips(d) {
   const counts = { '': d.total, alive: d.alive, dead: d.dead, unknown: d.unknown };
   const labels = { '': '全部', alive: '存活', dead: '失效', unknown: '未检测' };
@@ -1103,7 +1124,6 @@ async function loadCountries() {
   } catch (e) { /* ignore */ }
 }
 
-/* ---------------- 节点列表 ---------------- */
 
 let nodeLoadFailNotified = false;
 let nodeLoadRequest = 0;
@@ -1203,6 +1223,7 @@ async function loadNodes(showLoading) {
   }
 }
 
+
 const FAIL_REASON_LABELS = {
   timeout: '超时', dns: '解析失败', refused: '端口拒绝',
   reset: '连接重置', unreachable: '网络不可达', error: '错误',
@@ -1269,7 +1290,6 @@ function sortedNodes() {
   return nodes;
 }
 
-/* ---------------- 节点详情弹窗 ---------------- */
 
 let detailNodeId = null;
 let detailRequest = 0;
@@ -1598,7 +1618,6 @@ function updateBatchBar() {
   globalThis.SubHubPanelBatchExport?.update();
 }
 
-/* 节点列表事件（事件委托） */
 $('#nodeList').addEventListener('click', async e => {
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
@@ -1700,7 +1719,6 @@ $('#btnClearSelection').addEventListener('click', () => {
   updateBatchBar();
 });
 
-/* 筛选 */
 $('#nodeSearch').addEventListener('input', debounce(() => {
   const q = $('#nodeSearch').value.trim();
   if (q !== state.filters.q) applyNodeFilters({ q });
@@ -1789,7 +1807,6 @@ $('#qualityFilter').addEventListener('change', e => {
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
-/* 批量操作 */
 $('#btnTestSelected').addEventListener('click', async () => {
   if (!isAdmin()) return;
   const ids = globalThis.SubHubNodeBatch?.selectedIds?.() || Array.from(state.selected);
@@ -1870,14 +1887,12 @@ $('#btnTestVisible').addEventListener('click', async () => {
   } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
-/* 排序 */
 $('#sortMode').addEventListener('change', e => {
   state.sortMode = e.target.value;
   state.nodeOffset = 0;
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
-/* 回车快捷提交 */
 function activateImportMode(tab, focusInput = false) {
     if (tab.dataset.importMode === 'url' && !remoteHttpAvailable()) tab = $('#importTabPaste');
     const mode = tab.dataset.importMode;
@@ -1951,7 +1966,6 @@ function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 
-/* ---------------- 测活 ---------------- */
 
 async function runTestAll() {
   if (!isAdmin()) return;
@@ -2027,9 +2041,7 @@ function startCheckPolling() {
   ensureCheckPolling();
 }
 
-/* ---------------- 导入 ---------------- */
 
-/* ---------------- 导入前预览 ---------------- */
 
 let importPreviewOpen = false;
 let importPreviewOwner = null;
@@ -2069,10 +2081,6 @@ function classifyPasteContent(value) {
   else if (text.length >= 16 && /^[A-Za-z0-9+/_=\s-]+$/.test(text)) { kind = 'base64'; label = '可能是 Base64 编码订阅'; }
   return { kind, message: label + (kind === 'empty' || kind === 'url' ? '' : '；本地识别仅作提示，最终以服务端预览为准。') };
 }
-
-$('#pasteBox').addEventListener('input', debounce(() => {
-  $('#pasteResult').textContent = classifyPasteContent($('#pasteBox').value).message;
-}, 250));
 
 function renderImportDiff(data, skippedErrors) {
   const summary = $('#previewSummary');
@@ -2124,6 +2132,10 @@ function renderImportErrors(box, errors, parsedCount) {
   box.hidden = box.childElementCount === 0;
   box.setAttribute('role', 'alert'); box.setAttribute('aria-live', 'assertive');
 }
+
+$('#pasteBox').addEventListener('input', debounce(() => {
+  $('#pasteResult').textContent = classifyPasteContent($('#pasteBox').value).message;
+}, 250));
 
 async function previewImport(payload, origin) {
   if (payload.mode === 'sub' && !requireRemoteHttp()) return null;
@@ -2546,8 +2558,8 @@ $('#subSourceList').addEventListener('click', async e => {
   }
 });
 
-/* ---------------- 订阅生成 ---------------- */
 
+/* ---------------- 订阅生成 ---------------- */
 const EXPORT_FORMATS = {
   clash: {
     label: 'Clash / Mihomo',
@@ -2756,7 +2768,6 @@ $('#optAutoBackup').addEventListener('change', async e => {
   });
 });
 
-/* ---------------- 自动备份管理 ---------------- */
 
 async function openBackupManager() {
   const mask = $('#backupMask');
@@ -2908,9 +2919,6 @@ $('#tokenList').addEventListener('click', async e => {
   }
 });
 
-/* ---------------- 设置 ---------------- */
-
-let settingsLoadRequest = 0;
 const settingWrites = new Map();
 function settingWriteState(key) {
   let value = settingWrites.get(key);
@@ -3129,7 +3137,6 @@ $('#btnWipe').addEventListener('click', async () => {
   } catch (e) { toast(e.message, 'err'); }
 });
 
-/* 备份恢复 */
 let restoreRequest = null;
 $('#restoreFile').addEventListener('change', async e => {
   const input = e.target;
@@ -3170,9 +3177,7 @@ $('#restoreFile').addEventListener('change', async e => {
   }
 });
 
-/* ---------------- 全局轮询 ---------------- */
 
-/* 主题切换 */
 function applyTheme() {
   if (globalThis.SubHubPanelPreferences) {
     globalThis.SubHubPanelPreferences.applyTheme();
@@ -3197,7 +3202,6 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
   });
 }
 
-/* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen() || globalThis.SubHubCommandPalette?.isOpen()) return;
   if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
@@ -3213,7 +3217,6 @@ document.addEventListener('keydown', e => {
   goto(map[e.key]);
 });
 
-/* Escape only closes the top dialog, including dialogs opened by late requests. */
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
   const top = dialogFocusStack[dialogFocusStack.length - 1];
@@ -3250,7 +3253,6 @@ document.addEventListener('visibilitychange', () => {
   } else if (Date.now() - summaryFetchedAt >= 60000) refreshSummary();
 });
 
-/* ---------------- 角色 / 用户管理 ---------------- */
 
 function isAdmin() { return state.me.authenticated && state.me.role === 'admin'; }
 
@@ -3444,7 +3446,6 @@ $('#userList').addEventListener('click', async e => {
   }
 });
 
-/* ---------------- 启动 ---------------- */
 
 async function init() {
   const epoch = authEpoch;
@@ -3473,12 +3474,6 @@ window.SubHubSubscriptionAccess?.bind({
   },
   getSession: () => ({ epoch: authEpoch, authenticated: state.me.authenticated, admin: isAdmin() }),
 });
-globalThis.SubHubHealthAnalytics?.bind({
-  getNodes: () => state.nodes, authorized: isAdmin, epoch: () => authEpoch, countryLabel,
-  onCountry: country => showNodeResults('', country),
-  onNode: name => { setNodeFilters({ q: name, status: '', country: '' }); goto('nodes'); },
-});
-globalThis.SubHubHealthAnalytics?.mount($('#healthAnalyticsMount'));
 globalThis.SubHubAccountSecurity?.bind({
   api, post, isAdmin, epoch: () => authEpoch, confirmModal,
   shouldShow: () => ['all', 'access'].includes($('#settingsFilter [aria-pressed="true"]')?.dataset.category),
@@ -3605,7 +3600,9 @@ globalThis.SubHubPanelDeferredAssets?.register('performanceBudget', parent => {
   globalThis.SubHubPanelPerformanceBudget?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('subHealth', parent => {
-  globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs });
+  globalThis.SubHubPanelSubHealth?.bind({ authorized: isAdmin, epoch: () => authEpoch, getSubs: () => state.subs,
+    updateSource: (id, patch) => post('/api/subs/update', { id, ...patch }),
+    onBatchUpdated: async () => { await loadSubs(true); await refreshSummary(); } });
   globalThis.SubHubPanelSubHealth?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('nodeTags', parent => {

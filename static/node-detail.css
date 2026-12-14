@@ -4,6 +4,9 @@
 .detail-metadata dt { color: var(--text-dim); }
 .detail-metadata dd { margin: 0; overflow-wrap: anywhere; }
 .detail-history-note, .detail-quality, .detail-export-feedback { font-size: .85rem; line-height: 1.6; overflow-wrap: anywhere; }
+.detail-quick-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.detail-quick-actions button { flex: 0 0 auto; }
+.detail-quick-feedback { min-width: 0; margin: 0; color: var(--text); font-size: .85rem; line-height: 1.5; }
 .node-detail-content svg { display: block; width: 100%; height: auto; }
 .detail-history-alive { fill: var(--ok); }
 .detail-history-dead { fill: var(--danger, #df4444); }
@@ -13,6 +16,8 @@
 .node-detail-content button { min-height: 44px; }
 .node-detail-content pre { max-width: 100%; max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
 .node-detail-content :is(button, summary):focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.detail-history-details { margin-top: 4px; }
+.detail-history-list li { overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   .detail-metadata { grid-template-columns: 1fr; gap: 4px; }
   .detail-metadata dd { margin-bottom: 8px; }

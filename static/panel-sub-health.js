@@ -3,7 +3,7 @@
 (() => {
   const DAY = 86400000;
   const MAX_DATE = 8640000000000000;
-  let dependencies = {}, root = null, body = null;
+  let dependencies = {}, root = null, body = null, selectedSources = new Set(), batchBusy = false, batchMessage = '';
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
@@ -39,7 +39,11 @@
       else if (clock - trafficTime > 2 * DAY) deductions.push({ code: 'traffic-stale', points: 10 });
       if (nodeCount === null) deductions.push({ code: 'nodes-missing', points: 15 });
       const score = sync === null && trafficTime === null ? null : Math.max(0, 100 - deductions.reduce((sum, reason) => sum + reason.points, 0));
-      sources.push({ labelIndex: sources.length + 1, score, nodeCount, deductions, newerAttempt: attempt !== null && (sync === null || attempt > sync) });
+      const expiry = Number.isSafeInteger(traffic.expire) && traffic.expire > 0 && traffic.expire <= Math.floor(MAX_DATE / 1000)
+        ? traffic.expire * 1000 : null;
+      const expiryDays = expiry === null ? null : Math.ceil((expiry - clock) / DAY);
+      sources.push({ labelIndex: sources.length + 1, score, nodeCount, deductions, expiryDays,
+        newerAttempt: attempt !== null && (sync === null || attempt > sync) });
     }
     const rated = sources.filter(source => source.score !== null);
     return { sources, total: sources.length, rated: rated.length, unrated: sources.length - rated.length, average: rated.length ? Math.round(rated.reduce((sum, source) => sum + source.score, 0) / rated.length) : null };
@@ -53,6 +57,7 @@
     'nodes-missing': ['节点数量缺失或无效', 'Node count missing or invalid'],
   };
   function clear() {
+    selectedSources.clear(); batchBusy = false; batchMessage = '';
     body?.replaceChildren();
     if (root) root.hidden = true;
   }
@@ -66,12 +71,82 @@
     body.appendChild(create('h2', text('订阅证据评分卡', 'Subscription evidence scorecards')));
     body.appendChild(create('p', text('仅评估已加载元数据的完整性与新鲜度，不代表节点技术健康或连通率。同步占 60 分，配额证据占 25 分，节点数量占 15 分；48 小时与 7 天为证据窗口。无有效时间证据时不评分。', 'Scores describe completeness and freshness of loaded metadata, not node technical health or availability. Sync contributes 60 points, quota evidence 25, and node count 15; evidence windows are 48 hours and 7 days. No valid time evidence means unrated.'), 'panel-sub-health-note'));
     body.appendChild(create('p', text('已评分 ', 'Rated ') + data.rated + ' / ' + data.total + text(' · 平均 ', ' · Average ') + (data.average ?? '—')));
+    const loadedSubs = dependencies.getSubs?.();
+    const subscriptions = Array.isArray(loadedSubs) ? loadedSubs.slice(0, 100) : [];
+    const expiring = data.sources.filter(source => source.expiryDays !== null && source.expiryDays <= 14);
+    if (expiring.length) {
+      const reminders = create('section', undefined, 'panel-sub-health-reminders');
+      const reminderTitle = create('h3', text('到期提醒（14 天内）', 'Expiry reminders (within 14 days)')); reminderTitle.id = 'subExpiryReminderTitle';
+      reminders.setAttribute('aria-labelledby', reminderTitle.id); reminders.appendChild(reminderTitle);
+      const reminderList = create('ul');
+      for (const source of expiring) {
+        const label = source.expiryDays < 0 ? text('已过期', 'Expired') : source.expiryDays === 0 ? text('今天到期', 'Expires today') : text('剩余 ', 'In ') + source.expiryDays + text(' 天到期', ' days');
+        reminderList.appendChild(create('li', text('来源 ', 'Source ') + source.labelIndex + ' · ' + label));
+      }
+      reminders.appendChild(reminderList); body.appendChild(reminders);
+    }
+    const batch = create('section', undefined, 'panel-sub-health-batch');
+    const batchTitle = create('h3', text('批量编辑来源名称', 'Batch edit source names')); batchTitle.id = 'subBatchEditTitle';
+    batch.setAttribute('aria-labelledby', batchTitle.id); batch.appendChild(batchTitle);
+    batch.appendChild(create('p', text('选择来源并为名称添加统一前缀；逐项保存，部分失败会明确列出。', 'Select sources and add a shared name prefix; updates save individually and partial failures are reported.')));
+    const choices = create('div', undefined, 'panel-sub-health-batch-list');
+    subscriptions.forEach((subscription, index) => {
+      if (!record(subscription) || typeof subscription.id !== 'string' || !subscription.id) return;
+      const label = create('label', undefined, 'panel-sub-health-batch-choice');
+      const checkbox = create('input'); checkbox.type = 'checkbox'; checkbox.checked = selectedSources.has(subscription.id);
+      checkbox.disabled = batchBusy || typeof dependencies.updateSource !== 'function';
+      checkbox.setAttribute('aria-label', text('选择来源：', 'Select source: ') + String(subscription.name || text('未命名来源', 'Unnamed source')));
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedSources.add(subscription.id); else selectedSources.delete(subscription.id);
+        apply.disabled = batchBusy || !selectedSources.size || typeof dependencies.updateSource !== 'function';
+      });
+      label.appendChild(checkbox);
+      label.appendChild(create('span', String(subscription.name || text('未命名来源 ', 'Unnamed source '))));
+      choices.appendChild(label);
+    });
+    batch.appendChild(choices);
+    const prefixLabel = create('label', text('统一前缀', 'Shared prefix'), 'panel-sub-health-batch-prefix');
+    const prefix = create('input'); prefix.type = 'text'; prefix.maxLength = 40; prefix.autocomplete = 'off'; prefix.placeholder = text('例如：工作-', 'e.g. Work - ');
+    prefix.setAttribute('aria-label', text('批量名称前缀', 'Batch name prefix'));
+    prefix.disabled = batchBusy || typeof dependencies.updateSource !== 'function'; prefixLabel.appendChild(prefix); batch.appendChild(prefixLabel);
+    const apply = create('button', text('应用批量名称编辑', 'Apply batch name edit'), 'btn btn-primary'); apply.type = 'button';
+    apply.disabled = batchBusy || !selectedSources.size || typeof dependencies.updateSource !== 'function';
+    const batchStatus = create('p', batchMessage, 'panel-sub-health-batch-status'); batchStatus.setAttribute('role', 'status'); batchStatus.setAttribute('aria-live', 'polite'); batchStatus.tabIndex = -1;
+    apply.addEventListener('click', async () => {
+      const owner = dependencies.epoch?.();
+      const prefixValue = String(prefix.value || '').slice(0, 40);
+      const targets = subscriptions.filter(item => selectedSources.has(item?.id));
+      if (!prefixValue.trim() || !targets.length || batchBusy || typeof dependencies.updateSource !== 'function') {
+        batchMessage = batchStatus.textContent = text('请输入名称前缀并选择至少一个来源。', 'Enter a prefix and select at least one source.'); return;
+      }
+      batchBusy = true; apply.disabled = true; batchMessage = batchStatus.textContent = text('正在逐项保存…', 'Saving each source…');
+      const results = [];
+      for (const item of targets) {
+        if (dependencies.authorized?.() !== true || owner !== dependencies.epoch?.()) break;
+        try { await dependencies.updateSource(item.id, { name: (prefixValue + String(item.name || '')).slice(0, 120) }); results.push(true); }
+        catch { results.push(false); }
+      }
+      batchBusy = false;
+      const saved = results.filter(Boolean).length, failed = results.length - saved;
+      batchMessage = batchStatus.textContent = failed
+        ? text('已保存 ', 'Saved ') + saved + text(' 项；', ' items; ') + failed + text(' 项失败。失败项保留原值，可重新选择重试。', ' failed. Failed items keep their previous values and can be retried.')
+        : text('已逐项保存 ', 'Saved ') + saved + text(' 个来源。', ' sources individually.');
+      if (saved) { selectedSources.clear(); dependencies.onBatchUpdated?.(); }
+      update();
+      body.querySelector?.('.panel-sub-health-batch-status')?.focus?.();
+    });
+    batch.appendChild(apply); batch.appendChild(batchStatus);
+    body.appendChild(batch);
     if (!data.total) body.appendChild(create('p', text('添加订阅并同步后，可查看证据评分。', 'Add and sync subscriptions to view evidence scores.')));
     const cards = create('div', undefined, 'panel-sub-health-cards');
     for (const source of data.sources) {
       const card = create('article', undefined, 'panel-sub-health-card');
       card.appendChild(create('h3', text('来源 ', 'Source ') + source.labelIndex));
       card.appendChild(create('strong', source.score === null ? text('待评估', 'Unrated') : source.score + ' / 100', 'panel-sub-health-score'));
+      if (source.expiryDays !== null) {
+        const expiryText = source.expiryDays < 0 ? text('已过期', 'Expired') : source.expiryDays === 0 ? text('今天到期', 'Expires today') : text('剩余 ', 'Expires in ') + source.expiryDays + text(' 天', ' days');
+        card.appendChild(create('p', text('流量快照到期：', 'Traffic snapshot expiry: ') + expiryText));
+      }
       card.appendChild(create('p', text('已记录节点数：', 'Recorded node count: ') + (source.nodeCount ?? text('未知', 'Unknown'))));
       const details = create('details');
       details.appendChild(create('summary', text('评分依据与扣分', 'Evidence and deductions')));
@@ -83,6 +158,10 @@
       card.appendChild(details); cards.appendChild(card);
     }
     body.appendChild(cards);
+    const trend = create('a', text('查看健康趋势', 'View health trends'), 'btn btn-ghost panel-sub-health-trend-link');
+    trend.href = '#healthTrendsMount';
+    body.appendChild(trend);
+    body.appendChild(create('p', text('健康趋势来自节点历史，与来源到期提醒分开展示；本面板不增加趋势请求。', 'Health trends use node history and remain separate from source expiry reminders; this panel adds no trend requests.'), 'panel-sub-health-note'));
     body.appendChild(create('p', text('最多展示 100 个来源，按加载顺序匿名编号；无效或未来时间不作为证据。', 'Up to 100 sources, anonymized in loaded order; invalid or future times are excluded.'), 'panel-sub-health-note'));
     return data;
   }
