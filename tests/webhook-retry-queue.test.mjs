@@ -139,6 +139,29 @@ test('target change discards old deliveries and bounded retry exhaustion expires
   });
 });
 
+test('exhausted retries release bounded queue capacity and never block a fresh alert', async () => {
+  await fixture(async path => {
+    const targetUrl = 'https://hooks.invalid/exhausted';
+    const target = createHash('sha256').update(targetUrl).digest('hex');
+    const deadLetters = Array.from({ length: 64 }, (_, index) => {
+      const value = { checkedAt: new Date(now - index).toISOString(), healthy: false,
+        worker: { status: 'unavailable' }, metrics: { status: 'omitted' }, alerts: ['METRICS_UNAVAILABLE'], alertSeverity: 'alert' };
+      return { id: createHash('sha256').update(String(index)).digest('hex'), target, createdAt: now - 1000,
+        nextAt: now - 1, attempts: 5, report: value };
+    });
+    await writeFile(path, JSON.stringify({ version: 1, entries: deadLetters, alertState: { target, streams: [] } }), { mode: 0o600 });
+    const calls = [];
+    const result = await deliverQueuedWebhook({ ...report, alerts: ['METRICS_UNAVAILABLE'] }, {
+      enabled: 'true', url: targetUrl, path, now, send: async value => { calls.push(value); return 'sent'; },
+    });
+    assert.equal(result, 'failed');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].alerts, ['METRICS_UNAVAILABLE']);
+    const queue = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(queue.entries.length, 0);
+  });
+});
+
 test('concurrent monitor processes share an exclusive queue lock', async () => {
   await fixture(async path => {
     let release, entered;

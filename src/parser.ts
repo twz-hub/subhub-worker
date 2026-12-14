@@ -223,6 +223,60 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
       return null;
     }
   }
+  function singbox(raw: string) {
+    let value: unknown;
+    try { value = JSON.parse(raw); } catch { return null; }
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray((value as any).outbounds)) return null;
+    const outbounds = (value as any).outbounds as unknown[];
+    if (outbounds.length > MAX_IMPORT_NODES + 100) throw new PublicError('一次最多导入 5000 个节点');
+    const nodes: ParsedNode[] = [], errors: string[] = [];
+    for (let index = 0; index < outbounds.length; index++) {
+      const outbound = outbounds[index];
+      if (!outbound || typeof outbound !== 'object' || Array.isArray(outbound)) continue;
+      const item = outbound as Record<string, any>;
+      const type = item.type === 'shadowsocks' ? 'ss' : item.type === 'socks' ? 'socks5' : item.type;
+      if (!types.has(type)) continue;
+      try {
+        const tls = item.tls;
+        if (tls != null && (typeof tls !== 'object' || Array.isArray(tls))) throw new Error();
+        if (tls?.enabled != null && typeof tls.enabled !== 'boolean' || tls?.insecure != null && typeof tls.insecure !== 'boolean') throw new Error();
+        const detail: Record<string, any> = { type, server: item.server, port: item.server_port };
+        if (type === 'ss') Object.assign(detail, { cipher: item.method, password: item.password,
+          ...(item.plugin ? { plugin: item.plugin } : {}), ...(item.plugin_opts ? { 'plugin-opts': item.plugin_opts } : {}) });
+        else if (type === 'vmess') Object.assign(detail, { uuid: item.uuid, cipher: item.security || 'auto', alterId: item.alter_id ?? 0 });
+        else if (type === 'vless' || type === 'tuic') Object.assign(detail, { uuid: item.uuid,
+          ...(item.flow ? { flow: item.flow } : {}), ...(type === 'tuic' ? { password: item.password,
+            ...(item.congestion_control ? { 'congestion-controller': item.congestion_control } : {}),
+            ...(item.udp_relay_mode ? { 'udp-relay-mode': item.udp_relay_mode } : {}) } : {}) });
+        else if (type === 'hysteria') Object.assign(detail, { 'auth-str': item.auth_str,
+          ...(item.up_mbps != null ? { up: item.up_mbps } : item.up != null ? { up: Number.parseInt(item.up, 10) } : {}),
+          ...(item.down_mbps != null ? { down: item.down_mbps } : item.down != null ? { down: Number.parseInt(item.down, 10) } : {}) });
+        else if (type === 'http' || type === 'socks5') Object.assign(detail, { ...(item.username != null ? { username: item.username } : {}),
+          ...(item.password != null ? { password: item.password } : {}) });
+        else Object.assign(detail, { password: item.password });
+        if (tls?.enabled === true || ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(type)) {
+          detail.tls = true;
+          if (tls?.server_name) detail.servername = tls.server_name;
+          if (tls?.insecure === true) detail['skip-cert-verify'] = true;
+          if (tls?.alpn != null) detail.alpn = tls.alpn;
+          if (tls?.utls?.fingerprint) detail['client-fingerprint'] = tls.utls.fingerprint;
+          if (tls?.reality?.enabled) detail['reality-opts'] = { 'public-key': tls.reality.public_key || '', 'short-id': tls.reality.short_id || '' };
+        }
+        if (item.obfs && typeof item.obfs === 'object') { detail.obfs = item.obfs.type; detail['obfs-password'] = item.obfs.password; }
+        else if (item.obfs) detail.obfs = item.obfs;
+        const transport = item.transport;
+        if (transport != null) {
+          if (!transport || typeof transport !== 'object' || Array.isArray(transport)) throw new Error();
+          if (transport.type === 'ws') { detail.network = 'ws'; detail['ws-opts'] = { path: transport.path || '/', ...(transport.headers ? { headers: transport.headers } : {}) }; }
+          else if (transport.type === 'grpc') { detail.network = 'grpc'; detail['grpc-opts'] = { 'grpc-service-name': transport.service_name || '' }; }
+          else if (transport.type === 'http') { detail.network = 'http'; detail['http-opts'] = { path: transport.path || '/', ...(transport.host ? { headers: { Host: transport.host } } : {}) }; }
+          else throw new Error();
+        }
+        nodes.push(normalize(detail, str(item.tag)));
+      } catch { if (errors.length < 50) errors.push(`第 ${index + 1} 项 sing-box 出站配置无效`); }
+    }
+    return { nodes, errors, kind: 'singbox' };
+  }
   function lines(raw: string, kind: string) {
     const nodes: ParsedNode[] = [], errors: string[] = [];
     let start = 0, index = 0;
@@ -245,6 +299,8 @@ export function parsePayload(input: string): { nodes: ParsedNode[]; errors: stri
     return { nodes, errors, kind };
   }
   if (/^\s*(proxies\s*:|\{|---)/m.test(text)) {
+    const sing = singbox(text);
+    if (sing) return sing;
     const result = clash(text, 'clash');
     if (result) return result;
   }

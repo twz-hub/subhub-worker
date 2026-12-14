@@ -19,9 +19,13 @@ export const API_RATE_LIMITS = Object.freeze({
 const FAIRNESS_RESERVE_PERCENT: Partial<Record<ManagedClass, number>> = Object.freeze({
   read: 0.1, write: 0.2, heavy: 0.2,
 });
+const FAIRNESS_BURST_ALLOWANCE: Partial<Record<ManagedClass, number>> = Object.freeze({
+  read: 12, write: 3, heavy: 2,
+});
 const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
   '/api/backups/recovery-drill', '/api/ops/consistency-repair',
+  '/api/nodes/failed-cleanup',
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
@@ -33,6 +37,14 @@ const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '
 
 function fairnessReserve(category: ManagedClass) {
   return Math.ceil(API_RATE_LIMITS[category].global * (FAIRNESS_RESERVE_PERCENT[category] || 0));
+}
+
+function fairnessTenantThreshold(category: ManagedClass, state: ApiRateLimitState) {
+  const activeTenants = state.owners.filter(entry => (entry.windows[category]?.count || 0) > 0).length;
+  if (!activeTenants) return Math.ceil(API_RATE_LIMITS[category].owner / 2);
+  const fairShare = Math.ceil((state.global[category]?.count || 0) / activeTenants);
+  const burstAllowance = FAIRNESS_BURST_ALLOWANCE[category] || 0;
+  return Math.max(1, Math.min(Math.ceil(API_RATE_LIMITS[category].owner / 2), fairShare + burstAllowance));
 }
 
 export function apiRateLimitClass(method: string, path: string): ApiRateClass {
@@ -96,8 +108,8 @@ export function admitApiRequest(input: unknown, method: string, path: string, ow
     const current = local?.windows[category];
     if (current && current.count >= limits.owner) return { state, retrySeconds: retry(current.at) };
     const reserve = fairnessReserve(category);
-    if (reserve > 0 && global.count >= limits.global - reserve &&
-        (current?.count || 0) >= Math.ceil(limits.owner / 2)) {
+    if (reserve > 0 && global.count >= limits.global - reserve && current &&
+        current.count >= fairnessTenantThreshold(category, state)) {
       return { state, retrySeconds: retry(global.at) };
     }
     if (!local) { local = { key: owner, windows: {} }; state.owners.push(local); }
@@ -130,6 +142,8 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
       const inReserve = fairnessStartsAtGlobalCount !== null && count >= fairnessStartsAtGlobalCount;
       const globalPressure = count >= limits.global ? 'exhausted' : inReserve ? 'fairness' : 'normal';
       const globalWaitMs = globalPressure === 'exhausted' ? expiresIn(window) : 0;
+      const fairnessPerOwnerThreshold = fairnessTenantThreshold(category, state);
+      const burstAllowance = FAIRNESS_BURST_ALLOWANCE[category] || 0;
       const registryWaitMs = category === 'recovery' ? 0 : ownerSlotWaitMs;
       const newOwnerAdmission = category === 'public_read' ? null : {
         state: globalWaitMs ? 'blockedByGlobal' : registryWaitMs ? 'blockedByRegistry' : 'allowed',
@@ -150,7 +164,7 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
         ownerRemainingRequests += Math.max(0, limits.owner - ownerCount);
         maxOwnerCount = Math.max(maxOwnerCount, ownerCount);
         const waitMs = ownerCount >= limits.owner ? Math.max(globalWaitMs, expiresIn(ownerWindow))
-          : globalPressure === 'fairness' && ownerCount >= halfLimit ? Math.min(expiresIn(window), expiresIn(ownerWindow))
+          : globalPressure === 'fairness' && ownerCount >= fairnessPerOwnerThreshold ? Math.min(expiresIn(window), expiresIn(ownerWindow))
           : globalWaitMs;
         if (!waitMs) continue;
         if (waitMs < firstWaitMs) {
@@ -160,7 +174,10 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
         allWaitMs = Math.max(allWaitMs, waitMs);
       }
       const blockedOwnerRecovery = firstOwners ? { firstWaitMs, firstOwners, allWaitMs } : null;
-      const fairnessGatedOwners = inReserve ? ownersAtHalfLimit - ownerCappedOwners : 0;
+      const fairnessGatedOwners = inReserve ? state.owners.filter(owner => {
+        const ownerCount = owner.windows[category]?.count || 0;
+        return ownerCount > 0 && ownerCount < limits.owner && ownerCount >= fairnessPerOwnerThreshold;
+      }).length : 0;
       const activeOwnerAdmission = globalPressure === 'exhausted'
         ? { blockedByGlobal: activeOwners, blockedByOwner: 0, blockedByFairness: 0, allowed: 0 }
         : { blockedByGlobal: 0, blockedByOwner: ownerCappedOwners, blockedByFairness: fairnessGatedOwners,
@@ -176,7 +193,8 @@ export function apiRateLimitView(input: unknown, nowMs = Date.now()) {
         windowStartedAt: window?.at ?? null,
         fairnessReserved: reserved,
         fairnessStartsAtGlobalCount,
-        fairnessPerOwnerThreshold: reserved ? halfLimit : null,
+        fairnessPerOwnerThreshold: reserved ? fairnessPerOwnerThreshold : null,
+        fairnessBurstAllowance: reserved ? burstAllowance : null,
         fairnessGatedOwners, ownerCappedOwners };
     }) };
 }

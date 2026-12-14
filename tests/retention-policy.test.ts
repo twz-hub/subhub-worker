@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, retainedNodeHistory, retentionLimits } from '../src/retention-policy';
+import { applyRetentionHistoryPlan, cleanupNodeHistoryBatch, createRetentionHistoryPlan, normalizeRetentionPolicy,
+  pruneRetainedMetadata, retainedNodeHistory, retentionLimits, rollbackRetentionHistoryPlan, retentionPlanView } from '../src/retention-policy';
 import type { Env } from '../src/types';
 
 const current = Date.parse('2026-12-12T12:00:00Z');
@@ -67,7 +68,12 @@ function databaseFixture() {
       all: async () => ({ results: sqlite.prepare(sql).all(...args) }),
       run: async () => { writes.push(sql); return { meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }; } };
     return statement;
-  }, batch: async (statements: Array<{ run(): Promise<any> }>) => { beforeBatch?.(); return Promise.all(statements.map(statement => statement.run())); } };
+  }, batch: async (statements: Array<{ run(): Promise<any> }>) => {
+    beforeBatch?.();
+    sqlite.exec('SAVEPOINT test_batch');
+    try { const results = await Promise.all(statements.map(statement => statement.run())); sqlite.exec('RELEASE test_batch'); return results; }
+    catch (error) { sqlite.exec('ROLLBACK TO test_batch; RELEASE test_batch'); throw error; }
+  } };
   return { sqlite, writes, env: { DB: db } as unknown as Env, beforeBatch: (work: () => void) => { beforeBatch = work; } };
 }
 
@@ -105,4 +111,39 @@ test('optimistic history guard preserves concurrent probe evidence and skips mal
   assert.equal(result.plannedExpiredSamples, 1);
   assert.equal(fixture.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('a')!.history, replacement);
   await assert.rejects(() => cleanupNodeHistoryBatch(fixture.env, '\n', undefined, current), /游标/);
+});
+
+test('retention history plans are bounded, auditable without payloads, and rollback exact changes', async context => {
+  const fixture = databaseFixture();
+  context.after(() => fixture.sqlite.close());
+  const before = JSON.stringify([{ t: iso(31), ok: 0 }, { t: iso(1), ok: 1 }]);
+  fixture.sqlite.prepare('INSERT INTO nodes VALUES(?,?)').run('node-a', before);
+  const plan = await createRetentionHistoryPlan([{ id: 'node-a', history: before }], undefined, current);
+  assert.equal(plan.changes.length, 1);
+  const view = retentionPlanView(plan);
+  assert.equal(view.affectedNodes, 1);
+  assert.equal(view.removedSamples, 1);
+  assert.doesNotMatch(JSON.stringify(view), /node-a|"before"|"after"/);
+  assert.equal((await applyRetentionHistoryPlan(fixture.env.DB, plan)).changed, 1);
+  const after = fixture.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history;
+  assert.equal(after, plan.changes[0].after);
+  assert.equal((await applyRetentionHistoryPlan(fixture.env.DB, plan)).changed, 0);
+  assert.equal((await rollbackRetentionHistoryPlan(fixture.env.DB, plan)).rolledBack, 1);
+  assert.equal(fixture.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('node-a')!.history, before);
+  assert.equal((await rollbackRetentionHistoryPlan(fixture.env.DB, plan)).rolledBack, 0);
+});
+
+test('retention history plan guard rolls back all writes on concurrent edits and rejects oversized snapshots', async context => {
+  const fixture = databaseFixture();
+  context.after(() => fixture.sqlite.close());
+  const beforeA = JSON.stringify([{ t: iso(31) }]), beforeB = JSON.stringify([{ t: iso(32) }]);
+  fixture.sqlite.prepare('INSERT INTO nodes VALUES(?,?)').run('a', beforeA);
+  fixture.sqlite.prepare('INSERT INTO nodes VALUES(?,?)').run('b', beforeB);
+  const plan = await createRetentionHistoryPlan([{ id: 'a', history: beforeA }, { id: 'b', history: beforeB }], undefined, current);
+  fixture.beforeBatch(() => fixture.sqlite.prepare('UPDATE nodes SET history=? WHERE id=?').run('concurrent', 'b'));
+  await assert.rejects(() => applyRetentionHistoryPlan(fixture.env.DB, plan));
+  assert.equal(fixture.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('a')!.history, beforeA);
+  assert.equal(fixture.sqlite.prepare('SELECT history FROM nodes WHERE id=?').get('b')!.history, 'concurrent');
+  const large = JSON.stringify([{ t: iso(31) }, { t: iso(0), value: 'x'.repeat(35_000) }]);
+  await assert.rejects(() => createRetentionHistoryPlan(['a', 'b', 'c'].map(id => ({ id, history: large })), undefined, current), /96 KiB/);
 });

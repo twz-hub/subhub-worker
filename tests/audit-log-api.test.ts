@@ -120,6 +120,16 @@ test('audit failure cannot turn a completed operation into an error', async t =>
   assert.deepEqual(errors, [['audit_record_deferred']]);
 });
 
+test('a pending asynchronous audit sink does not hold the completed request open', async () => {
+  const view = fixture('admin');
+  view.env.CLOUD!.recordAdminAudit = (() => new Promise<void>(() => {})) as any;
+  const response = await Promise.race([
+    view.request('/api/subscriptions/signed-link/revoke', { nonce: 'a'.repeat(32) }),
+    new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('audit sink blocked request')), 250)),
+  ]);
+  assert.equal(response.status, 200);
+});
+
 test('thrown administrative failures are recorded with status only and preserve sanitized errors', async t => {
   const view = fixture('admin');
   view.env.CLOUD!.revokeSignedLink = () => { throw new Error('PRIVATE_INTERNAL_TOKEN'); };

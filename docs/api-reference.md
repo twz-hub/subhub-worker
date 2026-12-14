@@ -26,6 +26,8 @@
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
 - `GET /api/audit/export` 可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，并与现有筛选组合；仅改变导出选择，不延长保留期。
 - `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
+- `POST /api/nodes/failed-cleanup` 的 `action: "plan"` 支持 `minFailStreak`、`minDeadHours`、`maxDeletes`、`includePinned`、`includeManual` 配置并返回有界 dry-run 候选。仅超过失败次数与失效时间阈值、未被订阅引用的 `dead` 节点可列入计划；相同身份组会保留一个稳定节点。`action: "apply"` 必须携带计划 token 和 `confirmed: true`，五分钟内使用写锁、订阅引用摘要与节点快照条件删除；任何变化都要求重新生成计划。返回候选 ID 仅限管理员，计划令牌加密封装快照，不包括节点凭证或指纹。
+- `POST /api/retention` 保留 `{policy:{mode:"standard"|"compact"}}` 更新策略；管理员也可提交 `{action:"plan"}` 获取有界 dry-run 摘要和有效期内 digest，再用 `{action:"apply",confirmed:true,digest}` 执行，或用 `{action:"rollback",confirmed:true,digest}` 在 24 小时内回滚最近一次执行。计划最多扫描 50 个节点，回滚快照上限 96 KiB；响应不包含历史正文。调度器也会先持久化并审计计划，再于下一次 alarm 条件执行；并发数据变化会阻止整个批次提交。
 - 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
 
 ## 完整路由表
@@ -38,6 +40,7 @@
 | GET | /api/nodes/pool-plan | admin | 只读有界节点池批次规划 |
 | POST | /api/nodes/pool-fairness | admin | 多订阅节点池配额公平性模拟 |
 | GET | /api/ops/consistency-audit | admin | SLA、节点池、备份及告警跨域一致性审计 |
+| POST | /api/nodes/failed-cleanup | admin | 配置失效节点清理 dry-run 并确认条件清理 |
 | POST | /api/ops/consistency-repair | admin | 生成并确认应用订阅缺失节点引用修复计划 |
 | POST | /api/backups/recovery-plan | admin | 合成数据隔离恢复演练计划，不执行 |
 | GET | /api/backups/recovery-drill | admin | 查询恢复演练状态 |
@@ -149,7 +152,7 @@
 | GET | /api/distribution/groups | admin | 智能分组策略 |
 | POST | /api/distribution/groups | admin | 更新智能分组策略 |
 | GET | /api/retention | admin | 数据保留策略与 TTL |
-| POST | /api/retention | admin | 更新数据保留策略 |
+| POST | /api/retention | admin | 更新数据保留策略、预览/执行/回滚历史清理 |
 | GET | /api/tokens | admin | 管理员分发密钥，敏感 |
 | POST | /api/tokens/create | admin | 新建分发密钥 |
 | POST | /api/tokens/delete | admin | 撤销分发密钥 |
