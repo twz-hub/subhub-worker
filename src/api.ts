@@ -51,7 +51,8 @@ import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
 import { planAlertDedup } from './alert-dedup';
-import { createConsistencyRepairPlan, readConfirmedConsistencyRepair } from './consistency-repair';
+import { applyConsistencyRepairPlan, createConsistencyRepairPlan, createConsistencyRollbackToken,
+  readConfirmedConsistencyRepair } from './consistency-repair';
 import { FAILED_NODE_CLEANUP_LIMITS, failedNodeCleanupMatchesSnapshot, normalizeFailedNodeCleanupPolicy,
   planFailedNodeCleanup, readConfirmedFailedNodeCleanupPlan, sealFailedNodeCleanupPlan,
   type FailedNodeCleanupNode } from './failed-node-cleanup';
@@ -223,25 +224,30 @@ const routes: Record<string, Handler> = {
       if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
       return ok(await createConsistencyRepairPlan(ctx.env.DB, ctx.env.SESSION_SECRET));
     }
-    if (ctx.data.action !== 'apply' || ctx.data.confirmed !== true || typeof ctx.data.planToken !== 'string' ||
+    const action = ctx.data.action;
+    if (!['apply', 'rollback'].includes(action) || ctx.data.confirmed !== true || typeof ctx.data.planToken !== 'string' ||
         Object.keys(ctx.data).some(key => !['action', 'confirmed', 'planToken'].includes(key))) {
       throw new PublicError('一致性修复必须提交有效计划并明确确认');
     }
     if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
-    const plan = await readConfirmedConsistencyRepair(ctx.data.planToken, ctx.env.SESSION_SECRET);
+    const planToken = ctx.data.planToken;
+    if (typeof planToken !== 'string') throw new PublicError('一致性修复计划无效');
+    const secret = ctx.env.SESSION_SECRET;
+    const plan = await readConfirmedConsistencyRepair(planToken, secret);
     return withDataLock(ctx.env, async () => {
       for (const update of plan.updates) {
         const current = await ctx.env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id=?').bind(update.id).first<{ node_ids: string }>();
         if (!current || current.node_ids !== update.before) throw new PublicError('订阅已变化，请重新生成修复计划');
       }
       if (plan.updates.length) {
-        const results = await ctx.env.DB.batch(plan.updates.map(update => ctx.env.DB.prepare(
-          'UPDATE subscriptions SET node_ids=? WHERE id=? AND node_ids=?').bind(update.after, update.id, update.before)));
-        if (results.some(result => result.meta.changes !== 1)) throw new PublicError('一致性修复发生并发冲突，请重新审计');
+        try { await applyConsistencyRepairPlan(ctx.env.DB, plan.updates); }
+        catch { throw new PublicError('一致性修复发生并发冲突或事务失败，请重新审计'); }
       }
-      return ok({ applied: true, affectedSubscriptions: plan.updates.length,
-        removedMissingReferences: plan.updates.reduce((sum, update) => sum + JSON.parse(update.before).length - JSON.parse(update.after).length, 0),
-        auditRecorded: true });
+      const rollbackToken = action === 'apply' ? await createConsistencyRollbackToken(plan, secret) : null;
+      return ok({ applied: action === 'apply', rolledBack: action === 'rollback', affectedSubscriptions: plan.updates.length,
+        removedMissingReferences: plan.updates.reduce((sum, update) => sum + update.removedMissingReferences, 0),
+        removedDuplicateReferences: plan.updates.reduce((sum, update) => sum + update.removedDuplicateReferences, 0),
+        rollbackToken, auditRecorded: true });
     });
   },
   'POST /api/nodes/failed-cleanup': async ctx => {

@@ -251,7 +251,8 @@ test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutat
 
 test('consistency repair requires a signed dry-run plan and applies missing-reference cleanup with an audit entry', async context => {
   const view = fixture(context);
-  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('["node-us","missing","missing"]', 'source-a');
+  const original = '["node-us","node-us","missing","missing"]';
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run(original, 'source-a');
   const before = view.changes();
   const denied = await view.call('/api/ops/consistency-repair', 'admin', { action: 'apply', confirmed: true, planToken: 'forged' });
   assert.equal(denied.status, 400);
@@ -259,19 +260,29 @@ test('consistency repair requires a signed dry-run plan and applies missing-refe
   const dryRun = await (await view.call('/api/v1/ops/consistency-repair', 'admin', { action: 'plan' })).json() as any;
   assert.equal(dryRun.dryRun, true);
   assert.equal(dryRun.removedMissingReferences, 2);
+  assert.equal(dryRun.removedDuplicateReferences, 1);
   assert.doesNotMatch(JSON.stringify(dryRun), /node-us|missing|source-a/);
   const applied = await (await view.call('/api/ops/consistency-repair', 'admin', {
     action: 'apply', confirmed: true, planToken: dryRun.planToken,
   })).json() as any;
   assert.equal(applied.applied, true);
   assert.equal(applied.affectedSubscriptions, 1);
+  assert.equal(applied.removedDuplicateReferences, 1);
   assert.deepEqual(JSON.parse(view.sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids as string), ['node-us']);
   const replay = await view.call('/api/ops/consistency-repair', 'admin', {
     action: 'apply', confirmed: true, planToken: dryRun.planToken,
   });
   assert.equal(replay.status, 400);
+  const rolledBack = await (await view.call('/api/ops/consistency-repair', 'admin', {
+    action: 'rollback', confirmed: true, planToken: applied.rollbackToken,
+  })).json() as any;
+  assert.equal(rolledBack.rolledBack, true);
+  assert.equal(view.sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids, original);
+  assert.equal((await view.call('/api/ops/consistency-repair', 'admin', {
+    action: 'rollback', confirmed: true, planToken: applied.rollbackToken,
+  })).status, 400);
   const log = await (await view.call('/api/audit', 'admin')).json() as any;
-  assert.ok(log.entries.some((entry: any) => entry.action === 'POST /api/ops/consistency-repair' && entry.outcome === 'success'));
+  assert.ok(log.entries.filter((entry: any) => entry.action === 'POST /api/ops/consistency-repair' && entry.outcome === 'success').length >= 2);
 });
 
 test('recovery drill API persists dry-run, confirmation, one-step advances and queryable synthetic failures', async context => {

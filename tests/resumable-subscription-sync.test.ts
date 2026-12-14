@@ -49,7 +49,7 @@ function fixture(context: { after(work: () => void): void }, body: string) {
       return respond(start, end);
     } } } as unknown as Env;
   return { sqlite, storage: new Storage(), env, ranges,
-    setResponder(value: (start: number, end: number) => Response) { respond = value; }, mutations: () => mutations,
+    setResponder(value: (start: number, end: number) => Response | Promise<Response>) { respond = value; }, mutations: () => mutations,
     source: () => sqlite.prepare('SELECT * FROM subscriptions WHERE id=?').get('source') as Record<string, any> };
 }
 
@@ -208,4 +208,85 @@ test('same-source advances serialize and cannot overwrite each other checkpoint'
   await engine.advance(view.env, source);
   assert.equal(view.source().content_hash, await sha256(body));
   assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS count FROM nodes').get()!.count, 1800);
+});
+
+test('three upstream failures open a source circuit and one half-open success closes it', async context => {
+  const view = fixture(context, body);
+  let nowMs = Date.parse('2026-12-12T12:00:00Z');
+  view.setResponder(() => new Response('temporarily unavailable', { status: 503 }));
+  const engine = new ResumableSubscriptionSync(view.storage, () => nowMs);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await assert.rejects(() => engine.advance(view.env, view.source()), /HTTP 503/);
+  }
+  const key = 'remote-sync:circuit:source';
+  assert.equal((view.storage.values.get(key) as any).failures, 3);
+  const requestCount = view.ranges.length;
+  await assert.rejects(() => engine.advance(view.env, view.source()), /暂时熔断/);
+  assert.equal(view.ranges.length, requestCount);
+
+  nowMs += 5 * 60_000;
+  const encoded = new TextEncoder().encode(body);
+  view.setResponder(() => new Response(encoded, { status: 200, headers: { 'Content-Length': String(encoded.length), ETag: '"recovered"' } }));
+  await engine.advance(view.env, view.source());
+  assert.equal(view.storage.values.has(key), false);
+  assert.equal((view.storage.values.get('remote-sync:job') as any).phase, 'committing');
+  const committed = await engine.advance(view.env, view.source());
+  assert.equal(committed.added, 1800);
+});
+
+test('half-open probe lease blocks concurrent probes but expires after worker interruption', async context => {
+  const view = fixture(context, body);
+  let nowMs = Date.parse('2026-12-12T12:00:00Z');
+  const key = 'remote-sync:circuit:source';
+  view.storage.values.set(key, { version: 1, failures: 3, openUntil: nowMs, probeUntil: 0 });
+  let release: (() => void) | undefined;
+  let entered: (() => void) | undefined;
+  const responsePending = new Promise<void>(resolve => { entered = resolve; });
+  const responseGate = new Promise<void>(resolve => { release = resolve; });
+  const encoded = new TextEncoder().encode(body);
+  view.setResponder(async () => {
+    entered?.();
+    await responseGate;
+    return new Response(encoded, { status: 200, headers: { 'Content-Length': String(encoded.length) } });
+  });
+  const engine = new ResumableSubscriptionSync(view.storage, () => nowMs);
+  const probe = engine.advance(view.env, view.source());
+  await responsePending;
+  await assert.rejects(() => new ResumableSubscriptionSync(view.storage, () => nowMs).advance(view.env, view.source()), /恢复探测/);
+  release?.();
+  await probe;
+  assert.equal(view.storage.values.has(key), false);
+
+  for (const storageKey of [...view.storage.values.keys()]) {
+    if (storageKey.startsWith('remote-sync:')) view.storage.values.delete(storageKey);
+  }
+  view.storage.values.set(key, { version: 1, failures: 3, openUntil: nowMs, probeUntil: nowMs + 30_000 });
+  nowMs += 30_001;
+  const resumed = new ResumableSubscriptionSync(view.storage, () => nowMs);
+  await resumed.advance(view.env, view.source());
+  assert.equal(view.storage.values.has(key), false);
+});
+
+test('stored chunk corruption is detected before any D1 mutation and clears the checkpoint', async context => {
+  const view = fixture(context, body), before = view.mutations();
+  const engine = new ResumableSubscriptionSync(view.storage);
+  await engine.advance(view.env, view.source());
+  const firstPart = view.storage.values.get('remote-sync:part:0') as Uint8Array;
+  firstPart[0] ^= 0xff;
+  view.storage.values.set('remote-sync:part:0', firstPart);
+  await assert.rejects(() => engine.advance(view.env, view.source()), /分片状态损坏/);
+  assert.equal(view.mutations(), before);
+  assert.equal(view.source().node_ids, '[]');
+  assert.equal(view.storage.values.has('remote-sync:job'), false);
+});
+
+test('invalid UTF-8 full response rolls back the checkpoint and preserves source inventory', async context => {
+  const view = fixture(context, body), before = view.mutations();
+  view.setResponder(() => new Response(new Uint8Array([0xff]), { status: 200, headers: { 'Content-Length': '1' } }));
+  const engine = new ResumableSubscriptionSync(view.storage);
+  await engine.advance(view.env, view.source());
+  await assert.rejects(() => engine.advance(view.env, view.source()), /正文编码无效/);
+  assert.equal(view.mutations(), before);
+  assert.equal(view.source().node_ids, '[]');
+  assert.equal(view.storage.values.has('remote-sync:job'), false);
 });

@@ -1,7 +1,7 @@
 import { PublicError } from './util';
 
 const lifetimeMs = 5 * 60_000;
-type RepairUpdate = { id: string; before: string; after: string };
+type RepairUpdate = { id: string; before: string; after: string; removedMissingReferences: number; removedDuplicateReferences: number };
 type RepairPlan = { version: 1; expiresAt: number; updates: RepairUpdate[] };
 
 function encode(value: Uint8Array) {
@@ -51,22 +51,53 @@ export async function createConsistencyRepairPlan(db: D1Database, secret: string
     if (!Array.isArray(ids) || ids.length > 5000 || ids.some(id => typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id))) {
       throw new PublicError('订阅节点引用损坏或超限');
     }
-    const next = ids.filter((id): id is string => inventory.has(id));
-    if (next.length !== ids.length) updates.push({ id: row.id, before: row.node_ids, after: JSON.stringify(next) });
+    const next: string[] = [], seen = new Set<string>();
+    let removedMissingReferences = 0, removedDuplicateReferences = 0;
+    for (const id of ids as string[]) {
+      if (!inventory.has(id)) { removedMissingReferences++; continue; }
+      if (seen.has(id)) { removedDuplicateReferences++; continue; }
+      seen.add(id);
+      next.push(id);
+    }
+    if (removedMissingReferences || removedDuplicateReferences) updates.push({ id: row.id, before: row.node_ids,
+      after: JSON.stringify(next), removedMissingReferences, removedDuplicateReferences });
   }
   const plan: RepairPlan = { version: 1, expiresAt: nowMs + lifetimeMs, updates };
   const token = await encryptPlan(secret, plan);
   if (token.length > 1_000_000) throw new PublicError('一致性修复计划过大，请缩小库存后重试');
   return { version: 1, dryRun: true, expiresAt: new Date(plan.expiresAt).toISOString(), affectedSubscriptions: updates.length,
-    removedMissingReferences: updates.reduce((sum, update) => sum + JSON.parse(update.before).length - JSON.parse(update.after).length, 0),
+    removedMissingReferences: updates.reduce((sum, update) => sum + update.removedMissingReferences, 0),
+    removedDuplicateReferences: updates.reduce((sum, update) => sum + update.removedDuplicateReferences, 0),
     planToken: token };
 }
 
 export async function readConfirmedConsistencyRepair(token: unknown, secret: string, nowMs = Date.now()) {
   if (typeof token !== 'string' || token.length > 1_000_000 || !secret || secret.length < 32) throw new PublicError('一致性修复计划无效');
   const plan = await decryptPlan(secret, token);
-  if (plan.version !== 1 || !Number.isSafeInteger(plan.expiresAt) || plan.expiresAt <= nowMs || !Array.isArray(plan.updates) || plan.updates.length > 100) {
+  if (!plan || plan.version !== 1 || !Number.isSafeInteger(plan.expiresAt) || plan.expiresAt <= nowMs || !Array.isArray(plan.updates) || plan.updates.length > 100 ||
+      plan.updates.some(update => !update || typeof update.id !== 'string' || !/^[\w-]{1,128}$/.test(update.id) ||
+        typeof update.before !== 'string' || typeof update.after !== 'string' || update.before === update.after ||
+        !Number.isSafeInteger(update.removedMissingReferences) || update.removedMissingReferences < 0 ||
+        !Number.isSafeInteger(update.removedDuplicateReferences) || update.removedDuplicateReferences < 0) ||
+      new Set(plan.updates.map(update => update.id)).size !== plan.updates.length) {
     throw new PublicError('一致性修复计划已过期或无效');
   }
   return plan;
+}
+
+export async function createConsistencyRollbackToken(plan: RepairPlan, secret: string, nowMs = Date.now()) {
+  if (!secret || secret.length < 32 || plan.version !== 1 || plan.expiresAt <= nowMs) throw new PublicError('一致性回滚计划无效');
+  const updates = plan.updates.map(update => ({ ...update, before: update.after, after: update.before }));
+  const token = await encryptPlan(secret, { version: 1, expiresAt: Math.min(plan.expiresAt, nowMs + lifetimeMs), updates });
+  if (token.length > 1_000_000) throw new PublicError('一致性回滚计划过大');
+  return token;
+}
+
+export function applyConsistencyRepairPlan(db: D1Database, updates: RepairUpdate[]) {
+  if (!updates.length) return db.batch([]);
+  const writes = updates.flatMap(update => [
+    db.prepare('UPDATE subscriptions SET node_ids=? WHERE id=? AND node_ids=?').bind(update.after, update.id, update.before),
+    db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json('consistency repair transaction conflict') END AS valid"),
+  ]);
+  return db.batch(writes);
 }
