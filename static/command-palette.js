@@ -19,6 +19,11 @@
     ['dashboard', '总览', 'Overview'], ['nodes', '节点管理', 'Nodes'], ['import', '导入节点', 'Import nodes'],
     ['sub', '订阅与导出', 'Subscriptions and export'], ['settings', '设置', 'Settings'],
   ];
+  const actions = [
+    ['refresh', '刷新当前页面', 'Refresh current page'],
+    ['import', '打开导入节点', 'Open node import'],
+    ['logout', '退出登录', 'Sign out'],
+  ];
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const label = (chinese, en) => english() ? en : chinese;
   const normalizeSearch = value => value.normalize('NFC').toLowerCase();
@@ -67,6 +72,8 @@
     recent = [{ kind: item.kind, id: item.id }, ...recent.filter(entry => entry.kind !== item.kind || entry.id !== item.id)].slice(0, 8);
     close();
     if (item.kind === 'page') dependencies.goto?.(item.id);
+    else if (item.kind === 'action') dependencies.onAction?.(item.id);
+    else if (item.kind === 'subscription') dependencies.onSubscription?.(item.id);
     else dependencies.onNode?.(item.id);
   }
 
@@ -180,6 +187,19 @@
       matches = pages.filter(item => parsed.terms.every(term => normalizeSearch(item.join(' ')).includes(term))).map(item => ({
         kind: 'page', id: item[0], name: label(item[1], item[2]),
       })).filter(item => hasQuery || !recentPageIds.has(item.id));
+    }
+    if (!parsed.error && parsed.terms.length) {
+      const actionMatches = actions.filter(item => parsed.terms.every(term => normalizeSearch(item.join(' ')).includes(term)))
+        .map(item => ({ kind: 'action', id: item[0], name: label(item[1], item[2]) }));
+      matches.push(...actionMatches);
+      const subscriptions = dependencies.getSubscriptions?.();
+      if (Array.isArray(subscriptions)) {
+        for (const sub of subscriptions.slice(0, 100)) {
+          if (!sub || typeof sub.id !== 'string' || typeof sub.name !== 'string') continue;
+          const haystack = normalizeSearch(sub.name);
+          if (!parsed.terms.length || parsed.terms.every(term => haystack.includes(term))) matches.push({ kind: 'subscription', id: sub.id, name: sub.name.slice(0, 256) });
+        }
+      }
     }
     if (!parsed.error && !hasQuery) {
       matches = [...currentRecent.map(item => ({ ...item, recent: true })), ...matches];

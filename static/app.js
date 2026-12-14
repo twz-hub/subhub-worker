@@ -35,6 +35,7 @@ let cancelActiveModal = null;
 let cancelImportPreview = null;
 
 
+/* ---------------- 基础工具 ---------------- */
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -86,6 +87,7 @@ async function api(path, opts) {
 }
 
 
+/* ---------------- 面板登录 ---------------- */
 let setupRequired = false;
 function showAuthMask(setup = false) {
   globalThis.SubHubNodeBatch?.clearUndo();
@@ -328,6 +330,7 @@ $('#authConfirmPassword').addEventListener('keydown', e => {
   }
 });
 
+/* 密码可见切换 */
 $('#authTogglePw').addEventListener('click', () => {
   const input = $('#authPassword');
   setAuthPasswordVisible(input.type === 'password');
@@ -443,6 +446,7 @@ function closeDialogFocus(mask) {
   mask.dialogCleanup?.();
 }
 
+/* 带输入框的弹窗：返回输入值或 null */
 function promptModal(title, body, placeholder, defaultValue, options) {
   return modalCore(title, body, '确定', {
     placeholder: placeholder || '',
@@ -650,7 +654,6 @@ function applyRemoteHttpPolicy() {
   updateClashChip();
 }
 
-let settingsLoadRequest = 0;
 /* ---------------- 页面切换 ---------------- */
 
 
@@ -772,11 +775,11 @@ function navigateFromLocation() {
 if (typeof window !== 'undefined') window.addEventListener('popstate', navigateFromLocation);
 
 $('#nav').addEventListener('click', e => {
-  const btn = e.target.closest('.nav-item');
+  const btn = e.target?.closest?.('.nav-item');
   if (btn) goto(btn.dataset.page);
 });
 document.addEventListener('click', e => {
-  const g = e.target.closest('[data-goto]');
+  const g = e.target?.closest?.('[data-goto]');
   if (!g) return;
   goto(g.dataset.goto);
   if (state.page === 'settings' && g.hasAttribute('data-schedule-shortcut')) {
@@ -794,7 +797,7 @@ function setSettingsCategory(category) {
   });
 }
 $('#settingsFilter').addEventListener('click', e => {
-  const btn = e.target.closest('[data-category]');
+  const btn = e.target?.closest?.('[data-category]');
   if (btn) setSettingsCategory(btn.dataset.category);
 });
 $('#btnRegionBreakdown').addEventListener('click', () => {
@@ -804,6 +807,7 @@ $('#btnRegionBreakdown').addEventListener('click', () => {
 });
 
 
+/* ---------------- 总览 ---------------- */
 let summaryRequest = null;
 let summaryFetchedAt = 0;
 async function refreshSummary(showError) {
@@ -886,6 +890,7 @@ function renderSummary(d) {
   globalThis.SubHubPanelOnboarding?.update();
 }
 
+/* 总览：订阅流量聚合卡（后端 summary.traffic） */
 function renderTraffic(t) {
   const box = $('#trafficList');
   const hint = $('#trafficHint');
@@ -911,6 +916,7 @@ function renderTraffic(t) {
     '</div>' + rows;
 }
 
+/* 状态筛选 chips 显示全局计数 */
 function renderChips(d) {
   const counts = { '': d.total, alive: d.alive, dead: d.dead, unknown: d.unknown };
   const labels = { '': '全部', alive: '存活', dead: '失效', unknown: '未检测' };
@@ -1125,6 +1131,7 @@ async function loadCountries() {
 }
 
 
+/* ---------------- 节点列表 ---------------- */
 let nodeLoadFailNotified = false;
 let nodeLoadRequest = 0;
 let nodesFetchedAt = 0;
@@ -1291,6 +1298,7 @@ function sortedNodes() {
 }
 
 
+/* ---------------- 节点详情弹窗 ---------------- */
 let detailNodeId = null;
 let detailRequest = 0;
 
@@ -1618,6 +1626,7 @@ function updateBatchBar() {
   globalThis.SubHubPanelBatchExport?.update();
 }
 
+/* 节点列表事件（事件委托） */
 $('#nodeList').addEventListener('click', async e => {
   const epoch = authEpoch;
   const current = () => epoch === authEpoch && isAdmin();
@@ -1719,6 +1728,7 @@ $('#btnClearSelection').addEventListener('click', () => {
   updateBatchBar();
 });
 
+/* 筛选 */
 $('#nodeSearch').addEventListener('input', debounce(() => {
   const q = $('#nodeSearch').value.trim();
   if (q !== state.filters.q) applyNodeFilters({ q });
@@ -1807,6 +1817,7 @@ $('#qualityFilter').addEventListener('change', e => {
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
+/* 批量操作 */
 $('#btnTestSelected').addEventListener('click', async () => {
   if (!isAdmin()) return;
   const ids = globalThis.SubHubNodeBatch?.selectedIds?.() || Array.from(state.selected);
@@ -1887,12 +1898,14 @@ $('#btnTestVisible').addEventListener('click', async () => {
   } catch (err) { if (current()) toast(err.message, 'err'); }
 });
 
+/* 排序 */
 $('#sortMode').addEventListener('change', e => {
   state.sortMode = e.target.value;
   state.nodeOffset = 0;
   if (state.nodeQueryKey !== null) renderNodes();
 });
 
+/* 回车快捷提交 */
 function activateImportMode(tab, focusInput = false) {
     if (tab.dataset.importMode === 'url' && !remoteHttpAvailable()) tab = $('#importTabPaste');
     const mode = tab.dataset.importMode;
@@ -1967,6 +1980,7 @@ function debounce(fn, ms) {
 }
 
 
+/* ---------------- 测活 ---------------- */
 async function runTestAll() {
   if (!isAdmin()) return;
   const epoch = authEpoch;
@@ -2043,6 +2057,8 @@ function startCheckPolling() {
 
 
 
+/* ---------------- 导入 ---------------- */
+/* ---------------- 导入前预览 ---------------- */
 let importPreviewOpen = false;
 let importPreviewOwner = null;
 function importCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
@@ -2769,6 +2785,7 @@ $('#optAutoBackup').addEventListener('change', async e => {
 });
 
 
+/* ---------------- 自动备份管理 ---------------- */
 async function openBackupManager() {
   const mask = $('#backupMask');
   const epoch = authEpoch;
@@ -2919,6 +2936,8 @@ $('#tokenList').addEventListener('click', async e => {
   }
 });
 
+/* ---------------- 设置 ---------------- */
+let settingsLoadRequest = 0;
 const settingWrites = new Map();
 function settingWriteState(key) {
   let value = settingWrites.get(key);
@@ -3137,6 +3156,7 @@ $('#btnWipe').addEventListener('click', async () => {
   } catch (e) { toast(e.message, 'err'); }
 });
 
+/* 备份恢复 */
 let restoreRequest = null;
 $('#restoreFile').addEventListener('change', async e => {
   const input = e.target;
@@ -3178,6 +3198,8 @@ $('#restoreFile').addEventListener('change', async e => {
 });
 
 
+/* ---------------- 全局轮询 ---------------- */
+/* 主题切换 */
 function applyTheme() {
   if (globalThis.SubHubPanelPreferences) {
     globalThis.SubHubPanelPreferences.applyTheme();
@@ -3202,14 +3224,16 @@ for (const button of $$('#btnTheme, #btnAuthTheme')) {
   });
 }
 
+/* 数字键 1-5 快速切换页面（登录框或任一弹窗打开时不响应） */
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey || globalThis.SubHubKeyboardShortcuts?.isOpen() || globalThis.SubHubCommandPalette?.isOpen()) return;
-  if (e.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
-  const map = isAdmin()
+  if (e.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return;
+  const admin = typeof isAdmin === 'function' ? isAdmin() : true;
+  const map = admin
     ? { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' }
     : { '1': 'my-home', '2': 'my-subscription', '3': 'my-nodes', '4': 'my-tools', '5': 'my-account' };
   if (!map[e.key] || !$('#authMask').hidden) return;
-  if (!isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
+  if (typeof isAdmin === 'function' && !isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
   for (const id of ['modalMask', 'detailMask', 'previewMask', 'backupMask', 'selfSecurityMask']) {
     const m = $('#' + id);
     if (m && !m.hidden) return;
@@ -3217,6 +3241,7 @@ document.addEventListener('keydown', e => {
   goto(map[e.key]);
 });
 
+/* Escape only closes the top dialog, including dialogs opened by late requests. */
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
   const top = dialogFocusStack[dialogFocusStack.length - 1];
@@ -3254,6 +3279,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 
+/* ---------------- 角色 / 用户管理 ---------------- */
 function isAdmin() { return state.me.authenticated && state.me.role === 'admin'; }
 
 async function loadMe() {
@@ -3447,6 +3473,7 @@ $('#userList').addEventListener('click', async e => {
 });
 
 
+/* ---------------- 启动 ---------------- */
 async function init() {
   const epoch = authEpoch;
   applyTheme();
