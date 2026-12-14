@@ -176,6 +176,123 @@ test('source cards expose a persistent layout toolbar and grouped view without d
   assert.equal(JSON.parse(storage.get('subhub.source-card-layout.v2.default')).grouped, true);
 });
 
+test('custom groups can be created, renamed, assigned and removed with persisted collapse state', () => {
+  const storage = new Map();
+  const make = () => fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const first = make();
+  const sources = [{ id: 'a', group: '工作' }, { id: 'b', group: '娱乐' }];
+  const box = sourceRows(first, ['a', 'b']);
+  first.api.update(box, sources, { user: 'alice' });
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  const newGroup = toolbar.querySelector('[data-source-card-new-group]');
+  newGroup.value = '稍后处理';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  let saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.deepEqual(saved.groups, ['稍后处理']);
+  assert.equal(toolbar.querySelectorAll('[data-source-card-rename]').length, 1);
+  const cardGroup = box.querySelector('[data-id="a"]').querySelector('[data-source-card-group-select]');
+  cardGroup.value = '稍后处理';
+  cardGroup.dispatch('change', { target: cardGroup });
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.equal(saved.assignments.a, '稍后处理');
+
+  const display = toolbar.querySelector('[data-source-card-group-mode]');
+  display.value = 'grouped';
+  display.dispatch('change', { target: display });
+  const custom = box.querySelector('[data-group="稍后处理"]');
+  assert.equal(custom.querySelectorAll('.sub-source')[0].dataset.id, 'a');
+  const collapse = custom.querySelector('[data-source-card-collapse]');
+  collapse.click();
+  assert.equal(custom.querySelector('.source-card-group-content').hidden, true);
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.ok(saved.collapsed.includes('custom:稍后处理'));
+
+  const renameInput = toolbar.querySelector('[data-source-card-rename-value]');
+  renameInput.value = '固定';
+  toolbar.querySelector('[data-source-card-rename]').click();
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.deepEqual(saved.groups, ['固定']);
+  assert.equal(saved.assignments.a, '固定');
+  assert.ok(saved.collapsed.includes('custom:固定'));
+
+  const restored = make();
+  const restoredBox = sourceRows(restored, ['a', 'b']);
+  restored.api.update(restoredBox, sources, { user: 'alice' });
+  const restoredGroup = restoredBox.querySelector('[data-group="固定"]');
+  const restoredToggle = restoredGroup.querySelector('[data-source-card-collapse]');
+  assert.equal(restoredToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(restoredGroup.querySelector('.source-card-group-content').hidden, true);
+  assert.equal(restoredGroup.querySelector('[data-source-card-group-select]').value, '固定');
+  restoredToggle.click();
+  assert.equal(restoredGroup.querySelector('.source-card-group-content').hidden, false);
+
+  toolbar.querySelector('[data-source-card-delete-group]').click();
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.deepEqual(saved.groups, []);
+  assert.deepEqual(saved.assignments, {});
+
+  const second = make();
+  const secondBox = sourceRows(second, ['a', 'b']);
+  second.api.update(secondBox, sources, { user: 'alice' });
+  assert.equal(secondBox.parentNode.querySelector('[data-source-card-group-mode]').value, 'grouped');
+  const other = make();
+  const otherBox = sourceRows(other, ['a', 'b']);
+  other.api.update(otherBox, sources, { user: 'bob' });
+  assert.equal(otherBox.parentNode.querySelector('[data-source-card-layout-status]').textContent, '可拖拽或使用上移、下移排序。');
+  otherBox.parentNode.querySelector('[data-source-card-reset]').click();
+  assert.equal(storage.has('subhub.source-card-layout.v2.11e8lhw'), true);
+  assert.equal([...storage.keys()].filter(key => key.startsWith('subhub.source-card-layout.')).length, 2);
+});
+
+test('group storage sanitizes malformed values and ignores failed writes', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', '{not-json']]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem() { throw new Error('quota'); } } });
+  const box = sourceRows(view, ['bad']);
+  view.api.update(box, [{ id: 'bad', group: '自动' }]);
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  const input = toolbar.querySelector('[data-source-card-new-group]');
+  input.value = '\u0000';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /不能为空/);
+  input.value = '本次';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /本地保存失败/);
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]').value, '本次');
+  assert.equal(box.querySelectorAll('[data-source-card-group-select]').length, 1);
+});
+
+test('switching or clearing an account discards an unsaved group draft and isolates group management', () => {
+  const storage = new Map();
+  const aliceKey = 'subhub.source-card-layout.v2.11ht1wn';
+  const bobKey = 'subhub.source-card-layout.v2.11e8lhw';
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const sources = [{ id: 'a', group: '工作' }];
+  view.api.update(box, sources, { user: 'alice' });
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  const draft = toolbar.querySelector('[data-source-card-new-group]');
+  const create = toolbar.querySelector('[data-source-card-create-group]');
+  draft.value = '私人分组';
+  create.click();
+  assert.deepEqual(JSON.parse(storage.get(aliceKey)).groups, ['私人分组']);
+  draft.value = '未提交内容';
+  view.api.update(box, sources, { user: 'bob' });
+  assert.equal(draft.value, '');
+  assert.equal(storage.has(bobKey), false);
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]'), null);
+  draft.value = 'Bob 分组';
+  create.click();
+  assert.deepEqual(JSON.parse(storage.get(bobKey)).groups, ['Bob 分组']);
+  draft.value = '未提交 Bob 草稿';
+  view.api.clear();
+  assert.equal(draft.value, '');
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]'), null);
+  assert.equal(toolbar.querySelector('[data-source-card-layout-status]').textContent, '');
+  view.api.update(box, sources, { user: 'alice' });
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]').value, '私人分组');
+  assert.deepEqual(JSON.parse(storage.get(aliceKey)).groups, ['私人分组']);
+});
+
 test('grouped moves preserve interleaved slots and reject cross-group drops with live feedback', () => {
   const storage = new Map();
   const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });

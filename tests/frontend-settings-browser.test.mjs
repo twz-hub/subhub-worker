@@ -127,9 +127,14 @@ function section(document, id, category, labels) {
 
 function fixture() {
   const windowEvents = new Map();
+  const downloads = [], blobs = new Map();
   const document = {
     activeElement: null,
-    createElement(tag) { return new Element(tag, document); },
+    createElement(tag) {
+      const element = new Element(tag, document);
+      if (tag === 'a') element.click = () => downloads.push({ name: element.download, blob: blobs.get(element.href) });
+      return element;
+    },
     getElementById(id) { return elements.get(id) || null; },
   };
   const page = document.createElement('main'); page.id = 'page-settings';
@@ -167,14 +172,25 @@ function fixture() {
   const audit = document.createElement('section');
   const list = document.createElement('ol');
   const status = document.createElement('p');
-  audit.append(list, status);
+  const auditSelect = document.createElement('select');
+  auditSelect.value = 'all';
+  const download = document.createElement('button');
+  const count = document.createElement('span');
+  audit.append(auditSelect, download, count, list, status);
+  elements.set('settingsAuditFilter', auditSelect);
+  elements.set('settingsAuditExport', download);
+  elements.set('settingsAuditMatches', count);
   elements.set('settingsAudit', audit);
   elements.set('settingsAuditList', list);
   elements.set('settingsAuditStatus', status);
   let admin = true;
   let scheduleDirty = false;
   const context = {
-    document,
+    document, Blob, setTimeout: callback => callback(),
+    URL: {
+      createObjectURL(blob) { blobs.set('blob:audit', blob); return 'blob:audit'; },
+      revokeObjectURL(url) { blobs.delete(url); },
+    },
     window: {
       addEventListener(name, callback) { windowEvents.set(name, callback); },
       removeEventListener(name) { windowEvents.delete(name); },
@@ -193,6 +209,8 @@ function fixture() {
   context.SubHubSettingsBrowser.mount();
   return {
     ...context, context, page, search, filter, pending, pendingText, windowEvents, elements, audit, list, status,
+    downloads, blobs, download, auditSelect, count,
+    chooseField(value) { auditSelect.value = value; auditSelect.dispatch('change'); },
     setAdmin(value) { admin = value; },
     setScheduleDirty(value) { scheduleDirty = value; },
     group(key) { return page.querySelectorAll('.settings-group').find(group => group.querySelector('button')?.textContent.startsWith({ all: '外观', runtime: '运行', data: '数据', access: '用户' }[key])); },
@@ -394,4 +412,85 @@ test('account changes invalidate pending confirmation, verification and save cal
     assert.equal(view.status.textContent, '');
     assert.equal(view.SubHubSettingsBrowser.restoring(), false);
   }
+});
+
+test('audit export and restoration share the selected field even for multi-setting saves', async () => {
+  const view = auditFixture();
+  view.save({ check_interval_min: 30, auto_backup: false, last_backup_date: '2026-12-15', clash_secret_set: true });
+  view.save({ auto_sync_min: 45 });
+  view.chooseField('check_interval_min');
+  assert.equal(view.count.textContent, '1/2 条记录');
+  assert.match(view.list.textContent, /检查间隔：5 → 30/);
+  assert.doesNotMatch(view.list.textContent, /备份|密钥|同步/);
+  assert.equal(view.list.querySelector('button').getAttribute('aria-label'), '恢复变更前的值 · 检查间隔');
+  view.download.dispatch('click');
+  assert.equal(view.downloads.length, 1);
+  assert.equal(view.blobs.size, 0);
+  assert.match(view.downloads[0].name, /^subhub-settings-audit-\d{4}-\d{2}-\d{2}\.json$/);
+  assert.equal(view.downloads[0].blob.type, 'application/json');
+  const payload = JSON.parse(await view.downloads[0].blob.text());
+  assert.equal(payload.version, 1);
+  assert.equal(payload.filter, 'check_interval_min');
+  assert.equal(new Date(payload.exportedAt).toISOString(), payload.exportedAt);
+  assert.equal(payload.entries.length, 1);
+  assert.deepEqual(payload.entries[0].changes, { check_interval_min: { before: 5, after: 30 } });
+  assert.equal('backupDay' in payload.entries[0], false);
+  assert.match(view.status.textContent, /导出 1 条/);
+  await view.restore();
+  assert.deepEqual(view.calls[1].patch, { check_interval_min: 5 });
+  assert.equal(view.state.settings.auto_backup, false);
+  assert.equal(view.count.textContent, '2/3 条记录');
+  view.chooseField('check_timeout_s');
+  assert.equal(view.list.children.length, 0);
+  assert.match(view.count.textContent, /当前筛选无结果/);
+  assert.equal(view.download.disabled, true);
+  view.download.dispatch('click');
+  assert.equal(view.downloads.length, 1);
+});
+
+test('audit downloads include only safe values and presence flags, newest first, with no account data', async () => {
+  const view = auditFixture();
+  view.save({ check_interval_min: 10, auto_backup: false, last_backup_date: '2026-12-15',
+    clash_api_url: 'https://private.invalid', clash_api_secret: 'PRIVATE_KEY', clash_secret_set: true });
+  view.save({ auto_sync_min: 15 });
+  view.download.dispatch('click');
+  const json = await view.downloads[0].blob.text();
+  assert.doesNotMatch(json, /private|PRIVATE_KEY|clash_api_secret|owner|authEpoch/);
+  const { entries } = JSON.parse(json);
+  assert.deepEqual(entries.map(entry => entry.id), [2, 1]);
+  assert.equal(entries[1].backupDay, '2026-12-15');
+  assert.deepEqual(entries[1].changes.clash_api_url, { before: false, after: true });
+  assert.deepEqual(entries[1].changes.clash_secret_set, { before: false, after: true });
+  view.chooseField('clash_secret_set');
+  assert.equal(view.list.querySelector('button'), null);
+  view.download.dispatch('click');
+  const filtered = JSON.parse(await view.downloads[1].blob.text());
+  assert.deepEqual(filtered.entries[0].changes, { clash_secret_set: { before: false, after: true } });
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.auditSelect.value, 'all');
+  assert.equal(view.count.textContent, '');
+  assert.equal(view.download.disabled, true);
+});
+
+test('audit export rejects stale or unauthorized actions and releases temporary URLs on download failure', () => {
+  const view = auditFixture();
+  view.save({ check_interval_min: 10 });
+  const create = view.document.createElement;
+  view.document.createElement = tag => {
+    const element = create(tag);
+    if (tag === 'a') element.click = () => { throw Error('PRIVATE_ERROR'); };
+    return element;
+  };
+  view.download.dispatch('click');
+  assert.equal(view.blobs.size, 0);
+  assert.match(view.status.textContent, /无法下载/);
+  assert.doesNotMatch(view.status.textContent, /PRIVATE_ERROR/);
+  view.document.createElement = create;
+  view.setAdmin(false);
+  view.download.dispatch('click');
+  view.setAdmin(true);
+  view.context.authEpoch++;
+  view.download.dispatch('click');
+  assert.deepEqual(view.downloads, []);
+  assert.deepEqual(view.calls, []);
 });

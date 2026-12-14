@@ -22,6 +22,14 @@
     return text.length > 160 ? text.slice(0, 160) : text;
   }
 
+  function safeGroupName(value) {
+    if (typeof value !== 'string') return '';
+    return value.normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 40);
+  }
+
+  function autoGroupKey(name) { return 'auto:' + name; }
+  function customGroupKey(name) { return 'custom:' + name; }
+
   function sourceGroup(source, now = Date.now()) {
     const candidate = source?.group ?? source?.folder ?? source?.category ?? (Array.isArray(source?.tags) ? source.tags[0] : '');
     const text = safeId(candidate).replace(/[\u0000-\u001f\u007f]/g, '').trim();
@@ -44,7 +52,7 @@
   }
 
   function readLayout(user) {
-    const fallback = { order: [], grouped: false };
+    const fallback = { order: [], grouped: false, groups: [], assignments: {}, collapsed: [] };
     try {
       const storage = globalThis.localStorage;
       const parsed = storage?.getItem?.(storageKey(user));
@@ -52,17 +60,47 @@
       const value = JSON.parse(parsed);
       if (!value || typeof value !== 'object') return fallback;
       const order = Array.isArray(value.order) ? [...new Set(value.order.map(safeId).filter(Boolean))].slice(0, 500) : [];
-      return { order, grouped: value.grouped === true };
+      const groups = Array.isArray(value.groups)
+        ? [...new Map(value.groups.slice(0, 20).map(safeGroupName).filter(Boolean).map(name => [name.toLocaleLowerCase(), name])).values()]
+        : [];
+      const validGroups = new Set(groups);
+      const assignments = {};
+      if (value.assignments && typeof value.assignments === 'object' && !Array.isArray(value.assignments)) {
+        for (const [id, group] of Object.entries(value.assignments).slice(0, 500)) {
+          const sourceId = safeId(id), groupName = safeGroupName(group);
+          if (sourceId && validGroups.has(groupName)) assignments[sourceId] = groupName;
+        }
+      }
+      const collapsed = Array.isArray(value.collapsed)
+        ? [...new Set(value.collapsed.filter(key => typeof key === 'string' && /^(?:auto|custom):.{1,160}$/.test(key)))].slice(0, 60)
+        : [];
+      return { order, grouped: value.grouped === true, groups, assignments, collapsed };
     } catch { return fallback; }
+  }
+
+  function normalizeLayout(layout) {
+    if (!layout || typeof layout !== 'object') return { order: [], grouped: false, groups: [], assignments: {}, collapsed: [] };
+    if (!Array.isArray(layout.order)) layout.order = [];
+    if (!Array.isArray(layout.groups)) layout.groups = [];
+    if (!layout.assignments || typeof layout.assignments !== 'object' || Array.isArray(layout.assignments)) layout.assignments = {};
+    if (!Array.isArray(layout.collapsed)) layout.collapsed = [];
+    return layout;
   }
 
   function writeLayout(layout) {
     try {
+      normalizeLayout(layout);
+      const groups = [...new Set(layout.groups.map(safeGroupName).filter(Boolean))].slice(0, 20);
       globalThis.localStorage?.setItem?.(storageKey(layout.user), JSON.stringify({
         order: [...new Set((layout.order || []).map(safeId).filter(Boolean))].slice(0, 500),
         grouped: layout.grouped === true,
+        groups,
+        assignments: Object.fromEntries(Object.entries(layout.assignments || {}).slice(0, 500)
+          .filter(([id, group]) => safeId(id) && groups.includes(safeGroupName(group))).map(([id, group]) => [safeId(id), safeGroupName(group)])),
+        collapsed: [...new Set((layout.collapsed || []).filter(key => /^(?:auto|custom):.{1,160}$/.test(key)))].slice(0, 60),
       }));
-    } catch {}
+      return true;
+    } catch { return false; }
   }
 
   function layoutFor(box, user) {
@@ -73,7 +111,7 @@
       layout.userKey = userKey(user);
       layoutStates.set(box, layout);
     }
-    return layout;
+    return normalizeLayout(layout);
   }
 
   function ensureOrder(layout, list) {
@@ -92,6 +130,13 @@
     }).map(item => item.card);
   }
 
+  function assignedGroup(layout, source, now) {
+    const custom = layout.assignments[safeId(source?.id)];
+    if (custom && layout.groups.includes(custom)) return { key: customGroupKey(custom), name: custom, custom: true };
+    const name = sourceGroup(source, now);
+    return { key: autoGroupKey(name), name, custom: false };
+  }
+
   function restoreCardsToBox(box, cards) {
     for (const card of cards) { card.remove?.(); box.appendChild(card); }
     for (const group of [...box.querySelectorAll('.source-card-group')]) group.remove();
@@ -100,35 +145,54 @@
   function applyLayout(box, subscriptions) {
     const layout = layoutFor(box);
     const cards = orderedCards(box, layout);
-    if (!cards.length) return;
     restoreCardsToBox(box, cards);
+    if (!cards.length) return;
     if (!layout.grouped) return;
     const groups = new Map();
     const byId = new Map(subscriptions.map(source => [safeId(source?.id), source]));
     for (const card of cards) {
-      const groupName = sourceGroup(byId.get(safeId(card.dataset?.id)));
-      let group = groups.get(groupName);
+      const source = byId.get(safeId(card.dataset?.id));
+      const { key, name: groupName, custom } = assignedGroup(layout, source);
+      let group = groups.get(key);
       if (!group) {
         group = create('section');
         group.className = 'source-card-group';
         group.dataset.group = groupName;
-        const heading = create('h3');
-        heading.className = 'source-card-group-title';
-        heading.id = `source-card-group-${++groupSequence}`;
-        heading.textContent = groupName;
+        group.dataset.groupKey = key;
+        const heading = create('div');
+        heading.className = 'source-card-group-heading';
+        const toggle = create('button');
+        toggle.type = 'button';
+        toggle.className = 'source-card-group-title';
+        toggle.dataset.sourceCardCollapse = key;
+        toggle.id = `source-card-group-${++groupSequence}`;
+        toggle.textContent = groupName;
+        toggle.setAttribute('aria-expanded', String(!layout.collapsed.includes(key)));
+        const content = create('div');
+        content.className = 'source-card-group-content';
+        content.id = `${toggle.id}-content`;
+        content.hidden = layout.collapsed.includes(key);
+        toggle.setAttribute('aria-controls', content.id);
+        heading.appendChild(toggle);
+        if (custom) {
+          const marker = create('span');
+          marker.className = 'source-card-custom-group-label';
+          marker.textContent = '自定义';
+          heading.appendChild(marker);
+        }
         group.setAttribute('role', 'group');
-        group.setAttribute('aria-labelledby', heading.id);
-        group.appendChild(heading);
-        groups.set(groupName, group);
+        group.setAttribute('aria-labelledby', toggle.id);
+        group.append(heading, content);
+        groups.set(key, { group, content });
         box.appendChild(group);
       }
       card.remove?.();
-      group.appendChild(card);
+      groups.get(key).content.appendChild(card);
     }
   }
 
   function refreshPositions(box) {
-    const scopes = layoutFor(box).grouped ? box.querySelectorAll('.source-card-group') : [box];
+    const scopes = layoutFor(box).grouped ? box.querySelectorAll('.source-card-group-content') : [box];
     for (const scope of scopes) {
       const cards = scope.querySelectorAll('.sub-source');
       cards.forEach((card, index) => {
@@ -179,6 +243,156 @@
     (control && !control.disabled ? control : card).focus?.({ preventScroll: true });
   }
 
+  function renderGroupManager(box, toolbar, layout) {
+    const list = toolbar?.querySelector?.('[data-source-card-custom-groups]');
+    if (!list) return;
+    list.replaceChildren();
+    list.hidden = !layout.groups.length;
+    for (const name of layout.groups) {
+      const row = create('div');
+      row.className = 'source-card-custom-group-row';
+      const input = create('input');
+      input.type = 'text'; input.maxLength = 40; input.value = name;
+      input.className = 'input source-card-group-name'; input.dataset.sourceCardRenameValue = name;
+      input.setAttribute('aria-label', `重命名自定义分组 ${name}`);
+      const rename = create('button'); rename.type = 'button'; rename.className = 'btn btn-ghost btn-sm';
+      rename.dataset.sourceCardRename = name; rename.textContent = '重命名';
+      const remove = create('button'); remove.type = 'button'; remove.className = 'btn btn-ghost btn-sm';
+      remove.dataset.sourceCardDeleteGroup = name; remove.textContent = '删除分组';
+      remove.setAttribute('aria-label', `删除分组 ${name}，卡片将返回自动分组`);
+      row.append(input, rename, remove); list.appendChild(row);
+    }
+  }
+
+  function validateGroupName(value, layout, original = '') {
+    const name = safeGroupName(value);
+    if (!name) return { error: '分组名称不能为空。' };
+    const duplicate = layout.groups.some(group => group !== original && group.toLocaleLowerCase() === name.toLocaleLowerCase());
+    if (duplicate) return { error: '已有同名分组。' };
+    if (!layout.groups.includes(original) && layout.groups.length >= 20) return { error: '最多创建 20 个自定义分组。' };
+    return { name };
+  }
+
+  function saveGroupLayout(box, layout, message) {
+    const saved = writeLayout(layout);
+    announceLayout(box, saved ? message : `${message}本地保存失败，仅本次有效。`);
+  }
+
+  function toggleGroup(box, key, button) {
+    const layout = layoutFor(box);
+    const collapsed = new Set(layout.collapsed);
+    if (collapsed.has(key)) collapsed.delete(key);
+    else collapsed.add(key);
+    layout.collapsed = [...collapsed];
+    const group = button.closest('.source-card-group');
+    const target = group?.querySelector('.source-card-group-content');
+    const isCollapsed = collapsed.has(key);
+    if (target) target.hidden = isCollapsed;
+    button.setAttribute('aria-expanded', String(!isCollapsed));
+    saveGroupLayout(box, layout, `${button.textContent}分组已${isCollapsed ? '折叠' : '展开'}。`);
+  }
+
+  function updateGroupSelect(select, source, layout) {
+    if (!select) return;
+    const id = safeId(source?.id);
+    const current = layout.assignments[id] && layout.groups.includes(layout.assignments[id]) ? layout.assignments[id] : '';
+    select.replaceChildren();
+    const automatic = create('option');
+    automatic.value = '';
+    automatic.textContent = `自动分组（${sourceGroup(source)}）`;
+    select.appendChild(automatic);
+    for (const name of layout.groups) {
+      const option = create('option');
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    }
+    select.value = current;
+    select.setAttribute('aria-label', `为 ${safeId(source?.name || source?.id) || '订阅源'}选择分组`);
+  }
+
+  function refreshCardGroupSelects(box, layout) {
+    const byId = new Map((layout.sources || []).map(source => [safeId(source?.id), source]));
+    for (const card of box.querySelectorAll('.sub-source')) {
+      const state = cardStates.get(card);
+      const source = byId.get(safeId(card.dataset?.id));
+      if (state?.groupSelect && source) updateGroupSelect(state.groupSelect, source, layout);
+    }
+  }
+
+  function changeCardGroup(box, card, source, value) {
+    const layout = layoutFor(box);
+    const id = safeId(source?.id || card?.dataset?.id);
+    const group = safeGroupName(value);
+    if (group && !layout.groups.includes(group)) return;
+    if (group) layout.assignments[id] = group;
+    else delete layout.assignments[id];
+    applyLayout(box, layout.sources || []);
+    refreshPositions(box);
+    refreshCardGroupSelects(box, layout);
+    const next = card.parentNode.hidden ? card.closest('.source-card-group')?.querySelector('[data-source-card-collapse]') : card.querySelector('[data-source-card-group-select]');
+    next?.focus?.({ preventScroll: true });
+    saveGroupLayout(box, layout, group ? `已将订阅源移入“${group}”分组。` : '已恢复自动分组。');
+  }
+
+  function replaceGroup(layout, original, replacement) {
+    layout.groups = layout.groups.map(group => group === original ? replacement : group);
+    for (const [id, group] of Object.entries(layout.assignments)) {
+      if (group === original) layout.assignments[id] = replacement;
+    }
+    const oldKey = customGroupKey(original);
+    const newKey = customGroupKey(replacement);
+    layout.collapsed = layout.collapsed.map(key => key === oldKey ? newKey : key);
+  }
+
+  function removeGroup(layout, name) {
+    layout.groups = layout.groups.filter(group => group !== name);
+    for (const [id, group] of Object.entries(layout.assignments)) if (group === name) delete layout.assignments[id];
+    layout.collapsed = layout.collapsed.filter(key => key !== customGroupKey(name));
+  }
+
+  function handleGroupManagerClick(box, toolbar, target) {
+    const layout = layoutFor(box);
+    if (target.closest?.('[data-source-card-create-group]')) {
+      const input = toolbar.querySelector('[data-source-card-new-group]');
+      const result = validateGroupName(input?.value, layout);
+      if (result.error) { announceLayout(box, result.error); input?.focus?.(); return; }
+      layout.groups.push(result.name);
+      input.value = '';
+      renderGroupManager(box, toolbar, layout);
+      refreshCardGroupSelects(box, layout);
+      saveGroupLayout(box, layout, `已创建“${result.name}”分组。`);
+      input.focus();
+      return;
+    }
+    const rename = target.closest?.('[data-source-card-rename]');
+    if (rename) {
+      const original = safeGroupName(rename.dataset.sourceCardRename);
+      const input = rename.parentNode?.querySelector?.('[data-source-card-rename-value]');
+      const result = validateGroupName(input?.value, layout, original);
+      if (result.error) { announceLayout(box, result.error); input?.focus?.(); return; }
+      replaceGroup(layout, original, result.name);
+      renderGroupManager(box, toolbar, layout);
+      applyLayout(box, layout.sources || []);
+      refreshPositions(box);
+      refreshCardGroupSelects(box, layout);
+      saveGroupLayout(box, layout, `已将分组重命名为“${result.name}”。`);
+      toolbar.querySelectorAll('[data-source-card-rename-value]')[layout.groups.indexOf(result.name)]?.focus();
+      return;
+    }
+    const remove = target.closest?.('[data-source-card-delete-group]');
+    if (remove) {
+      const name = safeGroupName(remove.dataset.sourceCardDeleteGroup);
+      removeGroup(layout, name);
+      renderGroupManager(box, toolbar, layout);
+      applyLayout(box, layout.sources || []);
+      refreshPositions(box);
+      refreshCardGroupSelects(box, layout);
+      saveGroupLayout(box, layout, `已删除“${name}”分组，卡片已恢复自动分组。`);
+      toolbar.querySelector('[data-source-card-new-group]')?.focus();
+    }
+  }
+
   function createLayoutToolbar(box) {
     const parent = box.parentNode;
     if (!parent || parent.querySelector?.('[data-source-card-layout]')) return parent?.querySelector?.('[data-source-card-layout]') || null;
@@ -192,10 +406,16 @@
     select.setAttribute('aria-label', '订阅源显示方式');
     for (const [value, text] of [['flat', '平铺排序'], ['grouped', '按分组显示']]) { const option = create('option'); option.value = value; option.textContent = text; select.appendChild(option); }
     const reset = create('button'); reset.type = 'button'; reset.className = 'btn btn-ghost btn-sm'; reset.dataset.sourceCardReset = 'true'; reset.textContent = '恢复默认顺序';
+    const manager = create('div'); manager.className = 'source-card-group-manager'; manager.dataset.sourceCardGroupManager = 'true';
+    const managerLabel = create('label'); managerLabel.className = 'source-card-group-manager-label'; managerLabel.textContent = '自定义分组';
+    const newGroup = create('input'); newGroup.type = 'text'; newGroup.className = 'input source-card-group-name'; newGroup.maxLength = 40; newGroup.placeholder = '新分组名称'; newGroup.dataset.sourceCardNewGroup = 'true'; newGroup.setAttribute('aria-label', '新建自定义分组名称');
+    const createGroup = create('button'); createGroup.type = 'button'; createGroup.className = 'btn btn-ghost btn-sm'; createGroup.dataset.sourceCardCreateGroup = 'true'; createGroup.textContent = '添加分组';
+    const groupList = create('div'); groupList.className = 'source-card-custom-groups'; groupList.dataset.sourceCardCustomGroups = 'true'; groupList.hidden = true; groupList.setAttribute('aria-label', '自定义分组列表');
+    managerLabel.append(newGroup, createGroup); manager.append(managerLabel, groupList);
     const status = create('span');
     status.dataset.sourceCardLayoutStatus = 'true';
     status.setAttribute('role', 'status');
-    label.appendChild(select); toolbar.append(status, label, reset);
+    label.appendChild(select); toolbar.append(status, label, reset, manager);
     parent.insertBefore(toolbar, box);
     toolbar.addEventListener('change', event => {
       if (!event.target?.matches?.('[data-source-card-group-mode]')) return;
@@ -203,6 +423,10 @@
       announceLayout(box, layout.grouped ? '分组显示时仅限组内排序。' : '可拖拽或使用上移、下移排序。');
     });
     toolbar.addEventListener('click', event => {
+      if (event.target?.closest?.('[data-source-card-create-group], [data-source-card-rename], [data-source-card-delete-group]')) {
+        handleGroupManagerClick(box, toolbar, event.target);
+        return;
+      }
       if (!event.target?.closest?.('[data-source-card-reset]')) return;
       const layout = layoutFor(box);
       layout.order = (layout.sources || []).map(source => safeId(source?.id)).filter(Boolean);
@@ -367,6 +591,12 @@
     if (!box || boxes.has(box)) return;
     boxes.add(box);
     box.addEventListener('click', event => {
+      const collapse = event.target?.closest?.('[data-source-card-collapse]');
+      if (collapse && box.contains(collapse)) {
+        event.preventDefault();
+        toggleGroup(box, collapse.dataset.sourceCardCollapse, collapse);
+        return;
+      }
       const move = event.target?.closest?.('[data-source-card-move]');
       const movedCard = cardFor(event.target);
       if (move && movedCard) {
@@ -446,7 +676,7 @@
     for (const type of ['pointerup', 'pointercancel', 'pointerleave']) box.addEventListener(type, clearLongPress, { passive: true });
   }
 
-  function enhanceCard(card, subscription, index, now) {
+  function enhanceCard(card, subscription, index, now, box, layout) {
     const info = healthInfo(subscription, now);
     const { expire, known, percent, remaining } = info.traffic;
     if (!cardStates.has(card)) {
@@ -463,6 +693,10 @@
       trigger.setAttribute('aria-haspopup', 'menu');
       trigger.setAttribute('aria-expanded', 'false');
       trigger.setAttribute('aria-keyshortcuts', 'Shift+F10');
+      const groupSelect = create('select');
+      groupSelect.className = 'input source-card-group-select';
+      groupSelect.dataset.sourceCardGroupSelect = 'true';
+      groupSelect.setAttribute('aria-label', '选择订阅源分组');
       const moveUp = create('button');
       moveUp.type = 'button'; moveUp.className = 'btn btn-ghost btn-sm source-card-move'; moveUp.dataset.sourceCardMove = 'up'; moveUp.textContent = '上移';
       moveUp.setAttribute('aria-label', '上移订阅源');
@@ -474,18 +708,20 @@
       if (!details || !actions) return;
       (details.querySelector('.sub-source-name') || details).prepend(badge);
       details.appendChild(expiry);
-      actions.append(moveUp, moveDown, trigger);
+      actions.append(moveUp, moveDown, groupSelect, trigger);
       const progress = card.querySelector('.traffic-bar');
       card.draggable = true;
       card.tabIndex = 0;
       card.setAttribute('aria-roledescription', '可排序订阅源');
-      cardStates.set(card, { badge, expiry, progress, trigger, moveUp, moveDown });
+      groupSelect.addEventListener('change', () => changeCardGroup(box, card, subscription, groupSelect.value));
+      cardStates.set(card, { badge, expiry, progress, trigger, moveUp, moveDown, groupSelect });
     }
-    const { badge, expiry, progress, trigger } = cardStates.get(card);
+    const { badge, expiry, progress, trigger, groupSelect } = cardStates.get(card);
     const state = cardStates.get(card);
     card.setAttribute('role', 'group');
     card.setAttribute('aria-label', `订阅来源 ${index + 1}，${info.label}`);
     state.healthLabel = info.label;
+    updateGroupSelect(groupSelect, subscription, layout);
     trigger.setAttribute('aria-label', `打开订阅来源 ${index + 1} 快捷操作`);
     badge.dataset.state = info.state;
     badge.textContent = info.label;
@@ -508,7 +744,7 @@
     const state = cardStates.get(card);
     if (!state) return;
     if (active?.card === card) closeMenu(false);
-    for (const node of [state.badge, state.expiry, state.moveUp, state.moveDown, state.trigger]) node.remove();
+    for (const node of [state.badge, state.expiry, state.moveUp, state.moveDown, state.groupSelect, state.trigger]) node.remove();
     for (const name of ['role', 'aria-label', 'aria-valuenow', 'aria-valuetext']) state.progress?.removeAttribute(name);
     card.removeAttribute('role');
     card.removeAttribute('aria-label');
@@ -524,12 +760,18 @@
     if (!box || typeof box.querySelectorAll !== 'function') return false;
     bindBox(box);
     const list = Array.isArray(subscriptions) ? subscriptions : [];
+    const previous = layoutStates.get(box);
     const layout = layoutFor(box, options.user);
+    if (previous && previous !== layout) {
+      const draft = box.parentNode?.querySelector?.('[data-source-card-new-group]');
+      if (draft) draft.value = '';
+    }
     layout.sources = list;
     ensureOrder(layout, list);
     createLayoutToolbar(box);
     const toolbar = box.parentNode?.querySelector?.('[data-source-card-layout]');
     if (toolbar) toolbar.hidden = list.length === 0;
+    renderGroupManager(box, toolbar, layout);
     const select = toolbar?.querySelector?.('[data-source-card-group-mode]');
     if (select) select.value = layout.grouped ? 'grouped' : 'flat';
     announceLayout(box, layout.grouped ? '分组显示时仅限组内排序。' : '可拖拽或使用上移、下移排序。');
@@ -539,7 +781,7 @@
     clearLongPress();
     [...box.querySelectorAll('.sub-source')].forEach((card, index) => {
       const source = byId.get(card.dataset?.id);
-      if (source) enhanceCard(card, source, index, now);
+      if (source) enhanceCard(card, source, index, now, box, layout);
       else resetCard(card);
     });
     refreshPositions(box);
@@ -555,7 +797,14 @@
       for (const card of cards) { card.remove?.(); box.appendChild(card); }
       for (const group of [...box.querySelectorAll('.source-card-group')]) group.remove();
       const toolbar = box.parentNode?.querySelector?.('[data-source-card-layout]');
-      if (toolbar) toolbar.hidden = true;
+      if (toolbar) {
+        toolbar.hidden = true;
+        toolbar.querySelector('[data-source-card-new-group]').value = '';
+        toolbar.querySelector('[data-source-card-custom-groups]').replaceChildren();
+        toolbar.querySelector('[data-source-card-layout-status]').textContent = '';
+        toolbar.querySelector('[data-source-card-group-mode]').value = 'flat';
+      }
+      layoutStates.delete(box);
     }
   }
 

@@ -35,6 +35,16 @@
 .settings-group > div > div { min-width: 0; margin-block-end: 10px; }
 .settings-group [data-settings-section] { scroll-margin-top: 6rem; }
 .settings-audit { overflow-wrap: anywhere; }
+.settings-audit-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 10px 4px;
+}
+.settings-audit-controls label { font-weight: 600; }
+.settings-audit-controls .select { flex: 1 1 190px; min-width: 0; }
+.settings-audit-controls .muted { flex: 1 1 180px; min-width: 0; }
 .settings-audit ol { padding-inline-start: 1.5rem; }
 .settings-audit li { padding-block: 8px; border-block-end: 1px solid var(--border); }
 .settings-audit-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

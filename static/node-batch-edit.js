@@ -5,6 +5,7 @@
   const renameLimit = 50;
   const historyLimit = 10;
   const reportLimit = 20;
+  const historyTtl = 30 * 86400000;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const printable = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
   let dependencies = {}, root = null, session = null;
@@ -42,6 +43,107 @@
     if (value !== undefined) node.textContent = value;
     if (className) node.className = className;
     return node;
+  }
+
+  function historyKey(user) {
+    return `subhub.node-batch-undo.v1.${encodeURIComponent(String(user || ''))}`;
+  }
+
+  function validHistory(value, user) {
+    if (!value || value.version !== 1 || value.user !== user || !Array.isArray(value.stack) || value.stack.length > historyLimit ||
+        !Array.isArray(value.report) || value.report.length > reportLimit || !Number.isSafeInteger(value.savedAt) ||
+        value.savedAt > Date.now() || !Number.isSafeInteger(value.sequence) || value.sequence < 0) return false;
+    let previous = 0;
+    for (const record of value.stack) {
+      if (!record || !Number.isSafeInteger(record.batch) || record.batch <= previous || record.batch > value.sequence ||
+          !Number.isSafeInteger(record.time) || record.time > value.savedAt || !Array.isArray(record.rows) ||
+          !record.rows.length || record.rows.length > renameLimit) return false;
+      previous = record.batch;
+      const ids = new Set();
+      for (const row of record.rows) {
+        if (!row || typeof row.id !== 'string' || !row.id || row.id.length > 128 || ids.has(row.id) ||
+            ![row.before, row.after].every(name => typeof name === 'string' && name && name.length <= maxName &&
+              printable(name).trim() === name) || row.before === row.after) return false;
+        ids.add(row.id);
+      }
+    }
+    return value.report.every(item => item && typeof item.time === 'string' && Date.parse(item.time) <= value.savedAt &&
+      new Date(item.time).toISOString() === item.time && Object.keys(item).length === 6 &&
+      ['rename', 'undo'].includes(item.operation) && Number.isSafeInteger(item.batch) && item.batch > 0 && item.batch <= value.sequence &&
+      ['succeeded', 'failed', 'unsubmitted'].every(key => Number.isSafeInteger(item[key]) && item[key] >= 0) &&
+      item.succeeded + item.failed + item.unsubmitted <= renameLimit);
+  }
+
+  function pruneHistory(view) {
+    const cutoff = Date.now() - historyTtl;
+    const count = view.stack.length + view.report.length;
+    view.stack = view.stack.filter(record => record.time > cutoff);
+    view.report = view.report.filter(item => Date.parse(item.time) > cutoff);
+    if (count === view.stack.length + view.report.length) return false;
+    persistHistory(view);
+    view.status.textContent = text('已清理过期的改名记录。', 'Expired rename entries removed.');
+    return true;
+  }
+
+  function loadHistory(view) {
+    try {
+      const storage = globalThis.localStorage;
+      const key = historyKey(view.owner);
+      view.savedHistory = storage.getItem(key);
+      if (view.savedHistory === null) return;
+      let value;
+      try { value = JSON.parse(view.savedHistory); } catch { value = null; }
+      if (!validHistory(value, view.owner)) {
+        storage.removeItem(key);
+        view.savedHistory = null;
+        view.status.textContent = text('撤销历史格式无效，已清理。', 'Invalid undo history was cleared.');
+        return;
+      }
+      view.stack = value.stack;
+      view.report = value.report;
+      view.sequence = value.sequence;
+      pruneHistory(view);
+    } catch {
+      view.persistenceError = true;
+      view.status.textContent = text('本机撤销历史不可读；本次历史仅保留到页面关闭。', 'Local undo history is unavailable. This session will not persist undo history.');
+    }
+  }
+
+  function persistHistory(view) {
+    try {
+      const key = historyKey(view.owner);
+      const storage = globalThis.localStorage;
+      if (storage.getItem(key) !== view.savedHistory) {
+        view.persistenceError = true;
+        return false;
+      }
+      const data = view.stack.length || view.report.length ? JSON.stringify({ version: 1, user: view.owner, savedAt: Date.now(),
+        sequence: view.sequence, stack: view.stack, report: view.report }) : null;
+      if (data === null) storage.removeItem(key);
+      else storage.setItem(key, data);
+      view.savedHistory = data;
+      view.persistenceError = false;
+      return true;
+    } catch {
+      view.persistenceError = true;
+      return false;
+    }
+  }
+
+  async function clearHistory(view) {
+    lock(view, true);
+    try {
+      const accepted = await dependencies.confirm(text('清空本机改名历史', 'Clear local rename history'),
+        text('将移除本账号的全部撤销步骤和操作报告，节点名称保持不变。', 'Remove all undo steps and reports for this account. Node names will not change.'),
+        text('清空历史', 'Clear history'));
+      if (!accepted || !current(view)) return;
+      view.stack = [];
+      view.report = [];
+      view.status.textContent = persistHistory(view) ? text('已清空本机改名历史。', 'Local history cleared.') :
+        text('已清空当前页面，未能清除本机记录，请刷新核对。', 'Cleared this page only. Reload to check local storage.');
+    } finally {
+      if (current(view)) lock(view, false);
+    }
   }
 
   function planFor(view, nodes) {
@@ -104,12 +206,16 @@
     const count = view.stack.length;
     view.undo.disabled = view.discard.disabled = !count;
     view.download.disabled = !view.report.length;
-    view.historyTitle.textContent = text(`改名历史 · ${count} 步可撤销`, `Rename history · ${count} steps available`);
+    view.clearHistory.disabled = !count && !view.report.length;
+    view.storageWarning.hidden = !view.persistenceError;
+    view.historyTitle.textContent = text(`改名历史 · ${count} 步可撤销${view.persistenceError ? ' · 未持久保存' : ''}`,
+      `Rename history · ${count} steps available${view.persistenceError ? ' · not persisted' : ''}`);
     view.history.replaceChildren();
-    for (const { batch, rows } of [...view.stack].reverse()) {
+    for (const { batch, rows, time } of [...view.stack].reverse()) {
       const entry = element('li');
       const details = element('details');
-      details.appendChild(element('summary', text(`第 ${batch} 批 · 待恢复 ${rows.length} 个`, `Batch ${batch} · ${rows.length} to restore`)));
+      details.appendChild(element('summary', text(`第 ${batch} 批 · ${new Date(time).toLocaleString()} · 待恢复 ${rows.length} 个`,
+        `Batch ${batch} · ${new Date(time).toLocaleString()} · ${rows.length} to restore`)));
       const changes = element('ul');
       for (const row of rows) changes.appendChild(element('li', `${row.after} → ${row.before}`));
       details.appendChild(changes);
@@ -149,6 +255,7 @@
 
   async function submitRows(view, rows, record = null) {
     const completed = new Set();
+    let nextRecord = record;
     let failed = 0;
     view.cancel.textContent = record ? text('停止后续撤销', 'Stop remaining restores') : text('停止后续改名', 'Stop remaining renames');
     view.cancel.hidden = view.cancel.disabled = view.stopped = false;
@@ -162,7 +269,20 @@
       view.status.textContent = `${label} ${completed.size + failed + 1} / ${rows.length}`;
       try {
         await dependencies.post('/api/nodes/rename', { id: row.id, name: record ? row.before : row.after });
+        if (!current(view)) return;
         completed.add(row);
+        if (record) {
+          record.rows = record.rows.filter(item => item !== row);
+          if (!record.rows.length) view.stack.pop();
+        } else {
+          if (!nextRecord) {
+            nextRecord = { batch: ++view.sequence, time: Date.now(), rows: [] };
+            view.stack.push(nextRecord);
+            if (view.stack.length > historyLimit) view.stack.shift();
+          }
+          nextRecord.rows.push({ id: row.id, before: row.before, after: row.after });
+        }
+        persistHistory(view);
       } catch { failed++; }
       if (!current(view)) return;
       view.progress.value = completed.size + failed;
@@ -173,19 +293,15 @@
       const row = confirmed.get(node.id);
       if (row && node.name === (record ? row.after : row.before)) node.name = record ? row.before : row.after;
     }
-    const batch = record ? record.batch : ++view.sequence;
+    const batch = nextRecord?.batch ?? ++view.sequence;
     const succeeded = completed.size;
     const unsubmitted = rows.length - succeeded - failed;
     view.report.push({ time: new Date().toISOString(), operation: record ? 'undo' : 'rename', batch, succeeded, failed, unsubmitted });
     if (view.report.length > reportLimit) view.report.shift();
-    if (record) {
-      record.rows = rows.filter(row => !completed.has(row));
-      if (!record.rows.length) view.stack.pop();
-    } else {
-      if (succeeded) view.stack.push({ batch, rows: [...completed] });
-      if (view.stack.length > historyLimit) view.stack.shift();
+    if (!record) {
       for (const field of Object.values(view.fields)) field.value = '';
     }
+    persistHistory(view);
     view.cancel.hidden = true;
     view.status.textContent = (record ? text('已恢复', 'Restored') : text('已改名', 'Renamed')) +
       text(` ${succeeded} 个，失败 ${failed} 个，未提交 ${unsubmitted} 个。`, ` ${succeeded}, failed ${failed}, unsubmitted ${unsubmitted}.`);
@@ -220,6 +336,7 @@
       if (!current(view) || !accepted) return;
       if (discard) {
         view.stack.pop();
+        persistHistory(view);
         view.status.textContent = text('已移除恢复记录，节点未变。', 'Restore entry removed. Nodes unchanged.');
         return;
       }
@@ -267,7 +384,7 @@
 
   function build() {
     const view = { owner: dependencies.getUser(), epoch: dependencies.epoch(), fields: {}, buttons: [], busy: false,
-      stack: [], report: [], sequence: 0 };
+      stack: [], report: [], sequence: 0, persistenceError: false };
     session = view;
     const controls = element('div', undefined, 'node-batch-edit-controls');
     for (const [name, caption] of [['find', text('查找文字', 'Find text')], ['replace', text('替换为', 'Replace with')],
@@ -284,7 +401,11 @@
     const action = (caption, callback, style = 'btn-ghost', parent = actions) => {
       const button = element('button', caption, 'btn ' + style);
       button.type = 'button';
-      button.addEventListener('click', () => { if (current(view) && !view.busy) return callback(); });
+      button.addEventListener('click', () => {
+        if (!current(view) || view.busy) return;
+        if (pruneHistory(view)) renderHistory(view);
+        if (!button.disabled) return callback();
+      });
       view.buttons.push(button);
       parent.appendChild(button);
       return button;
@@ -314,21 +435,26 @@
     view.cancel.type = 'button';
     view.cancel.addEventListener('click', () => { view.stopped = true; view.cancel.disabled = true; });
     view.progress.hidden = view.cancel.hidden = true;
+    loadHistory(view);
     const history = element('section', undefined, 'node-batch-edit-history');
     const historyActions = element('div', undefined, 'node-batch-edit-actions');
     view.undo = action(text('撤销上一步改名', 'Undo last rename'), () => undo(view), 'btn-primary', historyActions);
     view.discard = action(text('放弃本步撤销', 'Discard this step'), () => undo(view, true), 'btn-ghost', historyActions);
     view.download = action(text('导出操作报告 JSON', 'Export report JSON'), () => exportReport(view), 'btn-ghost', historyActions);
+    view.clearHistory = action(text('清空本机改名历史', 'Clear local rename history'), () => clearHistory(view), 'btn-danger-ghost', historyActions);
     view.historyTitle = element('h3');
+    view.storageWarning = element('p', text('本机存储不可用或其他页面已更新记录，本页改动未保存。',
+      'Storage is unavailable or another tab changed the history. Changes in this page are not saved.'));
+    view.storageWarning.setAttribute('role', 'status');
     view.history = element('ol');
     const log = element('details');
     view.logTitle = element('summary');
     view.log = element('ul');
     log.append(view.logTitle, view.log);
     history.append(view.historyTitle, element('p', text(
-      `按最新批次逐步恢复，可展开查看名称。仅本页保留最近 ${historyLimit} 批成功项与 ${reportLimit} 条统计，刷新页面或退出后清空。`,
-      `Undo newest first. Expand to view names. The last ${historyLimit} successful batches and ${reportLimit} reports are cleared on reload or sign-out.`)),
-      view.history, historyActions, log);
+      `按最新批次逐步恢复。本机按账号保留最近 ${historyLimit} 批的节点 ID、改名前后名称和 ${reportLimit} 条统计，超过 ${historyTtl / 86400000} 天的记录在下次使用时清理。`,
+      `Undo newest first. This browser keeps node IDs and names for ${historyLimit} batches and ${reportLimit} reports per account. Entries expire after ${historyTtl / 86400000} days and are removed on next use.`)),
+      view.storageWarning, view.history, historyActions, log);
     renderHistory(view);
     root.append(element('h2', text('批量编辑所选节点', 'Edit selected nodes')),
       element('p', text('先替换全部匹配文字，再添加前后缀。留空查找可仅添加前后缀。',
@@ -348,7 +474,7 @@
       clear();
       if (!dependencies.authorized?.() || !dependencies.getUser?.()) return;
       build();
-    }
+    } else if (!session.busy && pruneHistory(session)) renderHistory(session);
     preview(session);
   }
 

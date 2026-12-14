@@ -14,6 +14,7 @@ function fixture() {
     constructor(text = '', value = '') { this.textContent = text; this.value = value; }
     replaceChildren(...items) { this.children = items; }
     appendChild(item) { this.children.push(item); return item; }
+    set id(value) { fields[value] = this; }
     addEventListener(type, listener) { this.events[type] = listener; }
     setAttribute(name, value) { this[name] = value; }
     click() { download.filename = this.download; }
@@ -33,6 +34,7 @@ function fixture() {
   };
   storage.getItem = key => storage.get(key) ?? null;
   storage.setItem = (key, value) => storage.set(key, value);
+  storage.removeItem = key => storage.delete(key);
   runInNewContext(source, context);
   const api = context.SubHubImportTemplates;
   const pick = index => {
@@ -308,4 +310,134 @@ test('late template file reads cannot replace a newer preview or outlive the acc
   assert.equal(fields.templateImportPreview.hidden, true);
   assert.equal(fields.templateImportPreview.children.length, 0);
   assert.equal(storage.size, 0);
+});
+
+test('template versions compare all settings and require explicit, reversible rollback after reload', () => {
+  const { api, fields, save, pick, document } = fixture();
+  api.mount('alice');
+  save();
+  assert.equal(fields.templateVersionPicker.hidden, true);
+  fields.templateFormat.value = 'links';
+  fields.templateGroup.value = '外出';
+  fields.templateMinimum.value = '24';
+  fields.templateVersionSave.events.click();
+  const updated = { ...api.snapshot() };
+  assert.deepEqual(updated, { name: template.name, format: 'links', group: '外出', minimum: 24 });
+  assert.equal(document.activeElement, fields.templateVersionPicker);
+  api.clear();
+  assert.equal(fields.templateVersionPicker.children.length, 0);
+  assert.equal(fields.templateVersionDiff.children.length, 0);
+  api.mount('bob');
+  save();
+  assert.equal(fields.templateVersionPicker.children.length, 0);
+  api.mount('alice');
+  pick(6);
+  assert.deepEqual({ ...api.snapshot() }, updated);
+  const diff = fields.templateVersionDiff.children.map(row => row.textContent).join('\n');
+  assert.match(diff, /分享链接列表 → Clash YAML/);
+  assert.match(diff, /外出 → 工作/);
+  assert.match(diff, /24 → 12/);
+  fields.templateVersionRollback.events.click();
+  assert.equal(document.activeElement, fields.templateVersionCancel);
+  fields.templateVersionCancel.events.click();
+  fields.templateVersionApply.events.click();
+  assert.deepEqual({ ...api.snapshot() }, updated);
+  fields.templateVersionRollback.events.click();
+  fields.templateVersionApply.events.click();
+  assert.deepEqual({ ...api.snapshot() }, template);
+  assert.equal(fields.templateVersionPicker.children.length, 2);
+  assert.match(fields.templateVersionDiff.children[1].textContent, /工作 → 外出/);
+  fields.templateVersionRollback.events.click();
+  fields.templateVersionApply.events.click();
+  assert.deepEqual({ ...api.snapshot() }, updated);
+});
+
+test('confirmed file replacements archive previous versions but JSON exports omit history and drafts', async () => {
+  const { api, fields, save, pick, openFile, preview, download, storage } = fixture();
+  api.mount('alice');
+  save();
+  const changed = { ...template, group: '新分组' };
+  await openFile({ version: 1, templates: [changed] });
+  preview()[0].children[1].value = 'replace';
+  assert.equal(fields.templateVersionPicker.children.length, 0);
+  fields.templateGroup.value = 'private draft';
+  fields.templateImportApply.events.click();
+  assert.equal(fields.templatePicker.value, 'draft');
+  assert.equal(fields.templateVersionPicker.children.length, 0);
+  pick(6);
+  assert.equal(fields.templateVersionPicker.children.length, 1);
+  assert.match(fields.templateVersionDiff.children[0].textContent, /相同/);
+  assert.match(fields.templateVersionDiff.children[1].textContent, /新分组 → 工作/);
+  assert.doesNotMatch([...storage.values()].join(''), /private draft/);
+  fields.templateExport.events.click();
+  assert.deepEqual(JSON.parse(await download.content.text()), { version: 1, templates: [changed] });
+});
+
+test('version bounds apply per template, deletion clears its history and selection invalidates rollback', () => {
+  const { api, fields, save, pick, storage } = fixture();
+  api.mount('alice');
+  save();
+  for (let minimum = 13; minimum <= 24; minimum++) {
+    fields.templateMinimum.value = String(minimum);
+    fields.templateVersionSave.events.click();
+  }
+  assert.equal(fields.templateVersionPicker.children.length, 10);
+  fields.templateVersionPicker.value = '9';
+  fields.templateVersionPicker.events.change();
+  assert.match(fields.templateVersionDiff.children[2].textContent, /24 → 14/);
+  fields.templateVersionRollback.events.click();
+  fields.templateVersionPicker.value = '0';
+  fields.templateVersionPicker.events.change();
+  fields.templateVersionApply.events.click();
+  assert.equal(api.snapshot().minimum, 24);
+  save({ ...template, name: '备份' });
+  assert.equal(fields.templateVersionPicker.children.length, 0);
+  fields.templateGroup.value = '备份 A';
+  fields.templateVersionSave.events.click();
+  pick(6);
+  fields.templateDelete.events.click();
+  assert.doesNotMatch([...storage.values()].join(''), /办公/);
+  pick(6);
+  assert.equal(fields.templateVersionPicker.children.length, 1);
+  fields.templateDelete.events.click();
+  assert.equal(storage.size, 1);
+});
+
+test('rollback protects drafts and detects history changes made by another tab', () => {
+  const { api, fields, save, pick, storage } = fixture();
+  api.mount('alice');
+  save();
+  fields.templateGroup.value = '新';
+  fields.templateVersionSave.events.click();
+  fields.templateVersionRollback.events.click();
+  fields.templateName.value = '另存草稿';
+  fields.templateVersionApply.events.click();
+  assert.match(fields.templateStatus.textContent, /未保存的草稿/);
+  assert.equal(fields.templateName.value, '另存草稿');
+  pick(6);
+  fields.templateVersionRollback.events.click();
+  const key = [...storage.keys()].find(name => name.includes('history'));
+  storage.set(key, '[]');
+  fields.templateVersionApply.events.click();
+  assert.match(fields.templateStatus.textContent, /刷新核对/);
+  assert.equal(storage.get(key), '[]');
+  assert.equal(api.snapshot().group, '新');
+});
+
+test('failed library writes undo the accompanying version write and preserve edited fields', () => {
+  const { api, fields, save, storage } = fixture();
+  api.mount('alice');
+  save();
+  const key = [...storage.keys()][0];
+  storage.setItem = (name, value) => {
+    if (name === key) throw Error('quota');
+    storage.set(name, value);
+  };
+  fields.templateGroup.value = '待保存';
+  fields.templateVersionSave.events.click();
+  assert.match(fields.templateStatus.textContent, /未修改/);
+  assert.equal(fields.templateGroup.value, '待保存');
+  assert.equal(fields.templateVersionPicker.children.length, 0);
+  assert.equal(storage.size, 1);
+  assert.deepEqual(JSON.parse(storage.get(key)), [template]);
 });

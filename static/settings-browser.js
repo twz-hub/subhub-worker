@@ -29,7 +29,7 @@
     clash_api_url: 'Clash 接口地址', clash_secret_set: 'Clash 访问密钥',
   };
   const element = id => document.getElementById(id);
-  let search, category = 'all', pending = false, editingClash = false;
+  let search, category = 'all', pending = false, editingClash = false, auditFilter = 'all';
   let auditRestoring = false, auditDeps = {}, auditSequence = 0;
   const auditHistory = [];
   const safeRanges = { check_interval_min: [0, 1440], check_timeout_s: [1, 10], auto_disable_n: [0, 99],
@@ -142,6 +142,45 @@
     return `${fieldNames[field]}：${displayValue(field, before)} → ${displayValue(field, after)}`;
   }
 
+  function filteredAudit() {
+    if (!isAdmin()) return [];
+    return auditHistory.filter(entry => entry.owner === authEpoch &&
+      (auditFilter === 'all' || Object.hasOwn(entry.changes, auditFilter))).reverse();
+  }
+
+  function visibleChanges(entry) {
+    return auditFilter === 'all' ? entry.changes : { [auditFilter]: entry.changes[auditFilter] };
+  }
+
+  function exportAudit() {
+    const status = element('settingsAuditStatus');
+    const entries = filteredAudit().map(entry => {
+      const changes = visibleChanges(entry);
+      const result = { id: entry.id, time: new Date(entry.time).toISOString(), label: entry.label, changes };
+      if (changes.auto_backup && entry.backupDay) result.backupDay = entry.backupDay;
+      return result;
+    });
+    if (!entries.length) {
+      if (status) status.textContent = '当前筛选没有可导出的记录。';
+      return;
+    }
+    try {
+      const payload = JSON.stringify({ version: 1, filter: auditFilter, exportedAt: new Date().toISOString(), entries }, null, 2);
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(new Blob([payload], { type: 'application/json' }));
+      try {
+        link.href = url;
+        link.download = `subhub-settings-audit-${new Date().toISOString().slice(0, 10)}.json`;
+        link.click();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      if (status) status.textContent = `已请求导出 ${entries.length} 条设置审计记录；敏感值已脱敏。`;
+    } catch {
+      if (status) status.textContent = '无法下载审计记录，请检查浏览器下载权限。';
+    }
+  }
+
   function renderAudit() {
     const list = element('settingsAuditList');
     const panel = element('settingsAudit');
@@ -149,18 +188,25 @@
     const focused = list.contains(document.activeElement) && document.activeElement.dataset.auditEntry;
     list.replaceChildren();
     if (auditHistory.length && auditHistory[0].owner !== authEpoch) auditHistory.length = 0;
+    const entries = filteredAudit();
+    const match = element('settingsAuditMatches');
+    const download = element('settingsAuditExport');
+    if (download) download.disabled = !entries.length;
     panel.hidden = !search || !auditHistory.length || !isAdmin();
+    if (match) match.textContent = panel.hidden ? '' : `${entries.length}/${auditHistory.length} 条记录` +
+      (entries.length ? '' : '（当前筛选无结果）');
     if (panel.hidden) return;
-    for (const entry of [...auditHistory].reverse()) {
+    for (const entry of entries) {
       const item = document.createElement('li');
       const line = document.createElement('div');
       line.className = 'settings-audit-item';
       const summary = document.createElement('span');
-      const labels = Object.entries(entry.changes).map(([field, value]) => describe(field, value.before, value.after));
+      const changes = visibleChanges(entry);
+      const labels = Object.entries(changes).map(([field, value]) => describe(field, value.before, value.after));
       summary.textContent = `${entry.label} · ${new Date(entry.time).toLocaleString()} · ${labels.join('；')}`;
-      if (entry.backupDay) summary.textContent += ` · 当时最近备份 ${entry.backupDay}（上海时间）`;
+      if (changes.auto_backup && entry.backupDay) summary.textContent += ` · 当时最近备份 ${entry.backupDay}（上海时间）`;
       line.appendChild(summary);
-      const fields = Object.keys(entry.changes).filter(field => safeFields.has(field));
+      const fields = Object.keys(changes).filter(field => safeFields.has(field));
       if (fields.length && auditDeps.post) {
         const button = document.createElement('button');
         button.type = 'button'; button.className = 'btn btn-ghost btn-sm';
@@ -304,6 +350,13 @@
       for (const button of element('settingsPending').querySelectorAll('[data-review]')) {
         button.addEventListener('click', () => review(button.dataset.review));
       }
+      const auditSelect = element('settingsAuditFilter');
+      auditSelect?.addEventListener('change', () => {
+        auditFilter = auditSelect.value;
+        element('settingsAuditStatus').textContent = '';
+        renderAudit();
+      });
+      element('settingsAuditExport')?.addEventListener('click', exportAudit);
       const checkDraft = event => {
         if (clashFields.includes(event.target.id)) updateClashDraft();
         else if (event.target.closest('#panelShortcutSettingsMount, [data-settings-section="runtime"]')) changes();
@@ -327,6 +380,9 @@
     element('settingsPendingText').textContent = '';
     const auditStatus = element('settingsAuditStatus');
     if (auditStatus) auditStatus.textContent = '';
+    auditFilter = 'all';
+    const auditSelect = element('settingsAuditFilter');
+    if (auditSelect) auditSelect.value = auditFilter;
     renderAudit();
     setSettingsCategory('all');
   }

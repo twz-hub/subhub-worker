@@ -8,8 +8,10 @@
   const builtins = Array.from(formats, ([format, name]) => ({ name, format, group: '', minimum: 0 }));
   const limit = 20;
   const fileLimit = 64 * 1024;
+  const versionLimit = 10;
   let controls, storageKey = null, saved = [];
   let pending = null, readSequence = 0, storedText;
+  let historyKey, historyText, versions = [], rollback = null;
 
   function validText(value, length) {
     return typeof value === 'string' && value.length <= length &&
@@ -20,17 +22,24 @@
     return Number.isInteger(value) && value >= 0 && value <= 5000;
   }
 
+  function sameSettings(first, second) {
+    return first.format === second.format && first.group === second.group && first.minimum === second.minimum;
+  }
+
+  function validTemplate(row) {
+    return row && formats.has(row.format) && validText(row.name, 32) && row.name.trim() &&
+      validText(row.group, 40) && validMinimum(row.minimum);
+  }
+
   function restore() {
     if (!storageKey) return [];
     try {
       const raw = localStorage.getItem(storageKey);
       const rows = JSON.parse(raw ?? '[]');
       if (Array.isArray(rows)) {
-        const restored = rows.slice(0, limit).filter(row =>
-          row && formats.has(row.format) && validText(row.name, 32) && row.name.trim() &&
-          validText(row.group, 40) && validMinimum(row.minimum)
-        ).map(({ name, format, group, minimum }) => ({ name, format, group, minimum }));
-        if (restored.length === rows.length) storedText = raw;
+        const restored = rows.slice(0, limit).filter(validTemplate)
+          .map(({ name, format, group, minimum }) => ({ name, format, group, minimum }));
+        if (new Set(restored.map(row => row.name)).size === rows.length) storedText = raw;
         return restored;
       }
     } catch {
@@ -39,23 +48,72 @@
     return [];
   }
 
+  function restoreVersions() {
+    historyText = undefined;
+    if (!storageKey) return [];
+    try {
+      historyText = localStorage.getItem(historyKey);
+      const rows = JSON.parse(historyText ?? '[]');
+      if (Array.isArray(rows) && rows.length <= limit * versionLimit) {
+        const valid = rows.filter(row => validTemplate(row) && Object.keys(row).length === 5 &&
+          Number.isSafeInteger(row.time) && row.time > 0 && row.time <= 8640000000000000);
+        return saved.flatMap(item => valid.filter(row => row.name === item.name).slice(0, versionLimit));
+      }
+    } catch {
+      controls.Status.textContent ||= '无法读取模板版本记录，仍可复用当前模板。';
+    }
+    return [];
+  }
+
+  function nextVersions(next) {
+    return next.flatMap(row => {
+      const previous = saved.find(item => item.name === row.name);
+      if (!previous) return [];
+      const entries = versions.filter(item => item.name === row.name);
+      if (!sameSettings(previous, row)) entries.unshift({ ...previous, time: Date.now() });
+      return entries.slice(0, versionLimit);
+    });
+  }
+
+  function writeVersions(text) {
+    if (text === null) localStorage.removeItem(historyKey);
+    else localStorage.setItem(historyKey, text);
+  }
+
   function persist(next) {
     if (!storageKey) return false;
+    let wroteVersions = false;
     try {
-      if (storedText !== localStorage.getItem(storageKey)) {
+      if (storedText !== localStorage.getItem(storageKey) || historyText !== localStorage.getItem(historyKey)) {
         controls.Status.textContent = '本机模板已变更或无法完整读取，模板库未修改。请刷新核对后重试。';
         return false;
       }
       const text = JSON.stringify(next);
+      const history = nextVersions(next);
+      const serialized = history.length ? JSON.stringify(history) : null;
+      if (serialized !== historyText) {
+        writeVersions(serialized);
+        wroteVersions = true;
+      }
       localStorage.setItem(storageKey, text);
       storedText = text;
+      historyText = serialized;
+      versions = history;
       saved = next;
-      closeTransfer();
-      return true;
     } catch {
+      if (wroteVersions) {
+        try {
+          writeVersions(historyText);
+        } catch {
+          controls.Status.textContent = '模板库未修改，版本记录写入异常。请刷新核对后重试。';
+          return false;
+        }
+      }
       controls.Status.textContent = '本机存储不可用，模板库未修改。';
       return false;
     }
+    closeTransfer();
+    return true;
   }
 
   function snapshot() {
@@ -74,7 +132,150 @@
     return builtins[index] || saved[index - builtins.length] || builtins[0];
   }
 
+  function hasDraft(row) {
+    return Boolean(controls.Name.value) || controls.Format.value !== row.format ||
+      controls.Group.value !== row.group || controls.Minimum.value !== String(row.minimum);
+  }
+
+  function selectedVersion() {
+    const selected = selectedTemplate();
+    if (!saved.includes(selected)) return null;
+    return versions.filter(row => row.name === selected.name)[Number(controls.VersionPicker.value)];
+  }
+
+  function disarmRollback() {
+    rollback = null;
+    controls.VersionApply.hidden = controls.VersionCancel.hidden = true;
+    controls.VersionRollback.hidden = !selectedVersion();
+  }
+
+  function compareVersion() {
+    disarmRollback();
+    const current = selectedTemplate();
+    const target = selectedVersion();
+    const diff = controls.VersionDiff;
+    diff.replaceChildren();
+    diff.hidden = !target;
+    if (!target) return;
+    const fields = [
+      ['格式', formats.get(current.format), formats.get(target.format)],
+      ['分组', current.group, target.group],
+      ['至少新增', current.minimum, target.minimum],
+    ];
+    for (const [label, before, after] of fields) {
+      const item = document.createElement('li');
+      const from = before === '' ? '（空，自动分组）' : before;
+      const to = after === '' ? '（空，自动分组）' : after;
+      item.textContent = `${label}　${from}` + (before === after ? '（相同）' : ` → ${to}`);
+      if (before !== after) item.className = 'template-version-change';
+      diff.appendChild(item);
+    }
+    controls.VersionRollback.disabled = sameSettings(current, target);
+  }
+
+  function showVersions() {
+    const selected = selectedTemplate();
+    const local = saved.includes(selected);
+    const entries = local ? versions.filter(row => row.name === selected.name) : [];
+    controls.Versions.hidden = !local;
+    controls.VersionTitle.textContent = local ? `「${selected.name}」版本历史 · ${entries.length}/${versionLimit}` : '';
+    controls.VersionPicker.replaceChildren(...entries.map((row, index) =>
+      new Option(`前 ${index + 1} 版 · ${new Date(row.time).toLocaleString()} 存档`, String(index))));
+    controls.VersionPicker.value = entries.length ? '0' : '';
+    controls.VersionPicker.hidden = !entries.length;
+    controls.VersionHint.textContent = entries.length ? '当前保存值 → 选中版本。回滚前会存档当前值。' : '修改参数后可保存新版本。';
+    compareVersion();
+  }
+
+  function updateVersion(target, message) {
+    const selected = selectedTemplate();
+    if (!saved.includes(selected)) return;
+    const { format, group, minimum } = target;
+    const next = saved.map(row => row === selected ? { name: row.name, format, group, minimum } : row);
+    if (!persist(next)) return;
+    apply();
+    controls.Status.textContent = message;
+    controls.VersionPicker.focus();
+  }
+
+  function saveVersion() {
+    const row = snapshot();
+    if (!row) return indicate();
+    if (controls.Name.value) {
+      controls.Status.textContent = '另存请使用「另存模板」。更新所选模板前请清空新名称。';
+      controls.Name.focus();
+      return;
+    }
+    if (sameSettings(row, selectedTemplate())) {
+      controls.Status.textContent = '参数未改变，未创建新版本。';
+      return;
+    }
+    updateVersion(row, '已保存新版本，上一个版本可在本机回滚。');
+  }
+
+  function requestRollback() {
+    const target = selectedVersion();
+    const selected = selectedTemplate();
+    if (!target || sameSettings(target, selected)) return;
+    if (hasDraft(selected)) {
+      disarmRollback();
+      controls.Status.textContent = '存在未保存的草稿，请先保存或重新选择模板后再回滚。';
+      return;
+    }
+    rollback = target;
+    controls.VersionRollback.hidden = true;
+    controls.VersionApply.hidden = controls.VersionCancel.hidden = false;
+    controls.Status.textContent = `回滚「${selected.name}」将替换当前保存值，请核对差异。`;
+    controls.VersionCancel.focus();
+  }
+
+  function confirmRollback() {
+    if (!rollback || rollback !== selectedVersion()) return disarmRollback();
+    if (hasDraft(selectedTemplate())) return requestRollback();
+    updateVersion(rollback, '已回滚至所选版本，回滚前的值已存入版本历史。');
+  }
+
+  function buildVersions() {
+    const section = document.createElement('section');
+    controls.Versions = section;
+    section.className = 'template-versions';
+    section.setAttribute('aria-labelledby', 'templateVersionTitle');
+    function add(tag, name, label, handler) {
+      const node = document.createElement(tag);
+      node.id = 'template' + name;
+      if (label) node.textContent = label;
+      if (handler) {
+        node.type = 'button';
+        node.className = 'btn btn-ghost';
+        node.addEventListener('click', handler);
+      }
+      controls[name] = node;
+      section.appendChild(node);
+      return node;
+    }
+    add('strong', 'VersionTitle');
+    add('button', 'VersionSave', '保存为新版本', saveVersion);
+    add('p', 'VersionPolicy', `每个模板在本机保留最近 ${versionLimit} 个旧版本，同名替换也会存档。删除模板同时移除历史，导出不含历史。`);
+    const picker = add('select', 'VersionPicker');
+    picker.className = 'input select';
+    picker.setAttribute('aria-label', '选择历史版本以比较差异');
+    picker.addEventListener('change', compareVersion);
+    add('p', 'VersionHint');
+    const diff = add('ul', 'VersionDiff');
+    diff.setAttribute('aria-live', 'polite');
+    diff.setAttribute('aria-label', '当前模板与历史版本差异');
+    add('button', 'VersionRollback', '回滚到所选版本', requestRollback);
+    add('button', 'VersionCancel', '取消回滚', () => {
+      disarmRollback();
+      controls.Status.textContent = '已取消回滚，保存值未改变。';
+      controls.VersionRollback.focus();
+    });
+    add('button', 'VersionApply', '确认回滚', confirmRollback).className = 'btn btn-primary';
+    controls.root.appendChild(section);
+  }
+
   function indicate() {
+    disarmRollback();
     const current = snapshot();
     controls.Active.textContent = current ? current.name + (current.group ? ' · ' + current.group : '') : '参数无效，将使用默认导入';
     controls.Status.textContent = current ? '预览时将核对格式与新增数量，仍可调整分组。' : '请检查分组和新增预期（0–5000 的整数）。';
@@ -89,6 +290,7 @@
     controls.Delete.disabled = !saved.includes(row);
     controls.Name.value = '';
     indicate();
+    showVersions();
   }
 
   function refreshChoices(index) {
@@ -208,7 +410,7 @@
     pending = rows.map(row => {
       const index = saved.findIndex(item => item.name === row.name);
       const local = saved[index];
-      const same = local && local.format === row.format && local.group === row.group && local.minimum === row.minimum;
+      const same = local && sameSettings(local, row);
       const item = document.createElement('li');
       item.className = 'template-transfer-row';
       const summary = document.createElement('span');
@@ -235,6 +437,7 @@
 
   async function importTemplates() {
     const file = controls.ImportFile.files?.[0];
+    disarmRollback();
     closeTransfer();
     if (!file || !storageKey) return;
     if (!file.size || file.size > fileLimit) {
@@ -276,14 +479,16 @@
     if (controls.ImportApply.disabled) return;
     const index = controls.Picker.value;
     const selected = selectedTemplate();
-    const edited = controls.Name.value || controls.Format.value !== selected.format ||
-      controls.Group.value !== selected.group || controls.Minimum.value !== String(selected.minimum);
+    const edited = hasDraft(selected);
     if (!persist(next)) return;
     const replaced = selectedTemplate() !== selected;
     const keepDraft = index === 'draft' || (replaced && edited);
     refreshChoices(keepDraft ? 'draft' : index);
     if (replaced && !keepDraft) apply();
-    else indicate();
+    else {
+      indicate();
+      showVersions();
+    }
     controls.Status.textContent = `模板已合并，本机共 ${saved.length} 个。` +
       (keepDraft ? '已保留草稿，请从列表重新选择模板以应用替换值。' : replaced ? '已应用当前模板的新值。' : '请从列表选择模板复用。');
     controls.Picker.focus();
@@ -299,6 +504,8 @@
         controls[name] = document.getElementById('template' + name);
       }
       controls.Format.replaceChildren(...Array.from(formats, ([format, label]) => new Option(label, format)));
+      buildVersions();
+      controls.Name.addEventListener('input', disarmRollback);
       controls.Picker.addEventListener('change', apply);
       controls.Save.addEventListener('click', save);
       controls.Delete.addEventListener('click', remove);
@@ -315,10 +522,12 @@
     closeTransfer();
     storedText = undefined;
     storageKey = key;
+    historyKey = user ? 'subhub.import-template-history.v1.' + encodeURIComponent(user) : '';
     controls.root.hidden = false;
     controls.Save.disabled = !storageKey;
     controls.Status.textContent = '';
     saved = restore();
+    versions = restoreVersions();
     const error = controls.Status.textContent;
     list();
     if (error) controls.Status.textContent = error;
@@ -328,11 +537,14 @@
     storageKey = null;
     storedText = undefined;
     saved = [];
+    historyKey = historyText = undefined;
+    versions = [];
     if (!controls) return;
     closeTransfer();
     controls.root.open = false;
     controls.root.hidden = true;
     controls.Picker.replaceChildren();
+    showVersions();
     controls.Name.value = controls.Group.value = controls.Status.textContent = controls.Active.textContent = '';
     controls.Minimum.value = '0';
     controls.Format.value = 'auto';

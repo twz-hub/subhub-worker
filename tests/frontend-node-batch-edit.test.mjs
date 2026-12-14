@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/node-batch-edit.js', import.meta.url), 'utf8');
 
-function fixture() {
+function fixture(options = {}) {
   class Element {
     children = []; events = {}; attributes = {}; value = ''; text = '';
     constructor(tag) { this.tag = tag; }
@@ -24,6 +24,8 @@ function fixture() {
   const calls = [], actions = [], downloads = [], blobs = new Map();
   const context = {
     document, Blob, setTimeout: callback => callback(),
+    localStorage: options.storage,
+    Date: options.clock || Date,
     URL: {
       createObjectURL(blob) { blobs.set('blob:report', blob); return 'blob:report'; },
       revokeObjectURL(url) { blobs.delete(url); },
@@ -35,8 +37,8 @@ function fixture() {
   runInNewContext(source, context);
   const api = context.SubHubNodeBatchEdit;
   const state = {
-    user: 'one', epoch: 1, selected: new Set(['one', 'two', 'missing']),
-    nodes: [{ id: 'one', name: 'HK.1' }, { id: 'two', name: 'US.2' }],
+    user: options.user ?? 'one', epoch: 1, selected: new Set(['one', 'two', 'missing']),
+    nodes: options.nodes || [{ id: 'one', name: 'HK.1' }, { id: 'two', name: 'US.2' }],
     confirm: async () => true,
     post: async () => {}, refreshes: 0, reads: [],
     inventory: async () => ({ nodes: state.nodes, total: state.nodes.length }),
@@ -292,4 +294,156 @@ test('history and reports are bounded and a login change during verification rev
   await download.events.click();
   assert.equal(view.downloads.length, 1);
   assert.doesNotMatch(view.root.textContent, /HK\.1/);
+});
+
+function historyStorage() {
+  const data = new Map();
+  return {
+    data,
+    getItem: key => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+    removeItem: key => data.delete(key),
+    read: () => JSON.parse(data.get('subhub.node-batch-undo.v1.one') ?? 'null'),
+  };
+}
+
+async function prefixBatch(view, prefix) {
+  view.type('添加前缀', prefix);
+  await view.button('确认批量改名').events.click();
+}
+
+test('reload restores account-scoped renames, but never issues requests until a confirmed inventory check', async () => {
+  const storage = historyStorage();
+  const first = fixture({ storage });
+  first.state.nodes[0].server = 'not-for-storage.invalid';
+  await prefixBatch(first, 'group ');
+  const saved = storage.read();
+  assert.deepEqual(saved.stack[0].rows, [
+    { id: 'one', before: 'HK.1', after: 'group HK.1' }, { id: 'two', before: 'US.2', after: 'group US.2' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(saved), /not-for-storage/);
+  first.api.clear();
+  const other = fixture({ storage, user: 'two' });
+  assert.equal(other.button('撤销上一步改名').disabled, true);
+  assert.equal(other.button('导出操作报告 JSON').disabled, true);
+  await prefixBatch(other, 'other ');
+  const reloaded = fixture({ storage, nodes: first.state.nodes });
+  assert.match(reloaded.root.textContent, /group HK\.1 → HK\.1/);
+  assert.doesNotMatch(reloaded.root.textContent, /other HK/);
+  assert.deepEqual(reloaded.state.reads, []);
+  assert.deepEqual(reloaded.calls, []);
+  await reloaded.button('撤销上一步改名').events.click();
+  assert.deepEqual(reloaded.state.reads, ['/api/nodes']);
+  assert.deepEqual(reloaded.calls.map(row => row.name), ['HK.1', 'US.2']);
+  assert.deepEqual(storage.read().report.map(item => item.operation), ['rename', 'undo']);
+  const afterUndo = fixture({ storage });
+  assert.equal(afterUndo.button('撤销上一步改名').disabled, true);
+  await afterUndo.button('导出操作报告 JSON').events.click();
+  assert.deepEqual(JSON.parse(await afterUndo.downloads[0].blob.text()).actions, storage.read().report);
+  await prefixBatch(afterUndo, 'next ');
+  assert.equal(storage.read().stack[0].batch, 2);
+  await afterUndo.button('放弃本步撤销').events.click();
+  assert.deepEqual(storage.read().stack, []);
+  afterUndo.state.confirm = async () => false;
+  await afterUndo.button('清空本机改名历史').events.click();
+  assert.equal(storage.read().report.length, 3);
+  afterUndo.state.confirm = async () => true;
+  await afterUndo.button('清空本机改名历史').events.click();
+  assert.equal(storage.read(), null);
+  assert.match(fixture({ storage, user: 'two' }).root.textContent, /other HK\.1/);
+});
+
+test('a checkpoint persists each completed write and a failed undo can be retried alone after reload', async () => {
+  const storage = historyStorage();
+  const first = fixture({ storage });
+  const nodes = first.state.nodes;
+  nodes.push({ id: 'three', name: 'FR' });
+  first.state.selected.add('three');
+  let checkpoint;
+  first.state.post = async payload => {
+    if (payload.id === 'two') {
+      checkpoint = storage.read();
+      throw Error('failed');
+    }
+  };
+  await prefixBatch(first, 'local ');
+  assert.deepEqual(checkpoint.stack[0].rows.map(row => row.id), ['one']);
+  assert.deepEqual(storage.read().stack[0].rows.map(row => row.id), ['one', 'three']);
+  const second = fixture({ storage, nodes });
+  second.state.post = async payload => { if (payload.id === 'three') throw Error('failed'); };
+  await second.button('撤销上一步改名').events.click();
+  assert.deepEqual(storage.read().stack[0].rows.map(row => row.id), ['three']);
+  const third = fixture({ storage, nodes });
+  await third.button('撤销上一步改名').events.click();
+  assert.deepEqual(third.calls.map(row => row.id), ['three']);
+  assert.deepEqual(storage.read().stack, []);
+});
+
+test('thirty-day expiry prunes individual batches and reports on reload and while the panel stays open', async () => {
+  const storage = historyStorage();
+  const day = 86400000;
+  let now = Date.UTC(2026, 0, 1);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
+  const view = fixture({ storage, clock: Clock });
+  await prefixBatch(view, 'old ');
+  now += day;
+  await prefixBatch(view, 'new ');
+  now += 29 * day;
+  const reloaded = fixture({ storage, clock: Clock });
+  assert.deepEqual(storage.read().stack.map(item => item.batch), [2]);
+  assert.deepEqual(storage.read().report.map(item => item.batch), [2]);
+  assert.match(reloaded.root.textContent, /已清理过期/);
+  now += day;
+  await reloaded.button('撤销上一步改名').events.click();
+  assert.equal(reloaded.button('撤销上一步改名').disabled, true);
+  assert.equal(reloaded.button('导出操作报告 JSON').disabled, true);
+  assert.equal(storage.read(), null);
+  assert.deepEqual(reloaded.state.reads, []);
+});
+
+test('invalid records, duplicate rows, extra report fields and account mismatches are removed before display', async () => {
+  const storage = historyStorage();
+  await prefixBatch(fixture({ storage }), 'private ');
+  const data = storage.read();
+  const record = data.stack[0];
+  for (const corrupt of ['{', { ...data, user: 'different' }, { ...data, sequence: -1 },
+    { ...data, stack: [{ ...record, rows: [record.rows[0], record.rows[0]] }] },
+    { ...data, report: [{ ...data.report[0], payload: 'private' }] }]) {
+    storage.setItem('subhub.node-batch-undo.v1.one', typeof corrupt === 'string' ? corrupt : JSON.stringify(corrupt));
+    const view = fixture({ storage });
+    assert.doesNotMatch(view.root.textContent, /private/);
+    assert.match(view.root.textContent, /格式无效/);
+    assert.equal(storage.data.size, 0);
+    assert.equal(view.button('撤销上一步改名').disabled, true);
+  }
+});
+
+test('storage quota and concurrent tabs preserve newer records and keep session undo available', async () => {
+  const storage = historyStorage();
+  const first = fixture({ storage });
+  const other = fixture({ storage });
+  await prefixBatch(first, 'newer ');
+  const expected = storage.read();
+  await prefixBatch(other, 'older ');
+  assert.match(other.root.textContent, /未持久保存/);
+  assert.deepEqual(storage.read(), expected);
+  const quota = fixture({ storage: { ...historyStorage(), setItem() { throw Error('quota'); } } });
+  await prefixBatch(quota, 'local ');
+  assert.match(quota.root.textContent, /未持久保存/);
+  assert.match(quota.root.textContent, /已改名 2 个/);
+  await quota.button('撤销上一步改名').events.click();
+  assert.deepEqual(quota.state.nodes.map(row => row.name), ['HK.1', 'US.2']);
+});
+
+test('a late rename response cannot repopulate history after switching accounts', async () => {
+  const storage = historyStorage();
+  const view = fixture({ storage });
+  view.state.post = async () => { view.state.epoch++; view.state.user = 'new'; view.api.update(); };
+  await prefixBatch(view, 'private ');
+  assert.equal(storage.data.size, 0);
+  assert.equal(view.calls.length, 1);
+  assert.doesNotMatch(view.root.textContent, /private/);
 });

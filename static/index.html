@@ -737,6 +737,24 @@
     <div id="settingsAudit" class="card settings-audit" role="region" aria-labelledby="settingsAuditTitle" hidden>
       <div class="card-head"><h2 class="card-title" id="settingsAuditTitle">设置变更历史</h2></div>
       <p class="hint">仅在本页内存保留最近 20 项成功变更；敏感密钥不记录。可恢复的安全项会先核对当前值，再通过正常设置保存流程提交。</p>
+      <div class="settings-audit-controls" role="group" aria-label="设置审计筛选与导出">
+        <label for="settingsAuditFilter">按设置项筛选</label>
+        <select class="input select" id="settingsAuditFilter">
+          <option value="all">全部设置项</option>
+          <option value="check_interval_min">检查间隔</option>
+          <option value="check_timeout_s">单节点超时</option>
+          <option value="auto_disable_n">自动禁用</option>
+          <option value="exclude_dead_in_sub">排除失效节点</option>
+          <option value="clash_dns">DNS 配置</option>
+          <option value="auto_backup">每日自动备份</option>
+          <option value="auto_sync_min">订阅自动同步</option>
+          <option value="clash_sync_min">Clash 自动同步</option>
+          <option value="clash_api_url">Clash 接口地址</option>
+          <option value="clash_secret_set">Clash 访问密钥</option>
+        </select>
+        <button type="button" class="btn btn-ghost" id="settingsAuditExport">导出筛选结果</button>
+        <span class="muted" id="settingsAuditMatches" role="status"></span>
+      </div>
       <ol id="settingsAuditList" aria-label="设置变更记录"></ol>
       <p id="settingsAuditStatus" role="status" aria-live="polite"></p>
     </div>
