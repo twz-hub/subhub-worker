@@ -499,3 +499,87 @@ test('copy names respect capacity and selection never leaks into another account
   assert.ok(box.querySelectorAll('[data-source-card-pick]').every(input => !input.checked));
   assert.doesNotMatch(toolbar.textContent, /固定/);
 });
+
+test('overview combines per-source health and quota evidence without borrowing remaining traffic from other sources', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a', 'b', 'c', 'd', 'e']);
+  const now = Date.parse('2026-01-02T00:00:00Z');
+  const sources = [
+    { id: 'a', node_count: 5, last_sync: now, traffic: { total: 100, upload: 10, download: 20 } },
+    { id: 'b', node_count: 0, traffic: { total: 20, upload: 20, download: 30 } },
+    { id: 'c', node_count: 8, traffic: { expire: now / 1000 } },
+    { id: 'd', last_sync: now - 8 * 86400000, traffic: { total: 200, upload: -1, download: 0 } },
+    { id: 'e', node_count: '9', url: 'https://private.example/feed?token=secret', name: 'secret' },
+  ].map(source => ({ ...source, group: '工作' }));
+  view.api.update(box, sources, { now });
+  const overview = view.body.querySelector('[data-source-card-overview]');
+  assert.equal(overview.tagName, 'DETAILS');
+  const toggle = overview.querySelector('summary');
+  assert.equal(toggle.textContent, '分组统计概览 · 1 组');
+  assert.equal(overview.querySelector('ul').getAttribute('aria-label'), '各组来源健康与流量配额');
+  const stats = overview.querySelector('[data-source-card-stats="auto:工作"]');
+  assert.match(stats.textContent, /5 个来源 · 节点 13（3\/5 个来源已知）/);
+  assert.match(stats.textContent, /健康 1 · 需关注 1 · 已到期 1 · 同步过久 1 · 待评估 1/);
+  assert.match(stats.textContent, /配额已知 2\/5 · 已用 80 B \/ 120 B · 剩余 70 B · 超额 1 个/);
+  assert.doesNotMatch(overview.textContent, /secret|private\.example/);
+  toggle.focus();
+  overview.open = true;
+  view.api.update(box, sources, { now: now + 3 * 86400000 });
+  assert.equal(view.document.activeElement, toggle);
+  assert.equal(overview.open, true);
+  assert.match(overview.textContent, /健康 0 · 需关注 2/);
+});
+
+test('group overview distinguishes automatic and custom names, updates reference membership and clears account details', () => {
+  const { view, box, toolbar, sources, pick } = groupFixture({
+    grouped: true, groups: ['健康', '空'], assignments: { a: '健康' },
+    references: { 健康: ['a', 'c', 'c', 'absent'] }, collapsed: ['custom:健康'],
+  });
+  const now = Date.parse('2026-01-02T00:00:00Z');
+  sources[0].node_count = 7;
+  sources[1].last_sync = now;
+  sources[2].node_count = 3;
+  view.api.update(box, sources, { now, user: 'alice' });
+  const overview = toolbar.querySelector('[data-source-card-overview]');
+  const stats = key => overview.querySelector(`[data-source-card-stats="${key}"]`);
+  assert.equal(overview.querySelector('summary').textContent, '分组统计概览 · 4 组');
+  assert.match(stats('custom:健康').textContent, /2 个来源（含 1 个引用） · 节点 10/);
+  assert.match(stats('custom:空').textContent, /空分组/);
+  assert.match(stats('auto:健康').textContent, /节点 未知.*健康 1 .*配额未知/);
+  assert.equal(box.querySelector('[data-group-key="auto:健康"]').querySelector('.sub-source').dataset.id, 'b');
+  assert.equal(box.querySelector('[data-group-key="custom:健康"]').querySelector('.source-card-group-content').hidden, true);
+  pick('c');
+  toolbar.querySelector('[data-source-card-batch-apply]').click();
+  assert.match(stats('custom:健康').textContent, /2 个来源 · 节点 10/);
+  assert.equal(stats('auto:待评估'), null);
+  toolbar.querySelector('[data-source-card-copy-group="健康"]').click();
+  assert.match(stats('custom:健康 副本').textContent, /2 个来源（含 2 个引用） · 节点 10/);
+  box.querySelector('[data-source-card-reference="c"]').querySelectorAll('button')[1].click();
+  assert.match(stats('custom:健康 副本').textContent, /1 个来源（含 1 个引用） · 节点 7/);
+  toolbar.querySelector('[data-source-card-new-group]').value = '新建';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  assert.match(stats('custom:新建').textContent, /空分组/);
+  overview.open = true;
+  view.api.update(box, sources, { now, user: 'bob' });
+  assert.equal(overview.open, false);
+  assert.doesNotMatch(overview.textContent, /副本|新建|自定义/);
+  view.api.clear();
+  assert.equal(overview.querySelectorAll('[data-source-card-stats]').length, 0);
+  assert.equal(overview.querySelector('summary').textContent, '');
+});
+
+test('group overview rejects unsafe aggregate totals and never rounds an unknown quota to zero', () => {
+  const view = fixture();
+  const box = sourceRows(view);
+  view.api.update(box, [
+    { id: 'a', group: '汇总', node_count: Number.MAX_SAFE_INTEGER, traffic: { total: Number.MAX_SAFE_INTEGER, upload: 0, download: 0 } },
+    { id: 'b', group: '汇总', node_count: 1, traffic: { total: 10, upload: 0, download: 0 } },
+    { id: 'c', group: '其他', node_count: -1, traffic: { total: 0, upload: 0, download: 0 } },
+  ]);
+  const overflow = view.body.querySelector('[data-source-card-stats="auto:汇总"]');
+  assert.match(overflow.textContent, /节点 超出安全范围/);
+  assert.match(overflow.textContent, /配额已知 2\/2 · 汇总超出安全范围/);
+  const missing = view.body.querySelector('[data-source-card-stats="auto:其他"]');
+  assert.match(missing.textContent, /节点 未知.*配额未知/);
+  assert.doesNotMatch(missing.textContent, /0 B|NaN|Infinity/);
+});

@@ -176,7 +176,9 @@ function fixture(options = {}) {
   auditSelect.value = 'all';
   const download = document.createElement('button');
   const count = document.createElement('span');
-  audit.append(auditSelect, download, count, list, status);
+  const alerts = document.createElement('p');
+  audit.append(auditSelect, download, count, alerts, list, status);
+  elements.set('settingsAuditAlerts', alerts);
   elements.set('settingsAuditFilter', auditSelect);
   elements.set('settingsAuditExport', download);
   elements.set('settingsAuditMatches', count);
@@ -232,7 +234,7 @@ function fixture(options = {}) {
   context.SubHubSettingsBrowser.mount();
   return {
     ...context, context, page, search, filter, pending, pendingText, windowEvents, elements, audit, list, status,
-    downloads, blobs, download, auditSelect, count,
+    downloads, blobs, download, auditSelect, count, alerts,
     policy, capacity, days, applyPolicy, preview, notice, timers,
     chooseDays(value) { days.value = String(value); days.dispatch('change'); },
     advance(elapsed, fire = true) {
@@ -349,6 +351,90 @@ function auditStorage() {
     read() { return JSON.parse(data.get('subhub.settings-audit.v1.admin%20one') ?? 'null'); },
   };
 }
+
+test('audit flags repeated saves per field in a rolling window and drops the warning at the deadline', () => {
+  const view = auditFixture();
+  const minute = 60000;
+  view.save({ check_interval_min: 10, auto_sync_min: 20, auto_backup: false });
+  view.advance(minute);
+  view.save({ check_interval_min: 15 });
+  view.save({ auto_sync_min: 30 });
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.list.querySelectorAll('.settings-audit-flag').length, 0);
+  view.save({ check_interval_min: 20 });
+  assert.equal(view.alerts.hidden, false);
+  assert.match(view.alerts.textContent, /最近 10 分钟频繁变更：检查间隔 3 次/);
+  assert.doesNotMatch(view.alerts.textContent, /同步|备份/);
+  assert.equal(view.list.querySelectorAll('.settings-audit-frequent').length, 3);
+  assert.equal(view.list.querySelectorAll('.settings-audit-flag').length, 3);
+  assert.equal(view.timers.size, 1);
+  view.list.querySelector('button').focus();
+  view.advance(9 * minute - 1);
+  assert.equal(view.alerts.hidden, false);
+  view.advance(1);
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.alerts.textContent, '');
+  assert.equal(view.list.querySelectorAll('.settings-audit-flag').length, 0);
+  assert.equal(view.document.activeElement, view.list.querySelector('button'));
+  assert.equal(view.timers.size, 0);
+  assert.deepEqual(view.calls, []);
+});
+
+test('audit flags sensitive changes even on secret replacement, and scopes mixed-entry warnings to the selected field', async () => {
+  const view = auditFixture();
+  for (const check_interval_min of [10, 20, 30]) {
+    view.save({ check_interval_min, clash_api_url: `PRIVATE_${check_interval_min}`, clash_secret_set: true, clash_api_secret: 'PRIVATE_KEY' });
+  }
+  assert.equal(view.list.querySelectorAll('.settings-audit-sensitive').length, 3);
+  assert.match(view.alerts.textContent, /有 3 条涉及敏感项/);
+  assert.match(view.alerts.textContent, /Clash 访问密钥 3 次/);
+  assert.match(view.list.querySelector('.settings-audit-flag').textContent, /敏感项变更 · 频繁变更/);
+  assert.doesNotMatch(view.audit.textContent, /PRIVATE|clash_api_secret/);
+  view.chooseField('check_interval_min');
+  assert.equal(view.list.querySelectorAll('.settings-audit-frequent').length, 3);
+  assert.doesNotMatch(view.list.textContent + view.alerts.textContent, /敏感项|密钥|接口地址/);
+  view.chooseField('auto_backup');
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.timers.size, 0);
+  view.chooseField('clash_secret_set');
+  assert.equal(view.list.querySelector('button'), null);
+  assert.equal(view.timers.size, 1);
+  view.advance(600000);
+  assert.match(view.alerts.textContent, /有 3 条涉及敏感项/);
+  assert.doesNotMatch(view.alerts.textContent, /频繁/);
+  assert.equal(view.list.querySelectorAll('.settings-audit-sensitive').length, 3);
+  view.download.dispatch('click');
+  const json = await view.downloads[0].blob.text();
+  assert.doesNotMatch(json, /PRIVATE|密钥|敏感项|check_interval_min|clash_api_url/);
+  assert.deepEqual(JSON.parse(json).entries[0].changes, { clash_secret_set: { before: true, after: true } });
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.alerts.textContent, '');
+});
+
+test('audit alert deadlines reuse the retention timer and do not alter the persisted history', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  view.chooseDays(1);
+  view.applyPolicy.dispatch('click');
+  for (const auto_sync_min of [10, 20, 30]) view.save({ auto_sync_min });
+  const before = storage.read();
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.timers.size, 0);
+  const other = auditFixture({ storage, user: 'someone else' });
+  assert.equal(other.alerts.hidden, true);
+  const reload = auditFixture({ storage });
+  assert.match(reload.alerts.textContent, /订阅自动同步 3 次/);
+  assert.equal(reload.timers.size, 1);
+  reload.advance(600000);
+  assert.equal(reload.alerts.hidden, true);
+  assert.equal(reload.timers.size, 1);
+  assert.deepEqual(storage.read(), before);
+  reload.advance(86400000 - 600000);
+  assert.equal(reload.timers.size, 0);
+  assert.equal(reload.audit.hidden, true);
+  assert.deepEqual(storage.read().entries, []);
+});
 
 test('audit retention is opt-in, account scoped and reloads only masked, restorable fields', async () => {
   const storage = auditStorage();

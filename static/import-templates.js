@@ -14,6 +14,7 @@
   let controls, storageKey = null, saved = [];
   let pending = null, readSequence = 0, storedText;
   let historyKey, historyText, versions = [], rollback = null;
+  let registryKey, registryText, registryInvalid = false, importedShares = [];
 
   function validText(value, length) {
     return typeof value === 'string' && value.length <= length &&
@@ -77,14 +78,17 @@
     });
   }
 
-  function writeVersions(text) {
-    if (text === null) localStorage.removeItem(historyKey);
-    else localStorage.setItem(historyKey, text);
+  function writeOptional(key, text) {
+    if (text === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, text);
   }
 
-  function persist(next) {
+  function persist(next, shared = null) {
     if (!storageKey) return false;
-    let wroteVersions = false;
+    const shares = shared ? nextShares(shared) : null;
+    if (shared && !shares) return false;
+    const registry = shares && JSON.stringify(shares);
+    let wroteVersions = false, wroteRegistry = false;
     try {
       if (storedText !== localStorage.getItem(storageKey) || historyText !== localStorage.getItem(historyKey)) {
         controls.Status.textContent = '本机模板已变更或无法完整读取，模板库未修改。请刷新核对后重试。';
@@ -94,27 +98,35 @@
       const history = nextVersions(next);
       const serialized = history.length ? JSON.stringify(history) : null;
       if (serialized !== historyText) {
-        writeVersions(serialized);
+        writeOptional(historyKey, serialized);
         wroteVersions = true;
+      }
+      if (shares) {
+        writeOptional(registryKey, registry);
+        wroteRegistry = true;
       }
       localStorage.setItem(storageKey, text);
       storedText = text;
       historyText = serialized;
       versions = history;
       saved = next;
-    } catch {
-      if (wroteVersions) {
-        try {
-          writeVersions(historyText);
-        } catch {
-          controls.Status.textContent = '模板库未修改，版本记录写入异常。请刷新核对后重试。';
-          return false;
-        }
+      if (shares) {
+        importedShares = shares;
+        registryText = registry;
       }
-      controls.Status.textContent = '本机存储不可用，模板库未修改。';
+    } catch {
+      let incomplete = false;
+      if (wroteRegistry) {
+        try { writeOptional(registryKey, registryText); } catch { incomplete = true; }
+      }
+      if (wroteVersions) {
+        try { writeOptional(historyKey, historyText); } catch { incomplete = true; }
+      }
+      controls.Status.textContent = incomplete ? '模板库未修改，关联记录写入异常。请刷新核对后重试。' : '本机存储不可用，模板库未修改。';
       return false;
     }
     closeTransfer();
+    renderRegistry();
     return true;
   }
 
@@ -418,6 +430,150 @@
     } catch { return null; }
   }
 
+  function shareFingerprint({ name, format, group, minimum }) {
+    const text = JSON.stringify([name, format, group, minimum]);
+    let hash = 0xcbf29ce484222325n;
+    for (const byte of new TextEncoder().encode(text)) {
+      hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+    }
+    return hash.toString(16).padStart(16, '0');
+  }
+
+  function restoreRegistry() {
+    importedShares = [];
+    registryInvalid = false;
+    registryText = undefined;
+    controls.Registry.open = false;
+    if (!registryKey) return;
+    try {
+      registryText = localStorage.getItem(registryKey);
+      if (registryText === null) return;
+      if (registryText.length > 16384) throw Error();
+      const entries = JSON.parse(registryText);
+      const seen = new Set();
+      if (!Array.isArray(entries) || entries.length > limit) throw Error();
+      for (const entry of entries) {
+        if (!entry || Object.keys(entry).length !== 4 || !validText(entry.name, 32) || !entry.name ||
+            entry.name !== entry.name.trim() || typeof entry.id !== 'string' || !/^[a-f0-9]{16}$/.test(entry.id) ||
+            seen.has(entry.id) || typeof entry.disabled !== 'boolean' || !Number.isSafeInteger(entry.time) ||
+            entry.time <= 0 || entry.time > 8640000000000000) throw Error();
+        seen.add(entry.id);
+      }
+      importedShares = entries;
+    } catch {
+      registryInvalid = true;
+    }
+  }
+
+  function registryCurrent() {
+    try {
+      if (registryKey && registryText === localStorage.getItem(registryKey)) return true;
+    } catch {}
+    controls.Status.textContent = '分享码记录已变更或无法读取，未写入本机。请刷新后核对。';
+    return false;
+  }
+
+  function shareBlocked(id) {
+    if (registryInvalid) return '分享码记录异常，请先检查「已导入分享码」。';
+    if (importedShares.some(entry => entry.id === id && entry.disabled)) return '此分享码已在本机停用，请先在列表恢复。';
+    if (importedShares.length === limit && importedShares.every(entry => entry.disabled)) return '停用记录已满，请先恢复或移除一条。';
+    return '';
+  }
+
+  function nextShares(row) {
+    if (!registryCurrent()) return null;
+    const id = shareFingerprint(row);
+    const reason = shareBlocked(id);
+    if (reason) {
+      controls.Status.textContent = reason;
+      return null;
+    }
+    const entries = importedShares.filter(entry => entry.id !== id);
+    if (entries.length === limit) {
+      const oldest = [...entries].reverse().find(entry => !entry.disabled);
+      entries.splice(entries.indexOf(oldest), 1);
+    }
+    return [{ id, name: row.name, time: Date.now(), disabled: false }, ...entries];
+  }
+
+  function updateRegistry(entries, message, index) {
+    if (!registryCurrent()) return;
+    const text = entries.length ? JSON.stringify(entries) : null;
+    try {
+      writeOptional(registryKey, text);
+    } catch {
+      controls.Status.textContent = '无法保存分享码记录，请检查本机存储权限。';
+      return;
+    }
+    registryText = text;
+    registryInvalid = false;
+    importedShares = entries;
+    if (previewCode) closeTransfer(true);
+    renderRegistry();
+    controls.Status.textContent = message + ' 已保存的模板不变。';
+    const rows = controls.RegistryList.children;
+    (rows[Math.min(index, rows.length - 1)]?.children[1] || controls.RegistryTitle).focus();
+  }
+
+  function renderRegistry() {
+    const list = controls.RegistryList;
+    list.replaceChildren();
+    controls.Registry.hidden = !registryKey;
+    controls.RegistryReset.hidden = !registryInvalid || registryText === undefined;
+    controls.RegistryTitle.textContent = '已导入分享码 · ' + (registryInvalid ? '记录异常' : `${importedShares.length}/${limit}`);
+    controls.RegistryHelp.textContent = registryInvalid
+      ? '无法读取记录。请检查本机存储。重置会清空本账号的分享码记录和停用标记。'
+      : '只记录成功合并的分享码，不保存原码。停用仅阻止当前账号在本机再次用此码合并，无法远程撤销。移除记录会同时解除停用。列表满时替换最早的未停用记录。';
+    const active = importedShares;
+    importedShares.forEach((entry, index) => {
+      const current = saved.find(row => row.name === entry.name);
+      const matches = current && shareFingerprint(current) === entry.id;
+      const state = !current ? '关联失效 · 模板已删除' : matches ? '与本机模板一致' : '关联失效 · 模板已变更';
+      const row = document.createElement('li');
+      const label = document.createElement('span');
+      const identity = `「${entry.name}」#${entry.id.slice(0, 8)}`;
+      label.textContent = `${identity} · ${new Date(entry.time).toLocaleString()} · ${entry.disabled ? '本机已停用 · ' : ''}${state}`;
+      if (entry.disabled || !matches) label.className = 'template-warning';
+      row.appendChild(label);
+      function action(title, handler) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-ghost';
+        button.textContent = title;
+        button.setAttribute('aria-label', `${title} ${identity}`);
+        button.addEventListener('click', () => {
+          if (active === importedShares) handler();
+        });
+        row.appendChild(button);
+      }
+      action(entry.disabled ? '恢复接收' : '本机停用', () => {
+        const entries = active.map(item => item === entry ? { ...entry, disabled: !entry.disabled } : item);
+        updateRegistry(entries, entry.disabled ? '已恢复接收，请重新预览分享码。' : '已在本机停用此码。', index);
+      });
+      action('移除记录', () => updateRegistry(active.filter(item => item !== entry), '已移除记录及其停用标记。', index));
+      list.appendChild(row);
+    });
+  }
+
+  function buildRegistry() {
+    controls.Registry = document.createElement('details');
+    controls.Registry.className = 'template-share-registry';
+    for (const [tag, key] of [['summary', 'RegistryTitle'], ['p', 'RegistryHelp'], ['ul', 'RegistryList'], ['button', 'RegistryReset']]) {
+      const node = document.createElement(tag);
+      node.id = 'template' + key;
+      controls[key] = node;
+      controls.Registry.appendChild(node);
+    }
+    controls.RegistryList.setAttribute('aria-labelledby', 'templateRegistryTitle');
+    controls.RegistryReset.type = 'button';
+    controls.RegistryReset.className = 'btn btn-danger-ghost';
+    controls.RegistryReset.textContent = '重置损坏的记录并解除全部停用';
+    controls.RegistryReset.addEventListener('click', () => {
+      if (registryInvalid && registryText !== undefined) updateRegistry([], '已重置分享码记录。', 0);
+    });
+    controls.root.appendChild(controls.Registry);
+  }
+
   async function copyShare() {
     const row = selectedTemplate();
     if (!storageKey || !saved.includes(row)) return;
@@ -453,9 +609,13 @@
       return;
     }
     previewCode = code;
-    controls.SharePreview.textContent = `只读预览 · 「${row.name}」 · ${describe(row)}。请确认来源后再合并。`;
+    const reason = shareBlocked(shareFingerprint(row));
+    controls.SharePreview.textContent = `只读预览 · 「${row.name}」 · ${describe(row)}。` + (reason || '请确认来源后再合并。');
     controls.SharePreview.hidden = controls.ImportCancel.hidden = false;
-    renderTransfer([row], '分享码');
+    if (reason) {
+      controls.Status.textContent = reason;
+      controls.Registry.open = true;
+    } else renderTransfer([row], '分享码');
     controls.SharePreview.focus();
   }
 
@@ -565,7 +725,7 @@
     const index = controls.Picker.value;
     const selected = selectedTemplate();
     const edited = hasDraft(selected);
-    if (!persist(next)) return;
+    if (!persist(next, previewCode ? pending[0].row : null)) return;
     const replaced = selectedTemplate() !== selected;
     const keepDraft = index === 'draft' || (replaced && edited);
     refreshChoices(keepDraft ? 'draft' : index);
@@ -591,6 +751,7 @@
       }
       controls.Format.replaceChildren(...Array.from(formats, ([format, label]) => new Option(label, format)));
       buildVersions();
+      buildRegistry();
       controls.Name.addEventListener('input', disarmRollback);
       controls.Picker.addEventListener('change', apply);
       controls.Save.addEventListener('click', save);
@@ -616,11 +777,14 @@
     storedText = undefined;
     storageKey = key;
     historyKey = user ? 'subhub.import-template-history.v1.' + encodeURIComponent(user) : '';
+    registryKey = user ? 'subhub.import-template-shares.v1.' + encodeURIComponent(user) : '';
     controls.root.hidden = false;
     controls.Save.disabled = controls.ShareInput.disabled = !storageKey;
     controls.Status.textContent = '';
     saved = restore();
     versions = restoreVersions();
+    restoreRegistry();
+    renderRegistry();
     const error = controls.Status.textContent;
     list();
     if (error) controls.Status.textContent = error;
@@ -633,6 +797,9 @@
     historyKey = historyText = undefined;
     versions = [];
     if (!controls) return;
+    registryKey = '';
+    restoreRegistry();
+    renderRegistry();
     closeTransfer();
     controls.root.open = false;
     controls.root.hidden = true;

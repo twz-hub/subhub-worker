@@ -62,4 +62,15 @@
 .settings-audit li { padding-block: 8px; border-block-end: 1px solid var(--border); }
 .settings-audit-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .settings-audit-item > span { flex: 1 1 220px; min-width: 0; }
+#settingsAuditAlerts,
+.settings-audit-item:is(.settings-audit-sensitive, .settings-audit-frequent) {
+  padding: .75rem;
+  border-inline-start: 4px solid var(--warn);
+  background: var(--panel-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+}
+.settings-audit-item.settings-audit-sensitive { border-inline-start-color: var(--danger, var(--warn)); }
+.settings-audit-flag { font-size: .875rem; }
+.settings-audit-sensitive .settings-audit-flag { text-decoration: underline; text-underline-offset: .2em; }
 .settings-audit button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

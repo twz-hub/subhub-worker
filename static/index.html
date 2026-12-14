@@ -763,6 +763,7 @@
     <div id="settingsAudit" class="card settings-audit" role="region" aria-labelledby="settingsAuditTitle" hidden>
       <div class="card-head"><h2 class="card-title" id="settingsAuditTitle">设置变更历史</h2></div>
       <p class="hint">接口地址与密钥只记录是否已设置。恢复安全项前会先核对当前值，再通过正常设置保存流程提交。</p>
+      <p class="hint">按当前筛选提示敏感项变更。同一设置在最近 10 分钟内变更 3 次及以上时提示频繁变更，统计仅覆盖本机保留的记录。</p>
       <div class="settings-audit-controls" role="group" aria-label="设置审计筛选与导出">
         <label for="settingsAuditFilter">按设置项筛选</label>
         <select class="input select" id="settingsAuditFilter">
@@ -781,6 +782,7 @@
         <button type="button" class="btn btn-ghost" id="settingsAuditExport">导出筛选结果</button>
         <span class="muted" id="settingsAuditMatches" role="status"></span>
       </div>
+      <p id="settingsAuditAlerts" role="status" aria-atomic="true" hidden></p>
       <ol id="settingsAuditList" aria-label="设置变更记录"></ol>
       <p id="settingsAuditStatus" role="status" aria-live="polite"></p>
     </div>

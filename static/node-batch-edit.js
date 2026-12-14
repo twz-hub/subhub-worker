@@ -189,6 +189,8 @@
     view.busy = busy;
     for (const input of Object.values(view.fields)) input.readOnly = busy;
     for (const control of Object.values(view.filters)) control.disabled = busy;
+    view.selectHistory.disabled = busy;
+    for (const row of view.historyRows) row.checkbox.disabled = busy;
     for (const button of view.buttons) button.disabled = busy;
     if (!busy) {
       view.progress.hidden = view.cancel.hidden = true;
@@ -215,6 +217,7 @@
     const update = () => {
       if (!current(view) || view.busy) return;
       pruneHistory(view);
+      view.historyRows = [];
       renderHistory(view);
     };
     const field = (caption, choices) => {
@@ -286,9 +289,126 @@
     return { stack, reports, matchingRows, searching: terms.length > 0, active: !!(terms.length || days.value || result.value) };
   }
 
+  function historyBatches({ stack, reports }) {
+    const batches = new Map();
+    for (const record of stack) batches.set(record.batch, { batch: record.batch, record, reports: [] });
+    for (const report of reports) {
+      if (!batches.has(report.batch)) batches.set(report.batch, { batch: report.batch, reports: [] });
+      batches.get(report.batch).reports.push(report);
+    }
+    return [...batches.values()].sort((first, second) => second.batch - first.batch);
+  }
+
+  function sameBatch(previous, next) {
+    return previous.batch === next.batch && previous.record === next.record &&
+      previous.reports.length === next.reports.length && previous.reports.every((item, index) => next.reports[index] === item);
+  }
+
+  function selectionTotals(rows) {
+    const pending = rows.reduce((count, row) => count + (row.record?.rows.length || 0), 0);
+    const actions = rows.reduce((count, row) => count + row.reports.length, 0);
+    return text(`${rows.length} 批，待恢复 ${pending} 个名称，${actions} 条报告`,
+      `${rows.length} batches, ${pending} names pending restore, ${actions} reports`);
+  }
+
+  function updateSelection(view) {
+    if (!current(view) || view.busy) return;
+    const rows = view.historyRows.filter(row => row.checkbox.checked);
+    view.selectHistory.checked = rows.length > 0 && rows.length === view.historyRows.length;
+    view.selectHistory.indeterminate = rows.length > 0 && !view.selectHistory.checked;
+    view.selectionSummary.textContent = text('已选 ', 'Selected ') + selectionTotals(rows);
+    view.exportSelected.disabled = view.removeSelected.disabled = !rows.length;
+  }
+
+  function renderBatchPicker(view, results) {
+    const previous = view.historyRows.filter(row => row.checkbox.checked);
+    view.historyChoices.replaceChildren();
+    view.historyRows = historyBatches(results).map(row => {
+      const checkbox = element('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = previous.some(item => sameBatch(item, row));
+      checkbox.addEventListener('change', () => updateSelection(view));
+      const label = element('label');
+      const pending = row.record?.rows.length || 0;
+      label.append(checkbox, element('span', `#${row.batch} · ` + text(`待恢复 ${pending} 个 · 报告 ${row.reports.length} 条`,
+        `${pending} pending · ${row.reports.length} reports`)));
+      view.historyChoices.appendChild(label);
+      return { ...row, checkbox };
+    });
+    view.batchPicker.hidden = !view.historyRows.length;
+    updateSelection(view);
+  }
+
+  function batchPicker(view, action) {
+    const picker = element('details', undefined, 'node-history-picker');
+    view.historyRows = [];
+    view.historyChoices = element('div', undefined, 'node-history-choices');
+    view.selectHistory = element('input');
+    view.selectHistory.type = 'checkbox';
+    view.selectHistory.addEventListener('change', () => {
+      if (!current(view) || view.busy) return;
+      for (const { checkbox } of view.historyRows) checkbox.checked = view.selectHistory.checked;
+      updateSelection(view);
+    });
+    const selectAll = element('label');
+    selectAll.append(view.selectHistory, element('span', text('全选匹配批次', 'Select all matching batches')));
+    view.selectionSummary = element('p');
+    view.selectionSummary.setAttribute('role', 'status');
+    const buttons = element('div', undefined, 'node-batch-edit-actions');
+    view.exportSelected = action(text('导出所选历史 JSON', 'Export selected history JSON'), () => manageSelection(view, false), 'btn-ghost', buttons);
+    view.removeSelected = action(text('清理所选历史', 'Remove selected history'), () => manageSelection(view, true), 'btn-danger-ghost', buttons);
+    picker.append(element('summary', text('批量管理历史', 'Manage history in batches')), element('p', text(
+      '仅处理匹配的撤销步骤和报告。名称匹配会选中整步。导出只含批次、时间与统计，不含节点名称和 ID。',
+      'Only matching steps and reports are included. A name matches the whole step. Export includes batch numbers, times and counts without node names or IDs.')),
+      selectAll, view.historyChoices, view.selectionSummary, buttons);
+    return picker;
+  }
+
+  async function manageSelection(view, remove) {
+    const rows = view.historyRows.filter(row => row.checkbox.checked);
+    if (!rows.length) return;
+    const stale = () => {
+      pruneHistory(view);
+      const matches = historyBatches(filterHistory(view));
+      if (rows.every(row => matches.some(item => sameBatch(row, item)))) return false;
+      view.status.textContent = text('匹配记录已变化，请重新核对。', 'Matching entries changed. Review the selection again.');
+      return true;
+    };
+    if (stale()) return renderHistory(view);
+    if (!remove) {
+      const batches = rows.map(({ batch, record, reports }) => ({ batch,
+        pending: record?.rows.length ?? 0, createdAt: record ? new Date(record.time).toISOString() : null, reports }));
+      return downloadHistory(view, { version: 1, batches }, 'history', text('已请求下载所选历史。', 'Selected history download requested.'));
+    }
+    lock(view, true);
+    try {
+      const accepted = await dependencies.confirm(text('清理所选历史', 'Remove selected history'),
+        `${rows.map(row => `#${row.batch}`).join(', ')} · ${selectionTotals(rows)}. ` + text(
+          '清理后无法恢复这些步骤。节点名称保持不变，较早的撤销可能因名称不符而受阻。未匹配的报告将保留。',
+          'This permanently removes the selected history. Names stay unchanged, so older undo steps may no longer match. Unmatched reports are kept.'),
+        text('确认清理', 'Remove history'));
+      if (!accepted || !current(view) || stale()) return;
+      const stack = view.stack, report = view.report;
+      const removed = new Set(rows.flatMap(row => [row.record, ...row.reports]));
+      view.stack = stack.filter(record => !removed.has(record));
+      view.report = report.filter(item => !removed.has(item));
+      if (view.savedHistory !== undefined && !persistHistory(view)) {
+        view.stack = stack;
+        view.report = report;
+        view.status.textContent = text('未能更新本机记录，已取消清理。请刷新核对。', 'Could not save. Nothing removed. Reload to review.');
+        return;
+      }
+      view.status.textContent = text('已清理所选历史，节点未变。', 'Selected history removed. Nodes unchanged.');
+    } finally {
+      if (current(view)) lock(view, false);
+    }
+  }
+
   function renderHistory(view) {
     const count = view.stack.length;
-    const { stack, reports, matchingRows, searching, active } = filterHistory(view);
+    const results = filterHistory(view);
+    const { stack, reports, matchingRows, searching, active } = results;
+    renderBatchPicker(view, results);
     const hiddenTop = count > 0 && stack.at(-1) !== view.stack.at(-1);
     view.undo.disabled = view.discard.disabled = !count || hiddenTop;
     view.download.disabled = !reports.length;
@@ -335,15 +455,20 @@
   function exportReport(view) {
     const { reports } = filterHistory(view);
     if (!reports.length) return;
+    downloadHistory(view, { version: 1, actions: reports }, 'rename', text('已请求下载操作报告，仅含批次、时间、操作与统计。',
+      'Download requested. Only batch numbers, times, actions and counts are included.'));
+  }
+
+  function downloadHistory(view, payload, kind, message) {
     try {
-      const data = JSON.stringify({ version: 1, actions: reports }, null, 2);
+      const data = JSON.stringify(payload, null, 2);
       const link = element('a');
       const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
       try {
         link.href = url;
-        link.download = `subhub-batch-rename-${new Date().toISOString().slice(0, 10)}.json`;
+        link.download = `subhub-batch-${kind}-${new Date().toISOString().slice(0, 10)}.json`;
         link.click();
-        view.status.textContent = text('已请求下载操作报告，仅含批次、时间、操作与统计。', 'Download requested. Only batch numbers, times, actions and counts are included.');
+        view.status.textContent = message;
       } finally {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
@@ -537,6 +662,7 @@
     loadHistory(view);
     const history = element('section', undefined, 'node-batch-edit-history');
     const filters = historyFilters(view, action);
+    view.batchPicker = batchPicker(view, action);
     const historyActions = element('div', undefined, 'node-batch-edit-actions');
     view.undo = action(text('撤销上一步改名', 'Undo last rename'), () => undo(view), 'btn-primary', historyActions);
     view.discard = action(text('放弃本步撤销', 'Discard this step'), () => undo(view, true), 'btn-ghost', historyActions);
@@ -555,7 +681,7 @@
       `按最新批次逐步恢复。本机按账号保留最近 ${historyLimit} 批的节点 ID、改名前后名称和 ${reportLimit} 条统计，超过 ${historyTtl / 86400000} 天的记录在下次使用时清理。`,
       `Undo newest first. This browser keeps node IDs and names for ${historyLimit} batches and ${reportLimit} reports per account. Entries expire after ${historyTtl / 86400000} days and are removed on next use.`)),
       view.storageWarning, filters, element('p', text('名称仅匹配待恢复的节点，已撤销的操作可用 #批次号 查询。',
-        'Names match pending restores. Use #batch to look up completed actions.')), view.matches, view.history, historyActions, log);
+        'Names match pending restores. Use #batch to look up completed actions.')), view.matches, view.batchPicker, view.history, historyActions, log);
     renderHistory(view);
     root.append(element('h2', text('批量编辑所选节点', 'Edit selected nodes')),
       element('p', text('先替换全部匹配文字，再添加前后缀。留空查找可仅添加前后缀。',

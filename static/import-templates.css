@@ -50,6 +50,27 @@ body.light .template-warning { color: #814200; }
 .template-share p, #templateShareGenerated { flex-basis: 100%; margin: 0; }
 #templateSharePreview { border-inline-start: 3px solid var(--accent); padding: 6px 10px; line-height: 1.6; }
 #templateSharePreview:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.template-share-registry {
+  margin-block-start: 12px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--border-strong);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.template-share-registry summary { padding-block: 10px; }
+.template-share-registry p { margin: 0 0 8px; color: var(--text-dim); }
+.template-share-registry ul { list-style: none; margin: 0; padding: 0; max-height: 24rem; overflow-y: auto; }
+.template-share-registry li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 4px;
+  border-block-start: 1px solid var(--border);
+}
+.template-share-registry span { flex: 1 1 260px; min-width: 0; }
+.template-share-registry button { min-height: 44px; white-space: normal; }
+.template-share-registry :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #templateImportPreview { flex: 1 0 100%; min-width: 0; }
 .template-transfer-list { list-style: none; margin: 0; padding: 0; }
 .template-transfer-row {

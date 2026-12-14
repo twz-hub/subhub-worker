@@ -151,6 +151,88 @@
     return { key: autoGroupKey(name), name, custom: false };
   }
 
+  function groupStatistics(layout, byId) {
+    const groups = new Map();
+    function groupFor({ key, name, custom }) {
+      if (!groups.has(key)) groups.set(key, {
+        key, name, custom, members: new Set(), references: 0,
+        healthy: 0, attention: 0, expired: 0, stale: 0, unknown: 0,
+        nodes: 0, nodeSources: 0, quotas: 0, used: 0, total: 0, remaining: 0, over: 0,
+      });
+      return groups.get(key);
+    }
+    const evidence = new Map();
+    function include(group, id, reference) {
+      const source = byId.get(id);
+      if (!source || group.members.has(id)) return;
+      group.members.add(id);
+      if (reference) group.references++;
+      if (!evidence.has(id)) evidence.set(id, healthInfo(source, layout.snapshotAt));
+      const { state, traffic } = evidence.get(id);
+      group[state]++;
+      if (integer(source.node_count)) {
+        group.nodes += source.node_count;
+        group.nodeSources++;
+      }
+      if (traffic.known) {
+        group.quotas++;
+        group.used += traffic.used;
+        group.total += traffic.total;
+        group.remaining += traffic.remaining;
+        if (traffic.over) group.over++;
+      }
+    }
+    for (const [id, source] of byId) {
+      if (id && source) include(groupFor(assignedGroup(layout, source, layout.snapshotAt)), id, false);
+    }
+    for (const name of layout.groups) {
+      const group = groupFor({ key: customGroupKey(name), name, custom: true });
+      for (const id of layout.references.get(name) || []) include(group, id, true);
+    }
+    return groups;
+  }
+
+  function quotaSummary(group) {
+    if (!group.quotas) return '配额未知';
+    const coverage = `配额已知 ${group.quotas}/${group.members.size}`;
+    if (![group.used, group.total, group.remaining].every(integer)) return `${coverage} · 汇总超出安全范围`;
+    const over = group.over ? ` · 超额 ${group.over} 个` : '';
+    return `${coverage} · 已用 ${formatBytes(group.used)} / ${formatBytes(group.total)} · 剩余 ${formatBytes(group.remaining)}${over}`;
+  }
+
+  function renderGroupOverview(box, layout, byId) {
+    const overview = box.parentNode?.querySelector?.('[data-source-card-overview]');
+    if (!overview) return;
+    const rows = overview.querySelector('.source-card-overview-rows');
+    const groups = groupStatistics(layout, byId);
+    overview.querySelector('summary').textContent = `分组统计概览 · ${groups.size} 组`;
+    rows.replaceChildren();
+    for (const group of groups.values()) {
+      const row = create('li');
+      row.dataset.sourceCardStats = group.key;
+      const label = create('strong');
+      label.textContent = `${group.name} · ${group.custom ? '自定义' : '自动'}`;
+      row.appendChild(label);
+      const counts = create('span');
+      const size = group.members.size;
+      if (!size) {
+        counts.textContent = '空分组';
+        row.appendChild(counts);
+      } else {
+        const references = group.references ? `（含 ${group.references} 个引用）` : '';
+        const nodes = !group.nodeSources ? '未知' : integer(group.nodes) ? group.nodes : '超出安全范围';
+        counts.textContent = `${size} 个来源${references} · 节点 ${nodes}（${group.nodeSources}/${size} 个来源已知）`;
+        const health = create('span');
+        health.className = 'source-card-overview-health';
+        health.textContent = `健康 ${group.healthy} · 需关注 ${group.attention} · 已到期 ${group.expired} · 同步过久 ${group.stale} · 待评估 ${group.unknown}`;
+        const quota = create('span');
+        quota.textContent = quotaSummary(group);
+        row.append(counts, health, quota);
+      }
+      rows.appendChild(row);
+    }
+  }
+
   function restoreCardsToBox(box, cards) {
     for (const card of cards) { card.remove?.(); box.appendChild(card); }
     for (const group of [...box.querySelectorAll('.source-card-group')]) group.remove();
@@ -160,10 +242,11 @@
     const layout = layoutFor(box);
     const cards = orderedCards(box, layout);
     restoreCardsToBox(box, cards);
+    const byId = new Map(subscriptions.map(source => [safeId(source?.id), source]));
+    renderGroupOverview(box, layout, byId);
     if (!cards.length) return;
     if (!layout.grouped) return;
     const groups = new Map();
-    const byId = new Map(subscriptions.map(source => [safeId(source?.id), source]));
     function contentFor({ key, name: groupName, custom }) {
       let group = groups.get(key);
       if (!group) {
@@ -205,7 +288,7 @@
       const id = safeId(card.dataset?.id);
       originals.set(id, card);
       card.remove?.();
-      contentFor(assignedGroup(layout, byId.get(id))).appendChild(card);
+      contentFor(assignedGroup(layout, byId.get(id), layout.snapshotAt)).appendChild(card);
     }
     for (const [name, members] of layout.references) {
       for (const id of members) {
@@ -435,7 +518,7 @@
     select.replaceChildren();
     const automatic = create('option');
     automatic.value = '';
-    automatic.textContent = `自动分组（${sourceGroup(source)}）`;
+    automatic.textContent = `自动分组（${sourceGroup(source, layout.snapshotAt)}）`;
     select.appendChild(automatic);
     for (const name of layout.groups) {
       const option = create('option');
@@ -506,6 +589,7 @@
       layout.groups.push(result.name);
       input.value = '';
       renderGroupManager(box, toolbar, layout);
+      renderGroupOverview(box, layout, new Map(layout.sources.map(source => [safeId(source?.id), source])));
       refreshCardGroupSelects(box, layout);
       saveGroupLayout(box, layout, `已创建“${result.name}”分组。`);
       input.focus();
@@ -586,7 +670,16 @@
     const status = create('span');
     status.dataset.sourceCardLayoutStatus = 'true';
     status.setAttribute('role', 'status');
-    label.appendChild(select); toolbar.append(status, label, reset, manager);
+    const overview = create('details');
+    overview.className = 'source-card-overview';
+    overview.dataset.sourceCardOverview = 'true';
+    const note = create('p');
+    note.textContent = '每组按来源去重，引用可跨组重复。节点数按来源相加，配额仅汇总已知快照，剩余按各来源分别计算。';
+    const rows = create('ul');
+    rows.className = 'source-card-overview-rows';
+    rows.setAttribute('aria-label', '各组来源健康与流量配额');
+    overview.append(create('summary'), note, rows);
+    label.appendChild(select); toolbar.append(status, label, reset, overview, manager);
     parent.insertBefore(toolbar, box);
     toolbar.addEventListener('change', event => {
       if (!event.target?.matches?.('[data-source-card-group-mode]')) return;
@@ -953,7 +1046,10 @@
     if (previous && previous !== layout) {
       const draft = box.parentNode?.querySelector?.('[data-source-card-new-group]');
       if (draft) draft.value = '';
+      const overview = box.parentNode?.querySelector?.('[data-source-card-overview]');
+      if (overview) overview.open = false;
     }
+    layout.snapshotAt = integer(options.now) ? options.now : Date.now();
     layout.sources = list;
     ensureOrder(layout, list);
     createLayoutToolbar(box);
@@ -965,11 +1061,10 @@
     announceLayout(box, layout.grouped ? '分组显示时仅限组内排序。' : '可拖拽或使用上移、下移排序。');
     applyLayout(box, list);
     const byId = new Map(list.filter(source => source?.id).map(source => [String(source.id), source]));
-    const now = integer(options.now) ? options.now : Date.now();
     clearLongPress();
     [...box.querySelectorAll('.sub-source')].forEach((card, index) => {
       const source = byId.get(card.dataset?.id);
-      if (source) enhanceCard(card, source, index, now, box, layout);
+      if (source) enhanceCard(card, source, index, layout.snapshotAt, box, layout);
       else resetCard(card);
     });
     refreshPositions(box);
@@ -994,6 +1089,10 @@
         toolbar.querySelector('[data-source-card-batch]').hidden = true;
         toolbar.querySelector('[data-source-card-layout-status]').textContent = '';
         toolbar.querySelector('[data-source-card-group-mode]').value = 'flat';
+        const overview = toolbar.querySelector('[data-source-card-overview]');
+        overview.open = false;
+        overview.querySelector('summary').textContent = '';
+        overview.querySelector('.source-card-overview-rows').replaceChildren();
       }
       layoutStates.delete(box);
     }

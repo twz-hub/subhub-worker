@@ -44,7 +44,7 @@ function fixture(options = {}) {
     inventory: async () => ({ nodes: state.nodes, total: state.nodes.length }),
   };
   api.bind({ authorized: () => Boolean(state.user), epoch: () => state.epoch, getUser: () => state.user,
-    getSelected: () => state.selected, getNodes: () => state.nodes, confirm: () => state.confirm(),
+    getSelected: () => state.selected, getNodes: () => state.nodes, confirm: (...args) => state.confirm(...args),
     api: async path => { state.reads.push(path); return state.inventory(); },
     post: async (path, payload) => { calls.push({ path, ...payload }); await state.post(payload); },
     refresh: async () => { state.refreshes++; } });
@@ -317,6 +317,118 @@ function filterHistory(view, label, value) {
   select.value = value;
   select.events.change();
 }
+
+function selectBatch(view, batch = 'all', checked = true) {
+  const heading = batch === 'all' ? '全选匹配批次' : `#${batch} · `;
+  const label = view.root.descendants().find(node => node.tag === 'label' && node.textContent.startsWith(heading));
+  const checkbox = label.children[0];
+  assert.equal(checkbox.type, 'checkbox');
+  checkbox.checked = checked;
+  checkbox.events.change();
+  return checkbox;
+}
+
+test('batch picker exports only checked counts and confirms removal without changing nodes or remaining history', async () => {
+  const storage = historyStorage();
+  const view = fixture({ storage });
+  await prefixBatch(view, 'private ');
+  await prefixBatch(view, 'middle ');
+  await prefixBatch(view, 'last ');
+  await view.button('撤销上一步改名').events.click();
+  const before = storage.read();
+  const calls = view.calls.length;
+  const download = view.button('导出所选历史 JSON');
+  const remove = view.button('清理所选历史');
+  assert.equal(download.disabled, true);
+  assert.equal(remove.disabled, true);
+  const all = selectBatch(view);
+  selectBatch(view, 2, false);
+  assert.equal(all.checked, false);
+  assert.equal(all.indeterminate, true);
+  assert.match(view.root.textContent, /已选 2 批，待恢复 2 个名称，3 条报告/);
+  await download.events.click();
+  assert.equal(view.blobs.size, 0);
+  assert.match(view.downloads[0].name, /^subhub-batch-history-.*\.json$/);
+  const json = await view.downloads[0].blob.text();
+  assert.doesNotMatch(json, /private|HK\.1|US\.2|"one"|"id"|"user"|before|after/);
+  assert.deepEqual(JSON.parse(json).batches, [
+    { batch: 3, pending: 0, createdAt: null, reports: before.report.slice(2) },
+    { batch: 1, pending: 2, createdAt: new Date(before.stack[0].time).toISOString(), reports: before.report.slice(0, 1) },
+  ]);
+  let warning;
+  view.state.confirm = async (title, message) => { warning = message; return false; };
+  await remove.events.click();
+  assert.match(warning, /#3, #1 .*2 批，待恢复 2 个名称，3 条报告/);
+  assert.deepEqual(storage.read(), before);
+  assert.equal(remove.disabled, false);
+  view.state.confirm = async () => true;
+  await remove.events.click();
+  assert.equal(remove.disabled, true);
+  assert.deepEqual(storage.read().stack, [before.stack[1]]);
+  assert.deepEqual(storage.read().report, [before.report[1]]);
+  assert.equal(view.calls.length, calls);
+  const next = fixture({ storage, nodes: view.state.nodes });
+  assert.match(next.root.textContent, /1 步可撤销/);
+  await next.button('撤销上一步改名').events.click();
+  assert.deepEqual(next.calls.map(row => row.name), ['private HK.1', 'private US.2']);
+});
+
+test('filtering resets batch selection and preserves hidden reports even for the same batch', async () => {
+  const storage = historyStorage();
+  const view = fixture({ storage });
+  await prefixBatch(view, 'one ');
+  await prefixBatch(view, 'two ');
+  await view.button('撤销上一步改名').events.click();
+  selectBatch(view);
+  filterHistory(view, '操作结果', 'undo');
+  const remove = view.button('清理所选历史');
+  assert.equal(remove.disabled, true);
+  selectBatch(view);
+  await remove.events.click();
+  assert.deepEqual(storage.read().report.map(item => item.operation), ['rename', 'rename']);
+  assert.deepEqual(storage.read().stack.map(record => record.batch), [1]);
+  assert.match(view.root.textContent, /无匹配记录/);
+  assert.equal(view.button('导出所选历史 JSON').disabled, true);
+  await view.button('重置历史筛选').events.click();
+  assert.equal(view.button('撤销上一步改名').disabled, false);
+});
+
+test('confirmation never removes a new session or overwrites another tab, and expiry invalidates the selection', async () => {
+  for (const change of ['login', 'otherTab', 'expiry']) {
+    let now = Date.UTC(2026, 0, 1);
+    class Clock extends Date {
+      static now() { return now; }
+      constructor(value = now) { super(value); }
+    }
+    const storage = historyStorage();
+    const view = fixture({ storage, clock: Clock });
+    await prefixBatch(view, 'old ');
+    now += 86400000;
+    await prefixBatch(view, 'new ');
+    const checkbox = selectBatch(view);
+    const other = fixture({ storage, clock: Clock });
+    const download = view.button('导出所选历史 JSON');
+    view.state.confirm = async () => {
+      assert.equal(checkbox.disabled, true);
+      assert.equal(download.disabled, true);
+      if (change === 'login') {
+        view.state.user = 'two'; view.state.epoch++; view.api.update();
+      } else if (change === 'otherTab') await prefixBatch(other, 'third ');
+      else now += 29 * 86400000;
+      return true;
+    };
+    await view.button('清理所选历史').events.click();
+    const expected = change === 'login' ? [1, 2] : change === 'otherTab' ? [1, 2, 3] : [2];
+    assert.deepEqual(storage.read().stack.map(row => row.batch), expected);
+    if (change === 'otherTab') assert.match(view.root.textContent, /已取消清理/);
+    if (change === 'expiry') assert.match(view.root.textContent, /匹配记录已变化/);
+    if (change === 'login') {
+      await download.events.click();
+      assert.equal(view.downloads.length, 0);
+      assert.doesNotMatch(view.root.textContent, /old HK/);
+    }
+  }
+});
 
 test('history search combines name and batch terms without undoing a hidden step or persisting the query', async () => {
   const storage = historyStorage();

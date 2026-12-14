@@ -33,6 +33,9 @@
   let auditRestoring = false, auditDeps = {}, auditSequence = 0;
   const auditHistory = [];
   const auditLimit = 20;
+  const frequentChanges = 3;
+  const frequencyMinutes = 10;
+  const frequencyWindow = frequencyMinutes * 60000;
   const dayMs = 86400000;
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
@@ -194,10 +197,12 @@
     cleanupTimer = null;
   }
 
-  function scheduleCleanup() {
+  function scheduleCleanup(nextAlertChange = Infinity) {
     cancelCleanup();
-    if (!policy?.days || !auditHistory.length || !window.setTimeout) return;
-    const earliest = Math.min(...auditHistory.map(entry => entry.time)) + policy.days * dayMs;
+    if (!policy || !auditHistory.length || !window.setTimeout) return;
+    const expiry = policy.days ? Math.min(...auditHistory.map(entry => entry.time)) + policy.days * dayMs : Infinity;
+    const earliest = Math.min(expiry, nextAlertChange);
+    if (!Number.isFinite(earliest)) return;
     const active = policy;
     cleanupTimer = window.setTimeout(() => {
       if (active === policy && active.owner === authEpoch && isAdmin()) renderAudit();
@@ -306,6 +311,53 @@
     return auditFilter === 'all' ? entry.changes : { [auditFilter]: entry.changes[auditFilter] };
   }
 
+  function auditAlerts(entries) {
+    const now = Date.now();
+    const recent = new Map();
+    const sensitive = new Set();
+    for (const entry of entries) {
+      const fields = Object.keys(visibleChanges(entry));
+      if (fields.some(field => sensitiveFields.has(field))) sensitive.add(entry.id);
+      if (entry.time <= now - frequencyWindow || entry.time > now) continue;
+      for (const field of fields) {
+        if (!recent.has(field)) recent.set(field, []);
+        recent.get(field).push(entry);
+      }
+    }
+    const repeated = new Set();
+    const counts = [];
+    let nextChange = Infinity;
+    for (const [field, events] of recent) {
+      if (events.length < frequentChanges) continue;
+      counts.push(`${fieldNames[field]} ${events.length} 次`);
+      for (const entry of events) {
+        repeated.add(entry.id);
+        nextChange = Math.min(nextChange, entry.time + frequencyWindow);
+      }
+    }
+    const warnings = [];
+    if (counts.length) warnings.push(`最近 ${frequencyMinutes} 分钟频繁变更：${counts.join('、')}。请核对是否重复保存或恢复。`);
+    if (sensitive.size) warnings.push(`当前记录中有 ${sensitive.size} 条涉及敏感项。请核对变更时间和操作来源。`);
+    const notice = element('settingsAuditAlerts');
+    if (notice) {
+      const message = warnings.join(' ');
+      if (notice.textContent !== message) notice.textContent = message;
+      notice.hidden = !message;
+    }
+    return { nextChange, sensitive, repeated };
+  }
+
+  function markAuditEntry(line, entry, alerts) {
+    const sensitive = alerts.sensitive.has(entry.id);
+    const repeated = alerts.repeated.has(entry.id);
+    if (!sensitive && !repeated) return;
+    const flag = document.createElement('strong');
+    flag.className = 'settings-audit-flag';
+    flag.textContent = [sensitive && '敏感项变更', repeated && '频繁变更'].filter(Boolean).join(' · ');
+    line.className += sensitive ? ' settings-audit-sensitive' : ' settings-audit-frequent';
+    line.appendChild(flag);
+  }
+
   function exportAudit() {
     if (pruneAudit()) renderAudit();
     const status = element('settingsAuditStatus');
@@ -344,9 +396,10 @@
     list.replaceChildren();
     if (auditHistory.length && auditHistory[0].owner !== authEpoch) auditHistory.length = 0;
     pruneAudit();
-    scheduleCleanup();
     renderPolicy();
     const entries = filteredAudit();
+    const alerts = auditAlerts(entries);
+    scheduleCleanup(alerts.nextChange);
     const match = element('settingsAuditMatches');
     const download = element('settingsAuditExport');
     if (download) download.disabled = !entries.length;
@@ -361,6 +414,7 @@
       const item = document.createElement('li');
       const line = document.createElement('div');
       line.className = 'settings-audit-item';
+      markAuditEntry(line, entry, alerts);
       const summary = document.createElement('span');
       const changes = visibleChanges(entry);
       const labels = Object.entries(changes).map(([field, value]) => describe(field, value.before, value.after));

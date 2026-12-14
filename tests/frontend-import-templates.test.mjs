@@ -64,6 +64,146 @@ function fixture(clipboard) {
 }
 
 const shareCode = row => 'SHT1.' + Buffer.from(JSON.stringify(row)).toString('base64url');
+const registryKey = 'subhub.import-template-shares.v1.alice';
+
+test('only confirmed share merges register metadata and account changes revoke old registry controls', async () => {
+  const { api, fields, storage, openCode, openFile, save, preview, document } = fixture();
+  api.mount('alice');
+  save();
+  const changed = { ...template, group: '业务', minimum: 5 };
+  const code = shareCode(changed);
+  openCode(code);
+  fields.templateImportApply.events.click();
+  assert.equal(storage.has(registryKey), false);
+  const choice = preview()[0].children[1];
+  choice.value = 'replace';
+  choice.events.change();
+  fields.templateImportApply.events.click();
+  const saved = storage.get(registryKey);
+  const [entry] = JSON.parse(saved);
+  assert.deepEqual(Object.keys(entry).sort(), ['disabled', 'id', 'name', 'time']);
+  assert.equal(entry.name, template.name);
+  assert.match(entry.id, /^[a-f0-9]{16}$/);
+  assert.doesNotMatch(saved, /SHT1|业务|clash|工作/);
+  const rows = fields.templateRegistryList;
+  assert.match(rows.children[0].children[0].textContent, /办公.*与本机模板一致/);
+  const remove = rows.children[0].children[2];
+  api.mount('bob');
+  assert.equal(rows.children.length, 0);
+  await openFile({ version: 1, templates: [template] });
+  fields.templateImportApply.events.click();
+  assert.equal(rows.children.length, 0);
+  remove.events.click();
+  assert.equal(storage.get(registryKey), saved);
+  api.mount('alice');
+  assert.match(fields.templateRegistryTitle.textContent, /1\/20/);
+  rows.children[0].children[2].events.click();
+  assert.equal(document.activeElement, fields.templateRegistryTitle);
+  assert.equal(storage.has(registryKey), false);
+  assert.equal(fields.templatePicker.children.length, 7);
+});
+
+test('deleted and changed templates show stale links and a disabled code stays blocked across sessions and key order', () => {
+  const { api, fields, storage, openCode, pick } = fixture();
+  api.mount('alice');
+  const rows = fields.templateRegistryList;
+  openCode(shareCode(template));
+  fields.templateImportApply.events.click();
+  pick(6);
+  fields.templateGroup.value = '变更';
+  fields.templateVersionSave.events.click();
+  assert.match(rows.children[0].children[0].textContent, /关联失效.*已变更/);
+  fields.templateDelete.events.click();
+  assert.match(rows.children[0].children[0].textContent, /关联失效.*已删除/);
+  openCode(shareCode(template));
+  assert.equal(fields.templateImportApply.disabled, false);
+  rows.children[0].children[1].events.click();
+  assert.equal(fields.templateImportApply.disabled, true);
+  assert.equal(JSON.parse(storage.get(registryKey))[0].disabled, true);
+  api.clear();
+  assert.equal(rows.children.length, 0);
+  api.mount('alice');
+  const reordered = { minimum: 12, group: '工作', format: 'clash', name: '办公' };
+  openCode(shareCode(reordered));
+  assert.match(fields.templateSharePreview.textContent, /只读预览.*本机停用/);
+  fields.templateImportApply.events.click();
+  assert.equal(fields.templatePicker.children.length, 6);
+  rows.children[0].children[1].events.click();
+  openCode(shareCode(reordered));
+  fields.templateImportApply.events.click();
+  assert.equal(rows.children.length, 1);
+  assert.match(rows.children[0].children[0].textContent, /与本机模板一致/);
+  assert.equal(fields.templatePicker.children.length, 7);
+});
+
+test('corrupt, oversized and conflicting registries reject share writes until reset or reload', () => {
+  const { api, fields, storage, openCode } = fixture();
+  const entry = { id: '123456789abcdeff', name: '工作', disabled: false, time: Date.now() };
+  for (const raw of ['{', JSON.stringify([{ ...entry, name: 'token=private' }]), JSON.stringify([entry, entry]),
+    JSON.stringify(Array.from({ length: 21 }, (_, index) => ({ ...entry, id: String(index).padStart(16, '0') })))]) {
+    storage.set(registryKey, raw);
+    api.mount('alice');
+    assert.equal(fields.templateRegistryList.children.length, 0);
+    openCode(shareCode(template));
+    fields.templateImportApply.events.click();
+    assert.equal(storage.get(registryKey), raw);
+    assert.equal(storage.size, 1);
+    assert.match(fields.templateStatus.textContent, /记录异常/);
+    fields.templateRegistryReset.events.click();
+    assert.equal(storage.size, 0);
+    api.clear();
+  }
+  api.mount('alice');
+  openCode(shareCode(template));
+  storage.set(registryKey, JSON.stringify([entry]));
+  fields.templateImportApply.events.click();
+  assert.match(fields.templateStatus.textContent, /刷新后核对/);
+  assert.equal(storage.size, 1);
+  assert.deepEqual(JSON.parse(storage.get(registryKey)), [entry]);
+});
+
+test('registry evicts the oldest enabled code and preserves disabled entries at capacity', () => {
+  const { api, fields, storage, openCode } = fixture();
+  const original = Array.from({ length: 20 }, (_, index) => ({
+    id: String(index).padStart(16, '0'), name: `历史${index}`, time: Date.now() - index, disabled: index !== 12,
+  }));
+  storage.set(registryKey, JSON.stringify(original));
+  api.mount('alice');
+  openCode(shareCode(template));
+  fields.templateImportApply.events.click();
+  const entries = JSON.parse(storage.get(registryKey));
+  assert.equal(entries.length, 20);
+  assert.equal(entries[0].name, template.name);
+  assert.deepEqual(entries.slice(1), original.filter(entry => entry.disabled));
+  fields.templateRegistryList.children[0].children[1].events.click();
+  openCode(shareCode({ ...template, name: '新码' }));
+  assert.match(fields.templateStatus.textContent, /停用记录已满/);
+  assert.equal(fields.templateImportApply.disabled, true);
+});
+
+test('a failed template write rolls back both registry and version records and leaves the preview retryable', () => {
+  const { api, fields, storage, openCode, save, preview } = fixture();
+  api.mount('alice');
+  save();
+  const before = [...storage];
+  openCode(shareCode({ ...template, group: '修订' }));
+  const choice = preview()[0].children[1];
+  choice.value = 'replace';
+  choice.events.change();
+  const write = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key === before[0][0]) throw Error('full');
+    write(key, value);
+  };
+  fields.templateImportApply.events.click();
+  assert.match(fields.templateStatus.textContent, /未修改/);
+  assert.deepEqual([...storage], before);
+  assert.equal(fields.templateRegistryList.children.length, 0);
+  storage.setItem = write;
+  fields.templateImportApply.events.click();
+  assert.equal(fields.templateRegistryList.children.length, 1);
+  assert.equal(fields.templateVersionPicker.children.length, 1);
+});
 
 test('sharing copies only one saved Unicode template and receiving it leaves the library untouched until confirmation', async () => {
   const copies = [];
