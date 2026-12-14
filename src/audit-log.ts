@@ -17,6 +17,8 @@ const actions = new Set([
   'POST /api/me/password', 'POST /api/me/sessions/revoke-all', 'GET /api/backup', 'GET /api/backups/download',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/ops/consistency-repair',
+  'POST /api/nodes/failed-cleanup',
+  'ALARM /api/retention',
   'POST /api/backups/recovery-drill',
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
   'POST /api/distribution/order', 'POST /api/retention',
