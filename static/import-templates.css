@@ -44,10 +44,12 @@ body.light .template-warning { color: #814200; }
   padding-block-start: 12px;
   border-block-start: 1px solid var(--border);
 }
-.template-share strong { flex: 1 1 100px; align-self: center; }
+.template-share strong { flex: 1 1 100%; }
 .template-share label { flex: 1 1 220px; }
-.template-share input { display: block; width: 100%; margin-block-start: 4px; }
+.template-share .template-share-validity { flex: 0 1 140px; }
+.template-share :is(input, select) { display: block; width: 100%; margin-block-start: 4px; }
 .template-share p, #templateShareGenerated { flex-basis: 100%; margin: 0; }
+#templateShareDeadline { font-weight: 600; }
 #templateSharePreview { border-inline-start: 3px solid var(--accent); padding: 6px 10px; line-height: 1.6; }
 #templateSharePreview:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .template-share-registry {

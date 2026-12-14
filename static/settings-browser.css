@@ -47,7 +47,17 @@
 .settings-audit-policy :is(select, button) { min-height: 44px; max-width: 100%; }
 .settings-audit-policy :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #settingsAuditNotice { padding-inline-start: .75rem; border-inline-start: 3px solid var(--warn); }
-#settingsAuditPolicyPreview { font-size: .875rem; }
+#settingsAuditPolicyPreview, #settingsAuditPreferenceStatus { font-size: .875rem; }
+.settings-audit-preferences {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr));
+  align-items: end;
+  gap: 12px;
+}
+.settings-audit-preferences label { min-width: 0; font-size: .875rem; font-weight: 600; }
+.settings-audit-preferences .input { display: block; min-width: 0; width: 100%; margin-top: 4px; min-height: 44px; }
+.settings-audit-quiet { display: flex; align-items: center; gap: .5rem; min-height: 44px; cursor: pointer; }
+.settings-audit-quiet input { width: 1.25rem; height: 1.25rem; accent-color: var(--accent); }
 .settings-audit-controls {
   display: flex;
   flex-wrap: wrap;

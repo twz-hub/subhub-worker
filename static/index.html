@@ -579,10 +579,19 @@
           <label>导入模板 JSON 文件<input class="input" id="templateImportFile" type="file" accept=".json,application/json" disabled></label>
           <div class="template-share" role="group" aria-labelledby="templateShareTitle">
             <strong id="templateShareTitle">模板分享</strong>
-            <button type="button" class="btn btn-ghost" id="templateShareExport" aria-describedby="templateShareHint" disabled><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制所选模板分享码</button>
-            <p class="hint" id="templateShareHint">分享码未加密，仅含所选本机模板已保存的名称、格式、分组与新增预期。</p>
-            <label id="templateShareGenerated" hidden>已生成的分享码<input id="templateShareOutput" class="input" readonly autocomplete="off" spellcheck="false"></label>
-            <label>收到的分享码<input id="templateShareInput" class="input" maxlength="1025" placeholder="SHT1.…" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></label>
+            <label class="template-share-validity">分享码有效期
+              <select id="templateShareDuration" class="input select" disabled>
+                <option value="0">不限期</option>
+                <option value="1">1 小时</option>
+                <option value="24">1 天</option>
+                <option value="168">7 天</option>
+                <option value="720">30 天</option>
+              </select>
+            </label>
+            <label>分享备注（80 字内）<input id="templateShareNote" class="input" maxlength="80" placeholder="例如：周一核对" autocomplete="off" disabled></label>
+            <button type="button" class="btn btn-ghost" id="templateShareExport" disabled><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制所选模板分享码</button>
+            <label id="templateShareGenerated" hidden>已生成的分享码 · <span id="templateShareDeadline"></span><input id="templateShareOutput" class="input" readonly autocomplete="off" spellcheck="false"></label>
+            <label>收到的分享码<input id="templateShareInput" class="input" maxlength="1025" placeholder="SHT1.… 或 SHT2.…" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></label>
             <button type="button" class="btn btn-ghost" id="templateShareRead" aria-controls="templateSharePreview templateImportPreview" disabled>只读预览</button>
             <p id="templateSharePreview" tabindex="-1" hidden></p>
           </div>
@@ -759,11 +768,27 @@
       </div>
       <p id="settingsAuditPolicyPreview" role="status"></p>
     </details>
+    <details id="settingsAuditPreferences" class="settings-audit-policy" hidden>
+      <summary>审计告警偏好 <span id="settingsAuditPreferenceSummary"></span></summary>
+      <div class="settings-audit-preferences">
+        <label>告警阈值（2–20）
+          <input type="number" class="input" id="settingsAuditThreshold" min="2" max="20" step="1" value="3">
+        </label>
+        <label class="settings-audit-quiet"><input type="checkbox" id="settingsAuditQuiet">每天静默</label>
+        <label>静默开始<input type="time" class="input" id="settingsAuditStart" value="22:00" disabled></label>
+        <label>静默结束<input type="time" class="input" id="settingsAuditEnd" value="07:00" disabled></label>
+      </div>
+      <div class="settings-audit-controls">
+        <button type="button" class="btn btn-ghost" id="settingsAuditSavePreferences" disabled>保存告警偏好</button>
+        <button type="button" class="btn btn-ghost" id="settingsAuditResetPreferences">恢复默认值</button>
+      </div>
+      <p id="settingsAuditPreferenceStatus" role="status"></p>
+    </details>
     <p class="hint" id="settingsAuditNotice" role="status" hidden></p>
     <div id="settingsAudit" class="card settings-audit" role="region" aria-labelledby="settingsAuditTitle" hidden>
       <div class="card-head"><h2 class="card-title" id="settingsAuditTitle">设置变更历史</h2></div>
       <p class="hint">接口地址与密钥只记录是否已设置。恢复安全项前会先核对当前值，再通过正常设置保存流程提交。</p>
-      <p class="hint">按当前筛选提示敏感项变更。同一设置在最近 10 分钟内变更 3 次及以上时提示频繁变更，统计仅覆盖本机保留的记录。</p>
+      <p class="hint">按当前筛选和告警偏好提示敏感项与频繁变更。统计仅覆盖本机保留的记录。</p>
       <div class="settings-audit-controls" role="group" aria-label="设置审计筛选与导出">
         <label for="settingsAuditFilter">按设置项筛选</label>
         <select class="input select" id="settingsAuditFilter">

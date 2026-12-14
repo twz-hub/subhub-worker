@@ -33,7 +33,7 @@
   let auditRestoring = false, auditDeps = {}, auditSequence = 0;
   const auditHistory = [];
   const auditLimit = 20;
-  const frequentChanges = 3;
+  const defaultAlerts = Object.freeze({ threshold: 3, quiet: false, start: '22:00', end: '07:00' });
   const frequencyMinutes = 10;
   const frequencyWindow = frequencyMinutes * 60000;
   const dayMs = 86400000;
@@ -199,7 +199,7 @@
 
   function scheduleCleanup(nextAlertChange = Infinity) {
     cancelCleanup();
-    if (!policy || !auditHistory.length || !window.setTimeout) return;
+    if (!policy || !auditHistory.length || !window.setTimeout || !isAdmin() || policy.owner !== authEpoch) return;
     const expiry = policy.days ? Math.min(...auditHistory.map(entry => entry.time)) + policy.days * dayMs : Infinity;
     const earliest = Math.min(expiry, nextAlertChange);
     if (!Number.isFinite(earliest)) return;
@@ -224,6 +224,133 @@
     return true;
   }
 
+  function validAlerts(value) {
+    const validTime = time => typeof time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
+    if (!Number.isInteger(value?.threshold) || value.threshold < 2 || value.threshold > auditLimit ||
+        typeof value.quiet !== 'boolean' || !validTime(value.start) || !validTime(value.end) || value.start === value.end) return null;
+    return { threshold: value.threshold, quiet: value.quiet, start: value.start, end: value.end };
+  }
+
+  function quietPeriod(alerts, now) {
+    if (!alerts.quiet) return { muted: false, nextChange: Infinity };
+    const minutes = time => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+    const start = minutes(alerts.start), end = minutes(alerts.end);
+    const local = new Date(now);
+    const minute = local.getHours() * 60 + local.getMinutes();
+    const muted = start < end ? minute >= start && minute < end : minute >= start || minute < end;
+    const boundary = muted ? end : start;
+    if (boundary <= minute) local.setDate(local.getDate() + 1);
+    local.setHours(Math.floor(boundary / 60), boundary % 60, 0, 0);
+    return { muted, nextChange: local.getTime() };
+  }
+
+  function alertKey() {
+    return state.me?.id ? `subhub.settings-audit-alerts.v1.${encodeURIComponent(state.me.id)}` : '';
+  }
+
+  function fillAlerts(alerts) {
+    if (!element('settingsAuditPreferences')) return;
+    element('settingsAuditThreshold').value = String(alerts.threshold);
+    element('settingsAuditQuiet').checked = alerts.quiet;
+    element('settingsAuditStart').value = alerts.start;
+    element('settingsAuditEnd').value = alerts.end;
+  }
+
+  function loadAlerts() {
+    policy.alertKey = alertKey();
+    policy.alerts = defaultAlerts;
+    policy.alertSnapshot = null;
+    policy.alertMessage = '';
+    if (policy.alertKey) {
+      try {
+        const snapshot = globalThis.localStorage.getItem(policy.alertKey);
+        policy.alertSnapshot = snapshot;
+        if (snapshot !== null) {
+          const alerts = snapshot.length <= 256 && validAlerts(JSON.parse(snapshot));
+          if (!alerts) throw new Error();
+          policy.alerts = alerts;
+        }
+      } catch {
+        policy.alertMessage = '无法读取本机告警偏好，已使用默认值。保存偏好可替换损坏的配置。';
+        policy.alertInvalid = true;
+      }
+    }
+    fillAlerts(policy.alerts);
+  }
+
+  function alertDraft() {
+    const quiet = element('settingsAuditQuiet').checked;
+    return validAlerts({ threshold: Number(element('settingsAuditThreshold').value), quiet,
+      start: quiet ? element('settingsAuditStart').value : defaultAlerts.start,
+      end: quiet ? element('settingsAuditEnd').value : defaultAlerts.end });
+  }
+
+  function renderAlertPreferences() {
+    const panel = element('settingsAuditPreferences');
+    if (!panel) return;
+    const visible = isAdmin() && policy?.owner === authEpoch && policy.alertKey === alertKey();
+    const status = element('settingsAuditPreferenceStatus');
+    const summary = element('settingsAuditPreferenceSummary');
+    const apply = element('settingsAuditSavePreferences');
+    panel.hidden = !visible;
+    if (!visible) {
+      panel.open = false;
+      status.textContent = summary.textContent = '';
+      fillAlerts(defaultAlerts);
+      apply.disabled = true;
+      return;
+    }
+    const active = policy.alerts;
+    const { muted } = quietPeriod(active, Date.now());
+    summary.textContent = `10 分钟内 ≥ ${active.threshold} 次 · ` + (active.quiet ?
+      `${active.start}–${active.end} ${muted ? '静默中' : '静默'}` : '全天提醒');
+    const disabled = !policy.alertKey || auditRestoring;
+    const quiet = element('settingsAuditQuiet');
+    quiet.disabled = element('settingsAuditThreshold').disabled = element('settingsAuditResetPreferences').disabled = disabled;
+    element('settingsAuditStart').disabled = element('settingsAuditEnd').disabled = disabled || !quiet.checked;
+    const draft = alertDraft();
+    const changed = draft && (policy.alertInvalid || Object.keys(active).some(key => active[key] !== draft[key]));
+    apply.disabled = disabled || !changed;
+    let hint = policy.alertMessage;
+    if (!policy.alertKey) hint = '未取得账号标识，无法保存告警偏好。';
+    else if (!draft) hint = '请输入 2–20 之间的整数，并选择不同的开始和结束时间。';
+    else if (!hint && changed) hint = '尚未保存。' + (draft.quiet && draft.start > draft.end ? '静默将持续到次日。' : '');
+    if (status.textContent !== hint) status.textContent = hint;
+  }
+
+  function editAlerts() {
+    if (!policy || policy.owner !== authEpoch || !isAdmin() || auditRestoring) return;
+    policy.alertMessage = '';
+    renderAlertPreferences();
+  }
+
+  function saveAlerts() {
+    if (!policy?.alertKey || policy.owner !== authEpoch || policy.alertKey !== alertKey() || !isAdmin() || auditRestoring) return;
+    const draft = alertDraft();
+    if (!draft) return renderAlertPreferences();
+    try {
+      const storage = globalThis.localStorage;
+      if (storage.getItem(policy.alertKey) !== policy.alertSnapshot) {
+        policy.alertMessage = '其他页面已更改告警偏好，请刷新后核对。';
+        return renderAlertPreferences();
+      }
+      const custom = Object.keys(defaultAlerts).some(key => defaultAlerts[key] !== draft[key]);
+      const snapshot = custom ? JSON.stringify(draft) : null;
+      if (snapshot) storage.setItem(policy.alertKey, snapshot);
+      else storage.removeItem(policy.alertKey);
+      policy.alertSnapshot = snapshot;
+    } catch {
+      policy.alertMessage = '无法保存告警偏好，当前生效的设置未变。';
+      return renderAlertPreferences();
+    }
+    policy.alertMessage = '已保存告警偏好。';
+    policy.alertInvalid = false;
+    policy.alerts = draft;
+    fillAlerts(draft);
+    renderAudit();
+    element('settingsAuditThreshold').focus();
+  }
+
   function prepareAudit() {
     if (!isAdmin()) return;
     const key = state.me?.id ? `subhub.settings-audit.v1.${encodeURIComponent(state.me.id)}` : '';
@@ -231,6 +358,7 @@
     cancelCleanup();
     auditHistory.length = auditSequence = 0;
     policy = { key, owner: authEpoch, days: 0, snapshot: null };
+    loadAlerts();
     auditNotice('');
     const days = element('settingsAuditDays');
     if (days) days.value = '0';
@@ -254,6 +382,7 @@
   }
 
   function renderPolicy() {
+    renderAlertPreferences();
     const panel = element('settingsAuditPolicy');
     if (!panel) return;
     const visible = isAdmin() && policy?.owner === authEpoch;
@@ -313,12 +442,14 @@
 
   function auditAlerts(entries) {
     const now = Date.now();
+    const preferences = policy?.alerts ?? defaultAlerts;
+    const { muted, nextChange: boundary } = quietPeriod(preferences, now);
     const recent = new Map();
     const sensitive = new Set();
     for (const entry of entries) {
       const fields = Object.keys(visibleChanges(entry));
       if (fields.some(field => sensitiveFields.has(field))) sensitive.add(entry.id);
-      if (entry.time <= now - frequencyWindow || entry.time > now) continue;
+      if (muted || entry.time <= now - frequencyWindow || entry.time > now) continue;
       for (const field of fields) {
         if (!recent.has(field)) recent.set(field, []);
         recent.get(field).push(entry);
@@ -326,9 +457,9 @@
     }
     const repeated = new Set();
     const counts = [];
-    let nextChange = Infinity;
+    let nextChange = boundary;
     for (const [field, events] of recent) {
-      if (events.length < frequentChanges) continue;
+      if (events.length < preferences.threshold) continue;
       counts.push(`${fieldNames[field]} ${events.length} 次`);
       for (const entry of events) {
         repeated.add(entry.id);
@@ -337,7 +468,7 @@
     }
     const warnings = [];
     if (counts.length) warnings.push(`最近 ${frequencyMinutes} 分钟频繁变更：${counts.join('、')}。请核对是否重复保存或恢复。`);
-    if (sensitive.size) warnings.push(`当前记录中有 ${sensitive.size} 条涉及敏感项。请核对变更时间和操作来源。`);
+    if (!muted && sensitive.size) warnings.push(`当前记录中有 ${sensitive.size} 条涉及敏感项。请核对变更时间和操作来源。`);
     const notice = element('settingsAuditAlerts');
     if (notice) {
       const message = warnings.join(' ');
@@ -581,6 +712,17 @@
       element('settingsAuditExport')?.addEventListener('click', exportAudit);
       element('settingsAuditDays')?.addEventListener('change', renderPolicy);
       element('settingsAuditApply')?.addEventListener('click', applyRetention);
+      for (const id of ['settingsAuditThreshold', 'settingsAuditStart', 'settingsAuditEnd']) {
+        element(id)?.addEventListener('input', editAlerts);
+      }
+      element('settingsAuditQuiet')?.addEventListener('change', editAlerts);
+      element('settingsAuditSavePreferences')?.addEventListener('click', saveAlerts);
+      element('settingsAuditResetPreferences')?.addEventListener('click', () => {
+        if (!policy || policy.owner !== authEpoch || !isAdmin() || auditRestoring) return;
+        fillAlerts(defaultAlerts);
+        editAlerts();
+        element('settingsAuditThreshold').focus();
+      });
       const checkDraft = event => {
         if (clashFields.includes(event.target.id)) updateClashDraft();
         else if (event.target.closest('#panelShortcutSettingsMount, [data-settings-section="runtime"]')) changes();

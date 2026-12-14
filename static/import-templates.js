@@ -10,7 +10,7 @@
   const fileLimit = 64 * 1024;
   const versionLimit = 10;
   const shareLimit = 1024;
-  let previewCode = '', copySequence = 0;
+  let previewedShare = null, copySequence = 0;
   let controls, storageKey = null, saved = [];
   let pending = null, readSequence = 0, storedText;
   let historyKey, historyText, versions = [], rollback = null;
@@ -191,7 +191,9 @@
     const selected = selectedTemplate();
     const local = saved.includes(selected);
     resetShareOutput();
-    controls.ShareExport.disabled = !local;
+    controls.ShareDuration.value = '0';
+    controls.ShareNote.value = '';
+    controls.ShareExport.disabled = controls.ShareNote.disabled = controls.ShareDuration.disabled = !local;
     const entries = local ? versions.filter(row => row.name === selected.name) : [];
     controls.Versions.hidden = !local;
     controls.VersionTitle.textContent = local ? `「${selected.name}」版本历史 · ${entries.length}/${versionLimit}` : '';
@@ -372,13 +374,19 @@
   function resetShareOutput() {
     copySequence++;
     controls.ShareOutput.value = '';
+    controls.ShareDeadline.textContent = '';
     controls.ShareGenerated.hidden = true;
+  }
+
+  function reviseShare() {
+    if (!controls.ShareGenerated.hidden) controls.Status.textContent = '分享选项已变更，请重新复制分享码。';
+    resetShareOutput();
   }
 
   function closeTransfer(keepInput = false) {
     readSequence++;
     pending = null;
-    previewCode = '';
+    previewedShare = null;
     resetShareOutput();
     if (!keepInput) controls.ShareInput.value = '';
     controls.ShareRead.disabled = !storageKey || !controls.ShareInput.value.trim();
@@ -413,20 +421,42 @@
     return errors.join('。');
   }
 
-  function encodeShare(row) {
-    if (validateFile({ version: 1, templates: [row] }) || [row.name, row.group].some(value => /[\ud800-\udfff]/u.test(value))) return '';
-    const bytes = new TextEncoder().encode(JSON.stringify(row));
+  function validShareInfo(expiresAt, note) {
+    return Number.isSafeInteger(expiresAt) && expiresAt >= 0 && expiresAt <= 8640000000000000 &&
+      validText(note, 80) && note.trim() === note && !/[\ud800-\udfff<>\u2028\u2029]/u.test(note);
+  }
+
+  function shareExpired({ expiresAt }) {
+    return expiresAt > 0 && expiresAt <= Date.now();
+  }
+
+  function shareDeadline(expiresAt) {
+    return expiresAt ? `有效至 ${new Date(expiresAt).toLocaleString()}（本机时间）` : '不限期';
+  }
+
+  function shareDetails({ expiresAt, note }) {
+    return shareDeadline(expiresAt) + (note ? ` · 备注「${note}」` : '');
+  }
+
+  function encodeShare(template, expiresAt, note) {
+    if (!validShareInfo(expiresAt, note) || validateFile({ version: 1, templates: [template] }) ||
+        [template.name, template.group].some(value => /[\ud800-\udfff]/u.test(value))) return '';
+    const extended = expiresAt || note;
+    const payload = extended ? { template, expiresAt, note } : template;
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
     const encoded = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    return 'SHT1.' + encoded;
+    const code = (extended ? 'SHT2.' : 'SHT1.') + encoded;
+    return code.length <= shareLimit ? code : '';
   }
 
   function decodeShare(code) {
-    if (code.length > shareLimit || !/^SHT1\.[\w-]+$/.test(code)) return null;
+    if (code.length > shareLimit || !/^SHT[12]\.[\w-]+$/.test(code)) return null;
     try {
       const raw = atob(code.slice(5).replace(/-/g, '+').replace(/_/g, '/'));
       const bytes = Uint8Array.from(raw, character => character.charCodeAt(0));
-      const row = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-      return encodeShare(row) === code ? row : null;
+      const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      const { template, expiresAt, note } = code.startsWith('SHT2.') ? payload : { template: payload, expiresAt: 0, note: '' };
+      return encodeShare(template, expiresAt, note) === code ? { code, template, expiresAt, note } : null;
     } catch { return null; }
   }
 
@@ -453,7 +483,9 @@
       const seen = new Set();
       if (!Array.isArray(entries) || entries.length > limit) throw Error();
       for (const entry of entries) {
-        if (!entry || Object.keys(entry).length !== 4 || !validText(entry.name, 32) || !entry.name ||
+        const extended = entry && ('expiresAt' in entry || 'note' in entry);
+        if (!entry || Object.keys(entry).length !== (extended ? 6 : 4) ||
+            (extended && !validShareInfo(entry.expiresAt, entry.note)) || !validText(entry.name, 32) || !entry.name ||
             entry.name !== entry.name.trim() || typeof entry.id !== 'string' || !/^[a-f0-9]{16}$/.test(entry.id) ||
             seen.has(entry.id) || typeof entry.disabled !== 'boolean' || !Number.isSafeInteger(entry.time) ||
             entry.time <= 0 || entry.time > 8640000000000000) throw Error();
@@ -480,9 +512,9 @@
     return '';
   }
 
-  function nextShares(row) {
+  function nextShares({ template, expiresAt, note }) {
     if (!registryCurrent()) return null;
-    const id = shareFingerprint(row);
+    const id = shareFingerprint(template);
     const reason = shareBlocked(id);
     if (reason) {
       controls.Status.textContent = reason;
@@ -493,7 +525,9 @@
       const oldest = [...entries].reverse().find(entry => !entry.disabled);
       entries.splice(entries.indexOf(oldest), 1);
     }
-    return [{ id, name: row.name, time: Date.now(), disabled: false }, ...entries];
+    const entry = { id, name: template.name, time: Date.now(), disabled: false };
+    if (expiresAt || note) Object.assign(entry, { expiresAt, note });
+    return [entry, ...entries];
   }
 
   function updateRegistry(entries, message, index) {
@@ -508,7 +542,7 @@
     registryText = text;
     registryInvalid = false;
     importedShares = entries;
-    if (previewCode) closeTransfer(true);
+    if (previewedShare) closeTransfer(true);
     renderRegistry();
     controls.Status.textContent = message + ' 已保存的模板不变。';
     const rows = controls.RegistryList.children;
@@ -523,17 +557,19 @@
     controls.RegistryTitle.textContent = '已导入分享码 · ' + (registryInvalid ? '记录异常' : `${importedShares.length}/${limit}`);
     controls.RegistryHelp.textContent = registryInvalid
       ? '无法读取记录。请检查本机存储。重置会清空本账号的分享码记录和停用标记。'
-      : '只记录成功合并的分享码，不保存原码。停用仅阻止当前账号在本机再次用此码合并，无法远程撤销。移除记录会同时解除停用。列表满时替换最早的未停用记录。';
+      : '只记录成功合并的分享码名称、指纹、备注和有效期，不保存原码。有效期按本机时间检查，过期不删除已导入模板。同内容停用仅限本机当前账号，无法远程撤销。移除记录会同时解除停用。列表满时替换最早的未停用记录。';
     const active = importedShares;
     importedShares.forEach((entry, index) => {
       const current = saved.find(row => row.name === entry.name);
       const matches = current && shareFingerprint(current) === entry.id;
       const state = !current ? '关联失效 · 模板已删除' : matches ? '与本机模板一致' : '关联失效 · 模板已变更';
+      const expired = shareExpired(entry);
       const row = document.createElement('li');
       const label = document.createElement('span');
       const identity = `「${entry.name}」#${entry.id.slice(0, 8)}`;
-      label.textContent = `${identity} · ${new Date(entry.time).toLocaleString()} · ${entry.disabled ? '本机已停用 · ' : ''}${state}`;
-      if (entry.disabled || !matches) label.className = 'template-warning';
+      label.textContent = `${identity} · ${new Date(entry.time).toLocaleString()} · ${entry.disabled ? '本机已停用 · ' : ''}${state} · ` +
+        shareDetails({ expiresAt: entry.expiresAt || 0, note: entry.note || '' }) + (expired ? ' · 已过期' : '');
+      if (entry.disabled || !matches || expired) label.className = 'template-warning';
       row.appendChild(label);
       function action(title, handler) {
         const button = document.createElement('button');
@@ -578,17 +614,22 @@
     const row = selectedTemplate();
     if (!storageKey || !saved.includes(row)) return;
     resetShareOutput();
-    const code = encodeShare(row);
+    const duration = controls.ShareDuration.value;
+    const hours = Number(duration);
+    const expiresAt = hours ? Date.now() + hours * 60 * 60 * 1000 : 0;
+    const note = controls.ShareNote.value.trim();
+    const code = ['0', '1', '24', '168', '720'].includes(duration) ? encodeShare(row, expiresAt, note) : '';
     if (!code) {
-      controls.Status.textContent = '无法生成分享码，请检查模板名称和分组。';
+      controls.Status.textContent = '无法生成分享码，请检查模板、有效期与备注。备注最多 80 字，不得含链接、密钥或特殊控制字符。';
       return;
     }
     const request = copySequence;
     controls.ShareOutput.value = code;
+    controls.ShareDeadline.textContent = shareDeadline(expiresAt);
     controls.ShareGenerated.hidden = false;
     try {
       await navigator.clipboard.writeText(code);
-      if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的分享码，不含草稿和历史版本。`;
+      if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的分享码 · ${shareDeadline(expiresAt)}。不含草稿和历史版本。`;
     } catch {
       if (request !== copySequence) return;
       controls.Status.textContent = '无法自动复制，请手动复制已生成的分享码。';
@@ -602,19 +643,21 @@
     closeTransfer(true);
     if (!storageKey) return;
     const code = controls.ShareInput.value.trim();
-    const row = decodeShare(code);
-    if (!row) {
-      controls.Status.textContent = '分享码无效或含不支持的内容。请粘贴完整的 SHT1 分享码，最多 1024 个字符。';
+    const share = decodeShare(code);
+    if (!share) {
+      controls.Status.textContent = '分享码无效或含不支持的内容。请粘贴完整的 SHT1 或 SHT2 分享码，最多 1024 个字符。';
       controls.ShareInput.focus();
       return;
     }
-    previewCode = code;
-    const reason = shareBlocked(shareFingerprint(row));
-    controls.SharePreview.textContent = `只读预览 · 「${row.name}」 · ${describe(row)}。` + (reason || '请确认来源后再合并。');
+    previewedShare = share;
+    const row = share.template;
+    const expired = shareExpired(share);
+    const reason = expired ? '分享码已过期，模板库未修改。请向发送者索取新的分享码。' : shareBlocked(shareFingerprint(row));
+    controls.SharePreview.textContent = `只读预览 · 「${row.name}」 · ${describe(row)} · ${shareDetails(share)}。` + (reason || '请确认来源后再合并。');
     controls.SharePreview.hidden = controls.ImportCancel.hidden = false;
     if (reason) {
       controls.Status.textContent = reason;
-      controls.Registry.open = true;
+      if (!expired) controls.Registry.open = true;
     } else renderTransfer([row], '分享码');
     controls.SharePreview.focus();
   }
@@ -634,6 +677,10 @@
     controls.ImportApply.disabled = next.length > limit || added + replaced === 0;
     controls.Status.textContent = `新增 ${added} · 替换 ${replaced} · 跳过 ${remaining} · 合并后 ${next.length}/${limit}。` +
       (next.length > limit ? '超过上限，请跳过部分新增模板。' : '确认前不会修改本机模板。');
+    if (previewedShare && shareExpired(previewedShare)) {
+      controls.ImportApply.disabled = true;
+      controls.Status.textContent = '分享码已过期，模板库未修改。请索取新码并重新预览。';
+    }
     return next;
   }
 
@@ -714,10 +761,16 @@
 
   function confirmMerge() {
     if (!pending || !storageKey) return;
-    if (previewCode && previewCode !== controls.ShareInput.value.trim()) {
+    if (previewedShare && previewedShare.code !== controls.ShareInput.value.trim()) {
       closeTransfer(true);
       controls.Status.textContent = '分享码已更改，请重新预览。';
       controls.ShareInput.focus();
+      return;
+    }
+    if (previewedShare && shareExpired(previewedShare)) {
+      controls.ImportApply.disabled = true;
+      controls.Status.textContent = '分享码已过期，模板库未修改。请索取新码并重新预览。';
+      controls.SharePreview.focus();
       return;
     }
     const next = mergePlan();
@@ -725,7 +778,7 @@
     const index = controls.Picker.value;
     const selected = selectedTemplate();
     const edited = hasDraft(selected);
-    if (!persist(next, previewCode ? pending[0].row : null)) return;
+    if (!persist(next, previewedShare)) return;
     const replaced = selectedTemplate() !== selected;
     const keepDraft = index === 'draft' || (replaced && edited);
     refreshChoices(keepDraft ? 'draft' : index);
@@ -745,7 +798,7 @@
     if (!controls) {
       controls = { root: document.getElementById('importTemplates') };
       for (const name of ['Active', 'Format', 'Group', 'Minimum', 'Picker', 'Name', 'Save', 'Delete', 'Status',
-        'ShareExport', 'ShareGenerated', 'ShareOutput', 'ShareInput', 'ShareRead', 'SharePreview',
+        'ShareExport', 'ShareDuration', 'ShareNote', 'ShareGenerated', 'ShareOutput', 'ShareDeadline', 'ShareInput', 'ShareRead', 'SharePreview',
         'Export', 'ImportFile', 'ImportPreview', 'ImportApply', 'ImportCancel']) {
         controls[name] = document.getElementById('template' + name);
       }
@@ -758,6 +811,8 @@
       controls.Delete.addEventListener('click', remove);
       controls.Export?.addEventListener('click', exportTemplates);
       controls.ShareExport.addEventListener('click', copyShare);
+      controls.ShareDuration.addEventListener('change', reviseShare);
+      controls.ShareNote.addEventListener('input', reviseShare);
       controls.ShareRead.addEventListener('click', previewShare);
       controls.ShareInput.addEventListener('input', () => {
         closeTransfer(true);
@@ -766,7 +821,7 @@
       controls.ImportFile?.addEventListener('change', importTemplates);
       controls.ImportApply?.addEventListener('click', confirmMerge);
       controls.ImportCancel?.addEventListener('click', () => {
-        const origin = previewCode ? controls.ShareInput : controls.ImportFile;
+        const origin = previewedShare ? controls.ShareInput : controls.ImportFile;
         closeTransfer();
         controls.Status.textContent = '已取消合并，模板库未修改。';
         origin.focus();

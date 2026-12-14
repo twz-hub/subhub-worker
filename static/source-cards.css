@@ -21,6 +21,18 @@
 .source-card-overview-rows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); gap: 8px; margin: 0 0 10px; padding: 0; list-style: none; }
 .source-card-overview-rows li { display: flex; flex-direction: column; gap: 5px; padding: 9px; min-width: 0; line-height: 1.55; font-variant-numeric: tabular-nums; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-overview-rows strong, .source-card-overview-health { color: var(--text); }
+.source-card-group-trend { margin: 2px 0 0; min-width: 0; border-top: 1px solid var(--border); padding-top: 6px; }
+.source-card-group-trend figcaption { color: var(--text); font-weight: 600; }
+.source-card-group-trend svg { display: block; width: 100%; height: 64px; max-width: 320px; overflow: visible; }
+.source-card-trend-note { display: block; color: var(--text-dim); font-size: 11px; overflow-wrap: anywhere; }
+.source-card-trend-axis { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 3; }
+.source-card-trend-line { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.source-card-trend-point { fill: var(--accent); stroke: var(--panel); stroke-width: 1; }
+@media (forced-colors: active) {
+  .source-card-trend-axis { stroke: GrayText; }
+  .source-card-trend-line { stroke: CanvasText; }
+  .source-card-trend-point { fill: CanvasText; stroke: Canvas; }
+}
 .source-card-group { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 18px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--panel) 55%, transparent); }
 .source-card-group-heading { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .source-card-group-title { margin: 0 2px 2px; padding: 5px 7px; border: 0; border-radius: 5px; background: transparent; color: var(--text-dim); font: inherit; font-size: 12px; font-weight: 700; letter-spacing: .02em; text-align: left; cursor: pointer; }

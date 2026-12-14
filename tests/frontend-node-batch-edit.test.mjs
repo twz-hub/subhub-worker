@@ -633,3 +633,121 @@ test('a late rename response cannot repopulate history after switching accounts'
   assert.equal(view.calls.length, 1);
   assert.doesNotMatch(view.root.textContent, /private/);
 });
+
+test('retention previews the whole history even when filtered and keeps independent batch and report limits after reload', async () => {
+  const storage = historyStorage();
+  const view = fixture({ storage });
+  for (const prefix of ['a', 'b', 'c']) await prefixBatch(view, prefix);
+  view.type('搜索改名历史', '#1');
+  view.type('保留批次数上限', '1');
+  view.type('保留报告条数上限', '2');
+  assert.match(view.root.textContent, /应用将清理 2 批撤销步骤、1 条报告/);
+  const apply = view.button('应用历史保留策略');
+  const before = storage.read();
+  view.state.confirm = async (title, message) => {
+    assert.equal(title, '更改撤销历史保留策略');
+    assert.match(message, /清理无法撤销/);
+    assert.equal(view.input('保留批次数上限').disabled, true);
+    return false;
+  };
+  await apply.events.click();
+  assert.deepEqual(storage.read(), before);
+  assert.equal(apply.disabled, false);
+  view.state.confirm = async () => true;
+  await apply.events.click();
+  assert.deepEqual(storage.read().stack.map(record => record.batch), [3]);
+  assert.deepEqual(storage.read().report.map(item => item.batch), [2, 3]);
+  assert.equal(view.calls.length, 6);
+  const reload = fixture({ storage, nodes: view.state.nodes });
+  assert.equal(reload.input('保留批次数上限').value, '1');
+  assert.equal(reload.input('保留报告条数上限').value, '2');
+  await prefixBatch(reload, 'd');
+  assert.deepEqual(storage.read().stack.map(record => record.batch), [4]);
+  assert.deepEqual(storage.read().report.map(item => item.batch), [3, 4]);
+  await reload.button('撤销上一步改名').events.click();
+  assert.equal(storage.read().stack.length, 0);
+  assert.deepEqual(storage.read().report.map(item => item.operation), ['rename', 'undo']);
+  assert.equal(reload.state.nodes[0].name, 'cbaHK.1');
+});
+
+test('shorter per-account retention expires at its deadline, survives clearing, and can revert to defaults', async () => {
+  const storage = historyStorage();
+  let now = Date.UTC(2026, 3, 5);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
+  const view = fixture({ storage, clock: Clock });
+  view.type('保留天数上限', '1');
+  await view.button('应用历史保留策略').events.click();
+  assert.deepEqual(storage.read().retention, { batches: 10, reports: 20, days: 1 });
+  assert.equal(fixture({ storage, user: 'two' }).input('保留天数上限').value, '30');
+  await prefixBatch(view, 'new');
+  now += 86400000 - 1;
+  view.api.update();
+  assert.equal(storage.read().stack.length, 1);
+  now++;
+  view.api.update();
+  assert.deepEqual(storage.read().stack, []);
+  assert.deepEqual(storage.read().report, []);
+  assert.equal(view.button('撤销上一步改名').disabled, true);
+  await prefixBatch(view, 'other');
+  await view.button('清空本机改名历史').events.click();
+  const next = fixture({ storage, clock: Clock });
+  assert.equal(next.input('保留天数上限').value, '1');
+  await next.button('恢复默认保留上限').events.click();
+  assert.equal(next.input('保留天数上限').value, '30');
+  assert.equal(storage.read().retention.days, 1);
+  await next.button('应用历史保留策略').events.click();
+  assert.equal(storage.read(), null);
+});
+
+test('invalid retention cannot trim a valid archive and a competing tab prevents policy changes', async () => {
+  const storage = historyStorage();
+  const original = fixture({ storage });
+  await prefixBatch(original, 'a');
+  await prefixBatch(original, 'b');
+  const key = 'subhub.node-batch-undo.v1.one';
+  storage.setItem(key, JSON.stringify({ ...storage.read(), retention: { batches: 1, reports: 2, days: 0 } }));
+  const view = fixture({ storage });
+  assert.match(view.root.textContent, /保留策略无效/);
+  assert.match(view.root.textContent, /2 步可撤销/);
+  const apply = view.button('应用历史保留策略');
+  for (const invalid of ['', '-1', '1.5', '11']) {
+    view.type('保留批次数上限', invalid);
+    assert.equal(apply.disabled, true);
+    await apply.events.click();
+    assert.equal(storage.read().stack.length, 2);
+  }
+  view.type('保留批次数上限', '1');
+  view.state.confirm = async () => { storage.removeItem(key); return true; };
+  await apply.events.click();
+  assert.match(view.root.textContent, /未清理历史/);
+  assert.match(view.root.textContent, /2 步可撤销/);
+  assert.equal(storage.read(), null);
+});
+
+test('an account change or more entries expiring during retention confirmation requires a new review', async () => {
+  const storage = historyStorage();
+  let now = Date.UTC(2026, 3, 5);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
+  const view = fixture({ storage, clock: Clock });
+  await prefixBatch(view, 'one');
+  now += 100;
+  await prefixBatch(view, 'two');
+  now += 86400000 - 100;
+  const previous = storage.read();
+  view.type('保留天数上限', '1');
+  view.state.confirm = async () => { now += 100; return true; };
+  await view.button('应用历史保留策略').events.click();
+  assert.match(view.root.textContent, /请重新检查预览/);
+  assert.deepEqual(storage.read(), previous);
+  view.state.confirm = async () => { view.state.epoch++; view.state.user = 'next'; view.api.update(); return true; };
+  await view.button('应用历史保留策略').events.click();
+  assert.deepEqual(storage.read(), previous);
+  assert.equal(view.input('保留天数上限').value, '30');
+  assert.equal(view.button('撤销上一步改名').disabled, true);
+});

@@ -68,3 +68,7 @@
   border-block: 1px solid var(--border);
 }
 .node-history-picker .node-batch-edit-actions { padding-bottom: .75rem; }
+.node-history-retention { padding-inline: .75rem; }
+.node-history-retention summary { padding-inline: 0; font-weight: 600; }
+.node-history-retention .node-batch-edit-actions { padding-bottom: .75rem; }
+.node-history-retention input { min-width: 0; min-height: 44px; }

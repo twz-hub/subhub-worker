@@ -200,6 +200,23 @@ function fixture(options = {}) {
   elements.set('settingsAuditApply', applyPolicy);
   elements.set('settingsAuditPolicyPreview', preview);
   elements.set('settingsAuditNotice', notice);
+  const preferences = document.createElement('details');
+  elements.set('settingsAuditPreferences', preferences);
+  const preferenceField = (tag, suffix) => {
+    const control = document.createElement(tag);
+    control.id = `settingsAudit${suffix}`;
+    preferences.appendChild(control);
+    elements.set(control.id, control);
+    return control;
+  };
+  const alertSummary = preferenceField('span', 'PreferenceSummary');
+  const alertStatus = preferenceField('p', 'PreferenceStatus');
+  const threshold = preferenceField('input', 'Threshold');
+  const quiet = preferenceField('input', 'Quiet');
+  const start = preferenceField('input', 'Start');
+  const end = preferenceField('input', 'End');
+  const saveAlerts = preferenceField('button', 'SavePreferences');
+  const resetAlerts = preferenceField('button', 'ResetPreferences');
   const timers = new Map();
   let now = options.now ?? Date.UTC(2026, 4, 1);
   class Clock extends Date {
@@ -236,6 +253,15 @@ function fixture(options = {}) {
     ...context, context, page, search, filter, pending, pendingText, windowEvents, elements, audit, list, status,
     downloads, blobs, download, auditSelect, count, alerts,
     policy, capacity, days, applyPolicy, preview, notice, timers,
+    preferences, alertSummary, alertStatus, threshold, quiet, start, end, saveAlerts, resetAlerts,
+    setThreshold(value) { threshold.value = String(value); threshold.dispatch('input'); },
+    setQuiet(from, until) {
+      quiet.checked = true;
+      quiet.dispatch('change');
+      start.value = from;
+      end.value = until;
+      end.dispatch('input');
+    },
     chooseDays(value) { days.value = String(value); days.dispatch('change'); },
     advance(elapsed, fire = true) {
       now += elapsed;
@@ -351,6 +377,147 @@ function auditStorage() {
     read() { return JSON.parse(data.get('subhub.settings-audit.v1.admin%20one') ?? 'null'); },
   };
 }
+
+test('audit preferences persist per account, re-evaluate existing entries and never opt into saving the audit log', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  assert.equal(view.preferences.hidden, false);
+  assert.equal(view.threshold.value, '3');
+  assert.equal(view.start.disabled, true);
+  view.save({ check_interval_min: 10 });
+  view.save({ check_interval_min: 15 });
+  view.setThreshold(2);
+  assert.equal(view.alerts.hidden, true);
+  assert.match(view.alertStatus.textContent, /尚未保存/);
+  view.saveAlerts.dispatch('click');
+  assert.match(view.alerts.textContent, /检查间隔 2 次/);
+  assert.equal(view.document.activeElement, view.threshold);
+  assert.equal(storage.read(), null);
+  assert.deepEqual(JSON.parse([...storage.data.values()][0]), { threshold: 2, quiet: false, start: '22:00', end: '07:00' });
+  const reload = auditFixture({ storage });
+  assert.equal(reload.threshold.value, '2');
+  assert.equal(reload.audit.hidden, true);
+  assert.equal(auditFixture({ storage, user: 'someone else' }).threshold.value, '3');
+  view.resetAlerts.dispatch('click');
+  assert.equal(view.threshold.value, '3');
+  assert.equal(view.alerts.hidden, false);
+  view.saveAlerts.dispatch('click');
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.timers.size, 0);
+  assert.equal(storage.data.size, 0);
+  assert.deepEqual(view.calls, []);
+});
+
+test('overnight quiet hours pause the warning at start and restore it on time while preserving masked sensitive labels', () => {
+  const storage = auditStorage();
+  const minute = 60000;
+  const view = auditFixture({ storage, now: new Date(2026, 4, 1, 23, 57).getTime() });
+  view.chooseDays(7);
+  view.applyPolicy.dispatch('click');
+  view.setQuiet('23:58', '00:02');
+  assert.match(view.alertStatus.textContent, /持续到次日/);
+  view.saveAlerts.dispatch('click');
+  for (const check_interval_min of [10, 12, 14]) view.save({ check_interval_min, clash_api_url: 'PRIVATE_' + check_interval_min });
+  const entries = storage.read();
+  assert.equal(view.timers.size, 1);
+  assert.match(view.alerts.textContent, /检查间隔 3 次/);
+  view.advance(minute - 1);
+  assert.equal(view.alerts.hidden, false);
+  view.advance(1);
+  assert.match(view.alertSummary.textContent, /静默中/);
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.alerts.textContent, '');
+  assert.doesNotMatch(view.list.textContent, /PRIVATE|频繁变更/);
+  assert.equal(view.list.querySelectorAll('.settings-audit-sensitive').length, 3);
+  const reload = auditFixture({ storage, now: view.Date.now() + minute });
+  assert.equal(reload.quiet.checked, true);
+  assert.equal(reload.end.value, '00:02');
+  assert.equal(reload.alerts.hidden, true);
+  assert.equal(reload.timers.size, 1);
+  reload.setThreshold(8);
+  reload.advance(3 * minute - 1);
+  assert.equal(reload.alerts.hidden, true);
+  reload.advance(1);
+  assert.doesNotMatch(reload.alertSummary.textContent, /静默中/);
+  assert.match(reload.alerts.textContent, /检查间隔 3 次/);
+  assert.equal(reload.threshold.value, '8');
+  assert.equal(reload.timers.size, 1);
+  reload.advance(5 * minute);
+  assert.doesNotMatch(reload.alerts.textContent, /频繁变更/);
+  assert.match(reload.alerts.textContent, /敏感项/);
+  assert.deepEqual(storage.read(), entries);
+  assert.doesNotMatch([...storage.data.values()].join(''), /PRIVATE/);
+  reload.SubHubSettingsBrowser.clear();
+  assert.equal(reload.timers.size, 0);
+  assert.equal(reload.preferences.hidden, true);
+  assert.equal(reload.alertSummary.textContent, '');
+  assert.equal(reload.quiet.checked, false);
+});
+
+test('daytime quiet hours expire independently of audit cleanup and never revive expired records', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage, now: new Date(2026, 5, 9, 10, 5).getTime() });
+  view.chooseDays(1);
+  view.applyPolicy.dispatch('click');
+  view.setQuiet('10:00', '11:00');
+  view.saveAlerts.dispatch('click');
+  view.save({ clash_secret_set: true });
+  assert.equal(view.alerts.hidden, true);
+  view.advance(55 * 60000);
+  assert.match(view.alerts.textContent, /敏感项/);
+  view.advance(23 * 3600000);
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.list.children.length, 1);
+  assert.equal(view.timers.size, 1);
+  view.advance(5 * 60000);
+  assert.equal(view.audit.hidden, true);
+  assert.deepEqual(storage.read().entries, []);
+  view.advance(55 * 60000);
+  assert.equal(view.alerts.hidden, true);
+  assert.equal(view.list.children.length, 0);
+  assert.equal(view.timers.size, 0);
+});
+
+test('audit preferences reject invalid drafts, damaged storage, stale sessions, writes from other tabs and quota errors', () => {
+  const storage = auditStorage();
+  const key = 'subhub.settings-audit-alerts.v1.admin%20one';
+  storage.setItem(key, JSON.stringify({ threshold: 100, quiet: true, start: '25:00', end: '25:00' }));
+  const view = auditFixture({ storage });
+  assert.equal(view.threshold.value, '3');
+  assert.equal(view.quiet.checked, false);
+  assert.match(view.alertStatus.textContent, /默认值/);
+  view.saveAlerts.dispatch('click');
+  assert.equal(storage.data.size, 0);
+  for (const count of [1, 2.5, 21, '']) {
+    view.setThreshold(count);
+    assert.equal(view.saveAlerts.disabled, true);
+    view.saveAlerts.dispatch('click');
+    assert.equal(storage.data.size, 0);
+  }
+  view.setThreshold(20);
+  for (const time of ['', '00:00', '24:00', '9:12']) {
+    view.setQuiet(time, '00:00');
+    assert.equal(view.saveAlerts.disabled, true);
+    view.saveAlerts.dispatch('click');
+    assert.equal(storage.data.size, 0);
+  }
+  view.setQuiet('10:00', '11:00');
+  const other = auditFixture({ storage });
+  other.setThreshold(4);
+  other.saveAlerts.dispatch('click');
+  view.saveAlerts.dispatch('click');
+  assert.match(view.alertStatus.textContent, /其他页面/);
+  assert.equal(JSON.parse(storage.getItem(key)).threshold, 4);
+  other.context.authEpoch++;
+  other.setThreshold(5);
+  other.saveAlerts.dispatch('click');
+  assert.equal(JSON.parse(storage.getItem(key)).threshold, 4);
+  const quota = auditFixture({ storage: { ...storage, setItem() { throw Error('quota'); } } });
+  quota.setThreshold(2);
+  quota.saveAlerts.dispatch('click');
+  assert.match(quota.alertStatus.textContent, /无法保存/);
+  assert.match(quota.alertSummary.textContent, /≥ 4 次/);
+});
 
 test('audit flags repeated saves per field in a rolling window and drops the warning at the deadline', () => {
   const view = auditFixture();

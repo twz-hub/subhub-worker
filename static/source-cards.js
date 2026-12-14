@@ -7,6 +7,7 @@
   const cardStates = new WeakMap();
   const layoutStates = new WeakMap();
   const STORAGE_KEY = 'subhub.source-card-layout.v2';
+  const TREND_LIMIT = 7;
   let groupSequence = 0;
   let active = null;
   let menu = null;
@@ -200,11 +201,94 @@
     return `${coverage} · 已用 ${formatBytes(group.used)} / ${formatBytes(group.total)} · 剩余 ${formatBytes(group.remaining)}${over}`;
   }
 
+  function sampleGroupTrends(layout, groups) {
+    if (!layout.trends) layout.trends = new Map();
+    for (const key of layout.trends.keys()) if (!groups.has(key)) layout.trends.delete(key);
+    for (const group of groups.values()) {
+      const membership = JSON.stringify([...group.members].sort());
+      let trend = layout.trends.get(group.key);
+      if (!trend || trend.membership !== membership) {
+        trend = { membership, points: [], changed: Boolean(trend) };
+        layout.trends.set(group.key, trend);
+      }
+      if (trend.version === layout.snapshotVersion) continue;
+      const assessed = group.members.size - group.unknown;
+      trend.points.push({
+        at: layout.snapshotAt, healthy: group.healthy, assessed, unknown: group.unknown,
+        percent: assessed ? Math.round(group.healthy / assessed * 100) : null,
+      });
+      trend.points = trend.points.slice(-TREND_LIMIT);
+      trend.version = layout.snapshotVersion;
+    }
+  }
+
+  function renderGroupTrend(group, trend) {
+    const figure = create('figure');
+    figure.className = 'source-card-group-trend';
+    figure.dataset.sourceCardTrend = group.key;
+    figure.dataset.sourceCardTrendSamples = String(trend.points.length);
+    const caption = create('figcaption');
+    const current = trend.points.at(-1);
+    caption.textContent = current.percent === null
+      ? '健康趋势 · 暂无已评估来源'
+      : `健康趋势 · 当前 ${current.percent}%（${current.healthy}/${current.assessed} 已评估，待评估 ${current.unknown}）`;
+    figure.appendChild(caption);
+    const note = create('span');
+    note.className = 'source-card-trend-note';
+    if (!group.members.size) {
+      note.textContent = '分组为空，添加来源后开始记录。';
+      figure.appendChild(note);
+      return figure;
+    }
+    const first = trend.points[0];
+    const difference = first.percent === null || current.percent === null ? null : current.percent - first.percent;
+    const change = difference === null ? '未知点不连线'
+      : difference === 0 ? '较首点持平' : `较首点${difference > 0 ? '上升' : '下降'} ${Math.abs(difference)} 个百分点`;
+    note.textContent = trend.points.length === 1
+      ? `${trend.changed ? '分组成员改变，已重置趋势。' : ''}本页 1 次快照，刷新来源后可比较。`
+      : `本页最近 ${trend.points.length} 次快照 · ${change}`;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 224 64');
+    svg.setAttribute('role', 'img');
+    const description = trend.points.map((point, index) => {
+      const time = integer(point.at) && point.at <= MAX_DATE
+        ? `${new Date(point.at).toISOString().slice(5, 16).replace('T', ' ')} UTC` : '时间未知';
+      return `第 ${index + 1} 点 ${time}：${point.percent === null ? '待评估' : `健康 ${point.percent}%（${point.healthy}/${point.assessed}）`}，待评估 ${point.unknown}`;
+    }).join('；');
+    svg.setAttribute('aria-label', `${group.name}组健康趋势，纵轴 0 至 100%，横轴为刷新顺序，时间间隔不等。${description}`);
+    const axis = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    axis.setAttribute('d', 'M 8 8 H 216 M 8 56 H 216');
+    axis.setAttribute('class', 'source-card-trend-axis');
+    svg.appendChild(axis);
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('class', 'source-card-trend-line');
+    const commands = [];
+    let connected = false;
+    for (const [index, point] of trend.points.entries()) {
+      if (point.percent === null) { connected = false; continue; }
+      const horizontal = trend.points.length === 1 ? 112 : 8 + index * 208 / (trend.points.length - 1);
+      const vertical = 56 - point.percent * 0.48;
+      commands.push(`${connected ? 'L' : 'M'} ${horizontal.toFixed(1)} ${vertical.toFixed(1)}`);
+      connected = true;
+      const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      dot.setAttribute('cx', horizontal.toFixed(1));
+      dot.setAttribute('cy', vertical.toFixed(1));
+      dot.setAttribute('r', '3');
+      dot.setAttribute('class', 'source-card-trend-point');
+      svg.appendChild(dot);
+    }
+    path.setAttribute('d', commands.join(' '));
+    svg.appendChild(path);
+    figure.append(svg, note);
+    return figure;
+  }
+
   function renderGroupOverview(box, layout, byId) {
     const overview = box.parentNode?.querySelector?.('[data-source-card-overview]');
     if (!overview) return;
     const rows = overview.querySelector('.source-card-overview-rows');
     const groups = groupStatistics(layout, byId);
+    sampleGroupTrends(layout, groups);
     overview.querySelector('summary').textContent = `分组统计概览 · ${groups.size} 组`;
     rows.replaceChildren();
     for (const group of groups.values()) {
@@ -229,6 +313,7 @@
         quota.textContent = quotaSummary(group);
         row.append(counts, health, quota);
       }
+      row.appendChild(renderGroupTrend(group, layout.trends.get(group.key)));
       rows.appendChild(row);
     }
   }
@@ -674,7 +759,7 @@
     overview.className = 'source-card-overview';
     overview.dataset.sourceCardOverview = 'true';
     const note = create('p');
-    note.textContent = '每组按来源去重，引用可跨组重复。节点数按来源相加，配额仅汇总已知快照，剩余按各来源分别计算。';
+    note.textContent = '每组按来源去重，引用可跨组重复。节点数按来源相加，配额仅汇总已知快照，剩余按各来源分别计算。健康小图仅记录本页最近 7 次来源刷新，按刷新顺序等距显示；待评估不计入分母，成员变化重置，切换账号或刷新页面清除，不代表服务器历史可用率。';
     const rows = create('ul');
     rows.className = 'source-card-overview-rows';
     rows.setAttribute('aria-label', '各组来源健康与流量配额');
@@ -1050,6 +1135,7 @@
       if (overview) overview.open = false;
     }
     layout.snapshotAt = integer(options.now) ? options.now : Date.now();
+    layout.snapshotVersion = (layout.snapshotVersion || 0) + 1;
     layout.sources = list;
     ensureOrder(layout, list);
     createLayoutToolbar(box);

@@ -16,7 +16,10 @@ class Element {
   prepend(...nodes) { nodes.reverse().forEach(node => { if (node) { node.parentNode = this; this.children.unshift(node); } }); }
   replaceChildren(...nodes) { this.children = []; this.text = ''; this.append(...nodes); }
   remove() { this.parentNode?.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
-  setAttribute(name, value) { this.attributes[name] = String(value); }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+    if (name === 'class') this.className = String(value);
+  }
   getAttribute(name) { return this.attributes[name]; }
   removeAttribute(name) { delete this.attributes[name]; }
   addEventListener(name, fn) { this.events[name] = fn; }
@@ -51,6 +54,7 @@ class Element {
 }
 function fixture(timers = {}) {
   const body = new Element('body'); const document = { body, activeElement: null, createElement: tag => { const node = new Element(tag); node.ownerDocument = document; return node; }, addEventListener() {} };
+  document.createElementNS = (namespace, tag) => { const element = document.createElement(tag); element.namespaceURI = namespace; return element; };
   const context = { document, setTimeout, clearTimeout, Date, console, innerWidth: 320, innerHeight: 480, ...timers };
   runInNewContext(source, context);
   return { api: context.SubHubSourceCards, document, body };
@@ -582,4 +586,138 @@ test('group overview rejects unsafe aggregate totals and never rounds an unknown
   const missing = view.body.querySelector('[data-source-card-stats="auto:其他"]');
   assert.match(missing.textContent, /节点 未知.*配额未知/);
   assert.doesNotMatch(missing.textContent, /0 B|NaN|Infinity/);
+});
+
+test('group health trend plots assessed health only and exposes time, coverage and axis semantics', () => {
+  const view = fixture();
+  const box = sourceRows(view);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [
+    { id: 'a', group: '工作', last_sync: now },
+    { id: 'b', group: '工作', traffic: { total: 100, upload: 99, download: 0 } },
+    { id: 'c', group: '工作' },
+  ];
+  view.api.update(box, sources, { now });
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '1');
+  assert.match(trend.textContent, /当前 50%（1\/2 已评估，待评估 1）/);
+  assert.match(trend.textContent, /本页 1 次快照/);
+  let svg = trend.querySelector('svg');
+  assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+  assert.equal(svg.getAttribute('role'), 'img');
+  assert.match(svg.getAttribute('aria-label'), /纵轴 0 至 100%.*刷新顺序.*时间间隔不等/);
+  assert.match(svg.getAttribute('aria-label'), /12-15 00:00 UTC.*健康 50%（1\/2）.*待评估 1/);
+  assert.equal(svg.querySelector('circle').getAttribute('cy'), '32.0');
+  sources[1] = { id: 'b', group: '工作', last_sync: now };
+  view.api.update(box, sources, { now: now + 60000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  svg = trend.querySelector('svg');
+  assert.match(trend.textContent, /当前 100%（2\/2 已评估，待评估 1）/);
+  assert.match(trend.textContent, /本页最近 2 次快照 · 较首点上升 50 个百分点/);
+  assert.equal(svg.querySelectorAll('circle').length, 2);
+  assert.equal(svg.querySelector('.source-card-trend-line').getAttribute('d'), 'M 8.0 32.0 L 216.0 8.0');
+});
+
+test('trend history is bounded and layout-only actions do not create health observations', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', group: '工作', last_sync: now }];
+  view.api.update(box, sources, { now });
+  const display = view.body.querySelector('[data-source-card-group-mode]');
+  for (const value of ['grouped', 'flat', 'grouped']) {
+    display.value = value;
+    display.dispatch('change');
+  }
+  view.body.querySelector('[data-source-card-reset]').click();
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '1');
+  for (let index = 1; index < 12; index++) view.api.update(box, sources, { now: now + index * 60000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '7');
+  assert.equal(trend.querySelectorAll('circle').length, 7);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 1 点 12-15 00:05 UTC/);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 7 点 12-15 00:11 UTC/);
+  assert.doesNotMatch(trend.querySelector('svg').getAttribute('aria-label'), /00:04/);
+  assert.match(trend.textContent, /较首点持平/);
+});
+
+test('unknown group samples remain unknown and interrupt chart connections rather than becoming healthy', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sample = last_sync => [{ id: 'a', group: '工作', ...(last_sync ? { last_sync } : {}) }];
+  view.api.update(box, sample(now), { now });
+  view.api.update(box, sample(null), { now: now + 60000 });
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.match(trend.textContent, /暂无已评估来源/);
+  assert.match(trend.textContent, /未知点不连线/);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 2 点.*待评估，待评估 1/);
+  view.api.update(box, sample(now), { now: now + 120000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.querySelectorAll('circle').length, 2);
+  assert.equal(trend.querySelector('.source-card-trend-line').getAttribute('d'), 'M 8.0 8.0 M 216.0 8.0');
+  assert.doesNotMatch(trend.textContent, /NaN|Infinity/);
+});
+
+test('group member changes reset trends so card moves never masquerade as health improvements', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', JSON.stringify({ groups: ['固定'], assignments: { a: '固定' } })]]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', last_sync: now }, { id: 'b' }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, sources, { now: now + 60000 });
+  let trend = view.body.querySelector('[data-source-card-trend="custom:固定"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '2');
+  const select = box.querySelector('[data-id="b"]').querySelector('[data-source-card-group-select]');
+  select.value = '固定';
+  select.dispatch('change');
+  trend = view.body.querySelector('[data-source-card-trend="custom:固定"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '1');
+  assert.match(trend.textContent, /成员改变，已重置趋势/);
+  assert.match(trend.textContent, /当前 100%（1\/1 已评估，待评估 1）/);
+  assert.equal(view.body.querySelector('[data-source-card-trend="auto:待评估"]'), null);
+  assert.equal(trend.querySelectorAll('circle').length, 1);
+});
+
+test('empty groups show a truthful no-data state and copied groups have independent series', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', JSON.stringify({ groups: ['固定', '空'], assignments: { a: '固定' } })]]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', last_sync: now }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, sources, { now: now + 60000 });
+  const empty = view.body.querySelector('[data-source-card-trend="custom:空"]');
+  assert.match(empty.textContent, /暂无已评估来源.*分组为空/);
+  assert.equal(empty.querySelector('svg'), null);
+  view.body.querySelector('[data-source-card-copy-group="固定"]').click();
+  const original = view.body.querySelector('[data-source-card-trend="custom:固定"]');
+  const copy = view.body.querySelector('[data-source-card-trend="custom:固定 副本"]');
+  assert.equal(original.dataset.sourceCardTrendSamples, '2');
+  assert.equal(copy.dataset.sourceCardTrendSamples, '1');
+  assert.match(copy.textContent, /当前 100%（1\/1 已评估/);
+  assert.match(copy.querySelector('svg').getAttribute('aria-label'), /固定 副本组健康趋势/);
+});
+
+test('trend data is cleared across accounts and logout and never persists source details', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', group: '工作', last_sync: now, url: 'https://private.example/secret' }];
+  view.api.update(box, sources, { user: 'alice', now });
+  view.api.update(box, sources, { user: 'alice', now: now + 60000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '2');
+  view.api.update(box, sources, { user: 'bob', now: now + 120000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
+  view.api.update(box, sources, { user: 'alice', now: now + 180000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
+  assert.doesNotMatch(view.body.querySelector('[data-source-card-trend]').textContent, /private\.example|secret/);
+  assert.equal(storage.size, 0);
+  view.api.clear();
+  assert.equal(view.body.querySelector('[data-source-card-trend]'), null);
+  view.api.update(box, sources, { user: 'alice', now: now + 240000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
 });

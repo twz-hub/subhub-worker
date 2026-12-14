@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../static/import-templates.js', import.meta
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const template = { name: '办公', format: 'clash', group: '工作', minimum: 12 };
 
-function fixture(clipboard) {
+function fixture(clipboard, clock = Date) {
   const download = {};
   class Element {
     children = []; events = {}; hidden = false;
@@ -26,7 +26,7 @@ function fixture(clipboard) {
   const document = { getElementById: id => fields[id], createElement: () => new Element() };
   const storage = new Map();
   const context = {
-    document, Option: Element, localStorage: storage, Blob, TextEncoder, TextDecoder, btoa, atob, navigator: { clipboard },
+    document, Option: Element, localStorage: storage, Blob, TextEncoder, TextDecoder, btoa, atob, Date: clock, navigator: { clipboard },
     setTimeout: callback => callback(),
     URL: {
       createObjectURL(blob) { download.content = blob; return 'blob:templates'; },
@@ -64,7 +64,172 @@ function fixture(clipboard) {
 }
 
 const shareCode = row => 'SHT1.' + Buffer.from(JSON.stringify(row)).toString('base64url');
+const timedShareCode = payload => 'SHT2.' + Buffer.from(JSON.stringify(payload)).toString('base64url');
 const registryKey = 'subhub.import-template-shares.v1.alice';
+
+function shareClock() {
+  let now = 1800000000000;
+  return {
+    Date: class extends Date {
+      constructor(value) { super(value === undefined ? now : value); }
+      static now() { return now; }
+    },
+    advance(milliseconds) { now += milliseconds; },
+  };
+}
+
+test('timed template codes include saved values, readonly expiry and Unicode notes while keeping the raw code out of storage', async () => {
+  const clock = shareClock();
+  const copies = [];
+  const { api, fields, storage, save, openCode, document } = fixture({ writeText: async code => copies.push(code) }, clock.Date);
+  api.mount('alice');
+  assert.equal(fields.templateShareDuration.disabled, true);
+  save();
+  fields.templateShareDuration.value = '24';
+  fields.templateShareDuration.events.change();
+  fields.templateShareNote.value = '  周一核对 🧭  ';
+  fields.templateShareNote.events.input();
+  const expiresAt = clock.Date.now() + 24 * 60 * 60 * 1000;
+  await fields.templateShareExport.events.click();
+  assert.deepEqual(copies, [timedShareCode({ template, expiresAt, note: '周一核对 🧭' })]);
+  assert.match(fields.templateShareDeadline.textContent, /有效至.*本机时间/);
+  assert.match(fields.templateStatus.textContent, /已复制.*有效至/);
+  api.mount('bob');
+  assert.equal(fields.templateShareDuration.value, '0');
+  assert.equal(fields.templateShareNote.value, '');
+  assert.equal(fields.templateShareDeadline.textContent, '');
+  const before = [...storage];
+  openCode(copies[0]);
+  assert.equal(document.activeElement, fields.templateSharePreview);
+  assert.match(fields.templateSharePreview.textContent, /只读预览.*办公.*有效至.*备注「周一核对 🧭」/);
+  assert.equal(fields.templateSharePreview.children.length, 0);
+  assert.deepEqual([...storage], before);
+  fields.templateImportApply.events.click();
+  const registry = JSON.parse(storage.get('subhub.import-template-shares.v1.bob'));
+  assert.equal(registry[0].expiresAt, expiresAt);
+  assert.equal(registry[0].note, '周一核对 🧭');
+  assert.doesNotMatch(JSON.stringify([...storage]), /SHT2/);
+  assert.match(fields.templateRegistryList.children[0].children[0].textContent, /有效至.*周一核对 🧭/);
+  api.mount('alice');
+  api.mount('bob');
+  assert.match(fields.templateRegistryList.children[0].children[0].textContent, /有效至.*周一核对 🧭/);
+  clock.advance(24 * 60 * 60 * 1000);
+  api.mount('alice');
+  api.mount('bob');
+  assert.match(fields.templateRegistryList.children[0].children[0].textContent, /已过期/);
+  assert.match(storage.get('subhub.import-templates.v1.bob'), /办公/);
+});
+
+test('expiry blocks a code both before readonly preview and at exact deadline after preview without writing anything', () => {
+  const clock = shareClock();
+  const { api, fields, storage, openCode, preview, document } = fixture(undefined, clock.Date);
+  api.mount('alice');
+  const expired = timedShareCode({ template, expiresAt: clock.Date.now(), note: '核对分组' });
+  openCode(expired);
+  assert.match(fields.templateSharePreview.textContent, /核对分组.*已过期/);
+  assert.equal(fields.templateImportApply.disabled, true);
+  fields.templateImportApply.events.click();
+  assert.equal(storage.size, 0);
+  const expiresAt = clock.Date.now() + 3600000;
+  openCode(timedShareCode({ template, expiresAt, note: '' }));
+  assert.equal(fields.templateImportApply.disabled, false);
+  const choice = preview()[0].children[1];
+  clock.advance(3600000);
+  choice.events.change();
+  assert.equal(fields.templateImportApply.disabled, true);
+  assert.match(fields.templateStatus.textContent, /已过期.*未修改/);
+  fields.templateImportApply.events.click();
+  assert.equal(document.activeElement, fields.templateSharePreview);
+  assert.equal(storage.size, 0);
+  openCode(timedShareCode({ template, expiresAt: clock.Date.now() + 1000, note: '' }));
+  clock.advance(1000);
+  fields.templateImportApply.events.click();
+  assert.match(fields.templateStatus.textContent, /已过期/);
+  assert.equal(storage.size, 0);
+});
+
+test('notes-only codes have no expiry and editing outgoing metadata invalidates copied output and late clipboard status', async () => {
+  const clock = shareClock();
+  let finish;
+  const copies = [];
+  const clipboard = { writeText: code => { copies.push(code); return new Promise(resolve => { finish = resolve; }); } };
+  const { api, fields, save, openCode, storage } = fixture(clipboard, clock.Date);
+  api.mount('alice');
+  save();
+  fields.templateShareNote.value = '后续使用';
+  const copying = fields.templateShareExport.events.click();
+  assert.equal(copies[0], timedShareCode({ template, expiresAt: 0, note: '后续使用' }));
+  assert.equal(fields.templateShareDeadline.textContent, '不限期');
+  fields.templateShareNote.value = '已修订';
+  fields.templateShareNote.events.input();
+  assert.equal(fields.templateShareOutput.value, '');
+  assert.equal(fields.templateShareGenerated.hidden, true);
+  finish();
+  await copying;
+  assert.match(fields.templateStatus.textContent, /选项已变更.*重新复制/);
+  clock.advance(365 * 24 * 3600000);
+  api.mount('bob');
+  openCode(copies[0]);
+  assert.match(fields.templateSharePreview.textContent, /不限期.*后续使用/);
+  fields.templateImportApply.events.click();
+  assert.equal(JSON.parse(storage.get('subhub.import-template-shares.v1.bob'))[0].expiresAt, 0);
+});
+
+test('outgoing metadata enforces allowlisted durations and non-sensitive bounded notes without leaking input', async () => {
+  const copies = [];
+  const { api, fields, save } = fixture({ writeText: async code => copies.push(code) });
+  api.mount('alice');
+  save();
+  for (const note of ['a'.repeat(81), 'secret=private', 'https://private.invalid', '<script>', '\ud800', 'hidden\u202evalue', 'a\nb']) {
+    fields.templateShareNote.value = note;
+    await fields.templateShareExport.events.click();
+    assert.equal(fields.templateShareGenerated.hidden, true);
+    assert.equal(fields.templateShareOutput.value, '');
+    assert.match(fields.templateStatus.textContent, /无法生成.*备注/);
+    assert.doesNotMatch(fields.templateStatus.textContent, /private|script|hidden/);
+  }
+  fields.templateShareNote.value = '';
+  for (const duration of ['2', '-1', 'Infinity', '1e3', '']) {
+    fields.templateShareDuration.value = duration;
+    await fields.templateShareExport.events.click();
+    assert.equal(fields.templateShareOutput.value, '');
+  }
+  assert.equal(copies.length, 0);
+});
+
+test('malformed timed envelopes cannot bypass template, metadata, canonical encoding or registry validation', () => {
+  const clock = shareClock();
+  const { api, fields, openCode, storage } = fixture(undefined, clock.Date);
+  api.mount('alice');
+  const payload = { template, expiresAt: clock.Date.now() + 3600000, note: '核对' };
+  for (const changed of [
+    { ...payload, expiresAt: -1 }, { ...payload, expiresAt: '1800003600000' },
+    { ...payload, expiresAt: 8640000000000001 }, { ...payload, expiresAt: 1.5 },
+    { ...payload, note: 'token=private' }, { ...payload, note: 'n'.repeat(81) },
+    { ...payload, note: ' 尾空格 ' }, { ...payload, note: '\ud800' },
+    { ...payload, note: 'hidden\u200bvalue' }, { ...payload, note: '<b>标签</b>' },
+    { ...payload, template: { ...template, password: 'private' } },
+    { ...payload, extra: true }, { template }, [], null,
+  ]) {
+    openCode(timedShareCode(payload));
+    openCode(timedShareCode(changed));
+    assert.equal(fields.templateSharePreview.hidden, true);
+    assert.equal(fields.templateImportApply.disabled, true);
+    assert.match(fields.templateStatus.textContent, /分享码无效/);
+    assert.doesNotMatch(fields.templateStatus.textContent, /private|hidden/);
+    fields.templateImportApply.events.click();
+    assert.equal(storage.size, 0);
+  }
+  openCode(timedShareCode({ template, expiresAt: 0, note: '' }));
+  assert.equal(fields.templateImportApply.disabled, true);
+  const invalid = { id: '0000000000000000', name: '办公', time: 1, disabled: false, expiresAt: 0, note: 'key=private' };
+  storage.set(registryKey, JSON.stringify([invalid]));
+  api.mount('bob');
+  api.mount('alice');
+  assert.match(fields.templateRegistryTitle.textContent, /记录异常/);
+  openCode(timedShareCode(payload));
+  assert.match(fields.templateStatus.textContent, /记录异常/);
+});
 
 test('only confirmed share merges register metadata and account changes revoke old registry controls', async () => {
   const { api, fields, storage, openCode, openFile, save, preview, document } = fixture();
