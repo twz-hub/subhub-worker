@@ -11,10 +11,12 @@
   const versionLimit = 10;
   const shareLimit = 1024;
   const shareHour = 3600000;
+  const expiryLead = 24 * shareHour;
   const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
   let generatedShare = null, deadlineTimer = null, registryLabels = [];
   let batchShares = [], batchIssuedAt = null, batchGroupPlan = null;
   const batchGroups = new Map();
+  const groupCards = new Map();
   let batchGroupSequence = 0, batchFilter = 'all', dissolvingGroup = null;
   let previewedShare = null, copySequence = 0;
   let controls, storageKey = null, saved = [];
@@ -462,7 +464,7 @@
     function reminder(expiresAt) {
       if (!expiresAt) return '';
       if (expiresAt <= now) return ' · 已过期';
-      const threshold = expiresAt - 24 * shareHour;
+      const threshold = expiresAt - expiryLead;
       const soon = now >= threshold;
       next = Math.min(next, soon ? expiresAt : threshold);
       return soon ? ' · 24 小时内到期' : '';
@@ -857,6 +859,82 @@
     controls.BatchFilter.focus();
   }
 
+  function buildGroupStats(add) {
+    const details = add('details', 'BatchStats');
+    details.className = 'template-batch-stats';
+    add('summary', 'BatchStatsTitle', '分组统计', null, details);
+    add('p', 'BatchStatsHelp', '统计本页限时原码。可续期包括临期和已过期，跳过停用或记录异常的码。切换组会取消勾选并清除续期结果。', null, details);
+    const cards = add('div', 'BatchStatsCards', '', null, details);
+    cards.setAttribute('role', 'group');
+    cards.setAttribute('aria-label', '按分享码分组查看续期情况');
+    cards.setAttribute('aria-describedby', 'templateBatchStatsHelp');
+  }
+
+  function createGroupCard(folder) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-ghost template-batch-card';
+    button.setAttribute('aria-controls', 'templateBatchFilter templateBatchList');
+    const title = document.createElement('strong');
+    const counts = document.createElement('span');
+    const deadlines = document.createElement('span');
+    const nearest = document.createElement('span');
+    button.appendChild(title);
+    button.appendChild(counts);
+    button.appendChild(deadlines);
+    button.appendChild(nearest);
+    button.addEventListener('click', () => {
+      if (groupCards.get(folder)?.button !== button || batchFilter === folder) return;
+      const name = folder === 'all' ? '全部分组' : batchGroups.get(folder) || '未分组';
+      changeBatchGroup(folder, `已切换至「${name}」，已取消勾选并清除续期结果。`);
+    });
+    controls.BatchStatsCards.appendChild(button);
+    const card = { button, title, counts, deadlines, nearest };
+    groupCards.set(folder, card);
+    return card;
+  }
+
+  function renderGroupStats(now, reminder) {
+    if (!batchShares.length) return;
+    const folders = new Map([['all', '全部分组'], ['', '未分组'], ...batchGroups]);
+    const totals = new Map();
+    for (const folder of folders.keys()) {
+      totals.set(folder, { total: 0, skipped: 0, expired: 0, soon: 0, next: Infinity });
+    }
+    for (const { folder, id, expiresAt } of batchShares) {
+      const blocked = renewalBlocked(id);
+      if (reminder && !blocked) reminder(expiresAt);
+      for (const stats of [totals.get('all'), totals.get(folder)]) {
+        stats.total++;
+        if (blocked) stats.skipped++;
+        else if (expiresAt <= now) stats.expired++;
+        else {
+          if (expiresAt - now <= expiryLead) stats.soon++;
+          stats.next = Math.min(stats.next, expiresAt);
+        }
+      }
+    }
+    for (const folder of groupCards.keys()) {
+      if (folders.has(folder)) continue;
+      groupCards.delete(folder);
+      controls.BatchStatsCards.replaceChildren(...Array.from(groupCards.values(), card => card.button));
+    }
+    for (const [folder, name] of folders) {
+      const { total, skipped, soon, expired, next } = totals.get(folder);
+      const card = groupCards.get(folder) || createGroupCard(folder);
+      card.button.setAttribute('aria-pressed', String(batchFilter === folder));
+      card.title.textContent = `${name} · ${total} 个`;
+      card.counts.textContent = `可续期 ${total - skipped} · 跳过 ${skipped}`;
+      card.deadlines.textContent = `24 小时内到期 ${soon} · 已过期 ${expired}`;
+      card.deadlines.className = soon || expired ? 'template-warning' : '';
+      card.nearest.textContent = Number.isFinite(next) ? `最近到期 ${new Date(next).toLocaleString()}` :
+        total ? '暂无待到期的可续期码' : '空组';
+    }
+    const all = totals.get('all');
+    const title = `分组统计 · 可续期 ${all.total - all.skipped} · 24 小时内到期 ${all.soon} · 已过期 ${all.expired}`;
+    if (controls.BatchStatsTitle.textContent !== title) controls.BatchStatsTitle.textContent = title;
+  }
+
   function buildBatchGroups(add) {
     const panel = add('div', 'BatchGroups');
     panel.className = 'template-batch-groups';
@@ -969,6 +1047,7 @@
     }
     add('summary', 'BatchTitle');
     add('p', 'BatchHelp', `仅列出本页生成的最近 ${limit} 个限时码，不含收到的分享码。筛选单个组后可直接预览整组续期，无需勾选。新码默认未分组。分组仅在本页管理，不写入分享码。刷新或切换账号后清空。`);
+    buildGroupStats(add);
     buildBatchGroups(add);
     renewalDuration(section, 'BatchDuration', '统一续期时长', reviseBatch);
     add('button', 'BatchGroupStart', '', previewGroupRenewal).setAttribute('aria-controls', 'templateBatchList templateBatchGroupPreview');
@@ -1029,6 +1108,10 @@
     controls.BatchGroupStatus.textContent = '';
     if (!entries.length) {
       batchGroups.clear();
+      groupCards.clear();
+      controls.BatchStatsCards.replaceChildren();
+      controls.BatchStatsTitle.textContent = '分组统计';
+      controls.BatchStats.open = false;
       batchFilter = 'all';
       controls.BatchGroupName.value = '';
       controls.BatchRenewal.open = false;
@@ -1060,6 +1143,7 @@
   }
 
   function renderBatchRenewal(now, reminder) {
+    renderGroupStats(now, reminder);
     const stale = batchGroupPlan && batchIssuedAt === null && !groupPlanCurrent(batchGroupPlan, now);
     const returnFocus = stale && [controls.BatchGroupSummary, controls.BatchGroupConfirm, controls.BatchGroupCancel].includes(document.activeElement);
     if (stale) {

@@ -102,6 +102,40 @@ body.light .template-warning { color: #814200; }
 .template-batch-renewal input[type="checkbox"] { flex: 0 0 18px; width: 18px; height: 18px; margin: 0; }
 .template-batch-renewal .textarea { min-width: 0; min-height: 44px; max-width: 100%; white-space: pre; }
 #templateBatchResult:not(:empty) { color: inherit; margin-block: 8px; }
+.template-batch-stats {
+  padding-inline: .625rem;
+  background: var(--panel);
+  border-radius: .5rem;
+}
+.template-batch-stats summary { min-height: 44px; cursor: pointer; overflow-wrap: anywhere; }
+#templateBatchStatsCards {
+  display: grid;
+  gap: .5rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  max-height: 22rem;
+  overflow-y: auto;
+  padding: .375rem;
+}
+.template-batch-stats .template-batch-card {
+  display: grid;
+  justify-items: start;
+  gap: .25rem;
+  height: auto;
+  min-width: 0;
+  margin: 0;
+  padding: .625rem;
+  text-align: start;
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  scroll-margin-block: .5rem;
+}
+.template-batch-card[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--panel-strong);
+}
+.template-batch-card[aria-pressed="true"] strong::before { content: '✓ '; }
+.template-batch-card span:last-child { color: var(--text-dim); font-size: .8125rem; }
 .template-batch-groups {
   display: flex;
   flex: 1 1 100%;

@@ -696,6 +696,78 @@ function recoverableHistory() {
   };
 }
 
+test('rename cleanup reminder changes reschedule one timer without extending the active window', async () => {
+  const view = recoverableHistory();
+  const caption = '撤销到期提醒';
+  const select = view.input(caption);
+  const reminder = view.root.descendants().find(item => item.className === 'node-history-reminder');
+  assert.deepEqual(select.children.map(option => option.value), ['0', '5', '10', '30', '60']);
+  assert.equal(select.value, '10');
+  assert.equal(select.attributes['aria-describedby'], 'nodeCleanupReminderHint');
+  await prefixBatch(view, 'private');
+  selectBatch(view);
+  filterHistory(view, '清理撤销时长', '15');
+  filterHistory(view, caption, '30');
+  assert.match(view.root.textContent, /下次清理后将立即提醒/);
+  view.state.confirm = async () => {
+    assert.equal(select.disabled, true);
+    filterHistory(view, caption, '0');
+    assert.equal(select.value, '30');
+    return true;
+  };
+  await view.button('清理所选历史').events.click();
+  assert.match(reminder.textContent, /即将到期/);
+  assert.equal(select.disabled, false);
+  select.focus();
+  filterHistory(view, caption, '5');
+  assert.equal(reminder.textContent, '');
+  view.advance(9999);
+  assert.equal(reminder.textContent, '');
+  view.advance(1);
+  assert.match(reminder.textContent, /即将到期/);
+  assert.doesNotMatch(reminder.textContent, /private|HK\.1/);
+  filterHistory(view, caption, '0');
+  assert.equal(reminder.textContent, '');
+  assert.equal(view.timers.size, 1);
+  view.advance(4999);
+  assert.equal(view.box.hidden, false);
+  view.advance(1);
+  assert.equal(view.box.hidden, true);
+  assert.match(reminder.textContent, /窗口已结束/);
+  assert.equal(view.document.activeElement, select);
+  assert.equal(view.timers.size, 0);
+});
+
+test('rename reminder preferences validate local values, respect accounts and survive storage errors in memory', async () => {
+  const key = 'subhub.node-cleanup-reminder.v1.one';
+  const caption = '撤销到期提醒';
+  const storage = historyStorage();
+  storage.setItem(key, '-60');
+  const view = fixture({ storage });
+  assert.equal(view.input(caption).value, '10');
+  filterHistory(view, caption, '0');
+  assert.equal(fixture({ storage }).input(caption).value, '0');
+  assert.equal(fixture({ storage, user: 'another' }).input(caption).value, '10');
+  filterHistory(view, caption, '999');
+  assert.equal(view.input(caption).value, '0');
+  filterHistory(view, caption, '10');
+  assert.equal(storage.data.size, 0);
+  const save = storage.setItem;
+  storage.setItem = () => { throw Error('PRIVATE'); };
+  filterHistory(view, caption, '5');
+  assert.equal(view.input(caption).value, '5');
+  assert.match(view.root.textContent, /无法保存，提醒仅本页有效/);
+  assert.doesNotMatch(view.root.textContent, /PRIVATE/);
+  storage.setItem = save;
+  const stale = view.input(caption);
+  view.state.epoch++;
+  view.api.update();
+  stale.value = '0';
+  stale.events.change();
+  assert.equal(storage.data.size, 0);
+  assert.equal(view.input(caption).value, '10');
+});
+
 test('a per-account undo window changes the retention preview and confirmation without extending existing recovery', async () => {
   const view = recoverableHistory();
   const caption = '清理撤销时长';

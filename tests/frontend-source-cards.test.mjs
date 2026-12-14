@@ -1309,6 +1309,102 @@ test('comparison report follows the selected snapshots and time window without e
   assert.equal(button.disabled, false);
 });
 
+test('comparison report templates preview fields, filter risk and changes, and preserve selected scope', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['private-id']);
+  const reader = trendReader(view);
+  const now = Date.parse('2026-12-15T00:00:00.123Z');
+  const source = { id: 'private-id', group: '工作', name: 'private-name', url: 'https://private.example' };
+  const update = (extra, minutes) => view.api.update(box, [{ ...source, ...extra }], { now: now + minutes * 60000, user: 'private-user' });
+  update({ last_sync: now }, 0);
+  update({ traffic: { total: 10, upload: 10, download: 0 } }, 5);
+  view.button('json').click();
+  update({ traffic: { total: 20, upload: 20, download: 0 } }, 30);
+  await reader.read(view.files[0].blob);
+  const template = reader.control('report-template');
+  assert.deepEqual(template.children.map(option => option.value), ['full', 'summary', 'risk', 'changes']);
+  assert.equal(template.value, 'full');
+  reader.select('baseline', 1);
+  reader.select('current', 2);
+  const preview = view.body.querySelector('.source-card-trend-report').querySelector('details');
+  assert.match(preview.textContent, /group.*delta_healthy_sources/);
+  template.value = 'summary';
+  template.dispatch('change');
+  assert.match(preview.textContent, /current_health_percent/);
+  assert.match(view.body.textContent, /精简摘要.*不含来源明细/);
+  const summaryButton = reader.control('report-json');
+  summaryButton.focus();
+  summaryButton.click();
+  assert.equal(view.document.activeElement, summaryButton);
+  const summaryFile = view.files.at(-1);
+  assert.equal(summaryFile.name, 'subhub-group-health-comparison-summary.json');
+  const summary = JSON.parse(await summaryFile.blob.text());
+  assert.equal(summary.schema, 'subhub.group-health-comparison-template.v1');
+  assert.equal(summary.template, 'summary');
+  assert.equal(summary.groups.length, 1);
+  assert.equal(summary.groups[0].file, undefined);
+  assert.deepEqual(Object.keys(summary.groups[0]).filter(key => key.startsWith('file_')).sort(),
+    ['file_format', 'file_health_percent', 'file_observed_at_utc', 'file_sample_index', 'file_status', 'file_window']);
+  assert.equal(summary.groups[0].delta_health_percentage_points, -100);
+  assert.doesNotMatch(await summaryFile.blob.text(), /private|traffic|healthy_sources|assessed_sources|unknown_sources/);
+  template.value = 'risk';
+  template.dispatch('change');
+  assert.match(preview.textContent, /risk_reason/);
+  reader.control('report-csv').click();
+  const riskFile = view.files.at(-1);
+  assert.equal(riskFile.name, 'subhub-group-health-comparison-risk.csv');
+  const riskCsv = await riskFile.blob.text();
+  assert.match(riskCsv, /risk_reason/);
+  assert.match(riskCsv, /本页有非健康来源/);
+  template.value = 'changes';
+  template.dispatch('change');
+  assert.match(preview.textContent, /delta_healthy_sources/);
+  reader.control('report-json').click();
+  const changes = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(changes.template, 'changes');
+  assert.equal(changes.groups.length, 1);
+  assert.deepEqual({ healthy_sources: changes.groups[0].delta_healthy_sources,
+    assessed_sources: changes.groups[0].delta_assessed_sources,
+    unknown_sources: changes.groups[0].delta_unknown_sources,
+    health_percentage_points: changes.groups[0].delta_health_percentage_points },
+  { healthy_sources: -1, assessed_sources: 0, unknown_sources: 0, health_percentage_points: -100 });
+  const pick = view.body.querySelector('[data-source-card-compare]');
+  pick.checked = false;
+  pick.dispatch('change');
+  assert.equal(summaryButton.disabled, true);
+  assert.equal(template.disabled, true);
+  assert.match(view.body.textContent, /请先勾选分组/);
+});
+
+test('report template switching is local, account scoped and safe during pending reads', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  const reader = trendReader(view);
+  view.api.update(box, [{ id: 'a', group: '工作', last_sync: Date.now() }], { user: 'alice' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  const template = reader.control('report-template');
+  template.value = 'changes';
+  template.dispatch('change');
+  assert.equal(template.value, 'changes');
+  const pending = Promise.withResolvers();
+  const oldReport = reader.control('report-json');
+  oldReport.focus();
+  const file = { size: 12, text: () => pending.promise };
+  const read = reader.read(file);
+  assert.equal(template.disabled, true);
+  assert.equal(oldReport.disabled, true);
+  template.value = 'risk';
+  template.dispatch('change');
+  oldReport.dispatch('click');
+  pending.resolve('{"schema":"invalid"}');
+  await read;
+  assert.equal(reader.control('report-template').value, 'changes');
+  view.api.clear();
+  assert.equal(view.body.querySelector('[data-source-card-read="report-template"]'), null);
+  assert.deepEqual(view.files.length, 1);
+});
+
 test('comparison CSV neutralizes formula-like group names and distinguishes zero from unknown or missing samples', async () => {
   const group = '=SUM("1",2)';
   const layout = JSON.stringify({ groups: [group], assignments: { a: group } });

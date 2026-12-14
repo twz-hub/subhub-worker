@@ -1051,6 +1051,136 @@ test('period and bar drilldowns are exclusive, resettable and never revive a sta
   assert.deepEqual(view.calls, []);
 });
 
+test('alert exports follow the filtered full periods even after drilling into one bar', async () => {
+  const view = auditFixture({ storage: auditStorage(), now: Date.UTC(2026, 3, 25, 8) });
+  view.setThreshold(2);
+  view.saveAlerts.dispatch('click');
+  view.save({ check_interval_min: 13, clash_api_url: 'PRIVATE' });
+  view.advance(6 * 86400000);
+  view.save({ check_interval_min: 15 });
+  view.advance(86400000);
+  view.save({ check_interval_min: 27 });
+  view.save({ check_interval_min: 29, clash_secret_set: true });
+  const graph = alertTrend(view);
+  const buttons = graph.comparison.querySelectorAll('[data-alert-export]');
+  assert.deepEqual(buttons.map(button => button.dataset.alertExport), ['json', 'csv']);
+  view.chooseField('check_interval_min');
+  const category = graph.log.querySelector('select');
+  category.value = 'frequent';
+  category.dispatch('change');
+  graph.bars().at(-1).dispatch('click');
+  assert.equal(graph.list.children.length, 1);
+  for (const button of buttons) {
+    assert.equal(button.getAttribute('aria-describedby'), 'settingsAlertExportScope');
+    button.focus();
+    button.dispatch('click');
+    assert.equal(view.document.activeElement, button);
+  }
+  const [json, csv] = view.downloads;
+  assert.equal(json.name, 'subhub-settings-alert-comparison-2026-05-02.json');
+  assert.equal(csv.name, 'subhub-settings-alert-comparison-2026-05-02.csv');
+  const content = await json.blob.text();
+  assert.doesNotMatch(content, /PRIVATE|admin|Clash|secret|before|after|changes|threshold|owner|label/);
+  const report = JSON.parse(content);
+  assert.equal(report.schema, 'subhub.settings-alert-comparison.v1');
+  assert.equal(report.field, '检查间隔');
+  assert.equal(report.category, '频繁变更');
+  assert.equal(report.unit, 'day');
+  assert.equal(report.window_size, 7);
+  assert.deepEqual(report.periods, [
+    { period: '本期', start_utc: '2026-04-26T00:00:00.000Z', end_exclusive_utc: '2026-05-03T00:00:00.000Z',
+      covered_units: 2, records: 3, alerts: 1, alert_percent: 33.3 },
+    { period: '上期', start_utc: '2026-04-19T00:00:00.000Z', end_exclusive_utc: '2026-04-26T00:00:00.000Z',
+      covered_units: 1, records: 1, alerts: 0, alert_percent: 0 },
+  ]);
+  assert.deepEqual(report.delta, { alerts: 1, percentage_points: 33.3 });
+  assert.equal(csv.blob.type, 'text/csv;charset=utf-8');
+  const lines = (await csv.blob.text()).trim().split('\r\n');
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /delta_alerts,delta_percentage_points$/);
+  assert.match(lines[1], /^"检查间隔","频繁变更","day",7,"本期",.+,2,3,1,33\.3,1,33\.3$/);
+  assert.match(lines[2], /"上期",.+,1,1,0,0,,$/);
+  assert.equal(view.blobs.size, 0);
+  assert.deepEqual(view.calls, []);
+});
+
+test('alert downloads distinguish missing samples from zeroes and use the selected earlier UTC window', async () => {
+  const view = auditFixture({ storage: auditStorage(), now: Date.UTC(2026, 4, 2, 23, 30) });
+  view.save({ clash_api_url: 'PRIVATE' });
+  view.advance(13 * 3600000);
+  view.save({ auto_sync_min: 10 });
+  const graph = alertTrend(view);
+  graph.axis.value = 'hours';
+  graph.axis.dispatch('change');
+  const [json, csv] = graph.comparison.querySelectorAll('[data-alert-export]');
+  json.dispatch('click');
+  csv.dispatch('click');
+  const report = JSON.parse(await view.downloads[0].blob.text());
+  assert.equal(report.unit, 'hour');
+  assert.equal(report.window_size, 6);
+  assert.equal(report.periods[0].alert_percent, 0);
+  assert.deepEqual(report.periods[1], {
+    period: '上期', start_utc: '2026-05-03T01:00:00.000Z', end_exclusive_utc: '2026-05-03T07:00:00.000Z',
+    covered_units: 0, records: 0, alerts: null, alert_percent: null,
+  });
+  assert.equal(report.delta, null);
+  const rows = (await view.downloads[1].blob.text()).trim().split('\r\n');
+  assert.match(rows[1], /,1,1,0,0,,$/);
+  assert.match(rows[2], /,0,0,,,,$/);
+  graph.baseline.value = graph.baseline.children[1].value;
+  graph.baseline.dispatch('change');
+  json.dispatch('click');
+  const earlier = JSON.parse(await view.downloads[2].blob.text());
+  assert.equal(earlier.periods[1].period, '对比期');
+  assert.equal(earlier.periods[1].start_utc, '2026-05-02T19:00:00.000Z');
+  assert.deepEqual(earlier.delta, { alerts: -1, percentage_points: -100 });
+  view.chooseField('auto_backup');
+  assert.deepEqual(graph.comparison.querySelectorAll('[data-alert-export]'), []);
+  view.chooseField('all');
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 3);
+});
+
+test('alert comparison exports recheck expiry, account and permissions and release failed downloads', async () => {
+  const view = auditFixture({ storage: auditStorage() });
+  view.chooseDays(1);
+  view.applyPolicy.dispatch('click');
+  view.save({ check_interval_min: 12 });
+  view.advance(9 * 3600000);
+  view.save({ clash_api_url: 'PRIVATE' });
+  const graph = alertTrend(view);
+  const button = graph.comparison.querySelector('[data-alert-export]');
+  view.setAdmin(false);
+  button.dispatch('click');
+  view.setAdmin(true);
+  view.state.me.id = 'other';
+  button.dispatch('click');
+  view.state.me.id = 'admin one';
+  view.advance(15 * 3600000, false);
+  button.dispatch('click');
+  assert.match(graph.comparison.textContent, /请核对更新后的周期/);
+  assert.equal(view.downloads.length, 0);
+  button.dispatch('click');
+  assert.equal(JSON.parse(await view.downloads[0].blob.text()).periods[0].records, 1);
+  const create = view.document.createElement;
+  view.document.createElement = tag => {
+    const node = create(tag);
+    if (tag === 'a') node.click = () => { throw Error('PRIVATE'); };
+    return node;
+  };
+  button.dispatch('click');
+  assert.equal(view.blobs.size, 0);
+  assert.match(graph.comparison.textContent, /无法下载/);
+  assert.doesNotMatch(graph.comparison.textContent, /PRIVATE/);
+  view.document.createElement = create;
+  view.context.authEpoch++;
+  button.dispatch('click');
+  view.SubHubSettingsBrowser.clear();
+  button.dispatch('click');
+  assert.equal(view.downloads.length, 1);
+  assert.deepEqual(view.calls, []);
+});
+
 test('audit cleanup requires confirmation for all affected entries and keeps a cancelled preview read-only', async () => {
   const storage = auditStorage();
   const view = auditFixture({ storage });
@@ -1213,6 +1343,76 @@ async function trimmedAudit({ days = 7, age = 86400000 } = {}) {
   const box = view.policy.querySelector('.settings-audit-recovery');
   return { ...view, storage, previous, box, undo: box.querySelector('button') };
 }
+
+test('audit reminder changes take effect immediately and cannot move the recovery deadline', async () => {
+  const view = await trimmedAudit();
+  const select = view.policy.querySelector('#settingsAuditReminder');
+  const reminder = view.policy.querySelector('.settings-audit-reminder');
+  const setLead = value => { select.value = value; select.dispatch('change'); };
+  assert.equal(select.value, '10');
+  assert.deepEqual(select.children.map(option => option.value), ['0', '5', '10', '30', '60']);
+  assert.equal(select.getAttribute('aria-describedby'), 'settingsAuditReminderHint');
+  const deadline = view.Date.now() + 60000;
+  setLead('30');
+  assert.deepEqual([...view.timers.values()], [deadline - 30000]);
+  view.advance(30000);
+  assert.match(reminder.textContent, /即将到期/);
+  setLead('0');
+  assert.equal(reminder.textContent, '');
+  assert.deepEqual([...view.timers.values()], [deadline]);
+  view.advance(15000);
+  setLead('60');
+  assert.match(reminder.textContent, /即将到期/);
+  assert.match(view.policy.querySelector('#settingsAuditReminderHint').textContent, /立即提醒/);
+  setLead('5');
+  assert.equal(reminder.textContent, '');
+  view.advance(10000);
+  assert.match(reminder.textContent, /即将到期/);
+  setLead('0');
+  view.advance(5000);
+  assert.match(reminder.textContent, /窗口已结束/);
+  assert.equal(view.timers.size, 0);
+  view.undo.dispatch('click');
+  assert.deepEqual(view.storage.read(), { version: 1, days: 1, entries: [] });
+  assert.deepEqual(view.calls, []);
+});
+
+test('audit reminder preference is per account, locked during confirmation and usable without storage', async () => {
+  const key = 'subhub.audit-cleanup-reminder.v1.admin%20one';
+  const storage = auditStorage();
+  storage.setItem(key, '5000');
+  const view = auditFixture({ storage });
+  const select = view.policy.querySelector('#settingsAuditReminder');
+  const setLead = value => { select.value = value; select.dispatch('change'); };
+  assert.equal(select.value, '10');
+  setLead('30');
+  assert.equal(auditFixture({ storage }).policy.querySelector('#settingsAuditReminder').value, '30');
+  assert.equal(auditFixture({ storage, user: 'other' }).policy.querySelector('#settingsAuditReminder').value, '10');
+  setLead('abc');
+  assert.equal(select.value, '30');
+  view.save({ check_interval_min: 12 });
+  view.advance(86400000);
+  view.chooseDays(1);
+  view.options.confirm = async () => {
+    assert.equal(select.disabled, true);
+    setLead('5');
+    assert.equal(select.value, '30');
+    return false;
+  };
+  await view.applyPolicy.events.click();
+  assert.equal(select.disabled, false);
+  setLead('10');
+  assert.equal(storage.data.size, 0);
+  storage.setItem = () => { throw Error('PRIVATE'); };
+  setLead('0');
+  assert.equal(select.value, '0');
+  assert.match(view.policy.textContent, /无法保存，提醒仅本页有效/);
+  assert.doesNotMatch(view.policy.textContent, /PRIVATE/);
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.policy.querySelector('#settingsAuditReminder'), null);
+  setLead('10');
+  assert.deepEqual(view.calls, []);
+});
 
 test('manual audit cleanup can be undone even after removing every entry, with no new setting writes or persistence', async () => {
   for (const days of [0, 7]) {

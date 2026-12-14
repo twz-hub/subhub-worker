@@ -12,7 +12,7 @@
     ['60', '均衡 · 1 分钟', 'Standard · 1 minute'],
     ['300', '从容 · 5 分钟', 'Extended · 5 minutes'],
   ];
-  const recoveryWarningMs = 10000;
+  const reminderOptions = ['0', '5', '10', '30', '60'];
   const defaultRetention = Object.freeze({ batches: historyLimit, reports: reportLimit, days: 30 });
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const printable = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
@@ -216,6 +216,7 @@
     for (const control of Object.values(view.filters)) control.disabled = busy;
     for (const control of Object.values(view.retentionFields)) control.disabled = busy;
     view.recoverySelect.disabled = busy;
+    view.reminderSelect.disabled = busy;
     for (const preset of view.recoveryPresets.values()) preset.disabled = busy;
     view.selectHistory.disabled = busy;
     for (const row of view.historyRows) row.checkbox.disabled = busy;
@@ -242,7 +243,59 @@
     return readRetention(Object.fromEntries(Object.entries(view.retentionFields).map(([key, input]) => [key, Number(input.value)])));
   }
 
-  function recoveryPreference(view) {
+  function reminderPreference(view) {
+    const key = `subhub.node-cleanup-reminder.v1.${encodeURIComponent(view.owner)}`;
+    const label = element('label', text('撤销到期提醒', 'Undo reminder'));
+    const select = element('select', undefined, 'input select');
+    const hint = element('p', undefined, 'node-reminder-hint');
+    hint.id = 'nodeCleanupReminderHint';
+    hint.setAttribute('role', 'status');
+    select.setAttribute('aria-describedby', hint.id);
+    for (const seconds of reminderOptions) {
+      const caption = seconds === '0' ? text('关闭临期提醒', 'Off') : text(`提前 ${seconds} 秒`, `${seconds} seconds before expiry`);
+      const option = element('option', caption + (seconds === '10' ? text('（默认）', ' (default)') : ''));
+      option.value = seconds;
+      select.appendChild(option);
+    }
+    let persistence = text('按账号保存在本机。', 'Saved per account on this device. ');
+    view.reminderSeconds = '10';
+    try {
+      const saved = globalThis.localStorage.getItem(key);
+      if (reminderOptions.includes(saved)) view.reminderSeconds = saved;
+    } catch {
+      persistence = text('本机存储不可用，提醒仅本页有效。', 'Storage unavailable. This page only. ');
+    }
+    function describe() {
+      const seconds = Number(view.reminderSeconds);
+      const timing = !seconds ? text('仅显示到期结果。', 'Only the expiry result will be shown. ')
+        : seconds >= Number(view.recoverySeconds) ? text('下次清理后将立即提醒。', 'The next cleanup triggers an immediate reminder. ')
+          : text(`下次清理后将在截止前 ${seconds} 秒提醒。`, `The next reminder is due ${seconds} seconds before expiry. `);
+      hint.textContent = persistence + timing + text('更改提醒立即生效，不延长撤销期限。', 'Reminder changes take effect now and never extend the deadline.');
+    }
+    select.value = view.reminderSeconds;
+    select.addEventListener('change', () => {
+      if (!current(view)) return;
+      if (view.busy || !reminderOptions.includes(select.value)) {
+        select.value = view.reminderSeconds;
+        return;
+      }
+      view.reminderSeconds = select.value;
+      try {
+        if (select.value === '10') globalThis.localStorage.removeItem(key);
+        else globalThis.localStorage.setItem(key, select.value);
+        persistence = text('已保存提醒偏好。', 'Reminder preference saved. ');
+      } catch {
+        persistence = text('无法保存，提醒仅本页有效。', 'Could not save. This page only. ');
+      }
+      describe();
+      view.recovery?.notify();
+    });
+    label.appendChild(select);
+    view.reminderSelect = select;
+    return { label, hint, describe };
+  }
+
+  function recoveryPreference(view, reminder) {
     const key = `subhub.node-cleanup-seconds.v1.${encodeURIComponent(view.owner)}`;
     const label = element('label', text('清理撤销时长', 'Cleanup undo window'));
     const select = element('select', undefined, 'input select');
@@ -273,8 +326,9 @@
       for (const [seconds, button] of view.recoveryPresets) {
         button.setAttribute('aria-pressed', String(seconds === view.recoverySeconds));
       }
-      hint.textContent = message + text('适用于下次按策略或按选择清理，不改变当前恢复期限。截止前 10 秒在本页提醒。',
-        'Applies to the next policy or selection cleanup. Existing deadlines stay unchanged. This page warns 10 seconds before expiry.');
+      hint.textContent = message + text('适用于下次按策略或按选择清理，不改变当前恢复期限。',
+        'Applies to the next policy or selection cleanup. Existing deadlines stay unchanged.');
+      reminder.describe();
     };
     view.recoverySeconds = '60';
     try {
@@ -329,7 +383,7 @@
       `已清理 ${steps} 批、${reports} 条报告。本页可在 ${until} 前恢复${policy ? '并还原原保留策略' : ''}。刷新或历史变动后失效。`,
       `Removed ${steps} batches and ${reports} reports. Restore here before ${until}${policy ? ' with the previous limits' : ''}. Reloading or changing history ends recovery.`);
     view.recoveryBox.hidden = false;
-    const recovery = { previous, created, deadline, timer: null };
+    const recovery = { previous, created, deadline, timer: null, notify };
     view.recovery = recovery;
     function notify() {
       if (view.recovery !== recovery) return;
@@ -341,11 +395,15 @@
         return;
       }
       const remaining = deadline - now;
-      if (remaining <= recoveryWarningMs) {
+      const lead = Number(view.reminderSeconds) * 1000;
+      if (remaining <= lead) {
         view.recoveryReminder.textContent = text(`即将到期：如需恢复改名历史，请在 ${until} 前撤销清理。`,
           `Ending soon: undo cleanup before ${until} to restore rename history.`);
         recovery.timer = setTimeout(notify, remaining);
-      } else recovery.timer = setTimeout(notify, remaining - recoveryWarningMs);
+      } else {
+        view.recoveryReminder.textContent = '';
+        recovery.timer = setTimeout(notify, remaining - lead);
+      }
     }
     notify();
     view.focusOrigin = view.recover;
@@ -514,8 +572,9 @@
       view.retentionFields[key] = input;
       label.appendChild(input); controls.appendChild(label);
     }
-    const duration = recoveryPreference(view);
-    controls.appendChild(duration.label);
+    const reminder = reminderPreference(view);
+    const duration = recoveryPreference(view, reminder);
+    controls.append(duration.label, reminder.label);
     view.retentionSummary = element('p');
     view.retentionPreview = element('p'); view.retentionPreview.setAttribute('role', 'status');
     view.cleanupList = element('ul', undefined, 'node-history-cleanup');
@@ -528,7 +587,7 @@
       renderRetention(view);
       view.retentionFields.batches.focus();
     }, 'btn-ghost', actions);
-    panel.append(view.retentionSummary, controls, duration.hint, duration.presets, view.retentionPreview, view.cleanupList, actions);
+    panel.append(view.retentionSummary, controls, duration.hint, duration.presets, reminder.hint, view.retentionPreview, view.cleanupList, actions);
     return panel;
   }
 

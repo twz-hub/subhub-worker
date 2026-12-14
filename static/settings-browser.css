@@ -118,7 +118,8 @@
   margin: 0;
   font-size: .875rem;
 }
-.settings-audit-presets { display: flex; flex-wrap: wrap; gap: .5rem; }
+.settings-audit-presets { display: flex; flex-wrap: wrap; gap: .5rem; flex-basis: 100%; margin-block-end: .5rem; }
+#settingsAuditReminderHint { border-inline-start: 3px solid var(--border); padding-inline-start: .625rem; color: var(--text-dim); }
 .settings-audit-presets button[aria-pressed="true"] {
   border-color: var(--accent);
   font-weight: 700;
@@ -172,6 +173,13 @@
 .settings-alert-periods button[aria-pressed="true"] { border-color: var(--accent); }
 .settings-alert-periods button[aria-pressed="true"] strong { text-decoration: underline; text-underline-offset: .25em; }
 .settings-alert-comparison .hint { margin-bottom: 0; }
+#settingsAlertExportScope { margin-block-start: .75rem; padding-block-start: .625rem; border-block-start: 1px solid var(--border); }
+.settings-alert-exports { display: flex; flex-wrap: wrap; gap: .5rem; margin-block-start: .5rem; }
+.settings-alert-exports button { min-height: 44px; min-width: 0; white-space: normal; }
+.settings-alert-exports + [role="status"]:empty { margin: 0; }
+@media (max-width: 480px) {
+  .settings-alert-exports button { flex: 1 1 100%; }
+}
 .settings-alert-bars {
   display: grid;
   grid-auto-flow: column;

@@ -73,7 +73,8 @@
 .node-history-retention .node-batch-edit-actions { padding-bottom: .75rem; }
 .node-history-retention input { min-width: 0; min-height: 44px; }
 .node-history-retention select { display: block; width: 100%; min-width: 0; min-height: 44px; margin-top: 4px; }
-#nodeCleanupDurationHint { color: var(--text-dim); }
+#nodeCleanupDurationHint, .node-reminder-hint { color: var(--text-dim); }
+.node-reminder-hint { border-inline-start: 3px solid var(--border); padding-inline-start: .625rem; }
 .node-history-presets { display: flex; flex-wrap: wrap; gap: .5rem; margin-block-end: .75rem; }
 .node-history-presets button[aria-pressed="true"] {
   border-color: var(--accent);

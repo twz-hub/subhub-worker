@@ -18,6 +18,15 @@
   const TREND_FIELDS = ['group', 'group_type', 'sample_index', 'observed_at_utc', ...SNAPSHOT_FIELDS];
   const TREND_COLUMNS = [...TREND_FIELDS, 'window', 'sampling', 'metric'];
   const TREND_FILE_LIMIT = 64 * 1024;
+  const REPORT_TEMPLATE_SCHEMA = 'subhub.group-health-comparison-template.v1';
+  const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
+  const REPORT_RATES = ['status', 'health_percent'];
+  const REPORT_TEMPLATES = new Map([
+    ['full', { label: '完整报告', scope: '全部文件分组', fields: SNAPSHOT_FIELDS, differences: REPORT_DELTAS }],
+    ['summary', { label: '精简摘要', scope: '全部文件分组，省略来源数量和数量差', fields: REPORT_RATES, differences: ['health_percentage_points'] }],
+    ['risk', { label: '仅风险', scope: '已匹配且勾选的组中，本页有非健康或待评估来源，或任一侧缺测、无已评估数据', fields: SNAPSHOT_FIELDS, differences: REPORT_DELTAS }],
+    ['changes', { label: '仅差异', scope: '至少一项来源数量或健康率差值非零', fields: REPORT_RATES, differences: REPORT_DELTAS }],
+  ]);
   let groupSequence = 0;
   let active = null;
   let menu = null;
@@ -434,14 +443,15 @@
   function downloadTrend(format, data) {
     const anchor = create('a');
     if (!('download' in anchor) || typeof Blob !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function' || typeof URL.revokeObjectURL !== 'function') return false;
-    const report = data.schema === TREND_REPORT_SCHEMA;
+    const report = data.schema === TREND_REPORT_SCHEMA || data.schema === REPORT_TEMPLATE_SCHEMA;
     const text = format === 'json' ? JSON.stringify(data, null, 2) : report ? comparisonReportCsv(data) : trendExportCsv(data);
     const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
     const url = URL.createObjectURL(new Blob([text], { type }));
     if (!url) return false;
     try {
       anchor.href = url;
-      anchor.download = `subhub-group-health-${report ? 'comparison' : 'trend'}.${format}`;
+      const suffix = data.template ? `-${data.template}` : '';
+      anchor.download = `subhub-group-health-${report ? 'comparison' : 'trend'}${suffix}.${format}`;
       anchor.hidden = true;
       document.body.appendChild(anchor);
       anchor.click();
@@ -452,17 +462,60 @@
     }
   }
 
+  function comparisonColumns(template = 'full') {
+    const { fields, differences } = REPORT_TEMPLATES.get(template);
+    const sideValue = (row, side, field) => row[side]?.[field] ?? row[`${side}_${field}`];
+    const columns = [
+      ['group', row => row.group], ['group_type', row => row.group_type], ['comparison_status', row => row.status ?? row.comparison_status],
+      ['file_format', (row, report) => report.file.format],
+    ];
+    for (const side of ['file', 'current']) {
+      for (const field of ['window', 'sample_index', 'observed_at_utc']) {
+        columns.push([`${side}_${field}`, (row, report) => report[side][field]]);
+      }
+      for (const field of fields) columns.push([`${side}_${field}`, row => sideValue(row, side, field)]);
+    }
+    for (const field of differences) columns.push([`delta_${field}`, row => row.delta?.[field]]);
+    if (template === 'risk') columns.push(['risk_reason', row => row.risk_reason]);
+    if (template !== 'full') columns.push(['template', () => template]);
+    columns.push(['direction', (row, report) => report.direction]);
+    return columns;
+  }
+
   function comparisonReportCsv(report) {
-    const sides = ['file', 'current'];
-    const metadata = ['window', 'sample_index', 'observed_at_utc'];
-    const differences = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
-    const fields = ['group', 'group_type', 'comparison_status', 'file_format',
-      ...sides.flatMap(side => [...metadata, ...SNAPSHOT_FIELDS].map(field => `${side}_${field}`)),
-      ...differences.map(field => `delta_${field}`), 'direction'];
-    const rows = report.groups.map(row => [row.group, row.group_type, row.status, report.file.format,
-      ...sides.flatMap(side => [...metadata.map(field => report[side][field]), ...SNAPSHOT_FIELDS.map(field => row[side]?.[field])]),
-      ...differences.map(field => row.delta?.[field]), report.direction].map(csvCell).join(','));
-    return `\ufeff${fields.join(',')}\r\n${rows.join('\r\n')}\r\n`;
+    const columns = comparisonColumns(report.template);
+    const header = columns.map(([name]) => name).join(',');
+    const rows = report.groups.map(row => columns.map(([, value]) => csvCell(value(row, report))).join(','));
+    return `\ufeff${header}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
+  function comparisonRisk({ current, status }) {
+    if (!current) return '';
+    const reasons = [];
+    if (status === '缺测') reasons.push('缺测');
+    if (status === '待评估') reasons.push('无已评估数据');
+    if (current.healthy_sources < current.assessed_sources) reasons.push('本页有非健康来源');
+    if (current.unknown_sources > 0) reasons.push('本页有待评估来源');
+    return reasons.join('、');
+  }
+
+  function reportTemplateData(report, template) {
+    if (template === 'full') return report;
+    const columns = comparisonColumns(template);
+    const groups = [];
+    for (const row of report.groups) {
+      if (template === 'changes' && !row.delta) continue;
+      if (template === 'changes' && !Object.values(row.delta).some(value => Number.isFinite(value) && value !== 0)) continue;
+      const source = { ...row };
+      if (template === 'risk') {
+        source.risk_reason = comparisonRisk(row);
+        if (!source.risk_reason) continue;
+      }
+      groups.push(Object.fromEntries(columns.map(([name, value]) => [name, value(source, report)])));
+    }
+    return { ...report, schema: REPORT_TEMPLATE_SCHEMA, template, template_label: REPORT_TEMPLATES.get(template).label,
+      template_scope: REPORT_TEMPLATES.get(template).scope, columns: columns.map(([name]) => name),
+      notes: ['缺测表示该快照没有该组数据，指标和差值留空。', '无数据或待评估不等同于健康率 0%，请结合已评估来源数判断。'], groups };
   }
 
   function comparisonRow(group, baseline, sample) {
@@ -471,7 +524,7 @@
       : baseline.health_percent === null || sample.health_percent === null ? '待评估' : '已评估';
     const values = point => Object.fromEntries(SNAPSHOT_FIELDS.map(field => [field, point[field]]));
     return {
-      group: group?.name ?? baseline.group,
+      group: sample ? group.name : baseline.group,
       group_type: baseline.group_type,
       status,
       file: values(baseline),
@@ -528,7 +581,26 @@
     reportActions.className = 'source-card-trend-report';
     const reportHint = create('span');
     reportHint.id = `source-card-report-scope-${++groupSequence}`;
-    reportActions.appendChild(reportHint);
+    reportHint.setAttribute('aria-live', 'polite');
+    const templateLabel = create('label');
+    templateLabel.textContent = '对比报告模板';
+    const template = create('select');
+    template.className = 'input source-card-layout-select';
+    template.dataset.sourceCardRead = 'report-template';
+    template.setAttribute('data-source-card-report-template', 'true');
+    template.setAttribute('aria-describedby', reportHint.id);
+    for (const [key, { label }] of REPORT_TEMPLATES) {
+      const option = create('option');
+      option.value = key;
+      option.textContent = label;
+      template.appendChild(option);
+    }
+    templateLabel.appendChild(template);
+    const preview = create('details');
+    const columnCount = create('summary');
+    const columnNames = create('code');
+    preview.append(columnCount, columnNames);
+    reportActions.append(templateLabel, reportHint, preview);
     const reportStatus = create('span');
     reportStatus.setAttribute('role', 'status');
     const rows = create('ol');
@@ -541,7 +613,13 @@
     let comparison;
     const current = () => box.isConnected && layoutStates.get(box) === layout && section.isConnected && panel.contains(section);
     const reportButtons = [];
+    let sourceReport;
     let selectedReport;
+    template.addEventListener('change', () => {
+      if (!current() || !section.contains(template) || !layout.trendFile) return;
+      if (!pending && REPORT_TEMPLATES.has(template.value)) layout.trendFile.template = template.value;
+      updateReport();
+    });
     for (const format of ['csv', 'json']) {
       const button = create('button');
       button.type = 'button';
@@ -563,17 +641,41 @@
     }
     reportActions.appendChild(reportStatus);
 
-    function updateReport(report) {
-      selectedReport = report;
+    function updateReport(report = sourceReport) {
+      sourceReport = report;
+      const key = layout.trendFile?.template || 'full';
+      const { label, scope } = REPORT_TEMPLATES.get(key);
+      template.value = key;
+      template.disabled = !layout.trendFile || pending;
+      selectedReport = report && !pending ? reportTemplateData(report, key) : null;
       reportActions.hidden = !layout.trendFile;
       reportStatus.textContent = '';
-      for (const button of reportButtons) button.disabled = !report || pending;
+      preview.hidden = !selectedReport;
+      const columns = comparisonColumns(key);
+      columnCount.textContent = `预览 CSV 的 ${columns.length} 列（JSON 按快照分层）`;
+      columnNames.textContent = columns.map(([name]) => name).join(', ');
+      const count = selectedReport?.groups.length || 0;
+      const matched = report?.groups.some(row => row.current && row.status !== '空分组') || false;
+      template.disabled = !layout.trendFile || pending || !matched;
+      for (const button of reportButtons) button.disabled = !count || !matched;
+      if (pending) {
+        reportHint.textContent = '正在读取文件，暂不可导出对比报告。';
+        return;
+      }
       if (!report) {
         reportHint.textContent = '请先勾选本页分组，再导出对比报告。';
         return;
       }
+      if (!matched) {
+        reportHint.textContent = '当前快照没有可匹配的本页分组，模板导出已禁用；请切换快照、文件或勾选本页分组。';
+        return;
+      }
       const paired = report.groups.filter(row => row.delta).length;
-      reportHint.textContent = `文件第 ${report.file.sample_index} 次 → 本页第 ${report.current.sample_index} 次 · ${report.groups.length} 组中 ${paired} 组可计算数量差。报告含组名、快照统计和无法对比的原因，不含来源明细。`;
+      const range = `文件第 ${report.file.sample_index} 次 → 本页第 ${report.current.sample_index} 次`;
+      const totals = key === 'full' ? `${report.groups.length} 组中 ${paired} 组可计算数量差` : `导出 ${count}/${report.groups.length} 组`;
+      const names = selectedReport.groups.map(row => `${row.group}（${row.group_type}）`).join('、');
+      const included = count ? `包含 ${names}，不含来源明细。` : '无匹配分组，请调整快照、勾选范围或切换模板。';
+      reportHint.textContent = `${range} · ${totals}。${label} · ${scope}。${included}缺测表示该快照没有样本，待评估表示无已评估数据。无数据或无法计算时 CSV 留空、JSON 为 null，0 为实际值。`;
     }
 
     function selector(kind, title, times, index, change) {
@@ -629,7 +731,7 @@
           reportGroups.push(row);
           const item = create('li');
           const heading = create('strong');
-          heading.textContent = groupLabel(group || series);
+          heading.textContent = groupLabel(sample ? group : series);
           const past = create('span');
           past.textContent = `文件 · ${snapshotLabel(baseline)}`;
           const result = create('span');
@@ -674,7 +776,7 @@
       const token = ++request;
       file.value = '';
       pending = true;
-      updateReport(selectedReport);
+      updateReport();
       clear.hidden = false;
       status.textContent = '正在读取文件…';
       let data;
@@ -696,7 +798,7 @@
         status.textContent = `已读取 ${data.series.size} 组、${data.times.length} 次快照。`;
       } else {
         clear.hidden = !layout.trendFile;
-        updateReport(selectedReport);
+        updateReport();
         status.textContent = message + (layout.trendFile ? '仍显示上次读取的文件。' : '');
       }
     });
