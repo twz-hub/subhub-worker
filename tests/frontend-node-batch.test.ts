@@ -268,7 +268,7 @@ test('uniform group changes can be restored only after confirmation and exact in
   const pending = view.buttons.get('btnGroupSelected')!.click!();
   view.prompt.resolve('New'); await view.posted.promise;
   view.request.resolve({ updated: 2 }); await pending;
-  const batch = view.context.window.SubHubNodeBatch as unknown as { undoAvailable(): boolean; undoGroup(): Promise<boolean> };
+  const batch = view.context.window.SubHubNodeBatch as unknown as { undoAvailable(): boolean; redoAvailable(): boolean; undoGroup(): Promise<boolean> };
   assert.equal(batch.undoAvailable(), true);
   let reads = 0;
   Object.assign(view.context, { api: async (path: string) => {
@@ -280,6 +280,7 @@ test('uniform group changes can be restored only after confirmation and exact in
   assert.equal(reads, 1);
   assert.deepEqual(view.calls[1], { path: '/api/nodes/batch-group', payload: { ids: ['node-a', 'node-b'], group: 'Old' } });
   assert.equal(batch.undoAvailable(), false);
+  assert.equal(batch.redoAvailable(), true);
   assert.match(view.dialogBodies.at(-1) || '', /没有条件写入/);
   assert.match(view.dialogBodies.at(-1) || '', /缓存最多5分钟/);
   assert.match(view.dialogBodies.at(-1) || '', /不保证最新/);
@@ -316,14 +317,15 @@ test('uniform group changes form a reverse-order undo stack and identify each re
   assert.equal(await restoring, true);
   assert.equal(view.document.activeElement, undoButton);
   assert.equal(group(), 'New');
-  assert.match(view.dialogBodies[0], /从 “Final” 恢复到 “New”/);
+  assert.match(view.dialogBodies[0], /从 “Final” 改为 “New”/);
   assert.equal(batch.undoAvailable(), true);
   assert.equal(await undoButton.click(), true);
   assert.equal(view.document.activeElement, view.buttons.get('btnGroupSelected'));
   assert.equal(group(), 'Old');
-  assert.match(view.dialogBodies[1], /从 “New” 恢复到 “Old”/);
+  assert.match(view.dialogBodies[1], /将 2 个节点从 “New” 改为 “Old”/);
   assert.equal(batch.undoAvailable(), false);
-  assert.equal(view.timers.size, 0);
+  assert.equal((view.context.window.SubHubNodeBatch as unknown as { redoAvailable(): boolean }).redoAvailable(), true);
+  assert.equal(view.timers.size, 1);
 });
 
 test('restore status tracks the latest captured count and local deadline across selection changes and undo', async () => {
@@ -341,7 +343,7 @@ test('restore status tracks the latest captured count and local deadline across 
   assert.ok(status.textContent.includes(`2 nodes, expires at ${latest} local time`));
   view.confirmation.resolve(true);
   assert.equal(await batch.undoGroup(), true);
-  assert.ok(status.textContent.includes(`2 nodes, expires at ${deadline} local time`));
+  assert.match(status.textContent, /1 group changes can be undone; 1 can be redone/);
   assert.doesNotMatch(status.textContent, /node-a|Old|New|Final/);
 });
 
@@ -405,9 +407,9 @@ test('group history exposes each safe summary and restores a selected independen
   const historySummary = history.children[0];
   const list = history.children[1];
   assert.equal(history.hidden, false);
-  assert.match(historySummary.textContent, /分组历史（2）/);
-  assert.match(list.children[0].children[0].textContent, /1 个节点：“Custom” → “Legacy”/);
-  assert.match(list.children[1].children[0].textContent, /2 个节点：“New” → “Old”/);
+  assert.match(historySummary.textContent, /2 项可撤销，0 项可重做/);
+  assert.match(list.children[0].children[0].textContent, /1 个节点：“Legacy” → “Custom”/);
+  assert.match(list.children[1].children[0].textContent, /2 个节点：“Old” → “New”/);
   assert.doesNotMatch(list.textContent, /Alpha|Beta|Gamma|node-a|node-b|node-c/);
 
   view.confirmation.resolve(true);
@@ -416,7 +418,7 @@ test('group history exposes each safe summary and restores a selected independen
   assert.equal(groups.get('node-a'), 'Old');
   assert.equal(groups.get('node-c'), 'Custom');
   assert.equal(list.children.length, 1);
-  assert.match(historySummary.textContent, /分组历史（1）/);
+  assert.match(historySummary.textContent, /1 项可撤销，1 项可重做/);
   assert.equal(view.calls.at(-1)?.payload && (view.calls.at(-1)?.payload as { group: string }).group, 'Old');
 });
 
@@ -438,10 +440,12 @@ test('history restores keyboard focus by record with browser-like children and n
   Object.assign(view.context, { confirmModal: async () => true });
   restore(0).focus();
   assert.equal(await restore(0).click(), true);
-  assert.equal(view.document.activeElement, history.children[0]);
-  restore(0).focus();
-  assert.equal(await restore(0).click(), true);
-  assert.equal(view.document.activeElement, view.buttons.get('btnGroupSelected'));
+  const redoList = history.children[2];
+  const redo = redoList.children[0].children[1];
+  assert.equal(view.document.activeElement, redo);
+  redo.focus();
+  assert.equal(await redo.click(), true);
+  assert.equal(view.document.activeElement, history.children[1].children[0].children[1]);
 });
 
 test('history expiry and cancellation never redirect focus to another change or away from external controls', async () => {
@@ -474,10 +478,11 @@ test('history expiry removes only expired entries and never submits writes', asy
   assert.equal(history.children[1].children.length, 2);
   view.advance(60000);
   assert.equal(history.children[1].children.length, 1);
-  assert.match(history.children[0].textContent, /分组历史（1）/);
+  assert.match(history.children[0].textContent, /1 项可撤销，0 项可重做/);
   view.advance(60000);
   assert.equal(history.hidden, true);
   assert.equal(history.children[1].children.length, 0);
+  assert.equal(history.children[2].children.length, 0);
   assert.equal(view.calls.length, 2);
   assert.equal(view.timers.size, 0);
 });

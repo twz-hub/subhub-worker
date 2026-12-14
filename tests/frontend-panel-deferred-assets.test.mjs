@@ -65,12 +65,24 @@ test('new feature assets are absent from eager HTML and exposed as accessible ex
     assert.doesNotMatch(html, new RegExp(`<script[^>]+src="/${file}\\.js"`));
     assert.doesNotMatch(html, new RegExp(`<link[^>]+href="/${file}\\.css"`));
   }
+  assert.doesNotMatch(html, /<script[^>]+src="\/health-analytics\.js"/);
+  assert.doesNotMatch(html, /<link[^>]+href="\/health-analytics\.css"/);
+  assert.match(loader, /healthAnalytics:\s*\{[^}]*script:\s*'health-analytics'/);
   assert.ok(html.indexOf('/panel-deferred-assets.js') < html.indexOf('/app.js'));
   for (const [id, label] of [['panelObservationsLoad', '运维观察'], ['signedLinksLoad', '签名链接'], ['healthAlertRulesLoad', '健康告警规则'], ['sourceSyncStatusLoad', '同步状态'], ['healthTrendsLoad', '健康趋势'], ['panelDashboardV2Load', '仪表盘二期'], ['nodeCompareV2Load', '对比二期'], ['panelSharePageLoad', '分享页二期'], ['panelShortcutsV2Load', '快捷键参考'], ['panelKeyboardMacrosLoad', '导航宏'], ['panelOfflineLoad', '加载离线参考状态']]) {
     assert.ok(html.includes(`id="${id}"`));
     assert.ok(html.includes(`aria-describedby="${id}Status"`));
     assert.ok(html.includes(label));
   }
+});
+
+test('dashboard analytics and import-preview helpers stay outside the eager application bundle', async () => {
+  assert.match(app, /loadAsset\('healthAnalytics'\)/);
+  assert.match(app, /page === 'dashboard'[\s\S]*?ensureHealthAnalytics\(\)/);
+  assert.match(html, /<script defer src="\/app\.js"><\/script>/);
+  const view = fixture();
+  assert.equal(await view.api.loadAsset('healthAnalytics'), true);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), ['/health-analytics.css', '/health-analytics.js']);
 });
 
 test('personal workspace and download assets can be loaded on demand without eager HTML requests', async () => {

@@ -24,41 +24,51 @@ test('eighth-block modules load only after an accessible explicit action', () =>
   assert.ok(html.includes('/node-window.js'));
 });
 
-test('five thousand rows use bounded local windows and retain cross-page selections', () => {
+test('five thousand rows use bounded scroll windows and retain selections', () => {
   const nodes = Array.from({ length: 5000 }, (_, index) => ({ id: String(index) }));
   const selected = new Set(['0', '4999']);
   const state = { nodeOffset: 0, renderLimit: 200, selected };
-  let focused = 0, focusedAction = null, previousButton, nextButton;
-  const list = { innerHTML: '' }, controls = { querySelector: selector => selector.includes('node-window="next"') ? nextButton : previousButton,
-    querySelectorAll: () => [previousButton, nextButton] };
   const windowModule = readFileSync(new URL('../static/node-window.js', import.meta.url), 'utf8');
-  const context = { window: {}, state, document: { activeElement: null },
+  const window = { scrollY: 0, innerHeight: 800 };
+  const list = { innerHTML: '', getBoundingClientRect: () => ({ top: -window.scrollY }), querySelector: () => null }, controls = { replaceChildren() {} };
+  let heightOrder = null, heightPrefix = null;
+  const context = { window, nodeVirtualStart: -1, nodeVirtualRowSize: 160, nodeVirtualScrollOnly: false,
+    nodeVirtualRowHeights: new Map(), nodeVirtualHeightOrder: null, nodeVirtualHeightPrefix: null,
+    buildNodeVirtualHeightPrefix(values) {
+      if (heightOrder !== values) {
+        heightOrder = values;
+        heightPrefix = Array.from({ length: values.length + 1 }, (_, index) => index * 160);
+      }
+      return heightPrefix;
+    }, state, document: { activeElement: null },
     $: selector => selector === '#nodeList' ? list : controls,
     sortedNodes: () => nodes, captureNodeListFocus: () => null, restoreNodeListFocus() {}, updateBatchBar() {},
+    $$: () => [],
     renderNodeRows: values => values.map(value => `[${value.id}]`).join(''),
   };
   runInNewContext(windowModule, context);
-  let navigate;
-  context.SubHubNodeWindow = { plan: context.window.SubHubNodeWindow.plan,
-    clear() { context.document.activeElement = null; },
-    renderControls(_parent, options) {
-      navigate = options.onPage;
-      previousButton = { dataset: { nodeWindow: 'previous' }, disabled: options.offset === 0,
-        focus() { focused++; focusedAction = 'previous'; } };
-      nextButton = { dataset: { nodeWindow: 'next' }, disabled: options.offset + 100 >= options.total,
-        focus() { focused++; focusedAction = 'next'; } };
-    } };
+  context.SubHubNodeWindow = context.window.SubHubNodeWindow;
   const render = app.slice(app.indexOf('function renderNodes()'), app.indexOf('function hasAnyNode()'));
   runInNewContext(render + ';renderNodes()', context);
-  assert.equal((list.innerHTML.match(/\[\d+\]/g) || []).length, 100);
+  assert.equal((list.innerHTML.match(/\[\d+\]/g) || []).length, 13);
   assert.ok(list.innerHTML.includes('[0]') && !list.innerHTML.includes('[100]'));
-  context.document.activeElement = { dataset: { nodeWindow: 'next' }, closest: () => controls };
-  navigate(100);
-  assert.equal((list.innerHTML.match(/\[\d+\]/g) || []).length, 100);
-  assert.ok(list.innerHTML.includes('[100]') && !list.innerHTML.includes('[0]'));
+  window.scrollY = 8000;
+  runInNewContext('nodeVirtualScrollOnly = true;' + render + ';renderNodes()', context);
+  assert.equal((list.innerHTML.match(/\[\d+\]/g) || []).length, 13);
+  assert.ok(list.innerHTML.includes('[42]') && !list.innerHTML.includes('[0]'));
   assert.equal(state.selected, selected);
   assert.deepEqual([...selected], ['0', '4999']);
-  assert.equal(focused, 1); assert.equal(focusedAction, 'next');
+  const focusedRow = {};
+  list.contains = row => row === focusedRow;
+  context.document.activeElement = { closest: () => focusedRow };
+  const focusedMarkup = list.innerHTML;
+  window.scrollY = 16000;
+  runInNewContext('nodeVirtualScrollOnly = true;' + render + ';renderNodes()', context);
+  assert.equal(list.innerHTML, focusedMarkup, 'scroll-only updates must keep the focused row mounted');
+  context.document.activeElement = null;
+  runInNewContext('nodeVirtualScrollOnly = true;' + render + ';renderNodes()', context);
+  assert.ok(list.innerHTML.includes('[92]'), 'after focus leaves, the scrolled window catches up');
+  assert.match(app, /\$\('#nodeList'\)\??\.addEventListener\??\.\('focusout'/);
 });
 
 test('changing a local facet returns to the first window without a server request', () => {

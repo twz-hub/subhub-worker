@@ -40,35 +40,53 @@
 
   function conflictTargets(input, data, payload) {
     if (payload?.mode !== 'text' || payload.source_url || typeof payload.value !== 'string' || data.kind !== 'links' ||
-      !data.countsKnown || data.count > 5000 || !Array.isArray(input.errors) || input.errors.length ||
+      !data.countsKnown || data.count > 5000 || !Array.isArray(input.errors) ||
       data.items.length !== Math.min(data.count, MAX_ITEMS) || input.items.length !== data.items.length ||
       !input.items.every(item => typeof item.dup === 'boolean')) return null;
     const duplicates = data.items.filter(item => item.duplicate).length;
     if (!duplicates || duplicates > data.duplicates || data.items.length - duplicates > data.added) return null;
-    const lines = payload.value.split('\n', data.count + 1);
-    if (lines.length !== data.count || !lines.every(line => /^[a-z0-9]+:\/\/\S+$/i.test(line.trim()))) return null;
+    const lines = payload.value.split(/\r?\n/);
+    const invalidLines = new Set();
+    for (const error of input.errors) {
+      const match = /^第\s*(\d+)\s*行链接无法解析(?:：.*)?$/.exec(error);
+      const line = match ? Number(match[1]) - 1 : -1;
+      if (line < 0 || line >= lines.length || invalidLines.has(line)) return null;
+      invalidLines.add(line);
+    }
+    const sourceLines = [];
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index].trim();
+      if (!line || line.startsWith('#')) continue;
+      if (invalidLines.has(index)) continue;
+      if (!/^[a-z0-9]+:\/\/\S+$/i.test(line)) return null;
+      sourceLines.push(index);
+    }
+    if (sourceLines.length !== data.count) return null;
     const first = new Map(), targets = new Map();
     data.items.forEach((item, index) => {
-      const link = lines[index].trim();
+      const link = lines[sourceLines[index]]?.trim();
+      if (!link) return;
       if (!/^(?:ss|vless|trojan|hysteria2?|hy2|tuic|anytls):\/\//i.test(link)) return;
       const [connection, name] = link.split('#', 2);
       if (!item.duplicate) first.set(connection, index);
       else if (name && first.has(connection)) targets.set(index, first.get(connection));
     });
-    return targets;
+    return { targets, sourceLines };
   }
 
-  function conflictControls(parent, data, targets, confirm, lang, current, resetFilters) {
+  function conflictControls(parent, data, mapping, confirm, lang, current, resetFilters) {
     const doc = parent.ownerDocument || document;
     const label = (zh, en) => words(zh, en, lang);
     const section = doc.createElement('div'); section.className = 'import-preview-conflicts';
     const note = doc.createElement('p'); note.className = 'import-preview-v2-note';
     section.appendChild(note); parent.appendChild(section);
-    if (!targets) {
+    if (!mapping) {
       note.textContent = label('现有接口保留已有节点，无法覆盖。仅可处理预览中标为重复的本地链接，要求每行一个链接、解析无误且行数与预览计数一致。', 'Existing nodes cannot be overwritten. Editable duplicates must appear in the preview of local links with one link per line, no errors and matching counts.');
       return null;
     }
+    const { targets, sourceLines } = mapping;
     note.textContent = label('保留会提交原行，由服务端去重。跳过会从本次提交中移除该行。无法覆盖库存节点。', 'Keep submits the line for server deduplication. Skip excludes it. Existing nodes cannot be overwritten.');
+    if (data.errors.length) note.textContent += label(' 已定位的解析错误行会原样保留；无法识别行号时仅显示错误，禁用冲突编辑。', ' Parse-error lines with recognized line numbers are preserved unchanged; errors without reliable line numbers disable conflict editing.');
     if (targets.size) note.textContent += label(' 仅连接部分完全相同的链接可覆盖本批首条新增项的名称。多行覆盖同一项时取行号最大者。', ' Only matching links can replace the name of the first new entry in this batch. The last matching line selected for replacement wins.');
     const choices = new Map(), visible = new Map();
     let busy = false;
@@ -104,8 +122,8 @@
         replacements.set(first, index);
       });
       competing.forEach(first => {
-        const source = replacements.get(first) + 1;
-        details.push(label(`第 ${first + 1} 行采用第 ${source} 行的名称。`, `Line ${first + 1} uses the name from line ${source}.`));
+        const source = replacements.get(first);
+        details.push(label(`第 ${sourceLines[first] + 1} 行采用第 ${sourceLines[source] + 1} 行的名称。`, `Line ${sourceLines[first] + 1} uses the name from line ${sourceLines[source] + 1}.`));
       });
       status.textContent = details.join(' ');
       restore.disabled = busy || !choices.size;
@@ -166,14 +184,14 @@
           const diff = doc.createElement('div'); diff.className = 'import-preview-v2-diff';
           diff.id = 'import-preview-v2-diff-' + ++diffSequence;
           const oldName = doc.createElement('span'); oldName.className = 'import-preview-v2-diff-old';
-          oldName.textContent = label('本批新增名称：', 'Name in this batch: ') + data.items[firstIndex].name;
+          oldName.textContent = label(`本批第 ${sourceLines[firstIndex] + 1} 行新增名称：`, `New name on line ${sourceLines[firstIndex] + 1}: `) + data.items[firstIndex].name;
           const newName = doc.createElement('span'); newName.className = 'import-preview-v2-diff-new';
-          newName.textContent = label('重复项拟用名称：', 'Duplicate name to apply: ') + item.name;
+          newName.textContent = label(`第 ${sourceLines[index] + 1} 行重复项拟用名称：`, `Duplicate name on line ${sourceLines[index] + 1}: `) + item.name;
           diff.append(oldName, newName);
           row.appendChild(diff);
         }
-        const select = choice(label(`处理第 ${index + 1} 行 · `, `Action for line ${index + 1} · `) + item.name,
-          targets.has(index) && label(`用此名称覆盖本批第 ${first} 行`, `Replace the name on line ${first}`));
+        const select = choice(label(`处理第 ${sourceLines[index] + 1} 行 · `, `Action for line ${sourceLines[index] + 1} · `) + item.name,
+          targets.has(index) && label(`用此名称覆盖本批第 ${sourceLines[firstIndex] + 1} 行`, `Replace the name on line ${sourceLines[firstIndex] + 1}`));
         if (first !== null) select.setAttribute('aria-describedby', row.children.find(child => child.className === 'import-preview-v2-diff').id);
         select.value = choices.get(index) || 'keep';
         select.disabled = busy;
@@ -192,8 +210,10 @@
         const endings = value.match(/\r?\n/g) || [];
         const output = [];
         lines.forEach((line, index) => {
-          if (choices.has(index)) return;
-          output.push(lines[replacements.get(index)] ?? line, endings[index]);
+          const itemIndex = sourceLines.indexOf(index);
+          if (itemIndex >= 0 && choices.has(itemIndex)) return;
+          const replacementIndex = itemIndex >= 0 ? replacements.get(itemIndex) : undefined;
+          output.push(replacementIndex === undefined ? line : lines[sourceLines[replacementIndex]], endings[index]);
         });
         output.pop();
         return output.join('');

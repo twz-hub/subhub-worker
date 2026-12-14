@@ -237,10 +237,19 @@ test('selected node actions become a safe-area-aware mobile bottom bar without d
   assert.match(css, /#nodeBatch\[data-selected="true"\] ~ #nodeList :focus-visible \{ scroll-margin-block-end: calc\(90px \+ env\(safe-area-inset-bottom\) \+ min\(38dvh, 300px\)\); \}/);
   const bar = css.match(/#nodeBatch\[data-selected="true"\] \{([^}]*)\}/)[1];
   for (const rule of ['position: fixed', 'bottom: calc(72px + env(safe-area-inset-bottom))', 'top: auto', 'max-height: min(38dvh, 300px)', 'overflow-y: auto']) assert.ok(bar.includes(rule));
-  assert.match(css, /#nodeBatch\[data-selected="true"\] \{[^}]*padding: 10px max\(12px, env\(safe-area-inset-left\)\) 10px max\(12px, env\(safe-area-inset-right\)\)/);
+  assert.match(css, /#nodeBatch\[data-selected="true"\] \{[^}]*padding: 10px max\(12px, env\(safe-area-inset-right\)\) 10px max\(12px, env\(safe-area-inset-left\)\)/);
   assert.match(css, /#nodeBatch\[data-selected="true"\] #selInfo \{ flex: 1 1 100%; \}/);
+  assert.match(css, /padding: 10px max\(12px, env\(safe-area-inset-right\)\) 10px max\(12px, env\(safe-area-inset-left\)\)/);
+  assert.match(css, /#nodeBatch\[data-selected="true"\] > :not\(\.mobile-batch-handle\) \{ box-sizing: border-box; min-width: 0; max-width: 100%; \}/);
+  assert.match(css, /#nodeBatch\[data-selected="true"\] > button \{ flex: 1 1 132px; white-space: normal; overflow-wrap: anywhere; \}/);
   assert.match(css, /\.mobile-batch-handle:not\(\[hidden\]\) \{[^}]*touch-action: pan-x pinch-zoom/);
   assert.match(css, /\[data-collapsed="true"\] > :not\(\.mobile-batch-handle\) \{ display: none/);
+});
+
+test('selected mobile action bar constrains child widths at compact viewport breakpoints', () => {
+  assert.match(css, /@media \(max-width: 760px\)[\s\S]*?#nodeBatch\[data-selected="true"\] \{[\s\S]*?inset-inline: 0;/);
+  assert.match(css, /@media \(max-width: 380px\)[\s\S]*?#nodeBatch\[data-selected="true"\] > button \{ flex-basis: 100%; \}/);
+  assert.doesNotMatch(css, /#nodeBatch\[data-selected="true"\][^{]*\{[^}]*min-width:\s*(?:[3-9]\d\d|\d{4,})px/);
 });
 
 test('selected mobile action handle toggles by click or vertical swipe, never by unrelated touch', () => {
@@ -275,6 +284,22 @@ test('selected mobile action handle toggles by click or vertical swipe, never by
   assert.equal(view.document.activeElement, handle);
   assert.equal(view.documentListeners.get('touchstart').options.passive, true);
   assert.equal(view.documentListeners.get('touchend').options.passive, true);
+});
+
+test('Escape collapses the selected mobile action bar and keeps focus on its handle', () => {
+  const view = fixture();
+  const handle = view.batch.children[0];
+  view.select(true);
+  view.document.activeElement = handle;
+  const event = { key: 'Escape', prevented: false, preventDefault() { this.prevented = true; } };
+  view.documentListeners.get('keydown').callback(event);
+  assert.equal(event.prevented, true);
+  assert.equal(handle.attributes['aria-expanded'], 'false');
+  assert.equal(view.document.activeElement, handle);
+  const unrelated = { key: 'Escape', prevented: false, preventDefault() { this.prevented = true; } };
+  view.document.activeElement = view.checkbox;
+  view.documentListeners.get('keydown').callback(unrelated);
+  assert.equal(unrelated.prevented, false);
 });
 
 test('returning to the handle after a drag suppresses the synthetic click but a new tap works', () => {

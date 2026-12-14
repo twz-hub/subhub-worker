@@ -19,9 +19,28 @@
     ['dashboard', '总览', 'Overview'], ['nodes', '节点管理', 'Nodes'], ['import', '导入节点', 'Import nodes'],
     ['sub', '订阅与导出', 'Subscriptions and export'], ['settings', '设置', 'Settings'],
   ];
+  const actions = [
+    ['refresh', '刷新当前页面', 'Refresh current page'],
+    ['import', '打开导入节点', 'Open node import'],
+    ['logout', '退出登录', 'Sign out'],
+  ];
+  const recentKey = 'subhub_command_recent_v2';
+  const groups = { page: ['页面', 'Pages'], action: ['操作', 'Actions'], subscription: ['订阅', 'Subscriptions'], node: ['节点', 'Nodes'] };
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
   const label = (chinese, en) => english() ? en : chinese;
   const normalizeSearch = value => value.normalize('NFC').toLowerCase();
+  const fuzzyScore = (text, terms) => {
+    let score = 0;
+    for (const term of terms) {
+      if (text.includes(term)) { score += text.indexOf(term); continue; }
+      let at = -1, last = -1;
+      for (const ch of term) { at = text.indexOf(ch, at + 1); if (at < 0) return -1; score += at === last + 1 ? 1 : 4; last = at; }
+      if (text.startsWith(term)) score -= 12;
+    }
+    return score;
+  };
+  const loadRecent = () => { try { const value = JSON.parse(localStorage.getItem(recentKey) || '[]'); return Array.isArray(value) ? value.slice(0, 12) : []; } catch { return []; } };
+  const saveRecent = () => { try { localStorage.setItem(recentKey, JSON.stringify(recent.slice(0, 12))); } catch {} };
   const allowed = () => dependencies.authorized?.() === true;
   const epoch = () => dependencies.epoch?.();
   const current = () => allowed() && owner === epoch();
@@ -65,8 +84,11 @@
     const item = matches[index];
     if (!item) return;
     recent = [{ kind: item.kind, id: item.id }, ...recent.filter(entry => entry.kind !== item.kind || entry.id !== item.id)].slice(0, 8);
+    saveRecent();
     close();
     if (item.kind === 'page') dependencies.goto?.(item.id);
+    else if (item.kind === 'action') dependencies.onAction?.(item.id);
+    else if (item.kind === 'subscription') dependencies.onSubscription?.(item.id);
     else dependencies.onNode?.(item.id);
   }
 
@@ -177,9 +199,22 @@
     }
     const recentPageIds = new Set(currentRecent.filter(item => item.kind === 'page').map(item => item.id));
     if (!parsed.error && !Object.keys(parsed.filters).length) {
-      matches = pages.filter(item => parsed.terms.every(term => normalizeSearch(item.join(' ')).includes(term))).map(item => ({
+      matches = pages.map(item => ({ item, score: fuzzyScore(normalizeSearch(item.join(' ')), parsed.terms) })).filter(item => !parsed.terms.length || item.score >= 0).sort((a,b) => a.score-b.score).map(({item}) => ({
         kind: 'page', id: item[0], name: label(item[1], item[2]),
       })).filter(item => hasQuery || !recentPageIds.has(item.id));
+    }
+    if (!parsed.error && parsed.terms.length) {
+      const actionMatches = actions.map(item => ({ item, score: fuzzyScore(normalizeSearch(item.join(' ')), parsed.terms) })).filter(item => item.score >= 0).sort((a,b) => a.score-b.score)
+        .map(({item}) => ({ kind: 'action', id: item[0], name: label(item[1], item[2]) }));
+      matches.push(...actionMatches);
+      const subscriptions = dependencies.getSubscriptions?.();
+      if (Array.isArray(subscriptions)) {
+        for (const sub of subscriptions.slice(0, 100)) {
+          if (!sub || typeof sub.id !== 'string' || typeof sub.name !== 'string') continue;
+          const haystack = normalizeSearch(sub.name);
+          const score = fuzzyScore(haystack, parsed.terms); if (!parsed.terms.length || score >= 0) matches.push({ kind: 'subscription', id: sub.id, name: sub.name.slice(0, 256), score });
+        }
+      }
     }
     if (!parsed.error && !hasQuery) {
       matches = [...currentRecent.map(item => ({ ...item, recent: true })), ...matches];
@@ -187,8 +222,8 @@
     if (!parsed.error && (parsed.terms.length || Object.keys(parsed.filters).length) && Array.isArray(nodes)) {
       const ranked = [[], [], [], []];
       for (const node of nodes.slice(0, 5000)) {
-        const score = nodeMatchScore(node, parsed);
-        if (score >= 0 && ranked[score].length < 20) ranked[score].push({ kind: 'node', id: node.id, name: node.name.slice(0, 256) });
+        const score = nodeMatchScore(node, parsed); const fuzzy = parsed.terms.length ? fuzzyScore(normalizeSearch([node.name, node.type, node.country, node.status, node.group].filter(Boolean).join(' ')), parsed.terms) : 0;
+        if (score >= 0 && fuzzy >= 0 && ranked[score].length < 20) ranked[score].push({ kind: 'node', id: node.id, name: node.name.slice(0, 256), score: fuzzy });
       }
       matches.push(...ranked.flat().slice(0, Math.max(0, 20 - matches.length)));
     }
@@ -205,7 +240,8 @@
       const row = create('li', 'command-result');
       row.id = 'commandResult-' + index;
       row.setAttribute('role', 'option');
-      row.append(create('span', 'command-result-name', item.name), create('span', 'command-result-kind', item.recent ? label('最近打开', 'Recent') : item.kind === 'page' ? label('页面', 'Page') : label('节点详情', 'Node details')));
+      const group = groups[item.kind] || groups.node;
+      row.append(create('span', 'command-result-name', item.name), create('span', 'command-result-kind', item.recent ? label('最近打开', 'Recent') : item.kind === 'node' ? label('节点详情', 'Node details') : label(group[0], group[1])));
       row.addEventListener('click', () => choose(index, generation));
       results.appendChild(row);
     }
@@ -301,7 +337,7 @@
   }
 
   window.SubHubCommandPalette = Object.freeze({
-    bind(value) { close(false); recent = []; dependencies = value || {}; sync(); }, mount, open, sync,
+    bind(value) { close(false); const stored = loadRecent(); if (stored.length) recent = stored; dependencies = value || {}; sync(); }, mount, open, sync,
     clear() { close(false); recent = []; sync(); }, isOpen: () => !!mask && !mask.hidden,
   });
 })();

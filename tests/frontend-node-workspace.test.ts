@@ -142,7 +142,7 @@ test('5000 node inventory renders in bounded batches and reuses the sorted snaps
     section('function trendBars(node)', 'function hasAnyNode()'),
     ';renderNodes',
   ].join('\n'),
-    { state, document, SubHubNodeQuality: { scoreNodeQuality }, updateBatchBar() {}, isAdmin:() => false,
+    { state, document, nodeVirtualScrollOnly: false, SubHubNodeQuality: { scoreNodeQuality }, updateBatchBar() {}, isAdmin:() => false,
       window: { requestAnimationFrame(callback: () => void) { frames.push(callback); } },
       esc:String, flagSVG:() => '', iconHTML:() => '', countryLabel:() => 'US',
       statusBadge:() => '', trendBars:() => '', $:element });

@@ -7,3 +7,17 @@
 .panel-sub-health-card summary { min-height: 44px; cursor: pointer; display: list-item; align-content: center; }
 .panel-sub-health-card summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .panel-sub-health-card ul { padding-inline-start: 1.25rem; }
+.panel-sub-health-reminders, .panel-sub-health-batch { margin-block: 1rem; padding: 1rem; border: 1px solid var(--border, #94a3b8); border-radius: .75rem; min-width: 0; }
+.panel-sub-health-reminders h3, .panel-sub-health-batch h3 { margin-block: 0 .5rem; }
+.panel-sub-health-batch-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .35rem .75rem; max-height: 12rem; overflow: auto; margin-block: .75rem; }
+.panel-sub-health-batch-choice { display: flex; align-items: center; gap: .5rem; min-width: 0; min-height: 2.75rem; overflow-wrap: anywhere; }
+.panel-sub-health-batch-prefix { display: grid; gap: .35rem; max-width: 28rem; margin-block: .75rem; }
+.panel-sub-health-batch-prefix input { min-width: 0; }
+.panel-sub-health-batch-status { min-height: 1.5em; }
+.panel-sub-health-trend-link { display: inline-flex; align-items: center; min-height: 44px; }
+.panel-sub-health-calendar { margin-block: 1rem; padding: .75rem; border: 1px solid var(--border, #94a3b8); border-radius: .75rem; }
+.panel-sub-health-calendar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(3.25rem, 1fr)); gap: .35rem; }
+.panel-sub-health-calendar-day { min-height: 44px; border: 1px solid var(--border, #94a3b8); border-radius: .4rem; background: var(--surface, transparent); color: inherit; cursor: pointer; }
+.panel-sub-health-calendar-day[data-count] { border-color: var(--accent, #2563eb); font-weight: 700; }
+.panel-sub-health-calendar-day[aria-pressed="true"] { outline: 3px solid var(--accent, #2563eb); outline-offset: 2px; }
+@media (max-width: 480px) { .panel-sub-health-batch-list { grid-template-columns: minmax(0, 1fr); } }

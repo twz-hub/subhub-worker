@@ -5,22 +5,24 @@ import { runInNewContext } from 'node:vm';
 
 const script = readFileSync(new URL('../static/panel-sub-health.js', import.meta.url), 'utf8');
 class Element {
-  children = []; attributes = {}; hidden = false; content = '';
+  children = []; attributes = {}; handlers = {}; hidden = false; content = ''; checked = false; disabled = false;
   constructor(tag) { this.tag = tag; }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
   appendChild(child) { this.children.push(child); return child; }
   replaceChildren(...children) { this.children = children; this.content = ''; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  addEventListener(type, callback) { this.handlers[type] = callback; }
+  focus() { this.focused = true; }
   remove() {}
 }
-function fixture(subs = []) {
+function fixture(subs = [], updateSource) {
   const window = {}, context = { window, document: { createElement: tag => new Element(tag) },
     fetch() { assert.fail('no network'); }, localStorage: { getItem() { assert.fail('no storage'); }, setItem() { assert.fail('no storage'); } } };
   runInNewContext(script, context);
   const api = window.SubHubPanelSubHealth;
   let authorized = true;
-  api.bind({ authorized: () => authorized, epoch: () => 1, getSubs: () => subs });
+  api.bind({ authorized: () => authorized, epoch: () => 1, getSubs: () => subs, updateSource });
   const root = api.mount(new Element('main'));
   return { api, root, context, logout() { authorized = false; api.update(); } };
 }
@@ -64,6 +66,40 @@ test('legacy timestamps use UTC+8, newer attempts are not interpreted as failure
   const data = fixture().api.aggregate([{ ...complete, last_sync: '2026-12-10 08:00:00', last_attempt: iso(0) }], clock);
   assert.equal(data.sources[0].score, 100);
   assert.equal(data.sources[0].newerAttempt, true);
+});
+
+test('expiry reminders use only bounded provider expiry snapshots and trends link locally', () => {
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const expired = Math.floor((now - DAY) / 1000), soon = Math.floor((now + 5 * DAY) / 1000);
+  const view = fixture([{ ...complete, traffic: { ...complete.traffic, expire: expired } },
+    { ...complete, traffic: { ...complete.traffic, expire: soon } },
+    { ...complete, traffic: { ...complete.traffic, expire: Number.MAX_SAFE_INTEGER } }]);
+  const data = view.api.aggregate([{ traffic: { expire: expired } }, { traffic: { expire: soon } },
+    { traffic: { expire: Number.MAX_SAFE_INTEGER } }], now);
+  assert.deepEqual(Array.from(data.sources, item => item.expiryDays), [-1, 5, null]);
+  assert.match(view.root.textContent, /到期提醒（14 天内）/);
+  assert.match(view.root.textContent, /已过期/);
+  assert.match(view.root.textContent, /剩余 5 天/);
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  assert.equal(descendants(view.root).find(item => item.tag === 'a').href, '#healthTrendsMount');
+  assert.doesNotMatch(view.root.textContent, /SECRET/);
+});
+
+test('batch name edits persist individually and report partial failures', async () => {
+  const sources = [{ ...complete, id: 'one', name: 'Alpha' }, { ...complete, id: 'two', name: 'Beta' }];
+  const saved = [];
+  const view = fixture(sources, async (id, patch) => { saved.push([id, patch]); if (id === 'two') throw new Error('private failure'); });
+  const descendants = root => [root, ...root.children.flatMap(descendants)];
+  const nodes = descendants(view.root), checkboxes = nodes.filter(item => item.tag === 'input' && item.type === 'checkbox');
+  assert.equal(checkboxes.length, 2);
+  checkboxes.forEach(item => { item.checked = true; item.handlers.change(); });
+  const prefix = nodes.find(item => item.tag === 'input' && item.type === 'text'); prefix.value = 'Work - ';
+  const apply = nodes.find(item => item.tag === 'button');
+  assert.equal(apply.disabled, false);
+  await apply.handlers.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [['one', { name: 'Work - Alpha' }], ['two', { name: 'Work - Beta' }]]);
+  assert.match(view.root.textContent, /已保存 1 项；1 项失败/);
+  assert.equal(view.root.textContent.includes('private failure'), false);
 });
 
 test('projections are anonymous, bounded and omit raw errors and secrets', () => {

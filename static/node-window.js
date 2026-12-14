@@ -17,6 +17,43 @@
       next: end < count ? end : null };
   }
 
+  function range(total, scrollOffset = 0, viewportSize = 700, rowSize = 160, overscan = 8, heightAt) {
+    const count = Number.isSafeInteger(total) && total >= 0 ? total : 0;
+    const estimate = Number.isFinite(rowSize) && rowSize > 0 ? rowSize : 160;
+    const viewport = Number.isFinite(viewportSize) && viewportSize > 0 ? viewportSize : 700;
+    const extra = Number.isSafeInteger(overscan) && overscan >= 0 ? Math.min(overscan, 50) : 8;
+    if (Array.isArray(heightAt) && heightAt.length === count + 1) {
+      const target = Math.max(0, Number.isFinite(scrollOffset) ? scrollOffset : 0);
+      let low = 0, high = count;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (heightAt[middle + 1] <= target) low = middle + 1;
+        else high = middle;
+      }
+      const start = Math.max(0, low - extra);
+      let end = start;
+      while (end < count && heightAt[end] - heightAt[start] < viewport) end++;
+      end = Math.min(count, end + extra);
+      return { total: count, start, end, top: heightAt[start], bottom: heightAt[count] - heightAt[end], rowSize: estimate };
+    }
+    const height = index => {
+      const measured = typeof heightAt === 'function' ? heightAt(index) : null;
+      return Number.isFinite(measured) && measured > 0 ? measured : estimate;
+    };
+    const target = Math.max(0, Number.isFinite(scrollOffset) ? scrollOffset : 0);
+    let start = 0, top = 0;
+    while (start < count && top + height(start) <= target) top += height(start++);
+    start = Math.max(0, start - extra);
+    top = 0;
+    for (let index = 0; index < start; index++) top += height(index);
+    let end = start, visible = 0;
+    while (end < count && (visible < viewport || end - start < extra)) visible += height(end++);
+    for (let index = 0; index < extra && end < count; index++) visible += height(end++);
+    let totalHeight = top + visible;
+    for (let index = end; index < count; index++) totalHeight += height(index);
+    return { total: count, start, end, top, bottom: Math.max(0, totalHeight - top - visible), rowSize: estimate };
+  }
+
   function renderControls(container, options = {}) {
     if (!container) return null;
     const documentRef = container.ownerDocument || document;
@@ -65,5 +102,5 @@
     container.replaceChildren();
   }
 
-  window.SubHubNodeWindow = Object.freeze({ plan, renderControls, clear });
+  window.SubHubNodeWindow = Object.freeze({ plan, range, renderControls, clear });
 })();

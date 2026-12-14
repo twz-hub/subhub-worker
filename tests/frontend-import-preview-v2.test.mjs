@@ -27,8 +27,8 @@ test('conflict choices follow original line numbers across filters and bulk chan
   const unrelated = view.list.children[2].children.at(-1);
   assert.match(second.children.at(-1).textContent, /覆盖本批第 1 行/);
   const diff = view.list.children[1].children.find(child => child.className === 'import-preview-v2-diff');
-  assert.equal(diff.children[0].textContent, '本批新增名称：Item-0');
-  assert.equal(diff.children[1].textContent, '重复项拟用名称：Item-1');
+  assert.equal(diff.children[0].textContent, '本批第 1 行新增名称：Item-0');
+  assert.equal(diff.children[1].textContent, '第 2 行重复项拟用名称：Item-1');
   assert.equal(second.attributes['aria-describedby'], diff.id);
   assert.doesNotMatch(diff.textContent, /private|ss:\/\//);
   assert.equal(unrelated.children.at(-1).disabled, true);
@@ -114,8 +114,8 @@ test('name diffs never expose duplicate URIs and batch replacement remains limit
   ] }), { language: 'en' }, payload);
   const row = view.list.children[1];
   const diff = row.children.find(child => child.className === 'import-preview-v2-diff');
-  assert.equal(diff.children[0].textContent, 'Name in this batch: Old Name');
-  assert.equal(diff.children[1].textContent, 'Duplicate name to apply: New Name');
+  assert.equal(diff.children[0].textContent, 'New name on line 1: Old Name');
+  assert.equal(diff.children[1].textContent, 'Duplicate name on line 2: New Name');
   assert.doesNotMatch(parent.textContent, /user:secret|ss:\/\/|host/);
   const section = parent.children.find(node => node.className === 'import-preview-conflicts');
   const batch = section.children[1], apply = section.children[2];
@@ -243,7 +243,7 @@ test('subscription inputs, encoded formats and unreliable preview mappings retai
     [{ kind: 'base64' }, {}], [{ errors: ['invalid line'] }, {}], [{ dup_count: 0 }, {}],
     [{ items: [{ dup: false }, null] }, {}], [{ items: [{ dup: false }, { dup: true }, { dup: false }] }, {}],
     [{}, { mode: 'sub' }], [{}, { source_url: 'https://example.invalid' }], [{}, { value: 'ss://example' }],
-    [{}, { value: 'ss://example\n\nss://example' }], [{}, { value: 'ss://example\n# comment' }],
+    [{}, { value: 'ss://example\n# comment' }],
   ]) {
     const view = api.render(parent, duplicatePreview([false, true], input), {}, { mode: 'text', value, ...payload });
     assert.equal(view.resolve, undefined);
@@ -258,6 +258,29 @@ test('inventory duplicates stay non-overwritable without an earlier new item in 
   assert.equal(view.list.children[0].children.at(-1).children.at(-1).disabled, true);
   assert.equal(view.list.children[1].children.at(-1).children.at(-1).disabled, true);
   assert.equal(view.resolve(payload.value), payload.value);
+});
+test('conflict mapping preserves blank, comment, and parse-error lines and targets original lines', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const lines = ['ss://same#First', '', '# comment', 'not-a-link', 'ss://same#Second'];
+  const payload = { mode: 'text', value: lines.join('\n') };
+  const data = duplicatePreview([false, true], { errors: ['第 4 行链接无法解析'] });
+  const view = api.render(parent, data, {}, payload);
+  assert.equal(view.resolve(payload.value), payload.value);
+  const row = view.list.children[1];
+  const diff = row.children.find(child => child.className === 'import-preview-v2-diff');
+  assert.match(diff.children[0].textContent, /第 1 行/);
+  assert.match(diff.children[1].textContent, /第 5 行/);
+  assert.match(row.children.at(-1).attributes['aria-label'], /处理第 5 行/);
+  selectOption(row.children.at(-1), 'skip');
+  assert.equal(view.resolve(payload.value), ['ss://same#First', '', '# comment', 'not-a-link'].join('\n'));
+});
+
+test('unrecognized error line mappings disable local conflict edits', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#First\nss://same#Second' };
+  const view = api.render(parent, duplicatePreview([false, true], { errors: ['parse failed'] }), {}, payload);
+  assert.equal(view.resolve, undefined);
+  assert.match(parent.textContent, /仅可处理预览中标为重复的本地链接/);
 });
 test('normalize bounds fields, flags partial API item lists and does not invent rename or removal data', () => { const { api } = createApi(); const value = api.normalize({ kind: 'x', count: 132, new_count: 132, dup_count: 0, errors: ['bad', '<img>'], items: [{ name: '<x>', type: 'vless', server: 'safe.invalid', port: 443, dup: true }] }); assert.equal(value.countsKnown, true); assert.equal(value.truncated, true); assert.equal(value.items[0].name, '<x>'); assert.equal(value.items[0].duplicate, true); assert.equal('renamed' in value, false); assert.equal('removed' in value, false); });
 test('inconsistent parsed, new, and duplicate totals remain unknown', () => { const { api } = createApi(); const value = api.normalize({ count: 3, new_count: 1, dup_count: 1, items: [] }); assert.equal(value.countsKnown, false); });

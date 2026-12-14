@@ -26,29 +26,20 @@ test('large-list appends stay within a bounded frame budget', () => {
   assert.match(app, /button\.disabled = true/);
 });
 
-test('paging a 5000-node inventory replaces controls and keeps each rendered range bounded', () => {
-  const inventory = Array.from({ length: 5000 }, (_, index) => ({ id: 'node-' + index }));
-  const createElement = () => ({
-    children: [], dataset: {}, classList: { add() {} },
-    setAttribute() {}, addEventListener() {},
-    appendChild(child) { this.children.push(child); return child; },
-    replaceChildren() { this.children = []; },
-  });
-  const document = { createElement, activeElement: null }, window = {};
-  const controls = createElement();
+test('5000-node continuous scroll keeps rendered row count bounded and traverses every node', () => {
+  const window = {};
   runInNewContext(readFileSync(new URL('../static/node-window.js', import.meta.url), 'utf8'), {
-    window, document, fetch() { assert.fail('paging must not request resources'); },
+    window, fetch() { assert.fail('virtual scrolling must not request resources'); },
   });
-  let rendered = 0;
-  for (let offset = 0; offset < inventory.length; offset += 100) {
-    const page = window.SubHubNodeWindow.renderControls(controls, { total: inventory.length, offset, size: 100 });
-    const rows = inventory.slice(page.offset, page.end);
-    assert.ok(rows.length <= 100, 'page ranges must not grow as the user advances');
-    assert.equal(controls.children.length, 3, 'previous controls must be replaced rather than accumulated');
-    assert.match(controls.children[2].textContent, /5000/);
-    rendered += rows.length;
+  const seen = new Set();
+  let maxRows = 0;
+  const heights = Array.from({ length: 5001 }, (_, index) => index * 160);
+  for (let scroll = 0; scroll < 5000 * 160; scroll += 500) {
+    const range = window.SubHubNodeWindow.range(5000, scroll, 800, 160, 8, heights);
+    maxRows = Math.max(maxRows, range.end - range.start);
+    for (let index = range.start; index < range.end; index++) seen.add(index);
   }
-  assert.equal(rendered, inventory.length);
-  window.SubHubNodeWindow.clear(controls);
-  assert.equal(controls.children.length, 0);
+  assert.equal(seen.size, 5000);
+  assert.ok(maxRows <= 22);
+  assert.match(readFileSync(new URL('../static/app.js', import.meta.url), 'utf8'), /node-window-spacer/);
 });
