@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyCapacityAction, capacityAlertView, capacityResources, capacitySuggestions, normalizeCapacityAlertState, refreshCapacityAlerts } from '../src/capacity-alerts.ts';
+import { applyCapacityAction, capacityAlertView, capacityLimits, capacityResources, capacitySuggestions, normalizeCapacityAlertState, refreshCapacityAlerts } from '../src/capacity-alerts.ts';
+import { D1UsageGuard, DEFAULT_D1_LIMITS, MAX_D1_LIMITS } from '../src/cloud-runtime.ts';
 import type { OperationsPolicy } from '../src/operations-observability.ts';
 
 const policy: OperationsPolicy = { slowMs: 750, warningPercent: 80, criticalPercent: 95 };
@@ -112,6 +113,81 @@ test('capacity execution actions survive v1 state migration and restart normaliz
   assert.equal(restored.incidents[0].silencedUntil, now + 10 * 60_000 + 1);
   assert.equal(restored.executions.at(-1)?.action, 'silence');
   assert.equal(restored.executions.at(-1)?.outcome, 'silenced');
+});
+
+test('only the latest disposition can be undone, preserving prior acknowledgement and absolute silence expiry', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const opened = capacityAlertView(undefined, usage, rollup, policy, now);
+  const id = opened.incidents[0].id;
+  const acknowledged = applyCapacityAction(opened.state, 'acknowledge', id, undefined, now + 1);
+  const ackId = acknowledged.executions.at(-1)!.id;
+  assert.equal(applyCapacityAction(acknowledged, 'rollback', ackId, undefined, now + 2).incidents[0].acknowledgedAt, null);
+  const muted = applyCapacityAction(acknowledged, 'silence', id, 10, now + 2);
+  const muteId = muted.executions.at(-1)!.id;
+  assert.throws(() => applyCapacityAction(muted, 'rollback', ackId, undefined, now + 3), /已失效/);
+  const restored = applyCapacityAction(structuredClone(muted), 'rollback', muteId, undefined, now + 3);
+  assert.equal(restored.incidents[0].acknowledgedAt, now + 1);
+  assert.equal(restored.incidents[0].silencedUntil, null);
+  assert.throws(() => applyCapacityAction(restored, 'rollback', muteId, undefined, now + 4), /已失效/);
+  const resumed = applyCapacityAction(muted, 'resume', id, undefined, now + 1000);
+  const resumeId = resumed.executions.at(-1)!.id;
+  const undone = applyCapacityAction(resumed, 'rollback', resumeId, undefined, now + 120_000);
+  assert.equal(undone.incidents[0].silencedUntil, now + 600_002);
+  assert.throws(() => applyCapacityAction(resumed, 'rollback', resumeId, undefined, now + 600_002), /已失效/);
+  const escalated = capacityAlertView(muted, { ...usage, rows_read: 3_900_000 }, rollup, policy, now + 1000);
+  assert.throws(() => applyCapacityAction(escalated.state, 'rollback', muteId, undefined, now + 2000), /已失效/);
+});
+
+test('scale guard applies only the most recent capped recommendation, restores each target independently and blocks replay', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const original = capacityAlertView(undefined, usage, rollup, policy, now);
+  const increased = capacityAlertView(original.state, { ...usage, rows_read: 4_300_000, rows_written: 80_000 }, rollup, policy, now + 1);
+  const [reads, writes] = increased.scaleRecommendations;
+  assert.equal(reads.applicableLimit, MAX_D1_LIMITS.rows_read);
+  assert.equal(writes.applicableLimit, MAX_D1_LIMITS.rows_written);
+  assert.throws(() => applyCapacityAction(increased.state, 'apply_scale', original.scaleRecommendations[0].executionId,
+    reads.applicableLimit, now + 2), /失效/);
+  assert.throws(() => applyCapacityAction(increased.state, 'apply_scale', reads.executionId, reads.recommendedApplicationLimit, now + 2), /目标无效/);
+  let state = increased.state;
+  const guard = new D1UsageGuard({ ...usage, rows_read: 4_100_000, rows_written: 50_000 }, () => now, () => capacityLimits(state));
+  assert.throws(() => guard.check(false), /FREE_D1_BUDGET/);
+  state = applyCapacityAction(state, 'apply_scale', reads.executionId, reads.applicableLimit, now + 2);
+  assert.doesNotThrow(() => guard.check(false));
+  assert.throws(() => guard.check(true), /FREE_D1_BUDGET/);
+  state = applyCapacityAction(state, 'apply_scale', writes.executionId, writes.applicableLimit, now + 3);
+  assert.doesNotThrow(() => guard.check(true));
+  const [readTarget, writeTarget] = state.targets;
+  assert.throws(() => applyCapacityAction(state, 'apply_scale', reads.executionId, reads.applicableLimit, now + 4), /失效/);
+  const corrupted = structuredClone(state);
+  corrupted.targets[0].limit++;
+  assert.equal(capacityLimits(normalizeCapacityAlertState(corrupted, now + 4)).rows_read, DEFAULT_D1_LIMITS.rows_read);
+  state = applyCapacityAction(state, 'rollback', writeTarget.executionId, undefined, now + 4);
+  assert.throws(() => guard.check(true), /FREE_D1_BUDGET/);
+  assert.doesNotThrow(() => guard.check(false));
+  assert.throws(() => applyCapacityAction(state, 'rollback', writeTarget.executionId, undefined, now + 5), /失效/);
+  state = applyCapacityAction(state, 'rollback', readTarget.executionId, undefined, now + 5);
+  assert.throws(() => guard.check(false), /FREE_D1_BUDGET/);
+  assert.deepEqual(capacityLimits(state), DEFAULT_D1_LIMITS);
+  assert.throws(() => applyCapacityAction(state, 'apply_scale', reads.executionId, reads.applicableLimit, now + 6), /失效/);
+});
+
+test('active scale can outlive its incident and execution history without losing its rollback target', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const initial = capacityAlertView(undefined, usage, rollup, policy, now);
+  const recommendation = initial.scaleRecommendations[1];
+  let state = applyCapacityAction(initial.state, 'apply_scale', recommendation.executionId, recommendation.applicableLimit, now + 1);
+  const id = state.targets[0].executionId;
+  state = capacityAlertView(state, usage, rollup, policy, now + 2).state;
+  assert.equal(state.incidents.find(row => row.resource === 'd1_writes')?.resolvedAt, now + 2);
+  for (let index = 0; index < 260; index++) state = applyCapacityAction(state, 'silence', initial.incidents[0].id, 5, now + 3 + index);
+  state = normalizeCapacityAlertState(JSON.parse(JSON.stringify(state)), now + 300);
+  assert.equal(state.executions.length, 256);
+  assert.equal(state.executions.some(row => row.id === id), false);
+  assert.equal(capacityLimits(state).rows_written, 54_000);
+  const rollback = applyCapacityAction(state, 'rollback', id, undefined, now + 301);
+  assert.deepEqual(capacityLimits(rollback), DEFAULT_D1_LIMITS);
+  assert.equal(rollback.executions.at(-1)?.sourceExecutionId, id);
+  assert.equal(rollback.executions.at(-1)?.toLimit, 45_000);
 });
 
 test('capacity suggestions stay provisional and respect bounded policy thresholds', () => {

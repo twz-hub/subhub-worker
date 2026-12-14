@@ -31,6 +31,9 @@ import type { CapacityAction, capacityAlertView } from './capacity-alerts';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
+export const DEFAULT_D1_LIMITS = Object.freeze({ rows_read: READ_SOFT_LIMIT, rows_written: WRITE_SOFT_LIMIT });
+export const MAX_D1_LIMITS = Object.freeze({ rows_read: 4_700_000, rows_written: 85_000 });
+export type D1SoftLimits = Pick<Usage, 'rows_read' | 'rows_written'>;
 export const CACHE_TTL_MS = 300_000;
 
 export interface Usage {
@@ -51,7 +54,8 @@ export class D1UsageGuard {
   summaryGeneration = 0;
   schedulerGeneration = 0;
   essential = false;
-  constructor(usage?: Usage, private clock: () => number = Date.now) {
+  constructor(usage?: Usage, private clock: () => number = Date.now,
+    private limits: () => D1SoftLimits = () => DEFAULT_D1_LIMITS) {
     this.usage = usage && usage.day === utcDay(clock()) ? { ...usage } : freshUsage(clock());
   }
   private refresh() {
@@ -59,8 +63,9 @@ export class D1UsageGuard {
   }
   check(write: boolean, essentialWrite = false, essentialRead = essentialWrite) {
     this.refresh();
-    const readLimit = this.essential || essentialRead ? 4_800_000 : READ_SOFT_LIMIT;
-    const writeLimit = this.essential || essentialWrite ? 90_000 : WRITE_SOFT_LIMIT;
+    const limits = this.limits();
+    const readLimit = this.essential || essentialRead ? 4_800_000 : limits.rows_read;
+    const writeLimit = this.essential || essentialWrite ? 90_000 : limits.rows_written;
     if (this.usage.rows_read >= readLimit || write && this.usage.rows_written >= writeLimit) {
       throw new AppSignal('FREE_D1_BUDGET');
     }
@@ -80,7 +85,8 @@ export class D1UsageGuard {
   }
   view() {
     this.refresh();
-    return { ...this.usage, read_soft_limit: READ_SOFT_LIMIT, write_soft_limit: WRITE_SOFT_LIMIT,
+    const limits = this.limits();
+    return { ...this.usage, read_soft_limit: limits.rows_read, write_soft_limit: limits.rows_written,
       resets_at: nextUtcDay(this.clock()), scope: 'this_application_observed_d1' };
   }
 }
@@ -227,7 +233,7 @@ export interface CloudRuntime {
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
   capacityAlerts?(): Omit<ReturnType<typeof capacityAlertView>, 'state'>;
-  capacityAlertAction?(action: CapacityAction, id: string, minutes?: unknown): Omit<ReturnType<typeof capacityAlertView>, 'state'>;
+  capacityAlertAction?(action: CapacityAction, id: string, value?: unknown): Promise<Omit<ReturnType<typeof capacityAlertView>, 'state'>>;
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;

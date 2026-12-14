@@ -28,7 +28,8 @@ const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/node
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity', '0007_source_change_outbox']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity', '0007_source_change_outbox',
+    '0008_health_probe_order', '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -56,17 +57,25 @@ function fixture(context: TestContext) {
     return statement;
   }, batch: async (statements: Array<{ all(): Promise<unknown> }>) => Promise.all(statements.map(statement => statement.all())) };
   const stored = new Map<string, unknown>();
+  let rejectCapacityWrite = false;
   let alarm: number | null = null;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
-    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    put: async (values: Record<string, unknown>) => {
+      if (rejectCapacityWrite && values['capacity-alerts']) {
+        rejectCapacityWrite = false;
+        throw new Error('CAPACITY_STORE_UNAVAILABLE');
+      }
+      for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value));
+    },
     delete: async (keys: string[]) => { for (const key of keys) stored.delete(key); },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
   return { sqlite, queries, changes, stored, restart() { coordinator = new SubHubCoordinator(state, env); },
+    failCapacityWrite() { rejectCapacityWrite = true; },
     async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
     call(path: string, account?: string, body?: unknown, requestOrigin = origin, userAgent?: string) {
       const headers = new Headers({ Origin: requestOrigin });
@@ -145,6 +154,38 @@ test('export preflight uses actual template selection, rejects ambiguous paginat
   assert.equal(view.changes(), before);
 });
 
+test('negotiated downloads recheck client capabilities, omit unsupported nodes and preserve the default export', async context => {
+  const view = fixture(context);
+  const path = '/api/v1/export/profiles/negotiate';
+  const input = { client: 'auto', capabilities: { protocols: ['trojan'], networks: ['tcp'] } };
+  const run = (options = {}) => view.call(path, 'admin', { ...input, ...options }, origin, 'clash/1.18.2 PRIVATE_BUILD');
+  for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, input)).status, account ? 403 : 401);
+  assert.equal((await run({ strategy: 'strip_tls' })).status, 400);
+  assert.equal((await view.call(path + '?download=1', 'admin', input)).status, 400);
+  assert.equal(view.queries.some(sql => sql.includes('FROM nodes')), false);
+  const preview = await (await run()).json() as any;
+  assert.equal(preview.outcome, 'accepted');
+  assert.deepEqual(preview.nodeIds, ['node-jp', 'node-us']);
+  view.sqlite.prepare('UPDATE nodes SET detail=? WHERE id=?').run(JSON.stringify({ type: 'trojan', server: 'example.invalid',
+    port: 443, password: 'PRIVATE_PASSWORD_b', network: 'ws', 'ws-opts': { path: '/' } }), 'node-jp');
+  const before = view.changes();
+  const blocked = await run({ download: true });
+  assert.equal(blocked.status, 409);
+  const refusal = await blocked.json() as any;
+  assert.doesNotMatch(JSON.stringify(refusal), /PRIVATE|\.invalid/);
+  assert.deepEqual(refusal.report.excluded, [{ id: 'node-jp', codes: ['NETWORK_NOT_NEGOTIATED'] }]);
+  const response = await run({ strategy: 'omit_unsupported', download: true });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('X-Subhub-Export-Selection'), 'degraded');
+  assert.equal(response.headers.get('X-Subhub-Export-Excluded'), '1');
+  assert.match(response.headers.get('Content-Disposition')!, /clash-1-18\.yaml/);
+  const { proxies } = parse(await response.text());
+  assert.deepEqual(proxies.map((row: any) => [row.name, row.tls, row.password]), [['node-us', true, 'PRIVATE_PASSWORD_a']]);
+  const ordinary = parse(await (await view.call('/api/export/yaml', 'admin')).text());
+  assert.equal(ordinary.proxies.length, 2);
+  assert.equal(view.changes(), before);
+});
+
 test('capacity alert actions persist across coordinator restart and never expose threshold suggestions as mutations', async context => {
   const view = fixture(context);
   const day = new Date(Date.now()).toISOString().slice(0, 10);
@@ -181,6 +222,45 @@ test('capacity alert actions persist across coordinator restart and never expose
   assert.equal(resumed.executions.at(-1).action, 'resume');
   assert.equal(resumed.incidents.find((row: any) => row.id === incidentId).status, 'open');
   assert.equal(resumed.suggestions[0].actionable, false);
+});
+
+test('capacity actions revalidate the target, persist before changing the guard and roll back after a restart', async context => {
+  const view = fixture(context);
+  const path = '/api/ops/capacity-alerts';
+  const get = async (url = path) => (await (await view.call(url, 'admin')).json() as any);
+  view.stored.set('usage', { day: new Date().toISOString().slice(0, 10), rows_read: 1234, rows_written: 40_500 });
+  view.restart();
+  const suggestion = (await get()).scaleRecommendations[0];
+  const apply = { action: 'apply_scale', id: suggestion.executionId, limit: suggestion.applicableLimit, confirmed: true };
+  for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, apply)).status, account ? 403 : 401);
+  for (const invalid of [{ confirmed: false }, { limit: 90_000 }, { limit: '54000' }, { extra: 1 }]) {
+    assert.equal((await view.call(path, 'admin', { ...apply, ...invalid })).status, 400);
+  }
+  view.failCapacityWrite();
+  assert.equal((await view.call(path, 'admin', apply)).status, 500);
+  assert.deepEqual((await get()).targets, []);
+  const results = await Promise.all([view.call(path, 'admin', apply), view.call(path, 'admin', apply)]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 429]);
+  await view.waitForAudit();
+  view.restart();
+  const increased = await get();
+  assert.equal(increased.resources[1].limit, 54_000);
+  assert.equal(increased.incidents.length, 0);
+  assert.equal((await get('/api/usage')).softLimits.rows_written, 54_000);
+  assert.equal((await get('/api/ops/observability')).capacity.resources[1].limit, 54_000);
+  const rollback = { action: 'rollback', id: increased.targets[0].executionId, confirmed: true };
+  assert.equal((await view.call(path, 'admin', { ...rollback, confirmed: false })).status, 400);
+  assert.equal((await view.call(path, 'admin', rollback)).status, 200);
+  assert.equal((await view.call(path, 'admin', rollback)).status, 400);
+  await view.waitForAudit();
+  view.restart();
+  const restored = await get();
+  assert.equal(restored.resources[1].limit, 45_000);
+  assert.equal(restored.incidents.length, 1);
+  assert.equal(restored.executions.find((row: any) => row.action === 'rollback').sourceExecutionId, rollback.id);
+  assert.equal((await get('/api/usage')).softLimits.rows_written, 45_000);
+  assert.equal((view.stored.get('audit-log') as any).entries.filter((entry: any) =>
+    entry.action === 'POST /api/ops/capacity-alerts' && entry.status === 200).length, 2);
 });
 
 test('probe fairness audit is admin-only, query-free and reports the persisted scheduler state', async context => {

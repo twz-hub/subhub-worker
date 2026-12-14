@@ -2,8 +2,8 @@ import type { Context, Env, Handler } from './types';
 import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, syncSubscriptionContent, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
-import { exportPreflight, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
-import { migrateExportClientProfile } from './export-client-profiles';
+import { exportPreflight, negotiateExport, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
+import { migrateExportClientProfile, parseExportNegotiation } from './export-client-profiles';
 import { confirmedDeadLetterId, discardSourceDeadLetter, replaySourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
@@ -70,9 +70,9 @@ function sourceMutationLimited(retry: number): Response {
   });
 }
 
-function textResponse(ctx: Context, text: string, contentType: string, filename: string) {
+function textResponse(ctx: Context, text: string, contentType: string, filename: string, download = ctx.url.searchParams.get('download') === '1') {
   return new Response(text, { headers: { 'Content-Type': contentType + '; charset=utf-8', 'Cache-Control': 'no-store, private',
-    ...(ctx.url.searchParams.get('download') === '1' ? { 'Content-Disposition': `attachment; filename="${filename}"` } : {}) } });
+    ...(download ? { 'Content-Disposition': `attachment; filename="${filename}"` } : {}) } });
 }
 
 async function subscriptions(env: Env) {
@@ -458,6 +458,20 @@ const routes: Record<string, Handler> = {
     }
     return ok({ clientProfile: migrateExportClientProfile(ctx.data.profile) });
   },
+  'POST /api/export/profiles/negotiate': async ctx => {
+    if (ctx.url.search) throw new PublicError('导出能力协商不接受查询参数');
+    const request = parseExportNegotiation(ctx.data, ctx.request.headers.get('User-Agent'));
+    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
+    const { report, nodes } = negotiateExport(inventory, request, settings, ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.());
+    if (!request.download) return ok(report);
+    if (!nodes.length) return fail('没有可按协商策略导出的节点', 409, { report });
+    const singbox = report.format === 'singbox';
+    const response = textResponse(ctx, serializeExport(nodes, report.format, settings), singbox ? 'application/json' : 'text/yaml',
+      `subhub-${report.profileId}.${singbox ? 'json' : 'yaml'}`, true);
+    response.headers.set('X-Subhub-Export-Selection', report.outcome);
+    response.headers.set('X-Subhub-Export-Excluded', String(report.excluded.length));
+    return response;
+  },
   'GET /api/export/compatibility': async ctx => {
     const params = ctx.url.searchParams;
     const format = params.get('format');
@@ -574,12 +588,18 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.capacityAlertAction) return fail('容量告警需要云端协调器', 503);
     const action = ctx.data.action;
     const id = ctx.data.id;
-    if (!['acknowledge', 'silence', 'resume'].includes(action) || typeof id !== 'string') throw new PublicError('容量告警操作无效');
-    const expected = action === 'silence' ? ['action', 'id', 'minutes'] : ['action', 'id'];
+    if (!['acknowledge', 'silence', 'resume', 'apply_scale', 'rollback'].includes(action) || typeof id !== 'string') throw new PublicError('容量告警操作无效');
+    const expected = ['action', 'id'];
+    if (action === 'silence') expected.push('minutes');
+    if (action === 'apply_scale' || action === 'rollback') {
+      if (ctx.data.confirmed !== true) throw new PublicError('容量处置需要显式确认');
+      expected.push('confirmed');
+      if (action === 'apply_scale') expected.push('limit');
+    }
     if (Object.keys(ctx.data).length !== expected.length || Object.keys(ctx.data).some(key => !expected.includes(key))) {
       throw new PublicError('容量告警操作字段无效');
     }
-    return ok(ctx.env.CLOUD.capacityAlertAction(action, id, ctx.data.minutes));
+    return ok(await ctx.env.CLOUD.capacityAlertAction(action, id, action === 'apply_scale' ? ctx.data.limit : ctx.data.minutes));
   },
   'POST /api/ops/observability': async ctx => {
     if (ctx.url.search) throw new PublicError('运维策略不接受查询参数');
@@ -603,7 +623,7 @@ const routes: Record<string, Handler> = {
   'GET /api/health/probe-decisions': async ctx => {
     if (ctx.url.search) throw new PublicError('探测决策查询不接受参数');
     if (!ctx.env.CLOUD?.probeDecisions) return fail('探测决策需要云端协调器', 503);
-    return ok({ strategy: 'source_round_robin', withinSource: 'rotating_lanes_oldest_first',
+    return ok({ strategy: 'source_round_robin', weighting: 'adaptive_starvation', withinSource: 'rotating_lanes_oldest_first',
       decisions: ctx.env.CLOUD.probeDecisions() });
   },
   'GET /api/health/probe-fairness': async ctx => {
@@ -1335,7 +1355,7 @@ export async function subscriptionResponse(ctx: Context) {
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
-  'POST /api/export/profiles/migrate',
+  'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',

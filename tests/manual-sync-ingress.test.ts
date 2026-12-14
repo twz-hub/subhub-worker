@@ -31,7 +31,8 @@ class TestD1 {
 
   constructor() {
     this.sqlite.exec('PRAGMA foreign_keys=ON');
-    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0007_source_change_outbox']) {
+    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0007_source_change_outbox',
+      '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8'));
     }
   }

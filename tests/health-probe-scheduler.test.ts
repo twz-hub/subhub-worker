@@ -191,5 +191,56 @@ test('probe fairness state migrates legacy records and rejects malformed persist
       serviceRounds: 0, due: 1, selected: 0, deferredNodes: 1 },
   ] });
   assert.equal(repaired.sourceLedger.length, 1);
+  assert.equal(repaired.sourceLedger[0].weight, 1);
   assert.equal(probeFairnessAudit(repaired, 30).alerts.length, 0);
+});
+
+test('a starved source wins a scarce slot ahead of a newcomer and spends its boost on surplus slots only', () => {
+  const backlog = (sourceId: string) => Array.from({ length: 8 }, (_, index) => candidate(`${sourceId}-${index}`, { sourceId }));
+  const waiting = backlog('zulu'), due = [...backlog('alpha'), ...waiting];
+  let fairness = normalizeProbeFairness(undefined);
+  for (let round = 0; round < 5; round++) {
+    fairness = allocateProbes(waiting, 0, now + round, fairness).fairness;
+    assert.equal(fairness.sourceLedger[0].weight, Math.min(round + 1, 4));
+  }
+  const prior = normalizeProbeFairness(structuredClone(fairness));
+  assert.equal(allocateProbes(due, 1, now + 10, prior).selected[0].sourceId, 'zulu');
+  const boosted = allocateProbes(due, 5, now + 10, prior);
+  assert.deepEqual(boosted.selected.map(row => row.sourceId), ['zulu', 'alpha', 'zulu', 'zulu', 'zulu']);
+  assert.deepEqual(boosted.fairness.recent.at(-1)?.quotas.map(row => [row.weight, row.selected]), [[4, 4], [1, 1]]);
+  const reset = allocateProbes(due, 6, now + 20, boosted.fairness);
+  assert.deepEqual(reset.fairness.sourceLedger.map(row => [row.weight, row.selected]), [[1, 3], [1, 3]]);
+});
+
+test('elapsed wait increases probe weight after restart while recovery and overall budgets stay hard', () => {
+  const recovery = Array.from({ length: 16 }, (_, index) => candidate(`return-${index}`, {
+    sourceId: 'recovery', disabled: true, autoIsolated: true, checkedAtMs: 0,
+  }));
+  const ordinary = Array.from({ length: 30 }, (_, index) => candidate(`live-${index}`, { sourceId: 'live' }));
+  const saved = allocateProbes(recovery, 0, now).fairness;
+  saved.sourceLedger[0].weight = 999;
+  assert.equal(normalizeProbeFairness(saved).sourceLedger[0].weight, 1);
+  const midway = allocateProbes(recovery, 0, now + 16 * 3600_000, saved);
+  assert.equal(midway.fairness.sourceLedger[0].weight, 3);
+  const restored = JSON.parse(JSON.stringify(saved));
+  const result = planHealthProbeBatch([...ordinary, ...recovery], 10, now + PROBE_STARVATION_AGE_MS, 20, restored);
+  assert.equal(result.fairness.sourceLedger[0].weight, 4);
+  assert.equal(result.recoverySelected, 2);
+  assert.equal(result.recoveryDeferred, 14);
+  assert.equal(new Set(result.ids).size, 20);
+  assert.equal(allocateProbes(recovery, 20, now + PROBE_STARVATION_AGE_MS, restored).selected.length, 2);
+});
+
+test('saturated weights still rotate through a full backlog when new sources keep arriving', () => {
+  const due = Array.from({ length: 200 }, (_, index) => candidate(`queued-${index}`, { sourceId: `old-${index}` }));
+  const served = new Set<string>();
+  let fairness = allocateProbes(due, 0, now).fairness;
+  for (let round = 1; round <= 20; round++) {
+    due.push(candidate(`arrival-${round}`, { sourceId: `new-${round}` }));
+    const result = allocateProbes(due, 10, now + round * 60_000, fairness);
+    for (const row of result.selected) served.add(row.id);
+    fairness = result.fairness;
+  }
+  assert.equal(served.size, 200);
+  assert.ok([...served].every(id => id.startsWith('queued-')));
 });

@@ -1,4 +1,4 @@
-import { READ_SOFT_LIMIT, WRITE_SOFT_LIMIT } from './cloud-runtime';
+import { DEFAULT_D1_LIMITS, type D1SoftLimits } from './cloud-runtime';
 import { DAY_MS, utcDay } from './free-policy';
 
 export const USAGE_ROLLUP_MAX_DAYS = 30;
@@ -58,7 +58,7 @@ export function recordUsageSnapshot(input: unknown, snapshot: UsageSnapshot, req
   return state;
 }
 
-export function usageRollupView(input: unknown, requestedDays = 7, nowMs = Date.now()) {
+export function usageRollupView(input: unknown, requestedDays = 7, nowMs = Date.now(), limits: D1SoftLimits = DEFAULT_D1_LIMITS) {
   const count = Number.isSafeInteger(requestedDays) ? Math.max(1, Math.min(USAGE_ROLLUP_MAX_DAYS, requestedDays)) : 7;
   const from = utcDay(Date.parse(utcDay(nowMs) + 'T00:00:00.000Z') - (count - 1) * DAY_MS);
   const days = normalizeUsageRollup(input, nowMs).days.filter(row => row.day >= from);
@@ -70,5 +70,5 @@ export function usageRollupView(input: unknown, requestedDays = 7, nowMs = Date.
   return { version: 1, scope: 'this_application_observed', generatedAt: nowMs,
     coverage: { from, through: utcDay(nowMs), requestedDays: count, observedDays: days.length,
       requests: 'coordinator_dispatched_only', d1: 'metered_database_only', unobservedDays: 'unknown' },
-    days, totals, softLimits: { rows_read: READ_SOFT_LIMIT, rows_written: WRITE_SOFT_LIMIT } };
+    days, totals, softLimits: { ...limits } };
 }

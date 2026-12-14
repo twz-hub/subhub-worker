@@ -2,7 +2,7 @@ import type { HealthProbeCandidate } from './health-probe-scheduler';
 
 const lanes = ['pinned', 'recovery', 'ordinary', 'isolated'] as const;
 type Lane = typeof lanes[number];
-type SourceQuota = { sourceId: string | null; due: number; selected: number; recoveryDeferred: number };
+type SourceQuota = { sourceId: string | null; due: number; selected: number; recoveryDeferred: number; weight: number };
 type ProbePick = { sourceId: string | null; nodeId: string; lane: Lane };
 interface ProbeDecision {
   at: number;
@@ -40,6 +40,14 @@ const SOURCE_LEDGER_LIMIT = 257;
 const NODE_SAMPLE_LIMIT = 16;
 export const PROBE_STARVATION_ROUND_LIMIT = 3;
 export const PROBE_STARVATION_AGE_MS = 24 * 60 * 60_000;
+const MAX_WEIGHT = PROBE_STARVATION_ROUND_LIMIT + 1;
+const weightOrDefault = (weight: number) => Number.isInteger(weight) && weight >= 1 && weight <= MAX_WEIGHT ? weight : 1;
+
+function schedulingWeight(previous: ProbeSourceLedger | undefined, nowMs: number) {
+  if (!previous || previous.firstDeferredAt === null) return 1;
+  const ageSteps = Math.floor((nowMs - previous.firstDeferredAt) / (PROBE_STARVATION_AGE_MS / PROBE_STARVATION_ROUND_LIMIT));
+  return Math.min(MAX_WEIGHT, 1 + Math.max(previous.consecutiveDeferredRounds, ageSteps));
+}
 
 export function normalizeProbeFairness(input: unknown): ProbeFairness {
   const raw = input as Partial<ProbeFairness> | undefined;
@@ -56,7 +64,8 @@ export function normalizeProbeFairness(input: unknown): ProbeFairness {
       if (quotaSources.has(key)) return false;
       quotaSources.add(key);
       return true;
-    }).map(({ sourceId, due, selected, recoveryDeferred }) => ({ sourceId, due, selected, recoveryDeferred }));
+    }).map(({ sourceId, due, selected, recoveryDeferred, weight }) => ({ sourceId, due, selected, recoveryDeferred,
+      weight: weightOrDefault(weight) }));
     const picks = item.picks.slice(0, NODE_SAMPLE_LIMIT).filter(row => row && (row.sourceId === null || validId(row.sourceId)) &&
       validId(row.nodeId) && lanes.includes(row.lane)).map(({ sourceId, nodeId, lane }) => ({ sourceId, nodeId, lane }));
     recent.push({ at: item.at, budget: item.budget, selected: item.selected, sources: item.sources, recoveryLimit: item.recoveryLimit,
@@ -81,7 +90,7 @@ export function normalizeProbeFairness(input: unknown): ProbeFairness {
     sourceLedger.push({ sourceId: item.sourceId, firstDeferredAt: item.firstDeferredAt,
       lastSelectedAt: item.lastSelectedAt, consecutiveDeferredRounds: item.consecutiveDeferredRounds,
       serviceRounds: item.serviceRounds, due: item.due, selected: item.selected, recoveryDeferred: item.recoveryDeferred ?? 0,
-      deferredNodes: item.deferredNodes });
+      deferredNodes: item.deferredNodes, weight: weightOrDefault(item.weight) });
   }
   return { lastSource: validKey(raw?.lastSource) ? raw.lastSource : '', cursors, recent, sourceLedger };
 }
@@ -109,21 +118,29 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
   }
   const keys = [...groups.keys()].sort();
   const start = previous ? keys.findIndex(key => key > state.lastSource) : 0;
+  const priorLedger = new Map(state.sourceLedger.map(row => [row.sourceId ?? '', row]));
   const sources = rotate(keys, Math.max(0, start)).map(key => {
     const queues = groups.get(key)!.map(queue => rotate(queue, Math.floor(nowMs / 60_000))
       .sort((left, right) => left.checkedAtMs - right.checkedAtMs));
+    const prior = priorLedger.get(key);
     const quota: SourceQuota = { sourceId: key || null, due: queues.reduce((sum, queue) => sum + queue.length, 0),
-      selected: 0, recoveryDeferred: queues[1].length };
-    return { key, queues, quota, cursor: Object.hasOwn(state.cursors, key) ? state.cursors[key] : 0, offsets: [0, 0, 0, 0] };
-  });
+      selected: 0, recoveryDeferred: queues[1].length, weight: schedulingWeight(prior, nowMs) };
+    return { key, queues, quota, waitingSince: prior?.firstDeferredAt ?? nowMs,
+      cursor: Object.hasOwn(state.cursors, key) ? state.cursors[key] : 0, offsets: [0, 0, 0, 0] };
+  }).sort((left, right) => right.quota.weight - left.quota.weight || left.waitingSince - right.waitingSince);
   const recoveryLimit = budget === 0 ? 0 : Math.max(1, Math.floor(budget / 10));
   const selected: HealthProbeCandidate[] = [], picks: ProbePick[] = [];
   let recoverySelected = 0, lastSource = state.lastSource;
   let active = sources;
+  let pass = 1;
   while (active.length && selected.length < budget) {
     const pending: typeof sources = [];
     for (const source of active) {
       if (selected.length === budget) break;
+      if (source.quota.weight < pass) {
+        pending.push(source);
+        continue;
+      }
       for (let step = 0; step < lanes.length; step++) {
         const index = (source.cursor + step) % lanes.length;
         if (index === 1 && recoverySelected >= recoveryLimit) continue;
@@ -141,12 +158,12 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
       }
     }
     active = pending;
+    pass = active.length && pass < active[0].quota.weight ? pass + 1 : 1;
   }
-  if (sources.length && sources.every(source => source.quota.selected)) lastSource = sources[0].key;
+  if (sources.length && sources.every(source => source.quota.selected)) lastSource = keys[Math.max(0, start)];
   const decision: ProbeDecision = { at: nowMs, budget, recoveryLimit, sources: sources.length, selected: selected.length,
     quotas: sources.slice(0, SOURCE_SAMPLE_LIMIT).map(source => source.quota), picks };
   const cursors = Object.fromEntries(sources.map(source => [source.key, source.cursor]));
-  const priorLedger = new Map(state.sourceLedger.map(row => [row.sourceId ?? '', row]));
   const sourceLedger = sources.slice(0, SOURCE_LEDGER_LIMIT).map(source => {
     const previousRow = priorLedger.get(source.key);
     const selectedCount = source.quota.selected;
@@ -182,7 +199,7 @@ export function probeFairnessAudit(input: unknown, nowMs = Date.now()) {
     reason: row.consecutiveDeferredRounds >= PROBE_STARVATION_ROUND_LIMIT ? 'deferred_round_limit' : 'wait_age_limit',
     consecutiveDeferredRounds: row.consecutiveDeferredRounds, waitMs: row.waitMs, due: row.due }));
   const dueTotal = quotas.reduce((sum, row) => sum + row.due, 0);
-  return { version: 1, generatedAt: nowMs, strategy: 'source_round_robin',
+  return { version: 1, generatedAt: nowMs, strategy: 'source_round_robin', weighting: 'adaptive_starvation',
     thresholds: { deferredRounds: PROBE_STARVATION_ROUND_LIMIT, waitMs: PROBE_STARVATION_AGE_MS },
     metrics: { decisionsRetained: state.recent.length, activeSources: latest?.sources ?? quotas.length, complete,
       servicedSources: quotas.filter(row => row.selected > 0).length,

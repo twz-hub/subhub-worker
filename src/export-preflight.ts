@@ -1,5 +1,6 @@
 import { diagnoseExportCompatibility, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat } from './export-compatibility-v2';
-import { clientProfileIssue, selectClientProfile, type ExportClientProfile } from './export-client-profiles';
+import { clientProfileIssue, declaredCapabilityIssues, selectClientProfile, type ExportClientProfile,
+  type parseExportNegotiation } from './export-client-profiles';
 import { applyExportTemplate, type ExportTemplatePolicy } from './export-templates';
 import { buildConfig, configYAML, exportLinks, toSingboxConfig } from './exporter';
 import { connectionIdentity, parsePayload } from './parser';
@@ -152,6 +153,34 @@ function verifyRoundTrip(candidates: Array<{ node: NodeRecord; check: PreflightC
 export function checkExportPage(nodes: NodeRecord[], format: ExportCompatibilityFormat,
   settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>): PreflightCheck[] {
   return inspectExportPage(nodes, format, settings).checks;
+}
+
+export function negotiateExport(inventory: NodeRecord[], request: ReturnType<typeof parseExportNegotiation>,
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, template?: ExportTemplatePolicy, groups?: SmartGroupsPolicy) {
+  const { profile, strategy, accepted, rejected, source } = request;
+  const eligible = selectExportNodes(inventory, profile.format, template, groups)
+    .filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
+  if (eligible.length > 500) throw new PublicError('协商导出最多处理 500 个节点，请先使用模板筛选');
+  const excluded: Array<{ id: string; codes: string[] }> = [];
+  const compatible: NodeRecord[] = [];
+  for (let offset = 0; offset < eligible.length; offset += 50) {
+    const page = eligible.slice(offset, offset + 50);
+    const { checks } = inspectExportPage(page, profile.format, settings, profile);
+    for (const [index, check] of checks.entries()) {
+      const node = page[index];
+      const codes = [...check.codes];
+      if (check.status !== 'blocked') codes.push(...declaredCapabilityIssues(node.detail, accepted));
+      if (check.status === 'verified' && !codes.length) compatible.push(node);
+      else excluded.push({ id: check.id, codes });
+    }
+  }
+  const degraded = rejected.length > 0 || excluded.length > 0;
+  const blocked = !compatible.length || strategy === 'strict' && degraded;
+  const nodes = blocked ? [] : compatible;
+  const report = { profileId: profile.profileId, revision: profile.revision, format: profile.format, source,
+    clientRuntimeVerified: false, strategy, accepted, rejected, excluded,
+    outcome: blocked ? 'blocked' : degraded ? 'degraded' : 'accepted', nodeIds: nodes.map(node => node.id) };
+  return { report, nodes };
 }
 
 export function exportPreflight(inventory: NodeRecord[], query: ReturnType<typeof parseExportPreflight>,

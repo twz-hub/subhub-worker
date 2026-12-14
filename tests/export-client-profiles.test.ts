@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detectExportClientProfile, exportClientProfiles, migrateExportClientProfile } from '../src/export-client-profiles';
-import { exportPreflight, parseExportPreflight } from '../src/export-preflight';
+import { detectExportClientProfile, exportClientProfiles, migrateExportClientProfile, parseExportNegotiation } from '../src/export-client-profiles';
+import { exportPreflight, negotiateExport, parseExportPreflight } from '../src/export-preflight';
 import { protocolCompatibilityMatrix } from '../src/protocol-matrix';
 import type { NodeRecord } from '../src/types';
 
@@ -15,6 +15,50 @@ const anytls = node('endpoint', 'anytls', { tls: true, password: 'PRIVATE_PASSWO
 const trojan = node('basic', 'trojan', { password: 'PRIVATE_PASSWORD' });
 const preflight = (query: string, nodes: NodeRecord[] = [anytls, trojan]) =>
   exportPreflight(nodes, parseExportPreflight(new URLSearchParams(query)), settings);
+
+test('negotiated protocols intersect each immutable profile and strict mode refuses a partial export', () => {
+  const capabilities = { protocols: ['anytls', 'trojan'], networks: ['tcp'] };
+  const request = { client: 'singbox', version: '1.11', capabilities };
+  const strict = negotiateExport([anytls, trojan], parseExportNegotiation(request), settings);
+  assert.deepEqual(strict.report.accepted, { protocols: ['trojan'], networks: ['tcp'] });
+  assert.deepEqual(strict.report.rejected, [{ protocol: 'anytls', reason: 'OUTSIDE_CLIENT_PROFILE' }]);
+  assert.equal(strict.report.outcome, 'blocked');
+  assert.deepEqual(strict.nodes, []);
+  const degraded = negotiateExport([anytls, trojan], parseExportNegotiation({ ...request, strategy: 'omit_unsupported' }), settings);
+  assert.equal(degraded.report.outcome, 'degraded');
+  assert.deepEqual(degraded.nodes, [trojan]);
+  assert.deepEqual(degraded.report.excluded, [{ id: anytls.id, codes: ['CLIENT_ANYTLS_REQUIRES_1_12'] }]);
+  assert.doesNotMatch(JSON.stringify(degraded.report), /PRIVATE|private\.example/);
+  const supported = negotiateExport([anytls, trojan], parseExportNegotiation({ ...request, version: '1.12' }), settings);
+  assert.equal(supported.report.outcome, 'accepted');
+  assert.deepEqual(supported.nodes, [anytls, trojan]);
+});
+
+test('capabilities fail closed on unsupported networks, lossy conversions and an empty intersection', () => {
+  const request = parseExportNegotiation({ client: 'auto', capabilities: { protocols: ['trojan'], networks: ['tcp', 'xhttp'] },
+    strategy: 'omit_unsupported' }, 'sing-box/1.13.0 PRIVATE_BUILD');
+  const websocket = node('websocket', 'trojan', { password: 'PRIVATE_PASSWORD', network: 'ws', 'ws-opts': { path: '/' } });
+  const missing = node('missing', 'trojan', { password: '' });
+  const result = negotiateExport([websocket, missing, anytls, { ...trojan, disabled: true }], request, settings);
+  assert.equal(result.report.source, 'user_agent_signature');
+  assert.deepEqual(result.report.rejected, [{ network: 'xhttp', reason: 'TRANSPORT_UNSUPPORTED' }]);
+  assert.equal(result.report.outcome, 'blocked');
+  assert.deepEqual(result.report.excluded.map(item => item.codes[0]),
+    ['NETWORK_NOT_NEGOTIATED', 'AUTHENTICATION_FIELD_EMPTY', 'PROTOCOL_NOT_NEGOTIATED']);
+  assert.doesNotMatch(JSON.stringify(result.report), /PRIVATE|private\.example/);
+  assert.throws(() => negotiateExport(Array(501).fill(trojan), request, settings), /500/);
+});
+
+test('negotiation rejects malformed declarations before inventory access', () => {
+  const capabilities = { protocols: ['trojan'], networks: ['tcp'] };
+  const request = { client: 'clash', version: '1.18', capabilities };
+  for (const override of [{ client: 'auto' }, { version: null }, { strategy: 'strip_tls' }, { download: 1 }, { raw: true },
+    { capabilities: { ...capabilities, protocols: [] } }, { capabilities: { ...capabilities, networks: ['tcp', 'tcp'] } },
+    { capabilities: { ...capabilities, networks: ['unknown'] } }, { capabilities: { ...capabilities, credential: true } },
+    { capabilities: { protocols: ['trojan'] } }, { capabilities: null }]) {
+    assert.throws(() => parseExportNegotiation({ ...request, ...override }), /无效/);
+  }
+});
 
 test('each client profile selects its own format and keeps the matrix independent of prior calls', () => {
   const { clientProfiles } = protocolCompatibilityMatrix();

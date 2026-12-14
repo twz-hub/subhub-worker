@@ -28,7 +28,7 @@ function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
   for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
-    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters']) {
+    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -183,6 +183,10 @@ test('a malformed outbox row is quarantined without blocking later valid notices
   const deliveries = (await (await view.call('/api/subs/changes/delivery')).json() as any).deliveries;
   assert.deepEqual(deliveries.map((row: any) => row.status), ['delivered', 'failed']);
   assert.equal(deliveries[1].failure, 'INVALID_NOTICE');
+  assert.equal(deliveries[1].quarantinedAt, view.time());
+  assert.equal(deliveries[1].nextAutomaticRedriveAt, null);
+  await view.tick(24 * 3600_000);
+  assert.equal(view.sqlite.prepare("SELECT attempts FROM source_change_outbox WHERE failure='INVALID_NOTICE'").get()!.attempts, 1);
 });
 
 const deadLetterPath = '/api/subs/changes/dead-letters';
@@ -291,6 +295,73 @@ test('replaying an exhausted acknowledgment keeps its identifier and never inser
   assert.equal((await response.json() as any).deliveryId, dead.deliveryId);
   assert.deepEqual((await (await view.call('/api/subs/changes')).json() as any).changes, before);
   assert.equal(view.sqlite.prepare('SELECT delivered_at FROM source_change_outbox').get()!.delivered_at, view.time());
+});
+
+test('inbox dead letters redrive with a new id after restart and increase the bounded backoff round', async context => {
+  const view = fixture(context);
+  view.failInboxOnce();
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const [dead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(dead.attempts, 8);
+  assert.equal(dead.automaticRedriveAttempts, 0);
+  assert.equal(dead.nextAutomaticRedriveAt, view.time() + 30_000);
+  assert.equal(dead.quarantinedAt, null);
+  view.restart();
+  await view.tick(29_999);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 1);
+  view.failInboxOnce();
+  await view.tick(1);
+  const [redriven] = view.sqlite.prepare('SELECT id,attempts,redrive_attempts,failure,next_at FROM source_change_outbox').all() as any[];
+  assert.ok(redriven.id > dead.deliveryId);
+  assert.equal(redriven.attempts, 1);
+  assert.equal(redriven.redrive_attempts, 1);
+  assert.equal(redriven.failure, 'INBOX_UNAVAILABLE');
+  assert.equal(redriven.next_at, view.time() + 30_000);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 1);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const [laterDead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(laterDead.deliveryId, redriven.id);
+  assert.equal(laterDead.automaticRedriveAttempts, 1);
+  assert.equal(laterDead.nextAutomaticRedriveAt, view.time() + 60_000);
+});
+
+test('acknowledgment dead letters automatically retry the same id and quarantine when the budget is exhausted', async context => {
+  const view = fixture(context);
+  view.sqlite.exec(`CREATE TRIGGER fail_ack BEFORE UPDATE OF delivered_at ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'lost_ack'); END`);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  await view.tick(30_000);
+  const [dead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  const [notice] = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.equal(dead.deliveryId, notice.deliveryId);
+  assert.equal(dead.nextAutomaticRedriveAt, view.time() + 30_000);
+  view.sqlite.exec('DROP TRIGGER fail_ack');
+  view.restart();
+  await view.tick(30_000);
+  const [redriven] = view.sqlite.prepare('SELECT id,attempts,redrive_attempts,delivered_at FROM source_change_outbox').all() as any[];
+  assert.equal(redriven.id, dead.deliveryId);
+  assert.equal(redriven.attempts, 1);
+  assert.equal(redriven.redrive_attempts, 1);
+  assert.equal(redriven.delivered_at, view.time());
+
+  view.failInboxOnce();
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(2) })).status, 200);
+  view.sqlite.prepare('UPDATE source_change_outbox SET attempts=7,redrive_attempts=3,next_at=? WHERE delivered_at IS NULL')
+    .run(view.time() + 30_000);
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const [quarantined] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(quarantined.automaticRedriveAttempts, 3);
+  assert.equal(quarantined.nextAutomaticRedriveAt, null);
+  assert.equal(quarantined.quarantinedAt, view.time());
+  assert.equal((await view.call('/api/subs/changes/delivery')).status, 200);
+  await view.tick(24 * 3600_000);
+  assert.equal(view.sqlite.prepare('SELECT redrive_attempts,quarantined_at FROM source_change_outbox WHERE failure LIKE \'DEAD_LETTER_%\'').get()!.redrive_attempts, 3);
 });
 
 test('staged sync API rejects anonymous and ordinary users before reading source or staging body', async context => {

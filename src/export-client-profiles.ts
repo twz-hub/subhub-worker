@@ -101,6 +101,47 @@ export function selectClientProfile(client: string | null, version: string | nul
   return profile;
 }
 
+const declaredProtocols = [...new Set(registeredProfiles.flatMap(profile => profile.protocols))];
+const declaredNetworks = ['native', 'tcp', 'ws', 'grpc', 'http', 'h2', 'xhttp'];
+const invalidDeclaration = () => new PublicError('导出能力声明或降级策略无效');
+
+function capabilityList(value: unknown, known: string[]): string[] {
+  if (!Array.isArray(value) || !value.length || value.length > known.length ||
+      value.some(item => !known.includes(item)) || new Set(value).size !== value.length) throw invalidDeclaration();
+  return known.filter(item => value.includes(item));
+}
+
+export function parseExportNegotiation(input: Record<string, unknown>, userAgent: string | null = null) {
+  const { client, version, capabilities, strategy = 'strict', download = false } = input;
+  if (!hasOnlyKeys(input, ['client', 'version', 'capabilities', 'strategy', 'download']) ||
+      typeof client !== 'string' || (client === 'auto' ? version !== undefined : typeof version !== 'string') ||
+      !capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities) ||
+      !hasOnlyKeys(capabilities as Record<string, unknown>, ['protocols', 'networks']) ||
+      (strategy !== 'strict' && strategy !== 'omit_unsupported') || typeof download !== 'boolean') throw invalidDeclaration();
+  const profile = selectClientProfile(client, typeof version === 'string' ? version : null, userAgent);
+  if (!profile) throw invalidDeclaration();
+  const declared = capabilities as Record<string, unknown>;
+  const protocols = capabilityList(declared.protocols, declaredProtocols);
+  const networks = capabilityList(declared.networks, declaredNetworks);
+  const accepted = { protocols: protocols.filter(item => profile.protocols.includes(item)),
+    networks: networks.filter(item => item !== 'xhttp' && !profile.reviewNetworks.includes(item)) };
+  const rejected = [
+    ...protocols.filter(item => !accepted.protocols.includes(item)).map(protocol => ({ protocol, reason: 'OUTSIDE_CLIENT_PROFILE' })),
+    ...networks.filter(item => !accepted.networks.includes(item)).map(network => ({ network,
+      reason: profile.reviewNetworks.includes(network) ? 'CLIENT_TRANSPORT_REVIEW' : 'TRANSPORT_UNSUPPORTED' })),
+  ];
+  return { profile, strategy, download, accepted, rejected, source: client === 'auto' ? 'user_agent_signature' : 'explicit' };
+}
+
+export function declaredCapabilityIssues(detail: Record<string, unknown>, accepted: ReturnType<typeof parseExportNegotiation>['accepted']) {
+  const type = detail.type;
+  const codes: string[] = [];
+  if (typeof type !== 'string' || !accepted.protocols.includes(type)) codes.push('PROTOCOL_NOT_NEGOTIATED');
+  const network = detail.network ?? (type === 'hysteria' || type === 'hysteria2' || type === 'tuic' ? 'native' : 'tcp');
+  if (typeof network !== 'string' || !accepted.networks.includes(network)) codes.push('NETWORK_NOT_NEGOTIATED');
+  return codes;
+}
+
 export function clientProfileIssue(profile: ExportClientProfile, detail: Record<string, unknown>) {
   if (profile.client === 'singbox' && profile.version === '1.11' && detail.type === 'anytls') {
     return { code: 'CLIENT_ANYTLS_REQUIRES_1_12', fields: ['type'], severity: 'error' as const,
