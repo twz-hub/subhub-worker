@@ -87,6 +87,20 @@ test('comparison delegates dialog focus lifecycle and suppresses competing dialo
   assert.equal(view.api.open(), false);
 });
 
+test('comparison dialog exposes a live description for status updates and keyboard close control', () => {
+  const view = fixture();
+  view.api.open();
+  const dialog = view.mask.children[0];
+  assert.equal(dialog.attributes.role, 'dialog');
+  assert.equal(dialog.attributes['aria-modal'], 'true');
+  assert.equal(dialog.attributes['aria-labelledby'], 'nodeCompareTitle');
+  assert.equal(dialog.attributes['aria-describedby'], 'nodeCompareStatus');
+  const status = dialog.children.find(item => item === dialog.children[2]);
+  assert.equal(status.attributes['aria-live'], 'polite');
+  assert.equal(status.attributes['aria-atomic'], 'true');
+  assert.equal(view.document.activeElement, dialog.children.at(-1));
+});
+
 test('radar preserves unknown axes and bounds latency and retained TCP evidence', () => {
   const view = fixture();
   const empty = view.api.radarData({ latency_ms: NaN, history: [] });
@@ -137,4 +151,81 @@ test('radar never draws a complete evidence polygon for missing dimensions and p
   assert.equal(descendants(view.mask).some(node => node.attributes.class === 'node-radar-area'), false);
   view.auth(false); view.api.update();
   assert.equal(descendants(view.mask).some(node => node.tag === 'svg'), false);
+});
+
+test('comparison trigger communicates selection constraints and remains a real button', () => {
+  const view = fixture();
+  assert.equal(view.trigger.type, 'button');
+  assert.equal(view.trigger.attributes['aria-haspopup'], 'dialog');
+  assert.match(view.trigger.text, /2–4/);
+  view.select(['one']);
+  assert.equal(view.trigger.disabled, true);
+  assert.match(view.trigger.title, /2 至 4/);
+  view.select(['one', 'two']);
+  assert.equal(view.trigger.disabled, false);
+});
+
+test('comparison cards expose semantic headings, labels and unknown evidence honestly', () => {
+  const view = fixture();
+  view.nodes[0].latency_ms = undefined;
+  view.nodes[0].history = [];
+  view.api.open();
+  const cards = view.mask.children[0].children.find(item => item.className === 'node-compare-grid').children;
+  assert.equal(cards.length, 2);
+  for (const card of cards) {
+    assert.equal(card.tag, 'article');
+    assert.ok(card.children.some(child => child.tag === 'h3'));
+    const values = card.children.find(child => child.className === 'node-compare-values');
+    assert.ok(values);
+    if (card === cards[0]) assert.match(values.textContent, /未知|—/);
+  }
+});
+
+test('comparison keeps selected order and updates content without a network request', () => {
+  const view = fixture();
+  view.select(['two', 'one']);
+  assert.equal(view.api.open(), true);
+  const grid = view.mask.children[0].children.find(item => item.className === 'node-compare-grid');
+  assert.match(grid.children[0].textContent, /Node one/);
+  assert.match(grid.children[1].textContent, /Node two/);
+  view.nodes[1].latency_ms = 99;
+  view.api.update();
+  assert.match(view.mask.textContent, /99 ms/);
+});
+
+test('comparison escape closes and restores focus through the delegated lifecycle', () => {
+  const view = fixture();
+  let closed = 0;
+  view.api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => view.nodes,
+    getSelected: () => ['one', 'two'], openDialogFocus(_mask, button) { button.focus(); },
+    closeDialogFocus() { closed++; } });
+  assert.equal(view.api.open(), true);
+  const dialog = view.mask.children[0];
+  assert.equal(view.document.activeElement, dialog.children.at(-1));
+  view.mask.events.keydown({ key: 'Escape', preventDefault() {} });
+  assert.equal(closed, 1);
+  assert.equal(view.mask.hidden, true);
+});
+
+test('comparison update closes when an authorization epoch changes while open', () => {
+  const view = fixture();
+  view.api.open();
+  view.auth(true);
+  view.api.update();
+  assert.equal(view.mask.hidden, true);
+  assert.doesNotMatch(view.mask.textContent, /Node one/);
+});
+
+test('radar text alternatives remain synchronized with plotted evidence', () => {
+  const view = fixture();
+  view.api.open();
+  const grid = view.mask.children[0].children.find(item => item.className === 'node-compare-grid');
+  for (const card of grid.children) {
+    const figure = card.children.find(child => child.className === 'node-compare-radar');
+    assert.ok(figure);
+    assert.ok(figure.children.some(child => child.tag === 'svg'));
+    const list = figure.children.find(child => child.tag === 'ul');
+    assert.ok(list && list.children.length === 3);
+    assert.ok(figure.children.some(child => child.tag === 'figcaption'));
+  }
 });

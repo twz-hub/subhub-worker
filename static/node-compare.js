@@ -7,6 +7,7 @@
   let content = null;
   let status = null;
   let closeButton = null;
+  let copyButton = null;
   let heading = null;
   let owner = null;
   let origin = null;
@@ -119,6 +120,18 @@
     });
     for (const node of nodes) {
       const card = create('article', 'node-compare-card');
+      card.tabIndex = 0;
+      card.setAttribute('aria-label', copy('节点对比卡片，可用左右方向键切换', 'Node comparison card; use arrow keys to move between cards'));
+      card.addEventListener('keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const cards = Array.from(content.querySelectorAll?.('.node-compare-card') || []);
+        const index = cards.indexOf(card);
+        if (index < 0 || !cards.length) return;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? cards.length - 1
+          : Math.max(0, Math.min(cards.length - 1, index + (event.key === 'ArrowRight' ? 1 : -1)));
+        event.preventDefault();
+        cards[next].focus();
+      });
       card.appendChild(create('h3', '', displayName(node.name) || copy('未命名节点', 'Unnamed node')));
       const rawQuality = globalThis.SubHubNodeQuality?.scoreNodeQuality(node);
       const quality = rawQuality && (globalThis.SubHubBusinessCopy?.translateQuality(rawQuality, english() ? 'en' : 'zh-CN') || rawQuality);
@@ -170,6 +183,20 @@
     render(selected.nodes);
   }
 
+  async function copySummary() {
+    if (!authorized() || owner !== epoch() || !copyButton) return;
+    const selected = selection();
+    if (!selected.valid) return;
+    copyButton.disabled = true; copyButton.setAttribute('aria-busy', 'true');
+    const value = selected.nodes.map(node => `${displayName(node.name) || copy('未命名节点', 'Unnamed node')}: ${Number.isFinite(node.latency_ms) ? node.latency_ms + ' ms' : copy('未知', 'Unknown')}`).join('\n');
+    try {
+      const write = dependencies.copyText || globalThis.navigator?.clipboard?.writeText?.bind(globalThis.navigator.clipboard);
+      if (!write || await write(value) === false) throw new Error('clipboard_unavailable');
+      if (authorized() && owner === epoch()) status.textContent = copy('对比摘要已复制。', 'Comparison summary copied.');
+    } catch { if (authorized() && owner === epoch()) status.textContent = copy('复制未完成，请检查剪贴板权限。', 'Copy failed; check clipboard permission.'); }
+    finally { copyButton.disabled = false; copyButton.removeAttribute('aria-busy'); }
+  }
+
   function open() {
     if (!mask || !authorized()) return false;
     const selected = selection();
@@ -191,17 +218,26 @@
     trigger.type = 'button'; trigger.setAttribute('aria-haspopup', 'dialog'); trigger.addEventListener('click', open); parent.appendChild(trigger);
     mask = create('div', 'modal-mask node-compare-mask'); mask.hidden = true;
     const dialog = create('section', 'modal node-compare-dialog');
-    dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'nodeCompareTitle');
+    dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-labelledby', 'nodeCompareTitle'); dialog.setAttribute('aria-describedby', 'nodeCompareStatus');
     heading = create('h2', '', copy('节点对比', 'Node comparison')); heading.id = 'nodeCompareTitle';
     content = create('div', 'node-compare-grid');
-    status = create('p', 'node-compare-note'); status.setAttribute('role', 'status');
+    status = create('p', 'node-compare-note'); status.id = 'nodeCompareStatus'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
     closeButton = create('button', 'btn btn-primary', copy('关闭对比', 'Close comparison')); closeButton.type = 'button'; closeButton.addEventListener('click', () => close());
-    dialog.append(heading, content, status, closeButton); mask.appendChild(dialog); document.body.appendChild(mask);
+    copyButton = create('button', 'btn btn-ghost', copy('复制对比摘要', 'Copy comparison summary')); copyButton.type = 'button'; copyButton.addEventListener('click', copySummary);
+    dialog.append(heading, content, status, copyButton, closeButton); mask.appendChild(dialog); document.body.appendChild(mask);
     mask.addEventListener('click', event => { if (event.target === mask) close(); });
     mask.addEventListener('keydown', event => {
       if (!authorized() || owner !== epoch()) { close(false); return; }
       if (event.key === 'Escape') { event.preventDefault(); close(); }
-      else if (event.key === 'Tab' && !dependencies.openDialogFocus) { event.preventDefault(); closeButton.focus(); }
+      else if (event.key === 'Tab' && !dependencies.openDialogFocus) {
+        const focusable = Array.from(dialog.querySelectorAll?.('button, input, select, textarea, summary, a[href], [tabindex]') || [])
+          .filter(item => !item.disabled && !item.hidden && item.tabIndex >= 0);
+        if (!focusable.length) { event.preventDefault(); return; }
+        const current = document.activeElement;
+        const index = focusable.indexOf(current);
+        if (event.shiftKey && (index <= 0 || index === -1)) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
+        else if (!event.shiftKey && (index === focusable.length - 1 || index === -1)) { event.preventDefault(); focusable[0].focus(); }
+      }
     });
     update();
     return trigger;

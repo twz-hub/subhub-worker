@@ -69,8 +69,12 @@
     const authorized = () => typeof options.authorized === 'function' ? options.authorized() === true : options.authorized === true;
     const current = () => owners.get(container) === owner && (typeof options.current !== 'function' || options.current(owner.nodeId) === true);
     const section = element(documentRef, 'section', 'node-detail-content');
+    section.setAttribute('role', 'region');
+    section.setAttribute('aria-label', '节点详情内容');
     const business = value => globalThis.SubHubI18n?.business(value) ?? value;
     const heading = element(documentRef, 'h3', '', business('节点概况'));
+    heading.id = 'nodeDetailHeading';
+    section.setAttribute('aria-labelledby', heading.id);
     const metadata = element(documentRef, 'dl', 'detail-metadata');
     const origin = typeof node.source === 'string' && node.source.startsWith('sub:') ? '订阅来源'
       : typeof node.source === 'string' && /^batch:\d{4}-\d{2}-\d{2}T[\d:.]+Z:[a-f0-9]{16}$/.test(node.source) ? '粘贴导入'
@@ -104,6 +108,7 @@
     const feedback = element(documentRef, 'p', 'detail-quick-feedback', '');
     feedback.setAttribute('role', 'status');
     feedback.setAttribute('aria-live', 'polite');
+    feedback.setAttribute('aria-atomic', 'true');
     const addCopyAction = (label, getValue, success) => {
       const button = element(documentRef, 'button', 'btn btn-ghost', label);
       button.type = 'button';
@@ -124,6 +129,13 @@
     };
     addCopyAction('复制服务器地址', () => text(node.server) + (node.port == null ? '' : ':' + String(node.port)), '服务器地址已复制。');
     addCopyAction('复制节点名称', () => text(node.name), '节点名称已复制。');
+    addCopyAction('复制健康摘要', () => {
+      if (!history.length) return '';
+      const alive = history.filter(item => item.ok === 1).length;
+      const delays = history.filter(item => item.ok === 1 && latency(item.ms) !== null).map(item => latency(item.ms));
+      const average = delays.length ? Math.round(delays.reduce((sum, value) => sum + value, 0) / delays.length) : null;
+      return `TCP 测活：${alive}/${history.length} 次存活${average === null ? '' : `，平均延迟 ${average} ms`}`;
+    }, '健康摘要已复制。');
     actions.appendChild(feedback);
     if (authorized()) {
       const link = typeof options.linkResult === 'string' ? options.linkResult : text(options.linkResult?.link);

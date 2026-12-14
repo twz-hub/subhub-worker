@@ -317,6 +317,7 @@
     if (!parent || mask) return trigger;
     trigger = create('button', 'btn btn-ghost btn-sm', label('搜索跳转 Ctrl+K', 'Search Ctrl+K'));
     trigger.type = 'button'; trigger.setAttribute('aria-haspopup', 'dialog'); trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-keyshortcuts', 'Control+K Meta+K');
     trigger.addEventListener('click', open); parent.appendChild(trigger);
     mask = create('div', 'command-palette-mask'); mask.id = 'commandPaletteMask'; mask.hidden = true;
     const dialog = create('section', 'command-palette');
@@ -327,8 +328,9 @@
     input.setAttribute('aria-controls', 'commandPaletteResults'); input.setAttribute('aria-label', label('搜索页面或节点名称', 'Search page or node names'));
     input.addEventListener('input', () => search());
     results = create('ul', 'command-results'); results.id = 'commandPaletteResults'; results.setAttribute('role', 'listbox');
-    status = create('p', 'command-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+    status = create('p', 'command-status'); status.id = 'commandPaletteStatus'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
     closeButton = create('button', 'btn btn-ghost', label('关闭', 'Close')); closeButton.type = 'button'; closeButton.addEventListener('click', () => close());
+    dialog.setAttribute('aria-describedby', 'commandPaletteStatus');
     dialog.append(heading, input, results, status, closeButton); mask.appendChild(dialog); document.body.appendChild(mask);
     mask.addEventListener('click', event => { if (event.target === mask) close(); });
     document.addEventListener('keydown', keydown);
