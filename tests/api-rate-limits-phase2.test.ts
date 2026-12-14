@@ -24,6 +24,27 @@ test('heavy fairness reserve admits new accounts after repeated active accounts 
   assert.equal(admitApiRequest(denied.state, 'GET', '/api/health/report', owner(4), now + 60_000).retrySeconds, 0);
 });
 
+test('high-pressure fairness scales tenant burst allowance to active multi-tenant demand', () => {
+  let state = normalizeApiRateLimits({ version: 1,
+    global: { heavy: { at: now, count: 80 } },
+    owners: Array.from({ length: 20 }, (_, index) => ({ key: owner(index),
+      windows: { heavy: { at: now, count: 4 } } })) }, now);
+  const report = apiRateLimitView(state, now).classes.find(item => item.category === 'heavy');
+  assert.equal(report?.fairnessPerOwnerThreshold, 6);
+  assert.equal(report?.fairnessBurstAllowance, 2);
+  for (let count = 0; count < 3; count++) {
+    const result = admitApiRequest(state, 'GET', '/api/health/report', owner(0), now);
+    assert.equal(result.retrySeconds, 0);
+    state = result.state;
+  }
+  const blocked = admitApiRequest(state, 'GET', '/api/health/report', owner(0), now + 1000);
+  assert.equal(blocked.retrySeconds, 59);
+  assert.equal(blocked.state.global.heavy?.count, 83);
+  const newTenant = admitApiRequest(blocked.state, 'GET', '/api/health/report', owner(20), now + 1000);
+  assert.equal(newTenant.retrySeconds, 0);
+  assert.equal(newTenant.state.owners.find(entry => entry.key === owner(20))?.windows.heavy?.count, 1);
+});
+
 test('rate status is bounded read-only and strips account hashes across restart and expiry', () => {
   const state = admitApiRequest(undefined, 'GET', '/api/health/report', owner(1), now).state;
   const before = JSON.stringify(state);

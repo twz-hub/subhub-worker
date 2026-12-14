@@ -117,8 +117,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const action = request.method + ' ' + url.pathname;
   const record = (response: Response) => {
     if (ctx.session?.role === 'admin' && isAuditedAction(action)) {
-      try { env.CLOUD?.recordAdminAudit?.({ action, status: response.status }); }
-      catch { console.error('audit_record_deferred'); }
+      try {
+        void Promise.resolve(env.CLOUD?.recordAdminAudit?.({ action, status: response.status }))
+          .catch(() => console.error('audit_record_deferred'));
+      } catch { console.error('audit_record_deferred'); }
     }
     return response;
   };

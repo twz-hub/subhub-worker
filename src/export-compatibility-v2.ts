@@ -136,6 +136,7 @@ function issueFields(code: string, detail: Record<string, unknown>, requiredCred
   if (code === 'TLS_FLAGS_INVALID') return ['tls', 'skip-cert-verify'].filter(field =>
     detail[field] !== undefined && typeof detail[field] !== 'boolean');
   if (code === 'NODE_UNEXPORTABLE' || code === 'PROTOCOL_UNSUPPORTED') return ['type'];
+  if (code === 'FIELDS_NOT_ENCODABLE') return dropped;
   if (code === 'TRANSPORT_UNSUPPORTED') return ['network', 'ws-opts', 'grpc-opts', 'http-opts', 'h2-opts', 'xhttp-opts']
     .filter(field => detail[field] !== undefined);
   if (code === 'LINK_ECH_UNSUPPORTED' || code === 'SINGBOX_ECH_CONFIG_INVALID') return ['ech-opts'];

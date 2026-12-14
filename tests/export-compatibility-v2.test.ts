@@ -431,7 +431,12 @@ test('uses the real exporter allowlist for protocol-specific Reality and transpo
   const unrelatedTransport = { id: 'ss', detail: { type: 'ss', server: 'edge', port: 443, cipher: 'aes-128-gcm', password: 'private',
     'ws-opts': { path: '/not-supported-here' } } };
   assert.equal(diagnoseExportCompatibility(reality, 'links').status, 'unsupported');
-  assert.equal(diagnoseExportCompatibility(unrelatedTransport, 'singbox').status, 'unsupported');
+  const report = diagnoseExportCompatibility(unrelatedTransport, 'singbox');
+  assert.equal(report.status, 'unsupported');
+  assert.deepEqual(report.issues, [{ code: 'FIELDS_NOT_ENCODABLE',
+    fields: ['cipher', 'password', 'port', 'server', 'type', 'ws-opts'] }]);
+  assert.ok(report.droppedFields.includes('ws-opts'));
+  assert.doesNotMatch(JSON.stringify(report), /private|edge|not-supported-here/);
 });
 
 test('uses concrete export outcomes for value-level VMess, AnyTLS and ECH failures', () => {

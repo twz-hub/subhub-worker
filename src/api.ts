@@ -51,7 +51,11 @@ import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
 import { planAlertDedup } from './alert-dedup';
-import { createConsistencyRepairPlan, readConfirmedConsistencyRepair } from './consistency-repair';
+import { applyConsistencyRepairPlan, createConsistencyRepairPlan, createConsistencyRollbackToken,
+  readConfirmedConsistencyRepair } from './consistency-repair';
+import { FAILED_NODE_CLEANUP_LIMITS, failedNodeCleanupMatchesSnapshot, normalizeFailedNodeCleanupPolicy,
+  planFailedNodeCleanup, readConfirmedFailedNodeCleanupPlan, sealFailedNodeCleanupPlan,
+  type FailedNodeCleanupNode } from './failed-node-cleanup';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -136,6 +140,30 @@ async function sourceSlaRows(env: Env) {
   return rows.results.map(row => ({ id: row.id, observation: env.CLOUD?.sourceSyncStatus?.(row.id), enabled }));
 }
 
+async function failedNodeCleanupInventory(env: Env) {
+  const [nodeRows, subscriptionRows] = await Promise.all([
+    env.DB.prepare(`SELECT id,fingerprint,status,fail_streak,last_check,source,pinned FROM nodes ORDER BY id LIMIT ?`)
+      .bind(FAILED_NODE_CLEANUP_LIMITS.nodes + 1).all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT id,CASE WHEN length(node_ids)<=131072 THEN node_ids END AS node_ids FROM subscriptions ORDER BY id LIMIT ?`)
+      .bind(FAILED_NODE_CLEANUP_LIMITS.subscriptions + 1).all<{ id: string; node_ids: string | null }>(),
+  ]);
+  if (nodeRows.results.length > FAILED_NODE_CLEANUP_LIMITS.nodes ||
+      subscriptionRows.results.length > FAILED_NODE_CLEANUP_LIMITS.subscriptions) throw new PublicError('失效节点清理超出库存上限');
+  const nodes: FailedNodeCleanupNode[] = nodeRows.results.map(row => ({ id: str(row.id), fingerprint: str(row.fingerprint),
+    status: str(row.status), fail_streak: Number(row.fail_streak), last_check: typeof row.last_check === 'string' ? row.last_check : null,
+    source: str(row.source), pinned: !!row.pinned }));
+  const subscriptions = subscriptionRows.results.map(row => {
+    if (!/^[\w-]{1,128}$/.test(row.id) || typeof row.node_ids !== 'string') throw new PublicError('订阅节点引用损坏或超限');
+    let nodeIds: unknown;
+    try { nodeIds = JSON.parse(row.node_ids); } catch { throw new PublicError('订阅节点引用损坏或超限'); }
+    if (!Array.isArray(nodeIds) || nodeIds.length > FAILED_NODE_CLEANUP_LIMITS.nodes ||
+        nodeIds.some(value => typeof value !== 'string' || !/^[\w-]{1,128}$/.test(value))) throw new PublicError('订阅节点引用损坏或超限');
+    return { id: row.id, node_ids: nodeIds as string[], rawNodeIds: row.node_ids };
+  });
+  const subscriptionSnapshot = await sha256(JSON.stringify(subscriptions.map(({ id, rawNodeIds }) => [id, rawNodeIds])));
+  return { nodes, subscriptions, subscriptionSnapshot };
+}
+
 const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
     const params = ctx.url.searchParams;
@@ -196,25 +224,78 @@ const routes: Record<string, Handler> = {
       if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
       return ok(await createConsistencyRepairPlan(ctx.env.DB, ctx.env.SESSION_SECRET));
     }
-    if (ctx.data.action !== 'apply' || ctx.data.confirmed !== true || typeof ctx.data.planToken !== 'string' ||
+    const action = ctx.data.action;
+    if (!['apply', 'rollback'].includes(action) || ctx.data.confirmed !== true || typeof ctx.data.planToken !== 'string' ||
         Object.keys(ctx.data).some(key => !['action', 'confirmed', 'planToken'].includes(key))) {
       throw new PublicError('一致性修复必须提交有效计划并明确确认');
     }
     if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
-    const plan = await readConfirmedConsistencyRepair(ctx.data.planToken, ctx.env.SESSION_SECRET);
+    const planToken = ctx.data.planToken;
+    if (typeof planToken !== 'string') throw new PublicError('一致性修复计划无效');
+    const secret = ctx.env.SESSION_SECRET;
+    const plan = await readConfirmedConsistencyRepair(planToken, secret);
     return withDataLock(ctx.env, async () => {
       for (const update of plan.updates) {
         const current = await ctx.env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id=?').bind(update.id).first<{ node_ids: string }>();
         if (!current || current.node_ids !== update.before) throw new PublicError('订阅已变化，请重新生成修复计划');
       }
       if (plan.updates.length) {
-        const results = await ctx.env.DB.batch(plan.updates.map(update => ctx.env.DB.prepare(
-          'UPDATE subscriptions SET node_ids=? WHERE id=? AND node_ids=?').bind(update.after, update.id, update.before)));
-        if (results.some(result => result.meta.changes !== 1)) throw new PublicError('一致性修复发生并发冲突，请重新审计');
+        try { await applyConsistencyRepairPlan(ctx.env.DB, plan.updates); }
+        catch { throw new PublicError('一致性修复发生并发冲突或事务失败，请重新审计'); }
       }
-      return ok({ applied: true, affectedSubscriptions: plan.updates.length,
-        removedMissingReferences: plan.updates.reduce((sum, update) => sum + JSON.parse(update.before).length - JSON.parse(update.after).length, 0),
-        auditRecorded: true });
+      const rollbackToken = action === 'apply' ? await createConsistencyRollbackToken(plan, secret) : null;
+      return ok({ applied: action === 'apply', rolledBack: action === 'rollback', affectedSubscriptions: plan.updates.length,
+        removedMissingReferences: plan.updates.reduce((sum, update) => sum + update.removedMissingReferences, 0),
+        removedDuplicateReferences: plan.updates.reduce((sum, update) => sum + update.removedDuplicateReferences, 0),
+        rollbackToken, auditRecorded: true });
+    });
+  },
+  'POST /api/nodes/failed-cleanup': async ctx => {
+    if (ctx.url.search) throw new PublicError('失效节点清理不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.SESSION_SECRET) throw new PublicError('失效节点清理暂不可用');
+    if (ctx.data.action === 'plan' && Object.keys(ctx.data).every(key => ['action', 'policy'].includes(key))) {
+      const policy = normalizeFailedNodeCleanupPolicy(ctx.data.policy);
+      const inventory = await failedNodeCleanupInventory(ctx.env);
+      const plan = await planFailedNodeCleanup({ nodes: inventory.nodes,
+        subscriptions: inventory.subscriptions.map(({ node_ids }) => ({ node_ids })) }, policy);
+      const expiresAt = Date.now() + 5 * 60_000;
+      const token = await sealFailedNodeCleanupPlan({ version: 1, expiresAt, subscriptionSnapshot: inventory.subscriptionSnapshot,
+        candidates: plan.candidates.map(candidate => ({ ...candidate,
+          nodeSnapshot: inventory.nodes.find(node => node.id === candidate.id)! })) }, ctx.env.SESSION_SECRET);
+      return ok({ version: plan.version, scope: plan.scope, dryRun: true, policy: plan.policy,
+        expiresAt: new Date(expiresAt).toISOString(), candidates: plan.candidates.map(({ id: nodeId, reason }) => ({ id: nodeId, reason })),
+        retained: plan.retained, planToken: token });
+    }
+    if (ctx.data.action !== 'apply' || ctx.data.confirmed !== true || typeof ctx.data.planToken !== 'string' ||
+        Object.keys(ctx.data).some(key => !['action', 'confirmed', 'planToken'].includes(key))) {
+      throw new PublicError('失效节点清理必须提交有效计划并明确确认');
+    }
+    const confirmed = await readConfirmedFailedNodeCleanupPlan(ctx.data.planToken, ctx.env.SESSION_SECRET);
+    return withDataLock(ctx.env, async () => {
+      const inventory = await failedNodeCleanupInventory(ctx.env);
+      if (inventory.subscriptionSnapshot !== confirmed.subscriptionSnapshot) throw new PublicError('订阅引用已变化，请重新生成清理计划');
+      for (const candidate of confirmed.candidates) {
+        const current = inventory.nodes.find(node => node.id === candidate.id);
+        if (!current || !await failedNodeCleanupMatchesSnapshot(current, candidate)) throw new PublicError('节点状态已变化，请重新生成清理计划');
+      }
+      if (!confirmed.candidates.length) return ok({ applied: true, deleted: 0 });
+      const snapshots = JSON.stringify(confirmed.candidates);
+      const result = await ctx.env.DB.prepare(`DELETE FROM nodes
+        WHERE id IN (SELECT json_extract(value,'$.id') FROM json_each(?))
+          AND (SELECT COUNT(*) FROM nodes AS n JOIN json_each(?) AS c ON n.id=json_extract(c.value,'$.id')
+            WHERE n.fingerprint=json_extract(c.value,'$.nodeSnapshot.fingerprint')
+              AND n.status=json_extract(c.value,'$.nodeSnapshot.status')
+              AND n.fail_streak=json_extract(c.value,'$.nodeSnapshot.fail_streak')
+              AND n.last_check IS json_extract(c.value,'$.nodeSnapshot.last_check')
+              AND n.source=json_extract(c.value,'$.nodeSnapshot.source')
+              AND n.pinned=json_extract(c.value,'$.nodeSnapshot.pinned'))=json_array_length(?)
+          AND NOT EXISTS (SELECT 1 FROM subscriptions AS s, json_each(s.node_ids) AS refs
+            JOIN json_each(?) AS c ON refs.value=json_extract(c.value,'$.id'))`)
+        .bind(snapshots, snapshots, snapshots, snapshots).run();
+      if (result.meta.changes !== confirmed.candidates.length) throw new PublicError('清理条件已变化，请重新生成计划');
+      ctx.env.CLOUD?.invalidate();
+      return ok({ applied: true, deleted: result.meta.changes });
     });
   },
   'GET /api/ops/consistency-audit': async ctx => {
@@ -522,8 +603,24 @@ const routes: Record<string, Handler> = {
   'GET /api/retention': async ctx => ok({ policy: ctx.env.CLOUD?.retentionPolicy?.() || { mode: 'standard' },
     limits: retentionLimits(ctx.env.CLOUD?.retentionPolicy?.()) }),
   'POST /api/retention': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('数据保留操作不接受查询参数');
+    if (ctx.data.action === 'plan' && Object.keys(ctx.data).length === 1) {
+      if (!ctx.env.CLOUD?.previewRetentionCleanup) return fail('数据保留计划需要云端协调器', 503);
+      return ok({ dryRun: true, ...(await ctx.env.CLOUD.previewRetentionCleanup()) });
+    }
+    if (ctx.data.action === 'apply' && Object.keys(ctx.data).length === 3 && ctx.data.confirmed === true &&
+        typeof ctx.data.digest === 'string' && /^[a-f0-9]{64}$/.test(ctx.data.digest)) {
+      if (!ctx.env.CLOUD?.applyRetentionCleanup) return fail('数据保留执行需要云端协调器', 503);
+      return ok({ applied: true, ...(await ctx.env.CLOUD.applyRetentionCleanup(ctx.data.digest)) });
+    }
+    if (ctx.data.action === 'rollback' && Object.keys(ctx.data).length === 3 && ctx.data.confirmed === true &&
+        typeof ctx.data.digest === 'string' && /^[a-f0-9]{64}$/.test(ctx.data.digest)) {
+      if (!ctx.env.CLOUD?.rollbackRetentionCleanup) return fail('数据保留回滚需要云端协调器', 503);
+      return ok({ rollbackComplete: true, ...(await ctx.env.CLOUD.rollbackRetentionCleanup(ctx.data.digest)) });
+    }
+    if (Object.keys(ctx.data).length !== 1 || ctx.data.action !== undefined) throw new PublicError('数据保留操作无效');
     if (!ctx.env.CLOUD?.setRetentionPolicy) return fail('数据保留策略需要云端协调器', 503);
-    if (Object.keys(ctx.data).length !== 1) throw new PublicError('数据保留策略无效');
     const policy = normalizeRetentionPolicy(ctx.data.policy);
     ctx.env.CLOUD.setRetentionPolicy(policy);
     return ok({ policy, limits: retentionLimits(policy) });
@@ -1078,6 +1175,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',
-  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair']);
+  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
+  'POST /api/nodes/failed-cleanup']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

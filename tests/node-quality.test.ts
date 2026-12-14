@@ -80,6 +80,28 @@ test('protocol, provider identifiers, creation date and manual disabled state do
   }
 });
 
+test('measured probe replay keeps latency and availability calibration stable and ordered', () => {
+  const replay = (latency: number, failures: number) => ({
+    status: 'alive', latency_ms: latency, fail_streak: 0,
+    last_check: new Date(now - 5 * 60_000).toISOString(),
+    history: Array.from({ length: 14 }, (_, index) => ({
+      t: new Date(now - (14 - index) * 6 * 3600_000).toISOString(),
+      ok: index < failures ? 0 : 1,
+      ms: latency,
+    })),
+  });
+  const latencyReplay = [100, 250, 600, 1200, 3200].map(value => scoreNodeQuality(replay(value, 0), now).score);
+  assert.deepEqual(latencyReplay, [100, 95, 85, 75, 65]);
+  assert.ok(latencyReplay.every((value, index) => index === 0 || value < latencyReplay[index - 1]!));
+
+  const availabilityReplay = [0, 1, 3, 7, 14].map(value => scoreNodeQuality(replay(100, value), now).score);
+  assert.deepEqual(availabilityReplay, [100, 98, 94, 85, 70]);
+  assert.ok(availabilityReplay.every((value, index) => index === 0 || value < availabilityReplay[index - 1]!));
+
+  const combinedDegradation = scoreNodeQuality(replay(1200, 3), now).score;
+  assert.equal(combinedDegradation, 69);
+});
+
 test('browser and TypeScript entrypoints return identical results', () => {
   const context = { Date } as any;
   runInNewContext(readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8'), context);

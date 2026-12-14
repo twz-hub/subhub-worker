@@ -235,6 +235,10 @@ export interface CloudRuntime {
   setDistributionOrder?(policy: DistributionOrderPolicy): void;
   retentionPolicy?(): RetentionPolicy;
   setRetentionPolicy?(policy: RetentionPolicy): void;
+  previewRetentionCleanup?(): Promise<{ version: number; policy: RetentionPolicy; createdAt: number; digest: string; affectedNodes: number;
+    removedSamples: number; rollbackBytes: number; expiresAt: number; scanned: number; complete: boolean }>;
+  applyRetentionCleanup?(digest: string): Promise<{ changed: number; digest: string; expiresAt: number; scanned: number; complete: boolean }>;
+  rollbackRetentionCleanup?(digest: string): Promise<{ rolledBack: number; digest: string }>;
   admitApiRequest?(method: string, path: string, owner: string): number;
   exportMetadataBackup?(): MetadataBackup;
   registerDeviceSession?(entry: DeviceSession): Promise<boolean>;

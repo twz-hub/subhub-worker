@@ -23,7 +23,9 @@ import { StagedSync } from './staged-sync';
 import { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
-import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
+import { applyRetentionHistoryPlan, createRetentionHistoryPlan, normalizeRetentionPolicy, pruneRetainedMetadata,
+  retentionPlanView, RETENTION_BATCH_SIZE, RETENTION_SCAN_INTERVAL_MS, rollbackRetentionHistoryPlan,
+  type RetentionHistoryPlan, type RetentionPolicy } from './retention-policy';
 import { admitApiRequest, apiRateLimitView, normalizeApiRateLimits, type ApiRateLimitState } from './api-rate-limits';
 import { normalizeDeviceSessions, registerSession, checkSession, listSessions, revokeSession, type DeviceSession } from './device-sessions';
 import { captureScoreSnapshots, normalizeScoreSnapshots, scoreSnapshotReport, type ScoreSnapshotsState } from './score-explanations';
@@ -39,6 +41,18 @@ import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recor
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
 const BUFFERED_BODY_REQUEST_LIMIT = 1;
+const RETENTION_ROLLBACK_TTL_MS = 24 * 60 * 60_000;
+
+interface StoredRetentionPlan {
+  plan: RetentionHistoryPlan;
+  stage: 'preview' | 'scheduled-pending' | 'applying' | 'applied' | 'rolled-back';
+  createdAt: number;
+  expiresAt: number;
+  cursorBefore: string;
+  cursorAfter: string;
+  complete: boolean;
+  scanned: number;
+}
 const authenticationPaths = new Set([
   '/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/create', '/api/users/password',
 ]);
@@ -73,6 +87,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedHealthAlerts = '';
   private auditLog!: AuditLogState;
   private savedAuditLog = '';
+  private auditPersistence: Promise<void> = Promise.resolve();
+  private queuedAuditLog = '';
   private sourceLabelState!: SourceLabelsState;
   private regionalState!: RegionalProbesState;
   private savedSourceLabels = '';
@@ -105,7 +121,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'signed-links', 'health-alerts', 'audit-log', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan']);
       this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
       this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
       this.savedHistory = JSON.stringify(this.policyHistory);
@@ -155,8 +171,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         if (repaired !== null) await ctx.storage.setAlarm(repaired);
       }
       const stagedStatus = await this.staged.status();
+      const pendingRetention = stored.get('retention-pending-plan') as StoredRetentionPlan | undefined;
       const startupAlarm = stagedStatus.active && stagedStatus.job?.nextAt
-        ? stagedStatus.job.nextAt : this.cleanupState.nextAt > 0 ? this.cleanupState.nextAt : null;
+        ? stagedStatus.job.nextAt : pendingRetention?.stage === 'scheduled-pending' || pendingRetention?.stage === 'applying'
+          ? Date.now() + 1000 : this.cleanupState.nextAt > 0 ? this.cleanupState.nextAt : null;
       if (startupAlarm !== null) {
         const alarm = await ctx.storage.getAlarm();
         if (alarm === null || alarm > startupAlarm) await ctx.storage.setAlarm(safeAlarmTimestamp(startupAlarm));
@@ -213,6 +231,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
         setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
         retentionPolicy: () => ({ ...this.retention }),
         setRetentionPolicy: policy => this.changePolicies({ ...this.policyBundle(), retention: policy }),
+        previewRetentionCleanup: () => this.previewRetentionCleanup(),
+        applyRetentionCleanup: digest => this.applyRetentionCleanup(digest),
+        rollbackRetentionCleanup: digest => this.rollbackRetentionCleanup(digest),
         admitApiRequest: (method, path, owner) => {
           const result = admitApiRequest(this.rateLimits, method, path, owner);
           this.rateLimits = result.state;
@@ -263,7 +284,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return { captured: result.captured, skipped: result.skipped };
         },
         syncWriteBudget: () => ({ remaining: Math.max(0, WRITE_SOFT_LIMIT - this.guard.view().rows_written), limit: WRITE_SOFT_LIMIT }),
-        recordAdminAudit: event => { this.auditLog = appendAuditLog(this.auditLog, event); },
+        recordAdminAudit: event => {
+          this.auditLog = appendAuditLog(this.auditLog, event);
+          this.persistAuditLog();
+        },
         adminAuditLog: url => auditLogPage(this.auditLog, url),
         exportAdminAudit: url => auditExport(this.auditLog, url),
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
@@ -340,6 +364,91 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return structuredClone({ distributionOrder: this.orderPolicy, smartGroups: this.groupPolicy, retention: this.retention, exportTemplate: this.templatePolicy });
   }
 
+  private async previewRetentionCleanup() {
+    const current = Date.now();
+    const pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
+    const preview = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
+    if (pending?.stage === 'applying' || preview?.stage === 'applying') throw new PublicError('数据保留计划正在执行');
+    if (preview?.stage === 'preview' && preview.expiresAt > current) return this.retentionPlanSummary(preview);
+    if (pending?.stage === 'scheduled-pending' && pending.expiresAt > current) return this.retentionPlanSummary(pending);
+    const stored = await this.buildRetentionPlan('preview');
+    await this.ctx.storage.put({ 'retention-preview-plan': stored });
+    return this.retentionPlanSummary(stored);
+  }
+
+  private async scheduleRetentionCleanup() {
+    const current = Date.now();
+    const pending = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
+    if (pending && ['scheduled-pending', 'applying'].includes(pending.stage) && pending.expiresAt > current) return pending;
+    const stored = await this.buildRetentionPlan('scheduled-pending');
+    await this.ctx.storage.put({ 'retention-pending-plan': stored });
+    return stored;
+  }
+
+  private async buildRetentionPlan(stage: StoredRetentionPlan['stage']): Promise<StoredRetentionPlan> {
+    const current = Date.now();
+    const rows = (await this.application.DB.prepare('SELECT id,CASE WHEN length(history)<=65536 THEN history ELSE NULL END AS history FROM nodes WHERE id>? ORDER BY id LIMIT ?')
+      .bind(this.cleanupState.cursor, RETENTION_BATCH_SIZE).all<{ id: string; history: string | null }>()).results;
+    const usableRows = rows.filter((row): row is { id: string; history: string } => typeof row.history === 'string');
+    const plan = await createRetentionHistoryPlan(usableRows, this.retention, current);
+    return { plan, stage, createdAt: current, expiresAt: current + RETENTION_ROLLBACK_TTL_MS,
+      cursorBefore: this.cleanupState.cursor, cursorAfter: rows.length === RETENTION_BATCH_SIZE ? rows[rows.length - 1].id : '',
+      complete: rows.length < RETENTION_BATCH_SIZE, scanned: rows.length };
+  }
+
+  private retentionPlanSummary(stored: StoredRetentionPlan) {
+    return { ...retentionPlanView(stored.plan), digest: stored.plan.digest, expiresAt: stored.expiresAt,
+      scanned: stored.scanned, complete: stored.complete };
+  }
+
+  private async applyRetentionCleanup(digest: string) {
+    const current = Date.now();
+    const candidates = [
+      ['retention-pending-plan', await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan')],
+      ['retention-preview-plan', await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan')],
+    ] as const;
+    const selected = candidates.find(([, value]) => value && ['preview', 'scheduled-pending', 'applying'].includes(value.stage) &&
+      value.expiresAt > current && value.plan.digest === digest);
+    if (!selected) {
+      const rollback = await this.ctx.storage.get<StoredRetentionPlan>('retention-rollback-plan');
+      if (rollback?.stage === 'applied' && rollback.expiresAt > current && rollback.plan.digest === digest) {
+        return { changed: 0, digest, expiresAt: rollback.expiresAt, scanned: rollback.scanned, complete: rollback.complete };
+      }
+      throw new PublicError('数据保留计划已失效或摘要不匹配');
+    }
+    const [sourceKey, pending] = selected;
+    if (!pending) throw new PublicError('数据保留计划不存在');
+    if (pending.stage !== 'applying') await this.ctx.storage.put({ [sourceKey]: { ...pending, stage: 'applying' } });
+    let result;
+    try { result = await applyRetentionHistoryPlan(this.application.DB, pending.plan); }
+    catch (error) {
+      await this.ctx.storage.put({ [sourceKey]: { ...pending, stage: pending.stage } });
+      throw error;
+    }
+    const applied = { ...pending, stage: 'applied' as const, createdAt: current, expiresAt: current + RETENTION_ROLLBACK_TTL_MS };
+    await this.ctx.storage.put({ 'retention-rollback-plan': applied });
+    await this.ctx.storage.delete(sourceKey);
+    this.cleanupState.cursor = pending.cursorAfter;
+    this.cleanupState.nextAt = current + (pending.complete ? RETENTION_SCAN_INTERVAL_MS : 60_000);
+    if (result.changed) this.cache.clear();
+    return { changed: result.changed, digest, expiresAt: applied.expiresAt, scanned: pending.scanned, complete: pending.complete };
+  }
+
+  private async rollbackRetentionCleanup(digest: string) {
+    const current = Date.now();
+    const rollback = await this.ctx.storage.get<StoredRetentionPlan>('retention-rollback-plan');
+    if (rollback?.stage === 'rolled-back' && rollback.expiresAt > current && rollback.plan.digest === digest) return { rolledBack: 0, digest };
+    if (!rollback || rollback.stage !== 'applied' || rollback.expiresAt <= current || rollback.plan.digest !== digest) {
+      throw new PublicError('数据保留回滚快照已失效或摘要不匹配');
+    }
+    const result = await rollbackRetentionHistoryPlan(this.application.DB, rollback.plan);
+    this.cleanupState.cursor = rollback.cursorBefore;
+    this.cleanupState.nextAt = current + 60_000;
+    await this.ctx.storage.put({ 'retention-rollback-plan': { ...rollback, stage: 'rolled-back' } });
+    if (result.rolledBack) this.cache.clear();
+    return { rolledBack: result.rolledBack, digest };
+  }
+
   private applyPolicies(policies: ConfigPolicyBundle) {
     const retentionChanged = JSON.stringify(this.retention) !== JSON.stringify(policies.retention);
     this.orderPolicy = structuredClone(policies.distributionOrder);
@@ -353,6 +462,35 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private changePolicies(policies: ConfigPolicyBundle) {
     this.policyHistory = recordConfigChange(this.policyHistory, this.policyBundle(), policies);
     this.applyPolicies(policies);
+  }
+
+  private persistAuditLog() {
+    const snapshot = structuredClone(this.auditLog);
+    const serialized = JSON.stringify(snapshot);
+    if (serialized === this.savedAuditLog || serialized === this.queuedAuditLog) return;
+    this.queuedAuditLog = serialized;
+    const write = this.auditPersistence.then(async () => {
+      try {
+        if (serialized === this.savedAuditLog) return;
+        let failure: unknown;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await this.ctx.storage.put({ 'audit-log': snapshot });
+            this.savedAuditLog = serialized;
+            return;
+          } catch (error) {
+            failure = error;
+            if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+          }
+        }
+        console.error('audit_persistence_failed', failure);
+      } finally {
+        if (this.queuedAuditLog === serialized) this.queuedAuditLog = '';
+      }
+    });
+    this.auditPersistence = write.catch(error => { console.error('audit_persistence_failed', error); });
+    if (typeof this.ctx.waitUntil === 'function') this.ctx.waitUntil(this.auditPersistence);
+    else void this.auditPersistence;
   }
 
   private async saveState() {
@@ -391,7 +529,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (scoreSnapshots !== this.savedScoreSnapshots) update['score-snapshots'] = this.scoreSnapshots;
     if (sourceLabels !== this.savedSourceLabels) update['source-labels'] = this.sourceLabelState;
     if (regionalProbes !== this.savedRegionalProbes) update['regional-probes'] = this.regionalState;
-    if (auditLog !== this.savedAuditLog) update['audit-log'] = this.auditLog;
+    if (auditLog !== this.savedAuditLog) this.persistAuditLog();
     if (auditSuppression !== this.savedAuditAlertSuppression) update['audit-alert-suppression'] = this.auditAlertSuppression;
     if (signedLinks !== this.savedSignedLinks) update['signed-links'] = this.signedLinks;
     if (healthAlerts !== this.savedHealthAlerts) update['health-alerts'] = this.healthAlerts;
@@ -405,7 +543,6 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedSyncObservations = syncObservations;
     this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
-    this.savedAuditLog = auditLog;
     this.savedAuditAlertSuppression = auditSuppression;
     this.savedSourceLabels = sourceLabels;
     this.savedRegionalProbes = regionalProbes;
@@ -531,14 +668,29 @@ export class SubHubCoordinator extends DurableObject<Env> {
           this.cleanupState.metadataAt = current + RETENTION_SCAN_INTERVAL_MS;
         }
         const allowance = this.guard.view();
-        if (this.cleanupState.nextAt <= current && allowance.rows_written < WRITE_SOFT_LIMIT - 1000 &&
+        const pendingPlan = await this.ctx.storage.get<StoredRetentionPlan>('retention-pending-plan');
+        const previewPlan = await this.ctx.storage.get<StoredRetentionPlan>('retention-preview-plan');
+        const applyPlan = pendingPlan && ['scheduled-pending', 'applying'].includes(pendingPlan.stage) && pendingPlan.expiresAt > current
+          ? pendingPlan : previewPlan?.stage === 'applying' && previewPlan.expiresAt > current ? previewPlan : null;
+        if (applyPlan) {
+          try {
+            const result = await this.applyRetentionCleanup(applyPlan.plan.digest);
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 200 });
+            if (result.changed) cacheInvalidated = true;
+          } catch {
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 500 });
+            this.cleanupState.nextAt = current + 60_000;
+          }
+        } else if (this.cleanupState.nextAt <= current && allowance.rows_written < WRITE_SOFT_LIMIT - 1000 &&
             allowance.rows_read < allowance.read_soft_limit - 1000) {
           try {
-            const cleaned = await cleanupNodeHistoryBatch(this.application, this.cleanupState.cursor, this.retention, current);
-            this.cleanupState.cursor = cleaned.nextCursor;
-            this.cleanupState.nextAt = current + (cleaned.complete ? RETENTION_SCAN_INTERVAL_MS : 60_000);
-            if (cleaned.changed) this.cache.clear();
-          } catch { this.cleanupState.nextAt = current + 3600_000; }
+            await this.scheduleRetentionCleanup();
+            this.cleanupState.nextAt = current + 60_000;
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 200 });
+          } catch {
+            this.auditLog = appendAuditLog(this.auditLog, { action: 'ALARM /api/retention', status: 500 });
+            this.cleanupState.nextAt = current + 3600_000;
+          }
         }
         const result = await runScheduledStep(this.application, this.scheduler);
         this.scheduler = result.state; next = result.nextAlarmMs;

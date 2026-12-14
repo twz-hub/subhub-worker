@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EXPORT_COMPATIBILITY_FORMATS } from '../src/export-compatibility-v2.ts';
+import { diagnoseExportCompatibility, EXPORT_COMPATIBILITY_FORMATS } from '../src/export-compatibility-v2.ts';
 import { buildConfig, configYAML, exportLinks, toSingboxConfig } from '../src/exporter.ts';
 import { fingerprint, parsePayload } from '../src/parser.ts';
 import type { NodeRecord } from '../src/types.ts';
@@ -10,6 +10,13 @@ const detail = { type: 'vless', server: 'edge.example.invalid', port: 443,
   'ws-opts': { path: '/client?source=matrix', headers: { Host: 'cdn.example.invalid' } } };
 const node = { id: 'matrix', name: 'Matrix node', detail, type: detail.type, server: detail.server, port: detail.port,
   disabled: false, pinned: false, status: 'unknown', country: 'OTHER', node_group: '' } as NodeRecord;
+
+function assertLossless(format: typeof EXPORT_COMPATIBILITY_FORMATS[number]) {
+  const report = diagnoseExportCompatibility({ id: node.id, detail }, format);
+  assert.equal(report.status, 'lossless', format);
+  assert.deepEqual(report.droppedFields, [], format);
+  assert.equal(report.missingCredentialCount, 0, format);
+}
 
 function singboxClientRoundTrip(value: unknown) {
   const config = JSON.parse(JSON.stringify(value)) as { outbounds?: Array<Record<string, any>> };
@@ -22,6 +29,7 @@ function singboxClientRoundTrip(value: unknown) {
 }
 
 test('Clash format round-trips through the subscription parser', async () => {
+  assertLossless('clash');
   const output = configYAML(buildConfig([node]).config);
   const parsed = parsePayload(output);
   assert.equal(parsed.kind, 'clash');
@@ -30,6 +38,7 @@ test('Clash format round-trips through the subscription parser', async () => {
 });
 
 test('Mihomo format round-trips through its Clash-compatible subscription parser', async () => {
+  assertLossless('mihomo');
   const output = configYAML(buildConfig([node]).config);
   const parsed = parsePayload(output);
   assert.equal(parsed.kind, 'clash');
@@ -38,6 +47,7 @@ test('Mihomo format round-trips through its Clash-compatible subscription parser
 });
 
 test('links format round-trips through the link importer', async () => {
+  assertLossless('links');
   const output = exportLinks([node], false, false);
   const parsed = parsePayload(output.text);
   assert.equal(output.proxy_count, 1);
@@ -48,6 +58,7 @@ test('links format round-trips through the link importer', async () => {
 });
 
 test('base64 format round-trips through the base64 importer', async () => {
+  assertLossless('base64');
   const output = exportLinks([node], false, true);
   const parsed = parsePayload(output.text);
   assert.equal(output.proxy_count, 1);
@@ -58,6 +69,7 @@ test('base64 format round-trips through the base64 importer', async () => {
 });
 
 test('sing-box format round-trips through the sing-box client JSON model', async () => {
+  assertLossless('singbox');
   assert.deepEqual([...EXPORT_COMPATIBILITY_FORMATS].sort(), ['base64', 'clash', 'links', 'mihomo', 'singbox']);
   const singbox = toSingboxConfig([node]);
   assert.equal(singbox.info.skipped, 0);

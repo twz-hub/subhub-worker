@@ -153,6 +153,8 @@ export async function deliverQueuedWebhook(report, options = {}) {
     const id = digest(targetId + '\n' + JSON.stringify(targetSummary));
     queue.entries = queue.entries.filter(entry => entry.target === targetId && now >= entry.createdAt &&
       now - entry.createdAt < WEBHOOK_QUEUE_LIMITS.ageMs);
+    const exhausted = queue.entries.some(entry => entry.attempts >= WEBHOOK_QUEUE_LIMITS.attempts);
+    queue.entries = queue.entries.filter(entry => entry.attempts < WEBHOOK_QUEUE_LIMITS.attempts);
     const deferred = !queue.entries.some(entry => entry.id === id) && queue.entries.length >= WEBHOOK_QUEUE_LIMITS.entries;
     if (summary && !deferred && !queue.entries.some(entry => entry.id === id)) {
       queue.entries.push({ id, target: targetId, createdAt: now, nextAt: now, attempts: 0, report: summary });
@@ -182,7 +184,7 @@ export async function deliverQueuedWebhook(report, options = {}) {
       queue.entries.push({ id, target: targetId, createdAt: now, nextAt: now, attempts: 0, report: summary });
       await saveQueue(path, queue);
     }
-    return queue.entries.some(entry => entry.attempts >= WEBHOOK_QUEUE_LIMITS.attempts) ? 'failed' :
+    return exhausted || queue.entries.some(entry => entry.attempts >= WEBHOOK_QUEUE_LIMITS.attempts) ? 'failed' :
       queue.entries.length ? 'queued' : sentCount || summary ? 'sent' : 'suppressed';
   } catch { return 'failed'; }
   finally { if (locked) await unlink(lock).catch(() => {}); }

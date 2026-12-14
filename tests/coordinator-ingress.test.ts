@@ -81,8 +81,10 @@ async function fixture(t: TestContext, initialized = true) {
   let alarm: number | null = null;
   const state = {
     blockConcurrencyWhile: (work: () => Promise<void>) => work(),
+    waitUntil: (promise: Promise<unknown>) => { void promise; },
     storage: {
-      get: async (keys: string[]) => new Map(keys.filter(key => stored.has(key)).map(key => [key, stored.get(key)])),
+      get: async (keys: string[] | string) => typeof keys === 'string' ? stored.get(keys)
+        : new Map(keys.filter(key => stored.has(key)).map(key => [key, stored.get(key)])),
       put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, value); },
       getAlarm: async () => alarm,
       setAlarm: async (value: number) => { alarm = value; },
@@ -663,4 +665,49 @@ test('coordinator persistence exceptions release authentication admissions and a
   }
   failure.mock.restore();
   assert.equal((await coordinator.fetch(post('/api/login', { username: 'reader', password }))).status, 200);
+});
+
+test('admin audit writes do not block requests and ordered snapshots retain concurrent events', async t => {
+  const { coordinator, state, env } = await fixture(t);
+  const entered = deferred(), release = deferred();
+  const originalPut = state.storage.put.bind(state.storage);
+  const put = t.mock.method(state.storage, 'put', async (values: Record<string, unknown>) => {
+    if (Object.hasOwn(values, 'audit-log')) {
+      entered.resolve();
+      await release.promise;
+    }
+    return originalPut(values);
+  });
+  const first = await coordinator.fetch(post('/api/nodes/rename', { id: 'missing-a', name: 'A' }, signedCookie(env, 'admin')));
+  assert.equal(first.status, 400);
+  await promptResponse(entered.promise);
+  const second = await coordinator.fetch(post('/api/nodes/rename', { id: 'missing-b', name: 'B' }, signedCookie(env, 'admin')));
+  assert.equal(second.status, 400);
+  release.resolve();
+  await promptResponse((coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence);
+  const saved = (await state.storage.get(['audit-log'])).get('audit-log') as { entries: Array<{ action: string }> };
+  assert.equal(saved.entries.length, 2);
+  assert.equal(saved.entries[0].action, 'POST /api/nodes/rename');
+  assert.equal(saved.entries[1].action, 'POST /api/nodes/rename');
+  put.mock.restore();
+});
+
+test('failed audit persistence retries and a later audit retries the latest snapshot', async t => {
+  const { coordinator, state, env } = await fixture(t);
+  let failuresRemaining = 1000;
+  const originalPut = state.storage.put.bind(state.storage);
+  t.mock.method(state.storage, 'put', async (values: Record<string, unknown>) => {
+    if (Object.hasOwn(values, 'audit-log') && failuresRemaining-- > 0) throw new Error('synthetic-audit-storage-failure');
+    return originalPut(values);
+  });
+  const first = await coordinator.fetch(post('/api/nodes/rename', { id: 'missing-a', name: 'A' }, signedCookie(env, 'admin')));
+  assert.equal(first.status, 400);
+  await promptResponse((coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence);
+  assert.equal((await state.storage.get(['audit-log'])).has('audit-log'), false);
+  failuresRemaining = 0;
+  const second = await coordinator.fetch(post('/api/nodes/rename', { id: 'missing-b', name: 'B' }, signedCookie(env, 'admin')));
+  assert.equal(second.status, 400);
+  await promptResponse((coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence);
+  const saved = (await state.storage.get(['audit-log'])).get('audit-log') as { entries: unknown[] };
+  assert.equal(saved.entries.length, 2);
 });
