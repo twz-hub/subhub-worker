@@ -1,7 +1,7 @@
 import { NODE_POOL_LIMITS } from './node-pool-optimizer';
 import { PublicError } from './util';
 
-const strategies = ['equal_share', 'weighted_share', 'proportional_demand'] as const;
+const strategies = ['equal_share', 'weighted_share', 'proportional_demand', 'priority_first'] as const;
 type Strategy = typeof strategies[number];
 export type PoolFairnessPolicy = { strategy: Strategy; weights: Record<string, number> };
 type Subscription = { id: string; index: number; demand: number; weight: number };
@@ -31,6 +31,21 @@ export function normalizePoolFairnessPolicy(input: unknown = undefined): PoolFai
 
 function allocate(strategy: Strategy, capacity: number, subscriptions: Subscription[]) {
   const allocations = subscriptions.map(({ index, demand }) => ({ index, allocated: 0, unmet: demand }));
+  if (strategy === 'priority_first') {
+    let unused = capacity;
+    for (const row of [...subscriptions].sort((left, right) => right.weight - left.weight || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))) {
+      const granted = Math.min(unused, row.demand);
+      allocations[row.index].allocated = granted;
+      allocations[row.index].unmet -= granted;
+      unused -= granted;
+    }
+    const ratios = subscriptions.filter(row => row.demand > 0)
+      .map(row => allocations[row.index].allocated / row.demand);
+    const ratioSum = ratios.reduce((sum, ratio) => sum + ratio, 0);
+    const ratioSquares = ratios.reduce((sum, ratio) => sum + ratio * ratio, 0);
+    return { strategy, allocations, unused, starvedSubscriptions: allocations.filter(row => row.allocated === 0 && row.unmet > 0).length,
+      fulfillmentJainIndex: ratios.length ? ratioSquares ? Math.round(ratioSum * ratioSum / (ratios.length * ratioSquares) * 1_000_000) / 1_000_000 : 0 : null };
+  }
   let pending = subscriptions.filter(row => row.demand > 0).map(row => ({ ...row,
     share: strategy === 'equal_share' ? 1 : strategy === 'weighted_share' ? row.weight : row.demand,
   }));

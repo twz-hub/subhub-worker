@@ -20,6 +20,7 @@ import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppr
   type AuditAlertPolicy, type AuditAlertSuppression } from './audit-alerts';
 import { compareConfigSnapshots } from './config-snapshot-diff';
 import { StagedSync } from './staged-sync';
+import { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
 import { normalizeDistributionOrderPolicy, type DistributionOrderPolicy } from './distribution-order';
 import { cleanupNodeHistoryBatch, normalizeRetentionPolicy, pruneRetainedMetadata, RETENTION_SCAN_INTERVAL_MS, type RetentionPolicy } from './retention-policy';
@@ -63,6 +64,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedScheduler = '';
   private savedUsage = '';
   private downloads!: SubscriptionDownloads;
+  private resumableSync!: ResumableSubscriptionSync;
   private savedDownloadBudget = '';
   private savedSyncObservations = '';
   private signedLinks!: SignedLinksState;
@@ -129,6 +131,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
         put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
       });
+      this.resumableSync = new ResumableSubscriptionSync({
+        get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
+        put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
+      });
       this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
       this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
       this.auditLog = normalizeAuditLog(stored.get('audit-log'));
@@ -178,6 +184,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
           put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
         }, id),
         stagedSyncStatus: () => this.staged.status(),
+        resumableSyncSourceId: async () => {
+          await this.resumableSync.discardExpired();
+          const job = await ctx.storage.get<{ sourceId?: unknown; expiresAt?: unknown; phase?: unknown }>('remote-sync:job');
+          return typeof job?.sourceId === 'string' && Number.isSafeInteger(job.expiresAt) && Number(job.expiresAt) > Date.now() &&
+            ['fetching', 'committing'].includes(String(job.phase)) ? job.sourceId : null;
+        },
+        syncSubscriptionResumable: (env, sub) => this.resumableSync.advance(env, sub),
         enqueueStagedSync: async (sub, value, userinfo) => {
           const result = await this.staged.enqueue(sub, value, userinfo);
           await this.ensureAlarm(Date.now() + 1000, true);
@@ -227,10 +240,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
         deviceSessions: async (userId, version, sid) => listSessions(this.deviceSessionState, userId, version, sid),
         revokeDeviceSession: async (userId, version, sid) => revokeSession(this.deviceSessionState, userId, version, sid),
         exportMetadataBackup: () => validateMetadataBackup({ version: 1, sourceLabels: normalizeSourceLabels(this.sourceLabelState), regionalProbes: normalizeRegionalProbes(this.regionalState) }),
-        restoreMetadataBackup: metadata => {
+        restoreMetadataBackup: async metadata => {
           const validated = validateMetadataBackup(metadata);
+          const previousLabels = this.sourceLabelState;
+          const previousRegional = this.regionalState;
           this.sourceLabelState = validated.sourceLabels;
           this.regionalState = validated.regionalProbes;
+          try {
+            await this.ctx.storage.put({ 'source-labels': this.sourceLabelState, 'regional-probes': this.regionalState });
+            this.savedSourceLabels = JSON.stringify(this.sourceLabelState);
+            this.savedRegionalProbes = JSON.stringify(this.regionalState);
+          } catch (error) {
+            this.sourceLabelState = previousLabels;
+            this.regionalState = previousRegional;
+            throw error;
+          }
         },
         scoreSnapshots: ids => scoreSnapshotReport(this.scoreSnapshots, ids),
         captureScoreSnapshots: trends => {

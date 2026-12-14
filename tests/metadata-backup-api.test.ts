@@ -70,17 +70,24 @@ function fixture(context: TestContext) {
   const stored = new Map<string, unknown>([['source-labels', labels], ['regional-probes', regional],
     ['signed-links', { version: 1, active: { ['ab'.repeat(16)]: Date.now() + 60_000 } }],
     ['private-operational-state', { session: 'DO_PRIVATE_SENTINEL', nonce: 'DO_PRIVATE_SENTINEL' }]]);
+  let failNextStoragePut = false;
   let alarm: number | null = null;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
-    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    put: async (values: Record<string, unknown>) => {
+      if (failNextStoragePut && (Object.hasOwn(values, 'source-labels') || Object.hasOwn(values, 'regional-probes'))) {
+        failNextStoragePut = false;
+        throw new Error('synthetic DO storage failure');
+      }
+      for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value));
+    },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   const payload = Buffer.from(JSON.stringify({ id: 'admin', version: 'v1', exp: Date.now() + 600_000 })).toString('base64url');
   const cookie = '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex');
   let coordinator = new SubHubCoordinator(state, env);
-  return { db, stored, labels, regional,
+  return { db, stored, labels, regional, failNextStoragePut() { failNextStoragePut = true; },
     restart() { coordinator = new SubHubCoordinator(state, env); },
     async call(path: string, body?: unknown) {
       return coordinator.fetch(new Request('https://panel.example.invalid' + path, {
@@ -175,6 +182,22 @@ test('opt-in restore persists DO metadata across restart and filters non-restore
   assert.deepEqual(Object.keys(exported.metadata.sourceLabels.entries), ['source-a']);
   assert.equal(exported.metadata.sourceLabels.entries['source-a'].group, 'Restored');
   assert.deepEqual(exported.metadata.regionalProbes.observations.map((row: any) => row.nodeId), ['node-a']);
+});
+
+test('opt-in restore compensates D1 business changes when DO metadata persistence fails', async context => {
+  const view = fixture(context);
+  const backup = await (await view.call('/api/backup?metadata=1')).json() as any;
+  backup.nodes[0].name = 'Replacement';
+  backup.metadata.sourceLabels.entries['source-a'].group = 'Replacement';
+  const originalNode = view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a') as { name: string };
+  view.failNextStoragePut();
+  const response = await view.call('/api/restore?metadata=1', backup);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { ok: false, error: '元数据未能持久化，业务数据已回滚',
+    businessRestored: false, metadataApplied: false, rollbackComplete: true });
+  assert.deepEqual(view.db.sqlite.prepare('SELECT name FROM nodes WHERE id=?').get('node-a'), originalNode);
+  assert.deepEqual(view.stored.get('source-labels'), view.labels);
+  assert.deepEqual(view.stored.get('regional-probes'), view.regional);
 });
 
 test('unknown metadata versions and invalid opt-in parameters fail before business D1 mutations', async context => {

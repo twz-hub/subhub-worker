@@ -2,7 +2,7 @@ import { nextUtcDay } from './free-policy';
 
 export interface SyncQueueSource { id: string; lastAttemptAt: number; nodeCount: number }
 export interface SyncWriteBudget { remaining: number; limit: number }
-export interface SyncFairnessPolicy { strategy: 'equal_share' | 'weighted_share' | 'proportional_demand'; weights: Record<string, number> }
+export interface SyncFairnessPolicy { strategy: 'equal_share' | 'weighted_share' | 'proportional_demand' | 'priority_first'; weights: Record<string, number> }
 export type SyncSelectionCounts = Record<string, number>;
 const MINUTE = 60_000;
 
@@ -36,8 +36,10 @@ export function selectSyncSource(sources: SyncQueueSource[], intervalMin: number
         (policy.strategy === 'weighted_share' ? Math.max(1, policy.weights[item.id] ?? 1)
           : policy.strategy === 'proportional_demand' ? Math.max(1, item.nodeCount) : 1);
     };
-    if (!selected || rank(source) < rank(selected) ||
-      rank(source) === rank(selected) && source.id.localeCompare(selected.id) < 0) selected = source;
+    const candidatePriority = policy.strategy === 'priority_first' ? Math.max(1, policy.weights[source.id] ?? 1) : 0;
+    const selectedPriority = selected && policy.strategy === 'priority_first' ? Math.max(1, policy.weights[selected.id] ?? 1) : 0;
+    if (!selected || candidatePriority > selectedPriority || candidatePriority === selectedPriority &&
+      (rank(source) < rank(selected) || rank(source) === rank(selected) && source.id < selected.id)) selected = source;
   }
   if (selected) return { sourceId: selected.id, nextAt: nowMs + MINUTE, reason: 'selected' as const,
     deferred, oversized, estimatedWrites: estimateSyncWrites(selected.nodeCount) };

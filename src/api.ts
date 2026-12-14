@@ -910,6 +910,8 @@ const routes: Record<string, Handler> = {
     if (applyMetadata && (ctx.url.searchParams.getAll('metadata').length !== 1 || ctx.url.searchParams.get('metadata') !== '1')) throw new PublicError('元数据恢复选项无效');
     const metadata = ctx.data.metadata === undefined ? undefined : validateMetadataBackup(ctx.data.metadata);
     if (applyMetadata && (!metadata || !ctx.env.CLOUD?.restoreMetadataBackup)) return fail('元数据恢复需要有效备份段与云端协调器', 400);
+    const rollbackPayload = applyMetadata ? await backupPayload(ctx.env) : null;
+    const rollbackJobs = applyMetadata ? (await ctx.env.DB.prepare('SELECT * FROM health_jobs').all<Record<string, unknown>>()).results : [];
     const result = await restoreBackup(ctx.env, ctx.data);
     if (applyMetadata) {
       try {
@@ -918,9 +920,18 @@ const routes: Record<string, Handler> = {
         const filtered = validateMetadataBackup({ ...metadata!, sourceLabels: { version: 1,
           entries: Object.fromEntries(Object.entries(metadata!.sourceLabels.entries).filter(([id]) => sources.has(id))) },
           regionalProbes: { version: 1, observations: metadata!.regionalProbes.observations.filter(row => nodes.has(row.nodeId)) } });
-        ctx.env.CLOUD!.restoreMetadataBackup!(filtered);
+        await ctx.env.CLOUD!.restoreMetadataBackup!(filtered);
       } catch {
-        return fail('业务数据已恢复，但元数据未应用；请检查状态后重试', 503, { businessRestored: true, metadataApplied: false });
+        let rollbackComplete = false;
+        try {
+          await restoreBackup(ctx.env, rollbackPayload!);
+          const jobRestores = rollbackJobs.map(job => ctx.env.DB.prepare("UPDATE health_jobs SET state=?,updated_at=?,done=?,alive=?,dead=?,skipped=?,newly_disabled=?,lease_token=?,lease_until=? WHERE id=?")
+            .bind(job.state, job.updated_at, job.done, job.alive, job.dead, job.skipped, job.newly_disabled, job.lease_token, job.lease_until, job.id));
+          if (jobRestores.length) await ctx.env.DB.batch(jobRestores);
+          rollbackComplete = true;
+        } catch {}
+        return fail(rollbackComplete ? '元数据未能持久化，业务数据已回滚' : '元数据未能持久化，业务回滚也未完成；请立即检查状态', 503,
+          { businessRestored: !rollbackComplete, metadataApplied: false, rollbackComplete });
       }
     }
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });

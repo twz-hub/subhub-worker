@@ -75,10 +75,11 @@ function isDnsAddress(value: unknown, type: 'A' | 'AAAA'): value is string {
   } catch { return false; }
 }
 
-export async function readLimited(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<string> {
-  if (!body) return '';
+export async function readLimitedData(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<{ text: string; bytes: Uint8Array }> {
+  if (!body) return { text: '', bytes: new Uint8Array() };
   const reader = body.getReader(), decoder = new TextDecoder();
   let size = 0, text = '';
+  const chunks: Uint8Array[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interrupted: AppSignal | undefined;
   let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
@@ -107,9 +108,13 @@ export async function readLimited(body: ReadableStream<Uint8Array> | null, limit
       if (chunk.done) break;
       size += chunk.value.byteLength;
       if (size > limit) { void reader.cancel().catch(() => {}); throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`); }
+      chunks.push(chunk.value);
       text += decoder.decode(chunk.value, { stream: true });
     }
-    return text + decoder.decode();
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return { text: text + decoder.decode(), bytes };
   } finally {
     if (timer) clearTimeout(timer);
     if (abort) signal?.removeEventListener('abort', abort);
@@ -118,6 +123,9 @@ export async function readLimited(body: ReadableStream<Uint8Array> | null, limit
     if (interrupted && pendingRead) await pendingRead.catch(() => {});
     reader.releaseLock();
   }
+}
+export async function readLimited(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<string> {
+  return (await readLimitedData(body, limit, timeoutMs, signal)).text;
 }
 export function publicURL(input: string, httpsOnly = false): URL {
   let url: URL;
@@ -226,7 +234,10 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
     }
     if (!response.ok) { cancelBody(response.body); throw new PublicError(`远程服务返回 HTTP ${response.status}`); }
     if (Number(response.headers.get('Content-Length')) > MAX_BODY) { cancelBody(response.body); throw new PublicError('远程响应超过 8 MiB 限制'); }
-    try { return { text: await readLimited(response.body, MAX_BODY, remaining(), signal), headers: response.headers }; }
+    try {
+      const data = await readLimitedData(response.body, MAX_BODY, remaining(), signal);
+      return { ...data, headers: response.headers, status: response.status };
+    }
     catch (error) {
       if (signal.aborted || error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') {
         throw new PublicError('无法连接远程服务或请求超时');

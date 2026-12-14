@@ -101,7 +101,9 @@ const productionDependencies: SchedulerDependencies = {
       const nodeIds = parseJSON<unknown>(sub.node_ids, null);
       return { id: str(sub.id), lastAttemptAt: lastAttempt(sub), nodeCount: Array.isArray(nodeIds) ? nodeIds.length : 5000 };
     }), intervalMin, nowMs, env.CLOUD?.syncWriteBudget?.(), settings.pool_fairness_policy as import('./sync-queue').SyncFairnessPolicy, selections);
-    const due = subscriptions.find(sub => str(sub.id) === queued.sourceId);
+    const resumableId = await env.CLOUD?.resumableSyncSourceId?.();
+    const due = resumableId ? subscriptions.find(sub => str(sub.id) === resumableId)
+      : subscriptions.find(sub => str(sub.id) === queued.sourceId);
     if (!due) return { nextAt: queued.nextAt, changed: false };
     const { withDataLock } = await import('./api');
     const { syncSubscription } = await import('./store');
@@ -109,7 +111,9 @@ const productionDependencies: SchedulerDependencies = {
     Object.defineProperty(selections, str(due.id), { value: Math.min(1_000_000, (selections[str(due.id)] || 0) + 1), enumerable: true, writable: true, configurable: true });
     let changed = false;
     await withDataLock(env, async () => {
-      const result = await syncSubscription(env, due);
+      const result = env.CLOUD?.syncSubscriptionResumable
+        ? await env.CLOUD.syncSubscriptionResumable(env, due)
+        : await syncSubscription(env, due);
       changed = !('unchanged' in result) && !('retained' in result);
     }, true);
     // Selection is ordered by last attempt; give the next subscription its turn.

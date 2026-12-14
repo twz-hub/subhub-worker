@@ -24,6 +24,7 @@ import type { AuditAlertPolicy } from './audit-alerts';
 import type { evaluateAuditAlerts } from './audit-alerts';
 import type { compareConfigSnapshots } from './config-snapshot-diff';
 import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
+import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -222,6 +223,8 @@ export interface CloudRuntime {
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
+  resumableSyncSourceId?(): Promise<string | null>;
+  syncSubscriptionResumable?(env: import('./types').Env, sub: Record<string, any>): ReturnType<ResumableSubscriptionSync['advance']>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
   createRecoveryDrill?(input: unknown): ReturnType<typeof createRecoveryDrill>;

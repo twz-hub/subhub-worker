@@ -233,7 +233,7 @@ test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutat
   const fairness = await (await view.call('/api/nodes/pool-fairness', 'admin', { capacity: 1,
     subscriptions: [{ id: 'sub-a', demand: 1 }, { id: 'sub-b', demand: 1 }] })).json() as any;
   assert.equal(fairness.schedulerChanged, false);
-  assert.equal(fairness.strategies.length, 3);
+  assert.equal(fairness.strategies.length, 4);
   assert.doesNotMatch(JSON.stringify(fairness), /sub-a|sub-b/);
   const nowMs = Date.now();
   const dedup = await (await view.call('/api/v1/alerts/dedup/preview', 'admin', { version: 1,

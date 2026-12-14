@@ -65,6 +65,45 @@ test('sync contention uses configured quota strategy and stable persisted servic
     { strategy: 'equal_share', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'light');
 });
 
+test('250-source benchmark compares throttling intervals and priority-weighted service under a daily write budget', () => {
+  const simulate = (intervalMin: number, strategy: 'equal_share' | 'priority_first', dailyLimit = 1_000_000) => {
+    const sources = Array.from({ length: 250 }, (_, index) => ({
+      id: 'source-' + String(index).padStart(3, '0'), lastAttemptAt: 0, nodeCount: 10,
+    }));
+    const weights = Object.fromEntries(sources.slice(225).map(source => [source.id, 100]));
+    const selections: Record<string, number> = {};
+    let dailyWrites = 0, previousDay = -1, completed = 0, deferred = 0;
+    const counts = new Map<string, number>();
+    for (let minute = 0; minute < 60 * 24; minute++) {
+      const benchmarkNow = now + minute * 60_000;
+      const day = Math.floor(minute / 1440);
+      if (day !== previousDay) { dailyWrites = 0; previousDay = day; }
+      const result = selectSyncSource(sources, intervalMin, benchmarkNow,
+        { remaining: Math.max(0, dailyLimit - dailyWrites), limit: dailyLimit }, { strategy, weights }, selections);
+      deferred += result.deferred;
+      if (!result.sourceId) continue;
+      const selected = sources.find(source => source.id === result.sourceId)!;
+      const writes = estimateSyncWrites(selected.nodeCount);
+      dailyWrites += writes;
+      selected.lastAttemptAt = benchmarkNow;
+      selections[selected.id] = (selections[selected.id] || 0) + 1;
+      counts.set(selected.id, (counts.get(selected.id) || 0) + 1);
+      completed++;
+    }
+    const priority = sources.slice(225).reduce((sum, source) => sum + (counts.get(source.id) || 0), 0);
+    const ordinary = sources.slice(0, 225).reduce((sum, source) => sum + (counts.get(source.id) || 0), 0);
+    return { completed, deferred, priority, ordinary };
+  };
+  const baseline = simulate(360, 'equal_share');
+  const slower = simulate(720, 'equal_share');
+  const prioritized = simulate(360, 'priority_first');
+  const budgetCapped = simulate(60, 'equal_share', 45_000);
+  assert.ok(baseline.completed > slower.completed, 'longer source throttle lowers scheduled throughput');
+  assert.ok(prioritized.priority / baseline.priority > prioritized.ordinary / baseline.ordinary,
+    `configured weights grant higher service share to priority sources (${prioritized.priority}/${prioritized.ordinary} vs ${baseline.priority}/${baseline.ordinary})`);
+  assert.ok(budgetCapped.deferred > 0, '250-source workload exercises the write-budget throttle');
+});
+
 test('an affordable source beyond a hundred blocked sources is admitted', () => {
   const blocked = Array.from({ length: 150 }, (_, index) => ({ id: 'blocked-' + index, lastAttemptAt: 0, nodeCount: 5000 }));
   const result = selectSyncSource([...blocked, { id: 'affordable', lastAttemptAt: 1, nodeCount: 1 }], 60, now,
