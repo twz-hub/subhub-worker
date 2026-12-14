@@ -3,7 +3,7 @@ import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettin
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
-import { normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup } from './backups';
+import { normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
 import { healthTrends } from './health-trends';
 import { evaluateHealthAlerts, normalizeHealthAlertRules, previewHealthAlerts } from './health-alerts';
@@ -40,17 +40,18 @@ import { applyNodeTagRules, validateNodeTagPolicy } from './node-tag-rules';
 import { buildNodeExportManifest, pageExportManifest } from './export-incremental';
 import { validateAuditAlertPolicy } from './audit-alerts';
 import { sourceHealthForecastReport } from './source-health-forecast';
-import { parseNodePoolMaxAge, parseNodePoolPriority, planNodePoolBatch } from './node-pool-optimizer';
+import { parseNodePoolMaxAge, parseNodePoolMaxStale, parseNodePoolPinned, parseNodePoolPriority, parseNodePoolStrategy, planNodePoolBatch } from './node-pool-optimizer';
 import { planSourceFailover, validateSourceFailoverPolicy } from './source-failover-v2';
 import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
-  recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
+  filterExportReadyNodes, planExportFormatAssignments, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
 import { buildRecoveryPlan } from './recovery-plan';
 import { simulatePoolFairness } from './pool-fairness';
 import { planAlertDedup } from './alert-dedup';
+import { createConsistencyRepairPlan, readConfirmedConsistencyRepair } from './consistency-repair';
 export { nodeView } from './node-view';
 
 function sourceMutationLimited(retry: number): Response {
@@ -139,7 +140,7 @@ const routes: Record<string, Handler> = {
   'GET /api/nodes/pool-plan': async ctx => {
     const params = ctx.url.searchParams;
     let invalid = false;
-    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority', 'maxAgeMinutes'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
+    params.forEach((_value, key) => { if (!['limit', 'after', 'wrap', 'priority', 'maxAgeMinutes', 'maxStaleMinutes', 'pinned', 'strategy'].includes(key) || params.getAll(key).length !== 1) invalid = true; });
     const limit = params.get('limit') ?? '3';
     const after = params.get('after');
     const wrap = params.get('wrap') ?? '1';
@@ -149,16 +150,73 @@ const routes: Record<string, Handler> = {
     }
     const priority = parseNodePoolPriority(params.get('priority'));
     const maxAgeMinutes = parseNodePoolMaxAge(params.get('maxAgeMinutes'));
+    const maxStaleMinutes = parseNodePoolMaxStale(params.get('maxStaleMinutes'), maxAgeMinutes);
+    const pinned = parseNodePoolPinned(params.get('pinned'));
+    const strategy = parseNodePoolStrategy(params.get('strategy'));
     const rows = await ctx.env.DB.prepare('SELECT id,last_check,pinned FROM nodes ORDER BY id LIMIT 5001').all<any>();
     const nowMs = Date.now();
     return ok({ ...planNodePoolBatch(rows.results.map(row => {
       const measured = timestamp(str(row.last_check)) * 1000;
       return { id: row.id, pinned: !!row.pinned, lastCheckAt: measured > 0 && measured <= nowMs ? measured : null };
-    }), Number(limit), after, wrap === '1', priority, maxAgeMinutes === null ? undefined : { nowMs, maxAgeMinutes }),
+    }), Number(limit), after, wrap === '1', priority,
+    maxAgeMinutes === null ? undefined : { nowMs, maxAgeMinutes, ...(maxStaleMinutes === null ? {} : { maxStaleMinutes }) }, pinned, strategy),
     scope: 'read_only_pool_selection_plan', schedulerChanged: false });
   },
   'POST /api/nodes/pool-fairness': previewRequest(simulatePoolFairness),
   'POST /api/alerts/dedup/preview': previewRequest(planAlertDedup),
+  'GET /api/backups/recovery-drill': async ctx => {
+    if (ctx.url.searchParams.size !== 1 || !ctx.url.searchParams.has('id')) throw new PublicError('恢复演练查询参数无效');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (!ctx.env.CLOUD?.getRecoveryDrill) return fail('恢复演练需要可用协调器', 503);
+    const state = await ctx.env.CLOUD.getRecoveryDrill(ctx.url.searchParams.get('id') || '');
+    return state ? ok({ ...state }) : fail('恢复演练不存在', 404);
+  },
+  'POST /api/backups/recovery-drill': async ctx => {
+    if (ctx.url.search) throw new PublicError('恢复演练不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const cloud = ctx.env.CLOUD;
+    if (!cloud?.createRecoveryDrill || !cloud.confirmRecoveryDrill || !cloud.advanceRecoveryDrill || !cloud.getRecoveryDrill) {
+      return fail('恢复演练需要可用协调器', 503);
+    }
+    if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan'].includes(key)) && ctx.data.plan !== undefined) {
+      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan) });
+    }
+    if (ctx.data.action === 'confirm' && Object.keys(ctx.data).every(key => ['action', 'id', 'confirmed'].includes(key)) && typeof ctx.data.id === 'string') {
+      return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) });
+    }
+    if (ctx.data.action === 'advance' && Object.keys(ctx.data).length === 2 && typeof ctx.data.id === 'string') {
+      return ok({ ...await cloud.advanceRecoveryDrill(ctx.data.id) });
+    }
+    throw new PublicError('恢复演练请求无效');
+  },
+  'POST /api/ops/consistency-repair': async ctx => {
+    if (ctx.url.search) throw new PublicError('一致性修复不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.data.action === 'plan' && Object.keys(ctx.data).length === 1) {
+      if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
+      return ok(await createConsistencyRepairPlan(ctx.env.DB, ctx.env.SESSION_SECRET));
+    }
+    if (ctx.data.action !== 'apply' || ctx.data.confirmed !== true || typeof ctx.data.planToken !== 'string' ||
+        Object.keys(ctx.data).some(key => !['action', 'confirmed', 'planToken'].includes(key))) {
+      throw new PublicError('一致性修复必须提交有效计划并明确确认');
+    }
+    if (!ctx.env.SESSION_SECRET) throw new PublicError('一致性修复暂不可用');
+    const plan = await readConfirmedConsistencyRepair(ctx.data.planToken, ctx.env.SESSION_SECRET);
+    return withDataLock(ctx.env, async () => {
+      for (const update of plan.updates) {
+        const current = await ctx.env.DB.prepare('SELECT node_ids FROM subscriptions WHERE id=?').bind(update.id).first<{ node_ids: string }>();
+        if (!current || current.node_ids !== update.before) throw new PublicError('订阅已变化，请重新生成修复计划');
+      }
+      if (plan.updates.length) {
+        const results = await ctx.env.DB.batch(plan.updates.map(update => ctx.env.DB.prepare(
+          'UPDATE subscriptions SET node_ids=? WHERE id=? AND node_ids=?').bind(update.after, update.id, update.before)));
+        if (results.some(result => result.meta.changes !== 1)) throw new PublicError('一致性修复发生并发冲突，请重新审计');
+      }
+      return ok({ applied: true, affectedSubscriptions: plan.updates.length,
+        removedMissingReferences: plan.updates.reduce((sum, update) => sum + JSON.parse(update.before).length - JSON.parse(update.after).length, 0),
+        auditRecorded: true });
+    });
+  },
   'GET /api/ops/consistency-audit': async ctx => {
     if (ctx.url.search) throw new PublicError('跨域一致性审计不接受查询参数');
     const nowMs = Date.now();
@@ -307,16 +365,30 @@ const routes: Record<string, Handler> = {
     const format = params.get('format');
     const summaryOnly = params.get('summary') === '1';
     const issuesOnly = params.get('issues') === '1';
-    const allowed = new Set(['format', 'limit', 'summary', 'issues']);
+    const assignmentOnly = params.get('assignment') === '1';
+    const formatOrderText = params.get('formatOrder');
+    const allowed = new Set(['format', 'limit', 'summary', 'issues', 'assignment', 'formatOrder']);
     params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('导出兼容性查询参数无效'); });
     const limitText = params.get('limit') ?? '500';
     if ((params.has('summary') && !summaryOnly) || (params.has('issues') && !issuesOnly) || (issuesOnly && summaryOnly) ||
+        (params.has('assignment') && !assignmentOnly) || (formatOrderText !== null && !assignmentOnly) ||
         (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format as ExportCompatibilityFormat)) ||
         !/^(?:[1-9]\d?|[1-4]\d\d|500)$/.test(limitText)) throw new PublicError('导出兼容性查询参数无效');
     const limit = Number(limitText);
     const formats = format ? [format as ExportCompatibilityFormat] : EXPORT_COMPATIBILITY_FORMATS;
+    const formatOrder = formatOrderText === null ? formats : formatOrderText.split(',');
+    if (assignmentOnly && (format !== null && formatOrderText !== null || !formatOrder.length ||
+        formatOrder.some(target => !EXPORT_COMPATIBILITY_FORMATS.includes(target as ExportCompatibilityFormat)) ||
+        new Set(formatOrder).size !== formatOrder.length)) throw new PublicError('导出兼容性查询参数无效');
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env)]);
     const template = ctx.env.CLOUD?.exportTemplate?.(), smartGroups = ctx.env.CLOUD?.smartGroups?.();
+    const assignmentBase = smartGroups ? applySmartGroups(inventory, smartGroups) : inventory;
+    const assignmentTarget = formatOrder[0] === 'mihomo' ? 'clash' : formatOrder[0];
+    const assignmentInventory = template ? applyExportTemplate(assignmentBase, template, assignmentTarget as ExportTemplateTarget) : assignmentBase;
+    const assignmentSelection = assignmentInventory.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
+      !!node.detail?.server && !!node.detail?.port).slice(0, limit);
+    const assignmentPlan = assignmentOnly ? planExportFormatAssignments(assignmentSelection.map(node => ({ id: node.id, detail: node.detail })),
+      formatOrder as ExportCompatibilityFormat[]) : undefined;
     const nodesById = new Map<string, ExportCompatibilityPlan['nodes'][number]>();
     const samples: Array<{ format: ExportCompatibilityFormat; ready: Map<string, boolean> }> = [];
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
@@ -343,6 +415,7 @@ const routes: Record<string, Handler> = {
     return ok({ version: 1, scope: 'current_export_selection_first_page', formats: [...formats], summary, byFormat,
       formatReadinessComparisons: compareFormatReadiness(samples),
       fallbackRecommendations: recommendExportFallbacks(samples),
+      ...(assignmentPlan ? { assignmentPlan } : {}),
       ...(issuesOnly ? { issuesOnly: true } : {}),
       ...(summaryOnly ? { summaryOnly: true } : { nodes: [...nodesById.values()] }),
       limits: { perFormatNodes: limit, truncated: inventory.length > limit } });
@@ -562,6 +635,13 @@ const routes: Record<string, Handler> = {
     const trends = await healthTrends(ctx.env, selection);
     if (preview === '1') return ok(ctx.env.CLOUD?.previewHealthAlerts?.(config, trends) ?? previewHealthAlerts(config, trends));
     return ok(ctx.env.CLOUD?.evaluateHealthAlerts?.(config, trends) || evaluateHealthAlerts(config, trends).report);
+  },
+  'POST /api/health/alerts/preview': async ctx => {
+    if (ctx.url.search) throw new PublicError('健康告警规则预览不接受查询参数');
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const config = normalizeHealthAlertRules(ctx.data);
+    const trends = await healthTrends(ctx.env, new URL(ctx.request.url));
+    return ok(previewHealthAlerts(config, trends));
   },
   'POST /api/subs/preflight': async ctx => {
     const retry = ctx.env.CLOUD?.admitSourceMutation?.();
@@ -813,9 +893,9 @@ const routes: Record<string, Handler> = {
     if ('error' in preview && typeof preview.error === 'string') throw new PublicError(preview.error);
     return ok(preview);
   },
-  'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash'),
-  'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox'),
-  'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links'),
+  'GET /api/export/yaml': async ctx => exportResponse(ctx, 'clash', false, true),
+  'GET /api/export/singbox': async ctx => exportResponse(ctx, 'singbox', false, true),
+  'GET /api/export/links': async ctx => exportResponse(ctx, ctx.url.searchParams.get('format') === 'base64' ? 'base64' : 'links', false, true),
   'GET /api/backup': async ctx => {
     const payload = await backupPayload(ctx.env);
     if (ctx.url.searchParams.has('metadata')) {
@@ -830,6 +910,8 @@ const routes: Record<string, Handler> = {
     if (applyMetadata && (ctx.url.searchParams.getAll('metadata').length !== 1 || ctx.url.searchParams.get('metadata') !== '1')) throw new PublicError('元数据恢复选项无效');
     const metadata = ctx.data.metadata === undefined ? undefined : validateMetadataBackup(ctx.data.metadata);
     if (applyMetadata && (!metadata || !ctx.env.CLOUD?.restoreMetadataBackup)) return fail('元数据恢复需要有效备份段与云端协调器', 400);
+    const rollbackPayload = applyMetadata ? await backupPayload(ctx.env) : null;
+    const rollbackJobs = applyMetadata ? (await ctx.env.DB.prepare('SELECT * FROM health_jobs').all<Record<string, unknown>>()).results : [];
     const result = await restoreBackup(ctx.env, ctx.data);
     if (applyMetadata) {
       try {
@@ -838,14 +920,29 @@ const routes: Record<string, Handler> = {
         const filtered = validateMetadataBackup({ ...metadata!, sourceLabels: { version: 1,
           entries: Object.fromEntries(Object.entries(metadata!.sourceLabels.entries).filter(([id]) => sources.has(id))) },
           regionalProbes: { version: 1, observations: metadata!.regionalProbes.observations.filter(row => nodes.has(row.nodeId)) } });
-        ctx.env.CLOUD!.restoreMetadataBackup!(filtered);
+        await ctx.env.CLOUD!.restoreMetadataBackup!(filtered);
       } catch {
-        return fail('业务数据已恢复，但元数据未应用；请检查状态后重试', 503, { businessRestored: true, metadataApplied: false });
+        let rollbackComplete = false;
+        try {
+          await restoreBackup(ctx.env, rollbackPayload!);
+          const jobRestores = rollbackJobs.map(job => ctx.env.DB.prepare("UPDATE health_jobs SET state=?,updated_at=?,done=?,alive=?,dead=?,skipped=?,newly_disabled=?,lease_token=?,lease_until=? WHERE id=?")
+            .bind(job.state, job.updated_at, job.done, job.alive, job.dead, job.skipped, job.newly_disabled, job.lease_token, job.lease_until, job.id));
+          if (jobRestores.length) await ctx.env.DB.batch(jobRestores);
+          rollbackComplete = true;
+        } catch {}
+        return fail(rollbackComplete ? '元数据未能持久化，业务数据已回滚' : '元数据未能持久化，业务回滚也未完成；请立即检查状态', 503,
+          { businessRestored: !rollbackComplete, metadataApplied: false, rollbackComplete });
       }
     }
     return ok({ ...result, ...(applyMetadata ? { metadataApplied: true, atomicity: 'business-d1-then-coordinator-storage' } : {}) });
   },
   'GET /api/backups': async ctx => ok({ backups: (await ctx.env.DB.prepare('SELECT name,size,created AS mtime FROM backups ORDER BY created DESC').all()).results }),
+  'POST /api/backups/refresh': async ctx => {
+    if (ctx.url.search) throw new PublicError('备份刷新不接受查询参数');
+    if (Object.keys(ctx.data).length !== 1 || ctx.data.confirmed !== true) throw new PublicError('必须明确确认备份刷新');
+    const changed = await saveAutoBackup(ctx.env);
+    return ok({ refreshed: changed, name: 'subhub-auto-' + now().slice(0, 10).replace(/-/g, '') + '.json' });
+  },
   'POST /api/backups/recovery-plan': previewRequest(buildRecoveryPlan),
   'POST /api/backups/restore-preview': async ctx => {
     const { name } = ctx.data;
@@ -854,6 +951,13 @@ const routes: Record<string, Handler> = {
     }
     const preview = await previewStoredBackupRestore(ctx.env, name);
     return preview ? ok(preview) : fail('备份不存在', 404);
+  },
+  'POST /api/backups/restore': async ctx => {
+    if (ctx.url.search || Object.keys(ctx.data).length !== 3 || typeof ctx.data.name !== 'string' ||
+        !/^subhub-[\w-]{1,128}\.json$/.test(ctx.data.name)) throw new PublicError('恢复预检确认参数无效');
+    const result = await restoreStoredBackup(ctx.env, ctx.data.name,
+      { confirmed: ctx.data.confirmed, expectedSha256: ctx.data.expectedSha256 });
+    return ok(result);
   },
   'GET /api/backups/download': async ctx => {
     const name = ctx.url.searchParams.get('name') || '';
@@ -879,8 +983,12 @@ const routes: Record<string, Handler> = {
   },
 };
 
-export async function exportResponse(ctx: Context, target: string, conditional = false) {
+export async function exportResponse(ctx: Context, target: string, conditional = false, allowReadyOnly = false) {
   target = ['singbox', 'base64', 'links'].includes(target) ? target : 'clash';
+  const readyOnlyValues = ctx.url.searchParams.getAll('readyOnly');
+  if (!allowReadyOnly && readyOnlyValues.length || readyOnlyValues.length > 1 ||
+      readyOnlyValues.length && readyOnlyValues[0] !== '1') throw new PublicError('无损导出筛选参数无效');
+  const readyOnly = allowReadyOnly && readyOnlyValues[0] === '1';
   const hints = conditional ? parseDistributionOrderHints(ctx.url) : { region: null, carrier: null };
   const hinted = Boolean(hints.region || hints.carrier);
   const load = async () => {
@@ -890,18 +998,25 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const template = ctx.env.CLOUD?.exportTemplate?.();
   const templated = template ? applyExportTemplate(inventory, template, target as ExportTemplateTarget) : inventory;
   const grouped = groups ? applySmartGroups(templated, groups) : templated;
-  const nodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
+  const selectedNodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
+  const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
+  const nodes = readiness?.nodes ?? selectedNodes;
   const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
     : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
     : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
-  return { text, etag: '"' + await sha256(target + '\n' + text) + '"', bytes: textEncoder.encode(text).byteLength };
+  return { text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
+    bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };
-  const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target, 300_000, load) : await load();
+  const representation = ctx.env.CLOUD && !hinted ? await ctx.env.CLOUD.memo('export-' + target + (readyOnly ? ':ready-only' : ''), 300_000, load) : await load();
   const kind = target === 'singbox' ? ['application/json', 'subhub-singbox.json'] : target === 'clash'
     ? ['text/yaml', 'subhub-clash.yaml'] : ['text/plain', 'subhub-links.txt'];
   const response = textResponse(ctx, representation.text, kind[0], kind[1]);
   response.headers.set('ETag', representation.etag);
   response.headers.set('Content-Length', String(representation.bytes));
+  if (readyOnly && representation.excluded) {
+    response.headers.set('X-Subhub-Export-Selection', 'ready-only');
+    response.headers.set('X-Subhub-Export-Excluded', JSON.stringify(representation.excluded));
+  }
   if (target === 'clash') response.headers.set('profile-update-interval', '6');
   if (conditional && matchesSubscriptionETag(ctx.request.headers.get('If-None-Match'), representation.etag)) {
     const headers = new Headers(response.headers);
@@ -958,10 +1073,11 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',
+  'POST /api/health/alerts/preview',
   'POST /api/distribution/groups',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',
-  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke']);
+  'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

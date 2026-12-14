@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { BACKUP_MAX_BODY, parseBackup, serializeBackup } from '../src/backup-format.ts';
-import { previewBackupRestore, previewStoredBackupRestore, restoreBackup, saveAutoBackup } from '../src/backups.ts';
+import { previewBackupRestore, previewStoredBackupRestore, restoreBackup, restoreStoredBackup, saveAutoBackup } from '../src/backups.ts';
 import { MAX_BODY } from '../src/fetch.ts';
 import { FINGERPRINT_VERSION, fingerprint } from '../src/parser.ts';
 import { backupPayload, nodeInsertStatements, syncSubscription } from '../src/store.ts';
@@ -61,6 +61,10 @@ function fixture(t: TestContext) {
   const db = new MemoryD1();
   t.after(() => db.connection.close());
   return { db, env: { DB: db } as unknown as Env };
+}
+
+async function readStoredBody(db: MemoryD1, name: string) {
+  return db.rows('SELECT body FROM backup_chunks WHERE name=? ORDER BY part', name).map(row => row.body).join('');
 }
 
 function node(index: number, source = 'text', extraDetail: Row = {}): NodeRecord {
@@ -205,6 +209,7 @@ test('stored preview reads only verified backup rows and flags legacy integrity'
   const preview = await previewStoredBackupRestore(env, name);
   assert.equal(db.reads - reads, 2);
   assert.equal(preview?.integrity, 'sha256');
+  assert.match(preview?.contentSha256 || '', /^[a-f0-9]{64}$/);
   assert.equal(preview?.reviewReasons.includes('LEGACY_SIZE_ONLY'), false);
   assert.equal(Object.hasOwn(preview!, 'body'), false);
   assert.equal(Object.hasOwn(preview!, 'payload'), false);
@@ -217,6 +222,51 @@ test('stored preview reads only verified backup rows and flags legacy integrity'
   db.connection.exec('DELETE FROM backup_chunks');
   await assert.rejects(previewStoredBackupRestore(env, name), /备份完整性/);
   assert.equal(db.writes, writes);
+});
+
+test('automatic backup refreshes the current day snapshot when business data changes', async context => {
+  const { db, env } = fixture(context);
+  await db.batch(nodeInsertStatements(env, [node(1)]));
+  await saveAutoBackup(env);
+  const [{ name }] = db.rows('SELECT name FROM backups');
+  const before = JSON.parse(await readStoredBody(db, name));
+  assert.equal(before.nodes[0].status, 'dead');
+
+  db.connection.prepare("UPDATE nodes SET status='alive',fail_streak=0 WHERE id='node-1'").run();
+  const writesBeforeRefresh = db.writes;
+  await saveAutoBackup(env);
+  assert.ok(db.writes > writesBeforeRefresh);
+  const refreshed = JSON.parse(await readStoredBody(db, name));
+  assert.equal(refreshed.nodes[0].status, 'alive');
+  assert.equal(refreshed.nodes[0].fail_streak, 0);
+  const metadata = db.rows('SELECT size,sha256 FROM backups WHERE name=?', name)[0];
+  assert.equal(metadata.size, Buffer.byteLength(JSON.stringify(refreshed)));
+  assert.match(metadata.sha256, /^[a-f0-9]{64}$/);
+
+  const stableWrites = db.writes;
+  await saveAutoBackup(env);
+  assert.equal(db.writes, stableWrites, 'an unchanged daily snapshot remains write-free');
+});
+
+test('stored restore binds confirmation to the exact previewed snapshot', async context => {
+  const { db, env } = fixture(context);
+  await db.batch(nodeInsertStatements(env, [node(1)]));
+  await saveAutoBackup(env);
+  const [{ name }] = db.rows('SELECT name FROM backups');
+  const firstPreview = await previewStoredBackupRestore(env, name);
+  assert.ok(firstPreview);
+  await assert.rejects(restoreStoredBackup(env, name, { confirmed: false, expectedSha256: firstPreview.contentSha256 }), /确认无效/);
+
+  db.connection.prepare("UPDATE nodes SET status='alive' WHERE id='node-1'").run();
+  await saveAutoBackup(env);
+  await assert.rejects(restoreStoredBackup(env, name, { confirmed: true, expectedSha256: firstPreview.contentSha256 }), /内容已变化/);
+  assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'alive');
+
+  const refreshedPreview = await previewStoredBackupRestore(env, name);
+  assert.ok(refreshedPreview);
+  const result = await restoreStoredBackup(env, name, { confirmed: true, expectedSha256: refreshedPreview.contentSha256 });
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(db.rows("SELECT status FROM nodes WHERE id='node-1'")[0].status, 'alive');
 });
 
 test('preview rejects the same invalid business payloads as restore', async context => {
@@ -250,6 +300,24 @@ test('restore reports subscription-reference reconciliation as aggregate-only co
     result.subscription_node_references.duplicates_removed);
   assert.deepEqual(JSON.parse(db.rows('SELECT node_ids FROM subscriptions')[0].node_ids), [equivalent.id]);
   assert.doesNotMatch(JSON.stringify(result), /missing-node|equivalent-node|subscriptions\.example/);
+});
+
+test('restore preserves informative country and group when equivalent records collapse', async t => {
+  const { db, env } = fixture(t);
+  const preferred = { ...node(1, 'manual'), id: 'manual-node' };
+  const annotated = { ...node(1, 'subscription'), id: 'subscription-node', country: 'JP', node_group: 'Premium' };
+  const result = await restoreBackup(env, payload([preferred, annotated]));
+  assert.equal(result.restored_nodes, 1);
+  assert.equal(result.merged_duplicate_nodes, 1);
+  const restored = db.rows('SELECT id,country,node_group FROM nodes')[0];
+  assert.equal(restored.id, 'manual-node');
+  assert.equal(restored.country, 'JP');
+  assert.equal(restored.node_group, 'Premium');
+  const explicit = { ...preferred, country: 'US', node_group: 'Manual' };
+  await restoreBackup(env, payload([explicit, annotated]));
+  const retained = db.rows('SELECT country,node_group FROM nodes')[0];
+  assert.equal(retained.country, 'US');
+  assert.equal(retained.node_group, 'Manual');
 });
 
 test('restore diagnoses more than 5,000 references retained from a subscription omitted by the backup', async t => {

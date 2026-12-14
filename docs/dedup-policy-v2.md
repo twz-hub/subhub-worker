@@ -2,7 +2,7 @@
 
 `buildDedupPolicyV2` 是一个有界、确定性的只读规划器。它按节点身份指纹生成候选保留者，报告字段冲突、字段缺口与同端点不同身份的冲突，但不会删除、改写、转移节点，也不会改变来源归属。每个端点冲突报告 `identityCount`，即该端点下不同身份指纹的数量，以及`distinctSources`，即冲突节点关联的不同来源数量；Phase 14 增加 `sharedSourceCount`，表示至少关联到两个不同身份的来源数。只暴露计数，不暴露指纹或来源 ID。每个候选组附带`keeperSourceCount`，表示所选保留节点当前关联的来源数量；0表示来源归属未知或未映射，且不影响优先级选择。每个候选组附带固定 `keeperReason` 码，指出决定保留者的首个排序条件：`manual_priority`、`pinned_priority`、`configured_source_priority`、`created_order` 或最终确定性 `stable_id`。`fieldGaps` 仅返回字段名及缺失/存在节点 ID；`fieldCoverage` 为六个固定字段分别汇总存在数、缺失数及 `complete`/`partial`/`absent` 状态，不包含实际字段值。`sourceCoverage` 只给出跨来源成员关系的总量：不同来源数、来源链接数、单来源成员数、多来源成员数与未归属成员数；成员数按0/1/多来源分区统计，不额外返回来源明细或链接值。上述解释不包含端点、指纹或实际字段值，便于面板解释计划但不授予自动合并语义。
 
-默认保留优先级为手动节点、非订阅节点、置顶节点、来源优先级、创建时间和节点 ID。`pinned-first` 可显式将置顶置于手动归属之前；`sourcePriority` 只接受安全来源 ID。字段冲突仅返回字段名和节点 ID，不返回服务器、密码、来源 URL 或指纹。
+默认保留优先级为手动节点、非订阅节点、置顶节点、来源优先级、创建时间和节点 ID。`pinned-first` 可显式将置顶置于手动归属之前，`most-complete-first` 可先按六个固定连接字段中已定义字段数量选择保留者，字段数相同再按手动、置顶、来源优先级、创建时间和节点 ID 决胜；`sourcePriority` 只接受安全来源 ID。字段冲突仅返回字段名和节点 ID，不返回服务器、密码、来源 URL 或指纹。
 
 输入最多 5,000 个节点，每个身份/端点候选组最多 100 个成员，候选组总数最多 100。来源仅接受安全 ID；`sub:<id>` 会投影为 `<id>`，其他带凭据的来源文本不会进入输出。规划结果供人工审核或后续面板消费，当前不接入生产同步或测活队列。
 
@@ -75,6 +75,12 @@ is an aggregate only and does not alter keeper selection.
 单成员不形成候选重复组，API 不输出对应的 `keeperDecision`。内部计算保留对缺少次选成员的防御性处理。空候选计划的各原因计数均为零；`counts.keeperReasons` 统计实际重复组中各决定规则的数量，五项之和等于 `candidateGroups`。
 
 报告只返回相邻节点 ID 与规则类型，不返回排名字段的值、来源 ID 或指纹。排序规则、保留者、来源归属与规划器只读属性都不变；这些数值只用于人工复核 dry-run。
+
+## 二十七期 字段完整度优先的保留者策略
+
+候选去重规划支持 `keeperPriority: "most-complete-first"`。系统按 `name`、`country`、`node_group`、`server`、`port`、`type` 六个固定字段，先选定义字段最多的成员作为保留者，降低默认手动优先策略遇到稀疏手动节点时的字段损失风险。完整度相同时按手动/无来源优先、置顶、配置来源优先级、创建时间和节点 ID 稳定决胜；`keeperDecision.decisiveCriterion` 可说明差异由 `field_completeness` 决定，或由后续排序项决定。
+
+此策略只改变候选保留者的排序与计划内容，不自动合并字段、删除节点或转移来源。`null` 与原有覆盖规则一致，视为字段已定义；不完整度相同的成员不会因为策略选择改变原有稳定决胜顺序。规划报告仍不暴露字段值。
 
 ## 二十期 字段信息互补性
 

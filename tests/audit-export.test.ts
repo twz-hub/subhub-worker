@@ -97,6 +97,23 @@ test('audit export daily buckets use UTC dates and deterministic ordering across
   ]);
 });
 
+test('audit export can select all retained entries expiring within the next day', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now);
+  state.entries[0].at = new Date(now - 5 * 86400000).toISOString();
+  state.entries[1].at = new Date(now - 6 * 86400000).toISOString();
+  state.entries[2].at = new Date(now - 7 * 86400000 + 1).toISOString();
+  const result = JSON.parse(auditExport(state, new URL('https://panel.invalid/api/audit/export?expiring=24h'), now).text);
+  assert.equal(result.count, 2);
+  assert.deepEqual(result.filters, { since: null, action: null, outcome: null, expiring: '24h' });
+  assert.deepEqual(result.entries.map((entry: any) => entry.id), [2, 3]);
+  assert.deepEqual(result.summary.byOutcome, { success: 0, rejected: 1, failed: 1 });
+  assert.throws(() => auditExport(state, new URL('https://panel.invalid/api/audit/export?expiring=7d'), now),
+    /^PublicError: 审计导出参数无效$/);
+});
+
 test('audit export summarizes the longest consecutive failed-operation run within filtered evidence', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/settings', status: 500 }, now - 5000);

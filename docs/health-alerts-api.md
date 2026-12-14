@@ -28,6 +28,16 @@ selected page that currently match the rule (one decimal place, null for an
 empty selection). Unlike `matchedPercent`, its denominator includes nodes with
 unknown evidence; this is contextual only and does not change matching.
 
+### Phase 28 – candidate policy preview
+
+`POST /api/health/alerts/preview` accepts the same exact configuration shape
+as `health_alert_rules` and evaluates it against the default bounded trend
+selection without persisting the candidate policy or incident state. The
+response is explicitly marked `preview`, contains no dispatchable
+`notifications`, and cannot consume or advance the Durable Object suppression
+window. Use the existing `GET /api/health/alerts?preview=1` to inspect the
+saved policy without consuming incident state.
+
 每个活动告警还提供 `suppressionRemainingMs`：当前规则处于抑制窗口内时，显示到下一次允许通知的剩余毫秒数；未抑制时为 `null`。它只说明现有窗口，不更改通知时间或事件状态。
 Phase 16 adds `suppressionUntil`, the UTC instant when the active suppression
 window ends. It is null when notification is not suppressed or the deadline
@@ -52,6 +62,20 @@ neither node identity nor raw measurements.
 ```
 
 最多 8 条规则，ID 为小写字母开头、至多 32 位字母数字/下划线/连字符且不可重复。对象仅接受已知字段。`minSamples` 为 3–40 的整数；`suppressSeconds` 为 60–86400 的整数。三个 metric：
+
+每条规则可选 `minMatchedPercent`（0–100），限制本次选择中需命中规则的节点占比才开启或维持告警事件。分母是本次选择的全部节点（包括证据未知节点），因此证据不完整会保守地降低命中占比；不设置时保持原有“至少一个节点命中即触发”行为。该门槛同时用于确认恢复：仅当所选节点证据完整且命中占比低于门槛时关闭事件并发出恢复码。原始 `matchedNodes` 仍报告逐节点阈值命中数，不等同于规则级事件是否触发。修改该字段会重置同 ID 规则的现有事件状态。
+
+Phase 30 adds optional `recoveryThreshold` hysteresis. While an incident is
+active, it remains `recovery_pending` until complete eligible evidence crosses
+the recovery boundary; no recovery notification is emitted while it remains on
+the incident side of that boundary. For `success-rate-below`, recovery must be
+strictly greater than the trigger threshold and at most 100. For
+`latency-above`, it must be nonnegative and strictly lower than the trigger
+threshold. For `decline-at-least`, it must be positive and strictly lower than
+the trigger magnitude. Omitting the field preserves immediate recovery at the
+original trigger boundary. Changing it resets the incident signature. This
+changes incident lifecycle only; it does not alter threshold matching,
+evidence eligibility, suppression duration or measurement scheduling.
 
 | metric | 比较 | threshold |
 | --- | --- | --- |

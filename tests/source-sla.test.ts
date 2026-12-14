@@ -22,10 +22,16 @@ test('policy preview compares the same observations and includes changes in reas
   assert.deepEqual(preview.changes.map(row => row.sourceId), ['breach', 'missing', 'threshold']);
   assert.deepEqual(preview.changes[0].before.findingCodes, [failure]);
   assert.deepEqual(preview.changes[0].after.findingCodes, [failure, 'SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].introducedFindings, ['SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].clearedFindings, []);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['staleAfterMs']);
   assert.equal(preview.changes[1].before.unknownReason, 'insufficient_attempts');
   assert.equal(preview.changes[1].after.unknownReason, 'missing_success_timestamp');
+  assert.deepEqual(preview.changes[1].relevantPolicyDimensions, ['minimumAttempts']);
   assert.equal(preview.changes[2].before.status, 'within_sla');
   assert.equal(preview.changes[2].after.status, 'breached');
+  assert.deepEqual(preview.changes[2].introducedFindings, ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
+  assert.deepEqual(preview.changes[2].relevantPolicyDimensions, ['maximumFailureRate']);
   assert.equal(preview.baseline.breached, 1);
   assert.deepEqual(preview.candidate, { policy, breached: 2, withinSla: 1, unknown: 2 });
   assert.doesNotMatch(JSON.stringify(preview), /PRIVATE|disabled|unchanged/);
@@ -39,7 +45,20 @@ test('relaxing a policy can resolve breaches or leave a source without sufficien
     { id: 'stale', enabled: true, observation: success(8, 7, now - 8 * 86_400_000) }], policy, now);
   assert.deepEqual(preview.changes.map(row => [row.before.status, row.after.status]),
     [['breached', 'unknown'], ['breached', 'within_sla']]);
+  assert.deepEqual(preview.changes[0].clearedFindings, ['SLA_SYNC_FAILURE_RATE_EXCEEDED']);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['minimumAttempts', 'maximumFailureRate']);
+  assert.deepEqual(preview.changes[1].clearedFindings, ['SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[1].relevantPolicyDimensions, ['staleAfterMs']);
   assert.deepEqual(compareSourceSla([], policy, now).changes, []);
+});
+
+test('policy preview can identify multiple independently relevant dimensions', () => {
+  const candidate = { version: 1, minimumAttempts: 2, maximumFailureRate: 0.25, staleAfterMs: 60_000 };
+  const preview = compareSourceSla([{ id: 'joint', enabled: true, observation: success(3, 2, now - 60_001) }], candidate, now);
+  assert.equal(preview.changes[0].before.status, 'unknown');
+  assert.equal(preview.changes[0].after.status, 'breached');
+  assert.deepEqual(preview.changes[0].introducedFindings, ['SLA_SYNC_FAILURE_RATE_EXCEEDED', 'SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['staleAfterMs', 'minimumAttempts']);
 });
 
 test('source SLA keeps insufficient and disabled sources unknown and reports threshold breaches', () => {
@@ -61,6 +80,61 @@ test('source SLA keeps insufficient and disabled sources unknown and reports thr
   assert.equal(result.sources.find(row => row.sourceId === 'met')?.attemptsBelowMinimum, 0);
   assert.equal(result.sources.find(row => row.sourceId === 'met')?.failureRateMarginPercentagePoints, 30);
   assert.equal(result.sources.find(row => row.sourceId === 'failed')?.failureRateMarginPercentagePoints, -30);
+});
+
+test('source SLA recommends a bounded next action from the actual evaluation state', () => {
+  const result = evaluateSourceSla([
+    { id: 'disabled', enabled: false, observation: success(10, 10) },
+    { id: 'insufficient', enabled: true, observation: success(2, 2) },
+    { id: 'missing-time', enabled: true, observation: { attempts: 5, successes: 4 } },
+    { id: 'stale', enabled: true, observation: success(5, 5, now - 8 * 86_400_000) },
+    { id: 'failures', enabled: true, observation: success(5, 1) },
+    { id: 'both', enabled: true, observation: success(5, 1, now - 8 * 86_400_000) },
+    { id: 'healthy', enabled: true, observation: success(5, 5) },
+  ], undefined, now);
+  const byId = new Map(result.sources.map(row => [row.sourceId, row.recommendedAction]));
+  assert.deepEqual(byId.get('disabled'), { code: 'review_sync_configuration', consecutiveSuccessesToRecover: null });
+  assert.deepEqual(byId.get('insufficient'), { code: 'collect_minimum_attempts', consecutiveSuccessesToRecover: null });
+  assert.deepEqual(byId.get('missing-time'), { code: 'verify_success_observation', consecutiveSuccessesToRecover: null });
+  assert.deepEqual(byId.get('stale'), { code: 'sync_stale_source', consecutiveSuccessesToRecover: 1 });
+  assert.deepEqual(byId.get('failures'), { code: 'continue_successful_syncs', consecutiveSuccessesToRecover: 3 });
+  assert.deepEqual(byId.get('both'), { code: 'sync_and_review_failures', consecutiveSuccessesToRecover: 3 });
+  assert.deepEqual(byId.get('healthy'), { code: 'continue_monitoring', consecutiveSuccessesToRecover: null });
+  assert.doesNotMatch(JSON.stringify(result), /https?:|password|private/i);
+});
+
+test('source SLA policy preview applies strict per-source overrides and attributes the changed threshold', () => {
+  const rows = [
+    { id: 'critical', enabled: true, observation: success(5, 5, now - 60_001) },
+    { id: 'ordinary', enabled: true, observation: success(5, 5, now - 60_001) },
+  ];
+  const policy = { version: 1 as const, staleAfterMs: 7 * 86_400_000, minimumAttempts: 5,
+    maximumFailureRate: 0.5, sourceOverrides: { critical: { staleAfterMs: 60_000 } } };
+  const candidate = evaluateSourceSla(rows, policy, now);
+  assert.equal(candidate.sources.find(source => source.sourceId === 'critical')?.status, 'breached');
+  assert.equal(candidate.sources.find(source => source.sourceId === 'ordinary')?.status, 'within_sla');
+  assert.deepEqual(candidate.policy, policy);
+
+  const preview = compareSourceSla(rows, policy, now);
+  assert.deepEqual(preview.changes.map(change => change.sourceId), ['critical']);
+  assert.deepEqual(preview.changes[0].introducedFindings, ['SLA_SYNC_SUCCESS_STALE']);
+  assert.deepEqual(preview.changes[0].relevantPolicyDimensions, ['staleAfterMs']);
+  assert.equal(preview.baseline.withinSla, 2);
+  assert.equal(preview.candidate.breached, 1);
+});
+
+test('source SLA overrides are strict, bounded and must reference a supplied source', () => {
+  const valid = JSON.parse('{"version":1,"staleAfterMs":60000,"minimumAttempts":5,"maximumFailureRate":0.5,"sourceOverrides":{"__proto__":{"minimumAttempts":1}}}');
+  const normalized = validateSourceSlaPolicy(valid);
+  assert.equal(normalized.sourceOverrides?.['__proto__']?.minimumAttempts, 1);
+  assert.throws(() => evaluateSourceSla([], normalized, now), /未知来源/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: {} } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { staleAfterMs: 0 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { minimumAttempts: 101 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { maximumFailureRate: 1.1 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: { source: { attempts: 1 } } }), /策略无效/);
+  assert.throws(() => validateSourceSlaPolicy({ ...valid, sourceOverrides: Object.fromEntries(
+    Array.from({ length: 101 }, (_, index) => [`source-${index}`, { minimumAttempts: 1 }])) }), /策略无效/);
 });
 
 test('source SLA exposes failure-rate margin as diagnostic headroom only', () => {

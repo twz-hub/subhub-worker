@@ -98,6 +98,43 @@ alternative. An empty list means no selected format has blocked nodes or only
 one format was evaluated. These are compatibility estimates, not claims that
 the resulting client configurations are semantically equivalent.
 
+## Phase 27 ready-only export selection
+
+`filterExportReadyNodes(nodes, format)` applies the same concrete diagnostic
+used by the preview and returns only nodes whose status is `lossless` and
+whose known required credentials are present. This helper is intended for
+explicit opt-in export paths, not as a change to default exports. It validates
+the format and each node using the same bounded field/identifier rules and
+accepts at most 5,000 inventory rows. The result contains the original node
+objects for eligible entries and mutually exclusive exclusion counts: an
+`unsupported` diagnostic is counted first, then missing credentials, then
+`partial` loss. The three counts plus returned node count equal the input
+length. It does not alter inventory or make client-runtime compatibility
+claims.
+
+## Phase 28 lossless format assignment
+
+`planExportFormatAssignments(nodes, formats)` plans a bounded assignment of
+each node to the first caller-ordered format whose diagnostic is `lossless`
+and has no missing known credentials. Nodes with no qualifying format appear
+in `unassignedNodeIds`; they are never silently assigned to a lossy format.
+The result groups node IDs by the requested formats and preserves input node
+order within each group. It accepts at most 500 nodes and one to five unique
+supported formats, validates node IDs and detail fields using the preview's
+existing rules, and rejects duplicate node IDs. It returns no node values or
+credentials and does not perform an export or mutate inventory. The caller's
+format order is meaningful: put the preferred output first, followed by
+acceptable fallbacks.
+
+The administrator-only compatibility endpoint exposes this as
+`GET /api/export/compatibility?assignment=1&formatOrder=singbox,clash,links`.
+`formatOrder` is a comma-separated, unique list of supported formats with at
+most five entries; when omitted, the endpoint's default format order is used.
+The plan covers the same bounded active selection and returns IDs only. It
+applies the template for the preferred first format to that selection before
+planning; per-format templates remain evaluated separately in the regular
+preview. It is advisory and does not guarantee byte-for-byte output.
+
 | `coverageBand` | Evaluated sample |
 | --- | --- |
 | `no_samples` | Empty |

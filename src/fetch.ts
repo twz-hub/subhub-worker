@@ -7,6 +7,18 @@ export const MAX_DNS_BODY = 64 * 1024;
 export const MAX_DNS_ANSWERS = 64;
 const REMOTE_TIMEOUT_MS = 20_000;
 const MAX_REMOTE_TIMEOUT_MS = 60_000;
+const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504]);
+
+async function waitBeforeRetry(signal: AbortSignal, remaining: () => number): Promise<void> {
+  const delay = Math.min(100, remaining());
+  if (signal.aborted || delay <= 0) throw new PublicError('无法连接远程服务或请求超时');
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, delay);
+    const abort = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); reject(new PublicError('无法连接远程服务或请求超时')); };
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  if (signal.aborted) throw new PublicError('无法连接远程服务或请求超时');
+}
 
 // DNS, redirects and response streaming share one budget. A fetch() timeout
 // alone does not protect against a response that sends headers and never ends.
@@ -63,10 +75,11 @@ function isDnsAddress(value: unknown, type: 'A' | 'AAAA'): value is string {
   } catch { return false; }
 }
 
-export async function readLimited(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<string> {
-  if (!body) return '';
+export async function readLimitedData(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<{ text: string; bytes: Uint8Array }> {
+  if (!body) return { text: '', bytes: new Uint8Array() };
   const reader = body.getReader(), decoder = new TextDecoder();
   let size = 0, text = '';
+  const chunks: Uint8Array[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interrupted: AppSignal | undefined;
   let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
@@ -95,9 +108,13 @@ export async function readLimited(body: ReadableStream<Uint8Array> | null, limit
       if (chunk.done) break;
       size += chunk.value.byteLength;
       if (size > limit) { void reader.cancel().catch(() => {}); throw new PublicError(`响应超过 ${limit / 1024 / 1024} MiB 限制`); }
+      chunks.push(chunk.value);
       text += decoder.decode(chunk.value, { stream: true });
     }
-    return text + decoder.decode();
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return { text: text + decoder.decode(), bytes };
   } finally {
     if (timer) clearTimeout(timer);
     if (abort) signal?.removeEventListener('abort', abort);
@@ -106,6 +123,9 @@ export async function readLimited(body: ReadableStream<Uint8Array> | null, limit
     if (interrupted && pendingRead) await pendingRead.catch(() => {});
     reader.releaseLock();
   }
+}
+export async function readLimited(body: ReadableStream<Uint8Array> | null, limit = MAX_BODY, timeoutMs = 0, signal?: AbortSignal): Promise<string> {
+  return (await readLimitedData(body, limit, timeoutMs, signal)).text;
 }
 export function publicURL(input: string, httpsOnly = false): URL {
   let url: URL;
@@ -177,13 +197,24 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
     ? Math.min(MAX_REMOTE_TIMEOUT_MS, Math.max(1, Math.trunc(requestedTimeout))) : REMOTE_TIMEOUT_MS;
   return withDeadline(timeout, async (signal, remaining) => {
   for (let hops = 0; hops < 6; hops++) {
-    await assertPublicAddress(url, signal, remaining);
     let response: Response;
-    try {
-      const headers = new Headers(forwardedHeaders);
-      headers.set('User-Agent', 'clash-verge/v2.0.0 SubHub-Worker');
-      response = await checkedFetch(url, { headers, redirect: 'manual' }, signal, egress);
-    } catch { throw new PublicError('无法连接远程服务或请求超时'); }
+    for (let attempt = 0; ; attempt++) {
+      await assertPublicAddress(url, signal, remaining);
+      try {
+        const headers = new Headers(forwardedHeaders);
+        headers.set('User-Agent', 'clash-verge/v2.0.0 SubHub-Worker');
+        response = await checkedFetch(url, { headers, redirect: 'manual' }, signal, egress);
+      } catch (error) {
+        if (error instanceof TypeError && attempt === 0 && !signal.aborted) { await waitBeforeRetry(signal, remaining); continue; }
+        throw new PublicError('无法连接远程服务或请求超时');
+      }
+      if (attempt === 0 && TRANSIENT_UPSTREAM_STATUSES.has(response.status)) {
+        cancelBody(response.body);
+        await waitBeforeRetry(signal, remaining);
+        continue;
+      }
+      break;
+    }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       cancelBody(response.body);
       if (options.redirects === false) throw new PublicError('接口发生重定向，请使用最终 HTTPS 地址');
@@ -203,7 +234,10 @@ export async function fetchSubscription(env: RemoteHttpPolicy, input: string, op
     }
     if (!response.ok) { cancelBody(response.body); throw new PublicError(`远程服务返回 HTTP ${response.status}`); }
     if (Number(response.headers.get('Content-Length')) > MAX_BODY) { cancelBody(response.body); throw new PublicError('远程响应超过 8 MiB 限制'); }
-    try { return { text: await readLimited(response.body, MAX_BODY, remaining(), signal), headers: response.headers }; }
+    try {
+      const data = await readLimitedData(response.body, MAX_BODY, remaining(), signal);
+      return { ...data, headers: response.headers, status: response.status };
+    }
     catch (error) {
       if (signal.aborted || error instanceof AppSignal && error.code === 'REQUEST_BODY_TIMEOUT') {
         throw new PublicError('无法连接远程服务或请求超时');

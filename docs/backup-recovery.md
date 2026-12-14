@@ -150,6 +150,32 @@ secret, Durable Object state, or a complete D1 schema/database. Treat a complete
 D1 disaster-recovery plan as a separate task. Existing target accounts and
 personal approvals are intentionally retained by business restore.
 
+### Phase 28 — Refresh changed daily snapshots
+
+The automatic backup for the current date is a rolling daily snapshot, not a
+first-write-of-the-day snapshot. The scheduler keeps its existing daily
+cadence; an administrator can also call `POST /api/backups/refresh` with
+`{"confirmed":true}` after an important same-day change. Either run replaces
+that day's chunks, size, creation time and SHA-256 in one D1 batch only when
+business data changed. An unchanged, verified snapshot performs no writes.
+The seven-date retention policy is unchanged. Existing corruption still fails
+closed instead of being overwritten, so a damaged same-day backup must be
+investigated rather than silently discarded. This improves recovery point
+freshness without retaining multiple copies for one date; keep independent
+encrypted exports for protection against same-database loss.
+
+### Phase 30 — Bind stored restore to its preview
+
+Stored restore previews include `contentSha256`, a SHA-256 digest over the
+exact verified backup body used to build the preview. To restore that stored
+backup, send `POST /api/backups/restore` with
+`{"name":"subhub-auto-20261214.json","confirmed":true,"expectedSha256":"<contentSha256>"}`.
+The worker re-reads and validates the named backup immediately before preparing
+restore; if the snapshot has changed since preview, it fails closed and
+requires a new preview and confirmation. The digest binds confirmation to
+content; it is not an authorization token or a substitute for restore audit
+and data-lock controls.
+
 ## Archive a downloaded business backup
 
 Use Node 22.12 or later, an explicitly selected downloaded JSON file, and a new
@@ -264,3 +290,11 @@ count. Status counts partition restored nodes; timestamp and history presence
 each partition them independently. Evidence is counted after normalization,
 deduplication and invalid-node filtering. This does not validate that a
 measurement is fresh or usable and includes no node identity or measurements.
+
+When equivalent node identities collapse, restore keeps the normal deterministic
+keeper (manual/oldest/ID precedence) and merges health evidence as before. If
+that keeper has country `OTHER`, it inherits the first known country in that
+same deterministic order; if its node group is empty, it inherits the first
+nonempty group. Existing keeper country and group values are never overwritten.
+This avoids discarding useful labels without changing keeper identity or
+automatically merging node connection details.

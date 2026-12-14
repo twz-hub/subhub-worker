@@ -4,6 +4,8 @@
 
 The default version-1 policy requires at least five observed attempts, allows a failure rate up to 50%, and marks the last successful sync stale after seven days. A failure rate strictly above the allowed threshold or a last successful sync strictly older than the stale bound is a breach. Policy bounds are 60 seconds through 30 days, one through 100 attempts, and a failure rate between zero and one. Unknown keys and malformed policies are rejected.
 
+A candidate policy may include `sourceOverrides`, keyed by source ID, with at most 100 entries. Each override must set at least one of `staleAfterMs`, `minimumAttempts`, or `maximumFailureRate`; each supplied threshold uses the same bounds as the corresponding global threshold. Unknown override keys, malformed IDs, and overrides that do not match a source in the evaluated rows are rejected. Overrides affect only that source's candidate evaluation and preview attribution; they are not persisted and do not trigger synchronization, retries, or scheduling changes.
+
 Disabled sources remain `unknown`. The minimum attempt count gates failure-rate findings. An enabled source below that count remains `unknown` unless its last recorded success is already stale, in which case the stale finding takes precedence. A source with no successful observation cannot be declared stale because there is no reliable retained start boundary for its service expectation. Hash-hit ratios do not affect SLA. Output contains source IDs, bounded counters, fixed finding codes, and policy. Provider URLs, names, error text, traffic headers and credentials are omitted.
 
 If retained observations report successes but have no usable `lastSyncAt` (including a timestamp later than report generation), the source is also `unknown` with `dataQuality: "missing_success_timestamp"`; it is not silently counted as within SLA. Independently observable failure-rate breaches still take precedence and remain `breached`. This is a conservative compatibility rule for incomplete/legacy telemetry; it does not rewrite observation state.
@@ -157,13 +159,19 @@ These summaries do not change findings or schedule a sync.
 { "version": 1, "staleAfterMs": 86400000, "minimumAttempts": 10, "maximumFailureRate": 0.25 }
 ```
 
-与 `GET /api/subs/sla` 一样，按 ID 升序读取前 100 个来源。以同一组观测和同一 `generatedAt` 比较默认策略 `baseline` 和候选策略 `candidate`，各自返回策略和 `withinSla`、`breached`、`unknown` 数量。`changes` 按来源 ID 列出判定状态、未知原因或违约码有变化的来源，附 `before`、`after`。只有阈值余量变化时不会列入。`enabledSources` 为零时所有来源仍停用，变更列表为空。
+与 `GET /api/subs/sla` 一样，按 ID 升序读取前 100 个来源。以同一组观测和同一 `generatedAt` 比较默认策略 `baseline` 和候选策略 `candidate`，各自返回策略和 `withinSla`、`breached`、`unknown` 数量。`changes` 按来源 ID 列出判定状态、未知原因或违约码有变化的来源，附 `before`、`after`、新增/清除的 `introducedFindings` 与 `clearedFindings`，以及影响该来源判定的 `relevantPolicyDimensions`（固定为 `staleAfterMs`、`minimumAttempts`、`maximumFailureRate` 的子集）。归因通过每次只应用一个变化维度并与基线比较确定；只有该维度单独就改变该来源判定时才列入。多个维度可同时独立相关；若变化只在多个阈值联合作用时出现，则不强行归因。只有阈值余量变化时不会列入。`enabledSources` 为零时所有来源仍停用，变更列表为空。
 
 接口沿用原有策略边界，拒绝查询参数、缺失或多余字段。`dryRun` 恒为真，不保存策略，不触发同步。只读预览使用重负载限流额度。
 
 ## 二十八期 达标来源的失败违约距离
 
 `summary.withinSlaFailureBreachDistance` 将 `within_sla` 来源按再连续失败多少次会越过失败率门槛分组：`oneFailure`、`twoFailures`、`threeOrMoreFailures`，另列 `noFiniteBreach`（策略不可能通过有限失败达到失败率阈值）与 `counterLimit`（计数上限无法安全投影）。五项之和等于 `summary.withinSla`。此为累计窗口的数学投影，不预测失败发生、时间或来源可用性，不改变 SLA 判定或同步。
+
+## 三十期 来源级下一步建议
+
+每个 `sources[]` 项新增 `recommendedAction`，按该来源当前 `status`、未知原因及固定违约码给出一个操作建议，而不是额外的汇总计数。停用来源建议 `review_sync_configuration`，不表示启用远程抓取；样本不足建议 `collect_minimum_attempts`；缺少最近成功时间建议 `verify_success_observation`；仅陈旧违约建议 `sync_stale_source`；失败率违约且有恢复路径建议 `continue_successful_syncs`，同时陈旧与失败率违约建议 `sync_and_review_failures`。失败容忍度为零且已有失败时建议 `review_failure_tolerance`；符合 SLA 的来源建议 `continue_monitoring`。
+
+建议同时带 `consecutiveSuccessesToRecover`：存在失败率违约时复用当前策略下的最少连续成功数；陈旧且无失败率违约时表示刷新成功记录所需的一次成功；未知、已达标或无有限恢复路径时为 `null`。这是固定码的排障指引，不触发同步、不修改策略或调度。
 
 # API 接入
 

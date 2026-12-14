@@ -24,6 +24,26 @@ remains false.
 
 `src/source-failover-v2.ts` produces a bounded, deterministic administrator advisory from retained sync observations. A policy declares a primary source and up to eight ordered backup source IDs per group. A backup is eligible only when it has enough attempts, a bounded failure rate, a recent successful sync, and no active sync error.
 
+Phase 28 adds the optional policy field `backupSelection`. The default
+`configured_order` preserves first-eligible selection in the configured list.
+Set `freshest_success` to select the eligible backup with the greatest
+remaining success-evidence freshness window; ties preserve configured order.
+The choice applies to both the recommendation and the projected next
+replacement if that selected source becomes unavailable. `backupPriorityIndex`
+continues to identify the original configured position. This changes only the
+advisory candidate, not eligibility, cooldown, subscription ownership, or
+traffic. Older policies that omit the field retain configured-order behavior.
+
+Phase 29 adds `backupSelection: "lowest_failure_rate"`. Among currently
+eligible backups, the planner prefers the lowest observed cumulative failure
+rate. Equal rates prefer the source with more remaining success-evidence
+freshness, then the earlier configured backup. This policy is applied
+consistently to both initial recommendations and single-source-loss replacement
+scenarios. The existing `minAttempts` gate still applies before ranking, so a
+low rate from too few observations cannot become a candidate. Omitted policy
+and `configured_order` behavior remain unchanged. This remains advisory and
+does not switch traffic or alter cooldown state.
+
 The planner never fetches a source, mutates subscriptions, changes node ownership, or switches traffic. It returns `automaticSwitching: false`; `failover_recommended` is a notification/selection suggestion for a separately authorized workflow. `quota_limited` and `parse_failed` primary errors are held rather than switching automatically, because they do not prove a provider outage. A cooldown suppresses duplicate notifications but retains the candidate in the decision.
 
 Each decision exposes a fixed `primaryReason` in addition to the overall `reason`, which may describe a backup recommendation or cooldown. Primary active errors map to distinct fixed values (`PRIMARY_QUOTA_LIMITED`, `PRIMARY_PARSE_FAILED`, `PRIMARY_FETCH_FAILED`, or `PRIMARY_SYNC_FAILED`) without changing the existing decision flow.

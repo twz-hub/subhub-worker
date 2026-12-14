@@ -58,6 +58,15 @@ export interface ExportCompatibilityPlan {
   }>;
 }
 
+export interface ExportFormatAssignmentPlan {
+  version: 1;
+  scope: 'bounded_lossless_export_format_assignment';
+  formats: ExportCompatibilityFormat[];
+  assignments: Array<{ format: ExportCompatibilityFormat; nodeIds: string[] }>;
+  assignedNodes: number;
+  unassignedNodeIds: string[];
+}
+
 const compareText = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
 const sort = (values: Iterable<string>) => [...new Set(values)].sort(compareText);
 const sortedCounts = (counts: Map<string, number>) => [...counts].sort(([left], [right]) => compareText(left, right))
@@ -226,6 +235,47 @@ function diagnostic(format: ExportCompatibilityFormat, detail: Record<string, un
 export function diagnoseExportCompatibility(input: unknown, format: ExportCompatibilityFormat): ExportCompatibilityDiagnostic {
   if (!EXPORT_COMPATIBILITY_FORMATS.includes(format)) throw new PublicError('导出格式无效');
   return diagnostic(format, validateNode(input).detail);
+}
+
+export function filterExportReadyNodes<T extends ExportCompatibilityNode>(input: T[], format: ExportCompatibilityFormat): {
+  nodes: T[]; excluded: { partial: number; unsupported: number; missingCredentials: number };
+} {
+  if (!Array.isArray(input) || input.length > 5000) throw new PublicError('导出兼容性范围无效');
+  if (!EXPORT_COMPATIBILITY_FORMATS.includes(format)) throw new PublicError('导出格式无效');
+  const nodes: T[] = [];
+  const excluded = { partial: 0, unsupported: 0, missingCredentials: 0 };
+  for (const node of input) {
+    const item = diagnostic(format, validateNode(node).detail);
+    if (item.status === 'unsupported') excluded.unsupported++;
+    else if (item.missingCredentialCount > 0) excluded.missingCredentials++;
+    else if (item.status === 'partial') excluded.partial++;
+    else nodes.push(node);
+  }
+  return { nodes, excluded };
+}
+
+export function planExportFormatAssignments(input: unknown, formats: readonly ExportCompatibilityFormat[]): ExportFormatAssignmentPlan {
+  if (!Array.isArray(input) || input.length > EXPORT_COMPATIBILITY_LIMITS.nodes || !Array.isArray(formats) ||
+      !formats.length || formats.length > EXPORT_COMPATIBILITY_FORMATS.length) {
+    throw new PublicError('导出兼容性范围无效');
+  }
+  if (formats.some(format => !EXPORT_COMPATIBILITY_FORMATS.includes(format)) || new Set(formats).size !== formats.length) {
+    throw new PublicError('导出格式无效');
+  }
+  const nodes = input.map(validateNode);
+  if (new Set(nodes.map(node => node.id)).size !== nodes.length) throw new PublicError('导出兼容性输入无效');
+  const assignments = formats.map(format => ({ format, nodeIds: [] as string[] }));
+  const unassignedNodeIds: string[] = [];
+  for (const node of nodes) {
+    const assignment = formats.find(format => {
+      const item = diagnostic(format, node.detail);
+      return item.status === 'lossless' && item.missingCredentialCount === 0;
+    });
+    if (assignment === undefined) unassignedNodeIds.push(node.id);
+    else assignments[formats.indexOf(assignment)].nodeIds.push(node.id);
+  }
+  return { version: 1, scope: 'bounded_lossless_export_format_assignment', formats: [...formats], assignments,
+    assignedNodes: nodes.length - unassignedNodeIds.length, unassignedNodeIds };
 }
 
 export function hasExportIssue(item: ExportCompatibilityDiagnostic): boolean {

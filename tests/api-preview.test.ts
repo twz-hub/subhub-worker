@@ -140,6 +140,28 @@ test('client previews match downloaded groups and share one cached inventory sna
   assert.equal(previewLoads, 2);
 });
 
+test('format export can opt into lossless credential-complete nodes only', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.addNode('complete-ss', { type: 'ss', server: 'complete.example.test', port: 443,
+    cipher: 'aes-128-gcm', password: 'synthetic-password' });
+  db.addNode('partial-vless', { type: 'vless', server: 'partial.example.test', port: 443,
+    uuid: '11111111-1111-4111-8111-111111111111', network: 'ws', path: '/', flow: '' });
+  const env = { DB: db } as unknown as Env;
+  const context = (path: string) => ({ env, url: new URL(path, 'https://exports.example.invalid'),
+    request: new Request(new URL(path, 'https://exports.example.invalid')), data: {} } as Context);
+  const regular = await apiRoutes['GET /api/export/yaml'](context('/api/export/yaml'));
+  const selected = await apiRoutes['GET /api/export/yaml'](context('/api/export/yaml?readyOnly=1'));
+  const regularText = await regular.text(), selectedText = await selected.text();
+  assert.match(regularText, /partial-vless/);
+  assert.match(selectedText, /complete-ss/);
+  assert.doesNotMatch(selectedText, /partial-vless/);
+  assert.equal(selected.headers.get('X-Subhub-Export-Selection'), 'ready-only');
+  assert.deepEqual(JSON.parse(selected.headers.get('X-Subhub-Export-Excluded') || '{}'),
+    { partial: 1, unsupported: 0, missingCredentials: 0 });
+  await assert.rejects(apiRoutes['GET /api/export/yaml'](context('/api/export/yaml?readyOnly=0')), /无损导出筛选参数无效/);
+});
+
 for (const firstTarget of ['clash', 'base64']) {
   test(`Base64 preview survives grouped export limits when ${firstTarget} is requested first`, async t => {
     const db = new MemoryD1();

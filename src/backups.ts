@@ -8,6 +8,7 @@ import { isImportSource } from './source-groups';
 import { normalizeNodeMergePolicy } from './node-merge-policy';
 import { normalizeHealthAlertRules } from './health-alerts';
 import { normalizeSourcePreflightPolicy } from './source-preflight';
+import { normalizePoolFairnessPolicy } from './pool-fairness';
 
 function observationOrder(value: string | null): string {
   if (!value) return '';
@@ -42,6 +43,7 @@ export function normalizeSettings(data: Record<string, any>) {
   const patch: Record<string, unknown> = {};
   if ('health_alert_rules' in data) patch.health_alert_rules = normalizeHealthAlertRules(data.health_alert_rules);
   if ('source_preflight_policy' in data) patch.source_preflight_policy = normalizeSourcePreflightPolicy(data.source_preflight_policy);
+  if ('pool_fairness_policy' in data) patch.pool_fairness_policy = normalizePoolFairnessPolicy(data.pool_fairness_policy);
   if ('node_merge_policy' in data) patch.node_merge_policy = normalizeNodeMergePolicy(data.node_merge_policy);
   const limits: Record<string, [number, number]> = { check_interval_min: [0, 1440], check_timeout_s: [1, 10],
     auto_disable_n: [0, 99], auto_sync_min: [0, 1440], clash_sync_min: [0, 1440], check_concurrency: [1, 3] };
@@ -103,7 +105,7 @@ async function loadVerifiedBackup(env: Env, name: string) {
     if (!/^[a-f0-9]{64}$/.test(metadata.sha256) || await sha256(body) !== metadata.sha256) throw invalid();
   }
   const integrity = metadata.sha256 === null ? 'legacy-size' as const : 'sha256' as const;
-  try { return { body, payload: parseBackup(body), integrity }; }
+  try { return { body, payload: parseBackup(body), integrity, contentSha256: await sha256(body) }; }
   catch { throw invalid(); }
 }
 
@@ -114,10 +116,19 @@ export async function readVerifiedBackup(env: Env, name: string) {
 
 export async function saveAutoBackup(env: Env) {
   const date = now().slice(0, 10), name = 'subhub-auto-' + date.replace(/-/g, '') + '.json';
-  if (await readVerifiedBackup(env, name)) return;
   const payload = serializeBackup(await backupPayload(env));
+  const existing = await readVerifiedBackup(env, name);
+  const comparable = (body: string) => {
+    const parsed = parseBackup(body);
+    parsed.exported_at = null;
+    if (parsed.settings && typeof parsed.settings === 'object') delete parsed.settings.last_backup_date;
+    return JSON.stringify(parsed);
+  };
+  if (existing && comparable(existing.body) === comparable(payload)) return false;
   const size = textEncoder.encode(payload).byteLength;
-  const statements = [env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?)').bind(name, size, now(), await sha256(payload))];
+  const statements = [env.DB.prepare('DELETE FROM backup_chunks WHERE name=?').bind(name)];
+  statements.push(env.DB.prepare('INSERT INTO backups(name,size,created,sha256) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET size=excluded.size,created=excluded.created,sha256=excluded.sha256')
+    .bind(name, size, now(), await sha256(payload)));
   for (let start = 0, part = 0; start < payload.length; part++) {
     let end = Math.min(start + BACKUP_CHUNK_SIZE, payload.length);
     if (end < payload.length && /[\uD800-\uDBFF]/.test(payload[end - 1])) end--;
@@ -127,6 +138,7 @@ export async function saveAutoBackup(env: Env) {
   statements.push(env.DB.prepare('DELETE FROM backups WHERE name NOT IN(SELECT name FROM backups ORDER BY created DESC LIMIT 7)'));
   statements.push(env.DB.prepare("INSERT INTO settings(key,value) VALUES('last_backup_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(date)));
   await env.DB.batch(statements);
+  return true;
 }
 
 async function prepareRestore(payload: Record<string, any>, env?: Env) {
@@ -252,6 +264,8 @@ async function prepareRestore(payload: Record<string, any>, env?: Env) {
         last_check: health.last_check, fail_streak: health.fail_streak,
         clash_delay_ms: clash.clash_delay_ms, clash_delay_at: clash.clash_delay_at,
         history: latestHistory(group) });
+      if (keeper.country === 'OTHER') keeper.country = group.find(node => node.country !== 'OTHER')?.country ?? keeper.country;
+      if (!keeper.node_group) keeper.node_group = group.find(node => node.node_group)?.node_group ?? keeper.node_group;
       mergedDuplicateNodes += group.length - 1;
     }
     nodes.push(keeper); restoredIds.set(fp, keeper.id);
@@ -358,7 +372,16 @@ export async function previewStoredBackupRestore(env: Env, name: string) {
   if (!backup) return null;
   const preview = await previewParsedBackupRestore(backup.payload);
   if (backup.integrity === 'legacy-size') preview.reviewReasons.push('LEGACY_SIZE_ONLY');
-  return { ...preview, integrity: backup.integrity };
+  return { ...preview, integrity: backup.integrity, contentSha256: backup.contentSha256 };
+}
+
+export async function restoreStoredBackup(env: Env, name: string, confirmation: Record<string, unknown>) {
+  if (confirmation?.confirmed !== true || typeof confirmation.expectedSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(confirmation.expectedSha256)) throw new PublicError('备份恢复确认无效，请重新预览并确认');
+  const backup = await loadVerifiedBackup(env, name);
+  if (!backup) throw new PublicError('备份不存在，请重新选择');
+  if (backup.contentSha256 !== confirmation.expectedSha256) throw new PublicError('备份内容已变化，请重新预览并确认');
+  return restoreBackup(env, backup.payload);
 }
 
 export async function restoreBackup(env: Env, payload: Record<string, any>) {

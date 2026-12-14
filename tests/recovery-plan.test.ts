@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildRecoveryPlan } from '../src/recovery-plan.ts';
+import { advanceRecoveryDrill, buildRecoveryPlan, confirmRecoveryDrill, createRecoveryDrill,
+  getRecoveryDrill } from '../src/recovery-plan.ts';
 
 test('recovery plan orders all synthetic checks with dependencies and a pre-restore checkpoint', () => {
   const plan = buildRecoveryPlan({ version: 1 });
@@ -71,4 +72,42 @@ test('recovery plan rejects ambiguous or unbounded requests with a fixed error',
     assert.throws(() => buildRecoveryPlan(input), /^PublicError: 恢复演练计划参数无效$/);
   }
   assert.doesNotMatch(JSON.stringify(buildRecoveryPlan({ version: 1 })), /PRIVATE|password|provider\.example/);
+});
+
+test('recovery drill requires confirmation and advances one persisted synthetic step at a time', async () => {
+  const entries = new Map<string, unknown>();
+  const store = { async get<T>(key: string) { return entries.get(key) as T | undefined; },
+    async put(values: Record<string, unknown>) { for (const [key, value] of Object.entries(values)) entries.set(key, value); } };
+  const dryRun = await createRecoveryDrill(store, { version: 1, checks: ['backup_integrity'] }, 100);
+  assert.equal(dryRun.phase, 'awaiting_confirmation');
+  assert.equal(dryRun.plan.mutationsPerformed, false);
+  await assert.rejects(advanceRecoveryDrill(store, dryRun.id), /恢复演练尚未确认或已结束/);
+  await assert.rejects(confirmRecoveryDrill(store, dryRun.id, false), /恢复演练确认无效/);
+  const ready = await confirmRecoveryDrill(store, dryRun.id, true, 101);
+  assert.equal(ready.phase, 'ready');
+  const first = await advanceRecoveryDrill(store, dryRun.id, 102);
+  assert.equal(first.phase, 'running');
+  assert.equal(first.nextStep, 1);
+  assert.deepEqual(first.completedSteps, ['archive_authentication']);
+  assert.equal(first.startedAt, 102);
+  assert.equal((await getRecoveryDrill(store, dryRun.id))?.nextStep, 1);
+  const second = await advanceRecoveryDrill(store, dryRun.id, 103);
+  assert.equal(second.phase, 'completed');
+  assert.deepEqual(second.completedSteps, ['archive_authentication', 'backup_integrity']);
+  await assert.rejects(advanceRecoveryDrill(store, dryRun.id), /恢复演练尚未确认或已结束/);
+});
+
+test('failed recovery step stops execution and records the modeled rollback point', async () => {
+  const entries = new Map<string, unknown>();
+  const store = { async get<T>(key: string) { return entries.get(key) as T | undefined; },
+    async put(values: Record<string, unknown>) { for (const [key, value] of Object.entries(values)) entries.set(key, value); } };
+  const dryRun = await createRecoveryDrill(store, { version: 1, checks: ['account_retention'], failAt: 'business_restore' });
+  await confirmRecoveryDrill(store, dryRun.id, true);
+  for (let index = 0; index < 3; index++) await advanceRecoveryDrill(store, dryRun.id);
+  const failed = await advanceRecoveryDrill(store, dryRun.id);
+  assert.equal(failed.phase, 'failed');
+  assert.equal(failed.rollbackPoint, 'restore_transaction');
+  assert.equal(failed.errorCode, 'STEP_FAILED');
+  assert.equal(failed.activeStep, 'business_restore');
+  await assert.rejects(advanceRecoveryDrill(store, dryRun.id), /恢复演练尚未确认或已结束/);
 });

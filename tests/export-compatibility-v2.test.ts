@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility } from '../src/export-compatibility-v2.ts';
+import { buildExportCompatibilityPlan, compareFormatReadiness, diagnoseExportCompatibility, filterExportReadyNodes, planExportFormatAssignments } from '../src/export-compatibility-v2.ts';
 import { buildConfig } from '../src/exporter.ts';
 
 test('reports supported formats without exposing values', () => {
@@ -150,6 +150,23 @@ test('blocked diagnostics count distinct issues independently of credential fiel
     assert.equal(single + row.multipleBlockedIssueNodes, row.blockedNodes);
   }
   assert.doesNotMatch(JSON.stringify(plan.byFormat), /secret|private|support-notice|password|uuid/);
+});
+
+test('ready-only export filtering matches diagnostics and returns disjoint exclusion reasons', () => {
+  const nodes = [
+    { id: 'ready', detail: { type: 'trojan', server: 'ready.invalid', port: 443, password: 'secret' }, marker: 1 },
+    { id: 'missing-credential', detail: { type: 'trojan', server: 'missing.invalid', port: 443, password: '' }, marker: 2 },
+    { id: 'partial', detail: { type: 'trojan', server: 'partial.invalid', port: 443, password: 'secret', custom: '' }, marker: 3 },
+    { id: 'unsupported', detail: { type: 'private-protocol', server: 'unsupported.invalid', port: 443 }, marker: 4 },
+  ];
+  const result = filterExportReadyNodes(nodes, 'clash');
+  assert.deepEqual(result.nodes, [nodes[0]]);
+  assert.deepEqual(result.excluded, { partial: 1, unsupported: 1, missingCredentials: 1 });
+  assert.equal(Object.values(result.excluded).reduce((sum, count) => sum + count, result.nodes.length), nodes.length);
+  assert.deepEqual(filterExportReadyNodes(nodes, 'links'), { nodes: [nodes[0]],
+    excluded: { partial: 1, unsupported: 1, missingCredentials: 1 } });
+  assert.throws(() => filterExportReadyNodes(nodes, 'surge' as any), /导出格式无效/);
+  assert.throws(() => filterExportReadyNodes(new Array(5001), 'clash'), /范围无效/);
 });
 
 test('blocked causes count each node once and separate missing fields from unsupported diagnostics', () => {
@@ -473,4 +490,38 @@ test('diagnostic key ordering is locale-independent for stable response contract
   } }, 'clash');
   assert.deepEqual(result.preservedFields, ['TLS', 'client-fingerprint', 'port', 'server', 'type', 'uuid']);
   assert.deepEqual(result.droppedFields, []);
+});
+
+test('assigns each bounded node to its first lossless format in caller order', () => {
+  const nodes = [
+    { id: 'http', detail: { type: 'http', server: 'edge.invalid', port: 443 } },
+    { id: 'xhttp', detail: { type: 'vless', server: 'edge.invalid', port: 443, uuid: 'private', network: 'xhttp', 'xhttp-opts': { path: '/x' } } },
+    { id: 'missing', detail: { type: 'tuic', server: 'edge.invalid', port: 443 } },
+    { id: 'unknown', detail: { type: 'unknown', server: 'edge.invalid', port: 443 } },
+  ];
+  const plan = planExportFormatAssignments(nodes, ['singbox', 'clash', 'links']);
+  assert.deepEqual(plan, {
+    version: 1,
+    scope: 'bounded_lossless_export_format_assignment',
+    formats: ['singbox', 'clash', 'links'],
+    assignments: [
+      { format: 'singbox', nodeIds: ['http'] },
+      { format: 'clash', nodeIds: ['xhttp'] },
+      { format: 'links', nodeIds: [] },
+    ],
+    assignedNodes: 2,
+    unassignedNodeIds: ['missing', 'unknown'],
+  });
+  assert.deepEqual(planExportFormatAssignments([...nodes].reverse(), ['singbox', 'clash', 'links']).unassignedNodeIds,
+    ['unknown', 'missing']);
+  assert.doesNotMatch(JSON.stringify(plan), /edge\.invalid|private|\/x/);
+});
+
+test('rejects invalid assignment ranges, formats, ids and duplicate ids', () => {
+  const node = { id: 'node', detail: { type: 'http', server: 'edge.invalid', port: 443 } };
+  assert.throws(() => planExportFormatAssignments([], []), /范围无效/);
+  assert.throws(() => planExportFormatAssignments([], ['invalid' as never]), /格式无效/);
+  assert.throws(() => planExportFormatAssignments([], ['links', 'links']), /格式无效/);
+  assert.throws(() => planExportFormatAssignments([node, node], ['links']), /输入无效/);
+  assert.throws(() => planExportFormatAssignments(Array.from({ length: 501 }, (_, index) => ({ ...node, id: `node-${index}` })), ['links']), /范围无效/);
 });

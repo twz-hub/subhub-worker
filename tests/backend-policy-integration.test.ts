@@ -206,7 +206,7 @@ test('stored restore preview verifies chunks and redacts normalization results w
 test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutating', async context => {
   const view = fixture(context), before = view.changes();
   for (const prefix of ['/api', '/api/v1']) {
-    for (const path of ['/backups/recovery-plan', '/nodes/pool-fairness', '/alerts/dedup/preview']) {
+    for (const path of ['/backups/recovery-plan', '/nodes/pool-fairness', '/alerts/dedup/preview', '/ops/consistency-repair']) {
       assert.equal((await view.call(prefix + path, undefined, {})).status, 401);
       assert.equal((await view.call(prefix + path, 'reader', {})).status, 403);
       const invalid = await view.call(prefix + path, 'admin', { private: 'PRIVATE' });
@@ -233,7 +233,7 @@ test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutat
   const fairness = await (await view.call('/api/nodes/pool-fairness', 'admin', { capacity: 1,
     subscriptions: [{ id: 'sub-a', demand: 1 }, { id: 'sub-b', demand: 1 }] })).json() as any;
   assert.equal(fairness.schedulerChanged, false);
-  assert.equal(fairness.strategies.length, 3);
+  assert.equal(fairness.strategies.length, 4);
   assert.doesNotMatch(JSON.stringify(fairness), /sub-a|sub-b/);
   const nowMs = Date.now();
   const dedup = await (await view.call('/api/v1/alerts/dedup/preview', 'admin', { version: 1,
@@ -247,6 +247,63 @@ test('cross-domain audit and dry-run tools are admin-only, bounded and non-mutat
   assert.equal(view.stored.has('health-alerts'), false);
   assert.ok(view.queries.every(query => !/backup_chunks|INTO leases/.test(query)));
   assert.equal(view.changes(), before);
+});
+
+test('consistency repair requires a signed dry-run plan and applies missing-reference cleanup with an audit entry', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('UPDATE subscriptions SET node_ids=? WHERE id=?').run('["node-us","missing","missing"]', 'source-a');
+  const before = view.changes();
+  const denied = await view.call('/api/ops/consistency-repair', 'admin', { action: 'apply', confirmed: true, planToken: 'forged' });
+  assert.equal(denied.status, 400);
+  assert.equal(view.changes(), before);
+  const dryRun = await (await view.call('/api/v1/ops/consistency-repair', 'admin', { action: 'plan' })).json() as any;
+  assert.equal(dryRun.dryRun, true);
+  assert.equal(dryRun.removedMissingReferences, 2);
+  assert.doesNotMatch(JSON.stringify(dryRun), /node-us|missing|source-a/);
+  const applied = await (await view.call('/api/ops/consistency-repair', 'admin', {
+    action: 'apply', confirmed: true, planToken: dryRun.planToken,
+  })).json() as any;
+  assert.equal(applied.applied, true);
+  assert.equal(applied.affectedSubscriptions, 1);
+  assert.deepEqual(JSON.parse(view.sqlite.prepare('SELECT node_ids FROM subscriptions WHERE id=?').get('source-a')!.node_ids as string), ['node-us']);
+  const replay = await view.call('/api/ops/consistency-repair', 'admin', {
+    action: 'apply', confirmed: true, planToken: dryRun.planToken,
+  });
+  assert.equal(replay.status, 400);
+  const log = await (await view.call('/api/audit', 'admin')).json() as any;
+  assert.ok(log.entries.some((entry: any) => entry.action === 'POST /api/ops/consistency-repair' && entry.outcome === 'success'));
+});
+
+test('recovery drill API persists dry-run, confirmation, one-step advances and queryable synthetic failures', async context => {
+  const view = fixture(context);
+  assert.equal((await view.call('/api/backups/recovery-drill', undefined, { action: 'create', plan: { version: 1 } })).status, 401);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'reader', { action: 'create', plan: { version: 1 } })).status, 403);
+  const created = await (await view.call('/api/v1/backups/recovery-drill', 'admin', {
+    action: 'create', plan: { version: 1, failAt: 'business_restore' },
+  })).json() as any;
+  assert.equal(created.phase, 'awaiting_confirmation');
+  assert.equal(created.plan.mutationsPerformed, false);
+  const queryPath = `/api/backups/recovery-drill?id=${created.id}`;
+  assert.equal((await view.call(queryPath, 'admin')).status, 200);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).status, 400);
+  const confirmed = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'confirm', id: created.id, confirmed: true,
+  })).json() as any;
+  assert.equal(confirmed.phase, 'ready');
+  const first = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(first.phase, 'running');
+  assert.equal(first.completedSteps.length, 1);
+  const second = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(second.phase, 'running');
+  const checkpoint = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(checkpoint.phase, 'running');
+  const failed = await (await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).json() as any;
+  assert.equal(failed.phase, 'failed');
+  assert.equal(failed.errorCode, 'STEP_FAILED');
+  assert.equal(failed.rollbackPoint, 'restore_transaction');
+  const queried = await (await view.call(queryPath, 'admin')).json() as any;
+  assert.equal(queried.phase, 'failed');
+  assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
 });
 
 test('audit correlates pool evidence with scheduler and source observations without triggering a drill', async context => {
@@ -398,6 +455,14 @@ test('summary-only compatibility matches each filtered format, omits node metada
     assert.equal((await view.call('/api' + path + '&summary=1', account)).status, account ? 403 : 401);
   }
   const full = await (await view.call('/api' + path, 'admin')).json() as any;
+  const assignment = await (await view.call('/api/export/compatibility?assignment=1&formatOrder=links,singbox,clash&limit=2', 'admin')).json() as any;
+  assert.deepEqual(assignment.assignmentPlan.formats, ['links', 'singbox', 'clash']);
+  const assignedCount = assignment.assignmentPlan.assignments.reduce((sum: number, item: any) => sum + item.nodeIds.length, 0);
+  assert.ok(assignedCount + assignment.assignmentPlan.unassignedNodeIds.length <= 2);
+  assert.equal(assignedCount, assignment.assignmentPlan.assignedNodes);
+  assert.doesNotMatch(JSON.stringify(assignment.assignmentPlan), /private\.invalid|PRIVATE/);
+  assert.equal((await view.call('/api/export/compatibility?assignment=1&formatOrder=links,links', 'admin')).status, 400);
+  assert.equal((await view.call('/api/export/compatibility?formatOrder=links', 'admin')).status, 400);
   const summary = await (await view.call('/api/v1' + path + '&summary=1', 'admin')).json() as any;
   assert.equal(summary.summaryOnly, true);
   assert.equal(Object.hasOwn(summary, 'nodes'), false);
@@ -699,7 +764,7 @@ test('source prediction, dedup plans, export diagnostics and usage reports expos
   assert.equal(dedupPlan.counts.groupsWithDuplicateOnlySources, 0);
   assert.equal(dedupPlan.counts.conflictGroupsWithSharedSources, 1);
   assert.deepEqual(dedupPlan.counts.keeperReasons,
-    { manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
+    { field_completeness: 0, manual_priority: 0, pinned_priority: 0, configured_source_priority: 0, created_order: 0, stable_id: 0 });
   const compatibility = await (await view.call('/api/export/compatibility', 'admin')).json() as any;
   assert.equal(compatibility.nodes.length, 2);
   assert.deepEqual(compatibility.formats, ['clash', 'mihomo', 'singbox', 'links', 'base64']);

@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { EXPORT_COMPATIBILITY_FORMATS } from '../src/export-compatibility-v2.ts';
+import { buildConfig, configYAML, exportLinks, toSingboxConfig } from '../src/exporter.ts';
+import { fingerprint, parsePayload } from '../src/parser.ts';
+import type { NodeRecord } from '../src/types.ts';
+
+const detail = { type: 'vless', server: 'edge.example.invalid', port: 443,
+  uuid: '11111111-1111-4111-8111-111111111111', tls: true, network: 'ws', sni: 'tls.example.invalid',
+  'ws-opts': { path: '/client?source=matrix', headers: { Host: 'cdn.example.invalid' } } };
+const node = { id: 'matrix', name: 'Matrix node', detail, type: detail.type, server: detail.server, port: detail.port,
+  disabled: false, pinned: false, status: 'unknown', country: 'OTHER', node_group: '' } as NodeRecord;
+
+function singboxClientRoundTrip(value: unknown) {
+  const config = JSON.parse(JSON.stringify(value)) as { outbounds?: Array<Record<string, any>> };
+  const outbound = config.outbounds?.find(item => item.type === 'vless');
+  assert.ok(outbound);
+  return { detail: { type: outbound.type, server: outbound.server, port: outbound.server_port,
+    uuid: outbound.uuid, tls: outbound.tls?.enabled, sni: outbound.tls?.server_name,
+    network: outbound.transport?.type,
+    'ws-opts': { path: outbound.transport?.path, headers: outbound.transport?.headers } } };
+}
+
+test('Clash format round-trips through the subscription parser', async () => {
+  const output = configYAML(buildConfig([node]).config);
+  const parsed = parsePayload(output);
+  assert.equal(parsed.kind, 'clash');
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(await fingerprint(parsed.nodes[0].detail), await fingerprint(detail));
+});
+
+test('Mihomo format round-trips through its Clash-compatible subscription parser', async () => {
+  const output = configYAML(buildConfig([node]).config);
+  const parsed = parsePayload(output);
+  assert.equal(parsed.kind, 'clash');
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(await fingerprint(parsed.nodes[0].detail), await fingerprint(detail));
+});
+
+test('links format round-trips through the link importer', async () => {
+  const output = exportLinks([node], false, false);
+  const parsed = parsePayload(output.text);
+  assert.equal(output.proxy_count, 1);
+  assert.equal(output.skipped, 0);
+  assert.equal(parsed.kind, 'links');
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(await fingerprint(parsed.nodes[0].detail), await fingerprint(detail));
+});
+
+test('base64 format round-trips through the base64 importer', async () => {
+  const output = exportLinks([node], false, true);
+  const parsed = parsePayload(output.text);
+  assert.equal(output.proxy_count, 1);
+  assert.equal(output.skipped, 0);
+  assert.equal(parsed.kind, 'base64');
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(await fingerprint(parsed.nodes[0].detail), await fingerprint(detail));
+});
+
+test('sing-box format round-trips through the sing-box client JSON model', async () => {
+  assert.deepEqual([...EXPORT_COMPATIBILITY_FORMATS].sort(), ['base64', 'clash', 'links', 'mihomo', 'singbox']);
+  const singbox = toSingboxConfig([node]);
+  assert.equal(singbox.info.skipped, 0);
+  assert.deepEqual(await fingerprint(singboxClientRoundTrip(singbox.config).detail), await fingerprint(detail));
+});

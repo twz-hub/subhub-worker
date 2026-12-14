@@ -16,12 +16,17 @@
 
 - `GET /api/ops/consistency-audit` 有界读取最多 100 个订阅和 5,000 个节点，关联 SLA 观测、订阅节点引用、24 小时测活、备份清单/调度器状态和最多 100 个节点的告警证据。超出库存不会静默截断；告警范围为趋势 API 选出的首批节点。只返回固定问题码、数量、修复说明和固定请求建议，不返回节点/来源标识。快照时间使用应用统一的上海本地时间解析；没有可读时间与没有快照分别报告。建议只读请求可复核数据，恢复演练建议指向合成数据 dry-run，不自动执行修复。
 - `POST /api/subs/sla/preview` 接受完整版本 1 候选 SLA 策略，在同一观测快照比较当前默认和候选门槛。按来源仅列出状态、未知原因或固定违约码发生改变的差异，不保存策略或同步来源。
-- `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，并可与优先级及游标组合。以请求时刻计算边界；恰在边界上的测活仍视为新鲜，未测节点符合年龄筛选。
+- `GET /api/nodes/pool-plan` 可选 `maxAgeMinutes`（1–43200）筛选超过测活年龄的库存，或配合更大的 `maxStaleMinutes`（不高于 43200）将结果限制在有界陈旧窗口内；`pinned=only|exclude` 只选或排除固定节点。筛选可与优先级及游标组合。缺省筛选保持原有行为；以请求时刻计算年龄边界，恰在下限仍视为新鲜，恰在陈旧上限仍符合。
 - `POST /api/backups/restore-preview` 接受 `{ "name": "subhub-auto-20261214.json" }`，只允许选择 `/api/backups` 中的服务端备份名。端点校验备份完整性后，用正式恢复共用的业务规范化和引用合并逻辑报告脱敏影响。缺摘要、显式清空或跳过无效数据均需复核；不读目标库存、不写业务库、不应用可选元数据，亦不保证后续事务可成功。
-- `POST /api/backups/recovery-plan` 接受版本化检查子集及可选 `failAt`，补齐依赖并返回失败位置、后续未执行步骤和回滚点。仅计划演练，不读取备份正文或修改数据。
-- `POST /api/alerts/dedup/preview` 接受最多 200 条最近七天的告警事件和去重/冷却/升级窗口，返回逐事件匿名决策与汇总；策略只作用于本次请求，不持久化状态或投递通知。
-- `POST /api/nodes/pool-fairness` 接受 1–100 个订阅需求和池容量，对比均分、权重分配与按需求比例分配。结果不应用到现有调度器。
-- 三个 POST 拒绝查询参数，要求精确版本/字段集合，适用统一的管理员鉴权、重负载速率预算和 JSON 限制。接口联测验证审计返回的固定建议路径/正文可被实际端点接受。
+- `POST /api/backups/restore` 接受 `{ "name": "subhub-auto-20261214.json", "confirmed": true, "expectedSha256": "<contentSha256>" }`，对预览中完全相同的已存快照做二次完整性校验后再恢复；快照变化时拒绝并要求重新预览。使用此端点恢复的哈希须来自 `/api/backups/restore-preview`。原始上传恢复仍使用 `POST /api/restore`。
+- `POST /api/backups/refresh` 仅接受 `{ "confirmed": true }`，在写锁内生成或刷新当天滚动快照。每日自动调度频率不变；若当天数据变更需要立即推进恢复点，可由管理员显式调用。相同内容不会写库，校验损坏的既有快照会失败关闭。
+- `POST /api/backups/recovery-plan` 保留纯预览。`POST /api/backups/recovery-drill` 创建合成恢复演练，需显式确认后逐步推进；`GET /api/backups/recovery-drill?id=...` 查询状态。检查、恢复、检查点和回滚均仅操作内存合成目标，不读取备份或修改业务库；最多保留 16 次。
+- `POST /api/alerts/dedup/preview` 保留纯预览。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
+- `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
+- `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
+- `GET /api/audit/export` 可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，并与现有筛选组合；仅改变导出选择，不延长保留期。
+- `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
+- 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
 
 ## 完整路由表
 
@@ -33,8 +38,13 @@
 | GET | /api/nodes/pool-plan | admin | 只读有界节点池批次规划 |
 | POST | /api/nodes/pool-fairness | admin | 多订阅节点池配额公平性模拟 |
 | GET | /api/ops/consistency-audit | admin | SLA、节点池、备份及告警跨域一致性审计 |
+| POST | /api/ops/consistency-repair | admin | 生成并确认应用订阅缺失节点引用修复计划 |
 | POST | /api/backups/recovery-plan | admin | 合成数据隔离恢复演练计划，不执行 |
+| GET | /api/backups/recovery-drill | admin | 查询恢复演练状态 |
+| POST | /api/backups/recovery-drill | admin | 创建、确认或推进合成恢复演练 |
 | POST | /api/backups/restore-preview | admin | 校验已存备份并预检业务恢复影响 |
+| POST | /api/backups/restore | admin | 按预览快照哈希确认并恢复已存备份 |
+| POST | /api/backups/refresh | admin | 明确确认生成或刷新当天滚动备份 |
 | POST | /api/alerts/dedup/preview | admin | 同源告警去重、抑制与升级预览 |
 | GET | /api/subs/sla | admin | 已观测订阅同步 SLA 摘要 |
 | POST | /api/subs/sla/preview | admin | 对比默认与候选 SLA 策略，不保存 |
@@ -54,7 +64,7 @@
 | GET | /api/subs/quality | admin | 来源同步质量预测，有界脱敏 |
 | GET | /api/nodes/dedup-preview | admin | 库存身份重复与端点冲突只读预览 |
 | GET | /api/nodes/dedup-plan-v2 | admin | 跨来源去重字段冲突只读计划 |
-| GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览 |
+| GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览与无损格式分配 |
 | GET | /api/distribution/template | admin | 查询声明式导出模板 |
 | POST | /api/distribution/template | admin | 更新声明式导出模板 |
 | GET | /api/config/history | admin | 非密钥策略版本摘要 |
@@ -113,6 +123,7 @@
 | GET | /api/health/scores | admin | 评分解释与有界历史快照 |
 | POST | /api/health/scores/snapshot | admin | 显式保存 DO 评分快照 |
 | GET | /api/health/alerts | admin | 按需规则评估，可能消费 DO 抑制窗口 |
+| POST | /api/health/alerts/preview | admin | 候选健康告警策略只读预览，不消费事件抑制状态 |
 | GET | /api/health/regional | admin | 管理员报告的多地区结果聚合 |
 | POST | /api/health/regional | admin | 手动提交结果，不启动探针 |
 | GET | /api/analytics/health | admin | 面板健康分析 |
