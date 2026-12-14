@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 let activeElement = null;
 class Element {
-  children = []; attributes = {}; events = {}; hidden = false; content = '';
+  children = []; attributes = {}; events = {}; hidden = false; content = ''; selectionStart = 0; selectionEnd = 0; selectionDirection = 'none';
   constructor(tag) { this.tag = tag; }
   set textContent(value) { this.content = String(value); this.children = []; }
   get textContent() { return this.content + this.children.map(child => child.textContent).join(' '); }
@@ -17,6 +17,7 @@ class Element {
   addEventListener(key, value) { this.events[key] = value; }
   contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   focus() { this.focused = true; activeElement = this; }
+  setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
   remove() {}
 }
 const descendants = root => [root, ...root.children.flatMap(descendants)];
@@ -274,6 +275,22 @@ test('map search keeps the input mounted until IME composition finishes', () => 
   assert.equal(activeElement.value, '未知');
 });
 
+test('map search preserves the caret and selection while rerendering filtered regions', () => {
+  const api = fixture(), parent = new Element('main');
+  api.bind({ authorized: () => true, getNodes: () => [{ country: 'US' }, { country: 'JP' }, { country: 'FR' }] });
+  const root = api.mount(parent), find = () => descendants(root);
+  const original = find().find(element => element.tag === 'input');
+  original.value = 'usjp'; original.setSelectionRange(1, 3, 'forward');
+  original.events.input();
+  const refreshed = find().find(element => element.tag === 'input');
+  assert.notEqual(refreshed, original);
+  assert.equal(refreshed.value, 'usjp');
+  assert.equal(refreshed.selectionStart, 1);
+  assert.equal(refreshed.selectionEnd, 3);
+  assert.equal(refreshed.selectionDirection, 'forward');
+  assert.equal(activeElement, refreshed);
+});
+
 test('node refresh preserves focus within the active region search and sort controls', () => {
   const api = fixture(), parent = new Element('main');
   let nodes = [{ country: 'US' }, { country: 'JP' }];
@@ -309,6 +326,41 @@ test('regional probe availability excludes untested nodes and remains unknown wi
   assert.match(tables[0].textContent, /测活可用率/);
   assert.deepEqual(tables.slice(1).map(row => row.children[3].textContent), ['50% (1/2)', '— (0 次测活)']);
   assert.match(tables[0].textContent, /测活可用率/);
+});
+
+test('refresh preserves keyboard table focus and horizontal reading position with safe fallbacks', () => {
+  const api = fixture();
+  let nodes = [{ country: 'US' }, { country: 'JP' }];
+  api.bind({ authorized: () => true, getNodes: () => nodes });
+  const root = api.mount(new Element('main'));
+  const find = predicate => descendants(root).find(predicate);
+  const table = () => find(element => element.className === 'panel-node-map-table');
+  table().scrollLeft = 180;
+  table().focus();
+  const previousTable = table();
+  nodes.push({ country: 'FR' });
+  api.update();
+  assert.notEqual(table(), previousTable);
+  assert.equal(activeElement, table());
+  assert.equal(table().scrollLeft, 180);
+
+  let search = find(element => element.tag === 'input');
+  search.value = 'jp'; search.events.input();
+  table().focus();
+  nodes = [{ country: 'US' }];
+  api.update();
+  search = find(element => element.tag === 'input');
+  assert.equal(activeElement, search);
+  assert.equal(search.value, 'jp');
+
+  search.value = ''; search.events.input();
+  table().focus();
+  nodes = []; api.update();
+  assert.equal(activeElement, find(element => element.tag === 'h2'));
+
+  const outside = new Element('button'); outside.focus();
+  nodes = [{ country: 'US' }]; api.update();
+  assert.equal(activeElement, outside);
 });
 
 test('regional probe availability identifies numerator and denominator in both languages', () => {

@@ -73,20 +73,25 @@
     const generate = create('button', text('生成预览', 'Generate preview'), 'btn btn-ghost'); generate.type = 'button';
     const copy = create('button', text('复制已检查摘要', 'Copy reviewed summary'), 'btn btn-ghost'); copy.type = 'button'; copy.disabled = true;
     output = create('pre', undefined, 'panel-share-page-output'); output.tabIndex = 0; output.setAttribute('aria-label', text('匿名分享摘要预览', 'Anonymous share summary preview'));
+    let copying = false;
     generate.addEventListener('click', () => {
-      if (!current()) return;
+      if (!current() || copying) return;
       preview = build(rows()); output.textContent = preview; copy.disabled = false;
       feedback.textContent = text('检查预览确认没有敏感信息，再手动复制。', 'Review the preview for sensitive information before copying.');
     });
     copy.addEventListener('click', async () => {
-      if (!current() || !preview || copy.disabled) return;
-      const captured = preview; copy.disabled = true;
+      if (!current() || copying || !preview || copy.disabled) return;
+      const captured = preview; copying = true; copy.disabled = generate.disabled = toggle.disabled = true;
       try {
         if (typeof dependencies.copyText !== 'function' || await dependencies.copyText(captured) === false) throw new Error('copy');
         if (current() && preview === captured) feedback.textContent = text('已复制匿名摘要；其中不是订阅链接。', 'Anonymous summary copied; it is not a subscription link.');
       } catch {
-        if (current()) feedback.textContent = text('复制未完成；可选中预览文字手动复制。', 'Copy failed. Select the preview text and copy manually.');
-      } finally { if (current()) copy.disabled = false; }
+        if (current() && preview === captured) feedback.textContent = text('复制未完成；可选中预览文字手动复制。', 'Copy failed. Select the preview text and copy manually.');
+      } finally {
+        if (current() && preview === captured) {
+          copying = false; generate.disabled = toggle.disabled = false; copy.disabled = false;
+        }
+      }
     });
     actions.append(generate, copy); content.append(actions, output);
     feedback.textContent = text('尚未生成预览。', 'No preview generated.');

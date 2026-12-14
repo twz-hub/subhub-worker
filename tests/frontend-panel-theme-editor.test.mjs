@@ -105,6 +105,38 @@ test('session storage events preserve the applied theme, draft and undo history'
   assert.equal(view.document.body.dataset.panelPalette, undefined);
   assert.equal(view.api.undo(), false);
 });
+test('cross-tab draft conflicts explain every action that replaces the other tab theme', () => {
+  for (const action of ['apply', 'discard', 'reset']) {
+    const view = fixture();
+    view.api.preview({ version: 1, palette: 'violet', corners: 'round' });
+    view.listeners.get('storage')({ storageArea: view.localStorage, key: 'subhub_theme_editor_v1', newValue: JSON.stringify({ version: 1, palette: 'ocean', corners: 'square' }) });
+    assert.match(view.root.textContent, /已保留本页未应用预览.*应用主题或恢复默认都会覆盖另一标签页的主题.*放弃预览则保留最新已应用主题/);
+    assert.equal(view.storage.size, 0);
+    view.api.preview({ version: 1, palette: 'forest', corners: 'round' });
+    assert.match(view.root.textContent, /应用主题或恢复默认都会覆盖另一标签页的主题/);
+    view.english();
+    assert.match(view.root.textContent, /Your unapplied preview is preserved.*Applying it or restoring defaults will replace the theme from the other tab/);
+    view.api[action]();
+    assert.doesNotMatch(view.root.textContent, /Applying it will replace/);
+    assert.equal(view.document.body.dataset.panelPalette, action === 'apply' ? 'forest' : action === 'discard' ? 'ocean' : undefined);
+  }
+});
+test('cross-tab updates that converge with the preview do not leave a conflict warning', () => {
+  const view = fixture();
+  const next = { version: 1, palette: 'ocean', corners: 'square' };
+  const sync = value => view.listeners.get('storage')({ storageArea: view.localStorage, key: 'subhub_theme_editor_v1', newValue: JSON.stringify(value) });
+  sync(next);
+  assert.doesNotMatch(view.root.textContent, /应用主题将覆盖/);
+  view.api.preview({ version: 1, palette: 'forest', corners: 'round' });
+  sync({ version: 1, palette: 'violet', corners: 'square' });
+  assert.match(view.root.textContent, /应用主题或恢复默认都会覆盖/);
+  view.api.preview({ version: 1, palette: 'violet', corners: 'square' });
+  assert.doesNotMatch(view.root.textContent, /应用主题将覆盖/);
+  view.api.preview(next);
+  sync(next);
+  assert.doesNotMatch(view.root.textContent, /应用主题将覆盖/);
+  assert.equal(view.storage.size, 0);
+});
 test('keyboard select focus survives preview redraw and old controls become inert', () => {
   const view = fixture();
   const select = descendants(view.root).find(node => node.dataset.themeField === 'palette');

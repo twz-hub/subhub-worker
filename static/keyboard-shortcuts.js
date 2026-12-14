@@ -100,6 +100,9 @@
     preferences = clean;
     try { localStorage.setItem(storageKey, JSON.stringify(clean)); persisted = true; } catch { persisted = false; }
     renderPreferences();
+    if (settings) settings.feedback.textContent = persisted
+      ? copy('快捷键已应用并保存在此浏览器。', 'Shortcuts applied and saved in this browser.')
+      : copy('快捷键已在本页应用，但浏览器无法保存；刷新后可能恢复默认。', 'Shortcuts applied for this page, but the browser could not save them; they may reset after reload.');
     dependencies.onChange?.();
     return true;
   }

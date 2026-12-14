@@ -4,10 +4,16 @@
   const MAX_ITEMS = 60;
   const MAX_TEXT = 256;
   const owners = new WeakMap();
+  let diffSequence = 0;
   const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const text = (value, fallback = '') => typeof value === 'string' && value.length <= MAX_TEXT ? value : fallback;
+  const displayName = value => text(value, '未命名节点')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ').trim() || '未命名节点';
   const language = value => value === 'en' ? 'en' : 'zh';
   const words = (zh, en, lang) => language(lang) === 'en' ? en : zh;
+  const normalizeSearch = value => value.normalize('NFC').toLocaleLowerCase();
   const address = item => {
     if (!item.server) return item.port === null ? '—' : ':' + item.port;
     const host = item.server.includes(':') && !item.server.startsWith('[') ? '[' + item.server + ']' : item.server;
@@ -23,7 +29,7 @@
     const rawItems = Array.isArray(input.items) ? input.items.slice(0, MAX_ITEMS) : [];
     const items = rawItems.map(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-      return { name: text(item.name, '未命名节点'), type: text(item.type, '未知协议'), server: text(item.server),
+      return { name: displayName(item.name), type: text(item.type, '未知协议'), server: text(item.server),
         port: number(item.port), country: text(item.country), duplicate: item.dup === true };
     }).filter(Boolean);
     const known = [count, added, duplicates].every(value => value !== null);
@@ -85,6 +91,7 @@
       const skipped = [...choices.values()].filter(value => value === 'skip').length;
       const merged = choices.size - skipped;
       const details = [label(`跳过 ${skipped} 行，合并 ${merged} 行，将提交 ${remaining} 行。`, `${skipped} skipped, ${merged} merged, ${remaining} lines to submit.`)];
+      if (!remaining) details.push(label('所有预览行都已跳过，不能提交空导入。请使用“恢复所有重复项为保留原行”，或将至少一行改为“保留原行”。', 'Every preview line is skipped, so an empty import cannot be submitted. Use “Reset all duplicates to Keep line” or change at least one line to “Keep line”.'));
       const hidden = hiddenChanges().length;
       if (hidden) details.push(label(`其中 ${hidden} 条改动已被筛选隐藏，确认时仍会生效。`, `Changes to ${hidden} filtered-out lines will still apply on confirmation.`));
       review.hidden = !hidden;
@@ -157,6 +164,7 @@
         const first = targets.has(index) ? firstIndex + 1 : null;
         if (first !== null) {
           const diff = doc.createElement('div'); diff.className = 'import-preview-v2-diff';
+          diff.id = 'import-preview-v2-diff-' + ++diffSequence;
           const oldName = doc.createElement('span'); oldName.className = 'import-preview-v2-diff-old';
           oldName.textContent = label('本批新增名称：', 'Name in this batch: ') + data.items[firstIndex].name;
           const newName = doc.createElement('span'); newName.className = 'import-preview-v2-diff-new';
@@ -166,6 +174,7 @@
         }
         const select = choice(label(`处理第 ${index + 1} 行 · `, `Action for line ${index + 1} · `) + item.name,
           targets.has(index) && label(`用此名称覆盖本批第 ${first} 行`, `Replace the name on line ${first}`));
+        if (first !== null) select.setAttribute('aria-describedby', row.children.find(child => child.className === 'import-preview-v2-diff').id);
         select.value = choices.get(index) || 'keep';
         select.disabled = busy;
         visible.set(index, select);
@@ -262,10 +271,10 @@
     const draw = () => {
       if (!current()) return;
       list.replaceChildren();
-      const terms = query.split(/\s+/).filter(Boolean);
+      const terms = query.split(/\s+/).filter(Boolean).map(normalizeSearch);
       const shown = data.items.filter(item => {
         if (active !== 'all' && active !== (item.duplicate ? 'duplicate' : 'new')) return false;
-        const fields = (item.name + ' ' + item.type + ' ' + item.country).toLocaleLowerCase();
+        const fields = normalizeSearch(item.name + ' ' + item.type + ' ' + item.country);
         return terms.every(term => fields.includes(term));
       });
       conflicts?.clear();
@@ -291,7 +300,7 @@
     };
     filters.forEach(([value, label]) => { const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label + ' (' + previewCounts[value] + ')'; button.setAttribute('aria-pressed', String(value === active)); button.addEventListener('click', () => { if (!current()) return; active = value; buttons.forEach((node, key) => node.setAttribute('aria-pressed', String(key === active))); draw(); }); buttons.set(value, button); controls.appendChild(button); });
     const updateSearch = () => {
-      const next = search.value.slice(0, search.maxLength).trim().toLocaleLowerCase();
+      const next = normalizeSearch(search.value.slice(0, search.maxLength).trim());
       if (next === query) return;
       query = next;
       draw();

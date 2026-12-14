@@ -176,7 +176,7 @@ test('quality explanations expose bilingual, bounded TCP evidence and preserve s
   assert.equal(english.evidence.maximumSamples, 14);
   assert.equal(english.evidence.coverage, 'developing');
   assert.deepEqual(JSON.parse(JSON.stringify(english.calculation)), {
-    startingScore: 100, deductionPoints: 98, floorApplied: false, displayedScore: 2,
+    startingScore: 100, deductionPoints: 98, floorApplied: false, displayedScore: 2, consistent: true,
     note: '100 − 98 = 2.',
   });
   assert.match(english.evidence.coverageNote, /final 14 history entries/);
@@ -259,6 +259,28 @@ test('quality explanation makes the zero-score floor explicit when deductions ex
   assert.match(explanation.calculation.note, /100 − \d+ = -\d+，最低为 0，显示 0/);
   const english = context.SubHubNodeQuality.explainQuality(result, 'en');
   assert.match(english.calculation.note, /100 − \d+ = -\d+; floored at 0, displaying 0\./);
+});
+
+test('quality explanations flag stale or malformed score summaries instead of asserting false arithmetic', () => {
+  const context: any = {};
+  runInNewContext(quality, context);
+  const engine = context.SubHubNodeQuality;
+  for (const result of [
+    { score: 100, grade: 'excellent', deductions: [{ code: 'latency', points: 5 }], samples: 2 },
+    { score: 100, grade: 'poor', deductions: [], samples: 0 },
+    { score: 100, grade: 'excellent', deductions: [{ code: 'unknown', points: 5 }], samples: 1 },
+  ]) {
+    const english = engine.explainQuality(result, 'en');
+    assert.equal(english.score, 100);
+    assert.equal(english.calculation.consistent, false);
+    assert.match(english.calculation.note, /deduction details do not match the displayed score/);
+    assert.equal(english.reasons.at(-1).code, 'calculation');
+    assert.match(english.reasons.at(-1).nextStep, /Refresh the node score summary/);
+    assert.match(engine.explainQuality(result).calculation.note, /无法核实评分计算/);
+  }
+  const valid = engine.scoreNodeQuality({ status: 'alive', latency_ms: 10,
+    last_check: new Date().toISOString() });
+  assert.equal(engine.explainQuality(valid).calculation.consistent, true);
 });
 
 test('quality explanations prioritize largest actionable deductions while preserving score and tied rule order', () => {

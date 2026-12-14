@@ -59,6 +59,13 @@ test('untrusted node names remain text and no connection metadata enters compari
   assert.doesNotMatch(view.mask.textContent, /secret-source|secret-address|secret-password/);
 });
 
+test('comparison card labels neutralize bidi and control characters', () => {
+  const view = fixture(); view.nodes[0].name = 'Node \u061c\u200e\u200f\u202eevil\ufeff\nWest';
+  view.api.open();
+  assert.match(view.mask.textContent, /Node evil West/);
+  assert.doesNotMatch(view.mask.textContent, /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/);
+});
+
 test('account changes clear evidence and English reopening updates comparison text', () => {
   const view = fixture(); view.api.open(); view.auth(false); view.api.update();
   assert.equal(view.mask.hidden, true); assert.doesNotMatch(view.mask.textContent, /Node one/);

@@ -336,6 +336,19 @@ test('queued refresh runs only on explicit retry and retains a safe failure reas
   assert.equal(all(view.root).some(node => node.className.includes('offline-queue-item')), false);
 });
 
+test('a successful overview refresh clears its queued reminder and restores the matching add control', () => {
+  const view = fixture(() => assert.fail('queue reminder must not trigger a read'));
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'refresh').onclick();
+  const retry = find('retry', 'refresh');
+  retry.focus();
+  assert.match(view.text(), /待手动读取 1 项/);
+  view.api.update(summary);
+  assert.match(view.text(), /待手动读取 0 项/);
+  assert.equal(find('retry', 'refresh'), undefined);
+  assert.equal(view.document.activeElement, find('add', 'refresh'));
+});
+
 test('failed queue reads and passive redraws keep keyboard retry away from removal', async () => {
   let attempts = 0;
   const view = fixture(async () => {
@@ -355,11 +368,9 @@ test('failed queue reads and passive redraws keep keyboard retry away from remov
   assert.equal(retry().textContent, 'Retry');
   assert.match(view.text(), /page is hidden/);
   view.api.update(summary);
-  assert.equal(view.document.activeElement, retry());
-  await view.document.activeElement.onclick();
-  assert.equal(attempts, 2);
   assert.equal(retry(), null);
   assert.equal(view.document.activeElement, view.root.querySelector('.offline-queue-add'));
+  assert.equal(attempts, 1);
 });
 
 test('offline queue controls never move focus to removal implicitly', () => {
@@ -376,6 +387,20 @@ test('offline queue controls never move focus to removal implicitly', () => {
   view.root.querySelector('.offline-queue-remove').focus();
   view.api.sync();
   assert.equal(view.document.activeElement, view.root.querySelector('.offline-queue-remove'));
+});
+
+test('queue controls reference their manual-only safety instructions for assistive technology', () => {
+  const view = fixture(() => assert.fail('no automatic reads'), () => assert.fail('no automatic reads'));
+  const note = descendants(view.root).find(node => node.id === 'offline-queue-note');
+  assert.ok(note);
+  assert.match(note.textContent, /不会自动读取/);
+  const add = view.root.querySelector('.offline-queue-add');
+  assert.equal(add.attributes['aria-describedby'], note.id);
+  add.onclick();
+  const retry = view.root.querySelector('.offline-queue-retry');
+  assert.equal(retry.attributes['aria-describedby'], note.id);
+  view.setLanguage('en'); view.api.sync();
+  assert.match(descendants(view.root).find(node => node.id === 'offline-queue-note').textContent, /manual reads only/);
 });
 
 test('pending source reads lock competing controls and restore them after failure', async () => {
@@ -401,6 +426,22 @@ test('pending source reads lock competing controls and restore them after failur
   assert.match(view.text(), /节点 10/);
 });
 
+test('a successful overview update clears only its reminder during a pending source read', async () => {
+  let finish;
+  const view = fixture(() => {}, () => new Promise(resolve => { finish = resolve; }));
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'refresh').onclick();
+  find('add', 'sources').onclick();
+  const pending = find('retry', 'sources').onclick();
+  assert.equal(view.api.update(summary), true);
+  finish(false);
+  await pending;
+  assert.match(view.text(), /待手动读取 1 项/);
+  assert.equal(find('retry', 'refresh'), undefined);
+  assert.ok(find('retry', 'sources'));
+  assert.ok(find('add', 'refresh'));
+});
+
 test('refresh reminders clear on account change, page hide and document hiding without automatic requests', () => {
   let attempts = 0;
   const view = fixture(async () => { attempts++; return true; });
@@ -422,4 +463,50 @@ test('refresh reminders clear on account change, page hide and document hiding w
   view.events.get('document:visibilitychange')();
   assert.equal(view.text(), '');
   assert.equal(attempts, 0);
+});
+
+test('manual source read outcomes stay explicit after queue removal and translate without exposing errors', async () => {
+  let attempts = 0;
+  const view = fixture(() => assert.fail('no overview read'), async () => {
+    if (++attempts === 1) throw new Error('secret-source-token');
+    return true;
+  });
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'sources').onclick();
+  await find('retry', 'sources').onclick();
+  assert.match(view.root.querySelector('.offline-snapshot-status').textContent, /订阅来源列表手动读取未成功/);
+  assert.doesNotMatch(view.text(), /secret-source-token/);
+  await find('retry', 'sources').onclick();
+  assert.equal(find('retry', 'sources'), undefined);
+  assert.match(view.root.querySelector('.offline-snapshot-status').textContent, /订阅来源列表手动读取已完成/);
+  view.setLanguage('en'); view.api.sync();
+  assert.match(view.text(), /Subscription sources manual read completed/);
+  view.navigator.onLine = false; view.events.get('offline')();
+  assert.match(view.text(), /Device is offline/);
+  assert.equal(attempts, 2);
+  view.api.markUnavailable();
+  assert.doesNotMatch(view.text(), /manual read completed/);
+  view.navigator.onLine = true; view.events.get('online')();
+  find('add', 'sources').onclick();
+  await find('retry', 'sources').onclick();
+  assert.match(view.text(), /manual read completed/);
+  view.api.update(summary);
+  assert.doesNotMatch(view.text(), /manual read completed/);
+});
+
+test('new manual attempts and session clearing discard the previous read outcome', async () => {
+  let finish;
+  const view = fixture(async () => true, () => new Promise(resolve => { finish = resolve; }));
+  const find = (action, task) => descendants(view.root).find(node => node.dataset.queueAction === action && node.dataset.queueId === task);
+  find('add', 'refresh').onclick();
+  await find('retry', 'refresh').onclick();
+  assert.match(view.text(), /总览手动读取已完成/);
+  find('add', 'sources').onclick();
+  const pending = find('retry', 'sources').onclick();
+  assert.doesNotMatch(view.text(), /总览手动读取已完成/);
+  assert.match(view.text(), /正在读取订阅来源列表/);
+  view.api.clear();
+  finish(true); await pending;
+  view.api.markUnavailable();
+  assert.doesNotMatch(view.text(), /手动读取已完成/);
 });

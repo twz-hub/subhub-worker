@@ -90,7 +90,7 @@
     (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0);
   const editing = node => node?.type !== 'checkbox' && !!node?.closest?.('input, select, textarea, [contenteditable="true"], [contenteditable=""]');
   const blocked = () => document.visibilityState === 'hidden' || editing(document.activeElement) ||
-    [...(document.querySelectorAll?.('[role="dialog"][aria-modal="true"], dialog[open]') || [])].some(visible);
+    [...(document.querySelectorAll?.('[role="dialog"][aria-modal="true"], [role="alertdialog"], dialog[open]') || [])].some(visible);
   const batch = document.getElementById?.('nodeBatch');
   const handle = document.createElement('button');
   const selected = () => window.innerWidth <= 760 && batch?.dataset.selected === 'true';
@@ -190,7 +190,10 @@
       gestureStatus.textContent = horizontal < 0 ? words('已请求下一页。', 'Next page requested.') : words('已请求上一页。', 'Previous page requested.');
     } else gestureStatus.textContent = words('已到分页边界，或当前页暂不可切换。', 'At a page boundary, or page navigation is unavailable.');
   }, { passive: true });
-  document.addEventListener('touchcancel', cancel, { passive: true });
+  document.addEventListener('touchcancel', event => {
+    cancel();
+    if (event.target === handle && event.touches?.length === 0) ignoreClickUntil = 0;
+  }, { passive: true });
   document.addEventListener('visibilitychange', cancel);
   document.addEventListener('focusin', cancel);
   document.addEventListener('scroll', cancel, { capture: true, passive: true });

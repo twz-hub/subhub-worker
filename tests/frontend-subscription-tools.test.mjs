@@ -26,6 +26,7 @@ function fixture({ bind = true } = {}) {
   let clipboardGate = null;
   let session = { epoch: 1, id: 'admin-a', admin: true };
   let observer;
+  let document;
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.handlers = new Map(); this._value = ''; this.textContent = ''; this.disabled = false; this.hidden = false; }
     get value() { return this._value; }
@@ -39,6 +40,7 @@ function fixture({ bind = true } = {}) {
       if (this.tag === 'select') this._value = children[0]?.value || '';
     }
     setAttribute(name, value) { this[name] = value; }
+    focus() { document.activeElement = this; }
     addEventListener(type, callback) { this.handlers.set(type, callback); }
     click() {
       if (this.tag === 'a') downloads.push({ href: this.href, name: this.download });
@@ -51,6 +53,12 @@ function fixture({ bind = true } = {}) {
   const section = { before(panel) { this.panel = panel; } };
   const sourceList = { closest: () => section };
   const body = new Element('body');
+  document = {
+    activeElement: null,
+    body,
+    getElementById: id => id === 'subSourceList' ? sourceList : id === 'page-import' ? page : null,
+    createElement(tag) { const node = new Element(tag); elements.push(node); return node; },
+  };
   const window = { addEventListener(type, callback) { windowEvents.set(type, callback); } };
   runInNewContext(script, {
     window, AbortController, URLSearchParams,
@@ -77,11 +85,7 @@ function fixture({ bind = true } = {}) {
       constructor(callback) { observer = callback; }
       observe() {}
     },
-    document: {
-      getElementById: id => id === 'subSourceList' ? sourceList : id === 'page-import' ? page : null,
-      createElement(tag) { const node = new Element(tag); elements.push(node); return node; },
-      body,
-    },
+    document,
     fetch(url, options) {
       const result = deferred();
       requests.push({ url, options, ...result });
@@ -95,7 +99,7 @@ function fixture({ bind = true } = {}) {
   });
   const selects = elements.filter(item => item.tag === 'select');
   const buttons = elements.filter(item => item.tag === 'button');
-  return { tools, requests, downloads, objectUrls, signedOut, copied, clipboardCalls, panel: section.panel, page, observer,
+  return { tools, requests, downloads, objectUrls, signedOut, copied, clipboardCalls, panel: section.panel, page, observer, document,
     forget: buttons[4], windowEvents,
     set clipboardError(value) { clipboardError = value; },
     source: selects[0], target: selects[1], download: buttons[0], copy: buttons[1], refresh: buttons[2], retry: buttons[3],
@@ -249,6 +253,29 @@ test('load and export failures offer safe retry actions with useful guidance', a
   view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ synthetic: true, text: async () => 'retry config' }) });
   await retrying;
   assert.equal(view.downloads.length, 1);
+});
+
+test('successful manual retries move focus away from controls that become hidden', async () => {
+  const view = fixture();
+  const failedLoad = view.tools.refresh();
+  view.requests.at(-1).resolve({ ok: false, status: 503, json: async () => ({ error: '暂时无法连接' }) });
+  await failedLoad;
+  view.retry.focus();
+  const retriedLoad = view.retry.click();
+  view.requests.at(-1).resolve(sourceResponse());
+  await retriedLoad;
+  assert.equal(view.retry.hidden, true);
+  assert.equal(view.document.activeElement, view.source);
+
+  const failedExport = view.download.click();
+  view.requests.at(-1).resolve({ ok: false, status: 500, json: async () => ({ error: '格式生成失败' }) });
+  await failedExport;
+  view.retry.focus();
+  const retriedExport = view.retry.click();
+  view.requests.at(-1).resolve({ ok: true, status: 200, blob: async () => ({ text: async () => 'retry config' }) });
+  await retriedExport;
+  assert.equal(view.retry.hidden, true);
+  assert.equal(view.document.activeElement, view.download);
 });
 
 test('failed source refresh keeps stale inventory warnings and a retry across option changes', async () => {

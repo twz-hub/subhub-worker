@@ -23,6 +23,7 @@
 .node-compare-v2-table td.is-best { color: var(--accent-strong, var(--accent)); font-weight: 700; }
 .node-compare-v2-node { max-width: 18rem; overflow-wrap: anywhere; }
 .node-compare-v2-note, .node-compare-v2-status { color: var(--muted); line-height: 1.5; }
+.node-compare-v2-selection-status { color: var(--muted); line-height: 1.5; margin: .35rem 0; }
 .node-compare-v2-empty { padding: 1rem; border: 1px dashed var(--border); border-radius: .5rem; }
 @media (max-width: 640px) {
   .node-compare-v2-dialog { width: calc(100vw - 16px); }

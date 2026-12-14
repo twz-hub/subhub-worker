@@ -54,9 +54,10 @@
     const inside = active && (active === body || body.contains?.(active));
     const region = inside ? active.getAttribute?.('data-map-region') : null;
     const kind = inside ? active.getAttribute?.('data-map-kind') : null;
-    const focus = inside && active.type === 'search' ? 'search'
+    const focus = inside && active.type === 'search' ? { kind: 'search', selectionStart: active.selectionStart, selectionEnd: active.selectionEnd, selectionDirection: active.selectionDirection }
       : inside && (active.tag === 'select' || active.tagName === 'SELECT') ? 'sort'
         : inside && String(active.className || '').includes('panel-node-map-reset') ? 'reset-control'
+          : inside && String(active.className || '').includes('panel-node-map-table') ? { kind: 'table', scrollLeft: active.scrollLeft }
           : region ? { region, kind } : undefined;
     return render(aggregate(dependencies.getNodes?.()), focus);
   }
@@ -99,7 +100,7 @@
     const filterRegions = event => {
       if (!current() || event?.isComposing) return;
       regionQuery = search.value.trim().slice(0, 40).toLowerCase();
-      render(data, 'search');
+      render(data, { kind: 'search', selectionStart: search.selectionStart, selectionEnd: search.selectionEnd, selectionDirection: search.selectionDirection });
     };
     search.addEventListener('input', filterRegions);
     search.addEventListener('compositionend', filterRegions);
@@ -113,12 +114,17 @@
       if (!current()) return;
       regionQuery = ''; order = 'nodes'; render(data, 'reset');
     });
-    if (focus === 'search' || focus === 'reset') search.focus?.(); else if (focus === 'sort') sort.focus?.(); else if (focus === 'reset-control') reset.focus?.();
+    if (focus === 'search' || focus?.kind === 'search' || focus === 'reset') {
+      search.focus?.();
+      if (focus?.kind === 'search' && Number.isInteger(focus.selectionStart) && Number.isInteger(focus.selectionEnd)) {
+        try { search.setSelectionRange?.(focus.selectionStart, focus.selectionEnd, focus.selectionDirection || 'none'); } catch {}
+      }
+    } else if (focus === 'sort') sort.focus?.(); else if (focus === 'reset-control') reset.focus?.();
     const result = create('p', text('显示地区 ', 'Regions shown: ') + regions.length + ' / ' + data.regions.length + text('；图例与上方计数保留完整快照口径，筛选和排序不发起请求。', '; the legend and totals above describe the full snapshot. Filtering and sorting make no requests.'));
     result.setAttribute('role', 'status'); body.appendChild(result);
     if (!regions.length) {
       body.appendChild(create('p', text('没有匹配地区。清空地区搜索以恢复全部标签。', 'No matching region. Clear the region search to restore all labels.')));
-      if (focus?.region) search.focus();
+      if (focus?.region || focus?.kind === 'table') search.focus();
       return data;
     }
     let regionTarget = null;
@@ -180,6 +186,7 @@
     }
     table.append(caption, head, entries);
     const scroll = create('div', undefined, 'panel-node-map-table'); scroll.setAttribute('tabindex', '0'); scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', text('地图文字数据，可横向滚动', 'Map text data; scroll horizontally')); scroll.appendChild(table); body.appendChild(scroll);
+    if (focus?.kind === 'table') { scroll.focus(); scroll.scrollLeft = focus.scrollLeft; }
     if (focus?.region) (regionTarget || search).focus();
     return data;
   }

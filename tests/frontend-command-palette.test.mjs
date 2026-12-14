@@ -265,6 +265,29 @@ test('filtered results remain keyboard navigable and stale click targets cannot 
   assert.deepEqual(view.calls, [['node', 'one']]);
 });
 
+test('refreshing results explains that a new keyboard choice is needed if the active item disappears', () => {
+  const view = fixture();
+  view.setNodes([
+    { id: 'first', name: 'Tokyo primary' },
+    { id: 'selected', name: 'Tokyo selected' },
+  ]);
+  view.api.open();
+  view.search('Tokyo');
+  view.key('ArrowDown');
+  assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-1');
+
+  view.setNodes([{ id: 'first', name: 'Tokyo primary' }]);
+  view.api.sync();
+  assert.equal(view.input.attributes['aria-activedescendant'], undefined);
+  assert.match(view.status.textContent, /原选项已不在结果中/);
+  view.key('Enter');
+  assert.deepEqual(view.calls, []);
+  view.key('ArrowDown');
+  assert.equal(view.input.attributes['aria-activedescendant'], 'commandResult-0');
+  view.key('Enter');
+  assert.deepEqual(view.calls, [['node', 'first']]);
+});
+
 test('refresh follows the selected node across reordering and translation even if its id matches a page', () => {
   const view = fixture();
   const first = { id: 'one', name: 'Settings A' }, second = { id: 'settings', name: 'Settings B' };

@@ -49,11 +49,17 @@
     const defaultVisible = defaultWidgetOrder.filter(id => order.includes(id));
     if (resetLayoutButton) resetLayoutButton.disabled = order.every((id, index) => id === defaultVisible[index]);
   }
-  function persistCurrentLayout() {
+  function persistCurrentLayout(id) {
     const visible = [...content.children].map(widget => widget.dataset.dashboardWidget);
     widgetOrder = [...visible, ...widgetOrder.filter(id => !visible.includes(id))];
-    if (!saveLayout()) status.textContent = text('布局无法保存到此浏览器；当前顺序只在本页生效。', 'Layout could not be saved in this browser; this order applies only on this page.');
-    else status.textContent = text('仪表盘布局已保存在此浏览器。', 'Dashboard layout saved in this browser.');
+    const saved = saveLayout();
+    const moved = [...content.children].find(widget => widget.dataset.dashboardWidget === id);
+    const name = moved?.dataset.dashboardWidgetLabel || text('所选组件', 'Selected widget');
+    const position = [...content.children].indexOf(moved) + 1;
+    const savedNote = saved
+      ? text('已保存在此浏览器。', 'Saved in this browser.')
+      : text('无法保存到此浏览器，当前顺序只在本页生效。', 'Could not save in this browser; this order applies only on this page.');
+    status.textContent = text(`${name} 已移至第 ${position} 项，共 ${visible.length} 项。${savedNote}`, `${name} moved to item ${position} of ${visible.length}. ${savedNote}`);
     syncLayoutControls();
   }
   function moveWidget(id, offset) {
@@ -62,7 +68,7 @@
     if (index < 0 || next < 0 || next >= widgets.length) return false;
     const widget = widgets[index], target = widgets[next];
     content.insertBefore(widget, offset < 0 ? target : target.nextSibling);
-    persistCurrentLayout();
+    persistCurrentLayout(id);
     widget.querySelector?.(`[data-layout-move="${offset < 0 ? 'earlier' : 'later'}"]`)?.focus?.({ preventScroll: true });
     return true;
   }
@@ -72,7 +78,7 @@
     const target = [...content.children].find(widget => widget.dataset.dashboardWidget === targetId);
     if (!source || !target) return false;
     content.insertBefore(source, after ? target.nextSibling : target);
-    persistCurrentLayout();
+    persistCurrentLayout(sourceId);
     return true;
   }
   function resetLayout() {
@@ -89,6 +95,7 @@
   function appendWidget(id, labelPair, element) {
     const widget = create('section', undefined, 'panel-dashboard-v2-widget');
     widget.dataset.dashboardWidget = id;
+    widget.dataset.dashboardWidgetLabel = labelPair[english() ? 1 : 0];
     const controls = create('div', undefined, 'panel-dashboard-v2-widget-controls');
     controls.setAttribute('role', 'group');
     controls.setAttribute('aria-label', text(labelPair[0] + '显示顺序', labelPair[1] + ' display order'));
@@ -304,6 +311,12 @@
 
   function render(data, filtered = false) {
     if (!content) return;
+    const activeElement = document.activeElement;
+    const activeWidget = [...content.children].find(widget => widget.contains?.(activeElement));
+    const focusedAction = activeWidget && activeElement?.dataset?.layoutMove
+      ? 'move:' + activeElement.dataset.layoutMove
+      : activeWidget && activeElement?.className?.includes?.('panel-dashboard-v2-drag') ? 'drag' : null;
+    const focusedWidgetId = activeWidget?.dataset?.dashboardWidget;
     content.replaceChildren();
     content.setAttribute('aria-busy', 'false');
     if (!data.nodesLoaded) appendWidget('scope-nodes', ['节点范围', 'Node scope'], create('p', text('节点列表尚未加载。打开「节点」可重新读取。', 'Node list not loaded yet. Open Nodes to reload it.'), 'panel-dashboard-v2-scope'));
@@ -313,11 +326,11 @@
       '没有符合筛选的节点。请在节点列表调整搜索、状态或地区。',
       'No nodes match. Adjust search, status or region in the node list.'), 'panel-dashboard-v2-scope'));
     if (!data.sourcesLoaded) appendWidget('scope-sources', ['来源范围', 'Source scope'], create('p', text('来源列表尚未加载。打开「导入」可重新读取。', 'Source list not loaded yet. Open Import to reload it.'), 'panel-dashboard-v2-scope'));
-    if (!data.nodesLoaded && !data.sourcesLoaded) { applyWidgetOrder(); return; }
+    if (!data.nodesLoaded && !data.sourcesLoaded) { applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction); return; }
     if (data.nodesLoaded && data.sourcesLoaded && !filtered && !data.total && !data.sources) {
       const empty = create('div', undefined, 'panel-dashboard-v2-empty');
       empty.append(create('h3', text('暂无面板数据', 'No dashboard data yet')), create('p', text('导入节点或加载来源后即可查看本地汇总。', 'Import nodes or load sources to see the local summary.')));
-      appendWidget('empty', ['空状态', 'Empty state'], empty); applyWidgetOrder(); return;
+      appendWidget('empty', ['空状态', 'Empty state'], empty); applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction); return;
     }
     const metrics = create('div', undefined, 'panel-dashboard-v2-metrics');
     if (data.nodesLoaded) metrics.append(metric(text('节点总数', 'Nodes'), data.total, data.total ? text('当前已加载节点', 'Currently loaded nodes') : text('无节点', 'No nodes')));
@@ -338,7 +351,7 @@
     if (data.nodesTruncated || data.sourcesTruncated) appendWidget('limit', ['统计范围', 'Data scope'], create('p', text('仅汇总前 5,000 个节点与前 100 个来源；超出部分未计入。', 'Summarizes only the first 5,000 nodes and 100 sources; additional records are excluded.'), 'panel-dashboard-v2-limit'));
     if (data.dead || data.stale || data.sourceStale || data.quotaExhausted || (data.total && data.sourcesLoaded)) appendWidget('attention', ['优先关注', 'Needs attention'], renderAttention(data));
     appendWidget('generated', ['生成时间', 'Snapshot time'], create('p', text('统计范围限本页已加载的快照。生成时间 ', 'This summary covers data loaded on this page. Generated ') + data.generatedAt));
-    if (!data.total) { applyWidgetOrder(); return; }
+    if (!data.total) { applyWidgetOrder(); restoreWidgetFocus(focusedWidgetId, focusedAction); return; }
     appendWidget('distribution', ['质量分布', 'Quality distribution'], renderChart(data));
     appendWidget('evidence', ['测活证据', 'Probe evidence'], renderEvidence(data));
     const details = create('section', undefined, 'panel-dashboard-v2-details'); details.appendChild(create('h3', text('来源构成', 'Source composition')));
@@ -350,6 +363,17 @@
     details.appendChild(sourceList);
     appendWidget('origins', ['来源构成', 'Source composition'], details);
     applyWidgetOrder();
+    restoreWidgetFocus(focusedWidgetId, focusedAction);
+  }
+
+  function restoreWidgetFocus(widgetId, action) {
+    if (!widgetId || !action) return;
+    const widget = [...(content?.children || [])].find(item => item.dataset.dashboardWidget === widgetId);
+    if (!widget) { resetLayoutButton?.focus?.({ preventScroll: true }); return; }
+    const selector = action === 'drag' ? '.panel-dashboard-v2-drag' : `[data-layout-move="${action.slice(5)}"]`;
+    let replacement = widget.querySelector?.(selector);
+    if (replacement?.disabled) replacement = widget.querySelector?.('[data-layout-move="earlier"]:not(:disabled)') || widget.querySelector?.('[data-layout-move="later"]:not(:disabled)');
+    replacement?.focus?.({ preventScroll: true });
   }
 
   function clear() {

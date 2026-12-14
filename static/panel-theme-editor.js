@@ -3,7 +3,7 @@
 (() => {
   const key = 'subhub_theme_editor_v1';
   const defaults = () => ({ version: 1, palette: 'default', corners: 'default' });
-  let dependencies = {}, root = null, owner = null, revision = 0, draft = defaults(), applied = defaults(), previous = null, message = null, persisted = true;
+  let dependencies = {}, root = null, owner = null, revision = 0, draft = defaults(), applied = defaults(), previous = null, message = null, persisted = true, externalConflict = false;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const allowed = () => dependencies.authorized?.() === true;
   const normalize = value => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 3 &&
@@ -49,36 +49,38 @@
     else document.body.dataset.panelCorners = value.corners;
   }
   function clear() {
-    revision++; owner = null; draft = { ...applied }; previous = null; message = null;
+    revision++; owner = null; draft = { ...applied }; previous = null; message = null; externalConflict = false;
     if (root) { root.replaceChildren(); root.hidden = true; }
   }
   function current(captured, version) { return allowed() && owner === captured && dependencies.epoch?.() === captured && revision === version; }
   function preview(value) {
     const clean = normalize(value);
     if (!clean || !allowed() || owner !== dependencies.epoch?.()) return false;
-    draft = clean; message = null; render(); return true;
+    draft = clean; message = null;
+    if (same(draft, applied)) externalConflict = false;
+    render(); return true;
   }
   function apply() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
     if (!same(applied, draft)) previous = { ...applied };
-    applied = { ...draft }; paint(applied);
+    applied = { ...draft }; externalConflict = false; paint(applied);
     save();
     message = () => text('已应用本地主题。', 'Local theme applied.'); render(); return true;
   }
   function discard() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
-    draft = { ...applied };
+    draft = { ...applied }; externalConflict = false;
     message = () => text('已放弃未应用的预览。', 'Unapplied preview discarded.'); render(); return true;
   }
   function undo() {
     if (!allowed() || owner !== dependencies.epoch?.() || !previous) return false;
-    applied = { ...previous }; draft = { ...applied }; previous = null; paint(applied); save();
+    applied = { ...previous }; draft = { ...applied }; previous = null; externalConflict = false; paint(applied); save();
     message = () => text('已撤销上一次本地主题操作。', 'Last local theme action undone.'); render(); return true;
   }
   function reset() {
     if (!allowed() || owner !== dependencies.epoch?.()) return false;
     if (!same(applied, defaults())) previous = { ...applied };
-    draft = defaults(); applied = defaults(); paint(applied);
+    draft = defaults(); applied = defaults(); externalConflict = false; paint(applied);
     save();
     message = () => text('已恢复默认外观。', 'Default appearance restored.'); render(); return true;
   }
@@ -95,6 +97,7 @@
     const unchangedDraft = same(draft, applied);
     applied = { ...next };
     if (unchangedDraft) draft = { ...applied };
+    externalConflict = !same(draft, applied);
     previous = null;
     paint(applied);
     message = () => text('另一个标签页已更改已应用主题。', 'The applied theme changed in another tab.');
@@ -205,7 +208,8 @@
     if (focusTarget?.disabled) focusTarget = applyButton;
     root.appendChild(actions);
     const pending = same(draft, applied) ? text('预览与已应用主题一致。', 'Preview matches the applied theme.') : text('有尚未应用的主题预览；页面外观未改变。', 'Theme preview has unapplied changes; page appearance is unchanged.');
-    const status = create('p', [message?.(), pending, persisted ? '' : text('浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', 'Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')].filter(Boolean).join(' '));
+    const conflict = externalConflict ? text('已保留本页未应用预览。应用主题或恢复默认都会覆盖另一标签页的主题；放弃预览则保留最新已应用主题。', 'Your unapplied preview is preserved. Applying it or restoring defaults will replace the theme from the other tab; discard the preview to keep the latest applied theme.') : '';
+    const status = create('p', [message?.(), pending, conflict, persisted ? '' : text('浏览器存储不可用；仅本页有效，刷新后可能恢复旧设置。', 'Browser storage is unavailable; changes apply only to this page and old settings may return after reload.')].filter(Boolean).join(' '));
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); root.appendChild(status);
     focusTarget?.focus?.({ preventScroll: true });
   }

@@ -72,8 +72,28 @@
     if (!arrange()) { order = latestOrder; activePreset = latestPreset; return false; }
     history.pop(); save(); render('undo'); return true;
   }
+  function focusedControl() {
+    const active = document.activeElement;
+    if (!active || !root?.contains?.(active)) return null;
+    if (active.tagName === 'INPUT') return 'toggle';
+    const list = root.querySelector?.('.panel-layout-list');
+    const item = Array.from(list?.children || []).find(candidate => candidate.contains?.(active));
+    if (item) {
+      const id = order[Array.from(list.children).indexOf(item)];
+      if (active === item) return 'keyboard:' + id;
+      const buttonIndex = Array.from(item.querySelectorAll?.('button') || []).indexOf(active);
+      if (buttonIndex >= 0) return 'button:' + id + ':' + (buttonIndex === 0 ? 'up' : 'down');
+    }
+    const presetGroup = root.querySelector?.('.panel-layout-presets');
+    const presetButton = Array.from(presetGroup?.children || []).find(candidate => candidate === active);
+    if (presetButton) return 'preset:' + ['overview', 'health', 'operations'][Array.from(presetGroup.children).indexOf(presetButton)];
+    if (active === root.children[root.children.length - 3]) return 'passive:reset';
+    if (active === root.children[root.children.length - 2]) return 'passive:undo';
+    return null;
+  }
   function render(focusId, movedId) {
     if (!root || !current()) return;
+    if (focusId === undefined) focusId = focusedControl();
     const renderVersion = ++generation;
     for (const child of [...root.children]) if (child !== status) child.remove();
     const addControl = control => root.insertBefore(control, status);
@@ -116,6 +136,7 @@
         item.appendChild(button); if (id === focusId && !button.disabled && !focus) focus = button;
       }
       if (focusId === 'keyboard:' + id) focus = item;
+      if (focusId === 'item:' + id) focus = item;
       list.appendChild(item);
     }
     addControl(list);
@@ -149,6 +170,8 @@
       if (!undoButton.disabled) focus = undoButton;
       else if (!reset.disabled) focus = reset;
     }
+    if (focusId === 'passive:reset') focus = reset;
+    if (focusId === 'passive:undo') focus = undoButton;
     (focus || presetFocus)?.focus?.();
   }
   function clear() { generation++; enabled = false; history = []; owner = null; root?.remove(); root = null; status = null; }

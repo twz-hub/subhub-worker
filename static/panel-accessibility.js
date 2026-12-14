@@ -10,6 +10,7 @@
   const motionPreferenceKey = 'subhub_a11y_motion_v1';
   let dependencies = {}, root = null, button = null, status = null, contrastButton = null, motionButton = null, settingNote = null, motionNote = null, owner = null, revision = 0;
   let highContrast = false;
+  let contrastUnsaved = false;
   let reduceMotion = false;
   const allowed = () => dependencies.authorized?.() === true;
   const english = () => globalThis.SubHubI18n?.getLang?.() === 'en';
@@ -60,7 +61,8 @@
 
   function savePreferences() {
     applyPreferences();
-    try { localStorage.setItem(preferenceKey, JSON.stringify(highContrast)); } catch { }
+    try { localStorage.setItem(preferenceKey, JSON.stringify(highContrast)); contrastUnsaved = false; }
+    catch { contrastUnsaved = true; }
     updateLabels();
   }
 
@@ -93,6 +95,8 @@
       if (followSystemMotion && document.activeElement === resetMotionButton) motionButton.focus();
       resetMotionButton.hidden = followSystemMotion;
     }
+    if (settingNote) settingNote.textContent = text('高对比度仅保存在此浏览器，不会更改账号或系统设置。', 'High contrast is saved only in this browser; it does not change account or system settings.') +
+      (contrastUnsaved ? text(' 浏览器无法保存更改；本页仍会暂时生效。', ' The browser could not save the change; it remains active on this page for now.') : '');
   }
 
   function clear() {
@@ -134,7 +138,9 @@
       root.append(contrastButton);
       settingNote = create('p', 'panel-accessibility-setting-note');
       settingNote.id = 'panelAccessibilitySettingNote';
-      settingNote.setAttribute('role', 'note');
+      settingNote.setAttribute('role', 'status');
+      settingNote.setAttribute('aria-live', 'polite');
+      settingNote.setAttribute('aria-atomic', 'true');
       root.append(settingNote);
       motionButton = create('button', 'btn btn-ghost btn-sm panel-accessibility-setting'); motionButton.type = 'button';
       motionButton.addEventListener('click', () => {
@@ -165,7 +171,6 @@
     applyPreferences();
     updateLabels();
     contrastButton.setAttribute('aria-describedby', settingNote.id);
-    settingNote.textContent = text('高对比度仅保存在此浏览器，不会更改账号或系统设置。', 'High contrast is saved only in this browser; it does not change account or system settings.');
     motionButton.setAttribute('aria-describedby', motionNote.id);
     return !!currentPage;
   }

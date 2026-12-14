@@ -14,7 +14,7 @@ function fixture(options = {}) {
   const html = element();
   const storage = new Map(options.saved);
   let writes = 0;
-  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; storage.set(key, value); },
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { writes++; if (options.failWrites) throw new Error('storage denied'); storage.set(key, value); },
     removeItem: key => { writes++; storage.delete(key); } };
   const document = { body, documentElement: html, activeElement: null, createElement: element, getElementById: id => id === 'page-nodes' ? section : null, querySelectorAll: () => dialogs };
   const media = element(); media.matches = options.reduceMotion === true;
@@ -152,6 +152,19 @@ test('high contrast preference toggles, persists locally and exposes pressed sta
   assert.equal(view.document.activeElement, null);
   assert.match(contrast.textContent, /Turn off high contrast/);
   assert.match(root.children[3].textContent, /saved only in this browser/);
+});
+
+test('high contrast storage failure is announced while the local-page setting remains active', () => {
+  const view = fixture({ failWrites: true }), root = view.body.children[0], contrast = root.children[2], note = root.children[3];
+  assert.equal(note.attributes.role, 'status');
+  assert.equal(note.attributes['aria-live'], 'polite');
+  contrast.events.click();
+  assert.equal(view.body.dataset.panelContrast, 'high');
+  assert.equal(contrast.attributes['aria-pressed'], 'true');
+  assert.match(note.textContent, /浏览器无法保存更改/);
+  view.setLanguage('en'); view.api.update();
+  assert.match(note.textContent, /could not save the change/);
+  assert.doesNotMatch(note.textContent, /storage denied/);
 });
 
 test('reduced-motion preference is locally persisted, described and system reduction remains supported', () => {

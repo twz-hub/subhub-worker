@@ -28,8 +28,9 @@ test('five thousand rows use bounded local windows and retain cross-page selecti
   const nodes = Array.from({ length: 5000 }, (_, index) => ({ id: String(index) }));
   const selected = new Set(['0', '4999']);
   const state = { nodeOffset: 0, renderLimit: 200, selected };
-  let focused = 0;
-  const list = { innerHTML: '' }, controls = { querySelector: () => ({ focus() { focused++; } }) };
+  let focused = 0, focusedAction = null, previousButton, nextButton;
+  const list = { innerHTML: '' }, controls = { querySelector: selector => selector.includes('node-window="next"') ? nextButton : previousButton,
+    querySelectorAll: () => [previousButton, nextButton] };
   const windowModule = readFileSync(new URL('../static/node-window.js', import.meta.url), 'utf8');
   const context = { window: {}, state, document: { activeElement: null },
     $: selector => selector === '#nodeList' ? list : controls,
@@ -40,18 +41,24 @@ test('five thousand rows use bounded local windows and retain cross-page selecti
   let navigate;
   context.SubHubNodeWindow = { plan: context.window.SubHubNodeWindow.plan,
     clear() { context.document.activeElement = null; },
-    renderControls(_parent, options) { navigate = options.onPage; } };
+    renderControls(_parent, options) {
+      navigate = options.onPage;
+      previousButton = { dataset: { nodeWindow: 'previous' }, disabled: options.offset === 0,
+        focus() { focused++; focusedAction = 'previous'; } };
+      nextButton = { dataset: { nodeWindow: 'next' }, disabled: options.offset + 100 >= options.total,
+        focus() { focused++; focusedAction = 'next'; } };
+    } };
   const render = app.slice(app.indexOf('function renderNodes()'), app.indexOf('function hasAnyNode()'));
   runInNewContext(render + ';renderNodes()', context);
   assert.equal((list.innerHTML.match(/\[\d+\]/g) || []).length, 100);
   assert.ok(list.innerHTML.includes('[0]') && !list.innerHTML.includes('[100]'));
-  context.document.activeElement = { closest: () => controls };
-  navigate(4900);
+  context.document.activeElement = { dataset: { nodeWindow: 'next' }, closest: () => controls };
+  navigate(100);
   assert.equal((list.innerHTML.match(/\[\d+\]/g) || []).length, 100);
-  assert.ok(list.innerHTML.includes('[4999]') && !list.innerHTML.includes('[0]'));
+  assert.ok(list.innerHTML.includes('[100]') && !list.innerHTML.includes('[0]'));
   assert.equal(state.selected, selected);
   assert.deepEqual([...selected], ['0', '4999']);
-  assert.equal(focused, 1);
+  assert.equal(focused, 1); assert.equal(focusedAction, 'next');
 });
 
 test('changing a local facet returns to the first window without a server request', () => {

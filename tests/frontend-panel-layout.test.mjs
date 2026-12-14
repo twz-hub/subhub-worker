@@ -9,13 +9,16 @@ const ids = ['panelRegionsMount', 'panelWeeklyReportMount', 'panelHealthCalendar
 function fixture(blocked = false, lang = 'zh') {
   let language = lang;
   class Element {
-    constructor(tag) { this.tag = tag; this.children = []; this.parentNode = null; this.events = {}; this.attributes = {}; }
+    constructor(tag) { this.tag = tag; this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null; this.events = {}; this.attributes = {}; }
     appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
     insertBefore(child, before) { child.remove(); child.parentNode = this; this.children.splice(this.children.indexOf(before), 0, child); }
     remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
     replaceChildren() { this.children = []; }
     addEventListener(name, fn) { this.events[name] = fn; }
     setAttribute(name, value) { this.attributes[name] = value; }
+    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+    querySelector(selector) { return this.children.flatMap(child => [child, ...child.children.flatMap(descendant => [descendant, ...descendant.children])]).find(child => selector === '.panel-layout-list' ? child.className === 'panel-layout-list' : selector === '.panel-layout-presets' ? child.className === 'panel-layout-presets' : false) || null; }
+    querySelectorAll(selector) { return selector === 'button' ? this.children.filter(child => child.tag === 'button') : []; }
     focus() { if (!this.disabled) document.activeElement = this; }
   }
   const nodes = new Map(), storage = new Map(); let authorized = true, epoch = 1;
@@ -206,6 +209,27 @@ test('language updates preserve opt-in editing state and refresh labels', () => 
   view.setLanguage('zh-CN'); view.api.mount(view.parent);
   assert.equal(view.root.children[2].children[0].checked, true);
   assert.match(view.root.children[1].textContent, /本浏览器保存/);
+});
+
+test('language updates preserve focus on layout items and their move controls', () => {
+  for (const target of ['item', 'button', 'preset', 'reset', 'undo']) {
+    const view = fixture(false, 'en'); view.enable();
+    view.api.move(ids[0], 1);
+    let active;
+    if (target === 'item') active = view.root.children[3].children[2];
+    if (target === 'button') active = view.root.children[3].children[2].children[2];
+    if (target === 'preset') active = view.root.children[4].children[1];
+    if (target === 'reset') active = view.root.children[5];
+    if (target === 'undo') active = view.root.children[6];
+    active.focus();
+    view.setLanguage('zh-CN'); view.api.mount(view.parent);
+    assert.notEqual(view.document.activeElement, active);
+    if (target === 'item') assert.equal(view.document.activeElement, view.root.children[3].children[2]);
+    if (target === 'button') assert.equal(view.document.activeElement, view.root.children[3].children[2].children[2]);
+    if (target === 'preset') assert.equal(view.document.activeElement, view.root.children[4].children[1]);
+    if (target === 'reset') assert.equal(view.document.activeElement, view.root.children[5]);
+    if (target === 'undo') assert.equal(view.document.activeElement, view.root.children[6]);
+  }
 });
 
 test('version one order migrates as custom and version two preset claims are validated', () => {

@@ -115,7 +115,7 @@
     reviewLabel.append(reviewed, create('span', text('我已检查当前预览，确认可以分享。', 'I reviewed the current preview and confirm it is safe to share.')));
     const clearPreview = create('button', text('清除预览', 'Clear preview'), 'btn btn-ghost'); clearPreview.type = 'button'; clearPreview.disabled = true;
     clearPreview.setAttribute('data-share-v2-focus', 'clear');
-    let busy = false, operation = 0;
+    let busy = false, operation = 0, reviewWasDisabled = null;
     const enableActions = () => {
       copy.disabled = busy || !preview || !reviewed.checked;
       download.disabled = busy || copy.disabled || typeof dependencies.downloadText !== 'function';
@@ -123,6 +123,10 @@
     const setBusy = value => {
       busy = value;
       generate.disabled = value;
+      select.disabled = checkbox.disabled = value;
+      if (value) { reviewWasDisabled = reviewed.disabled; reviewed.disabled = true; }
+      else if (reviewWasDisabled !== null) { reviewed.disabled = reviewWasDisabled; reviewWasDisabled = null; }
+      clearPreview.disabled = value || !preview;
       actions.setAttribute('aria-busy', String(value));
       if (value) copy.disabled = download.disabled = true;
       else enableActions();
@@ -132,6 +136,7 @@
       operation++;
       reviewed.checked = false; reviewed.disabled = true;
       setBusy(false);
+      reviewed.disabled = true;
       if (restoreFocus) generate.focus();
     };
     const invalidate = () => {
@@ -152,7 +157,7 @@
         'The review window expired. This snapshot is view-only; regenerate, review and confirm before exporting.');
     };
     reviewed.addEventListener('change', () => {
-      if (!current()) return;
+      if (!current() || busy) { reviewed.checked = true; return; }
       if (reviewed.checked && (!preview || !Number.isFinite(now() - generatedAt) || now() - generatedAt < 0 ||
         now() - generatedAt >= reviewWindow || preview !== serialize(aggregate(dependencies.getSubs?.()), format, includeQuota))) {
         invalidate();
@@ -163,12 +168,12 @@
       enableActions();
     });
     clearPreview.addEventListener('click', () => {
-      if (!current()) return;
+      if (!current() || busy) return;
       invalidate(); status.textContent = text('面板预览已清除；已复制或下载的内容不会被撤回。', 'Panel preview cleared; previously copied or downloaded content is not revoked.');
       generate.focus();
     });
-    select.addEventListener('change', () => { if (current()) { format = select.value === 'json' ? 'json' : 'text'; invalidate(); } });
-    checkbox.addEventListener('change', () => { if (current()) { includeQuota = checkbox.checked; invalidate(); } });
+    select.addEventListener('change', () => { if (current() && !busy) { format = select.value === 'json' ? 'json' : 'text'; invalidate(); } });
+    checkbox.addEventListener('change', () => { if (current() && !busy) { includeQuota = checkbox.checked; invalidate(); } });
     generate.addEventListener('click', () => {
       if (!current() || busy) return;
       const data = aggregate(dependencies.getSubs?.());

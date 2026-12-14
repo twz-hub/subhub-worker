@@ -6,6 +6,7 @@
   const csvFields = ['name', 'type', 'server', 'port', 'country', 'status', 'latency_ms', 'fail_streak', 'node_group'];
   let busy = false;
   let undoStack = [], undoButton = null, undoStatus = null, undoTimer = null, undoHistory = null, undoHistorySummary = null, undoHistoryList = null;
+  const historyButtons = new Map();
   const undoWindow = 120000;
   const undoLimit = 10;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
@@ -56,10 +57,10 @@
     }
     if (!undoHistory) return;
     const focused = document.activeElement;
-    const focusedIndex = undoHistoryList?.children?.findIndex(row => row.children?.[1] === focused) ?? -1;
+    const focusedRecord = [...historyButtons.keys()].find(record => historyButtons.get(record) === focused);
+    historyButtons.clear();
     undoHistorySummary.textContent = text(`分组历史（${undoStack.length}）`, `Group history (${undoStack.length})`);
     undoHistoryList.replaceChildren();
-    const restoreButtons = [];
     [...undoStack].reverse().forEach((record, index) => {
       const row = document.createElement('li');
       row.className = 'batch-undo-history-item';
@@ -77,14 +78,14 @@
       restore.addEventListener('click', () => undoGroup(record));
       row.appendChild(details); row.appendChild(restore);
       undoHistoryList.appendChild(row);
-      restoreButtons.push(restore);
+      historyButtons.set(record, restore);
     });
     undoHistory.hidden = undoStack.length === 0;
-    if (focusedIndex >= 0) {
-      const target = restoreButtons[Math.min(focusedIndex, restoreButtons.length - 1)];
+    if (focusedRecord || (focused === undoHistorySummary && !undoStack.length)) {
+      const target = historyButtons.get(focusedRecord);
       if (target && !target.disabled) target.focus?.({ preventScroll: true });
       else if (undoStack.length) undoHistorySummary.focus?.({ preventScroll: true });
-      else focusBatch();
+      else if (isAdmin()) focusBatch();
     }
   }
   function renderUndo() {
@@ -110,9 +111,15 @@
     renderUndoHistory();
   }
   async function undoGroup(requestedRecord) {
-    if (busy || !undoAvailable()) return false;
+    if (busy) return false;
     const record = requestedRecord || undoStack.at(-1);
-    if (!undoStack.includes(record)) return false;
+    if (!undoAvailable() || !undoStack.includes(record)) {
+      renderUndo();
+      if (record && record.epoch === authEpoch && Date.now() >= record.expires) {
+        toast(text('恢复期限已过，未提交恢复操作。', 'Restore window expired. No restore was submitted.'), 'warn');
+      }
+      return false;
+    }
     const current = () => {
       if (!isAdmin() || record.epoch !== authEpoch) return false;
       if (Date.now() >= record.expires) {
@@ -122,6 +129,7 @@
       return undoStack.includes(record);
     };
     const focused = undoButton && document.activeElement === undoButton;
+    const historyFocused = historyButtons.get(record) === document.activeElement;
     busy = true; update();
     try {
       const from = groupLabel(record.after), to = groupLabel(record.before);
@@ -167,6 +175,13 @@
     } finally {
       busy = false; update();
       if (focused && isAdmin() && record.epoch === authEpoch && (document.activeElement === document.body || document.activeElement === undoButton)) focusBatch();
+      if (historyFocused && isAdmin() && record.epoch === authEpoch &&
+          (document.activeElement === document.body || document.activeElement === undoHistorySummary)) {
+        const target = historyButtons.get(record);
+        if (target && undoHistory.open) target.focus?.({ preventScroll: true });
+        else if (undoStack.length) undoHistorySummary.focus?.({ preventScroll: true });
+        else focusBatch();
+      }
     }
   }
   const selectedIds = () => [...new Set(state.nodes.filter(node => state.selected.has(node.id)).map(node => node.id))].slice(0, 5000);

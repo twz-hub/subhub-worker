@@ -70,6 +70,18 @@ test('plain-text comparison disambiguates names that collide after control white
   assert.match(summary, /Edge West \(2\) · 42 \/ 100/);
 });
 
+test('comparison labels and copied summaries neutralize bidirectional control characters', () => {
+  const view = fixture();
+  const nodes = [{ ...view.nodes[0], name: 'Node \u061c\u200e\u200f\u202eevil\ufeff' }, { ...view.nodes[1], name: 'Node safe' }];
+  const parent = view.document.createElement('div');
+  view.api.render(parent, nodes);
+  const labels = descendants(parent).filter(node => node.tagName === 'th' && node.scope === 'col').map(node => node.textContent);
+  assert.deepEqual(labels, ['Node evil基准', 'Node safe']);
+  const summary = view.api.textSummary(nodes);
+  assert.doesNotMatch(summary, /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/);
+  assert.equal(view.api.summarize([{ ...nodes[0], name: '\u061c\u200e\u200f\u202e\u2066\ufeff' }, nodes[1]])[0].name, '未命名节点');
+});
+
 test('copy summary reports success and failure, and stale clipboard completion cannot update a reopened comparison', async () => {
   let resolveCopy, rejectCopy, copied = '';
   const clipboard = { writeText(value) { copied = value; return new Promise((resolve, reject) => { resolveCopy = resolve; rejectCopy = reject; }); } };
@@ -161,6 +173,21 @@ test('duplicate node names receive distinct labels in columns, baseline and cove
   assert.deepEqual(coverage.children[2].children.map(item => item.children[0].textContent), ['Same (1)', 'Same (2)']);
 });
 
+test('duplicate labels cannot collide with another node name in the table or copied summary', () => {
+  const view = fixture(), parent = view.document.createElement('div');
+  const nodes = [{ ...view.nodes[0], name: 'Edge' }, { ...view.nodes[1], name: 'Edge' },
+    { ...view.nodes[2], name: 'Edge (1)' }];
+  const rendered = view.api.render(parent, nodes);
+  const select = descendants(rendered).find(node => node.tagName === 'select');
+  const names = select.children.map(option => option.textContent);
+  assert.deepEqual(names, ['Edge (1) (1)', 'Edge (2)', 'Edge (1)']);
+  assert.equal(new Set(names).size, 3);
+  const summary = view.api.textSummary(nodes);
+  assert.match(summary, /Edge \(1\) \(1\)/);
+  assert.match(summary, /Edge \(2\)/);
+  assert.match(summary, /Edge \(1\) ·/);
+});
+
 test('empty and one-node selections degrade without fabricating a score', () => {
   const view = fixture();
   const parent = view.document.createElement('div');
@@ -190,6 +217,34 @@ test('five selected loaded nodes disable comparison instead of silently taking t
   assert.equal(view.api.open(), true);
   const content = descendants(view.document.body).find(node => node.className === 'node-compare-v2-content');
   assert.equal(descendants(content).filter(node => node.className === 'node-compare-v2-node').length, 4);
+});
+
+test('comparison selection guidance explains lower and upper limits without requesting data', () => {
+  const view = fixture('en');
+  const extra = [{ id: 'd', name: 'Delta' }, { id: 'e', name: 'Epsilon' }];
+  const nodes = view.nodes.concat(extra);
+  let selection = ['a'];
+  let reads = 0;
+  const parent = view.document.createElement('div');
+  view.api.bind({ authorized: () => true, getSelected: () => selection, getNodes: () => { reads++; return nodes; } });
+  const trigger = view.api.mount(parent);
+  const status = parent.children[1];
+  assert.equal(status.attributes.role, 'status');
+  assert.equal(status.attributes['aria-live'], 'polite');
+  assert.match(status.textContent, /Select 1 more loaded node/);
+  assert.equal(trigger.disabled, true);
+
+  selection = nodes.map(node => node.id);
+  view.api.update();
+  assert.match(status.textContent, /supports up to 4 nodes; 5 are selected/);
+  assert.equal(trigger.disabled, true);
+
+  selection = ['a', 'b'];
+  view.api.update();
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, '');
+  assert.equal(trigger.disabled, false);
+  assert.equal(reads, 1);
 });
 
 test('refresh retains column identities, reference, differences and focused control while updating evidence', () => {
@@ -352,7 +407,7 @@ test('clear retains controls and later update re-enables the mounted trigger aft
   assert.equal(trigger.hidden, true);
   view.api.clear();
   assert.equal(trigger.isConnected, true);
-  assert.equal(parent.children.length, 1);
+  assert.equal(parent.children.length, 2);
   admin = true;
   view.api.update();
   assert.equal(trigger.hidden, false);

@@ -291,6 +291,17 @@ test('returning to the handle after a drag suppresses the synthetic click but a 
   }
 });
 
+test('cancelled batch-handle gestures do not suppress the next real click', () => {
+  const view = fixture();
+  const handle = view.batch.children[0];
+  view.select(true);
+  view.fire('touchstart', [view.touch(100, 10)], [], handle);
+  view.fire('touchmove', [view.touch(100, 50)], [], handle);
+  view.fire('touchcancel', [], [], handle);
+  handle.events.click({ detail: 1 });
+  assert.equal(handle.attributes['aria-expanded'], 'false');
+});
+
 test('batch handle ignores editing, multitouch, scrolling and modal states and resets selection focus', () => {
   const view = fixture();
   const handle = view.batch.children[0];
@@ -331,6 +342,21 @@ test('modal and focused editing block gestures both before start and before comp
   view.dialogs[0] = { closest: () => ({ hidden: true }) };
   swipe();
   assert.equal(view.pageButtons.next.clicks, 1);
+});
+
+test('alert dialogs block both pagination and batch-handle gestures', () => {
+  const view = fixture();
+  const handle = view.batch.children[0];
+  view.select(true);
+  view.actions.children[0].events.click();
+  view.dialogs.push({ isConnected: true, closest: () => null, getClientRects: () => [1] });
+  view.document.querySelectorAll = selector => selector.includes('[role="alertdialog"]') ? view.dialogs : [];
+  view.fire('touchstart', [view.touch(100)], [], handle);
+  view.fire('touchend', [], [view.touch(100, 100)], handle);
+  view.fire('touchstart', [view.touch(100)]);
+  view.fire('touchend', [], [view.touch(0)]);
+  assert.equal(handle.attributes['aria-expanded'], 'true');
+  assert.equal(view.pageButtons.next.clicks, 0);
 });
 
 test('pagination swipe ignores controls hidden from assistive technology', () => {

@@ -29,6 +29,7 @@ test('conflict choices follow original line numbers across filters and bulk chan
   const diff = view.list.children[1].children.find(child => child.className === 'import-preview-v2-diff');
   assert.equal(diff.children[0].textContent, '本批新增名称：Item-0');
   assert.equal(diff.children[1].textContent, '重复项拟用名称：Item-1');
+  assert.equal(second.attributes['aria-describedby'], diff.id);
   assert.doesNotMatch(diff.textContent, /private|ss:\/\//);
   assert.equal(unrelated.children.at(-1).disabled, true);
   selectOption(unrelated, 'overwrite'); assert.equal(unrelated.value, 'keep');
@@ -70,6 +71,21 @@ test('conflict choices follow original line numbers across filters and bulk chan
   view.destroy(); selectOption(batch, 'skip'); apply.click();
   assert.equal(view.resolve(payload.value), '');
   assert.equal(confirm.disabled, false);
+});
+
+test('replacement choices expose their visible name diff to assistive technology', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://same#Original\nss://same#Proposed' };
+  api.render(parent, { ...duplicatePreview([false, true]), items: [
+    { name: 'Original name', type: 'ss', dup: false }, { name: 'Proposed name', type: 'ss', dup: true },
+  ] }, {}, payload);
+  const row = parent.children.find(child => child.className === 'import-preview-v2-list').children[1];
+  const diff = row.children.find(child => child.className === 'import-preview-v2-diff');
+  const action = row.children.at(-1);
+  assert.ok(diff.id);
+  assert.equal(action.attributes['aria-describedby'], diff.id);
+  assert.match(diff.textContent, /Original name/);
+  assert.match(diff.textContent, /Proposed name/);
 });
 
 test('competing replacements use source order and report only the effective line numbers', () => {
@@ -176,10 +192,48 @@ test('skipping every duplicate blocks empty imports and keeps unlisted rows outs
     selectOption(batch, 'skip'); apply.click();
     assert.equal(view.resolve(payload.value), lines.slice(60).join('\n'));
     assert.equal(confirm.disabled, total <= 60);
+    const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+    const status = section.children.find(node => node.attributes.role === 'status');
+    if (total <= 60) {
+      assert.match(status.textContent, /Every preview line is skipped, so an empty import cannot be submitted/);
+      assert.match(status.textContent, /Reset all duplicates to Keep line/);
+      assert.equal(section.children.at(-2).disabled, false);
+      const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+      const search = controls.children.flatMap(node => node.children || []).find(node => node.type === 'search');
+      search.value = 'Item-0'; search.events.input();
+      assert.match(status.textContent, /filtered-out lines/);
+      assert.equal(section.children.at(-1).hidden, false);
+      view.setBusy(true);
+      assert.equal(section.children.at(-2).disabled, true);
+      view.setBusy(false);
+      search.value = ''; search.events.input();
+      section.children.at(-2).click();
+      assert.equal(confirm.disabled, false);
+      assert.equal(view.resolve(payload.value), payload.value);
+      selectOption(batch, 'skip'); apply.click();
+      assert.equal(confirm.disabled, true);
+    }
     selectOption(view.list.children[0].children.at(-1), 'keep');
     assert.equal(confirm.disabled, false);
     assert.equal(view.resolve(payload.value), [lines[0], ...lines.slice(60)].join('\n'));
   }
+});
+
+test('empty-import block explains a manual keep-line recovery in English and for individual choices', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const payload = { mode: 'text', value: 'ss://one#one\nss://two#two' };
+  const confirm = document.createElement('button');
+  const view = api.render(parent, duplicatePreview([true, true]), { language: 'en', confirm }, payload);
+  const status = parent.children.find(node => node.className === 'import-preview-conflicts').children.find(node => node.attributes.role === 'status');
+  const keep = view.list.children[0].children.at(-1);
+  selectOption(keep, 'skip');
+  selectOption(view.list.children[1].children.at(-1), 'skip');
+  assert.equal(confirm.disabled, true);
+  assert.match(status.textContent, /Every preview line is skipped, so an empty import cannot be submitted/);
+  assert.match(status.textContent, /Reset all duplicates to Keep line/);
+  selectOption(keep, 'keep');
+  assert.equal(confirm.disabled, false);
+  assert.doesNotMatch(status.textContent, /Every preview line is skipped/);
 });
 
 test('subscription inputs, encoded formats and unreliable preview mappings retain server deduplication', () => {
@@ -276,6 +330,23 @@ test('local import preview search includes normalized region without revealing h
   assert.match(flatten(view.list), /edge-a/);
   assert.doesNotMatch(flatten(view.list), /edge-b|secret-a/);
 });
+
+test('local import preview search matches canonically equivalent composed and decomposed accents', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, { count: 2, items: [
+    { name: 'Café Tokyo', type: 'vless', country: 'JP', server: 'secret-a.invalid' },
+    { name: 'Cafe Osaka', type: 'ss', country: 'JP', server: 'secret-b.invalid' },
+  ] });
+  const controls = parent.children.find(child => child.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(child => child.children || []).find(child => child.type === 'search');
+  search.value = 'Cafe\u0301'; search.events.input();
+  assert.match(flatten(view.list), /Café Tokyo/);
+  assert.doesNotMatch(flatten(view.list), /Cafe Osaka/);
+  search.value = 'Café'; search.events.input();
+  assert.match(flatten(view.list), /Café Tokyo/);
+  assert.doesNotMatch(flatten(view.list), /Cafe Osaka/);
+  assert.doesNotMatch(flatten(view.list), /secret-/);
+});
 test('unordered preview keywords must all match the same name, protocol and region sample', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
   const view = api.render(parent, { count: 4, items: [
@@ -319,6 +390,23 @@ test('preview search waits for IME commit without consuming Escape or repeating 
   assert.match(committed.textContent, /东京/);
   search.events.input();
   assert.equal(view.list.children[0], committed);
+});
+
+test('import preview strips bidi and control characters from displayed names without changing payload lines', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const hostileName = 'Alpha\u202e\n\u0000Beta';
+  const payload = { mode: 'text', value: `ss://same#${hostileName}` };
+  const data = { kind: 'links', count: 1, new_count: 1, dup_count: 0, errors: [], items: [
+    { name: hostileName, type: 'ss', dup: false },
+  ] };
+  const view = api.render(parent, data, {}, payload);
+  const row = view.list.children[0];
+  assert.equal(row.children[0].textContent, 'Alpha Beta');
+  assert.doesNotMatch(parent.textContent, /\u202e|\u0000/);
+  assert.equal(payload.value, `ss://same#${hostileName}`);
+
+  const blank = api.normalize({ ...data, items: [{ name: '\u202e\u0000\n', type: 'ss' }] });
+  assert.equal(blank.items[0].name, '未命名节点');
 });
 
 test('Escape clears import preview search while preserving the selected status filter', () => {
