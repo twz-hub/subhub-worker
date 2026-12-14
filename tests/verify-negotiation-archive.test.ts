@@ -118,6 +118,7 @@ test('offline CLI verifies on disk, never rewrites a file and returns distinct f
   assert.equal(run(1, '--sha256', '0'.repeat(64)).checksum.matches, false);
   assert.equal(run(2).error, 'INVALID_ARGUMENTS');
   assert.equal(run(2, '--sha256', checksum(bytes), '--input', file).error, 'INVALID_ARGUMENTS');
+  assert.equal(run(2, '--sha256', checksum(bytes), '--progress-every', '1').error, 'INVALID_ARGUMENTS');
   assert.deepEqual(readFileSync(file), bytes);
   const malformed = Buffer.from(bytes.toString().replace('"degraded"', '"PRIVATE_VALUE"'));
   writeFileSync(file, malformed);
@@ -135,6 +136,8 @@ function batchFixture(context: TestContext) {
     writeFileSync(join(root, file), bytes);
     return { file, sha256: checksum(bytes) };
   };
+  const events: { event: string; mode: string; total: number | null; processed: number; reused: number;
+    reverified: number; failed: number; saved: number | null; reason?: string }[] = [];
   const execute = (nodeArgs: string[], status: number, manifest: unknown, ...args: string[]) => {
     const body = Buffer.isBuffer(manifest) ? manifest : Buffer.from(JSON.stringify(manifest, null, 2));
     writeFileSync(path, body);
@@ -142,10 +145,15 @@ function batchFixture(context: TestContext) {
     assert.equal(result.status, status, result.stderr + result.stdout);
     assert.deepEqual(readFileSync(path), body);
     assert.doesNotMatch(result.stderr + result.stdout, /PRIVATE|singbox|PROTOCOL_NOT_NEGOTIATED|[a-f0-9]{64}/i);
+    events.length = 0;
+    if (result.stderr) {
+      assert.ok(args.includes('--progress-every'));
+      for (const line of result.stderr.trimEnd().split('\n')) events.push(JSON.parse(line));
+    }
     return JSON.parse(result.stdout);
   };
   const run = (status: number, manifest: unknown, ...args: string[]) => execute([], status, manifest, ...args);
-  return { root, path, save, run, execute };
+  return { root, path, save, run, execute, events };
 }
 
 test('batch CLI can validate a full JSON and NDJSON cursor chain and identify individually valid but incomplete sets', context => {
@@ -255,7 +263,7 @@ test('batch checkpoints preserve cursor continuity across process restarts and r
 });
 
 test('batch cancellation finishes the current item and a restart resumes from the last atomic checkpoint', context => {
-  const { root, save, execute, run } = batchFixture(context);
+  const { root, save, execute, run, events } = batchFixture(context);
   const files = [save('PRIVATE_a.json', download()), save('PRIVATE_b.json', download())];
   const manifest = { version: 1, files };
   for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143], ['writeFailure', 2]] as const) {
@@ -268,9 +276,13 @@ test('batch cancellation finishes the current item and a restart resumes from th
         process.emit('${signal}');
       };
       syncBuiltinESMExports();`;
-    const result = execute(['--import', `data:text/javascript,${encodeURIComponent(hook)}`], status, manifest, '--checkpoint', checkpoint);
+    const result = execute(['--import', `data:text/javascript,${encodeURIComponent(hook)}`], status, manifest,
+      '--checkpoint', checkpoint, '--progress-every', '1');
     if (status === 2) assert.deepEqual(result, { ok: false, error: 'CHECKPOINT_WRITE_FAILED', itemNumber: 1 });
     else assert.deepEqual(result, { ok: false, error: 'BATCH_CANCELLED', signal, total: 2, completed: 1 });
+    assert.deepEqual(events.map(event => [event.event, event.processed, event.saved]), status === 2
+      ? [['started', 0, 0], ['failed', 0, 0]] : [['started', 0, 0], ['progress', 1, 1], ['cancelled', 1, 1]]);
+    assert.equal(events.at(-1)!.reason, result.error);
     assert.equal(run(0, manifest, '--resume', checkpoint).reused, status === 2 ? 0 : 1);
   }
 });
@@ -359,7 +371,7 @@ test('restart rejects untrusted or mismatched checkpoints before replacing any f
 });
 
 test('crossing expiry during the last attachment blocks both writes and successful cache reuse', context => {
-  const { root, save, execute } = batchFixture(context);
+  const { root, save, execute, events } = batchFixture(context);
   const manifest = { version: 1, files: [save('PRIVATE_page.json', download())] };
   const expire = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
     const open = fs.openSync;
@@ -374,7 +386,75 @@ test('crossing expiry during the last attachment blocks both writes and successf
   assert.equal(JSON.parse(readFileSync(checkpoint, 'utf8')).checked, '');
   execute(clock(now), 0, manifest, '--resume', checkpoint);
   const current = readFileSync(checkpoint);
-  assert.deepEqual(execute(clock(expiresAt - 1, expire), 2, manifest, '--resume', checkpoint, '--restart-expired'),
+  assert.deepEqual(execute(clock(expiresAt - 1, expire), 2, manifest, '--resume', checkpoint, '--restart-expired', '--progress-every', '1'),
     { ...expired, completed: 1 });
+  assert.deepEqual(events.at(-1), { event: 'failed', mode: 'resume', reason: 'CHECKPOINT_EXPIRED', total: 1,
+    processed: 0, reused: 0, reverified: 0, failed: 0, saved: 1 });
   assert.deepEqual(readFileSync(checkpoint), current);
+});
+
+test('opt-in progress distinguishes fresh items, resume checks, changed attachments and expiry resets', context => {
+  const { root, save, execute, events } = batchFixture(context);
+  const checkpoint = join(root, 'PRIVATE_progress');
+  const files = Array.from({ length: 4 }, (_, index) => save(`PRIVATE_${index}.json`, download()));
+  const manifest = { version: 1, files };
+  const resume = ['--resume', checkpoint, '--restart-expired', '--progress-every', '1'];
+  const progress = () => events.map(event => [event.event, event.processed, event.saved, event.reused, event.reverified, event.failed]);
+  const plain = execute(clock(now), 0, manifest);
+  assert.deepEqual(events, []);
+  const paused = execute(clock(now), 3, manifest, '--checkpoint', checkpoint, '--max-items', '3', '--progress-every', '2');
+  assert.deepEqual(paused, { ok: false, error: 'BATCH_PAUSED', total: 4, completed: 3 });
+  assert.deepEqual(progress(), [['started', 0, 0, 0, 0, 0], ['progress', 2, 2, 0, 0, 0], ['paused', 3, 3, 0, 0, 0]]);
+  assert.equal(events.at(-1)!.reason, 'BATCH_PAUSED');
+  save(files[1].file, Buffer.from('PRIVATE_BROKEN'));
+  const changed = execute(clock(now + 1), 1, manifest, ...resume);
+  assert.equal(changed.failed, 1);
+  assert.equal(changed.reused, 2);
+  assert.deepEqual(progress(), [['started', 0, 3, 0, 0, 0], ['progress', 1, 3, 1, 0, 0], ['progress', 2, 3, 1, 1, 1],
+    ['progress', 3, 3, 2, 1, 1], ['failed', 4, 4, 2, 1, 1]]);
+  assert.equal(events.at(-1)!.reason, 'BATCH_VERIFICATION_FAILED');
+  assert.ok(events.every(event => event.mode === 'resume'));
+  save(files[1].file, download());
+  assert.deepEqual(execute(clock(expiresAt), 3, manifest, ...resume, '--max-items', '1'),
+    { ok: false, error: 'BATCH_PAUSED', total: 4, completed: 1, restartedExpired: true });
+  assert.deepEqual(progress(), [['started', 0, 0, 0, 0, 0], ['progress', 1, 1, 0, 1, 0], ['paused', 1, 1, 0, 1, 0]]);
+  assert.ok(events.every(event => event.mode === 'restart_expired'));
+  assert.deepEqual(execute(clock(expiresAt + 1), 0, manifest, ...resume), { ...plain, reused: 1 });
+  assert.deepEqual(events.at(-1), { event: 'completed', mode: 'resume', total: 4, processed: 4, saved: 4,
+    reused: 1, reverified: 0, failed: 0 });
+});
+
+test('progress validates intervals and reports only fixed failure codes even for unreadable inputs and cursor gaps', context => {
+  const { root, save, run, events } = batchFixture(context);
+  const entry = save('PRIVATE_gap.json', download('limit=1'));
+  const manifest = { version: 1, files: [entry], requireComplete: true };
+  for (const interval of ['01', '1.5', '0', '321', 'PRIVATE']) {
+    assert.equal(run(2, manifest, '--progress-every', interval).error, 'INVALID_ARGUMENTS');
+    assert.deepEqual(events, []);
+  }
+  const args = ['--progress-every', '320'];
+  assert.equal(run(2, manifest, ...args, ...args).error, 'INVALID_ARGUMENTS');
+  run(2, Buffer.from('PRIVATE_MANIFEST'), ...args);
+  assert.deepEqual(events, [{ event: 'failed', mode: 'batch', total: null, processed: 0, saved: null,
+    reused: 0, reverified: 0, failed: 0, reason: 'INVALID_OR_UNREADABLE_MANIFEST' }]);
+  const invalid = save('PRIVATE_state.json', Buffer.from('PRIVATE_CORRUPT'));
+  run(2, manifest, '--resume', join(root, invalid.file), '--restart-expired', ...args);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].reason, 'INVALID_OR_STALE_CHECKPOINT');
+  const plain = run(1, manifest);
+  assert.deepEqual(run(1, manifest, ...args), plain);
+  assert.deepEqual(events.at(-1), { event: 'failed', mode: 'batch', total: 1, processed: 1, saved: null,
+    reused: 0, reverified: 0, failed: 0, reason: 'MISSING_NEXT_PAGE' });
+  rmSync(join(root, entry.file));
+  run(2, manifest, ...args);
+  assert.equal(events.at(-1)!.reason, 'BATCH_ITEM_ERROR');
+  assert.equal(events.at(-1)!.failed, 1);
+});
+
+test('broken progress output does not interrupt verification or affect the final report', context => {
+  const { save, run, execute } = batchFixture(context);
+  const manifest = { version: 1, files: [save('PRIVATE_page.json', download())] };
+  const plain = run(0, manifest);
+  const hook = `process.stderr.write=()=>{throw new Error('PRIVATE_STDERR')}`;
+  assert.deepEqual(execute(clock(now, hook), 0, manifest, '--progress-every', '1'), plain);
 });

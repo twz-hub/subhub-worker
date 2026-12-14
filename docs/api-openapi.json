@@ -1799,7 +1799,7 @@
     "/api/health/probe-fairness/emergency-recovery/review": {
       "get": {
         "operationId": "getApiHealthProbeFairnessEmergencyRecoveryReview",
-        "summary": "筛选紧急恢复复盘并查询后续探测表现和标签变更趋势",
+        "summary": "筛选紧急恢复复盘并查询后续探测表现、标签趋势与异常变化",
         "security": [
           {
             "PanelSession": []
@@ -3475,7 +3475,7 @@
     "/api/ops/capacity-alerts/idempotency/cleanup": {
       "get": {
         "operationId": "getApiOpsCapacityAlertsIdempotencyCleanup",
-        "summary": "查询幂等回执积压、清理结果、升级策略和下次提醒时间",
+        "summary": "查询幂等回执积压、清理结果、升级策略、提醒时间与策略效果",
         "security": [
           {
             "PanelSession": []
@@ -4569,7 +4569,7 @@
       },
       "post": {
         "operationId": "postApiSubsChangesRedriveBudgetSubscriptions",
-        "summary": "管理重投报告订阅、静默及合并窗口，预览或设置摘要模板",
+        "summary": "管理重投报告订阅、静默及合并窗口，校验、预览或设置摘要模板",
         "security": [
           {
             "PanelSession": []

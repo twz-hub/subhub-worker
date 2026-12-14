@@ -1,6 +1,7 @@
 import { DAY_MS, utcDay } from './free-policy';
 import { redriveReport, type RedriveHistory } from './redrive-history';
-import { normalizeDigestTemplate, renderRedriveDigest, requestedDigestTemplate, type DigestChange, type DigestTemplate } from './redrive-digest';
+import { normalizeDigestTemplate, renderRedriveDigest, requestedDigestTemplate, usesDigestEvidence,
+  type DigestChange, type DigestTemplate } from './redrive-digest';
 import { compareRedriveRates, SOURCE_REDRIVE_MIN_SAMPLES } from './sync-observations';
 import { PublicError } from './util';
 
@@ -11,7 +12,7 @@ const MAX_SILENCE_MINUTES = 7 * 1440;
 const LOW = 'REDRIVE_SUCCESS_LOW';
 const DROP = 'REDRIVE_SUCCESS_DROP';
 type AlertCode = DigestChange['code'];
-type AlertChange = Omit<DigestChange, 'id'>;
+type AlertChange = Omit<DigestChange, 'id' | 'evidence'>;
 interface PendingChange extends AlertChange { queuedAt: number }
 interface AlertPush { deliveredAt: number; changes: DigestChange[]; template: DigestTemplate }
 interface Policy {
@@ -91,6 +92,23 @@ function readPending(row: Subscription, policy: Policy, reports: Delivery[], now
   return pending;
 }
 
+function reportEvidence(subscription: Subscription, change: AlertChange) {
+  const report = subscription.reports.find(item => item.scheduledAt === change.scheduledAt);
+  if (!report?.current) return;
+  const result = evaluate(subscription, report);
+  if (!result.events.some(event => event.code === change.code && event.transition === change.transition)) return;
+  return { ...report.current, deltaPercentagePoints: result.deltaPercentagePoints };
+}
+
+function storedEvidence(input: DigestChange['evidence']) {
+  const current = counts(input ?? null);
+  if (!input || !current || !current.samples) return;
+  const delta = input.deltaPercentagePoints;
+  const comparable = delta !== null && Number.isFinite(delta) && Math.abs(delta) <= 100 &&
+    current.samples >= SOURCE_REDRIVE_MIN_SAMPLES && Math.round(delta * 100) / 100 === delta;
+  return { ...current, deltaPercentagePoints: comparable ? delta : null };
+}
+
 function readInbox(input: AlertPush[] | undefined, subscriptions: Subscription[], nowMs: number) {
   const inbox: AlertPush[] = [];
   if (!Array.isArray(input)) return inbox;
@@ -98,6 +116,8 @@ function readInbox(input: AlertPush[] | undefined, subscriptions: Subscription[]
   for (const push of input.slice(-INBOX_LIMIT)) {
     if (!push || !integer(push.deliveredAt, oldestReport(nowMs), nowMs) || !Array.isArray(push.changes)) continue;
     const changes: AlertPush['changes'] = [];
+    const template = normalizeDigestTemplate(push.template);
+    const withEvidence = usesDigestEvidence(template);
     for (const raw of push.changes.slice(0, LIMIT * 2)) {
       const policy = subscriptions.find(item => item.id === raw?.id);
       if (!policy) continue;
@@ -106,9 +126,10 @@ function readInbox(input: AlertPush[] | undefined, subscriptions: Subscription[]
       const key = `${policy.id}:${change.code}:${change.scheduledAt}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      changes.push({ id: policy.id, ...change });
+      const evidence = withEvidence ? storedEvidence(raw.evidence) : undefined;
+      changes.push({ id: policy.id, ...change, ...(evidence && { evidence }) });
     }
-    if (changes.length) inbox.push({ deliveredAt: push.deliveredAt, changes, template: normalizeDigestTemplate(push.template) });
+    if (changes.length) inbox.push({ deliveredAt: push.deliveredAt, changes, template });
   }
   return inbox;
 }
@@ -240,10 +261,14 @@ export function deliverRedriveReports(state: RedriveSubscriptions, history: Redr
     return { ...item, nextAt, reports: reports.slice(-REPORT_LIMIT), pending };
   });
   const changes: AlertPush['changes'] = [];
+  const withEvidence = usesDigestEvidence(state.template);
   const subscriptions = evaluated.map(item => {
     if (nextPushAt(item) > nowMs) return item;
     for (const { code, transition, scheduledAt } of item.pending) {
-      if (scheduledAt >= oldestReport(nowMs)) changes.push({ id: item.id, code, transition, scheduledAt });
+      if (scheduledAt < oldestReport(nowMs)) continue;
+      const change = { id: item.id, code, transition, scheduledAt };
+      const evidence = withEvidence ? reportEvidence(item, change) : undefined;
+      changes.push({ ...change, ...(evidence && { evidence }) });
     }
     return { ...item, pending: [], silencedUntil: null };
   });

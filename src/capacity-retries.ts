@@ -19,7 +19,7 @@ export const CAPACITY_RETRY_INDEX = 'capacity-retry-index';
 export const CAPACITY_CLEANUP_METRICS = 'capacity-cleanup-metrics';
 type CleanupTrigger = 'alarm' | 'request';
 interface CleanupTotals { completed: number; failures: number; expired: number }
-const BACKLOG_HISTORY_LIMIT = 24;
+export const BACKLOG_HISTORY_LIMIT = 24;
 const BACKLOG_THRESHOLDS = {
   countGraceMs: 60_000,
   warning: { overdue: 8, oldestOverdueMs: 5 * 60_000, consecutiveFailures: 2 },
@@ -49,6 +49,8 @@ interface BacklogEvent extends BacklogSnapshot {
   transition: 'opened' | 'escalated' | 'reminder' | 'recovered';
   openedAt: number;
   timer?: TimedNotice;
+  policy?: EscalationPolicy;
+  ordinal?: number;
 }
 export interface CapacityCleanupMetrics {
   version: 1;
@@ -194,7 +196,10 @@ function normalizeBacklogEvents(input: BacklogEvent[] | undefined, nowMs: number
     if ((raw.timer !== undefined || transition === 'reminder') && !timer ||
         !timer && ((transition === 'recovered') !== (level === 'normal') || transition === 'escalated' && level !== 'critical') ||
         transition === 'opened' && openedAt !== at) continue;
-    events.push({ ...snapshot, transition, trigger, at, openedAt, ...(timer && { timer }) });
+    const policy = timer ? null : readEscalationPolicy(raw.policy);
+    const ordinal = between(raw.ordinal, 0, 8) ? raw.ordinal : undefined;
+    events.push({ ...snapshot, transition, trigger, at, openedAt, ...(timer && { timer }), ...(policy && { policy }),
+      ...(ordinal !== undefined && { ordinal }) });
   }
   return events;
 }
@@ -238,8 +243,9 @@ function recordBacklog(events: BacklogEvent[], snapshot: BacklogSnapshot, trigge
     timer = notice.timer;
     transition = timer.reminder ? 'reminder' : 'escalated';
   }
+  const ordinal = !previous ? 0 : previous.ordinal === undefined ? undefined : previous.ordinal + 1;
   const event: BacklogEvent = { ...snapshot, at: nowMs, trigger, openedAt: previous?.openedAt ?? nowMs,
-    transition, ...(timer && { timer }) };
+    transition, ...(timer ? { timer } : { policy: { ...policy } }), ...(ordinal !== undefined && { ordinal }) };
   return [...events, event].slice(-BACKLOG_HISTORY_LIMIT);
 }
 

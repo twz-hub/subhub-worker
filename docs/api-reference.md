@@ -40,7 +40,10 @@
 - `escalationPolicy` 为当前升级策略。管理员可向 `POST /api/ops/capacity-alerts/idempotency/cleanup` 提交 `{"expectedRevision":0,"escalateAfterMinutes":15,"reminderMinutes":60,"maxReminders":3}`，示例为初始配置。`expectedRevision` 填 GET 返回的 `escalationPolicy.revision`，版本不符返回 409。策略变更后版本递增，重复提交当前版本的相同设置保持原版本。请求写入管理员审计。
 - 警告持续 `escalateAfterMinutes` 分钟（整数 1–1440）自动升为严重，原因 `warning_timeout`。严重阈值仍可提前触发升级。此后每隔 `reminderMinutes` 分钟（整数 5–1440）记录一次 `reminder`，原因 `critical_reminder`。每次积压最多提醒 `maxReminders` 次（整数 0–6），设为 0 只关闭提醒。`timer` 记录策略版本、间隔分钟数和提醒序号，0 表示定时升级。
 - `backlogAlert.nextEscalationAt` 是下次升级或提醒时间，无计划时为 `null`。新策略按最近一次实际事件重新计算期限。闹钟迟到只发一次，清理同时到期时优先清理，恢复后不再提醒。单独执行升级或提醒不会增加清理次数或改变清理退避。
-- 同一接口接受 `{action:"apply_scale",id,limit,confirmed:true}`。`id` 和 `limit` 必须分别匹配当前活动建议的 `executionId` 与 `applicableLimit`。读写软预算默认分别为每日 400 万行和 4.5 万行，允许提升至最多 470 万行和 8.5 万行以预留应急空间。每种资源同时只允许一个生效目标，保存在 `targets` 中，重启或 UTC 换日后继续生效。该操作只调整本应用的 D1 用量保护，已经暂停的后台任务仍遵循原定恢复时间。
+- `GET /api/ops/capacity-alerts/idempotency/cleanup?effectDays=7` 额外返回 `escalationEffect`。可选天数 1–30，含今天，按 UTC 的告警开启日选取。最多复盘最近 24 条事件，包含尚未恢复的周期。新周期从 `ordinal:0` 开始，按序号和开启时间配对。缺少开头或中间断链的记录不参与统计，`excludedEvents` 给出排除的可见事件数。出现排除或保留上限可能截断窗口时 `partial` 为 `true`。
+- `overall` 分别统计开启时已严重、按阈值升级、定时升级及升级前恢复的次数。`recoveryMs`、`toCriticalMs`、`afterCriticalMs` 给出从开启到恢复、从警告到严重、从严重到恢复的耗时，包含样本数、p50、p95 和最大值。`byPolicy` 按当时的策略版本及配置归组，跨版本为 `mixed`，缺少历史配置为 `unknown`。更新当前策略不改写历史。
+- `timers` 统计定时升级和提醒。若下一次事件是恢复，计入 `followedByRecovery`，若是再次提醒，计入 `followedByReminder`。`recoveryRate` 为前者占两者之和的比例，无可判定样本时为 `null`。尚无后续事件的 `pending` 及同一时刻恢复的 `coincidentRecoveries` 单列。`latenessMs` 统计相对计划时刻的延迟，`afterNoticeMs` 统计最后一次通知到后续恢复的时长。这些数据描述事件顺序，无法证明提醒导致恢复。
+- `POST /api/ops/capacity-alerts` 接受 `{action:"apply_scale",id,limit,confirmed:true}`。`id` 和 `limit` 必须分别匹配当前活动建议的 `executionId` 与 `applicableLimit`。读写软预算默认分别为每日 400 万行和 4.5 万行，允许提升至最多 470 万行和 8.5 万行以预留应急空间。每种资源同时只允许一个生效目标，保存在 `targets` 中，重启或 UTC 换日后继续生效。该操作只调整本应用的 D1 用量保护，已经暂停的后台任务仍遵循原定恢复时间。
 - `{action:"rollback",id,confirmed:true}` 使用执行编号。指定 `targets[].executionId` 将该资源恢复至调整前的预算，即使告警已恢复或操作记录已轮出也可撤销。指定活动事件的 `lastActionId` 可撤销最近一次确认、静默或恢复，沿用原绝对到期时间。事件升级、恢复、相关静默到期、原记录被淘汰或已有更新操作时拒绝过期撤销。撤销一次有效，结果通过 `sourceExecutionId` 关联原处置，预算回滚另记 `fromLimit` 和 `toLimit`。
 - 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
 
@@ -97,7 +100,7 @@
 | POST | /api/ops/observability | admin | 配置有界慢请求和容量预警阈值 |
 | GET | /api/ops/capacity-alerts | admin | 查询 D1 容量告警事件、历史聚合和阈值建议 |
 | POST | /api/ops/capacity-alerts | admin | 处置 D1 容量告警、应用软预算建议或撤销处置 |
-| GET | /api/ops/capacity-alerts/idempotency/cleanup | admin | 查询幂等回执积压、清理结果、升级策略和下次提醒时间 |
+| GET | /api/ops/capacity-alerts/idempotency/cleanup | admin | 查询幂等回执积压、清理结果、升级策略、提醒时间与策略效果 |
 | POST | /api/ops/capacity-alerts/idempotency/cleanup | admin | 按版本设置清理积压的自动升级时间、提醒间隔和次数 |
 | GET | /api/panel/status | public | 初始化状态 |
 | GET | /api/me | public | 当前会话，无会话 401 |
@@ -131,7 +134,7 @@
 | GET | /api/health/probe-decisions | admin | 查询来源轮转测活调度决策 |
 | GET | /api/health/probe-fairness | admin | 查询探测公平性指标与长期饥饿告警 |
 | POST | /api/health/probe-fairness/emergency-recovery | admin | 确认当前回退决策并提前结束已满足恢复条件的探测权重冷却 |
-| GET | /api/health/probe-fairness/emergency-recovery/review | admin | 筛选紧急恢复复盘并查询后续探测表现和标签变更趋势 |
+| GET | /api/health/probe-fairness/emergency-recovery/review | admin | 筛选紧急恢复复盘并查询后续探测表现、标签趋势与异常变化 |
 | POST | /api/health/probe-fairness/emergency-recovery/review | admin | 按审计编号和版本更新复盘结论标签 |
 | GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
@@ -141,7 +144,7 @@
 | GET | /api/subs/changes/redrive-budget | admin | 查询死信重投全局预算、来源配额与熔断状态 |
 | GET | /api/subs/changes/redrive-budget/report | admin | 按 UTC 日查询死信重投效果及相邻周期的成功率变化 |
 | GET | /api/subs/changes/redrive-budget/subscriptions | admin | 读取重投报告订阅、待推送告警、摘要模板和站内合并消息 |
-| POST | /api/subs/changes/redrive-budget/subscriptions | admin | 管理重投报告订阅、静默及合并窗口，预览或设置摘要模板 |
+| POST | /api/subs/changes/redrive-budget/subscriptions | admin | 管理重投报告订阅、静默及合并窗口，校验、预览或设置摘要模板 |
 | GET | /api/subs/changes/dead-letters | admin | 分页查询来源变更死信 |
 | POST | /api/subs/changes/dead-letters/replay | admin | 确认重投来源变更死信或重试回执 |
 | POST | /api/subs/changes/dead-letters/discard | admin | 确认丢弃来源变更死信 |
@@ -245,7 +248,11 @@
 
 - `title` 长 1–80 个 UTF-16 代码单元，至少引用一个变量。`{subscriptions}` 统计去重订阅数，`{changes}`、`{opened}`、`{recovered}` 分别为总变化、触发和恢复数，`{deliveredAt}` 为实际投递的 UTC 时间（ISO 8601）。
 - `line` 长 1–112 个 UTF-16 代码单元，须包含 `{id}`、`{status}` 和 `{rule}` 或 `{code}` 中的至少一个规则标识。`{rule}` 显示中文规则名，`{code}` 显示规则代码，`{through}` 表示报告最后一个 UTC 日。标题和明细均限单行，各自的变量不可重复，不接受未知变量、多余花括号、控制字符及尖括号。
+- 明细还可用 `{samples}` 显示样本数、`{successRate}` 显示成功率、`{delta}` 显示环比变化的百分点。只有使用这些变量时，投递才会在 `changes[].evidence` 保存原期数据。报告轮出后仍用当时的数值，缺失时不会借用新报告。样本不足以比较时仅回退 `{delta}`。成功率或变化量为零时仍显示零。
+- 可选 `missing` 为 1–16 个 UTF-16 代码单元的单行纯文本，默认 `暂无数据`，不接受变量、花括号、控制字符和尖括号。使用回退时 `digest.fallbacks` 列出受影响的可见行 `line`（从 1 起）和 `variables`。
 - `maxLines` 为 1–16 的整数，默认 8。GET 的 `template` 为当前模板，`inbox[].digest` 给出 `title`、`body` 和省略的条数 `omitted`。正文优先显示触发项，超限时另附省略提示，`changes` 保留完整明细。每条消息沿用投递时的模板，移除订阅后按剩余明细重新生成摘要。
+
+用 `{"action":"validate_template","template":{"title":"合并 {changes} 项","line":"{id} {status} {rule} {successRate} {delta}","missing":"无对照","maxLines":3}}` 先校验。返回 `valid`、按位置分类的 `allowedVariables`、`issues` 及样例摘要。`issues` 提供字段名和错误码，位置 `offset` 从 0 起按 UTF-16 计，缺少必需变量时 `expected` 列出备选名。模板无效时仍返回 200 和 `valid:false`，用默认值替换错误字段后给出可重新提交的 `template`。结构错误时整份使用默认模板。校验不修改订阅，`set_template` 和 `preview_template` 对无效模板仍返回 400。
 
 回执完成记成功，D1 重排事务失败、重投后再次进入死信或隔离记失败，每条重投只记最终结果。普通通知和中间重试不进入样本。协调器先持久化预留额度，再执行 D1 重排，重排失败仍消耗该次额度。降额不退还用量，剩余额度最低为零。丢弃死信不消耗额度。来源连续两个重排或重投批次失败后熔断 15 分钟，冷却后只允许一个半开探针。重投成功清零失败计数，半开探针失败重新熔断。已入队的重投继续按原退避重试，普通通知投递不影响熔断状态。来源的 `blockedUntil` 仅表示当前熔断截止时间，`nextAllowedAt` 综合熔断与全局、来源额度，当前可重投时为 `null`。两个时间均以毫秒计。重启保留预算及跨日熔断。
 
@@ -283,6 +290,11 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 
 所有复盘共享最近 128 次修改的额度（`tagTrend.limit`），复盘过期或轮出时对应修改一起删除。筛选范围内的现存复盘若缺少查询期内的完整历史（含旧版本记录），`partial` 为 `true`，只统计可核实的变化。省略 `trendDays` 时不返回趋势。
 
+`tagTrend.anomalies` 给出日期、标签、异常类型、观测值 `observed` 和阈值 `threshold`，仅供复盘，不触发处置或外发通知。时间窗口和筛选条件同趋势查询，`partial:true` 时跳过检测，`anomalies` 和 `spikeDays` 均为空。
+
+- `added_spike`、`removed_spike` 按标签、方向和 UTC 日统计涉及的不同复盘数。要求查询范围内包含此前三天且其中至少两天有编辑，满足条件的比较日列在 `spikeDays`。前三日计数按升序日期列入 `baseline`。当日计数达到 4、前三日总数、前三日峰值加 2 三者的最大值时报告突增。
+- `rapid_flip` 表示同一复盘的同一标签在 10 分钟内至少切换 4 次，包含时间边界。按窗口结束日和标签只显示峰值，不返回复盘编号。
+
 ## 导出预检
 
 `GET /api/protocols/matrix` 返回基础协议支持、分组、封装和回读能力，并列出 Clash 1.18、Mihomo 1.18/1.19 及 sing-box 1.11–1.13 的保守能力档案。档案具有独立的 v2 `schemaVersion`、稳定 `profileId` 和 `revision`，迁移只接受能力字段与内置档案完全一致的无版本/v1/v2 对象。`POST /api/export/profiles/migrate` 接受 `{profile}` 并返回规范 v2，不写数据库。档案表示后端可表示范围，不替代真实客户端运行验证。`GET /api/export/preflight` 接受可选 `format=clash|mihomo|singbox|links|base64`（默认全部）、`limit=1..50`（默认 20）、`offset=0..4999`，也可成对传入 `client` 与 `version` 选择档案。版本允许补丁号但不接受不完整、重复或冲突格式。`client=auto` 会根据不超过 512 字节的单一受支持 User-Agent 产品签名选择档案，明确返回检测来源且不会回显原始 User-Agent。未能唯一识别时拒绝请求。显式指定客户端版本优先于 User-Agent。按格式应用当前模板、智能分组、停用和失效筛选，最多处理 5000 个库存节点、2 MiB 节点详情。`nextOffset` 按格式分别续页。空页的 `pageVerified` 为 false。
@@ -308,6 +320,11 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 检查点从创建起 24 小时内有效，要求清单原始字节一致。续跑仍会读取之前的附件并核对 SHA-256，仅对已通过且字节未变的附件复用结构校验结果，`reused` 为复用数量。失败项和变更项重新校验，跨页连续性重新计算。仅使用本机可信的检查点，避免多个进程同时写同一文件。检查点摘要用于发现文件损坏，无法证明文件来源。
 
 检查点满 24 小时（含运行中到期）时，工具保留最近一次保存的进度，返回 `CHECKPOINT_EXPIRED`、`expiresAt`（毫秒时间戳）、`total`、`completed` 和退出码 2。用 `node scripts/verify-negotiation-archive.mjs --manifest manifest.json --resume batch.state --restart-expired` 可在启动时原子重置已过期的有效检查点并从第一份附件重新校验，结果带 `restartedExpired:true`。未过期时正常续跑，原有效期不延长。运行中到期需重新启动。损坏、创建时间在未来、链接或清单不匹配时返回 `INVALID_OR_STALE_CHECKPOINT`，原文件不被覆盖，需核实后换新路径运行。
+
+批量命令可加 `--progress-every 10`，每处理 10 份附件向标准错误流输出一行脱敏 JSON，间隔为 1–320 的整数。默认关闭。标准输出仍只有最终 JSON，退出码不变。进度流写入失败时校验继续。例如可用 `node scripts/verify-negotiation-archive.mjs --manifest manifest.json --resume batch.state --restart-expired --progress-every 5` 观察过期重验。
+
+- `event` 依次为 `started`、零或多条 `progress`，最后一条为 `paused`、`cancelled`、`completed` 或 `failed`。末项直接报告终态。清单或检查点读取失败时仅发 `failed`，`reason` 使用固定错误码。`mode` 为 `batch`、`checkpoint`、`resume` 或 `restart_expired`，最后一种表示确已重置。
+- `processed` 为本轮已处理数，启用检查点时只计成功保存或已核对的进度。`saved` 是当前检查点记录数，无检查点时为 `null`。`reused` 计复用的成功结果，`reverified` 计本轮开始前已有记录且本轮执行了完整复核的附件，包含重验失败项。`failed` 仅计附件失败数，分页连续性失败时可为 0。通知不含文件路径、附件内容或摘要值。
 
 默认 `strict` 遇到被拒绝的能力或不兼容节点会阻止整批下载。显式 `omit_unsupported` 仅保留通过声明、档案和回读检查的节点，整项跳过不兼容节点，保留认证和 TLS 选项。模板和状态筛选后上限 500 个节点。预览返回 `accepted`、`rejected`、`excluded`、`nodeIds` 和 `outcome`，不含节点正文。`download:true` 重新校验当前库存，返回 YAML 或 JSON 附件，以 `X-Subhub-Export-Selection` 和 `X-Subhub-Export-Excluded` 标明结果和排除数。被阻止或无可用节点时返回 HTTP 409 和 `report`。协商不改默认分发或订阅缓存。
 

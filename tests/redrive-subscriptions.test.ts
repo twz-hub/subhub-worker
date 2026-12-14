@@ -70,6 +70,88 @@ test('digest templates fail closed on invalid placeholders, controls and oversiz
   assert.deepEqual(normalizeRedriveSubscriptions(damaged, monday), delivered);
 });
 
+const withRates = { title: '告警 {changes}', line: '{id} {status} {rule} {samples} 次 {successRate} {delta}',
+  missing: '不可比', maxLines: 3 };
+
+test('template validation pinpoints invalid variables without echoing rejected text and previews a field-wise repair', () => {
+  const inspect = (candidate: unknown) => previewRedriveDigest({ action: 'validate_template', template: candidate }, monday);
+  const invalid = { ...withRates, title: '🔔{id} {changes}{changes}', line: '{status} {PRIVATE_KEY}', maxLines: 0 };
+  const result = inspect(invalid);
+  assert.equal(result.valid, false);
+  assert.deepEqual(result.issues, [
+    { field: 'title', code: 'wrong_scope', offset: 2 },
+    { field: 'title', code: 'duplicate_variable', offset: 16 },
+    { field: 'line', code: 'malformed_variable', offset: 9 },
+    { field: 'line', code: 'required_variable', expected: ['id'] },
+    { field: 'line', code: 'required_variable', expected: ['rule', 'code'] },
+    { field: 'maxLines', code: 'invalid_integer' },
+  ]);
+  assert.deepEqual(result.template, { ...empty.template, missing: withRates.missing });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|🔔/);
+  const repair = inspect({ ...withRates, line: '{id} {status} {code} {unexpected}' });
+  assert.deepEqual(repair.issues, [{ field: 'line', code: 'unknown_variable', offset: 21 }]);
+  assert.equal(repair.template.title, withRates.title);
+  assert.equal(repair.template.line, empty.template.line);
+  assert.equal(inspect(repair.template).valid, true);
+  assert.equal(inspect(null).valid, true);
+  for (const bad of [42, 'PRIVATE', [], { ...template, endpoint: 'PRIVATE' }]) {
+    assert.deepEqual(inspect(bad).issues, [{ field: 'template', code: 'invalid_shape' }]);
+  }
+  for (const missing of ['{id}', '{delta}', 'a\nb', '\u202ePRIVATE', ' ', '<unsafe>', 'x'.repeat(17), 123]) {
+    const rejected = { ...withRates, missing };
+    assert.equal(inspect(rejected).valid, false);
+    assert.throws(() => previewRedriveDigest({ action: 'preview_template', template: rejected }, monday), /模板/);
+    assert.throws(() => updateRedriveSubscriptions(empty, { action: 'set_template', template: rejected }, monday), /模板/);
+  }
+});
+
+test('digest measurement snapshots retain zeros and recoveries after reports rotate without consulting newer totals', () => {
+  const policy = { ...subscribe, dropPercentagePoints: null, minimumSamples: 1 };
+  const configured = updateRedriveSubscriptions(empty, { action: 'set_template', template: withRates }, monday - 1);
+  const initial = updateRedriveSubscriptions(configured, policy, monday - 1);
+  const history = redriveDays([0, 0, 9]);
+  const opened = deliverRedriveReports(initial, history, monday);
+  const recovered = deliverRedriveReports(opened, history, monday + DAY_MS);
+  const later = monday + 14 * DAY_MS;
+  const rotated = deliverRedriveReports(recovered, normalizeRedriveHistory(null, later), later);
+  const restored = normalizeRedriveSubscriptions(structuredClone(rotated), later);
+  assert.deepEqual(restored, rotated);
+  assert.ok(restored.subscriptions[0].reports.every(row => row.scheduledAt > monday + DAY_MS));
+  const [last, first] = redriveSubscriptionView(restored, later).inbox;
+  assert.equal(first.digest.body, 'daily 触发 成功率过低 10 次 0% 0 个百分点');
+  assert.equal(last.digest.body, 'daily 恢复 成功率过低 10 次 90% +90 个百分点');
+  assert.equal(first.digest.fallbacks, undefined);
+  const damaged = structuredClone(rotated) as any;
+  damaged.inbox[0].changes[0].evidence = { samples: 1, successes: 2, text: 'PRIVATE' };
+  damaged.inbox[1].changes[0].evidence.deltaPercentagePoints = 'PRIVATE';
+  const repaired = normalizeRedriveSubscriptions(damaged, later);
+  const view = redriveSubscriptionView(repaired, later);
+  assert.doesNotMatch(JSON.stringify([repaired, view]), /PRIVATE|undefined|NaN/);
+  assert.equal(view.inbox[0].digest.body, 'daily 恢复 成功率过低 10 次 90% 不可比');
+  assert.deepEqual(view.inbox[0].digest.fallbacks, [{ line: 1, variables: ['delta'] }]);
+  assert.deepEqual(view.inbox[1].digest.fallbacks, [{ line: 1, variables: ['samples', 'successRate', 'delta'] }]);
+  assert.equal(deliverRedriveReports(repaired, history, later), repaired);
+});
+
+test('rate digests mark missing comparison samples only on visible lines and keep the default literal stable', () => {
+  const sample = previewRedriveDigest({ action: 'validate_template', template: withRates }, monday);
+  assert.equal(sample.valid, true);
+  assert.deepEqual(sample.digest.fallbacks, [{ line: 3, variables: ['delta'] }]);
+  assert.match(sample.digest.body, /3 次 100% 不可比$/);
+  const capped = previewRedriveDigest({ action: 'preview_template', template: { ...withRates, maxLines: 2 } }, monday);
+  assert.equal(capped.digest.fallbacks, undefined);
+  const initial = updateRedriveSubscriptions(empty, { ...subscribe, minimumSamples: 1 }, monday - 1);
+  const configured = updateRedriveSubscriptions(initial, { action: 'set_template',
+    template: { ...template, line: withRates.line } }, monday - 1);
+  const history = normalizeRedriveHistory({ version: 1, days: [
+    { day: '2026-12-13', total: [3, 1, 0, 0, 0, 0], sources: null },
+  ] }, monday);
+  const sent = deliverRedriveReports(configured, history, monday);
+  const [message] = redriveSubscriptionView(sent, monday).inbox;
+  assert.equal(message.digest.body, 'daily 触发 成功率过低 3 次 33.33% 暂无数据');
+  assert.deepEqual(message.digest.fallbacks, [{ line: 1, variables: ['delta'] }]);
+});
+
 test('alert windows merge two policies and two thresholds into one durable inbox push at the exact deadline', () => {
   const policy = { ...subscribe, mergeMinutes: 15 };
   const initial = updateRedriveSubscriptions(empty, policy, monday - 1);
@@ -155,13 +237,16 @@ test('invalid silence and merge policies are rejected and legacy subscriptions d
 });
 
 test('push history is bounded even when every subscription changes every day', () => {
-  let state = empty;
+  const measurement = { ...withRates, title: withRates.title.padEnd(80, '告'), line: withRates.line.padEnd(112, '警'),
+    missing: '无'.repeat(16), maxLines: 16 };
+  let state = updateRedriveSubscriptions(empty, { action: 'set_template', template: measurement }, monday - 1);
   for (let index = 0; index < 8; index++) state = updateRedriveSubscriptions(state, { ...subscribe,
     id: `scope-${index}`.padEnd(32, 'a'), minSuccessPercent: 90 }, monday - 1);
   const history = redriveDays(Array.from({ length: 22 }, (_, index) => index % 2 ? 0 : 10));
   for (let day = 0; day < 21; day++) state = deliverRedriveReports(state, history, monday + day * DAY_MS);
   assert.equal(state.inbox.length, 12);
   assert.ok(state.inbox.every(push => push.changes.length === 16));
+  assert.ok(state.inbox.every(push => push.changes.every(change => change.evidence?.samples === 10)));
   assert.ok(Buffer.byteLength(JSON.stringify(state)) < 96 * 1024);
   assert.deepEqual(normalizeRedriveSubscriptions(state, monday + 20 * DAY_MS), state);
   assert.deepEqual(redriveSubscriptionView(state, monday + 50 * DAY_MS).inbox, []);

@@ -6,9 +6,15 @@ import { PublicError } from './util';
 const REVIEW_LIMIT = 48;
 const REVIEW_ROUNDS = 2;
 const TAG_EDIT_LIMIT = 128;
+const FLIP_WINDOW_MS = 10 * 60_000;
+const FLIP_THRESHOLD = 4;
+const SPIKE_BASELINE_DAYS = 3;
 const REVIEW_TAGS = ['confirmed', 'false_positive', 'needs_follow_up', 'policy_tuning', 'resolved'] as const;
 type ReviewTag = typeof REVIEW_TAGS[number];
 type TagEdit = [auditId: number, revision: number, at: number, before: number, after: number];
+type TagAnomaly = { day: string; tag: ReviewTag; observed: number; threshold: number } & (
+  { kind: 'rapid_flip'; windowMs: number } | { kind: 'added_spike' | 'removed_spike'; baseline: number[] }
+);
 const outcomeCounts = () => ({ rejected: 0, pending: 0, stable: 0, regressed: 0, rolled_back: 0 });
 type ReviewOutcome = keyof ReturnType<typeof outcomeCounts>;
 type Decision = ProbeFairness['recent'][number];
@@ -226,6 +232,47 @@ function reviewStatistics(entries: { tags: ReviewTag[]; outcome: ReviewOutcome }
   return { total: entries.length, untagged, byOutcome, byTag };
 }
 
+function detectTagAnomalies(series: { day: string; edits: number }[], edits: TagEdit[], start: number, partial: boolean) {
+  const anomalies: TagAnomaly[] = [];
+  const spikeDays: string[] = [];
+  if (partial) return { anomalies, spikeDays };
+  for (let index = SPIKE_BASELINE_DAYS; index < series.length; index++) {
+    const prior = series.slice(index - SPIKE_BASELINE_DAYS, index);
+    if (prior.filter(day => day.edits > 0).length >= 2) spikeDays.push(series[index].day);
+  }
+  for (const [position, tag] of REVIEW_TAGS.entries()) {
+    const bit = 1 << position;
+    const windows = new Map<number, number[]>();
+    const activity = series.map(() => ({ added: new Set<number>(), removed: new Set<number>(), peak: 0 }));
+    for (const [auditId, , at, before, after] of edits) {
+      if (!((before ^ after) & bit)) continue;
+      const current = activity[Math.floor((at - start) / DAY_MS)];
+      current[after & bit ? 'added' : 'removed'].add(auditId);
+      const times = windows.get(auditId) ?? [];
+      while (times.length && times[0] < at - FLIP_WINDOW_MS) times.shift();
+      times.push(at);
+      windows.set(auditId, times);
+      current.peak = Math.max(current.peak, times.length);
+    }
+    for (const [index, current] of activity.entries()) {
+      const { day } = series[index];
+      if (current.peak >= FLIP_THRESHOLD) {
+        anomalies.push({ day, tag, kind: 'rapid_flip', observed: current.peak, threshold: FLIP_THRESHOLD, windowMs: FLIP_WINDOW_MS });
+      }
+      if (!spikeDays.includes(day)) continue;
+      const prior = activity.slice(index - SPIKE_BASELINE_DAYS, index);
+      for (const direction of ['added', 'removed'] as const) {
+        const baseline = prior.map(row => row[direction].size);
+        const threshold = Math.max(4, baseline.reduce((total, count) => total + count, 0), Math.max(...baseline) + 2);
+        const observed = current[direction].size;
+        if (observed >= threshold) anomalies.push({ day, tag, kind: `${direction}_spike`, observed, threshold, baseline });
+      }
+    }
+  }
+  anomalies.sort((left, right) => left.day.localeCompare(right.day));
+  return { anomalies, spikeDays };
+}
+
 function reviewTagTrend(entries: RecoveryReview[], edits: TagEdit[], days: number, nowMs: number) {
   const start = (Math.floor(nowMs / DAY_MS) - days + 1) * DAY_MS;
   const series = Array.from({ length: days }, (_, index) => ({
@@ -235,10 +282,13 @@ function reviewTagTrend(entries: RecoveryReview[], edits: TagEdit[], days: numbe
   const selected = new Set(entries.filter(entry => entry.taggedAt !== null && entry.taggedAt >= start)
     .map(entry => entry.auditId));
   const missing = new Set(selected);
-  for (const [auditId, revision, at, before, after] of edits) {
+  const inRange: TagEdit[] = [];
+  for (const edit of edits) {
+    const [auditId, revision, at, before, after] = edit;
     if (!selected.has(auditId)) continue;
     if (revision === 1 || at < start) missing.delete(auditId);
     if (at < start) continue;
+    inRange.push(edit);
     const bucket = series[Math.floor((at - start) / DAY_MS)];
     bucket.edits++;
     if (!after) bucket.cleared++;
@@ -251,7 +301,8 @@ function reviewTagTrend(entries: RecoveryReview[], edits: TagEdit[], days: numbe
       counts.net = counts.added - counts.removed;
     }
   }
-  return { days, series, partial: missing.size > 0, limit: TAG_EDIT_LIMIT };
+  const partial = missing.size > 0;
+  return { days, series, partial, limit: TAG_EDIT_LIMIT, ...detectTagAnomalies(series, inRange, start, partial) };
 }
 
 export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Date.now(), params = new URLSearchParams()) {

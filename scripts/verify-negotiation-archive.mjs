@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { tsImport } from 'tsx/esm/api';
 import { API_JSON_LIMITS, scanJsonText } from '../src/json-structure.mjs';
 
-const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE [--restart-expired]] [--max-items N])';
+const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE [--restart-expired]] [--max-items N] [--progress-every N])';
 const digestPattern = /^[a-f0-9]{64}$/i;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const checkpointLifetime = 24 * 60 * 60 * 1000;
@@ -104,7 +104,8 @@ function replaceCheckpoint(checkpoint, manifest, createdAt, checked) {
 function persistItem(checkpoint, manifest, index, ok) {
   const { checked, createdAt } = checkpoint;
   const updated = checked.slice(0, index) + (ok ? '1' : '0') + checked.slice(index + 1);
-  if (updated !== checked) return replaceCheckpoint(checkpoint, manifest, createdAt, updated);
+  if (updated === checked) return checkpointProblem(checkpoint, manifest.files.length);
+  return replaceCheckpoint(checkpoint, manifest, createdAt, updated);
 }
 
 function validItem(item, seen) {
@@ -131,17 +132,63 @@ function pageLink(page, previous, last) {
   return { selection, generatedAt: page.generatedAt, nextBefore: page.nextBefore };
 }
 
-async function verifyBatch(path, verifier, options, cancellation) {
+function batchProgress(options) {
+  const interval = Number(options['progress-every']?.[0]);
+  if (!interval) return;
+  let mode = options.resume ? 'resume' : options.checkpoint ? 'checkpoint' : 'batch';
+  let total = null;
+  let checkpoint;
+  let previouslyChecked = 0;
+  let enabled = true;
+  const counts = { processed: 0, reused: 0, reverified: 0, failed: 0 };
+  process.stderr.on('error', () => { enabled = false; });
+  function notify(event, reason) {
+    if (!enabled) return;
+    const message = { event, mode, total, ...counts, saved: checkpoint?.checked.length ?? null, reason };
+    try {
+      process.stderr.write(JSON.stringify(message) + '\n');
+    } catch {
+      enabled = false;
+    }
+  }
+  return {
+    manifest(size) { total = size; },
+    checkpoint(state) {
+      checkpoint = state;
+      previouslyChecked = state.checked.length;
+    },
+    start(restarted) {
+      if (restarted) mode = 'restart_expired';
+      notify('started');
+    },
+    item(ok, reused, verified) {
+      if (verified && counts.processed < previouslyChecked) counts.reverified++;
+      if (!ok) counts.failed++;
+      counts.reused = reused;
+      counts.processed++;
+      if (counts.processed < total && counts.processed % interval === 0) notify('progress');
+    },
+    finish(result) {
+      if (result.ok) return notify('completed');
+      const event = result.error === 'BATCH_PAUSED' ? 'paused' : result.error === 'BATCH_CANCELLED' ? 'cancelled' : 'failed';
+      notify(event, result.error ?? result.continuity?.error ?? 'BATCH_VERIFICATION_FAILED');
+    },
+  };
+}
+
+async function verifyBatch(path, verifier, options, cancellation, progress) {
   let manifest;
   try {
     manifest = readManifest(path);
   } catch {
     return { ok: false, error: 'INVALID_OR_UNREADABLE_MANIFEST' };
   }
+  progress?.manifest(manifest.files.length);
   let checkpoint;
   if (options.checkpoint || options.resume) {
     try {
       checkpoint = openCheckpoint(path, manifest, options);
+      progress?.checkpoint(checkpoint);
     } catch {
       return { ok: false, error: options.resume ? 'INVALID_OR_STALE_CHECKPOINT' : 'CHECKPOINT_CREATE_FAILED' };
     }
@@ -157,11 +204,12 @@ async function verifyBatch(path, verifier, options, cancellation) {
       return { ok: false, error: 'CHECKPOINT_WRITE_FAILED' };
     }
   }
-  const result = await verifyItems(path, manifest, verifier, options, cancellation, checkpoint);
+  progress?.start(Boolean(problem));
+  const result = await verifyItems(path, manifest, verifier, options, cancellation, checkpoint, progress);
   return problem ? { ...result, restartedExpired: true } : result;
 }
 
-async function verifyItems(path, manifest, verifier, options, cancellation, checkpoint) {
+async function verifyItems(path, manifest, verifier, options, cancellation, checkpoint, progress) {
   const stopAt = (checkpoint?.checked.length ?? 0) + Number(options['max-items']?.[0] ?? manifest.files.length);
   const seen = new Set([basename(path).toLowerCase()]);
   const items = [];
@@ -178,6 +226,7 @@ async function verifyItems(path, manifest, verifier, options, cancellation, chec
     }
     const itemNumber = index + 1;
     let result;
+    let verified = false;
     if (!validItem(item, seen)) {
       result = { ok: false, error: 'INVALID_MANIFEST_ITEM' };
     } else {
@@ -193,8 +242,9 @@ async function verifyItems(path, manifest, verifier, options, cancellation, chec
             integrity: { ok: true, entries: page.count, hasNextPage: page.nextBefore !== null } };
           reused++;
         } else {
-          const verified = await verifier.verifyNegotiationArchive(bytes, item.sha256);
-          result = { ok: verified.ok, format: verified.format, checksumMatches: verified.checksum.matches, integrity: verified.integrity };
+          verified = true;
+          const check = await verifier.verifyNegotiationArchive(bytes, item.sha256);
+          result = { ok: check.ok, format: check.format, checksumMatches: check.checksum.matches, integrity: check.integrity };
         }
         if (result.ok && continuity?.ok) {
           previous = pageLink(page ?? readMetadata(bytes), previous, itemNumber === manifest.files.length);
@@ -214,6 +264,7 @@ async function verifyItems(path, manifest, verifier, options, cancellation, chec
         return { ok: false, error: 'CHECKPOINT_WRITE_FAILED', itemNumber };
       }
     }
+    progress?.item(result.ok, reused, verified);
   }
   const problem = checkpointProblem(checkpoint, manifest.files.length);
   if (problem) return problem;
@@ -229,12 +280,16 @@ async function verify(args) {
   try {
     const flags = { type: 'string', multiple: true };
     options = parseArgs({ args, options: { input: flags, sha256: flags, manifest: flags,
-      checkpoint: flags, resume: flags, 'max-items': flags, 'restart-expired': { type: 'boolean', multiple: true } } }).values;
+      checkpoint: flags, resume: flags, 'max-items': flags, 'progress-every': flags,
+      'restart-expired': { type: 'boolean', multiple: true } } }).values;
     if (Object.values(options).some(values => values.length !== 1 || !values[0])) throw new Error();
     if (options['restart-expired'] && !options.resume) throw new Error();
     const limit = options['max-items']?.[0];
+    const interval = options['progress-every']?.[0];
+    const validCount = value => /^[1-9]\d{0,2}$/.test(value) && Number(value) <= 320;
     if (options.checkpoint && options.resume || (options.checkpoint || options.resume) && !options.manifest ||
-        limit && (!(options.checkpoint || options.resume) || !/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > 320)) throw new Error();
+        limit && (!(options.checkpoint || options.resume) || !validCount(limit)) ||
+        interval && (!options.manifest || !validCount(interval))) throw new Error();
     if (options.manifest) {
       if (options.input || options.sha256) throw new Error();
     } else if (!options.input || !options.sha256 || !digestPattern.test(options.sha256[0])) throw new Error();
@@ -246,7 +301,12 @@ async function verify(args) {
     for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => cancellation.signal ??= signal);
   }
   const verifier = await tsImport('../src/verify-negotiation-archive.ts', import.meta.url);
-  if (options.manifest) return verifyBatch(resolve(options.manifest[0]), verifier, options, cancellation);
+  if (options.manifest) {
+    const progress = batchProgress(options);
+    const result = await verifyBatch(resolve(options.manifest[0]), verifier, options, cancellation, progress).catch(verificationFailed);
+    progress?.finish(result);
+    return result;
+  }
   let bytes;
   try {
     bytes = readArchive(options.input[0], verifier.ARCHIVE_DOWNLOAD_MAX_BYTES);
@@ -256,7 +316,8 @@ async function verify(args) {
   return verifier.verifyNegotiationArchive(bytes, options.sha256[0]);
 }
 
-const report = await verify(process.argv.slice(2)).catch(() => ({ ok: false, error: 'VERIFICATION_FAILED' }));
+const verificationFailed = () => ({ ok: false, error: 'VERIFICATION_FAILED' });
+const report = await verify(process.argv.slice(2)).catch(verificationFailed);
 console.log(JSON.stringify(report));
 const interrupted = { BATCH_CANCELLED: report.signal === 'SIGINT' ? 130 : 143, BATCH_PAUSED: 3 };
 process.exitCode = interrupted[report.error] ?? (report.ok ? 0 : report.error ? 2 : 1);

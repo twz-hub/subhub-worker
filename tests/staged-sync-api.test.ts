@@ -303,6 +303,64 @@ test('only administrators can preview or persist the inbox template, failed writ
   assert.deepEqual((await read()).inbox, delivered.inbox);
 });
 
+test('template validation previews safe defaults without changing the saved template or exposing invalid variables', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const template = { title: '原模板 {changes}', line: '{id} {status} {code} {successRate} {delta}', maxLines: 3, missing: '无对照' };
+  const action = 'validate_template';
+  const check = { action, template: { ...template, title: 'PRIVATE {sourceSecret}' } };
+  assert.equal((await view.call(alias, check, null)).status, 401);
+  assert.equal((await view.call(subscriptionsPath, check, 'reader')).status, 403);
+  assert.equal((await view.call(alias, { ...check, save: true })).status, 400);
+  assert.equal((await view.call(subscriptionsPath, { action: 'set_template', template })).status, 200);
+  const stored = structuredClone(view.stored.get('redrive-subscriptions'));
+  const invalid = await (await view.call(alias, check)).json() as any;
+  assert.equal(invalid.valid, false);
+  assert.deepEqual(invalid.issues[0], { field: 'title', code: 'unknown_variable', offset: 8 });
+  assert.ok(invalid.allowedVariables.line.includes('delta'));
+  assert.doesNotMatch(JSON.stringify(invalid), /PRIVATE|sourceSecret/);
+  assert.match(invalid.digest.title, /^重投告警/);
+  assert.equal(invalid.template.line, template.line);
+  const repaired = await (await view.call(subscriptionsPath, { action, template: invalid.template })).json() as any;
+  assert.equal(repaired.valid, true);
+  assert.deepEqual(repaired.issues, []);
+  assert.deepEqual(repaired.digest, invalid.digest);
+  const strict = await view.call(alias, { ...check, action: 'set_template' });
+  assert.equal(strict.status, 400);
+  assert.doesNotMatch(await strict.text(), /PRIVATE|sourceSecret/);
+  await view.waitForAudit();
+  assert.deepEqual(view.stored.get('redrive-subscriptions'), stored);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('audit-log')), /PRIVATE|sourceSecret|无对照/);
+  view.restart();
+  assert.deepEqual((await (await view.call(alias)).json() as any).template, template);
+});
+
+test('delayed digest reports use the actual opening period and saved missing-value text across alarm retries', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const midnight = Date.parse('2026-12-13T00:00:00Z');
+  view.stored.set('redrive-history', { version: 1, days: [
+    { day: '2026-12-12', total: [10, 0, 0, 0, 0, 0], sources: { source: [10, 0, 0, 0, 0, 0] } },
+  ] });
+  view.restart();
+  const template = { title: '{changes} 项', line: '{id} {status} {rule} {samples} {successRate} {delta}', missing: '无对照', maxLines: 1 };
+  assert.equal((await view.call(alias, { action: 'set_template', template })).status, 200);
+  assert.equal((await view.call(alias, { action: 'subscribe', id: 'ops', cadence: 'daily', minSuccessPercent: 80, mergeMinutes: 5 })).status, 200);
+  await view.tick(midnight - view.time());
+  view.failSubscriptionOnce();
+  await view.tick(5 * 60_000);
+  const read = async () => (await (await view.call(alias)).json() as any);
+  assert.deepEqual((await read()).inbox, []);
+  await view.tick(60_000);
+  const { inbox } = await read();
+  assert.equal(inbox.length, 1);
+  assert.deepEqual(inbox[0].changes[0].evidence, { samples: 10, successes: 0, deltaPercentagePoints: null });
+  assert.equal(inbox[0].digest.body, 'ops 触发 成功率过低 10 0% 无对照');
+  assert.deepEqual(inbox[0].digest.fallbacks, [{ line: 1, variables: ['delta'] }]);
+  await view.call(alias, { action: 'set_template', template: null });
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual((await read()).inbox, inbox);
+});
+
 test('silenced subscriptions merge due changes once across paused alarms, failed commits and explicit resumes', async context => {
   const view = fixture(context);
   const midnight = Date.parse('2026-12-13T00:00:00Z'), due = midnight + 10 * 60_000, until = due + 30 * 60_000;

@@ -306,3 +306,100 @@ test('tag history is bounded and disappears with the associated review on expiry
   assert.deepEqual(evicted.tagEdits, []);
   assert.equal(evicted.entries.length, 48);
 });
+
+test('tag spikes use three prior UTC days and distinct reviews, and recompute the baseline after filtering', () => {
+  const { review, latest, deadline } = fixture();
+  let state = review;
+  for (let auditId = 21; auditId <= 29; auditId++) {
+    state = recordProbeRecoveryReview(state, undefined, latest.at, deadline, false, auditId, now);
+  }
+  const edit = (auditId: number, expectedRevision: number, tags: string[], at: number) => {
+    state = updateProbeRecoveryTags(state, { auditId, expectedRevision, tags }, at)!;
+  };
+  for (const [index, offset] of [0, 1, 1, 2, 2].entries()) {
+    edit(20 + index, 0, ['confirmed', 'needs_follow_up'], now + offset * DAY_MS);
+  }
+  const today = now + 3 * DAY_MS;
+  const read = (params = 'trendDays=4') => probeRecoveryReviewView(state, today, new URLSearchParams(params)).tagTrend!;
+  for (let auditId = 20; auditId <= 23; auditId++) edit(auditId, 1, ['confirmed'], today);
+  for (let auditId = 25; auditId <= 28; auditId++) edit(auditId, 0, ['confirmed'], today);
+  edit(28, 1, [], today);
+  edit(28, 2, ['confirmed'], today);
+  const removed = { day: '2026-12-18', tag: 'needs_follow_up', kind: 'removed_spike', observed: 4,
+    threshold: 4, baseline: [0, 0, 0] };
+  assert.equal(read().series.at(-1)!.byTag.confirmed.added, 5);
+  assert.deepEqual(read().anomalies, [removed]);
+  edit(29, 0, ['confirmed'], today);
+  const snapshot = structuredClone(state);
+  const result = read();
+  assert.deepEqual(result.spikeDays, ['2026-12-18']);
+  assert.deepEqual(result.anomalies, [{ day: '2026-12-18', tag: 'confirmed', kind: 'added_spike', observed: 5,
+    threshold: 5, baseline: [1, 2, 2] }, removed]);
+  assert.deepEqual(read('trendDays=3').anomalies, []);
+  assert.deepEqual(read('trendDays=4&outcome=rejected').anomalies, [{ ...result.anomalies[0], threshold: 4, baseline: [0, 2, 2] }]);
+  assert.deepEqual(read('trendDays=4&tag=needs_follow_up').spikeDays, []);
+  assert.deepEqual(read('trendDays=4&tag=needs_follow_up').anomalies, []);
+  assert.doesNotMatch(JSON.stringify(result), /auditId|private-|sourceId|nodeId|tagEdits/);
+  assert.deepEqual(state, snapshot);
+  state = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(state)), today);
+  assert.deepEqual(read(), result);
+  state.tagEdits.shift();
+  assert.equal(read().partial, true);
+  assert.deepEqual(read().spikeDays, []);
+  assert.deepEqual(read().anomalies, []);
+  assert.equal(read('trendDays=4&outcome=rejected').partial, false);
+  assert.equal(read('trendDays=4&outcome=rejected').anomalies.length, 1);
+});
+
+test('spikes require an active baseline and at least two more reviews than the prior peak', () => {
+  const { empty, latest, deadline } = fixture();
+  let state = empty;
+  const today = now + 3 * DAY_MS;
+  const read = () => probeRecoveryReviewView(state, today, new URLSearchParams('trendDays=4')).tagTrend!;
+  const add = (auditId: number, day: number, tag: string) => {
+    const at = now + day * DAY_MS;
+    state = recordProbeRecoveryReview(state, undefined, latest.at, deadline, false, auditId, at);
+    state = updateProbeRecoveryTags(state, { auditId, expectedRevision: 0, tags: [tag] }, at)!;
+  };
+  for (let auditId = 1; auditId <= 4; auditId++) add(auditId, 0, 'resolved');
+  const sparse = state;
+  for (let auditId = 6; auditId <= 11; auditId++) add(auditId, 3, 'resolved');
+  assert.deepEqual(read().spikeDays, []);
+  assert.deepEqual(read().anomalies, []);
+  state = sparse;
+  add(5, 1, 'policy_tuning');
+  for (let auditId = 6; auditId <= 10; auditId++) add(auditId, 3, 'resolved');
+  assert.deepEqual(read().anomalies, []);
+  add(11, 3, 'resolved');
+  assert.deepEqual(read().anomalies, [{ kind: 'added_spike', tag: 'resolved', day: '2026-12-18', observed: 6,
+    threshold: 6, baseline: [4, 0, 0] }]);
+});
+
+test('rapid flips share one review and label in a rolling ten-minute window, bounded by the selected date range', () => {
+  const { review, latest, deadline } = fixture();
+  let state = recordProbeRecoveryReview(review, undefined, latest.at, deadline, false, 21, now);
+  const midnight = Date.parse('2026-12-16T00:00:00Z');
+  const query = (params = 'trendDays=2') => probeRecoveryReviewView(state, midnight + 60_000, new URLSearchParams(params)).tagTrend!;
+  const edit = (auditId: number, expectedRevision: number, tags: string[], at: number) => {
+    state = updateProbeRecoveryTags(state, { auditId, expectedRevision, tags }, at)!;
+  };
+  for (const auditId of [20, 21]) {
+    edit(auditId, 0, ['resolved'], midnight - 600_000);
+    edit(auditId, 1, ['policy_tuning'], midnight - 300_000);
+    edit(auditId, 2, ['resolved', 'policy_tuning'], midnight - 60_000);
+  }
+  assert.deepEqual(query().anomalies, []);
+  edit(20, 3, [], midnight);
+  edit(21, 3, [], midnight + 1);
+  const flip = { day: '2026-12-16', tag: 'resolved', kind: 'rapid_flip', observed: 4, threshold: 4, windowMs: 600_000 };
+  assert.deepEqual(query().anomalies, [flip]);
+  assert.deepEqual(query('trendDays=1').anomalies, []);
+  assert.deepEqual(query('trendDays=2&outcome=rejected').anomalies, []);
+  edit(20, 4, ['resolved'], midnight);
+  assert.deepEqual(query().anomalies, [{ ...flip, observed: 5 }]);
+  assert.deepEqual(query('trendDays=2&tag=untagged').anomalies, []);
+  assert.deepEqual(query('trendDays=2&tag=resolved').anomalies, [{ ...flip, observed: 5 }]);
+  state.tagEdits.shift();
+  assert.equal(query().partial, true);
+  assert.deepEqual(query().anomalies, []);
+});

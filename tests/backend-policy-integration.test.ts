@@ -731,7 +731,7 @@ test('unreadable cleanup state never reports a recovery or a fabricated count an
   assert.deepEqual(failed.backlogEvents, []);
   const warned = cleanupFailed(failed, 'request', now + 1);
   assert.deepEqual(warned.backlogEvents, [{ transition: 'opened', trigger: 'request', indexValid: null,
-    openedAt: now + 1, at: now + 1, overdue: null, oldestOverdueMs: null, consecutiveFailures: 2 }]);
+    openedAt: now + 1, at: now + 1, overdue: null, oldestOverdueMs: null, consecutiveFailures: 2, policy: initial.escalationPolicy, ordinal: 0 }]);
   const previous = cleanupFailed(warned, 'alarm', now + 2);
   assert.equal(previous.backlogEvents, warned.backlogEvents);
   const damaged = { ...previous, backlogEvents: [null, { ...warned.backlogEvents[0], transition: 'recovered' },
@@ -785,6 +785,15 @@ test('cleanup backlog opens, escalates once and recovers only on a committed tra
     [['recovered', 'normal'], ['escalated', 'critical'], ['opened', 'warning']]);
   assert.equal(recovered.backlogEvents[0].durationMs, now - expiry - 60_000);
   assert.equal(recovered.nextCleanupAt, null);
+  assert.equal(recovered.escalationEffect, undefined);
+  const effects = await (await view.call(path + '/idempotency/cleanup?effectDays=1', 'admin')).json() as any;
+  const { overall, byPolicy } = effects.escalationEffect;
+  assert.equal(overall.thresholdEscalations, 1);
+  assert.equal(overall.timedEscalations, 0);
+  assert.equal(overall.timers.recoveryRate, null);
+  assert.equal(overall.toCriticalMs.p50, 6 * 60_000);
+  assert.equal(overall.recoveryMs.max, recovered.backlogEvents[0].durationMs);
+  assert.deepEqual(byPolicy, [{ group: 'single', policy: recovered.escalationPolicy, ...overall }]);
   const notices = logs.mock.calls.map(call => call.arguments).filter(args => args[0] === 'capacity_cleanup_backlog');
   assert.deepEqual(notices.map(([, event]) => event.transition), ['opened', 'escalated', 'recovered']);
   assert.doesNotMatch(JSON.stringify([notices, recovered]), /private-backlog|[a-f0-9]{64}|slot|keyHash|incidents/);
@@ -792,6 +801,108 @@ test('cleanup backlog opens, escalates once and recovers only on a committed tra
 
 const cleanupPath = '/api/ops/capacity-alerts/idempotency/cleanup';
 const escalation = { expectedRevision: 0, escalateAfterMinutes: 1, reminderMinutes: 5, maxReminders: 1 };
+
+test('cleanup effects use the original policy and opening UTC day, separate old snapshots and reject malformed windows', async context => {
+  const now = Date.parse('2026-12-15T01:00:00Z'), midnight = now - 3_600_000;
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const initial = normalizeCapacityCleanup(undefined, now);
+  const configured = updateCleanupEscalation(initial, escalation)!;
+  const policy = configured.escalationPolicy;
+  const opened = (at: number) => cleanupFailed(cleanupFailed(configured, 'request', at), 'alarm', at).backlogEvents[0];
+  const recovered = (openedAt: number, at: number, ordinal = 1) => ({ trigger: 'alarm', transition: 'recovered', indexValid: true,
+    overdue: 0, oldestOverdueMs: null, consecutiveFailures: 0, openedAt, at, policy, ordinal });
+  const first = opened(midnight - 1), second = opened(midnight + 1), third = opened(midnight + 120_000);
+  const metrics = { ...configured, backlogEvents: [
+    { ...first, policy: undefined, ordinal: undefined }, { ...recovered(first.at, midnight), policy: undefined, ordinal: undefined },
+    second, recovered(second.at, midnight + 30_001), third,
+    { ...third, transition: 'escalated', at: third.at + 60_000, policy: undefined, ordinal: 1,
+      timer: { policyRevision: 1, reminder: 0, afterMinutes: 1 } },
+    { ...third, transition: 'reminder', at: third.at + 360_000, policy: undefined, ordinal: 2,
+      timer: { policyRevision: 1, reminder: 1, afterMinutes: 5 } },
+    recovered(third.at, third.at + 450_000, 3),
+  ] };
+  view.stored.set(CAPACITY_CLEANUP_METRICS, metrics);
+  view.restart();
+  const read = async (days: number) => (await (await view.call(`${alias}?effectDays=${days}`, 'admin')).json() as any).escalationEffect;
+  for (const path of [cleanupPath, alias]) {
+    assert.equal((await view.call(path + '?effectDays=7', 'reader')).status, 403);
+    assert.equal((await view.call(path + '?effectDays=7')).status, 401);
+    for (const query of ['effectDays=', 'effectDays=01', 'effectDays=0', 'effectDays=31', 'effectDays=1.2',
+      'effectDays=2&effectDays=1', 'effectDays=2&extra=true']) {
+      assert.equal((await view.call(`${path}?${query}`, 'admin')).status, 400);
+    }
+  }
+  const before = view.changes();
+  const today = await read(1);
+  assert.equal(today.from, midnight);
+  assert.equal(today.partial, false);
+  assert.equal(today.overall.opened, 2);
+  assert.equal(today.overall.resolvedBeforeEscalation, 1);
+  assert.equal(today.overall.timedEscalations, 1);
+  assert.equal(today.overall.timers.recoveryRate, 0.5);
+  assert.equal(today.overall.timers.followedByReminder, 1);
+  assert.equal(today.overall.timers.followedByRecovery, 1);
+  assert.equal(today.overall.timers.afterNoticeMs.max, 90_000);
+  assert.deepEqual(today.overall.recoveryMs, { samples: 2, p50: 30_000, p95: 450_000, max: 450_000 });
+  assert.deepEqual(today.byPolicy, [{ group: 'single', policy, ...today.overall }]);
+  const all = await read(30);
+  assert.equal(all.overall.opened, 3);
+  assert.equal(all.byPolicy[0].group, 'unknown');
+  assert.equal(all.byPolicy[0].policy, null);
+  assert.equal(all.byPolicy[0].recoveryMs.p50, 1);
+  assert.deepEqual(all.byPolicy[1], today.byPolicy[0]);
+  assert.deepEqual(view.stored.get(CAPACITY_CLEANUP_METRICS), metrics);
+  assert.equal((await view.call(cleanupPath, 'admin', { ...escalation, expectedRevision: 1, maxReminders: 4 })).status, 200);
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual(await read(30), all);
+  assert.equal(view.changes(), before);
+});
+
+test('an escalation observed in the same cleanup as recovery earns no credit and expired history is not extrapolated', async context => {
+  let now = Date.parse('2026-12-15T01:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context);
+  const until = now + 3_600_000;
+  view.stored.set('scheduler', { ...createSchedulerState(now), quotaPausedUntil: until });
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  const configured = updateCleanupEscalation(normalizeCapacityCleanup(undefined, now), escalation)!;
+  const warning = cleanupFailed(cleanupFailed(configured, 'alarm', now), 'alarm', now);
+  view.stored.set(CAPACITY_CLEANUP_METRICS, warning);
+  view.restart();
+  const effect = async () => (await (await view.call(cleanupPath + '?effectDays=1', 'admin')).json() as any).escalationEffect;
+  now += 120_000;
+  await view.tick();
+  const observed = await effect();
+  assert.equal(observed.overall.recovered, 1);
+  assert.equal(observed.overall.timers.coincidentRecoveries, 1);
+  assert.equal(observed.overall.timers.latenessMs.p50, 60_000);
+  assert.equal(observed.overall.timers.recoveryRate, null);
+  assert.equal(observed.overall.timers.afterNoticeMs.samples, 0);
+  const stored = view.stored.get(CAPACITY_CLEANUP_METRICS) as any;
+  const events = Array.from({ length: 9 }, (_, index) => stored.backlogEvents.map((event: any) =>
+    ({ ...structuredClone(event), openedAt: event.openedAt + (index - 8) * 180_000, at: event.at + (index - 8) * 180_000 }))).flat();
+  view.stored.set(CAPACITY_CLEANUP_METRICS, { ...stored, backlogEvents: events });
+  view.restart();
+  const capped = await effect();
+  assert.equal(capped.partial, true);
+  assert.equal(capped.eventLimit, 24);
+  assert.equal(capped.overall.recovered, 8);
+  const truncated = events.slice(-23);
+  truncated[3].timer.policyRevision = -1;
+  truncated[3].timer.private = 'PRIVATE';
+  truncated[5].policy.private = 'PRIVATE';
+  view.stored.set(CAPACITY_CLEANUP_METRICS, { ...stored, backlogEvents: truncated });
+  view.restart();
+  const partial = await effect();
+  assert.equal(partial.partial, true);
+  assert.equal(partial.excludedEvents, 4);
+  assert.equal(partial.overall.recovered, 6);
+  assert.equal(partial.overall.resolvedBeforeEscalation, 0);
+  assert.equal(partial.byPolicy.find((row: any) => row.group === 'unknown').recovered, 1);
+  assert.doesNotMatch(JSON.stringify(partial), /PRIVATE|slot|keyHash/);
+});
 
 test('cleanup escalation policy is audited, rejects invalid and stale writes and commits before updating memory', async context => {
   const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
@@ -884,6 +995,13 @@ test('time-based escalation preempts a paused cleanup retry without consuming at
   assert.equal(view.alarm(), until);
   assert.deepEqual(recovered.backlogEvents.map((event: any) => event.transition), ['recovered', 'escalated', 'opened']);
   assert.equal(logs.mock.calls.filter(call => call.arguments[0] === 'capacity_cleanup_backlog').length, 3);
+  const mixed = (await (await view.call(cleanupPath + '?effectDays=7', 'admin')).json() as any).escalationEffect;
+  assert.equal(mixed.overall.timedEscalations, 1);
+  assert.equal(mixed.overall.timers.recoveryRate, 1);
+  assert.equal(mixed.overall.timers.afterNoticeMs.p50, 5 * 60_000);
+  assert.deepEqual(mixed.byPolicy, [{ group: 'mixed', policy: null, ...mixed.overall }]);
+  view.restart();
+  assert.deepEqual((await (await view.call(cleanupPath + '?effectDays=7', 'admin')).json() as any).escalationEffect, mixed);
 });
 
 test('critical reminders retry failed saves, survive restart and stop at the per-incident cap during backoff', async context => {
@@ -912,6 +1030,8 @@ test('critical reminders retry failed saves, survive restart and stop at the per
   const pending = await read();
   assert.deepEqual(pending.backlogEvents, original.backlogEvents);
   assert.equal(pending.backlogAlert.nextEscalationAt, now + 60_000);
+  const effect = async () => (await (await view.call(cleanupPath + '?effectDays=1', 'admin')).json() as any).escalationEffect.overall;
+  assert.equal((await effect()).timers.reminders, 0);
   now += 60_000;
   await view.tick();
   const first = await read();
@@ -930,6 +1050,13 @@ test('critical reminders retry failed saves, survive restart and stop at the per
   assert.equal(view.alarm(), original.nextCleanupAt);
   assert.deepEqual(final.alarm, original.alarm);
   assert.deepEqual(final.backlogEvents.map((event: any) => event.transition), ['reminder', 'reminder', 'opened']);
+  const unresolved = await effect();
+  assert.equal(unresolved.active, 1);
+  assert.equal(unresolved.directCritical, 1);
+  assert.equal(unresolved.timers.pending, 1);
+  assert.equal(unresolved.timers.followedByReminder, 1);
+  assert.equal(unresolved.timers.recoveryRate, 0);
+  assert.deepEqual(unresolved.timers.latenessMs, { samples: 2, p50: 60_000, p95: 1_500_000, max: 1_500_000 });
   const notices = logs.mock.calls.filter(call => call.arguments[0] === 'capacity_cleanup_backlog');
   assert.equal(notices.length, 2);
   assert.ok(notices.every(call => call.arguments[1].reasons.includes('critical_reminder')));
@@ -1224,8 +1351,18 @@ test('review tags enforce revisions across aliases, isolate failed writes and au
   assert.deepEqual(report.tagTrend.series[1].byTag[entry.tags[0]], { added: 0, removed: 1, net: -1 });
   assert.doesNotMatch(JSON.stringify(report), /tagEdits|PRIVATE/);
   assert.equal((await view.call(alias + '?trendDays=8', 'admin')).status, 400);
+  assert.deepEqual(report.tagTrend.anomalies, []);
+  for (let revision = 2; revision < 6; revision++) {
+    const tags = revision % 2 ? [] : ['resolved'];
+    assert.equal((await view.call(alias, 'admin', { auditId, expectedRevision: revision, tags })).status, 200);
+  }
+  await view.waitForAudit();
+  view.restart();
+  const anomalies = (await read('?trendDays=1&outcome=rejected')).tagTrend.anomalies;
+  assert.deepEqual(anomalies, [{ day: '2026-12-16', tag: 'resolved', kind: 'rapid_flip', observed: 4, threshold: 4, windowMs: 600_000 }]);
+  assert.deepEqual((await read('?trendDays=1&tag=resolved')).tagTrend.anomalies, []);
   now += 7 * 86_400_000;
-  assert.equal((await view.call(review, 'admin', { ...body, expectedRevision: 2 })).status, 409);
+  assert.equal((await view.call(review, 'admin', { ...body, expectedRevision: 6 })).status, 409);
   assert.deepEqual((await read()).entries, []);
 });
 

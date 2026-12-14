@@ -7,6 +7,7 @@ import { migrateExportClientProfile, parseExportNegotiation } from './export-cli
 import { confirmedDeadLetterId, discardSourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
 import { CapacityRevisionConflict } from './capacity-alerts';
 import { CapacityKeyConflict, capacityRetryIdentity } from './capacity-retries';
+import { cleanupEffectDays, cleanupEscalationEffect } from './cleanup-effectiveness';
 import { previewRedriveDigest } from './redrive-digest';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
@@ -606,9 +607,10 @@ const routes: Record<string, Handler> = {
     return ok({ ...report, history: report.history.filter(row => row.day >= cutoff), requestedDays: Number(days) });
   },
   'GET /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
-    if (ctx.url.search) throw new PublicError('幂等清理指标不接受查询参数');
+    const days = cleanupEffectDays(ctx.url.searchParams);
     if (!ctx.env.CLOUD?.capacityCleanupMetrics) return fail('幂等清理指标需要云端协调器', 503);
-    return ok(await ctx.env.CLOUD.capacityCleanupMetrics());
+    const view = await ctx.env.CLOUD.capacityCleanupMetrics();
+    return ok(days ? { ...view, escalationEffect: cleanupEscalationEffect(view, days) } : view);
   },
   'POST /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1175,7 +1177,7 @@ const routes: Record<string, Handler> = {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
     if (!ctx.env.CLOUD?.updateRedriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
-    if (ctx.data.action === 'preview_template') return ok(previewRedriveDigest(ctx.data));
+    if (ctx.data.action === 'preview_template' || ctx.data.action === 'validate_template') return ok(previewRedriveDigest(ctx.data));
     return ok(await ctx.env.CLOUD.updateRedriveSubscriptions(ctx.data));
   },
   'GET /api/subs/changes/dead-letters': async ctx => ok(await sourceDeadLetterQueue(ctx.env.DB, ctx.url.searchParams)),
