@@ -63,6 +63,7 @@ export interface CapacityExecutionRecord {
 
 export interface CapacityAlertState {
   version: 2;
+  revision: number;
   sequence: number;
   executionSequence: number;
   incidents: CapacityIncident[];
@@ -89,6 +90,13 @@ const validLevel = (value: unknown): value is CapacityLevel => value === 'normal
 const validTimestamp = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 8_640_000_000_000_000;
 const validCount = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000;
 const validLimit = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000_000;
+const validRevision = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= Number.MAX_SAFE_INTEGER;
+
+export class CapacityRevisionConflict extends PublicError {
+  constructor(readonly currentRevision: number) {
+    super('容量处置版本冲突，请刷新后重试');
+  }
+}
 
 function validTarget(resource: CapacityResourceId, from: unknown, to: unknown) {
   const key = limitKeys[resource];
@@ -106,7 +114,7 @@ function finitePercent(value: unknown): number {
 }
 
 export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()): CapacityAlertState {
-  const state: CapacityAlertState = { version: 2, sequence: 0, executionSequence: 0, incidents: [], history: [], executions: [], targets: [] };
+  const state: CapacityAlertState = { version: 2, revision: 0, sequence: 0, executionSequence: 0, incidents: [], history: [], executions: [], targets: [] };
   if (!input || typeof input !== 'object' || Array.isArray(input)) return state;
   const raw = input as Record<string, unknown>;
   if (raw.version !== 1 && raw.version !== 2) return state;
@@ -176,6 +184,7 @@ export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()):
   state.executions.sort((left, right) => Number(left.id.slice('execution-'.length)) - Number(right.id.slice('execution-'.length)));
   state.executions = state.executions.slice(-MAX_EXECUTIONS);
   if (Number.isSafeInteger(raw.executionSequence)) state.executionSequence = Math.max(state.executionSequence, Number(raw.executionSequence));
+  state.revision = Math.max(state.executionSequence, raw.version === 2 && validRevision(raw.revision) ? raw.revision : 0);
   if (raw.version === 2 && Array.isArray(raw.targets)) for (const target of raw.targets.slice(0, RESOURCE_IDS.length)) {
     if (!target || !validResource(target.resource) || !validExecutionId(target.executionId) ||
         typeof target.incidentId !== 'string' || !/^d1_(reads|writes)-[1-9]\d{0,15}$/.test(target.incidentId) ||
@@ -195,8 +204,9 @@ export function normalizeCapacityAlertState(input: unknown, nowMs = Date.now()):
 
 function appendExecution(state: CapacityAlertState, incident: Pick<CapacityIncident, 'id' | 'resource'>, action: CapacityExecutionAction,
   at: number, details?: Pick<CapacityExecutionRecord, 'fromLimit' | 'recommendedLimit' | 'toLimit' | 'sourceExecutionId'>) {
-  if (state.executionSequence >= Number.MAX_SAFE_INTEGER) throw new PublicError('容量处置记录编号已耗尽');
+  if (state.executionSequence >= Number.MAX_SAFE_INTEGER || state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('容量处置记录编号已耗尽');
   const id = `execution-${++state.executionSequence}`;
+  state.revision++;
   state.executions.push({ id, at, action, incidentId: incident.id,
     resource: incident.resource, outcome: executionOutcomes[action], ...details });
   state.executions = state.executions.slice(-MAX_EXECUTIONS);
@@ -243,6 +253,9 @@ export function refreshCapacityAlerts(input: unknown, resources: CapacityResourc
 }
 
 function updateIncidents(state: CapacityAlertState, resources: CapacityResource[], nowMs: number) {
+  const previousIncidents = JSON.stringify(state.incidents);
+  const previousHistory = JSON.stringify(state.history);
+  const previousRevision = state.revision;
   const incidents = [...state.incidents];
   for (const resource of resources) {
     const activeIndex = incidents.findIndex(row => row.resource === resource.id && row.resolvedAt === null);
@@ -271,7 +284,13 @@ function updateIncidents(state: CapacityAlertState, resources: CapacityResource[
     if (escalated) appendExecution(state, current, 'incident_escalated', nowMs);
   }
   state = { ...state, incidents: incidents.slice(-MAX_INCIDENTS) };
-  return updateHistory(state, resources, dayFrom(nowMs));
+  const updated = updateHistory(state, resources, dayFrom(nowMs));
+  if (updated.revision === previousRevision &&
+      (JSON.stringify(updated.incidents) !== previousIncidents || JSON.stringify(updated.history) !== previousHistory)) {
+    if (updated.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('容量处置版本号已耗尽');
+    updated.revision++;
+  }
+  return updated;
 }
 
 function p90(values: number[]) {
@@ -339,8 +358,12 @@ function rollbackCapacityAction(state: CapacityAlertState, id: string, nowMs: nu
   appendExecution(state, incident, 'rollback', nowMs, { sourceExecutionId: id });
 }
 
-export function applyCapacityAction(input: unknown, action: CapacityAction, id: string, value: unknown, nowMs = Date.now()): CapacityAlertState {
+export function applyCapacityAction(input: unknown, action: CapacityAction, id: string, value: unknown,
+  nowMs = Date.now(), expectedRevision?: number): CapacityAlertState {
   const state = normalizeCapacityAlertState(input, nowMs);
+  if (expectedRevision !== undefined && expectedRevision !== state.revision) {
+    throw new CapacityRevisionConflict(state.revision);
+  }
   if (!/^[a-z0-9_-]{1,96}$/.test(id)) throw new PublicError('容量告警编号无效');
   if (action === 'apply_scale' || action === 'rollback') {
     if (action === 'apply_scale') applyScale(state, id, value, nowMs);
@@ -409,7 +432,8 @@ export function capacityAlertView(input: unknown, usage: Usage, rollup: UsageRol
   const state = updateIncidents(normalized, resources, nowMs);
   const active = state.incidents.filter(row => row.resolvedAt === null).map(row => incidentView(row, nowMs));
   const scaleRecommendations = recommendScaleUps(state, usage, rollup, nowMs);
-  return { version: 2, scope: 'coordinator_d1_capacity_incidents', generatedAt: nowMs, day: usage.day,
+  state.revision = Math.max(state.revision, state.executionSequence);
+  return { version: 2, revision: state.revision, scope: 'coordinator_d1_capacity_incidents', generatedAt: nowMs, day: usage.day,
     resources, targets: state.targets, incidents: active, history: state.history.slice(-60), suggestions: capacitySuggestions(rollup, policy, nowMs, limits),
     scaleRecommendations, executions: state.executions.slice(-100), state };
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SOURCE_MUTATION_LIMIT, admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation } from '../src/sync-observations.ts';
+import { SOURCE_MUTATION_LIMIT, SOURCE_REDRIVE_GLOBAL_LIMIT, SOURCE_REDRIVE_SOURCE_LIMIT, admitSourceMutation, forgetSourceSync,
+  normalizeSyncObservations, recordSourceSync, sourceSyncObservation } from '../src/sync-observations.ts';
 
 test('normalization bounds sources, sanitizes outcomes, and safely retains special identifiers', () => {
   const sources = Object.fromEntries(Array.from({ length: 105 }, (_, index) => [`source-${index}`, {
@@ -60,4 +61,24 @@ test('epoch zero remains a valid observed-since timestamp and source deletion fo
   assert.equal(sourceSyncObservation(state, '__proto__').observedSince, 0);
   state = forgetSourceSync(state, '__proto__');
   assert.equal(Object.hasOwn(state.sources, '__proto__'), false);
+});
+
+test('redrive budgets normalize per UTC day, bound source entries, and preserve circuit cooldowns', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const input = { redriveBudget: {
+    day: '2026-12-15', globalUsed: 999,
+    sources: {
+      source: { used: 999, blockedUntil: now + 60_000, lastAttemptAt: now },
+      invalid: { used: -1, blockedUntil: 'later', lastAttemptAt: -1 },
+    },
+  } };
+  const normalized = normalizeSyncObservations(input, now);
+  assert.equal(normalized.redriveBudget?.globalUsed, SOURCE_REDRIVE_GLOBAL_LIMIT);
+  assert.equal(normalized.redriveBudget?.sources.source.used, SOURCE_REDRIVE_SOURCE_LIMIT);
+  assert.equal(normalized.redriveBudget?.sources.source.blockedUntil, now + 60_000);
+  assert.equal(normalized.redriveBudget?.sources.invalid.used, 0);
+  const reset = normalizeSyncObservations(JSON.parse(JSON.stringify(normalized)), now + 86_400_000);
+  assert.equal(reset.redriveBudget?.day, '2026-12-16');
+  assert.equal(reset.redriveBudget?.globalUsed, 0);
+  assert.deepEqual(Object.keys(reset.redriveBudget?.sources ?? {}), []);
 });

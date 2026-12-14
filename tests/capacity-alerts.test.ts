@@ -42,6 +42,26 @@ test('acknowledge, silence and resume enforce incident state and reject stale ac
   assert.throws(() => applyCapacityAction(resumed, 'resume', id, undefined, now), /未静默/);
 });
 
+test('capacity actions carry a monotonic revision and reject concurrent stale writes', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const opened = capacityAlertView(undefined, usage, rollup, policy, now);
+  assert.ok(opened.revision >= opened.state.executionSequence);
+  const id = opened.incidents[0].id;
+  const acknowledged = applyCapacityAction(opened.state, 'acknowledge', id, undefined, now + 1, opened.revision);
+  assert.ok(acknowledged.revision > opened.revision);
+  assert.throws(() => applyCapacityAction(acknowledged, 'silence', id, 10, now + 2, opened.revision), /版本冲突/);
+  const silenced = applyCapacityAction(acknowledged, 'silence', id, 10, now + 2, acknowledged.revision);
+  assert.ok(silenced.revision > acknowledged.revision);
+  const restored = normalizeCapacityAlertState(JSON.parse(JSON.stringify(silenced)), now + 3);
+  assert.equal(restored.revision, silenced.revision);
+  assert.throws(() => applyCapacityAction(restored, 'resume', id, undefined, now + 3, acknowledged.revision), /版本冲突/);
+  const resumed = applyCapacityAction(restored, 'resume', id, undefined, now + 3, silenced.revision);
+  const elevated = capacityAlertView(resumed, { ...usage, rows_read: 3_900_000 }, rollup, policy, now + 4);
+  assert.ok(elevated.revision > resumed.executionSequence);
+  assert.throws(() => applyCapacityAction(elevated.state, 'rollback', resumed.executions.at(-1)!.id, undefined,
+    now + 5, resumed.revision), /版本冲突/);
+});
+
 test('capacity view returns suggestions only after enough observed days and keeps actions separate', () => {
   const now = Date.parse('2026-12-14T12:00:00.000Z');
   const report = capacityAlertView(undefined, usage, rollup, policy, now);

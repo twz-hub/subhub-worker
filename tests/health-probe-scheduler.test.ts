@@ -208,8 +208,16 @@ test('a starved source wins a scarce slot ahead of a newcomer and spends its boo
   const boosted = allocateProbes(due, 5, now + 10, prior);
   assert.deepEqual(boosted.selected.map(row => row.sourceId), ['zulu', 'alpha', 'zulu', 'zulu', 'zulu']);
   assert.deepEqual(boosted.fairness.recent.at(-1)?.quotas.map(row => [row.weight, row.selected]), [[4, 4], [1, 1]]);
-  const reset = allocateProbes(due, 6, now + 20, boosted.fairness);
-  assert.deepEqual(reset.fairness.sourceLedger.map(row => [row.weight, row.selected]), [[1, 3], [1, 3]]);
+  let state = boosted.fairness;
+  for (const [index, expected] of [3, 2, 1].entries()) {
+    state = allocateProbes(due, 6, now + 20 + index, JSON.parse(JSON.stringify(state))).fairness;
+    const recovering = state.sourceLedger.find(row => row.sourceId === 'zulu')!;
+    assert.equal(recovering.targetWeight, 1);
+    assert.equal(recovering.weight, expected);
+    assert.equal(recovering.selected, expected === 1 ? 3 : 4);
+  }
+  const expired = allocateProbes(due, 6, now + 10 + PROBE_STARVATION_AGE_MS, boosted.fairness);
+  assert.deepEqual(expired.fairness.sourceLedger.map(row => [row.weight, row.selected]), [[1, 3], [1, 3]]);
 });
 
 test('elapsed wait increases probe weight after restart while recovery and overall budgets stay hard', () => {
@@ -243,4 +251,73 @@ test('saturated weights still rotate through a full backlog when new sources kee
   }
   assert.equal(served.size, 200);
   assert.ok([...served].every(id => id.startsWith('queued-')));
+});
+
+test('one-slot turns hold weights steady during alternating service, then settle after sustained service', () => {
+  const due = ['alpha', 'beta'].flatMap(sourceId => [0, 1, 2, 3].map(index => candidate(`${sourceId}-${index}`, { sourceId })));
+  let fairness = normalizeProbeFairness(undefined);
+  for (let round = 0; round < 24; round++) {
+    const result = allocateProbes(due, 1, now + round, fairness);
+    assert.equal(result.selected[0].sourceId, round % 2 === 0 ? 'alpha' : 'beta');
+    fairness = normalizeProbeFairness(structuredClone(result.fairness));
+    if (round >= 2) assert.deepEqual(fairness.sourceLedger.map(source => source.weight), [2, 2]);
+  }
+  assert.deepEqual(probeFairnessAudit(fairness, now + 24).weightStability, {
+    sourceTransitions: 8, targetMovement: 8, appliedMovement: 0, waitingTransitions: 4, waitingServed: 4, waitingServiceRate: 1,
+  });
+  for (let round = 0; round < 3; round++) fairness = allocateProbes(due, 6, now + 24 + round, fairness).fairness;
+  assert.deepEqual(fairness.sourceLedger.map(row => [row.targetWeight, row.weight, row.selected]), [[1, 1, 3], [1, 1, 3]]);
+});
+
+test('a decaying surplus weight never takes first service from a waiting source or defeats recovery limits', () => {
+  const recovering = Array.from({ length: 10 }, (_, index) => candidate(`recover-${index}`, {
+    sourceId: 'stale', disabled: true, autoIsolated: true, checkedAtMs: 0,
+  }));
+  const live = Array.from({ length: 30 }, (_, index) => candidate(`live-${index}`, { sourceId: 'active' }));
+  const initial = allocateProbes(recovering, 0, now);
+  const deadline = now + PROBE_STARVATION_AGE_MS;
+  const boosted = allocateProbes([...recovering, ...live], 1, deadline, initial.fairness);
+  assert.equal(boosted.recoverySelected, 1);
+  const scarce = allocateProbes([...recovering, ...live], 1, deadline + 1, boosted.fairness);
+  assert.equal(scarce.selected[0].sourceId, 'active');
+  assert.deepEqual(scarce.fairness.sourceLedger.map(row => [row.targetWeight, row.weight]), [[2, 2], [1, 3]]);
+  const abundant = allocateProbes([...recovering, ...live], 20, deadline + 1, boosted.fairness);
+  assert.equal(abundant.recoverySelected, 2);
+  assert.equal(abundant.selected.length, 20);
+});
+
+test('stability uses all 256 sources over four rounds regardless of sample size, preserving fair rotation and storage limits', () => {
+  const due = Array.from({ length: 256 }, (_, index) => candidate(String(index).padStart(128, 'n'), {
+    sourceId: String(index).padStart(128, 's'),
+  }));
+  let fairness = normalizeProbeFairness(undefined);
+  for (let round = 0; round < 64; round++) {
+    fairness = allocateProbes(due, 16, now + round * 60_000, fairness).fairness;
+  }
+  const { sourceLedger, ...history } = fairness;
+  assert.ok(sourceLedger.every(source => source.serviceRounds === 4));
+  assert.ok(Buffer.byteLength(JSON.stringify(sourceLedger)) < 128 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(history)) < 128 * 1024);
+  const report = probeFairnessAudit(JSON.parse(JSON.stringify(fairness)), now + 64 * 60_000);
+  assert.equal(report.weightStability.sourceTransitions, 4 * 256);
+  assert.equal(report.weightStability.waitingTransitions, 4 * 240);
+  assert.equal(report.weightStability.waitingServed, 4 * 16);
+  assert.equal(report.weightStability.waitingServiceRate, 0.0667);
+  assert.ok(report.weightStability.appliedMovement < report.weightStability.targetMovement);
+});
+
+test('old weights remain valid while malformed evaluations cannot fabricate improved service', () => {
+  const due = [candidate('waiting', { sourceId: 'alpha' })];
+  const first = allocateProbes(due, 0, now);
+  const second = allocateProbes(due, 0, now + 1, first.fairness);
+  const legacy = JSON.parse(JSON.stringify(second.fairness));
+  delete legacy.sourceLedger[0].targetWeight;
+  delete legacy.recent[0].evaluation;
+  legacy.recent[1].quotas[0].targetWeight = 100;
+  legacy.recent[1].evaluation.waitingServed = 100;
+  const corrected = normalizeProbeFairness(legacy);
+  assert.equal(corrected.sourceLedger[0].targetWeight, 2);
+  assert.equal(corrected.recent[1].quotas[0].targetWeight, 2);
+  assert.equal(probeFairnessAudit(corrected).weightStability.waitingServiceRate, null);
+  assert.equal(allocateProbes(due, 1, now + 2, corrected).fairness.sourceLedger[0].weight, 3);
 });

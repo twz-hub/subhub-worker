@@ -1,6 +1,12 @@
+import { DAY_MS, utcDay } from './free-policy';
+
 export const SOURCE_SYNC_LIMIT = 100;
 export const SOURCE_MUTATION_LIMIT = 20;
 export const SOURCE_MUTATION_WINDOW_MS = 60_000;
+export const SOURCE_REDRIVE_GLOBAL_LIMIT = 24;
+export const SOURCE_REDRIVE_SOURCE_LIMIT = 3;
+export const SOURCE_REDRIVE_FAILURE_LIMIT = 2;
+export const SOURCE_REDRIVE_CIRCUIT_MS = 15 * 60_000;
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
 
 export type SourceSyncOutcome = 'changed' | 'unchanged' | 'parse_failed' | 'fetch_failed' | 'quota_limited' | 'sync_failed';
@@ -22,6 +28,19 @@ export interface SourceMutationWindow {
   count: number;
 }
 
+export interface SourceRedriveBudgetEntry {
+  used: number;
+  failures: number;
+  blockedUntil: number;
+  lastAttemptAt: number | null;
+}
+
+export interface SourceRedriveBudget {
+  day: string;
+  globalUsed: number;
+  sources: Record<string, SourceRedriveBudgetEntry>;
+}
+
 const changeFields = ['added', 'removed', 'renamed', 'retained', 'linked', 'unlinked', 'nameConflicts'] as const;
 export type SourceChangeCounts = Record<typeof changeFields[number], number>;
 export interface SourceChangeNotice {
@@ -37,6 +56,7 @@ export interface SyncObservationsState {
   sources: Record<string, SourceSyncObservation>;
   mutationWindow: SourceMutationWindow;
   changes: SourceChangeNotice[];
+  redriveBudget: SourceRedriveBudget;
 }
 
 const outcomes = new Set<SourceSyncOutcome>(['changed', 'unchanged', 'parse_failed', 'fetch_failed', 'quota_limited', 'sync_failed']);
@@ -54,6 +74,31 @@ function safeObject<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }
 
+function normalizeRedriveBudget(value: unknown, nowMs: number): SourceRedriveBudget {
+  const current = validTimestamp(nowMs) ? nowMs : Date.now();
+  const today = utcDay(current);
+  const midnight = Math.floor(current / DAY_MS) * DAY_MS;
+  const raw = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const currentDay = raw.day === today;
+  const globalUsed = currentDay ? safeCounter(raw.globalUsed) : 0;
+  const rawSources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources)
+    ? raw.sources as Record<string, unknown> : {};
+  const sources = safeObject<SourceRedriveBudgetEntry>();
+  let accounted = 0;
+  for (const [sourceId, item] of Object.entries(rawSources).slice(-2 * SOURCE_REDRIVE_GLOBAL_LIMIT)) {
+    if (!validSourceId(sourceId) || !item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    const used = currentDay ? Math.min(SOURCE_REDRIVE_SOURCE_LIMIT, safeCounter(row.used)) : 0;
+    const blockedUntil = validTimestamp(row.blockedUntil) ? Math.min(current + SOURCE_REDRIVE_CIRCUIT_MS, row.blockedUntil) : 0;
+    if (!currentDay && (!blockedUntil || blockedUntil < midnight)) continue;
+    const failures = blockedUntil ? SOURCE_REDRIVE_FAILURE_LIMIT : Math.min(SOURCE_REDRIVE_FAILURE_LIMIT - 1, safeCounter(row.failures));
+    const lastAttemptAt = validTimestamp(row.lastAttemptAt) ? row.lastAttemptAt : null;
+    sources[sourceId] = { used, failures, blockedUntil, lastAttemptAt };
+    accounted += used;
+  }
+  return { day: today, globalUsed: Math.min(SOURCE_REDRIVE_GLOBAL_LIMIT, Math.max(globalUsed, accounted)), sources };
+}
+
 export function normalizeChangeCounts(value: unknown): SourceChangeCounts | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const counts = value as SourceChangeCounts;
@@ -61,7 +106,7 @@ export function normalizeChangeCounts(value: unknown): SourceChangeCounts | null
   return Object.fromEntries(changeFields.map(key => [key, counts[key]])) as SourceChangeCounts;
 }
 
-export function normalizeSyncObservations(input: unknown): SyncObservationsState {
+export function normalizeSyncObservations(input: unknown, nowMs = Date.now()): SyncObservationsState {
   const state = input && typeof input === 'object' && !Array.isArray(input)
     ? input as Record<string, unknown> : {};
   const rawSources = state.sources && typeof state.sources === 'object' && !Array.isArray(state.sources)
@@ -107,13 +152,13 @@ export function normalizeSyncObservations(input: unknown): SyncObservationsState
   return { sources, changes, lastDeliveryId: safeCounter(state.lastDeliveryId), mutationWindow: {
     startedAt: validTimestamp(rawWindow.startedAt) ? rawWindow.startedAt : 0,
     count: Math.min(SOURCE_MUTATION_LIMIT, safeCounter(rawWindow.count)),
-  } };
+  }, redriveBudget: normalizeRedriveBudget(state.redriveBudget, nowMs) };
 }
 
 export function recordSourceSync(stateInput: SyncObservationsState, sourceId: string, outcome: SourceSyncOutcome, at = Date.now(),
   counts?: SourceChangeCounts): SyncObservationsState {
   if (!validSourceId(sourceId) || !outcomes.has(outcome) || !validTimestamp(at)) return stateInput;
-  const state = normalizeSyncObservations(stateInput);
+  const state = normalizeSyncObservations(stateInput, at);
   const observation = Object.hasOwn(state.sources, sourceId) ? state.sources[sourceId] : emptyObservation();
   if (observation.observedSince === null) observation.observedSince = at;
   observation.attempts++;
@@ -131,7 +176,7 @@ export function recordSourceSync(stateInput: SyncObservationsState, sourceId: st
     observation.lastError = { code: outcome, at };
   }
   Object.defineProperty(state.sources, sourceId, { value: observation, writable: true, configurable: true, enumerable: true });
-  return normalizeSyncObservations(state);
+  return normalizeSyncObservations(state, at);
 }
 
 export function sourceSyncObservation(stateInput: SyncObservationsState, sourceId: string) {
@@ -148,7 +193,7 @@ export function forgetSourceSync(stateInput: SyncObservationsState, sourceId: st
 }
 
 export function admitSourceMutation(stateInput: SyncObservationsState, at = Date.now()): { state: SyncObservationsState; retrySeconds: number | null } {
-  const state = normalizeSyncObservations(stateInput);
+  const state = normalizeSyncObservations(stateInput, at);
   if (!validTimestamp(at)) return { state, retrySeconds: 1 };
   const elapsed = at - state.mutationWindow.startedAt;
   if (state.mutationWindow.startedAt <= 0 || elapsed >= SOURCE_MUTATION_WINDOW_MS || elapsed < 0) {

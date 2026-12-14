@@ -2,8 +2,15 @@ import type { HealthProbeCandidate } from './health-probe-scheduler';
 
 const lanes = ['pinned', 'recovery', 'ordinary', 'isolated'] as const;
 type Lane = typeof lanes[number];
-type SourceQuota = { sourceId: string | null; due: number; selected: number; recoveryDeferred: number; weight: number };
+type SourceQuota = { sourceId: string | null; due: number; selected: number; recoveryDeferred: number; weight: number; targetWeight: number };
 type ProbePick = { sourceId: string | null; nodeId: string; lane: Lane };
+interface WeightEvaluation {
+  sourceTransitions: number;
+  targetMovement: number;
+  appliedMovement: number;
+  waitingTransitions: number;
+  waitingServed: number;
+}
 interface ProbeDecision {
   at: number;
   budget: number;
@@ -12,6 +19,7 @@ interface ProbeDecision {
   selected: number;
   quotas: SourceQuota[];
   picks: ProbePick[];
+  evaluation?: WeightEvaluation;
 }
 
 interface ProbeSourceLedger extends SourceQuota {
@@ -41,12 +49,48 @@ const NODE_SAMPLE_LIMIT = 16;
 export const PROBE_STARVATION_ROUND_LIMIT = 3;
 export const PROBE_STARVATION_AGE_MS = 24 * 60 * 60_000;
 const MAX_WEIGHT = PROBE_STARVATION_ROUND_LIMIT + 1;
-const weightOrDefault = (weight: number) => Number.isInteger(weight) && weight >= 1 && weight <= MAX_WEIGHT ? weight : 1;
+const validWeight = (weight: number) => Number.isInteger(weight) && weight >= 1 && weight <= MAX_WEIGHT;
 
-function schedulingWeight(previous: ProbeSourceLedger | undefined, nowMs: number) {
-  if (!previous || previous.firstDeferredAt === null) return 1;
-  const ageSteps = Math.floor((nowMs - previous.firstDeferredAt) / (PROBE_STARVATION_AGE_MS / PROBE_STARVATION_ROUND_LIMIT));
-  return Math.min(MAX_WEIGHT, 1 + Math.max(previous.consecutiveDeferredRounds, ageSteps));
+function normalizeWeights(row: SourceQuota) {
+  const weight = validWeight(row.weight) ? row.weight : 1;
+  return { weight, targetWeight: validWeight(row.targetWeight) ? row.targetWeight : weight };
+}
+
+function schedulingWeights(previous: ProbeSourceLedger | undefined, nowMs: number) {
+  if (!previous) return { targetWeight: 1, weight: 1 };
+  const ageSteps = previous.firstDeferredAt === null ? 0 :
+    Math.floor((nowMs - previous.firstDeferredAt) / (PROBE_STARVATION_AGE_MS / PROBE_STARVATION_ROUND_LIMIT));
+  const targetWeight = Math.min(MAX_WEIGHT, 1 + Math.max(previous.consecutiveDeferredRounds, ageSteps));
+  const expired = previous.selected > 0 && previous.lastSelectedAt !== null && nowMs - previous.lastSelectedAt >= PROBE_STARVATION_AGE_MS;
+  if (expired || targetWeight >= previous.weight) return { targetWeight, weight: targetWeight };
+  const hold = previous.weight === targetWeight + 1 && previous.targetWeight === previous.weight;
+  return { targetWeight, weight: hold ? previous.weight : previous.weight - 1 };
+}
+
+function emptyEvaluation(): WeightEvaluation {
+  return { sourceTransitions: 0, targetMovement: 0, appliedMovement: 0, waitingTransitions: 0, waitingServed: 0 };
+}
+
+function normalizeEvaluation(value: WeightEvaluation | undefined, sources: number) {
+  if (!value) return;
+  const { sourceTransitions, targetMovement, appliedMovement, waitingTransitions, waitingServed } = value;
+  if (![sourceTransitions, targetMovement, appliedMovement, waitingTransitions, waitingServed].every(validCount) ||
+      sourceTransitions > Math.min(sources, SOURCE_LEDGER_LIMIT) || waitingTransitions > sourceTransitions ||
+      waitingServed > waitingTransitions || Math.max(targetMovement, appliedMovement) > sourceTransitions * (MAX_WEIGHT - 1)) return;
+  return { sourceTransitions, targetMovement, appliedMovement, waitingTransitions, waitingServed };
+}
+
+function weightStability(recent: ProbeDecision[]) {
+  const total = emptyEvaluation();
+  for (const { evaluation } of recent) if (evaluation) {
+    total.sourceTransitions += evaluation.sourceTransitions;
+    total.targetMovement += evaluation.targetMovement;
+    total.appliedMovement += evaluation.appliedMovement;
+    total.waitingTransitions += evaluation.waitingTransitions;
+    total.waitingServed += evaluation.waitingServed;
+  }
+  return { ...total, waitingServiceRate: total.waitingTransitions ?
+    Math.round(total.waitingServed / total.waitingTransitions * 10_000) / 10_000 : null };
 }
 
 export function normalizeProbeFairness(input: unknown): ProbeFairness {
@@ -64,12 +108,13 @@ export function normalizeProbeFairness(input: unknown): ProbeFairness {
       if (quotaSources.has(key)) return false;
       quotaSources.add(key);
       return true;
-    }).map(({ sourceId, due, selected, recoveryDeferred, weight }) => ({ sourceId, due, selected, recoveryDeferred,
-      weight: weightOrDefault(weight) }));
+    }).map(row => ({ sourceId: row.sourceId, due: row.due, selected: row.selected, recoveryDeferred: row.recoveryDeferred,
+      ...normalizeWeights(row) }));
     const picks = item.picks.slice(0, NODE_SAMPLE_LIMIT).filter(row => row && (row.sourceId === null || validId(row.sourceId)) &&
       validId(row.nodeId) && lanes.includes(row.lane)).map(({ sourceId, nodeId, lane }) => ({ sourceId, nodeId, lane }));
+    const evaluation = normalizeEvaluation(item.evaluation, item.sources);
     recent.push({ at: item.at, budget: item.budget, selected: item.selected, sources: item.sources, recoveryLimit: item.recoveryLimit,
-      quotas, picks });
+      quotas, picks, ...(evaluation ? { evaluation } : {}) });
   }
   const cursors = Object.fromEntries(Object.entries(raw?.cursors ?? {}).filter(([key, value]) => validKey(key) &&
     Number.isInteger(value) && value >= 0 && value < lanes.length).slice(0, SOURCE_LEDGER_LIMIT));
@@ -90,7 +135,7 @@ export function normalizeProbeFairness(input: unknown): ProbeFairness {
     sourceLedger.push({ sourceId: item.sourceId, firstDeferredAt: item.firstDeferredAt,
       lastSelectedAt: item.lastSelectedAt, consecutiveDeferredRounds: item.consecutiveDeferredRounds,
       serviceRounds: item.serviceRounds, due: item.due, selected: item.selected, recoveryDeferred: item.recoveryDeferred ?? 0,
-      deferredNodes: item.deferredNodes, weight: weightOrDefault(item.weight) });
+      deferredNodes: item.deferredNodes, ...normalizeWeights(item) });
   }
   return { lastSource: validKey(raw?.lastSource) ? raw.lastSource : '', cursors, recent, sourceLedger };
 }
@@ -124,10 +169,10 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
       .sort((left, right) => left.checkedAtMs - right.checkedAtMs));
     const prior = priorLedger.get(key);
     const quota: SourceQuota = { sourceId: key || null, due: queues.reduce((sum, queue) => sum + queue.length, 0),
-      selected: 0, recoveryDeferred: queues[1].length, weight: schedulingWeight(prior, nowMs) };
+      selected: 0, recoveryDeferred: queues[1].length, ...schedulingWeights(prior, nowMs) };
     return { key, queues, quota, waitingSince: prior?.firstDeferredAt ?? nowMs,
       cursor: Object.hasOwn(state.cursors, key) ? state.cursors[key] : 0, offsets: [0, 0, 0, 0] };
-  }).sort((left, right) => right.quota.weight - left.quota.weight || left.waitingSince - right.waitingSince);
+  }).sort((left, right) => right.quota.targetWeight - left.quota.targetWeight || left.waitingSince - right.waitingSince);
   const recoveryLimit = budget === 0 ? 0 : Math.max(1, Math.floor(budget / 10));
   const selected: HealthProbeCandidate[] = [], picks: ProbePick[] = [];
   let recoverySelected = 0, lastSource = state.lastSource;
@@ -158,15 +203,23 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
       }
     }
     active = pending;
-    pass = active.length && pass < active[0].quota.weight ? pass + 1 : 1;
+    pass = active.some(source => source.quota.weight > pass) ? pass + 1 : 1;
   }
   if (sources.length && sources.every(source => source.quota.selected)) lastSource = keys[Math.max(0, start)];
-  const decision: ProbeDecision = { at: nowMs, budget, recoveryLimit, sources: sources.length, selected: selected.length,
-    quotas: sources.slice(0, SOURCE_SAMPLE_LIMIT).map(source => source.quota), picks };
   const cursors = Object.fromEntries(sources.map(source => [source.key, source.cursor]));
+  const evaluation = emptyEvaluation();
   const sourceLedger = sources.slice(0, SOURCE_LEDGER_LIMIT).map(source => {
     const previousRow = priorLedger.get(source.key);
     const selectedCount = source.quota.selected;
+    if (previousRow) {
+      evaluation.sourceTransitions++;
+      evaluation.targetMovement += Math.abs(source.quota.targetWeight - previousRow.targetWeight);
+      evaluation.appliedMovement += Math.abs(source.quota.weight - previousRow.weight);
+      if (!previousRow.selected) {
+        evaluation.waitingTransitions++;
+        if (selectedCount) evaluation.waitingServed++;
+      }
+    }
     const deferred = source.quota.due - selectedCount;
     const wasDeferred = selectedCount === 0;
     return { ...source.quota,
@@ -176,6 +229,8 @@ export function allocateProbes(due: HealthProbeCandidate[], budget: number, nowM
       serviceRounds: Math.min(1_000_000, (previousRow?.serviceRounds ?? 0) + Number(selectedCount > 0)),
       deferredNodes: Math.min(1_000_000, (previousRow?.deferredNodes ?? 0) + deferred) };
   });
+  const decision: ProbeDecision = { at: nowMs, budget, recoveryLimit, sources: sources.length, selected: selected.length,
+    quotas: sources.slice(0, SOURCE_SAMPLE_LIMIT).map(source => source.quota), picks, evaluation };
   const fairness = normalizeProbeFairness({ lastSource, cursors, recent: [...state.recent, decision], sourceLedger });
   return { selected, recoverySelected, fairness };
 }
@@ -200,6 +255,7 @@ export function probeFairnessAudit(input: unknown, nowMs = Date.now()) {
     consecutiveDeferredRounds: row.consecutiveDeferredRounds, waitMs: row.waitMs, due: row.due }));
   const dueTotal = quotas.reduce((sum, row) => sum + row.due, 0);
   return { version: 1, generatedAt: nowMs, strategy: 'source_round_robin', weighting: 'adaptive_starvation',
+    weightStability: weightStability(state.recent),
     thresholds: { deferredRounds: PROBE_STARVATION_ROUND_LIMIT, waitMs: PROBE_STARVATION_AGE_MS },
     metrics: { decisionsRetained: state.recent.length, activeSources: latest?.sources ?? quotas.length, complete,
       servicedSources: quotas.filter(row => row.selected > 0).length,

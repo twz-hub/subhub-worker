@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'yaml';
 import { FINGERPRINT_VERSION } from '../src/parser';
+import { NEGOTIATION_AUDIT_RETENTION_MS } from '../src/export-negotiation-audit';
 import { allocateProbes, normalizeProbeFairness } from '../src/probe-fairness';
 import { createSchedulerState } from '../src/scheduler';
 import type { Env } from '../src/types';
@@ -23,7 +24,8 @@ const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
   '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
-  '/subs/changes/delivery', '/ops/capacity-alerts', '/health/probe-decisions', '/health/probe-fairness'];
+  '/subs/changes/delivery', '/subs/changes/redrive-budget', '/export/profiles/audit', '/ops/capacity-alerts',
+  '/health/probe-decisions', '/health/probe-fairness'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -174,7 +176,8 @@ test('negotiated downloads recheck client capabilities, omit unsupported nodes a
   const refusal = await blocked.json() as any;
   assert.doesNotMatch(JSON.stringify(refusal), /PRIVATE|\.invalid/);
   assert.deepEqual(refusal.report.excluded, [{ id: 'node-jp', codes: ['NETWORK_NOT_NEGOTIATED'] }]);
-  const response = await run({ strategy: 'omit_unsupported', download: true });
+  const response = await run({ strategy: 'omit_unsupported', download: true,
+    capabilities: { protocols: ['trojan', 'anytls'], networks: ['tcp', 'xhttp'] } });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('X-Subhub-Export-Selection'), 'degraded');
   assert.equal(response.headers.get('X-Subhub-Export-Excluded'), '1');
@@ -183,7 +186,51 @@ test('negotiated downloads recheck client capabilities, omit unsupported nodes a
   assert.deepEqual(proxies.map((row: any) => [row.name, row.tls, row.password]), [['node-us', true, 'PRIVATE_PASSWORD_a']]);
   const ordinary = parse(await (await view.call('/api/export/yaml', 'admin')).text());
   assert.equal(ordinary.proxies.length, 2);
+  view.restart();
+  const auditPath = '/api/export/profiles/audit';
+  const audit = await (await view.call(`${auditPath}?profileId=clash-1-18&limit=2`, 'admin')).json() as any;
+  assert.equal(audit.summary.total, 3);
+  assert.deepEqual(audit.entries.map((entry: any) => [entry.outcome, entry.nodeCount, entry.excludedCount]),
+    [['degraded', 2, 1], ['blocked', 2, 1]]);
+  assert.ok(audit.entries.every((entry: any) => entry.download === true));
+  assert.ok(audit.entries.every((entry: any) => entry.source === 'user_agent_signature'));
+  assert.deepEqual(audit.summary.degradedNodeReasons, [{ code: 'NETWORK_NOT_NEGOTIATED', count: 1 }]);
+  assert.deepEqual(audit.summary.blockedNodeReasons, audit.summary.degradedNodeReasons);
+  assert.deepEqual(audit.summary.degradedCapabilityReasons, [
+    { reason: 'CLIENT_TRANSPORT_REVIEW', count: 1 }, { reason: 'OUTSIDE_CLIENT_PROFILE', count: 1 },
+  ]);
+  assert.deepEqual(audit.summary.blockedCapabilityReasons, []);
+  const older = await (await view.call(`/api/v1/export/profiles/audit?before=${audit.nextBefore}`, 'admin')).json() as any;
+  assert.deepEqual(older.entries.map((entry: any) => entry.outcome), ['accepted']);
+  assert.equal(older.entries[0].download, false);
+  assert.deepEqual(older.summary, audit.summary);
+  assert.equal(older.nextBefore, null);
+  const degraded = await (await view.call(`${auditPath}?outcome=degraded`, 'admin')).json() as any;
+  assert.equal(degraded.summary.total, 1);
+  assert.equal(degraded.summary.blocked, 0);
+  assert.equal((await view.call(`${auditPath}?limit=1&limit=2`, 'admin')).status, 400);
+  assert.doesNotMatch(JSON.stringify([audit, older, view.stored.get('export-negotiation-audit')]),
+    /PRIVATE|endpoint|\.invalid|node-us|node-jp|password|xhttp|anytls|clash\/1\.18/i);
   assert.equal(view.changes(), before);
+});
+
+test('expired negotiation evidence is removed from storage without another negotiation, including on restart', async context => {
+  let now = Date.parse('2026-12-15T12:00:00.000Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context);
+  const auditPath = '/api/export/profiles/audit';
+  const request = { client: 'clash', version: '1.18', capabilities: { protocols: ['trojan'], networks: ['tcp'] } };
+  const stored = () => view.stored.get('export-negotiation-audit') as any;
+  for (const sequence of [1, 2]) {
+    assert.equal((await view.call('/api/export/profiles/negotiate', 'admin', request)).status, 200);
+    assert.equal(stored().entries[0].id, sequence);
+    now += NEGOTIATION_AUDIT_RETENTION_MS - 1;
+    assert.equal((await (await view.call(auditPath, 'admin')).json() as any).summary.total, 1);
+    now++;
+    if (sequence === 2) view.restart();
+    assert.equal((await view.call('/api/usage', 'admin')).status, 200);
+    assert.deepEqual(stored(), { version: 1, sequence, entries: [] });
+  }
 });
 
 test('capacity alert actions persist across coordinator restart and never expose threshold suggestions as mutations', async context => {
@@ -230,37 +277,74 @@ test('capacity actions revalidate the target, persist before changing the guard 
   const get = async (url = path) => (await (await view.call(url, 'admin')).json() as any);
   view.stored.set('usage', { day: new Date().toISOString().slice(0, 10), rows_read: 1234, rows_written: 40_500 });
   view.restart();
-  const suggestion = (await get()).scaleRecommendations[0];
-  const apply = { action: 'apply_scale', id: suggestion.executionId, limit: suggestion.applicableLimit, confirmed: true };
+  const initial = await get();
+  const suggestion = initial.scaleRecommendations[0];
+  const apply = { action: 'apply_scale', id: suggestion.executionId, limit: suggestion.applicableLimit, confirmed: true,
+    expectedRevision: initial.revision };
   for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, apply)).status, account ? 403 : 401);
   for (const invalid of [{ confirmed: false }, { limit: 90_000 }, { limit: '54000' }, { extra: 1 }]) {
     assert.equal((await view.call(path, 'admin', { ...apply, ...invalid })).status, 400);
   }
   view.failCapacityWrite();
   assert.equal((await view.call(path, 'admin', apply)).status, 500);
-  assert.deepEqual((await get()).targets, []);
+  const failed = await get();
+  assert.deepEqual(failed.targets, []);
+  assert.equal(failed.revision, initial.revision);
   const results = await Promise.all([view.call(path, 'admin', apply), view.call(path, 'admin', apply)]);
-  assert.deepEqual(results.map(result => result.status).sort(), [200, 429]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+  const conflict = await results.find(result => result.status === 409)!.json() as any;
   await view.waitForAudit();
   view.restart();
   const increased = await get();
+  assert.equal(conflict.currentRevision, increased.revision);
+  assert.ok(increased.revision > initial.revision);
   assert.equal(increased.resources[1].limit, 54_000);
   assert.equal(increased.incidents.length, 0);
   assert.equal((await get('/api/usage')).softLimits.rows_written, 54_000);
   assert.equal((await get('/api/ops/observability')).capacity.resources[1].limit, 54_000);
-  const rollback = { action: 'rollback', id: increased.targets[0].executionId, confirmed: true };
+  const rollback = { action: 'rollback', id: increased.targets[0].executionId, confirmed: true, expectedRevision: increased.revision };
   assert.equal((await view.call(path, 'admin', { ...rollback, confirmed: false })).status, 400);
-  assert.equal((await view.call(path, 'admin', rollback)).status, 200);
-  assert.equal((await view.call(path, 'admin', rollback)).status, 400);
+  assert.equal((await view.call(path, 'admin', { ...rollback, expectedRevision: initial.revision })).status, 409);
+  assert.deepEqual((await get()).targets, increased.targets);
+  const attempts = await Promise.all([view.call(path, 'admin', rollback), view.call('/api/v1/ops/capacity-alerts', 'admin', rollback)]);
+  assert.deepEqual(attempts.map(result => result.status).sort(), [200, 409]);
   await view.waitForAudit();
   view.restart();
   const restored = await get();
   assert.equal(restored.resources[1].limit, 45_000);
+  assert.ok(restored.revision > increased.revision);
+  assert.equal(restored.executions.filter((item: any) => item.action === 'rollback').length, 1);
   assert.equal(restored.incidents.length, 1);
   assert.equal(restored.executions.find((row: any) => row.action === 'rollback').sourceExecutionId, rollback.id);
   assert.equal((await get('/api/usage')).softLimits.rows_written, 45_000);
   assert.equal((view.stored.get('audit-log') as any).entries.filter((entry: any) =>
     entry.action === 'POST /api/ops/capacity-alerts' && entry.status === 200).length, 2);
+  assert.equal((view.stored.get('audit-log') as any).entries.filter((entry: any) =>
+    entry.action === 'POST /api/ops/capacity-alerts' && entry.status === 409).length, 3);
+});
+
+test('capacity rollback rejects a stale view even when the target remains active and rejects malformed versions', async context => {
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  view.stored.set('usage', { day: new Date().toISOString().slice(0, 10), rows_read: 3_600_000, rows_written: 40_500 });
+  view.restart();
+  const initial = await (await view.call(path, 'admin')).json() as any;
+  const acknowledge = { action: 'acknowledge', id: initial.incidents[0].id };
+  for (const expectedRevision of [-1, 1.2, '0', null, [], {}, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal((await view.call(path, 'admin', { ...acknowledge, expectedRevision })).status, 400);
+  }
+  const first = await (await view.call(path, 'admin', { ...acknowledge, expectedRevision: initial.revision })).json() as any;
+  const rollback = { action: 'rollback', id: first.incidents[0].lastActionId, confirmed: true, expectedRevision: first.revision };
+  const second = await (await view.call(path, 'admin', { action: 'silence', id: first.incidents[1].id, minutes: 10,
+    expectedRevision: first.revision })).json() as any;
+  await view.waitForAudit();
+  view.restart();
+  const stale = await view.call(path, 'admin', rollback);
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json() as any).currentRevision, second.revision);
+  const retry = await (await view.call(path, 'admin', { ...rollback, expectedRevision: second.revision })).json() as any;
+  assert.deepEqual(retry.incidents.map((row: any) => row.status), ['open', 'silenced']);
+  assert.equal(retry.revision, second.revision + 1);
+  assert.equal((await view.call(path, 'admin', { action: 'rollback', id: rollback.id, confirmed: true })).status, 400);
 });
 
 test('probe fairness audit is admin-only, query-free and reports the persisted scheduler state', async context => {
@@ -298,6 +382,9 @@ test('coordinator splits probe history and the full source ledger below the stor
   view.restart();
   const restored = await audit();
   assert.deepEqual(restored.sources, initial.sources);
+  assert.equal(restored.weightStability.sourceTransitions, 3 * 256);
+  assert.equal(restored.weightStability.waitingServed, 3 * 16);
+  assert.deepEqual(restored.weightStability, initial.weightStability);
   assert.deepEqual(restored.alerts.map((row: any) => row.sourceId), initial.alerts.map((row: any) => row.sourceId));
   const history = await (await view.call('/api/health/probe-decisions', 'admin')).json() as any;
   assert.equal(history.decisions.length, 4);

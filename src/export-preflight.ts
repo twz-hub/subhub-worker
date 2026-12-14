@@ -177,7 +177,7 @@ export function negotiateExport(inventory: NodeRecord[], request: ReturnType<typ
   const degraded = rejected.length > 0 || excluded.length > 0;
   const blocked = !compatible.length || strategy === 'strict' && degraded;
   const nodes = blocked ? [] : compatible;
-  const report = { profileId: profile.profileId, revision: profile.revision, format: profile.format, source,
+  const report = { profileId: profile.profileId, revision: profile.revision, format: profile.format, source, eligibleCount: eligible.length,
     clientRuntimeVerified: false, strategy, accepted, rejected, excluded,
     outcome: blocked ? 'blocked' : degraded ? 'degraded' : 'accepted', nodeIds: nodes.map(node => node.id) };
   return { report, nodes };
