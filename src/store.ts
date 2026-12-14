@@ -7,6 +7,7 @@ import { canRenameSourceNode, DEFAULT_NODE_MERGE_POLICY, readNodeMergePolicy } f
 import { normalizeHealthAlertRules } from './health-alerts';
 import { DEFAULT_SOURCE_PREFLIGHT_POLICY, evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { DEFAULT_POOL_FAIRNESS_POLICY, normalizePoolFairnessPolicy } from './pool-fairness';
+import { resolveSubscriptionFeedConflicts, subscriptionDelta } from './subscription-sync-diff';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
@@ -195,19 +196,21 @@ export interface PreparedSubscription {
 }
 
 export async function commitPreparedSubscription(env: Env, sub: Record<string, any>, prepared: PreparedSubscription, userinfo: string | null = null) {
-  const { nodes, fingerprints, contentHash, kind } = prepared;
-  if (!/^[a-f0-9]{64}$/.test(contentHash) || !nodes.length || nodes.length > 5000 || fingerprints.length !== nodes.length ||
-      fingerprints.some(value => !/^[a-f0-9]{64}$/.test(value))) throw new PublicError('预处理订阅无效');
+  const { contentHash, kind } = prepared;
+  const nodeCount = prepared.nodes.length;
+  if (!/^[a-f0-9]{64}$/.test(contentHash) || !nodeCount || nodeCount > 5000 || prepared.fingerprints.length !== nodeCount ||
+      prepared.fingerprints.some(value => !/^[a-f0-9]{64}$/.test(value))) throw new PublicError('预处理订阅无效');
   if (sub.content_hash === contentHash) {
     env.CLOUD?.recordSourceSync?.(str(sub.id), 'unchanged');
-    return { added: 0, removed: 0, skipped: nodes.length, unchanged: true };
+    return { added: 0, removed: 0, skipped: nodeCount, unchanged: true };
   }
+  const { nodes, fingerprints, conflicts, conflictsTruncated } = resolveSubscriptionFeedConflicts(prepared.nodes, prepared.fingerprints);
   const { parseTraffic } = await import('./fetch');
   const traffic = parseTraffic(userinfo);
   const source = 'sub:' + sub.id;
   const oldIds = parseJSON<string[]>(sub.node_ids, []);
   const settings = await getSettings(env);
-  const preflight = evaluateSourcePreflight({ errors: [], nodeCount: new Set(fingerprints).size,
+  const preflight = evaluateSourcePreflight({ errors: [], nodeCount: nodes.length,
     previousCount: new Set(oldIds).size, kind }, readSourcePreflightPolicy(settings.source_preflight_policy));
   if (preflight.decision !== 'accept') {
     if (preflight.decision === 'reject') throw new PublicError('订阅源健康预检失败，已保留上次有效节点');
@@ -250,9 +253,11 @@ export async function commitPreparedSubscription(env: Env, sub: Record<string, a
   if (removed.length) statements.push(env.DB.prepare(`DELETE FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND source LIKE 'sub:%'`)
     .bind(JSON.stringify(removed)));
   statements.push(...result.statements());
+  const { delta, counts } = subscriptionDelta(oldIds, result.matchedIds, result.nodes.map(node => node.id), removed, renamed);
   await env.DB.batch(statements);
-  env.CLOUD?.recordSourceSync?.(str(sub.id), 'changed');
-  return { added: result.added, removed: removed.length, skipped: nodes.length - result.added, errors: [], kind };
+  env.CLOUD?.recordSourceSync?.(str(sub.id), 'changed', { ...counts, nameConflicts: conflicts.length + conflictsTruncated });
+  return { added: result.added, removed: removed.length, skipped: nodeCount - result.added, errors: [], kind, conflicts, conflictsTruncated,
+    change: { type: 'source_content_changed' as const, sourceId: str(sub.id), counts, delta } };
 }
 
 export function nodeInsertStatements(env: Env, nodes: NodeRecord[]): D1PreparedStatement[] {

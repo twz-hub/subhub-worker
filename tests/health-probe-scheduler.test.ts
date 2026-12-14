@@ -57,3 +57,12 @@ test('recovery probes have a hard per-batch quota and leave capacity for live se
   assert.equal(plan.recoveryDeferred, 28);
   assert.equal(plan.ids.filter(id => id.startsWith('ordinary-')).length, 18);
 });
+
+test('auto-isolated nodes remain eligible for paced recovery after one positive probe', () => {
+  const candidateForRecovery = candidate('recovering-alive', { disabled: true, autoIsolated: true,
+    status: 'alive', failStreak: 0, checkedAtMs: now - 7 * 60 * 60_000 });
+  const plan = planHealthProbeBatch([candidateForRecovery, candidate('normal', { checkedAtMs: now - 20 * 60_000 })], 10, now, 2);
+  assert.equal(plan.recovery, 1);
+  assert.ok(plan.ids.includes('recovering-alive'));
+  assert.ok(plan.recoverySelected <= 1);
+});

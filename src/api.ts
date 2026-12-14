@@ -1,7 +1,8 @@
 import type { Context, Env, Handler } from './types';
 import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettings, insertNodes, listNodes, prepareNodeInsert, releaseLease, setSettings, syncSubscription, syncSubscriptionContent, updateNode } from './store';
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
-import { buildConfig, configYAML, exportLinks, toLink, toSingboxConfig } from './exporter';
+import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
+import { exportPreflight, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -444,6 +445,11 @@ const routes: Record<string, Handler> = {
     const plan = buildDedupPolicyV2(nodes);
     return ok({ ...plan, scope: 'complete_bounded_inventory_dedup_plan', metrics: { inventoryNodeCount: rows.results.length } });
   },
+  'GET /api/export/preflight': async ctx => {
+    const query = parseExportPreflight(ctx.url.searchParams);
+    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
+    return ok(exportPreflight(inventory, query, settings, ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.()));
+  },
   'GET /api/export/compatibility': async ctx => {
     const params = ctx.url.searchParams;
     const format = params.get('format');
@@ -477,9 +483,7 @@ const routes: Record<string, Handler> = {
     const samples: Array<{ format: ExportCompatibilityFormat; ready: Map<string, boolean> }> = [];
     const summary = { lossless: 0, partial: 0, unsupported: 0 };
     const byFormat = formats.map(target => {
-      const templateTarget = target === 'mihomo' ? 'clash' : target;
-      const templated = template ? applyExportTemplate(inventory, template, templateTarget) : inventory;
-      const grouped = smartGroups ? applySmartGroups(templated, smartGroups) : templated;
+      const grouped = selectExportNodes(inventory, target, template, smartGroups);
       const selected = grouped.filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead') &&
         !!node.detail?.server && !!node.detail?.port);
       const plan = buildExportCompatibilityPlan(selected.slice(0, limit), [target]);
@@ -540,6 +544,19 @@ const routes: Record<string, Handler> = {
     ctx.url.searchParams.forEach((_value, key) => { if (key !== 'days') unknown = true; });
     if (!/^(?:[1-9]|[12][0-9]|30)$/.test(days) || unknown || ctx.url.searchParams.getAll('days').length > 1) throw new PublicError('用量查询参数无效');
     return ctx.env.CLOUD?.usageReport ? ok(ctx.env.CLOUD.usageReport(Number(days))) : fail('用量统计需要云端协调器', 503);
+  },
+  'GET /api/ops/observability': async ctx => {
+    const params = ctx.url.searchParams;
+    const minutes = params.size ? params.get('windowMinutes') : '60';
+    if (params.size > 1 || !minutes || !/^[1-9]\d{0,3}$/.test(minutes) || Number(minutes) > 1440) throw new PublicError('运维观测窗口无效');
+    return ctx.env.CLOUD?.operationsObservability ? ok(ctx.env.CLOUD.operationsObservability(Number(minutes) * 60_000)) : fail('运维观测需要云端协调器', 503);
+  },
+  'POST /api/ops/observability': async ctx => {
+    if (ctx.url.search) throw new PublicError('运维策略不接受查询参数');
+    if (!ctx.env.CLOUD?.setOperationsPolicy) return fail('运维策略需要云端协调器', 503);
+    if (Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'policy')) throw new PublicError('运维策略参数无效');
+    try { return ok({ policy: ctx.env.CLOUD.setOperationsPolicy(ctx.data.policy) }); }
+    catch { throw new PublicError('运维阈值策略无效'); }
   },
   'GET /api/distribution/groups': async ctx => ctx.env.CLOUD?.smartGroups
     ? ok({ policy: ctx.env.CLOUD.smartGroups() }) : fail('智能分组需要云端协调器', 503),
@@ -986,6 +1003,12 @@ const routes: Record<string, Handler> = {
     }
     throw new PublicError('来源治理请求无效');
   },
+  'GET /api/subs/changes': async ctx => {
+    const params = ctx.url.searchParams, sourceId = params.get('sourceId');
+    if (params.size && (params.size !== 1 || !sourceId || !/^[\w-]{1,128}$/.test(sourceId))) throw new PublicError('来源变更筛选无效');
+    if (!ctx.env.CLOUD?.sourceChanges) return fail('来源变更通知需要云端协调器', 503);
+    return ok({ changes: ctx.env.CLOUD.sourceChanges().filter(change => !sourceId || change.sourceId === sourceId) });
+  },
   'POST /api/subs/sync': async ctx => {
     if (ctx.env.CLOUD?.admitSourceMutation) {
       const retry = ctx.env.CLOUD.admitSourceMutation();
@@ -1183,14 +1206,11 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const policy = ctx.env.CLOUD?.distributionOrder?.();
   const groups = ctx.env.CLOUD?.smartGroups?.();
   const template = ctx.env.CLOUD?.exportTemplate?.();
-  const templated = template ? applyExportTemplate(inventory, template, target as ExportTemplateTarget) : inventory;
-  const grouped = groups ? applySmartGroups(templated, groups) : templated;
+  const grouped = selectExportNodes(inventory, target as ExportTemplateTarget, template, groups);
   const selectedNodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
   const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
   const nodes = readiness?.nodes ?? selectedNodes;
-  const text = target === 'singbox' ? JSON.stringify(toSingboxConfig(nodes, st.exclude_dead_in_sub).config, null, 2)
-    : target === 'base64' || target === 'links' ? exportLinks(nodes, st.exclude_dead_in_sub, target === 'base64').text
-    : configYAML(buildConfig(nodes, st.exclude_dead_in_sub, st.clash_dns).config);
+  const text = serializeExport(nodes, target as ExportTemplateTarget, st);
   return { text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
     bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };

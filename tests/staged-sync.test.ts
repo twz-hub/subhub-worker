@@ -75,6 +75,18 @@ function fixture(context: { after(work: () => void): void }) {
 }
 const links = (count: number) => Array.from({ length: count }, (_, index) => `trojan://private-password@node-${index}.example.com:443#node-${index}`).join('\n');
 
+test('staged sync resolves duplicate labels across pages and notifies only after commit', async context => {
+  const view = fixture(context), events: unknown[] = [];
+  view.env.CLOUD!.recordSourceSync = (sourceId, outcome, counts) => events.push({ sourceId, outcome, counts });
+  await view.engine().enqueue(view.sub(), links(100) + '\n' + links(1).replace('#node-0', '#changed'));
+  for (let step = 0; step < 3; step++) await view.advance();
+  assert.equal(events.length, 0);
+  assert.equal((await view.advance()).changed, true);
+  assert.equal(JSON.parse(String(view.sub().node_ids)).length, 100);
+  assert.deepEqual(events, [{ sourceId: 'source', outcome: 'changed', counts: { added: 100, removed: 0,
+    retained: 0, linked: 0, unlinked: 0, renamed: 0, nameConflicts: 1 } }]);
+});
+
 test('single source fingerprints across alarms/restarts and publishes membership only once after every page', async context => {
   const view = fixture(context), body = links(251), baseline = view.mutations();
   await view.engine().enqueue(view.sub(), body, 'upload=10; download=20; total=1000');

@@ -23,6 +23,8 @@ for (const route of Object.keys(routes)) {
   methods.set(path, [...(methods.get(path) || []), method]);
 }
 
+export const isApplicationRoute = (path: string) => methods.has(path);
+
 const preparedBodies = new WeakMap<Request, Record<string, any>>();
 const admittedRequests = new WeakMap<Request, { env: Env; owner: string }>();
 

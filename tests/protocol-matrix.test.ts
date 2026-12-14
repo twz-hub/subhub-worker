@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { protocolCompatibilityMatrix } from '../src/protocol-matrix';
 import { buildExportCompatibilityPlan } from '../src/export-compatibility-v2';
+import { checkExportPage } from '../src/export-preflight';
 import { buildConfig, configYAML, exportLinks, toSingboxConfig } from '../src/exporter';
 import { fingerprint, parsePayload } from '../src/parser';
 import type { NodeRecord } from '../src/types';
@@ -31,6 +32,8 @@ test('machine matrix agrees with actual basic converters and structured import f
     for (const item of preview.byFormat) {
       const format = item.format === 'mihomo' ? 'clash' : item.format;
       assert.equal(item.unsupported === 0, row[format], `${row.type} in ${item.format}`);
+      const [check] = checkExportPage([node], item.format, { exclude_dead_in_sub: false, clash_dns: false });
+      assert.equal(check.status, row[item.format] ? 'verified' : 'blocked', `${row.type} in ${item.format}: ${check.fields}`);
     }
     assert.equal(toSingboxConfig([node]).info.proxy_count === 1, row.singbox, row.type);
     for (const encoded of [false, true]) {

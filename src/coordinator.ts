@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, Settings } from './types';
-import { applicationFetch, cancelledRequestResponse, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
+import { applicationFetch, cancelledRequestResponse, isApplicationRoute, preauthorizeApplicationRequest, prepareApplicationRequestBody, secureResponse } from './application';
 import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, meteredDatabase, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
@@ -36,12 +36,14 @@ import { invalidateSchedulerInventory, normalizeSchedulerState, reserveHealthQue
 import { FREE_HEALTH_DAILY_WRITES, getFreePolicy, nextUtcDay } from './free-policy';
 import { AppSignal, json, PublicError } from './util';
 import { admitSourceMutation, forgetSourceSync, normalizeSyncObservations, recordSourceSync, sourceSyncObservation,
-  type SourceSyncOutcome, type SyncObservationsState } from './sync-observations';
+  type SyncObservationsState } from './sync-observations';
 import { forgetSourceGovernance, normalizeSourceGovernance, recordSourceGovernance, sourceGovernanceProfile,
   type SourceGovernanceState } from './source-governance';
 import { normalizeTokenTier } from './token-permissions';
 import { admitSecurityPrincipal, normalizeApiSecurityState, recordApiSecurityOutcome, type ApiSecurityState } from './api-security-anomalies';
 import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAuditChain, type ChainedAuditEntry } from './audit-chain';
+import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservabilityView, recordOperationObservation,
+  type OperationsState } from './operations-observability';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
@@ -108,6 +110,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedTokenPermissionTiers = '';
   private securityState!: ApiSecurityState;
   private savedApiSecurity = '';
+  private operationsState!: OperationsState;
+  private savedOperationsState!: OperationsState;
   private signedLinks!: SignedLinksState;
   private healthAlerts!: HealthAlertState;
   private savedSignedLinks = '';
@@ -153,7 +157,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan', 'operation-observations']);
+      this.operationsState = normalizeOperationsState(stored.get('operation-observations'), isApplicationRoute);
+      this.savedOperationsState = this.operationsState;
       this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
       this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
       this.savedHistory = JSON.stringify(this.policyHistory);
@@ -299,6 +305,12 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return configHistoryView(this.policyHistory);
         },
         usageReport: days => usageRollupView(recordUsageSnapshot(this.usageHistory, this.guard.view()), days),
+        operationsObservability: windowMs => operationsObservabilityView(this.operationsState, this.guard.view(), Date.now(), windowMs),
+        setOperationsPolicy: input => {
+          const policy = normalizeOperationsPolicy(input);
+          this.operationsState = { ...this.operationsState, policy };
+          return policy;
+        },
         smartGroups: () => ({ ...this.groupPolicy }),
         setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
         setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
@@ -407,8 +419,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
         memo: (key, ttl, load) => this.cache.memo(key, ttl, load),
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),
-        recordSourceSync: (sourceId: string, outcome: SourceSyncOutcome) => {
-          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome);
+        sourceChanges: () => [...this.syncObservations.changes].reverse(),
+        recordSourceSync: (sourceId, outcome, counts) => {
+          this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, Date.now(), counts);
           this.sourceGovernance = recordSourceGovernance(this.sourceGovernance, sourceId, outcome);
         },
         forgetSourceSync: (sourceId: string) => {
@@ -680,6 +693,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (sourceGovernance !== this.savedSourceGovernance) update['source-governance'] = this.sourceGovernance;
     if (tokenPermissionTiers !== this.savedTokenPermissionTiers) update['token-permission-tiers'] = this.tokenPermissionTiers;
     if (apiSecurity !== this.savedApiSecurity) update['api-security-anomalies'] = this.securityState;
+    const operationsState = this.operationsState;
+    if (operationsState !== this.savedOperationsState) update['operation-observations'] = operationsState;
     if (Object.keys(update).length) await this.ctx.storage.put(update);
     this.savedScheduler = scheduler; this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
@@ -687,6 +702,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedSourceGovernance = sourceGovernance;
     this.savedTokenPermissionTiers = tokenPermissionTiers;
     this.savedApiSecurity = apiSecurity;
+    this.savedOperationsState = operationsState;
     this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
     this.savedAuditAlertSuppression = auditSuppression;
@@ -765,11 +781,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const beforeScheduler = this.guard.schedulerGeneration;
           // Recovery mutations still pass normal administrator authorization.
           this.guard.essential = essentialPaths.has(path);
+          const operationStarted = Date.now();
+          let operationStatus = 500;
           try {
             this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view(), 1);
             const response = await applicationFetch(request, this.application);
+            operationStatus = response.status;
             return response;
           } finally {
+            this.operationsState = recordOperationObservation(this.operationsState, { at: Date.now(),
+              method: request.method, path, status: operationStatus, durationMs: Math.min(3_600_000, Math.max(0, Date.now() - operationStarted)) }, isApplicationRoute);
             this.guard.essential = false;
             if (this.guard.viewGeneration !== beforeViews) this.cache.clear();
             else if (this.guard.summaryGeneration !== beforeSummary) this.cache.delete('summary');

@@ -24,7 +24,7 @@ const MAX_PROBE_INTERVAL_MS = 6 * 60 * 60_000;
 const RECOVERY_PROBE_INTERVAL_MS = 6 * 60 * 60_000;
 
 function probeInterval(candidate: HealthProbeCandidate, baseIntervalMs: number): number {
-  if (candidate.disabled && candidate.autoIsolated && candidate.status === 'dead' && candidate.failStreak > 0) return RECOVERY_PROBE_INTERVAL_MS;
+  if (candidate.disabled && candidate.autoIsolated) return RECOVERY_PROBE_INTERVAL_MS;
   if (candidate.failStreak > 0 || candidate.status === 'dead') {
     return Math.min(MAX_PROBE_INTERVAL_MS, baseIntervalMs * 2 ** Math.min(4, Math.max(1, candidate.failStreak)));
   }
@@ -48,10 +48,11 @@ export function planHealthProbeBatch(
   const limit = Math.max(0, Math.min(5000, Math.trunc(Number(budgetSlots) || 0)));
   const eligible = candidates.filter(candidate => candidate.id && Number.isFinite(candidate.checkedAtMs) &&
     Number.isSafeInteger(candidate.failStreak) && candidate.failStreak >= 0 &&
-    (!candidate.disabled || candidate.autoIsolated && candidate.status === 'dead'));
+    (!candidate.disabled || candidate.autoIsolated));
   const due = eligible.filter(candidate => candidate.checkedAtMs <= 0 ||
     nowMs - candidate.checkedAtMs >= probeInterval(candidate, baseIntervalMs));
-  const recovery = due.filter(candidate => candidate.disabled && candidate.autoIsolated && candidate.status === 'dead' && candidate.failStreak > 0);
+  const recovery = due.filter(candidate => candidate.disabled && candidate.autoIsolated);
+  const recoveryDue = recovery.length;
   const isolated = due.filter(candidate => !candidate.disabled && (candidate.failStreak >= 3 || candidate.status === 'dead'));
   const pinned = due.filter(candidate => candidate.pinned && !recovery.includes(candidate) && !isolated.includes(candidate));
   const ordinary = due.filter(candidate => !candidate.pinned && !recovery.includes(candidate) && !isolated.includes(candidate));
@@ -79,8 +80,8 @@ export function planHealthProbeBatch(
   return { ids: selected.map(candidate => candidate.id), due: due.length, selected: selected.length,
     deferredByBudget: Math.max(0, due.length - selected.length), isolated: due.filter(candidate =>
       !candidate.disabled && (candidate.failStreak >= 3 || candidate.status === 'dead')).length,
-    recovery: due.filter(candidate => candidate.disabled && candidate.autoIsolated && candidate.status === 'dead' && candidate.failStreak > 0).length,
+    recovery: recoveryDue,
     recoverySelected: selected.filter(candidate => candidate.disabled && candidate.autoIsolated).length,
-    recoveryDeferred: Math.max(0, recovery.length - selected.filter(candidate => candidate.disabled && candidate.autoIsolated).length),
+    recoveryDeferred: Math.max(0, recoveryDue - selected.filter(candidate => candidate.disabled && candidate.autoIsolated).length),
     nextDueAt: selectedIds.size ? nextDueAt : null };
 }

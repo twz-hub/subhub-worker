@@ -3,6 +3,7 @@ import test from 'node:test';
 import { diagnoseExportCompatibility, EXPORT_COMPATIBILITY_FORMATS } from '../src/export-compatibility-v2.ts';
 import { buildConfig, configYAML, exportLinks, toSingboxConfig } from '../src/exporter.ts';
 import { fingerprint, parsePayload } from '../src/parser.ts';
+import { checkExportPage } from '../src/export-preflight.ts';
 import type { NodeRecord } from '../src/types.ts';
 
 const detail = { type: 'vless', server: 'edge.example.invalid', port: 443,
@@ -74,4 +75,26 @@ test('sing-box format round-trips through the sing-box client JSON model', async
   const singbox = toSingboxConfig([node]);
   assert.equal(singbox.info.skipped, 0);
   assert.deepEqual(await fingerprint(singboxClientRoundTrip(singbox.config).detail), await fingerprint(detail));
+});
+
+test('preflight reimports mixed transport pages with pinned ordering and reports explicit UDP loss', () => {
+  const settings = { exclude_dead_in_sub: false, clash_dns: true };
+  const grpc = { ...node, id: 'grpc', pinned: true, detail: { type: 'trojan', password: 'encoded + #',
+    server: 'test.invalid', port: 443, network: 'grpc', 'grpc-opts': { 'grpc-service-name': 'service' } } };
+  const udp = { ...node, id: 'udp', detail: { ...detail, udp: false } };
+  for (const format of EXPORT_COMPATIBILITY_FORMATS) {
+    const checks = checkExportPage([node, grpc, udp], format, settings);
+    assert.deepEqual(checks.slice(0, 2).map(check => check.status), ['verified', 'verified'], format);
+    if (format === 'clash' || format === 'mihomo') assert.equal(checks[2].status, 'verified');
+    else assert.deepEqual(checks[2], { id: 'udp', status: 'lossy', codes: ['ROUND_TRIP_CHANGED'], fields: ['udp'] });
+  }
+});
+
+test('preflight rejects missing credentials and sanitizes user-defined field names without masking neighboring checks', () => {
+  const invalid = { ...node, id: 'invalid', detail: { ...detail, uuid: '' } };
+  const unsupported = { ...node, id: 'unsupported', detail: { ...detail, PRIVATE_MARKER: 'PRIVATE_VALUE' } };
+  const checks = checkExportPage([invalid, unsupported, node], 'links', { exclude_dead_in_sub: false, clash_dns: false });
+  assert.deepEqual(checks.map(check => check.status), ['blocked', 'blocked', 'verified']);
+  assert.ok(checks[0].codes.includes('AUTHENTICATION_FIELD_EMPTY'));
+  assert.doesNotMatch(JSON.stringify(checks), /PRIVATE|example\.invalid|11111111/);
 });

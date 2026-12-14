@@ -8,12 +8,12 @@ import type { Env } from '../src/types.ts';
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
     if (specifier === 'cloudflare:sockets') return {
-      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+      url: 'data:text/javascript,export function connect({hostname}){if(hostname!=="93.184.216.34")throw new Error("UNEXPECTED_SOCKET_CALL");return {opened:Promise.resolve(),closed:Promise.resolve(),close:async()=>{}}}', shortCircuit: true
     };
     return nextResolve(specifier, context);
   }
 `), import.meta.url);
-const { advanceChecks } = await import('../src/health.ts');
+const { advanceChecks, planScheduledHealthChecks, queueScheduledHealthChecks } = await import('../src/health.ts');
 
 class MemoryD1 {
   readonly sqlite = new DatabaseSync(':memory:');
@@ -82,6 +82,28 @@ function legacyRoundWrites(database: MemoryD1) {
   }
   return database.changes() - before;
 }
+
+test('auto-isolation survives the first successful probe until a second budgeted probe succeeds', async context => {
+  const { env, database } = fixture(1);
+  context.after(() => database.sqlite.close());
+  database.sqlite.exec(`UPDATE nodes SET type='trojan',server='93.184.216.34',status='dead',disabled=1,
+    fail_streak=3,history='[{"ok":0,"auto_disabled":true}]'; UPDATE health_jobs SET reason='auto'`);
+  const node = () => database.sqlite.prepare('SELECT disabled,status,history FROM nodes').get()!;
+  await advanceChecks(env);
+  assert.equal(node().disabled, 1);
+  assert.equal(node().status, 'alive');
+  assert.equal(JSON.parse(String(node().history)).at(-1).recovery_probe, true);
+  assert.deepEqual((await planScheduledHealthChecks(env, 10, Date.now() + 60_000, 10)).ids, []);
+  const later = Date.now() + 7 * 60 * 60_000;
+  const plan = await planScheduledHealthChecks(env, 10, later, 10);
+  assert.equal(plan.recoverySelected, 1);
+  await queueScheduledHealthChecks(env, plan.ids);
+  await advanceChecks(env);
+  assert.equal(node().disabled, 0);
+  assert.equal(JSON.parse(String(node().history)).at(-1).auto_recovered, true);
+  database.sqlite.exec(`UPDATE nodes SET disabled=1,history='[{"ok":1,"auto_disabled":true,"manual_disabled":1}]'`);
+  assert.deepEqual((await planScheduledHealthChecks(env, 10, later, 10)).ids, []);
+});
 
 test('six-node real SQLite rounds reduce successful lease and repeated UDP classification writes', async t => {
   const baseline = fixture();

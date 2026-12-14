@@ -20,6 +20,7 @@ const actions = new Set([
   'POST /api/nodes/failed-cleanup',
   'ALARM /api/retention',
   'POST /api/backups/recovery-drill',
+  'POST /api/ops/observability',
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
   'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',

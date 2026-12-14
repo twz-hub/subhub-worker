@@ -157,7 +157,10 @@ test('a completely valid feed still adds new nodes and removes genuinely withdra
   const { db, env, sub } = await fixture();
   mockFeed(t, clash([proxy('a'), proxy('c')]));
   const result = await syncSubscription(env, sub);
-  assert.deepEqual(result, { added: 1, removed: 1, skipped: 1, errors: [], kind: 'clash' });
+  assert.equal(result.added, 1);
+  assert.equal(result.removed, 1);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.kind, 'clash');
   assert.equal(db.nodes.some(node => node.id === 'node-b'), false);
   const created = db.nodes.find(node => node.fingerprint !== db.nodes.find(node => node.id === 'node-a')?.fingerprint);
   assert.ok(created);
@@ -174,6 +177,7 @@ test('withdrawn nodes referenced by another subscription are preserved', async t
   mockFeed(t, clash([proxy('a')]));
   const result = await syncSubscription(env, sub);
   assert.equal(result.removed, 0);
+  assert.deepEqual(result.change.delta.unlinked, { count: 1, ids: ['node-b'], truncated: 0 });
   assert.deepEqual(db.nodes.map(node => node.id), ['node-a', 'node-b']);
   assert.deepEqual(JSON.parse(sub.node_ids), ['node-a']);
   assert.deepEqual(JSON.parse(other.node_ids), ['node-b']);
@@ -193,7 +197,10 @@ test('comments and blank lines remain valid in URI subscriptions', async t => {
   const { db, env, sub } = await fixture();
   mockFeed(t, `# provider comment\n\n${uri('a')}\n  # another comment\n${uri('b')}\n`);
   const result = await syncSubscription(env, sub);
-  assert.deepEqual(result, { added: 0, removed: 0, skipped: 2, errors: [], kind: 'links' });
+  assert.equal(result.added, 0);
+  assert.equal(result.removed, 0);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.kind, 'links');
   assert.deepEqual(JSON.parse(sub.node_ids), ['node-a', 'node-b']);
   assert.equal(db.writes.length, 1, 'only subscription metadata should be refreshed');
 });
@@ -240,11 +247,45 @@ test('an unchanged body skips parsing and all D1 operations even when traffic he
 test('a changed body only writes provider node renames and source metadata', async () => {
   const { db, env, sub } = await fixture();
   const renamed = proxy('a'); renamed.name = 'renamed';
-  await syncSubscriptionContent(env, sub, clash([renamed, proxy('b')]));
+  const result = await syncSubscriptionContent(env, sub, clash([renamed, proxy('b')]));
   assert.equal(db.nodes.find(node => node.id === 'node-a')?.name, 'renamed');
   assert.equal(db.nodes.find(node => node.id === 'node-b')?.name, 'b');
   assert.equal(db.writes.length, 2);
   assert.equal(db.writes.some(statement => /INSERT INTO nodes|DELETE FROM nodes/.test(statement.sql)), false);
+  assert.deepEqual(result.change.counts, { added: 0, removed: 0, renamed: 1, retained: 1, linked: 0, unlinked: 0 });
+  assert.deepEqual(result.change.delta.renamed, { count: 1, ids: ['node-a'], truncated: 0 });
+  assert.equal(result.change.type, 'source_content_changed');
+});
+
+test('duplicate subscription identities use first-name wins and report conflicting source labels', async () => {
+  const { db, env, sub } = await fixture();
+  const primary = proxy('a'); primary.name = 'primary';
+  const duplicate = proxy('a'); duplicate.name = 'secondary';
+  const result = await syncSubscriptionContent(env, sub, clash([primary, duplicate, proxy('b')]));
+  const identity = await fingerprint(detail('a'));
+  assert.equal(db.nodes.filter(node => node.fingerprint === identity).length, 1);
+  assert.equal(db.nodes.find(node => node.id === 'node-a')?.name, 'primary');
+  assert.deepEqual(result.conflicts, [{ selected: 1, ignored: 2, resolution: 'first_name' }]);
+  assert.doesNotMatch(JSON.stringify(result), /primary|secondary|demo-|example\.com|[a-f0-9]{64}/);
+  assert.equal(result.skipped, 3);
+});
+
+test('a duplicate identity with conflicting UDP flags aborts the entire feed before any D1 work', async () => {
+  const { db, env, sub } = await fixture();
+  const before = db.snapshot();
+  await assert.rejects(syncSubscriptionContent(env, sub, clash([{ ...proxy('a'), udp: true }, { ...proxy('a'), udp: false }])), /配置冲突/);
+  assert.deepEqual(db.snapshot(), before);
+  assert.equal(db.prepared.length, 0);
+});
+
+test('change details are capped independently and distinguish existing inventory from new nodes', async () => {
+  const { env, sub } = await fixture();
+  sub.node_ids = '["node-a"]';
+  const result = await syncSubscriptionContent(env, sub, clash([proxy('b'), ...Array.from({ length: 102 }, (_, index) => proxy(`new-${index}`))]));
+  assert.deepEqual(result.change.counts, { added: 102, removed: 1, renamed: 0, retained: 0, linked: 1, unlinked: 0 });
+  assert.deepEqual(result.change.delta.linked.ids, ['node-b']);
+  assert.equal(result.change.delta.added.ids.length, 100);
+  assert.equal(result.change.delta.added.truncated, 2);
 });
 
 test('manual body synchronization remains available with remote HTTP disabled and keeps traffic metadata', async t => {
