@@ -9,6 +9,10 @@
 .node-compare-v2-controls :is(input, select):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 .node-compare-v2-reference-badge { display: block; width: fit-content; margin-top: .35rem; font-size: .75rem; font-weight: 500; color: var(--muted); border: 1px solid var(--border); padding: .1rem .35rem; border-radius: .3rem; }
 .node-compare-v2-summary { color: var(--muted); overflow-wrap: anywhere; line-height: 1.5; }
+.node-compare-v2-legend { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .65rem; color: var(--muted); font-size: .8rem; line-height: 1.4; }
+.node-compare-v2-legend-best, .node-compare-v2-best-badge { color: var(--accent-strong, var(--accent)); font-weight: 700; }
+.node-compare-v2-best-badge { display: inline-block; margin-left: .4rem; font-size: .72rem; }
+.node-compare-v2-legend-unknown { border: 1px solid var(--border); border-radius: .25rem; padding: .05rem .25rem; }
 .node-compare-v2-coverage { border: 1px solid var(--border); border-radius: .5rem; padding: .75rem; margin-bottom: 1rem; }
 .node-compare-v2-coverage h3, .node-compare-v2-coverage p { margin: 0 0 .5rem; }
 .node-compare-v2-coverage p, .node-compare-v2-coverage li span { color: var(--muted); font-size: .85rem; }

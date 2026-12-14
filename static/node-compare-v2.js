@@ -169,6 +169,10 @@
     referenceLabel.appendChild(reference); controls.append(filterLabel, referenceLabel); wrapper.appendChild(controls);
     const comparisonNote = create('p', 'node-compare-v2-summary', text(`以「${displayNames[baselineIndex]}」为基准；差值仅计算双方均已知的指标。`, `Reference: ${displayNames[baselineIndex]}. Deltas require known values for both nodes.`));
     comparisonNote.setAttribute('role', 'status'); wrapper.appendChild(comparisonNote);
+    const legend = create('p', 'node-compare-v2-legend');
+    legend.setAttribute('role', 'note');
+    legend.append(create('span', 'node-compare-v2-legend-best', text('最佳', 'Best available')), create('span', '', text('仅在已知值中标记', 'among known values only')), create('span', 'node-compare-v2-legend-unknown', text('未知', 'Unknown')), create('span', '', text('不会按 0 参与比较', 'is never treated as zero')));
+    wrapper.appendChild(legend);
     const coverage = create('section', 'node-compare-v2-coverage');
     coverage.setAttribute('aria-label', text('比较证据覆盖', 'Comparison evidence coverage'));
     coverage.appendChild(create('h3', '', text('比较证据覆盖', 'Comparison evidence coverage')));
@@ -206,7 +210,10 @@
       const best = bestIndices(displayed, key);
       raw.forEach((value, index) => {
         const cell = create('td', best.has(index) ? 'is-best' : '', valueText(key, value));
-        if (best.has(index)) cell.setAttribute('aria-label', valueText(key, value) + ' · ' + text('当前最佳', 'best available'));
+        if (best.has(index)) {
+          cell.setAttribute('aria-label', valueText(key, value) + ' · ' + text('当前最佳', 'best available'));
+          cell.appendChild(create('span', 'node-compare-v2-best-badge', text('最佳', 'Best')));
+        }
         const difference = index === baselineIndex ? null : delta(key, value, raw[baselineIndex]);
         if (difference !== null) {
           cell.appendChild(create('span', 'node-compare-v2-delta', difference));

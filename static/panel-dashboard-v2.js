@@ -5,7 +5,7 @@
   const gradeLabels = { excellent: ['优秀', 'Excellent'], good: ['良好', 'Good'], fair: ['一般', 'Fair'], poor: ['较差', 'Poor'], unknown: ['待评估', 'Unrated'] };
   const origins = { text: ['粘贴导入', 'Paste'], url: ['链接导入', 'URL'], manual: ['手动添加', 'Manual'], subscription: ['订阅来源', 'Subscription'], restore: ['恢复', 'Restore'], sample: ['示例', 'Sample'], demo: ['示例', 'Sample'] };
   const DAY = 86400000;
-  let dependencies = {}, root, heading, note, button, content, status, resetLayoutButton, draggedWidget = null;
+  let dependencies = {}, root, heading, note, button, copyButton, content, status, resetLayoutButton, draggedWidget = null;
   const layoutKey = 'subhub_dashboard_layout_v1';
   const defaultWidgetOrder = ['scope-nodes', 'scope-sources', 'empty', 'metrics', 'limit', 'attention', 'generated', 'distribution', 'evidence', 'origins'];
   let widgetOrder = defaultWidgetOrder.slice();
@@ -366,6 +366,42 @@
     restoreWidgetFocus(focusedWidgetId, focusedAction);
   }
 
+  function summaryText(data) {
+    if (!data || typeof data !== 'object') return '';
+    const nodes = data.nodesLoaded ? String(data.total) : text('未加载', 'not loaded');
+    const sources = data.sourcesLoaded ? String(data.sources) : text('未加载', 'not loaded');
+    const availability = data.availability === null || data.availability === undefined
+      ? text('未知', 'unknown') : percentage(data.alive, data.alive + data.dead);
+    const failure = data.recentEvidence?.failureRate === null || data.recentEvidence?.failureRate === undefined
+      ? text('无样本', 'no samples') : percentage(data.recentEvidence.failures, data.recentEvidence.samples);
+    return text(
+      `SubHub 面板摘要\n节点：${nodes}\n来源：${sources}\n可用率：${availability}\n7 日测活失败率：${failure}\n生成时间：${data.generatedAt}`,
+      `SubHub dashboard summary\nNodes: ${nodes}\nSources: ${sources}\nAvailability: ${availability}\n7-day probe failure rate: ${failure}\nGenerated: ${data.generatedAt}`
+    );
+  }
+
+  async function copySummary() {
+    if (!copyButton || dependencies.authorized?.() !== true) return false;
+    const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.());
+    const value = summaryText(data);
+    let copied = false;
+    try {
+      if (globalThis.navigator?.clipboard?.writeText) {
+        await globalThis.navigator.clipboard.writeText(value);
+        copied = true;
+      } else if (globalThis.document?.execCommand) {
+        const area = document.createElement('textarea'); area.value = value; area.setAttribute('readonly', '');
+        area.style.position = 'fixed'; area.style.opacity = '0'; document.body?.appendChild(area); area.select();
+        copied = document.execCommand('copy'); area.remove();
+      }
+    } catch { copied = false; }
+    status.textContent = copied
+      ? text('已复制安全摘要（不包含节点地址或订阅内容）。', 'Safe summary copied (no node addresses or subscription content).')
+      : text('无法访问剪贴板；请检查浏览器权限。', 'Clipboard unavailable; check browser permissions.');
+    copyButton.focus?.({ preventScroll: true });
+    return copied;
+  }
+
   function restoreWidgetFocus(widgetId, action) {
     if (!widgetId || !action) return;
     const widget = [...(content?.children || [])].find(item => item.dataset.dashboardWidget === widgetId);
@@ -387,6 +423,8 @@
     heading.textContent = text('面板仪表盘', 'Panel dashboard');
     note.textContent = text('刷新只汇总本页已加载的节点和来源，无需额外请求。', 'Refresh uses nodes and sources already loaded on this page. No extra requests.');
     button.textContent = text('刷新仪表盘', 'Refresh dashboard');
+    copyButton.textContent = text('复制安全摘要', 'Copy safe summary');
+    copyButton.disabled = false;
     const data = analyze(dependencies.getNodes?.(), dependencies.getSubs?.());
     render(data, dependencies.filtered?.());
     status.textContent = '';
@@ -406,15 +444,18 @@
     clear(); root?.remove(); root = create('section', undefined, 'panel-dashboard-v2');
     heading = create('h2'); note = create('p');
     button = create('button', undefined, 'btn btn-ghost'); button.type = 'button'; button.addEventListener('click', () => refresh(true));
+    copyButton = create('button', undefined, 'btn btn-ghost'); copyButton.type = 'button'; copyButton.addEventListener('click', () => { void copySummary(); });
     status = create('p', undefined, 'panel-dashboard-v2-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
     loadLayout();
     resetLayoutButton = create('button', undefined, 'btn btn-ghost btn-sm panel-dashboard-v2-reset-layout'); resetLayoutButton.type = 'button';
     resetLayoutButton.addEventListener('click', resetLayout);
-    content = create('div'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, button, status, content);
+    const actions = create('div', undefined, 'panel-dashboard-v2-actions'); actions.append(button, copyButton);
+    actions.addEventListener('click', event => { if (!event || event.target === actions) refresh(true); });
+    content = create('div'); content.setAttribute('aria-busy', 'true'); root.append(heading, note, actions, status, content);
     root.appendChild(resetLayoutButton);
     resetLayoutButton.textContent = text('恢复默认看板顺序', 'Reset dashboard order');
     refresh(); parent.appendChild(root); return root;
   }
   function bind(value) { clear(); dependencies = value || {}; }
-  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes, moveWidget, resetLayout });
+  globalThis.SubHubPanelDashboardV2 = Object.freeze({ bind, analyze, mount, refresh, update, clear, render, formatBytes, moveWidget, resetLayout, summaryText, copySummary });
 })();

@@ -49,6 +49,15 @@ test('empty dashboard is bounded and explicitly unknown', () => {
   assert.equal(data.total, 0); assert.equal(data.sources, 0); assert.equal(data.availability, null); assert.equal(data.averageScore, null); assert.equal(data.remaining, null);
 });
 
+test('safe dashboard summary exposes aggregate counts without node or source details', () => {
+  const api = fixture();
+  const data = api.analyze([{ id: 'SECRET_NODE', host: 'private.example', status: 'alive' }], [{ name: 'SECRET_SOURCE' }], now);
+  const summary = api.summaryText(data);
+  assert.match(summary, /节点：1/);
+  assert.match(summary, /来源：1/);
+  assert.doesNotMatch(summary, /SECRET_NODE|private\.example|SECRET_SOURCE/);
+});
+
 test('quota snapshots format exact byte amounts with readable binary units', () => {
   const api = fixture();
   assert.equal(api.formatBytes(0), '0 B');
