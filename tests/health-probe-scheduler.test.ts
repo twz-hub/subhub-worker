@@ -66,3 +66,31 @@ test('auto-isolated nodes remain eligible for paced recovery after one positive 
   assert.ok(plan.ids.includes('recovering-alive'));
   assert.ok(plan.recoverySelected <= 1);
 });
+
+test('source round robin rotates quota ownership and preserves cursors across plans', () => {
+  const candidates = ['a', 'b', 'c'].flatMap(source => [0, 1].map(index => candidate(`${source}-${index}`, {
+    sourceId: source, checkedAtMs: now - 2 * 60 * 60_000,
+  })));
+  const first = planHealthProbeBatch(candidates, 10, now, 2);
+  const second = planHealthProbeBatch(candidates, 10, now + 60_000, 2, first.fairness);
+  const third = planHealthProbeBatch(candidates, 10, now + 120_000, 2, second.fairness);
+  assert.deepEqual(first.ids.map(id => id.slice(0, 1)), ['a', 'b']);
+  assert.deepEqual(second.ids.map(id => id.slice(0, 1)), ['c', 'a']);
+  assert.deepEqual(third.ids.map(id => id.slice(0, 1)), ['b', 'c']);
+  assert.deepEqual(third.fairness.recent.at(-1)?.quotas.map(row => row.selected), [1, 1, 0]);
+});
+
+test('lane rotation keeps pinned and recovery work visible while bounding recovery share', () => {
+  const candidates = [
+    candidate('ordinary', { sourceId: 'source', checkedAtMs: now - 2 * 60 * 60_000 }),
+    candidate('pinned', { sourceId: 'source', pinned: true, checkedAtMs: now - 2 * 60 * 60_000 }),
+    candidate('recovery', { sourceId: 'source', disabled: true, autoIsolated: true, status: 'dead', failStreak: 5,
+      checkedAtMs: now - 8 * 60 * 60_000 }),
+    candidate('isolated', { sourceId: 'source', status: 'dead', failStreak: 4, checkedAtMs: now - 8 * 60 * 60_000 }),
+  ];
+  const plan = planHealthProbeBatch(candidates, 10, now, 3);
+  assert.equal(plan.recoverySelected, 1);
+  assert.deepEqual(new Set(plan.ids), new Set(['pinned', 'recovery', 'ordinary']));
+  assert.equal(plan.fairness.recent.at(-1)?.picks.some(pick => pick.lane === 'pinned'), true);
+  assert.equal(plan.fairness.recent.at(-1)?.picks.some(pick => pick.lane === 'recovery'), true);
+});

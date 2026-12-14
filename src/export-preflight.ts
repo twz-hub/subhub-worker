@@ -1,4 +1,5 @@
 import { diagnoseExportCompatibility, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat } from './export-compatibility-v2';
+import { clientProfileIssue, selectClientProfile, type ExportClientProfile } from './export-client-profiles';
 import { applyExportTemplate, type ExportTemplatePolicy } from './export-templates';
 import { buildConfig, configYAML, exportLinks, toSingboxConfig } from './exporter';
 import { connectionIdentity, parsePayload } from './parser';
@@ -7,15 +8,18 @@ import type { NodeRecord, Settings } from './types';
 import { PublicError } from './util';
 
 export function parseExportPreflight(params: URLSearchParams) {
-  const allowed = new Set(['format', 'limit', 'offset']);
+  const allowed = new Set(['format', 'limit', 'offset', 'client', 'version']);
   const invalid = () => new PublicError('导出预检参数无效');
   params.forEach((_value, key) => { if (!allowed.delete(key)) throw invalid(); });
-  const format = params.get('format') as ExportCompatibilityFormat | null;
+  const clientProfile = selectClientProfile(params.get('client'), params.get('version'));
+  const format = (params.get('format') ?? clientProfile?.format) as ExportCompatibilityFormat | undefined;
   const limit = params.get('limit') ?? '20';
   const offset = params.get('offset') ?? '0';
-  if (format !== null && !EXPORT_COMPATIBILITY_FORMATS.includes(format) || !/^(?:[1-9]|[1-4]\d|50)$/.test(limit) ||
+  if (format !== undefined && !EXPORT_COMPATIBILITY_FORMATS.includes(format) || clientProfile && format !== clientProfile.format ||
+      !/^(?:[1-9]|[1-4]\d|50)$/.test(limit) ||
       !/^(?:0|[1-9]\d{0,2}|[1-4]\d{3})$/.test(offset)) throw invalid();
-  return { formats: format ? [format] : EXPORT_COMPATIBILITY_FORMATS, limit: Number(limit), offset: Number(offset) };
+  return { formats: format ? [format] : EXPORT_COMPATIBILITY_FORMATS, limit: Number(limit), offset: Number(offset),
+    ...(clientProfile ? { clientProfile } : {}) };
 }
 
 export function selectExportNodes(inventory: NodeRecord[], format: ExportCompatibilityFormat,
@@ -56,28 +60,80 @@ interface PreflightCheck {
   fields: string[];
 }
 
-export function checkExportPage(nodes: NodeRecord[], format: ExportCompatibilityFormat,
-  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>): PreflightCheck[] {
+interface PreflightIssue {
+  id: string;
+  severity: 'error' | 'warning';
+  code: string;
+  fields: string[];
+  remediation: string;
+}
+
+const remediation: Record<string, string> = {
+  AUTHENTICATION_FIELD_EMPTY: '请从原订阅补齐认证字段，勿用占位凭据替代。',
+  HOST_INVALID: '请核对来源中的主机名或 IP 地址。',
+  PORT_INVALID: '请将端口修正为 1 至 65535 的整数。',
+  TLS_FLAGS_INVALID: '请将 TLS 开关修正为布尔值，保留来源的证书校验要求。',
+  PROTOCOL_UNSUPPORTED: '请从协议矩阵选择可表示此协议的导出格式。',
+  TRANSPORT_UNSUPPORTED: '请改用能保留此传输方式的结构化格式，并核对内核支持。',
+  EMPTY_FIELDS_OMITTED: '请核实省略空字段是否改变默认值，必要时显式设置后再预检。',
+  SINGBOX_ECH_CONFIG_INVALID: '请核对来源中的 ECH 配置编码，勿关闭安全选项绕过转换。',
+  ROUND_TRIP_CHANGED: '请核对变更字段，改用能保留这些连接选项的格式后重新预检。',
+  ROUND_TRIP_FAILED: '请将 limit 调整为 1，逐项定位不能回读的节点。',
+  INVALID_NODE: '请检查节点标识、配置结构及字段数量后重新导入。',
+};
+
+function preflightIssue(id: string, code: string, fields: string[]): PreflightIssue {
+  const severity = code === 'EMPTY_FIELDS_OMITTED' || code === 'ROUND_TRIP_CHANGED' ? 'warning' : 'error';
+  return { id, code, severity, fields: safeFields(fields),
+    remediation: remediation[code] ?? '请选择可保留原始连接选项的格式，并重新核对协议及认证参数。' };
+}
+
+function inspectExportPage(nodes: NodeRecord[], format: ExportCompatibilityFormat,
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, profile?: ExportClientProfile) {
+  const issues: PreflightIssue[] = [];
   const candidates: Array<{ node: NodeRecord; check: PreflightCheck }> = [];
   const checks = nodes.map((node): PreflightCheck => {
     try {
       const diagnostic = diagnoseExportCompatibility(node, format);
-      if (hasExportIssue(diagnostic)) return { id: node.id,
-        status: diagnostic.status === 'unsupported' || diagnostic.missingCredentialCount ? 'blocked' : 'lossy',
-        codes: diagnostic.issues.map(issue => issue.code), fields: safeFields(diagnostic.issues.flatMap(issue => issue.fields)) };
+      if (hasExportIssue(diagnostic)) {
+        for (const issue of diagnostic.issues) issues.push(preflightIssue(node.id, issue.code, issue.fields));
+        return { id: node.id,
+          status: diagnostic.status === 'unsupported' || diagnostic.missingCredentialCount ? 'blocked' : 'lossy',
+          codes: diagnostic.issues.map(issue => issue.code), fields: safeFields(diagnostic.issues.flatMap(issue => issue.fields)) };
+      }
       const check: PreflightCheck = { id: node.id, status: 'unverified', codes: ['ROUND_TRIP_FAILED'], fields: [] };
       candidates.push({ node, check });
       return check;
     } catch {
-      return { id: node.id, status: 'blocked', codes: ['INVALID_NODE'], fields: [] };
+      const id = typeof node.id === 'string' && /^[\w-]{1,128}$/.test(node.id) ? node.id : '';
+      issues.push(preflightIssue(id, 'INVALID_NODE', []));
+      return { id, status: 'blocked', codes: ['INVALID_NODE'], fields: [] };
     }
   });
-  if (!candidates.length) return checks;
+  if (candidates.length) verifyRoundTrip(candidates, format, settings);
+  for (const [index, check] of checks.entries()) {
+    if (check.status === 'unverified' || check.codes[0] === 'ROUND_TRIP_CHANGED') {
+      issues.push(preflightIssue(check.id, check.codes[0], check.fields));
+    }
+    if (!profile || check.status === 'blocked') continue;
+    const issue = clientProfileIssue(profile, nodes[index].detail);
+    if (!issue) continue;
+    issues.push({ id: check.id, ...issue });
+    check.codes.push(issue.code);
+    check.fields = safeFields([...check.fields, ...issue.fields]);
+    if (issue.severity === 'error') check.status = 'blocked';
+    else if (check.status === 'verified') check.status = 'unverified';
+  }
+  return { checks, issues };
+}
+
+function verifyRoundTrip(candidates: Array<{ node: NodeRecord; check: PreflightCheck }>, format: ExportCompatibilityFormat,
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>) {
   if (format !== 'links' && format !== 'base64') candidates.sort((left, right) => Number(right.node.pinned) - Number(left.node.pinned));
   try {
     const parsed = parsePayload(serializeExport(candidates.map(item => item.node), format, settings));
     if (parsed.kind !== (format === 'mihomo' ? 'clash' : format) || parsed.errors.length || parsed.nodes.length !== candidates.length) {
-      return checks;
+      return;
     }
     for (const [index, { node, check }] of candidates.entries()) {
       check.fields = changedFields(node.detail, parsed.nodes[index].detail);
@@ -85,9 +141,13 @@ export function checkExportPage(nodes: NodeRecord[], format: ExportCompatibility
       check.codes = check.fields.length ? ['ROUND_TRIP_CHANGED'] : [];
     }
   } catch {
-    return checks;
+    return;
   }
-  return checks;
+}
+
+export function checkExportPage(nodes: NodeRecord[], format: ExportCompatibilityFormat,
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>): PreflightCheck[] {
+  return inspectExportPage(nodes, format, settings).checks;
 }
 
 export function exportPreflight(inventory: NodeRecord[], query: ReturnType<typeof parseExportPreflight>,
@@ -96,11 +156,12 @@ export function exportPreflight(inventory: NodeRecord[], query: ReturnType<typeo
     const selected = selectExportNodes(inventory, format, template, groups)
       .filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
     const page = selected.slice(query.offset, query.offset + query.limit);
-    const checks = checkExportPage(page, format, settings);
+    const { checks, issues } = inspectExportPage(page, format, settings, query.clientProfile);
     const nextOffset = query.offset + page.length < selected.length ? query.offset + page.length : null;
-    return { format, selectedNodes: selected.length, nextOffset, checks,
+    return { format, selectedNodes: selected.length, nextOffset, checks, issues,
       pageVerified: checks.length > 0 && checks.every(check => check.status === 'verified') };
   });
   return { version: 1, scope: 'selected_node_connections', clientRuntimeVerified: false,
+    ...(query.clientProfile ? { clientProfile: query.clientProfile } : {}),
     offset: query.offset, limit: query.limit, reports };
 }

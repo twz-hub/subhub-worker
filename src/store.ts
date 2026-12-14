@@ -8,6 +8,7 @@ import { normalizeHealthAlertRules } from './health-alerts';
 import { DEFAULT_SOURCE_PREFLIGHT_POLICY, evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
 import { DEFAULT_POOL_FAIRNESS_POLICY, normalizePoolFairnessPolicy } from './pool-fairness';
 import { resolveSubscriptionFeedConflicts, subscriptionDelta } from './subscription-sync-diff';
+import { enqueueSourceChange } from './source-change-delivery';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
@@ -254,8 +255,12 @@ export async function commitPreparedSubscription(env: Env, sub: Record<string, a
     .bind(JSON.stringify(removed)));
   statements.push(...result.statements());
   const { delta, counts } = subscriptionDelta(oldIds, result.matchedIds, result.nodes.map(node => node.id), removed, renamed);
+  const changeCounts = { ...counts, nameConflicts: conflicts.length + conflictsTruncated };
+  const sourceId = str(sub.id);
+  if (env.CLOUD?.deliverSourceChanges) statements.push(enqueueSourceChange(env.DB, sourceId, changeCounts));
   await env.DB.batch(statements);
-  env.CLOUD?.recordSourceSync?.(str(sub.id), 'changed', { ...counts, nameConflicts: conflicts.length + conflictsTruncated });
+  env.CLOUD?.recordSourceSync?.(sourceId, 'changed', env.CLOUD.deliverSourceChanges ? undefined : changeCounts);
+  await env.CLOUD?.deliverSourceChanges?.();
   return { added: result.added, removed: removed.length, skipped: nodeCount - result.added, errors: [], kind, conflicts, conflictsTruncated,
     change: { type: 'source_content_changed' as const, sourceId: str(sub.id), counts, delta } };
 }

@@ -3,6 +3,7 @@ import { acquireLease, allNodes, backupPayload, exportNodes, findNode, getSettin
 import { countryLabel, detectCountry, fingerprint, parsePayload, parseSubscriptionResponse } from './parser';
 import { buildConfig, exportLinks, toLink, toSingboxConfig } from './exporter';
 import { exportPreflight, parseExportPreflight, selectExportNodes, serializeExport } from './export-preflight';
+import { sourceDeliveryStatus } from './source-change-delivery';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -551,6 +552,28 @@ const routes: Record<string, Handler> = {
     if (params.size > 1 || !minutes || !/^[1-9]\d{0,3}$/.test(minutes) || Number(minutes) > 1440) throw new PublicError('运维观测窗口无效');
     return ctx.env.CLOUD?.operationsObservability ? ok(ctx.env.CLOUD.operationsObservability(Number(minutes) * 60_000)) : fail('运维观测需要云端协调器', 503);
   },
+  'GET /api/ops/capacity-alerts': async ctx => {
+    const params = ctx.url.searchParams;
+    const days = params.get('days') ?? '30';
+    if (params.size > 0 && (params.size !== 1 || !params.has('days') || params.getAll('days').length !== 1) ||
+        !/^(?:[1-9]|[12]\d|30)$/.test(days)) throw new PublicError('容量告警历史窗口无效');
+    if (!ctx.env.CLOUD?.capacityAlerts) return fail('容量告警需要云端协调器', 503);
+    const report = ctx.env.CLOUD.capacityAlerts();
+    const cutoff = new Date(Date.now() - (Number(days) - 1) * 86_400_000).toISOString().slice(0, 10);
+    return ok({ ...report, history: report.history.filter(row => row.day >= cutoff), requestedDays: Number(days) });
+  },
+  'POST /api/ops/capacity-alerts': async ctx => {
+    if (ctx.url.search) throw new PublicError('容量告警操作不接受查询参数');
+    if (!ctx.env.CLOUD?.capacityAlertAction) return fail('容量告警需要云端协调器', 503);
+    const action = ctx.data.action;
+    const id = ctx.data.id;
+    if (!['acknowledge', 'silence', 'resume'].includes(action) || typeof id !== 'string') throw new PublicError('容量告警操作无效');
+    const expected = action === 'silence' ? ['action', 'id', 'minutes'] : ['action', 'id'];
+    if (Object.keys(ctx.data).length !== expected.length || Object.keys(ctx.data).some(key => !expected.includes(key))) {
+      throw new PublicError('容量告警操作字段无效');
+    }
+    return ok(ctx.env.CLOUD.capacityAlertAction(action, id, ctx.data.minutes));
+  },
   'POST /api/ops/observability': async ctx => {
     if (ctx.url.search) throw new PublicError('运维策略不接受查询参数');
     if (!ctx.env.CLOUD?.setOperationsPolicy) return fail('运维策略需要云端协调器', 503);
@@ -570,6 +593,12 @@ const routes: Record<string, Handler> = {
   'GET /api/version': async () => ok({ version: 1, current: 'v1', legacyAlias: '/api', versionedPrefix: '/api/v1',
     supported: [1], responseHeader: 'X-Subhub-API-Version' }),
   'GET /api/protocols/matrix': async () => ok(protocolCompatibilityMatrix()),
+  'GET /api/health/probe-decisions': async ctx => {
+    if (ctx.url.search) throw new PublicError('探测决策查询不接受参数');
+    if (!ctx.env.CLOUD?.probeDecisions) return fail('探测决策需要云端协调器', 503);
+    return ok({ strategy: 'source_round_robin', withinSource: 'rotating_lanes_oldest_first',
+      decisions: ctx.env.CLOUD.probeDecisions() });
+  },
   'GET /api/health/budget': async ctx => {
     if (ctx.url.search) throw new PublicError('测活预算查询参数无效');
     const [settings, row] = await Promise.all([getSettings(ctx.env),
@@ -1003,6 +1032,7 @@ const routes: Record<string, Handler> = {
     }
     throw new PublicError('来源治理请求无效');
   },
+  'GET /api/subs/changes/delivery': async ctx => ok(await sourceDeliveryStatus(ctx.env.DB, ctx.url.searchParams)),
   'GET /api/subs/changes': async ctx => {
     const params = ctx.url.searchParams, sourceId = params.get('sourceId');
     if (params.size && (params.size !== 1 || !sourceId || !/^[\w-]{1,128}$/.test(sourceId))) throw new PublicError('来源变更筛选无效');
@@ -1289,6 +1319,6 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/health/scores/snapshot',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
-  'POST /api/nodes/failed-cleanup']);
+  'POST /api/nodes/failed-cleanup', 'POST /api/ops/capacity-alerts']);
 export const apiRoutes: Record<string, Handler> = Object.fromEntries(Object.entries(routes).map(([key, handler]) =>
   [key, key.startsWith('POST ') && !unlockedPosts.has(key) ? (ctx: Context) => withDataLock(ctx.env, () => handler(ctx), key === 'POST /api/subs/sync' || key === 'POST /api/nodes/import') : handler]));

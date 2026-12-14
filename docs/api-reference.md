@@ -28,6 +28,7 @@
 - `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
 - `POST /api/nodes/failed-cleanup` 的 `action: "plan"` 支持 `minFailStreak`、`minDeadHours`、`maxDeletes`、`includePinned`、`includeManual` 配置并返回有界 dry-run 候选。仅超过失败次数与失效时间阈值、未被订阅引用的 `dead` 节点可列入计划；相同身份组会保留一个稳定节点。`action: "apply"` 必须携带计划 token 和 `confirmed: true`，五分钟内使用写锁、订阅引用摘要与节点快照条件删除；任何变化都要求重新生成计划。返回候选 ID 仅限管理员，计划令牌加密封装快照，不包括节点凭证或指纹。
 - `POST /api/retention` 保留 `{policy:{mode:"standard"|"compact"}}` 更新策略；管理员也可提交 `{action:"plan"}` 获取有界 dry-run 摘要和有效期内 digest，再用 `{action:"apply",confirmed:true,digest}` 执行，或用 `{action:"rollback",confirmed:true,digest}` 在 24 小时内回滚最近一次执行。计划最多扫描 50 个节点，回滚快照上限 96 KiB；响应不包含历史正文。调度器也会先持久化并审计计划，再于下一次 alarm 条件执行；并发数据变化会阻止整个批次提交。
+- `GET /api/ops/capacity-alerts?days=30` 返回当前 D1 读写资源、仍活动的告警事件、最近 1–30 个 UTC 日的告警聚合和自适应阈值建议。建议只根据至少 3 个已观测日的 P90 使用率计算，保留严重阈值安全余量，不会自动改策略。`POST /api/ops/capacity-alerts` 只接受 `{action:"acknowledge",id}`、`{action:"silence",id,minutes}` 或 `{action:"resume",id}`；静默最长七天，严重升级会清除确认和静默。状态保存于协调器并在重启后恢复，恢复到正常会关闭事件。
 - 上述 POST 均拒绝查询参数并要求管理员鉴权；执行类接口使用恢复速率预算和协调器数据写锁，受统一 JSON 限制。跨域修复只返回受影响计数，令牌加密封装内部计划数据。
 
 ## 完整路由表
@@ -76,6 +77,8 @@
 | GET | /api/usage | admin | 应用观测的有界每日用量 |
 | GET | /api/ops/observability | admin | 请求慢操作与 D1 容量阈值告警 |
 | POST | /api/ops/observability | admin | 配置有界慢请求和容量预警阈值 |
+| GET | /api/ops/capacity-alerts | admin | 查询 D1 容量告警事件、历史聚合和阈值建议 |
+| POST | /api/ops/capacity-alerts | admin | 确认、静默或恢复 D1 容量告警 |
 | GET | /api/panel/status | public | 初始化状态 |
 | GET | /api/me | public | 当前会话，无会话 401 |
 | POST | /api/setup | public | 初始化管理员 |
@@ -105,10 +108,12 @@
 | GET | /api/runtime | admin | 用量与调度状态 |
 | GET | /api/version | admin | API 当前版本与兼容前缀 |
 | GET | /api/protocols/matrix | admin | 实际协议转换兼容矩阵 |
+| GET | /api/health/probe-decisions | admin | 查询来源轮转测活调度决策 |
 | GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
 | GET | /api/audit/chain/verify | admin | 现场校验持久化审计链与保留记录的一致性 |
 | GET | /api/audit/export | admin | JSON/NDJSON 保留审计导出 |
+| GET | /api/subs/changes/delivery | admin | 查询来源变更通知投递状态 |
 | GET | /api/nodes | admin | 面板节点投影 |
 | GET | /api/nodes/full | admin | 完整节点详情，含敏感连接字段 |
 | GET | /api/nodes/link | admin | 单节点分享链接 |
@@ -181,7 +186,7 @@
 
 `POST /api/subs/sync` 接受新正文后返回 `change.counts` 和 `change.delta`。新增、删除、重命名、原样保留、关联已有节点、仅解除关联分别为 `added`、`removed`、`renamed`、`retained`、`linked`、`unlinked`。每类最多返回 100 个节点 ID，`truncated` 表示省略个数。相同指纹且配置相同的重复项采用首个名称，`conflicts` 给出从 1 开始的选中和忽略位置，最多 100 对。配置冲突时整批拒绝。已有手工节点和共享节点仍受合并策略保护。
 
-`GET /api/subs/changes` 按新到旧返回最近 100 条站内通知。可选 `sourceId` 只筛选已保留的通知。直接、定时、续抓和分片同步共用提交逻辑，仅在新正文成功写入后记录时间、来源 ID、差异计数和名称冲突数。仅空白变化也可能产生通知。哈希命中、预检保留或提交失败不发通知。删除来源同步清除其记录。通知随协调器状态持久化，D1 提交和协调器保存之间发生故障可能丢失通知。无外发请求。
+`GET /api/subs/changes` 按新到旧返回最近 100 条站内通知。可选 `sourceId` 只筛选已保留的通知。直接、定时、续抓和分片同步共用提交逻辑，仅在新正文成功写入后记录时间、来源 ID、差异计数和名称冲突数。仅空白变化也可能产生通知。哈希命中、预检保留或提交失败不发通知。删除来源同步清除其记录。通知正文先和业务提交写入同一 D1 outbox，再由协调器按来源序号投递；失败使用有界指数重试，重启从持久游标续投，确认回执后才推进游标。`GET /api/subs/changes/delivery` 返回每个来源待投递、失败和最近回执的脱敏状态，不触发外发请求。
 
 ## 健康与运维观测
 
@@ -191,11 +196,15 @@
 
 `POST /api/ops/observability` 传入 `{"policy":{"slowMs":750,"warningPercent":80,"criticalPercent":95}}` 覆盖默认阈值并记录管理审计。三个整数依次限 100–60000、50–95、75–100，严重阈值必须高于预警阈值。达到阈值即触发对应状态。
 
+`GET /api/health/probe-decisions` 返回最近四轮有界、脱敏的测活计划。调度先按来源轮转，再在来源内轮转置顶、恢复、普通和隔离车道，并优先选择最久未测节点；恢复车道每批最多占 10% 且至少保留一个名额。订阅共享节点只归属排序最早的来源，手工节点归入独立来源，计划只有排队成功后才推进轮转游标。
+
 ## 导出预检
 
-`GET /api/protocols/matrix` 返回基础协议支持、分组、封装和回读能力。`GET /api/export/preflight` 接受可选 `format=clash|mihomo|singbox|links|base64`（默认全部）、`limit=1..50`（默认 20）、`offset=0..4999`。按格式应用当前模板、智能分组、停用和失效筛选，最多处理 5000 个库存节点、2 MiB 节点详情。`nextOffset` 按格式分别续页。空页的 `pageVerified` 为 false。
+`GET /api/protocols/matrix` 返回基础协议支持、分组、封装和回读能力，并列出 Clash 1.18、Mihomo 1.18/1.19 及 sing-box 1.11–1.13 的保守能力档案。档案表示后端可表示范围，不替代真实客户端运行验证。`GET /api/export/preflight` 接受可选 `format=clash|mihomo|singbox|links|base64`（默认全部）、`limit=1..50`（默认 20）、`offset=0..4999`，也可成对传入 `client` 与 `version` 选择档案；版本允许补丁号但不接受不完整、重复或冲突格式。按格式应用当前模板、智能分组、停用和失效筛选，最多处理 5000 个库存节点、2 MiB 节点详情。`nextOffset` 按格式分别续页。空页的 `pageVerified` 为 false。
 
 每项按节点 ID 报告 `blocked`（不可表示或认证字段缺失）、`lossy`（字段丢失或变化）、`unverified`（无法可靠回读）或 `verified`（本页实际导出并回读后连接身份和显式 UDP 选项一致）。发生解析错误或数量不符时整页候选保留未验证状态。Mihomo 复用 Clash YAML。检查范围仅覆盖后端节点转换，不验证客户端运行、路由、名称和策略组的往返一致性。
+
+客户端档案问题会附带 `reports[].issues[]` 的 `severity`、受影响字段和固定修复建议。sing-box 1.11 对 AnyTLS 是阻断错误，XHTTP 等未实机验证的组合是警告；后端不会为了通过预检而丢弃未知字段或自动降级客户端版本。
 
 ## 路由表外的入口
 

@@ -44,6 +44,8 @@ import { admitSecurityPrincipal, normalizeApiSecurityState, recordApiSecurityOut
 import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, hashAuditEntry, verifyAuditChain, type ChainedAuditEntry } from './audit-chain';
 import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservabilityView, recordOperationObservation,
   type OperationsState } from './operations-observability';
+import { deliverSourceChanges } from './source-change-delivery';
+import { applyCapacityAction, capacityAlertView, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 
 const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
@@ -82,7 +84,7 @@ const authenticationPaths = new Set([
 const essentialPaths = new Set(['/api/login', '/api/logout', '/api/users/password', '/api/me/password', '/api/me/sessions/revoke-all',
   '/api/me/sessions', '/api/me/sessions/revoke',
   '/api/setup', '/api/me', '/api/panel/status', '/api/security/summary', '/api/security/revoke-sessions',
-  '/api/tokens/delete', '/api/subscription-requests/review']);
+  '/api/tokens/delete', '/api/subscription-requests/review', '/api/ops/capacity-alerts']);
 
 function discardUnreadBody(request: Request): void {
   const body = request.body;
@@ -95,6 +97,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private tail: Promise<unknown> = Promise.resolve();
   private scheduler!: SchedulerState;
   private syncObservations!: SyncObservationsState;
+  private nextDeliveryAt = 0;
   private guard!: D1UsageGuard;
   private application!: Env;
   private cache = new ApplicationCache();
@@ -112,6 +115,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedApiSecurity = '';
   private operationsState!: OperationsState;
   private savedOperationsState!: OperationsState;
+  private capacityState!: CapacityAlertState;
+  private savedCapacityState = '';
   private signedLinks!: SignedLinksState;
   private healthAlerts!: HealthAlertState;
   private savedSignedLinks = '';
@@ -157,9 +162,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ready = ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan', 'operation-observations']);
+      const stored = await ctx.storage.get<unknown>(['usage', 'scheduler', 'download-budget', 'sync-observations', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links', 'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes', 'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression', 'retention-pending-plan', 'operation-observations', 'capacity-alerts']);
       this.operationsState = normalizeOperationsState(stored.get('operation-observations'), isApplicationRoute);
       this.savedOperationsState = this.operationsState;
+      this.capacityState = normalizeCapacityAlertState(stored.get('capacity-alerts'));
+      this.savedCapacityState = JSON.stringify(this.capacityState);
       this.policyHistory = normalizeConfigHistory(stored.get('config-history'));
       this.usageHistory = normalizeUsageRollup(stored.get('usage-history'));
       this.savedHistory = JSON.stringify(this.policyHistory);
@@ -305,12 +312,22 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return configHistoryView(this.policyHistory);
         },
         usageReport: days => usageRollupView(recordUsageSnapshot(this.usageHistory, this.guard.view()), days),
-        operationsObservability: windowMs => operationsObservabilityView(this.operationsState, this.guard.view(), Date.now(), windowMs),
+        operationsObservability: windowMs => {
+          const report = operationsObservabilityView(this.operationsState, this.guard.view(), Date.now(), windowMs);
+          const capacity = this.capacityAlertView();
+          const silencedResources = new Set<string>(capacity.incidents.filter(incident => incident.status === 'silenced')
+            .map(incident => incident.resource));
+          return { ...report, capacity: { ...report.capacity,
+            alerts: report.capacity.alerts.filter(alert => !silencedResources.has(alert.resource)),
+            incidents: capacity.incidents, history: capacity.history, suggestions: capacity.suggestions } };
+        },
         setOperationsPolicy: input => {
           const policy = normalizeOperationsPolicy(input);
           this.operationsState = { ...this.operationsState, policy };
           return policy;
         },
+        capacityAlerts: () => this.capacityAlertView(),
+        capacityAlertAction: (action, id, minutes) => this.capacityAlertAction(action, id, minutes),
         smartGroups: () => ({ ...this.groupPolicy }),
         setSmartGroups: policy => this.changePolicies({ ...this.policyBundle(), smartGroups: policy }),
         setDistributionOrder: policy => this.changePolicies({ ...this.policyBundle(), distributionOrder: policy }),
@@ -420,6 +437,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         invalidate: key => key ? this.cache.delete(key) : this.cache.clear(),
         status: settings => this.status(settings),
         sourceChanges: () => [...this.syncObservations.changes].reverse(),
+        probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
+        deliverSourceChanges: () => this.flushSourceChanges(),
         recordSourceSync: (sourceId, outcome, counts) => {
           this.syncObservations = recordSourceSync(this.syncObservations, sourceId, outcome, Date.now(), counts);
           this.sourceGovernance = recordSourceGovernance(this.sourceGovernance, sourceId, outcome);
@@ -643,8 +662,36 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return write;
   }
 
+  private async flushSourceChanges() {
+    try {
+      this.nextDeliveryAt = await deliverSourceChanges(this.application.DB, this.syncObservations, async next => {
+        await this.ctx.storage.put({ 'sync-observations': next });
+        this.syncObservations = next;
+        this.savedSyncObservations = JSON.stringify(next);
+      });
+    } catch {
+      this.nextDeliveryAt = Date.now() + 60_000;
+    }
+  }
+
+  private capacityAlertView() {
+    const usage = this.guard.view();
+    const view = capacityAlertView(this.capacityState, usage, recordUsageSnapshot(this.usageHistory, usage),
+      this.operationsState.policy, Date.now());
+    this.capacityState = view.state;
+    const { state: _state, ...publicView } = view;
+    return publicView;
+  }
+
+  private capacityAlertAction(action: CapacityAction, id: string, minutes?: unknown) {
+    this.capacityAlertView();
+    this.capacityState = applyCapacityAction(this.capacityState, action, id, minutes, Date.now());
+    return this.capacityAlertView();
+  }
+
   private async saveState() {
     this.usageHistory = recordUsageSnapshot(this.usageHistory, this.guard.view());
+    this.capacityAlertView();
     const history = JSON.stringify(this.policyHistory), usageHistory = JSON.stringify(this.usageHistory);
     const extra = { ...this.policyBundle(), nodeTags: this.nodeTagPolicy, auditAlerts: this.auditAlertPolicy, cleanup: this.cleanupState };
     const serializedExtra = JSON.stringify(extra);
@@ -695,6 +742,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (apiSecurity !== this.savedApiSecurity) update['api-security-anomalies'] = this.securityState;
     const operationsState = this.operationsState;
     if (operationsState !== this.savedOperationsState) update['operation-observations'] = operationsState;
+    const capacityState = JSON.stringify(this.capacityState);
+    if (capacityState !== this.savedCapacityState) update['capacity-alerts'] = this.capacityState;
     if (Object.keys(update).length) await this.ctx.storage.put(update);
     this.savedScheduler = scheduler; this.savedUsage = usage;
     this.savedDownloadBudget = downloadBudget;
@@ -703,6 +752,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedTokenPermissionTiers = tokenPermissionTiers;
     this.savedApiSecurity = apiSecurity;
     this.savedOperationsState = operationsState;
+    this.savedCapacityState = capacityState;
     this.savedSignedLinks = signedLinks;
     this.savedHealthAlerts = healthAlerts;
     this.savedAuditAlertSuppression = auditSuppression;
@@ -873,6 +923,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
       } catch {
         this.scheduler.lastError = { phase: this.scheduler.lastPhase || 'inventory', code: 'scheduler_failed', at: Date.now() };
       } finally {
+        if (this.nextDeliveryAt <= Date.now() && this.scheduler.quotaPausedUntil <= Date.now()) await this.flushSourceChanges();
+        if (this.nextDeliveryAt > 0) next = Math.min(next, this.nextDeliveryAt);
         if (!cacheInvalidated) {
           if (this.guard.viewGeneration !== beforeViews) this.cache.clear();
           else if (this.guard.summaryGeneration !== beforeSummary) this.cache.delete('summary');

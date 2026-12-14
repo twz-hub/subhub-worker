@@ -1,3 +1,5 @@
+import { exportClientProfiles } from './export-client-profiles';
+
 export const PROTOCOL_MATRIX_VERSION = 1;
 export const EXPORT_COMPATIBILITY_FORMATS = ['clash', 'mihomo', 'singbox', 'links', 'base64'] as const;
 
@@ -6,6 +8,7 @@ export function protocolCompatibilityMatrix() {
     version: PROTOCOL_MATRIX_VERSION,
     scope: 'implemented_backend_conversion',
     clientRuntimeVerified: false,
+    clientProfiles: exportClientProfiles(),
     formats: [...EXPORT_COMPATIBILITY_FORMATS],
     capabilities: EXPORT_COMPATIBILITY_FORMATS.map(format => ({ format,
       importer: format === 'mihomo' ? 'clash' : format,

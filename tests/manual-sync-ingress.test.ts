@@ -31,7 +31,7 @@ class TestD1 {
 
   constructor() {
     this.sqlite.exec('PRAGMA foreign_keys=ON');
-    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash']) {
+    for (const name of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0007_source_change_outbox']) {
       this.sqlite.exec(readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8'));
     }
   }
@@ -165,8 +165,8 @@ test('concurrent identical manual source sync commits once and returns a hash hi
   assert.equal(accepted.data.removed, 1);
   assert.equal(busy.response.headers.get('Retry-After'), '1');
   assert.equal(view.db.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 1);
-  assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n) - before, 3,
-    'one source row update, one insert and one delete are committed');
+  assert.equal(Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n) - before, 5,
+    'source update, insert, delete, durable notification and delivery acknowledgment');
   const after = Number(view.db.sqlite.prepare('SELECT total_changes() AS n').get()!.n);
   const retry = await view.send('/api/subs/sync', payload);
   assert.equal(retry.response.status, 200);

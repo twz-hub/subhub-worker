@@ -5,6 +5,7 @@ import { probeTcpHost } from './health-probe';
 import { id, now, parseJSON, PublicError, str, timestamp } from './util';
 import { remoteHttpEnabled } from './outbound-policy';
 import { planHealthProbeBatch } from './health-probe-scheduler';
+import type { ProbeFairness } from './probe-fairness';
 import { markManualDisable } from './node-health-history';
 import { evaluateHealthGovernance, isAutomaticIsolation } from './health-governance';
 
@@ -30,11 +31,13 @@ export async function queueChecks(env: Env, reason: string, ids?: string[]) {
     await env.CLOUD.reserveHealthQueue(nodes.length);
   }
   const jobId = id(), current = Math.floor(Date.now() / 1000), checkedAt = now();
+  const available = new Set(nodes.map(node => str(node.id)));
+  const order = ids ? [...new Set(ids)].filter(nodeId => available.has(nodeId)) : [...available];
   const result = await env.DB.batch([
     env.DB.prepare("INSERT OR IGNORE INTO health_jobs(id,state,reason,created,updated_at,total) VALUES(?,'running',?,?,?,?)")
       .bind(jobId, reason, checkedAt, current, nodes.length),
-    env.DB.prepare(`INSERT INTO health_items(job_id,node_id) SELECT ?,value FROM json_each(?)
-      WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running')`).bind(jobId, JSON.stringify(nodes.map(n => n.id)), jobId),
+    env.DB.prepare(`INSERT INTO health_items(job_id,node_id,probe_order) SELECT ?,value,key FROM json_each(?)
+      WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running')`).bind(jobId, JSON.stringify(order), jobId),
     env.DB.prepare(`INSERT INTO settings(key,value)
       SELECT 'last_check',? WHERE EXISTS(SELECT 1 FROM health_jobs WHERE id=? AND state='running')
       ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
@@ -45,15 +48,24 @@ export async function queueChecks(env: Env, reason: string, ids?: string[]) {
   return { queued: true, checking: true, job_id: jobId, total: nodes.length };
 }
 
-export async function planScheduledHealthChecks(env: Env, intervalMinutes: number, nowMs: number, budgetSlots: number) {
-  const rows = (await env.DB.prepare(`SELECT id,status,last_check,history,fail_streak,disabled,pinned FROM nodes ORDER BY id LIMIT 5000`).all<any>()).results;
+export async function planScheduledHealthChecks(env: Env, intervalMinutes: number, nowMs: number, budgetSlots: number, previous?: ProbeFairness) {
+  const rows = (await env.DB.prepare(`SELECT id,source,status,last_check,history,fail_streak,disabled,pinned FROM nodes ORDER BY id LIMIT 5000`).all<any>()).results;
+  const sources = await env.DB.prepare(`SELECT id,node_ids FROM subscriptions ORDER BY id LIMIT 256`).all<{ id: string; node_ids: string }>();
+  const ownership = new Map<string, string>();
+  for (const source of sources.results) {
+    const ids = parseJSON<unknown>(source.node_ids, []);
+    if (!Array.isArray(ids)) continue;
+    for (const nodeId of ids.slice(0, 5000)) {
+      if (typeof nodeId === 'string' && !ownership.has(nodeId)) ownership.set(nodeId, source.id);
+    }
+  }
   return planHealthProbeBatch(rows.map(row => {
     const history = parseJSON<unknown>(row.history, null);
-    return { id: String(row.id), status: typeof row.status === 'string' ? row.status : null,
+    return { id: String(row.id), sourceId: ownership.get(row.id) ?? null, status: typeof row.status === 'string' ? row.status : null,
       checkedAtMs: timestamp(str(row.last_check)) * 1000, failStreak: Number.isSafeInteger(row.fail_streak) ? row.fail_streak : 0,
       disabled: Number(row.disabled) === 1, autoIsolated: isAutomaticIsolation(history),
       pinned: Number(row.pinned) === 1 };
-  }), intervalMinutes, nowMs, budgetSlots);
+  }), intervalMinutes, nowMs, budgetSlots, previous);
 }
 
 export async function queueScheduledHealthChecks(env: Env, ids: string[]) {
@@ -76,10 +88,12 @@ export async function advanceChecks(env: Env) {
   let leaseReleased = false;
   try {
     const st = await getSettings(env);
-    const items = (await env.DB.prepare(`SELECT node_id FROM health_items WHERE job_id=? AND done=0 ORDER BY node_id LIMIT ?`)
+    const items = (await env.DB.prepare(`SELECT node_id FROM health_items WHERE job_id=? AND done=0 ORDER BY probe_order,node_id LIMIT ?`)
       .bind(job.id, Math.min(3, Math.max(1, st.check_concurrency))).all()).results;
-    const nodes = (await env.DB.prepare('SELECT * FROM nodes WHERE id IN (SELECT value FROM json_each(?))')
-      .bind(JSON.stringify(items.map(i => i.node_id))).all()).results.map(parseNode);
+    const nodeRows = (await env.DB.prepare('SELECT * FROM nodes WHERE id IN (SELECT value FROM json_each(?))')
+      .bind(JSON.stringify(items.map(i => i.node_id))).all()).results;
+    const byId = new Map(nodeRows.map(row => [str(row.id), parseNode(row)]));
+    const nodes = items.map(item => byId.get(str(item.node_id))).filter((node): node is NodeRecord => Boolean(node));
     const results = await Promise.all(nodes.map(async node => ({ node, result: await probe(node, st.check_timeout_s) })));
     let alive = 0, dead = 0, skipped = items.length - nodes.length, disabled = 0;
     const statements: D1PreparedStatement[] = [];

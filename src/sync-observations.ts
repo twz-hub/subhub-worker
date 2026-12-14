@@ -25,6 +25,7 @@ export interface SourceMutationWindow {
 const changeFields = ['added', 'removed', 'renamed', 'retained', 'linked', 'unlinked', 'nameConflicts'] as const;
 export type SourceChangeCounts = Record<typeof changeFields[number], number>;
 export interface SourceChangeNotice {
+  deliveryId?: number;
   type: 'source_content_changed';
   sourceId: string;
   at: number;
@@ -32,6 +33,7 @@ export interface SourceChangeNotice {
 }
 
 export interface SyncObservationsState {
+  lastDeliveryId: number;
   sources: Record<string, SourceSyncObservation>;
   mutationWindow: SourceMutationWindow;
   changes: SourceChangeNotice[];
@@ -50,6 +52,13 @@ function emptyObservation(): SourceSyncObservation {
 
 function safeObject<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
+}
+
+export function normalizeChangeCounts(value: unknown): SourceChangeCounts | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const counts = value as SourceChangeCounts;
+  if (!changeFields.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0 && counts[key] <= 5000)) return null;
+  return Object.fromEntries(changeFields.map(key => [key, counts[key]])) as SourceChangeCounts;
 }
 
 export function normalizeSyncObservations(input: unknown): SyncObservationsState {
@@ -88,13 +97,14 @@ export function normalizeSyncObservations(input: unknown): SyncObservationsState
     ? state.mutationWindow as Record<string, unknown> : {};
   const changes: SourceChangeNotice[] = [];
   if (Array.isArray(state.changes)) for (const item of state.changes.slice(-SOURCE_SYNC_LIMIT)) {
+    const counts = normalizeChangeCounts(item?.counts);
     if (item?.type !== 'source_content_changed' || typeof item.sourceId !== 'string' || !validSourceId(item.sourceId) ||
-        !validTimestamp(item.at) || !item.counts || !changeFields.every(key => Number.isSafeInteger(item.counts[key]) &&
-          item.counts[key] >= 0 && item.counts[key] <= 5000)) continue;
-    const counts = Object.fromEntries(changeFields.map(key => [key, item.counts[key]])) as SourceChangeCounts;
-    changes.push({ type: 'source_content_changed', sourceId: item.sourceId, at: item.at, counts });
+        !validTimestamp(item.at) || !counts) continue;
+    const deliveryId = safeCounter(item.deliveryId);
+    changes.push({ type: 'source_content_changed', sourceId: item.sourceId, at: item.at, counts,
+      ...(deliveryId ? { deliveryId } : {}) });
   }
-  return { sources, changes, mutationWindow: {
+  return { sources, changes, lastDeliveryId: safeCounter(state.lastDeliveryId), mutationWindow: {
     startedAt: validTimestamp(rawWindow.startedAt) ? rawWindow.startedAt : 0,
     count: Math.min(SOURCE_MUTATION_LIMIT, safeCounter(rawWindow.count)),
   } };

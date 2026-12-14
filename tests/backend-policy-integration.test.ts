@@ -20,12 +20,13 @@ const { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS } = await import('../src/au
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
-  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes'];
+  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
+  '/subs/changes/delivery', '/ops/capacity-alerts', '/health/probe-decisions'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity', '0007_source_change_outbox']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -111,7 +112,44 @@ test('export preflight uses actual template selection, rejects ambiguous paginat
   const next = await (await view.call(path + '?format=links&offset=1', 'admin')).json() as any;
   assert.equal(next.reports[0].nextOffset, null);
   assert.equal(next.reports[0].checks[0].id, 'node-us');
+  const profile = await view.call(path + '?client=singbox&version=1.12.3', 'admin');
+  assert.equal(profile.status, 200);
+  const profileReport = await profile.json() as any;
+  assert.deepEqual(profileReport.clientProfile, { client: 'singbox', version: '1.12', format: 'singbox',
+    scope: 'conservative_backend_policy', protocols: ['ss', 'vmess', 'trojan', 'http', 'socks5', 'vless', 'hysteria', 'hysteria2', 'tuic', 'anytls'], reviewNetworks: [] });
+  assert.doesNotMatch(JSON.stringify(profileReport), /PRIVATE|endpoint|\.invalid|password|fingerprint/);
   assert.equal(view.changes(), before);
+});
+
+test('capacity alert actions persist across coordinator restart and never expose threshold suggestions as mutations', async context => {
+  const view = fixture(context);
+  const day = new Date(Date.now()).toISOString().slice(0, 10);
+  view.stored.set('usage', { day, rows_read: 3_600_000, rows_written: 40_500 });
+  view.restart();
+  const initial = await view.call('/api/ops/capacity-alerts?days=7', 'admin');
+  assert.equal(initial.status, 200);
+  const report = await initial.json() as any;
+  assert.equal(report.incidents.length, 2);
+  assert.equal(report.requestedDays, 7);
+  const incidentId = report.incidents[0].id;
+  const incidentResource = report.incidents[0].resource;
+  const silence = await view.call('/api/ops/capacity-alerts', 'admin', { action: 'silence', id: incidentId, minutes: 15 });
+  assert.equal(silence.status, 200);
+  assert.equal((await silence.json() as any).incidents.find((row: any) => row.id === incidentId).status, 'silenced');
+  view.restart();
+  const restored = await (await view.call('/api/ops/capacity-alerts', 'admin')).json() as any;
+  assert.equal(restored.incidents.find((row: any) => row.id === incidentId).status, 'silenced');
+  assert.equal((await view.call('/api/ops/capacity-alerts?days=1&days=2', 'admin')).status, 400);
+  assert.equal((await view.call('/api/ops/capacity-alerts?unknown=1', 'admin')).status, 400);
+  const observability = await (await view.call('/api/ops/observability', 'admin')).json() as any;
+  assert.ok(observability.capacity.resources.some((resource: any) => resource.id === incidentResource));
+  assert.equal(observability.capacity.incidents.find((row: any) => row.id === incidentId).status, 'silenced');
+  assert.equal(observability.capacity.alerts.some((alert: any) => alert.resource === incidentResource), false);
+  const resume = await view.call('/api/ops/capacity-alerts', 'admin', { action: 'resume', id: incidentId });
+  assert.equal(resume.status, 200);
+  const resumed = await resume.json() as any;
+  assert.equal(resumed.incidents.find((row: any) => row.id === incidentId).status, 'open');
+  assert.equal(resumed.suggestions[0].actionable, false);
 });
 
 test('new second-phase preview routes remain administrator-only, bounded and non-mutating', async context => {

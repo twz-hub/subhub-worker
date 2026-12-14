@@ -19,6 +19,7 @@ import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
+import type { ProbeFairness } from './probe-fairness';
 import type { apiRateLimitView } from './api-rate-limits';
 import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
@@ -26,6 +27,7 @@ import type { evaluateAuditAlerts } from './audit-alerts';
 import type { compareConfigSnapshots } from './config-snapshot-diff';
 import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, getRecoveryDrill } from './recovery-plan';
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
+import type { CapacityAction, capacityAlertView } from './capacity-alerts';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -224,6 +226,8 @@ export interface CloudRuntime {
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
+  capacityAlerts?(): Omit<ReturnType<typeof capacityAlertView>, 'state'>;
+  capacityAlertAction?(action: CapacityAction, id: string, minutes?: unknown): Omit<ReturnType<typeof capacityAlertView>, 'state'>;
   smartGroups?(): SmartGroupsPolicy;
   setSmartGroups?(policy: SmartGroupsPolicy): void;
   stagedSyncStatus?(): ReturnType<StagedSync['status']>;
@@ -279,6 +283,8 @@ export interface CloudRuntime {
   status(settings: Settings): Record<string, unknown>;
   recordSourceSync?(id: string, outcome: SourceSyncOutcome, counts?: SourceChangeCounts): void;
   sourceChanges?(): SourceChangeNotice[];
+  probeDecisions?(): ProbeFairness['recent'];
+  deliverSourceChanges?(): Promise<void>;
   forgetSourceSync?(id: string): void;
   sourceSyncStatus?(id: string): SourceSyncObservation & { scheduledAttemptAt: number | null; quotaPausedUntil: number };
   sourceGovernanceStatus?(id: string): { tier: 'trusted' | 'normal' | 'degraded' | 'probation' | 'suspended'; qualityWeight: number;
