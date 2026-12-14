@@ -232,7 +232,8 @@ test('automatic backup stores per-chunk hashes and recovery-point inspection ide
   await saveAutoBackup(env);
   const backupDay = JSON.parse(db.rows("SELECT value FROM settings WHERE key='last_backup_date'")[0].value);
   assert.equal(backupDay, '2026-12-15', 'the settings audit and the backup use the same Shanghai calendar day');
-  const name = 'subhub-auto-' + backupDay.replace(/-/g, '') + '.json';
+  const { name } = db.rows('SELECT name FROM backups')[0];
+  assert.equal(name, 'subhub-auto-' + backupDay.replace(/-/g, '') + '.json');
   const chunks = db.rows('SELECT part,body,sha256 FROM backup_chunks WHERE name=? ORDER BY part', name);
   assert.ok(chunks.length > 0);
   assert.ok(chunks.every(chunk => chunk.sha256 === createHash('sha256').update(chunk.body).digest('hex')));

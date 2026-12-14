@@ -27,7 +27,8 @@ function fixture(context: TestContext) {
   context.mock.method(Date, 'now', () => time);
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash',
+    '0005_backup_integrity', '0007_source_change_outbox', '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -59,10 +60,17 @@ function fixture(context: TestContext) {
   for (const phase of Object.keys(scheduler.due) as Array<keyof typeof scheduler.due>) scheduler.due[phase] = time + 12 * 3600_000;
   const stored = new Map<string, unknown>([['scheduler', scheduler]]);
   let alarm: number | null = null;
+  let failInbox = false, interruptDelivery = false;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
-    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    put: async (values: Record<string, unknown>) => {
+      if (failInbox && (values['sync-observations'] as any)?.lastDeliveryId) {
+        failInbox = false;
+        throw new Error('synthetic_inbox_failure');
+      }
+      for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value));
+    },
     delete: async (keys: string[]) => { for (const key of keys) stored.delete(key); },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
@@ -79,6 +87,15 @@ function fixture(context: TestContext) {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
   };
   return { sqlite, stored, queries, changes, call,
+    async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
+    failInboxOnce() { failInbox = true; },
+    async interruptAfterCommit() {
+      const internal = coordinator as any;
+      await internal.ready;
+      internal.application.CLOUD.deliverSourceChanges = async () => { interruptDelivery = true; };
+    },
+    interrupted: () => interruptDelivery,
+    async tick(delay: number) { time += delay; await coordinator.alarm(); },
     source: () => sqlite.prepare('SELECT * FROM subscriptions WHERE id=?').get('source')!,
     status: async () => (await call('/api/subs/sync/staged')).json() as Promise<any>,
     restart() { coordinator = new SubHubCoordinator(state, env); },
@@ -86,6 +103,266 @@ function fixture(context: TestContext) {
     async step() { assert.notEqual(alarm, null); time = Math.max(time + 1000, alarm!); await coordinator.alarm(); },
   };
 }
+
+test('D1 source changes left before coordinator delivery are replayed on alarm after restart', async context => {
+  const view = fixture(context), path = '/api/subs/changes/delivery';
+  await view.interruptAfterCommit();
+  const sync = await view.call('/api/subs/sync', { id: 'source', value: links(1) });
+  assert.equal(sync.status, 200);
+  assert.equal(view.interrupted(), true);
+  assert.equal(view.source().content_hash, await sha256(links(1)));
+  assert.equal((await (await view.call(path)).json() as any).deliveries[0].status, 'pending');
+  view.stored.delete('sync-observations');
+  view.restart();
+  await view.tick(1000);
+  const changes = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].counts.added, 1);
+  const status = await (await view.call(path + '?sourceId=source')).json() as any;
+  assert.equal(status.deliveries[0].status, 'delivered');
+  assert.equal(status.deliveries[0].deliveryId, changes[0].deliveryId);
+  assert.doesNotMatch(JSON.stringify(status), /PRIVATE|TOKEN|example\.invalid|fingerprint|[a-f0-9]{64}/);
+  assert.equal((await view.call(path + '?sourceId=a&sourceId=b')).status, 400);
+  await view.call('/api/subs/delete', { id: 'source' });
+  assert.deepEqual((await (await view.call(path)).json() as any).deliveries, []);
+});
+
+test('inbox write failure retries in order, persists backoff and does not duplicate equal bodies', async context => {
+  const view = fixture(context), path = '/api/subs/changes/delivery';
+  view.failInboxOnce();
+  const input = { id: 'source', value: links(2) };
+  assert.equal((await view.call('/api/subs/sync', input)).status, 200);
+  const failed = (await (await view.call(path)).json() as any).deliveries[0];
+  assert.equal(failed.status, 'retrying');
+  assert.equal(failed.failure, 'INBOX_UNAVAILABLE');
+  assert.equal(failed.nextAttemptAt, view.time() + 30_000);
+  assert.equal((await (await view.call('/api/subs/sync', input)).json() as any).unchanged, true);
+  assert.equal((await view.call('/api/subs/sync', { ...input, value: links(3) })).status, 200);
+  view.restart();
+  await view.tick(29_999);
+  assert.deepEqual((await (await view.call('/api/subs/changes')).json() as any).changes, []);
+  await view.tick(1);
+  const notices = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.deepEqual(notices.map((item: any) => item.counts.added), [1, 2]);
+  assert.deepEqual((await (await view.call(path)).json() as any).deliveries.map((item: any) => item.attempts), [1, 2]);
+});
+
+test('lost D1 acknowledgment retries only the receipt after a persisted inbox watermark', async context => {
+  const view = fixture(context);
+  view.sqlite.exec(`CREATE TRIGGER fail_ack BEFORE UPDATE OF delivered_at ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'lost_ack'); END`);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(2) })).status, 200);
+  const row = () => view.sqlite.prepare('SELECT attempts,delivered_at,failure FROM source_change_outbox').get()!;
+  assert.equal(row().failure, 'ACK_UNAVAILABLE');
+  const before = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.equal(before.length, 1);
+  view.sqlite.exec('DROP TRIGGER fail_ack');
+  view.restart();
+  await view.tick(30_000);
+  assert.equal(row().attempts, 2);
+  assert.ok(row().delivered_at);
+  assert.deepEqual((await (await view.call('/api/subs/changes')).json() as any).changes, before);
+});
+
+test('outbox insert failure rolls back the source, membership and node changes as one transaction', async context => {
+  const view = fixture(context), before = view.source();
+  view.sqlite.exec(`CREATE TRIGGER fail_insert BEFORE INSERT ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'outbox_failed'); END`);
+  const response = await view.call('/api/subs/sync', { id: 'source', value: links(2) });
+  assert.ok(response.status >= 500);
+  assert.deepEqual(view.source(), before);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM nodes').get()!.n, 0);
+  assert.deepEqual((await (await view.call('/api/subs/changes')).json() as any).changes, []);
+});
+
+test('a malformed outbox row is quarantined without blocking later valid notices', async context => {
+  const view = fixture(context);
+  view.sqlite.prepare('INSERT INTO source_change_outbox(source_id,created_at,counts) VALUES(?,?,?)')
+    .run('source', Date.parse('2026-12-12T12:00:00Z'), '{}');
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  const changes = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.equal(changes.length, 1);
+  const deliveries = (await (await view.call('/api/subs/changes/delivery')).json() as any).deliveries;
+  assert.deepEqual(deliveries.map((row: any) => row.status), ['delivered', 'failed']);
+  assert.equal(deliveries[1].failure, 'INVALID_NOTICE');
+  assert.equal(deliveries[1].quarantinedAt, view.time());
+  assert.equal(deliveries[1].nextAutomaticRedriveAt, null);
+  await view.tick(24 * 3600_000);
+  assert.equal(view.sqlite.prepare("SELECT attempts FROM source_change_outbox WHERE failure='INVALID_NOTICE'").get()!.attempts, 1);
+});
+
+const deadLetterPath = '/api/subs/changes/dead-letters';
+
+test('dead letter actions and queries require admin before reading or mutating the queue', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const base of [deadLetterPath, '/api/v1/subs/changes/dead-letters']) {
+    for (const account of [null, 'reader']) {
+      for (const action of ['', '/replay', '/discard']) {
+        const body = action ? { deliveryId: 1, confirmed: true } : undefined;
+        assert.equal((await view.call(base + action, body, account)).status, account ? 403 : 401);
+      }
+    }
+  }
+  assert.ok(view.queries.every(sql => !sql.includes('source_change_outbox')));
+  assert.equal(view.changes(), before);
+});
+
+test('dead letter pages use an exclusive cursor and only confirmed discard can remove a malformed notice', async context => {
+  const view = fixture(context);
+  const insert = view.sqlite.prepare('INSERT INTO source_change_outbox(source_id,created_at,counts) VALUES(?,?,?)');
+  for (let index = 0; index < 3; index++) insert.run('source', view.time(), 'PRIVATE_NOTICE');
+  await view.tick(1000);
+  const before = view.changes();
+  const page = await (await view.call(`${deadLetterPath}?sourceId=source&limit=2`)).json() as any;
+  assert.deepEqual(page.deadLetters.map((row: any) => row.deliveryId), [3, 2]);
+  assert.ok(page.deadLetters.every((row: any) => !row.replayable && row.failure === 'INVALID_NOTICE'));
+  assert.equal(page.nextBefore, 2);
+  assert.doesNotMatch(JSON.stringify(page), /PRIVATE|TOKEN|example\.invalid|counts/);
+  const last = await (await view.call(`${deadLetterPath}?limit=2&before=${page.nextBefore}`)).json() as any;
+  assert.deepEqual(last.deadLetters.map((row: any) => row.deliveryId), [1]);
+  assert.equal(last.nextBefore, null);
+  for (const query of ['unknown=1', 'limit=0', 'limit=101', 'limit=1&limit=1', 'before=1e3', 'sourceId=']) {
+    assert.equal((await view.call(`${deadLetterPath}?${query}`)).status, 400);
+  }
+  const confirmed = { deliveryId: 1, confirmed: true };
+  for (const body of [{ deliveryId: 1 }, { ...confirmed, confirmed: 'true' }, { ...confirmed, extra: 1 }, { ...confirmed, deliveryId: '1' }]) {
+    assert.equal((await view.call(`${deadLetterPath}/discard`, body)).status, 400);
+  }
+  assert.equal((await view.call(`${deadLetterPath}/replay`, confirmed)).status, 400);
+  assert.equal(view.changes(), before);
+  assert.equal((await view.call('/api/v1/subs/changes/dead-letters/discard', confirmed)).status, 200);
+  assert.equal((await view.call(`${deadLetterPath}/discard`, confirmed)).status, 400);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 2);
+  await view.waitForAudit();
+  view.restart();
+  const audit = await (await view.call('/api/audit')).json() as any;
+  assert.equal(audit.chainIntegrity, 'verified');
+  assert.ok(audit.entries.some((entry: any) => entry.action === `POST ${deadLetterPath}/discard` && entry.status === 200));
+  assert.ok(audit.entries.some((entry: any) => entry.action === `POST ${deadLetterPath}/replay` && entry.status === 400));
+  assert.doesNotMatch(JSON.stringify(audit.entries), /PRIVATE|deliveryId|confirmed/);
+});
+
+test('inbox dead letters requeue atomically beyond the receipt watermark and cannot replay twice', async context => {
+  const view = fixture(context);
+  const sync = (size: number) => view.call('/api/subs/sync', { id: 'source', value: links(size) });
+  const notices = async () => (await (await view.call('/api/subs/changes')).json() as any).changes;
+  view.failInboxOnce();
+  assert.equal((await sync(1)).status, 200);
+  for (let retry = 1; retry <= 7; retry++) {
+    view.failInboxOnce();
+    await view.tick(30_000 * 2 ** (retry - 1));
+  }
+  const queue = await (await view.call(deadLetterPath)).json() as any;
+  assert.equal(queue.deadLetters.length, 1);
+  const [dead] = queue.deadLetters;
+  assert.equal(dead.attempts, 8);
+  assert.equal(dead.failure, 'DEAD_LETTER_INBOX_UNAVAILABLE');
+  assert.equal(dead.replayable, true);
+  assert.equal((await sync(3)).status, 200);
+  const [later] = await notices();
+  assert.ok(later.deliveryId > dead.deliveryId);
+  const body = { deliveryId: dead.deliveryId, confirmed: true };
+  const replay = `${deadLetterPath}/replay`;
+  assert.equal((await view.call(replay, { ...body, confirmed: false })).status, 400);
+  assert.equal((await view.call(`${replay}?confirm=1`, body)).status, 400);
+  view.sqlite.exec(`CREATE TRIGGER fail_delete BEFORE DELETE ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'rolled_back'); END`);
+  assert.ok((await view.call(replay, body)).status >= 500);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 2);
+  view.sqlite.exec('DROP TRIGGER fail_delete');
+  const result = await (await view.call(replay, body)).json() as any;
+  assert.equal(result.originalDeliveryId, dead.deliveryId);
+  assert.ok(result.deliveryId > later.deliveryId);
+  assert.equal(result.status, 'requeued');
+  assert.deepEqual((await notices()).map((row: any) => [row.deliveryId, row.counts.added]), [[result.deliveryId, 1], [later.deliveryId, 2]]);
+  assert.equal((await view.call(replay, body)).status, 400);
+  assert.equal((await view.call(`${deadLetterPath}/discard`, { ...body, deliveryId: later.deliveryId })).status, 400);
+  assert.deepEqual((await (await view.call(deadLetterPath)).json() as any).deadLetters, []);
+  const audit = await (await view.call('/api/audit')).json() as any;
+  assert.ok(audit.entries.some((entry: any) => entry.action === `POST ${replay}` && entry.status === 200));
+});
+
+test('replaying an exhausted acknowledgment keeps its identifier and never inserts a second inbox notice', async context => {
+  const view = fixture(context);
+  view.sqlite.exec(`CREATE TRIGGER fail_ack BEFORE UPDATE OF delivered_at ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'lost_ack'); END`);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(2) })).status, 200);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  await view.tick(30_000);
+  const [dead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(dead.failure, 'DEAD_LETTER_ACK_UNAVAILABLE');
+  const before = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.equal(before.length, 1);
+  view.sqlite.exec('DROP TRIGGER fail_ack');
+  view.restart();
+  const response = await view.call(`${deadLetterPath}/replay`, { deliveryId: dead.deliveryId, confirmed: true });
+  assert.equal((await response.json() as any).deliveryId, dead.deliveryId);
+  assert.deepEqual((await (await view.call('/api/subs/changes')).json() as any).changes, before);
+  assert.equal(view.sqlite.prepare('SELECT delivered_at FROM source_change_outbox').get()!.delivered_at, view.time());
+});
+
+test('inbox dead letters redrive with a new id after restart and increase the bounded backoff round', async context => {
+  const view = fixture(context);
+  view.failInboxOnce();
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const [dead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(dead.attempts, 8);
+  assert.equal(dead.automaticRedriveAttempts, 0);
+  assert.equal(dead.nextAutomaticRedriveAt, view.time() + 30_000);
+  assert.equal(dead.quarantinedAt, null);
+  view.restart();
+  await view.tick(29_999);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 1);
+  view.failInboxOnce();
+  await view.tick(1);
+  const [redriven] = view.sqlite.prepare('SELECT id,attempts,redrive_attempts,failure,next_at FROM source_change_outbox').all() as any[];
+  assert.ok(redriven.id > dead.deliveryId);
+  assert.equal(redriven.attempts, 1);
+  assert.equal(redriven.redrive_attempts, 1);
+  assert.equal(redriven.failure, 'INBOX_UNAVAILABLE');
+  assert.equal(redriven.next_at, view.time() + 30_000);
+  assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS n FROM source_change_outbox').get()!.n, 1);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const [laterDead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(laterDead.deliveryId, redriven.id);
+  assert.equal(laterDead.automaticRedriveAttempts, 1);
+  assert.equal(laterDead.nextAutomaticRedriveAt, view.time() + 60_000);
+});
+
+test('acknowledgment dead letters automatically retry the same id and quarantine when the budget is exhausted', async context => {
+  const view = fixture(context);
+  view.sqlite.exec(`CREATE TRIGGER fail_ack BEFORE UPDATE OF delivered_at ON source_change_outbox BEGIN SELECT RAISE(ABORT, 'lost_ack'); END`);
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(1) })).status, 200);
+  view.sqlite.exec('UPDATE source_change_outbox SET attempts=7');
+  await view.tick(30_000);
+  const [dead] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  const [notice] = (await (await view.call('/api/subs/changes')).json() as any).changes;
+  assert.equal(dead.deliveryId, notice.deliveryId);
+  assert.equal(dead.nextAutomaticRedriveAt, view.time() + 30_000);
+  view.sqlite.exec('DROP TRIGGER fail_ack');
+  view.restart();
+  await view.tick(30_000);
+  const [redriven] = view.sqlite.prepare('SELECT id,attempts,redrive_attempts,delivered_at FROM source_change_outbox').all() as any[];
+  assert.equal(redriven.id, dead.deliveryId);
+  assert.equal(redriven.attempts, 1);
+  assert.equal(redriven.redrive_attempts, 1);
+  assert.equal(redriven.delivered_at, view.time());
+
+  view.failInboxOnce();
+  assert.equal((await view.call('/api/subs/sync', { id: 'source', value: links(2) })).status, 200);
+  view.sqlite.prepare('UPDATE source_change_outbox SET attempts=7,redrive_attempts=3,next_at=? WHERE delivered_at IS NULL')
+    .run(view.time() + 30_000);
+  view.failInboxOnce();
+  await view.tick(30_000);
+  const [quarantined] = (await (await view.call(deadLetterPath)).json() as any).deadLetters;
+  assert.equal(quarantined.automaticRedriveAttempts, 3);
+  assert.equal(quarantined.nextAutomaticRedriveAt, null);
+  assert.equal(quarantined.quarantinedAt, view.time());
+  assert.equal((await view.call('/api/subs/changes/delivery')).status, 200);
+  await view.tick(24 * 3600_000);
+  assert.equal(view.sqlite.prepare('SELECT redrive_attempts,quarantined_at FROM source_change_outbox WHERE failure LIKE \'DEAD_LETTER_%\'').get()!.redrive_attempts, 3);
+});
 
 test('staged sync API rejects anonymous and ordinary users before reading source or staging body', async context => {
   const view = fixture(context), before = view.changes();

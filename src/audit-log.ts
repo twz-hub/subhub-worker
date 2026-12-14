@@ -24,6 +24,8 @@ const actions = new Set([
   'POST /api/health/scores/snapshot', 'POST /api/me/sessions/revoke',
   'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'GET /api/audit/export',
+  'POST /api/ops/capacity-alerts',
+  'POST /api/subs/changes/dead-letters/replay', 'POST /api/subs/changes/dead-letters/discard',
 ]);
 
 export interface AdminAuditEvent { action: string; status: number }

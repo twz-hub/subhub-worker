@@ -6,6 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { parse } from 'yaml';
 import { FINGERPRINT_VERSION } from '../src/parser';
+import { allocateProbes, normalizeProbeFairness } from '../src/probe-fairness';
+import { createSchedulerState } from '../src/scheduler';
 import type { Env } from '../src/types';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -20,12 +22,14 @@ const { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS } = await import('../src/au
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
-  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes'];
+  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
+  '/subs/changes/delivery', '/ops/capacity-alerts', '/health/probe-decisions', '/health/probe-fairness'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   context.after(() => sqlite.close());
-  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity']) {
+  for (const migration of ['0001_initial', '0002_free_indexes', '0003_subscription_access', '0004_subscription_content_hash', '0005_backup_integrity', '0006_backup_chunk_integrity', '0007_source_change_outbox',
+    '0008_health_probe_order', '0009_source_change_dead_letters', '0010_source_change_auto_redrive']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), 'utf8'));
   }
   for (const [account, role] of [['admin', 'admin'], ['reader', 'user']]) sqlite.prepare(
@@ -53,20 +57,29 @@ function fixture(context: TestContext) {
     return statement;
   }, batch: async (statements: Array<{ all(): Promise<unknown> }>) => Promise.all(statements.map(statement => statement.all())) };
   const stored = new Map<string, unknown>();
+  let rejectCapacityWrite = false;
   let alarm: number | null = null;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
-    put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
+    put: async (values: Record<string, unknown>) => {
+      if (rejectCapacityWrite && values['capacity-alerts']) {
+        rejectCapacityWrite = false;
+        throw new Error('CAPACITY_STORE_UNAVAILABLE');
+      }
+      for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value));
+    },
     delete: async (keys: string[]) => { for (const key of keys) stored.delete(key); },
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
   } } as unknown as DurableObjectState;
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
   return { sqlite, queries, changes, stored, restart() { coordinator = new SubHubCoordinator(state, env); },
+    failCapacityWrite() { rejectCapacityWrite = true; },
     async waitForAudit() { await (coordinator as unknown as { auditPersistence: Promise<void> }).auditPersistence; },
-    call(path: string, account?: string, body?: unknown, requestOrigin = origin) {
+    call(path: string, account?: string, body?: unknown, requestOrigin = origin, userAgent?: string) {
       const headers = new Headers({ Origin: requestOrigin });
+      if (userAgent) headers.set('User-Agent', userAgent);
       if (account) {
         const payload = Buffer.from(JSON.stringify({ id: account, version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
         headers.set('Cookie', '__Host-subhub_panel=' + payload + '.' + createHmac('sha256', secret).update(payload).digest('hex'));
@@ -85,6 +98,7 @@ test('backend policy APIs authorize legacy and v1 aliases before reading invento
   for (const path of ['/api/distribution/template', '/api/config/rollback', '/api/alerts/channels/preview']) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, {})).status, account ? 403 : 401);
   }
+  for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/export/profiles/migrate', account, { profile: {} })).status, account ? 403 : 401);
   for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/subs/failover/preview', account, { policy: {} })).status, account ? 403 : 401);
   assert.ok(view.queries.every(query => !/FROM (nodes|subscriptions)/.test(query)));
   assert.equal(view.changes(), before);
@@ -111,7 +125,183 @@ test('export preflight uses actual template selection, rejects ambiguous paginat
   const next = await (await view.call(path + '?format=links&offset=1', 'admin')).json() as any;
   assert.equal(next.reports[0].nextOffset, null);
   assert.equal(next.reports[0].checks[0].id, 'node-us');
+  const profile = await view.call(path + '?client=singbox&version=1.12.3', 'admin');
+  assert.equal(profile.status, 200);
+  const profileReport = await profile.json() as any;
+  assert.deepEqual(profileReport.clientProfile, { schemaVersion: 2, profileId: 'singbox-1-12', revision: 1,
+    client: 'singbox', version: '1.12', format: 'singbox',
+    scope: 'conservative_backend_policy', protocols: ['ss', 'vmess', 'trojan', 'http', 'socks5', 'vless', 'hysteria', 'hysteria2', 'tuic', 'anytls'], reviewNetworks: [] });
+  assert.doesNotMatch(JSON.stringify(profileReport), /PRIVATE|endpoint|\.invalid|password|fingerprint/);
+  const detected = await view.call(path + '?client=auto', 'admin', undefined, origin, 'Clash/1.18.0');
+  assert.equal(detected.status, 200);
+  const detectedReport = await detected.json() as any;
+  assert.equal(detectedReport.clientProfile.profileId, 'clash-1-18');
+  assert.deepEqual(detectedReport.clientDetection, { source: 'user_agent_signature', verified: false });
+  assert.equal((await view.call(path + '?client=auto', 'admin', undefined, origin, 'UnknownClient/1.18')).status, 400);
+  const explicit = await view.call(path + '?client=singbox&version=1.12', 'admin', undefined, origin, 'Clash/1.18.0');
+  assert.equal((await explicit.json() as any).clientProfile.profileId, 'singbox-1-12');
+  const legacyProfile = { client: 'singbox', version: '1.12', format: 'singbox', scope: 'conservative_backend_policy',
+    protocols: ['ss', 'vmess', 'trojan', 'http', 'socks5', 'vless', 'hysteria', 'hysteria2', 'tuic', 'anytls'], reviewNetworks: [] };
+  const migrated = await view.call('/api/export/profiles/migrate', 'admin', { profile: legacyProfile });
+  assert.equal(migrated.status, 200);
+  const migratedProfile = (await migrated.json() as any).clientProfile;
+  assert.equal(migratedProfile.schemaVersion, 2);
+  assert.equal(migratedProfile.profileId, 'singbox-1-12');
+  assert.deepEqual((await (await view.call('/api/export/profiles/migrate', 'admin', { profile: migratedProfile })).json() as any).clientProfile,
+    migratedProfile);
+  assert.equal((await view.call('/api/export/profiles/migrate?extra=1', 'admin', { profile: legacyProfile })).status, 400);
+  assert.equal((await view.call('/api/export/profiles/migrate', 'admin', { profile: { ...legacyProfile, protocols: ['ss'] } })).status, 400);
   assert.equal(view.changes(), before);
+});
+
+test('negotiated downloads recheck client capabilities, omit unsupported nodes and preserve the default export', async context => {
+  const view = fixture(context);
+  const path = '/api/v1/export/profiles/negotiate';
+  const input = { client: 'auto', capabilities: { protocols: ['trojan'], networks: ['tcp'] } };
+  const run = (options = {}) => view.call(path, 'admin', { ...input, ...options }, origin, 'clash/1.18.2 PRIVATE_BUILD');
+  for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, input)).status, account ? 403 : 401);
+  assert.equal((await run({ strategy: 'strip_tls' })).status, 400);
+  assert.equal((await view.call(path + '?download=1', 'admin', input)).status, 400);
+  assert.equal(view.queries.some(sql => sql.includes('FROM nodes')), false);
+  const preview = await (await run()).json() as any;
+  assert.equal(preview.outcome, 'accepted');
+  assert.deepEqual(preview.nodeIds, ['node-jp', 'node-us']);
+  view.sqlite.prepare('UPDATE nodes SET detail=? WHERE id=?').run(JSON.stringify({ type: 'trojan', server: 'example.invalid',
+    port: 443, password: 'PRIVATE_PASSWORD_b', network: 'ws', 'ws-opts': { path: '/' } }), 'node-jp');
+  const before = view.changes();
+  const blocked = await run({ download: true });
+  assert.equal(blocked.status, 409);
+  const refusal = await blocked.json() as any;
+  assert.doesNotMatch(JSON.stringify(refusal), /PRIVATE|\.invalid/);
+  assert.deepEqual(refusal.report.excluded, [{ id: 'node-jp', codes: ['NETWORK_NOT_NEGOTIATED'] }]);
+  const response = await run({ strategy: 'omit_unsupported', download: true });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('X-Subhub-Export-Selection'), 'degraded');
+  assert.equal(response.headers.get('X-Subhub-Export-Excluded'), '1');
+  assert.match(response.headers.get('Content-Disposition')!, /clash-1-18\.yaml/);
+  const { proxies } = parse(await response.text());
+  assert.deepEqual(proxies.map((row: any) => [row.name, row.tls, row.password]), [['node-us', true, 'PRIVATE_PASSWORD_a']]);
+  const ordinary = parse(await (await view.call('/api/export/yaml', 'admin')).text());
+  assert.equal(ordinary.proxies.length, 2);
+  assert.equal(view.changes(), before);
+});
+
+test('capacity alert actions persist across coordinator restart and never expose threshold suggestions as mutations', async context => {
+  const view = fixture(context);
+  const day = new Date(Date.now()).toISOString().slice(0, 10);
+  view.stored.set('usage', { day, rows_read: 3_600_000, rows_written: 40_500 });
+  view.restart();
+  const initial = await view.call('/api/ops/capacity-alerts?days=7', 'admin');
+  assert.equal(initial.status, 200);
+  const report = await initial.json() as any;
+  assert.equal(report.incidents.length, 2);
+  assert.equal(report.scaleRecommendations.length, 2);
+  assert.ok(report.scaleRecommendations.every((item: any) => !item.automaticScaling && item.requiresOperatorReview));
+  assert.equal(report.executions.filter((item: any) => item.action === 'scale_recommendation').length, 2);
+  assert.equal(report.requestedDays, 7);
+  const incidentId = report.incidents[0].id;
+  const incidentResource = report.incidents[0].resource;
+  const silence = await view.call('/api/ops/capacity-alerts', 'admin', { action: 'silence', id: incidentId, minutes: 15 });
+  assert.equal(silence.status, 200);
+  assert.equal((await silence.json() as any).incidents.find((row: any) => row.id === incidentId).status, 'silenced');
+  view.restart();
+  const restored = await (await view.call('/api/ops/capacity-alerts', 'admin')).json() as any;
+  assert.equal(restored.incidents.find((row: any) => row.id === incidentId).status, 'silenced');
+  assert.equal(restored.executions.length, report.executions.length + 1);
+  assert.equal(restored.executions.at(-1).action, 'silence');
+  assert.equal(restored.executions.at(-1).incidentId, incidentId);
+  assert.equal((await view.call('/api/ops/capacity-alerts?days=1&days=2', 'admin')).status, 400);
+  assert.equal((await view.call('/api/ops/capacity-alerts?unknown=1', 'admin')).status, 400);
+  const observability = await (await view.call('/api/ops/observability', 'admin')).json() as any;
+  assert.ok(observability.capacity.resources.some((resource: any) => resource.id === incidentResource));
+  assert.equal(observability.capacity.incidents.find((row: any) => row.id === incidentId).status, 'silenced');
+  assert.equal(observability.capacity.alerts.some((alert: any) => alert.resource === incidentResource), false);
+  const resume = await view.call('/api/ops/capacity-alerts', 'admin', { action: 'resume', id: incidentId });
+  assert.equal(resume.status, 200);
+  const resumed = await resume.json() as any;
+  assert.equal(resumed.executions.at(-1).action, 'resume');
+  assert.equal(resumed.incidents.find((row: any) => row.id === incidentId).status, 'open');
+  assert.equal(resumed.suggestions[0].actionable, false);
+});
+
+test('capacity actions revalidate the target, persist before changing the guard and roll back after a restart', async context => {
+  const view = fixture(context);
+  const path = '/api/ops/capacity-alerts';
+  const get = async (url = path) => (await (await view.call(url, 'admin')).json() as any);
+  view.stored.set('usage', { day: new Date().toISOString().slice(0, 10), rows_read: 1234, rows_written: 40_500 });
+  view.restart();
+  const suggestion = (await get()).scaleRecommendations[0];
+  const apply = { action: 'apply_scale', id: suggestion.executionId, limit: suggestion.applicableLimit, confirmed: true };
+  for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, apply)).status, account ? 403 : 401);
+  for (const invalid of [{ confirmed: false }, { limit: 90_000 }, { limit: '54000' }, { extra: 1 }]) {
+    assert.equal((await view.call(path, 'admin', { ...apply, ...invalid })).status, 400);
+  }
+  view.failCapacityWrite();
+  assert.equal((await view.call(path, 'admin', apply)).status, 500);
+  assert.deepEqual((await get()).targets, []);
+  const results = await Promise.all([view.call(path, 'admin', apply), view.call(path, 'admin', apply)]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 429]);
+  await view.waitForAudit();
+  view.restart();
+  const increased = await get();
+  assert.equal(increased.resources[1].limit, 54_000);
+  assert.equal(increased.incidents.length, 0);
+  assert.equal((await get('/api/usage')).softLimits.rows_written, 54_000);
+  assert.equal((await get('/api/ops/observability')).capacity.resources[1].limit, 54_000);
+  const rollback = { action: 'rollback', id: increased.targets[0].executionId, confirmed: true };
+  assert.equal((await view.call(path, 'admin', { ...rollback, confirmed: false })).status, 400);
+  assert.equal((await view.call(path, 'admin', rollback)).status, 200);
+  assert.equal((await view.call(path, 'admin', rollback)).status, 400);
+  await view.waitForAudit();
+  view.restart();
+  const restored = await get();
+  assert.equal(restored.resources[1].limit, 45_000);
+  assert.equal(restored.incidents.length, 1);
+  assert.equal(restored.executions.find((row: any) => row.action === 'rollback').sourceExecutionId, rollback.id);
+  assert.equal((await get('/api/usage')).softLimits.rows_written, 45_000);
+  assert.equal((view.stored.get('audit-log') as any).entries.filter((entry: any) =>
+    entry.action === 'POST /api/ops/capacity-alerts' && entry.status === 200).length, 2);
+});
+
+test('probe fairness audit is admin-only, query-free and reports the persisted scheduler state', async context => {
+  const view = fixture(context);
+  for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/health/probe-fairness', account)).status, account ? 403 : 401);
+  const response = await view.call('/api/v1/health/probe-fairness', 'admin');
+  assert.equal(response.status, 200);
+  const report = await response.json() as any;
+  assert.equal(report.strategy, 'source_round_robin');
+  assert.equal(report.metrics.activeSources, 0);
+  assert.deepEqual(report.alerts, []);
+  assert.equal((await view.call('/api/health/probe-fairness?source=source-a', 'admin')).status, 400);
+});
+
+test('coordinator splits probe history and the full source ledger below the storage limit and restores both', async context => {
+  const view = fixture(context);
+  const start = Date.now() - 4 * 60_000;
+  const due = Array.from({ length: 256 }, (_, index) => ({ id: String(index).padStart(128, 'n'),
+    sourceId: String(index).padStart(128, 's'), status: 'alive', checkedAtMs: 0, failStreak: 0, disabled: false, pinned: false }));
+  let fairness = normalizeProbeFairness(undefined);
+  for (let round = 0; round < 4; round++) fairness = allocateProbes(due, 16, start + round * 60_000, fairness).fairness;
+  view.stored.set('scheduler', { ...createSchedulerState(start), probeFairness: fairness,
+    syncAttempts: Object.fromEntries(due.map(node => [node.sourceId, start])),
+    syncSelections: Object.fromEntries(due.map(node => [node.sourceId, 1])) });
+  view.restart();
+  const audit = async () => (await (await view.call('/api/health/probe-fairness', 'admin')).json() as any);
+  const initial = await audit();
+  assert.equal(initial.metrics.activeSources, 256);
+  assert.equal(initial.metrics.fairnessIndex, 0.0625);
+  assert.equal(initial.alerts.length, 256 - 3 * 16);
+  for (const key of ['scheduler', 'probe-fairness', 'probe-source-ledger']) {
+    assert.ok(view.stored.has(key));
+    assert.ok(Buffer.byteLength(JSON.stringify(view.stored.get(key))) < 128 * 1024, key);
+  }
+  view.restart();
+  const restored = await audit();
+  assert.deepEqual(restored.sources, initial.sources);
+  assert.deepEqual(restored.alerts.map((row: any) => row.sourceId), initial.alerts.map((row: any) => row.sourceId));
+  const history = await (await view.call('/api/health/probe-decisions', 'admin')).json() as any;
+  assert.equal(history.decisions.length, 4);
+  assert.ok(history.decisions.every((decision: any) => decision.quotas.length === 32 && decision.picks.length === 16));
 });
 
 test('new second-phase preview routes remain administrator-only, bounded and non-mutating', async context => {
