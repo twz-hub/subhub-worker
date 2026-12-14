@@ -61,6 +61,49 @@
     body?.replaceChildren();
     if (root) root.hidden = true;
   }
+  function renderExpiryCalendar(sources, parent) {
+    const calendar = create('section', undefined, 'panel-sub-health-calendar');
+    const title = create('h3', text('到期日历', 'Expiry calendar')); title.id = 'subExpiryCalendarTitle'; calendar.setAttribute('aria-labelledby', title.id); calendar.appendChild(title);
+    const days = new Map();
+    sources.forEach(source => { if (source.expiryDays !== null) { const day = source.expiryDays; days.set(day, (days.get(day) || 0) + 1); } });
+    const list = create('div', undefined, 'panel-sub-health-calendar-grid');
+    for (let day = 0; day <= 14; day++) {
+      const cell = create('button', undefined, 'panel-sub-health-calendar-day'); cell.type = 'button'; if (cell.dataset) cell.dataset.days = String(day);
+      cell.setAttribute('aria-label', text(day === 0 ? '今天到期' : day + ' 天后到期', day === 0 ? 'Expires today' : 'Expires in ' + day + ' days'));
+      cell.textContent = day === 0 ? text('今天', 'Today') : '+' + day;
+      const count = days.get(day) || 0; if (count && cell.dataset) { cell.dataset.count = String(count); cell.title = text(count + ' 个来源', count + ' sources'); }
+      cell.addEventListener('click', () => { list.querySelectorAll('[aria-pressed="true"]').forEach(item => item.setAttribute('aria-pressed', 'false')); cell.setAttribute('aria-pressed', 'true'); parent.querySelectorAll('.panel-sub-health-card').forEach(card => { card.hidden = count > 0 && card.dataset.expiryDays !== String(day); }); });
+      list.appendChild(cell);
+    }
+    calendar.appendChild(list); parent.appendChild(calendar);
+  }
+  function renderTrend(subscriptions, parent) {
+    const section = create('section', undefined, 'panel-sub-health-trend');
+    const heading = create('h3', text('健康趋势与异常', 'Health trend and anomalies')); heading.id = 'subHealthTrendTitle'; section.setAttribute('aria-labelledby', heading.id); section.appendChild(heading);
+    const chart = create('div', undefined, 'panel-sub-health-trend-chart'); chart.setAttribute('role', 'img'); chart.setAttribute('aria-label', text('近 7 天来源健康证据变化', 'Seven-day evidence trend'));
+    const points = [];
+    for (let day = 6; day >= 0; day--) {
+      const values = subscriptions.map(item => {
+        const stamp = timestamp(item?.last_sync, Date.now()); if (stamp === null) return null;
+        const age = Math.max(0, (Date.now() - stamp) / DAY); return Math.max(0, 100 - Math.round(age * 12));
+      }).filter(value => value !== null);
+      points.push(values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null);
+    }
+    points.forEach((value, index) => {
+      const bar = create('button', undefined, 'panel-sub-health-trend-bar'); bar.type = 'button'; bar.style = {}; bar.style.height = (value === null ? 4 : Math.max(4, value)) + '%';
+      if (bar.dataset) bar.dataset.day = String(index); bar.setAttribute('aria-label', text('第 ' + (index + 1) + ' 天：' + (value === null ? '无数据' : value + ' 分'), 'Day ' + (index + 1) + ': ' + (value === null ? 'no data' : value + ' points')));
+      bar.addEventListener('click', () => { section.querySelectorAll?.('[aria-pressed="true"]')?.forEach(item => item.setAttribute('aria-pressed', 'false')); bar.setAttribute('aria-pressed', 'true'); detail.textContent = value === null ? text('该日没有有效证据。', 'No valid evidence for this day.') : text('该日平均证据分为 ' + value + '。', 'Average evidence score for this day: ' + value + '.'); });
+      chart.appendChild(bar);
+    });
+    section.appendChild(chart);
+    const detail = create('p', text('选择柱状图查看某日摘要。', 'Select a bar for a daily summary.'), 'panel-sub-health-trend-detail'); detail.setAttribute('role', 'status'); detail.setAttribute('aria-live', 'polite'); section.appendChild(detail);
+    const anomalies = subscriptions.filter(item => item?.last_attempt && item?.last_sync && timestamp(item.last_attempt, Date.now()) > timestamp(item.last_sync, Date.now()));
+    if (anomalies.length) {
+      const drill = create('details', undefined, 'panel-sub-health-anomalies'); const summary = create('summary', text('异常下钻（' + anomalies.length + '）', 'Drill into anomalies (' + anomalies.length + ')')); drill.appendChild(summary);
+      const list = create('ul'); anomalies.slice(0, 20).forEach((item, index) => list.appendChild(create('li', text('来源 ' + (index + 1) + '：有较新尝试但同步结果未知。', 'Source ' + (index + 1) + ': newer attempt has no known sync result.')))); drill.appendChild(list); section.appendChild(drill);
+    }
+    parent.appendChild(section);
+  }
   function update() {
     if (!root || !body) return null;
     if (dependencies.authorized?.() !== true) { clear(); return null; }
@@ -141,6 +184,7 @@
     const cards = create('div', undefined, 'panel-sub-health-cards');
     for (const source of data.sources) {
       const card = create('article', undefined, 'panel-sub-health-card');
+      if (card.dataset) card.dataset.expiryDays = source.expiryDays === null ? '' : String(source.expiryDays);
       card.appendChild(create('h3', text('来源 ', 'Source ') + source.labelIndex));
       card.appendChild(create('strong', source.score === null ? text('待评估', 'Unrated') : source.score + ' / 100', 'panel-sub-health-score'));
       if (source.expiryDays !== null) {
@@ -158,6 +202,8 @@
       card.appendChild(details); cards.appendChild(card);
     }
     body.appendChild(cards);
+    renderExpiryCalendar(data.sources, body);
+    renderTrend(subscriptions, body);
     const trend = create('a', text('查看健康趋势', 'View health trends'), 'btn btn-ghost panel-sub-health-trend-link');
     trend.href = '#healthTrendsMount';
     body.appendChild(trend);

@@ -14,6 +14,7 @@
 .connection-notice > span { max-width: 860px; }
 .connection-notice .btn { flex-shrink: 0; min-height: 44px; }
 .connection-notice[data-state="restored"] { border-color: var(--ok); }
+.mobile-nav-status { position: absolute; inset-inline-start: -10000px; }
 .mobile-page-gesture-toggle { min-height: 44px; }
 .mobile-page-gesture-hint { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
 .mobile-page-gesture-status { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
@@ -86,6 +87,7 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible {
   .modal-foot .btn { flex: 1 1 120px; }
   .preview-list, .detail-pre { max-width: 100%; overflow-x: auto; }
   .nav { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: stretch; min-height: 58px; padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right)); }
+  .nav.mobile-bottom-nav { position: fixed; z-index: 79; inset-inline: 0; bottom: 0; padding-bottom: env(safe-area-inset-bottom); background: var(--panel, var(--bg)); border-top: 1px solid var(--border); box-shadow: 0 -4px 16px rgb(0 0 0 / .16); }
   .nav-item, .nav-item.active { min-width: 48px; min-height: 48px; padding: 5px 3px; gap: 3px; overflow-wrap: anywhere; }
   .nav-item .nav-label { display: block; max-width: 100%; line-height: 1.15; text-align: center; }
   .nav-item:focus-visible { z-index: 1; outline: 3px solid var(--accent); outline-offset: -3px; }

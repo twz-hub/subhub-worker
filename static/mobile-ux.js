@@ -53,6 +53,9 @@
   update();
 
   const nav = document.querySelector?.('#nav');
+  if (nav) {
+    nav.classList?.add?.('mobile-bottom-nav');
+  }
   nav?.addEventListener('keydown', event => {
     if (window.innerWidth > 760 || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
     const buttons = [...nav.querySelectorAll('.nav-item:not([hidden]):not(:disabled)')].filter(button =>

@@ -15,4 +15,9 @@
 .panel-sub-health-batch-prefix input { min-width: 0; }
 .panel-sub-health-batch-status { min-height: 1.5em; }
 .panel-sub-health-trend-link { display: inline-flex; align-items: center; min-height: 44px; }
+.panel-sub-health-calendar { margin-block: 1rem; padding: .75rem; border: 1px solid var(--border, #94a3b8); border-radius: .75rem; }
+.panel-sub-health-calendar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(3.25rem, 1fr)); gap: .35rem; }
+.panel-sub-health-calendar-day { min-height: 44px; border: 1px solid var(--border, #94a3b8); border-radius: .4rem; background: var(--surface, transparent); color: inherit; cursor: pointer; }
+.panel-sub-health-calendar-day[data-count] { border-color: var(--accent, #2563eb); font-weight: 700; }
+.panel-sub-health-calendar-day[aria-pressed="true"] { outline: 3px solid var(--accent, #2563eb); outline-offset: 2px; }
 @media (max-width: 480px) { .panel-sub-health-batch-list { grid-template-columns: minmax(0, 1fr); } }
