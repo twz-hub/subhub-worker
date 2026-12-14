@@ -30,6 +30,17 @@
 .source-card-custom-groups[hidden] { display: none; }
 .source-card-custom-group-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .source-card-custom-group-row .source-card-group-name { flex: 1 1 160px; }
+.source-card-group-manager, .source-card-custom-groups, .source-card-group-content { min-width: 0; }
+.source-card-group-heading { flex-wrap: wrap; }
+.source-card-group-title, .source-card-layout [role="status"] { overflow-wrap: anywhere; min-width: 0; }
+.source-card-batch, .source-card-reference { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-batch { flex: 1 1 100%; min-width: 0; }
+.source-card-batch select { flex: 1 1 140px; max-width: 100%; min-width: 0; }
+.source-card-reference .btn:first-child { flex: 1 1 170px; min-width: 0; white-space: normal; overflow-wrap: anywhere; justify-content: start; text-align: left; }
+.source-card-pick { display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim); min-height: 32px; cursor: pointer; font-size: 12px; }
+.source-card-pick input { accent-color: var(--accent); width: 16px; height: 16px; }
+.source-card-pick[hidden], .source-card-batch[hidden] { display: none; }
+.sub-source:has(.source-card-pick input:checked) { border-color: var(--accent); }
 .source-card-group-select { min-height: 30px; max-width: 170px; padding: 3px 24px 3px 6px; font-size: 11px; }
 .source-card-group .sub-source { margin: 0; }
 .source-card-move { min-height: 30px; padding: 4px 7px; font-size: 11px; }
@@ -50,6 +61,9 @@
   .source-card-group-manager-label .btn { flex: 1 1 auto; min-height: 44px; }
   .source-card-custom-group-row .source-card-group-name { flex-basis: 100%; min-width: 0; }
   .source-card-custom-group-row .btn { flex: 1 1 auto; min-height: 44px; }
+  .source-card-batch .btn, .source-card-batch select, .source-card-reference .btn, .source-card-pick { min-height: 44px; }
+  .source-card-batch .btn, .source-card-reference .btn { flex: 1 1 auto; }
+  .source-card-batch select { flex-basis: 100%; }
   .source-card-group-select { flex: 1 1 100%; max-width: none; min-height: 44px; }
   .source-card-move { min-height: 44px; }
 }

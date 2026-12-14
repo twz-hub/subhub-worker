@@ -32,6 +32,11 @@
   let search, category = 'all', pending = false, editingClash = false, auditFilter = 'all';
   let auditRestoring = false, auditDeps = {}, auditSequence = 0;
   const auditHistory = [];
+  const auditLimit = 20;
+  const dayMs = 86400000;
+  const retentionDays = [1, 7, 30, 90];
+  const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
+  let policy = null, cleanupTimer = null;
   const safeRanges = { check_interval_min: [0, 1440], check_timeout_s: [1, 10], auto_disable_n: [0, 99],
     auto_sync_min: [0, 1440], clash_sync_min: [0, 1440] };
   function validSetting(key, value) {
@@ -142,6 +147,155 @@
     return `${fieldNames[field]}：${displayValue(field, before)} → ${displayValue(field, after)}`;
   }
 
+  function auditNotice(message) {
+    const notice = element('settingsAuditNotice');
+    if (!notice) return;
+    notice.textContent = message;
+    notice.hidden = !message;
+  }
+
+  function readAuditEntry(entry, previousId) {
+    if (!Number.isSafeInteger(entry?.id) || entry.id <= previousId || entry.id >= Number.MAX_SAFE_INTEGER ||
+        !Number.isSafeInteger(entry.time) || entry.time <= 0 || entry.time > Date.now() ||
+        !auditLabels.has(entry.label) || !entry.changes || !Object.keys(entry.changes).length) throw new Error();
+    const changes = {};
+    for (const [key, pair] of Object.entries(entry.changes)) {
+      const valid = value => sensitiveFields.has(key) ? typeof value === 'boolean' : validSetting(key, value);
+      if (!valid(pair?.before) || !valid(pair?.after)) throw new Error();
+      changes[key] = { before: pair.before, after: pair.after };
+    }
+    const backupDay = changes.auto_backup && typeof entry.backupDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.backupDay) ? entry.backupDay : '';
+    return { id: entry.id, time: entry.time, label: entry.label, owner: authEpoch, changes, backupDay };
+  }
+
+  function writeAudit(days = policy.days, records = auditHistory) {
+    if (!policy.key || policy.owner !== authEpoch || !isAdmin()) return false;
+    try {
+      const storage = globalThis.localStorage;
+      if (storage.getItem(policy.key) !== policy.snapshot) {
+        auditNotice('其他页面已更改本机记录，本页未覆盖。请刷新后核对保留策略和记录。');
+        return false;
+      }
+      const entries = records.map(({ id, time, label, changes, backupDay }) => ({ id, time, label, changes, backupDay }));
+      const next = days ? JSON.stringify({ version: 1, days, entries }) : null;
+      if (days) storage.setItem(policy.key, next);
+      else storage.removeItem(policy.key);
+      policy.snapshot = next;
+      auditNotice('');
+      return true;
+    } catch {
+      auditNotice('无法更新本机审计存储。请检查浏览器权限或剩余空间，本次修改仅在本页可见。');
+      return false;
+    }
+  }
+
+  function cancelCleanup() {
+    if (cleanupTimer !== null) window.clearTimeout(cleanupTimer);
+    cleanupTimer = null;
+  }
+
+  function scheduleCleanup() {
+    cancelCleanup();
+    if (!policy?.days || !auditHistory.length || !window.setTimeout) return;
+    const earliest = Math.min(...auditHistory.map(entry => entry.time)) + policy.days * dayMs;
+    const active = policy;
+    cleanupTimer = window.setTimeout(() => {
+      if (active === policy && active.owner === authEpoch && isAdmin()) renderAudit();
+    }, Math.max(1, Math.min(dayMs, earliest - Date.now())));
+  }
+
+  function retainedEntries(days) {
+    const cutoff = days ? Date.now() - days * dayMs : 0;
+    return auditHistory.filter(entry => entry.time > cutoff);
+  }
+
+  function pruneAudit() {
+    if (!policy?.days || policy.owner !== authEpoch || !isAdmin()) return false;
+    const retained = retainedEntries(policy.days);
+    const count = auditHistory.length - retained.length;
+    if (!count) return false;
+    auditHistory.splice(0, auditHistory.length, ...retained);
+    if (writeAudit()) auditNotice(`已自动清除 ${count} 条过期审计记录。`);
+    return true;
+  }
+
+  function prepareAudit() {
+    if (!isAdmin()) return;
+    const key = state.me?.id ? `subhub.settings-audit.v1.${encodeURIComponent(state.me.id)}` : '';
+    if (policy?.owner === authEpoch && policy.key === key) return;
+    cancelCleanup();
+    auditHistory.length = auditSequence = 0;
+    policy = { key, owner: authEpoch, days: 0, snapshot: null };
+    auditNotice('');
+    const days = element('settingsAuditDays');
+    if (days) days.value = '0';
+    if (!key) return;
+    try {
+      policy.snapshot = globalThis.localStorage.getItem(key);
+      if (policy.snapshot === null) return;
+      if (policy.snapshot.length > 32768) throw new Error();
+      const data = JSON.parse(policy.snapshot);
+      if (data.version !== 1 || !retentionDays.includes(data.days) || !Array.isArray(data.entries) || data.entries.length > auditLimit) throw new Error();
+      const entries = data.entries.map((entry, index) => readAuditEntry(entry, data.entries[index - 1]?.id ?? 0));
+      auditHistory.push(...entries);
+      auditSequence = entries.at(-1)?.id ?? 0;
+      policy.days = data.days;
+      if (days) days.value = String(data.days);
+      pruneAudit();
+      scheduleCleanup();
+    } catch {
+      auditNotice('无法读取本机审计记录，当前只保留在本页。重新应用保留策略可替换损坏的记录。');
+    }
+  }
+
+  function renderPolicy() {
+    const panel = element('settingsAuditPolicy');
+    if (!panel) return;
+    const visible = isAdmin() && policy?.owner === authEpoch;
+    panel.hidden = !visible;
+    const capacity = element('settingsAuditCapacity');
+    const preview = element('settingsAuditPolicyPreview');
+    const select = element('settingsAuditDays');
+    const apply = element('settingsAuditApply');
+    if (!visible) {
+      capacity.textContent = preview.textContent = '';
+      panel.open = false;
+      select.value = '0';
+      apply.disabled = true;
+      return;
+    }
+    const count = auditHistory.length;
+    const period = policy.days ? `${policy.days} 天` : '仅本页';
+    capacity.textContent = `${period} · ${count}/${auditLimit} 条` + (count === auditLimit ? ' · 已满，下次将移除最早一条' : ` · 还可保留 ${auditLimit - count} 条`);
+    select.disabled = !policy.key || auditRestoring;
+    const days = Number(select.value);
+    apply.disabled = select.disabled || days === policy.days || !(days === 0 || retentionDays.includes(days));
+    if (!policy.key) preview.textContent = '未取得账号标识，记录仅本页可见。';
+    else if (days !== policy.days) {
+      const removed = count - retainedEntries(days).length;
+      preview.textContent = days ? `应用后本机保留 ${count - removed} 条，立即清理 ${removed} 条过期记录。清理无法撤销。` :
+        '应用后将删除本机保存的审计记录，仅在当前页面保留，刷新即清空。';
+    } else if (days && count) {
+      const expiry = Math.min(...auditHistory.map(entry => entry.time)) + days * dayMs;
+      preview.textContent = `下次到期时间 ${new Date(expiry).toLocaleString()}。清理以全部记录为准，不受筛选影响。`;
+    } else preview.textContent = days ? '暂无待清理记录。' : '未启用跨刷新保存。';
+  }
+
+  function applyRetention() {
+    if (!isAdmin() || !policy?.key || policy.owner !== authEpoch || auditRestoring) return;
+    const days = Number(element('settingsAuditDays').value);
+    if (days === policy.days || !(days === 0 || retentionDays.includes(days))) return;
+    pruneAudit();
+    const retained = retainedEntries(days);
+    const removed = auditHistory.length - retained.length;
+    if (!writeAudit(days, retained)) return;
+    policy.days = days;
+    auditHistory.splice(0, auditHistory.length, ...retained);
+    auditNotice(days ? `已应用 ${days} 天保留策略，清理 ${removed} 条记录。` : '已清除本机存档，改为仅本页保留。');
+    renderAudit();
+    element('settingsAuditDays').focus();
+  }
+
   function filteredAudit() {
     if (!isAdmin()) return [];
     return auditHistory.filter(entry => entry.owner === authEpoch &&
@@ -153,6 +307,7 @@
   }
 
   function exportAudit() {
+    if (pruneAudit()) renderAudit();
     const status = element('settingsAuditStatus');
     const entries = filteredAudit().map(entry => {
       const changes = visibleChanges(entry);
@@ -188,6 +343,9 @@
     const focused = list.contains(document.activeElement) && document.activeElement.dataset.auditEntry;
     list.replaceChildren();
     if (auditHistory.length && auditHistory[0].owner !== authEpoch) auditHistory.length = 0;
+    pruneAudit();
+    scheduleCleanup();
+    renderPolicy();
     const entries = filteredAudit();
     const match = element('settingsAuditMatches');
     const download = element('settingsAuditExport');
@@ -195,7 +353,10 @@
     panel.hidden = !search || !auditHistory.length || !isAdmin();
     if (match) match.textContent = panel.hidden ? '' : `${entries.length}/${auditHistory.length} 条记录` +
       (entries.length ? '' : '（当前筛选无结果）');
-    if (panel.hidden) return;
+    if (panel.hidden) {
+      if (focused) element('settingsAuditPolicy')?.querySelector('summary')?.focus();
+      return;
+    }
     for (const entry of entries) {
       const item = document.createElement('li');
       const line = document.createElement('div');
@@ -219,7 +380,7 @@
       }
       item.appendChild(line); list.appendChild(item);
     }
-    if (focused) (list.querySelector(`[data-audit-entry="${focused}"]`) || list.querySelector('button'))?.focus({ preventScroll: true });
+    if (focused) (list.querySelector(`[data-audit-entry="${focused}"]`) || list.querySelector('button') || element('settingsAuditFilter'))?.focus({ preventScroll: true });
   }
 
   function recordChange(keys, previous, saved, label = '设置已保存', owner = authEpoch) {
@@ -232,17 +393,22 @@
       else if (validSetting(field, before) && validSetting(field, after)) changes[field] = { before, after };
     }
     if (!Object.keys(changes).length) return;
-    if (auditHistory.length && auditHistory[0].owner !== owner) auditHistory.length = 0;
+    prepareAudit();
+    pruneAudit();
+    if (!auditLabels.has(label)) label = '设置已保存';
     const date = saved?.last_backup_date;
     const backupDay = changes.auto_backup && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '';
     auditHistory.push({ id: ++auditSequence, owner, time: Date.now(), label, changes, backupDay });
-    while (auditHistory.length > 20) auditHistory.shift();
+    if (auditHistory.length > auditLimit) auditHistory.shift();
+    if (policy.days) writeAudit();
     if (search) renderAudit();
+    else scheduleCleanup();
   }
 
   async function restoreAudit(entry, fields) {
     const { pending, remote, confirm, api, post, apply, refresh } = auditDeps;
     const current = () => isAdmin() && entry.owner === authEpoch && auditHistory.includes(entry);
+    if (pruneAudit()) renderAudit();
     if (!current() || auditRestoring) return;
     const status = element('settingsAuditStatus');
     const before = state.settings;
@@ -252,6 +418,7 @@
       return;
     }
     const ready = () => {
+      if (pruneAudit()) renderAudit();
       if (!current()) return false;
       if (pending() || editingClash || globalThis.SubHubKeyboardShortcuts?.hasDraft() ||
           Object.keys(scheduleBaseline ? scheduleChanges(scheduleBaseline.settings) : scheduleDraft || {}).length) {
@@ -267,6 +434,7 @@
     const payload = Object.fromEntries(keys.map(key => [key, entry.changes[key].before]));
     const details = keys.map(key => describe(key, before[key], payload[key])).join('；');
     auditRestoring = true;
+    renderPolicy();
     status.textContent = '';
     try {
       if (!await confirm('恢复历史设置', `${details}。接口地址和密钥不会恢复。`, '核对并恢复') || !ready()) return;
@@ -279,7 +447,7 @@
         return;
       }
       const response = await post('/api/settings', payload);
-      if (!current()) return;
+      if (entry.owner !== authEpoch || !isAdmin()) return;
       if (keys.some(key => !validSetting(key, response.settings?.[key]))) throw new Error();
       const matched = keys.every(key => response.settings[key] === payload[key]);
       apply(keys, response.settings, before, matched ? '恢复历史设置' : '恢复结果与目标不同');
@@ -357,6 +525,8 @@
         renderAudit();
       });
       element('settingsAuditExport')?.addEventListener('click', exportAudit);
+      element('settingsAuditDays')?.addEventListener('change', renderPolicy);
+      element('settingsAuditApply')?.addEventListener('click', applyRetention);
       const checkDraft = event => {
         if (clashFields.includes(event.target.id)) updateClashDraft();
         else if (event.target.closest('#panelShortcutSettingsMount, [data-settings-section="runtime"]')) changes();
@@ -365,6 +535,7 @@
       page.addEventListener('change', checkDraft);
     }
     filter(element('settingsFilter').querySelector('[aria-pressed="true"]').dataset.category);
+    prepareAudit();
     renderAudit();
     changes();
   }
@@ -372,7 +543,10 @@
   function clear() {
     warn(false);
     editingClash = false;
-    auditHistory.length = 0;
+    cancelCleanup();
+    policy = null;
+    auditHistory.length = auditSequence = 0;
+    auditNotice('');
     auditDeps = {};
     auditRestoring = false;
     if (!search) return;

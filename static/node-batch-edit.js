@@ -139,6 +139,7 @@
       if (!accepted || !current(view)) return;
       view.stack = [];
       view.report = [];
+      resetFilters(view);
       view.status.textContent = persistHistory(view) ? text('已清空本机改名历史。', 'Local history cleared.') :
         text('已清空当前页面，未能清除本机记录，请刷新核对。', 'Cleared this page only. Reload to check local storage.');
     } finally {
@@ -187,6 +188,7 @@
     }
     view.busy = busy;
     for (const input of Object.values(view.fields)) input.readOnly = busy;
+    for (const control of Object.values(view.filters)) control.disabled = busy;
     for (const button of view.buttons) button.disabled = busy;
     if (!busy) {
       view.progress.hidden = view.cancel.hidden = true;
@@ -202,31 +204,127 @@
     }
   }
 
+  function resetFilters(view) {
+    for (const control of Object.values(view.filters)) control.value = '';
+  }
+
+  function historyFilters(view, action) {
+    const group = element('div', undefined, 'node-batch-edit-controls node-history-filters');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', text('筛选撤销历史与报告', 'Filter undo history and reports'));
+    const update = () => {
+      if (!current(view) || view.busy) return;
+      pruneHistory(view);
+      renderHistory(view);
+    };
+    const field = (caption, choices) => {
+      const label = element('label', caption);
+      const control = element(choices ? 'select' : 'input', undefined, choices ? 'input select' : 'input');
+      if (choices) {
+        for (const [value, title] of choices) {
+          const option = element('option', title);
+          option.value = value;
+          control.appendChild(option);
+        }
+      } else {
+        control.type = 'search';
+        control.autocomplete = 'off';
+        control.maxLength = maxName;
+        control.placeholder = text('原名、新名或 #批次号', 'Old name, new name or #batch');
+      }
+      control.addEventListener(choices ? 'change' : 'input', update);
+      label.appendChild(control);
+      group.appendChild(label);
+      return control;
+    };
+    view.filters = {
+      query: field(text('搜索改名历史', 'Search rename history')),
+      days: field(text('操作时间', 'Time range'), [
+        ['', text('全部时间', 'Any time')], ['1', text('最近 24 小时', 'Last 24 hours')], ['7', text('最近 7 天', 'Last 7 days')],
+      ]),
+      result: field(text('操作结果', 'Outcome'), [
+        ['', text('全部结果', 'All results')], ['pending', text('仍可撤销', 'Undo available')],
+        ['failed', text('有失败', 'With failures')], ['unsubmitted', text('有未提交', 'With unsent changes')],
+        ['undo', text('有撤销操作', 'Undo attempts')],
+      ]),
+    };
+    view.resetHistory = action(text('重置历史筛选', 'Reset history filters'), () => {
+      resetFilters(view);
+      update();
+      view.filters.query.focus();
+    }, 'btn-ghost', group);
+    view.matches = element('p');
+    view.matches.setAttribute('role', 'status');
+    return group;
+  }
+
+  function filterHistory(view) {
+    const { query, days, result } = view.filters;
+    const terms = query.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const cutoff = days.value ? Date.now() - Number(days.value) * 86400000 : 0;
+    const matches = (batch, names = '') => terms.every(term => /^#\d+$/.test(term)
+      ? term === `#${batch}` : names.includes(term));
+    const matchingRows = new Set();
+    const batches = new Set();
+    for (const record of view.stack) {
+      for (const row of record.rows) {
+        if (!matches(record.batch, `${row.before} ${row.after}`.toLowerCase())) continue;
+        matchingRows.add(row);
+        batches.add(record.batch);
+      }
+    }
+    const reports = view.report.filter(item => {
+      if (Date.parse(item.time) < cutoff || !(batches.has(item.batch) || matches(item.batch))) return false;
+      if (result.value === 'pending') return batches.has(item.batch);
+      if (result.value === 'undo') return item.operation === 'undo';
+      if (result.value === 'failed' || result.value === 'unsubmitted') return item[result.value] > 0;
+      return true;
+    });
+    const related = new Set(reports.map(item => item.batch));
+    const stack = view.stack.filter(record => batches.has(record.batch) && (result.value && result.value !== 'pending'
+      ? related.has(record.batch) : record.time >= cutoff));
+    return { stack, reports, matchingRows, searching: terms.length > 0, active: !!(terms.length || days.value || result.value) };
+  }
+
   function renderHistory(view) {
     const count = view.stack.length;
-    view.undo.disabled = view.discard.disabled = !count;
-    view.download.disabled = !view.report.length;
+    const { stack, reports, matchingRows, searching, active } = filterHistory(view);
+    const hiddenTop = count > 0 && stack.at(-1) !== view.stack.at(-1);
+    view.undo.disabled = view.discard.disabled = !count || hiddenTop;
+    view.download.disabled = !reports.length;
+    view.resetHistory.disabled = !active;
     view.clearHistory.disabled = !count && !view.report.length;
     view.storageWarning.hidden = !view.persistenceError;
+    view.matches.textContent = active ? text(`匹配 ${stack.length}/${count} 批，${reports.length}/${view.report.length} 条报告。`,
+      `Matched ${stack.length}/${count} batches and ${reports.length}/${view.report.length} reports. `) +
+      (!stack.length && !reports.length ? text('无匹配记录。', 'No matching records. ') : '') +
+      (hiddenTop ? text('最新批次已隐藏，请重置筛选后撤销。', 'Latest batch hidden. Reset filters to undo. ') : '') +
+      text('撤销按整批执行，导出仅含匹配报告，清空会删除全部历史。',
+        'Undo covers a full batch. Export includes matching reports only. Clear removes all history.') : '';
     view.historyTitle.textContent = text(`改名历史 · ${count} 步可撤销${view.persistenceError ? ' · 未持久保存' : ''}`,
       `Rename history · ${count} steps available${view.persistenceError ? ' · not persisted' : ''}`);
     view.history.replaceChildren();
-    for (const { batch, rows, time } of [...view.stack].reverse()) {
+    for (const { batch, rows, time } of [...stack].reverse()) {
       const entry = element('li');
       const details = element('details');
+      details.open = searching;
       details.appendChild(element('summary', text(`第 ${batch} 批 · ${new Date(time).toLocaleString()} · 待恢复 ${rows.length} 个`,
         `Batch ${batch} · ${new Date(time).toLocaleString()} · ${rows.length} to restore`)));
       const changes = element('ul');
-      for (const row of rows) changes.appendChild(element('li', `${row.after} → ${row.before}`));
+      for (const row of rows) {
+        const change = element('li', `${row.after} → ${row.before}`);
+        if (searching && matchingRows.has(row)) change.className = 'node-history-match';
+        changes.appendChild(change);
+      }
       details.appendChild(changes);
       entry.appendChild(details);
       view.history.appendChild(entry);
     }
-    view.history.hidden = !count;
-    view.logTitle.textContent = text(`操作报告 · 最近 ${view.report.length} 次`, `Operation report · last ${view.report.length} actions`);
+    view.history.hidden = !stack.length;
+    view.logTitle.textContent = text(`操作报告 · 最近 ${reports.length} 次`, `Operation report · last ${reports.length} actions`);
     view.log.replaceChildren();
-    for (const result of [...view.report].reverse()) {
-      const stamp = new Date(result.time).toLocaleTimeString();
+    for (const result of [...reports].reverse()) {
+      const stamp = new Date(result.time).toLocaleString();
       const label = result.operation === 'undo' ? text('撤销', 'Undo') : text('改名', 'Rename');
       view.log.appendChild(element('li', `${stamp} · ${label} #${result.batch} · ` + text(
         `成功 ${result.succeeded}，失败 ${result.failed}，未提交 ${result.unsubmitted}`,
@@ -235,9 +333,10 @@
   }
 
   function exportReport(view) {
-    if (!view.report.length) return;
+    const { reports } = filterHistory(view);
+    if (!reports.length) return;
     try {
-      const data = JSON.stringify({ version: 1, actions: view.report }, null, 2);
+      const data = JSON.stringify({ version: 1, actions: reports }, null, 2);
       const link = element('a');
       const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
       try {
@@ -321,7 +420,7 @@
 
   async function undo(view, discard = false) {
     const record = view.stack.at(-1);
-    if (!record) return;
+    if (!record || filterHistory(view).stack.at(-1) !== record) return;
     lock(view, true);
     try {
       const { batch, rows } = record;
@@ -437,6 +536,7 @@
     view.progress.hidden = view.cancel.hidden = true;
     loadHistory(view);
     const history = element('section', undefined, 'node-batch-edit-history');
+    const filters = historyFilters(view, action);
     const historyActions = element('div', undefined, 'node-batch-edit-actions');
     view.undo = action(text('撤销上一步改名', 'Undo last rename'), () => undo(view), 'btn-primary', historyActions);
     view.discard = action(text('放弃本步撤销', 'Discard this step'), () => undo(view, true), 'btn-ghost', historyActions);
@@ -454,7 +554,8 @@
     history.append(view.historyTitle, element('p', text(
       `按最新批次逐步恢复。本机按账号保留最近 ${historyLimit} 批的节点 ID、改名前后名称和 ${reportLimit} 条统计，超过 ${historyTtl / 86400000} 天的记录在下次使用时清理。`,
       `Undo newest first. This browser keeps node IDs and names for ${historyLimit} batches and ${reportLimit} reports per account. Entries expire after ${historyTtl / 86400000} days and are removed on next use.`)),
-      view.storageWarning, view.history, historyActions, log);
+      view.storageWarning, filters, element('p', text('名称仅匹配待恢复的节点，已撤销的操作可用 #批次号 查询。',
+        'Names match pending restores. Use #batch to look up completed actions.')), view.matches, view.history, historyActions, log);
     renderHistory(view);
     root.append(element('h2', text('批量编辑所选节点', 'Edit selected nodes')),
       element('p', text('先替换全部匹配文字，再添加前后缀。留空查找可仅添加前后缀。',

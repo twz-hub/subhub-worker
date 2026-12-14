@@ -312,6 +312,80 @@ async function prefixBatch(view, prefix) {
   await view.button('确认批量改名').events.click();
 }
 
+function filterHistory(view, label, value) {
+  const select = view.input(label);
+  select.value = value;
+  select.events.change();
+}
+
+test('history search combines name and batch terms without undoing a hidden step or persisting the query', async () => {
+  const storage = historyStorage();
+  const view = fixture({ storage });
+  await prefixBatch(view, '港 ');
+  view.state.selected.delete('one');
+  await prefixBatch(view, 'new ');
+  const saved = storage.read();
+  const query = view.input('搜索改名历史');
+  query.focus();
+  view.type('搜索改名历史', ' #1  hk.1 港 ');
+  assert.equal(view.document.activeElement, query);
+  assert.match(view.root.textContent, /匹配 1\/2 批，1\/2 条报告/);
+  assert.match(view.root.textContent, /最新批次已隐藏/);
+  assert.doesNotMatch(view.root.textContent, /第 2 批/);
+  assert.deepEqual(view.root.descendants().filter(item => item.className === 'node-history-match').map(item => item.text), ['港 HK.1 → HK.1']);
+  for (const caption of ['撤销上一步改名', '放弃本步撤销']) {
+    assert.equal(view.button(caption).disabled, true);
+    await view.button(caption).events.click();
+  }
+  assert.deepEqual(view.state.reads, []);
+  assert.deepEqual(storage.read(), saved);
+  await view.button('导出操作报告 JSON').events.click();
+  const report = JSON.parse(await view.downloads[0].blob.text());
+  assert.deepEqual(report.actions, saved.report.slice(0, 1));
+  view.type('搜索改名历史', '#10');
+  assert.match(view.root.textContent, /无匹配记录/);
+  assert.equal(view.button('导出操作报告 JSON').disabled, true);
+  await view.button('重置历史筛选').events.click();
+  assert.equal(query.value, '');
+  assert.equal(view.document.activeElement, query);
+  assert.equal(view.button('撤销上一步改名').disabled, false);
+  assert.match(view.root.textContent, /第 2 批/);
+});
+
+test('time and outcome filters use actual reports, including unsubmitted and failed rows after reload', async () => {
+  let now = Date.UTC(2026, 1, 1);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
+  const storage = historyStorage();
+  const view = fixture({ storage, clock: Clock });
+  view.state.post = async payload => { if (payload.id === 'two') throw Error(); };
+  await prefixBatch(view, 'one ');
+  now += 2 * 86400000;
+  view.state.post = async () => view.button('停止后续改名').events.click();
+  await prefixBatch(view, 'two ');
+  const fresh = fixture({ storage, clock: Clock, nodes: view.state.nodes });
+  filterHistory(fresh, '操作时间', '1');
+  assert.match(fresh.root.textContent, /匹配 1\/2 批，1\/2 条报告/);
+  filterHistory(fresh, '操作结果', 'failed');
+  assert.match(fresh.root.textContent, /无匹配记录/);
+  filterHistory(fresh, '操作时间', '7');
+  assert.match(fresh.root.textContent, /改名 #1 · 成功 1，失败 1/);
+  filterHistory(fresh, '操作结果', 'unsubmitted');
+  assert.match(fresh.root.textContent, /改名 #2 · 成功 1，失败 0，未提交 1/);
+  await fresh.button('撤销上一步改名').events.click();
+  filterHistory(fresh, '操作结果', 'undo');
+  fresh.type('搜索改名历史', '#2');
+  assert.match(fresh.root.textContent, /撤销 #2 · 成功 1/);
+  filterHistory(fresh, '操作结果', 'pending');
+  assert.match(fresh.root.textContent, /无匹配记录/);
+  fresh.state.epoch++; fresh.state.user = 'other'; fresh.api.update();
+  assert.equal(fresh.input('搜索改名历史').value, '');
+  assert.equal(fresh.input('操作结果').value, '');
+  assert.equal(fresh.button('重置历史筛选').disabled, true);
+});
+
 test('reload restores account-scoped renames, but never issues requests until a confirmed inventory check', async () => {
   const storage = historyStorage();
   const first = fixture({ storage });

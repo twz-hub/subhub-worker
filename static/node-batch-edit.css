@@ -49,3 +49,8 @@
 .node-batch-edit-history summary { cursor: pointer; padding: .75rem; min-height: 44px; }
 .node-batch-edit-history ul { max-height: 12rem; overflow-y: auto; margin: 0; padding: 0 .75rem .75rem 2rem; }
 .node-batch-edit-history li + li { margin-top: .35rem; }
+.node-history-filters { align-items: end; margin-block-start: .75rem; }
+.node-history-filters label { min-width: 0; }
+.node-history-filters :is(input, select) { margin-top: 4px; min-height: 44px; min-width: 0; width: 100%; }
+.node-history-match { font-weight: 700; border-inline-start: 3px solid var(--accent); padding-inline-start: .5rem; }
+.node-batch-edit-history p:empty { display: none; }

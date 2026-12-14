@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../static/import-templates.js', import.meta
 const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const template = { name: '办公', format: 'clash', group: '工作', minimum: 12 };
 
-function fixture() {
+function fixture(clipboard) {
   const download = {};
   class Element {
     children = []; events = {}; hidden = false;
@@ -19,13 +19,14 @@ function fixture() {
     setAttribute(name, value) { this[name] = value; }
     click() { download.filename = this.download; }
     focus() { document.activeElement = this; }
+    select() { this.selected = true; }
   }
   const fields = Object.fromEntries([...html.matchAll(/id="(importTemplates|template\w+|pasteBox)"/g)]
     .map(([, id]) => [id, new Element()]));
   const document = { getElementById: id => fields[id], createElement: () => new Element() };
   const storage = new Map();
   const context = {
-    document, Option: Element, localStorage: storage, Blob,
+    document, Option: Element, localStorage: storage, Blob, TextEncoder, TextDecoder, btoa, atob, navigator: { clipboard },
     setTimeout: callback => callback(),
     URL: {
       createObjectURL(blob) { download.content = blob; return 'blob:templates'; },
@@ -54,8 +55,125 @@ function fixture() {
     return fields.templateImportFile.events.change();
   };
   const preview = () => fields.templateImportPreview.children[0].children;
-  return { api, fields, storage, document, pick, save, openFile, preview, download };
+  const openCode = code => {
+    fields.templateShareInput.value = code;
+    fields.templateShareInput.events.input();
+    fields.templateShareRead.events.click();
+  };
+  return { api, fields, storage, document, pick, save, openFile, openCode, preview, download };
 }
+
+const shareCode = row => 'SHT1.' + Buffer.from(JSON.stringify(row)).toString('base64url');
+
+test('sharing copies only one saved Unicode template and receiving it leaves the library untouched until confirmation', async () => {
+  const copies = [];
+  const { api, fields, document, storage, save, openCode, pick } = fixture({ writeText: async code => copies.push(code) });
+  api.mount('alice');
+  assert.equal(fields.templateShareExport.disabled, true);
+  save({ ...template, name: '另一个模板' });
+  save();
+  const updated = { ...template, group: '研发 🔬' };
+  fields.templateGroup.value = updated.group;
+  fields.templateVersionSave.events.click();
+  fields.templateGroup.value = '私人草稿';
+  fields.pasteBox.value = 'private import body';
+  await fields.templateShareExport.events.click();
+  assert.deepEqual(copies, [shareCode(updated)]);
+  assert.equal(fields.templateShareOutput.value, copies[0]);
+  assert.match(fields.templateStatus.textContent, /已复制/);
+  api.mount('bob');
+  assert.equal(fields.templateShareOutput.value, '');
+  assert.equal(fields.templateShareGenerated.hidden, true);
+  const before = [...storage];
+  openCode(` ${copies[0]} `);
+  assert.equal(document.activeElement, fields.templateSharePreview);
+  assert.match(fields.templateSharePreview.textContent, /只读预览.*办公.*Clash YAML.*研发 🔬.*12/);
+  assert.equal(fields.templateSharePreview.children.length, 0);
+  assert.deepEqual([...storage], before);
+  assert.equal(api.snapshot().format, 'auto');
+  fields.templateImportCancel.events.click();
+  assert.equal(document.activeElement, fields.templateShareInput);
+  assert.equal(fields.templateShareInput.value, '');
+  assert.deepEqual([...storage], before);
+  openCode(copies[0]);
+  fields.templateImportApply.events.click();
+  assert.equal(fields.templateSharePreview.hidden, true);
+  pick(6);
+  assert.deepEqual({ ...api.snapshot() }, updated);
+  assert.equal(fields.pasteBox.value, 'private import body');
+});
+
+test('shared conflicts default to keeping local settings and explicit replacements are versioned', () => {
+  const { api, fields, save, openCode, preview } = fixture();
+  api.mount('alice');
+  save();
+  const changed = { ...template, group: '工作室', minimum: 13 };
+  openCode(shareCode(changed));
+  const [summary, choice] = preview()[0].children;
+  assert.match(summary.textContent, /同名冲突.*工作.*12.*分享码.*工作室.*13/);
+  assert.equal(choice.value, 'keep');
+  fields.templateImportApply.events.click();
+  assert.deepEqual({ ...api.snapshot() }, template);
+  choice.value = 'replace';
+  choice.events.change();
+  fields.templateImportApply.events.click();
+  assert.deepEqual({ ...api.snapshot() }, changed);
+  assert.match(fields.templateVersionDiff.children[1].textContent, /工作室 → 工作/);
+  openCode(shareCode(changed));
+  assert.equal(fields.templateImportApply.disabled, true);
+  assert.match(preview()[0].children[0].textContent, /内容相同/);
+});
+
+test('invalid, oversized, sensitive or modified codes clear the previous preview and cannot be imported', () => {
+  const { api, fields, storage, openCode } = fixture();
+  api.mount('alice');
+  for (const code of ['SHT2.bad', 'SHT1.____', 'SHT1.' + 'A'.repeat(1020), shareCode([template]),
+    shareCode({ ...template, body: 'private' }), shareCode({ ...template, group: 'key=private' }),
+    shareCode({ ...template, name: '\ud800' }), shareCode({ ...template, minimum: 5001 })]) {
+    openCode(shareCode(template));
+    openCode(code);
+    assert.equal(fields.templateSharePreview.hidden, true);
+    assert.equal(fields.templateImportApply.disabled, true);
+    assert.match(fields.templateStatus.textContent, /分享码无效/);
+    assert.doesNotMatch(fields.templateStatus.textContent, /private/);
+    fields.templateImportApply.events.click();
+    assert.equal(storage.size, 0);
+  }
+  openCode(shareCode(template));
+  fields.templateShareInput.value = '';
+  fields.templateImportApply.events.click();
+  assert.equal(storage.size, 0);
+  assert.match(fields.templateStatus.textContent, /重新预览/);
+});
+
+test('template sharing supports manual copy and invalidates pending clipboard and file callbacks on account or preview changes', async () => {
+  let finish;
+  const clipboard = { writeText: async () => { throw Error(); } };
+  const { api, fields, document, save, openCode, openFile, storage } = fixture(clipboard);
+  api.mount('alice');
+  save();
+  await fields.templateShareExport.events.click();
+  assert.equal(document.activeElement, fields.templateShareOutput);
+  assert.equal(fields.templateShareOutput.selected, true);
+  assert.match(fields.templateStatus.textContent, /手动复制/);
+  const file = openFile('pending', { text: () => new Promise(resolve => { finish = resolve; }) });
+  openCode(shareCode({ ...template, name: '新模板' }));
+  finish('{');
+  await file;
+  assert.match(fields.templateSharePreview.textContent, /新模板/);
+  clipboard.writeText = () => new Promise(resolve => { finish = resolve; });
+  const copy = fields.templateShareExport.events.click();
+  api.clear();
+  api.mount('bob');
+  finish();
+  await copy;
+  fields.templateImportApply.events.click();
+  assert.equal(fields.templateShareInput.value, '');
+  assert.equal(fields.templateShareOutput.value, '');
+  assert.equal(fields.templateSharePreview.textContent, '');
+  assert.doesNotMatch(fields.templateStatus.textContent, /已复制|办公/);
+  assert.equal(storage.size, 1);
+});
 
 test('template library reuses and deletes account-local presets without storing import content', () => {
   const { api, fields, document, storage, save, pick } = fixture();

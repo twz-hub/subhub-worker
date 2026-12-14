@@ -35,6 +35,19 @@
 .settings-group > div > div { min-width: 0; margin-block-end: 10px; }
 .settings-group [data-settings-section] { scroll-margin-top: 6rem; }
 .settings-audit { overflow-wrap: anywhere; }
+.settings-audit-policy {
+  margin-block: 10px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+.settings-audit-policy summary { cursor: pointer; font-weight: 600; line-height: 1.6; padding-block: 11px; }
+.settings-audit-policy summary span { font-weight: 400; margin-inline-start: .5rem; }
+.settings-audit-policy :is(select, button) { min-height: 44px; max-width: 100%; }
+.settings-audit-policy :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#settingsAuditNotice { padding-inline-start: .75rem; border-inline-start: 3px solid var(--warn); }
+#settingsAuditPolicyPreview { font-size: .875rem; }
 .settings-audit-controls {
   display: flex;
   flex-wrap: wrap;

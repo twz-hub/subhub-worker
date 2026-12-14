@@ -9,6 +9,8 @@
   const limit = 20;
   const fileLimit = 64 * 1024;
   const versionLimit = 10;
+  const shareLimit = 1024;
+  let previewCode = '', copySequence = 0;
   let controls, storageKey = null, saved = [];
   let pending = null, readSequence = 0, storedText;
   let historyKey, historyText, versions = [], rollback = null;
@@ -176,6 +178,8 @@
   function showVersions() {
     const selected = selectedTemplate();
     const local = saved.includes(selected);
+    resetShareOutput();
+    controls.ShareExport.disabled = !local;
     const entries = local ? versions.filter(row => row.name === selected.name) : [];
     controls.Versions.hidden = !local;
     controls.VersionTitle.textContent = local ? `「${selected.name}」版本历史 · ${entries.length}/${versionLimit}` : '';
@@ -353,9 +357,21 @@
     }
   }
 
-  function closeTransfer() {
+  function resetShareOutput() {
+    copySequence++;
+    controls.ShareOutput.value = '';
+    controls.ShareGenerated.hidden = true;
+  }
+
+  function closeTransfer(keepInput = false) {
     readSequence++;
     pending = null;
+    previewCode = '';
+    resetShareOutput();
+    if (!keepInput) controls.ShareInput.value = '';
+    controls.ShareRead.disabled = !storageKey || !controls.ShareInput.value.trim();
+    controls.SharePreview.hidden = true;
+    controls.SharePreview.textContent = '';
     if (!controls.ImportFile) return;
     controls.ImportFile.value = '';
     controls.ImportPreview.replaceChildren();
@@ -385,6 +401,64 @@
     return errors.join('。');
   }
 
+  function encodeShare(row) {
+    if (validateFile({ version: 1, templates: [row] }) || [row.name, row.group].some(value => /[\ud800-\udfff]/u.test(value))) return '';
+    const bytes = new TextEncoder().encode(JSON.stringify(row));
+    const encoded = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return 'SHT1.' + encoded;
+  }
+
+  function decodeShare(code) {
+    if (code.length > shareLimit || !/^SHT1\.[\w-]+$/.test(code)) return null;
+    try {
+      const raw = atob(code.slice(5).replace(/-/g, '+').replace(/_/g, '/'));
+      const bytes = Uint8Array.from(raw, character => character.charCodeAt(0));
+      const row = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      return encodeShare(row) === code ? row : null;
+    } catch { return null; }
+  }
+
+  async function copyShare() {
+    const row = selectedTemplate();
+    if (!storageKey || !saved.includes(row)) return;
+    resetShareOutput();
+    const code = encodeShare(row);
+    if (!code) {
+      controls.Status.textContent = '无法生成分享码，请检查模板名称和分组。';
+      return;
+    }
+    const request = copySequence;
+    controls.ShareOutput.value = code;
+    controls.ShareGenerated.hidden = false;
+    try {
+      await navigator.clipboard.writeText(code);
+      if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的分享码，不含草稿和历史版本。`;
+    } catch {
+      if (request !== copySequence) return;
+      controls.Status.textContent = '无法自动复制，请手动复制已生成的分享码。';
+      controls.ShareOutput.focus();
+      controls.ShareOutput.select();
+    }
+  }
+
+  function previewShare() {
+    disarmRollback();
+    closeTransfer(true);
+    if (!storageKey) return;
+    const code = controls.ShareInput.value.trim();
+    const row = decodeShare(code);
+    if (!row) {
+      controls.Status.textContent = '分享码无效或含不支持的内容。请粘贴完整的 SHT1 分享码，最多 1024 个字符。';
+      controls.ShareInput.focus();
+      return;
+    }
+    previewCode = code;
+    controls.SharePreview.textContent = `只读预览 · 「${row.name}」 · ${describe(row)}。请确认来源后再合并。`;
+    controls.SharePreview.hidden = controls.ImportCancel.hidden = false;
+    renderTransfer([row], '分享码');
+    controls.SharePreview.focus();
+  }
+
   function mergePlan() {
     const next = saved.slice();
     let replaced = 0;
@@ -403,8 +477,11 @@
     return next;
   }
 
-  function renderTransfer(rows) {
-    const describe = row => `${formats.get(row.format)} · ${row.group || '自动分组'} · 至少新增 ${row.minimum}`;
+  function describe(row) {
+    return `${formats.get(row.format)} · ${row.group || '自动分组'} · 至少新增 ${row.minimum}`;
+  }
+
+  function renderTransfer(rows, source = '文件') {
     const list = document.createElement('ul');
     list.className = 'template-transfer-list';
     pending = rows.map(row => {
@@ -415,7 +492,7 @@
       item.className = 'template-transfer-row';
       const summary = document.createElement('span');
       summary.textContent = `${row.name} · ` + (same ? '内容相同，自动跳过' : local
-        ? `同名冲突：本机 ${describe(local)} → 文件 ${describe(row)}` : `新增：${describe(row)}`);
+        ? `同名冲突：本机 ${describe(local)} → ${source} ${describe(row)}` : `新增：${describe(row)}`);
       item.appendChild(summary);
       list.appendChild(item);
       if (same) return { row, index };
@@ -423,10 +500,12 @@
       choice.className = 'input select template-transfer-choice';
       choice.setAttribute('aria-label', `模板「${row.name}」合并方式`);
       choice.replaceChildren(...(local
-        ? [new Option('保留本机', 'keep'), new Option('用文件替换', 'replace')]
+        ? [new Option('保留本机', 'keep'), new Option(`用${source}替换`, 'replace')]
         : [new Option('新增', 'add'), new Option('跳过', 'skip')]));
       choice.value = local ? 'keep' : 'add';
-      choice.addEventListener('change', mergePlan);
+      choice.addEventListener('change', () => {
+        if (pending?.some(item => item.choice === choice)) mergePlan();
+      });
       item.appendChild(choice);
       return { row, index, choice };
     });
@@ -475,6 +554,12 @@
 
   function confirmMerge() {
     if (!pending || !storageKey) return;
+    if (previewCode && previewCode !== controls.ShareInput.value.trim()) {
+      closeTransfer(true);
+      controls.Status.textContent = '分享码已更改，请重新预览。';
+      controls.ShareInput.focus();
+      return;
+    }
     const next = mergePlan();
     if (controls.ImportApply.disabled) return;
     const index = controls.Picker.value;
@@ -500,6 +585,7 @@
     if (!controls) {
       controls = { root: document.getElementById('importTemplates') };
       for (const name of ['Active', 'Format', 'Group', 'Minimum', 'Picker', 'Name', 'Save', 'Delete', 'Status',
+        'ShareExport', 'ShareGenerated', 'ShareOutput', 'ShareInput', 'ShareRead', 'SharePreview',
         'Export', 'ImportFile', 'ImportPreview', 'ImportApply', 'ImportCancel']) {
         controls[name] = document.getElementById('template' + name);
       }
@@ -510,12 +596,19 @@
       controls.Save.addEventListener('click', save);
       controls.Delete.addEventListener('click', remove);
       controls.Export?.addEventListener('click', exportTemplates);
+      controls.ShareExport.addEventListener('click', copyShare);
+      controls.ShareRead.addEventListener('click', previewShare);
+      controls.ShareInput.addEventListener('input', () => {
+        closeTransfer(true);
+        controls.Status.textContent = controls.ShareRead.disabled ? '' : '请预览分享码，确认前不会修改本机模板。';
+      });
       controls.ImportFile?.addEventListener('change', importTemplates);
       controls.ImportApply?.addEventListener('click', confirmMerge);
       controls.ImportCancel?.addEventListener('click', () => {
+        const origin = previewCode ? controls.ShareInput : controls.ImportFile;
         closeTransfer();
         controls.Status.textContent = '已取消合并，模板库未修改。';
-        controls.ImportFile.focus();
+        origin.focus();
       });
       for (const field of [controls.Group, controls.Minimum, controls.Format]) field.addEventListener('input', indicate);
     }
@@ -524,7 +617,7 @@
     storageKey = key;
     historyKey = user ? 'subhub.import-template-history.v1.' + encodeURIComponent(user) : '';
     controls.root.hidden = false;
-    controls.Save.disabled = !storageKey;
+    controls.Save.disabled = controls.ShareInput.disabled = !storageKey;
     controls.Status.textContent = '';
     saved = restore();
     versions = restoreVersions();

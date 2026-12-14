@@ -403,3 +403,99 @@ test('drag and drop moves a card before its target and survives a fresh fixture'
   const second = make(); const box2 = sourceRows(second); second.api.update(box2, sources);
   assert.deepEqual(box2.querySelectorAll('.sub-source').map(row => row.dataset.id), ['b', 'a', 'c']);
 });
+
+function groupFixture(layout, storage = new Map()) {
+  const key = 'subhub.source-card-layout.v2.11ht1wn';
+  if (layout) storage.set(key, JSON.stringify(layout));
+  const view = fixture({ localStorage: { getItem: name => storage.get(name) ?? null, setItem: (name, value) => storage.set(name, value) } });
+  const box = sourceRows(view);
+  const sources = [{ id: 'a', name: '晨间' }, { id: 'b', name: '娱乐' }, { id: 'c', name: '晚间' }];
+  view.api.update(box, sources, { user: 'alice' });
+  const toolbar = view.body.querySelector('[data-source-card-layout]');
+  const pick = id => {
+    const input = box.querySelector(`[data-source-card-pick="${id}"]`);
+    input.checked = !input.checked;
+    input.dispatch('change');
+  };
+  return { view, box, sources, toolbar, storage, pick, saved: () => JSON.parse(storage.get(key)) };
+}
+
+test('moving selected cards spans groups without disturbing sort positions or duplicating references', () => {
+  const { box, toolbar, view, pick, saved } = groupFixture({
+    grouped: true, groups: ['固定', '稍后'], assignments: { a: '固定' },
+    order: ['c', 'b', 'a'], references: { 稍后: ['c', 'b'] },
+  });
+  const batch = toolbar.querySelector('[data-source-card-batch]');
+  const apply = batch.querySelector('[data-source-card-batch-apply]');
+  const target = batch.querySelector('[data-source-card-batch-target]');
+  assert.equal(apply.disabled, true);
+  assert.match(box.querySelector('[data-source-card-pick="a"]').getAttribute('aria-label'), /晨间/);
+  pick('a'); pick('c');
+  assert.equal(batch.querySelector('[role="status"]').textContent, '已选 2 / 3');
+  target.value = '稍后'; target.dispatch('change'); apply.click();
+  assert.deepEqual(saved().assignments, { a: '稍后', c: '稍后' });
+  assert.deepEqual(saved().order, ['c', 'b', 'a']);
+  assert.deepEqual(saved().references, { 稍后: ['b'] });
+  assert.deepEqual(box.querySelector('[data-group="稍后"]').querySelectorAll('.sub-source').map(row => row.dataset.id), ['c', 'a']);
+  assert.equal(view.document.activeElement, target);
+  assert.equal(apply.disabled, true);
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /2 张卡片/);
+  box.querySelector('[data-group="稍后"]').querySelector('[data-source-card-collapse]').click();
+  batch.querySelector('[data-source-card-batch-all]').click();
+  assert.ok(box.querySelectorAll('[data-source-card-pick]').every(input => input.checked));
+  target.value = ''; target.dispatch('change'); apply.click();
+  assert.deepEqual(saved().assignments, {});
+  assert.deepEqual(saved().references, { 稍后: ['b'] });
+});
+
+test('group copies keep independent references through reload, rename, removal and locating a collapsed original', () => {
+  const first = groupFixture({ grouped: true, groups: ['晨报'], assignments: { a: '晨报', c: '晨报' }, collapsed: ['custom:晨报'] });
+  first.toolbar.querySelector('[data-source-card-copy-group]').click();
+  assert.deepEqual(first.saved().groups, ['晨报', '晨报 副本']);
+  assert.deepEqual(first.saved().references, { '晨报 副本': ['a', 'c'] });
+  assert.deepEqual(first.saved().assignments, { a: '晨报', c: '晨报' });
+  assert.equal(first.view.document.activeElement.value, '晨报 副本');
+  assert.equal(first.box.querySelectorAll('.sub-source').length, 3);
+  assert.equal(first.box.querySelectorAll('[data-sync]').length, 3);
+  const { box, toolbar, view, saved } = groupFixture(null, first.storage);
+  const copy = box.querySelector('[data-group="晨报 副本"]');
+  assert.equal(copy.querySelector('.source-card-group-content').hidden, false);
+  const original = box.querySelector('[data-id="a"]');
+  assert.equal(original.parentNode.hidden, true);
+  copy.querySelector('[data-source-card-reference="a"]').querySelector('button').click();
+  assert.equal(view.document.activeElement, original);
+  assert.equal(original.parentNode.hidden, false);
+  copy.querySelector('[data-source-card-reference="a"]').querySelectorAll('button')[1].click();
+  assert.deepEqual(saved().references, { '晨报 副本': ['c'] });
+  assert.equal(view.document.activeElement.dataset.sourceCardCollapse, 'custom:晨报 副本');
+  toolbar.querySelectorAll('[data-source-card-rename-value]')[1].value = '晚报';
+  toolbar.querySelectorAll('[data-source-card-rename]')[1].click();
+  assert.deepEqual(saved().references, { 晚报: ['c'] });
+  toolbar.querySelector('[data-source-card-delete-group="晨报"]').click();
+  assert.deepEqual(saved().assignments, {});
+  assert.deepEqual(saved().references, { 晚报: ['c'] });
+  toolbar.querySelector('[data-source-card-delete-group="晚报"]').click();
+  assert.deepEqual(saved().references, {});
+  assert.equal(box.querySelectorAll('.sub-source').length, 3);
+  assert.equal(toolbar.querySelector('[data-source-card-batch]').hidden, true);
+});
+
+test('copy names respect capacity and selection never leaks into another account or persistent state', () => {
+  const groups = ['固定', '固定 副本', ...Array.from({ length: 17 }, (_, index) => `组${index}`)];
+  const { view, box, toolbar, saved, sources } = groupFixture({ groups, references: { 固定: ['a', 'a', 'missing', 7], 未知: ['c'] } });
+  toolbar.querySelector('[data-source-card-batch-all]').click();
+  toolbar.querySelector('[data-source-card-copy-group="固定"]').click();
+  assert.deepEqual(saved().references, { 固定: ['a'], '固定 副本2': ['a'] });
+  assert.equal(saved().selected, undefined);
+  toolbar.querySelector('[data-source-card-copy-group="固定"]').click();
+  assert.equal(saved().groups.length, 20);
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /最多创建 20/);
+  toolbar.querySelector('[data-source-card-batch-clear]').click();
+  assert.equal(view.document.activeElement, toolbar.querySelector('[data-source-card-batch-all]'));
+  toolbar.querySelector('[data-source-card-batch-all]').click();
+  view.api.update(box, sources, { user: 'bob' });
+  assert.equal(toolbar.querySelector('[data-source-card-batch]').hidden, true);
+  assert.equal(box.querySelectorAll('[data-source-card-reference]').length, 0);
+  assert.ok(box.querySelectorAll('[data-source-card-pick]').every(input => !input.checked));
+  assert.doesNotMatch(toolbar.textContent, /固定/);
+});

@@ -125,7 +125,7 @@ function section(document, id, category, labels) {
   return root;
 }
 
-function fixture() {
+function fixture(options = {}) {
   const windowEvents = new Map();
   const downloads = [], blobs = new Map();
   const document = {
@@ -183,10 +183,31 @@ function fixture() {
   elements.set('settingsAudit', audit);
   elements.set('settingsAuditList', list);
   elements.set('settingsAuditStatus', status);
+  const policy = document.createElement('details');
+  const summary = document.createElement('summary');
+  const capacity = document.createElement('span');
+  const days = document.createElement('select');
+  const applyPolicy = document.createElement('button');
+  const preview = document.createElement('p');
+  const notice = document.createElement('p');
+  summary.append(capacity);
+  policy.append(summary, days, applyPolicy, preview);
+  elements.set('settingsAuditPolicy', policy);
+  elements.set('settingsAuditCapacity', capacity);
+  elements.set('settingsAuditDays', days);
+  elements.set('settingsAuditApply', applyPolicy);
+  elements.set('settingsAuditPolicyPreview', preview);
+  elements.set('settingsAuditNotice', notice);
+  const timers = new Map();
+  let now = options.now ?? Date.UTC(2026, 4, 1);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
   let admin = true;
   let scheduleDirty = false;
   const context = {
-    document, Blob, setTimeout: callback => callback(),
+    document, Blob, Date: Clock, localStorage: options.storage, setTimeout: callback => callback(),
     URL: {
       createObjectURL(blob) { blobs.set('blob:audit', blob); return 'blob:audit'; },
       revokeObjectURL(url) { blobs.delete(url); },
@@ -194,13 +215,15 @@ function fixture() {
     window: {
       addEventListener(name, callback) { windowEvents.set(name, callback); },
       removeEventListener(name) { windowEvents.delete(name); },
+      setTimeout(callback, delay) { timers.set(callback, now + delay); return callback; },
+      clearTimeout(callback) { timers.delete(callback); },
     },
     isAdmin: () => admin,
     authEpoch: 1,
     scheduleBaseline: { epoch: 1, settings: { check_interval_min: 5 } },
     scheduleDraft: null,
     scheduleChanges: () => scheduleDirty ? { check_interval_min: 10 } : {},
-    state: { settings: { clash_api_url: '', clash_sync_min: 0 } },
+    state: { me: { id: options.user ?? 'admin one' }, settings: { clash_api_url: '', clash_sync_min: 0 } },
     scheduleFields: {},
     setSettingsCategory(category) { context.SubHubSettingsBrowser.filter(category, true); },
     SubHubKeyboardShortcuts: { hasDraft: () => false },
@@ -210,6 +233,12 @@ function fixture() {
   return {
     ...context, context, page, search, filter, pending, pendingText, windowEvents, elements, audit, list, status,
     downloads, blobs, download, auditSelect, count,
+    policy, capacity, days, applyPolicy, preview, notice, timers,
+    chooseDays(value) { days.value = String(value); days.dispatch('change'); },
+    advance(elapsed, fire = true) {
+      now += elapsed;
+      if (fire) for (const [callback, due] of [...timers]) if (due <= now) callback();
+    },
     chooseField(value) { auditSelect.value = value; auditSelect.dispatch('change'); },
     setAdmin(value) { admin = value; },
     setScheduleDirty(value) { scheduleDirty = value; },
@@ -290,8 +319,8 @@ test('unauthorized state does not reveal draft warnings and clash draft is track
   assert.equal(view.SubHubSettingsBrowser.keepClash(), false);
 });
 
-function auditFixture() {
-  const view = fixture();
+function auditFixture(setup) {
+  const view = fixture(setup);
   const apply = runInNewContext(app.slice(app.indexOf('function applySettings('), app.indexOf('const inlineSettingQueues')) + ';applySettings', view.context);
   const calls = [], messages = [];
   const options = {
@@ -309,6 +338,142 @@ function auditFixture() {
   const save = changes => apply(Object.keys(changes), { ...view.state.settings, ...changes });
   return { ...view, save, calls, messages, options, restore: () => view.list.querySelector('button').events.click() };
 }
+
+function auditStorage() {
+  const data = new Map();
+  return {
+    data,
+    getItem(key) { return data.get(key) ?? null; },
+    setItem(key, value) { data.set(key, value); },
+    removeItem(key) { data.delete(key); },
+    read() { return JSON.parse(data.get('subhub.settings-audit.v1.admin%20one') ?? 'null'); },
+  };
+}
+
+test('audit retention is opt-in, account scoped and reloads only masked, restorable fields', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  assert.equal(view.policy.hidden, false);
+  assert.equal(view.days.value, '0');
+  assert.match(view.capacity.textContent, /仅本页 · 0\/20/);
+  view.save({ check_interval_min: 12, clash_api_url: 'PRIVATE_URL', clash_api_secret: 'PRIVATE_KEY', clash_secret_set: true });
+  assert.equal(storage.data.size, 0);
+  view.chooseDays(30);
+  assert.match(view.preview.textContent, /本机保留 1 条/);
+  assert.equal(storage.data.size, 0);
+  view.applyPolicy.dispatch('click');
+  assert.equal(view.document.activeElement, view.days);
+  assert.equal(storage.read().days, 30);
+  assert.doesNotMatch(JSON.stringify(storage.read()), /PRIVATE|clash_api_secret|admin one|authEpoch|owner/);
+  assert.deepEqual(storage.read().entries[0].changes.clash_api_url, { before: false, after: true });
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.policy.hidden, true);
+  assert.equal(view.timers.size, 0);
+  assert.equal(view.capacity.textContent, '');
+  assert.equal(view.notice.textContent, '');
+  const other = auditFixture({ storage, user: 'different' });
+  assert.equal(other.days.value, '0');
+  assert.equal(other.list.textContent, '');
+  const fresh = auditFixture({ storage });
+  assert.equal(fresh.days.value, '30');
+  assert.match(fresh.list.textContent, /检查间隔：5 → 12/);
+  fresh.state.settings.check_interval_min = 12;
+  await fresh.restore();
+  assert.deepEqual(fresh.calls[1].patch, { check_interval_min: 5 });
+  assert.deepEqual(storage.read().entries.map(entry => entry.id), [1, 2]);
+  fresh.chooseDays(0);
+  assert.match(fresh.preview.textContent, /删除本机/);
+  fresh.applyPolicy.dispatch('click');
+  assert.equal(storage.data.size, 0);
+  assert.equal(fresh.list.children.length, 2);
+  assert.equal(fresh.timers.size, 0);
+  assert.equal(auditFixture({ storage }).audit.hidden, true);
+});
+
+test('audit policy previews global expiry and prunes on the deadline or next mount even with an empty filter', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const day = 86400000;
+  view.chooseDays(90);
+  view.applyPolicy.dispatch('click');
+  view.save({ auto_backup: false });
+  assert.equal(view.timers.size, 1);
+  view.advance(2 * day);
+  view.save({ auto_sync_min: 30 });
+  view.chooseField('auto_backup');
+  view.chooseDays(1);
+  assert.match(view.preview.textContent, /立即清理 1 条/);
+  assert.equal(storage.read().entries.length, 2);
+  view.applyPolicy.dispatch('click');
+  assert.match(view.count.textContent, /0\/1 条记录/);
+  assert.equal(storage.read().entries[0].id, 2);
+  view.advance(day - 1);
+  assert.equal(view.timers.size, 1);
+  view.advance(1);
+  assert.equal(view.timers.size, 0);
+  assert.equal(view.audit.hidden, true);
+  assert.deepEqual(storage.read().entries, []);
+  assert.match(view.notice.textContent, /自动清除 1 条/);
+  view.save({ auto_backup: true });
+  const reloaded = auditFixture({ storage, now: view.Date.now() + day });
+  assert.equal(reloaded.audit.hidden, true);
+  assert.equal(reloaded.days.value, '1');
+  assert.deepEqual(storage.read().entries, []);
+});
+
+test('expired audit entries cannot be exported or restored while timers are suspended', async () => {
+  for (const step of ['download', 'confirm', 'api']) {
+    const view = auditFixture({ storage: auditStorage() });
+    view.chooseDays(7);
+    view.applyPolicy.dispatch('click');
+    view.save({ auto_backup: false });
+    const expire = () => view.advance(7 * 86400000, false);
+    if (step === 'download') {
+      expire();
+      view.download.dispatch('click');
+      assert.equal(view.downloads.length, 0);
+    } else {
+      view.options[step] = async () => {
+        expire();
+        return step === 'confirm' ? true : { settings: { ...view.state.settings } };
+      };
+      await view.restore();
+    }
+    assert.deepEqual(view.calls, []);
+    assert.equal(view.list.children.length, 0);
+    assert.equal(view.download.disabled, true);
+  }
+});
+
+test('retention enforces capacity, rejects tampered values and leaves newer or unwritable storage untouched', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const concurrent = auditFixture({ storage });
+  view.chooseDays(30);
+  view.applyPolicy.dispatch('click');
+  for (let number = 1; number <= 21; number++) view.save({ auto_sync_min: number });
+  assert.match(view.capacity.textContent, /20\/20 条 · 已满/);
+  assert.equal(storage.read().entries[0].id, 2);
+  assert.equal(storage.read().entries.length, 20);
+  concurrent.chooseDays(1);
+  concurrent.applyPolicy.dispatch('click');
+  assert.match(concurrent.notice.textContent, /未覆盖/);
+  assert.equal(storage.read().days, 30);
+  const raw = storage.read();
+  raw.entries[0].changes.clash_api_url = { before: false, after: 'PRIVATE_URL' };
+  storage.setItem([...storage.data.keys()][0], JSON.stringify(raw));
+  const corrupt = auditFixture({ storage });
+  assert.equal(corrupt.audit.hidden, true);
+  assert.match(corrupt.notice.textContent, /无法读取/);
+  assert.doesNotMatch(corrupt.list.textContent, /PRIVATE/);
+  const quota = auditFixture({ storage: { ...auditStorage(), setItem() { throw Error('quota'); } } });
+  quota.save({ auto_backup: false });
+  quota.chooseDays(7);
+  quota.applyPolicy.dispatch('click');
+  assert.match(quota.notice.textContent, /无法更新/);
+  assert.match(quota.capacity.textContent, /仅本页 · 1\/20/);
+  assert.equal(quota.list.children.length, 1);
+});
 
 test('settings audit restores only changed safe values after confirmation and records the actual result', async () => {
   const view = auditFixture();
