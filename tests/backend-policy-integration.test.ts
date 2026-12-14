@@ -27,7 +27,8 @@ const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/node
   '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
   '/subs/changes/delivery', '/subs/changes/redrive-budget', '/subs/changes/redrive-budget/report', '/export/profiles/audit', '/export/profiles/audit/archive',
   '/export/profiles/audit/archive/export', '/ops/capacity-alerts',
-  '/health/probe-decisions', '/health/probe-fairness'];
+  '/health/probe-decisions', '/health/probe-fairness', '/health/probe-fairness/emergency-recovery/review',
+  '/ops/capacity-alerts/idempotency/cleanup', '/subs/changes/redrive-budget/subscriptions'];
 
 function fixture(context: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -639,6 +640,75 @@ test('capacity expiry repairs its alarm, retries rolled back cleanup and deletes
   assert.equal([...view.stored.keys()].some(key => key.startsWith('capacity-retry-')), false);
 });
 
+test('cleanup telemetry survives transaction rollback, concurrent reads, backoff and restart without leaking receipts', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), path = '/api/ops/capacity-alerts';
+  const metrics = `${path}/idempotency/cleanup`;
+  const read = async () => (await (await view.call(metrics, 'admin')).json() as any);
+  const expiry = now + 86_400_000;
+  const until = expiry + 3_600_000;
+  view.stored.set('usage', { day: '2026-12-15', rows_read: 123, rows_written: 40_500 });
+  view.stored.set('scheduler', { ...createSchedulerState(now), quotaPausedUntil: until });
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  view.restart();
+  const initial = await (await view.call(path, 'admin')).json() as any;
+  assert.equal((await view.call(metrics + '?keys=true', 'admin')).status, 400);
+  assert.equal((await read()).nextExpiryAt, null);
+  const action = { action: 'silence', id: initial.incidents[0].id, minutes: 30, idempotencyKey: 'private-cleanup' };
+  assert.equal((await view.call(path, 'admin', action)).status, 200);
+  assert.equal((await read()).active, 1);
+  now = expiry;
+  for (const attempt of [1, 2]) {
+    view.failCleanup();
+    await view.tick();
+    const [snapshot, alias] = await Promise.all([read(), view.call(metrics.replace('/api/', '/api/v1/'), 'admin')]);
+    assert.deepEqual(await alias.json(), snapshot);
+    assert.equal(snapshot.consecutiveFailures, attempt);
+    assert.equal(snapshot.lastFailureAt, now);
+    assert.equal(snapshot.active, 0);
+    assert.equal(snapshot.overdue, 1);
+    assert.equal(snapshot.oldestOverdueMs, now - expiry);
+    assert.deepEqual(snapshot.alarm, { completed: 0, failures: attempt, expired: 0 });
+    assert.equal(snapshot.nextCleanupAt, now + 60_000 * attempt);
+    assert.doesNotMatch(JSON.stringify(snapshot), /private-cleanup|[a-f0-9]{64}|slot|keyHash|responseHash|incidents/);
+    assert.equal(view.stored.has('capacity-retry-response:0'), true);
+    view.dropAlarm();
+    await view.waitForAudit();
+    view.restart();
+    assert.deepEqual(await read(), snapshot);
+    assert.equal(view.alarm(), snapshot.nextCleanupAt);
+    now = snapshot.nextCleanupAt;
+  }
+  await view.tick();
+  view.restart();
+  const recovered = await read();
+  assert.equal(recovered.consecutiveFailures, 0);
+  assert.equal(recovered.lastSuccessAt, now);
+  assert.equal(recovered.maxDelayMs, 180_000);
+  assert.deepEqual(recovered.alarm, { completed: 1, failures: 2, expired: 1 });
+  assert.equal(recovered.overdue, 0);
+  assert.equal(recovered.nextCleanupAt, null);
+  assert.equal(view.stored.has('capacity-retry-response:0'), false);
+});
+
+test('damaged receipt index is visible to admins and failed cleanup never deletes unknown slots', async context => {
+  const view = fixture(context);
+  view.stored.set(CAPACITY_RETRY_INDEX, [{ slot: 90, keyHash: 'PRIVATE_KEY' }]);
+  view.stored.set('capacity-retry-response:0', 'PRIVATE_RESPONSE');
+  view.restart();
+  await view.tick();
+  const metrics = await (await view.call('/api/ops/capacity-alerts/idempotency/cleanup', 'admin')).json() as any;
+  assert.equal(metrics.indexValid, false);
+  assert.equal(metrics.active, null);
+  assert.equal(metrics.overdue, null);
+  assert.equal(metrics.nextExpiryAt, null);
+  assert.equal(metrics.nextCleanupAt, metrics.lastFailureAt + 60_000);
+  assert.equal(metrics.consecutiveFailures, 1);
+  assert.equal(view.stored.get('capacity-retry-response:0'), 'PRIVATE_RESPONSE');
+  assert.doesNotMatch(JSON.stringify(metrics), /PRIVATE|keyHash|slot/);
+});
+
 test('expired capacity slots are physically reclaimed before a successful key reuse even without an alarm', async context => {
   let now = Date.parse('2026-12-15T12:00:00Z');
   context.mock.method(Date, 'now', () => now);
@@ -655,11 +725,22 @@ test('expired capacity slots are physically reclaimed before a successful key re
   }
   now += 86_400_000;
   const next = await raise('2026-12-16');
+  view.failCleanup();
+  const failed = await view.call(path, 'admin', { ...next, minutes: 10, idempotencyKey: 'clean-first' });
+  assert.equal(failed.status, 500);
+  assert.equal((view.stored.get(CAPACITY_RETRY_INDEX) as any[]).length, 2);
   const reuse = await view.call(path, 'admin', { ...next, minutes: 10, idempotencyKey: 'clean-first' });
   assert.equal(reuse.headers.get('Idempotency-Replayed'), 'false');
   assert.equal(view.stored.has('capacity-retry-response:1'), false);
   assert.equal((view.stored.get(CAPACITY_RETRY_INDEX) as any[]).length, 1);
   assert.equal((view.stored.get(CAPACITY_RETRY_INDEX) as any[])[0].expiresAt, now + 86_400_000);
+  const telemetry = await (await view.call(path + '/idempotency/cleanup', 'admin')).json() as any;
+  assert.deepEqual(telemetry.request, { completed: 1, failures: 1, expired: 2 });
+  assert.equal(telemetry.lastTrigger, 'request');
+  assert.equal(telemetry.lastExpired, 2);
+  assert.equal(telemetry.active, 1);
+  assert.equal(telemetry.consecutiveFailures, 0);
+  assert.equal(telemetry.nextCleanupAt, now + 86_400_000);
 });
 
 test('capacity receipt slots evict the oldest success without overwriting newer responses', async context => {
@@ -789,6 +870,83 @@ test('emergency recovery requires a live confirmed decision, is atomic across al
   assert.deepEqual(await read(), approved);
   assert.equal((await view.call(alias, 'admin', request)).status, 409);
   assert.equal(view.changes(), before);
+  const review = await (await view.call(alias + '/review', 'admin')).json() as any;
+  assert.deepEqual(review.entries.map((entry: any) => entry.reason),
+    ['already_approved', 'already_approved', 'approved', 'decision_changed']);
+  const approval = review.entries.find((entry: any) => entry.status === 200);
+  assert.equal(approval.auditId, audit.find((entry: any) => entry.status === 200).id);
+  assert.equal(approval.outcome, 'pending');
+  assert.equal(approval.waivedMs, request.expectedCooldownUntil - now);
+  assert.ok(review.entries.every((entry: any) => entry.auditRetained));
+  assert.doesNotMatch(JSON.stringify(review), /alpha|zulu|nodeId|sourceId|PRIVATE/);
+  assert.equal((await view.call(approve + '/review?actor=admin', 'admin')).status, 400);
+});
+
+test('an interrupted asynchronous audit write cannot link an older recovery review to a later decision', async context => {
+  const view = fixture(context), path = '/api/health/probe-fairness/emergency-recovery';
+  const expectedDecisionAt = Date.now() - 1000;
+  const request = { expectedDecisionAt, expectedCooldownUntil: expectedDecisionAt + 60_000, confirmed: true };
+  const auditKeys = ['audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized'];
+  await view.call(path + '/review', 'admin');
+  await view.waitForAudit();
+  const checkpoint = auditKeys.map(key => structuredClone(view.stored.get(key)));
+  assert.equal((await view.call(path, 'admin', request)).status, 409);
+  await view.waitForAudit();
+  for (const [index, key] of auditKeys.entries()) view.stored.set(key, checkpoint[index]);
+  view.restart();
+  assert.equal((await view.call(path, 'admin', request)).status, 409);
+  await view.waitForAudit();
+  view.restart();
+  const report = await (await view.call(path + '/review', 'admin')).json() as any;
+  assert.deepEqual(report.entries.map((entry: any) => [entry.auditId, entry.auditRetained]), [[2, true], [1, false]]);
+  const chain = await (await view.call('/api/audit/chain/verify', 'admin')).json() as any;
+  assert.equal(chain.integrity, 'verified');
+  assert.equal(chain.retainedEntries, 1);
+});
+
+test('emergency approval review follows only scheduled probe allocations across two restarts and expires with audit retention', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), start = now - 60_000;
+  const backlog = (sourceId: string) => Array.from({ length: 8 }, (_, index) => ({ id: `${sourceId}-${index}`,
+    sourceId, status: 'alive', checkedAtMs: 0, failStreak: 0, disabled: false, pinned: false }));
+  let fairness = allocateProbes(backlog('zulu'), 0, start - PROBE_STARVATION_AGE_MS).fairness;
+  const due = [...backlog('alpha'), ...backlog('zulu')];
+  for (const [round, budget] of [5, 5, 6, 6, 6].entries()) fairness = allocateProbes(due, budget, start + round, fairness).fairness;
+  const decision = fairness.recent.at(-1)!;
+  const scheduled = { ...createSchedulerState(now), probeFairness: fairness, nodeCount: 2, cursor: 1 };
+  view.stored.set('scheduler', scheduled);
+  view.restart();
+  const path = '/api/health/probe-fairness/emergency-recovery';
+  const read = async () => (await (await view.call(path + '/review', 'admin')).json() as any).entries;
+  const result = await view.call(path, 'admin', { expectedDecisionAt: decision.at,
+    expectedCooldownUntil: decision.weightEffect!.rollbackCooldownUntil, confirmed: true });
+  assert.equal(result.status, 200);
+  await view.waitForAudit();
+  const approvedAt = now;
+  for (const round of [1, 2]) {
+    now += 1000;
+    await view.tick();
+    assert.equal(view.sqlite.prepare('SELECT COUNT(*) AS total FROM health_items').get()!.total, 2);
+    await view.waitForAudit();
+    const snapshot = (view.stored.get('probe-recovery-reviews') as any).entries[0];
+    assert.equal(snapshot.rounds.length, round);
+    assert.equal(snapshot.rounds.at(-1).selected, 2);
+    assert.equal(snapshot.rounds.at(-1).weightEffect.weighting, 'adaptive_starvation');
+    view.sqlite.exec("DELETE FROM health_items; DELETE FROM health_jobs; DELETE FROM settings WHERE key='last_check'");
+    const scheduler = view.stored.get('scheduler') as any;
+    scheduler.cursor = 1;
+    scheduler.due.health = now;
+    view.restart();
+    const [review] = await read();
+    assert.equal(review.outcome, round === 1 ? 'pending' : 'stable');
+    assert.equal(review.rounds.length, round);
+    assert.equal(review.auditRetained, true);
+    assert.deepEqual(await read(), [review]);
+  }
+  now = approvedAt + 7 * 86_400_000;
+  assert.deepEqual(await read(), []);
+  assert.deepEqual((view.stored.get('probe-recovery-reviews') as any).entries, []);
 });
 
 test('coordinator splits probe history and the full source ledger below the storage limit and restores both', async context => {

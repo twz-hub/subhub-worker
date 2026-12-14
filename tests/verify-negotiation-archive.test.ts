@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { NEGOTIATION_AUDIT_ARCHIVE_MAX_ENTRIES, NEGOTIATION_AUDIT_ARCHIVE_RETENTION_MS,
   negotiationAuditArchiveExport, recordNegotiation, type NegotiationReport } from '../src/export-negotiation-audit';
@@ -124,4 +124,105 @@ test('offline CLI verifies on disk, never rewrites a file and returns distinct f
   assert.equal(run(1, '--sha256', checksum(malformed)).integrity.entryNumber, 1);
   writeFileSync(file, Buffer.alloc(ARCHIVE_DOWNLOAD_MAX_BYTES + 1));
   assert.equal(run(2, '--sha256', checksum(bytes)).error, 'UNREADABLE_OR_OVERSIZED_ARCHIVE');
+});
+
+function batchFixture(context: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'subhub-negotiation-batch-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../scripts/verify-negotiation-archive.mjs', import.meta.url));
+  const path = join(root, 'PRIVATE_MANIFEST.json');
+  const save = (file: string, bytes: Buffer) => {
+    writeFileSync(join(root, file), bytes);
+    return { file, sha256: checksum(bytes) };
+  };
+  const run = (status: number, manifest: unknown, ...args: string[]) => {
+    const body = Buffer.isBuffer(manifest) ? manifest : Buffer.from(JSON.stringify(manifest, null, 2));
+    writeFileSync(path, body);
+    const result = spawnSync(process.execPath, [cli, '--manifest', path, ...args], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(result.status, status, result.stderr + result.stdout);
+    assert.deepEqual(readFileSync(path), body);
+    assert.doesNotMatch(result.stderr + result.stdout, /PRIVATE|singbox|PROTOCOL_NOT_NEGOTIATED|[a-f0-9]{64}/i);
+    return JSON.parse(result.stdout);
+  };
+  return { root, path, save, run };
+}
+
+test('batch CLI can validate a full JSON and NDJSON cursor chain and identify individually valid but incomplete sets', context => {
+  const { save, run } = batchFixture(context);
+  const first = save('PRIVATE_1.json', download('limit=1'));
+  const middle = save('PRIVATE_2.ndjson', download('format=ndjson&limit=1&before=3'));
+  const last = save('PRIVATE_3.json', download('limit=1&before=2'));
+  const changed = save('PRIVATE_4.json', download('limit=1&before=2&outcome=degraded'));
+  const files = [first, middle, last];
+  const completed = run(0, { version: 1, files, requireComplete: true });
+  assert.equal(completed.ok, true);
+  assert.deepEqual(completed.continuity, { ok: true });
+  assert.deepEqual(completed.items.map((item: any) => [item.itemNumber, item.format, item.integrity.entries]),
+    [[1, 'json', 1], [2, 'ndjson', 1], [3, 'json', 1]]);
+  assert.equal(run(0, { version: 1, files: [last, first] }).continuity, null);
+  for (const [items, itemNumber, error] of [
+    [[first, middle], 2, 'MISSING_NEXT_PAGE'], [[first, last], 2, 'CURSOR_MISMATCH'], [[last], 1, 'CURSOR_MISMATCH'],
+    [[first, middle, changed], 3, 'FILTER_MISMATCH'],
+  ] as const) {
+    const report = run(1, { version: 1, files: items, requireComplete: true });
+    assert.equal(report.ok, false);
+    assert.equal(report.failed, 0);
+    assert.deepEqual(report.continuity, { ok: false, itemNumber, error });
+  }
+});
+
+test('batch CLI continues after corrupt, missing and oversized pages and separates file errors from integrity failure', context => {
+  const { save, run } = batchFixture(context);
+  const wrong = { ...save('PRIVATE_wrong.json', download()), sha256: '0'.repeat(64) };
+  const malformed = save('PRIVATE_malformed.json', Buffer.from('PRIVATE_DATA'));
+  const valid = save('PRIVATE_valid.json', download('before=1'));
+  const report = run(1, { version: 1, files: [wrong, malformed, valid], requireComplete: true });
+  assert.equal(report.total, 3);
+  assert.equal(report.passed, 1);
+  assert.equal(report.failed, 2);
+  assert.equal(report.items[0].checksumMatches, false);
+  assert.equal(report.items[0].integrity.ok, true);
+  assert.equal(report.items[1].checksumMatches, true);
+  assert.equal(report.items[1].integrity.ok, false);
+  assert.equal(report.items[2].ok, true);
+  assert.deepEqual(report.continuity, { ok: false, itemNumber: 1, error: 'UNVERIFIED_PAGE' });
+  const huge = save('PRIVATE_huge.json', Buffer.alloc(ARCHIVE_DOWNLOAD_MAX_BYTES + 1));
+  const mixed = run(2, { version: 1, files: [huge, { ...huge, file: 'PRIVATE_missing.json' }, wrong, valid] });
+  assert.equal(mixed.error, 'BATCH_ITEM_ERROR');
+  assert.equal(mixed.items[0].error, 'UNREADABLE_OR_OVERSIZED_ARCHIVE');
+  assert.equal(mixed.items[1].error, 'UNREADABLE_OR_OVERSIZED_ARCHIVE');
+  assert.equal(mixed.items[2].checksumMatches, false);
+  assert.equal(mixed.items[3].ok, true);
+});
+
+test('batch CLI rejects malformed manifests, aliases, path traversal and linked files without disclosing input', context => {
+  const { root, path, save, run } = batchFixture(context);
+  const entry = save('PRIVATE_valid.json', download());
+  const manifest = { version: 1, files: [entry] };
+  for (const extra of [['--input', path], ['--sha256', entry.sha256], ['--manifest', path]]) {
+    assert.equal(run(2, manifest, ...extra).error, 'INVALID_ARGUMENTS');
+  }
+  for (const value of [{ ...manifest, unknown: 0 }, { ...manifest, requireComplete: 1 }, { version: 1, files: [] },
+    { version: 1, files: Array(321).fill(entry) }, Buffer.alloc(128 * 1024 + 1), Buffer.from([0xff]),
+    Buffer.from(JSON.stringify(manifest).replace('"file":', '"file":"PRIVATE_extra.json","file":'))]) {
+    assert.equal(run(2, value).error, 'INVALID_OR_UNREADABLE_MANIFEST');
+  }
+  const aliases = ['../PRIVATE_valid.json', 'PRIVATE_subdir\\file.json', path, 'C:\\PRIVATE.json', 'PRIVATE_MANIFEST.json',
+    'PRIVATE_valid.txt', 'COM1.json', 'PRIVATE_bad.json:PRIVATE.json', 'PRIVATE bad.json'];
+  const files = aliases.map(file => ({ file, sha256: entry.sha256 }));
+  const linked = save('PRIVATE_linked.json', download());
+  linkSync(join(root, linked.file), join(root, 'PRIVATE_hardlink.json'));
+  const links = [linked];
+  if (process.platform !== 'win32') {
+    symlinkSync(join(root, entry.file), join(root, 'PRIVATE_symlink.json'));
+    links.push({ ...entry, file: 'PRIVATE_symlink.json' });
+  }
+  const result = run(2, { version: 1, files: [...files, ...links, { ...entry, sha256: 'bad' }, entry,
+    { ...entry, file: entry.file.toUpperCase() }] });
+  assert.equal(result.passed, 1);
+  assert.ok(result.items.slice(0, aliases.length).every((item: any) => item.error === 'INVALID_MANIFEST_ITEM'));
+  assert.ok(result.items.slice(aliases.length, -3).every((item: any) => item.error === 'UNREADABLE_OR_OVERSIZED_ARCHIVE'));
+  assert.equal(result.items.at(-3).error, 'INVALID_MANIFEST_ITEM');
+  assert.equal(result.items.at(-2).ok, true);
+  assert.equal(result.items.at(-1).error, 'INVALID_MANIFEST_ITEM');
 });

@@ -604,6 +604,11 @@ const routes: Record<string, Handler> = {
     const cutoff = new Date(Date.now() - (Number(days) - 1) * 86_400_000).toISOString().slice(0, 10);
     return ok({ ...report, history: report.history.filter(row => row.day >= cutoff), requestedDays: Number(days) });
   },
+  'GET /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
+    if (ctx.url.search) throw new PublicError('幂等清理指标不接受查询参数');
+    if (!ctx.env.CLOUD?.capacityCleanupMetrics) return fail('幂等清理指标需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.capacityCleanupMetrics());
+  },
   'POST /api/ops/capacity-alerts': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('容量告警操作不接受查询参数');
@@ -678,6 +683,11 @@ const routes: Record<string, Handler> = {
     if (ctx.url.search) throw new PublicError('探测公平性查询不接受参数');
     if (!ctx.env.CLOUD?.probeFairnessAudit) return fail('探测公平性审计需要云端协调器', 503);
     return ok(ctx.env.CLOUD.probeFairnessAudit());
+  },
+  'GET /api/health/probe-fairness/emergency-recovery/review': async ctx => {
+    if (ctx.url.search) throw new PublicError('紧急恢复复盘不接受查询参数');
+    if (!ctx.env.CLOUD?.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.probeRecoveryReview());
   },
   'POST /api/health/probe-fairness/emergency-recovery': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -1141,6 +1151,17 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.sourceRedriveReport) return fail('重投预算报告需要云端协调器', 503);
     return ok(ctx.env.CLOUD.sourceRedriveReport(ctx.url.searchParams));
   },
+  'GET /api/subs/changes/redrive-budget/subscriptions': async ctx => {
+    if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
+    if (!ctx.env.CLOUD?.redriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
+    return ok(ctx.env.CLOUD.redriveSubscriptions());
+  },
+  'POST /api/subs/changes/redrive-budget/subscriptions': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
+    if (!ctx.env.CLOUD?.updateRedriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
+    return ok(await ctx.env.CLOUD.updateRedriveSubscriptions(ctx.data));
+  },
   'GET /api/subs/changes/dead-letters': async ctx => ok(await sourceDeadLetterQueue(ctx.env.DB, ctx.url.searchParams)),
   'POST /api/subs/changes/dead-letters/replay': async ctx => {
     const id = confirmedDeadLetterId(ctx.data, ctx.url.search);
@@ -1448,6 +1469,7 @@ const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/ale
   'POST /api/subs/sync/staged', 'POST /api/subs/sync/staged/cancel', 'POST /api/distribution/order', 'POST /api/retention',
   'POST /api/health/scores/snapshot',
   'POST /api/health/probe-fairness/emergency-recovery',
+  'POST /api/subs/changes/redrive-budget/subscriptions',
   'POST /api/subs/labels', 'POST /api/health/regional',
   'POST /api/subscriptions/signed-link', 'POST /api/subscriptions/signed-link/revoke', 'POST /api/ops/consistency-repair',
   'POST /api/nodes/failed-cleanup', 'POST /api/ops/capacity-alerts',

@@ -47,9 +47,15 @@ import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservab
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redriveReport, type RedriveHistory,
   type RedriveResultBatch } from './redrive-history';
+import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redriveSubscriptionView,
+  updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
-import { CAPACITY_RETRY_INDEX, nextCapacityExpiry, prepareCapacityRetry, pruneCapacityRetries, type CapacityRetryIdentity } from './capacity-retries';
+import { CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView, cleanupAlarmAt, cleanupFailed,
+  nextCapacityExpiry, normalizeCapacityCleanup, prepareCapacityRetry, pruneCapacityRetries,
+  type CapacityCleanupMetrics, type CapacityRetryIdentity } from './capacity-retries';
 import { authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
+import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
+  type ProbeRecoveryReviews } from './probe-recovery-review';
 import { negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit,
   pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
 
@@ -90,7 +96,7 @@ const authenticationPaths = new Set([
 const essentialPaths = new Set(['/api/login', '/api/logout', '/api/users/password', '/api/me/password', '/api/me/sessions/revoke-all',
   '/api/me/sessions', '/api/me/sessions/revoke',
   '/api/setup', '/api/me', '/api/panel/status', '/api/security/summary', '/api/security/revoke-sessions',
-  '/api/tokens/delete', '/api/subscription-requests/review', '/api/ops/capacity-alerts']);
+  '/api/tokens/delete', '/api/subscription-requests/review', '/api/ops/capacity-alerts', '/api/ops/capacity-alerts/idempotency/cleanup']);
 
 function discardUnreadBody(request: Request): void {
   const body = request.body;
@@ -105,14 +111,19 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private syncObservations!: SyncObservationsState;
   private redriveHistory!: RedriveHistory;
   private savedRedriveHistory?: RedriveHistory;
+  private subscriptions!: RedriveSubscriptions;
+  private savedSubscriptions?: RedriveSubscriptions;
+  private subscriptionRetryAt = 0;
   private nextDeliveryAt = 0;
   private capacityExpiry = Infinity;
-  private capacityCleanupDelay = 60_000;
+  private capacityCleanup!: CapacityCleanupMetrics;
   private guard!: D1UsageGuard;
   private application!: Env;
   private cache = new ApplicationCache();
   private savedScheduler = '';
   private savedProbeFairness = '';
+  private recoveryReviews!: ProbeRecoveryReviews;
+  private savedRecoveryReviews?: ProbeRecoveryReviews;
   private savedUsage = '';
   private downloads!: SubscriptionDownloads;
   private resumableSync!: ResumableSubscriptionSync;
@@ -179,8 +190,16 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'sync-observations', 'redrive-history', 'source-governance', 'token-permission-tiers', 'api-security-anomalies', 'signed-links',
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
-        'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, 'export-negotiation-audit', 'export-negotiation-archive']);
+        'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
+        'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive']);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
+      this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
+      const reviews = stored.get('probe-recovery-reviews');
+      this.recoveryReviews = normalizeProbeRecoveryReviews(reviews);
+      if (reviews === undefined || JSON.stringify(reviews) === JSON.stringify(this.recoveryReviews)) this.savedRecoveryReviews = this.recoveryReviews;
+      const subscriptions = stored.get('redrive-subscriptions');
+      this.subscriptions = normalizeRedriveSubscriptions(subscriptions);
+      if (subscriptions === undefined || JSON.stringify(subscriptions) === JSON.stringify(this.subscriptions)) this.savedSubscriptions = this.subscriptions;
       this.operationsState = normalizeOperationsState(stored.get('operation-observations'), isApplicationRoute);
       this.savedOperationsState = this.operationsState;
       this.capacityState = normalizeCapacityAlertState(stored.get('capacity-alerts'));
@@ -226,6 +245,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
       this.sourceLabelState = normalizeSourceLabels(stored.get('source-labels'));
       this.regionalState = normalizeRegionalProbes(stored.get('regional-probes'));
       this.auditLog = normalizeAuditLog(stored.get('audit-log'));
+      const lastRecoveryAuditId = this.recoveryReviews.entries.at(-1)?.auditId ?? 0;
+      this.auditLog.sequence = Math.max(this.auditLog.sequence, lastRecoveryAuditId);
       const storedChain = stored.get('audit-chain') as { anchor?: unknown; entries?: unknown } | undefined;
       const expectedHead = stored.get('audit-chain-head');
       if (storedChain && typeof storedChain.anchor === 'string' && Array.isArray(storedChain.entries) &&
@@ -295,7 +316,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       const startupAlarm = stagedStatus.active && stagedStatus.job?.nextAt
         ? stagedStatus.job.nextAt : pendingRetention?.stage === 'scheduled-pending' || pendingRetention?.stage === 'applying'
           ? Date.now() + 1000 : this.cleanupState.nextAt > 0 ? this.cleanupState.nextAt : null;
-      const nextStartupAlarm = Math.min(startupAlarm ?? Infinity, this.capacityExpiry);
+      const nextStartupAlarm = Math.min(startupAlarm ?? Infinity, this.maintenanceAt());
       if (Number.isFinite(nextStartupAlarm)) {
         const alarm = await ctx.storage.getAlarm();
         if (alarm === null || alarm > nextStartupAlarm) await ctx.storage.setAlarm(safeAlarmTimestamp(nextStartupAlarm));
@@ -363,6 +384,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return policy;
         },
         capacityAlerts: () => this.capacityAlertView(),
+        capacityCleanupMetrics: async () => capacityCleanupView(await this.ctx.storage.get(CAPACITY_RETRY_INDEX), this.capacityCleanup),
         capacityAlertAction: (action, id, value, expected, identity) => this.capacityAlertAction(action, id, value, expected, identity),
         negotiationAudit: query => {
           this.negotiationAudit = pruneNegotiationAudit(this.negotiationAudit);
@@ -488,15 +510,34 @@ export class SubHubCoordinator extends DurableObject<Env> {
         sourceChanges: () => [...this.syncObservations.changes].reverse(),
         sourceRedriveBudget: sourceId => sourceRedriveBudgetView(this.syncObservations, Date.now(), sourceId),
         sourceRedriveReport: params => redriveReport(this.redriveHistory, params),
+        redriveSubscriptions: () => redriveSubscriptionView(this.subscriptions),
+        updateRedriveSubscriptions: async input => {
+          await this.persistSubscriptions(updateRedriveSubscriptions(this.subscriptions, input));
+          return redriveSubscriptionView(this.subscriptions);
+        },
         replaySourceDeadLetter: id => replaySourceDeadLetter(database, id, this.syncObservations, this.persistInbox),
         probeDecisions: () => [...(this.scheduler.probeFairness?.recent ?? [])].reverse(),
         probeFairnessAudit: () => probeFairnessAudit(this.scheduler.probeFairness),
+        probeRecoveryReview: () => {
+          const report = probeRecoveryReviewView(this.recoveryReviews);
+          const audit = new Map(this.auditLog.entries.map(entry => [entry.id, entry]));
+          return { ...report, entries: report.entries.map(entry => {
+            const event = audit.get(entry.auditId);
+            const auditRetained = event?.action === 'POST /api/health/probe-fairness/emergency-recovery' && event.status === entry.status &&
+              Date.parse(event.at) >= entry.at;
+            return { ...entry, auditRetained };
+          }) };
+        },
         authorizeProbeRecovery: async (decisionAt, cooldownUntil) => {
-          const approved = authorizeProbeRecovery(this.scheduler.probeFairness, decisionAt, cooldownUntil);
+          const now = Date.now();
+          const current = this.scheduler.probeFairness;
+          const approved = authorizeProbeRecovery(current, decisionAt, cooldownUntil, now);
+          const reviews = recordProbeRecoveryReview(this.recoveryReviews, current, decisionAt, cooldownUntil,
+            approved !== null, this.auditLog.sequence + 1, now);
+          await this.persistScheduledState({}, approved ?? current, reviews);
           if (!approved) return null;
-          await this.persistScheduledState({}, approved);
           this.scheduler.probeFairness = approved;
-          return probeFairnessAudit(approved).weightRollback;
+          return probeFairnessAudit(approved, now).weightRollback;
         },
         deliverSourceChanges: () => this.flushSourceChanges(),
         recordSourceSync: (sourceId, outcome, counts) => {
@@ -506,6 +547,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         forgetSourceSync: (sourceId: string) => {
           this.syncObservations = forgetSourceSync(this.syncObservations, sourceId);
           this.sourceGovernance = forgetSourceGovernance(this.sourceGovernance, sourceId);
+          const subscriptions = this.subscriptions.subscriptions.filter(item => item.sourceId !== sourceId);
+          if (subscriptions.length !== this.subscriptions.subscriptions.length) this.subscriptions = { version: 1, subscriptions };
         },
         sourceGovernanceStatus: (sourceId: string) => sourceGovernanceProfile(this.sourceGovernance, sourceId),
         sourceSyncStatus: (sourceId: string) => ({ ...sourceSyncObservation(this.syncObservations, sourceId),
@@ -742,6 +785,31 @@ export class SubHubCoordinator extends DurableObject<Env> {
     }
   }
 
+  private maintenanceAt() {
+    return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
+      Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)));
+  }
+
+  private async persistSubscriptions(next: RedriveSubscriptions) {
+    if (next === this.savedSubscriptions) return;
+    await this.ctx.storage.put({ 'redrive-subscriptions': next });
+    this.subscriptions = this.savedSubscriptions = next;
+    this.subscriptionRetryAt = 0;
+  }
+
+  private async cleanCapacityRetries(trigger: 'alarm' | 'request', nowMs: number) {
+    try {
+      const result = await pruneCapacityRetries(this.ctx.storage, nowMs, trigger, this.capacityCleanup);
+      this.capacityCleanup = result.metrics;
+      this.capacityExpiry = result.nextExpiry;
+    } catch (error) {
+      this.capacityCleanup = cleanupFailed(this.capacityCleanup, trigger, nowMs);
+      await this.ctx.storage.put({ [CAPACITY_CLEANUP_METRICS]: this.capacityCleanup })
+        .catch(() => console.error('capacity_cleanup_metrics_failed'));
+      throw error;
+    }
+  }
+
   private capacityAlertView() {
     const usage = this.guard.view();
     const view = capacityAlertView(this.capacityState, usage, recordUsageSnapshot(this.usageHistory, usage),
@@ -753,7 +821,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private async capacityAlertAction(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number,
     identity?: CapacityRetryIdentity) {
-    const retry = identity && await prepareCapacityRetry(this.ctx.storage, identity, Date.now());
+    const startedAt = Date.now();
+    const retry = identity && await prepareCapacityRetry(this.ctx.storage, identity, startedAt,
+      () => this.cleanCapacityRetries('request', startedAt));
     if (retry?.replay) return { ...retry.replay, replayed: true };
     this.capacityAlertView();
     const now = Date.now();
@@ -768,10 +838,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return report;
   }
 
-  private async persistScheduledState(update: Record<string, unknown>, probeFairness = this.scheduler.probeFairness) {
+  private async persistScheduledState(update: Record<string, unknown>, probeFairness = this.scheduler.probeFairness,
+    reviews = this.recoveryReviews) {
     const { probeFairness: _previous, ...scheduler } = this.scheduler;
     const serialized = JSON.stringify(scheduler);
     const fairness = probeFairness ? JSON.stringify(probeFairness) : '';
+    const observed = observeProbeRecovery(reviews, probeFairness);
+    if (observed !== this.savedRecoveryReviews) update['probe-recovery-reviews'] = observed;
     if (serialized !== this.savedScheduler) update.scheduler = scheduler;
     if (fairness !== this.savedProbeFairness) {
       const { sourceLedger, ...decisions } = probeFairness ?? normalizeProbeFairness(undefined);
@@ -779,6 +852,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
       update['probe-source-ledger'] = sourceLedger;
     }
     if (Object.keys(update).length) await this.ctx.storage.put(update);
+    this.recoveryReviews = this.savedRecoveryReviews = observed;
     this.savedScheduler = serialized;
     this.savedProbeFairness = fairness;
   }
@@ -832,6 +906,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     if (syncObservations !== this.savedSyncObservations) update['sync-observations'] = this.syncObservations;
     this.redriveHistory = pruneRedriveHistory(this.redriveHistory);
     if (this.redriveHistory !== this.savedRedriveHistory) update['redrive-history'] = this.redriveHistory;
+    if (this.subscriptions !== this.savedSubscriptions) update['redrive-subscriptions'] = this.subscriptions;
     if (sourceGovernance !== this.savedSourceGovernance) update['source-governance'] = this.sourceGovernance;
     if (tokenPermissionTiers !== this.savedTokenPermissionTiers) update['token-permission-tiers'] = this.tokenPermissionTiers;
     if (apiSecurity !== this.savedApiSecurity) update['api-security-anomalies'] = this.securityState;
@@ -852,6 +927,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     this.savedDownloadBudget = downloadBudget;
     this.savedSyncObservations = syncObservations;
     this.savedRedriveHistory = this.redriveHistory;
+    this.savedSubscriptions = this.subscriptions;
     this.savedSourceGovernance = sourceGovernance;
     this.savedTokenPermissionTiers = tokenPermissionTiers;
     this.savedApiSecurity = apiSecurity;
@@ -870,7 +946,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private async ensureAlarm(at = Date.now() + 1000, expedite = false) {
     const alarm = await this.ctx.storage.getAlarm();
     const repaired = schedulerAlarmRepairAt(this.scheduler, alarm);
-    const next = Math.min(repaired ?? Infinity, expedite ? at : Infinity, this.capacityExpiry);
+    const next = Math.min(repaired ?? Infinity, expedite ? at : Infinity, this.maintenanceAt());
     if (Number.isFinite(next)) {
       const scheduledAt = safeAlarmTimestamp(next);
       if (repaired !== null || alarm === null || alarm > scheduledAt) await this.ctx.storage.setAlarm(scheduledAt);
@@ -970,17 +1046,20 @@ export class SubHubCoordinator extends DurableObject<Env> {
   async alarm(): Promise<void> {
     return this.serialized(async () => {
       const startedAt = Date.now();
-      if (this.capacityExpiry <= startedAt) {
-        try {
-          this.capacityExpiry = await pruneCapacityRetries(this.ctx.storage, startedAt);
-          this.capacityCleanupDelay = 60_000;
-        } catch {
-          console.error('capacity_retry_cleanup_failed');
-          this.capacityExpiry = startedAt + this.capacityCleanupDelay;
-          this.capacityCleanupDelay = Math.min(3600_000, this.capacityCleanupDelay * 2);
+      if (this.maintenanceAt() <= startedAt) {
+        if (cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup) <= startedAt) {
+          await this.cleanCapacityRetries('alarm', startedAt).catch(() => console.error('capacity_retry_cleanup_failed'));
+        }
+        if (this.subscriptionRetryAt <= startedAt && nextSubscriptionAt(this.subscriptions) <= startedAt) {
+          try {
+            await this.persistSubscriptions(deliverRedriveReports(this.subscriptions, this.redriveHistory, startedAt));
+          } catch {
+            console.error('redrive_report_delivery_failed');
+            this.subscriptionRetryAt = startedAt + 60_000;
+          }
         }
         if (this.scheduler.quotaPausedUntil > startedAt) {
-          await this.ctx.storage.setAlarm(safeAlarmTimestamp(Math.min(this.scheduler.quotaPausedUntil, this.capacityExpiry)));
+          await this.ctx.storage.setAlarm(safeAlarmTimestamp(Math.min(this.scheduler.quotaPausedUntil, this.maintenanceAt())));
           return;
         }
       }
@@ -1060,7 +1139,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         const fallbackAt = Math.max(now + 60_000, this.scheduler.quotaPausedUntil);
         const requestedAt = Math.max(isValidSchedulerTimestamp(next) ? next : fallbackAt,
           this.scheduler.quotaPausedUntil);
-        await this.ctx.storage.setAlarm(safeAlarmTimestamp(Math.min(requestedAt, this.capacityExpiry), now));
+        await this.ctx.storage.setAlarm(safeAlarmTimestamp(Math.min(requestedAt, this.maintenanceAt()), now));
       }
     });
   }

@@ -65,10 +65,15 @@ function fixture(context: TestContext) {
   let alarm: number | null = null;
   let failInbox = false, interruptDelivery = false, failReservation = false;
   let failReport = false;
+  let failSubscription = false;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => {
+      if (failSubscription && values['redrive-subscriptions']) {
+        failSubscription = false;
+        throw new Error('synthetic_subscription_failure');
+      }
       if (failReport && values['redrive-history']) {
         failReport = false;
         throw new Error('synthetic_report_failure');
@@ -103,6 +108,7 @@ function fixture(context: TestContext) {
     failInboxOnce() { failInbox = true; },
     failReservationOnce() { failReservation = true; },
     failReportOnce() { failReport = true; },
+    failSubscriptionOnce() { failSubscription = true; },
     async interruptAfterCommit() {
       const internal = coordinator as any;
       await internal.ready;
@@ -207,6 +213,7 @@ test('a malformed outbox row is quarantined without blocking later valid notices
 const deadLetterPath = '/api/subs/changes/dead-letters';
 const budgetPath = '/api/subs/changes/redrive-budget';
 const reportPath = `${budgetPath}/report`;
+const subscriptionsPath = `${budgetPath}/subscriptions`;
 
 function seedDeadLetters(view: ReturnType<typeof fixture>, sourceId: string, count: number, dueAt = view.time()) {
   view.sqlite.prepare('INSERT OR IGNORE INTO subscriptions(id,name,url,node_ids,created) VALUES(?,?,?,?,?)')
@@ -216,6 +223,91 @@ function seedDeadLetters(view: ReturnType<typeof fixture>, sourceId: string, cou
   const counts = JSON.stringify({ added: 1, removed: 0, retained: 0, linked: 1, unlinked: 0, renamed: 0, nameConflicts: 0 });
   for (let index = 0; index < count; index++) insert.run(sourceId, view.time(), counts, dueAt);
 }
+
+test('only admins manage report subscriptions, with strict policies, persisted changes and no outbound destinations', async context => {
+  const view = fixture(context);
+  const alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const policy = { action: 'subscribe', id: 'operator', minSuccessPercent: 80, cadence: 'daily', sourceId: 'source' };
+  for (const path of [subscriptionsPath, alias]) {
+    for (const account of [null, 'reader']) {
+      assert.equal((await view.call(path, undefined, account)).status, account ? 403 : 401);
+      assert.equal((await view.call(path, policy, account)).status, account ? 403 : 401);
+    }
+    assert.equal((await view.call(path + '?id=operator')).status, 400);
+    assert.equal((await view.call(path + '?id=operator', policy)).status, 400);
+  }
+  for (const invalid of [{ cadence: 'hourly' }, { id: ' ' }, { minSuccessPercent: '80' }, { dropPercentagePoints: 0 },
+    { minimumSamples: 0 }, { sourceId: '/' }, { endpoint: 'https://PRIVATE.invalid/' }, { action: 'unsubscribe' }]) {
+    assert.equal((await view.call(alias, { ...policy, ...invalid })).status, 400);
+  }
+  assert.equal(view.stored.has('redrive-subscriptions'), false);
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(subscriptionsPath, policy)).status, 500);
+  assert.deepEqual((await (await view.call(alias)).json() as any).subscriptions, []);
+  const before = view.changes();
+  const created = await (await view.call(alias, policy)).json() as any;
+  assert.equal(created.channel, 'inbox');
+  assert.equal(created.subscriptions.length, 1);
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual(await (await view.call(subscriptionsPath)).json(), created);
+  const removed = await (await view.call(subscriptionsPath, { action: 'unsubscribe', id: policy.id })).json() as any;
+  assert.deepEqual(removed.subscriptions, []);
+  await view.waitForAudit();
+  const events = (view.stored.get('audit-log') as any).entries.filter((event: any) => event.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(events.slice(-3).map((event: any) => event.status), [500, 200, 200]);
+  assert.doesNotMatch(JSON.stringify(events), /operator|PRIVATE|sourceId/);
+  assert.equal(view.changes(), before);
+});
+
+test('alarms deliver final redrive outcomes once across quota pauses, failed inbox commits and restarts', async context => {
+  const view = fixture(context);
+  const midnight = Date.parse('2026-12-13T00:00:00Z');
+  const until = midnight + 120_000;
+  view.stored.set('backend-policies', { cleanup: { nextAt: until, metadataAt: until, cursor: '' } });
+  view.restart();
+  const policy = { action: 'subscribe', id: 'daily', minSuccessPercent: 90, cadence: 'daily', minimumSamples: 2 };
+  await view.call(subscriptionsPath, policy);
+  const read = async () => (await (await view.call(subscriptionsPath)).json() as any).subscriptions[0];
+  assert.equal((await read()).nextAt, midnight);
+  seedDeadLetters(view, 'source', 3);
+  view.sqlite.exec("UPDATE source_change_outbox SET counts='invalid' WHERE id=1");
+  await view.tick(1000);
+  assert.deepEqual((await read()).reports, []);
+  view.stored.set('scheduler', { ...createSchedulerState(view.time()), quotaPausedUntil: until });
+  view.dropAlarm();
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual((await read()).reports, []);
+  assert.equal(view.alarm(), midnight);
+  const before = view.queries.length;
+  view.failSubscriptionOnce();
+  await view.step();
+  assert.equal(view.alarm(), midnight + 60_000);
+  assert.deepEqual((view.stored.get('redrive-subscriptions') as any).subscriptions[0].reports, []);
+  await view.step();
+  assert.equal(view.queries.length, before);
+  assert.equal(view.alarm(), until);
+  view.restart();
+  const delivered = await read();
+  assert.equal(delivered.reports.length, 1);
+  assert.deepEqual(delivered.reports[0].current, { samples: 3, successes: 2, successRate: 2 / 3 });
+  assert.equal(delivered.reports[0].scheduledAt, midnight);
+  assert.equal(delivered.reports[0].generatedAt, midnight + 60_000);
+  assert.deepEqual(delivered.reports[0].events, [{ code: 'REDRIVE_SUCCESS_LOW', transition: 'opened' }]);
+  assert.doesNotMatch(JSON.stringify(delivered), /PRIVATE|deliveryId|\.invalid|counts/);
+  await view.call(subscriptionsPath, policy);
+  await view.tick(60_000);
+  assert.deepEqual(await read(), delivered);
+  seedDeadLetters(view, 'healthy', 3);
+  view.restart();
+  await view.tick(60_000);
+  await view.tick(midnight + 86_400_000 - view.time());
+  const recovered = await read();
+  assert.equal(recovered.reports.length, 2);
+  assert.deepEqual(recovered.reports[0].events, [{ code: 'REDRIVE_SUCCESS_LOW', transition: 'recovered' }]);
+  assert.deepEqual(recovered.activeAlerts, []);
+});
 
 test('daily redrive caps survive restart, skip the saturated front page and do not delay normal inbox traffic', async context => {
   const view = fixture(context);
