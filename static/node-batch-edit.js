@@ -6,6 +6,7 @@
   const historyLimit = 10;
   const reportLimit = 20;
   const dayMs = 86400000;
+  const recoverySeconds = 60;
   const defaultRetention = Object.freeze({ batches: historyLimit, reports: reportLimit, days: 30 });
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const printable = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
@@ -90,6 +91,7 @@
     const count = view.stack.length + view.report.length;
     Object.assign(view, retainedHistory(view));
     if (count === view.stack.length + view.report.length) return false;
+    forgetRecovery(view);
     persistHistory(view);
     view.status.textContent = text('已清理过期的改名记录。', 'Expired rename entries removed.');
     return true;
@@ -153,6 +155,7 @@
         text('将移除本账号的全部撤销步骤和操作报告，节点名称保持不变。', 'Remove all undo steps and reports for this account. Node names will not change.'),
         text('清空历史', 'Clear history'));
       if (!accepted || !current(view)) return;
+      forgetRecovery(view);
       view.stack = [];
       view.report = [];
       resetFilters(view);
@@ -231,6 +234,80 @@
     return readRetention(Object.fromEntries(Object.entries(view.retentionFields).map(([key, input]) => [key, Number(input.value)])));
   }
 
+  function forgetRecovery(view) {
+    if (!view?.recovery) return;
+    clearTimeout(view.recovery.timer);
+    view.recovery = null;
+    if (current(view) && view.recoveryBox.contains(document.activeElement)) view.historyTitle.focus();
+    view.recoveryBox.hidden = true;
+    view.recoveryMessage.textContent = '';
+  }
+
+  function offerRecovery(view, previous) {
+    forgetRecovery(view);
+    const steps = previous.stack.length - view.stack.length;
+    const reports = previous.report.length - view.report.length;
+    if (!steps && !reports) return;
+    const created = Date.now();
+    const deadline = created + recoverySeconds * 1000;
+    const until = new Date(deadline).toLocaleTimeString();
+    const policy = previous.retention !== view.retention;
+    view.recoveryMessage.textContent = text(
+      `已清理 ${steps} 批、${reports} 条报告。本页可在 ${until} 前恢复${policy ? '并还原原保留策略' : ''}。刷新或历史变动后失效。`,
+      `Removed ${steps} batches and ${reports} reports. Restore here before ${until}${policy ? ' with the previous limits' : ''}. Reloading or changing history ends recovery.`);
+    view.recoveryBox.hidden = false;
+    const timer = setTimeout(() => {
+      if (view.recovery?.timer === timer) forgetRecovery(view);
+    }, recoverySeconds * 1000);
+    view.recovery = { previous, created, deadline, timer };
+    view.focusOrigin = view.recover;
+  }
+
+  function restoreCleanup(view) {
+    const recovery = view.recovery;
+    if (!recovery) return;
+    const { previous, created, deadline } = recovery;
+    const now = Date.now();
+    if (now < created || now >= deadline) {
+      forgetRecovery(view);
+      view.status.textContent = text('恢复时间已过，未更改历史。', 'Recovery expired. No changes made.');
+      return;
+    }
+    const before = { stack: view.stack, report: view.report, retention: view.retention };
+    const retained = retainedHistory(previous);
+    Object.assign(view, retained, { retention: previous.retention });
+    if (view.savedHistory !== undefined && !persistHistory(view)) {
+      Object.assign(view, before);
+      view.status.textContent = text('本机记录已变更或无法写入，未恢复。请核对其他页面。',
+        'Storage changed or is not writable. Nothing restored. Check other tabs.');
+      return;
+    }
+    forgetRecovery(view);
+    if (before.retention !== view.retention) {
+      for (const [key, input] of Object.entries(view.retentionFields)) input.value = String(view.retention[key]);
+    }
+    view.historyRows = [];
+    renderHistory(view);
+    const steps = view.stack.length - before.stack.length;
+    const reports = view.report.length - before.report.length;
+    view.status.textContent = text(`已撤销清理，恢复 ${steps} 批、${reports} 条报告。按原策略已到期的记录不会恢复，节点未变。`,
+      `Cleanup undone. Restored ${steps} batches and ${reports} reports. Entries expired under the previous limits stay removed. Nodes unchanged.`);
+    view.historyTitle.focus();
+  }
+
+  function recoveryControls(view, action) {
+    const box = element('div', undefined, 'node-history-recovery');
+    box.hidden = true;
+    view.recoveryMessage = element('p');
+    view.recoveryMessage.id = 'nodeHistoryRecoveryMessage';
+    view.recoveryMessage.setAttribute('role', 'status');
+    box.appendChild(view.recoveryMessage);
+    view.recover = action(text('撤销历史清理', 'Undo history cleanup'), () => restoreCleanup(view), 'btn-primary', box);
+    view.recover.setAttribute('aria-describedby', view.recoveryMessage.id);
+    action(text('放弃恢复', 'Discard recovery'), () => forgetRecovery(view), 'btn-ghost', box);
+    return box;
+  }
+
   function retentionPlan(view, draft) {
     const cutoff = Date.now() - draft.days * dayMs;
     const retained = retainedHistory(view, draft, cutoff);
@@ -294,8 +371,10 @@
     const { stack, report } = view.cleanupPlan.retained;
     const batchesRemoved = view.stack.length - stack.length;
     const reportsRemoved = view.report.length - report.length;
-    view.retentionPreview.textContent = text(`应用将清理 ${batchesRemoved} 批撤销步骤、${reportsRemoved} 条报告。保留 ${stack.length} 批、${report.length} 条报告。清单包含筛选外的记录。节点保持不变，清理无法撤销。`,
-      `Applying removes ${batchesRemoved} undo batches and ${reportsRemoved} reports. Keeping ${stack.length} batches and ${report.length} reports. Includes filtered-out entries. Nodes stay unchanged. Removed history cannot be recovered.`);
+    view.retentionPreview.textContent = text(`应用将清理 ${batchesRemoved} 批撤销步骤、${reportsRemoved} 条报告。保留 ${stack.length} 批、${report.length} 条报告。清单包含筛选外的记录。节点保持不变。`,
+      `Applying removes ${batchesRemoved} undo batches and ${reportsRemoved} reports. Keeping ${stack.length} batches and ${report.length} reports. Includes filtered-out entries. Nodes stay unchanged.`) +
+      (view.cleanupPlan.dropped.length ? text(`本页 ${recoverySeconds} 秒内可恢复并还原原策略，超时、刷新或历史变动后清理无法撤销。`,
+        ` Restore with the previous limits within ${recoverySeconds} seconds on this page. Reloading or changing history ends recovery.`) : '');
   }
 
   async function applyHistoryRetention(view) {
@@ -326,6 +405,7 @@
         return;
       }
       view.historyRows = [];
+      offerRecovery(view, previous);
       view.status.textContent = text('已保存保留策略并按新上限清理历史，节点未变。', 'Retention saved and history trimmed to the new limits. Nodes unchanged.');
     } finally {
       if (current(view)) lock(view, false);
@@ -536,8 +616,8 @@
     try {
       const accepted = await dependencies.confirm(text('清理所选历史', 'Remove selected history'),
         `${rows.map(row => `#${row.batch}`).join(', ')} · ${selectionTotals(rows)}. ` + text(
-          '清理后无法恢复这些步骤。节点名称保持不变，较早的撤销可能因名称不符而受阻。未匹配的报告将保留。',
-          'This permanently removes the selected history. Names stay unchanged, so older undo steps may no longer match. Unmatched reports are kept.'),
+          `本页 ${recoverySeconds} 秒内可撤销本次清理，刷新或历史变动后失效。节点名称保持不变，较早的撤销可能因名称不符而受阻。未匹配的报告将保留。`,
+          `Restore on this page within ${recoverySeconds} seconds, before reloading or changing history. Names stay unchanged, so older undo steps may no longer match. Unmatched reports are kept.`),
         text('确认清理', 'Remove history'));
       if (!accepted || !current(view) || stale()) return;
       const stack = view.stack, report = view.report;
@@ -550,6 +630,7 @@
         view.status.textContent = text('未能更新本机记录，已取消清理。请刷新核对。', 'Could not save. Nothing removed. Reload to review.');
         return;
       }
+      offerRecovery(view, { stack, report, retention: view.retention });
       view.status.textContent = text('已清理所选历史，节点未变。', 'Selected history removed. Nodes unchanged.');
     } finally {
       if (current(view)) lock(view, false);
@@ -628,6 +709,7 @@
   }
 
   async function submitRows(view, rows, record = null) {
+    forgetRecovery(view);
     const completed = new Set();
     let nextRecord = record;
     let failed = 0;
@@ -709,6 +791,7 @@
           text('核对并恢复', 'Verify and restore'));
       if (!current(view) || !accepted) return;
       if (discard) {
+        forgetRecovery(view);
         view.stack.pop();
         persistHistory(view);
         view.status.textContent = text('已移除恢复记录，节点未变。', 'Restore entry removed. Nodes unchanged.');
@@ -825,6 +908,7 @@
     view.download = action(text('导出操作报告 JSON', 'Export report JSON'), () => exportReport(view), 'btn-ghost', historyActions);
     view.clearHistory = action(text('清空本机改名历史', 'Clear local rename history'), () => clearHistory(view), 'btn-danger-ghost', historyActions);
     view.historyTitle = element('h3');
+    view.historyTitle.tabIndex = -1;
     view.storageWarning = element('p', text('本机存储不可用或其他页面已更新记录，本页改动未保存。',
       'Storage is unavailable or another tab changed the history. Changes in this page are not saved.'));
     view.storageWarning.setAttribute('role', 'status');
@@ -834,11 +918,12 @@
     view.log = element('ul');
     log.append(view.logTitle, view.log);
     const retention = retentionControls(view, action);
+    view.recoveryBox = recoveryControls(view, action);
     history.append(view.historyTitle, element('p', text(
       '按最新批次逐步恢复。本浏览器按账号保存节点 ID、改名前后名称和统计；可在保留策略中缩短保存期限和条数。',
       'Undo newest first. This browser stores node IDs, old and new names, and statistics per account. Reduce the limits below to keep less local history.')),
       view.storageWarning, filters, element('p', text('名称仅匹配待恢复的节点，已撤销的操作可用 #批次号 查询。',
-        'Names match pending restores. Use #batch to look up completed actions.')), view.matches, view.batchPicker, view.history, historyActions, log, retention);
+        'Names match pending restores. Use #batch to look up completed actions.')), view.matches, view.batchPicker, view.history, historyActions, log, retention, view.recoveryBox);
     renderHistory(view);
     root.append(element('h2', text('批量编辑所选节点', 'Edit selected nodes')),
       element('p', text('先替换全部匹配文字，再添加前后缀。留空查找可仅添加前后缀。',
@@ -848,6 +933,7 @@
   }
 
   function clear() {
+    forgetRecovery(session);
     session = null;
     if (root) { root.hidden = true; root.replaceChildren(); }
   }

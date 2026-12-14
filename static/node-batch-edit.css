@@ -81,3 +81,14 @@
 }
 .node-history-cleanup li { display: grid; gap: .125rem; }
 .node-history-cleanup li + li { border-block-start: 1px solid var(--border); padding-top: .375rem; }
+.node-history-recovery:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--bg);
+  padding: .75rem;
+  margin-top: .75rem;
+}
+.node-history-recovery p { flex: 1 1 16rem; margin: 0; }

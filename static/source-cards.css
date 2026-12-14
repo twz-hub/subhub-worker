@@ -39,6 +39,9 @@
 .source-card-comparison svg { display: block; width: min(100%, 540px); margin-inline: auto; }
 .source-card-comparison svg + p { text-align: center; }
 .source-card-comparison strong { margin-inline-end: 10px; }
+.source-card-trend-export { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; line-height: 1.6; }
+.source-card-trend-export > span:first-child { flex: 1 1 300px; min-width: 0; }
+.source-card-trend-export + [role="status"] { color: var(--text); }
 .source-card-series-0 { color: var(--accent); }
 .source-card-series-1 { color: var(--warn); }
 .source-card-series-2 { color: var(--text); }
@@ -93,6 +96,7 @@
   .source-card-layout-label { flex: 1 1 100%; justify-content: space-between; }
   .source-card-layout-select { flex: 1; }
   .source-card-overview summary { min-height: 44px; line-height: 28px; }
+  .source-card-trend-export .btn { min-height: 44px; flex: 1 1 auto; }
   .source-card-group-manager-label { align-items: stretch; }
   .source-card-group-manager-label .source-card-group-name { flex: 1 1 100%; min-width: 0; }
   .source-card-group-manager-label .btn { flex: 1 1 auto; min-height: 44px; }

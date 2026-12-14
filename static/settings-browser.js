@@ -33,10 +33,12 @@
   let auditRestoring = false, auditDeps = {}, auditSequence = 0;
   const auditHistory = [];
   const auditLimit = 20;
+  const alertKinds = new Map([['all', '全部告警'], ['frequent', '频繁变更'], ['sensitive', '敏感项变更'], ['muted', '静默期间']]);
   const defaultAlerts = Object.freeze({ threshold: 3, quiet: false, start: '22:00', end: '07:00' });
   const frequencyMinutes = 10;
   const frequencyWindow = frequencyMinutes * 60000;
   const dayMs = 86400000;
+  const recoverySeconds = 60;
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
   let policy = null, cleanupTimer = null, cleanupList, alertLog;
@@ -223,9 +225,9 @@
 
   function scheduleCleanup(nextAlertChange = Infinity) {
     cancelCleanup();
-    if (!policy || !auditHistory.length || !window.setTimeout || !isAdmin() || policy.owner !== authEpoch) return;
+    if (!policy || !window.setTimeout || !isAdmin() || policy.owner !== authEpoch) return;
     const expiry = policy.days ? Math.min(...auditHistory.map(entry => entry.time)) + policy.days * dayMs : Infinity;
-    const earliest = Math.min(expiry, nextAlertChange);
+    const earliest = Math.min(expiry, auditHistory.length ? nextAlertChange : Infinity, policy.recovery?.deadline ?? Infinity);
     if (!Number.isFinite(earliest)) return;
     const active = policy;
     cleanupTimer = window.setTimeout(() => {
@@ -243,6 +245,7 @@
     const retained = retainedEntries(policy.days);
     const count = auditHistory.length - retained.length;
     if (!count) return false;
+    discardAuditRecovery();
     auditHistory.splice(0, auditHistory.length, ...retained);
     if (writeAudit()) auditNotice(`已自动清除 ${count} 条过期审计记录。`);
     return true;
@@ -380,6 +383,7 @@
     const key = state.me?.id ? `subhub.settings-audit.v1.${encodeURIComponent(state.me.id)}` : '';
     if (policy?.owner === authEpoch && policy.key === key) return;
     cancelCleanup();
+    discardAuditRecovery();
     resetAlertLog();
     auditHistory.length = auditSequence = 0;
     policy = { key, owner: authEpoch, days: 0, snapshot: null };
@@ -427,6 +431,76 @@
     return entries.length;
   }
 
+  function sameAuditAccount() {
+    return policy?.key && policy.owner === authEpoch && isAdmin() && policy.alertKey === alertKey();
+  }
+
+  function discardAuditRecovery() {
+    if (!policy?.recovery) return;
+    const { box } = policy.recovery;
+    policy.recovery = null;
+    if (box.contains(document.activeElement) && sameAuditAccount()) element('settingsAuditDays').focus();
+    box.remove();
+  }
+
+  function recoveryAvailable() {
+    const restore = policy?.recovery;
+    if (!restore) return false;
+    const now = Date.now();
+    if (sameAuditAccount() && now >= restore.created && now < restore.deadline) return true;
+    discardAuditRecovery();
+    return false;
+  }
+
+  function restoreAuditCleanup() {
+    if (auditBusy() || !recoveryAvailable()) return;
+    const { days, entries } = policy.recovery;
+    const cutoff = days ? Date.now() - days * dayMs : 0;
+    const records = entries.filter(entry => entry.time > cutoff);
+    if (!writeAudit(days, records)) return;
+    const restored = records.length - auditHistory.length;
+    discardAuditRecovery();
+    policy.days = days;
+    auditHistory.splice(0, auditHistory.length, ...records);
+    const select = element('settingsAuditDays');
+    select.value = String(days);
+    renderAudit();
+    auditNotice(`已撤销审计清理，恢复 ${restored} 条记录和原保留策略。原策略下已到期的记录不会恢复。设置值未变更。`);
+    select.focus();
+  }
+
+  function offerAuditRecovery(removed) {
+    const created = Date.now();
+    const deadline = created + recoverySeconds * 1000;
+    const box = document.createElement('div');
+    box.className = 'settings-audit-recovery settings-audit-controls';
+    const message = document.createElement('p');
+    message.id = 'settingsAuditRecoveryHint';
+    message.setAttribute('role', 'status');
+    const previous = policy.days ? `${policy.days} 天` : '仅本页';
+    message.textContent = `本页可在 ${new Date(deadline).toLocaleTimeString()} 前恢复 ${removed} 条记录及其告警，保留策略将还原为“${previous}”。刷新或历史变动后失效。`;
+    const undo = document.createElement('button');
+    undo.className = 'btn btn-primary';
+    undo.type = 'button';
+    undo.textContent = '撤销审计清理';
+    undo.setAttribute('aria-describedby', message.id);
+    undo.addEventListener('click', () => {
+      if (policy?.recovery?.box === box) restoreAuditCleanup();
+    });
+    const dismiss = document.createElement('button');
+    dismiss.className = 'btn btn-ghost';
+    dismiss.type = 'button';
+    dismiss.textContent = '放弃恢复';
+    dismiss.addEventListener('click', () => {
+      if (policy?.recovery?.box !== box || auditBusy() || !sameAuditAccount()) return;
+      discardAuditRecovery();
+      renderAudit();
+    });
+    box.append(message, undo, dismiss);
+    element('settingsAuditPolicy').appendChild(box);
+    policy.recovery = { box, undo, dismiss, created, deadline, days: policy.days, entries: auditHistory.slice() };
+  }
+
   function renderPolicy() {
     renderAlertPreferences();
     const panel = element('settingsAuditPolicy');
@@ -437,6 +511,7 @@
     const preview = element('settingsAuditPolicyPreview');
     const select = element('settingsAuditDays');
     const apply = element('settingsAuditApply');
+    if (recoveryAvailable()) policy.recovery.undo.disabled = policy.recovery.dismiss.disabled = auditBusy();
     if (!cleanupList) {
       cleanupList = document.createElement('ul');
       cleanupList.className = 'settings-audit-cleanup';
@@ -462,7 +537,8 @@
     const removed = previewAuditCleanup(changing && policy.key ? days : null);
     if (!policy.key) preview.textContent = '未取得账号标识，记录仅本页可见。';
     else if (changing) {
-      preview.textContent = days ? `应用后本机保留 ${count - removed} 条，立即清理 ${removed} 条过期记录。包含筛选外的记录，清理无法撤销。` :
+      preview.textContent = days ? `应用后本机保留 ${count - removed} 条，立即清理 ${removed} 条过期记录。包含筛选外的记录。` +
+        (removed ? `本页 ${recoverySeconds} 秒内可撤销本次清理，刷新或历史变动后失效。` : '') :
         `应用后将删除本机保存的 ${removed} 条审计记录，包含筛选外的记录。仅在当前页面保留，刷新即清空。`;
     } else if (days && count) {
       const expiry = Math.min(...auditHistory.map(entry => entry.time)) + days * dayMs;
@@ -476,7 +552,7 @@
 
   async function applyRetention() {
     const active = policy;
-    const current = () => active?.key && active === policy && active.owner === authEpoch && isAdmin() && active.alertKey === alertKey();
+    const current = () => active === policy && sameAuditAccount();
     if (!current() || auditBusy()) return;
     const days = Number(element('settingsAuditDays').value);
     if (days === policy.days || !(days === 0 || retentionDays.includes(days))) return;
@@ -508,11 +584,13 @@
     }
     const retained = auditHistory.filter(entry => !days || !plan.entries.includes(entry));
     if (!writeAudit(days, retained)) return;
+    discardAuditRecovery();
+    if (days && plan.entries.length) offerAuditRecovery(plan.entries.length);
     policy.days = days;
     auditHistory.splice(0, auditHistory.length, ...retained);
     auditNotice(days ? `已应用 ${days} 天保留策略，清理 ${plan.entries.length} 条记录。` : '已清除本机存档，改为仅本页保留。');
     renderAudit();
-    element('settingsAuditDays').focus();
+    (policy.recovery?.undo || element('settingsAuditDays')).focus();
   }
 
   function filteredAudit() {
@@ -526,6 +604,9 @@
   }
 
   function buildAlertLog(panel, records) {
+    const overview = document.createElement('section');
+    overview.className = 'settings-alert-overview';
+    overview.setAttribute('aria-label', '审计告警统计概览');
     const details = document.createElement('details');
     details.className = 'settings-audit-policy settings-alert-log';
     const summary = document.createElement('summary');
@@ -537,7 +618,7 @@
     label.textContent = '告警类别';
     const filter = document.createElement('select');
     filter.className = 'input select';
-    for (const [key, title] of [['all', '全部告警'], ['frequent', '频繁变更'], ['sensitive', '敏感项变更'], ['muted', '静默期间']]) {
+    for (const [key, title] of alertKinds) {
       const option = document.createElement('option');
       option.textContent = title;
       option.value = key;
@@ -549,30 +630,105 @@
     list.setAttribute('aria-label', '审计告警历史，最新在前');
     const empty = document.createElement('p');
     details.append(summary, hint, label, list, empty);
+    panel.insertBefore(overview, records);
     panel.insertBefore(details, records);
-    alertLog = { details, summary, list, empty, filter };
+    alertLog = { overview, details, summary, list, empty, filter };
     resetAlertLog();
   }
 
   function resetAlertLog() {
     if (!alertLog) return;
     alertLog.details.open = false;
+    alertLog.overview.replaceChildren();
     alertLog.filter.value = 'all';
     alertLog.list.replaceChildren();
     alertLog.summary.textContent = alertLog.empty.textContent = '';
   }
 
-  function alertReasons(entry, kind) {
+  function describeAlert(entry) {
     const fields = Object.keys(visibleChanges(entry));
-    const sensitive = fields.filter(field => sensitiveFields.has(field)).map(field => fieldNames[field]);
+    const sensitive = fields.filter(field => sensitiveFields.has(field));
     const counts = entry.alert?.counts;
-    const repeated = fields.filter(field => counts?.[field]).map(field => `${fieldNames[field]} ${counts[field]} 次`);
-    if ((kind === 'muted' && !entry.alert?.muted) || (kind === 'frequent' && !repeated.length) ||
-        (kind === 'sensitive' && !sensitive.length)) return [];
+    const repeated = fields.filter(field => counts?.[field]);
+    if (!sensitive.length && !repeated.length) return null;
+    const kinds = ['all'];
     const reasons = [];
-    if (sensitive.length) reasons.push(`敏感项变更 · ${sensitive.join('、')}`);
-    if (repeated.length) reasons.push(`频繁变更 · ${frequencyMinutes} 分钟内 ${repeated.join('、')}（阈值 ${entry.alert.threshold} 次）`);
-    return reasons;
+    if (sensitive.length) {
+      kinds.push('sensitive');
+      reasons.push(`敏感项变更 · ${sensitive.map(field => fieldNames[field]).join('、')}`);
+    }
+    if (repeated.length) {
+      kinds.push('frequent');
+      const items = repeated.map(field => `${fieldNames[field]} ${counts[field]} 次`);
+      reasons.push(`频繁变更 · ${frequencyMinutes} 分钟内 ${items.join('、')}（阈值 ${entry.alert.threshold} 次）`);
+    }
+    if (entry.alert?.muted) kinds.push('muted');
+    return { entry, kinds, reasons, fields: new Set([...sensitive, ...repeated]) };
+  }
+
+  function drillIntoAlerts(kind, field) {
+    if (!isAdmin() || policy?.owner !== authEpoch || policy.alertKey !== alertKey()) return;
+    if (field) {
+      auditFilter = field;
+      element('settingsAuditFilter').value = field;
+      element('settingsAuditStatus').textContent = '';
+    }
+    alertLog.filter.value = kind;
+    alertLog.details.open = true;
+    renderAudit();
+    if (element('settingsAudit').hidden) element('settingsAuditPolicy')?.querySelector('summary')?.focus();
+    else alertLog.filter.focus();
+  }
+
+  function renderAlertOverview(alerts, total) {
+    const { overview, filter } = alertLog;
+    const active = overview.contains(document.activeElement) && document.activeElement.dataset.alertStat;
+    const heading = document.createElement('h3');
+    heading.textContent = `告警统计概览 · ${auditFilter === 'all' ? '全部设置项' : fieldNames[auditFilter]}`;
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = `当前筛选的 ${total} 条本机记录中有 ${alerts.length} 条告警。每条只计一次，分类可重叠。` +
+      (alerts.length ? `最近一次 ${new Date(alerts[0].entry.time).toLocaleString()}。` : '');
+    const metrics = document.createElement('div');
+    metrics.className = 'settings-alert-metrics';
+    const byField = new Map();
+    const totals = new Map([...alertKinds.keys()].map(key => [key, 0]));
+    for (const alert of alerts) {
+      for (const kind of alert.kinds) totals.set(kind, totals.get(kind) + 1);
+      for (const field of alert.fields) byField.set(field, (byField.get(field) || 0) + 1);
+    }
+    function statButton(key, title, count, kind, field) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost';
+      button.dataset.alertStat = key;
+      button.textContent = `${title} · ${count} 条`;
+      button.disabled = !count;
+      button.setAttribute('aria-label', `查看${button.textContent}`);
+      if (!field) button.setAttribute('aria-pressed', String(filter.value === kind));
+      button.addEventListener('click', () => {
+        if (overview.contains(button) && count) drillIntoAlerts(kind, field);
+      });
+      return button;
+    }
+    for (const [kind, title] of alertKinds) metrics.appendChild(statButton(kind, title, totals.get(kind), kind));
+    overview.replaceChildren(heading, note, metrics);
+    if (byField.size && auditFilter === 'all') {
+      const leaders = document.createElement('div');
+      leaders.className = 'settings-audit-controls';
+      const title = document.createElement('strong');
+      title.textContent = '告警最多的设置项';
+      leaders.appendChild(title);
+      const ranked = [...byField].sort((left, right) => right[1] - left[1]);
+      for (const [field, count] of ranked.slice(0, 3)) {
+        leaders.appendChild(statButton(field, fieldNames[field], count, 'all', field));
+      }
+      overview.appendChild(leaders);
+    }
+    if (active) {
+      const replacement = overview.querySelector(`[data-alert-stat="${active}"]`);
+      (replacement && !replacement.disabled ? replacement : element('settingsAuditFilter')).focus({ preventScroll: true });
+    }
   }
 
   function locateRecord(entry) {
@@ -585,12 +741,13 @@
 
   function renderAlertLog(entries) {
     const { list, summary, filter, empty } = alertLog;
+    const alerts = entries.map(describeAlert).filter(Boolean);
+    renderAlertOverview(alerts, entries.length);
     const focused = list.contains(document.activeElement) && document.activeElement.dataset.alertEntry;
     list.replaceChildren();
     let count = 0;
-    for (const entry of entries) {
-      const reasons = alertReasons(entry, filter.value);
-      if (!reasons.length) continue;
+    for (const { entry, reasons, kinds } of alerts) {
+      if (!kinds.includes(filter.value)) continue;
       const item = document.createElement('li');
       const header = document.createElement('strong');
       const mode = entry.alert ? (entry.alert.muted ? '静默留痕' : '已触发') : '旧记录，静默状态未知';
@@ -758,6 +915,7 @@
     if (!Object.keys(changes).length) return;
     prepareAudit();
     pruneAudit();
+    discardAuditRecovery();
     if (!auditLabels.has(label)) label = '设置已保存';
     const date = saved?.last_backup_date;
     const backupDay = changes.auto_backup && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '';
@@ -920,6 +1078,7 @@
     warn(false);
     editingClash = false;
     cancelCleanup();
+    discardAuditRecovery();
     policy = null;
     auditHistory.length = auditSequence = 0;
     auditNotice('');

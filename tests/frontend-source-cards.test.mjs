@@ -853,3 +853,200 @@ test('comparison separates namesakes, excludes empty groups and leaves gaps befo
   assert.equal(panel.querySelector('svg'), null);
   assert.match(panel.textContent, /有来源的分组不足两个/);
 });
+
+function trendDownloads(options = {}) {
+  const files = [];
+  const revoked = [];
+  const urls = new Map();
+  const view = fixture({
+    Blob,
+    URL: {
+      createObjectURL(blob) {
+        const url = `blob:test-${urls.size}`;
+        urls.set(url, blob);
+        return url;
+      },
+      revokeObjectURL(url) { revoked.push(url); },
+    },
+    setTimeout: callback => callback(),
+    ...options,
+  });
+  const create = view.document.createElement;
+  view.document.createElement = tag => {
+    const element = create(tag);
+    if (tag === 'a') {
+      element.download = '';
+      element.click = () => {
+        if (options.blocked) throw new Error('private-browser-error');
+        files.push({ name: element.download, blob: urls.get(element.href), connected: element.isConnected });
+      };
+    }
+    return element;
+  };
+  const button = format => view.body.querySelector(`[data-source-card-export="${format}"]`);
+  return { ...view, files, revoked, button };
+}
+
+test('single group JSON follows the selected window, preserves zero and unknown health, and omits private details', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['internal-source']);
+  const now = Date.parse('2026-12-15T00:00:00.123Z');
+  const source = { id: 'internal-source', name: 'private-name', group: '日常', url: 'https://private.example/secret', node_count: 54321 };
+  const updated = { last_sync: now - 16 * 60000 };
+  for (const [minutes, evidence] of [[16, updated], [15, {}], [0, { traffic: { total: 123456, upload: 123456, download: 0 } }], [0, updated]]) {
+    view.api.update(box, [{ ...source, ...evidence }], { now: now - minutes * 60000, user: 'private-user' });
+  }
+  const panel = view.body.querySelector('.source-card-comparison');
+  const window = panel.querySelector('[data-source-card-window]');
+  window.value = '15';
+  window.dispatch('change');
+  assert.equal(panel.querySelector('svg'), null);
+  const button = view.button('json');
+  const scope = panel.querySelector('.source-card-trend-export').querySelector('span');
+  assert.equal(button.getAttribute('aria-describedby'), scope.id);
+  assert.match(scope.textContent, /日常 · 自动.*近 15 分钟 · 3 次快照（UTC）.*不含来源和节点明细/);
+  button.focus();
+  button.click();
+  assert.equal(view.document.activeElement, button);
+  assert.match(panel.querySelector('[role="status"]').textContent, /已发起 JSON 下载/);
+  assert.equal(view.body.querySelector('a'), null);
+  assert.deepEqual(view.revoked, ['blob:test-0']);
+  const [{ name, blob, connected }] = view.files;
+  assert.equal(name, 'subhub-group-health-trend.json');
+  assert.equal(connected, true);
+  assert.equal(blob.type, 'application/json;charset=utf-8');
+  const text = await blob.text();
+  assert.doesNotMatch(text, /private|internal-source|secret|54321|123456|membership|version|url/i);
+  const data = JSON.parse(text);
+  assert.equal(data.window, '近 15 分钟');
+  assert.match(data.metric, /健康来源数除以已评估来源数.*0–100%.*待评估不计入分母/);
+  assert.match(data.sampling, /本页最近 7 次刷新/);
+  assert.deepEqual(data.samples.map(point => [point.sample_index, point.observed_at_utc, point.status, point.health_percent]), [
+    [1, '2026-12-14T23:45:00.123Z', '待评估', null],
+    [2, '2026-12-15T00:00:00.123Z', '已评估', 0],
+    [3, '2026-12-15T00:00:00.123Z', '已评估', 100],
+  ]);
+  assert.deepEqual(data.samples.map(point => [point.healthy_sources, point.assessed_sources, point.unknown_sources]), [[0, 0, 1], [0, 1, 0], [1, 1, 0]]);
+  const input = panel.querySelector('[data-source-card-compare]');
+  input.checked = false;
+  input.dispatch('change');
+  assert.equal(panel.querySelector('[role="status"]').textContent, '');
+  assert.match(panel.textContent, /勾选至少一个/);
+  for (const format of ['csv', 'json']) {
+    assert.equal(view.button(format).disabled, true);
+    view.button(format).click();
+  }
+  assert.equal(view.files.length, 1);
+});
+
+test('trend exports use the current selection and align namesakes across missing and partially assessed refreshes', async () => {
+  const layout = JSON.stringify({ groups: ['常用', '空组'], assignments: { a: '常用' } });
+  const view = trendDownloads({ localStorage: { getItem: () => layout } });
+  const box = sourceRows(view, ['a', 'b', 'c', 'd', 'e']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a' }, { id: 'b', group: '未选中' }, { id: 'c', group: '常用' }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, [
+    ...sources, { id: 'd', group: '常用', last_sync: now }, { id: 'e', group: '常用', last_sync: now - 10 * 86400000 },
+  ], { now: now + 60000 });
+  const panel = view.body.querySelector('.source-card-comparison');
+  for (const key of ['auto:未选中', 'auto:常用']) {
+    const input = panel.querySelector(`[data-source-card-compare="${key}"]`);
+    input.checked = !input.checked;
+    input.dispatch('change');
+  }
+  assert.match(panel.textContent, /缺测 → 50%/);
+  assert.match(panel.textContent, /所选 2 组 · 本页全部快照 · 2 次快照/);
+  view.button('json').click();
+  view.button('csv').click();
+  const text = await view.files[0].blob.text();
+  assert.doesNotMatch(text, /空组|未选中/);
+  const { samples } = JSON.parse(text);
+  assert.deepEqual(samples.map(point => [point.group, point.group_type, point.sample_index, point.status, point.health_percent]), [
+    ['常用', '自定义', 1, '待评估', null], ['常用', '自定义', 2, '待评估', null],
+    ['常用', '自动', 1, '缺测', null], ['常用', '自动', 2, '已评估', 50],
+  ]);
+  assert.equal(samples[2].observed_at_utc, samples[0].observed_at_utc);
+  assert.deepEqual(samples.slice(2).map(point => [point.healthy_sources, point.assessed_sources, point.unknown_sources]), [[null, null, null], [1, 2, 1]]);
+  const csv = await view.files[1].blob.text();
+  assert.doesNotMatch(csv, /空组|未选中/);
+  assert.match(csv, /"待评估",0,0,1,,"本页全部快照"/);
+  assert.match(csv, /"缺测",,,,,"本页全部快照"/);
+  assert.match(csv, /"已评估",1,2,1,50,"本页全部快照"/);
+});
+
+test('CSV quotes special names and neutralizes spreadsheet prefixes without dropping all-unknown groups', async () => {
+  const view = trendDownloads();
+  const groups = ['\u202e\u200b =SUM("1",2)', '+中文\n名称', '-1', '@测试'];
+  const ids = groups.map((group, index) => `source-${index}`);
+  const box = sourceRows(view, ids);
+  view.api.update(box, groups.map((group, index) => ({ id: ids[index], group, url: 'https://private.example' })));
+  const panel = view.body.querySelector('.source-card-comparison');
+  for (const input of panel.querySelectorAll('[data-source-card-compare]').slice(2)) {
+    input.checked = true;
+    input.dispatch('change');
+  }
+  assert.match(panel.textContent, /都没有已评估的来源/);
+  view.button('csv').click();
+  const [{ name, blob }] = view.files;
+  assert.equal(name, 'subhub-group-health-trend.csv');
+  assert.equal(blob.type, 'text/csv;charset=utf-8');
+  const csv = Buffer.from(await blob.arrayBuffer()).toString('utf8');
+  assert.match(csv, /^\ufeffgroup,group_type,sample_index,observed_at_utc,status,/);
+  assert.doesNotMatch(csv, /[\u202e\u200b]|private|source-/);
+  const rows = csv.split('\r\n');
+  assert.equal(rows.length, 6);
+  assert.equal(rows.at(-1), '');
+  assert.ok(rows[1].startsWith(`"'=SUM(""1"",2)",`));
+  assert.ok(rows[2].startsWith(`"'+中文名称",`));
+  assert.ok(rows[3].startsWith(`"'-1",`));
+  assert.ok(rows[4].startsWith(`"'@测试",`));
+});
+
+test('trend download failures are contained, clean up URLs and allow retry without moving focus', () => {
+  const options = { blocked: true };
+  const view = trendDownloads(options);
+  const box = sourceRows(view, ['a']);
+  view.api.update(box, [{ id: 'a' }]);
+  const panel = view.body.querySelector('.source-card-comparison');
+  const button = view.button('csv');
+  button.focus();
+  button.click();
+  assert.match(panel.textContent, /导出失败.*重试/);
+  assert.doesNotMatch(panel.textContent, /private-browser-error/);
+  assert.equal(view.body.querySelector('a'), null);
+  assert.equal(view.document.activeElement, button);
+  assert.equal(view.files.length, 0);
+  options.blocked = false;
+  button.click();
+  assert.match(panel.textContent, /已发起 CSV 下载/);
+  assert.deepEqual(view.revoked, ['blob:test-0', 'blob:test-1']);
+  const unsupported = fixture();
+  unsupported.api.update(sourceRows(unsupported, ['a']), [{ id: 'a' }]);
+  unsupported.body.querySelector('[data-source-card-export]').click();
+  assert.match(unsupported.body.textContent, /当前浏览器不支持文件下载/);
+});
+
+test('trend export restores focus after refresh and rejects detached controls after updates, account changes and logout', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  const sources = [{ id: 'a', group: '日常' }];
+  view.api.update(box, sources, { user: 'alice' });
+  view.body.querySelector('[data-source-card-overview]').open = true;
+  const old = view.button('json');
+  old.focus();
+  view.api.update(box, sources, { user: 'alice' });
+  const previous = view.button('json');
+  assert.equal(view.document.activeElement, previous);
+  old.click();
+  view.api.update(box, sources, { user: 'bob' });
+  previous.click();
+  const current = view.button('json');
+  current.click();
+  view.api.clear();
+  current.click();
+  assert.equal(view.button('json'), null);
+  assert.equal(view.files.length, 1);
+  const data = JSON.parse(await view.files[0].blob.text());
+  assert.equal(data.samples.length, 1);
+});

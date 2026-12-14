@@ -48,6 +48,13 @@ class Element {
 
   appendChild(node) { this.append(node); return node; }
 
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter(node => node !== this);
+    this.parentNode.childNodes = this.parentNode.childNodes.filter(node => node !== this);
+    this.parentNode = null;
+  }
+
   insertBefore(node, sibling) {
     node.parentNode = this;
     this.children.splice(this.children.indexOf(sibling), 0, node);
@@ -719,6 +726,77 @@ test('legacy and invalid alert snapshots keep the masked audit entry but never f
   assert.equal(log.querySelector('ol').children.length, 0);
 });
 
+test('overview counts each alert once per category and affected field, then drills into the same records', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage, now: new Date(2026, 4, 1, 23, 0).getTime() });
+  const overview = view.audit.querySelector('.settings-alert-overview');
+  const log = view.audit.querySelector('.settings-alert-log');
+  const metric = kind => overview.querySelector(`[data-alert-stat="${kind}"]`);
+  assert.equal(overview.textContent, '');
+  view.setThreshold(2);
+  view.setQuiet('22:00', '07:00');
+  view.saveAlerts.dispatch('click');
+  view.save({ auto_sync_min: 21 });
+  assert.equal(metric('all').disabled, true);
+  view.save({ check_interval_min: 10, clash_api_url: 'PRIVATE_A', clash_secret_set: true });
+  view.save({ check_interval_min: 20, clash_api_url: 'PRIVATE_B', clash_secret_set: true, auto_backup: false });
+  view.advance(9 * 3600000);
+  view.save({ clash_secret_set: true });
+  assert.match(overview.textContent, /4 条本机记录中有 3 条告警/);
+  assert.doesNotMatch(overview.textContent, /PRIVATE|备份|订阅自动同步|已设置|→/);
+  assert.match(metric('all').textContent, /全部告警 · 3 条/);
+  assert.match(metric('frequent').textContent, /频繁变更 · 1 条/);
+  assert.match(metric('muted').textContent, /静默期间 · 2 条/);
+  assert.match(metric('sensitive').textContent, /敏感项变更 · 3 条/);
+  assert.match(metric('clash_secret_set').textContent, /访问密钥 · 3 条/);
+  assert.match(metric('clash_api_url').textContent, /接口地址 · 2 条/);
+  const stale = metric('clash_api_url');
+  metric('muted').dispatch('click');
+  assert.equal(log.open, true);
+  assert.equal(log.querySelector('select').value, 'muted');
+  assert.equal(log.querySelector('ol').children.length, 2);
+  assert.equal(metric('muted').getAttribute('aria-pressed'), 'true');
+  assert.equal(view.document.activeElement, log.querySelector('select'));
+  metric('check_interval_min').dispatch('click');
+  assert.equal(view.auditSelect.value, 'check_interval_min');
+  assert.equal(log.querySelector('select').value, 'all');
+  assert.equal(log.querySelector('ol').children.length, 1);
+  assert.match(overview.textContent, /检查间隔.*2 条本机记录中有 1 条告警/);
+  assert.doesNotMatch(overview.textContent + log.querySelector('ol').textContent, /Clash|PRIVATE/);
+  assert.equal(metric('sensitive').disabled, true);
+  stale.dispatch('click');
+  assert.equal(view.auditSelect.value, 'check_interval_min');
+  assert.equal(storage.read(), null);
+  assert.deepEqual(view.calls, []);
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(overview.textContent, '');
+});
+
+test('overview keeps keyboard focus and trigger-time counts as live thresholds change, including legacy alerts', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  view.chooseDays(7);
+  view.applyPolicy.dispatch('click');
+  for (const check_interval_min of [10, 11, 12]) view.save({ check_interval_min, clash_secret_set: true });
+  const data = storage.read();
+  delete data.entries[0].alert;
+  storage.setItem('subhub.settings-audit.v1.admin%20one', JSON.stringify(data));
+  const next = auditFixture({ storage });
+  const overview = next.audit.querySelector('.settings-alert-overview');
+  const metric = kind => overview.querySelector(`[data-alert-stat="${kind}"]`);
+  metric('frequent').focus();
+  next.advance(600000);
+  assert.equal(next.document.activeElement, metric('frequent'));
+  next.setThreshold(9);
+  next.saveAlerts.dispatch('click');
+  assert.equal(metric('muted').disabled, true);
+  assert.match(metric('sensitive').textContent, /3 条/);
+  assert.match(metric('frequent').textContent, /1 条/);
+  assert.deepEqual(storage.read(), data);
+  next.advance(7 * 86400000);
+  assert.equal(overview.textContent, '');
+});
+
 test('audit cleanup requires confirmation for all affected entries and keeps a cancelled preview read-only', async () => {
   const storage = auditStorage();
   const view = auditFixture({ storage });
@@ -755,6 +833,103 @@ test('audit cleanup requires confirmation for all affected entries and keeps a c
   await view.applyPolicy.events.click();
   assert.equal(view.list.children.length, 1);
   assert.equal(storage.read(), null);
+});
+
+async function trimmedAudit({ days = 7, age = 86400000 } = {}) {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  if (days) {
+    view.chooseDays(days);
+    view.applyPolicy.dispatch('click');
+  }
+  view.save({ clash_api_url: 'PRIVATE', check_interval_min: 12 });
+  const previous = storage.read();
+  view.advance(age);
+  view.chooseDays(1);
+  assert.match(view.preview.textContent, /60 秒内可撤销/);
+  await view.applyPolicy.events.click();
+  const box = view.policy.querySelector('.settings-audit-recovery');
+  return { ...view, storage, previous, box, undo: box.querySelector('button') };
+}
+
+test('manual audit cleanup can be undone even after removing every entry, with no new setting writes or persistence', async () => {
+  for (const days of [0, 7]) {
+    const view = await trimmedAudit({ days });
+    assert.equal(view.document.activeElement, view.undo);
+    assert.equal(view.audit.hidden, true);
+    assert.equal(view.timers.size, 1);
+    assert.match(view.box.textContent, /恢复 1 条记录及其告警/);
+    assert.doesNotMatch(view.box.textContent, /PRIVATE|Clash|检查间隔/);
+    assert.deepEqual(view.storage.read(), { version: 1, days: 1, entries: [] });
+    const reload = auditFixture({ storage: view.storage, now: view.Date.now() });
+    assert.equal(reload.policy.querySelector('.settings-audit-recovery'), null);
+    view.advance(59999);
+    view.undo.dispatch('click');
+    assert.equal(view.days.value, String(days));
+    assert.equal(view.audit.hidden, false);
+    assert.equal(view.policy.querySelector('.settings-audit-recovery'), null);
+    assert.equal(view.document.activeElement, view.days);
+    assert.equal(view.timers.size, days ? 1 : 0);
+    assert.match(view.notice.textContent, /恢复 1 条记录/);
+    assert.match(view.audit.querySelector('.settings-alert-overview').textContent, /敏感项变更 · 1 条/);
+    assert.match(view.list.textContent, /检查间隔：5 → 12/);
+    assert.doesNotMatch(view.audit.textContent, /PRIVATE/);
+    assert.deepEqual(view.calls, []);
+    assert.deepEqual(view.storage.read(), view.previous);
+    view.undo.dispatch('click');
+    assert.equal(view.list.children.length, 1);
+  }
+});
+
+test('audit cleanup recovery expires on schedule and never overwrites later changes, even while timers are suspended', async () => {
+  for (const action of ['timeout', 'suspended', 'discard', 'tab', 'record', 'policy', 'session', 'account', 'role']) {
+    const view = await trimmedAudit();
+    if (action === 'timeout' || action === 'suspended') view.advance(60000, action === 'timeout');
+    if (action === 'discard') view.box.querySelectorAll('button')[1].dispatch('click');
+    if (action === 'tab') view.storage.removeItem('subhub.settings-audit.v1.admin%20one');
+    if (action === 'record') view.save({ auto_sync_min: 15 });
+    if (action === 'policy') { view.chooseDays(30); view.applyPolicy.dispatch('click'); }
+    if (action === 'session') { view.context.authEpoch++; view.SubHubSettingsBrowser.clear(); }
+    if (action === 'account') view.state.me.id = 'other';
+    if (action === 'role') view.setAdmin(false);
+    const current = view.storage.read();
+    view.undo.dispatch('click');
+    if (action === 'tab') assert.match(view.notice.textContent, /未覆盖/);
+    else assert.equal(view.policy.querySelector('.settings-audit-recovery'), null);
+    if (action === 'timeout' || action === 'discard') {
+      assert.equal(view.timers.size, 0);
+      assert.equal(view.document.activeElement, view.days);
+    }
+    assert.deepEqual(view.storage.read(), current);
+    assert.doesNotMatch(view.list.textContent, /检查间隔|PRIVATE/);
+    assert.deepEqual(view.calls, []);
+  }
+});
+
+test('audit recovery preserves newer rows on quota errors and applies the earlier expiration date on retry', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  view.chooseDays(7);
+  view.applyPolicy.dispatch('click');
+  view.save({ clash_secret_set: true });
+  view.advance(7 * 86400000 - 5000);
+  view.save({ auto_sync_min: 30 });
+  view.chooseDays(1);
+  await view.applyPolicy.events.click();
+  const undo = view.policy.querySelector('.settings-audit-recovery').querySelector('button');
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('quota'); };
+  undo.dispatch('click');
+  assert.match(view.notice.textContent, /无法更新/);
+  assert.equal(view.days.value, '1');
+  assert.deepEqual(storage.read().entries.map(row => row.id), [2]);
+  view.advance(5000);
+  storage.setItem = write;
+  undo.dispatch('click');
+  assert.equal(view.days.value, '7');
+  assert.deepEqual(storage.read().entries.map(row => row.id), [2]);
+  assert.doesNotMatch(view.list.textContent, /密钥/);
+  assert.match(view.notice.textContent, /恢复 0 条记录/);
 });
 
 test('a changed deletion set, different account, or competing tab blocks a stale audit cleanup confirmation', async () => {

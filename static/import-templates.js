@@ -13,6 +13,7 @@
   const shareHour = 3600000;
   const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
   let generatedShare = null, deadlineTimer = null, registryLabels = [];
+  let batchShares = [], batchIssuedAt = null;
   let previewedShare = null, copySequence = 0;
   let controls, storageKey = null, saved = [];
   let pending = null, readSequence = 0, storedText;
@@ -377,6 +378,7 @@
   function resetShareOutput() {
     copySequence++;
     generatedShare = null;
+    resetBatchOutput();
     controls.ShareOutput.value = '';
     controls.ShareDeadline.textContent = '';
     controls.ShareGenerated.hidden = true;
@@ -469,6 +471,7 @@
       controls.ShareDeadline.className = warning ? 'template-warning' : '';
       renderRenewal();
     }
+    renderBatchRenewal(now, controls.BatchRenewal.open ? reminder : null);
     if (previewedShare) {
       const { template, expiresAt } = previewedShare;
       const warning = reminder(expiresAt);
@@ -609,6 +612,9 @@
   }
 
   function renderRegistry() {
+    const current = batchShares.filter(entry => saved.includes(entry.template));
+    if (current.length !== batchShares.length) setBatchShares(current);
+    resetBatchOutput();
     const list = controls.RegistryList;
     list.replaceChildren();
     registryLabels = [];
@@ -670,21 +676,25 @@
     controls.root.appendChild(controls.Registry);
   }
 
+  function renewalDuration(section, name, text, onChange) {
+    const label = document.createElement('label');
+    label.textContent = text;
+    const duration = document.createElement('select');
+    duration.id = 'template' + name;
+    duration.className = 'input select';
+    duration.replaceChildren(...Array.from(durations, ([hours, text]) => new Option(text, hours)));
+    duration.addEventListener('change', onChange);
+    controls[name] = duration;
+    label.appendChild(duration);
+    section.appendChild(label);
+  }
+
   function buildRenewal() {
     const section = document.createElement('div');
     section.className = 'template-renewal';
     section.id = 'templateRenewal';
     controls.Renewal = section;
-    const label = document.createElement('label');
-    label.textContent = '续期时长';
-    const duration = document.createElement('select');
-    duration.id = 'templateRenewDuration';
-    duration.className = 'input select';
-    duration.replaceChildren(...Array.from(durations, ([hours, text]) => new Option(text, hours)));
-    duration.addEventListener('change', renderRenewal);
-    controls.RenewDuration = duration;
-    label.appendChild(duration);
-    section.appendChild(label);
+    renewalDuration(section, 'RenewDuration', '续期时长', renderRenewal);
     const preview = document.createElement('p');
     preview.id = 'templateRenewPreview';
     preview.setAttribute('aria-live', 'polite');
@@ -701,19 +711,23 @@
     controls.ShareGenerated.after(section);
   }
 
+  function renewalDeadline(expiresAt, duration, now) {
+    return durations.has(duration) ? Math.max(now, expiresAt) + Number(duration) * shareHour : 0;
+  }
+
   function renderRenewal() {
     if (!generatedShare?.expiresAt) return 0;
     const now = Date.now();
     const expired = generatedShare.expiresAt <= now;
     const duration = controls.RenewDuration.value;
-    const deadline = Math.max(now, generatedShare.expiresAt) + Number(duration) * shareHour;
+    const deadline = renewalDeadline(generatedShare.expiresAt, duration, now);
     controls.Renewal.hidden = false;
     controls.RenewCopy.textContent = expired ? '重新生成并复制' : '续期并复制新码';
-    controls.RenewCopy.disabled = !durations.has(duration);
+    controls.RenewCopy.disabled = !deadline;
     controls.RenewPreview.textContent = controls.RenewCopy.disabled ? '请选择续期时长。' :
       (expired ? '原码已过期，从复制时起算' : '从原截止时间延长') +
       `，新码预计${shareDeadline(deadline)}。保留备注，原码不变，请将新码发给接收方。`;
-    return controls.RenewCopy.disabled ? 0 : deadline;
+    return deadline;
   }
 
   function templatesCurrent() {
@@ -730,11 +744,177 @@
     const { template, note } = generatedShare;
     if (!templatesCurrent() || !registryCurrent()) return;
     const id = shareFingerprint(template);
-    if (registryInvalid || importedShares.some(entry => entry.disabled && entry.id === id)) {
+    if (renewalBlocked(id)) {
       controls.Status.textContent = '分享码记录异常或本机已停用，请检查「已导入分享码」。';
       return;
     }
     return publishShare(template, deadline, note, true);
+  }
+
+  function renewalBlocked(id) {
+    return registryInvalid || importedShares.some(entry => entry.disabled && entry.id === id);
+  }
+
+  function buildBatchRenewal() {
+    const section = document.createElement('details');
+    section.id = 'templateBatchRenewal';
+    section.className = 'template-share-registry template-batch-renewal';
+    controls.BatchRenewal = section;
+    function add(tag, name, text = '', handler) {
+      const node = document.createElement(tag);
+      node.id = 'template' + name;
+      node.textContent = text;
+      if (handler) {
+        node.type = 'button';
+        node.className = 'btn btn-ghost';
+        node.addEventListener('click', handler);
+      }
+      controls[name] = node;
+      section.appendChild(node);
+      return node;
+    }
+    add('summary', 'BatchTitle');
+    add('p', 'BatchHelp', `仅列出本页生成的最近 ${limit} 个限时码。可切换模板继续生成。刷新或切换账号后清空，不含收到的分享码。`);
+    renewalDuration(section, 'BatchDuration', '统一续期时长', reviseBatch);
+    add('button', 'BatchAll', '', () => {
+      const select = batchShares.some(entry => !entry.box.disabled && !entry.box.checked);
+      for (const { box } of batchShares) box.checked = select && !box.disabled;
+      reviseBatch();
+    });
+    add('button', 'BatchClear', '清空本页列表', () => {
+      setBatchShares([]);
+      refreshDeadlines();
+      controls.Status.textContent = '本页批量续期列表已清空，已发出的分享码不受影响。';
+      controls.Picker.focus();
+    });
+    add('ul', 'BatchList').setAttribute('aria-labelledby', 'templateBatchTitle');
+    add('p', 'BatchPreview').setAttribute('aria-live', 'polite');
+    add('button', 'BatchCopy', '批量续期并复制新码', copyBatch).setAttribute('aria-describedby', 'templateBatchPreview');
+    add('p', 'BatchResult').setAttribute('role', 'status');
+    const output = add('textarea', 'BatchOutput');
+    output.className = 'textarea';
+    output.readOnly = true;
+    output.autocomplete = 'off';
+    output.spellcheck = false;
+    output.wrap = 'off';
+    output.setAttribute('aria-label', '批量续期新码，按列表顺序每行一个');
+    section.addEventListener('toggle', refreshDeadlines);
+    controls.Renewal.after(section);
+    window.addEventListener?.('storage', event => {
+      if (!batchShares.length || ![storageKey, registryKey, null].includes(event.key)) return;
+      if (!templatesCurrent() || !registryCurrent()) {
+        setBatchShares([]);
+        refreshDeadlines();
+      }
+    });
+  }
+
+  function resetBatchOutput() {
+    if (batchIssuedAt !== null) copySequence++;
+    batchIssuedAt = null;
+    controls.BatchResult.textContent = '';
+    controls.BatchOutput.value = '';
+    controls.BatchOutput.hidden = true;
+  }
+
+  function reviseBatch() {
+    resetBatchOutput();
+    refreshDeadlines();
+  }
+
+  function setBatchShares(entries) {
+    resetBatchOutput();
+    batchShares = entries;
+    controls.BatchList.replaceChildren(...entries.map(entry => entry.row));
+    controls.BatchRenewal.hidden = !entries.length;
+    if (!entries.length) {
+      controls.BatchRenewal.open = false;
+      controls.BatchDuration.value = '24';
+    }
+  }
+
+  function rememberTimedShare(share) {
+    if (!share.expiresAt) return;
+    const others = batchShares.filter(entry => entry.template !== share.template ||
+      entry.expiresAt !== share.expiresAt || entry.note !== share.note);
+    const row = document.createElement('li');
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.autocomplete = 'off';
+    const text = document.createElement('span');
+    const entry = { ...share, id: shareFingerprint(share.template), row, box, text };
+    box.addEventListener('change', () => {
+      if (batchShares.includes(entry)) reviseBatch();
+    });
+    label.appendChild(box);
+    label.appendChild(text);
+    row.appendChild(label);
+    setBatchShares([...others.slice(1 - limit), entry]);
+  }
+
+  function renderBatchRenewal(now, reminder) {
+    const duration = controls.BatchDuration.value;
+    let available = 0, selected = 0, expired = 0;
+    for (const { template, id, expiresAt, note, box, text } of batchShares) {
+      box.disabled = renewalBlocked(id);
+      if (box.disabled) box.checked = false;
+      else available++;
+      const warning = box.disabled ? (registryInvalid ? ' · 记录异常' : ' · 本机已停用') :
+        reminder ? reminder(expiresAt) : expiresAt <= now ? ' · 已过期' : '';
+      let content = `「${template.name}」 · 原码${shareDetails({ expiresAt, note })}${warning}`;
+      if (box.checked) {
+        selected++;
+        if (expiresAt <= now) expired++;
+        const deadline = renewalDeadline(expiresAt, duration, batchIssuedAt ?? now);
+        if (deadline) content += ` → 第 ${selected} 行 · 新码${batchIssuedAt === null ? '预计' : ''}${shareDeadline(deadline)}` +
+          (batchIssuedAt !== null && reminder ? reminder(deadline) : '');
+      }
+      if (text.textContent !== content) text.textContent = content;
+      text.className = warning ? 'template-warning' : '';
+    }
+    controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}`;
+    controls.BatchAll.textContent = available && selected === available ? '取消全选' : '全选可续期';
+    controls.BatchAll.disabled = !available;
+    controls.BatchCopy.disabled = !selected || !durations.has(duration);
+    const preview = !durations.has(duration) ? '请选择有效的续期时长。' :
+      `已选 ${selected}/${available} · 已过期 ${expired}。从原截止时间延长 ${durations.get(duration)}，已过期的从复制时起算。保留备注，原码不变。`;
+    if (controls.BatchPreview.textContent !== preview) controls.BatchPreview.textContent = preview;
+  }
+
+  async function copyBatch() {
+    const selected = batchShares.filter(entry => entry.box.checked);
+    const duration = controls.BatchDuration.value;
+    if (!storageKey || !selected.length || !durations.has(duration)) return reviseBatch();
+    resetBatchOutput();
+    if (!templatesCurrent() || !registryCurrent()) {
+      controls.BatchResult.textContent = controls.Status.textContent;
+      return;
+    }
+    const now = Date.now();
+    const codes = selected.map(({ template, id, expiresAt, note }) =>
+      saved.includes(template) && !renewalBlocked(id) && encodeShare(template, renewalDeadline(expiresAt, duration, now), note));
+    if (codes.some(code => !code)) {
+      refreshDeadlines();
+      controls.BatchResult.textContent = '所选分享码已失效、停用或无法生成，请重新核对。本次未复制。';
+      return;
+    }
+    const request = ++copySequence;
+    const output = controls.BatchOutput;
+    batchIssuedAt = now;
+    output.value = codes.join('\n');
+    output.rows = Math.min(6, codes.length);
+    output.hidden = false;
+    refreshDeadlines();
+    try {
+      await navigator.clipboard.writeText(output.value);
+      if (request === copySequence) controls.BatchResult.textContent = `已复制 ${codes.length} 个续期新码，按列表顺序每行一个。请分别发送给接收方。`;
+    } catch {
+      if (request !== copySequence) return;
+      controls.BatchResult.textContent = `无法自动复制，请手动复制 ${codes.length} 个续期新码，每行一个。`;
+      output.focus();
+      output.select();
+    }
   }
 
   function copyShare() {
@@ -757,8 +937,9 @@
       controls.Status.textContent = '无法生成分享码，请检查模板、有效期与备注。备注最多 80 字，不得含链接、密钥或特殊控制字符。';
       return;
     }
-    const request = ++copySequence;
     generatedShare = { template: row, expiresAt, note };
+    rememberTimedShare(generatedShare);
+    const request = ++copySequence;
     controls.ShareOutput.value = code;
     controls.ShareGenerated.hidden = false;
     refreshDeadlines();
@@ -963,6 +1144,7 @@
       buildVersions();
       buildRegistry();
       buildRenewal();
+      buildBatchRenewal();
       controls.Name.addEventListener('input', disarmRollback);
       controls.Picker.addEventListener('change', apply);
       controls.Save.addEventListener('click', save);
@@ -986,6 +1168,7 @@
       });
       for (const field of [controls.Group, controls.Minimum, controls.Format]) field.addEventListener('input', indicate);
     }
+    setBatchShares([]);
     closeTransfer();
     storedText = undefined;
     storageKey = key;
@@ -1010,6 +1193,7 @@
     historyKey = historyText = undefined;
     versions = [];
     if (!controls) return;
+    setBatchShares([]);
     registryKey = '';
     restoreRegistry();
     renderRegistry();

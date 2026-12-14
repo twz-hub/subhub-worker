@@ -105,3 +105,35 @@
   outline-offset: 2px;
   scroll-margin-block: 6rem;
 }
+.settings-audit-recovery:not([hidden]) {
+  padding: .75rem;
+  margin-block-end: .75rem;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--panel-strong);
+}
+.settings-audit-recovery p { margin: 0; flex: 1 1 16rem; }
+.settings-audit-recovery button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings-alert-overview {
+  margin-block: 1rem;
+  border-block-start: 1px solid var(--border);
+  padding-top: .75rem;
+}
+.settings-alert-overview h3 { margin: 0; font-size: 1rem; }
+.settings-alert-overview button { white-space: normal; min-height: 44px; }
+.settings-alert-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: .5rem;
+}
+.settings-alert-metrics button {
+  padding: .75rem;
+  min-width: 0;
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
+}
+.settings-alert-metrics button[aria-pressed="true"] {
+  border-color: var(--accent);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: .3em;
+}

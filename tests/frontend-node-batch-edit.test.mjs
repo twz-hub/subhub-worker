@@ -17,13 +17,21 @@ function fixture(options = {}) {
     setAttribute(key, value) { this.attributes[key] = value; }
     addEventListener(key, callback) { this.events[key] = callback; }
     focus() { document.activeElement = this; }
+    contains(node) { return this.descendants().includes(node); }
     click() { downloads.push({ name: this.download, blob: blobs.get(this.href) }); }
     descendants() { return [this, ...this.children.flatMap(child => child.descendants())]; }
   }
   const document = { createElement: tag => new Element(tag), body: new Element('body') };
   const calls = [], actions = [], downloads = [], blobs = new Map();
+  const timers = new Map();
   const context = {
-    document, Blob, setTimeout: callback => callback(),
+    document, Blob,
+    setTimeout(callback, delay) {
+      if (delay === 1000) return callback();
+      timers.set(callback, context.Date.now() + delay);
+      return callback;
+    },
+    clearTimeout(callback) { timers.delete(callback); },
     localStorage: options.storage,
     Date: options.clock || Date,
     URL: {
@@ -53,7 +61,7 @@ function fixture(options = {}) {
   const button = caption => find('button', caption);
   const input = caption => find('label', caption).children[0];
   const type = (caption, value) => { const field = input(caption); field.value = value; field.events.input(); };
-  return { state, calls, actions, api, document, button, input, type, root, downloads, blobs };
+  return { state, calls, actions, api, document, button, input, type, root, downloads, blobs, timers };
 }
 
 test('batch rename previews literal rules without replacing the focused input and only submits changed names', async () => {
@@ -668,6 +676,129 @@ test('retention previews the whole history even when filtered and keeps independ
   assert.equal(storage.read().stack.length, 0);
   assert.deepEqual(storage.read().report.map(item => item.operation), ['rename', 'undo']);
   assert.equal(reload.state.nodes[0].name, 'cbaHK.1');
+});
+
+function recoverableHistory() {
+  let now = Date.UTC(2026, 3, 5);
+  class Clock extends Date {
+    static now() { return now; }
+    constructor(value = now) { super(value); }
+  }
+  const storage = historyStorage();
+  const view = fixture({ storage, clock: Clock });
+  const box = view.root.descendants().find(item => item.className === 'node-history-recovery');
+  const restore = view.button('撤销历史清理');
+  return { ...view, storage, box, restore, clock: Clock,
+    advance(elapsed, fire = true) {
+      now += elapsed;
+      if (fire) for (const [callback, due] of [...view.timers]) if (due <= now) callback();
+    },
+  };
+}
+
+test('policy cleanup undo restores the limits and original order, retaining filters without touching any node', async () => {
+  const view = recoverableHistory();
+  for (const name of ['private', 'second', 'third']) await prefixBatch(view, name);
+  const before = view.storage.read();
+  const calls = view.calls.length;
+  view.type('搜索改名历史', '#1');
+  view.type('保留批次数上限', '1');
+  view.type('保留报告条数上限', '2');
+  await view.button('应用历史保留策略').events.click();
+  assert.equal(view.box.hidden, false);
+  assert.match(view.box.textContent, /2 批、1 条报告.*还原原保留策略/);
+  assert.equal(view.restore.attributes['aria-describedby'], 'nodeHistoryRecoveryMessage');
+  assert.doesNotMatch(view.box.textContent, /private|HK\.1/);
+  assert.equal(view.storage.data.size, 1);
+  assert.deepEqual(view.storage.read().stack.map(record => record.batch), [3]);
+  const fresh = fixture({ storage: view.storage, clock: view.clock });
+  await fresh.button('撤销历史清理').events.click();
+  assert.equal(view.storage.read().stack.length, 1);
+  view.advance(59999);
+  await view.restore.events.click();
+  assert.deepEqual(view.storage.read(), { ...before, savedAt: view.clock.now() });
+  assert.equal(view.input('搜索改名历史').value, '#1');
+  assert.equal(view.input('保留批次数上限').value, '10');
+  assert.equal(view.input('保留报告条数上限').value, '20');
+  assert.equal(view.box.hidden, true);
+  assert.equal(view.timers.size, 0);
+  assert.match(view.document.activeElement.textContent, /3 步可撤销/);
+  await view.restore.events.click();
+  assert.equal(view.calls.length, calls);
+  assert.deepEqual(view.state.reads, []);
+});
+
+test('only the last selected cleanup is recoverable and a newer batch or explicit dismissal drops the in-memory copy', async () => {
+  const view = recoverableHistory();
+  for (const name of ['a', 'b', 'c']) await prefixBatch(view, name);
+  for (const batch of [1, 2]) {
+    selectBatch(view, batch);
+    await view.button('清理所选历史').events.click();
+    assert.equal(view.timers.size, 1);
+  }
+  view.type('搜索改名历史', '#3');
+  await view.restore.events.click();
+  assert.deepEqual(view.storage.read().stack.map(item => item.batch), [2, 3]);
+  selectBatch(view, 3);
+  await view.button('清理所选历史').events.click();
+  await view.button('放弃恢复').events.click();
+  assert.equal(view.timers.size, 0);
+  await view.restore.events.click();
+  assert.deepEqual(view.storage.read().report.map(item => item.batch), [2]);
+  await view.button('重置历史筛选').events.click();
+  selectBatch(view);
+  await view.button('清理所选历史').events.click();
+  assert.equal(view.storage.data.size, 0);
+  await prefixBatch(view, 'd');
+  assert.equal(view.box.hidden, true);
+  await view.restore.events.click();
+  assert.deepEqual(view.storage.read().stack.map(item => item.batch), [4]);
+});
+
+test('cleanup recovery checks wall time even with suspended timers, account changes, and stale storage', async () => {
+  for (const cause of ['timer', 'suspended', 'clock', 'account', 'tab', 'quota']) {
+    const view = recoverableHistory();
+    for (const name of ['before', 'after']) await prefixBatch(view, name);
+    view.type('保留批次数上限', '1');
+    await view.button('应用历史保留策略').events.click();
+    view.restore.focus();
+    if (cause === 'timer' || cause === 'suspended') view.advance(60000, cause === 'timer');
+    if (cause === 'clock') view.advance(-1, false);
+    if (cause === 'account') { view.state.user = 'two'; view.state.epoch++; view.api.update(); }
+    if (cause === 'tab') await prefixBatch(fixture({ storage: view.storage, clock: view.clock }), 'new');
+    const write = view.storage.setItem;
+    if (cause === 'quota') view.storage.setItem = () => { throw new Error('quota'); };
+    const after = view.storage.read();
+    await view.restore.events.click();
+    assert.deepEqual(view.storage.read(), after);
+    if (cause === 'tab' || cause === 'quota') {
+      assert.match(view.root.textContent, /未恢复/);
+      assert.match(view.root.textContent, /1 步可撤销/);
+    } else {
+      assert.equal(view.box.hidden, true);
+      assert.equal(view.timers.size, 0);
+    }
+    if (cause === 'timer') assert.match(view.document.activeElement.textContent, /改名历史/);
+    if (cause === 'quota') {
+      view.storage.setItem = write;
+      await view.restore.events.click();
+      assert.equal(view.storage.read().stack.length, 2);
+    }
+  }
+});
+
+test('recovery never brings back records that reached the original retention deadline', async () => {
+  const view = recoverableHistory();
+  await prefixBatch(view, 'old');
+  view.advance(30 * 86400000 - 10000);
+  await prefixBatch(view, 'new');
+  view.type('保留天数上限', '1');
+  await view.button('应用历史保留策略').events.click();
+  view.advance(10000);
+  await view.restore.events.click();
+  assert.equal(view.input('保留天数上限').value, '30');
+  assert.deepEqual(view.storage.read().stack.map(item => item.batch), [2]);
+  assert.deepEqual(view.storage.read().report.map(item => item.batch), [2]);
 });
 
 test('shorter per-account retention expires at its deadline, survives clearing, and can revert to defaults', async () => {

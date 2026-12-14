@@ -10,6 +10,7 @@ const template = { name: '办公', format: 'clash', group: '工作', minimum: 12
 function fixture(clipboard, clock = Date) {
   const download = {};
   const timers = new Map();
+  const windowEvents = {};
   let sequence = 0;
   function tick() {
     for (const [id, timer] of [...timers]) {
@@ -36,6 +37,7 @@ function fixture(clipboard, clock = Date) {
   const context = {
     document, Option: Element, localStorage: storage, Blob, TextEncoder, TextDecoder, btoa, atob, Date: clock, navigator: { clipboard },
     window: {
+      addEventListener(type, listener) { windowEvents[type] = listener; },
       setTimeout(callback, delay) {
         assert.ok(delay > 0 && delay <= 2147483647);
         timers.set(++sequence, { callback, at: clock.now() + delay });
@@ -76,7 +78,7 @@ function fixture(clipboard, clock = Date) {
     fields.templateShareInput.events.input();
     fields.templateShareRead.events.click();
   };
-  return { api, fields, storage, document, pick, save, openFile, openCode, preview, download, timers, tick };
+  return { api, fields, storage, document, pick, save, openFile, openCode, preview, download, timers, tick, windowEvents };
 }
 
 const shareCode = row => 'SHT1.' + Buffer.from(JSON.stringify(row)).toString('base64url');
@@ -93,6 +95,274 @@ function shareClock() {
     advance(milliseconds) { now += milliseconds; },
   };
 }
+
+function batchFixture() {
+  const clock = shareClock();
+  const copies = [];
+  const clipboard = { writeText: async code => copies.push(code) };
+  const panel = fixture(clipboard, clock.Date);
+  const { fields } = panel;
+  const issue = (duration, note = '') => {
+    fields.templateShareDuration.value = duration;
+    fields.templateShareDuration.events.change();
+    fields.templateShareNote.value = note;
+    fields.templateShareNote.events.input();
+    return fields.templateShareExport.events.click();
+  };
+  const item = index => {
+    const [box, text] = fields.templateBatchList.children[index].children[0].children;
+    return { box, text };
+  };
+  return { ...panel, clock, copies, clipboard, issue, item };
+}
+
+test('batch renewal previews the selected rows in list order and rechecks the clock once at issue time', async () => {
+  const { api, fields, clock, copies, issue, item, save, storage, document, timers, tick } = batchFixture();
+  const hour = 3600000;
+  const start = clock.Date.now();
+  const other = { ...template, name: '备选', group: '测试' };
+  api.mount('alice');
+  save();
+  await issue('1', '  周一 🧭  ');
+  await issue('168', '跳过');
+  save(other);
+  const before = [...storage];
+  await issue('24', '备选备注');
+  assert.equal(fields.templateRenewal.nextElementSibling, fields.templateBatchRenewal);
+  assert.equal(fields.templateBatchRenewal.hidden, false);
+  assert.equal(fields.templateBatchCopy.disabled, true);
+  assert.equal(fields.templateBatchList.children.length, 3);
+  fields.templateBatchRenewal.open = true;
+  fields.templateBatchRenewal.events.toggle();
+  fields.templateBatchAll.events.click();
+  assert.match(fields.templateBatchPreview.textContent, /已选 3\/3/);
+  assert.match(fields.templateBatchAll.textContent, /取消全选/);
+  item(1).box.checked = false;
+  item(1).box.events.change();
+  fields.templateBatchDuration.value = '168';
+  fields.templateBatchDuration.events.change();
+  assert.match(fields.templateBatchPreview.textContent, /已选 2\/3.*7 天.*原码不变/);
+  assert.match(item(0).text.textContent, /办公.*周一 🧭.*第 1 行.*预计/);
+  assert.doesNotMatch(item(1).text.textContent, /新码/);
+  assert.match(item(2).text.textContent, /备选.*备选备注.*第 2 行.*预计/);
+  assert.ok(item(0).text.textContent.includes(new Date(start + hour).toLocaleString()));
+  assert.ok(item(0).text.textContent.includes(new Date(start + 169 * hour).toLocaleString()));
+  assert.ok(item(2).text.textContent.includes(new Date(start + 192 * hour).toLocaleString()));
+  assert.equal(copies.length, 3);
+  assert.equal(timers.size, 1);
+  const focused = item(2).box;
+  focused.focus();
+  clock.advance(hour);
+  tick();
+  assert.match(item(0).text.textContent, /已过期/);
+  assert.match(fields.templateBatchPreview.textContent, /已过期 1/);
+  assert.equal(document.activeElement, focused);
+  assert.equal(item(2).box, focused);
+  clock.advance(hour);
+  await fields.templateBatchCopy.events.click();
+  const renewed = [
+    timedShareCode({ template, expiresAt: start + 170 * hour, note: '周一 🧭' }),
+    timedShareCode({ template: other, expiresAt: start + 192 * hour, note: '备选备注' }),
+  ];
+  assert.equal(copies[3], renewed.join('\n'));
+  assert.equal(fields.templateBatchOutput.value, copies[3]);
+  assert.equal(fields.templateBatchOutput.readOnly, true);
+  assert.equal(fields.templateBatchOutput.hidden, false);
+  assert.match(fields.templateBatchResult.textContent, /已复制 2 个续期新码.*每行一个/);
+  assert.ok(item(0).text.textContent.includes(new Date(start + 170 * hour).toLocaleString()));
+  assert.doesNotMatch(item(0).text.textContent, /预计/);
+  assert.equal(fields.templateShareOutput.value, copies[2]);
+  assert.equal(fields.templateBatchList.children.length, 3);
+  await fields.templateBatchCopy.events.click();
+  assert.equal(copies[4], copies[3]);
+  assert.equal(timers.size, 1);
+  assert.deepEqual([...storage], before);
+  api.mount('bob');
+  assert.equal(fields.templateBatchOutput.value, '');
+  assert.equal(fields.templateBatchRenewal.hidden, true);
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.equal(timers.size, 0);
+});
+
+test('only locally issued timed codes enter the bounded list and removing a template revokes its codes', async () => {
+  const { api, fields, clock, copies, issue, item, save, pick, openCode, storage } = batchFixture();
+  api.mount('alice');
+  openCode(timedShareCode({ template, expiresAt: clock.Date.now() + 3600000, note: '收到的备注' }));
+  fields.templateImportApply.events.click();
+  assert.equal(fields.templateBatchRenewal.hidden, true);
+  assert.equal(fields.templateBatchList.children.length, 0);
+  pick(6);
+  await issue('0');
+  await issue('0', '永久');
+  await issue('1', 'token=private');
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.equal(copies.length, 2);
+  const before = [...storage];
+  await issue('24', '本页生成');
+  await issue('24', '本页生成');
+  assert.equal(fields.templateBatchList.children.length, 1);
+  assert.doesNotMatch(item(0).text.textContent, /收到的备注/);
+  await fields.templateRenewCopy.events.click();
+  assert.equal(fields.templateBatchList.children.length, 2);
+  for (let index = 1; index <= 21; index++) await issue('1', '编号' + index);
+  assert.equal(fields.templateBatchList.children.length, 20);
+  assert.match(item(0).text.textContent, /编号2」/);
+  assert.match(item(19).text.textContent, /编号21」/);
+  assert.deepEqual([...storage], before);
+  save({ ...template, name: '另一个' });
+  await issue('1', '保留');
+  fields.templateBatchAll.events.click();
+  await fields.templateBatchCopy.events.click();
+  assert.equal(copies.at(-1).split('\n').length, 20);
+  pick(6);
+  fields.templateGroup.value = '已修改';
+  fields.templateVersionSave.events.click();
+  assert.equal(fields.templateBatchList.children.length, 1);
+  assert.match(item(0).text.textContent, /另一个.*保留/);
+  assert.equal(fields.templateBatchOutput.value, '');
+  pick(7);
+  fields.templateDelete.events.click();
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.equal(fields.templateBatchRenewal.hidden, true);
+  assert.equal(fields.templateBatchCopy.disabled, true);
+  api.clear();
+  api.mount('alice');
+  assert.equal(fields.templateBatchList.children.length, 0);
+});
+
+test('batch renewal excludes disabled content, rejects tampered choices and clears output when selection changes', async () => {
+  const { api, fields, issue, item, openCode, save, pick, copies, storage } = batchFixture();
+  api.mount('alice');
+  openCode(shareCode(template));
+  fields.templateImportApply.events.click();
+  pick(6);
+  await issue('1', '工作日');
+  save({ ...template, name: '第二个' });
+  await issue('24');
+  fields.templateBatchAll.events.click();
+  await fields.templateBatchCopy.events.click();
+  assert.equal(copies.length, 3);
+  fields.templateRegistryList.children[0].children[1].events.click();
+  assert.equal(item(0).box.disabled, true);
+  assert.equal(item(0).box.checked, false);
+  assert.match(item(0).text.textContent, /本机已停用/);
+  assert.match(fields.templateBatchPreview.textContent, /已选 1\/1/);
+  assert.equal(fields.templateBatchOutput.value, '');
+  const before = [...storage];
+  item(0).box.checked = true;
+  await fields.templateBatchCopy.events.click();
+  assert.match(fields.templateBatchResult.textContent, /本次未复制/);
+  assert.equal(copies.length, 3);
+  assert.equal(item(0).box.checked, false);
+  for (const duration of ['0', '180', '1e0', '-1']) {
+    fields.templateBatchDuration.value = duration;
+    fields.templateBatchDuration.events.change();
+    assert.equal(fields.templateBatchCopy.disabled, true);
+    await fields.templateBatchCopy.events.click();
+  }
+  assert.equal(copies.length, 3);
+  fields.templateBatchDuration.value = '720';
+  fields.templateBatchDuration.events.change();
+  await fields.templateBatchCopy.events.click();
+  assert.equal(copies.length, 4);
+  assert.doesNotMatch(copies[3], /\n/);
+  fields.templateBatchAll.events.click();
+  assert.equal(fields.templateBatchCopy.disabled, true);
+  assert.equal(fields.templateBatchOutput.value, '');
+  fields.templateBatchAll.events.click();
+  assert.equal(item(0).box.checked, false);
+  assert.equal(item(1).box.checked, true);
+  assert.deepEqual([...storage], before);
+  fields.templateRegistryList.children[0].children[1].events.click();
+  assert.equal(item(0).box.disabled, false);
+  assert.equal(item(0).box.checked, false);
+  api.clear();
+  storage.set(registryKey, '{');
+  api.mount('alice');
+  pick(6);
+  await issue('1');
+  assert.equal(item(0).box.disabled, true);
+  assert.match(item(0).text.textContent, /记录异常/);
+  assert.equal(fields.templateBatchAll.disabled, true);
+});
+
+test('batch copy detects competing storage writes at click time and invalidates visible output on a storage event', async () => {
+  const { api, fields, issue, save, copies, storage, windowEvents } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('1');
+  await issue('24');
+  fields.templateBatchAll.events.click();
+  const key = 'subhub.import-templates.v1.alice';
+  const original = storage.get(key);
+  storage.set(key, '[]');
+  await fields.templateBatchCopy.events.click();
+  assert.match(fields.templateBatchResult.textContent, /模板已变更.*未续期/);
+  storage.set(key, original);
+  storage.set(registryKey, '[]');
+  await fields.templateBatchCopy.events.click();
+  assert.match(fields.templateBatchResult.textContent, /记录已变更/);
+  assert.equal(copies.length, 2);
+  storage.delete(registryKey);
+  await fields.templateBatchCopy.events.click();
+  assert.equal(fields.templateBatchOutput.value, copies[2]);
+  windowEvents.storage({ key: 'subhub.import-templates.v1.bob' });
+  assert.equal(fields.templateBatchList.children.length, 2);
+  storage.delete(key);
+  windowEvents.storage({ key });
+  assert.equal(fields.templateBatchOutput.value, '');
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.equal(fields.templateBatchRenewal.hidden, true);
+  await fields.templateBatchCopy.events.click();
+  assert.equal(copies.length, 3);
+});
+
+test('manual batch copy and pending clipboard completions respect edits, clearing and account changes', async () => {
+  const { api, fields, issue, item, save, clipboard, document, storage } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('24', '第一项');
+  await issue('1', '第二项');
+  fields.templateBatchAll.events.click();
+  clipboard.writeText = async () => { throw Error(); };
+  await fields.templateBatchCopy.events.click();
+  assert.match(fields.templateBatchResult.textContent, /手动复制 2 个/);
+  assert.equal(document.activeElement, fields.templateBatchOutput);
+  assert.equal(fields.templateBatchOutput.selected, true);
+  assert.equal(fields.templateBatchOutput.value.split('\n').length, 2);
+  let finish, fail;
+  clipboard.writeText = () => new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+  const pending = fields.templateBatchCopy.events.click();
+  fields.templateBatchDuration.value = '1';
+  fields.templateBatchDuration.events.change();
+  finish();
+  await pending;
+  assert.equal(fields.templateBatchResult.textContent, '');
+  assert.equal(fields.templateBatchOutput.value, '');
+  const cleared = fields.templateBatchCopy.events.click();
+  const stale = item(0).box;
+  fields.templateBatchClear.events.click();
+  fail(Error());
+  await cleared;
+  assert.equal(document.activeElement, fields.templatePicker);
+  assert.equal(fields.templateBatchOutput.hidden, true);
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.match(fields.templateStatus.textContent, /已清空/);
+  clipboard.writeText = async () => {};
+  await issue('1', '本机');
+  fields.templateBatchAll.events.click();
+  clipboard.writeText = () => new Promise(resolve => { finish = resolve; });
+  const switched = fields.templateBatchCopy.events.click();
+  api.mount('bob');
+  stale.events.change();
+  finish();
+  await switched;
+  assert.equal(fields.templateBatchOutput.value, '');
+  assert.equal(fields.templateBatchResult.textContent, '');
+  assert.equal(fields.templateBatchRenewal.hidden, true);
+  assert.equal(fields.templateBatchList.children.length, 0);
+  assert.doesNotMatch(JSON.stringify([...storage]), /SHT2|第一项|第二项|本机/);
+});
 
 test('sender can extend a timed code from its deadline, then reissue from the local clock after expiry', async () => {
   const clock = shareClock();

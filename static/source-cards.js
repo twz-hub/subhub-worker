@@ -10,6 +10,7 @@
   const TREND_LIMIT = 7;
   const COMPARE_WINDOWS = new Map([[0, '本页全部快照'], [15, '近 15 分钟'], [60, '近 1 小时'], [1440, '近 24 小时']]);
   const COMPARE_LINES = [['实线', 'none'], ['长虚线', '8 4'], ['点线', '2 3'], ['点划线', '7 3 2 3']];
+  const TREND_EXPORT_SCHEMA = 'subhub.group-health-trend.v1';
   let groupSequence = 0;
   let active = null;
   let menu = null;
@@ -316,20 +317,79 @@
     });
     const versions = [...times.keys()].sort((left, right) => left - right);
     return {
-      timestamps: versions.map(version => trendTime(times.get(version))),
+      times: versions.map(version => times.get(version)),
       lines: series.map(({ key, points }) => ({ key, samples: versions.map(version => points.get(version)) })),
+      minutes,
     };
   }
 
-  function drawComparison(result, groups, layout, selected, minutes) {
+  function trendExportData({ times, lines, minutes }, groups) {
+    const samples = lines.flatMap(({ key, samples }) => {
+      const group = groups.get(key);
+      return samples.map((point, index) => ({
+        group: group.name,
+        group_type: group.custom ? '自定义' : '自动',
+        sample_index: index + 1,
+        observed_at_utc: times[index] <= MAX_DATE ? new Date(times[index]).toISOString() : null,
+        status: !point ? '缺测' : point.percent === null ? '待评估' : '已评估',
+        healthy_sources: point?.healthy ?? null,
+        assessed_sources: point?.assessed ?? null,
+        unknown_sources: point?.unknown ?? null,
+        health_percent: point?.percent ?? null,
+      }));
+    });
+    return {
+      schema: TREND_EXPORT_SCHEMA,
+      window: COMPARE_WINDOWS.get(minutes),
+      sampling: `从最新快照回看，限本页最近 ${TREND_LIMIT} 次刷新。按刷新顺序对齐，组内去重，成员变化重置。`,
+      metric: '健康率为健康来源数除以已评估来源数，按百分比四舍五入至整数（0–100%）。待评估不计入分母。',
+      samples,
+    };
+  }
+
+  function csvCell(value) {
+    if (typeof value !== 'string') return value ?? '';
+    const text = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').trim();
+    const prefix = /^[=+@\-＝＋＠－]/.test(text) ? "'" : '';
+    return `"${prefix}${text.replace(/"/g, '""')}"`;
+  }
+
+  function trendExportCsv({ samples, window, sampling, metric }) {
+    const fields = Object.keys(samples[0]);
+    const header = [...fields, 'window', 'sampling', 'metric'].join(',');
+    const rows = samples.map(sample => [...fields.map(field => sample[field]), window, sampling, metric].map(csvCell).join(','));
+    return `\ufeff${header}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
+  function downloadTrend(format, data) {
+    const anchor = create('a');
+    if (!('download' in anchor) || typeof Blob !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function' || typeof URL.revokeObjectURL !== 'function') return false;
+    const text = format === 'csv' ? trendExportCsv(data) : JSON.stringify(data, null, 2);
+    const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    if (!url) return false;
+    try {
+      anchor.href = url;
+      anchor.download = `subhub-group-health-trend.${format}`;
+      anchor.hidden = true;
+      document.body.appendChild(anchor);
+      anchor.click();
+      return true;
+    } finally {
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
+  function drawComparison(result, groups, { times, lines, minutes }) {
     const summary = create('figcaption');
     result.replaceChildren(summary);
-    if (selected.size < 2) {
+    if (lines.length < 2) {
       summary.textContent = [...groups.values()].filter(group => group.members.size).length < 2
         ? '有来源的分组不足两个，添加或分配来源后可对比。' : '请选择至少两个有来源的分组进行对比。';
       return;
     }
-    const { timestamps, lines } = compareSeries(layout, selected, minutes);
+    const timestamps = times.map(trendTime);
     const available = lines.filter(line => line.samples.some(point => point && point.percent !== null));
     const period = `${COMPARE_WINDOWS.get(minutes)} · ${timestamps.length} 次快照`;
     if (!available.length) {
@@ -360,13 +420,13 @@
     }
   }
 
-  function renderComparison(overview, layout, groups) {
+  function renderComparison(overview, layout, groups, box) {
     const panel = overview.querySelector('.source-card-comparison');
     const keys = [...groups.values()].filter(group => group.members.size).map(group => group.key);
     const previous = panel.contains(document.activeElement) ? document.activeElement : null;
     panel.hidden = !groups.size;
     const title = create('legend');
-    title.textContent = `健康趋势对比 · 选择 2–${COMPARE_LINES.length} 组`;
+    title.textContent = `健康趋势对比 · 选择 2–${COMPARE_LINES.length} 组，单组也可导出`;
     const period = create('label');
     period.className = 'source-card-layout-label';
     period.textContent = '从最新快照回看';
@@ -401,13 +461,49 @@
     }
     const result = create('figure');
     result.setAttribute('aria-live', 'polite');
-    panel.replaceChildren(title, period, picks, result);
+    const actions = create('div');
+    actions.className = 'source-card-trend-export';
+    const scope = create('span');
+    scope.id = `source-card-export-scope-${++groupSequence}`;
+    const status = create('span');
+    status.setAttribute('role', 'status');
+    const buttons = new Map();
+    let comparison;
+    actions.appendChild(scope);
+    for (const format of ['csv', 'json']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardExport = format;
+      button.textContent = `导出 ${format.toUpperCase()}`;
+      button.setAttribute('aria-describedby', scope.id);
+      button.addEventListener('click', () => {
+        if (button.disabled || !button.isConnected || !box.isConnected || layoutStates.get(box) !== layout || !panel.contains(button)) return;
+        try {
+          const started = downloadTrend(format, trendExportData(comparison, groups));
+          status.textContent = started ? `已发起 ${format.toUpperCase()} 下载。` : '当前浏览器不支持文件下载。';
+        } catch {
+          status.textContent = '导出失败，请检查浏览器下载权限后重试。';
+        }
+      });
+      actions.appendChild(button);
+      buttons.set(format, button);
+    }
+    panel.replaceChildren(title, period, picks, result, actions, status);
     function redraw() {
       for (const [key, input] of inputs) {
         input.checked = selected.has(key);
         input.disabled = !input.checked && selected.size >= COMPARE_LINES.length;
       }
-      drawComparison(result, groups, layout, selected, layout.compareMinutes || 0);
+      comparison = compareSeries(layout, selected, layout.compareMinutes || 0);
+      drawComparison(result, groups, comparison);
+      status.textContent = '';
+      const count = comparison.times.length;
+      for (const button of buttons.values()) button.disabled = !count;
+      const range = selected.size === 1 ? groupLabel(groups.get(comparison.lines[0].key)) : `所选 ${selected.size} 组`;
+      scope.textContent = count
+        ? `仅导出${range} · ${COMPARE_WINDOWS.get(comparison.minutes)} · ${count} 次快照（UTC）。含组名与健康统计，不含来源和节点明细。`
+        : '勾选至少一个有来源的分组即可导出。';
     }
     picks.addEventListener('change', event => {
       const input = event.target;
@@ -425,7 +521,10 @@
       redraw();
     });
     redraw();
-    if (previous && overview.open) (inputs.get(previous.dataset.sourceCardCompare) || select).focus();
+    if (previous && overview.open) {
+      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport);
+      (control && !control.disabled ? control : select).focus();
+    }
   }
 
   function renderGroupOverview(box, layout, byId) {
@@ -434,7 +533,7 @@
     const rows = overview.querySelector('.source-card-overview-rows');
     const groups = groupStatistics(layout, byId);
     sampleGroupTrends(layout, groups);
-    renderComparison(overview, layout, groups);
+    renderComparison(overview, layout, groups, box);
     overview.querySelector('summary').textContent = `分组统计概览 · ${groups.size} 组`;
     rows.replaceChildren();
     for (const group of groups.values()) {
