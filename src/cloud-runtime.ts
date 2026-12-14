@@ -228,7 +228,7 @@ export interface CloudRuntime {
   discardResumableSyncSource?(sourceId: string): Promise<boolean>;
   enqueueStagedSync?(sub: Record<string, any>, value: string, userinfo?: string | null): ReturnType<StagedSync['enqueue']>;
   cancelStagedSync?(): ReturnType<StagedSync['cancel']>;
-  createRecoveryDrill?(input: unknown): ReturnType<typeof createRecoveryDrill>;
+  createRecoveryDrill?(input: unknown, requestId?: unknown): ReturnType<typeof createRecoveryDrill>;
   confirmRecoveryDrill?(id: string, confirmed: unknown): ReturnType<typeof confirmRecoveryDrill>;
   getRecoveryDrill?(id: string): ReturnType<typeof getRecoveryDrill>;
   advanceRecoveryDrill?(id: string): ReturnType<typeof advanceRecoveryDrill>;

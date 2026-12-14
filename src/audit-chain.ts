@@ -1,6 +1,7 @@
 import type { AuditEntry } from './audit-log';
 
 export const AUDIT_CHAIN_GENESIS = '0'.repeat(64);
+export const AUDIT_CHAIN_VERIFY_SEGMENT_SIZE = 64;
 
 export interface ChainedAuditEntry extends AuditEntry { previousHash: string; hash: string }
 
@@ -28,16 +29,26 @@ export async function appendChainedAuditEntry(entries: ChainedAuditEntry[], entr
 
 export async function verifyAuditChain(entries: ChainedAuditEntry[], expectedHead?: string,
   anchorHash = AUDIT_CHAIN_GENESIS): Promise<boolean> {
-  if (!/^[a-f0-9]{64}$/.test(anchorHash)) return false;
+  if (!Array.isArray(entries) || !/^[a-f0-9]{64}$/.test(anchorHash) ||
+      expectedHead !== undefined && !/^[a-f0-9]{64}$/.test(expectedHead)) return false;
   let previousHash = anchorHash;
   let previousId = 0;
-  for (const entry of entries) {
-    if (!entry || !Number.isSafeInteger(entry.id) || entry.id <= previousId ||
-        entry.previousHash !== previousHash || !/^[a-f0-9]{64}$/.test(entry.hash)) return false;
-    previousId = entry.id;
-    const computed = await hashAuditEntry(entry, previousHash);
-    if (computed !== entry.hash) return false;
-    previousHash = entry.hash;
+  try {
+    for (let segmentStart = 0; segmentStart < entries.length; segmentStart += AUDIT_CHAIN_VERIFY_SEGMENT_SIZE) {
+      const segmentEnd = Math.min(entries.length, segmentStart + AUDIT_CHAIN_VERIFY_SEGMENT_SIZE);
+      for (let index = segmentStart; index < segmentEnd; index++) {
+        const entry = entries[index];
+        if (!entry || !Number.isSafeInteger(entry.id) || entry.id <= previousId ||
+            entry.previousHash !== previousHash || !/^[a-f0-9]{64}$/.test(entry.hash)) return false;
+        previousId = entry.id;
+        const computed = await hashAuditEntry(entry, previousHash);
+        if (computed !== entry.hash) return false;
+        previousHash = entry.hash;
+      }
+      if (segmentEnd < entries.length) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+  } catch {
+    return false;
   }
   return expectedHead === undefined || expectedHead === previousHash;
 }

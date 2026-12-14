@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, verifyAuditChain, type ChainedAuditEntry } from '../src/audit-chain.ts';
+import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, AUDIT_CHAIN_VERIFY_SEGMENT_SIZE, verifyAuditChain, type ChainedAuditEntry } from '../src/audit-chain.ts';
 import { appendAuditLog } from '../src/audit-log.ts';
 
 test('audit chain binds ordered sanitized audit events and detects event edits or deletion', async () => {
@@ -49,4 +49,25 @@ test('legacy sanitized events can be migrated into a fresh chain deterministical
   const repaired = [] as ChainedAuditEntry[];
   for (const event of legacy) repaired.push(await appendChainedAuditEntry(repaired, event));
   assert.deepEqual(repaired, chain);
+});
+
+test('large audit chains verify in segments and detect segment-boundary edits and tail truncation', async () => {
+  const chain: ChainedAuditEntry[] = [];
+  const count = AUDIT_CHAIN_VERIFY_SEGMENT_SIZE * 16 + 7;
+  for (let id = 1; id <= count; id++) {
+    chain.push(await appendChainedAuditEntry(chain, { id, at: new Date(id * 1000).toISOString(),
+      action: 'POST /api/settings', status: 200, actor: 'admin', outcome: 'success' }));
+  }
+  const head = chain.at(-1)!.hash;
+  assert.equal(await verifyAuditChain(chain, head), true);
+  assert.equal(await verifyAuditChain(chain.slice(0, -1), head), false);
+  assert.equal(await verifyAuditChain([], head), false);
+
+  const tailTampered = structuredClone(chain);
+  tailTampered[tailTampered.length - 1].status = 403;
+  assert.equal(await verifyAuditChain(tailTampered, head), false);
+
+  const boundaryTampered = structuredClone(chain);
+  boundaryTampered[AUDIT_CHAIN_VERIFY_SEGMENT_SIZE].outcome = 'failed';
+  assert.equal(await verifyAuditChain(boundaryTampered, head), false);
 });

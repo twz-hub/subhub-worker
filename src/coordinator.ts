@@ -5,7 +5,7 @@ import { ApplicationCache, CACHE_TTL_MS, D1UsageGuard, invalidateHealthViews, me
 import { SubscriptionDownloads, type DownloadBudget } from './subscription-downloads';
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
-import { appendAuditLog, auditLogPage, normalizeAuditLog, type AuditLogState } from './audit-log';
+import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -47,6 +47,22 @@ const AUTHENTICATION_QUEUE_LIMIT = 4;
 const SMALL_BODY_REQUEST_LIMIT = 4;
 const BUFFERED_BODY_REQUEST_LIMIT = 1;
 const RETENTION_ROLLBACK_TTL_MS = 24 * 60 * 60_000;
+const AUDIT_CHAIN_MAX_ENTRIES = 4096;
+
+function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now()) {
+  const offset = chain.length - auditLog.entries.length;
+  if (offset < 0) return false;
+  const expiredBefore = nowMs - AUDIT_RETENTION_MS;
+  for (let index = 0; index < offset; index++) {
+    const at = Date.parse(chain[index]?.at);
+    if (auditLog.entries.length < AUDIT_MAX_ENTRIES && (!Number.isFinite(at) || at > expiredBefore)) return false;
+  }
+  return auditLog.entries.every((entry, index) => {
+    const chained = chain[offset + index];
+    return chained && chained.id === entry.id && chained.action === entry.action && chained.status === entry.status &&
+      chained.at === entry.at && chained.actor === entry.actor && chained.outcome === entry.outcome;
+  });
+}
 
 interface StoredRetentionPlan {
   plan: RetentionHistoryPlan;
@@ -177,17 +193,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         this.auditChainAnchor = storedChain.anchor;
         this.auditChainEntries = storedChain.entries as ChainedAuditEntry[];
         this.auditChainHead = expectedHead;
-        this.auditChainHealthy = await verifyAuditChain(this.auditChainEntries, expectedHead, this.auditChainAnchor) && this.auditChainEntries.length <= 200 &&
-          (this.auditLog.entries.length > 0 || this.auditChainEntries.length === 0 && expectedHead === this.auditChainAnchor) &&
-          this.auditLog.entries.every((entry, index) => {
-            const chained = this.auditChainEntries[this.auditChainEntries.length - this.auditLog.entries.length + index];
-            return chained && chained.id === entry.id && chained.action === entry.action && chained.status === entry.status && chained.at === entry.at &&
-              chained.actor === entry.actor && chained.outcome === entry.outcome;
-          });
+        this.auditChainHealthy = await verifyAuditChain(this.auditChainEntries, expectedHead, this.auditChainAnchor) &&
+          this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+          retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
         if (this.auditChainHealthy) {
-          while (this.auditChainEntries.length && this.auditChainEntries[0].id !== this.auditLog.entries[0]?.id) {
-            this.auditChainAnchor = this.auditChainEntries.shift()!.hash;
-          }
           if (!this.auditLog.entries.length) {
             this.auditChainAnchor = this.auditChainEntries.at(-1)?.hash ?? this.auditChainAnchor;
             this.auditChainEntries = [];
@@ -248,10 +257,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
       }, () => this.guard.view().rows_written < WRITE_SOFT_LIMIT - 5_000,
       stored.get('download-budget') as DownloadBudget | undefined);
       this.application = { ...env, DB: database, CLOUD: {
-        createRecoveryDrill: input => createRecoveryDrill({
+        createRecoveryDrill: (input, requestId) => createRecoveryDrill({
           get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
           put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
-        }, input),
+        }, input, requestId),
         confirmRecoveryDrill: (id, confirmed) => confirmRecoveryDrill({
           get: async <Value>(key: string) => (await ctx.storage.get<Value>([key])).get(key) as Value | undefined,
           put: values => ctx.storage.put(values), delete: keys => ctx.storage.delete(keys),
@@ -371,13 +380,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
         adminAuditLog: url => ({ ...auditLogPage(this.auditLog, url), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' }),
         verifyAuditChain: async () => {
           const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
-            this.auditChainEntries.length <= 200 &&
-            (this.auditLog.entries.length > 0 || this.auditChainEntries.length === 0 && this.auditChainHead === this.auditChainAnchor) &&
-            this.auditLog.entries.every((entry, index) => {
-              const chained = this.auditChainEntries[this.auditChainEntries.length - this.auditLog.entries.length + index];
-              return chained && chained.id === entry.id && chained.action === entry.action && chained.status === entry.status &&
-                chained.at === entry.at && chained.actor === entry.actor && chained.outcome === entry.outcome;
-            });
+            this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+            (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
+            retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
           return { integrity: consistent ? 'verified' : 'invalid', chainEntries: this.auditChainEntries.length,
             retainedEntries: this.auditLog.entries.length, head: this.auditChainHead };
         },
@@ -586,13 +591,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
               break;
             }
           }
-          const retainedIds = new Set(snapshot.entries.map(entry => entry.id));
-          while (chainEntries.length && !retainedIds.has(chainEntries[0].id)) {
-            chainAnchor = chainEntries.shift()!.hash;
-          }
+          while (chainEntries.length > AUDIT_CHAIN_MAX_ENTRIES) chainAnchor = chainEntries.shift()!.hash;
           const expected = chainEntries.at(-1)?.hash ?? chainAnchor;
           chainHealthy = chainHealthy && await verifyAuditChain(chainEntries, expected, chainAnchor) &&
-            chainEntries.map(entry => entry.id).join(',') === snapshot.entries.map(entry => entry.id).join(',');
+            retainedAuditChainMatches(chainEntries, { ...this.auditLog, entries: snapshot.entries });
           if (chainHealthy) {
             this.auditChainEntries = chainEntries;
             this.auditChainAnchor = chainAnchor;

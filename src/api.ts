@@ -209,8 +209,8 @@ const routes: Record<string, Handler> = {
     if (!cloud?.createRecoveryDrill || !cloud.confirmRecoveryDrill || !cloud.advanceRecoveryDrill || !cloud.getRecoveryDrill) {
       return fail('恢复演练需要可用协调器', 503);
     }
-    if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan'].includes(key)) && ctx.data.plan !== undefined) {
-      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan) });
+    if (ctx.data.action === 'create' && Object.keys(ctx.data).every(key => ['action', 'plan', 'requestId'].includes(key)) && ctx.data.plan !== undefined) {
+      return ok({ ...await cloud.createRecoveryDrill(ctx.data.plan, ctx.data.requestId) });
     }
     if (ctx.data.action === 'confirm' && Object.keys(ctx.data).every(key => ['action', 'id', 'confirmed'].includes(key)) && typeof ctx.data.id === 'string') {
       return ok({ ...await cloud.confirmRecoveryDrill(ctx.data.id, ctx.data.confirmed) });

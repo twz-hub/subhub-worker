@@ -24,7 +24,7 @@ const CIRCUIT_PREFIX = 'remote-sync:circuit:';
 const CIRCUIT_FAILURE_LIMIT = 3;
 const CIRCUIT_COOLDOWN_MS = 5 * 60_000;
 const CIRCUIT_PROBE_LEASE_MS = 30_000;
-interface CircuitState { version: 1; failures: number; openUntil: number; probeUntil: number }
+interface CircuitState { version: 1; failures: number; openUntil: number; probeUntil: number; lastProbeAt?: number; lastProbeResult?: 'success' | 'failure' }
 interface Job {
   version: 1;
   sourceId: string;
@@ -96,11 +96,16 @@ export class ResumableSubscriptionSync {
     state.failures = halfOpen ? CIRCUIT_FAILURE_LIMIT : Math.min(CIRCUIT_FAILURE_LIMIT, state.failures + 1);
     state.probeUntil = 0;
     state.openUntil = state.failures >= CIRCUIT_FAILURE_LIMIT ? this.clock() + CIRCUIT_COOLDOWN_MS : 0;
+    state.lastProbeAt = this.clock();
+    state.lastProbeResult = 'failure';
     await this.storage.put({ [key]: state });
   }
 
   private async closeCircuit(sourceId: string): Promise<void> {
-    await this.storage.delete([circuitKey(sourceId)]);
+    const key = circuitKey(sourceId), value = await this.storage.get<unknown>(key);
+    if (!validCircuit(value)) return;
+    await this.storage.put({ [key]: { ...value, failures: 0, openUntil: 0, probeUntil: 0,
+      lastProbeAt: this.clock(), lastProbeResult: 'success' } satisfies CircuitState });
   }
 
   async discardExpired(): Promise<void> {

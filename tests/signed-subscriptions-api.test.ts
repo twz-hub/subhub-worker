@@ -146,6 +146,54 @@ test('basic API tokens only read Clash and keep their tier across coordinator re
   assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${token.token}?target=singbox`))).status, 403);
 });
 
+test('token permission matrix is enforced by direct and signed subscription endpoints', async context => {
+  const view = fixture(context);
+  const coordinator = view.restart();
+  const matrix = {
+    basic: ['clash'],
+    standard: ['clash', 'base64', 'links'],
+    full: ['clash', 'base64', 'links', 'singbox'],
+  } as const;
+  for (const [tier, allowed] of Object.entries(matrix)) {
+    const created = await coordinator.fetch(view.post('/api/tokens/create', { permissionTier: tier }, 'admin'));
+    assert.equal(created.status, 200, tier);
+    const { token: apiToken } = await created.json() as { token: { token: string } };
+    for (const target of ['clash', 'base64', 'links', 'singbox']) {
+      const expected = allowed.includes(target as never) ? 200 : 403;
+      assert.equal((await coordinator.fetch(new Request(`${origin}/sub/${apiToken.token}?target=${target}`))).status, expected,
+        `${tier} direct ${target}`);
+      const issued = await coordinator.fetch(view.post('/api/subscriptions/signed-link',
+        { token: apiToken.token, target, ttlSeconds: 600 }, 'admin'));
+      assert.equal(issued.status, expected, `${tier} signed issuance ${target}`);
+      if (expected === 200) {
+        const signed = await issued.json() as { urlPath: string };
+        assert.equal((await coordinator.fetch(new Request(origin + signed.urlPath))).status, 200, `${tier} signed fetch ${target}`);
+      }
+    }
+  }
+});
+
+test('API tokens cannot authenticate any protected documented endpoint', async context => {
+  const view = fixture(context);
+  const apiToken = 'sk-' + 'c'.repeat(48);
+  view.db.sqlite.prepare('INSERT INTO tokens(id,token,remark,created) VALUES(?,?,?,?)')
+    .run('matrix-token', apiToken, 'synthetic', '2026-12-12');
+  const documented = readFileSync(new URL('../docs/api-reference.md', import.meta.url), 'utf8');
+  const routes = [...documented.matchAll(/^\| (GET|POST) \| (\/api\/[^ |]+) \| (session|user|admin) \|/gm)];
+  assert.ok(routes.length > 50, 'endpoint permission matrix should cover the API surface');
+  const coordinator = view.restart();
+  for (const [, method, path] of routes) {
+    const request = new Request(origin + path, {
+      method,
+      headers: { Authorization: `Bearer ${apiToken}`, ...(method === 'POST' ? {
+        'Content-Type': 'application/json', Origin: origin,
+      } : {}) },
+      ...(method === 'POST' ? { body: '{}' } : {}),
+    });
+    assert.equal((await coordinator.fetch(request)).status, 401, `${method} ${path}`);
+  }
+});
+
 test('repeated authenticated forbidden calls trigger a hashed per-principal block across restart', async context => {
   const view = fixture(context);
   let coordinator = view.restart();

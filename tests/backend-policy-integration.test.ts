@@ -16,6 +16,7 @@ register('data:text/javascript,' + encodeURIComponent(`
   }
 `), import.meta.url);
 const { SubHubCoordinator } = await import('../src/coordinator');
+const { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS } = await import('../src/audit-chain');
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
@@ -325,10 +326,18 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   assert.equal((await view.call('/api/backups/recovery-drill', undefined, { action: 'create', plan: { version: 1 } })).status, 401);
   assert.equal((await view.call('/api/backups/recovery-drill', 'reader', { action: 'create', plan: { version: 1 } })).status, 403);
   const created = await (await view.call('/api/v1/backups/recovery-drill', 'admin', {
-    action: 'create', plan: { version: 1, failAt: 'business_restore' },
+    action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, failAt: 'business_restore' },
   })).json() as any;
   assert.equal(created.phase, 'awaiting_confirmation');
   assert.equal(created.plan.mutationsPerformed, false);
+  view.restart();
+  const duplicate = await (await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, failAt: 'business_restore' },
+  })).json() as any;
+  assert.equal(duplicate.id, created.id);
+  assert.equal((await view.call('/api/backups/recovery-drill', 'admin', {
+    action: 'create', requestId: '11111111-1111-4111-8111-111111111111', plan: { version: 1, checks: ['backup_integrity'] },
+  })).status, 400);
   const queryPath = `/api/backups/recovery-drill?id=${created.id}`;
   assert.equal((await view.call(queryPath, 'admin')).status, 200);
   assert.equal((await view.call('/api/backups/recovery-drill', 'admin', { action: 'advance', id: created.id })).status, 400);
@@ -349,6 +358,10 @@ test('recovery drill API persists dry-run, confirmation, one-step advances and q
   assert.equal(failed.rollbackPoint, 'restore_transaction');
   const queried = await (await view.call(queryPath, 'admin')).json() as any;
   assert.equal(queried.phase, 'failed');
+  view.restart();
+  const afterRestart = await (await view.call(queryPath, 'admin')).json() as any;
+  assert.equal(afterRestart.phase, 'failed');
+  assert.equal(afterRestart.errorCode, 'STEP_FAILED');
   assert.equal((await view.call(queryPath + '&extra=1', 'admin')).status, 400);
 });
 
@@ -700,6 +713,46 @@ test('audit chain reports invalid when all retained audit events disappear', asy
   view.restart();
   const page = await (await view.call('/api/audit', 'admin')).json() as any;
   assert.equal(page.chainIntegrity, 'invalid');
+});
+
+test('audit chain rejects a shortened retained suffix while tolerating expired leading entries', async context => {
+  const view = fixture(context);
+  view.restart();
+  await view.call('/api/settings', 'admin', {});
+  await view.waitForAudit();
+  await view.call('/api/settings', 'admin', {});
+  await view.waitForAudit();
+  const log = view.stored.get('audit-log') as { version: number; sequence: number; entries: unknown[] };
+  assert.equal(log.entries.length, 2);
+  view.stored.set('audit-log', { ...log, entries: log.entries.slice(0, -1) });
+  view.restart();
+  const verified = await (await view.call('/api/audit/chain/verify', 'admin')).json() as any;
+  assert.equal(verified.integrity, 'invalid');
+});
+
+test('live audit verification retains and checks a large segmented chain beyond the displayed log window', async context => {
+  const view = fixture(context);
+  const count = 1031, at = new Date().toISOString();
+  const chain: any[] = [];
+  for (let id = 1; id <= count; id++) chain.push(await appendChainedAuditEntry(chain, {
+    id, at, action: 'POST /api/settings', status: 200, actor: 'admin', outcome: 'success',
+  }));
+  const entries = chain.slice(-200).map(({ id, at: timestamp, action, status, actor, outcome }) => ({
+    id, at: timestamp, action, status, actor, outcome,
+  }));
+  view.stored.set('audit-log', { version: 1, sequence: count, entries });
+  view.stored.set('audit-chain', { anchor: AUDIT_CHAIN_GENESIS, entries: chain });
+  view.stored.set('audit-chain-head', chain.at(-1).hash);
+  view.stored.set('audit-chain-initialized', true);
+  view.restart();
+  const verified = await (await view.call('/api/audit/chain/verify', 'admin')).json() as any;
+  assert.equal(verified.integrity, 'verified', JSON.stringify(verified));
+  assert.equal(verified.chainEntries, count);
+  const truncated = chain.slice(0, -1);
+  view.stored.set('audit-chain', { anchor: AUDIT_CHAIN_GENESIS, entries: truncated });
+  view.restart();
+  const invalid = await (await view.call('/api/audit/chain/verify', 'admin')).json() as any;
+  assert.equal(invalid.integrity, 'invalid');
 });
 
 test('audit chain verification is admin-only, live and rejects parameters', async context => {
