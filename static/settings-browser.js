@@ -19,8 +19,26 @@
   const groups = [];
   const collapsed = new Set();
   const clashFields = ['clashApiUrl', 'clashApiSecret', 'clashSyncMin'];
+  const safeFields = new Set(['check_interval_min', 'check_timeout_s', 'auto_disable_n',
+    'exclude_dead_in_sub', 'clash_dns', 'auto_backup', 'auto_sync_min', 'clash_sync_min']);
+  const sensitiveFields = new Set(['clash_api_url', 'clash_secret_set']);
+  const fieldNames = {
+    check_interval_min: '检查间隔', check_timeout_s: '单节点超时', auto_disable_n: '自动禁用',
+    exclude_dead_in_sub: '排除失效节点', clash_dns: 'DNS 配置', auto_backup: '每日自动备份',
+    auto_sync_min: '订阅自动同步', clash_sync_min: 'Clash 自动同步',
+    clash_api_url: 'Clash 接口地址', clash_secret_set: 'Clash 访问密钥',
+  };
   const element = id => document.getElementById(id);
   let search, category = 'all', pending = false, editingClash = false;
+  let auditRestoring = false, auditDeps = {}, auditSequence = 0;
+  const auditHistory = [];
+  const safeRanges = { check_interval_min: [0, 1440], check_timeout_s: [1, 10], auto_disable_n: [0, 99],
+    auto_sync_min: [0, 1440], clash_sync_min: [0, 1440] };
+  function validSetting(key, value) {
+    if (!safeFields.has(key)) return false;
+    const range = safeRanges[key];
+    return range ? Number.isSafeInteger(value) && value >= range[0] && value <= range[1] : typeof value === 'boolean';
+  }
 
   function keywords(section, title) {
     const text = [title, aliases[section.id]];
@@ -113,6 +131,126 @@
     else window.removeEventListener('beforeunload', beforeUnload);
   }
 
+  function displayValue(field, value) {
+    if (sensitiveFields.has(field)) return value ? '已设置（已遮罩）' : '未设置';
+    if (typeof value === 'boolean') return value ? '开启' : '关闭';
+    if (value === null || value === undefined || value === '') return '空';
+    return String(value);
+  }
+
+  function describe(field, before, after) {
+    return `${fieldNames[field]}：${displayValue(field, before)} → ${displayValue(field, after)}`;
+  }
+
+  function renderAudit() {
+    const list = element('settingsAuditList');
+    const panel = element('settingsAudit');
+    if (!list || !panel) return;
+    const focused = list.contains(document.activeElement) && document.activeElement.dataset.auditEntry;
+    list.replaceChildren();
+    if (auditHistory.length && auditHistory[0].owner !== authEpoch) auditHistory.length = 0;
+    panel.hidden = !search || !auditHistory.length || !isAdmin();
+    if (panel.hidden) return;
+    for (const entry of [...auditHistory].reverse()) {
+      const item = document.createElement('li');
+      const line = document.createElement('div');
+      line.className = 'settings-audit-item';
+      const summary = document.createElement('span');
+      const labels = Object.entries(entry.changes).map(([field, value]) => describe(field, value.before, value.after));
+      summary.textContent = `${entry.label} · ${new Date(entry.time).toLocaleString()} · ${labels.join('；')}`;
+      if (entry.backupDay) summary.textContent += ` · 当时最近备份 ${entry.backupDay}（上海时间）`;
+      line.appendChild(summary);
+      const fields = Object.keys(entry.changes).filter(field => safeFields.has(field));
+      if (fields.length && auditDeps.post) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'btn btn-ghost btn-sm';
+        button.textContent = '恢复变更前的值';
+        button.dataset.auditEntry = String(entry.id);
+        button.setAttribute('aria-label', '恢复变更前的值 · ' + fields.map(field => fieldNames[field]).join('、'));
+        button.setAttribute('aria-disabled', String(auditRestoring));
+        button.addEventListener('click', () => restoreAudit(entry, fields));
+        line.appendChild(button);
+      }
+      item.appendChild(line); list.appendChild(item);
+    }
+    if (focused) (list.querySelector(`[data-audit-entry="${focused}"]`) || list.querySelector('button'))?.focus({ preventScroll: true });
+  }
+
+  function recordChange(keys, previous, saved, label = '设置已保存', owner = authEpoch) {
+    if (!isAdmin() || owner !== authEpoch) return;
+    const changes = {};
+    for (const field of keys) {
+      const before = previous?.[field], after = saved?.[field];
+      if (before === after && field !== 'clash_secret_set') continue;
+      if (sensitiveFields.has(field)) changes[field] = { before: Boolean(before), after: Boolean(after) };
+      else if (validSetting(field, before) && validSetting(field, after)) changes[field] = { before, after };
+    }
+    if (!Object.keys(changes).length) return;
+    if (auditHistory.length && auditHistory[0].owner !== owner) auditHistory.length = 0;
+    const date = saved?.last_backup_date;
+    const backupDay = changes.auto_backup && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '';
+    auditHistory.push({ id: ++auditSequence, owner, time: Date.now(), label, changes, backupDay });
+    while (auditHistory.length > 20) auditHistory.shift();
+    if (search) renderAudit();
+  }
+
+  async function restoreAudit(entry, fields) {
+    const { pending, remote, confirm, api, post, apply, refresh } = auditDeps;
+    const current = () => isAdmin() && entry.owner === authEpoch && auditHistory.includes(entry);
+    if (!current() || auditRestoring) return;
+    const status = element('settingsAuditStatus');
+    const before = state.settings;
+    const keys = fields.filter(key => before?.[key] !== entry.changes[key].before);
+    if (!keys.length) {
+      status.textContent = '当前值已经与历史值相同，无需恢复。';
+      return;
+    }
+    const ready = () => {
+      if (!current()) return false;
+      if (pending() || editingClash || globalThis.SubHubKeyboardShortcuts?.hasDraft() ||
+          Object.keys(scheduleBaseline ? scheduleChanges(scheduleBaseline.settings) : scheduleDraft || {}).length) {
+        status.textContent = '有待保存的设置，请先完成编辑。';
+      } else if (keys.some(key => key === 'auto_sync_min' || key === 'clash_sync_min') && !remote()) {
+        status.textContent = '远程调用已暂停，无法恢复同步设置。';
+      } else if (keys.some(key => !validSetting(key, before?.[key]) || state.settings?.[key] !== before[key])) {
+        status.textContent = '当前设置已变化或无法核对，请重新读取。';
+      } else return true;
+      return false;
+    };
+    if (!ready()) return;
+    const payload = Object.fromEntries(keys.map(key => [key, entry.changes[key].before]));
+    const details = keys.map(key => describe(key, before[key], payload[key])).join('；');
+    auditRestoring = true;
+    status.textContent = '';
+    try {
+      if (!await confirm('恢复历史设置', `${details}。接口地址和密钥不会恢复。`, '核对并恢复') || !ready()) return;
+      status.textContent = '正在核对当前设置…';
+      renderAudit();
+      const latest = await api('/api/settings');
+      if (!ready()) return;
+      if (keys.some(key => latest.settings?.[key] !== before[key])) {
+        status.textContent = '服务器设置已变化，未提交恢复。请重新读取后核对。';
+        return;
+      }
+      const response = await post('/api/settings', payload);
+      if (!current()) return;
+      if (keys.some(key => !validSetting(key, response.settings?.[key]))) throw new Error();
+      const matched = keys.every(key => response.settings[key] === payload[key]);
+      apply(keys, response.settings, before, matched ? '恢复历史设置' : '恢复结果与目标不同');
+      await refresh(response);
+      if (entry.owner !== authEpoch || !isAdmin()) return;
+      status.textContent = matched
+        ? '已恢复所选设置，敏感项未变更。' : '保存结果与目标值不同，请核对服务器返回的设置。';
+    } catch {
+      if (current()) status.textContent = '恢复失败，请重新读取设置后核对。';
+    } finally {
+      if (entry.owner === authEpoch) {
+        auditRestoring = false;
+        renderAudit();
+      }
+    }
+  }
+
   function changes() {
     if (!search || !isAdmin()) return;
     const draft = scheduleBaseline?.epoch === authEpoch ? scheduleChanges(scheduleBaseline.settings) : scheduleDraft;
@@ -148,7 +286,8 @@
     }
   }
 
-  function mount() {
+  function mount(options = {}) {
+    auditDeps = options;
     if (!search) {
       search = element('settingsSearch');
       const page = element('page-settings');
@@ -173,19 +312,26 @@
       page.addEventListener('change', checkDraft);
     }
     filter(element('settingsFilter').querySelector('[aria-pressed="true"]').dataset.category);
+    renderAudit();
     changes();
   }
 
   function clear() {
     warn(false);
     editingClash = false;
+    auditHistory.length = 0;
+    auditDeps = {};
+    auditRestoring = false;
     if (!search) return;
     element('settingsPending').hidden = true;
     element('settingsPendingText').textContent = '';
+    const auditStatus = element('settingsAuditStatus');
+    if (auditStatus) auditStatus.textContent = '';
+    renderAudit();
     setSettingsCategory('all');
   }
 
-  globalThis.SubHubSettingsBrowser = Object.freeze({ mount, filter, clear, changes,
+  globalThis.SubHubSettingsBrowser = Object.freeze({ mount, filter, clear, changes, recordChange, restoring: () => auditRestoring,
     keepClash: () => editingClash,
     savedClash(payload) {
       const secret = element('clashApiSecret');

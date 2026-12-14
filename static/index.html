@@ -574,6 +574,13 @@
           <button type="button" class="btn btn-ghost" id="templateSave">另存模板</button>
           <button type="button" class="btn btn-ghost" id="templateDelete" disabled>删除所选模板</button>
         </div>
+        <div class="template-transfer" aria-label="模板文件交换">
+          <button type="button" class="btn btn-ghost" id="templateExport" disabled>导出本机模板 JSON</button>
+          <label>导入模板 JSON 文件<input class="input" id="templateImportFile" type="file" accept=".json,application/json" disabled></label>
+          <section id="templateImportPreview" hidden aria-live="polite" aria-label="模板合并预览"></section>
+          <button type="button" class="btn btn-ghost" id="templateImportCancel" hidden>取消导入</button>
+          <button type="button" class="btn btn-primary" id="templateImportApply" hidden disabled>确认合并</button>
+        </div>
         <p class="hint" id="templateStatus" role="status"></p>
       </details>
       <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl" hidden>
@@ -726,6 +733,12 @@
       <button type="button" class="btn btn-ghost btn-sm" data-review="schedule" hidden>查看定时测活</button>
       <button type="button" class="btn btn-ghost btn-sm" data-review="shortcuts" hidden>查看快捷键</button>
       <button type="button" class="btn btn-ghost btn-sm" data-review="clash" hidden>查看 Clash 配置</button>
+    </div>
+    <div id="settingsAudit" class="card settings-audit" role="region" aria-labelledby="settingsAuditTitle" hidden>
+      <div class="card-head"><h2 class="card-title" id="settingsAuditTitle">设置变更历史</h2></div>
+      <p class="hint">仅在本页内存保留最近 20 项成功变更；敏感密钥不记录。可恢复的安全项会先核对当前值，再通过正常设置保存流程提交。</p>
+      <ol id="settingsAuditList" aria-label="设置变更记录"></ol>
+      <p id="settingsAuditStatus" role="status" aria-live="polite"></p>
     </div>
     <p class="outbound-policy-notice" id="settingsPolicyNotice" role="status">当前部署已暂停订阅抓取、订阅同步和 Clash 远程调用。原有源记录与设置会保留，备份、导出和 TCP 测活可继续使用。</p>
     <div class="card" id="panelLanguageMount" hidden></div>

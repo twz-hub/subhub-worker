@@ -228,8 +228,11 @@ test('stored preview reads only verified backup rows and flags legacy integrity'
 
 test('automatic backup stores per-chunk hashes and recovery-point inspection identifies completeness', async context => {
   const { env, db } = fixture(context);
+  context.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-14T16:30:00Z') });
   await saveAutoBackup(env);
-  const name = 'subhub-auto-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '.json';
+  const backupDay = JSON.parse(db.rows("SELECT value FROM settings WHERE key='last_backup_date'")[0].value);
+  assert.equal(backupDay, '2026-12-15', 'the settings audit and the backup use the same Shanghai calendar day');
+  const name = 'subhub-auto-' + backupDay.replace(/-/g, '') + '.json';
   const chunks = db.rows('SELECT part,body,sha256 FROM backup_chunks WHERE name=? ORDER BY part', name);
   assert.ok(chunks.length > 0);
   assert.ok(chunks.every(chunk => chunk.sha256 === createHash('sha256').update(chunk.body).digest('hex')));

@@ -35,3 +35,17 @@
 
 .node-batch-edit-results li + li { margin-top: .375rem; }
 .node-batch-edit-results ins { font-weight: 600; text-decoration: none; }
+
+.node-batch-edit-history {
+  margin-top: 1rem;
+  border-top: 1px solid var(--border);
+  padding-top: .875rem;
+  font-size: .875rem;
+}
+
+.node-batch-edit-history h3 { margin: 0; font-size: .95rem; }
+.node-batch-edit-history ol { list-style: none; margin: .75rem 0; padding: 0; }
+.node-batch-edit-history details { margin-top: .375rem; background: var(--bg); border-radius: .5rem; }
+.node-batch-edit-history summary { cursor: pointer; padding: .75rem; min-height: 44px; }
+.node-batch-edit-history ul { max-height: 12rem; overflow-y: auto; margin: 0; padding: 0 .75rem .75rem 2rem; }
+.node-batch-edit-history li + li { margin-top: .35rem; }

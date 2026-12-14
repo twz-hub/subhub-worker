@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/settings-browser.js', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 
 class TextNode {
   constructor(text) { this.nodeType = 3; this.textContent = text; }
@@ -163,6 +164,13 @@ function fixture() {
     ['settingsPending', pending], ['settingsPendingText', pendingText],
     ['clashApiUrl', clashUrl], ['clashApiSecret', clashSecret], ['clashSyncMin', clashSync],
   ]);
+  const audit = document.createElement('section');
+  const list = document.createElement('ol');
+  const status = document.createElement('p');
+  audit.append(list, status);
+  elements.set('settingsAudit', audit);
+  elements.set('settingsAuditList', list);
+  elements.set('settingsAuditStatus', status);
   let admin = true;
   let scheduleDirty = false;
   const context = {
@@ -184,7 +192,7 @@ function fixture() {
   runInNewContext(source, context);
   context.SubHubSettingsBrowser.mount();
   return {
-    ...context, page, search, filter, pending, pendingText, windowEvents, elements,
+    ...context, context, page, search, filter, pending, pendingText, windowEvents, elements, audit, list, status,
     setAdmin(value) { admin = value; },
     setScheduleDirty(value) { scheduleDirty = value; },
     group(key) { return page.querySelectorAll('.settings-group').find(group => group.querySelector('button')?.textContent.startsWith({ all: '外观', runtime: '运行', data: '数据', access: '用户' }[key])); },
@@ -262,4 +270,128 @@ test('unauthorized state does not reveal draft warnings and clash draft is track
   assert.equal(view.SubHubSettingsBrowser.keepClash(), true);
   view.SubHubSettingsBrowser.clear();
   assert.equal(view.SubHubSettingsBrowser.keepClash(), false);
+});
+
+function auditFixture() {
+  const view = fixture();
+  const apply = runInNewContext(app.slice(app.indexOf('function applySettings('), app.indexOf('const inlineSettingQueues')) + ';applySettings', view.context);
+  const calls = [], messages = [];
+  const options = {
+    apply, pending: () => false, remote: () => true,
+    confirm: async (title, description) => { messages.push({ title, description }); return true; },
+    api: async path => { calls.push({ path }); return { settings: { ...view.state.settings } }; },
+    post: async (path, patch) => {
+      calls.push({ path, patch: { ...patch } });
+      return { settings: { ...view.state.settings, ...patch } };
+    },
+    refresh: async response => { calls.push({ refresh: response.settings }); },
+  };
+  view.SubHubSettingsBrowser.mount(options);
+  view.state.settings = { auto_backup: true, check_interval_min: 5, clash_api_url: '', clash_secret_set: false, auto_sync_min: 0 };
+  const save = changes => apply(Object.keys(changes), { ...view.state.settings, ...changes });
+  return { ...view, save, calls, messages, options, restore: () => view.list.querySelector('button').events.click() };
+}
+
+test('settings audit restores only changed safe values after confirmation and records the actual result', async () => {
+  const view = auditFixture();
+  assert.equal(view.audit.hidden, true);
+  view.save({ check_interval_min: 30, auto_backup: false, last_backup_date: '2026-12-15',
+    clash_api_url: 'https://private.invalid', clash_api_secret: 'PRIVATE_KEY', clash_secret_set: true });
+  assert.equal(view.audit.hidden, false);
+  assert.match(view.list.textContent, /检查间隔：5 → 30/);
+  assert.match(view.list.textContent, /2026-12-15（上海时间）/);
+  assert.match(view.list.textContent, /已设置（已遮罩）/);
+  assert.doesNotMatch(view.list.textContent, /private|PRIVATE_KEY|clash_api_secret/);
+  const target = view.list.querySelector('button');
+  target.focus();
+  await view.restore();
+  assert.equal(view.messages.length, 1);
+  assert.match(view.messages[0].description, /检查间隔：30 → 5/);
+  assert.doesNotMatch(view.messages[0].description, /private|PRIVATE_KEY/);
+  assert.deepEqual(view.calls.slice(0, 2), [{ path: '/api/settings' },
+    { path: '/api/settings', patch: { check_interval_min: 5, auto_backup: true } }]);
+  assert.equal(view.calls[2].refresh.check_interval_min, 5);
+  assert.equal(view.calls[2].refresh.clash_secret_set, true);
+  assert.equal(view.list.children.length, 2);
+  assert.match(view.list.children[0].textContent, /恢复历史设置.*检查间隔：30 → 5/);
+  assert.match(view.status.textContent, /已恢复/);
+  assert.equal(view.document.activeElement, view.list.children[1].querySelector('button'));
+});
+
+test('sensitive and malformed fields are never restorable and the history list is bounded', () => {
+  const view = auditFixture();
+  view.save({ clash_api_url: 'PRIVATE_URL', clash_secret_set: true, auto_backup: 'PRIVATE_VALUE', check_interval_min: 9999 });
+  assert.doesNotMatch(view.list.textContent, /PRIVATE|9999/);
+  assert.equal(view.list.querySelector('button'), null);
+  for (let value = 1; value <= 21; value++) view.save({ auto_sync_min: value });
+  assert.equal(view.list.children.length, 20);
+  assert.match(view.list.children[0].textContent, /20 → 21/);
+  assert.doesNotMatch(view.list.textContent, /遮罩/);
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.audit.hidden, true);
+  assert.equal(view.list.textContent, '');
+});
+
+test('drafts, outstanding saves, paused remote policy, cancellation and drift block audit writes', async () => {
+  const view = auditFixture();
+  view.save({ auto_sync_min: 60 });
+  view.setScheduleDirty(true);
+  await view.restore();
+  assert.match(view.status.textContent, /待保存/);
+  view.setScheduleDirty(false);
+  view.options.pending = () => true;
+  await view.restore();
+  assert.match(view.status.textContent, /待保存/);
+  view.options.pending = () => false;
+  view.options.remote = () => false;
+  await view.restore();
+  assert.match(view.status.textContent, /已暂停/);
+  assert.equal(view.messages.length, 0);
+  view.options.remote = () => true;
+  view.options.confirm = async () => false;
+  await view.restore();
+  assert.deepEqual(view.calls, []);
+  view.options.confirm = async () => true;
+  view.options.api = async () => ({ settings: { auto_sync_min: 120 } });
+  await view.restore();
+  assert.match(view.status.textContent, /服务器设置已变化/);
+  assert.equal(view.calls.length, 0);
+  assert.equal(view.state.settings.auto_sync_min, 60);
+});
+
+test('failed writes and unexpected responses never claim a successful audit restore', async () => {
+  const view = auditFixture();
+  view.save({ check_interval_min: 30 });
+  view.options.post = async () => { throw Error('PRIVATE_RESPONSE'); };
+  await view.restore();
+  assert.match(view.status.textContent, /恢复失败/);
+  assert.doesNotMatch(view.status.textContent, /PRIVATE_RESPONSE/);
+  assert.equal(view.SubHubSettingsBrowser.restoring(), false);
+  assert.equal(view.list.children.length, 1);
+  assert.equal(view.state.settings.check_interval_min, 30);
+  view.options.post = async () => ({ settings: { check_interval_min: 15 } });
+  await view.restore();
+  assert.match(view.status.textContent, /与目标值不同/);
+  assert.match(view.list.children[0].textContent, /恢复结果与目标不同.*30 → 15/);
+  assert.equal(view.state.settings.check_interval_min, 15);
+});
+
+test('account changes invalidate pending confirmation, verification and save callbacks', async () => {
+  for (const step of ['confirm', 'api', 'post']) {
+    const view = auditFixture();
+    view.save({ auto_backup: false });
+    view.options[step] = async () => {
+      view.context.authEpoch++;
+      view.SubHubSettingsBrowser.clear();
+      view.state.settings = { check_interval_min: 10 };
+      return step === 'confirm' ? true : { settings: { auto_backup: step === 'post' } };
+    };
+    await view.restore();
+    assert.deepEqual(view.state.settings, { check_interval_min: 10 });
+    assert.equal(view.calls.length, step === 'post' ? 1 : 0);
+    assert.equal(view.audit.hidden, true);
+    assert.equal(view.list.textContent, '');
+    assert.equal(view.status.textContent, '');
+    assert.equal(view.SubHubSettingsBrowser.restoring(), false);
+  }
 });

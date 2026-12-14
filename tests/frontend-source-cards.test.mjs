@@ -12,6 +12,7 @@ class Element {
   get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
   append(...nodes) { nodes.forEach(node => { if (node) { node.parentNode = this; this.children.push(node); } }); }
   appendChild(node) { this.append(node); return node; }
+  insertBefore(node, target) { node.parentNode = this; this.children.splice(this.children.indexOf(target), 0, node); return node; }
   prepend(...nodes) { nodes.reverse().forEach(node => { if (node) { node.parentNode = this; this.children.unshift(node); } }); }
   replaceChildren(...nodes) { this.children = []; this.text = ''; this.append(...nodes); }
   remove() { this.parentNode?.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
@@ -53,6 +54,12 @@ function fixture(timers = {}) {
   const context = { document, setTimeout, clearTimeout, Date, console, innerWidth: 320, innerHeight: 480, ...timers };
   runInNewContext(source, context);
   return { api: context.SubHubSourceCards, document, body };
+}
+function sourceRows(view, ids = ['a', 'b', 'c']) {
+  const box = view.document.createElement('section');
+  for (const id of ids) box.appendChild(card(view.document, id));
+  view.body.appendChild(box);
+  return box;
 }
 function card(document, id, traffic = true) {
   const root = document.createElement('div'); root.className = 'sub-source'; root.dataset.id = id;
@@ -147,3 +154,135 @@ test('stationary long press opens the menu, scrolling and clearing the card canc
   assert.equal(scheduled, null);
 });
 test('formatBytes never reveals source identity and uses bounded units', () => { const { api } = fixture(); assert.equal(api.formatBytes(0), '0 B'); assert.equal(api.formatBytes(1024), '1.00 KiB'); assert.equal(api.formatBytes(-1), '未知'); });
+
+test('source cards expose a persistent layout toolbar and grouped view without duplicating cards', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view);
+  const sources = [{ id: 'a', group: '工作' }, { id: 'b', group: '娱乐' }, { id: 'c', group: '工作' }];
+  view.api.update(box, sources);
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  assert.equal(box.parentNode.children[0], toolbar);
+  const select = toolbar.querySelector('[data-source-card-group-mode]');
+  assert.equal(select.value, 'flat');
+  select.value = 'grouped';
+  select.dispatch('change', { target: select });
+  assert.equal(box.querySelectorAll('.source-card-group').length, 2);
+  assert.equal(box.querySelectorAll('.sub-source').length, 3);
+  assert.deepEqual(box.querySelectorAll('.source-card-group')[0].querySelectorAll('.sub-source').map(row => row.dataset.id), ['a', 'c']);
+  view.api.update(box, sources);
+  assert.equal(box.querySelectorAll('.source-card-group').length, 2);
+  assert.equal(box.querySelectorAll('.sub-source').length, 3);
+  assert.equal(JSON.parse(storage.get('subhub.source-card-layout.v2.default')).grouped, true);
+});
+
+test('grouped moves preserve interleaved slots and reject cross-group drops with live feedback', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const sources = [
+    { id: 'first', group: '工作' }, { id: 'solo', group: '休闲' },
+    { id: 'middle', group: '工作' }, { id: 'last', group: '工作' },
+  ];
+  const box = sourceRows(view, sources.map(source => source.id));
+  view.api.update(box, sources);
+  const select = view.body.querySelector('[data-source-card-group-mode]');
+  const status = view.body.querySelector('[data-source-card-layout-status]');
+  assert.equal(status.getAttribute('role'), 'status');
+  select.value = 'grouped';
+  select.dispatch('change');
+  const visible = () => box.querySelectorAll('.sub-source').map(row => row.dataset.id);
+  const persisted = () => JSON.parse(storage.get('subhub.source-card-layout.v2.default')).order;
+  const first = box.querySelector('[data-id="first"]');
+  const solo = box.querySelector('[data-id="solo"]');
+  const last = box.querySelector('[data-id="last"]');
+  assert.equal(solo.querySelector('[data-source-card-move="up"]').disabled, true);
+  assert.equal(solo.querySelector('[data-source-card-move="down"]').disabled, true);
+  assert.equal(last.querySelector('[data-source-card-move="down"]').disabled, true);
+  const down = first.querySelector('[data-source-card-move="down"]');
+  down.click();
+  assert.deepEqual(visible(), ['middle', 'first', 'last', 'solo']);
+  assert.deepEqual(persisted(), ['middle', 'solo', 'first', 'last']);
+  assert.equal(view.document.activeElement, down);
+  assert.match(status.textContent, /组内第 2 位，共 3 项/);
+  const dataTransfer = {};
+  last.dispatch('dragstart', { dataTransfer });
+  solo.dispatch('dragover', { dataTransfer });
+  assert.equal(dataTransfer.dropEffect, 'none');
+  assert.match(status.textContent, /仅限组内排序/);
+  solo.dispatch('drop', { dataTransfer });
+  assert.deepEqual(persisted(), ['middle', 'solo', 'first', 'last']);
+  assert.deepEqual(visible(), ['middle', 'first', 'last', 'solo']);
+  last.dispatch('dragstart', { dataTransfer });
+  first.dispatch('dragover', { dataTransfer });
+  assert.equal(dataTransfer.dropEffect, 'move');
+  first.dispatch('drop', { dataTransfer });
+  assert.deepEqual(visible(), ['middle', 'last', 'first', 'solo']);
+  assert.equal(down.disabled, true);
+  assert.match(status.textContent, /组内第 2 位/);
+  assert.deepEqual(persisted(), ['middle', 'solo', 'last', 'first']);
+  select.value = 'flat';
+  select.dispatch('change');
+  assert.deepEqual(visible(), persisted());
+  assert.equal(solo.querySelector('[data-source-card-move="up"]').disabled, false);
+  last.dispatch('dragstart', { dataTransfer });
+  solo.dispatch('dragover', { dataTransfer });
+  last.dispatch('dragend');
+  assert.match(status.textContent, /顺序未变/);
+  assert.equal(solo.dataset.sourceCardDropTarget, undefined);
+  assert.deepEqual(visible(), persisted());
+});
+
+test('keyboard move buttons reorder cards, persist order and reset to source order', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view);
+  const sources = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  view.api.update(box, sources);
+  const middle = box.querySelector('[data-id="b"]');
+  const up = middle.querySelector('[data-source-card-move="up"]');
+  const order = () => box.querySelectorAll('.sub-source').map(row => row.dataset.id);
+  assert.equal(up.tagName, 'BUTTON');
+  assert.equal(up.type, 'button');
+  up.focus();
+  for (const key of ['Tab', 'ArrowDown', 'Enter']) {
+    const keydown = { key };
+    up.dispatch('keydown', keydown);
+    assert.ok(!keydown.defaultPrevented);
+    assert.deepEqual(order(), ['a', 'b', 'c']);
+    assert.equal(storage.size, 0);
+  }
+  up.click();
+  assert.deepEqual(order(), ['b', 'a', 'c']);
+  assert.equal(up.disabled, true);
+  assert.equal(JSON.parse(storage.get('subhub.source-card-layout.v2.default')).order[0], 'b');
+  const down = middle.querySelector('[data-source-card-move="down"]');
+  down.focus();
+  for (const type of ['keydown', 'keyup']) {
+    const event = { key: ' ' };
+    down.dispatch(type, event);
+    assert.ok(!event.defaultPrevented);
+    assert.deepEqual(order(), ['b', 'a', 'c']);
+  }
+  down.click();
+  assert.deepEqual(order(), ['a', 'b', 'c']);
+  down.click();
+  assert.deepEqual(order(), ['a', 'c', 'b']);
+  assert.equal(down.disabled, true);
+  const reset = box.parentNode.querySelector('[data-source-card-reset]');
+  reset.click();
+  assert.deepEqual(box.querySelectorAll('.sub-source').map(row => row.dataset.id), ['a', 'b', 'c']);
+  assert.deepEqual(JSON.parse(storage.get('subhub.source-card-layout.v2.default')).order, ['a', 'b', 'c']);
+});
+
+test('drag and drop moves a card before its target and survives a fresh fixture', () => {
+  const storage = new Map();
+  const make = () => fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const first = make(); const box = sourceRows(first); const sources = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]; first.api.update(box, sources);
+  const a = box.querySelector('[data-id="a"]'); const c = box.querySelector('[data-id="c"]');
+  a.dispatch('dragstart', { dataTransfer: { setData() {}, effectAllowed: '' } });
+  c.dispatch('dragover', { dataTransfer: { dropEffect: '' }, preventDefault() {} });
+  c.dispatch('drop', { preventDefault() {} });
+  assert.deepEqual(box.querySelectorAll('.sub-source').map(row => row.dataset.id), ['b', 'a', 'c']);
+  const second = make(); const box2 = sourceRows(second); second.api.update(box2, sources);
+  assert.deepEqual(box2.querySelectorAll('.sub-source').map(row => row.dataset.id), ['b', 'a', 'c']);
+});

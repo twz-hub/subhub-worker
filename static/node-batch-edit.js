@@ -3,6 +3,8 @@
 (() => {
   const maxName = 256;
   const renameLimit = 50;
+  const historyLimit = 10;
+  const reportLimit = 20;
   const text = (chinese, english) => globalThis.SubHubI18n?.getLang?.() === 'en' ? english : chinese;
   const printable = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
   let dependencies = {}, root = null, session = null;
@@ -25,7 +27,8 @@
       const middle = find ? before.split(find).join(replace) : before;
       const after = (prefix + middle + suffix).trim();
       const changed = before !== after;
-      return { id: node.id, before, after, changed, invalid: changed && (!after || after.length > maxName) };
+      const unsafe = changed && (!before || before !== node.name || before.length > maxName || !node.id);
+      return { id: node.id, before, after, changed, unsafe, invalid: changed && (!after || after.length > maxName) };
     });
   }
 
@@ -60,26 +63,178 @@
     const rows = planFor(view, nodes);
     const changes = rows.filter(row => row.changed);
     const invalid = changes.filter(row => row.invalid).length;
+    const unsafe = changes.some(row => row.unsafe);
     view.summary.textContent = text(`已选 ${rows.length} 个，改名 ${changes.length} 个，未变 ${rows.length - changes.length} 个。`,
       `Selected ${rows.length}, changes ${changes.length}, unchanged ${rows.length - changes.length}.`) +
-      (invalid ? text(`有 ${invalid} 个新名称为空或超过 256 字符，请调整规则。`, `Fix ${invalid} empty or oversized names (limit 256).`) : '');
-    view.submit.disabled = invalid > 0 || !changes.length;
+      (invalid ? text(`有 ${invalid} 个新名称为空或超过 256 字符，请调整规则。`, `Fix ${invalid} empty or oversized names (limit 256).`) : '') +
+      (unsafe ? text('原名称无法原样恢复，请取消选择标记的节点。', 'Deselect the marked nodes. Their original names cannot be restored. ') : '');
+    view.submit.disabled = unsafe || invalid > 0 || !changes.length;
     view.results.hidden = !changes.length;
     for (const row of changes) {
       const item = element('li');
-      const next = row.invalid ? text('无效名称', 'Invalid name') : row.after;
+      const next = row.unsafe ? text('无法恢复原名称', 'Cannot restore original') : row.invalid ? text('无效名称', 'Invalid name') : row.after;
       item.append(element('del', row.before), element('span', ' → '), element('ins', next));
       view.results.appendChild(item);
     }
   }
 
   function lock(view, busy) {
+    if (busy && typeof document !== 'undefined') {
+      const active = document.activeElement;
+      if (active && active !== document.body) view.focusOrigin = active;
+    }
     view.busy = busy;
     for (const input of Object.values(view.fields)) input.readOnly = busy;
     for (const button of view.buttons) button.disabled = busy;
     if (!busy) {
       view.progress.hidden = view.cancel.hidden = true;
+      renderHistory(view);
       preview(view);
+      const origin = view.focusOrigin;
+      view.focusOrigin = null;
+      if (document.activeElement === document.body || document.activeElement === view.cancel) {
+        if (origin && origin.isConnected !== false && !origin.disabled) origin.focus?.({ preventScroll: true });
+        else if (view.report.length && !view.download.disabled) view.download.focus?.({ preventScroll: true });
+        else view.fields.find?.focus?.({ preventScroll: true });
+      }
+    }
+  }
+
+  function renderHistory(view) {
+    const count = view.stack.length;
+    view.undo.disabled = view.discard.disabled = !count;
+    view.download.disabled = !view.report.length;
+    view.historyTitle.textContent = text(`改名历史 · ${count} 步可撤销`, `Rename history · ${count} steps available`);
+    view.history.replaceChildren();
+    for (const { batch, rows } of [...view.stack].reverse()) {
+      const entry = element('li');
+      const details = element('details');
+      details.appendChild(element('summary', text(`第 ${batch} 批 · 待恢复 ${rows.length} 个`, `Batch ${batch} · ${rows.length} to restore`)));
+      const changes = element('ul');
+      for (const row of rows) changes.appendChild(element('li', `${row.after} → ${row.before}`));
+      details.appendChild(changes);
+      entry.appendChild(details);
+      view.history.appendChild(entry);
+    }
+    view.history.hidden = !count;
+    view.logTitle.textContent = text(`操作报告 · 最近 ${view.report.length} 次`, `Operation report · last ${view.report.length} actions`);
+    view.log.replaceChildren();
+    for (const result of [...view.report].reverse()) {
+      const stamp = new Date(result.time).toLocaleTimeString();
+      const label = result.operation === 'undo' ? text('撤销', 'Undo') : text('改名', 'Rename');
+      view.log.appendChild(element('li', `${stamp} · ${label} #${result.batch} · ` + text(
+        `成功 ${result.succeeded}，失败 ${result.failed}，未提交 ${result.unsubmitted}`,
+        `Succeeded ${result.succeeded}, failed ${result.failed}, unsubmitted ${result.unsubmitted}`)));
+    }
+  }
+
+  function exportReport(view) {
+    if (!view.report.length) return;
+    try {
+      const data = JSON.stringify({ version: 1, actions: view.report }, null, 2);
+      const link = element('a');
+      const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+      try {
+        link.href = url;
+        link.download = `subhub-batch-rename-${new Date().toISOString().slice(0, 10)}.json`;
+        link.click();
+        view.status.textContent = text('已请求下载操作报告，仅含批次、时间、操作与统计。', 'Download requested. Only batch numbers, times, actions and counts are included.');
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch {
+      view.status.textContent = text('无法下载，请展开操作报告查看。', 'Download failed. Expand the operation report to review it.');
+    }
+  }
+
+  async function submitRows(view, rows, record = null) {
+    const completed = new Set();
+    let failed = 0;
+    view.cancel.textContent = record ? text('停止后续撤销', 'Stop remaining restores') : text('停止后续改名', 'Stop remaining renames');
+    view.cancel.hidden = view.cancel.disabled = view.stopped = false;
+    view.progress.max = rows.length;
+    view.progress.value = 0;
+    view.progress.hidden = false;
+    if (view.focusOrigin && document.activeElement === document.body) view.cancel.focus();
+    for (const row of rows) {
+      if (!current(view) || view.stopped) break;
+      const label = record ? text('正在撤销', 'Restoring') : text('正在改名', 'Renaming');
+      view.status.textContent = `${label} ${completed.size + failed + 1} / ${rows.length}`;
+      try {
+        await dependencies.post('/api/nodes/rename', { id: row.id, name: record ? row.before : row.after });
+        completed.add(row);
+      } catch { failed++; }
+      if (!current(view)) return;
+      view.progress.value = completed.size + failed;
+    }
+    if (!current(view)) return;
+    const confirmed = new Map([...completed].map(row => [row.id, row]));
+    for (const node of dependencies.getNodes() || []) {
+      const row = confirmed.get(node.id);
+      if (row && node.name === (record ? row.after : row.before)) node.name = record ? row.before : row.after;
+    }
+    const batch = record ? record.batch : ++view.sequence;
+    const succeeded = completed.size;
+    const unsubmitted = rows.length - succeeded - failed;
+    view.report.push({ time: new Date().toISOString(), operation: record ? 'undo' : 'rename', batch, succeeded, failed, unsubmitted });
+    if (view.report.length > reportLimit) view.report.shift();
+    if (record) {
+      record.rows = rows.filter(row => !completed.has(row));
+      if (!record.rows.length) view.stack.pop();
+    } else {
+      if (succeeded) view.stack.push({ batch, rows: [...completed] });
+      if (view.stack.length > historyLimit) view.stack.shift();
+      for (const field of Object.values(view.fields)) field.value = '';
+    }
+    view.cancel.hidden = true;
+    view.status.textContent = (record ? text('已恢复', 'Restored') : text('已改名', 'Renamed')) +
+      text(` ${succeeded} 个，失败 ${failed} 个，未提交 ${unsubmitted} 个。`, ` ${succeeded}, failed ${failed}, unsubmitted ${unsubmitted}.`);
+    await dependencies.refresh();
+  }
+
+  function matchesInventory(inventory, rows) {
+    const nodes = inventory?.nodes;
+    if (!Array.isArray(nodes) || nodes.length > 5000 || inventory.total !== nodes.length) return false;
+    const names = new Map();
+    for (const node of nodes) {
+      if (typeof node?.id !== 'string' || names.has(node.id)) return false;
+      names.set(node.id, node.name);
+    }
+    return rows.every(row => names.get(row.id) === row.after);
+  }
+
+  async function undo(view, discard = false) {
+    const record = view.stack.at(-1);
+    if (!record) return;
+    lock(view, true);
+    try {
+      const { batch, rows } = record;
+      const accepted = discard
+        ? await dependencies.confirm(text('放弃本步撤销', 'Discard this step'),
+          text(`仅移除第 ${batch} 批的恢复记录，${rows.length} 个节点的名称保持不变。`, `Remove the restore entry for batch ${batch}. Keep ${rows.length} names unchanged.`),
+          text('移除记录', 'Discard'))
+        : await dependencies.confirm(text('撤销上一步改名', 'Undo last rename'),
+          text(`将恢复第 ${batch} 批的 ${rows.length} 个原名称，不限于当前筛选。先核对名称，列表可能缓存 5 分钟，请避免同时编辑。`,
+            `Restore ${rows.length} names in batch ${batch} across filters. Names will be verified, but data may be cached for 5 minutes. Avoid concurrent edits.`),
+          text('核对并恢复', 'Verify and restore'));
+      if (!current(view) || !accepted) return;
+      if (discard) {
+        view.stack.pop();
+        view.status.textContent = text('已移除恢复记录，节点未变。', 'Restore entry removed. Nodes unchanged.');
+        return;
+      }
+      const inventory = await dependencies.api('/api/nodes');
+      if (!current(view)) return;
+      if (!matchesInventory(inventory, rows)) {
+        view.status.textContent = text('节点已变化、缺失或无法核对。未提交撤销，请刷新检查，或放弃本步。',
+          'Some names changed or could not be verified. Nothing was submitted. Refresh and review, or discard this step.');
+        return;
+      }
+      await submitRows(view, rows, record);
+    } catch {
+      if (current(view)) view.status.textContent = text('未能完成核对或刷新，请重新读取节点后检查。', 'Could not verify or refresh. Reload nodes to check.');
+    } finally {
+      if (current(view)) lock(view, false);
     }
   }
 
@@ -89,13 +244,12 @@
     if (nodes.length > renameLimit) return;
     const plan = planFor(view, nodes);
     const changes = plan.filter(row => row.changed);
-    if (!changes.length || changes.some(row => row.invalid)) return;
+    if (!changes.length || changes.some(row => row.invalid || row.unsafe)) return;
     lock(view, true);
-    let success = 0, failures = 0;
     try {
       const accepted = await dependencies.confirm(text('确认批量改名', 'Confirm batch rename'),
-        text(`按预览逐个提交 ${changes.length} 次改名。可停止后续操作，已经提交的改名无法自动撤销。`,
-          `Submit ${changes.length} individual rename requests. You can stop remaining requests. Submitted changes cannot be undone automatically.`),
+        text(`按预览逐个提交 ${changes.length} 次改名。可以停止后续操作。成功项可在本页改名历史中逐批撤销。`,
+          `Submit ${changes.length} individual rename requests. You can stop the remaining requests and undo successful changes in the page history.`),
         text('开始改名', 'Rename'));
       if (!accepted || !current(view)) return;
       const latest = selectedNodes();
@@ -103,26 +257,7 @@
         view.status.textContent = text('选择或名称有变，请重新查看预览。', 'Selection or names changed. Check the new preview.');
         return;
       }
-      view.cancel.hidden = view.cancel.disabled = view.stopped = false;
-      view.progress.max = changes.length;
-      view.progress.value = 0;
-      view.progress.hidden = false;
-      for (const row of changes) {
-        if (!current(view) || view.stopped) break;
-        view.status.textContent = text(`正在改名 ${success + failures + 1} / ${changes.length}`, `Renaming ${success + failures + 1} of ${changes.length}`);
-        try {
-          await dependencies.post('/api/nodes/rename', { id: row.id, name: row.after });
-          success++;
-        } catch { failures++; }
-        if (!current(view)) return;
-        view.progress.value = success + failures;
-      }
-      if (!current(view)) return;
-      const remaining = changes.length - success - failures;
-      view.status.textContent = text(`已改名 ${success} 个，失败 ${failures} 个，未提交 ${remaining} 个。`,
-        `Renamed ${success}, failed ${failures}, unsubmitted ${remaining}.`);
-      for (const field of Object.values(view.fields)) field.value = '';
-      await dependencies.refresh();
+      await submitRows(view, changes);
     } catch {
       if (current(view)) view.status.textContent = text('未能完成操作，请刷新核对已提交的改名。', 'Operation incomplete. Refresh to verify submitted names.');
     } finally {
@@ -131,7 +266,8 @@
   }
 
   function build() {
-    const view = { owner: dependencies.getUser(), epoch: dependencies.epoch(), fields: {}, buttons: [], busy: false };
+    const view = { owner: dependencies.getUser(), epoch: dependencies.epoch(), fields: {}, buttons: [], busy: false,
+      stack: [], report: [], sequence: 0 };
     session = view;
     const controls = element('div', undefined, 'node-batch-edit-controls');
     for (const [name, caption] of [['find', text('查找文字', 'Find text')], ['replace', text('替换为', 'Replace with')],
@@ -145,12 +281,12 @@
       controls.appendChild(label);
     }
     const actions = element('div', undefined, 'node-batch-edit-actions');
-    const action = (caption, callback, style = 'btn-ghost') => {
+    const action = (caption, callback, style = 'btn-ghost', parent = actions) => {
       const button = element('button', caption, 'btn ' + style);
       button.type = 'button';
       button.addEventListener('click', () => { if (current(view) && !view.busy) return callback(); });
       view.buttons.push(button);
-      actions.appendChild(button);
+      parent.appendChild(button);
       return button;
     };
     view.submit = action(text('确认批量改名', 'Confirm batch rename'), () => rename(view), 'btn-primary');
@@ -178,10 +314,26 @@
     view.cancel.type = 'button';
     view.cancel.addEventListener('click', () => { view.stopped = true; view.cancel.disabled = true; });
     view.progress.hidden = view.cancel.hidden = true;
+    const history = element('section', undefined, 'node-batch-edit-history');
+    const historyActions = element('div', undefined, 'node-batch-edit-actions');
+    view.undo = action(text('撤销上一步改名', 'Undo last rename'), () => undo(view), 'btn-primary', historyActions);
+    view.discard = action(text('放弃本步撤销', 'Discard this step'), () => undo(view, true), 'btn-ghost', historyActions);
+    view.download = action(text('导出操作报告 JSON', 'Export report JSON'), () => exportReport(view), 'btn-ghost', historyActions);
+    view.historyTitle = element('h3');
+    view.history = element('ol');
+    const log = element('details');
+    view.logTitle = element('summary');
+    view.log = element('ul');
+    log.append(view.logTitle, view.log);
+    history.append(view.historyTitle, element('p', text(
+      `按最新批次逐步恢复，可展开查看名称。仅本页保留最近 ${historyLimit} 批成功项与 ${reportLimit} 条统计，刷新页面或退出后清空。`,
+      `Undo newest first. Expand to view names. The last ${historyLimit} successful batches and ${reportLimit} reports are cleared on reload or sign-out.`)),
+      view.history, historyActions, log);
+    renderHistory(view);
     root.append(element('h2', text('批量编辑所选节点', 'Edit selected nodes')),
       element('p', text('先替换全部匹配文字，再添加前后缀。留空查找可仅添加前后缀。',
         'Replace all matching text, then add a prefix and suffix. Leave Find empty to keep the original names.')),
-      controls, view.summary, view.results, actions, view.status, view.progress, view.cancel);
+      controls, view.summary, view.results, actions, view.status, view.progress, view.cancel, history);
     root.hidden = false;
   }
 

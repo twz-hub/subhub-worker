@@ -8,19 +8,29 @@ const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf
 const template = { name: '办公', format: 'clash', group: '工作', minimum: 12 };
 
 function fixture() {
+  const download = {};
   class Element {
     children = []; events = {}; hidden = false;
     constructor(text = '', value = '') { this.textContent = text; this.value = value; }
     replaceChildren(...items) { this.children = items; }
     appendChild(item) { this.children.push(item); return item; }
     addEventListener(type, listener) { this.events[type] = listener; }
+    setAttribute(name, value) { this[name] = value; }
+    click() { download.filename = this.download; }
     focus() { document.activeElement = this; }
   }
   const fields = Object.fromEntries([...html.matchAll(/id="(importTemplates|template\w+|pasteBox)"/g)]
     .map(([, id]) => [id, new Element()]));
   const document = { getElementById: id => fields[id], createElement: () => new Element() };
   const storage = new Map();
-  const context = { document, Option: Element, localStorage: storage };
+  const context = {
+    document, Option: Element, localStorage: storage, Blob,
+    setTimeout: callback => callback(),
+    URL: {
+      createObjectURL(blob) { download.content = blob; return 'blob:templates'; },
+      revokeObjectURL(url) { download.revoked = url; },
+    },
+  };
   storage.getItem = key => storage.get(key) ?? null;
   storage.setItem = (key, value) => storage.set(key, value);
   runInNewContext(source, context);
@@ -36,7 +46,13 @@ function fixture() {
     fields.templateMinimum.value = String(row.minimum);
     fields.templateSave.events.click();
   };
-  return { api, fields, storage, document, pick, save };
+  const openFile = (data, options) => {
+    const content = typeof data === 'string' ? data : JSON.stringify(data);
+    fields.templateImportFile.files = [{ size: Buffer.byteLength(content), text: async () => content, ...options }];
+    return fields.templateImportFile.events.change();
+  };
+  const preview = () => fields.templateImportPreview.children[0].children;
+  return { api, fields, storage, document, pick, save, openFile, preview, download };
 }
 
 test('template library reuses and deletes account-local presets without storing import content', () => {
@@ -127,4 +143,169 @@ test('preview compares actual format and count, withholding suggested group on m
   assert.equal(matching.group, template.group);
   assert.doesNotMatch(matching.lines, /格式不符|少 \d+ 个/);
   assert.match(preview({ kind: 'clash' }).lines, /未知 · 无法核对/);
+});
+
+test('templates round-trip in a versioned JSON download without account, import content or drafts', async () => {
+  const { api, fields, save, download, openFile, storage, document, pick } = fixture();
+  api.mount('alice');
+  assert.equal(fields.templateExport.disabled, true);
+  save();
+  fields.pasteBox.value = 'private subscription text';
+  fields.templateGroup.value = 'draft only';
+  assert.equal(fields.templateExport.disabled, false);
+  fields.templateExport.events.click();
+  assert.equal(download.filename, 'subhub-templates.json');
+  assert.equal(download.revoked, 'blob:templates');
+  assert.equal(download.content.type, 'application/json');
+  const text = await download.content.text();
+  assert.deepEqual(JSON.parse(text), { version: 1, templates: [template] });
+  api.mount('bob');
+  await openFile('\uFEFF' + text);
+  assert.equal(storage.size, 1);
+  assert.equal(fields.templateImportApply.disabled, false);
+  fields.templateImportApply.events.click();
+  assert.equal(storage.size, 2);
+  assert.equal(fields.templateImportPreview.hidden, true);
+  assert.equal(document.activeElement, fields.templatePicker);
+  pick(6);
+  assert.deepEqual({ ...api.snapshot() }, template);
+  assert.equal(fields.pasteBox.value, 'private subscription text');
+});
+
+test('merge previews each conflict, defaults to local values and applies only the chosen replacements', async () => {
+  const { api, save, fields, storage, openFile, preview, document } = fixture();
+  api.mount('alice');
+  save();
+  const changed = { ...template, minimum: 35, group: '测试' };
+  const other = { ...template, name: '备用' };
+  const payload = { version: 1, templates: [changed, other] };
+  await openFile(payload);
+  const [conflict, incoming] = preview();
+  assert.match(conflict.children[0].textContent, /同名冲突.*工作.*12.*测试.*35/);
+  assert.match(conflict.children[1]['aria-label'], /办公/);
+  assert.equal(conflict.children[1].value, 'keep');
+  assert.equal(incoming.children[1].value, 'add');
+  assert.match(fields.templateStatus.textContent, /新增 1 · 替换 0 · 跳过 1/);
+  fields.templateImportCancel.events.click();
+  assert.equal(document.activeElement, fields.templateImportFile);
+  assert.deepEqual(JSON.parse([...storage.values()][0]), [template]);
+  await openFile(payload);
+  const choice = preview()[0].children[1];
+  choice.value = 'replace';
+  choice.events.change();
+  assert.match(fields.templateStatus.textContent, /新增 1 · 替换 1/);
+  fields.templateImportApply.events.click();
+  assert.deepEqual(JSON.parse([...storage.values()][0]), [changed, other]);
+  assert.deepEqual({ ...api.snapshot() }, changed);
+  assert.equal(fields.templatePicker.value, '6');
+  assert.match(fields.templateStatus.textContent, /已应用/);
+  await openFile(payload);
+  assert.match(preview()[0].children[0].textContent, /内容相同/);
+  assert.equal(fields.templateImportApply.disabled, true);
+});
+
+test('replacing a template keeps edits made during preview and allows selecting its new values directly', async () => {
+  const { api, fields, save, pick, openFile, preview, storage } = fixture();
+  api.mount('alice');
+  save();
+  const changed = { ...template, format: 'links', group: '新值', minimum: 30 };
+  await openFile({ version: 1, templates: [changed] });
+  preview()[0].children[1].value = 'replace';
+  preview()[0].children[1].events.change();
+  fields.templateGroup.value = '未保存';
+  fields.templateName.value = '草稿名';
+  fields.templateImportApply.events.click();
+  assert.deepEqual(JSON.parse([...storage.values()][0]), [changed]);
+  assert.deepEqual({ ...api.snapshot() }, { ...template, name: '自定义', group: '未保存' });
+  assert.equal(fields.templateName.value, '草稿名');
+  assert.equal(fields.templatePicker.value, 'draft');
+  assert.equal(fields.templateDelete.disabled, true);
+  assert.match(fields.templateStatus.textContent, /保留草稿/);
+  pick(6);
+  assert.deepEqual({ ...api.snapshot() }, changed);
+  assert.equal(fields.templatePicker.children.length, 7);
+  assert.equal(fields.templateDelete.disabled, false);
+});
+
+test('save and delete in a stale tab cannot erase templates merged in another tab', () => {
+  const { api, fields, save, storage } = fixture();
+  api.mount('alice');
+  save();
+  const key = [...storage.keys()][0];
+  const newer = JSON.stringify([template, { ...template, name: '新导入' }]);
+  storage.set(key, newer);
+  fields.templateDelete.events.click();
+  assert.equal(storage.get(key), newer);
+  assert.match(fields.templateStatus.textContent, /刷新核对/);
+  assert.deepEqual({ ...api.snapshot() }, template);
+  save({ ...template, name: '尝试另存' });
+  assert.equal(storage.get(key), newer);
+  assert.equal(fields.templateName.value, '尝试另存');
+  assert.match(fields.templateStatus.textContent, /刷新核对/);
+});
+
+test('template exchange rejects invalid files atomically and reports bad indices without echoing sensitive values', async () => {
+  const { api, fields, openFile, storage } = fixture();
+  api.mount('alice');
+  for (const data of ['{', { version: 2, templates: [template] }, { version: 1, templates: [template], body: 'hidden' },
+    { version: 1, templates: [] }, { version: 1, templates: [template, template] },
+    { version: 1, templates: Array.from({ length: 21 }, (_, index) => ({ ...template, name: String(index) })) }]) {
+    await openFile(data);
+    assert.equal(fields.templateImportPreview.hidden, true);
+    assert.equal(fields.templateImportApply.disabled, true);
+  }
+  await openFile({ version: 1, templates: [template, { ...template, name: 'https://example.invalid' },
+    { ...template, group: 'token=private' }, { ...template, name: 'hidden', url: 'secret' },
+    { ...template, format: 'other' }, { ...template, minimum: -1 }] });
+  assert.match(fields.templateStatus.textContent, /第 2 项.*第 3 项.*第 4 项.*第 5 项.*第 6 项/);
+  assert.doesNotMatch(fields.templateStatus.textContent, /private|secret|example/);
+  await openFile('{', { size: 65537 });
+  assert.match(fields.templateStatus.textContent, /64 KiB/);
+  await openFile('x'.repeat(65537), { size: 1 });
+  assert.match(fields.templateStatus.textContent, /64 KiB/);
+  fields.templateImportApply.events.click();
+  assert.equal(storage.size, 0);
+});
+
+test('merge cap, storage errors and cross-tab changes preserve the current library', async () => {
+  const { api, fields, save, storage, openFile, preview } = fixture();
+  api.mount('alice');
+  save();
+  const additional = Array.from({ length: 20 }, (_, index) => ({ ...template, name: '外部' + index }));
+  await openFile({ version: 1, templates: additional });
+  assert.equal(fields.templateImportApply.disabled, true);
+  assert.match(fields.templateStatus.textContent, /21\/20/);
+  const choice = preview()[0].children[1];
+  choice.value = 'skip';
+  choice.events.change();
+  assert.equal(fields.templateImportApply.disabled, false);
+  storage.setItem = () => { throw Error('quota'); };
+  fields.templateImportApply.events.click();
+  assert.match(fields.templateStatus.textContent, /未修改/);
+  assert.deepEqual(JSON.parse([...storage.values()][0]), [template]);
+  assert.equal(fields.templateImportPreview.hidden, false);
+  storage.set([...storage.keys()][0], '[]');
+  fields.templateImportApply.events.click();
+  assert.match(fields.templateStatus.textContent, /刷新核对/);
+  assert.equal([...storage.values()][0], '[]');
+});
+
+test('late template file reads cannot replace a newer preview or outlive the account', async () => {
+  const { api, fields, storage, openFile, preview } = fixture();
+  api.mount('alice');
+  let finish;
+  const read = () => openFile('pending', { text: () => new Promise(resolve => { finish = resolve; }) });
+  const first = read();
+  await openFile({ version: 1, templates: [template] });
+  finish('{');
+  await first;
+  assert.match(preview()[0].children[0].textContent, /办公/);
+  const second = read();
+  api.clear();
+  api.mount('bob');
+  finish(JSON.stringify({ version: 1, templates: [template] }));
+  await second;
+  assert.equal(fields.templateImportPreview.hidden, true);
+  assert.equal(fields.templateImportPreview.children.length, 0);
+  assert.equal(storage.size, 0);
 });

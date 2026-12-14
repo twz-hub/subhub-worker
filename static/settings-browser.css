@@ -34,3 +34,9 @@
 .settings-group > h3 button:hover { background: var(--panel-strong); }
 .settings-group > div > div { min-width: 0; margin-block-end: 10px; }
 .settings-group [data-settings-section] { scroll-margin-top: 6rem; }
+.settings-audit { overflow-wrap: anywhere; }
+.settings-audit ol { padding-inline-start: 1.5rem; }
+.settings-audit li { padding-block: 8px; border-block-end: 1px solid var(--border); }
+.settings-audit-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.settings-audit-item > span { flex: 1 1 220px; min-width: 0; }
+.settings-audit button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

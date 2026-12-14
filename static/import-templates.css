@@ -22,3 +22,34 @@
 .template-diff { font-size: 13px; line-height: 1.8; margin-block: 10px 0; }
 .template-warning { font-weight: 650; color: var(--warn); }
 body.light .template-warning { color: #814200; }
+.template-transfer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-block-start: 14px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--border-strong);
+}
+.template-transfer label { font-size: 13px; min-width: 0; max-width: 100%; }
+.template-transfer input[type="file"] { display: block; width: 100%; min-width: 0; margin-block-start: 5px; }
+.template-transfer input::file-selector-button { cursor: pointer; min-height: 36px; }
+#templateImportPreview { flex: 1 0 100%; min-width: 0; }
+.template-transfer-list { list-style: none; margin: 0; padding: 0; }
+.template-transfer-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding-block: 10px;
+  border-block-end: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.template-transfer-row span { flex: 1 1 270px; min-width: 0; }
+.template-transfer-choice { flex: 0 1 150px; }
+.template-transfer :is(select, input, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 480px) {
+  .template-transfer-choice { flex-basis: 100%; }
+  .template-transfer select, .template-transfer button, .template-transfer input::file-selector-button { min-height: 44px; }
+}

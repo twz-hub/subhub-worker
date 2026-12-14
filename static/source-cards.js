@@ -5,6 +5,9 @@
   const MAX_DATE = 8640000000000000;
   const boxes = new Set();
   const cardStates = new WeakMap();
+  const layoutStates = new WeakMap();
+  const STORAGE_KEY = 'subhub.source-card-layout.v2';
+  let groupSequence = 0;
   let active = null;
   let menu = null;
   let longPress = null;
@@ -12,6 +15,204 @@
 
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const create = tag => document.createElement(tag);
+
+  function safeId(value) {
+    if (value === null || value === undefined) return '';
+    const text = String(value).trim();
+    return text.length > 160 ? text.slice(0, 160) : text;
+  }
+
+  function sourceGroup(source, now = Date.now()) {
+    const candidate = source?.group ?? source?.folder ?? source?.category ?? (Array.isArray(source?.tags) ? source.tags[0] : '');
+    const text = safeId(candidate).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    return text || healthInfo(source, now).label;
+  }
+
+  function userKey(user) {
+    const value = safeId(user);
+    if (!value) return 'default';
+    let hash = 2166136261;
+    for (let index = 0; index < value.length; index++) {
+      hash ^= value.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  }
+
+  function storageKey(user) {
+    return `${STORAGE_KEY}.${userKey(user)}`;
+  }
+
+  function readLayout(user) {
+    const fallback = { order: [], grouped: false };
+    try {
+      const storage = globalThis.localStorage;
+      const parsed = storage?.getItem?.(storageKey(user));
+      if (!parsed) return fallback;
+      const value = JSON.parse(parsed);
+      if (!value || typeof value !== 'object') return fallback;
+      const order = Array.isArray(value.order) ? [...new Set(value.order.map(safeId).filter(Boolean))].slice(0, 500) : [];
+      return { order, grouped: value.grouped === true };
+    } catch { return fallback; }
+  }
+
+  function writeLayout(layout) {
+    try {
+      globalThis.localStorage?.setItem?.(storageKey(layout.user), JSON.stringify({
+        order: [...new Set((layout.order || []).map(safeId).filter(Boolean))].slice(0, 500),
+        grouped: layout.grouped === true,
+      }));
+    } catch {}
+  }
+
+  function layoutFor(box, user) {
+    let layout = layoutStates.get(box);
+    if (!layout || arguments.length > 1 && layout.userKey !== userKey(user)) {
+      layout = readLayout(user);
+      layout.user = user;
+      layout.userKey = userKey(user);
+      layoutStates.set(box, layout);
+    }
+    return layout;
+  }
+
+  function ensureOrder(layout, list) {
+    const ids = list.map(source => safeId(source?.id)).filter(Boolean);
+    const known = new Set(ids);
+    layout.order = layout.order.filter(id => known.has(id));
+    for (const id of ids) if (!layout.order.includes(id)) layout.order.push(id);
+  }
+
+  function orderedCards(box, layout) {
+    const cards = [...box.querySelectorAll('.sub-source')];
+    const rank = new Map(layout.order.map((id, index) => [id, index]));
+    return cards.map((card, index) => ({ card, index })).sort((a, b) => {
+      const delta = (rank.get(safeId(a.card.dataset?.id)) ?? Number.MAX_SAFE_INTEGER) - (rank.get(safeId(b.card.dataset?.id)) ?? Number.MAX_SAFE_INTEGER);
+      return delta || a.index - b.index;
+    }).map(item => item.card);
+  }
+
+  function restoreCardsToBox(box, cards) {
+    for (const card of cards) { card.remove?.(); box.appendChild(card); }
+    for (const group of [...box.querySelectorAll('.source-card-group')]) group.remove();
+  }
+
+  function applyLayout(box, subscriptions) {
+    const layout = layoutFor(box);
+    const cards = orderedCards(box, layout);
+    if (!cards.length) return;
+    restoreCardsToBox(box, cards);
+    if (!layout.grouped) return;
+    const groups = new Map();
+    const byId = new Map(subscriptions.map(source => [safeId(source?.id), source]));
+    for (const card of cards) {
+      const groupName = sourceGroup(byId.get(safeId(card.dataset?.id)));
+      let group = groups.get(groupName);
+      if (!group) {
+        group = create('section');
+        group.className = 'source-card-group';
+        group.dataset.group = groupName;
+        const heading = create('h3');
+        heading.className = 'source-card-group-title';
+        heading.id = `source-card-group-${++groupSequence}`;
+        heading.textContent = groupName;
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-labelledby', heading.id);
+        group.appendChild(heading);
+        groups.set(groupName, group);
+        box.appendChild(group);
+      }
+      card.remove?.();
+      group.appendChild(card);
+    }
+  }
+
+  function refreshPositions(box) {
+    const scopes = layoutFor(box).grouped ? box.querySelectorAll('.source-card-group') : [box];
+    for (const scope of scopes) {
+      const cards = scope.querySelectorAll('.sub-source');
+      cards.forEach((card, index) => {
+        const state = cardStates.get(card);
+        if (!state) return;
+        state.position = index + 1;
+        card.setAttribute('aria-posinset', String(index + 1));
+        card.setAttribute('aria-setsize', String(cards.length));
+        card.setAttribute('aria-label', `订阅来源 ${index + 1}，${state.healthLabel || '待评估'}`);
+        state.trigger?.setAttribute('aria-label', `打开订阅来源 ${index + 1} 快捷操作`);
+        state.moveUp.disabled = index === 0;
+        state.moveDown.disabled = index === cards.length - 1;
+      });
+    }
+  }
+
+  function announceLayout(box, message) {
+    const status = box.parentNode?.querySelector?.('[data-source-card-layout-status]');
+    if (status && status.textContent !== message) status.textContent = message;
+  }
+
+  function moveCard(box, card, direction, target) {
+    const layout = layoutFor(box);
+    if (target && card.parentNode !== target.parentNode) {
+      announceLayout(box, '仅限组内排序，跨组排序请切换到平铺。');
+      return;
+    }
+    const cards = [...card.parentNode.querySelectorAll('.sub-source')];
+    const from = cards.indexOf(card);
+    let to = target ? cards.indexOf(target) : from + (direction === 'up' ? -1 : 1);
+    if (target && from < to) to--;
+    if (from < 0 || to < 0 || to >= cards.length) return;
+    if (from === to) {
+      announceLayout(box, '已在目标位置，顺序未变。');
+      return;
+    }
+    const ids = cards.map(item => safeId(item.dataset.id));
+    const members = new Set(ids);
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    let next = 0;
+    layout.order = layout.order.map(id => members.has(id) ? ids[next++] : id);
+    writeLayout(layout);
+    applyLayout(box, layout.sources || []);
+    refreshPositions(box);
+    announceLayout(box, `已移至${layout.grouped ? '组内' : ''}第 ${to + 1} 位，共 ${cards.length} 项。`);
+    const control = direction && card.querySelector(`[data-source-card-move="${direction}"]`);
+    (control && !control.disabled ? control : card).focus?.({ preventScroll: true });
+  }
+
+  function createLayoutToolbar(box) {
+    const parent = box.parentNode;
+    if (!parent || parent.querySelector?.('[data-source-card-layout]')) return parent?.querySelector?.('[data-source-card-layout]') || null;
+    const toolbar = create('div');
+    toolbar.className = 'source-card-layout';
+    toolbar.dataset.sourceCardLayout = 'true';
+    toolbar.setAttribute('role', 'toolbar');
+    toolbar.setAttribute('aria-label', '订阅源布局');
+    const label = create('label'); label.className = 'source-card-layout-label'; label.textContent = '显示方式';
+    const select = create('select'); select.className = 'input source-card-layout-select'; select.dataset.sourceCardGroupMode = 'true';
+    select.setAttribute('aria-label', '订阅源显示方式');
+    for (const [value, text] of [['flat', '平铺排序'], ['grouped', '按分组显示']]) { const option = create('option'); option.value = value; option.textContent = text; select.appendChild(option); }
+    const reset = create('button'); reset.type = 'button'; reset.className = 'btn btn-ghost btn-sm'; reset.dataset.sourceCardReset = 'true'; reset.textContent = '恢复默认顺序';
+    const status = create('span');
+    status.dataset.sourceCardLayoutStatus = 'true';
+    status.setAttribute('role', 'status');
+    label.appendChild(select); toolbar.append(status, label, reset);
+    parent.insertBefore(toolbar, box);
+    toolbar.addEventListener('change', event => {
+      if (!event.target?.matches?.('[data-source-card-group-mode]')) return;
+      const layout = layoutFor(box); layout.grouped = event.target.value === 'grouped'; writeLayout(layout); applyLayout(box, layout.sources || []); refreshPositions(box);
+      announceLayout(box, layout.grouped ? '分组显示时仅限组内排序。' : '可拖拽或使用上移、下移排序。');
+    });
+    toolbar.addEventListener('click', event => {
+      if (!event.target?.closest?.('[data-source-card-reset]')) return;
+      const layout = layoutFor(box);
+      layout.order = (layout.sources || []).map(source => safeId(source?.id)).filter(Boolean);
+      writeLayout(layout);
+      applyLayout(box, layout.sources || []);
+      refreshPositions(box);
+      announceLayout(box, '已恢复默认顺序。');
+    });
+    return toolbar;
+  }
 
   function parseTime(value, now = Date.now()) {
     let parsed = null;
@@ -166,6 +367,12 @@
     if (!box || boxes.has(box)) return;
     boxes.add(box);
     box.addEventListener('click', event => {
+      const move = event.target?.closest?.('[data-source-card-move]');
+      const movedCard = cardFor(event.target);
+      if (move && movedCard) {
+        if (!move.disabled) moveCard(box, movedCard, move.dataset.sourceCardMove);
+        return;
+      }
       const trigger = event.target?.closest?.('[data-source-card-menu-trigger]');
       const card = cardFor(event.target);
       if (!trigger || !card) return;
@@ -185,6 +392,46 @@
       if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
         event.preventDefault(); openMenu(card);
       }
+    });
+    box.addEventListener('dragstart', event => {
+      const card = cardFor(event.target);
+      if (!card || interactive(event.target)) return;
+      card.dataset.sourceCardDragging = 'true';
+      if (event.dataTransfer?.setData) event.dataTransfer.setData('application/x-subhub-source-order', 'move');
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+    });
+    box.addEventListener('dragover', event => {
+      const card = cardFor(event.target);
+      const source = box.querySelector('[data-source-card-dragging="true"]');
+      if (!card || !source || source === card) return;
+      event.preventDefault();
+      if (source.parentNode !== card.parentNode) {
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+        announceLayout(box, '仅限组内排序，跨组排序请切换到平铺。');
+        return;
+      }
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+      announceLayout(box, '松开后移到目标订阅源前。');
+      card.dataset.sourceCardDropTarget = 'true';
+    });
+    box.addEventListener('dragleave', event => {
+      const card = cardFor(event.target);
+      if (card && !card.contains(event.relatedTarget)) delete card.dataset.sourceCardDropTarget;
+    });
+    box.addEventListener('drop', event => {
+      const source = box.querySelector('[data-source-card-dragging="true"]');
+      const target = cardFor(event.target);
+      if (!source || !target || source === target) return;
+      event.preventDefault();
+      moveCard(box, source, null, target);
+      delete source.dataset.sourceCardDragging;
+      delete target.dataset.sourceCardDropTarget;
+    });
+    box.addEventListener('dragend', () => {
+      if (box.querySelector('[data-source-card-dragging]')) announceLayout(box, '未移动订阅源，顺序未变。');
+      box.querySelectorAll('[data-source-card-dragging], [data-source-card-drop-target]').forEach(card => {
+        delete card.dataset.sourceCardDragging; delete card.dataset.sourceCardDropTarget;
+      });
     });
     box.addEventListener('pointerdown', event => {
       clearLongPress();
@@ -216,18 +463,29 @@
       trigger.setAttribute('aria-haspopup', 'menu');
       trigger.setAttribute('aria-expanded', 'false');
       trigger.setAttribute('aria-keyshortcuts', 'Shift+F10');
+      const moveUp = create('button');
+      moveUp.type = 'button'; moveUp.className = 'btn btn-ghost btn-sm source-card-move'; moveUp.dataset.sourceCardMove = 'up'; moveUp.textContent = '上移';
+      moveUp.setAttribute('aria-label', '上移订阅源');
+      const moveDown = create('button');
+      moveDown.type = 'button'; moveDown.className = 'btn btn-ghost btn-sm source-card-move'; moveDown.dataset.sourceCardMove = 'down'; moveDown.textContent = '下移';
+      moveDown.setAttribute('aria-label', '下移订阅源');
       const details = card.querySelector('.sub-source-info');
       const actions = card.querySelector('.sub-source-actions');
       if (!details || !actions) return;
       (details.querySelector('.sub-source-name') || details).prepend(badge);
       details.appendChild(expiry);
-      actions.appendChild(trigger);
+      actions.append(moveUp, moveDown, trigger);
       const progress = card.querySelector('.traffic-bar');
-      cardStates.set(card, { badge, expiry, progress, trigger });
+      card.draggable = true;
+      card.tabIndex = 0;
+      card.setAttribute('aria-roledescription', '可排序订阅源');
+      cardStates.set(card, { badge, expiry, progress, trigger, moveUp, moveDown });
     }
     const { badge, expiry, progress, trigger } = cardStates.get(card);
+    const state = cardStates.get(card);
     card.setAttribute('role', 'group');
     card.setAttribute('aria-label', `订阅来源 ${index + 1}，${info.label}`);
+    state.healthLabel = info.label;
     trigger.setAttribute('aria-label', `打开订阅来源 ${index + 1} 快捷操作`);
     badge.dataset.state = info.state;
     badge.textContent = info.label;
@@ -250,10 +508,15 @@
     const state = cardStates.get(card);
     if (!state) return;
     if (active?.card === card) closeMenu(false);
-    for (const node of [state.badge, state.expiry, state.trigger]) node.remove();
+    for (const node of [state.badge, state.expiry, state.moveUp, state.moveDown, state.trigger]) node.remove();
     for (const name of ['role', 'aria-label', 'aria-valuenow', 'aria-valuetext']) state.progress?.removeAttribute(name);
     card.removeAttribute('role');
     card.removeAttribute('aria-label');
+    card.removeAttribute('aria-posinset');
+    card.removeAttribute('aria-setsize');
+    card.removeAttribute('aria-roledescription');
+    card.removeAttribute('draggable');
+    card.removeAttribute('tabindex');
     cardStates.delete(card);
   }
 
@@ -261,6 +524,16 @@
     if (!box || typeof box.querySelectorAll !== 'function') return false;
     bindBox(box);
     const list = Array.isArray(subscriptions) ? subscriptions : [];
+    const layout = layoutFor(box, options.user);
+    layout.sources = list;
+    ensureOrder(layout, list);
+    createLayoutToolbar(box);
+    const toolbar = box.parentNode?.querySelector?.('[data-source-card-layout]');
+    if (toolbar) toolbar.hidden = list.length === 0;
+    const select = toolbar?.querySelector?.('[data-source-card-group-mode]');
+    if (select) select.value = layout.grouped ? 'grouped' : 'flat';
+    announceLayout(box, layout.grouped ? '分组显示时仅限组内排序。' : '可拖拽或使用上移、下移排序。');
+    applyLayout(box, list);
     const byId = new Map(list.filter(source => source?.id).map(source => [String(source.id), source]));
     const now = integer(options.now) ? options.now : Date.now();
     clearLongPress();
@@ -269,6 +542,7 @@
       if (source) enhanceCard(card, source, index, now);
       else resetCard(card);
     });
+    refreshPositions(box);
     if (active?.card && !box.contains?.(active.card)) closeMenu(false);
     return true;
   }
@@ -276,7 +550,12 @@
   function clear() {
     clearLongPress(); closeMenu(false);
     for (const box of boxes) {
-      for (const card of box.querySelectorAll('.sub-source')) resetCard(card);
+      const cards = [...box.querySelectorAll('.sub-source')];
+      for (const card of cards) resetCard(card);
+      for (const card of cards) { card.remove?.(); box.appendChild(card); }
+      for (const group of [...box.querySelectorAll('.source-card-group')]) group.remove();
+      const toolbar = box.parentNode?.querySelector?.('[data-source-card-layout]');
+      if (toolbar) toolbar.hidden = true;
     }
   }
 
