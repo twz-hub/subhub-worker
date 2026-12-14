@@ -1,0 +1,224 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
+const loader = readFileSync(new URL('../static/panel-deferred-assets.js', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+
+class Element {
+  children = [];
+  dataset = {};
+  attributes = {};
+  events = {};
+  disabled = false;
+  textContent = '';
+  isConnected = true;
+  parentNode = null;
+  appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+  addEventListener(name, handler) { this.events[name] = handler; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  remove() {
+    this.isConnected = false;
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this);
+  }
+  click() { this.events.click?.(); }
+}
+
+function fixture({ failOnce = false } = {}) {
+  const document = { head: new Element(), elements: new Map(), resources: [], failOnce };
+  for (const [name, buttonId, statusId, parentId] of [
+    ['panelLayout', 'panelLayoutLoad', 'panelLayoutLoadStatus', 'panelLayoutMount'],
+    ['observations', 'panelObservationsLoad', 'panelObservationsLoadStatus', 'panelObservationsMount'],
+    ['signedLinks', 'signedLinksLoad', 'signedLinksLoadStatus', 'signedLinksMount'],
+    ['healthAlertRules', 'healthAlertRulesLoad', 'healthAlertRulesLoadStatus', 'healthAlertRulesMount'],
+    ['sourceSyncStatus', 'sourceSyncStatusLoad', 'sourceSyncStatusLoadStatus', 'sourceSyncStatusMount'],
+    ['healthTrends', 'healthTrendsLoad', 'healthTrendsLoadStatus', 'healthTrendsMount'],
+    ['offlinePanel', 'panelOfflineLoad', 'panelOfflineLoadStatus', 'panelOfflineMount'],
+  ]) {
+    const parent = new Element(), button = new Element(), status = new Element();
+    button.id = buttonId; status.id = statusId; parent.id = parentId;
+    document.elements.set(buttonId, button); document.elements.set(statusId, status); document.elements.set(parentId, parent);
+    parent.appendChild(button); parent.appendChild(status);
+  }
+  document.createElement = tag => new Element(tag);
+  document.getElementById = id => document.elements.get(id) || null;
+  document.querySelector = selector => {
+    const match = selector.match(/^link\[data-panel-deferred-asset="([^"]+)"\]$/);
+    return match ? document.head.children.find(child => child.tagName === 'link' && child.dataset.panelDeferredAsset === match[1]) || null : null;
+  };
+  document.head.appendChild = child => {
+    child.parentNode = document.head; child.tagName = child.tagName || child.rel || 'script';
+    document.head.children.push(child); document.resources.push(child);
+    const fail = document.failOnce; document.failOnce = false;
+    queueMicrotask(() => fail ? child.onerror?.() : child.onload?.());
+    return child;
+  };
+  const window = {};
+  runInNewContext(loader, { window, document });
+  return { api: window.SubHubPanelDeferredAssets, document };
+}
+
+test('new feature assets are absent from eager HTML and exposed as accessible explicit actions', () => {
+  for (const file of ['panel-observations', 'signed-links', 'health-alert-rules', 'source-sync-status', 'health-trends-api', 'panel-dashboard-v2', 'node-compare-v2', 'panel-share-page-v2', 'panel-shortcuts-v2', 'panel-keyboard-macros', 'panel-offline']) {
+    assert.doesNotMatch(html, new RegExp(`<script[^>]+src="/${file}\\.js"`));
+    assert.doesNotMatch(html, new RegExp(`<link[^>]+href="/${file}\\.css"`));
+  }
+  assert.ok(html.indexOf('/panel-deferred-assets.js') < html.indexOf('/app.js'));
+  for (const [id, label] of [['panelObservationsLoad', '运维观察'], ['signedLinksLoad', '签名链接'], ['healthAlertRulesLoad', '健康告警规则'], ['sourceSyncStatusLoad', '同步状态'], ['healthTrendsLoad', '健康趋势'], ['panelDashboardV2Load', '仪表盘二期'], ['nodeCompareV2Load', '对比二期'], ['panelSharePageLoad', '分享页二期'], ['panelShortcutsV2Load', '快捷键参考'], ['panelKeyboardMacrosLoad', '导航宏'], ['panelOfflineLoad', '加载离线参考状态']]) {
+    assert.ok(html.includes(`id="${id}"`));
+    assert.ok(html.includes(`aria-describedby="${id}Status"`));
+    assert.ok(html.includes(label));
+  }
+});
+
+test('personal workspace and download assets can be loaded on demand without eager HTML requests', async () => {
+  const view = fixture();
+  assert.doesNotMatch(html, /(?:user-workspace|personal-download)\.(?:js|css)/);
+  assert.equal(await view.api.loadAsset('userWorkspace'), true);
+  assert.equal(await view.api.loadAsset('personalDownload'), true);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/user-workspace.css', '/user-workspace.js', '/user-workspace.css', '/personal-download.js',
+  ]);
+});
+
+test('subscription tools retry failed styles and reuse successful assets across visits', async () => {
+  const view = fixture({ failOnce: true });
+  assert.equal(await view.api.loadAsset('subscriptionTools'), false);
+  assert.equal(await view.api.loadAsset('subscriptionTools'), true);
+  assert.equal(await view.api.loadAsset('subscriptionTools'), true);
+  assert.deepEqual(view.document.resources.map(resource => resource.src || resource.href), [
+    '/subscription-tools.css', '/subscription-tools.css', '/subscription-tools.js',
+  ]);
+});
+
+test('authorization and epoch guards prevent mounting after account changes', async () => {
+  const view = fixture();
+  let authorized = false, epoch = 1, mounted = 0;
+  view.api.register('sourceSyncStatus', () => { mounted++; }, { authorized: () => authorized, epoch: () => epoch });
+  assert.equal(await view.api.ensure('sourceSyncStatus'), false);
+  assert.equal(view.document.resources.length, 0);
+  authorized = true;
+  const pending = view.api.ensure('sourceSyncStatus');
+  epoch++;
+  assert.equal(await pending, false);
+  assert.equal(mounted, 0);
+  assert.equal(view.document.getElementById('sourceSyncStatusLoad').disabled, false);
+  assert.equal(await view.api.ensure('sourceSyncStatus'), true);
+  assert.equal(mounted, 1);
+  assert.equal(view.document.resources.length, 2);
+});
+
+test('a successful mount transfers trigger focus without stealing focus moved during loading', async () => {
+  for (const moved of [false, true]) {
+    const view = fixture();
+    const parent = view.document.getElementById('healthTrendsMount');
+    const button = view.document.getElementById('healthTrendsLoad');
+    let focused = 0;
+    parent.querySelector = () => ({ focus() { focused++; } });
+    view.document.activeElement = button;
+    view.api.register('healthTrends', () => {});
+    const pending = view.api.ensure('healthTrends');
+    if (moved) view.document.activeElement = {};
+    assert.equal(await pending, true);
+    assert.equal(focused, moved ? 0 : 1);
+  }
+});
+
+test('no request before explicit action and shared loads deduplicate style and script', async () => {
+  const view = fixture();
+  let mounts = 0;
+  const parent = view.document.getElementById('signedLinksMount');
+  const button = view.document.getElementById('signedLinksLoad');
+  assert.equal(view.document.resources.length, 0);
+  assert.equal(view.api.register('signedLinks', target => { assert.equal(target, parent); mounts++; }), true);
+  assert.equal(view.document.resources.length, 0);
+  const first = view.api.ensure('signedLinks'), second = view.api.ensure('signedLinks');
+  assert.equal(button.attributes['aria-disabled'], 'true');
+  assert.equal(button.disabled, false);
+  assert.equal(await first, true);
+  assert.equal(await second, true);
+  assert.equal(mounts, 1);
+  assert.equal(view.document.resources.length, 2);
+  assert.deepEqual(view.document.resources.map(resource => resource.href || resource.src), ['/signed-links.css', '/signed-links.js']);
+  assert.equal(button.isConnected, false);
+  assert.equal(await view.api.ensure('signedLinks'), true);
+});
+
+test('layout editor stays out of eager resources and loads only after the admin action', async () => {
+  const view = fixture(); let mounts = 0;
+  assert.doesNotMatch(html, /<script defer src="\/panel-layout\.js"/);
+  assert.doesNotMatch(html, /<link rel="stylesheet" href="\/panel-layout\.css"/);
+  assert.match(app, /register\('panelLayout',[\s\S]*?PanelLayout\?\.bind\([\s\S]*?PanelLayout\?\.mount\(parent\)/);
+  view.api.register('panelLayout', () => { mounts++; });
+  assert.equal(view.document.resources.length, 0);
+  view.document.getElementById('panelLayoutLoad').click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mounts, 1);
+  assert.deepEqual(view.document.resources.map(resource => resource.href || resource.src), ['/panel-layout.css', '/panel-layout.js']);
+});
+
+test('failed resource loads are silent, retryable only by user, and do not expose raw errors', async () => {
+  const view = fixture({ failOnce: true });
+  let mounts = 0;
+  const button = view.document.getElementById('healthAlertRulesLoad');
+  const status = view.document.getElementById('healthAlertRulesLoadStatus');
+  view.api.register('healthAlertRules', () => { mounts++; });
+  button.click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mounts, 0);
+  assert.equal(button.disabled, false);
+  assert.match(button.textContent, /重试/);
+  assert.match(status.textContent, /手动重试/);
+  assert.doesNotMatch(status.textContent, /Error|stack|token/i);
+  assert.equal(view.document.resources.length, 1);
+  await view.api.ensure('healthAlertRules');
+  assert.equal(mounts, 1);
+  assert.equal(view.document.resources.length, 3);
+});
+
+test('anonymous snapshots track deduplicated loading and successful retries without exposing resources', async () => {
+  const view = fixture({ failOnce: true });
+  const snapshot = () => JSON.parse(JSON.stringify(view.api.snapshot()));
+  assert.deepEqual(snapshot(), { registered: 0, loaded: 0, loading: 0, failed: 0 });
+  view.api.register('signedLinks', () => {});
+  view.api.register('healthTrends', () => {});
+  assert.equal(view.api.register('signedLinks', () => {}), false);
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 0, failed: 0 });
+  const first = view.api.ensure('signedLinks'), duplicate = view.api.ensure('signedLinks');
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 1, failed: 0 });
+  assert.equal(await first, false);
+  assert.equal(await duplicate, false);
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 0, failed: 1 });
+  const failed = view.api.snapshot();
+  assert.equal(Object.isFrozen(failed), true);
+  const retry = view.api.ensure('signedLinks');
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 0, loading: 1, failed: 0 });
+  assert.equal(await retry, true);
+  assert.deepEqual(snapshot(), { registered: 2, loaded: 1, loading: 0, failed: 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(failed)), { registered: 2, loaded: 0, loading: 0, failed: 1 });
+  assert.equal(view.document.resources.length, 3);
+});
+
+test('unauthorized and invalidated loads never count as failures or successful mounts', async () => {
+  const view = fixture();
+  let allowed = false, epoch = 1;
+  view.api.register('healthTrends', () => {}, { authorized: () => allowed, epoch: () => epoch });
+  assert.equal(await view.api.ensure('healthTrends'), false);
+  assert.equal(view.api.snapshot().loading, 0);
+  assert.equal(view.document.resources.length, 0);
+  allowed = true;
+  const pending = view.api.ensure('healthTrends');
+  assert.equal(view.api.snapshot().loading, 1);
+  epoch++;
+  assert.equal(await pending, false);
+  assert.equal(view.api.snapshot().loaded, 0);
+  assert.equal(view.api.snapshot().failed, 0);
+  assert.equal(view.api.snapshot().loading, 0);
+  assert.equal(await view.api.ensure('healthTrends'), true);
+  assert.equal(view.api.snapshot().loaded, 1);
+  assert.equal(view.document.resources.length, 2);
+});

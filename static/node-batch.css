@@ -1,0 +1,85 @@
+#nodeBatch[aria-busy="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#nodeBatch[aria-busy="true"]::after {
+  content: "正在执行批量操作…";
+  flex: 1 0 100%;
+  color: var(--muted);
+  font-size: .875rem;
+}
+
+#nodeBatch :is(button, input):focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#nodeBatch > button {
+  min-height: 44px;
+}
+
+.batch-undo-history {
+  flex: 1 1 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel, var(--bg));
+}
+
+.batch-undo-history > summary {
+  min-height: 36px;
+  padding: 6px 0;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.batch-undo-history > summary:focus-visible,
+.batch-undo-history-restore:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.batch-undo-history-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0 0 4px 1.5rem;
+}
+
+.batch-undo-history-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.batch-undo-history-item > span { min-width: 0; }
+.batch-undo-history-restore { min-height: 44px; }
+
+#nodeBatch :is(button, input, select):disabled {
+  cursor: not-allowed;
+}
+
+@media (max-width: 600px) {
+  #nodeBatch {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  #nodeBatch > button {
+    flex: 1 1 145px;
+    min-width: 0;
+    white-space: normal;
+  }
+
+  #nodeBatch .cb-label,
+  #nodeBatch #selInfo {
+    flex: 1 1 100%;
+  }
+}

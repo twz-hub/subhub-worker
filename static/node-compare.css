@@ -1,0 +1,20 @@
+.node-compare-dialog { width: min(1180px, calc(100vw - 24px)); max-width: 1180px; max-height: calc(100dvh - 32px); overflow: auto; }
+.node-compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; margin: 14px 0; }
+.node-compare-card { min-width: 0; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); overflow-wrap: anywhere; }
+.node-compare-card h3 { font-size: 1rem; margin: 0 0 12px; }
+.node-compare-values { display: grid; grid-template-columns: 1fr; gap: 5px; }
+.node-compare-values dt { color: var(--text-dim); font-size: .8rem; }
+.node-compare-values dd { margin: 0 0 8px; }
+.node-compare-reasons { padding-left: 20px; font-size: .85rem; line-height: 1.6; }
+.node-compare-note { color: var(--text-dim); font-size: .85rem; margin: 12px 0; }
+.node-compare-radar { margin: 12px 0; }
+.node-compare-radar svg { display: block; width: 100%; max-width: 300px; margin: auto; }
+.node-radar-grid { fill: none; stroke: var(--border); stroke-width: 1; }
+.node-radar-area { fill: var(--accent); fill-opacity: .16; stroke: var(--accent); stroke-width: 2; }
+.node-radar-point { fill: var(--accent); stroke: var(--panel); stroke-width: 1; }
+.node-radar-label { fill: var(--text); font: 10px sans-serif; }
+.node-radar-values { padding-left: 20px; font-size: .8rem; }
+.node-compare-radar figcaption { color: var(--text-dim); font-size: .75rem; line-height: 1.5; }
+.node-compare-dialog button { min-height: 44px; }
+.node-compare-dialog button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 480px) { .node-compare-dialog { padding: 14px; } .node-compare-grid { grid-template-columns: 1fr; } }

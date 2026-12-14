@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const script = readFileSync(new URL('../static/node-compare.js', import.meta.url), 'utf8');
+const quality = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
+function fixture() {
+  class Element {
+    children = []; attributes = {}; events = {}; hidden = false; disabled = false; text = ''; isConnected = true;
+    constructor(tag) { this.tag = tag; }
+    set textContent(value) { this.text = String(value); this.children = []; }
+    get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
+    append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
+    appendChild(child) { this.append(child); return child; }
+    replaceChildren() { this.text = ''; this.children = []; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    addEventListener(name, callback) { this.events[name] = callback; }
+    contains(child) { return child === this || this.children.some(item => item.contains(child)); }
+    closest() { return this.hidden ? this : this.parent?.closest() || null; }
+    focus() { document.activeElement = this; }
+  }
+  const document = { createElement: tag => new Element(tag), createElementNS: (namespace, tag) => new Element(tag), body: new Element('body'), activeElement: new Element('button'), querySelectorAll: () => [] };
+  const parent = new Element('div');
+  let admin = true, epoch = 1, selected = ['one', 'two'], language = 'zh-CN';
+  const now = new Date().toISOString();
+  const nodes = ['one', 'two', 'three', 'four', 'five'].map(id => ({ id, name: 'Node ' + id, country: 'JP', type: 'vless', status: 'alive', latency_ms: 32, last_check: now,
+    source: 'secret-source', server: 'secret-address', detail: { password: 'secret-password' }, history: [{ ok: 1, ms: 32, t: now }, { ok: 0, t: now }, { ok: 0, reason: 'dns', t: now }] }));
+  const window = {};
+  const context = { window, document, Set, SubHubI18n: { getLang: () => language }, fetch() { assert.fail('comparison must stay local'); } };
+  runInNewContext(quality + script, context);
+  const api = window.SubHubNodeCompare;
+  api.bind({ authorized: () => admin, epoch: () => epoch, getNodes: () => nodes, getSelected: () => selected, countryLabel: () => '日本' });
+  const trigger = api.mount(parent);
+  const mask = document.body.children[0];
+  return { api, trigger, mask, nodes, document, context, select(value) { selected = value; api.update(); }, auth(value) { admin = value; epoch++; }, language(value) { language = value; } };
+}
+
+test('comparison uses only 2–4 selected loaded nodes and never silently truncates', () => {
+  const view = fixture();
+  assert.equal(view.trigger.disabled, false);
+  assert.equal(view.api.open(), true);
+  assert.match(view.mask.textContent, /Node one.*Node two/);
+  assert.doesNotMatch(view.mask.textContent, /Node three|secret/);
+  assert.match(view.mask.textContent, /1 存活 \/ 2 次/);
+  assert.match(view.mask.textContent, /所选中评分位置.*第 1 \/ 2/);
+  view.select(['one']); assert.equal(view.mask.hidden, true); assert.equal(view.trigger.disabled, true);
+  view.select(['one', 'two', 'three', 'four', 'five']); assert.equal(view.api.open(), false);
+  view.select(['one', 'missing']); assert.equal(view.api.open(), false);
+  view.select(['one', 'two', 'three', 'four']); assert.equal(view.api.open(), true);
+});
+
+test('untrusted node names remain text and no connection metadata enters comparison', () => {
+  const view = fixture(); view.nodes[0].name = '<img onerror=alert(1)>';
+  view.api.open();
+  assert.match(view.mask.textContent, /<img onerror/);
+  const descendants = node => [node, ...node.children.flatMap(descendants)];
+  assert.equal(descendants(view.mask).some(node => node.tag === 'img'), false);
+  assert.doesNotMatch(view.mask.textContent, /secret-source|secret-address|secret-password/);
+});
+
+test('account changes clear evidence and English reopening updates comparison text', () => {
+  const view = fixture(); view.api.open(); view.auth(false); view.api.update();
+  assert.equal(view.mask.hidden, true); assert.doesNotMatch(view.mask.textContent, /Node one/);
+  assert.equal(view.trigger.hidden, true); assert.equal(view.api.open(), false);
+  view.auth(true); view.language('en'); view.api.update();
+  assert.match(view.trigger.textContent, /Compare selected/); view.api.open();
+  assert.match(view.mask.textContent, /Retained evidence|successful/);
+  view.api.clear(); assert.doesNotMatch(view.mask.textContent, /Node one/);
+});
+
+test('comparison delegates dialog focus lifecycle and suppresses competing dialogs', () => {
+  const view = fixture();
+  let opened = 0, closed = 0;
+  view.api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => view.nodes, getSelected: () => ['one', 'two'],
+    openDialogFocus(mask, button) { opened++; button.focus(); }, closeDialogFocus() { closed++; } });
+  assert.equal(view.api.open(), true); assert.equal(opened, 1);
+  view.mask.events.keydown({ key: 'Escape', preventDefault() {} }); assert.equal(closed, 1);
+  view.document.querySelectorAll = () => [{ closest: () => null }];
+  assert.equal(view.api.open(), false);
+});
+
+test('radar preserves unknown axes and bounds latency and retained TCP evidence', () => {
+  const view = fixture();
+  const empty = view.api.radarData({ latency_ms: NaN, history: [] });
+  assert.deepEqual(Array.from(empty, axis => axis.value), [null, null, null]);
+  const now = new Date().toISOString();
+  const sample = { ok: 1, t: now };
+  const extreme = view.api.radarData({ latency_ms: Number.MAX_VALUE, history: Array(20).fill(sample) });
+  assert.deepEqual(Array.from(extreme, axis => axis.value), [0, 100, 100]);
+  const skipped = view.api.radarData({ latency_ms: -1, history: [{ ok: 0, reason: 'dns', t: now }, { ok: 1, t: 'invalid' }, { ok: 1, t: '2099-01-01T00:00:00Z' }] });
+  assert.deepEqual(Array.from(skipped, axis => axis.value), [null, null, null]);
+  const mixed = view.api.radarData(view.nodes[0]);
+  assert.equal(mixed[0].value, 96.8);
+  assert.equal(mixed[1].value, 50);
+  assert.equal(mixed[2].value, 2 / 14 * 100);
+});
+
+test('comparison explains latency against a bounded selected-set median without inventing missing values', () => {
+  const view = fixture();
+  view.nodes[0].latency_ms = 20;
+  view.nodes[1].latency_ms = 40;
+  view.nodes[2].latency_ms = 100;
+  assert.equal(view.api.medianLatency([view.nodes[0], view.nodes[1], view.nodes[2]]), 40);
+  assert.equal(view.api.medianLatency([{ latency_ms: NaN }, { latency_ms: -1 }]), null);
+  view.select(['one', 'two', 'three']); view.api.open();
+  assert.match(view.mask.textContent, /较所选中位数快 20 ms/);
+  assert.match(view.mask.textContent, /与中位数相同/);
+  assert.match(view.mask.textContent, /较所选中位数慢 60 ms/);
+  assert.match(view.mask.textContent, /延迟基准仅取当前所选/);
+  view.nodes[1].latency_ms = NaN;
+  view.api.update();
+  assert.match(view.mask.textContent, /相对所选节点中位数 未知/);
+});
+
+test('radar never draws a complete evidence polygon for missing dimensions and provides text equivalents', () => {
+  const view = fixture();
+  for (const node of view.nodes) { delete node.latency_ms; node.history = []; node.status = 'unknown'; }
+  view.language('en'); view.api.open();
+  const descendants = node => [node, ...node.children.flatMap(descendants)];
+  const elements = descendants(view.mask);
+  assert.equal(elements.filter(node => node.tag === 'svg').length, 2);
+  assert.equal(elements.some(node => node.attributes.class === 'node-radar-area'), false);
+  assert.equal(elements.some(node => node.attributes.class === 'node-radar-point'), false);
+  assert.match(view.mask.textContent, /Low-latency index: Unknown/);
+  assert.match(view.mask.textContent, /Missing data is unknown/);
+  view.nodes[0].latency_ms = 0;
+  view.api.update();
+  assert.equal(descendants(view.mask).filter(node => node.attributes.class === 'node-radar-point').length, 1);
+  assert.equal(descendants(view.mask).some(node => node.attributes.class === 'node-radar-area'), false);
+  view.auth(false); view.api.update();
+  assert.equal(descendants(view.mask).some(node => node.tag === 'svg'), false);
+});

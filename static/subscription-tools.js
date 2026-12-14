@@ -40,31 +40,77 @@
     target.append(option);
   }
   targetLabel.append(target);
+  const formatHint = document.createElement('span');
+  formatHint.className = 'source-export-format-hint';
+  formatHint.id = 'sourceExportFormatHint';
+  formatHint.textContent = 'Clash / Mihomo：YAML；sing-box：JSON 配置；Base64：节点链接文本。复制正文暂存上限 2 MiB；超限时仍可下载，需从文件复制。';
+  target.setAttribute('aria-describedby', 'sourceExportFormatHint');
+  targetLabel.append(formatHint);
 
   const download = document.createElement('button');
   download.className = 'btn btn-primary';
   download.type = 'button';
   download.textContent = '下载来源配置';
+  const safety = document.createElement('div');
+  safety.className = 'source-export-safety';
+  safety.id = 'sourceExportSafety';
+  safety.textContent = '配置可能包含服务器地址、端口和连接参数。“清除暂存正文”只清除页面内存，不会删除下载文件或清空系统剪贴板。';
+  download.setAttribute('aria-describedby', safety.id + ' ' + formatHint.id);
+  const copy = document.createElement('button');
+  copy.className = 'btn btn-ghost source-export-copy';
+  copy.type = 'button';
+  copy.textContent = '复制刚生成配置';
+  copy.hidden = true;
+  copy.setAttribute('aria-describedby', safety.id);
   const refresh = document.createElement('button');
   refresh.className = 'icon-btn';
   refresh.type = 'button';
   refresh.title = '刷新订阅来源';
   refresh.setAttribute('aria-label', refresh.title);
   refresh.textContent = '刷新';
-  form.append(sourceLabel, targetLabel, download, refresh);
+  const retry = document.createElement('button');
+  retry.className = 'btn btn-ghost source-export-retry';
+  retry.type = 'button';
+  retry.textContent = '重试';
+  retry.hidden = true;
+  const forget = document.createElement('button');
+  forget.className = 'btn btn-ghost source-export-forget';
+  forget.type = 'button';
+  forget.textContent = '清除暂存正文';
+  forget.hidden = true;
+  form.append(sourceLabel, targetLabel, download, copy, refresh, retry, forget);
 
   const status = document.createElement('p');
   status.className = 'hint source-export-status';
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
-  panel.append(heading, form, status);
+  status.setAttribute('aria-atomic', 'true');
+  panel.append(heading, safety, form, status);
   section.before(panel);
 
   let deps;
   let session = null;
   let active = null;
   let sources = [];
+  let sourcesTruncated = false;
+  let sourcesStale = false;
+  let sourceLoadFailure = '';
+  let selectionUnavailable = false;
+  let retryAction = null;
+  let generated = null;
+  let copying = null;
+  const MAX_COPY_LENGTH = 2 * 1024 * 1024;
+  const MAX_EXPORT_NODES = 5000;
   const selected = () => sources.find(item => item.id === source.value);
+  const canExport = item => item?.node_count > 0 && item.node_count <= MAX_EXPORT_NODES;
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '';
+    if (bytes < 1024) return bytes + ' B';
+    const kibibytes = bytes / 1024;
+    if (kibibytes < 1024) return kibibytes.toFixed(kibibytes < 10 ? 1 : 0) + ' KiB';
+    return (kibibytes / 1024).toFixed(1) + ' MiB';
+  }
 
   function currentSession() {
     const value = deps?.getSession();
@@ -82,24 +128,46 @@
 
   function controls() {
     const allowed = sameSession(session, currentSession());
-    refresh.disabled = source.disabled = target.disabled = !allowed || !!active;
-    download.disabled = !allowed || !!active || !selected() || selected().node_count < 1;
+    refresh.disabled = source.disabled = target.disabled = retry.disabled = !allowed || !!active;
+    download.disabled = !allowed || !!active || !canExport(selected());
+    copy.disabled = !allowed || !!active || !generated || !!copying || !sameSession(generated?.session, currentSession());
+    forget.hidden = !generated;
+    forget.disabled = !allowed || !!active || !generated;
   }
 
-  function clear() {
+  function clearGenerated() {
+    generated = null;
+    copying = null;
+    copy.setAttribute('aria-busy', 'false');
+    copy.textContent = '复制刚生成配置';
+    copy.hidden = true;
+  }
+
+  function suspend() {
     if (active) {
       clearTimeout(active.timeout);
       active.controller.abort();
     }
     active = null;
+    status.textContent = '';
+    retry.hidden = true;
+    retryAction = null;
+    clearGenerated();
+    panel.hidden = true;
+    controls();
+  }
+
+  function clear() {
     session = null;
     sources = [];
+    sourcesTruncated = false;
+    sourcesStale = false;
+    sourceLoadFailure = '';
+    selectionUnavailable = false;
     source.replaceChildren();
     source.value = '';
     target.value = 'clash';
-    status.textContent = '';
-    panel.hidden = true;
-    controls();
+    suspend();
   }
 
   function synchronize() {
@@ -114,8 +182,12 @@
 
   function begin() {
     if (!synchronize() || active) return null;
-    const owner = { session, controller: new AbortController(), timeout: null };
-    owner.timeout = setTimeout(() => owner.controller.abort(), 30000);
+    clearGenerated();
+    const owner = { session, controller: new AbortController(), timeout: null, timedOut: false };
+    owner.timeout = setTimeout(() => {
+      owner.timedOut = true;
+      owner.controller.abort();
+    }, 30000);
     active = owner;
     panel.hidden = false;
     controls();
@@ -138,19 +210,51 @@
     return true;
   }
 
+  function failureMessage(error, fallback, owner) {
+    if (owner.timedOut && error?.name === 'AbortError') return '请求超过 30 秒仍未完成，已停止等待。请检查网络后重试。';
+    return safeMessage(error instanceof Error ? error.message : '', fallback);
+  }
+
+  function safeMessage(value, fallback) {
+    const message = typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim() : '';
+    const truncated = message.match(/^(.{239}).{2}/u);
+    return truncated ? truncated[1] + '…' : message || fallback;
+  }
+
   function updateSelection() {
     if (!synchronize()) return;
     const current = selected();
+    const invalidated = !!generated && (generated.sourceId !== current?.id || generated.format !== target.value || !sameSession(generated.session, session));
+    if (invalidated) clearGenerated();
     controls();
-    if (current) status.textContent = current.node_count + ' 个已关联节点；未关联来源的节点不会包含在导出中。';
-    else if (!sources.length) status.textContent = '没有可导出的订阅来源。';
-    else status.textContent = '选择来源后查看关联节点数。';
+    retry.hidden = true;
+    retryAction = null;
+    if (canExport(current)) {
+      const format = target.value === 'singbox' ? 'sing-box JSON' : target.value === 'base64' ? 'Base64 链接文本' : 'Clash / Mihomo YAML';
+      status.textContent = current.node_count + ' 个已关联节点可导出；当前格式：' + format + '。未关联来源的节点不会包含在导出中。';
+    } else if (current) {
+      status.textContent = current.node_count
+        ? current.node_count + ' 个已关联节点超过单次导出上限 ' + MAX_EXPORT_NODES + ' 个。请减少关联节点后刷新来源列表。'
+        : '此来源没有已关联节点。请关联节点后刷新来源列表。';
+    } else {
+      status.textContent = selectionUnavailable && sources.length
+        ? '上次选择的订阅来源已不在刷新结果中。请重新选择来源后再导出。'
+        : sources.length ? '请选择订阅来源。' : '没有可导出的订阅来源。请刷新来源列表，或先导入节点并关联订阅来源。';
+    }
+    if (sourcesTruncated) status.textContent += ' 来源列表超过 100 项，仅显示前 100 项。';
+    if (invalidated) status.textContent += ' 已下载配置对应旧的来源或格式；如需复制，请重新下载当前配置。';
+    if (sourcesStale) {
+      status.textContent += ' ' + sourceLoadFailure + ' 来源列表是上次成功读取的结果，节点数量可能已变化；请刷新核实。';
+      retryAction = loadSources;
+      retry.hidden = false;
+    }
   }
 
   async function loadSources() {
     const owner = begin();
     if (!owner) return;
     status.textContent = '正在读取订阅来源…';
+    retry.hidden = true;
     try {
       const response = await fetch('/api/subs/tools', { signal: owner.controller.signal });
       if (!ownsRequest(owner)) return;
@@ -159,8 +263,11 @@
       if (!response.ok || data?.ok !== true || !Array.isArray(data.sources)) {
         throw new Error(data?.error || '订阅来源加载失败');
       }
+      sourcesStale = false;
+      sourceLoadFailure = '';
       const previous = source.value;
-      sources = data.sources.slice(0, 100).filter(item => typeof item?.id === 'string' &&
+      sourcesTruncated = data.sources.length > 100;
+      sources = data.sources.slice(0, 100).filter(item => typeof item?.id === 'string' && item.id.trim() &&
         typeof item?.name === 'string' && Number.isSafeInteger(item?.node_count) && item.node_count >= 0);
       const options = sources.map(item => {
         const option = document.createElement('option');
@@ -168,6 +275,15 @@
         option.textContent = item.name + ' · ' + item.node_count + ' 节点';
         return option;
       });
+      const previousStillExists = sources.some(item => item.id === previous);
+      if (previous && !previousStillExists) selectionUnavailable = true;
+      if (selectionUnavailable && options.length) {
+        const unavailable = document.createElement('option');
+        unavailable.value = '';
+        unavailable.hidden = true;
+        unavailable.textContent = '原来源已不可用，请重新选择';
+        options.unshift(unavailable);
+      }
       if (!options.length) {
         const empty = document.createElement('option');
         empty.value = '';
@@ -175,27 +291,81 @@
         options.push(empty);
       }
       source.replaceChildren(...options);
-      if (sources.some(item => item.id === previous)) source.value = previous;
+      if (previousStillExists) source.value = previous;
       panel.hidden = false;
       updateSelection();
     } catch (error) {
       if (!ownsRequest(owner)) return;
-      status.textContent = error instanceof Error ? error.message : '订阅来源加载失败';
+      sourcesStale = true;
+      sourceLoadFailure = failureMessage(error, '订阅来源加载失败', owner) + ' 可检查管理员权限或网络后重试。';
+      status.textContent = sourceLoadFailure + (sources.length ? ' 来源列表是上次成功读取的结果，节点数量可能已变化；请刷新核实。' : '');
+      retryAction = loadSources;
+      retry.hidden = false;
     } finally {
       finish(owner);
     }
   }
 
   refresh.addEventListener('click', loadSources);
-  source.addEventListener('change', updateSelection);
+  retry.addEventListener('click', () => retryAction?.());
+  forget.addEventListener('click', () => {
+    if (!synchronize() || active || !generated) return;
+    clearGenerated();
+    status.textContent = '暂存配置正文已从当前页面清除；下载文件和系统剪贴板不会被删除。需要再次复制时请重新下载。';
+    controls();
+    download.focus?.();
+  });
+  window.addEventListener?.('pagehide', clear);
+  source.addEventListener('change', () => {
+    if (selected()) selectionUnavailable = false;
+    updateSelection();
+  });
+  target.addEventListener('change', updateSelection);
+  copy.addEventListener('click', async () => {
+    if (copying) return;
+    if (!synchronize() || !generated || !sameSession(generated.session, session)) {
+      clearGenerated();
+      status.textContent = '复制内容已清除，请重新下载当前来源配置。';
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      status.textContent = '此浏览器不允许复制到剪贴板；配置仍已下载，请从下载文件中复制。';
+      return;
+    }
+    const owner = generated;
+    copying = owner;
+    copy.disabled = true;
+    copy.setAttribute('aria-busy', 'true');
+    copy.textContent = '正在复制…';
+    status.textContent = '正在复制配置正文；内容含敏感连接信息。';
+    try {
+      await navigator.clipboard.writeText(owner.text);
+      if (generated !== owner || !sameSession(owner.session, currentSession())) return;
+      status.textContent = '配置正文已复制到剪贴板。剪贴板内容包含敏感连接信息，请勿粘贴到不可信位置。';
+    } catch {
+      if (generated !== owner || !sameSession(owner.session, currentSession())) return;
+      generated = null;
+      copy.hidden = true;
+      status.textContent = '复制失败；为避免保留配置正文，请重新下载后从文件中复制。';
+    } finally {
+      if (copying === owner) {
+        copying = null;
+        copy.setAttribute('aria-busy', 'false');
+        copy.textContent = '复制刚生成配置';
+        controls();
+      }
+    }
+  });
   download.addEventListener('click', async () => {
     if (!synchronize()) return;
     const current = selected();
-    if (!current || current.node_count < 1 || !['clash', 'singbox', 'base64'].includes(target.value)) return;
+    if (!canExport(current) || !['clash', 'singbox', 'base64'].includes(target.value)) return;
     const owner = begin();
     if (!owner) return;
     const format = target.value;
     status.textContent = '正在生成来源配置…';
+    retry.hidden = true;
+    retryAction = null;
     try {
       const query = new URLSearchParams({ id: current.id, target: format });
       const response = await fetch('/api/subs/export?' + query, { signal: owner.controller.signal });
@@ -220,9 +390,30 @@
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已导出。';
+      let tooLarge = Number.isFinite(blob.size) && blob.size > MAX_COPY_LENGTH;
+      try {
+        const text = !tooLarge && typeof blob.text === 'function' ? await blob.text() : null;
+        if (typeof text === 'string' && text.length > MAX_COPY_LENGTH) tooLarge = true;
+        if (typeof text === 'string' && !tooLarge && ownsRequest(owner)) {
+          generated = { text, sourceId: current.id, format, session: owner.session };
+          copy.hidden = false;
+        }
+      } catch {
+        if (!ownsRequest(owner)) return;
+        clearGenerated();
+      }
+      if (!ownsRequest(owner)) return;
+      const size = formatBytes(blob.size);
+      status.textContent = current.name + ' · ' + current.node_count + ' 个关联节点已下载为 ' +
+        (format === 'clash' ? 'Clash / Mihomo YAML' : format === 'singbox' ? 'sing-box JSON' : 'Base64 链接文本') +
+        (size ? '，文件大小 ' + size : '') +
+        (generated ? '。可复制刚生成的配置正文；内容含敏感连接信息，可随时清除页面暂存。' : tooLarge ? '；配置超过 2 MiB 暂存上限，不在页面保留正文，请从下载文件中复制。' : '；此浏览器暂不能读取已下载正文，仍可从下载文件中复制。');
     } catch (error) {
-      if (ownsRequest(owner)) status.textContent = error instanceof Error ? error.message : '来源配置导出失败';
+      if (ownsRequest(owner)) {
+        status.textContent = failureMessage(error, '来源配置导出失败', owner) + ' 请检查来源仍可用、确认有已关联节点后重试，或刷新来源列表。';
+        retryAction = () => download.click();
+        retry.hidden = false;
+      }
     } finally {
       finish(owner);
     }
@@ -230,11 +421,11 @@
 
   const page = document.getElementById('page-import');
   if (page) new MutationObserver(() => {
-    if (!page.hidden) loadSources();
+    if (page.hidden) suspend(); else loadSources();
   }).observe(page, { attributes: true, attributeFilter: ['hidden'] });
 
   window.SubHubSubscriptionTools = Object.freeze({
-    bind(options) { deps = options; clear(); },
+    bind(options) { deps = options; clear(); this.sync(); },
     clear,
     refresh: loadSources,
     sync() {

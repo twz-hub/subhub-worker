@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../static/panel-dashboard-v2.js', import.meta.url), 'utf8');
+const qualitySource = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+class Element {
+  constructor(tag = 'div') { this.tagName = tag; this.children = []; this.dataset = {}; this.style = {}; this.hidden = false; this.textContent = ''; this.attributes = {}; this.events = {}; this.parentNode = null; this.disabled = false; }
+  append(...items) { this.children.push(...items); }
+  appendChild(item) { if (item.parentNode) item.parentNode.children.splice(item.parentNode.children.indexOf(item), 1); this.children.push(item); item.parentNode = this; return item; }
+  insertBefore(item, target) { if (item.parentNode) item.parentNode.children.splice(item.parentNode.children.indexOf(item), 1); const index = target ? this.children.indexOf(target) : -1; this.children.splice(index < 0 ? this.children.length : index, 0, item); item.parentNode = this; return item; }
+  get nextSibling() { if (!this.parentNode) return null; return this.parentNode.children[this.parentNode.children.indexOf(this) + 1] || null; }
+  replaceChildren(...items) { this.children.forEach(item => { item.parentNode = null; }); this.children = []; items.forEach(item => this.appendChild(item)); }
+  setAttribute(key, value) { this.attributes[key] = String(value); }
+  getAttribute(key) { return this.attributes[key] ?? null; }
+  addEventListener(name, callback) { this.events[name] = callback; }
+  querySelector(selector) { const value = selector.match(/data-layout-move="([^"]+)"/)?.[1]; return this.children.flatMap(child => [child, ...child.children]).find(child => child.dataset.layoutMove === value) || null; }
+  focus() { this.focused = true; }
+  getBoundingClientRect() { return { top: 0, height: 100 }; }
+  remove() {}
+}
+function fixture(getLang = () => 'zh-CN') {
+  const values = new Map();
+  const context = { globalThis: null, SubHubI18n: { getLang },
+    localStorage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) },
+    document: { createElement: tag => new Element(tag), createElementNS: () => new Element('svg') } };
+  context.globalThis = context;
+  runInNewContext(qualitySource, context);
+  runInNewContext(source, context);
+  return { ...context.SubHubPanelDashboardV2, storage: values };
+}
+const now = Date.parse('2026-12-12T12:00:00Z');
+const walk = element => [element.textContent, ...element.children.map(walk)].join(' ');
+
+test('empty dashboard is bounded and explicitly unknown', () => {
+  const api = fixture();
+  const data = api.analyze(null, null, now);
+  assert.equal(data.total, 0); assert.equal(data.sources, 0); assert.equal(data.availability, null); assert.equal(data.averageScore, null); assert.equal(data.remaining, null);
+});
+
+test('quota snapshots format exact byte amounts with readable binary units', () => {
+  const api = fixture();
+  assert.equal(api.formatBytes(0), '0 B');
+  assert.equal(api.formatBytes(1023), '1023 B');
+  assert.equal(api.formatBytes(1024), '1.0 KiB');
+  assert.equal(api.formatBytes(1048576), '1.0 MiB');
+  assert.equal(api.formatBytes(1099511627776), '1.0 TiB');
+  assert.equal(api.formatBytes(null), '未知');
+  assert.equal(api.formatBytes(-1), '未知');
+});
+
+test('dashboard aggregates availability, quality, origins and complete quota evidence', () => {
+  const api = fixture();
+  const data = api.analyze([
+    { status: 'alive', source: 'manual', latency_ms: 20, last_check: '2026-12-12T11:00:00Z', history: [{ t: '2026-12-12T10:00:00Z', ok: 1 }] },
+    { status: 'dead', source: 'text', latency_ms: 9000, last_check: '2026-12-12T11:00:00Z' },
+    { status: 'unknown', source: 'private', last_check: 'broken' },
+  ], [{ last_sync: '2026-12-11T00:00:00Z', traffic: { total: 1000, upload: 100, download: 200 } }, { last_sync: '2026-10-01T00:00:00Z', traffic: { total: 100, upload: 10 } }], now);
+  assert.equal(data.total, 3); assert.equal(data.alive, 1); assert.equal(data.dead, 1); assert.equal(data.unknown, 1); assert.equal(data.availability, 50);
+  assert.equal(data.distribution.excellent, 1); assert.equal(data.distribution.poor, 1); assert.equal(data.distribution.unknown, 1); assert.equal(data.averageScore, 45);
+  assert.equal(data.origins[0].count, 1); assert.equal(data.sourceFresh, 1); assert.equal(data.sourceStale, 1); assert.equal(data.quotaKnown, 1); assert.equal(data.remaining, 700);
+});
+
+test('quota coverage separates exhausted snapshots from missing fields, even without loaded nodes', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language);
+  const sources = [
+    { total: 1024, upload: 100, download: 924 },
+    { total: 100, upload: 0, download: 120 },
+    { total: 4096, upload: 1024, download: 2048 },
+    { total: 800, upload: 1 },
+    { total: 0, upload: 0, download: 0 },
+  ].map(traffic => ({ name: 'PRIVATE_SOURCE', traffic, last_sync: '2026-12-12T11:00:00Z' }));
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  const data = api.analyze(null, sources, now);
+  assert.equal(data.quotaExhausted, 2);
+  assert.equal(data.remaining, 1024);
+  api.render(data);
+  assert.match(walk(root), /供应商剩余配额快照合计 1.0 KiB 3 \/ 5 个来源字段完整/);
+  assert.match(walk(root), /优先关注.*配额已用尽的来源数为 2/);
+  assert.doesNotMatch(walk(root), /PRIVATE_SOURCE/);
+  language = 'en'; api.render(data);
+  assert.match(walk(root), /3 \/ 5 complete source snapshots/);
+  assert.match(walk(root), /Sources with exhausted quota in the snapshot: 2/);
+  api.render(api.analyze(null, sources.slice(3), now));
+  assert.match(walk(root), /Unknown 0 \/ 2 complete source snapshots/);
+  assert.doesNotMatch(walk(root), /exhausted quota|safe numeric range/);
+});
+
+test('remaining quota overflow never presents a partial sum as a total', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  const sources = [Number.MAX_SAFE_INTEGER, 1, 5].map(total => ({ traffic: { total, upload: 0, download: 0 } }));
+  for (const ordered of [sources, [...sources].reverse()]) {
+    const data = api.analyze([], ordered, now);
+    assert.equal(data.quotaKnown, 3);
+    assert.equal(data.remaining, null);
+    api.render(data);
+    assert.match(walk(root), /未知 3 \/ 3 个来源字段完整。合计超出安全计算范围/);
+  }
+});
+
+test('stale status follows scoring freshness when history exists without last_check and rejects far-future checks', () => {
+  const api = fixture();
+  const data = api.analyze([
+    { status: 'alive', latency_ms: 20, history: [{ t: '2026-12-12T11:00:00Z', ok: 1 }] },
+    { status: 'alive', latency_ms: 20, last_check: '2026-12-12T12:30:00Z', history: [{ t: '2026-12-12T11:00:00Z', ok: 1 }] },
+  ], [], now);
+  assert.equal(data.stale, 1);
+  assert.equal(data.distribution.unknown, 0);
+});
+
+test('only opening the deferred dashboard reads local data, and only manual refresh announces counts', () => {
+  const api = fixture(); let reads = 0;
+  api.bind({ authorized: () => true, epoch: () => 1, getNodes: () => { reads++; return []; }, getSubs: () => [] });
+  assert.equal(reads, 0);
+  const parent = new Element(); const root = api.mount(parent); assert.equal(root.hidden, false); assert.equal(reads, 1);
+  const status = root.children[3], content = root.children[4];
+  assert.equal(content.getAttribute('aria-busy'), 'false'); assert.match(walk(content), /暂无面板数据/);
+  assert.equal(status.textContent, '');
+  const data = api.refresh(); assert.equal(data.total, 0); assert.equal(reads, 2);
+  assert.equal(status.getAttribute('role'), 'status'); assert.equal(status.getAttribute('aria-live'), 'polite'); assert.equal(status.getAttribute('aria-atomic'), 'true');
+  assert.equal(content.getAttribute('aria-live'), null);
+  root.children[2].events.click(); assert.match(status.textContent, /仪表盘已刷新，包含 0 个节点和 0 个来源/);
+  api.bind({ authorized: () => false, epoch: () => 2, getNodes: () => [], getSubs: () => [] }); api.update(); assert.equal(root.hidden, true);
+  assert.equal(status.textContent, '');
+});
+
+test('dashboard reloads local scope on return and as pending node and source lists arrive', async () => {
+  let mount, language = 'zh-CN';
+  const api = fixture(() => language);
+  const state = { me: { authenticated: true }, page: 'dashboard', nodeQueryKey: null, nodes: [], subs: [],
+    filters: { q: 'PRIVATE_QUERY' }, selected: new Set() };
+  const requests = [];
+  const context = { state, authEpoch: 1, isAdmin: () => true, SubHubPanelDashboardV2: api,
+    SubHubPanelDeferredAssets: { register(name, callback) { assert.equal(name, 'dashboardV2'); mount = callback; } },
+    window: { scrollTo() {} }, location: {}, history: { pushState() {} }, URLSearchParams,
+    $: () => ({}), $$: () => [], clearSortedNodeCache() {}, updateBatchBar() {}, refreshNodeFacets() {},
+    renderNodes() {}, renderSubs() {}, refreshSummary() {}, api: path => new Promise(resolve => requests.push({ path, resolve })) };
+  const section = (start, end) => app.slice(app.indexOf(start), app.indexOf(end, app.indexOf(start)));
+  runInNewContext([
+    section('const VALID_PAGES', 'function navigateFromLocation('),
+    section('let nodeLoadFailNotified', 'const FAIL_REASON_LABELS'),
+    section('let subLoadRequest', "$('#btnRefreshSubs').addEventListener"),
+    section("globalThis.SubHubPanelDeferredAssets?.register('dashboardV2'", "globalThis.SubHubPanelDeferredAssets?.register('nodeCompareV2'"),
+  ].join('\n'), context);
+  const parent = new Element();
+  mount(parent);
+  const root = parent.children[0], status = root.children[3];
+  assert.equal(requests.length, 0);
+  assert.match(walk(root), /节点列表尚未加载/);
+  assert.match(walk(root), /来源列表尚未加载/);
+  assert.doesNotMatch(walk(root), /暂无面板数据|节点总数|无来源/);
+  root.children[2].events.click();
+  assert.doesNotMatch(status.textContent, /0 个节点|0 个来源/);
+  const nodes = context.loadNodes(), subs = context.loadSubs();
+  assert.deepEqual(requests.map(request => request.path), ['/api/nodes?q=PRIVATE_QUERY', '/api/subs']);
+  requests[0].resolve({ total: 0, nodes: [] });
+  await nodes;
+  assert.match(walk(root), /没有符合筛选的节点/);
+  assert.doesNotMatch(walk(root), /PRIVATE_QUERY|暂无面板数据|无来源/);
+  requests[1].resolve({ subs: [{ name: 'PRIVATE_SOURCE' }] });
+  await subs;
+  assert.match(walk(root), /来源状态 0 \/ 1/);
+  assert.doesNotMatch(walk(root), /尚未加载|PRIVATE/);
+  assert.equal(status.textContent, '');
+  state.page = 'nodes';
+  const reload = context.loadNodes();
+  requests[2].resolve({ total: 1, nodes: [{ id: 'PRIVATE_ID', status: 'alive' }] });
+  await reload;
+  assert.match(walk(root), /没有符合筛选的节点/);
+  context.goto('dashboard');
+  assert.match(walk(root), /节点总数 1/);
+  assert.match(walk(root), /仅汇总筛选后的节点/);
+  assert.doesNotMatch(walk(root), /PRIVATE|没有符合筛选的节点/);
+  root.children[2].events.click();
+  assert.match(status.textContent, /1 个节点和 1 个来源/);
+  language = 'en'; api.update();
+  assert.equal(status.textContent, '');
+  assert.equal(root.getAttribute('aria-label'), 'Dashboard overview');
+  assert.match(walk(root), /Panel dashboard.*Refresh dashboard.*Filtered nodes only/);
+  state.nodeQueryKey = ''; api.update();
+  assert.doesNotMatch(walk(root), /Filtered nodes only|尚未加载|PRIVATE/);
+  assert.equal(requests.length, 3);
+});
+
+test('seven-day dashboard evidence excludes skipped, invalid, future and out-of-window history', () => {
+  const api = fixture();
+  const data = api.analyze([{ history: [
+    { t: '2026-12-06T00:00:00Z', ok: 1 },
+    { t: '2026-12-12T11:00:00Z', ok: 0 },
+    { t: '2026-12-12T11:30:00Z', ok: 1 },
+    { t: '2026-12-12T13:00:00Z', ok: 0 },
+    { t: '2026-12-05T23:59:59Z', ok: 0 },
+    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' },
+    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'udp_unsupported' },
+    { t: '2026-12-12T11:00:00Z', ok: 0, reason: 'platform_restricted' },
+    { t: 'bad', ok: 0 },
+    { t: '2026-12-12T11:00:00Z', ok: false },
+  ] }], [], now);
+  assert.equal(data.recentTrend.length, 7);
+  assert.equal(data.recentTrend[0].day, '2026-12-06');
+  assert.equal(data.recentTrend[0].samples, 1);
+  assert.equal(data.recentTrend[6].samples, 2);
+  assert.equal(data.recentTrend[6].failures, 1);
+  assert.equal(data.recentTrend[1].samples, 0);
+  assert.equal(data.recentEvidence.completeDays, 1);
+  assert.equal(data.recentEvidence.sampledDays, 2);
+  assert.equal(data.recentEvidence.samples, 3);
+  assert.equal(data.recentEvidence.failures, 1);
+  assert.equal(data.recentEvidence.partialSamples, 2);
+  assert.equal(data.recentEvidence.partialFailures, 1);
+  assert.equal(data.recentEvidence.failureRate, 33.3);
+});
+
+test('rare failures remain visible on cards, daily evidence and the distribution legend', () => {
+  const api = fixture();
+  api.bind({ authorized: () => true });
+  const root = api.mount(new Element());
+  const checked = '2026-12-11T23:00:00Z';
+  const healthy = { source: 'manual', status: 'alive', last_check: checked, latency_ms: 20, history: [{ t: checked, ok: 1 }] };
+  const failed = { source: 'text', status: 'dead', last_check: checked, history: [{ t: checked, ok: 0 }] };
+  api.render(api.analyze([...Array(2000).fill(healthy), failed], [], now));
+  const output = walk(root);
+  assert.match(output, /可用率 >99\.9% 2000 存活/);
+  assert.match(output, /7 日测活失败率 <0\.1% 1 \/ 2001/);
+  assert.match(output, /最近完整 UTC 日 2026-12-11：1 \/ 2001 次失败 · <0\.1%/);
+  assert.match(output, /样本日失败比例最高：2026-12-11 · 1 \/ 2001 · <0\.1%/);
+  assert.match(output, /2026-12-11 1 \/ 2001 · <0\.1%/);
+  assert.match(output, /较差: 1 \/ 2001 · <0\.1%/);
+  assert.match(output, /手动添加: 2000 \/ 2001 · >99\.9%/);
+  const failureCard = () => root.children[4].children[0].children[1].children.find(card => card.children[0].textContent === '7 日测活失败率');
+  assert.match(failureCard().className, /is-warn/);
+  api.render(api.analyze([healthy], [], now));
+  assert.match(walk(root), /可用率 100%.*7 日测活失败率 0%/);
+  assert.match(failureCard().className, /is-good/);
+});
+
+test('dashboard widget order supports keyboard moves, drag drops, persistence and reset', () => {
+  const api = fixture(); const parent = new Element();
+  api.bind({ authorized: () => true, getNodes: () => [{ status: 'alive' }], getSubs: () => [] });
+  const root = api.mount(parent), content = root.children[4], reset = root.children[5];
+  const order = () => content.children.map(widget => widget.dataset.dashboardWidget);
+  assert.deepEqual(order().slice(0, 4), ['metrics', 'attention', 'generated', 'distribution']);
+  const before = content.children[1];
+  before.querySelector('[data-layout-move="earlier"]').events.click();
+  assert.deepEqual(order().slice(0, 3), ['attention', 'metrics', 'generated']);
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')).slice(0, 3), ['attention', 'metrics', 'generated']);
+
+  const first = content.children[0], target = content.children[2];
+  first.children[0].children[0].events.dragstart({ dataTransfer: { setData() {}, effectAllowed: '' } });
+  target.events.drop({ preventDefault() {}, clientY: 90, dataTransfer: { getData: () => first.dataset.dashboardWidget } });
+  assert.equal(order()[2], 'attention');
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')), order().concat(['scope-nodes', 'scope-sources', 'empty', 'limit', 'evidence', 'origins']).filter((id, index, all) => all.indexOf(id) === index));
+  reset.events.click();
+  assert.deepEqual(order(), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins']);
+  assert.deepEqual(JSON.parse(api.storage.get('subhub_dashboard_layout_v1')), ['metrics', 'attention', 'generated', 'distribution', 'evidence', 'origins', 'scope-nodes', 'scope-sources', 'empty', 'limit']);
+  assert.equal(reset.disabled, true);
+});
+
+test('dashboard marks a missing seven-day probe window unknown rather than zero percent', () => {
+  const api = fixture();
+  const data = api.analyze([{ status: 'alive', history: [{ t: '2026-12-12T11:00:00Z', ok: 0, reason: 'dns' }] }], [], now);
+  assert.equal(data.recentEvidence.samples, 0);
+  assert.equal(data.recentEvidence.failureRate, null);
+});
+
+test('dashboard separates the latest complete UTC day from today partial evidence', () => {
+  const api = fixture();
+  const data = api.analyze([{ history: [
+    { t: '2026-12-11T01:00:00Z', ok: 0 },
+    { t: '2026-12-11T02:00:00Z', ok: 1 },
+    { t: '2026-12-12T11:00:00Z', ok: 0 },
+  ] }], [], now);
+  assert.deepEqual(JSON.parse(JSON.stringify(data.latestCompleteEvidence)), {
+    day: '2026-12-11', samples: 2, failures: 1, failureRate: 50,
+  });
+
+  const parent = new Element();
+  api.bind({ authorized: () => true, getNodes: () => [{ history: [] }], getSubs: () => [] });
+  api.mount(parent);
+  api.render(api.analyze([{ history: [] }], [], now));
+  assert.match(walk(parent), /最近完整 UTC 日 2026-12-11：无有效样本/);
+});
+
+test('dashboard summarizes the highest sampled-day failure share with its sample limit', () => {
+  const api = fixture(); const parent = new Element();
+  const nodes = [{ history: [
+    { t: '2026-12-10T01:00:00Z', ok: 0 }, { t: '2026-12-10T02:00:00Z', ok: 1 },
+    { t: '2026-12-11T01:00:00Z', ok: 0 }, { t: '2026-12-12T01:00:00Z', ok: 1 },
+  ] }];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  api.mount(parent);
+  assert.match(walk(parent), /样本日失败比例最高：2026-12-11 · 1 \/ 1 · 100%/);
+  assert.match(walk(parent), /样本有限，不代表 SLA/);
+});
+
+test('dashboard peak trend summary stays honest for all-success and unsampled windows', () => {
+  const api = fixture();
+  const root = new Element(); let nodes = [{ history: [{ t: '2026-12-12T01:00:00Z', ok: 1 }] }];
+  api.bind({ authorized: () => true, getNodes: () => nodes, getSubs: () => [] });
+  api.mount(root);
+  assert.match(walk(root), /有样本日期均未记录失败/);
+  nodes = [{ history: [] }]; api.update();
+  assert.match(walk(root), /所选窗口内没有有效测活样本/);
+});
+
+test('dashboard reports truncation and bounds history work to the same last 14 entries as quality', () => {
+  const api = fixture();
+  const history = [{ t: '2026-12-12T11:00:00Z', ok: 0 }, ...Array.from({ length: 14 }, () => ({ t: '2026-12-12T11:00:00Z', ok: 1 }))];
+  const data = api.analyze([{ history }, ...Array.from({ length: 5000 }, () => ({}))], Array.from({ length: 101 }, () => ({})), now);
+  assert.equal(data.total, 5000); assert.equal(data.sources, 100);
+  assert.equal(data.nodesTruncated, true); assert.equal(data.sourcesTruncated, true);
+  assert.equal(data.recentTrend[6].samples, 14); assert.equal(data.recentTrend[6].failures, 0);
+});
+
+test('dashboard renders readable attention and trend evidence without leaking node or source secrets', () => {
+  const api = fixture(); const parent = new Element();
+  api.bind({ authorized: () => true, getNodes: () => [{ status: 'dead', name: 'PRIVATE_NODE', server: 'PRIVATE_HOST', history: [{ t: '2026-12-12T11:00:00Z', ok: 0 }] }], getSubs: () => [{ name: 'PRIVATE_SOURCE', url: 'https://private/token' }] });
+  const root = api.mount(parent); const data = api.analyze([{ status: 'dead', history: [{ t: '2026-12-12T11:00:00Z', ok: 0 }] }, { status: 'unknown' }], [{}], now); api.render(data);
+  const output = walk(root);
+  assert.match(output, /优先关注/); assert.match(output, /最近 7 个 UTC 日/); assert.match(output, /无样本/); assert.match(output, /1 \/ 1 · 100%/); assert.match(output, /完整 UTC 日有样本：0 \/ 6/);
+  assert.match(output, /7 日测活失败率/); assert.match(output, /1 \/ 1 个有效 TCP 样本失败；非 SLA/);
+  assert.match(output, /0 存活 \/ 1 个已测活 · 1 个待检测/);
+  assert.doesNotMatch(output, /PRIVATE|private\/token/);
+  const content = root.children[4]; assert.equal(content.getAttribute('aria-busy'), 'false');
+  api.clear(); assert.equal(content.children.length, 0); assert.equal(root.hidden, true);
+});
+
+test('quality and source shares use the loaded-node denominator and stay unknown for a source-only dashboard', () => {
+  const api = fixture(); const parent = new Element();
+  const checked = new Date(Date.now() - 3600000).toISOString();
+  api.bind({ authorized: () => true, getNodes: () => [
+    { status: 'alive', source: 'manual', latency_ms: 20, last_check: checked, history: [{ t: checked, ok: 1 }] },
+    { status: 'unknown', source: 'text' },
+  ], getSubs: () => [{}] });
+  const root = api.mount(parent); api.refresh();
+  const output = walk(root);
+  assert.match(output, /占比按当前已加载节点计算/);
+  assert.match(output, /优秀: 1 \/ 2 · 50%/);
+  assert.match(output, /待评估: 1 \/ 2 · 50%/);
+  assert.match(output, /手动添加: 1 \/ 2 · 50%/);
+
+  api.bind({ authorized: () => true, getNodes: () => [], getSubs: () => [{}] }); api.refresh();
+  assert.match(walk(root), /无节点/);
+});
+
+test('average score card shows rated nodes over the summarized-node denominator in both languages', () => {
+  let language = 'zh-CN';
+  const api = fixture(() => language); const parent = new Element();
+  const checked = new Date(Date.now() - 3600000).toISOString();
+  api.bind({ authorized: () => true, getNodes: () => [
+    { status: 'alive', latency_ms: 20, last_check: checked, history: [{ t: checked, ok: 1 }] },
+    { status: 'unknown' },
+  ], getSubs: () => [] });
+  api.mount(parent);
+  assert.match(walk(parent), /平均评分 \d+ \/ 100 1 \/ 2 个当前汇总节点有评分/);
+  language = 'en'; api.update();
+  assert.match(walk(parent), /Average score \d+ \/ 100 1 \/ 2 currently summarized nodes rated/);
+});

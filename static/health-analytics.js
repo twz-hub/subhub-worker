@@ -1,259 +1,220 @@
-/* Administrator-only node health analytics. The host supplies its authenticated API wrapper. */
 (function () {
   'use strict';
+  const NS = 'http://www.w3.org/2000/svg', DAY = 86400000;
+  const grades = { excellent: '优秀', good: '良好', fair: '一般', poor: '较差', unknown: '待评估' };
+  const sources = { text: '粘贴导入', url: '链接导入', manual: '手动添加', sample: '示例', restore: '恢复', demo: '示例', subscription: '订阅来源' };
+  const skipped = new Set(['udp_unsupported', 'platform_restricted', 'dns']);
+  const safeText = (value, fallback = '未知') => typeof value === 'string' && value.trim() ? value.slice(0, 120) : fallback;
+  const time = value => {
+    if (typeof value !== 'string' || !value.trim() || value.length > 64) return NaN;
+    const valueText = value.trim().replace(' ', 'T');
+    return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(valueText) ? valueText : valueText + '+08:00');
+  };
+  const dayLabel = stamp => new Date(stamp + 8 * 3600000).toISOString().slice(0, 10);
+  let root = null, controls = null, nodes = [], deps = {}, owner = null, days = 14;
+  const allowed = () => typeof deps.authorized === 'function' && deps.authorized();
+  const epoch = () => typeof deps.epoch === 'function' ? deps.epoch() : 0;
 
-  const NS = 'http://www.w3.org/2000/svg';
-  const STATUS = Object.freeze({ alive: '存活', dead: '失效', unknown: '未检测', checking: '检测中', disabled: '已禁用' });
-  const REASONS = Object.freeze({ timeout: '超时', dns: '解析失败', refused: '端口拒绝', reset: '连接重置',
-    unreachable: '网络不可达', error: '连接错误', udp_unsupported: 'UDP 测活不支持',
-    platform_restricted: '平台限制', other: '其他', unknown: '未知' });
-  const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
-  const record = value => value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  const safeCount = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-  const safeText = (value, max = 120) => typeof value === 'string' ? value.slice(0, max) : '';
+  function element(tag, className, value) {
+    const result = document.createElement(tag);
+    if (className) result.className = className;
+    if (value !== undefined) result.textContent = value;
+    return result;
+  }
 
-  let root = null;
-  let api = null;
-  let authorized = () => false;
-  let epoch = () => 0;
-  let onCountry = null;
-  let onNode = null;
-  let countryLabel = value => value;
-  let requestId = 0;
-  let days = 14;
-  let controls = null;
-
-  function node(tag, className, text) {
-    const value = document.createElement(tag);
-    if (className) value.className = className;
-    if (text !== undefined) value.textContent = text;
-    return value;
+  function analyze(input, now = Date.now(), period = 14) {
+    const list = Array.isArray(input) ? input.filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
+    const quality = Object.fromEntries(Object.keys(grades).map(key => [key, 0]));
+    const protocols = new Map(), origins = new Map(), countries = new Map(), trend = new Map(), sourceHealth = new Map();
+    let alive = 0, checked = 0, latencyTotal = 0, latencyCount = 0;
+    const windowDays = [7, 14, 30].includes(period) ? period : 14;
+    const lastTrendStamp = Date.parse(dayLabel(now) + 'T00:00:00+08:00'), firstTrendStamp = lastTrendStamp - (windowDays - 1) * DAY;
+    const slow = [], cutoff = firstTrendStamp;
+    for (const node of list) {
+      const rating = globalThis.SubHubNodeQuality.scoreNodeQuality(node, now);
+      quality[rating.grade]++;
+      const protocol = safeText(node.type), origin = Object.hasOwn(sources, node.source) ? sources[node.source] : '其他来源';
+      protocols.set(protocol, (protocols.get(protocol) || 0) + 1); origins.set(origin, (origins.get(origin) || 0) + 1);
+      const comparison = sourceHealth.get(origin) || { key: origin, count: 0, alive: 0, checked: 0, scored: 0, quality: Object.fromEntries(Object.keys(grades).map(key => [key, 0])) };
+      comparison.count++; comparison.quality[rating.grade]++;
+      if (rating.score !== null) comparison.scored++;
+      if (node.status === 'alive' || node.status === 'dead') comparison.checked++;
+      if (node.status === 'alive') comparison.alive++;
+      sourceHealth.set(origin, comparison);
+      const country = safeText(node.country, 'OTHER'), place = countries.get(country) || { key: country, count: 0, alive: 0, checked: 0 };
+      place.count++;
+      if (node.status === 'alive' || node.status === 'dead') { checked++; place.checked++; }
+      if (node.status === 'alive') {
+        alive++; place.alive++;
+        if (typeof node.latency_ms === 'number' && Number.isFinite(node.latency_ms) && node.latency_ms >= 0) {
+          latencyTotal += node.latency_ms; latencyCount++; slow.push({ name: safeText(node.name), ms: node.latency_ms });
+        }
+      }
+      countries.set(country, place);
+      for (const entry of (Array.isArray(node.history) ? node.history : []).slice(-14)) {
+        if (!entry || typeof entry !== 'object' || skipped.has(entry.reason) || (entry.ok !== 0 && entry.ok !== 1)) continue;
+        const stamp = time(entry.t);
+        if (!Number.isFinite(stamp) || stamp < cutoff || stamp > now + 300000) continue;
+        const day = dayLabel(stamp), point = trend.get(day) || { day, checks: 0, failures: 0 };
+        point.checks++; point.failures += entry.ok === 0 ? 1 : 0; trend.set(day, point);
+      }
+    }
+    const breakdown = map => Array.from(map, ([key, count]) => ({ key, count })).sort((left, right) => right.count - left.count || left.key.localeCompare(right.key));
+    const points = [];
+    if (trend.size) {
+      for (let stamp = firstTrendStamp; stamp <= lastTrendStamp; stamp += DAY) {
+        const day = dayLabel(stamp); points.push(trend.get(day) || { day, checks: 0, failures: 0 });
+      }
+    }
+    return { total: list.length, alive, checked, quality, protocols: breakdown(protocols), sources: breakdown(origins),
+      sourceHealth: Array.from(sourceHealth.values()).sort((left, right) => right.count - left.count || left.key.localeCompare(right.key)),
+      countries: Array.from(countries.values()).sort((left, right) => right.count - left.count),
+      average: latencyCount ? Math.round(latencyTotal / latencyCount) : null,
+      slow: slow.sort((left, right) => right.ms - left.ms).slice(0, 5), trend: points };
   }
 
   function mount(parent) {
     if (!parent || typeof parent.appendChild !== 'function') return null;
-    if (root && root.parentNode) root.parentNode.removeChild(root);
-    root = node('section', 'health-analytics');
-    root.setAttribute('aria-labelledby', 'healthAnalyticsTitle');
-    const head = node('div', 'health-analytics-head');
-    const title = node('h2', 'card-title', '节点健康分析');
-    title.id = 'healthAnalyticsTitle';
-    const actions = node('div', 'health-analytics-actions');
-    const label = node('label', 'health-analytics-period-label', '趋势周期');
-    const select = node('select', 'input select');
-    select.setAttribute('aria-label', '健康趋势周期');
-    for (const [value, text] of [[7, '7 天'], [14, '14 天'], [30, '30 天']]) {
-      const option = node('option', '', text);
-      option.value = String(value);
-      option.selected = Number(value) === days;
-      select.appendChild(option);
-    }
+    if (root?.parentNode) root.parentNode.removeChild(root);
+    root = element('section', 'health-analytics'); root.setAttribute('aria-labelledby', 'healthAnalyticsTitle');
+    const header = element('div', 'health-analytics-head'), heading = element('h2', 'card-title', '节点健康分析'); heading.id = 'healthAnalyticsTitle';
+    const actions = element('div', 'health-analytics-actions'), label = element('label', 'health-analytics-period-label', '历史窗口');
+    const select = element('select', 'input select'); select.setAttribute('aria-label', '近期失败趋势窗口');
+    for (const count of [7, 14, 30]) { const option = element('option', '', count + ' 天'); option.value = String(count); option.selected = count === days; select.appendChild(option); }
+    select.addEventListener('change', () => { if ([7, 14, 30].includes(Number(select.value))) { days = Number(select.value); refresh(); } });
     label.appendChild(select);
-    const refresh = node('button', 'btn btn-ghost btn-sm', '刷新分析');
-    refresh.type = 'button';
-    refresh.addEventListener('click', () => { refresh.disabled = true; refreshData().finally(() => { refresh.disabled = false; }); });
-    select.addEventListener('change', () => {
-      const next = Number(select.value);
-      if (![7, 14, 30].includes(next)) { select.value = String(days); return; }
-      days = next;
-      refreshData();
-    });
-    actions.append(label, refresh);
-    head.append(title, actions);
-    const status = node('p', 'health-analytics-status', '等待加载分析');
-    status.setAttribute('role', 'status');
-    const metrics = node('div', 'health-analytics-metrics');
-    const trend = node('div', 'health-analytics-section');
-    const trendTitle = node('h3', '', '测活趋势');
-    const trendChart = node('div', 'health-analytics-trend');
-    const breakdown = node('div', 'health-analytics-grid');
-    const countrySection = node('section', 'health-analytics-section');
-    const reasonSection = node('section', 'health-analytics-section');
-    const slowSection = node('section', 'health-analytics-section');
-    countrySection.appendChild(node('h3', '', '地区健康'));
-    reasonSection.appendChild(node('h3', '', '失效原因'));
-    slowSection.appendChild(node('h3', '', '高延迟节点'));
-    trend.append(trendTitle, trendChart);
-    breakdown.append(countrySection, reasonSection);
-    root.append(head, status, metrics, trend, breakdown, slowSection);
-    parent.appendChild(root);
-    controls = { select, refresh, status, metrics, trendChart, countrySection, reasonSection, slowSection };
-    return root;
+    const button = element('button', 'btn btn-ghost btn-sm', '重算当前列表'); button.type = 'button'; button.addEventListener('click', refresh);
+    actions.append(label, button); header.append(heading, actions);
+    const status = element('p', 'health-analytics-status', '等待节点列表'); status.setAttribute('role', 'status');
+    const content = element('div', 'health-analytics-content'); root.append(header, status, content); parent.appendChild(root);
+    controls = { status, content, select, button }; refresh(); return root;
   }
 
   function clear() {
-    requestId++;
-    if (!root || !controls) return;
-    controls.status.textContent = '分析暂不可用';
-    for (const section of [controls.metrics, controls.trendChart, controls.countrySection, controls.reasonSection, controls.slowSection]) {
-      section.replaceChildren();
-    }
-    controls.refresh.disabled = true;
+    nodes = []; owner = null;
+    if (!controls) return;
+    controls.content.replaceChildren(); controls.status.textContent = '分析暂不可用'; controls.button.disabled = controls.select.disabled = true;
   }
 
-  function addMetric(container, title, value, detail) {
-    const item = node('div', 'health-analytics-metric');
-    item.append(node('span', 'health-analytics-metric-label', title), node('strong', 'health-analytics-metric-value', value));
-    if (detail) item.appendChild(node('span', 'health-analytics-metric-detail', detail));
-    container.appendChild(item);
+  function section(title) { const result = element('section', 'health-analytics-section'); result.appendChild(element('h3', '', title)); return result; }
+
+  function bars(parent, entries, total) {
+    const list = element('ul', 'health-analytics-bars');
+    for (const entry of entries) {
+      const row = element('li', 'health-analytics-bar-row'), track = element('span', 'health-analytics-bar-track'); track.setAttribute('aria-hidden', 'true');
+      const fill = element('span', 'health-analytics-bar-fill' + (entry.grade ? ' quality-' + entry.grade : ''));
+      fill.setAttribute('style', 'width:' + Math.round(entry.count / total * 100) + '%'); track.appendChild(fill);
+      row.append(element('span', '', entry.label || entry.key), element('span', 'health-analytics-row-meta', `${entry.count} 个 · ${Math.round(entry.count / total * 100)}%`), track); list.appendChild(row);
+    }
+    parent.appendChild(list);
   }
 
-  function drawTrend(container, points) {
-    container.replaceChildren();
-    const rows = Array.isArray(points) ? points.slice(-30).map(record) : [];
-    const usable = rows.map(item => {
-      const pct = item.alive_pct;
-      return typeof pct !== 'number' || !Number.isFinite(pct) ? null : Math.max(0, Math.min(100, pct));
-    });
-    if (!usable.some(pct => pct !== null)) {
-      container.appendChild(node('p', 'health-analytics-empty', '所选周期内暂无有效测活历史'));
-      return;
-    }
-    const chart = node('div', 'health-analytics-chart');
-    const yAxis = node('div', 'health-analytics-axis-y');
-    for (const pct of [100, 50, 0]) yAxis.appendChild(node('span', 'health-analytics-axis-label', `${pct}%`));
-    const svg = document.createElementNS(NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 640 200');
-    svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', '每日存活率趋势图');
-    const title = document.createElementNS(NS, 'title');
-    title.textContent = '每日存活率与测活次数';
-    svg.appendChild(title);
-    for (const y of [24, 90, 156]) {
+  function dailyFailureLabel(point) {
+    if (!point.checks) return `${point.day} · 无样本`;
+    const rounded = Math.round(point.failures / point.checks * 1000) / 10;
+    const share = rounded === 0 && point.failures > 0 ? '<0.1%' : rounded === 100 && point.failures < point.checks ? '>99.9%' : rounded + '%';
+    return `${point.day} · ${point.failures}/${point.checks} 次失败（${share}）`;
+  }
+
+  function drawTrend(parent, points) {
+    if (!points.length) { parent.appendChild(element('p', 'health-analytics-empty', '所选窗口内暂无有效测活历史；测活后将显示失败趋势。')); return; }
+    const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('viewBox', '0 0 640 190'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', '每日测活失败比例，缺少样本的日期断开');
+    const title = document.createElementNS(NS, 'title'); title.textContent = '近期失败比例（0%–100%）'; svg.appendChild(title);
+    for (const [level, y] of [[100, 20], [50, 85], [0, 150]]) {
       const line = document.createElementNS(NS, 'line');
-      line.setAttribute('x1', '80'); line.setAttribute('x2', '624');
-      line.setAttribute('y1', String(y)); line.setAttribute('y2', String(y));
-      line.setAttribute('class', 'health-analytics-grid-line');
-      svg.appendChild(line);
+      for (const [key, value] of Object.entries({ x1: 48, x2: 620, y1: y, y2: y, class: 'health-analytics-grid-line' })) line.setAttribute(key, String(value));
+      const label = document.createElementNS(NS, 'text'); label.setAttribute('x', '0'); label.setAttribute('y', String(y + 4)); label.setAttribute('class', 'health-analytics-svg-label'); label.textContent = level + '%'; svg.append(line, label);
     }
-    const coords = usable.map((pct, index) => pct === null ? null : {
-      x: 80 + (rows.length < 2 ? 272 : index * 544 / (rows.length - 1)), y: 156 - pct * 1.32,
-      description: `${safeText(rows[index].day, 10)} · ${number.format(pct)}% 存活 · ${number.format(safeCount(rows[index].checks))} 次`,
-    });
-    let continuing = false;
-    const pathData = [];
-    for (const point of coords) {
-      if (!point) { continuing = false; continue; }
-      pathData.push(`${continuing ? 'L' : 'M'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`);
-      continuing = true;
-    }
-    const path = document.createElementNS(NS, 'path');
-    path.setAttribute('d', pathData.join(' '));
-    path.setAttribute('class', 'health-analytics-trend-line');
-    svg.appendChild(path);
-    for (const point of coords) {
-      if (!point) continue;
+    const path = document.createElementNS(NS, 'path'); let continuing = false; const pathData = [];
+    for (const [index, point] of points.entries()) {
+      if (!point.checks) { continuing = false; continue; }
+      const x = points.length === 1 ? 334 : 48 + index * 572 / (points.length - 1), rate = point.failures / point.checks * 100, y = 150 - rate * 1.3;
+      pathData.push(`${continuing ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`); continuing = true;
       const circle = document.createElementNS(NS, 'circle');
-      circle.setAttribute('cx', point.x.toFixed(1)); circle.setAttribute('cy', point.y.toFixed(1)); circle.setAttribute('r', '3.5');
-      circle.setAttribute('class', 'health-analytics-trend-point');
-      const pointTitle = document.createElementNS(NS, 'title');
-      pointTitle.textContent = point.description;
-      circle.appendChild(pointTitle);
-      svg.appendChild(circle);
+      circle.setAttribute('cx', x.toFixed(1)); circle.setAttribute('cy', y.toFixed(1)); circle.setAttribute('r', '4'); circle.setAttribute('class', 'health-analytics-failure-point');
+      const pointTitle = document.createElementNS(NS, 'title'); pointTitle.textContent = dailyFailureLabel(point); circle.appendChild(pointTitle); svg.appendChild(circle);
     }
-    const xAxis = node('div', 'health-analytics-axis-x' + (rows.length < 2 ? ' is-single' : ''));
-    for (const index of rows.length < 2 ? [0] : [0, rows.length - 1]) {
-      xAxis.appendChild(node('span', 'health-analytics-axis-label', safeText(rows[index].day, 10)));
+    path.setAttribute('d', pathData.join(' ')); path.setAttribute('class', 'health-analytics-failure-line'); svg.appendChild(path); parent.appendChild(svg);
+    const dates = element('div', 'health-analytics-trend-dates'); dates.append(element('span', '', points[0].day), element('span', '', points.at(-1).day)); parent.appendChild(dates);
+    const details = element('details', 'health-analytics-history-details'); details.appendChild(element('summary', '', '查看每日样本（' + points.filter(point => point.checks).length + ' 天有记录）'));
+    const list = element('ul', 'health-analytics-trend-list');
+    for (const point of points) list.appendChild(element('li', '', dailyFailureLabel(point)));
+    details.appendChild(list); parent.appendChild(details);
+    const checks = points.reduce((sum, point) => sum + point.checks, 0), failures = points.reduce((sum, point) => sum + point.failures, 0);
+    const observed = points.filter(point => point.checks > 0);
+    if (!failures) parent.appendChild(element('p', 'health-analytics-trend-summary', '所选窗口的有效历史未记录失败。'));
+    else {
+      const peak = observed.reduce((highest, point) => point.failures / point.checks > highest.failures / highest.checks ? point : highest);
+      parent.appendChild(element('p', 'health-analytics-trend-summary', `样本内失败比例最高：${dailyFailureLabel(peak)}。样本数量有限，不代表长期可用率。`));
     }
-    chart.append(svg, yAxis, xAxis);
-    container.appendChild(chart);
-    const latest = rows.slice(-7);
-    const list = node('div', 'health-analytics-trend-list');
-    for (const item of latest) {
-      const rate = item.alive_pct === null || !Number.isFinite(item.alive_pct) ? '暂无检测' : `${number.format(item.alive_pct)}% 存活`;
-      list.appendChild(node('span', '', `${safeText(item.day, 10)} · ${rate} · ${number.format(safeCount(item.checks))} 次`));
+    parent.appendChild(element('p', 'health-analytics-note', `窗口内 ${checks} 次有效记录，${failures} 次失败；${points.filter(point => point.checks).length} 天有样本。点的比例以当天记录数为分母，不代表完整每日可用率。`));
+    const volumes = element('div', 'health-analytics-volumes'); volumes.setAttribute('aria-hidden', 'true');
+    const maximum = Math.max(...points.map(point => point.checks), 1);
+    for (const point of points) {
+      const bar = element('span', 'health-analytics-volume' + (point.checks ? '' : ' is-empty'));
+      bar.setAttribute('style', 'height:' + Math.round(point.checks / maximum * 36) + 'px'); volumes.appendChild(bar);
     }
-    container.appendChild(list);
+    parent.append(element('p', 'health-analytics-note', '每日样本量（与上方日期对齐；详细数量见“查看每日样本”）'), volumes);
   }
 
-  function render(data) {
-    if (!controls || !authorized()) return;
-    const report = record(data);
-    const status = record(report.status), latency = record(report.latency);
-    controls.metrics.replaceChildren();
-    addMetric(controls.metrics, '节点存活率', report.alive_pct === null ? '—' : `${number.format(safeCount(report.alive_pct))}%`, `${number.format(safeCount(report.checked))} 个已检测`);
-    addMetric(controls.metrics, '平均延迟', latency.avg_ms === null ? '—' : `${number.format(safeCount(latency.avg_ms))} ms`, `${number.format(safeCount(latency.count))} 个有效样本`);
-    addMetric(controls.metrics, 'P95 延迟', latency.p95_ms === null ? '—' : `${number.format(safeCount(latency.p95_ms))} ms`,
-      latency.min_ms === null ? '暂无有效延迟' : `范围 ${number.format(safeCount(latency.min_ms))}–${number.format(safeCount(latency.max_ms))} ms`);
-    addMetric(controls.metrics, '当前库存', number.format(safeCount(report.total)),
-      `${number.format(safeCount(status.disabled))} 个已禁用`);
-    const generatedAt = safeText(report.generated_at, 64);
-    const generatedTime = generatedAt ? new Date(generatedAt) : null;
-    const updated = generatedTime && Number.isFinite(generatedTime.getTime())
-      ? ` · 更新于 ${generatedTime.toLocaleString('zh-CN', { hour12: false })}` : '';
-    controls.status.textContent = `按最近 ${number.format(safeCount(report.days))} 天测活历史汇总${updated}`;
-    drawTrend(controls.trendChart, report.trend);
-
-    controls.countrySection.replaceChildren(node('h3', '', '地区健康'));
-    const countries = Array.isArray(report.countries) ? report.countries.slice(0, 50) : [];
-    if (!countries.length) controls.countrySection.appendChild(node('p', 'empty-mini', '暂无地区数据'));
-    for (const item of countries.slice(0, 10)) {
-      const country = safeText(item.country, 16);
-      const alivePct = typeof item.alive_pct === 'number' && Number.isFinite(item.alive_pct)
-        ? Math.max(0, Math.min(100, item.alive_pct)) : null;
-      const count = safeCount(item.total), rate = alivePct === null ? '—' : `${number.format(alivePct)}%`;
-      const row = onCountry ? node('button', 'health-analytics-row health-analytics-action', '') : node('div', 'health-analytics-row', '');
-      if (onCountry) {
-        row.type = 'button';
-        row.addEventListener('click', () => { if (authorized()) onCountry(country); });
+  function drawSourceComparison(parent, entries) {
+    parent.appendChild(element('p', 'health-analytics-note', '按公开导入类型比较当前快照，非供应商排名。质量条含待评估节点；存活率仅以已检测节点为分母。'));
+    for (const entry of entries) {
+      const row = element('div', 'health-analytics-source-comparison');
+      const heading = element('h4', '', entry.key + ' · ' + entry.count + ' 个节点');
+      const track = element('div', 'health-analytics-quality-stack'); track.setAttribute('aria-hidden', 'true');
+      const descriptions = [];
+      for (const [grade, label] of Object.entries(grades)) {
+        const count = entry.quality[grade];
+        descriptions.push(label + ' ' + count);
+        if (!count) continue;
+        const segment = element('span', 'health-analytics-quality-segment quality-' + grade);
+        segment.setAttribute('style', 'width:' + (count / entry.count * 100).toFixed(2) + '%'); track.appendChild(segment);
       }
-      row.append(node('span', 'health-analytics-row-name', safeText(countryLabel(country)) || country),
-        node('span', 'health-analytics-row-meta', `${number.format(count)} 个 · ${alivePct === null ? '未检测' : `${rate} 存活`}`));
-      if (onCountry) row.title = '筛选此地区节点';
-      controls.countrySection.appendChild(row);
-    }
-
-    controls.reasonSection.replaceChildren(node('h3', '', '失效原因'));
-    const failures = Array.isArray(report.failure_reasons) ? report.failure_reasons.slice(0, 20) : [];
-    if (!failures.length) controls.reasonSection.appendChild(node('p', 'empty-mini', '当前没有记录失效原因'));
-    for (const item of failures.slice(0, 8)) {
-      const reason = safeText(item.reason, 32);
-      const label = Object.hasOwn(REASONS, reason) ? REASONS[reason] : REASONS.other;
-      controls.reasonSection.appendChild(node('div', 'health-analytics-row', `${label} · ${number.format(safeCount(item.count))}`));
-    }
-
-    controls.slowSection.replaceChildren(node('h3', '', '高延迟节点'));
-    const slow = Array.isArray(report.slow_nodes) ? report.slow_nodes.slice(0, 10) : [];
-    if (!slow.length) controls.slowSection.appendChild(node('p', 'empty-mini', '暂无有效延迟样本'));
-    for (const item of slow) {
-      const name = safeText(item.name, 120), country = safeText(item.country, 16);
-      const row = onNode ? node('button', 'health-analytics-row health-analytics-action', '') : node('div', 'health-analytics-row', '');
-      if (onNode) {
-        row.type = 'button';
-        row.addEventListener('click', () => { if (authorized()) onNode(name); });
-      }
-      row.append(node('span', 'health-analytics-row-name', name || country),
-        node('span', 'health-analytics-row-meta', `${number.format(safeCount(item.latency_ms))} ms · ${safeText(countryLabel(country)) || country}`));
-      controls.slowSection.appendChild(row);
-    }
-    controls.refresh.disabled = false;
-  }
-
-  async function refreshData() {
-    if (!api || !controls || !authorized()) { clear(); return; }
-    const request = ++requestId, owner = epoch();
-    controls.status.textContent = '正在读取节点健康分析';
-    controls.refresh.disabled = true;
-    try {
-      const response = await api(`/api/analytics/health?days=${days}`);
-      if (request !== requestId || owner !== epoch() || !authorized()) return;
-      render(response.analytics);
-    } catch (_) {
-      if (request === requestId && owner === epoch() && authorized()) {
-        controls.status.textContent = '分析暂时不可用，请稍后重试';
-        controls.refresh.disabled = false;
-      }
+      row.append(heading, track, element('p', 'health-analytics-source-grades', descriptions.join(' · ')),
+        element('p', 'health-analytics-note', '有效评分覆盖 ' + Math.round(entry.scored / entry.count * 100) + '%；' + (entry.checked ? '当前已检测存活率 ' + Math.round(entry.alive / entry.checked * 100) + '%（' + entry.alive + '/' + entry.checked + '）' : '尚无已检测节点')));
+      parent.appendChild(row);
     }
   }
 
-  function bind(options) {
-    api = typeof options?.api === 'function' ? options.api : null;
-    authorized = typeof options?.authorized === 'function' ? options.authorized : () => false;
-    epoch = typeof options?.epoch === 'function' ? options.epoch : () => 0;
-    onCountry = typeof options?.onCountry === 'function' ? options.onCountry : null;
-    onNode = typeof options?.onNode === 'function' ? options.onNode : null;
-    countryLabel = typeof options?.countryLabel === 'function' ? options.countryLabel : value => value;
+  function render(input) {
+    if (!allowed() || owner !== epoch()) { clear(); return; }
+    if (!controls) return;
+    const renderOwner = owner;
+    const report = analyze(Array.isArray(input) ? input : input?.nodes || nodes, Date.now(), days);
+    controls.content.replaceChildren(); controls.button.disabled = controls.select.disabled = false;
+    controls.status.textContent = `当前已加载列表 ${report.total} 个节点；历史窗口 ${days} 天、每节点最多 14 条有效 TCP 测活记录。评分与列表一致，不代表长期可用率或实际网速。`;
+    if (!report.total) { controls.content.appendChild(element('p', 'health-analytics-empty', '当前列表没有节点。导入节点或调整节点筛选后，分析会随列表更新。')); return; }
+    const metrics = element('div', 'health-analytics-metrics');
+    for (const [name, value, detail] of [['当前列表', String(report.total), '沿用当前搜索、状态及地区结果'], ['已检测存活率', report.checked ? Math.round(report.alive / report.checked * 100) + '%' : '—', report.checked + ' 个已检测'], ['平均 TCP 延迟', report.average === null ? '—' : report.average + ' ms', '仅当前存活节点有效延迟'], ['待评估', String(report.quality.unknown), '缺少有效测活证据']]) {
+      const metric = element('div', 'health-analytics-metric'); metric.append(element('span', 'health-analytics-metric-label', name), element('strong', 'health-analytics-metric-value', value), element('span', 'health-analytics-metric-detail', detail)); metrics.appendChild(metric);
+    }
+    controls.content.appendChild(metrics);
+    const grid = element('div', 'health-analytics-grid'), quality = section('质量分布');
+    bars(quality, Object.entries(report.quality).map(([grade, count]) => ({ grade, label: grades[grade], count })), report.total);
+    if (report.quality.unknown === report.total) quality.appendChild(element('p', 'health-analytics-empty', '全部节点待评估；运行测活后可查看质量分布。'));
+    const protocol = section('协议构成'); bars(protocol, report.protocols, report.total);
+    const origin = section('来源构成'); bars(origin, report.sources, report.total); origin.appendChild(element('p', 'health-analytics-note', '来源按公开类型归类，不区分供应商，也不评价来源质量。'));
+    grid.append(quality, protocol, origin); controls.content.appendChild(grid);
+    const comparison = section('来源类型健康对比'); drawSourceComparison(comparison, report.sourceHealth); controls.content.appendChild(comparison);
+    const trend = section('近期失败趋势'); drawTrend(trend, report.trend); controls.content.appendChild(trend);
+    const lower = element('div', 'health-analytics-grid'), countries = section('地区健康'), slow = section('高延迟节点');
+    for (const place of report.countries.slice(0, 10)) {
+      const row = element(deps.onCountry ? 'button' : 'div', 'health-analytics-row' + (deps.onCountry ? ' health-analytics-action' : ''));
+      if (deps.onCountry) { row.type = 'button'; row.addEventListener('click', () => { if (allowed() && renderOwner === epoch()) deps.onCountry(place.key); }); }
+      row.append(element('span', 'health-analytics-row-name', deps.countryLabel ? safeText(deps.countryLabel(place.key)) : place.key), element('span', 'health-analytics-row-meta', `${place.count} 个 · ${place.checked ? Math.round(place.alive / place.checked * 100) + '% 存活' : '未检测'}`)); countries.appendChild(row);
+    }
+    if (!report.slow.length) slow.appendChild(element('p', 'health-analytics-empty', '暂无有效延迟样本'));
+    for (const item of report.slow) {
+      const row = element(deps.onNode ? 'button' : 'div', 'health-analytics-row' + (deps.onNode ? ' health-analytics-action' : ''));
+      if (deps.onNode) { row.type = 'button'; row.addEventListener('click', () => { if (allowed() && renderOwner === epoch()) deps.onNode(item.name); }); }
+      row.append(element('span', 'health-analytics-row-name', item.name), element('span', 'health-analytics-row-meta', item.ms + ' ms')); slow.appendChild(row);
+    }
+    lower.append(countries, slow); controls.content.appendChild(lower);
   }
 
-  window.SubHubHealthAnalytics = Object.freeze({ bind, mount, refresh: refreshData, render, clear });
+  function updateNodes(input) { if (!allowed()) { clear(); return; } nodes = Array.isArray(input) ? input : []; owner = epoch(); render(nodes); }
+  function refresh() { if (!allowed()) { clear(); return; } if (typeof deps.getNodes === 'function') updateNodes(deps.getNodes()); else if (owner === epoch()) render(nodes); else clear(); }
+  function bind(options) { clear(); deps = options || {}; }
+  window.SubHubHealthAnalytics = Object.freeze({ bind, mount, refresh, render, clear, updateNodes, analyze });
 })();

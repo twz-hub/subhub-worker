@@ -50,7 +50,9 @@ function fixture() {
     ${section('async function api(path, opts) {', 'let setupRequired = false;')}
     ${section('let setupRequired = false;', 'function renderAuthMode() {')}
     ${section('function post(path, body) {', 'function toast(')}
+    ${section('function importCount(value)', '\nfunction classifyPasteContent(')}
     ${section('/* 订阅源列表 */', 'function fmtBytes(')}
+    ${section('const sourceSyncFeedback = new Map();', "$('#subSourceList').addEventListener")}
     ${section("$('#subSourceList').addEventListener", '/* ---------------- 订阅生成 ---------------- */')}
     return { api, loadSubs, expire: showAuthMask,
       get epoch() { return authEpoch; }, get busy() { return subActionBusy; } };

@@ -23,6 +23,7 @@ function harness() {
   const focusin = new Set<(event: any) => void>();
   const document = {
     activeElement: null as any,
+    createElement: (tag: string) => node('generated-' + tag),
     addEventListener(type: string, callback: any) { (type === 'keydown' ? keydown : focusin).add(callback); },
     removeEventListener(type: string, callback: any) { (type === 'keydown' ? keydown : focusin).delete(callback); },
   };
@@ -30,7 +31,9 @@ function harness() {
   function node(id: string, parentElement: any = null) {
     const handlers = new Map<string, (event: any) => any>();
     const item: any = {
-      id, parentElement, children: [], hidden: false, inert: false, disabled: false, style: { zIndex: '' },
+      id, ownerDocument: document, parentElement, children: [], hidden: false, inert: false, disabled: false, style: { zIndex: '' },
+      append(...children: any[]) { item.children.push(...children); }, appendChild(child: any) { item.children.push(child); return child; },
+      replaceChildren(...children: any[]) { item.children = children; }, setAttribute() {}, get childElementCount() { return item.children.length; },
       isConnected: true, value: '', textContent: '', innerHTML: '',
       addEventListener(type: string, callback: any) { handlers.set(type, callback); },
       click() { if (!item.closest() && !item.disabled) return item.onclick?.() ?? handlers.get('click')?.({ target: item }); },
@@ -67,6 +70,7 @@ function harness() {
     'detailCopyJson', 'detailCopy', 'detailSaveGroup']) node(id, nodes.get('#detailMask'));
   for (const id of ['backupClose', 'backupList']) node(id, nodes.get('#backupMask'));
   node('btnManageBackups', main);
+  node('pasteBox', main); node('pasteResult', main);
   for (const id of ['previewTitle', 'previewSummary', 'previewErrors', 'previewList', 'previewGroup',
     'previewCancel', 'previewConfirm']) node(id, nodes.get('#previewMask'));
   for (const id of ['modalTitle', 'modalBody', 'modalOk', 'modalCancel', 'modalInputRow']) node(id, nodes.get('#modalMask'));
@@ -91,6 +95,7 @@ function harness() {
     toast: (message: string) => messages.push(message), fmtBytes: String, esc: String,
     loadSubs() {}, loadCountries() {}, refreshSummary() {}, showNodeResults() {},
     setTimeout, clearTimeout,
+    debounce: (handler: unknown) => handler,
   };
   const actions = runInNewContext(
     section('function confirmModal(', 'async function copyText(') +
@@ -98,7 +103,7 @@ function harness() {
     section('let importPreviewOpen = false;', "$('#btnImportPaste').addEventListener") +
     section('async function openBackupManager()', "$('#backupList').addEventListener") +
     section('/* Escape only closes the top dialog', 'setInterval(() => {') +
-    ';({ openDetail, openBackupManager, closeDetail, closeDialogFocus, previewImport, confirmModal })', context);
+    ';({ openDetail, openBackupManager, closeDetail, closeDialogFocus, previewImport, confirmModal, promptModal })', context);
   opener.focus();
   return { ...actions, main, element, document, context, messages, keydown, focusin,
     replaceOpener() {
@@ -109,14 +114,37 @@ function harness() {
     },
     resolveBackup: () => backup.resolve({ backups: [] }), resolveDetail: () => detail.resolve({ node: syntheticNode }),
     resolvePreview: () => preview.resolve(previewData), resolveImport: () => importing.resolve({ added: 1, skipped: 0 }),
-    key(key: string, shiftKey = false) {
-      const event = { key, shiftKey, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    key(key: string, shiftKey = false, overrides = {}) {
+      const event = { key, shiftKey, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...overrides };
+      document.activeElement?.onkeydown?.(event);
       for (const callback of [...keydown]) if (keydown.has(callback)) callback(event);
       return event;
     },
     escape() { return this.key('Escape'); },
   };
 }
+
+test('prompt input ignores composition, repeated and handled keys before a fresh Escape closes the top dialog', async () => {
+  const view = harness();
+  const prompt = view.promptModal('分组', '设置分组', '分组名称', '草稿');
+  const input = view.element('#modalInput');
+  assert.equal(view.document.activeElement, input);
+  for (const key of ['Escape', 'Enter']) {
+    for (const overrides of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { defaultPrevented: true }]) {
+      view.key(key, false, overrides);
+      assert.equal(view.element('#modalMask').hidden, false);
+      assert.equal(input.value, '草稿');
+    }
+  }
+  assert.equal(view.key('Tab').defaultPrevented, true);
+  assert.equal(view.document.activeElement, view.element('#modalOk'));
+  view.key('Tab', true);
+  assert.equal(view.document.activeElement, input);
+  assert.equal(view.escape().defaultPrevented, true);
+  assert.equal(await prompt, null);
+  assert.equal(input.value, '');
+  assert.equal(view.document.activeElement, view.element('#opener'));
+});
 
 test('closing detail restores focus to the same node after a background list refresh replaces its button', async () => {
   const view = harness();

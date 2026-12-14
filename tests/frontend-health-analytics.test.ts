@@ -4,23 +4,17 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../static/health-analytics.js', import.meta.url), 'utf8');
-
+const scoring = readFileSync(new URL('../static/node-quality.js', import.meta.url), 'utf8');
 class ElementStub {
   children: ElementStub[] = [];
   parentNode: ElementStub | null = null;
   listeners = new Map<string, () => unknown>();
   attributes = new Map<string, string>();
-  className = '';
-  id = '';
-  value = '';
-  type = '';
-  selected = false;
-  disabled = false;
-  title = '';
+  className = ''; id = ''; value = ''; type = ''; selected = false; disabled = false;
   private text = '';
   constructor(readonly tagName: string) {}
   set textContent(value: string) { this.text = value; this.replaceChildren(); }
-  get textContent() { return this.text + this.children.map(child => child.textContent).join(''); }
+  get textContent(): string { return this.text + this.children.map(child => child.textContent).join(''); }
   setAttribute(key: string, value: string) { this.attributes.set(key, value); }
   appendChild(child: ElementStub) { child.parentNode = this; this.children.push(child); return child; }
   append(...children: ElementStub[]) { for (const child of children) this.appendChild(child); }
@@ -29,142 +23,183 @@ class ElementStub {
   addEventListener(type: string, callback: () => unknown) { this.listeners.set(type, callback); }
   click() { return this.listeners.get('click')?.(); }
 }
-
-function fixture() {
-  const window = {} as { SubHubHealthAnalytics?: any };
-  runInNewContext(source, { window, document: {
+function fixture(options: any = {}) {
+  const window = {} as any;
+  runInNewContext(scoring + '\n' + source, { window, document: {
     createElement: (name: string) => new ElementStub(name),
     createElementNS: (_namespace: string, name: string) => new ElementStub(name),
-  } });
-  return window.SubHubHealthAnalytics;
+  }, fetch: () => { throw Error('Unexpected network request'); } });
+  const analytics = window.SubHubHealthAnalytics;
+  analytics.bind({ authorized: () => true, ...options });
+  const root = analytics.mount(new ElementStub('main')) as ElementStub;
+  return { analytics, root };
 }
-
 function find(root: ElementStub, predicate: (node: ElementStub) => boolean): ElementStub | undefined {
   if (predicate(root)) return root;
-  for (const child of root.children) {
-    const result = find(child, predicate);
-    if (result) return result;
-  }
+  for (const child of root.children) { const result = find(child, predicate); if (result) return result; }
 }
+const checked = new Date().toISOString();
+const healthy = { name: '<img src=x>', country: 'JP', source: 'subscription', type: 'vless', status: 'alive', latency_ms: 22,
+  last_check: checked, history: Array.from({ length: 3 }, () => ({ t: checked, ok: 1, ms: 22 })) };
 
-function renderReport(report: Record<string, unknown>) {
-  const analytics = fixture();
-  analytics.bind({ authorized: () => true });
-  const root = analytics.mount(new ElementStub('main')) as ElementStub;
-  analytics.render(report);
-  return root;
-}
-
-test('analytics view mounts accessible controls and renders summaries as text', async () => {
-  const analytics = fixture();
-  let called = '';
+test('local analytics shares quality scores, renders accessible text and never requests data', () => {
+  let requests = 0;
   const navigated: string[] = [];
-  analytics.bind({ api: async (path: string) => {
-    called = path;
-    return { analytics: { days: 7, generated_at: '2026-12-05T12:00:00Z', total: 1, checked: 1, alive_pct: 100,
-      status: { alive: 1, dead: 0, unknown: 0, checking: 0, disabled: 0 },
-      latency: { count: 1, avg_ms: 22, p50_ms: 22, p95_ms: 22, min_ms: 22, max_ms: 22 },
-      trend: [{ day: '2026-12-05', checks: 1, alive: 1, dead: 0, skipped: 0, alive_pct: 100, avg_latency_ms: 22 }],
-      countries: [{ country: 'JP', total: 1, alive: 1, alive_pct: 100 }],
-      failure_reasons: [], slow_nodes: [{ name: '<img src=x>', country: 'JP', latency_ms: 22 }] } };
-  }, authorized: () => true, epoch: () => 1, onCountry: (country: string) => navigated.push(country) });
-  const parent = new ElementStub('main');
-  const root = analytics.mount(parent) as ElementStub;
-  await analytics.refresh();
-
-  assert.equal(called, '/api/analytics/health?days=14');
-  assert.equal(root.attributes.get('aria-labelledby'), 'healthAnalyticsTitle');
-  assert.match(root.textContent, /节点存活率100%/);
-  assert.match(root.textContent, /22 ms/);
-  assert.match(root.textContent, /<img src=x>/);
-  assert.doesNotMatch(source, /\.innerHTML\s*=|insertAdjacentHTML/);
-  const country = find(root, node => node.className.includes('health-analytics-action') && node.textContent.includes('JP'));
-  await country?.click();
-  assert.deepEqual(navigated, ['JP']);
-
-  analytics.clear();
-  assert.match(root.textContent, /分析暂不可用/);
-  assert.equal(root.children.some(node => node.className === 'health-analytics-trend'), false);
-});
-
-test('analytics view does not request or render data after authorization is lost', async () => {
-  const analytics = fixture();
-  let allowed = false, requests = 0;
-  analytics.bind({ api: async () => { requests++; return { analytics: { total: 0 } }; }, authorized: () => allowed, epoch: () => 1 });
-  const root = analytics.mount(new ElementStub('main')) as ElementStub;
-  await analytics.refresh();
+  const { analytics, root } = fixture({ getNodes: () => [healthy], api: () => { requests++; },
+    countryLabel: () => '日本', onCountry: (country: string) => navigated.push(country) });
   assert.equal(requests, 0);
-  assert.match(root.textContent, /分析暂不可用/);
-  allowed = true;
-  await analytics.refresh();
-  assert.equal(requests, 1);
-  allowed = false;
-  analytics.clear();
-  assert.match(root.textContent, /分析暂不可用/);
-});
-
-test('analytics trend uses a compact empty state when every day is missing a rate', () => {
-  const root = renderReport({ trend: [
-    { day: '2026-12-01', checks: 0, alive_pct: null },
-    { day: '2026-12-02', checks: 2, alive_pct: null },
-  ] });
-  assert.match(root.textContent, /所选周期内暂无有效测活历史/);
-  assert.equal(find(root, node => node.tagName === 'svg'), undefined);
-  assert.equal(find(root, node => node.className === 'health-analytics-trend-list'), undefined);
-});
-
-test('analytics trend labels its axes and breaks its line across days without measurements', () => {
-  const root = renderReport({ trend: [
-    { day: '2026-12-01', checks: 1, alive_pct: 100 },
-    { day: '2026-12-02', checks: 1, alive_pct: 50 },
-    { day: '2026-12-03', checks: 0, alive_pct: null },
-    { day: '2026-12-04', checks: 1, alive_pct: 0 },
-  ] });
-  const path = find(root, node => node.tagName === 'path');
-  assert.equal(path?.attributes.get('d'), 'M80.0 24.0 L261.3 90.0 M624.0 156.0');
-  for (const label of ['100%', '50%', '0%', '2026-12-01', '2026-12-04']) {
-    assert.ok(find(root, node => node.tagName === 'span' && node.className === 'health-analytics-axis-label' && node.textContent === label));
-  }
-  assert.equal(find(root, node => node.tagName === 'text'), undefined);
-  assert.ok(find(root, node => node.tagName === 'title' && node.textContent === '2026-12-02 · 50% 存活 · 1 次'));
-  assert.ok(find(root, node => node.tagName === 'span' && node.textContent === '2026-12-03 · 暂无检测 · 0 次'));
-});
-
-test('analytics generation time follows the local Chinese date format and omits invalid timestamps', () => {
-  const generatedAt = '2026-12-05T12:00:00Z';
-  const root = renderReport({ days: 14, generated_at: generatedAt });
-  const formatted = new Date(generatedAt).toLocaleString('zh-CN', { hour12: false });
-  assert.ok(root.textContent.includes(`按最近 14 天测活历史汇总 · 更新于 ${formatted}`));
-  assert.ok(!root.textContent.includes(generatedAt));
-  const invalid = renderReport({ days: 7, generated_at: '<img src=x>' });
-  assert.match(invalid.textContent, /按最近 7 天测活历史汇总/);
-  assert.doesNotMatch(invalid.textContent, /更新于|Invalid Date|undefined|<img src=x>/);
-});
-
-test('analytics country labels are localized while country navigation keeps the original key', async () => {
-  const analytics = fixture();
-  const navigated: string[] = [];
-  analytics.bind({ authorized: () => true, countryLabel: (country: string) => country === 'JP' ? '日本' : country,
-    onCountry: (country: string) => navigated.push(country) });
-  const root = analytics.mount(new ElementStub('main')) as ElementStub;
-  analytics.render({ countries: [{ country: 'JP', total: 1, alive_pct: null }],
-    slow_nodes: [{ name: 'Tokyo', country: 'JP', latency_ms: 15 }] });
-  const country = find(root, node => node.className.includes('health-analytics-action') && node.textContent.startsWith('日本'));
-  assert.ok(country);
-  assert.match(country.textContent, /1 个 · 未检测/);
-  assert.match(root.textContent, /15 ms · 日本/);
-  await country.click();
+  assert.equal(root.attributes.get('aria-labelledby'), 'healthAnalyticsTitle');
+  assert.match(root.textContent, /当前已加载列表 1 个节点/);
+  for (const text of ['质量分布', '优秀1 个', '协议构成', 'vless', '来源构成', '订阅来源', '22 ms', '<img src=x>', '每节点最多 14 条', '日本']) assert.ok(root.textContent.includes(text), text);
+  assert.doesNotMatch(source, /\.innerHTML\s*=|insertAdjacentHTML|\bfetch\s*\(|\/api\//);
+  find(root, node => node.className.includes('health-analytics-action') && node.textContent.startsWith('日本'))?.click();
   assert.deepEqual(navigated, ['JP']);
+  analytics.refresh(); assert.equal(requests, 0);
 });
 
-test('analytics treats missing or invalid country rates as not detected', () => {
-  const root = renderReport({ countries: [
-    { country: 'JP', total: 1 },
-    { country: 'US', total: 2, alive_pct: Number.NaN },
-    { country: 'DE', total: 3, alive_pct: 150 },
-  ] });
-  assert.match(root.textContent, /1 个 · 未检测/);
-  assert.match(root.textContent, /2 个 · 未检测/);
-  assert.match(root.textContent, /3 个 · 100% 存活/);
-  assert.doesNotMatch(root.textContent, /NaN/);
+test('empty and all-unmeasured nodes show honest compact states without a fake trend', () => {
+  const { analytics, root } = fixture({ getNodes: () => [] });
+  assert.match(root.textContent, /当前列表没有节点/);
+  analytics.updateNodes([{ type: 'hysteria2', status: 'unknown', history: [], source: 'https://secret.invalid/token' }]);
+  assert.match(root.textContent, /全部节点待评估/);
+  assert.match(root.textContent, /所选窗口内暂无有效测活历史/);
+  assert.match(root.textContent, /其他来源/);
+  assert.doesNotMatch(root.textContent, /secret.invalid|token|NaN|Infinity/);
+  assert.equal(find(root, node => node.tagName === 'svg'), undefined);
+});
+
+test('authorization loss and epoch changes clear cached nodes and block old navigation controls', () => {
+  let allowed = true, epoch = 1, navigations = 0;
+  const { analytics, root } = fixture({ authorized: () => allowed, epoch: () => epoch, getNodes: () => [healthy], onNode: () => navigations++ });
+  const old = find(root, node => node.className.includes('health-analytics-action') && node.textContent.includes('<img'));
+  epoch++; old?.click(); assert.equal(navigations, 0);
+  analytics.render([healthy]); assert.match(root.textContent, /分析暂不可用/);
+  analytics.updateNodes([{ ...healthy, name: 'New session' }]); old?.click(); assert.equal(navigations, 0);
+  allowed = false; analytics.updateNodes([healthy]); analytics.refresh();
+  assert.match(root.textContent, /分析暂不可用/);
+  assert.doesNotMatch(root.textContent, /<img|22 ms/);
+});
+
+test('trend aggregates only the last fourteen valid samples and matches skipped-record semantics', () => {
+  const { analytics } = fixture();
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const report = analytics.analyze([{ ...healthy, history: [
+    { t: '2026-12-10 20:00:00', ok: 0 },
+    ...Array.from({ length: 10 }, () => ({ t: '2026-12-12 20:00:00', ok: 1 })),
+    { t: '2026-12-12 20:00:00', ok: 0, reason: 'dns' },
+    { t: '2026-12-12 20:00:00', ok: 0, reason: 'udp_unsupported' },
+    { t: '2099-01-01T00:00:00Z', ok: 0 },
+    { t: 'bad', ok: 0 },
+  ] }], now, 14);
+  assert.equal(report.trend.length, 14);
+  assert.equal(report.trend[0].day, '2026-11-29');
+  assert.equal(report.trend.at(-1).day, '2026-12-12');
+  const active = report.trend.find((point: any) => point.day === '2026-12-12');
+  assert.equal(active?.checks, 10);
+  assert.equal(active?.failures, 0);
+});
+
+test('trend fills each selected calendar window while keeping sample-free days disconnected', () => {
+  const { analytics } = fixture();
+  const now = Date.parse('2026-12-12T12:00:00Z');
+  const node = { ...healthy, history: [
+    { t: '2026-12-01 20:00:00', ok: 0 },
+    { t: '2026-12-12 20:00:00', ok: 1 },
+  ] };
+  for (const [period, firstDay] of [[7, '2026-12-06'], [14, '2026-11-29'], [30, '2026-11-13']] as const) {
+    const report = analytics.analyze([node], now, period);
+    assert.equal(report.trend.length, period);
+    assert.equal(report.trend[0].day, firstDay);
+    assert.equal(report.trend.at(-1).day, '2026-12-12');
+    assert.equal(report.trend.find((point: any) => point.day === '2026-12-11')?.checks, 0);
+    assert.equal(report.trend.find((point: any) => point.day === '2026-12-12')?.checks, 1);
+    assert.equal(report.trend.reduce((sum: number, point: any) => sum + point.checks, 0), period === 7 ? 1 : 2);
+  }
+});
+
+test('single-node history displays an SVG point and keyboard-accessible daily sample details', () => {
+  const { analytics, root } = fixture(); analytics.updateNodes([healthy]);
+  const svg = find(root, node => node.tagName === 'svg');
+  assert.equal(svg?.attributes.get('role'), 'img');
+  assert.ok(find(root, node => node.tagName === 'circle'));
+  assert.ok(find(root, node => node.tagName === 'summary' && node.textContent.includes('查看每日样本')));
+  assert.ok(find(root, node => node.tagName === 'title' && node.textContent.includes('0/3 次失败')));
+});
+
+test('daily sample details, chart and peak preserve partial failure rates near zero and one hundred', () => {
+  const { analytics, root } = fixture();
+  for (const [failures, checks, share] of [[1, 2001, '<0.1%'], [2000, 2001, '>99.9%'], [1, 3, '33.3%'], [3, 3, '100%'], [0, 3, '0%']] as const) {
+    const history = Array.from({ length: checks }, (_, index) => ({ t: checked, ok: index < failures ? 0 : 1 }));
+    const nodes = [];
+    for (let index = 0; index < history.length; index += 14) nodes.push({ ...healthy, history: history.slice(index, index + 14) });
+    analytics.updateNodes(nodes);
+    const label = `${failures}/${checks} 次失败（${share}）`;
+    const details = find(root, node => node.className === 'health-analytics-trend-list');
+    assert.ok(details?.children.some(row => row.textContent.endsWith(label)), label);
+    assert.ok(details?.children.some(row => row.textContent.endsWith('无样本')));
+    assert.ok(find(root, node => node.tagName === 'title' && node.textContent.endsWith(label)));
+    const peak = find(root, node => node.className === 'health-analytics-trend-summary');
+    assert.ok(peak?.textContent.includes(failures ? label : '未记录失败'));
+  }
+});
+
+test('local aggregation bounds history work for five thousand nodes and does not mutate inventory', () => {
+  const { analytics } = fixture();
+  const nodes = Array.from({ length: 5000 }, (_, index) => ({ ...healthy, name: 'Node ' + index }));
+  const original = JSON.stringify(nodes[0]);
+  const report = analytics.analyze(nodes);
+  assert.equal(report.total, 5000);
+  assert.equal(report.quality.excellent, 5000);
+  assert.equal(report.trend.reduce((total: number, point: any) => total + point.checks, 0), 15000);
+  assert.equal(JSON.stringify(nodes[0]), original);
+});
+
+test('source comparison keeps quality coverage separate from checked-node availability', () => {
+  const { analytics, root } = fixture();
+  const nodes = [healthy, { ...healthy, name: 'Unchecked', status: 'unknown', latency_ms: null, last_check: null, history: [] },
+    { ...healthy, source: 'manual', status: 'dead' }];
+  const report = analytics.analyze(nodes);
+  const subscription = report.sourceHealth.find((entry: any) => entry.key === '订阅来源');
+  assert.equal(subscription.count, 2);
+  assert.equal(subscription.checked, 1);
+  assert.equal(subscription.alive, 1);
+  assert.equal(subscription.scored, 1);
+  assert.equal(subscription.quality.unknown, 1);
+  analytics.updateNodes(nodes);
+  assert.match(root.textContent, /来源类型健康对比/);
+  assert.match(root.textContent, /有效评分覆盖 50%/);
+  assert.match(root.textContent, /当前已检测存活率 100%（1\/1）/);
+  assert.match(root.textContent, /非供应商排名/);
+});
+
+test('source comparison anonymizes arbitrary legacy origins and includes empty quality evidence', () => {
+  const { analytics, root } = fixture();
+  analytics.updateNodes([{ source: 'https://private.invalid/secret', status: 'unknown', type: 'vless' }]);
+  assert.match(root.textContent, /其他来源 · 1 个节点/);
+  assert.match(root.textContent, /有效评分覆盖 0%/);
+  assert.match(root.textContent, /尚无已检测节点/);
+  assert.doesNotMatch(root.textContent, /private.invalid|secret|NaN|Infinity/);
+});
+
+test('failure trend includes accessible sample totals and decorative sample-volume bars', () => {
+  const { analytics, root } = fixture();
+  analytics.updateNodes([healthy]);
+  assert.match(root.textContent, /窗口内 3 次有效记录，0 次失败/);
+  assert.match(root.textContent, /所选窗口的有效历史未记录失败/);
+  assert.match(root.textContent, /不代表完整每日可用率/);
+  const volume = find(root, node => node.className === 'health-analytics-volumes');
+  assert.equal(volume?.attributes.get('aria-hidden'), 'true');
+  assert.equal(volume?.children.length, 14);
+});
+
+test('failure trend names the highest observed failure day and explains sample limits', () => {
+  const { analytics, root } = fixture();
+  const day = new Date().toISOString().slice(0, 10);
+  analytics.updateNodes([{ ...healthy, history: [
+    { t: day + ' 08:00:00', ok: 0 }, { t: day + ' 09:00:00', ok: 1 },
+  ] }]);
+  assert.match(root.textContent, new RegExp(`样本内失败比例最高：${day} · 1/2 次失败（50%）`));
+  assert.match(root.textContent, /样本数量有限，不代表长期可用率/);
+  analytics.updateNodes([{ ...healthy, history: [] }]);
+  assert.match(root.textContent, /所选窗口内暂无有效测活历史/);
 });

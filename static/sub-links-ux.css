@@ -1,0 +1,134 @@
+.sub-links-ux {
+  margin-top: 18px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel, var(--card));
+}
+
+.sub-links-ux-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.sub-links-ux-warn {
+  font-size: .8rem;
+  color: var(--warn, #b45309);
+  font-weight: 600;
+}
+
+.sub-links-ux-controls {
+  margin-bottom: 10px;
+}
+
+.sub-links-ux-field {
+  display: grid;
+  gap: 6px;
+  max-width: 360px;
+}
+
+.sub-links-ux-field select {
+  min-height: 44px;
+  width: 100%;
+}
+
+.sub-links-ux-formats,
+.sub-links-ux-actions,
+.sub-links-guide-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.sub-links-ux-formats .btn,
+.sub-links-ux-actions .btn,
+.sub-links-guide-tabs .btn {
+  min-height: 44px;
+}
+
+.sub-links-ux-formats .btn.is-active,
+.sub-links-guide-tabs .btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent-2, var(--accent));
+}
+
+.sub-links-ux-url {
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, transparent);
+  font-size: .84rem;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.sub-links-ux-url:focus-visible,
+.sub-links-ux button:focus-visible,
+.sub-links-ux select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sub-links-ux-status {
+  min-height: 1.2em;
+  margin: 0 0 10px;
+  color: var(--muted, var(--text-dim));
+  font-size: .84rem;
+}
+
+.sub-links-qr-panel {
+  margin: 10px 0 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface, transparent);
+  text-align: center;
+}
+
+.sub-links-qr-panel svg {
+  width: min(200px, 100%);
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.sub-links-qr-note {
+  margin: 8px 0 0;
+  color: var(--muted, var(--text-dim));
+  font-size: .8rem;
+  overflow-wrap: anywhere;
+}
+
+.sub-links-guide {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.sub-links-guide h4 {
+  margin: 0 0 8px;
+  font-size: .92rem;
+}
+
+.sub-links-guide-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: .84rem;
+  color: var(--text);
+}
+
+.sub-links-guide-steps li {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .sub-links-ux { padding: 12px; }
+  .sub-links-ux-actions .btn { flex: 1 1 140px; }
+}

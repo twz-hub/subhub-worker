@@ -1,0 +1,110 @@
+.connection-notice {
+  position: relative;
+  z-index: 81;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--bg);
+  color: var(--text);
+  border-bottom: 2px solid var(--warn);
+  overflow-wrap: anywhere;
+}
+.connection-notice > span { max-width: 860px; }
+.connection-notice .btn { flex-shrink: 0; min-height: 44px; }
+.connection-notice[data-state="restored"] { border-color: var(--ok); }
+.mobile-page-gesture-toggle { min-height: 44px; }
+.mobile-page-gesture-hint { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
+.mobile-page-gesture-status { flex-basis: 100%; max-width: 38rem; margin: 0; color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
+.mobile-page-gesture-toggle { max-width: 100%; white-space: normal; }
+#nodeWindowControls { touch-action: pan-y pinch-zoom; }
+button:focus-visible, a:focus-visible, input:focus-visible,
+select:focus-visible, textarea:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .btn, .icon-btn, .node-actions .icon-btn, .chip, .country-chip,
+  .quality-badge > summary, .import-tab, .node-name, .nav-item {
+    min-height: 44px;
+    min-width: 44px;
+    touch-action: manipulation;
+  }
+  .icon-btn, .node-actions .icon-btn { width: 44px; height: 44px; flex-shrink: 0; }
+  .input, .select, select, textarea { min-height: 44px; font-size: 16px; }
+  .node-check { min-width: 44px; min-height: 44px; display: flex; align-items: center; justify-content: center; }
+  .node-check input[type="checkbox"], .cb-label input[type="checkbox"] { width: 24px; height: 24px; }
+  .cb-label { min-height: 44px; }
+}
+#nodeBatch > .mobile-batch-handle { display: none; }
+#nodeBatch[data-selected="false"] > .batch-undo:not(:disabled) { display: inline-flex; }
+@media (max-width: 760px) {
+  :focus-visible { scroll-margin-block: 5rem; }
+  main.container { padding-bottom: calc(78px + env(safe-area-inset-bottom)); }
+  main.container:has(#page-nodes:not([hidden]) #nodeBatch[data-selected="true"]) { padding-bottom: calc(90px + env(safe-area-inset-bottom) + min(38dvh, 300px)); }
+  #nodeBatch[data-selected="true"] ~ #nodeList :focus-visible { scroll-margin-block-end: calc(90px + env(safe-area-inset-bottom) + min(38dvh, 300px)); }
+  #nodeBatch[data-selected="true"] {
+    position: fixed;
+    z-index: 80;
+    inset-inline: 0;
+    top: auto;
+    bottom: calc(72px + env(safe-area-inset-bottom));
+    max-height: min(38dvh, 300px);
+    overflow-y: auto;
+    padding: 10px max(12px, env(safe-area-inset-left)) 10px max(12px, env(safe-area-inset-right));
+    border: 1px solid var(--border);
+    border-bottom: 0;
+    border-radius: 14px 14px 0 0;
+    background: var(--panel, var(--bg));
+    box-shadow: 0 -8px 28px rgb(0 0 0 / .2);
+    overscroll-behavior: contain;
+  }
+  #nodeBatch[data-selected="true"] #selInfo { flex: 1 1 100%; }
+  #nodeBatch[data-selected="true"] > .mobile-batch-handle:not([hidden]) { display: flex; flex: 1 1 100%; touch-action: pan-x pinch-zoom; }
+  #nodeBatch[data-selected="true"][data-collapsed="true"] > :not(.mobile-batch-handle) { display: none; }
+  .topbar { padding-top: env(safe-area-inset-top); }
+  .page-head-actions { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+  .modal-mask { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+  .modal { max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); overflow-y: auto; }
+  .panel-regions, .panel-weekly-report { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .panel-regions svg, .panel-weekly-report svg { max-width: 100%; height: auto; }
+  .connection-notice { flex-wrap: wrap; padding: 10px 12px; font-size: 13px; }
+  .connection-notice > span { flex: 1 1 220px; }
+  .node-row { grid-template-columns: 44px minmax(0, 1fr) auto; }
+  .node-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+  .node-name, .node-country-cell, .node-quality-cell, .sub-source-info,
+  .source-sync-feedback, .source-export-form > *, .toolbar > * { min-width: 0; }
+  .node-addr, .sub-source-url, .source-sync-feedback, .modal-body,
+  .preview-errors, .quality-tooltip { overflow-wrap: anywhere; word-break: break-word; }
+  .quality-tooltip { max-width: min(280px, calc(100vw - 90px)); }
+  .toolbar-batch { position: static; flex-wrap: wrap; }
+  .toolbar-batch .btn { white-space: normal; }
+  .modal, .auth-panel { width: 100%; min-width: 0; }
+  .modal-foot .btn { flex: 1 1 120px; }
+  .preview-list, .detail-pre { max-width: 100%; overflow-x: auto; }
+  .nav { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: stretch; min-height: 58px; padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right)); }
+  .nav-item, .nav-item.active { min-width: 48px; min-height: 48px; padding: 5px 3px; gap: 3px; overflow-wrap: anywhere; }
+  .nav-item .nav-label { display: block; max-width: 100%; line-height: 1.15; text-align: center; }
+  .nav-item:focus-visible { z-index: 1; outline: 3px solid var(--accent); outline-offset: -3px; }
+  .nav-badge { top: 1px; right: 12%; margin: 0; }
+  body.role-user .nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .node-row, .node-window-controls, .mobile-page-gesture-toggle { scroll-behavior: auto; transition: none; animation: none; }
+}
+@media (max-width: 380px) {
+  .nav { gap: 1px; padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right)); }
+  .nav-item, .nav-item.active { padding-inline: 1px; font-size: 10px; }
+  .nav-item .nav-label { overflow-wrap: anywhere; }
+  .connection-notice { justify-content: flex-start; }
+  .connection-notice > span { flex-basis: 100%; max-width: none; }
+  .connection-notice .btn { flex: 1 1 100%; }
+  .mobile-page-gesture-toggle { flex: 1 1 100%; }
+  .node-row { grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "check name" "check type" "check address" "check status" "check quality" "check country" "check actions"; }
+  .node-actions { justify-content: flex-start; }
+}
+@media (orientation: landscape) and (max-height: 480px) {
+  .modal { max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+  .connection-notice { padding-block: 6px; }
+}

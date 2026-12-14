@@ -1,0 +1,11 @@
+.panel-shortcuts-v2 { min-width: 0; padding: 16px; margin-block: 16px; border: 1px solid var(--border); border-radius: var(--radius, 12px); }
+.panel-shortcuts-v2 label { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.panel-shortcuts-v2 input { min-height: 44px; min-width: 0; max-width: 100%; }
+.panel-shortcuts-v2 table { width: 100%; border-collapse: collapse; margin-block: 12px; }
+.panel-shortcuts-v2 th, .panel-shortcuts-v2 td { text-align: start; padding: 8px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.panel-shortcuts-v2 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.panel-shortcuts-v2 .shortcut-discovery-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.panel-shortcuts-v2 select { min-height: 44px; max-width: 100%; }
+.panel-shortcuts-v2 .shortcut-discovery-controls label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.panel-shortcuts-v2 .shortcut-practice-progress { overflow-wrap: anywhere; color: var(--text-muted, inherit); }
+@media (max-width: 640px) { .panel-shortcuts-v2 { padding: 12px; } .panel-shortcuts-v2 button { min-height: 48px; width: 100%; white-space: normal; } }

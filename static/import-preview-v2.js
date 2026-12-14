@@ -1,0 +1,332 @@
+'use strict';
+
+(() => {
+  const MAX_ITEMS = 60;
+  const MAX_TEXT = 256;
+  const owners = new WeakMap();
+  const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const text = (value, fallback = '') => typeof value === 'string' && value.length <= MAX_TEXT ? value : fallback;
+  const language = value => value === 'en' ? 'en' : 'zh';
+  const words = (zh, en, lang) => language(lang) === 'en' ? en : zh;
+  const address = item => {
+    if (!item.server) return item.port === null ? '—' : ':' + item.port;
+    const host = item.server.includes(':') && !item.server.startsWith('[') ? '[' + item.server + ']' : item.server;
+    return item.port === null ? host : host + ':' + item.port;
+  };
+
+  function normalize(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+    const count = number(input.count);
+    const added = number(input.new_count);
+    const duplicates = number(input.dup_count);
+    const errors = Array.isArray(input.errors) ? input.errors.slice(0, 50).map(value => text(value, '内容格式无法识别')) : [];
+    const rawItems = Array.isArray(input.items) ? input.items.slice(0, MAX_ITEMS) : [];
+    const items = rawItems.map(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+      return { name: text(item.name, '未命名节点'), type: text(item.type, '未知协议'), server: text(item.server),
+        port: number(item.port), country: text(item.country), duplicate: item.dup === true };
+    }).filter(Boolean);
+    const known = [count, added, duplicates].every(value => value !== null);
+    return { kind: text(input.kind, '未知格式'), count, added, duplicates, errors, items,
+      truncated: (Array.isArray(input.items) && input.items.length > MAX_ITEMS) || (count !== null && count > items.length),
+      countsKnown: known && added + duplicates === count };
+  }
+
+  function conflictTargets(input, data, payload) {
+    if (payload?.mode !== 'text' || payload.source_url || typeof payload.value !== 'string' || data.kind !== 'links' ||
+      !data.countsKnown || data.count > 5000 || !Array.isArray(input.errors) || input.errors.length ||
+      data.items.length !== Math.min(data.count, MAX_ITEMS) || input.items.length !== data.items.length ||
+      !input.items.every(item => typeof item.dup === 'boolean')) return null;
+    const duplicates = data.items.filter(item => item.duplicate).length;
+    if (!duplicates || duplicates > data.duplicates || data.items.length - duplicates > data.added) return null;
+    const lines = payload.value.split('\n', data.count + 1);
+    if (lines.length !== data.count || !lines.every(line => /^[a-z0-9]+:\/\/\S+$/i.test(line.trim()))) return null;
+    const first = new Map(), targets = new Map();
+    data.items.forEach((item, index) => {
+      const link = lines[index].trim();
+      if (!/^(?:ss|vless|trojan|hysteria2?|hy2|tuic|anytls):\/\//i.test(link)) return;
+      const [connection, name] = link.split('#', 2);
+      if (!item.duplicate) first.set(connection, index);
+      else if (name && first.has(connection)) targets.set(index, first.get(connection));
+    });
+    return targets;
+  }
+
+  function conflictControls(parent, data, targets, confirm, lang, current, resetFilters) {
+    const doc = parent.ownerDocument || document;
+    const label = (zh, en) => words(zh, en, lang);
+    const section = doc.createElement('div'); section.className = 'import-preview-conflicts';
+    const note = doc.createElement('p'); note.className = 'import-preview-v2-note';
+    section.appendChild(note); parent.appendChild(section);
+    if (!targets) {
+      note.textContent = label('现有接口保留已有节点，无法覆盖。仅可处理预览中标为重复的本地链接，要求每行一个链接、解析无误且行数与预览计数一致。', 'Existing nodes cannot be overwritten. Editable duplicates must appear in the preview of local links with one link per line, no errors and matching counts.');
+      return null;
+    }
+    note.textContent = label('保留会提交原行，由服务端去重。跳过会从本次提交中移除该行。无法覆盖库存节点。', 'Keep submits the line for server deduplication. Skip excludes it. Existing nodes cannot be overwritten.');
+    if (targets.size) note.textContent += label(' 仅连接部分完全相同的链接可覆盖本批首条新增项的名称。多行覆盖同一项时取行号最大者。', ' Only matching links can replace the name of the first new entry in this batch. The last matching line selected for replacement wins.');
+    const choices = new Map(), visible = new Map();
+    let busy = false;
+    const status = doc.createElement('p'); status.setAttribute('role', 'status');
+    const restore = doc.createElement('button'); restore.type = 'button'; restore.className = 'btn btn-ghost';
+    restore.textContent = label('恢复所有重复项为保留原行', 'Reset all duplicates to Keep line');
+    const review = doc.createElement('button'); review.type = 'button'; review.className = 'btn btn-ghost';
+    review.textContent = label('清除筛选并查看隐藏的改动', 'Clear filters and review hidden changes');
+    const hiddenChanges = () => [...choices.keys()].filter(index => !visible.has(index));
+    review.addEventListener('click', () => {
+      if (!current() || busy || parent.inert) return;
+      const hidden = hiddenChanges();
+      if (!hidden.length) return;
+      resetFilters();
+      visible.get(Math.min(...hidden)).focus();
+    });
+    const replacements = new Map();
+    const update = () => {
+      const remaining = data.count - choices.size;
+      const skipped = [...choices.values()].filter(value => value === 'skip').length;
+      const merged = choices.size - skipped;
+      const details = [label(`跳过 ${skipped} 行，合并 ${merged} 行，将提交 ${remaining} 行。`, `${skipped} skipped, ${merged} merged, ${remaining} lines to submit.`)];
+      const hidden = hiddenChanges().length;
+      if (hidden) details.push(label(`其中 ${hidden} 条改动已被筛选隐藏，确认时仍会生效。`, `Changes to ${hidden} filtered-out lines will still apply on confirmation.`));
+      review.hidden = !hidden;
+      review.disabled = busy || !hidden;
+      replacements.clear();
+      const competing = new Set();
+      targets.forEach((first, index) => {
+        if (choices.get(index) !== 'overwrite') return;
+        if (replacements.has(first)) competing.add(first);
+        replacements.set(first, index);
+      });
+      competing.forEach(first => {
+        const source = replacements.get(first) + 1;
+        details.push(label(`第 ${first + 1} 行采用第 ${source} 行的名称。`, `Line ${first + 1} uses the name from line ${source}.`));
+      });
+      status.textContent = details.join(' ');
+      restore.disabled = busy || !choices.size;
+      if (confirm) confirm.disabled = busy || !remaining;
+    };
+    const choice = (title, replacement) => {
+      const select = doc.createElement('select'); select.setAttribute('aria-label', title);
+      for (const [value, caption] of [['keep', label('保留原行', 'Keep line')], ['skip', label('跳过此行', 'Skip line')], ['overwrite', replacement || label('覆盖（不支持）', 'Overwrite (unsupported)')]]) {
+        const option = doc.createElement('option'); option.value = value; option.textContent = caption;
+        option.disabled = value === 'overwrite' && !replacement; select.appendChild(option);
+      }
+      select.value = 'keep';
+      return select;
+    };
+    const choose = (index, select, value) => {
+      if (value === 'keep') choices.delete(index);
+      else if (value === 'skip' || (value === 'overwrite' && targets.has(index))) choices.set(index, value);
+      select.value = choices.get(index) || 'keep';
+    };
+    const batch = choice(label('批量处理重复项', 'Bulk action for duplicates'), targets.size && label('覆盖可合并项的名称', 'Replace eligible names'));
+    const apply = doc.createElement('button'); apply.type = 'button'; apply.className = 'btn btn-ghost';
+    const showScope = () => {
+      const overwrite = batch.value === 'overwrite';
+      const total = [...visible.keys()].filter(index => !overwrite || targets.has(index)).length;
+      batch.disabled = busy || !visible.size;
+      apply.disabled = busy || !total;
+      apply.textContent = label(`应用到当前显示的 ${total} 个重复项`, `Apply to ${total} visible duplicates`);
+    };
+    batch.addEventListener('change', showScope);
+    apply.addEventListener('click', () => {
+      if (!current() || busy || parent.inert) return;
+      visible.forEach((select, index) => choose(index, select, batch.value));
+      update();
+    });
+    restore.addEventListener('click', () => {
+      if (!current() || busy || parent.inert || !choices.size) return;
+      choices.clear();
+      visible.forEach(select => { select.value = 'keep'; });
+      batch.value = 'keep';
+      showScope(); update();
+      (batch.disabled ? confirm : batch)?.focus();
+    });
+    section.append(batch, apply, status, restore, review);
+    return {
+      clear() { visible.clear(); },
+      setBusy(value) {
+        if (!current()) return;
+        busy = value === true;
+        visible.forEach(select => { select.disabled = busy; });
+        showScope(); update();
+      },
+      showScope() { showScope(); update(); },
+      append(row, item) {
+        const index = data.items.indexOf(item);
+        const firstIndex = targets.get(index);
+        const first = targets.has(index) ? firstIndex + 1 : null;
+        if (first !== null) {
+          const diff = doc.createElement('div'); diff.className = 'import-preview-v2-diff';
+          const oldName = doc.createElement('span'); oldName.className = 'import-preview-v2-diff-old';
+          oldName.textContent = label('本批新增名称：', 'Name in this batch: ') + data.items[firstIndex].name;
+          const newName = doc.createElement('span'); newName.className = 'import-preview-v2-diff-new';
+          newName.textContent = label('重复项拟用名称：', 'Duplicate name to apply: ') + item.name;
+          diff.append(oldName, newName);
+          row.appendChild(diff);
+        }
+        const select = choice(label(`处理第 ${index + 1} 行 · `, `Action for line ${index + 1} · `) + item.name,
+          targets.has(index) && label(`用此名称覆盖本批第 ${first} 行`, `Replace the name on line ${first}`));
+        select.value = choices.get(index) || 'keep';
+        select.disabled = busy;
+        visible.set(index, select);
+        select.addEventListener('change', () => {
+          if (!current() || busy || parent.inert || visible.get(index) !== select) return;
+          choose(index, select, select.value);
+          update();
+        });
+        row.appendChild(select);
+      },
+      resolve(value) {
+        if (!current() || choices.size === data.count) return '';
+        if (!choices.size) return value;
+        const lines = value.split(/\r?\n/);
+        const endings = value.match(/\r?\n/g) || [];
+        const output = [];
+        lines.forEach((line, index) => {
+          if (choices.has(index)) return;
+          output.push(lines[replacements.get(index)] ?? line, endings[index]);
+        });
+        output.pop();
+        return output.join('');
+      },
+    };
+  }
+
+  function render(parent, input, options = {}, payload) {
+    if (!parent || typeof parent.appendChild !== 'function') return null;
+    const data = normalize(input);
+    if (!data) return null;
+    const doc = parent.ownerDocument || document;
+    const lang = language(options.language || globalThis.SubHubI18n?.getLang?.());
+    const owner = {};
+    owners.set(parent, owner);
+    const current = () => owners.get(parent) === owner;
+    parent.replaceChildren();
+    parent.classList?.add('import-preview-v2');
+    parent.setAttribute?.('aria-label', words('导入节点预览（二期）', 'Import node preview', lang));
+    const heading = doc.createElement('div'); heading.className = 'import-preview-v2-head';
+    const title = doc.createElement('strong'); title.textContent = words('节点预览', 'Node preview', lang) + ' · ' + data.kind;
+    const hint = doc.createElement('span'); hint.className = 'muted';
+    hint.textContent = data.truncated ? words('仅展示前 ' + data.items.length + ' 项 · 解析 ' + (data.count === null ? '数量未知' : data.count + ' 项'), 'Showing ' + data.items.length + ' of ' + (data.count === null ? 'an unknown total' : data.count), lang) : words('预览列表', 'Preview list', lang);
+    heading.append(title, hint); parent.appendChild(heading);
+    const metricItems = [
+      { label: words('解析成功', 'Parsed', lang), value: data.count },
+      { label: words('新增', 'New', lang), value: data.added, tone: 'success' },
+      { label: words('重复', 'Duplicate', lang), value: data.duplicates, tone: 'neutral' },
+      { label: words('已列跳过原因', 'Skip reasons listed', lang), value: data.errors.length, note: words('最多展示 50 项；不是跳过总数', 'Up to 50 shown; not a total', lang) },
+    ];
+    const sharedMetrics = globalThis.SubHubPanelComponents?.metrics?.(metricItems, words('导入解析计数', 'Import parse counts', lang));
+    if (sharedMetrics) parent.appendChild(sharedMetrics);
+    else {
+      const metrics = doc.createElement('div'); metrics.className = 'import-preview-v2-metrics';
+      metricItems.forEach(item => { const node = doc.createElement('div'); node.className = 'import-preview-v2-metric'; const n = doc.createElement('strong'); n.textContent = item.value === null ? '—' : String(item.value); const l = doc.createElement('span'); l.textContent = item.label; node.append(n, l); if (item.note) { const note = doc.createElement('span'); note.textContent = item.note; node.appendChild(note); } metrics.appendChild(node); });
+      parent.appendChild(metrics);
+    }
+    const note = doc.createElement('p'); note.className = 'import-preview-v2-note';
+    note.textContent = data.countsKnown ? words('新增和重复仅依据当前接口返回的指纹计数；此预览不提供更名或删除差异。', 'New and duplicate counts use the fingerprint counts returned by the current API; rename or removal diffs are not provided.', lang) : words('计数缺失或新增与重复之和不一致，按未知显示；此预览不提供更名或删除差异。', 'Missing counts or a mismatch between parsed, new, and duplicate totals are shown as unknown; rename or removal diffs are not provided.', lang);
+    parent.appendChild(note);
+    if (data.items.length) {
+      const protocolCounts = new Map();
+      data.items.forEach(item => protocolCounts.set(item.type, (protocolCounts.get(item.type) || 0) + 1));
+      const breakdown = doc.createElement('details'); breakdown.className = 'import-preview-v2-protocols';
+      const breakdownTitle = doc.createElement('summary');
+      breakdownTitle.textContent = words('协议构成（仅当前最多 60 项预览）', 'Protocol mix (current preview, up to 60 items)', lang);
+      const breakdownList = doc.createElement('ul');
+      const orderedProtocols = [...protocolCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      const summarizedProtocols = orderedProtocols.slice(0, 7);
+      if (orderedProtocols.length > 7) summarizedProtocols.push([words('其他协议', 'Other protocols', lang), orderedProtocols.slice(7).reduce((total, entry) => total + entry[1], 0)]);
+      summarizedProtocols.forEach(([protocol, total]) => {
+        const row = doc.createElement('li'); row.textContent = protocol + ': ' + total; breakdownList.appendChild(row);
+      });
+      breakdown.append(breakdownTitle, breakdownList); parent.appendChild(breakdown);
+    }
+    const controls = doc.createElement('div'); controls.className = 'import-preview-v2-controls'; controls.setAttribute('role', 'group'); controls.setAttribute('aria-label', words('预览筛选', 'Preview filters', lang));
+    let showAddresses = false;
+    const addressToggle = doc.createElement('button'); addressToggle.type = 'button'; addressToggle.className = 'btn btn-ghost import-preview-v2-address-toggle';
+    const updateAddressToggle = () => {
+      addressToggle.textContent = showAddresses ? words('隐藏服务器地址', 'Hide server addresses', lang) : words('显示服务器地址', 'Show server addresses', lang);
+      addressToggle.setAttribute('aria-pressed', String(showAddresses));
+    };
+    addressToggle.addEventListener('click', () => { if (!current()) return; showAddresses = !showAddresses; updateAddressToggle(); draw(); });
+    const list = doc.createElement('div'); list.className = 'import-preview-v2-list';
+    list.setAttribute('aria-label', words('预览节点列表', 'Preview node list', lang));
+    const searchLabel = doc.createElement('label'); searchLabel.textContent = words('查找预览节点 ', 'Find preview nodes ', lang);
+    const search = doc.createElement('input'); search.type = 'search'; search.maxLength = 80; search.value = ''; search.autocomplete = 'off';
+    search.placeholder = words('用空格组合多个关键词', 'Separate keywords with spaces', lang);
+    search.setAttribute('aria-label', words('按名称、协议或地区查找预览节点', 'Find preview nodes by name, protocol, or region', lang)); searchLabel.appendChild(search);
+    const count = doc.createElement('p'); count.className = 'import-preview-v2-result-count'; count.setAttribute('role', 'status');
+    const previewCounts = { all: data.items.length, new: data.items.filter(item => !item.duplicate).length, duplicate: data.items.filter(item => item.duplicate).length };
+    const filters = [ ['all', words('全部', 'All', lang)], ['new', words('新增', 'New', lang)], ['duplicate', words('重复', 'Duplicate', lang)] ]; let active = 'all';
+    const buttons = new Map();
+    let query = '', composing = false;
+    const draw = () => {
+      if (!current()) return;
+      list.replaceChildren();
+      const terms = query.split(/\s+/).filter(Boolean);
+      const shown = data.items.filter(item => {
+        if (active !== 'all' && active !== (item.duplicate ? 'duplicate' : 'new')) return false;
+        const fields = (item.name + ' ' + item.type + ' ' + item.country).toLocaleLowerCase();
+        return terms.every(term => fields.includes(term));
+      });
+      conflicts?.clear();
+      count.textContent = words('显示 ' + shown.length + ' / ' + data.items.length + ' 个预览节点；筛选不改变导入范围。', 'Showing ' + shown.length + ' / ' + data.items.length + ' preview nodes; filters do not change the import scope.', lang);
+      list.setAttribute('role', shown.length ? 'list' : 'group');
+      if (!shown.length) {
+        const empty = doc.createElement('p'); empty.className = 'empty-mini';
+        empty.textContent = words('当前筛选没有可展示的节点。', 'No nodes match this filter.', lang);
+        list.appendChild(empty);
+      }
+      shown.forEach(item => {
+        const row = doc.createElement('div'); row.className = 'import-preview-v2-row ' + (item.duplicate ? 'is-duplicate' : 'is-new');
+        row.setAttribute('role', 'listitem');
+        const name = doc.createElement('span'); name.className = 'pv-name'; name.textContent = item.name;
+        const endpoint = doc.createElement('span'); endpoint.className = 'mono'; endpoint.textContent = showAddresses ? address(item) : words('地址已隐藏', 'Address hidden', lang);
+        const type = doc.createElement('span'); type.className = 'type-badge'; type.textContent = item.type;
+        const tag = doc.createElement('span'); tag.className = 'pv-tag'; tag.textContent = item.duplicate ? words('重复', 'Duplicate', lang) : words('新增', 'New', lang);
+        row.append(name, type, endpoint, tag);
+        if (item.duplicate) conflicts?.append(row, item);
+        list.appendChild(row);
+      });
+      conflicts?.showScope();
+    };
+    filters.forEach(([value, label]) => { const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn btn-ghost'; button.textContent = label + ' (' + previewCounts[value] + ')'; button.setAttribute('aria-pressed', String(value === active)); button.addEventListener('click', () => { if (!current()) return; active = value; buttons.forEach((node, key) => node.setAttribute('aria-pressed', String(key === active))); draw(); }); buttons.set(value, button); controls.appendChild(button); });
+    const updateSearch = () => {
+      const next = search.value.slice(0, search.maxLength).trim().toLocaleLowerCase();
+      if (next === query) return;
+      query = next;
+      draw();
+    };
+    search.addEventListener('compositionstart', () => { composing = true; });
+    search.addEventListener('compositionend', () => { composing = false; updateSearch(); });
+    search.addEventListener('input', event => { if (!composing && !event?.isComposing) updateSearch(); });
+    search.addEventListener('keydown', event => {
+      if (!current() || event.key !== 'Escape' || composing || event.isComposing || event.keyCode === 229 || !search.value) return;
+      event.preventDefault(); event.stopPropagation();
+      search.value = ''; updateSearch();
+    });
+    controls.appendChild(searchLabel);
+    updateAddressToggle(); controls.appendChild(addressToggle);
+    const reset = doc.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-ghost import-preview-v2-reset';
+    reset.textContent = words('重置预览筛选并隐藏地址', 'Reset preview filters and hide addresses', lang);
+    const resetFilters = () => {
+      search.value = ''; query = ''; active = 'all'; showAddresses = false;
+      buttons.forEach((button, key) => button.setAttribute('aria-pressed', String(key === active)));
+      updateAddressToggle(); draw();
+    };
+    reset.addEventListener('click', () => {
+      if (!current()) return;
+      resetFilters(); search.focus?.();
+    });
+    controls.appendChild(reset);
+    parent.append(controls, count);
+    const conflicts = data.duplicates || previewCounts.duplicate
+      ? conflictControls(parent, data, conflictTargets(input, data, payload), options.confirm, lang, current, resetFilters) : null;
+    parent.appendChild(list); draw();
+    if (data.errors.length) { const errors = doc.createElement('details'); const summary = doc.createElement('summary'); summary.textContent = words('跳过原因（最多 50 项）', 'Skip reasons (up to 50)', lang); const errorList = doc.createElement('ul'); data.errors.forEach(value => { const item = doc.createElement('li'); item.textContent = value; errorList.appendChild(item); }); errors.append(summary, errorList); parent.appendChild(errors); }
+    return { data, list, resolve: conflicts?.resolve, setBusy: conflicts?.setBusy,
+      setFilter(value) { if (current() && buttons.has(value)) buttons.get(value).click(); },
+      destroy() { if (current()) { owners.delete(parent); parent.replaceChildren(); } } };
+  }
+
+  globalThis.SubHubImportPreviewV2 = Object.freeze({ normalize, render, MAX_ITEMS });
+})();
