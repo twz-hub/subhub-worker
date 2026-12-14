@@ -22,7 +22,7 @@ const DEFAULT_POLICY: AuditAlertPolicy = Object.freeze({ version: 1, enabled: fa
 const codes: AuditAlertCode[] = ['REPEATED_ADMIN_FAILURES', 'REPEATED_DESTRUCTIVE_OPERATIONS'];
 const destructiveActions = new Set([
   'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/subs/delete', 'POST /api/tokens/delete',
-  'POST /api/restore', 'POST /api/users/delete', 'POST /api/users/wipe', 'POST /api/backups/delete',
+  'POST /api/restore', 'POST /api/backups/restore', 'POST /api/users/delete', 'POST /api/users/wipe', 'POST /api/backups/delete',
 ]);
 const exact = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const integer = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;

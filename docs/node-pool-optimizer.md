@@ -2,9 +2,15 @@
 
 `planNodePoolBatch(candidates, limit, after, wrap = true)` selects a deterministic bounded batch from at most 5,000 existing node summaries. The base priority is never-checked nodes, then pinned nodes, then oldest check time, then node ID. Pinned preference applies within checked/unchecked status; source ownership, endpoint, credentials and node status do not affect selection. Each selected candidate includes a fixed `selectionReason`: `never_checked`, `pinned`, or `oldest_check`, describing the first applicable selection factor without exposing extra input fields. `metrics.priorityBuckets` reports eligible, selected and deferred counts plus `selectedPercent` coverage for each fixed reason. Coverage is selected/eligible rounded to one decimal; empty buckets return `null`, not a fabricated zero-percent observation. These bounded counts never include node details. `cursorStatus` is `initial` when no cursor was requested, `continued` when `after` matched a candidate, and `stale_restart` when the cursor ID is syntactically valid but no longer exists in the snapshot. A stale cursor restarts at base order. With a valid `after` ID from the inventory, selection continues after that candidate in base order and wraps at the end by default. Supply the response's `nextCursorId` as `after` for the next page. The planner never removes or disables candidates.
 
+An optional final `strategy` argument accepts `age_first` to order checked nodes by oldest `lastCheckAt`, using pinned status only as a tie-breaker after equal timestamps. Never-checked nodes remain first. This avoids recently checked pinned nodes continually jumping ahead of older checks while retaining the familiar pinned preference on equal age. The default `priority` strategy preserves the original absolute pinned preference. Cursor continuation and wrap use the selected strategy's ordering; priority reason labels and bucket summaries remain unchanged.
+
 The binary heap scans each supplied summary and retains at most `limit + 1` candidates: the selected batch and one deferred boundary item. With the current health concurrency limit of 3, a 5,000-node pool examines 5,000 lightweight summaries but returns only 3 selections, instead of sorting all 5,000. Selection takes `O(N log(K + 1))` work and `O(K)` heap space for batch size `K`. Duplicate detection holds up to `N` IDs, and the caller loads the inventory on every page. The regression compares the result against a complete-sort oracle and asserts `examined=5000`, `retained=3`. This does not claim fewer D1 reads or writes by itself.
 
-The admin `GET /api/nodes/pool-plan?limit=3&after=<node-id>` endpoint exposes this as a read-only planning preview. It loads a bounded lightweight inventory projection and returns selected IDs/timestamps only, plus `nextCursorId`. Each selected candidate has `cursorWrapped`: `false` means it occurs after the cursor in base order; `true` means selection wrapped to the beginning. Initial and stale-restart plans always report `false`. This makes cross-end-of-inventory pages observable without changing ranking. It does not alter the scheduler or execute probes. `queueChecks` still enqueues all node IDs into `health_items`, while `advanceChecks` consumes persisted rows in ID order. Replacing that durable job with priority resampling requires a DO-owned resumable cursor and preservation of job totals/`skipped` semantics; doing it only at enqueue would not change current probe order. Static UDP/port-25 skips remain in the pool so existing completion summaries are not altered. A future scheduler integration needs restart integration tests.
+The admin `GET /api/nodes/pool-plan?limit=3&after=<node-id>` endpoint exposes this as a read-only planning preview. It loads a bounded lightweight inventory projection and returns selected IDs/timestamps only, plus `nextCursorId`. Each selected candidate has `cursorWrapped`: `false` means it occurs after the cursor in the selected strategy's order; `true` means selection wrapped to the beginning. Initial and stale-restart plans always report `false`. This makes cross-end-of-inventory pages observable without changing ranking. It does not alter the scheduler or execute probes. `queueChecks` still enqueues all node IDs into `health_items`, while `advanceChecks` consumes persisted rows in ID order. Replacing that durable job with priority resampling requires a DO-owned resumable cursor and preservation of job totals/`skipped` semantics; doing it only at enqueue would not change current probe order. Static UDP/port-25 skips remain in the pool so existing completion summaries are not altered. A future scheduler integration needs restart integration tests.
+
+The endpoint accepts the same optional `strategy=age_first` choice as the
+planner. It preserves never-checked-first ordering and uses the strategy for
+cursor traversal; omitted or `strategy=priority` retains the legacy order.
 
 Candidates only accept a safe node ID, nullable nonnegative check timestamp and pinned boolean. The planner rejects duplicates, invalid/out-of-range timestamps and pools over 5,000. The API normalizes future persisted checks to unknown before planning. It makes no D1 writes, network calls, or persistent changes. The API is admin-only, limited to `limit=1..100` (default 3), and classified as a heavy read. It does not claim improved production probe order until the persisted scheduler is changed separately.
 
@@ -231,3 +237,31 @@ that same instant. A requested priority applies to the forecast too. Nodes
 without a check time already match and are not forecast; if no checked node
 remains fresh, the field is `null`. This assumes no new measurements and does
 not schedule checks.
+
+## Phase 28 – pin-aware batches
+
+The optional `pinned` query parameter accepts `only` or `exclude`. Use
+`pinned=exclude` for routine batches that must not repeatedly probe protected
+nodes, and `pinned=only` for an explicit maintenance batch. The default (`any`
+or omitted) preserves the mixed inventory behavior and response shape. Pin
+selection composes with age, priority, cursor, and wrap filters; the cursor
+must still refer to a matching node to continue. Invalid or repeated values
+are rejected. This only plans a batch and never changes a pin or schedules
+checks.
+
+## Phase 29 – bound the stale-age window
+
+`maxAgeMinutes` continues to mean “checked longer ago than this” and preserves
+its existing behavior when used alone. Add `maxStaleMinutes` to cap how old a
+check may be: the selected window contains checked nodes whose age is strictly
+greater than `maxAgeMinutes` and at most `maxStaleMinutes`. For example,
+`GET /api/nodes/pool-plan?maxAgeMinutes=10&maxStaleMinutes=30&wrap=0` selects
+nodes due for a retry but not yet beyond the 30-minute abandonment boundary.
+Never-checked nodes and checks exactly at the `maxAgeMinutes` cutoff are
+excluded from this bounded window; checks exactly at the `maxStaleMinutes`
+cutoff remain eligible. `maxStaleMinutes` must be an integer greater than
+`maxAgeMinutes` and no greater than 43,200. It composes with priority, pinned,
+and cursor filters. The response filter reports both cutoffs. The eligibility
+forecast continues to project entry into the window at the `maxAgeMinutes`
+boundary; already over-age nodes do not re-enter the window. This is a
+read-only planning filter and does not change production probe scheduling.

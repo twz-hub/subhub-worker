@@ -6,6 +6,7 @@ import { isQuotaError } from './scheduler';
 import { canRenameSourceNode, DEFAULT_NODE_MERGE_POLICY, readNodeMergePolicy } from './node-merge-policy';
 import { normalizeHealthAlertRules } from './health-alerts';
 import { DEFAULT_SOURCE_PREFLIGHT_POLICY, evaluateSourcePreflight, readSourcePreflightPolicy } from './source-preflight';
+import { DEFAULT_POOL_FAIRNESS_POLICY, normalizePoolFairnessPolicy } from './pool-fairness';
 
 export const defaults: Settings = {
   check_interval_min: 10, check_timeout_s: 3, exclude_dead_in_sub: false,
@@ -14,6 +15,7 @@ export const defaults: Settings = {
   last_summary: null, last_check: '', last_backup_date: '', last_clash_sync: '',
   node_merge_policy: { ...DEFAULT_NODE_MERGE_POLICY },
   source_preflight_policy: { ...DEFAULT_SOURCE_PREFLIGHT_POLICY },
+  pool_fairness_policy: { ...DEFAULT_POOL_FAIRNESS_POLICY },
 };
 
 export async function getSettings(env: Env): Promise<Settings> {
@@ -24,6 +26,8 @@ export async function getSettings(env: Env): Promise<Settings> {
     try { settings.health_alert_rules = normalizeHealthAlertRules(settings.health_alert_rules); }
     catch { settings.health_alert_rules = normalizeHealthAlertRules(); }
     settings.source_preflight_policy = readSourcePreflightPolicy(settings.source_preflight_policy);
+    try { settings.pool_fairness_policy = normalizePoolFairnessPolicy(settings.pool_fairness_policy); }
+    catch { settings.pool_fairness_policy = normalizePoolFairnessPolicy(); }
     return settings;
   };
   return env.CLOUD ? env.CLOUD.memo('settings', 900_000, load) : load();

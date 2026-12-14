@@ -21,13 +21,14 @@ const FAIRNESS_RESERVE_PERCENT: Partial<Record<ManagedClass, number>> = Object.f
 });
 const externalAuth = new Set(['/api/login', '/api/register', '/api/setup', '/api/me/password', '/api/users/password', '/api/users/create']);
 const recovery = new Set(['/api/logout', '/api/me/sessions', '/api/me/sessions/revoke', '/api/me/sessions/revoke-all',
+  '/api/backups/recovery-drill', '/api/ops/consistency-repair',
   '/api/security/revoke-sessions', '/api/security/summary', '/api/tokens/delete', '/api/subs/sync/staged/cancel']);
 const heavy = new Set(['/api/export/manifest', '/api/nodes/tag-rules/preview', '/api/config/compare', '/api/audit/alerts', '/api/nodes/import', '/api/nodes/preview-import', '/api/subs/sync', '/api/subs/sync/staged',
   '/api/nodes/dedup-preview', '/api/nodes/dedup-plan-v2', '/api/nodes/pool-plan', '/api/export/compatibility', '/api/subs/failover/preview', '/api/alerts/channels/preview',
-  '/api/nodes/history/replay', '/api/health/report', '/api/health/trends', '/api/health/alerts', '/api/subs/conflicts/preview',
+  '/api/nodes/history/replay', '/api/health/report', '/api/health/trends', '/api/health/alerts', '/api/health/alerts/preview', '/api/subs/conflicts/preview',
   '/api/subs/preflight', '/api/my/subscription/check', '/api/nodes/test', '/api/health/advance', '/api/health/scores/snapshot',
-  '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
-  '/api/backups/restore-preview', '/api/subs/sla/preview',
+  '/api/restore', '/api/backup', '/api/backups/download', '/api/backups/refresh', '/api/backups/recovery-plan', '/api/ops/consistency-audit',
+  '/api/backups/restore-preview', '/api/backups/restore', '/api/subs/sla/preview',
   '/api/nodes/pool-fairness', '/api/alerts/dedup/preview', '/api/preview', '/api/sample/load', '/api/clash/sync', '/api/audit/export']);
 
 function fairnessReserve(category: ManagedClass) {

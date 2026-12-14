@@ -27,9 +27,18 @@ plans authentication and integrity checks. It marks checkpoint capture,
 business restore and account retention as `not_reached` and reports a
 `rollbackPoint` of `none`.
 
-This endpoint only describes the checks and rollback boundary. It does not run
-the drill, mutate D1, access a backup, accept paths or credentials, or contact
-an external service. It is a preview of the existing memory-SQLite drill, not
-a production recovery plan. Unknown fields, duplicate checks, invalid check
-IDs, and failure points outside the selected dependency plan return one fixed
+`POST /api/backups/recovery-drill` creates a persisted run from the same plan.
+The returned state starts at `awaiting_confirmation`. Confirm with
+`{"action":"confirm","id":"…","confirmed":true}`, then call
+`{"action":"advance","id":"…"}` once per step. The administrator can query
+`GET /api/backups/recovery-drill?id=…` at any time. The coordinator stores the
+latest 16 runs; each advance executes one fixed synthetic operation, updates
+the completed-step cursor, and records a fixed rollback point and error code
+on failure. The optional `failAt` field intentionally injects a deterministic
+synthetic failure for testing failure behavior.
+
+Neither endpoint accesses real backup contents, business D1, paths, credentials
+or external services. Even the `business_restore` step only mutates an isolated
+synthetic target. Unknown fields, duplicate checks, invalid check IDs, and
+failure points outside the selected dependency plan return one fixed
 validation error without echoing input.

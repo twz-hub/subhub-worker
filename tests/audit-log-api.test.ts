@@ -80,6 +80,25 @@ test('audit query exposes inclusive since and matching counts only to administra
   assert.deepEqual(view.events, []);
 });
 
+test('audit API supports an after cursor for newer entries while preserving the full match count', async () => {
+  const view = fixture('admin');
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 3);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 500 }, now - 2);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 200 }, now - 1);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 403 }, now);
+  view.env.CLOUD!.adminAuditLog = url => auditLogPage(state, url, now);
+  for (const prefix of ['/api', '/api/v1']) {
+    const response = await view.read(`${prefix}/audit?after=2&limit=1`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as ReturnType<typeof auditLogPage>;
+    assert.deepEqual(body.entries.map(entry => entry.id), [4]);
+    assert.equal(body.matchingEntries, 4);
+    assert.equal(body.nextCursor, '4');
+  }
+  assert.equal((await view.read('/api/audit?after=3&before=3')).status, 400);
+});
+
 test('only authenticated admin actions are audited, without request bodies or identities', async () => {
   const view = fixture('admin');
   assert.equal((await view.request('/api/users/wipe', { password: 'PRIVATE_PASSWORD' })).status, 409);

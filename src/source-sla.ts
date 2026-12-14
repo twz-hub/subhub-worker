@@ -10,6 +10,13 @@ export interface SourceSlaPolicy {
   staleAfterMs: number;
   minimumAttempts: number;
   maximumFailureRate: number;
+  sourceOverrides?: Record<string, Partial<SourceSlaThresholds>>;
+}
+
+export interface SourceSlaThresholds {
+  staleAfterMs: number;
+  minimumAttempts: number;
+  maximumFailureRate: number;
 }
 
 export interface SourceSlaInput { id: string; observation?: unknown; enabled?: boolean }
@@ -23,14 +30,54 @@ export function validateSourceSlaPolicy(input?: unknown): SourceSlaPolicy {
   if (input === undefined) return defaultPolicy();
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
   const value = input as Record<string, unknown>;
-  if (Object.keys(value).length !== 4 || !['version', 'staleAfterMs', 'minimumAttempts', 'maximumFailureRate'].every(key => Object.hasOwn(value, key)) ||
+  if ((Object.keys(value).length !== 4 && Object.keys(value).length !== 5) ||
+      !['version', 'staleAfterMs', 'minimumAttempts', 'maximumFailureRate'].every(key => Object.hasOwn(value, key)) ||
       value.version !== 1 || !Number.isSafeInteger(value.staleAfterMs) || Number(value.staleAfterMs) < SOURCE_SLA_LIMITS.minStaleAfterMs ||
       Number(value.staleAfterMs) > SOURCE_SLA_LIMITS.maxStaleAfterMs || !Number.isSafeInteger(value.minimumAttempts) ||
       Number(value.minimumAttempts) < 1 || Number(value.minimumAttempts) > SOURCE_SLA_LIMITS.maxMinimumAttempts ||
       typeof value.maximumFailureRate !== 'number' || !Number.isFinite(value.maximumFailureRate) ||
-      value.maximumFailureRate < 0 || value.maximumFailureRate > SOURCE_SLA_LIMITS.maxFailureRate) throw invalid();
+      value.maximumFailureRate < 0 || value.maximumFailureRate > SOURCE_SLA_LIMITS.maxFailureRate ||
+      Object.keys(value).length === 5 && !Object.hasOwn(value, 'sourceOverrides')) throw invalid();
+  const sourceOverrides: Record<string, Partial<SourceSlaThresholds>> = {};
+  if (Object.hasOwn(value, 'sourceOverrides')) {
+    const overrides = value.sourceOverrides;
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides) ||
+        Object.keys(overrides).length > SOURCE_SLA_LIMITS.sources) throw invalid();
+    for (const sourceId of Object.keys(overrides).sort()) {
+      const inputOverride = (overrides as Record<string, unknown>)[sourceId];
+      if (!validId(sourceId) || !inputOverride || typeof inputOverride !== 'object' || Array.isArray(inputOverride)) throw invalid();
+      const override = inputOverride as Record<string, unknown>;
+      const keys = Object.keys(override);
+      if (!keys.length || keys.some(key => !['staleAfterMs', 'minimumAttempts', 'maximumFailureRate'].includes(key))) throw invalid();
+      const normalized: Partial<SourceSlaThresholds> = {};
+      if (Object.hasOwn(override, 'staleAfterMs')) {
+        if (!Number.isSafeInteger(override.staleAfterMs) || Number(override.staleAfterMs) < SOURCE_SLA_LIMITS.minStaleAfterMs ||
+            Number(override.staleAfterMs) > SOURCE_SLA_LIMITS.maxStaleAfterMs) throw invalid();
+        normalized.staleAfterMs = override.staleAfterMs as number;
+      }
+      if (Object.hasOwn(override, 'minimumAttempts')) {
+        if (!Number.isSafeInteger(override.minimumAttempts) || Number(override.minimumAttempts) < 1 ||
+            Number(override.minimumAttempts) > SOURCE_SLA_LIMITS.maxMinimumAttempts) throw invalid();
+        normalized.minimumAttempts = override.minimumAttempts as number;
+      }
+      if (Object.hasOwn(override, 'maximumFailureRate')) {
+        if (typeof override.maximumFailureRate !== 'number' || !Number.isFinite(override.maximumFailureRate) ||
+            override.maximumFailureRate < 0 || override.maximumFailureRate > SOURCE_SLA_LIMITS.maxFailureRate) throw invalid();
+        normalized.maximumFailureRate = override.maximumFailureRate;
+      }
+      Object.defineProperty(sourceOverrides, sourceId, { value: normalized, enumerable: true, configurable: true, writable: true });
+    }
+  }
   return { version: 1, staleAfterMs: value.staleAfterMs as number,
-    minimumAttempts: value.minimumAttempts as number, maximumFailureRate: value.maximumFailureRate };
+    minimumAttempts: value.minimumAttempts as number, maximumFailureRate: value.maximumFailureRate,
+    ...(Object.hasOwn(value, 'sourceOverrides') ? { sourceOverrides } : {}) };
+}
+
+function policyForSource(policy: SourceSlaPolicy, id: string): SourceSlaThresholds {
+  const override = policy.sourceOverrides?.[id];
+  return { staleAfterMs: override?.staleAfterMs ?? policy.staleAfterMs,
+    minimumAttempts: override?.minimumAttempts ?? policy.minimumAttempts,
+    maximumFailureRate: override?.maximumFailureRate ?? policy.maximumFailureRate };
 }
 
 function cleanObservation(input: unknown, id: string): SourceSyncObservation {
@@ -48,9 +95,23 @@ export function compareSourceSla(rows: SourceSlaInput[], candidatePolicy: Source
     findingCodes: source.findings.map(finding => finding.code) });
   const changes = baseline.sources.flatMap((source, index) => {
     const before = state(source), after = state(candidate.sources[index]);
-    if (before.status === after.status && before.unknownReason === after.unknownReason &&
-        before.findingCodes.length === after.findingCodes.length && before.findingCodes.every(code => after.findingCodes.includes(code))) return [];
-    return [{ sourceId: source.sourceId, before, after }];
+    const changed = (status: typeof before.status, unknownReason: string | null, codes: typeof before.findingCodes) =>
+      status !== before.status || unknownReason !== before.unknownReason ||
+      codes.length !== before.findingCodes.length || codes.some(code => !before.findingCodes.includes(code));
+    if (!changed(after.status, after.unknownReason, after.findingCodes)) return [];
+    const introducedFindings = after.findingCodes.filter(code => !before.findingCodes.includes(code));
+    const clearedFindings = before.findingCodes.filter(code => !after.findingCodes.includes(code));
+    const baselineSourcePolicy = policyForSource(baseline.policy, source.sourceId);
+    const candidateSourcePolicy = policyForSource(candidate.policy, source.sourceId);
+    const changedDimensions = (['staleAfterMs', 'minimumAttempts', 'maximumFailureRate'] as const)
+      .filter(key => baselineSourcePolicy[key] !== candidateSourcePolicy[key]);
+    const relevantDimensions = changedDimensions.filter(key => {
+      const isolated = evaluateSlaState(source.enabled, source.attempts, source.successes, source.lastSuccessAt, nowMs,
+        { ...baselineSourcePolicy, [key]: candidateSourcePolicy[key] });
+      return changed(isolated.status, isolated.unknownReason, isolated.findings);
+    });
+    return [{ sourceId: source.sourceId, before, after,
+      introducedFindings, clearedFindings, relevantPolicyDimensions: relevantDimensions }];
   });
   const totals = ({ policy, summary }: typeof baseline) => ({ policy, withinSla: summary.withinSla,
     breached: summary.breached, unknown: summary.unknown });
@@ -75,7 +136,7 @@ function failureHeadroom(attempts: number, failures: number, maximumFailureRate:
   return (firstExcess === null ? attempts : firstExcess - 1) - failures;
 }
 
-function recoveryEstimate(enabled: boolean, withinSla: boolean, attempts: number, failures: number, policy: SourceSlaPolicy) {
+function recoveryEstimate(enabled: boolean, withinSla: boolean, attempts: number, failures: number, policy: SourceSlaThresholds) {
   if (!enabled) return { consecutiveSuccessesToMeetSla: null, recoveryUnavailableReason: 'disabled' } as const;
   if (withinSla) return { consecutiveSuccessesToMeetSla: 0, recoveryUnavailableReason: null } as const;
   if (failures && policy.maximumFailureRate === 0) {
@@ -87,7 +148,7 @@ function recoveryEstimate(enabled: boolean, withinSla: boolean, attempts: number
   return { consecutiveSuccessesToMeetSla, recoveryUnavailableReason: consecutiveSuccessesToMeetSla === null ? 'counter_limit' : null } as const;
 }
 
-function failureProjection(enabled: boolean, attempts: number, failures: number, policy: SourceSlaPolicy) {
+function failureProjection(enabled: boolean, attempts: number, failures: number, policy: SourceSlaThresholds) {
   if (!enabled) return { consecutiveFailuresToBreach: null, failureProjectionUnavailableReason: 'disabled' } as const;
   if (policy.maximumFailureRate === 1) {
     return { consecutiveFailuresToBreach: null, failureProjectionUnavailableReason: 'no_finite_breach' } as const;
@@ -100,7 +161,7 @@ function failureProjection(enabled: boolean, attempts: number, failures: number,
 }
 
 function evaluateSlaState(enabled: boolean, attempts: number, successes: number, lastSuccessAt: number | null,
-  nowMs: number, policy: SourceSlaPolicy) {
+  nowMs: number, policy: SourceSlaThresholds) {
   const failures = attempts - successes;
   const failureRate = attempts ? failures / attempts : null;
   const findings: Array<'SLA_SYNC_FAILURE_RATE_EXCEEDED' | 'SLA_SYNC_SUCCESS_STALE'> = [];
@@ -118,7 +179,7 @@ function evaluateSlaState(enabled: boolean, attempts: number, successes: number,
 }
 
 function nextAttemptProjection(enabled: boolean, attempts: number, successes: number, lastSuccessAt: number | null,
-  nowMs: number, policy: SourceSlaPolicy) {
+  nowMs: number, policy: SourceSlaThresholds) {
   if (!enabled) return { nextAttemptProjection: null, nextAttemptProjectionUnavailableReason: 'disabled' } as const;
   if (attempts >= Number.MAX_SAFE_INTEGER) {
     return { nextAttemptProjection: null, nextAttemptProjectionUnavailableReason: 'counter_limit' } as const;
@@ -133,6 +194,26 @@ function nextAttemptProjection(enabled: boolean, attempts: number, successes: nu
   }, nextAttemptProjectionUnavailableReason: null } as const;
 }
 
+function recommendSourceAction(enabled: boolean, status: 'within_sla' | 'breached' | 'unknown',
+  unknownReason: 'disabled' | 'insufficient_attempts' | 'missing_success_timestamp' | null,
+  findings: Array<'SLA_SYNC_FAILURE_RATE_EXCEEDED' | 'SLA_SYNC_SUCCESS_STALE'>,
+  consecutiveSuccessesToMeetSla: number | null) {
+  if (!enabled) return { code: 'review_sync_configuration' as const, consecutiveSuccessesToRecover: null };
+  if (unknownReason === 'insufficient_attempts') return { code: 'collect_minimum_attempts' as const, consecutiveSuccessesToRecover: null };
+  if (unknownReason === 'missing_success_timestamp') return { code: 'verify_success_observation' as const, consecutiveSuccessesToRecover: null };
+  const stale = findings.includes('SLA_SYNC_SUCCESS_STALE');
+  const failureRate = findings.includes('SLA_SYNC_FAILURE_RATE_EXCEEDED');
+  if (stale && failureRate) return { code: 'sync_and_review_failures' as const,
+    consecutiveSuccessesToRecover: consecutiveSuccessesToMeetSla };
+  if (stale) return { code: 'sync_stale_source' as const,
+    consecutiveSuccessesToRecover: consecutiveSuccessesToMeetSla };
+  if (failureRate) return { code: consecutiveSuccessesToMeetSla === null
+    ? 'review_failure_tolerance' as const : 'continue_successful_syncs' as const,
+    consecutiveSuccessesToRecover: consecutiveSuccessesToMeetSla };
+  return { code: status === 'within_sla' ? 'continue_monitoring' as const : 'verify_observations' as const,
+    consecutiveSuccessesToRecover: null };
+}
+
 export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown, nowMs = Date.now()) {
   const policy = validateSourceSlaPolicy(policyInput);
   if (!Array.isArray(rows) || rows.length > SOURCE_SLA_LIMITS.sources || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
@@ -144,12 +225,13 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
         row.enabled !== undefined && typeof row.enabled !== 'boolean') throw new PublicError('订阅源 SLA 来源标识无效');
     seen.add(row.id);
     const observation = cleanObservation(row.observation, row.id);
+    const effectivePolicy = policyForSource(policy, row.id);
     const attempts = observation.attempts, successes = observation.successes, failures = attempts - successes;
     const failureRate = attempts ? failures / attempts : null;
     const hashHitPercent = successes ? Math.round(observation.lastHashHit * 1000 / successes) / 10 : null;
     const failureRateMarginPercentagePoints = failureRate === null ? null
-      : Math.round((policy.maximumFailureRate - failureRate) * 1000) / 10;
-    const failureCountHeadroom = failureHeadroom(attempts, failures, policy.maximumFailureRate);
+      : Math.round((effectivePolicy.maximumFailureRate - failureRate) * 1000) / 10;
+    const failureCountHeadroom = failureHeadroom(attempts, failures, effectivePolicy.maximumFailureRate);
     const lastSuccessAt = typeof observation.lastSyncAt === 'number' && observation.lastSyncAt <= nowMs ? observation.lastSyncAt : null;
     const successAgeMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
     const lastAttemptAt = typeof observation.lastAttemptAt === 'number' && observation.lastAttemptAt <= nowMs
@@ -168,24 +250,30 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
     if (latestAttempt.at !== null) Object.assign(latestAttempt, { ageMs: Math.max(0, nowMs - latestAttempt.at) });
     const dataQuality = observation.successes > 0 && lastSuccessAt === null ? 'missing_success_timestamp' : 'complete';
     const staleMs = lastSuccessAt === null ? null : Math.max(0, nowMs - lastSuccessAt);
-    const staleInMs = staleMs === null ? null : Math.max(0, policy.staleAfterMs - staleMs);
-    const staleOverdueMs = staleMs === null ? null : Math.max(0, staleMs - policy.staleAfterMs);
-    const staleThresholdAt = lastSuccessAt === null ? null : lastSuccessAt + policy.staleAfterMs;
+    const staleInMs = staleMs === null ? null : Math.max(0, effectivePolicy.staleAfterMs - staleMs);
+    const staleOverdueMs = staleMs === null ? null : Math.max(0, staleMs - effectivePolicy.staleAfterMs);
+    const staleThresholdAt = lastSuccessAt === null ? null : lastSuccessAt + effectivePolicy.staleAfterMs;
     const enabled = row.enabled === true;
-    const state = evaluateSlaState(enabled, attempts, successes, lastSuccessAt, nowMs, policy);
+    const state = evaluateSlaState(enabled, attempts, successes, lastSuccessAt, nowMs, effectivePolicy);
     const findings = state.findings.map(code => ({ code, severity: 'breach' as const }));
     const unknownReason = state.unknownReason as keyof typeof unknownReasons | null;
     const status = state.status;
+    const recovery = recoveryEstimate(enabled, status === 'within_sla', attempts, failures, effectivePolicy);
     return { sourceId: row.id, enabled, status, unknownReason,
-      ...recoveryEstimate(enabled, status === 'within_sla', attempts, failures, policy),
-      ...failureProjection(enabled, attempts, failures, policy),
-      ...nextAttemptProjection(enabled, attempts, successes, lastSuccessAt, nowMs, policy),
+      ...recovery,
+      recommendedAction: recommendSourceAction(enabled, status, unknownReason, state.findings,
+        recovery.consecutiveSuccessesToMeetSla),
+      ...failureProjection(enabled, attempts, failures, effectivePolicy),
+      ...nextAttemptProjection(enabled, attempts, successes, lastSuccessAt, nowMs, effectivePolicy),
       attempts, successes, failures, failureRate, hashHitPercent,
       failureRateMarginPercentagePoints,
       failureCountHeadroom,
-      attemptsBelowMinimum: Math.max(0, policy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
+      attemptsBelowMinimum: Math.max(0, effectivePolicy.minimumAttempts - attempts), latestAttempt, observationWindowMs,
       lastSuccessAt, successAgeMs, staleMs, staleInMs, staleOverdueMs, staleThresholdAt, lastHashHitAgeMs, dataQuality, findings };
   }).sort((left, right) => left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0);
+  if (policy.sourceOverrides && Object.keys(policy.sourceOverrides).some(sourceId => !seen.has(sourceId))) {
+    throw new PublicError('订阅源 SLA 策略引用了未知来源');
+  }
   const staleHorizon = Math.min(nowMs + 86_400_000, MAX_TIMESTAMP);
   const firstStaleHorizon = Math.min(nowMs + 86_400_001, MAX_TIMESTAMP);
   const recovery = { oneSuccess: 0, multipleSuccesses: 0, zeroFailureTolerance: 0, counterLimit: 0 };
@@ -252,7 +340,7 @@ export function evaluateSourceSla(rows: SourceSlaInput[], policyInput?: unknown,
       withinSlaRisk[oneFailure ? 'oneFailureOnly' : 'neither']++;
     }
     if (source.successes > 0 && source.lastSuccessAt !== null) {
-      const firstStaleAt = source.lastSuccessAt + policy.staleAfterMs + 1;
+      const firstStaleAt = source.lastSuccessAt + policyForSource(policy, source.sourceId).staleAfterMs + 1;
       if (Number.isSafeInteger(firstStaleAt) && firstStaleAt <= MAX_TIMESTAMP) {
         recoveryWindowEligibleSources++;
         const staleWithinWindow = firstStaleAt > nowMs && firstStaleAt <= firstStaleHorizon;

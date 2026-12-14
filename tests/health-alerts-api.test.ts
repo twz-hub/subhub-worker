@@ -54,11 +54,27 @@ function fixture(role: 'admin' | 'user', config: unknown = validConfig, withCoor
   } as Env['CLOUD'];
   const payload = Buffer.from(JSON.stringify({ id: 'account', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
   const signature = createHmac('sha256', secret).update(payload).digest('hex');
-  const request = (authorized = true, query = '', prefix = '/api') => applicationFetch(new Request(`https://panel.example.invalid${prefix}/health/alerts${query}`, {
-    headers: authorized ? { Cookie: `__Host-subhub_panel=${payload}.${signature}` } : {},
+  const request = (authorized = true, query = '', prefix = '/api', method = 'GET', body?: unknown) => applicationFetch(new Request(`https://panel.example.invalid${prefix}/health/alerts${query}`, {
+    method,
+    headers: { ...(authorized ? { Cookie: `__Host-subhub_panel=${payload}.${signature}` } : {}),
+      ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }), env);
   return { request, env, reads: () => healthReads, statements, state: () => state, setSamples(values: number[]) { samples = values; } };
 }
+
+test('candidate alert rules preview is admin-only and never consumes incident state', async () => {
+  const view = fixture('admin');
+  const candidate = { enabled: true, rules: [{ id: 'candidate', metric: 'success-rate-below', threshold: 90, minSamples: 3, suppressSeconds: 300 }] };
+  assert.equal((await view.request(false, '/preview', '/api', 'POST', candidate)).status, 401);
+  const response = await view.request(true, '/preview', '/api', 'POST', candidate);
+  assert.equal(response.status, 200, await response.clone().text());
+  const result = await response.json() as any;
+  assert.equal(result.preview, true);
+  assert.equal(result.evaluations[0].ruleId, 'candidate');
+  assert.deepEqual(result.notifications, []);
+  assert.equal(view.state(), undefined);
+});
 
 test('health alert route denies anonymous and ordinary users before history reads', async () => {
   for (const authorized of [false, true]) {

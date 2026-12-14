@@ -43,10 +43,65 @@ test('all sources retain deterministic fairness across JSON restarts and future 
   assert.equal(new Set(visited).size, 250);
   const state = createSchedulerState(now);
   state.syncAttempts = Object.fromEntries(rows.map(row => [row.id, row.lastAttemptAt]));
+  state.syncSelections = Object.fromEntries(rows.map((row, index) => [row.id, index]));
   assert.equal(Object.keys(normalizeSchedulerState(JSON.parse(JSON.stringify(state)), now).syncAttempts!).length, 250);
+  assert.equal(Object.keys(normalizeSchedulerState(JSON.parse(JSON.stringify(state)), now).syncSelections!).length, 250);
   const future = selectSyncSource([{ id: '__proto__', lastAttemptAt: now, nodeCount: 1 }], 60, now);
   assert.equal(future.sourceId, null);
   assert.equal(future.nextAt, now + 3600000);
+});
+
+test('sync contention uses configured quota strategy and stable persisted service counts', () => {
+  const candidates = [
+    { id: 'heavy', lastAttemptAt: 0, nodeCount: 8 },
+    { id: 'light', lastAttemptAt: 0, nodeCount: 2 },
+  ];
+  const policy = { strategy: 'weighted_share' as const, weights: { heavy: 3 } };
+  assert.equal(selectSyncSource(candidates, 1, now, undefined, policy, { heavy: 2, light: 1 }).sourceId, 'heavy');
+  assert.equal(selectSyncSource(candidates, 1, now, undefined, policy, { heavy: 4, light: 1 }).sourceId, 'light');
+  assert.equal(selectSyncSource(candidates, 1, now, undefined,
+    { strategy: 'proportional_demand', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'heavy');
+  assert.equal(selectSyncSource(candidates, 1, now, undefined,
+    { strategy: 'equal_share', weights: {} }, { heavy: 3, light: 1 }).sourceId, 'light');
+});
+
+test('250-source benchmark compares throttling intervals and priority-weighted service under a daily write budget', () => {
+  const simulate = (intervalMin: number, strategy: 'equal_share' | 'priority_first', dailyLimit = 1_000_000) => {
+    const sources = Array.from({ length: 250 }, (_, index) => ({
+      id: 'source-' + String(index).padStart(3, '0'), lastAttemptAt: 0, nodeCount: 10,
+    }));
+    const weights = Object.fromEntries(sources.slice(225).map(source => [source.id, 100]));
+    const selections: Record<string, number> = {};
+    let dailyWrites = 0, previousDay = -1, completed = 0, deferred = 0;
+    const counts = new Map<string, number>();
+    for (let minute = 0; minute < 60 * 24; minute++) {
+      const benchmarkNow = now + minute * 60_000;
+      const day = Math.floor(minute / 1440);
+      if (day !== previousDay) { dailyWrites = 0; previousDay = day; }
+      const result = selectSyncSource(sources, intervalMin, benchmarkNow,
+        { remaining: Math.max(0, dailyLimit - dailyWrites), limit: dailyLimit }, { strategy, weights }, selections);
+      deferred += result.deferred;
+      if (!result.sourceId) continue;
+      const selected = sources.find(source => source.id === result.sourceId)!;
+      const writes = estimateSyncWrites(selected.nodeCount);
+      dailyWrites += writes;
+      selected.lastAttemptAt = benchmarkNow;
+      selections[selected.id] = (selections[selected.id] || 0) + 1;
+      counts.set(selected.id, (counts.get(selected.id) || 0) + 1);
+      completed++;
+    }
+    const priority = sources.slice(225).reduce((sum, source) => sum + (counts.get(source.id) || 0), 0);
+    const ordinary = sources.slice(0, 225).reduce((sum, source) => sum + (counts.get(source.id) || 0), 0);
+    return { completed, deferred, priority, ordinary };
+  };
+  const baseline = simulate(360, 'equal_share');
+  const slower = simulate(720, 'equal_share');
+  const prioritized = simulate(360, 'priority_first');
+  const budgetCapped = simulate(60, 'equal_share', 45_000);
+  assert.ok(baseline.completed > slower.completed, 'longer source throttle lowers scheduled throughput');
+  assert.ok(prioritized.priority / baseline.priority > prioritized.ordinary / baseline.ordinary,
+    `configured weights grant higher service share to priority sources (${prioritized.priority}/${prioritized.ordinary} vs ${baseline.priority}/${baseline.ordinary})`);
+  assert.ok(budgetCapped.deferred > 0, '250-source workload exercises the write-budget throttle');
 });
 
 test('an affordable source beyond a hundred blocked sources is admitted', () => {

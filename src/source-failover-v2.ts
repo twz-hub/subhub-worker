@@ -21,6 +21,7 @@ export interface SourceFailoverGroup {
 export interface SourceFailoverPolicy {
   version: 1;
   enabled: boolean;
+  backupSelection?: 'configured_order' | 'freshest_success' | 'lowest_failure_rate';
   groups: SourceFailoverGroup[];
   minAttempts: number;
   maxFailureRate: number;
@@ -115,8 +116,11 @@ function exactKeys(value: Record<string, unknown>, keys: string[]): boolean {
 }
 
 export function validateSourceFailoverPolicy(input: unknown): SourceFailoverPolicy {
-  if (!record(input) || !exactKeys(input, ['version', 'enabled', 'groups', 'minAttempts', 'maxFailureRate', 'maxStaleSeconds', 'cooldownSeconds']) ||
+  if (!record(input) || !exactKeys(input, ['version', 'enabled', 'groups', 'minAttempts', 'maxFailureRate', 'maxStaleSeconds', 'cooldownSeconds',
+        ...(Object.hasOwn(input, 'backupSelection') ? ['backupSelection'] : [])]) ||
       input.version !== 1 || typeof input.enabled !== 'boolean' || !Array.isArray(input.groups) || input.groups.length > SOURCE_FAILOVER_LIMITS.groups ||
+      input.backupSelection !== undefined && input.backupSelection !== 'configured_order' && input.backupSelection !== 'freshest_success' &&
+        input.backupSelection !== 'lowest_failure_rate' ||
       !integerIn(input.minAttempts, SOURCE_FAILOVER_LIMITS.minAttempts, SOURCE_FAILOVER_LIMITS.maxAttempts) ||
       typeof input.maxFailureRate !== 'number' || !Number.isFinite(input.maxFailureRate) || input.maxFailureRate < 0 || input.maxFailureRate > 1 ||
       !integerIn(input.maxStaleSeconds, SOURCE_FAILOVER_LIMITS.minStaleSeconds, SOURCE_FAILOVER_LIMITS.maxStaleSeconds) ||
@@ -136,7 +140,21 @@ export function validateSourceFailoverPolicy(input: unknown): SourceFailoverPoli
     ids.add(groupId);
     return { id: groupId, primarySourceId, backupSourceIds: backupSourceIds as string[] };
   });
-  return { version: 1, enabled, groups, minAttempts, maxFailureRate, maxStaleSeconds, cooldownSeconds };
+  return { version: 1, enabled, groups, minAttempts, maxFailureRate, maxStaleSeconds, cooldownSeconds,
+    backupSelection: input.backupSelection === 'lowest_failure_rate' ? 'lowest_failure_rate'
+      : input.backupSelection === 'freshest_success' ? 'freshest_success' : 'configured_order' };
+}
+
+function selectEligibleBackup(backups: SourceFailoverHealth[], selection: SourceFailoverPolicy['backupSelection'], excludedSourceId?: string) {
+  return backups.filter(backup => backup.eligible && backup.sourceId !== excludedSourceId)
+    .sort((first, second) => selection === 'freshest_success'
+      ? (second.successStaleRemainingMs ?? -1) - (first.successStaleRemainingMs ?? -1) ||
+        backups.indexOf(first) - backups.indexOf(second)
+      : selection === 'lowest_failure_rate'
+        ? (first.failureRate ?? Infinity) - (second.failureRate ?? Infinity) ||
+          (second.successStaleRemainingMs ?? -1) - (first.successStaleRemainingMs ?? -1) ||
+          backups.indexOf(first) - backups.indexOf(second)
+        : backups.indexOf(first) - backups.indexOf(second))[0];
 }
 
 export function normalizeSourceFailoverState(input: unknown, nowMs = Date.now()): SourceFailoverState {
@@ -269,7 +287,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     else if (primary.eligible) status = 'primary_healthy';
     else if (reason === 'PRIMARY_UNKNOWN' || reason === 'PRIMARY_QUOTA_LIMITED' || reason === 'PRIMARY_PARSE_FAILED') status = 'held';
     else {
-      const candidate = backups.find(item => item.eligible);
+      const candidate = selectEligibleBackup(backups, policy.backupSelection);
       if (!candidate) { status = 'no_eligible_backup'; reason = 'BACKUP_NOT_ELIGIBLE'; }
       else {
         selectedSourceId = candidate.sourceId;
@@ -309,7 +327,7 @@ export function planSourceFailover(policyInput: unknown, observationsInput: unkn
     const entry = dependencies.get(selected) ?? { sourceId: selected, selectedAsPrimary: 0, selectedAsBackup: 0, groupsWithoutAlternative: 0 };
     if (decision.backupPriorityIndex === null) entry.selectedAsPrimary++;
     else entry.selectedAsBackup++;
-    const replacement = decision.backups.find(backup => backup.eligible && backup.sourceId !== selected);
+    const replacement = selectEligibleBackup(decision.backups, policy.backupSelection, selected);
     if (!replacement) entry.groupsWithoutAlternative++;
     else {
       const counts = replacementCounts.get(selected) ?? new Map<string, { groups: number; deepestBackupPriorityIndex: number }>();
