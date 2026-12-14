@@ -2,6 +2,7 @@ import type { Env, Settings } from './types';
 import { str, timestamp } from './util';
 import { remoteHttpEnabled } from './outbound-policy';
 import { selectSyncSource } from './sync-queue';
+import { normalizeProbeFairness, type ProbeFairness } from './probe-fairness';
 import { parseJSON } from './util';
 import {
   FREE_AUTO_SYNC_MINUTES, FREE_CLASH_SYNC_MINUTES, FREE_HEALTH_DAILY_WRITES,
@@ -51,6 +52,7 @@ export interface SchedulerState {
   lastError?: { phase: SchedulerPhase; code: string; at: number };
   syncAttempts?: Record<string, number>;
   syncSelections?: Record<string, number>;
+  probeFairness?: ProbeFairness;
   backupStatus?: { lastSuccessAt?: number; lastError?: { code: string; at: number } };
 }
 
@@ -59,7 +61,9 @@ export interface SchedulerDependencies {
   inventory(env: Env): Promise<number>;
   runningHealth(env: Env): Promise<{ total: number; done: number } | null>;
   queueHealth(env: Env, ids?: string[]): Promise<{ queued: boolean; checking: boolean }>;
-  planHealth?(env: Env, intervalMinutes: number, nowMs: number, budgetSlots: number): Promise<{ ids: string[]; due: number; selected: number; deferredByBudget: number; isolated: number; recovery: number; nextDueAt: number | null }>;
+  planHealth?(env: Env, intervalMinutes: number, nowMs: number, budgetSlots: number, previous?: ProbeFairness): Promise<{
+    ids: string[]; due: number; selected: number; deferredByBudget: number; isolated: number; recovery: number;
+    nextDueAt: number | null; fairness?: ProbeFairness }>;
   advanceHealth(env: Env): Promise<{ advanced: boolean; progress?: { done: number; total: number } | null }>;
   sync(env: Env, intervalMin: number, nowMs: number, attempts?: Record<string, number>, selections?: Record<string, number>): Promise<{ nextAt: number; changed: boolean }>;
   backup(env: Env): Promise<void>;
@@ -87,8 +91,8 @@ const productionDependencies: SchedulerDependencies = {
     const { queueChecks, queueScheduledHealthChecks } = await import('./health');
     return withDataLock(env, () => ids ? queueScheduledHealthChecks(env, ids) : queueChecks(env, 'auto'));
   },
-  async planHealth(env, intervalMinutes, nowMs, budgetSlots) {
-    return (await import('./health')).planScheduledHealthChecks(env, intervalMinutes, nowMs, budgetSlots);
+  async planHealth(env, intervalMinutes, nowMs, budgetSlots, previous) {
+    return (await import('./health')).planScheduledHealthChecks(env, intervalMinutes, nowMs, budgetSlots, previous);
   },
   async advanceHealth(env) { return (await import('./health')).advanceChecks(env); },
   async sync(env, intervalMin, nowMs, attempts = {}, selections = {}) {
@@ -230,6 +234,7 @@ export function normalizeSchedulerState(input: unknown, nowMs = Date.now()): Sch
     version: 1, cursor, due, nodeCount, inventoryRefreshedAt, day, healthWrites,
     healthPausedUntil: pause(raw.healthPausedUntil), quotaPausedUntil: pause(raw.quotaPausedUntil),
     failures, syncAttempts, syncSelections, ...(lastPhase ? { lastPhase } : {}), ...(lastError ? { lastError } : {}),
+    ...(isRecord(raw.probeFairness) ? { probeFairness: normalizeProbeFairness(raw.probeFairness) } : {}),
     ...(Object.keys(backupStatus).length ? { backupStatus } : {}),
   };
 }
@@ -408,8 +413,9 @@ export async function runScheduledStep(
               state.failures[phase] = 0;
               return { state, nextAlarmMs: nextAlarm(state, nowMs), changed: false, phase };
             }
-            const plan = deps.planHealth ? await deps.planHealth(env, policy.effective_check_interval_min, nowMs, maxNodes) : null;
+            const plan = deps.planHealth ? await deps.planHealth(env, policy.effective_check_interval_min, nowMs, maxNodes, state.probeFairness) : null;
             if (plan && !plan.ids.length) {
+              if (plan.fairness) state.probeFairness = plan.fairness;
               state.due.health = plan.nextDueAt && plan.nextDueAt > nowMs ? plan.nextDueAt : nowMs + IDLE_INTERVAL;
               state.failures[phase] = 0;
               return { state, nextAlarmMs: nextAlarm(state, nowMs), changed: false, phase };
@@ -422,6 +428,7 @@ export async function runScheduledStep(
             else {
               const result = await deps.queueHealth(env, plannedIds);
               changed = result.queued;
+              if (result.queued && plan?.fairness) state.probeFairness = plan.fairness;
               state.due.health = nowMs + HEALTH_BATCH_INTERVAL;
             }
           }

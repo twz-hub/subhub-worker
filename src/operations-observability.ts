@@ -1,4 +1,5 @@
-import { READ_SOFT_LIMIT, WRITE_SOFT_LIMIT, type Usage } from './cloud-runtime';
+import { capacityResources } from './capacity-alerts';
+import type { D1SoftLimits, Usage } from './cloud-runtime';
 
 export interface OperationObservation {
   at: number;
@@ -76,7 +77,7 @@ export function recordOperationObservation(state: OperationsState, observation: 
     slow: Math.min(Number.MAX_SAFE_INTEGER, state.slow + Number(row.durationMs >= state.policy.slowMs)) };
 }
 
-export function operationsObservabilityView(state: OperationsState, usage: Usage, nowMs = Date.now(), windowMs = 60 * 60_000) {
+export function operationsObservabilityView(state: OperationsState, usage: Usage, nowMs = Date.now(), windowMs = 60 * 60_000, limits?: D1SoftLimits) {
   const from = nowMs - Math.max(60_000, Math.min(24 * 60 * 60_000, windowMs));
   const rows = state.recent.filter(row => row.at >= from && row.at <= nowMs);
   const slow = rows.filter(row => row.durationMs >= state.policy.slowMs)
@@ -84,14 +85,7 @@ export function operationsObservabilityView(state: OperationsState, usage: Usage
   const durations = rows.map(row => row.durationMs).sort((first, second) => first - second);
   const percentile = (fraction: number) => durations[Math.ceil(durations.length * fraction) - 1] ?? null;
   const errors = rows.filter(row => row.status >= 500).length;
-  const resources = [
-    { id: 'd1_reads', observed: usage.rows_read, limit: READ_SOFT_LIMIT },
-    { id: 'd1_writes', observed: usage.rows_written, limit: WRITE_SOFT_LIMIT },
-  ].map(resource => {
-    const usagePercent = Math.floor(resource.observed * 1000 / resource.limit) / 10;
-    const level = usagePercent >= state.policy.criticalPercent ? 'critical' : usagePercent >= state.policy.warningPercent ? 'warning' : 'normal';
-    return { ...resource, usagePercent, level, remaining: Math.max(0, resource.limit - resource.observed) };
-  });
+  const resources = capacityResources(usage, state.policy, limits);
   return { version: 1, scope: 'this_coordinator_observed_operations_and_metered_d1', generatedAt: nowMs,
     window: { from, through: nowMs, observedRequests: rows.length, errorRequests: errors,
       latencyMs: { p50: percentile(0.5), p95: percentile(0.95), max: durations.at(-1) ?? null },

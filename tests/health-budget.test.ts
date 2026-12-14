@@ -21,6 +21,7 @@ class MemoryD1 {
   constructor() {
     this.sqlite.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'));
     this.sqlite.exec(readFileSync(new URL('../migrations/0002_free_indexes.sql', import.meta.url), 'utf8'));
+    this.sqlite.exec(readFileSync(new URL('../migrations/0008_health_probe_order.sql', import.meta.url), 'utf8'));
   }
   prepare(sql: string) {
     const database = this;

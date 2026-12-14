@@ -136,6 +136,18 @@ test('automatic health queue plans adaptive candidates and reserves budget only 
   assert.equal(result.state.healthWrites, 22);
 });
 
+test('failed health queue does not advance persisted source fairness', async () => {
+  const previous = { lastSource: 'source-a', cursors: { 'source-a': 1 }, recent: [], sourceLedger: [] };
+  const planned = { lastSource: 'source-b', cursors: { 'source-b': 2 }, recent: [], sourceLedger: [] };
+  const deps = dependencies({
+    planHealth: async () => ({ ids: ['node-b'], due: 1, selected: 1, deferredByBudget: 0, isolated: 0,
+      recovery: 0, nextDueAt: START + 1000, fairness: planned }),
+    queueHealth: async () => ({ queued: false, checking: false }),
+  });
+  const result = await runScheduledStep(env, only('health', { probeFairness: previous }), { nowMs: START, dependencies: deps });
+  assert.deepEqual(result.state.probeFairness, previous);
+});
+
 test('large jobs pause before the health allowance is exceeded and resume the next UTC day', async () => {
   let advances = 0;
   const deps = dependencies({
