@@ -51,6 +51,13 @@ export interface AuditFilterPresetShareView {
   revision: number;
 }
 
+export interface AuditFilterPresetShareListQuery {
+  q: string | null;
+  status: 'active' | 'revoked' | 'exhausted' | null;
+  minRemainingUses: number | null;
+  expiresWithinMinutes: number | null;
+}
+
 export type AuditFilterPresetShareCommand =
   | { action: 'create'; expectedStateRevision: number; bundle: unknown; ttlMinutes: number; maxUses: number }
   | { action: 'revoke'; expectedStateRevision: number; expectedRevision: number; shareId: string };
@@ -191,9 +198,53 @@ function view(share: AuditFilterPresetShare): AuditFilterPresetShareView {
     bundlePresetCount: share.bundle.presets.length, revision: share.revision };
 }
 
-export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now()): AuditFilterPresetShareView[] {
+export function parseAuditFilterPresetShareListQuery(params: URLSearchParams): AuditFilterPresetShareListQuery {
+  const allowed = new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes']);
+  let invalidQuery = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key)) invalidQuery = true; });
+  const q = params.get('q');
+  const status = params.get('status');
+  const remainingText = params.get('minRemainingUses');
+  const expiryText = params.get('expiresWithinMinutes');
+  const minRemainingUses = remainingText === null ? null : /^(?:0|[1-9]\d{0,1})$/.test(remainingText)
+    ? Number(remainingText) : null;
+  const expiresWithinMinutes = expiryText === null ? null : /^(?:[1-9]\d{0,3}|[1-9]\d{4})$/.test(expiryText)
+    ? Number(expiryText) : null;
+  if (invalidQuery || q !== null && (!/^[0-9a-f]{1,32}$/.test(q) || q.trim() !== q) ||
+      status !== null && status !== 'active' && status !== 'revoked' && status !== 'exhausted' ||
+      remainingText !== null && (minRemainingUses === null || minRemainingUses > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) ||
+      expiryText !== null && (expiresWithinMinutes === null || expiresWithinMinutes > AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes)) {
+    invalid('预设分享查询参数无效');
+  }
+  return { q, status: status as AuditFilterPresetShareListQuery['status'], minRemainingUses, expiresWithinMinutes };
+}
+
+function validListQuery(query: AuditFilterPresetShareListQuery): boolean {
+  return isRecord(query) && exactKeys(query, new Set(['q', 'status', 'minRemainingUses', 'expiresWithinMinutes'])) &&
+    (query.q === null || typeof query.q === 'string' && /^[0-9a-f]{1,32}$/.test(query.q)) &&
+    (query.status === null || query.status === 'active' || query.status === 'revoked' || query.status === 'exhausted') &&
+    (query.minRemainingUses === null || isSafeInteger(query.minRemainingUses) && query.minRemainingUses >= 0 &&
+      query.minRemainingUses <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxUses) &&
+    (query.expiresWithinMinutes === null || isSafeInteger(query.expiresWithinMinutes) &&
+      query.expiresWithinMinutes >= 1 && query.expiresWithinMinutes <= AUDIT_FILTER_PRESET_SHARE_LIMITS.maxTtlMinutes);
+}
+
+export function listAuditFilterPresetShares(input: unknown, nowMs = Date.now(),
+  query?: AuditFilterPresetShareListQuery): AuditFilterPresetShareView[] {
+  if (!validNow(nowMs) || query !== undefined && !validListQuery(query)) invalid('预设分享查询参数无效');
   const read = readAuditFilterPresetShares(input, nowMs);
-  return read.degraded ? [] : read.state.shares.map(view);
+  if (read.degraded) return [];
+  const needle = query?.q ?? null;
+  return read.state.shares.filter(share => {
+    const remainingUses = share.maxUses - share.usedCount;
+    const status = share.revokedAt !== null ? 'revoked' : remainingUses === 0 ? 'exhausted' : 'active';
+    return (needle === null || share.shareId.startsWith(needle)) &&
+      (query?.status === null || query?.status === undefined || status === query.status) &&
+      (query?.minRemainingUses === null || query?.minRemainingUses === undefined ||
+        remainingUses >= query.minRemainingUses) &&
+      (query?.expiresWithinMinutes === null || query?.expiresWithinMinutes === undefined ||
+        share.expiresAt <= nowMs + query.expiresWithinMinutes * 60_000);
+  }).map(view);
 }
 
 function expectedRevision(value: unknown): number {

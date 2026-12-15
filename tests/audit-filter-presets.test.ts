@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendAuditLog } from '../src/audit-log';
 import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, filterAuditFilterPresets, parseAuditFilterPresetListQuery,
-  parseAuditFilterPresetStatisticsQuery, readAuditFilterPresets, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
+  parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetStatisticsQuery, readAuditFilterPresets,
+  auditFilterPresetBundleDownload, auditFilterPresetStatistics, auditFilterPresetStatisticsDownload,
   exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
   from '../src/audit-filter-presets';
 
@@ -173,6 +174,31 @@ test('preset bundles export only portable filters and never source revisions or 
   assert.equal(Object.hasOwn(bundle.presets[0], 'createdAt'), false);
   assert.equal(Object.hasOwn(bundle.presets[0], 'updatedAt'), false);
   assert.throws(() => exportAuditFilterPresetBundle({ version: 1, revision: 0, presets: [{}] }, now), /损坏/);
+});
+
+test('preset bundle export selects requested presets and emits stable CSV without local metadata', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'unicode-errors',
+    name: 'Errors, "reviewed"', filters: { action: 'POST /api/settings', status: 503 } }, now + 1)!.state;
+  const query = parseAuditFilterPresetBundleExportQuery(new URLSearchParams('id=unicode-errors&format=csv'));
+  assert.deepEqual(query, { ids: ['unicode-errors'], q: null, action: null, outcome: null, status: null, lookbackDays: null, format: 'csv' });
+  const csv = auditFilterPresetBundleDownload(state, query, now + 1);
+  assert.match(csv.text, /^\uFEFF"preset_id","preset_name","action","outcome","status","lookback_days"\r\n/);
+  assert.match(csv.text, /"unicode-errors","Errors, ""reviewed""","POST \/api\/settings","","503",""/);
+  assert.doesNotMatch(csv.text, /failed-imports|createdAt|revision/);
+  const selectedJson = auditFilterPresetBundleDownload(state,
+    parseAuditFilterPresetBundleExportQuery(new URLSearchParams('id=unicode-errors')), now + 1);
+  assert.deepEqual(JSON.parse(selectedJson.text), { version: 1, presets: [{ id: 'unicode-errors', name: 'Errors, "reviewed"',
+    filters: { action: 'POST /api/settings', outcome: null, status: 503, lookbackDays: null } }] });
+  assert.deepEqual(JSON.parse(auditFilterPresetBundleDownload(state,
+    parseAuditFilterPresetBundleExportQuery(new URLSearchParams('q=reviewed&status=503')), now + 1).text).presets
+    .map((preset: { id: string }) => preset.id), ['unicode-errors']);
+  assert.throws(() => auditFilterPresetBundleDownload(state, { ids: ['missing'], q: null, action: null, outcome: null,
+    status: null, lookbackDays: null, format: 'json' }, now + 1), /编号不存在/);
+  for (const value of ['id=', 'id=failed-imports&id=failed-imports', 'format=ndjson', 'format=csv&format=json',
+    'id=%20failed-imports', 'q=errors&q=reviewed', 'status=99', 'lookbackDays=8', 'action=POST%20%2Fapi%2Fprivate']) {
+    assert.throws(() => parseAuditFilterPresetBundleExportQuery(new URLSearchParams(value)), /查询参数无效/);
+  }
 });
 
 test('bundle merge imports atomically with local revisions and timestamps', () => {

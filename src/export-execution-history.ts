@@ -53,6 +53,7 @@ export interface ExportExecutionHistoryQuery {
   format: 'json' | 'ndjson' | 'csv';
   scope?: 'full' | 'summary' | 'statistics';
   compare?: 'previous';
+  groupBy?: 'status' | 'outcome' | 'day' | 'format' | 'reason';
 }
 
 const formats = new Set<ExportCompatibilityFormat>(EXPORT_COMPATIBILITY_FORMATS);
@@ -157,7 +158,7 @@ function rejectQuery(): never {
 export function parseExportExecutionHistoryQuery(params: URLSearchParams): ExportExecutionHistoryQuery {
   const allowed = new Set(['days', 'limit', 'before', 'exportFormat', 'status', 'outcome', 'reason',
     'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
-    'format', 'scope', 'compare']);
+    'format', 'scope', 'compare', 'groupBy']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const daysText = params.get('days') ?? '30';
@@ -176,6 +177,7 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
   const format = params.get('format') ?? 'json';
   const scope = params.get('scope');
   const compare = params.get('compare');
+  const groupBy = params.get('groupBy');
   if (invalid || !/^(?:[1-9]|[1-8]\d|90)$/.test(daysText) || !/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ||
       beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) ||
       beforeText !== null && !Number.isSafeInteger(Number(beforeText)) ||
@@ -200,7 +202,9 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
       minBytesText !== null && maxBytesText !== null && Number(minBytesText) > Number(maxBytesText) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv' ||
       scope !== null && scope !== 'full' && scope !== 'summary' && scope !== 'statistics' ||
-      compare !== null && compare !== 'previous' || compare !== null && beforeText !== null) return rejectQuery();
+    compare !== null && compare !== 'previous' || compare !== null && beforeText !== null ||
+      groupBy !== null && !['status', 'outcome', 'day', 'format', 'reason'].includes(groupBy) ||
+      groupBy !== null && scope !== 'statistics') return rejectQuery();
   return { days: Number(daysText), limit: Number(limitText), before: beforeText === null ? null : Number(beforeText),
     exportFormat: exportFormat as ExportCompatibilityFormat | null, status: status as 'completed' | 'rejected' | null,
     outcome: outcome as ExportExecutionHistoryOutcome | null, reason: reason as ExportExecutionHistoryReason | null,
@@ -212,13 +216,14 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
     ...(minBytesText === null ? {} : { minBytes: Number(minBytesText) }),
     ...(maxBytesText === null ? {} : { maxBytes: Number(maxBytesText) }),
     ...(scope === null ? {} : { scope: scope as ExportExecutionHistoryQuery['scope'] }),
-    ...(compare === null ? {} : { compare: compare as 'previous' }) };
+    ...(compare === null ? {} : { compare: compare as 'previous' }),
+    ...(groupBy === null ? {} : { groupBy: groupBy as ExportExecutionHistoryQuery['groupBy'] }) };
 }
 
 function validQuery(query: ExportExecutionHistoryQuery) {
   return isRecord(query) && Object.keys(query).every(key => ['days', 'limit', 'before', 'exportFormat', 'status', 'outcome',
     'reason', 'minDurationMs', 'maxDurationMs', 'minSelectedCount', 'maxSelectedCount', 'minBytes', 'maxBytes',
-    'format', 'scope', 'compare'].includes(key)) &&
+    'format', 'scope', 'compare', 'groupBy'].includes(key)) &&
     Number.isSafeInteger(query.days) && query.days >= 1 && query.days <= EXPORT_EXECUTION_HISTORY_LIMITS.days &&
     Number.isSafeInteger(query.limit) && query.limit >= 1 && query.limit <= EXPORT_EXECUTION_HISTORY_LIMITS.page &&
     (query.before === null || Number.isSafeInteger(query.before) && query.before > 0) &&
@@ -245,7 +250,9 @@ function validQuery(query: ExportExecutionHistoryQuery) {
       query.maxBytes === null || query.minBytes <= query.maxBytes) &&
     (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv') &&
     (query.scope === undefined || query.scope === 'full' || query.scope === 'summary' || query.scope === 'statistics') &&
-    (query.compare === undefined || query.compare === 'previous');
+    (query.compare === undefined || query.compare === 'previous') &&
+    (query.groupBy === undefined || query.scope === 'statistics' &&
+      ['status', 'outcome', 'day', 'format', 'reason'].includes(query.groupBy));
 }
 
 function dayStamp(time: number) {
@@ -354,6 +361,7 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   const statusBuckets = new Map<string, StatisticsBucket>();
   const outcomeBuckets = new Map<string, StatisticsBucket>();
   const statisticsDayBuckets = new Map<string, StatisticsBucket>();
+  const groupedBuckets = new Map<string, StatisticsBucket>();
   for (const format of EXPORT_COMPATIBILITY_FORMATS) {
     formatBuckets.set(format, { day: '', format, attempts: 0, completed: 0, rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 });
   }
@@ -387,6 +395,14 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
       rejected: 0, selectedCount: 0, bytes: 0, durationTotal: 0 };
     addStatistics(dayBucket, entry);
     statisticsDayBuckets.set(statisticsDay, dayBucket);
+    if (query.groupBy !== undefined) {
+      const key = query.groupBy === 'status' ? entry.status : query.groupBy === 'outcome' ? entry.outcome :
+        query.groupBy === 'day' ? statisticsDay : query.groupBy === 'format' ? entry.format : entry.reason ?? 'completed';
+      const grouped = groupedBuckets.get(key) ?? { key, attempts: 0, completed: 0, rejected: 0,
+        selectedCount: 0, bytes: 0, durationTotal: 0 };
+      addStatistics(grouped, entry);
+      groupedBuckets.set(key, grouped);
+    }
     for (const bucket of [formatBucket, dailyBucket]) {
       bucket.attempts++;
       bucket[bucketKey(entry.status)]++;
@@ -397,9 +413,14 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   }
   const summary = executionSummary(totals);
   const statistics = {
-    byStatus: [...statusBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow),
-    byOutcome: [...outcomeBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow),
-    byDay: [...statisticsDayBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow),
+    byStatus: query.groupBy === undefined
+      ? [...statusBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow) : [],
+    byOutcome: query.groupBy === undefined
+      ? [...outcomeBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow) : [],
+    byDay: query.groupBy === undefined
+      ? [...statisticsDayBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow) : [],
+    ...(query.groupBy === undefined ? {} : { groupBy: query.groupBy,
+      groups: [...groupedBuckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map(statisticsRow) }),
   };
   const byFormat = [...formatBuckets.values()].filter(bucket => query.exportFormat === null || bucket.format === query.exportFormat)
     .map(bucket => ({ format: bucket.format, attempts: bucket.attempts, completed: bucket.completed, rejected: bucket.rejected,
@@ -450,6 +471,11 @@ function csvCell(value: unknown) {
 export function exportExecutionHistoryDownload(input: unknown, query: ExportExecutionHistoryQuery, nowMs = Date.now()) {
   const view = exportExecutionHistoryView(input, query, nowMs);
   const base = 'subhub-export-execution-history';
+  const statisticsRows = view.statistics.groupBy === undefined
+    ? [...view.statistics.byStatus.map(row => ({ dimension: 'status', row })),
+      ...view.statistics.byOutcome.map(row => ({ dimension: 'outcome', row })),
+      ...view.statistics.byDay.map(row => ({ dimension: 'day', row }))]
+    : (view.statistics.groups ?? []).map(row => ({ dimension: view.statistics.groupBy!, row }));
   if (query.format === 'json') return { format: query.format, filename: `${base}.json`, contentType: 'application/json; charset=utf-8',
     text: JSON.stringify(view), nextBefore: view.nextBefore };
   if (query.format === 'ndjson') return { format: query.format, filename: `${base}.ndjson`,
@@ -458,9 +484,7 @@ export function exportExecutionHistoryDownload(input: unknown, query: ExportExec
       ...view.entries.map(entry => JSON.stringify({ type: 'entry', ...entry })),
       ...view.daily.map(row => JSON.stringify({ type: 'daily', ...row })),
       ...view.byFormat.map(row => JSON.stringify({ type: 'format', ...row })),
-      ...view.statistics.byStatus.map(row => JSON.stringify({ type: 'statistic', dimension: 'status', ...row })),
-      ...view.statistics.byOutcome.map(row => JSON.stringify({ type: 'statistic', dimension: 'outcome', ...row })),
-      ...view.statistics.byDay.map(row => JSON.stringify({ type: 'statistic', dimension: 'day', ...row }))].join('\n') + '\n', nextBefore: view.nextBefore };
+      ...statisticsRows.map(({ dimension, row }) => JSON.stringify({ type: 'statistic', dimension, ...row }))].join('\n') + '\n', nextBefore: view.nextBefore };
   const columns = ['record_type', 'id', 'at', 'export_format', 'status', 'outcome', 'selected_count', 'bytes',
     'duration_ms', 'reason', 'attempts', 'completed', 'rejected', 'average_duration_ms', 'filters', 'report_scope', 'comparison',
     'statistic_dimension', 'statistic_key'];
@@ -475,8 +499,7 @@ export function exportExecutionHistoryDownload(input: unknown, query: ExportExec
       null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null])).join('') +
     view.byFormat.map(item => row(['format', null, null, item.format, null, null, item.selectedCount, item.bytes,
       null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null, null, null, null, null])).join('') +
-    [...view.statistics.byStatus.map(item => ['status', item]), ...view.statistics.byOutcome.map(item => ['outcome', item]),
-      ...view.statistics.byDay.map(item => ['day', item])].map(([dimension, item]) => row(['statistic', null, null, null, null, null,
+    statisticsRows.map(({ dimension, row: item }) => row(['statistic', null, null, null, null, null,
       (item as ReturnType<typeof statisticsRow>).selectedCount, (item as ReturnType<typeof statisticsRow>).bytes, null, null,
       (item as ReturnType<typeof statisticsRow>).attempts, (item as ReturnType<typeof statisticsRow>).completed,
       (item as ReturnType<typeof statisticsRow>).rejected, (item as ReturnType<typeof statisticsRow>).averageDurationMs,

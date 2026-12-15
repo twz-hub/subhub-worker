@@ -5,6 +5,7 @@ import {
   createAuditFilterPresetShare,
   isAuditFilterPresetShareBundle,
   listAuditFilterPresetShares,
+  parseAuditFilterPresetShareListQuery,
   readAuditFilterPresetShares,
   redeemAuditFilterPresetShare,
   revokeAuditFilterPresetShare,
@@ -132,4 +133,39 @@ test('expired rows are omitted from active state without exposing their bundle',
   assert.equal(read.expired, 1);
   assert.deepEqual(read.state.shares, []);
   assert.deepEqual(listAuditFilterPresetShares(result.state, atExpiry), []);
+});
+
+test('share list filters status, ID prefix, remaining uses and expiry window without exposing private fields', async () => {
+  const active = await created();
+  const exhaustedCreated = await createAuditFilterPresetShare(active.state, { action: 'create', expectedStateRevision: 1,
+    bundle, ttlMinutes: 60, maxUses: 1 }, now + 1);
+  const exhausted = await redeemAuditFilterPresetShare(exhaustedCreated.state, exhaustedCreated.token, now + 2);
+  const revokedCreated = await createAuditFilterPresetShare(exhausted.state, { action: 'create', expectedStateRevision: 3,
+    bundle, ttlMinutes: 60, maxUses: 2 }, now + 3);
+  const revoked = revokeAuditFilterPresetShare(revokedCreated.state, { action: 'revoke', expectedStateRevision: 4,
+    expectedRevision: 1, shareId: revokedCreated.share.shareId }, now + 4);
+  assert.ok(revoked.state);
+  const query = (value: string) => parseAuditFilterPresetShareListQuery(new URLSearchParams(value));
+
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('status=active')).map(share => share.shareId),
+    [active.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('status=exhausted')).map(share => share.shareId),
+    [exhaustedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5, query('status=revoked')).map(share => share.shareId),
+    [revokedCreated.share.shareId]);
+  assert.deepEqual(listAuditFilterPresetShares(revoked.state, now + 5,
+    query(`q=${active.share.shareId.slice(0, 8)}&status=active&minRemainingUses=2&expiresWithinMinutes=60`))
+    .map(share => share.shareId), [active.share.shareId]);
+  const result = listAuditFilterPresetShares(revoked.state, now + 5, query('status=revoked'))[0];
+  assert.equal(Object.hasOwn(result, 'tokenHash'), false);
+  assert.equal(Object.hasOwn(result, 'bundle'), false);
+});
+
+test('share list query rejects duplicate, unknown, malformed and unbounded selectors', () => {
+  for (const value of ['status=active&status=revoked', 'unknown=1', 'q=ABC', 'q=%20abc', 'status=expired',
+    'minRemainingUses=33', 'minRemainingUses=01', 'expiresWithinMinutes=10081', 'expiresWithinMinutes=0']) {
+    assert.throws(() => parseAuditFilterPresetShareListQuery(new URLSearchParams(value)), /查询参数无效/);
+  }
+  assert.throws(() => listAuditFilterPresetShares(null, now, { q: null, status: 'expired' as never,
+    minRemainingUses: null, expiresWithinMinutes: null }), /查询参数无效/);
 });

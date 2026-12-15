@@ -6,7 +6,7 @@ import { SubscriptionDownloads, type DownloadBudget } from './subscription-downl
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
-import { applyAuditFilterPreset, exportAuditFilterPresetBundle as exportPresetsBundle,
+import { applyAuditFilterPreset, auditFilterPresetBundleDownload, exportAuditFilterPresetBundle as exportPresetsBundle,
   auditFilterPresetStatistics, auditFilterPresetStatisticsDownload, filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle,
   readAuditFilterPresets, updateAuditFilterPresets, type AuditFilterPresetListQuery, type AuditFilterPresetStatisticsQuery } from './audit-filter-presets';
 import { createAuditFilterPresetShare, listAuditFilterPresetShares, redeemAuditFilterPresetShare,
@@ -667,6 +667,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           return exportPresetsBundle(stored.get(AUDIT_FILTER_PRESETS));
         },
+        downloadAuditFilterPresetBundle: async query => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return auditFilterPresetBundleDownload(stored.get(AUDIT_FILTER_PRESETS), query);
+        },
         importAuditFilterPresetBundle: async command => {
           const result = await ctx.storage.transaction(async transaction => {
             const current = await transaction.get(AUDIT_FILTER_PRESETS);
@@ -682,9 +686,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (result.error) throw new PublicError(result.error);
           return result.change!.result;
         },
-        auditFilterPresetShares: async () => {
+        auditFilterPresetShares: async query => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESET_SHARES]);
-          return listAuditFilterPresetShares(stored.get(AUDIT_FILTER_PRESET_SHARES));
+          return listAuditFilterPresetShares(stored.get(AUDIT_FILTER_PRESET_SHARES), Date.now(), query);
         },
         createAuditFilterPresetShare: async command => {
           const result = await ctx.storage.transaction(async transaction => {

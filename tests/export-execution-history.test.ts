@@ -103,6 +103,7 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
     'days=0', 'days=91', 'limit=101', 'before=0', 'exportFormat=raw', 'status=success', 'format=xml', 'unknown=1',
     'days=7&days=8', 'outcome=unknown', 'reason=unknown', 'minDurationMs=-1', 'minDurationMs=3600001',
     'maxDurationMs=3600001', 'minDurationMs=20&maxDurationMs=10', 'reason=stale_plan&reason=blocked_plan',
+    'groupBy=reason', 'scope=full&groupBy=format', 'scope=statistics&groupBy=unknown',
   ]) assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(input)), /查询无效/);
 });
 
@@ -295,4 +296,26 @@ test('statistics scope is a stable aggregate-only projection in JSON, NDJSON and
     return fields;
   };
   assert.ok(csvRows.every(row => fieldCount(row) === fieldCount(csvRows[0])));
+});
+
+test('statistics scope can isolate a reason or format breakdown across JSON and attachments', () => {
+  let state: unknown = null;
+  state = append(state, completed, now - 2_000);
+  state = append(state, rejected, now - 1_000);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams('days=1&scope=statistics&groupBy=reason'));
+  const report = exportExecutionHistoryView(state, query, now);
+  assert.deepEqual(report.statistics, { byStatus: [], byOutcome: [], byDay: [], groupBy: 'reason', groups: [
+    { key: 'blocked_plan', attempts: 1, completed: 0, rejected: 1, selectedCount: 2, bytes: 0, averageDurationMs: 9 },
+    { key: 'completed', attempts: 1, completed: 1, rejected: 0, selectedCount: 4, bytes: 2048, averageDurationMs: 35 },
+  ] });
+  const json = JSON.parse(exportExecutionHistoryDownload(state, query, now).text);
+  assert.equal(json.statistics.groupBy, 'reason');
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text.trimEnd().split('\n')
+    .map(line => JSON.parse(line));
+  assert.deepEqual(ndjson.filter(row => row.type === 'statistic').map(row => [row.dimension, row.key]), [
+    ['reason', 'blocked_plan'], ['reason', 'completed'],
+  ]);
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
+  assert.match(csv, /"statistic".*"reason","blocked_plan"/);
+  assert.doesNotMatch(csv, /"entry","/);
 });

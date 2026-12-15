@@ -239,6 +239,12 @@ test('export plan API revalidates current inventory before returning attachment 
   assert.equal(report.summary.rejected, 1);
   assert.equal(report.daily.find((row: any) => row.format === 'singbox').attempts, 2);
   assert.doesNotMatch(JSON.stringify(report), /node-us|node-jp|changed\.example|synthetic-only|password/);
+  const reasonStats = await view.call('/api/export/plans/history?days=1&scope=statistics&groupBy=reason', { account: 'admin' });
+  assert.equal(reasonStats.status, 200);
+  const reasonReport = await reasonStats.json() as any;
+  assert.equal(reasonReport.statistics.groupBy, 'reason');
+  assert.deepEqual(reasonReport.statistics.groups.map((row: any) => row.key), ['completed', 'stale_plan']);
+  assert.deepEqual(reasonReport.entries, []);
   const historyCsv = await view.call('/api/export/plans/history?days=1&format=csv', { account: 'admin' });
   const historyBytes = Buffer.from(await historyCsv.arrayBuffer());
   assert.match(historyCsv.headers.get('Content-Disposition') || '', /subhub-export-execution-history\.csv/);

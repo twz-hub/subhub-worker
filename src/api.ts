@@ -47,7 +47,9 @@ import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
 import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
 import { configRollbackAuditQuery } from './config-rollback-audit';
-import { parseAuditFilterPresetListQuery, parseAuditFilterPresetStatisticsQuery } from './audit-filter-presets';
+import { parseAuditFilterPresetBundleExportQuery, parseAuditFilterPresetListQuery,
+  parseAuditFilterPresetStatisticsQuery } from './audit-filter-presets';
+import { parseAuditFilterPresetShareListQuery } from './audit-filter-preset-shares';
 import { parseAuditTrendQuery } from './audit-trends';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
@@ -1137,13 +1139,12 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/filter-presets/export': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search) throw new PublicError('审计筛选预设导出不接受查询参数');
-    if (!ctx.env.CLOUD?.exportAuditFilterPresetBundle) return fail('审计筛选预设需要云端协调器', 503);
-    const bundle = await ctx.env.CLOUD.exportAuditFilterPresetBundle();
-    const text = JSON.stringify(bundle);
-    const response = textResponse(ctx, text, 'application/json; charset=utf-8', 'subhub-audit-filter-presets-v1.json', true);
-    response.headers.set('X-Subhub-Preset-Bundle-SHA256', await sha256(text));
-    response.headers.set('X-Subhub-Preset-Bundle-Bytes', String(textEncoder.encode(text).byteLength));
+    const query = parseAuditFilterPresetBundleExportQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.downloadAuditFilterPresetBundle) return fail('审计筛选预设需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditFilterPresetBundle(query);
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Preset-Bundle-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Preset-Bundle-Bytes', String(textEncoder.encode(result.text).byteLength));
     return response;
   },
   'POST /api/audit/filter-presets/import': async ctx => {
@@ -1162,9 +1163,9 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/filter-presets/shares': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search) throw new PublicError('预设分享查询不接受查询参数');
+    const query = parseAuditFilterPresetShareListQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.auditFilterPresetShares
-      ? ok({ shares: await ctx.env.CLOUD.auditFilterPresetShares() }) : fail('预设分享需要云端协调器', 503);
+      ? ok({ shares: await ctx.env.CLOUD.auditFilterPresetShares(query) }) : fail('预设分享需要云端协调器', 503);
   },
   'POST /api/audit/filter-presets/shares': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);

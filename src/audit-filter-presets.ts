@@ -174,6 +174,49 @@ export function parseAuditFilterPresetStatisticsQuery(params: URLSearchParams): 
     statusClass: statusClass as AuditFilterPresetStatisticsQuery['statusClass'], format: format as 'json' | 'csv' };
 }
 
+export interface AuditFilterPresetBundleExportQuery {
+  ids: string[] | null;
+  q: string | null;
+  action: string | null;
+  outcome: AuditFilterOutcome | null;
+  status: number | null;
+  lookbackDays: number | null;
+  format: 'json' | 'csv';
+}
+
+export function parseAuditFilterPresetBundleExportQuery(params: URLSearchParams): AuditFilterPresetBundleExportQuery {
+  const ids: string[] = [];
+  const formats = params.getAll('format');
+  const singletonKeys = new Set(['q', 'action', 'outcome', 'status', 'lookbackDays']);
+  let invalid = formats.length > 1;
+  params.forEach((_value, key) => {
+    if (key === 'id') return;
+    if (!singletonKeys.delete(key) && key !== 'format') invalid = true;
+  });
+  for (const id of params.getAll('id')) {
+    if (!validId(id) || ids.includes(id)) invalid = true;
+    ids.push(id);
+  }
+  const q = params.get('q');
+  const action = params.get('action');
+  const outcome = params.get('outcome');
+  const statusText = params.get('status');
+  const lookbackText = params.get('lookbackDays');
+  const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
+  const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
+  const format = formats[0] ?? 'json';
+  if (invalid || ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+      q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+      action !== null && !isAuditedAction(action) || outcome !== null &&
+      outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
+      statusText !== null && status === null || lookbackText !== null && lookbackDays === null ||
+      format !== 'json' && format !== 'csv') {
+    throw new PublicError('审计筛选预设导出查询参数无效');
+  }
+  return { ids: ids.length ? ids : null, q, action, outcome: outcome as AuditFilterOutcome | null,
+    status, lookbackDays, format: format as 'json' | 'csv' };
+}
+
 export function filterAuditFilterPresets(input: unknown, query: AuditFilterPresetListQuery, nowMs = Date.now()): AuditFilterPresetsRead {
   if (!query || Object.keys(query).some(key => !['q', 'action', 'outcome', 'status', 'lookbackDays'].includes(key)) ||
       query.q !== null && (typeof query.q !== 'string' || query.q.trim() !== query.q || !query.q.length || query.q.length > 64 ||
@@ -258,6 +301,48 @@ export function exportAuditFilterPresetBundle(input: unknown, nowMs = Date.now()
   const read = readAuditFilterPresets(input, nowMs);
   if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝导出');
   return { version: 1, presets: read.state.presets.map(({ id, name, filters }) => ({ id, name, filters: { ...filters } })) };
+}
+
+function presetBundleCsvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : String(value);
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+export function auditFilterPresetBundleDownload(input: unknown, query: AuditFilterPresetBundleExportQuery, nowMs = Date.now()) {
+  if (!query || Object.keys(query).some(key => !['ids', 'q', 'action', 'outcome', 'status', 'lookbackDays', 'format'].includes(key)) ||
+      query.format !== 'json' && query.format !== 'csv' || query.q !== null &&
+      (typeof query.q !== 'string' || query.q.trim() !== query.q || query.q.length < 1 || query.q.length > 64 ||
+        /[\u0000-\u001f\u007f]/.test(query.q)) ||
+      query.action !== null && (typeof query.action !== 'string' || !isAuditedAction(query.action)) ||
+      query.outcome !== null && query.outcome !== 'success' && query.outcome !== 'rejected' && query.outcome !== 'failed' ||
+      query.status !== null && (!Number.isSafeInteger(query.status) || query.status < 100 || query.status > 599) ||
+      query.lookbackDays !== null && (!Number.isSafeInteger(query.lookbackDays) || query.lookbackDays < 1 || query.lookbackDays > 7) ||
+      query.ids !== null &&
+      (!Array.isArray(query.ids) || !query.ids.length || query.ids.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+        query.ids.some((id, index) => !validId(id) || query.ids!.indexOf(id) !== index))) {
+    throw new PublicError('审计筛选预设导出查询参数无效');
+  }
+  const bundle = exportAuditFilterPresetBundle(input, nowMs);
+  const idSelected = query.ids === null ? bundle.presets : query.ids.map(id => {
+    const preset = bundle.presets.find(candidate => candidate.id === id);
+    if (!preset) throw new PublicError('审计筛选预设编号不存在');
+    return preset;
+  });
+  const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
+  const selected = idSelected.filter(preset =>
+    (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) || preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
+    (query.action === null || preset.filters.action === query.action) &&
+    (query.outcome === null || preset.filters.outcome === query.outcome) &&
+    (query.status === null || preset.filters.status === query.status) &&
+    (query.lookbackDays === null || preset.filters.lookbackDays === query.lookbackDays));
+  const selectedBundle = { version: 1 as const, presets: selected };
+  if (query.format === 'json') return { format: query.format, filename: 'subhub-audit-filter-presets-v1.json',
+    contentType: 'application/json; charset=utf-8', text: JSON.stringify(selectedBundle) };
+  const columns = ['preset_id', 'preset_name', 'action', 'outcome', 'status', 'lookback_days'];
+  const row = (values: unknown[]) => values.map(presetBundleCsvCell).join(',') + '\r\n';
+  const text = '\uFEFF' + row(columns) + selected.map(preset => row([preset.id, preset.name, preset.filters.action,
+    preset.filters.outcome, preset.filters.status, preset.filters.lookbackDays])).join('');
+  return { format: query.format, filename: 'subhub-audit-filter-presets.csv', contentType: 'text/csv; charset=utf-8', text };
 }
 
 export function importAuditFilterPresetBundle(input: unknown, command: unknown, nowMs = Date.now()) {

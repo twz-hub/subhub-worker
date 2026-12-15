@@ -5,10 +5,12 @@ import { PublicError } from './util';
 const WEEK_MS = 7 * DAY_MS;
 const MAX_DAILY_PERIODS = 7;
 const MAX_WEEKLY_PERIODS = 4;
+const HOUR_MS = 60 * 60_000;
+const MAX_HOURLY_PERIODS = 24;
 const OUTCOMES = ['success', 'rejected', 'failed'] as const;
 
 type AuditOutcome = typeof OUTCOMES[number];
-export type AuditTrendBucket = 'day' | 'week';
+export type AuditTrendBucket = 'hour' | 'day' | 'week';
 
 export interface AuditTrendQuery {
   bucket: AuditTrendBucket;
@@ -73,7 +75,7 @@ export interface AuditTrendReport {
   coverage: { retainedEntries: number; matchedEntries: number; malformed: boolean; truncated: boolean;
     sequenceGapCount: number; sampleFrom: string | null; sampleThrough: string | null; sampleSpanMs: number | null;
     retentionDays: number; maxEntries: number };
-  limits: { maxDailyPeriods: number; maxWeeklyPeriods: number };
+  limits: { maxHourlyPeriods: number; maxDailyPeriods: number; maxWeeklyPeriods: number };
   comparison: AuditTrendComparison | null;
 }
 
@@ -121,12 +123,14 @@ function mondayStart(dayStart: number): number {
 }
 
 function periodStart(nowMs: number, bucket: AuditTrendBucket): number {
+  if (bucket === 'hour') return Math.floor(nowMs / HOUR_MS) * HOUR_MS;
   const dayStart = Math.floor(nowMs / DAY_MS) * DAY_MS;
   return bucket === 'day' ? dayStart : mondayStart(dayStart);
 }
 
 function periodKey(at: number, bucket: AuditTrendBucket): string {
-  return new Date(at).toISOString().slice(0, 10);
+  const iso = new Date(at).toISOString();
+  return bucket === 'hour' ? `${iso.slice(0, 13)}:00:00.000Z` : iso.slice(0, 10);
 }
 
 function parseStatus(value: string | null): number | null {
@@ -151,10 +155,11 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   if (!validNow(nowMs)) invalid('审计趋势时间无效');
   validateUniqueParams(params);
   const bucketValue = params.get('bucket') ?? 'day';
-  if (bucketValue !== 'day' && bucketValue !== 'week') invalid();
+  if (bucketValue !== 'hour' && bucketValue !== 'day' && bucketValue !== 'week') invalid();
   const bucket = bucketValue as AuditTrendBucket;
-  const maxPeriods = bucket === 'day' ? MAX_DAILY_PERIODS : MAX_WEEKLY_PERIODS;
-  const periodsText = params.get('periods') ?? (bucket === 'day' ? '7' : '1');
+  const maxPeriods = bucket === 'hour' ? MAX_HOURLY_PERIODS : bucket === 'day' ? MAX_DAILY_PERIODS : MAX_WEEKLY_PERIODS;
+  const defaultPeriods = bucket === 'day' ? '7' : '1';
+  const periodsText = params.get('periods') ?? defaultPeriods;
   if (!new RegExp(`^[1-9]\\d{0,1}$`).test(periodsText)) invalid('审计趋势窗口无效');
   const periods = Number(periodsText);
   if (periods < 1 || periods > maxPeriods) invalid('审计趋势窗口无效');
@@ -167,7 +172,7 @@ export function parseAuditTrendQuery(params: URLSearchParams, nowMs = Date.now()
   if (outcomeValue !== null && !OUTCOMES.includes(outcomeValue as AuditOutcome)) invalid('审计趋势结果无效');
   const status = parseStatus(params.get('status'));
   const statusClass = parseStatusClass(params.get('statusClass'));
-  const periodMs = bucket === 'day' ? DAY_MS : WEEK_MS;
+  const periodMs = bucket === 'hour' ? HOUR_MS : bucket === 'day' ? DAY_MS : WEEK_MS;
   const currentStart = periodStart(nowMs, bucket);
   const from = currentStart - (periods - 1) * periodMs;
   return { bucket, periods, compare, action, actionPrefix, outcome: outcomeValue as AuditOutcome | null, status, statusClass, periodMs,
@@ -343,7 +348,7 @@ export function auditTrendReport(raw: unknown, query: AuditTrendQuery, nowMs = D
       truncated: clean.truncated, sequenceGapCount: clean.sequenceGapCount, sampleFrom, sampleThrough,
       sampleSpanMs: clean.oldestIdAt !== null && clean.latestIdAt !== null ? clean.latestIdAt - clean.oldestIdAt : null,
       retentionDays: AUDIT_RETENTION_MS / DAY_MS, maxEntries: AUDIT_MAX_ENTRIES },
-    limits: { maxDailyPeriods: MAX_DAILY_PERIODS, maxWeeklyPeriods: MAX_WEEKLY_PERIODS },
+    limits: { maxHourlyPeriods: MAX_HOURLY_PERIODS, maxDailyPeriods: MAX_DAILY_PERIODS, maxWeeklyPeriods: MAX_WEEKLY_PERIODS },
   };
   if (query.compare !== 'previous') return { ...report, comparison: null };
   const previousWindow = { from: query.from - query.periods * query.periodMs, through: query.from - 1 };

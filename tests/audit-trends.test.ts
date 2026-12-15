@@ -18,6 +18,26 @@ test('audit trend query strictly validates dimensions and aligns UTC day windows
     'action=PRIVATE', 'periods=1&periods=2', 'unknown=1']) assert.throws(() => parseAuditTrendQuery(new URLSearchParams(value), now));
 });
 
+test('hourly trend windows align to UTC hours, zero-fill gaps, and enforce a 24-hour bound', () => {
+  const query = parseAuditTrendQuery(new URLSearchParams('bucket=hour&periods=3'), now);
+  assert.equal(query.periodMs, 3_600_000);
+  assert.equal(query.from, Date.parse('2026-12-16T10:00:00.000Z'));
+  assert.equal(query.through, Date.parse('2026-12-16T12:59:59.999Z'));
+  const report = auditTrendReport(state([
+    entry(1, Date.parse('2026-12-16T11:10:00.000Z'), 'POST /api/settings', 200),
+    entry(2, Date.parse('2026-12-16T12:00:00.000Z'), 'POST /api/restore', 503),
+  ]), query, now);
+  assert.deepEqual(report.series.map(row => [row.period, row.total]), [
+    ['2026-12-16T10:00:00.000Z', 0], ['2026-12-16T11:00:00.000Z', 1], ['2026-12-16T12:00:00.000Z', 1],
+  ]);
+  assert.equal(report.limits.maxHourlyPeriods, 24);
+  const csv = auditTrendDownload(state([entry(1, Date.parse('2026-12-16T11:10:00.000Z'))]), query, 'csv', now);
+  assert.match(csv.text, /"period","","2026-12-16T10:00:00\.000Z"/);
+  for (const invalid of ['bucket=hour&periods=25', 'bucket=hour&bucket=day', 'bucket=minute']) {
+    assert.throws(() => parseAuditTrendQuery(new URLSearchParams(invalid), now), /无效/);
+  }
+});
+
 test('audit trend emits real daily outcome, status and action dimensions', () => {
   const query = parseAuditTrendQuery(new URLSearchParams('periods=2'), now);
   const report = auditTrendReport([

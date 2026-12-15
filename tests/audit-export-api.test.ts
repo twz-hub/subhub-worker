@@ -73,6 +73,11 @@ test('audit trend endpoint is admin-only, validates filters and exports integrit
   assert.equal(report.series.length, 1);
   assert.equal(report.comparison.partial.either, false);
   assert.equal(report.comparison.delta.total, 1);
+  const hourly = await admin.request('/api/audit/trends?bucket=hour&periods=2');
+  assert.equal(hourly.status, 200);
+  const hourlyReport = await hourly.json() as any;
+  assert.equal(hourlyReport.window.bucket, 'hour');
+  assert.equal(hourlyReport.series.length, 2);
   const download = await admin.request('/api/audit/trends?bucket=day&periods=1&format=csv');
   assert.equal(download.status, 200);
   const bytes = Buffer.from(await download.arrayBuffer());
