@@ -1864,6 +1864,75 @@ test('saved template history shows a UTC retention trend and exports only daily 
   assert.match(control('status').textContent, /2026-10-05 至 2026-11-03 UTC/);
 });
 
+test('trend statistics separate evaluated, pending and missing samples and export private-safe summaries', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['private-id']);
+  const now = Date.parse('2026-12-15T00:00:00.000Z');
+  const source = { id: 'private-id', name: 'private-name', group: '运营', url: 'https://private.example' };
+  view.api.update(box, [{ ...source, last_sync: now }], { now, user: 'alice' });
+  view.api.update(box, [{ ...source }], { now: now + 60000, user: 'alice' });
+  const panel = view.body.querySelector('.source-card-comparison');
+  const button = panel.querySelector('[data-source-card-export="statistics-json"]');
+  assert.equal(button.disabled, false);
+  button.click();
+  const data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.schema, 'subhub.group-health-trend-statistics.v1');
+  assert.equal(data.sample_count, 2);
+  assert.deepEqual(data.groups.map(row => [row.group, row.samples, row.evaluated_samples, row.pending_samples,
+    row.missing_samples, row.minimum_percent, row.maximum_percent, row.average_percent, row.median_percent,
+    row.change_percent]), [['运营', 2, 1, 1, 0, 100, 100, 100, 100, 0]]);
+  assert.doesNotMatch(JSON.stringify(data), /private-id|private-name|private\.example|alice/);
+  const csvButton = panel.querySelector('[data-source-card-export="statistics-csv"]');
+  csvButton.click();
+  const csv = await view.files.at(-1).blob.text();
+  assert.match(csv.replace(/^\ufeff/, ''), /^window,sample_count,group,group_type,samples,evaluated_samples,pending_samples,missing_samples,/);
+  assert.match(csv, /"运营","自动",2,1,1,0,100,100,100,100,100,100,0/);
+});
+
+test('comparison history exports a bounded UTC range without names or account identifiers', async () => {
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const view = trendDownloads({ localStorage });
+  const box = sourceRows(view, ['private-id']);
+  const reader = trendReader(view);
+  const now = Date.now() - 60000;
+  const update = (lastSync, timestamp) => view.api.update(box, [{ id: 'private-id', group: '运营', name: 'private-name',
+    url: 'https://private.example', ...(lastSync ? { last_sync: lastSync } : {}) }], { user: 'alice', now: timestamp });
+  update(now, now);
+  update(now, now + 60000);
+  view.button('json').click();
+  update(now, now + 120000);
+  await reader.read(view.files[0].blob);
+  const history = view.body.querySelector('.source-card-comparison-history');
+  const control = kind => history.querySelector(`[data-source-card-read="comparison-history-${kind}"]`);
+  control('name').value = '私有一';
+  control('name').dispatch('input');
+  control('save').click();
+  assert.match(control('status').textContent, /已保存/);
+  assert.equal(JSON.parse([...storage.values()].find(value => value.includes('group-health-comparison-history'))).entries[0].groups.length, 1);
+  reader.select('baseline', 1);
+  reader.select('current', 2);
+  control('name').value = '私有二';
+  control('name').dispatch('input');
+  control('save').click();
+  assert.match(control('status').textContent, /已保存/);
+  const jsonButton = history.querySelector('[data-source-card-read="comparison-history-export-json"]');
+  jsonButton.click();
+  assert.match(control('status').textContent, /已发起历史 JSON 下载/);
+  const data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.schema, 'subhub.group-health-comparison-history-export.v1');
+  assert.equal(data.retained_entries, 2);
+  assert.equal(data.rows.length, 2);
+  assert.doesNotMatch(JSON.stringify(data), /私有一|私有二|alice|private-id|private-name|private\.example/);
+  const window = history.querySelector('[data-source-card-read="comparison-history-export-window"]');
+  window.value = '7';
+  window.dispatch('change');
+  history.querySelector('[data-source-card-read="comparison-history-export-csv"]').click();
+  const csv = await view.files.at(-1).blob.text();
+  assert.match(csv.replace(/^\ufeff/, ''), /^window_days,from_date_utc,to_date_utc,retained_entries,saved_at_utc,observed_at_utc,template,omitted_groups,/);
+  assert.match(csv, /^7,"[0-9-]+","[0-9-]+",2,/m);
+});
+
 test('report template library saves, updates, previews, copies and deletes account-scoped entries safely', async () => {
   const storage = new Map();
   const copied = [];
@@ -1900,7 +1969,7 @@ test('report template library saves, updates, previews, copies and deletes accou
   name.dispatch('input');
   assert.equal(save.disabled, false);
   save.click();
-  assert.match(view.body.querySelector('.source-card-template-library').querySelector('[role="status"]').textContent, /已收藏“Weekly Check”/);
+  assert.match(reader.control('share-template-library-status').textContent, /已收藏“Weekly Check”/);
   assert.equal(list.value, 'Weekly Check');
 
   const template = reader.control('report-template');
@@ -2100,7 +2169,7 @@ test('template backup rejects malformed, over-capacity and stale restores withou
   apply.click();
   assert.deepEqual(JSON.parse(localStorage.getItem(key)), concurrent);
   assert.equal(apply.disabled, true);
-  assert.match(view.body.querySelector('.source-card-template-library').querySelector('[role="status"]').textContent, /本机模板库已更改，操作已取消/);
+  assert.match(control('library-status').textContent, /本机模板库已更改，操作已取消/);
 });
 
 test('template filter presets persist named filters, apply group and favorite state, and protect cross-tab edits', async () => {
@@ -2208,6 +2277,53 @@ test('template filter presets persist named filters, apply group and favorite st
 
   switchUser('bob');
   assert.equal(control('filter-preset-save').disabled, true);
+});
+
+test('filter preset analytics ranks current matches and exports only preset metadata', async () => {
+  const { control, view, localStorage } = await templateLibraryFixture([
+    { name: '日报', template: 'risk', favorite: true, group: '工作' },
+  ]);
+  const search = control('search');
+  const name = control('filter-preset-name');
+  const save = control('filter-preset-save');
+  search.value = '日报';
+  search.dispatch('input');
+  name.value = '命中日报';
+  name.dispatch('input');
+  save.click();
+  search.value = '周报';
+  search.dispatch('input');
+  name.value = '周报预设';
+  name.dispatch('input');
+  save.click();
+  const panel = view.body.querySelector('[data-source-card-read="share-template-library-filter-presets"]') ||
+    view.body.querySelector('.source-card-filter-presets');
+  const sort = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-sort"]');
+  const rows = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-rows"]');
+  assert.equal(rows.children.length, 2);
+  sort.value = 'match';
+  sort.dispatch('change');
+  assert.match(rows.children[0].textContent, /周报预设.*完全命中当前筛选/);
+  const exportJson = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-json"]');
+  exportJson.click();
+  const data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.schema, 'subhub.report-filter-preset-analytics.v1');
+  assert.equal(data.kind, 'library');
+  assert.deepEqual(data.rows.map(row => row.name), ['周报预设', '命中日报']);
+  assert.deepEqual(data.rows.map(row => row.matches_current), [true, false]);
+  assert.doesNotMatch(JSON.stringify(data), /alice|报告数据|private/);
+  panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-csv"]').click();
+  const csv = await view.files.at(-1).blob.text();
+  assert.match(csv.replace(/^\ufeff/, ''), /^name,order,changed_fields,field_count,matches_current\r\n/);
+  assert.match(csv, /"命中日报",1,/);
+  localStorage.setItem('subhub.report-filter-presets.v1.11ht1wn', JSON.stringify({
+    schema: 'subhub.report-filter-presets.v1', entries: [{ name: '其他标签', values: { search: '', favorites: false, group: '' } }],
+  }));
+  const staleButton = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-json"]');
+  const filesBefore = view.files.length;
+  staleButton.click();
+  assert.equal(view.files.length, filesBefore);
+  assert.match(view.body.textContent, /其他标签页已修改|无法核对本机预设/);
 });
 
 test('filter preset applications can be undone once without overwriting later filter edits', async () => {

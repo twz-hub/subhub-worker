@@ -46,6 +46,7 @@
   const FILTER_BUNDLE_SHARE_PREFIX = 'subhub-filter-preset-bundle.v1:';
   const FILTER_BUNDLE_SHARE_LIMIT = 32768;
   const FILTER_COMPARISON_SCHEMA = 'subhub.filter-preset-comparison.v1';
+  const TREND_STATISTICS_SCHEMA = 'subhub.group-health-trend-statistics.v1';
   const BULK_HISTORY_SCHEMA = 'subhub.report-template-bulk-history.v1';
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
@@ -403,6 +404,53 @@
     };
   }
 
+  function trendStatisticsData({ times, lines, minutes }, groups) {
+    const rows = lines.map(({ key, samples }) => {
+      const group = groups.get(key);
+      const values = samples.filter(point => point && point.percent !== null).map(point => point.percent);
+      const ordered = [...values].sort((left, right) => left - right);
+      const average = values.length ? Math.round(values.reduce((sum, value) => sum + value, 0) / values.length * 10) / 10 : null;
+      const median = ordered.length ? ordered.length % 2
+        ? ordered[(ordered.length - 1) / 2]
+        : Math.round((ordered[ordered.length / 2 - 1] + ordered[ordered.length / 2]) / 2 * 10) / 10 : null;
+      const first = samples.find(point => point && point.percent !== null)?.percent ?? null;
+      const last = [...samples].reverse().find(point => point && point.percent !== null)?.percent ?? null;
+      return {
+        group: group?.name || '',
+        group_type: group?.custom ? '自定义' : '自动',
+        samples: samples.length,
+        evaluated_samples: values.length,
+        pending_samples: samples.filter(point => point && point.percent === null).length,
+        missing_samples: samples.filter(point => !point).length,
+        minimum_percent: values.length ? Math.min(...values) : null,
+        maximum_percent: values.length ? Math.max(...values) : null,
+        average_percent: average,
+        median_percent: median,
+        first_percent: first,
+        last_percent: last,
+        change_percent: first === null || last === null ? null : last - first,
+      };
+    });
+    return {
+      schema: TREND_STATISTICS_SCHEMA,
+      window: COMPARE_WINDOWS.get(minutes),
+      sampling: TREND_SAMPLING,
+      metric: TREND_METRIC,
+      sample_count: times.length,
+      groups: rows,
+    };
+  }
+
+  function trendStatisticsCsv({ groups, window, sampling, metric, sample_count }) {
+    const columns = ['group', 'group_type', 'samples', 'evaluated_samples', 'pending_samples', 'missing_samples',
+      'minimum_percent', 'maximum_percent', 'average_percent', 'median_percent', 'first_percent', 'last_percent',
+      'change_percent'];
+    const header = ['window', 'sample_count', ...columns, 'sampling', 'metric'];
+    const rows = groups.map(group => [window, sample_count, ...columns.map(column => group[column]), sampling, metric]
+      .map(csvCell).join(','));
+    return `\ufeff${header.join(',')}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
   function csvText(value) {
     const text = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').trim();
     const prefix = /^[=+@\-＝＋＠－]/.test(text) ? "'" : '';
@@ -484,6 +532,10 @@
     const report = data.schema === TREND_REPORT_SCHEMA || data.schema === REPORT_TEMPLATE_SCHEMA;
     const suffix = data.template ? `-${data.template}` : '';
     return downloadExport(format, data, `subhub-group-health-${report ? 'comparison' : 'trend'}${suffix}`, report ? comparisonReportCsv : trendExportCsv);
+  }
+
+  function downloadTrendStatistics(format, data) {
+    return downloadExport(format, data, 'subhub-group-health-statistics', trendStatisticsCsv);
   }
 
   function downloadExport(format, data, filename, toCsv) {
@@ -3348,6 +3400,46 @@
     previewArea.setAttribute('role', 'region');
     previewArea.setAttribute('aria-label', `${label}筛选预设差异`);
     previewArea.setAttribute('aria-live', 'polite');
+    const analytics = create('details');
+    analytics.className = 'source-card-filter-preset-analytics';
+    const analyticsTitle = create('summary');
+    analyticsTitle.textContent = '预设命中统计与导出';
+    const analyticsHelp = create('p');
+    analyticsHelp.textContent = '按当前筛选计算每套预设的字段差异和是否完全相同；统计只读本机预设，不会套用筛选。导出文件可能包含预设名称，请先核对。';
+    const analyticsControls = create('div');
+    analyticsControls.className = 'source-card-filter-preset-controls';
+    const analyticsSortLabel = create('label');
+    analyticsSortLabel.textContent = '统计排序';
+    const analyticsSort = create('select');
+    analyticsSort.className = 'input';
+    analyticsSort.dataset.sourceCardRead = `${prefix}-analytics-sort`;
+    for (const [value, text] of [['saved', '保存顺序'], ['match', '命中优先'], ['changes', '变化多优先']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      analyticsSort.appendChild(option);
+    }
+    analyticsSortLabel.appendChild(analyticsSort);
+    const analyticsJson = create('button');
+    analyticsJson.type = 'button';
+    analyticsJson.className = 'btn btn-ghost btn-sm';
+    analyticsJson.dataset.sourceCardRead = `${prefix}-analytics-export-json`;
+    analyticsJson.textContent = '导出统计 JSON';
+    const analyticsCsv = create('button');
+    analyticsCsv.type = 'button';
+    analyticsCsv.className = 'btn btn-ghost btn-sm';
+    analyticsCsv.dataset.sourceCardRead = `${prefix}-analytics-export-csv`;
+    analyticsCsv.textContent = '导出统计 CSV';
+    analyticsControls.append(analyticsSortLabel, analyticsJson, analyticsCsv);
+    const analyticsStatus = create('span');
+    analyticsStatus.dataset.sourceCardRead = `${prefix}-analytics-status`;
+    analyticsStatus.setAttribute('role', 'status');
+    analyticsStatus.setAttribute('aria-live', 'polite');
+    const analyticsRows = create('ol');
+    analyticsRows.className = 'source-card-filter-preset-analytics-rows';
+    analyticsRows.dataset.sourceCardRead = `${prefix}-analytics-rows`;
+    analyticsRows.setAttribute('aria-label', `${label}筛选预设命中统计`);
+    analytics.append(analyticsTitle, analyticsHelp, analyticsControls, analyticsStatus, analyticsRows);
     const transferPanel = create('details');
     transferPanel.className = 'source-card-filter-preset-transfer';
     const transferTitle = create('summary');
@@ -3446,7 +3538,7 @@
     shareBundlePreview.setAttribute('aria-live', 'polite');
     shareBundle.append(shareBundleTitle, shareBundleHelp, shareBundleSelection, shareBundleControls, shareBundlePreview);
     transferPanel.append(transferTitle, transferHelp, transferControls, transferPreview, transferStatus, shareBundle);
-    panel.append(title, description, controls, previewArea, status, transferPanel);
+    panel.append(title, description, controls, previewArea, analytics, status, transferPanel);
     let records = [];
     let snapshot;
     let pending;
@@ -3467,6 +3559,70 @@
       const matches = records.filter(record => record.name.toLocaleLowerCase().includes(query));
       if (presetSort.value === 'name') matches.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
       return matches;
+    }
+
+    function presetAnalyticsData() {
+      let currentValues;
+      try { currentValues = capture(); } catch { return []; }
+      if (!currentValues) return [];
+      const currentDescription = describe(currentValues);
+      return records.map((record, index) => {
+        const description = describe(record.values);
+        const changed = description.reduce((count, [, value], fieldIndex) =>
+          count + (value === currentDescription[fieldIndex]?.[1] ? 0 : 1), 0);
+        return { name: record.name, order: index + 1, changed_fields: changed,
+          field_count: description.length, matches_current: changed === 0 };
+      });
+    }
+
+    function sortedAnalytics() {
+      const rows = presetAnalyticsData();
+      if (analyticsSort.value === 'match') rows.sort((left, right) => Number(right.matches_current) - Number(left.matches_current) || left.name.localeCompare(right.name, 'zh-CN'));
+      else if (analyticsSort.value === 'changes') rows.sort((left, right) => right.changed_fields - left.changed_fields || left.order - right.order);
+      return rows;
+    }
+
+    function renderAnalytics() {
+      const rows = sortedAnalytics();
+      analyticsRows.replaceChildren(...rows.map(row => {
+        const item = create('li');
+        item.dataset.sourceCardRead = `${prefix}-analytics-row`;
+        const heading = create('strong');
+        heading.textContent = row.name;
+        const detail = create('span');
+        detail.textContent = `${row.matches_current ? '完全命中当前筛选' : `有 ${row.changed_fields}/${row.field_count} 项不同`} · 保存序号 ${row.order}`;
+        item.append(heading, detail);
+        return item;
+      }));
+      const matches = rows.filter(row => row.matches_current).length;
+      analyticsStatus.textContent = rows.length
+        ? `共 ${rows.length} 套预设 · 完全命中 ${matches} 套 · 当前筛选未被修改。`
+        : '暂无可统计的筛选预设。';
+      let locked = snapshot === undefined;
+      try { locked ||= !current(); } catch { locked = true; }
+      analyticsSort.disabled = analyticsJson.disabled = analyticsCsv.disabled = locked || !rows.length;
+    }
+
+    function analyticsCsvText(data) {
+      const columns = ['name', 'order', 'changed_fields', 'field_count', 'matches_current'];
+      return `\ufeff${columns.join(',')}\r\n${data.rows.map(row => columns.map(column => csvCell(row[column])).join(',')).join('\r\n')}\r\n`;
+    }
+
+    function exportAnalytics(format, button) {
+      if (!ready(button) || !unchanged()) return;
+      const rows = sortedAnalytics();
+      if (!rows.length) return;
+      const data = { schema: 'subhub.report-filter-preset-analytics.v1', version: 1,
+        kind: scope ? 'exports' : 'library', rows };
+      try {
+        const started = downloadExport(format, data, `subhub-${data.kind}-filter-preset-analytics`, report =>
+          analyticsCsvText(report));
+        analyticsStatus.textContent = started
+          ? `已发起预设统计 ${format.toUpperCase()} 下载；文件可能包含预设名称。`
+          : '当前浏览器不支持文件下载。';
+      } catch {
+        analyticsStatus.textContent = '预设统计导出失败，请检查浏览器下载权限后重试。';
+      }
     }
     function renderPicker(selection = picker.value) {
       const matches = matchingPresets();
@@ -3718,6 +3874,7 @@
       shareBundlePreviewButton.disabled = locked || !shareBundleInput.value.trim();
       shareBundleApplyButton.disabled = locked || !shareBundlePreviewCurrent();
       sharing.sync(locked);
+      renderAnalytics();
       status.textContent = locked ? '本机预设无法读取或格式无效，保留原数据，不能覆盖。'
         : message || (name.value && !draft ? '请输入 1–32 字的名称，不能包含控制字符。'
           : duplicate && duplicate !== record ? '已存在同名预设，请换一个名称。'
@@ -4003,6 +4160,9 @@
       renderPicker();
       sync(presetSort.value === 'name' ? '已按名称排序预设。' : '已恢复保存顺序。');
     });
+    analyticsSort.addEventListener('change', () => { if (!analyticsSort.disabled) renderAnalytics(); });
+    analyticsJson.addEventListener('click', () => exportAnalytics('json', analyticsJson));
+    analyticsCsv.addEventListener('click', () => exportAnalytics('csv', analyticsCsv));
     name.addEventListener('input', () => {
       pending = null;
       clearPreview();
@@ -4191,6 +4351,7 @@
     const status = create('span');
     status.id = `source-card-library-status-${++groupSequence}`;
     status.setAttribute('role', 'status');
+    status.dataset.sourceCardRead = 'share-template-library-status';
     const grouping = create('div');
     grouping.className = 'source-card-template-grouping';
     const suggestions = create('datalist');
@@ -5236,7 +5397,7 @@
     const summary = create('summary');
     summary.textContent = '本机对比历史';
     const help = create('p');
-    help.textContent = '保存前需主动命名。每份只保留最近 32 组的健康汇总与 UTC 快照时间，按账号存于本机；不保存来源明细、节点数据或上传的原文件。';
+    help.textContent = '保存前需主动命名。每份只保留最近 32 组的健康汇总与 UTC 快照时间，按账号存于本机；不保存来源明细、节点数据或上传的原文件。历史下载含组名和汇总健康数字，分享或保存前请核对。';
     const controls = create('div');
     controls.className = 'source-card-comparison-history-controls';
     const nameLabel = create('label');
@@ -5285,7 +5446,30 @@
     clear.className = 'btn btn-ghost btn-sm';
     clear.dataset.sourceCardRead = 'comparison-history-clear';
     clear.textContent = '清空全部历史';
-    controls.append(save, compare, remove, clear);
+    const exportWindowLabel = create('label');
+    exportWindowLabel.textContent = '导出时间范围';
+    const exportWindow = create('select');
+    exportWindow.className = 'input';
+    exportWindow.dataset.sourceCardRead = 'comparison-history-export-window';
+    for (const [value, text] of [['0', '全部留存'], ['7', '最新记录日起 7 个 UTC 日'], ['30', '最新记录日起 30 个 UTC 日']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      exportWindow.appendChild(option);
+    }
+    exportWindow.value = '0';
+    exportWindowLabel.appendChild(exportWindow);
+    const exportJson = create('button');
+    exportJson.type = 'button';
+    exportJson.className = 'btn btn-ghost btn-sm';
+    exportJson.dataset.sourceCardRead = 'comparison-history-export-json';
+    exportJson.textContent = '导出历史 JSON';
+    const exportCsv = create('button');
+    exportCsv.type = 'button';
+    exportCsv.className = 'btn btn-ghost btn-sm';
+    exportCsv.dataset.sourceCardRead = 'comparison-history-export-csv';
+    exportCsv.textContent = '导出历史 CSV';
+    controls.append(save, compare, remove, clear, exportWindowLabel, exportJson, exportCsv);
     const output = create('ol');
     output.dataset.sourceCardRead = 'comparison-history-result';
     output.setAttribute('aria-live', 'polite');
@@ -5520,6 +5704,57 @@
           entries.some(entry => entry.name.toLocaleLowerCase() === clean.toLocaleLowerCase())) return null;
       return record(clean);
     };
+
+    function historyExportData() {
+      const days = Number(exportWindow.value);
+      if (![0, 7, 30].includes(days) || !entries.length) return null;
+      const newest = Math.max(...entries.map(entry => Date.parse(entry.saved_at_utc)));
+      const newestDay = Math.floor(newest / DAY) * DAY;
+      const threshold = days ? newestDay - (days - 1) * DAY : -Infinity;
+      const selectedEntries = entries.filter(entry => Date.parse(entry.saved_at_utc) >= threshold);
+      const rows = selectedEntries.flatMap(entry => entry.groups.map(group => ({
+        saved_at_utc: entry.saved_at_utc,
+        observed_at_utc: entry.current.observed_at_utc,
+        template: entry.template,
+        omitted_groups: entry.omitted_groups,
+        group: group.group,
+        group_type: group.group_type,
+        status: group.status,
+        healthy_sources: group.current?.healthy_sources ?? null,
+        assessed_sources: group.current?.assessed_sources ?? null,
+        unknown_sources: group.current?.unknown_sources ?? null,
+        health_percent: group.current?.health_percent ?? null,
+      })));
+      return { schema: 'subhub.group-health-comparison-history-export.v1', version: 1,
+        window_days: days, from_date_utc: days ? new Date(threshold).toISOString().slice(0, 10) : null,
+        to_date_utc: days ? new Date(newestDay).toISOString().slice(0, 10) : null,
+        retained_entries: selectedEntries.length, rows };
+    }
+
+    function historyExportCsv(data) {
+      const columns = ['saved_at_utc', 'observed_at_utc', 'template', 'omitted_groups', 'group', 'group_type', 'status',
+        'healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percent'];
+      return `\ufeffwindow_days,from_date_utc,to_date_utc,retained_entries,${columns.join(',')}\r\n${data.rows.map(row =>
+        [data.window_days, data.from_date_utc, data.to_date_utc, data.retained_entries, ...columns.map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+    }
+
+    function exportHistory(format, button) {
+      if (!ready(button) || !historyUnchanged()) return;
+      const data = historyExportData();
+      if (!data?.rows.length) {
+        status.textContent = '当前范围没有可导出的历史样本。';
+        return;
+      }
+      try {
+        const started = downloadExport(format, data, 'subhub-group-health-comparison-history',
+          report => historyExportCsv(report));
+        status.textContent = started
+          ? `已发起历史 ${format.toUpperCase()} 下载；文件不含本机历史名称、账号或来源明细。`
+          : '当前浏览器不支持文件下载。';
+      } catch {
+        status.textContent = '历史导出失败，请检查下载权限后重试。';
+      }
+    }
 
     function validMeta(value) {
       return value && Object.keys(value).length === 4 && ['csv', 'json'].includes(value.format) &&
@@ -5861,6 +6096,7 @@
       compare.disabled = locked || !baseline.value || !target.value || baseline.value === target.value;
       remove.disabled = locked || !item;
       clear.disabled = locked || !entries.length;
+      exportWindow.disabled = exportJson.disabled = exportCsv.disabled = locked || !entries.length;
       generateSnapshot.disabled = locked || !item || !shareReview.checked;
       copySnapshot.disabled = locked || !generatedSnapshot || !snapshotCode.value;
       showSnapshotPreview(selectedSnapshot, item && snapshotPayload(item));
@@ -6005,6 +6241,9 @@
       }
       write([], '', '已清空本机对比历史；已导出的文件不受影响。');
     });
+    exportWindow.addEventListener('change', () => { if (ready(exportWindow)) refresh('已更新历史导出时间范围。'); });
+    exportJson.addEventListener('click', () => exportHistory('json', exportJson));
+    exportCsv.addEventListener('click', () => exportHistory('csv', exportCsv));
     name.addEventListener('input', () => { pending = ''; refresh(); });
     shareReview.addEventListener('change', () => {
       snapshotGeneration++;
@@ -6637,6 +6876,49 @@
       plotSeries(series, samples, dash);
       svg.appendChild(series);
     }
+    const statistics = trendStatisticsData({ times, lines, minutes }, groups);
+    const details = create('details');
+    details.className = 'source-card-trend-statistics';
+    const detailsTitle = create('summary');
+    detailsTitle.textContent = '趋势统计（仅已评估点计算百分位）';
+    const explanation = create('p');
+    explanation.textContent = '最小/最大/平均/中位为健康率百分比；首末变化只比较首个与末个已评估点。缺测与待评估单独计数，不按 0% 计入。';
+    const table = create('table');
+    table.setAttribute('aria-label', '所选分组健康趋势统计');
+    const head = create('thead');
+    const heading = create('tr');
+    for (const title of ['分组', '样本', '已评估', '缺测', '待评估', '最小', '最大', '平均', '中位', '首末变化']) {
+      const cell = create('th');
+      cell.scope = 'col';
+      cell.textContent = title;
+      heading.appendChild(cell);
+    }
+    head.appendChild(heading);
+    const body = create('tbody');
+    for (const row of statistics.groups) {
+      const line = create('tr');
+      const cells = [
+        `${row.group} · ${row.group_type}`,
+        row.samples,
+        row.evaluated_samples,
+        row.missing_samples,
+        row.pending_samples,
+        row.minimum_percent === null ? '—' : `${row.minimum_percent}%`,
+        row.maximum_percent === null ? '—' : `${row.maximum_percent}%`,
+        row.average_percent === null ? '—' : `${row.average_percent}%`,
+        row.median_percent === null ? '—' : `${row.median_percent}%`,
+        row.change_percent === null ? '—' : `${row.change_percent > 0 ? '+' : ''}${row.change_percent} 个百分点`,
+      ];
+      for (const value of cells) {
+        const cell = create('td');
+        cell.textContent = String(value);
+        line.appendChild(cell);
+      }
+      body.appendChild(line);
+    }
+    table.append(head, body);
+    details.append(detailsTitle, explanation, table);
+    result.appendChild(details);
   }
 
   function renderComparison(overview, layout, groups, box) {
@@ -6687,6 +6969,7 @@
     const status = create('span');
     status.setAttribute('role', 'status');
     const buttons = new Map();
+    const statisticsButtons = new Map();
     let comparison;
     actions.appendChild(scope);
     for (const format of ['csv', 'json']) {
@@ -6708,6 +6991,25 @@
       actions.appendChild(button);
       buttons.set(format, button);
     }
+    for (const format of ['csv', 'json']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardExport = `statistics-${format}`;
+      button.textContent = `导出统计 ${format.toUpperCase()}`;
+      button.setAttribute('aria-describedby', scope.id);
+      button.addEventListener('click', () => {
+        if (button.disabled || !button.isConnected || !box.isConnected || layoutStates.get(box) !== layout || !panel.contains(button)) return;
+        try {
+          const started = downloadTrendStatistics(format, trendStatisticsData(comparison, groups));
+          status.textContent = started ? `已发起统计 ${format.toUpperCase()} 下载。` : '当前浏览器不支持文件下载。';
+        } catch {
+          status.textContent = '统计导出失败，请检查浏览器下载权限后重试。';
+        }
+      });
+      actions.appendChild(button);
+      statisticsButtons.set(format, button);
+    }
     panel.replaceChildren(title, period, picks, result, actions, status);
     const updateReader = trendReader(panel, layout, groups, box);
     function redraw() {
@@ -6721,6 +7023,8 @@
       status.textContent = '';
       const count = comparison.times.length;
       for (const button of buttons.values()) button.disabled = !count;
+      for (const button of statisticsButtons.values()) button.disabled = !count || !comparison.lines.some(line =>
+        line.samples.some(point => point && point.percent !== null));
       const range = selected.size === 1 ? groupLabel(groups.get(comparison.lines[0].key)) : `所选 ${selected.size} 组`;
       scope.textContent = count
         ? `仅导出${range} · ${COMPARE_WINDOWS.get(comparison.minutes)} · ${count} 次快照（UTC）。含组名与健康统计，不含来源和节点明细。`
@@ -6743,7 +7047,8 @@
     });
     redraw();
     if (previous && overview.open) {
-      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport)
+      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport) ||
+        statisticsButtons.get(previous.dataset.sourceCardExport)
         || [...panel.querySelectorAll('[data-source-card-read]')].find(node => node.dataset.sourceCardRead === previous.dataset.sourceCardRead);
       (control && !control.disabled && !control.hidden ? control : select).focus();
     }

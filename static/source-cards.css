@@ -42,6 +42,13 @@
 .source-card-trend-export { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; line-height: 1.6; }
 .source-card-trend-export > span:first-child { flex: 1 1 300px; min-width: 0; }
 .source-card-trend-export + [role="status"] { color: var(--text); }
+.source-card-trend-statistics { flex: 1 1 100%; min-width: 0; margin-block: 8px 0; border-block: 1px solid var(--border); padding-block: 6px; overflow-x: auto; }
+.source-card-trend-statistics summary { min-height: 40px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 650; }
+.source-card-trend-statistics p { margin-block: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-trend-statistics table { width: 100%; min-width: 720px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.source-card-trend-statistics :is(th, td) { padding: 5px 6px; border-block-end: 1px solid var(--border); text-align: start; white-space: nowrap; }
+.source-card-trend-statistics th { color: var(--text-dim); font-size: 12px; }
+.source-card-trend-statistics :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-trend-reader { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; margin-block-start: 8px; line-height: 1.55; }
 .source-card-trend-reader label { display: grid; gap: 4px; flex: 1 1 250px; min-width: 0; }
 .source-card-trend-reader input, .source-card-trend-reader select { min-width: 0; width: 100%; font: inherit; }
@@ -93,6 +100,14 @@
 .source-card-filter-presets [aria-live] { display: block; margin-block-start: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-filter-preset-preview { display: grid; gap: 4px; min-width: 0; margin-block: 6px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-filter-preset-preview .is-changed { color: var(--text); font-weight: 650; }
+.source-card-filter-preset-analytics { min-width: 0; margin-block: 8px; padding-block: 6px; border-block: 1px solid var(--border); }
+.source-card-filter-preset-analytics summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 650; }
+.source-card-filter-preset-analytics > p { margin-block: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-filter-preset-analytics [role="status"] { display: block; margin-block: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-filter-preset-analytics-rows { display: grid; gap: 4px; max-height: 220px; margin: 6px 0 0; padding-inline-start: 24px; overflow: auto; }
+.source-card-filter-preset-analytics-rows li { display: grid; gap: 3px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.source-card-filter-preset-analytics-rows strong { color: var(--text); }
+.source-card-filter-preset-analytics :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-filter-preset-transfer { min-width: 0; margin-block-start: 8px; padding-block-start: 6px; border-block-start: 1px solid var(--border); }
 .source-card-filter-preset-transfer summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 600; }
 .source-card-filter-preset-transfer > p { margin-block: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
