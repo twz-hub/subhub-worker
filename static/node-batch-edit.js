@@ -272,6 +272,18 @@
           : text(`下次清理后将在截止前 ${seconds} 秒提醒。`, `The next reminder is due ${seconds} seconds before expiry. `);
       hint.textContent = persistence + timing + text('更改提醒立即生效，不延长撤销期限。', 'Reminder changes take effect now and never extend the deadline.');
     }
+    view.syncReminder = () => {
+      try {
+        const saved = globalThis.localStorage.getItem(key);
+        view.reminderSeconds = reminderOptions.includes(saved) ? saved : '10';
+        select.value = view.reminderSeconds;
+        persistence = text('已同步本机提醒偏好。', 'Local reminder preference synced. ');
+        describe();
+        view.recovery?.notify();
+      } catch {
+        view.status.textContent = text('无法读取提醒偏好，请检查本机存储。', 'Could not read reminder preference. Check local storage.');
+      }
+    };
     select.value = view.reminderSeconds;
     select.addEventListener('change', () => {
       if (!current(view)) return;
@@ -294,6 +306,16 @@
     view.reminderSelect = select;
     return { label, hint, describe };
   }
+
+  function remindersChanged() {
+    if (current(session)) session.syncReminder();
+  }
+
+  globalThis.window?.addEventListener?.('storage', event => {
+    if (current(session) && (event.key === null || event.key === `subhub.node-cleanup-reminder.v1.${encodeURIComponent(session.owner)}`)) {
+      remindersChanged();
+    }
+  });
 
   function recoveryPreference(view, reminder) {
     const key = `subhub.node-cleanup-seconds.v1.${encodeURIComponent(view.owner)}`;
@@ -1108,5 +1130,5 @@
     return root;
   }
 
-  globalThis.SubHubNodeBatchEdit = Object.freeze({ bind(value) { clear(); dependencies = value; }, mount, update, clear, previewRename });
+  globalThis.SubHubNodeBatchEdit = Object.freeze({ bind(value) { clear(); dependencies = value; }, mount, update, clear, previewRename, remindersChanged });
 })();

@@ -136,6 +136,39 @@ body.light .template-warning { color: #814200; }
 }
 .template-batch-card[aria-pressed="true"] strong::before { content: '✓ '; }
 .template-batch-card span:last-child { color: var(--text-dim); font-size: .8125rem; }
+.template-batch-trend {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .375rem;
+  padding-block: .75rem;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.template-batch-trend label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.template-batch-trend select { min-width: 0; max-width: 100%; min-height: 44px; }
+.template-batch-trend p { margin: 0; }
+#templateBatchTrendSummary { color: var(--text); font-weight: 600; }
+#templateBatchTrendBars {
+  display: flex;
+  gap: .25rem;
+  align-items: end;
+  min-height: 92px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-strong);
+}
+#templateBatchTrendBars span {
+  display: grid;
+  flex: 1 0 1.25rem;
+  gap: 2px;
+  justify-items: center;
+  text-align: center;
+}
+#templateBatchTrendBars i { width: min(100%, 3rem); background: var(--accent); border-radius: .2rem .2rem 0 0; }
+#templateBatchTrendList { margin: 0; padding: 0; max-height: 14rem; overflow-y: auto; }
+#templateBatchTrendList li { padding-block: .375rem; }
+@media (forced-colors: active) {
+  #templateBatchTrendBars i { background: CanvasText; forced-color-adjust: none; }
+}
 .template-batch-groups {
   display: flex;
   flex: 1 1 100%;

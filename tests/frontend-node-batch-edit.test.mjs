@@ -24,8 +24,10 @@ function fixture(options = {}) {
   const document = { createElement: tag => new Element(tag), body: new Element('body') };
   const calls = [], actions = [], downloads = [], blobs = new Map();
   const timers = new Map();
+  const windowEvents = new Map();
   const context = {
     document, Blob,
+    window: { addEventListener(name, callback) { windowEvents.set(name, callback); } },
     setTimeout(callback, delay) {
       if (delay === 1000) return callback();
       timers.set(callback, context.Date.now() + delay);
@@ -61,7 +63,7 @@ function fixture(options = {}) {
   const button = caption => find('button', caption);
   const input = caption => find('label', caption).children[0];
   const type = (caption, value) => { const field = input(caption); field.value = value; field.events.input(); };
-  return { state, calls, actions, api, document, button, input, type, root, downloads, blobs, timers };
+  return { state, calls, actions, api, document, button, input, type, root, downloads, blobs, timers, windowEvents };
 }
 
 test('batch rename previews literal rules without replacing the focused input and only submits changed names', async () => {
@@ -766,6 +768,36 @@ test('rename reminder preferences validate local values, respect accounts and su
   stale.events.change();
   assert.equal(storage.data.size, 0);
   assert.equal(view.input(caption).value, '10');
+});
+
+test('rename reminder preference follows same-account storage events and explicit settings imports', () => {
+  const storage = historyStorage();
+  const view = fixture({ storage });
+  const caption = '撤销到期提醒';
+  const select = view.input(caption);
+  const key = 'subhub.node-cleanup-reminder.v1.one';
+  storage.setItem(key, '30');
+  view.windowEvents.get('storage')({ key, newValue: '30' });
+  assert.equal(select.value, '30');
+
+  storage.setItem('subhub.node-cleanup-reminder.v1.two', '5');
+  view.windowEvents.get('storage')({ key: 'subhub.node-cleanup-reminder.v1.two', newValue: '5' });
+  assert.equal(select.value, '30');
+
+  storage.setItem(key, '0');
+  view.api.remindersChanged();
+  assert.equal(select.value, '0');
+  storage.removeItem(key);
+  view.windowEvents.get('storage')({ key: null });
+  assert.equal(select.value, '10');
+
+  view.state.user = 'another';
+  view.state.epoch++;
+  view.api.update();
+  const nextSelect = view.input(caption);
+  storage.setItem(key, '60');
+  view.windowEvents.get('storage')({ key, newValue: '60' });
+  assert.equal(nextSelect.value, '10');
 });
 
 test('a per-account undo window changes the retention preview and confirmation without extending existing recovery', async () => {

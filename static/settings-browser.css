@@ -120,6 +120,20 @@
 }
 .settings-audit-presets { display: flex; flex-wrap: wrap; gap: .5rem; flex-basis: 100%; margin-block-end: .5rem; }
 #settingsAuditReminderHint { border-inline-start: 3px solid var(--border); padding-inline-start: .625rem; color: var(--text-dim); }
+.settings-reminder-transfer {
+  margin-block: .75rem;
+  padding: .625rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+.settings-reminder-transfer summary { min-height: 44px; cursor: pointer; }
+.settings-reminder-transfer > p { font-size: .875rem; }
+.settings-reminder-transfer .settings-audit-controls > label { flex: 1 1 100%; min-width: 0; }
+.settings-reminder-transfer input[type="file"] { flex: 1 1 240px; min-width: 0; max-width: 100%; min-height: 44px; }
+.settings-reminder-transfer button, .settings-reminder-transfer input::file-selector-button { min-height: 44px; }
+.settings-reminder-transfer :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings-reminder-transfer [role="status"] { font-size: .875rem; }
 .settings-audit-presets button[aria-pressed="true"] {
   border-color: var(--accent);
   font-weight: 700;
@@ -174,6 +188,18 @@
 .settings-alert-periods button[aria-pressed="true"] strong { text-decoration: underline; text-underline-offset: .25em; }
 .settings-alert-comparison .hint { margin-bottom: 0; }
 #settingsAlertExportScope { margin-block-start: .75rem; padding-block-start: .625rem; border-block-start: 1px solid var(--border); }
+.settings-alert-template:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  margin-block-start: .625rem;
+}
+.settings-alert-template label { font-weight: 600; }
+.settings-alert-template .select { flex: 1 1 160px; min-width: 0; }
+.settings-alert-template details { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+.settings-alert-template summary { cursor: pointer; padding-block: .625rem; }
+.settings-alert-template code { display: block; padding: .5rem; background: var(--bg); font-size: .8125rem; }
 .settings-alert-exports { display: flex; flex-wrap: wrap; gap: .5rem; margin-block-start: .5rem; }
 .settings-alert-exports button { min-height: 44px; min-width: 0; white-space: normal; }
 .settings-alert-exports + [role="status"]:empty { margin: 0; }

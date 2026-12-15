@@ -17,6 +17,10 @@
   let batchShares = [], batchIssuedAt = null, batchGroupPlan = null;
   const batchGroups = new Map();
   const groupCards = new Map();
+  const trendLimit = 12;
+  const trendMetrics = new Map([
+    ['soon', '24 小时内到期'], ['expired', '已过期'], ['renewable', '可续期'], ['skipped', '跳过'], ['total', '总数'],
+  ]);
   let batchGroupSequence = 0, batchFilter = 'all', dissolvingGroup = null;
   let previewedShare = null, copySequence = 0;
   let controls, storageKey = null, saved = [];
@@ -868,6 +872,67 @@
     cards.setAttribute('role', 'group');
     cards.setAttribute('aria-label', '按分享码分组查看续期情况');
     cards.setAttribute('aria-describedby', 'templateBatchStatsHelp');
+    const trend = add('section', 'BatchTrend', '', null, details);
+    trend.className = 'template-batch-trend';
+    trend.setAttribute('aria-labelledby', 'templateBatchTrendTitle');
+    add('strong', 'BatchTrendTitle', '当前分组趋势', null, trend);
+    const label = add('label', 'BatchTrendLabel', '趋势指标', null, trend);
+    const metric = add('select', 'BatchTrendMetric', '', null, label);
+    metric.className = 'input select';
+    metric.setAttribute('aria-describedby', 'templateBatchTrendHelp');
+    for (const [key, name] of trendMetrics) metric.appendChild(new Option(name, key));
+    metric.value = 'soon';
+    metric.addEventListener('change', () => {
+      if (!trendMetrics.has(metric.value)) metric.value = 'soon';
+      refreshDeadlines();
+    });
+    add('p', 'BatchTrendHelp', `按上方所选组展示最近 ${trendLimit} 次统计变化，按先后顺序排列，不是等间隔采样。仅本页记录。`, null, trend);
+    add('p', 'BatchTrendSummary', '', null, trend).setAttribute('role', 'status');
+    const chart = add('div', 'BatchTrendBars', '', null, trend);
+    chart.setAttribute('role', 'img');
+    const history = add('details', 'BatchTrendHistory', '', null, trend);
+    add('summary', 'BatchTrendHistoryTitle', '查看各次统计（本机时间）', null, history);
+    add('ol', 'BatchTrendList', '', null, history);
+  }
+
+  function recordGroupChange(card, stats, now) {
+    const { total, skipped, soon, expired } = stats;
+    const sample = { time: now, total, renewable: total - skipped, skipped, soon, expired };
+    const latest = card.samples.at(-1);
+    if (latest && [...trendMetrics.keys()].every(key => latest[key] === sample[key])) return;
+    card.samples.push(sample);
+    if (card.samples.length > trendLimit) card.samples.shift();
+  }
+
+  function renderGroupTrend(name, samples) {
+    const key = controls.BatchTrendMetric.value;
+    const label = trendMetrics.get(key);
+    const values = samples.map(sample => sample[key]);
+    const latest = values.at(-1);
+    const delta = latest - values.at(-2);
+    const change = values.length < 2 ? '首次记录，暂无对比' : delta === 0 ? '较上次持平' : `较上次 ${delta > 0 ? '+' : ''}${delta}`;
+    const peak = Math.max(...values);
+    controls.BatchTrendTitle.textContent = `分组趋势 · ${name}`;
+    const summary = `${label} ${latest} 个 · ${change} · 峰值 ${peak} 个 · ${samples.length} 次记录`;
+    if (controls.BatchTrendSummary.textContent !== summary) controls.BatchTrendSummary.textContent = summary;
+    controls.BatchTrendBars.setAttribute('aria-label', `${name} · ${label}（从早到晚）：${values.join('、')}`);
+    const bars = [], entries = [];
+    for (const [index, sample] of samples.entries()) {
+      const time = new Date(sample.time).toLocaleTimeString();
+      const bar = document.createElement('span');
+      bar.setAttribute('aria-hidden', 'true');
+      bar.title = `第 ${index + 1} 次 · ${time} · ${label} ${values[index]}`;
+      bar.textContent = String(values[index]);
+      const fill = document.createElement('i');
+      fill.setAttribute('style', `height:${peak ? Math.round(64 * values[index] / peak) : 0}px`);
+      bar.appendChild(fill);
+      bars.push(bar);
+      const row = document.createElement('li');
+      row.textContent = `${new Date(sample.time).toLocaleString()} · 总数 ${sample.total} · 可续期 ${sample.renewable} · 跳过 ${sample.skipped} · 临期 ${sample.soon} · 已过期 ${sample.expired}`;
+      entries.push(row);
+    }
+    controls.BatchTrendBars.replaceChildren(...bars);
+    controls.BatchTrendList.replaceChildren(...entries);
   }
 
   function createGroupCard(folder) {
@@ -889,7 +954,7 @@
       changeBatchGroup(folder, `已切换至「${name}」，已取消勾选并清除续期结果。`);
     });
     controls.BatchStatsCards.appendChild(button);
-    const card = { button, title, counts, deadlines, nearest };
+    const card = { button, title, counts, deadlines, nearest, samples: [] };
     groupCards.set(folder, card);
     return card;
   }
@@ -922,6 +987,8 @@
     for (const [folder, name] of folders) {
       const { total, skipped, soon, expired, next } = totals.get(folder);
       const card = groupCards.get(folder) || createGroupCard(folder);
+      recordGroupChange(card, totals.get(folder), now);
+      if (folder === batchFilter) renderGroupTrend(name, card.samples);
       card.button.setAttribute('aria-pressed', String(batchFilter === folder));
       card.title.textContent = `${name} · ${total} 个`;
       card.counts.textContent = `可续期 ${total - skipped} · 跳过 ${skipped}`;
@@ -1112,6 +1179,13 @@
       controls.BatchStatsCards.replaceChildren();
       controls.BatchStatsTitle.textContent = '分组统计';
       controls.BatchStats.open = false;
+      controls.BatchTrendTitle.textContent = '当前分组趋势';
+      controls.BatchTrendMetric.value = 'soon';
+      controls.BatchTrendHistory.open = false;
+      controls.BatchTrendSummary.textContent = '';
+      controls.BatchTrendBars.replaceChildren();
+      controls.BatchTrendBars.setAttribute('aria-label', '暂无统计');
+      controls.BatchTrendList.replaceChildren();
       batchFilter = 'all';
       controls.BatchGroupName.value = '';
       controls.BatchRenewal.open = false;

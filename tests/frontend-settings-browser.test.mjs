@@ -1100,6 +1100,32 @@ test('alert exports follow the filtered full periods even after drilling into on
   assert.match(lines[0], /delta_alerts,delta_percentage_points$/);
   assert.match(lines[1], /^"检查间隔","频繁变更","day",7,"本期",.+,2,3,1,33\.3,1,33\.3$/);
   assert.match(lines[2], /"上期",.+,1,1,0,0,,$/);
+
+  const template = graph.comparison.querySelectorAll('select')[1];
+  const [jsonButton, csvButton] = buttons;
+  template.value = 'brief';
+  template.dispatch('change');
+  assert.match(graph.comparison.textContent, /仅保留告警数、占比及其差值/);
+  assert.match(graph.comparison.querySelector('code').textContent, /delta_alerts, delta_percentage_points$/);
+  jsonButton.dispatch('click');
+  csvButton.dispatch('click');
+  const brief = JSON.parse(await view.downloads[2].blob.text());
+  assert.equal(view.downloads[2].name, 'subhub-settings-alert-comparison-brief-2026-05-02.json');
+  assert.deepEqual(brief.periods[0], { period: '本期', start_utc: '2026-04-26T00:00:00.000Z', end_exclusive_utc: '2026-05-03T00:00:00.000Z', alerts: 1, alert_percent: 33.3 });
+  assert.deepEqual(brief.delta, { alerts: 1, percentage_points: 33.3 });
+  assert.doesNotMatch(JSON.stringify(brief), /covered_units|records|PRIVATE|admin/);
+  assert.match(await view.downloads[3].blob.text(), /^field,category,unit,window_size,period,start_utc,end_exclusive_utc,alerts,alert_percent,delta_alerts,delta_percentage_points/);
+
+  template.value = 'coverage';
+  template.dispatch('change');
+  jsonButton.dispatch('click');
+  csvButton.dispatch('click');
+  const coverage = JSON.parse(await view.downloads[4].blob.text());
+  assert.equal(view.downloads[4].name, 'subhub-settings-alert-comparison-coverage-2026-05-02.json');
+  assert.deepEqual(coverage.periods[0], { period: '本期', start_utc: '2026-04-26T00:00:00.000Z', end_exclusive_utc: '2026-05-03T00:00:00.000Z', covered_units: 2, records: 3, alerts: 1 });
+  assert.deepEqual(coverage.delta, { alerts: 1 });
+  assert.doesNotMatch(JSON.stringify(coverage), /alert_percent|percentage_points|PRIVATE|admin/);
+  assert.match(await view.downloads[5].blob.text(), /^field,category,unit,window_size,period,start_utc,end_exclusive_utc,covered_units,records,alerts,delta_alerts/);
   assert.equal(view.blobs.size, 0);
   assert.deepEqual(view.calls, []);
 });
@@ -1411,6 +1437,70 @@ test('audit reminder preference is per account, locked during confirmation and u
   view.SubHubSettingsBrowser.clear();
   assert.equal(view.policy.querySelector('#settingsAuditReminder'), null);
   setLead('10');
+  assert.deepEqual(view.calls, []);
+});
+
+test('reminder preference JSON is privacy-scoped, previewed, revalidated and synchronized across tabs', async () => {
+  const storage = auditStorage();
+  const auditKey = 'subhub.audit-cleanup-reminder.v1.admin%20one';
+  const nodeKey = 'subhub.node-cleanup-reminder.v1.admin%20one';
+  storage.setItem(auditKey, '30');
+  storage.setItem(nodeKey, '5');
+  const view = auditFixture({ storage });
+  const transfer = view.policy.querySelector('.settings-reminder-transfer');
+  const exportButton = transfer.querySelector('button');
+  const file = transfer.querySelectorAll('input').find(input => input.type === 'file');
+  const apply = transfer.querySelectorAll('button')[1];
+  exportButton.dispatch('click');
+  const exported = JSON.parse(await view.downloads[0].blob.text());
+  assert.equal(view.downloads[0].name, 'subhub-panel-reminder-preferences-2026-05-01.json');
+  assert.deepEqual(exported, {
+    schema: 'subhub.panel-reminder-preferences.v1', version: 1,
+    reminders: { auditCleanupSeconds: '30', nodeCleanupSeconds: '5' },
+  });
+  assert.doesNotMatch(JSON.stringify(exported), /admin|history|account|audit\.v1/);
+
+  const incoming = JSON.stringify({ schema: 'subhub.panel-reminder-preferences.v1', version: 1,
+    reminders: { auditCleanupSeconds: '60', nodeCleanupSeconds: '0' } });
+  file.files = [{ size: Buffer.byteLength(incoming), text: async () => incoming }];
+  await file.events.change();
+  assert.match(transfer.textContent, /改名提醒 提前 5 秒 → 关闭.*审计提醒 提前 30 秒 → 提前 60 秒/);
+  assert.equal(apply.disabled, false);
+  storage.setItem(nodeKey, '10');
+  apply.dispatch('click');
+  assert.equal(apply.disabled, true);
+  assert.equal(storage.getItem(auditKey), '30');
+  assert.equal(storage.getItem(nodeKey), '10');
+  assert.match(transfer.textContent, /本机提醒偏好已更改/);
+
+  file.files = [{ size: Buffer.byteLength(incoming), text: async () => incoming }];
+  await file.events.change();
+  apply.dispatch('click');
+  assert.equal(storage.getItem(auditKey), '60');
+  assert.equal(storage.getItem(nodeKey), '0');
+  assert.equal(view.policy.querySelector('#settingsAuditReminder').value, '60');
+  assert.match(transfer.textContent, /已应用到当前账号本机/);
+
+  storage.setItem(auditKey, '5');
+  view.windowEvents.get('storage')({ key: auditKey, newValue: '5' });
+  assert.equal(view.policy.querySelector('#settingsAuditReminder').value, '5');
+  storage.setItem('subhub.audit-cleanup-reminder.v1.other', '30');
+  view.windowEvents.get('storage')({ key: 'subhub.audit-cleanup-reminder.v1.other', newValue: '30' });
+  assert.equal(view.policy.querySelector('#settingsAuditReminder').value, '5');
+  storage.removeItem(auditKey);
+  storage.removeItem(nodeKey);
+  view.windowEvents.get('storage')({ key: null });
+  assert.equal(view.policy.querySelector('#settingsAuditReminder').value, '10');
+
+  const invalid = JSON.stringify({ schema: 'subhub.panel-reminder-preferences.v1', version: 1,
+    reminders: { auditCleanupSeconds: '999', nodeCleanupSeconds: '10' }, extra: true });
+  file.files = [{ size: Buffer.byteLength(invalid), text: async () => invalid }];
+  await file.events.change();
+  assert.equal(apply.disabled, true);
+  assert.match(transfer.textContent, /文件内容无效/);
+  file.files = [{ size: 8193, text: async () => incoming }];
+  await file.events.change();
+  assert.match(transfer.textContent, /超过 8 KiB/);
   assert.deepEqual(view.calls, []);
 });
 

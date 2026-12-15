@@ -171,6 +171,57 @@ test('share group statistics separate renewable, soon, expired and blocked origi
   assert.deepEqual([...storage], stored);
 });
 
+test('share group trends track changed counts, cap recent observations and clear on account changes', async () => {
+  const { api, fields, issue, openCode, pick, clock } = batchFixture();
+  api.mount('alice');
+  openCode(shareCode(template));
+  fields.templateImportApply.events.click();
+  pick(6);
+  fields.templateBatchRenewal.open = true;
+  fields.templateBatchRenewal.events.toggle();
+
+  for (let index = 0; index < 14; index++) {
+    clock.advance(1000);
+    await issue('24');
+  }
+
+  const metric = fields.templateBatchTrendMetric;
+  const title = fields.templateBatchTrendTitle;
+  const summary = fields.templateBatchTrendSummary;
+  const bars = fields.templateBatchTrendBars;
+  const history = fields.templateBatchTrendHistory;
+  const rows = fields.templateBatchTrendList;
+  assert.equal(bars.role, 'img');
+  assert.equal(metric['aria-describedby'], 'templateBatchTrendHelp');
+  assert.equal(bars.children.length, 12);
+  assert.equal(rows.children.length, 12);
+  assert.match(title.textContent, /分组趋势 · 全部分组/);
+  assert.match(summary.textContent, /24 小时内到期 14 个.*12 次记录/);
+  assert.match(bars['aria-label'], /24 小时内到期（从早到晚）：3、4、5.*14$/);
+  assert.match(rows.children[0].textContent, /总数 3 · 可续期 3 · 跳过 0/);
+  assert.doesNotMatch(rows.textContent, /办公|备注|SHT2/);
+
+  metric.value = 'total';
+  metric.events.change();
+  assert.match(summary.textContent, /总数 14 个 · 较上次 \+1 · 峰值 14 个 · 12 次记录/);
+  assert.match(bars['aria-label'], /总数（从早到晚）/);
+  assert.equal(rows.children.length, 12);
+  history.open = true;
+
+  const ungrouped = fields.templateBatchStatsCards.children[1];
+  ungrouped.events.click();
+  assert.equal(ungrouped['aria-pressed'], 'true');
+  assert.match(title.textContent, /分组趋势 · 未分组/);
+  assert.equal(rows.children.length, 12);
+
+  api.mount('bob');
+  assert.equal(fields.templateBatchTrendTitle.textContent, '当前分组趋势');
+  assert.equal(fields.templateBatchTrendSummary.textContent, '');
+  assert.equal(fields.templateBatchTrendBars.children.length, 0);
+  assert.equal(fields.templateBatchTrendList.children.length, 0);
+  assert.equal(fields.templateBatchStatsCards.children.length, 0);
+});
+
 test('group statistic cards track empty groups, preserve active choices, and clear stale plans on group changes', async () => {
   const { api, fields, issue, save, item, copies, storage } = batchFixture();
   api.mount('alice');

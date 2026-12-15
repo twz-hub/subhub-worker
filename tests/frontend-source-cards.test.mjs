@@ -1405,6 +1405,64 @@ test('report template switching is local, account scoped and safe during pending
   assert.deepEqual(view.files.length, 1);
 });
 
+test('report template share codes preview and apply only validated configuration without carrying report data', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['private-source-id']);
+  const reader = trendReader(view);
+  view.api.update(box, [{ id: 'private-source-id', group: 'private-group', name: 'private-name' }], { user: 'private-account' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  const template = reader.control('report-template');
+  template.value = 'summary';
+  template.dispatch('change');
+  const createButton = reader.control('share-template-create');
+  createButton.focus();
+  createButton.click();
+  const codeField = reader.control('share-template-code');
+  const code = codeField.value;
+  assert.ok(code.startsWith('subhub-report-template.v1:'));
+  assert.ok(code.length <= 2048);
+  assert.equal(view.document.activeElement, codeField);
+  assert.doesNotMatch(code, /private-source-id|private-group|private-name|private-account/);
+  const payload = JSON.parse(decodeURIComponent(code.slice('subhub-report-template.v1:'.length)));
+  assert.equal(payload.schema, 'subhub.report-template-share.v1');
+  assert.equal(payload.template, 'summary');
+  assert.ok(payload.columns.includes('current_health_percent'));
+  assert.doesNotMatch(Object.keys(payload).join(','), /source|node|account|sample|report/i);
+
+  template.value = 'risk';
+  template.dispatch('change');
+  const importCode = reader.control('share-template-import-code');
+  importCode.value = code;
+  const previewButton = reader.control('share-template-preview');
+  previewButton.focus();
+  previewButton.click();
+  assert.match(reader.control('share-template-preview-result').textContent, /精简摘要.*列.*不包含报告数据/);
+  const applyButton = reader.control('share-template-apply');
+  assert.equal(applyButton.disabled, false);
+  applyButton.focus();
+  applyButton.click();
+  assert.equal(template.value, 'summary');
+  assert.equal(view.document.activeElement, applyButton);
+  assert.match(reader.control('share-template-preview-result').textContent, /已应用.*按当前快照和分组重新计算/);
+  assert.equal(importCode.value, '');
+
+  const forged = { ...payload, columns: [...payload.columns, 'account_id'] };
+  importCode.value = `subhub-report-template.v1:${encodeURIComponent(JSON.stringify(forged))}`;
+  previewButton.click();
+  assert.equal(applyButton.disabled, true);
+  assert.equal(template.value, 'summary');
+  assert.match(reader.control('share-template-preview-result').textContent, /无效.*未更改/);
+  importCode.value = 'x'.repeat(2049);
+  previewButton.click();
+  assert.equal(applyButton.disabled, true);
+  assert.match(reader.control('share-template-preview-result').textContent, /内容超限/);
+  importCode.value = 'subhub-report-template.v1:%';
+  previewButton.click();
+  assert.equal(applyButton.disabled, true);
+  assert.doesNotMatch(view.body.textContent, /private-account|private-name|private-source-id/);
+});
+
 test('comparison CSV neutralizes formula-like group names and distinguishes zero from unknown or missing samples', async () => {
   const group = '=SUM("1",2)';
   const layout = JSON.stringify({ groups: [group], assignments: { a: group } });

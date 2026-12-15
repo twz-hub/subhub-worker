@@ -34,12 +34,18 @@
   const auditHistory = [];
   const auditLimit = 20;
   const alertKinds = new Map([['all', '全部告警'], ['frequent', '频繁变更'], ['sensitive', '敏感项变更'], ['muted', '静默期间']]);
+  const alertExportTemplates = new Map([
+    ['full', { label: '完整周期', fields: ['period', 'start_utc', 'end_exclusive_utc', 'covered_units', 'records', 'alerts', 'alert_percent'], delta: ['alerts', 'percentage_points'] }],
+    ['brief', { label: '精简趋势', fields: ['period', 'start_utc', 'end_exclusive_utc', 'alerts', 'alert_percent'], delta: ['alerts', 'percentage_points'] }],
+    ['coverage', { label: '覆盖审计', fields: ['period', 'start_utc', 'end_exclusive_utc', 'covered_units', 'records', 'alerts'], delta: ['alerts'] }],
+  ]);
   const defaultAlerts = Object.freeze({ threshold: 3, quiet: false, start: '22:00', end: '07:00' });
   const frequencyMinutes = 10;
   const frequencyWindow = frequencyMinutes * 60000;
   const dayMs = 86400000;
   const recoveryOptions = ['15', '30', '60', '120', '300'];
   const reminderOptions = ['0', '5', '10', '30', '60'];
+  const reminderPackageSchema = 'subhub.panel-reminder-preferences.v1';
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
   let policy = null, cleanupTimer = null, cleanupList, alertLog;
@@ -389,7 +395,7 @@
     discardAuditRecovery();
     resetAlertLog();
     auditHistory.length = auditSequence = 0;
-    policy = { key, owner: authEpoch, days: 0, snapshot: null, recoverySeconds: '60' };
+    policy = { key, owner: authEpoch, accountId: String(state.me?.id || ''), days: 0, snapshot: null, recoverySeconds: '60' };
     loadAlerts();
     mountRecoveryPreference();
     auditNotice('');
@@ -436,11 +442,175 @@
   }
 
   function sameAuditAccount() {
-    return policy?.key && policy.owner === authEpoch && isAdmin() && policy.alertKey === alertKey();
+    return policy?.key && policy.owner === authEpoch && policy.accountId === String(state.me?.id || '') &&
+      isAdmin() && policy.alertKey === alertKey();
+  }
+
+  function readReminderPackage(value) {
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype ||
+        Object.keys(value).sort().join(',') !== 'reminders,schema,version' ||
+        value.schema !== reminderPackageSchema || value.version !== 1 || !value.reminders ||
+        Object.getPrototypeOf(value.reminders) !== Object.prototype ||
+        Object.keys(value.reminders).sort().join(',') !== 'auditCleanupSeconds,nodeCleanupSeconds' ||
+        !reminderOptions.includes(value.reminders.auditCleanupSeconds) ||
+        !reminderOptions.includes(value.reminders.nodeCleanupSeconds)) return null;
+    return { auditCleanupSeconds: value.reminders.auditCleanupSeconds, nodeCleanupSeconds: value.reminders.nodeCleanupSeconds };
+  }
+
+  function reminderStorageKeys(accountId) {
+    const owner = encodeURIComponent(accountId);
+    return { audit: `subhub.audit-cleanup-reminder.v1.${owner}`, node: `subhub.node-cleanup-reminder.v1.${owner}` };
+  }
+
+  function storedReminder(key) {
+    const saved = globalThis.localStorage.getItem(key);
+    return reminderOptions.includes(saved) ? saved : '10';
+  }
+
+  function syncStoredReminder(event) {
+    if (!sameAuditAccount()) return;
+    const keys = reminderStorageKeys(policy.accountId);
+    if (![null, keys.audit, keys.node].includes(event.key)) return;
+    policy.reminderTransfer?.changed();
+    if (event.key === keys.node) return;
+    try {
+      policy.syncReminder(storedReminder(keys.audit));
+    } catch {
+      auditNotice('无法读取同步的提醒偏好，请检查本机存储。');
+    }
+  }
+
+  function mountReminderTransfer(active, panel) {
+    const box = document.createElement('details');
+    box.className = 'settings-reminder-transfer';
+    const summary = document.createElement('summary');
+    summary.textContent = '提醒偏好同步 / 导出';
+    const help = document.createElement('p');
+    help.id = 'settingsReminderTransferHelp';
+    help.textContent = '本机同账号的标签页自动同步临期提醒。可用 JSON 文件迁移已保存的两项提醒偏好，文件不含账号或历史记录。导入不会改变撤销截止时间。';
+    const actions = document.createElement('div');
+    actions.className = 'settings-audit-controls';
+    const exportButton = document.createElement('button');
+    exportButton.type = 'button';
+    exportButton.className = 'btn btn-ghost';
+    exportButton.textContent = '导出提醒偏好 JSON';
+    const label = document.createElement('label');
+    label.textContent = '导入提醒偏好文件';
+    label.setAttribute('for', 'settingsReminderImportFile');
+    const file = document.createElement('input');
+    file.type = 'file';
+    file.accept = '.json,application/json';
+    file.id = 'settingsReminderImportFile';
+    file.setAttribute('aria-describedby', 'settingsReminderTransferHelp settingsReminderTransferStatus');
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.className = 'btn btn-primary';
+    apply.textContent = '应用到当前账号';
+    apply.disabled = true;
+    apply.setAttribute('aria-describedby', 'settingsReminderTransferPreview');
+    const preview = document.createElement('p');
+    preview.id = 'settingsReminderTransferPreview';
+    preview.setAttribute('role', 'status');
+    const status = document.createElement('p');
+    status.id = 'settingsReminderTransferStatus';
+    status.setAttribute('role', 'status');
+    actions.append(exportButton, label, file, apply);
+    box.append(summary, help, actions, preview, status);
+    panel.appendChild(box);
+    const keys = reminderStorageKeys(active.accountId);
+    const isCurrent = () => active === policy && sameAuditAccount();
+    const transfer = { file, apply, plan: null, request: 0, changed() {
+      if (transfer.plan) invalidate('本机提醒偏好已更改，请重新选择文件核对。');
+    } };
+    active.reminderTransfer = transfer;
+    const invalidate = message => {
+      transfer.plan = null;
+      apply.disabled = true;
+      preview.textContent = '';
+      status.textContent = message;
+    };
+    exportButton.addEventListener('click', () => {
+      if (!isCurrent()) return invalidate('账号或权限已变化，请重新打开设置。');
+      try {
+        const content = JSON.stringify({ schema: reminderPackageSchema, version: 1, reminders: {
+          auditCleanupSeconds: storedReminder(keys.audit), nodeCleanupSeconds: storedReminder(keys.node),
+        } }, null, 2);
+        downloadAuditFile('panel-reminder-preferences', content, 'json');
+        status.textContent = '已导出提醒偏好；文件不含账号标识或历史记录。';
+      } catch {
+        status.textContent = '无法读取或下载提醒偏好，请检查本机存储和浏览器下载权限。';
+      }
+    });
+    file.addEventListener('change', async () => {
+      const request = ++transfer.request;
+      const selected = file.files?.[0];
+      file.value = '';
+      invalidate('');
+      if (!selected || !isCurrent() || auditBusy()) return;
+      if (!Number.isSafeInteger(selected.size) || selected.size <= 0 || selected.size > 8192 || typeof selected.text !== 'function') {
+        status.textContent = '文件无效或超过 8 KiB 上限。';
+        return;
+      }
+      status.textContent = '正在读取提醒偏好…';
+      let data;
+      try {
+        const source = await selected.text();
+        if (request !== transfer.request) return;
+        if (!isCurrent() || auditBusy()) return invalidate('账号、权限或设置状态已变化，已取消导入预览。');
+        if (typeof source !== 'string' || source.length > 8192) throw new Error();
+        data = readReminderPackage(JSON.parse(source));
+        if (!data) throw new Error();
+      } catch {
+        if (request === transfer.request && isCurrent()) status.textContent = '文件内容无效，未更改任何偏好。';
+        return;
+      }
+      try {
+        const node = storedReminder(keys.node), audit = storedReminder(keys.audit);
+        transfer.plan = { data, node, audit };
+        const describe = seconds => seconds === '0' ? '关闭' : `提前 ${seconds} 秒`;
+        preview.textContent = `改名提醒 ${describe(node)} → ${describe(data.nodeCleanupSeconds)}。审计提醒 ${describe(audit)} → ${describe(data.auditCleanupSeconds)}。`;
+        status.textContent = '请核对后确认应用。';
+        apply.disabled = false;
+      } catch {
+        invalidate('无法读取本机提醒偏好，请检查浏览器存储权限。');
+      }
+    });
+    apply.addEventListener('click', () => {
+      const plan = transfer.plan;
+      if (!plan || !isCurrent() || auditBusy()) {
+        invalidate('账号、权限或设置状态已变化，请重新选择文件并核对。');
+        return;
+      }
+      const writes = [[keys.node, plan.data.nodeCleanupSeconds], [keys.audit, plan.data.auditCleanupSeconds]];
+      const previous = [];
+      try {
+        const storage = globalThis.localStorage;
+        if (storedReminder(keys.node) !== plan.node || storedReminder(keys.audit) !== plan.audit) return transfer.changed();
+        for (const [key, value] of writes) {
+          const before = storage.getItem(key);
+          if (value === '10') storage.removeItem(key);
+          else storage.setItem(key, value);
+          previous.push([key, before]);
+        }
+      } catch {
+        for (const [key, value] of previous) {
+          try {
+            if (value === null) globalThis.localStorage.removeItem(key);
+            else globalThis.localStorage.setItem(key, value);
+          } catch { }
+        }
+        invalidate('无法保存提醒偏好，已尝试恢复原值，请刷新核对。');
+        return;
+      }
+      active.syncReminder(plan.data.auditCleanupSeconds);
+      globalThis.SubHubNodeBatchEdit?.remindersChanged?.();
+      invalidate('已应用到当前账号本机，并更新当前页面的提醒。');
+      file.focus();
+    });
   }
 
   function mountAuditReminder(controls, active) {
-    const key = `subhub.audit-cleanup-reminder.v1.${encodeURIComponent(state.me?.id || '')}`;
+    const key = reminderStorageKeys(active.accountId).audit;
     const label = document.createElement('label');
     label.textContent = '审计撤销到期提醒';
     const select = document.createElement('select');
@@ -461,8 +631,7 @@
     active.reminderSeconds = '10';
     if (active.key) {
       try {
-        const saved = globalThis.localStorage.getItem(key);
-        if (reminderOptions.includes(saved)) active.reminderSeconds = saved;
+        active.reminderSeconds = storedReminder(key);
       } catch {
         persistence = '本机存储不可用，提醒仅本页有效。';
       }
@@ -481,6 +650,7 @@
         return;
       }
       active.reminderSeconds = select.value;
+      active.reminderTransfer?.changed();
       try {
         if (select.value === '10') globalThis.localStorage.removeItem(key);
         else globalThis.localStorage.setItem(key, select.value);
@@ -492,6 +662,12 @@
       if (active.recovery) renderAudit();
     });
     active.reminderSelect = select;
+    active.syncReminder = seconds => {
+      select.value = active.reminderSeconds = seconds;
+      persistence = '已同步本机提醒偏好。';
+      describe();
+      if (active.recovery) renderAudit();
+    };
     controls.append(label, select, hint);
     return describe;
   }
@@ -501,6 +677,7 @@
     if (!panel) return;
     panel.querySelector('.settings-audit-duration')?.remove();
     panel.querySelector('.settings-audit-reminder')?.remove();
+    panel.querySelector('.settings-reminder-transfer')?.remove();
     const active = policy;
     const reminder = document.createElement('span');
     reminder.className = 'settings-audit-reminder';
@@ -578,6 +755,7 @@
     }
     select.addEventListener('change', () => save(select.value));
     panel.insertBefore(controls, element('settingsAuditPolicyPreview'));
+    if (active.accountId) mountReminderTransfer(active, panel);
     active.duration = select;
   }
 
@@ -689,6 +867,10 @@
     select.disabled = !policy.key || auditBusy();
     policy.duration.disabled = select.disabled;
     policy.reminderSelect.disabled = select.disabled;
+    if (policy.reminderTransfer) {
+      policy.reminderTransfer.file.disabled = select.disabled;
+      policy.reminderTransfer.apply.disabled = select.disabled || !policy.reminderTransfer.plan;
+    }
     for (const button of policy.presets.values()) button.disabled = select.disabled;
     const days = Number(select.value);
     const changing = days !== policy.days && (days === 0 || retentionDays.includes(days));
@@ -775,15 +957,30 @@
     }
   }
 
-  function alertComparisonCsv(report) {
-    const scope = ['field', 'category', 'unit', 'window_size'];
-    const counts = ['period', 'start_utc', 'end_exclusive_utc', 'covered_units', 'records', 'alerts', 'alert_percent'];
-    const columns = [...scope, ...counts, 'delta_alerts', 'delta_percentage_points'];
+  const alertScopeFields = ['field', 'category', 'unit', 'window_size'];
+
+  function alertComparisonColumns(template) {
+    return [...alertScopeFields, ...template.fields, ...template.delta.map(field => `delta_${field}`)];
+  }
+
+  function alertComparisonJson(report, key, template) {
+    if (key === 'full') return report;
+    const select = (row, fields) => Object.fromEntries(fields.map(field => [field, row[field]]));
+    return {
+      schema: 'subhub.settings-alert-comparison-template.v1', template: key,
+      ...select(report, alertScopeFields), direction: report.direction,
+      periods: report.periods.map(period => select(period, template.fields)),
+      delta: report.delta && select(report.delta, template.delta),
+    };
+  }
+
+  function alertComparisonCsv(report, template) {
+    const columns = alertComparisonColumns(template);
     const cell = value => typeof value === 'string' ? `"${value.replace(/"/g, '""')}"` : value ?? '';
     const rows = report.periods.map((period, index) => {
       const change = index === 0 ? report.delta : null;
-      return [...scope.map(key => report[key]), ...counts.map(key => period[key]),
-        change?.alerts, change?.percentage_points].map(cell).join(',');
+      return [...alertScopeFields.map(key => report[key]), ...template.fields.map(key => period[key]),
+        ...template.delta.map(key => change?.[key])].map(cell).join(',');
     });
     return `\ufeff${columns.join(',')}\r\n${rows.join('\r\n')}\r\n`;
   }
@@ -795,25 +992,45 @@
       if (comparison.report) comparison.status.textContent = '部分审计记录已过期，请核对更新后的周期再导出。';
       return;
     }
+    const key = comparison.picker.value;
+    const template = alertExportTemplates.get(key);
+    if (!template) {
+      comparison.status.textContent = '请选择有效的告警对比导出模板。';
+      return;
+    }
     try {
-      const content = format === 'csv' ? alertComparisonCsv(comparison.report) : JSON.stringify(comparison.report, null, 2);
-      downloadAuditFile('settings-alert-comparison', content, format);
-      comparison.status.textContent = `已请求下载 ${format.toUpperCase()} 告警对比，仅含两个周期的汇总。`;
+      const content = format === 'csv' ? alertComparisonCsv(comparison.report, template)
+        : JSON.stringify(alertComparisonJson(comparison.report, key, template), null, 2);
+      downloadAuditFile('settings-alert-comparison' + (key === 'full' ? '' : `-${key}`), content, format);
+      comparison.status.textContent = `已请求下载 ${format.toUpperCase()} 告警对比，仅含两个周期的汇总。模板：${template.label}。`;
     } catch {
       comparison.status.textContent = '无法下载告警对比，请检查浏览器下载权限后重试。';
     }
   }
 
   function updateAlertExport(comparison, report) {
-    const { actions, scope, status } = comparison;
+    const { actions, scope, status, picker, fields, columns } = comparison;
     comparison.report = report;
     status.textContent = '';
+    fields.hidden = !report;
     if (!report) {
+      picker.value = 'full';
+      columns.textContent = '';
       actions.replaceChildren();
       scope.textContent = '';
       return;
     }
-    scope.textContent = `${report.field} · ${report.category} · ${report.direction}。导出完整周期汇总，不受历史下钻影响。UTC 截止时间不含在内，缺失占比和差值留空。`;
+    const template = alertExportTemplates.get(picker.value);
+    if (!template) {
+      scope.textContent = '模板无效，请重新选择。';
+      columns.textContent = '';
+      actions.replaceChildren();
+      return;
+    }
+    const description = picker.value === 'full' ? '导出完整周期汇总' : picker.value === 'brief'
+      ? '仅保留告警数、占比及其差值，不含记录总数和覆盖量' : '保留覆盖量、记录数、告警数及告警数差值，不含占比';
+    scope.textContent = `${report.field} · ${report.category} · ${report.direction}。${description}，不受历史下钻影响。UTC 截止时间不含在内，缺失指标和差值留空。`;
+    columns.textContent = alertComparisonColumns(template).join(', ');
     if (actions.children.length) return;
     for (const format of ['json', 'csv']) {
       const button = document.createElement('button');
@@ -857,12 +1074,38 @@
     const scope = document.createElement('p');
     scope.id = 'settingsAlertExportScope';
     scope.className = 'hint';
+    const fields = document.createElement('div');
+    fields.className = 'settings-alert-template';
+    const label = document.createElement('label');
+    label.textContent = '告警对比导出模板';
+    const picker = document.createElement('select');
+    picker.className = 'input select';
+    picker.id = 'settingsAlertExportTemplate';
+    label.setAttribute('for', picker.id);
+    picker.setAttribute('aria-describedby', scope.id);
+    for (const [key, template] of alertExportTemplates) {
+      const option = document.createElement('option');
+      option.value = key;
+      option.textContent = template.label;
+      picker.appendChild(option);
+    }
+    picker.value = 'full';
+    const preview = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '预览导出列（JSON 按周期分层）';
+    const columns = document.createElement('code');
+    preview.append(summary, columns);
+    fields.append(label, picker, preview);
     const actions = document.createElement('div');
     actions.className = 'settings-alert-exports';
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
-    section.append(controls, periods, difference, hint, scope, actions, status);
-    return { section, baseline, periods, difference, scope, actions, status };
+    section.append(controls, periods, difference, hint, scope, fields, actions, status);
+    const comparison = { section, baseline, periods, difference, scope, fields, picker, columns, actions, status };
+    picker.addEventListener('change', () => {
+      if (sameAuditAccount() && comparison.report) updateAlertExport(comparison, comparison.report);
+    });
+    return comparison;
   }
 
   function clearAlertComparison(comparison) {
@@ -1526,6 +1769,7 @@
     auditDeps = options;
     if (!search) {
       search = element('settingsSearch');
+      window.addEventListener('storage', syncStoredReminder);
       const page = element('page-settings');
       groupSections(page);
       element('settingsSearchBar').hidden = false;
@@ -1582,6 +1826,7 @@
     cancelCleanup();
     discardAuditRecovery();
     element('settingsAuditPolicy')?.querySelector('.settings-audit-duration')?.remove();
+    element('settingsAuditPolicy')?.querySelector('.settings-reminder-transfer')?.remove();
     policy?.reminder?.remove();
     policy = null;
     auditHistory.length = auditSequence = 0;
