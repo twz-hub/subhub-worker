@@ -6,7 +6,17 @@
 
 当前 coordinator 在 DO 中持久化审计状态，最多保留 200 条且最长 7 天，读取和追加时清理过期记录，无需单独调度。审计不增加 D1 写入，业务备份不包含这些记录。`GET /api/audit` 查询本身不产生记录。`GET /api/audit/export` 与业务备份下载属于白名单操作，管理员导出后会新增一条操作记录，后续查询的匹配数可能因此变化。各 coordinator 的记录彼此独立。
 
-管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
+管理员 `GET /api/audit` 接受 `limit=1..100`（默认 50）、`before=<递增ID>`、`after=<递增ID>`、`around=<保留审计ID>`、`since=<UTC 毫秒时间>`、`until=<UTC 毫秒时间>`、`action=<固定审计动作>`、`status=100..599` 和 `outcome=success|rejected|failed`。未知参数、重复参数和白名单外的值会被拒绝。普通用户和匿名请求不能读取。无 coordinator 时返回 503。
+
+管理员可用 `GET /api/audit/filter-presets` 读取有界预设状态；首次读取返回空 v1 状态。`POST /api/audit/filter-presets` 直接接收变更命令。例如：
+
+```json
+{"action":"create","expectedStateRevision":0,"id":"failed-imports","name":"导入失败","filters":{"action":"POST /api/nodes/import","outcome":"failed","lookbackDays":3}}
+```
+
+`filters` 至少指定一个固定审计动作、HTTP 状态、操作结果或 `lookbackDays=1..7`。状态最多有 24 项，编号限制为 64 个 ASCII 字母/数字/下划线/短横线，名称最多 80 个字符。`create`、`update`、`delete` 都要求 `expectedStateRevision`；修改/删除还要求该项的 `expectedRevision`。状态版本或项版本冲突返回 409；找不到目标返回 404；损坏状态返回 503 并拒绝覆盖。变更事务只写 DO 存储，不写 D1；管理员变更请求会按固定路径追加到普通管理员审计日志。
+
+在 `GET /api/audit` 或 `GET /api/audit/export` 加 `presetId=<编号>` 可应用预设筛选。预设是查询时展开的只读 URL 选择器，不修改预设、审计记录或导出格式。相同的显式筛选可重复指定，值冲突返回 400；预设相对窗口不能与显式 `since` 同用。预设更新后，相同 `presetId` 使用最新的预设内容。
 
 查询与[审计导出](audit-export.md)共用时间和动作筛选规则。`GET /api/audit?since=2026-12-12T12:00:00.000Z&outcome=failed&limit=10` 返回指定时刻及之后的失败记录，每页最多 10 条。十八期新增 `until`，可单独使用，也可与 `since` 合用。两端均包含指定毫秒，相等时只选该毫秒。时间必须是有效的 UTC 时间，精确到三位毫秒并以 `Z` 结尾。未来时间、空值、无效日历日期和起点晚于终点均返回 400。查询响应的 `filters` 仅在显式传入时包含对应的时间字段。
 

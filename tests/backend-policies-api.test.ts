@@ -170,6 +170,27 @@ test('corrupt export rule audit fails closed without overwriting retained bytes 
   assert.equal(audit.matchingEntries, 0);
 });
 
+test('audit filter presets persist through the coordinator and corrupt storage cannot be overwritten', async context => {
+  const view = fixture(context);
+  const command = { action: 'create', expectedStateRevision: 0, id: 'rejected-exports', name: 'Rejected exports',
+    filters: { action: 'POST /api/export/plans/execute', outcome: 'rejected', lookbackDays: 2 } };
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'reader' })).status, 403);
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'admin', body: command })).status, 200);
+  view.restart();
+  const restored = await (await view.call('/api/audit/filter-presets', { account: 'admin' })).json() as any;
+  assert.equal(restored.state.revision, 1);
+  assert.equal(restored.state.presets[0].filters.action, command.filters.action);
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'admin', body: command })).status, 409);
+  const corrupt = { version: 1, revision: 1, presets: [{ id: 'private', value: 'must not be replaced' }] };
+  view.stored.set('audit-filter-presets', structuredClone(corrupt));
+  assert.equal((await view.call('/api/audit/filter-presets', { account: 'admin' })).status, 200);
+  const degraded = await (await view.call('/api/audit/filter-presets', { account: 'admin' })).json() as any;
+  assert.equal(degraded.degraded, true);
+  const attempted = await view.call('/api/audit/filter-presets', { account: 'admin', body: { ...command, expectedStateRevision: 1, id: 'another' } });
+  assert.equal(attempted.status, 503);
+  assert.deepEqual(view.stored.get('audit-filter-presets'), corrupt);
+});
+
 test('export plan API revalidates current inventory before returning attachment bytes', async context => {
   const view = fixture(context), before = view.changes();
   const intent = { format: 'singbox', limit: 1, offset: 0 };
@@ -207,6 +228,23 @@ test('export plan API revalidates current inventory before returning attachment 
   const stale = await view.call('/api/export/plans/execute', { account: 'admin', body: { plan } });
   assert.equal(stale.status, 400);
   assert.doesNotMatch(await stale.text(), /changed\.example\.invalid|synthetic-only/);
+  view.restart();
+  const history = await view.call('/api/export/plans/history?days=1', { account: 'admin' });
+  assert.equal(history.status, 200);
+  const report = await history.json() as any;
+  assert.equal(report.matchingEntries, 2);
+  assert.deepEqual(report.entries.map((entry: any) => entry.status), ['rejected', 'completed']);
+  assert.equal(report.summary.attempts, 2);
+  assert.equal(report.summary.completed, 1);
+  assert.equal(report.summary.rejected, 1);
+  assert.equal(report.daily.find((row: any) => row.format === 'singbox').attempts, 2);
+  assert.doesNotMatch(JSON.stringify(report), /node-us|node-jp|changed\.example|synthetic-only|password/);
+  const historyCsv = await view.call('/api/export/plans/history?days=1&format=csv', { account: 'admin' });
+  const historyBytes = Buffer.from(await historyCsv.arrayBuffer());
+  assert.match(historyCsv.headers.get('Content-Disposition') || '', /subhub-export-execution-history\.csv/);
+  assert.equal(historyCsv.headers.get('X-Subhub-History-Bytes'), String(historyBytes.length));
+  assert.equal(historyCsv.headers.get('X-Subhub-History-SHA256'), createHash('sha256').update(historyBytes).digest('hex'));
+  assert.equal((await view.call('/api/export/plans/history', { account: 'reader' })).status, 403);
   assert.equal((await view.call('/api/export/plans?unexpected=1', { account: 'admin', body: intent })).status, 400);
   assert.equal(view.changes(), before + 1);
 });

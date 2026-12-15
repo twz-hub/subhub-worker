@@ -237,6 +237,12 @@ test('export validation and conflict trend APIs are admin-only, bounded and do n
   assert.equal(validation.valid, true);
   assert.equal(validation.nodeCount, 2);
   assert.doesNotMatch(JSON.stringify(validation), /PRIVATE|endpoint|\.invalid|password/);
+  const defaultStats = await view.call('/api/export/validation/statistics?days=1', 'admin');
+  assert.equal(defaultStats.status, 200);
+  const defaultReport = await defaultStats.json() as any;
+  assert.equal(defaultReport.matchingEntries, 1);
+  assert.equal(defaultReport.daily[0].valid, 1);
+  assert.doesNotMatch(JSON.stringify(defaultReport), /PRIVATE|endpoint|\.invalid|password/);
   assert.equal((await view.call('/api/export/validate?format=links', 'admin', { format: 'links', text: links })).status, 400);
 
   const rulePath = '/api/export/validation-rules';
@@ -251,6 +257,17 @@ test('export validation and conflict trend APIs are admin-only, bounded and do n
   const validatedByRule = await view.call('/api/export/validate', 'admin', { format: 'links', text: links, ruleId: 'release-links' });
   assert.equal(validatedByRule.status, 200);
   assert.equal((await validatedByRule.json() as any).rule.violations[0].code, 'RULE_EXPECTED_REQUIRED');
+  view.restart();
+  const ruleStats = await view.call('/api/export/validation/statistics?days=1&ruleId=release-links', 'admin');
+  const ruleReport = await ruleStats.json() as any;
+  assert.equal(ruleReport.matchingEntries, 1);
+  assert.equal(ruleReport.daily[0].invalid, 1);
+  assert.deepEqual(ruleReport.daily[0].violations, [{ code: 'RULE_EXPECTED_REQUIRED', count: 1 }]);
+  const statsCsv = await view.call('/api/export/validation/statistics?days=1&format=csv', 'admin');
+  const statsBytes = Buffer.from(await statsCsv.arrayBuffer());
+  assert.match(statsCsv.headers.get('Content-Disposition') || '', /subhub-export-validation-statistics\.csv/);
+  assert.equal(statsCsv.headers.get('X-Subhub-Statistics-Bytes'), String(statsBytes.length));
+  assert.equal(statsCsv.headers.get('X-Subhub-Statistics-SHA256'), createHash('sha256').update(statsBytes).digest('hex'));
   assert.equal((await view.call(rulePath, 'admin', { action: 'update', id: 'release-links', expectedRevision: 1,
     maxNodes: 9 })).status, 200);
   assert.equal((await view.call(rulePath, 'admin', { action: 'disable', id: 'release-links', expectedRevision: 1 })).status, 409);

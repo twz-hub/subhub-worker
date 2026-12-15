@@ -25,12 +25,15 @@
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
 - `GET /api/audit/export` 支持精确 `status=100..599`、固定动作/结果和时间筛选；可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录，`scope=statistics` 返回不含明细的 action、结果、HTTP 状态和 UTC 日聚合行；JSON、NDJSON 与 CSV 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。
+- `GET /api/audit/filter-presets` 查询协调器持久化的最多 24 个审计筛选预设及损坏降级标记；管理员 `POST /api/audit/filter-presets` 以 `create|update|delete` 管理预设，提交全局 `expectedStateRevision`，更新/删除还需提交当前预设 `expectedRevision`。预设只存固定审计动作、结果、HTTP 状态与 1–7 日相对窗口，不保存审计正文；状态及版本校验通过同一 DO 存储事务提交，版本冲突返回 409，损坏状态拒绝覆盖。`GET /api/audit` 和 `/api/audit/export` 支持 `presetId=<id>` 应用预设；冲突的显式筛选返回 400，匹配的显式筛选可并用。管理员变更操作会进入既有管理员审计日志。
 - `GET /api/subs/conflicts/trends?days=7&sourceId=optional` 按 UTC 日聚合保留的来源内容变更，报告冲突、增删改名及关联变化的趋势和来源分布。窗口为 1–30 日，最多处理 100 条通知；历史不足时标记 `partial`，不返回来源正文或节点标识之外的敏感字段。`compare=previous` 额外比较前一相邻等长 UTC 窗口，任一窗口不完整时不返回差值；`format=csv|jsonl` 下载脱敏趋势附件，JSON 默认响应不变。
 - `GET /api/config/rollback/audit` 查询最近 30 日配置回滚成功及拒绝记录，支持状态、UTC 时间范围、目标/期望/结果版本、拒绝原因和排他 `before` 分页；`resultingRevision=none`、`reason=none` 筛选拒绝/无拒绝原因的记录。`format=jsonl` 下载脱敏 NDJSON 并带完整性摘要。记录仅保留目标/期望/结果版本与固定拒绝原因，不保存策略正文。
 - `GET /api/export/validation-rules` 查询有界校验规则和存储降级状态；`POST /api/export/validation-rules` 支持 `create|update|enable|disable|delete`，每次修改通过规则 revision 乐观并发校验。规则可强制格式白名单、预期身份集、最大节点数、拒绝有损兼容及拒绝重复连接。规则状态从 v1/v2 安全迁移到 v3，旧规则默认保留重复连接兼容行为。
 - `GET /api/export/validation-rules/audit` 提供降序分页、状态/动作/规则编号/时间筛选；规则变更和成功或拒绝审计同事务持久化，只保存动作、编号、revision 与固定拒绝原因。`format=json|ndjson` 下载当前页并带附件完整性头。
 - `POST /api/export/plans` 返回单页脱敏导出执行计划；阻断、未验证节点不能执行，有损节点需显式确认。后续请求可提交上页 `nextCursor` 及对应 `nextOffset`；游标绑定格式与筛选后节点 ID/顺序，变化时要求从第一页重新预检。`POST /api/export/plans/execute` 在导出前重读库存和策略并重验当前页指纹，变化后失败关闭；附件含 UTF-8 大小和 SHA-256。
 - `POST /api/export/validate` 可选 `ruleId` 应用已启用规则，校验规则版本与违反约束一同返回；不传 `ruleId` 时保留原校验行为。
+- `POST /api/export/validate` 的每次校验会在协调器事务中追加脱敏统计事件，仅保留规则编号/revision、格式、有效状态和固定规则违反码；未指定规则的校验记在 `default`。校验正文、节点、地址和凭证不落入统计。管理员 `GET /api/export/validation/statistics?days=7&ruleId=optional` 返回 1–30 日 UTC 日聚合和实际保留样本，支持 JSON、NDJSON、CSV；明确指定 `format` 时下载附件并含 UTF-8 字节数及 SHA-256。最多保留 512 项或 30 日。
+- `POST /api/export/plans/execute` 会在发放附件前，将成功执行或已知格式的拒绝尝试事务追加到有界执行记录。仅保存格式、结果类别、选择数量、字节数、耗时和固定拒绝码，不保存计划、节点 ID 或导出正文。管理员 `GET /api/export/plans/history?days=30&exportFormat=singbox&status=completed` 查询 1–90 日趋势及排他游标分页；`format=json|ndjson|csv` 下载脱敏记录和 UTC 日聚合。最多保留 512 项、128 KiB 或 90 日，淘汰/过期样本会标记 `partial`。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareStats=1` 返回仍有效模板分享的访问次数、最近成功访问时间及失败访问次数；对有效分享携带覆盖或附加参数的拒绝请求也会计为失败。统计与分享状态分开持久化，过期或撤销分享自动从结果中剔除，不记录请求者或报告正文。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareTrend=1&days=7` 返回有效分享最近 1–30 个 UTC 日的成功与失败访问次数，保留每个分享及合计日序列。旧版统计、损坏历史或被有界保留淘汰的时间段标记 `partial`；可用 `shareId` 限定单个分享。
 - `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
@@ -89,6 +92,8 @@
 | GET | /api/audit/alerts/policy | admin | 查询审计告警策略 |
 | POST | /api/audit/alerts/policy | admin | 更新审计告警策略 |
 | GET | /api/audit/alerts | admin | 查询审计告警及抑制状态 |
+| GET | /api/audit/filter-presets | admin | 查询持久化审计筛选预设 |
+| POST | /api/audit/filter-presets | admin | 以乐观版本管理审计筛选预设 |
 | GET | /api/config/compare | admin | 比较非密钥配置快照策略 |
 | GET | /api/subs/conflicts/preview | admin | 来源共享归属及同步字段策略只读预览 |
 | GET | /api/subs/conflicts/trends | admin | 来源内容变更冲突趋势 |
@@ -103,7 +108,9 @@
 | GET | /api/export/preflight | admin | 按当前分发策略分页导出并回读校验节点连接字段 |
 | POST | /api/export/plans | admin | 为单页导出生成可执行预检计划 |
 | POST | /api/export/plans/execute | admin | 重验计划并执行单页脱敏导出 |
+| GET | /api/export/plans/history | admin | 查询或导出脱敏执行记录及趋势 |
 | POST | /api/export/validate | admin | 校验导出正文格式、解析结果与连接身份一致性 |
+| GET | /api/export/validation/statistics | admin | 查询或导出校验规则结果统计 |
 | GET | /api/export/validation-rules | admin | 查询有界导出校验规则 |
 | POST | /api/export/validation-rules | admin | 管理具名导出校验规则 |
 | GET | /api/export/validation-rules/audit | admin | 查询或下载导出规则变更审计 |

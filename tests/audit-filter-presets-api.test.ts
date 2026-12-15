@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { register } from 'node:module';
+import test from 'node:test';
+import type { Env } from '../src/types';
+import { auditExport } from '../src/audit-export';
+import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log';
+import { applyAuditFilterPreset, readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
+import { FINGERPRINT_VERSION } from '../src/parser';
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:sockets') return {
+      url: 'data:text/javascript,export function connect(){throw new Error("UNEXPECTED_SOCKET_CALL")}', shortCircuit: true
+    };
+    return nextResolve(specifier, context);
+  }
+`), import.meta.url);
+const { applicationFetch } = await import('../src/application');
+
+const secret = 'synthetic-audit-presets-secret-at-least-32-characters';
+const now = Date.parse('2026-12-16T12:00:00.000Z');
+function fixture(role: 'admin' | 'user') {
+  let state: unknown;
+  let log = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
+  const events: AdminAuditEvent[] = [];
+  const env = { SESSION_SECRET: secret, CLOUD: {
+    auditFilterPresets: async () => readAuditFilterPresets(state, now),
+    updateAuditFilterPresets: async (command: unknown) => {
+      const change = updateAuditFilterPresets(state, command, now);
+      if (change) state = structuredClone(change.state);
+      return change;
+    },
+    adminAuditLog: async (url: URL) => {
+      const page = auditLogPage(log, applyAuditFilterPreset(url, state, now), now);
+      return { entries: page.entries, filters: page.filters };
+    },
+    exportAdminAudit: async (url: URL) => auditExport(log, applyAuditFilterPreset(url, state, now), now),
+    recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event, now); },
+  }, DB: { prepare(sql: string) {
+    const statement = { bind(..._values: unknown[]) { return statement; }, async first() {
+      if (sql.startsWith('SELECT id,username,role,session_version FROM users')) return { id: 'private-id', username: 'private-user', role, session_version: 'v1' };
+      if (sql === 'SELECT value FROM settings WHERE key=?') return { value: JSON.stringify(FINGERPRINT_VERSION) };
+      if (sql === 'SELECT 1 FROM users LIMIT 1') return { '1': 1 };
+      throw new Error('UNEXPECTED_D1');
+    } }; return statement;
+  } } } as unknown as Env;
+  const payload = Buffer.from(JSON.stringify({ id: 'private-id', version: 'v1', exp: Date.now() + 60_000 })).toString('base64url');
+  const cookie = `__Host-subhub_panel=${payload}.${createHmac('sha256', secret).update(payload).digest('hex')}`;
+  const request = (path: string, data: unknown, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://panel.invalid', ...(authenticated ? { Cookie: cookie } : {}) },
+    body: JSON.stringify(data),
+  }), env);
+  const read = (path: string, authenticated = true) => applicationFetch(new Request('https://panel.invalid' + path, {
+    headers: authenticated ? { Cookie: cookie } : {},
+  }), env);
+  return { env, events, request, read };
+}
+
+test('audit filter presets are admin-managed and apply to audit queries and attachments', async () => {
+  const admin = fixture('admin');
+  const user = fixture('user');
+  assert.equal((await admin.read('/api/audit/filter-presets', false)).status, 401);
+  assert.equal((await user.read('/api/audit/filter-presets')).status, 403);
+  assert.equal((await user.request('/api/audit/filter-presets', {})).status, 403);
+
+  const create = { action: 'create', expectedStateRevision: 0, id: 'failed-imports', name: 'Failed imports',
+    filters: { action: 'POST /api/nodes/import', outcome: 'rejected', status: 422, lookbackDays: 2 } };
+  const created = await admin.request('/api/v1/audit/filter-presets', create);
+  assert.equal(created.status, 200);
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.state.revision, 1);
+  assert.equal(createdBody.result.preset.revision, 1);
+  assert.equal((await admin.read('/api/audit/filter-presets')).status, 200);
+  assert.deepEqual(admin.events, [{ action: 'POST /api/audit/filter-presets', status: 200 }]);
+
+  const pageResponse = await admin.read('/api/audit?presetId=failed-imports');
+  assert.equal(pageResponse.status, 200);
+  const page = await pageResponse.json() as any;
+  assert.equal(page.entries.length, 1);
+  assert.equal(page.entries[0].action, create.filters.action);
+  assert.equal(page.entries[0].status, 422);
+  assert.equal(page.entries[0].outcome, 'rejected');
+  assert.equal(page.filters.since, new Date(now - 2 * 86_400_000).toISOString());
+  assert.equal((await admin.read('/api/audit?presetId=failed-imports&status=500')).status, 400);
+
+  const attachment = await admin.read('/api/audit/export?format=json&presetId=failed-imports');
+  assert.equal(attachment.status, 200);
+  const exported = JSON.parse(await attachment.text());
+  assert.equal(exported.count, 1);
+  assert.equal(exported.entries[0].status, 422);
+
+  const stale = await admin.request('/api/audit/filter-presets', { ...create, id: 'another' });
+  assert.equal(stale.status, 409);
+  const updated = await admin.request('/api/audit/filter-presets', { action: 'update', expectedStateRevision: 1,
+    expectedRevision: 1, id: 'failed-imports', name: 'Recent rejected imports',
+    filters: { action: 'POST /api/nodes/import', outcome: 'rejected', lookbackDays: 1 } });
+  assert.equal(updated.status, 200);
+  assert.equal((await admin.read('/api/audit?presetId=failed-imports')).status, 200);
+});

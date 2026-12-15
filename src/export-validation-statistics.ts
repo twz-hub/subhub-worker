@@ -1,0 +1,165 @@
+import { EXPORT_COMPATIBILITY_FORMATS, type ExportCompatibilityFormat } from './export-compatibility-v2';
+import { PublicError } from './util';
+
+export const EXPORT_VALIDATION_STATISTICS_LIMITS = Object.freeze({ entries: 512, days: 30, maxAgeMs: 30 * 86_400_000 });
+
+export interface ExportValidationStat {
+  id: number;
+  at: number;
+  ruleId: string;
+  ruleRevision: number;
+  format: ExportCompatibilityFormat;
+  valid: boolean;
+  violations: Array<{ code: ExportValidationViolationCode; count: number }>;
+}
+
+export type ExportValidationViolationCode = 'RULE_DISABLED' | 'RULE_FORMAT_NOT_ALLOWED' | 'RULE_EXPECTED_REQUIRED' |
+  'RULE_NODE_LIMIT' | 'RULE_LOSSY_REJECTED' | 'RULE_DUPLICATE_REJECTED';
+
+export interface ExportValidationStatisticsState {
+  version: 1;
+  sequence: number;
+  entries: ExportValidationStat[];
+}
+
+export interface ExportValidationStatisticsQuery {
+  days: number;
+  ruleId: string | null;
+  format: 'json' | 'ndjson' | 'csv';
+}
+
+const formatSet = new Set<ExportCompatibilityFormat>(EXPORT_COMPATIBILITY_FORMATS);
+const violationCodes = new Set<ExportValidationViolationCode>(['RULE_DISABLED', 'RULE_FORMAT_NOT_ALLOWED', 'RULE_EXPECTED_REQUIRED', 'RULE_NODE_LIMIT',
+  'RULE_LOSSY_REJECTED', 'RULE_DUPLICATE_REJECTED']);
+const entryKeys = new Set(['id', 'at', 'ruleId', 'ruleRevision', 'format', 'valid', 'violations']);
+const empty = (): ExportValidationStatisticsState => ({ version: 1, sequence: 0, entries: [] });
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const isInteger = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0;
+const validRuleId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+
+function validViolations(value: unknown): value is ExportValidationStat['violations'] {
+  if (!Array.isArray(value) || value.length > violationCodes.size) return false;
+  const codes = new Set<string>();
+  return value.every(item => isRecord(item) && Object.keys(item).every(key => key === 'code' || key === 'count') &&
+    typeof item.code === 'string' && violationCodes.has(item.code as ExportValidationViolationCode) &&
+    !codes.has(item.code) && codes.add(item.code) &&
+    Number.isSafeInteger(item.count) && Number(item.count) > 0 && Number(item.count) <= 5000);
+}
+
+function validEntry(value: unknown, nowMs: number): value is ExportValidationStat {
+  if (!isRecord(value) || Object.keys(value).some(key => !entryKeys.has(key)) || !isInteger(value.id) || value.id < 1 ||
+      !isInteger(value.at) || value.at > nowMs ||
+      !validRuleId(value.ruleId) || !isInteger(value.ruleRevision) || value.ruleRevision < 1 ||
+      typeof value.format !== 'string' || !formatSet.has(value.format as ExportCompatibilityFormat) ||
+      typeof value.valid !== 'boolean' || !validViolations(value.violations)) return false;
+  return true;
+}
+
+export function readExportValidationStatistics(input: unknown, nowMs = Date.now()) {
+  const degraded = () => ({ state: empty(), degraded: true });
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000) return degraded();
+  if (input === undefined || input === null) return { state: empty(), degraded: false };
+  if (!isRecord(input) || Object.keys(input).some(key => !['version', 'sequence', 'entries'].includes(key)) ||
+      input.version !== 1 || !isInteger(input.sequence) || !Array.isArray(input.entries) ||
+      input.entries.length > EXPORT_VALIDATION_STATISTICS_LIMITS.entries) return degraded();
+  const entries: ExportValidationStat[] = [];
+  let previousId = 0;
+  for (const candidate of input.entries) {
+    if (!validEntry(candidate, nowMs) || candidate.id <= previousId || candidate.id > Number(input.sequence)) return degraded();
+    previousId = candidate.id;
+    if (candidate.at > nowMs - EXPORT_VALIDATION_STATISTICS_LIMITS.maxAgeMs) {
+      entries.push({ ...candidate, violations: candidate.violations.map(violation => ({ ...violation })) });
+    }
+  }
+  return { state: { version: 1 as const, sequence: Number(input.sequence), entries }, degraded: false };
+}
+
+export function appendExportValidationStatistic(input: unknown, event: Omit<ExportValidationStat, 'id' | 'at'>, nowMs = Date.now()) {
+  const read = readExportValidationStatistics(input, nowMs);
+  if (read.degraded || !Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 ||
+      read.state.sequence >= Number.MAX_SAFE_INTEGER) return { ...read, appended: false };
+  const candidate = { ...event, id: read.state.sequence + 1, at: nowMs };
+  if (candidate.at <= nowMs - EXPORT_VALIDATION_STATISTICS_LIMITS.maxAgeMs || !validEntry(candidate, nowMs)) {
+    return { ...read, appended: false };
+  }
+  const entries = [...read.state.entries, { ...candidate, violations: candidate.violations.map(violation => ({ ...violation })) }];
+  if (entries.length > EXPORT_VALIDATION_STATISTICS_LIMITS.entries) entries.splice(0, entries.length - EXPORT_VALIDATION_STATISTICS_LIMITS.entries);
+  return { state: { version: 1 as const, sequence: candidate.id, entries }, degraded: false, appended: true };
+}
+
+export function parseExportValidationStatisticsQuery(params: URLSearchParams): ExportValidationStatisticsQuery {
+  const allowed = new Set(['days', 'ruleId', 'format']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
+  const daysText = params.get('days') ?? '7';
+  const ruleId = params.get('ruleId');
+  const format = params.get('format') ?? 'json';
+  if (invalid || !/^(?:[1-9]|[12]\d|30)$/.test(daysText) || ruleId !== null && !validRuleId(ruleId) ||
+      format !== 'json' && format !== 'ndjson' && format !== 'csv') throw new PublicError('导出校验统计查询无效');
+  return { days: Number(daysText), ruleId, format };
+}
+
+function dayStamp(time: number) {
+  return new Date(time).toISOString().slice(0, 10);
+}
+
+function csvCell(value: unknown) {
+  const text = value === null || value === undefined ? '' : typeof value === 'string' ? value : JSON.stringify(value);
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+export function exportValidationStatistics(input: unknown, query: ExportValidationStatisticsQuery, nowMs = Date.now()) {
+  if (!query || !Number.isSafeInteger(query.days) || query.days < 1 || query.days > EXPORT_VALIDATION_STATISTICS_LIMITS.days ||
+      query.ruleId !== null && !validRuleId(query.ruleId) || !['json', 'ndjson', 'csv'].includes(query.format) ||
+      !Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000) {
+    throw new PublicError('导出校验统计查询无效');
+  }
+  const read = readExportValidationStatistics(input, nowMs);
+  const endDay = dayStamp(nowMs);
+  const endAt = Date.parse(`${endDay}T00:00:00.000Z`);
+  const startDay = dayStamp(endAt - (query.days - 1) * 86_400_000);
+  const startAt = Date.parse(`${startDay}T00:00:00.000Z`);
+  const entries = read.state.entries.filter(entry => entry.at >= startAt && entry.at <= nowMs &&
+    (query.ruleId === null || entry.ruleId === query.ruleId));
+  const buckets = new Map<string, { day: string; ruleId: string; format: ExportCompatibilityFormat;
+    valid: number; invalid: number; checks: number; violations: Map<string, number> }>();
+  for (const entry of entries) {
+    const day = dayStamp(entry.at), key = `${day}\0${entry.ruleId}\0${entry.format}`;
+    const bucket = buckets.get(key) ?? { day, ruleId: entry.ruleId, format: entry.format, valid: 0, invalid: 0,
+      checks: 0, violations: new Map<string, number>() };
+    bucket.checks++;
+    if (entry.valid) bucket.valid++;
+    else bucket.invalid++;
+    for (const violation of entry.violations) bucket.violations.set(violation.code,
+      (bucket.violations.get(violation.code) ?? 0) + violation.count);
+    buckets.set(key, bucket);
+  }
+  const daily = [...buckets.values()].sort((left, right) => left.day < right.day ? -1 : left.day > right.day ? 1 :
+    left.ruleId < right.ruleId ? -1 : left.ruleId > right.ruleId ? 1 :
+      left.format < right.format ? -1 : left.format > right.format ? 1 : 0).map(bucket => ({
+    day: bucket.day, ruleId: bucket.ruleId, format: bucket.format, checks: bucket.checks,
+    valid: bucket.valid, invalid: bucket.invalid,
+    violations: [...bucket.violations].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+      .map(([code, count]) => ({ code, count })),
+  }));
+  const report = { version: 1, scope: 'export_validation_statistics', generatedAt: new Date(nowMs).toISOString(),
+    window: { from: startDay, through: endDay }, degraded: read.degraded,
+    partial: read.degraded || read.state.sequence > read.state.entries.length,
+    retainedEntries: read.state.entries.length, matchingEntries: entries.length, entries, daily };
+  const filename = `subhub-export-validation-statistics.${query.format}`;
+  if (query.format === 'json') return { format: query.format, filename, contentType: 'application/json; charset=utf-8',
+    text: JSON.stringify(report) };
+  if (query.format === 'ndjson') return { format: query.format, filename, contentType: 'application/x-ndjson; charset=utf-8',
+    text: [JSON.stringify({ type: 'metadata', ...report, entries: undefined, daily: undefined }),
+      ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry })),
+      ...daily.map(row => JSON.stringify({ type: 'daily', ...row }))].join('\n') + '\n' };
+  const columns = ['record_type', 'id', 'at', 'rule_id', 'rule_revision', 'format', 'valid', 'checks', 'invalid', 'violations'];
+  const csvRow = (values: unknown[]) => values.map(csvCell).join(',') + '\r\n';
+  const text = '\uFEFF' + csvRow(columns) + csvRow(['metadata', null, report.generatedAt, null, null, null, null,
+    report.matchingEntries, null, { ...report.window, partial: report.partial }]) +
+    entries.map(entry => csvRow(['entry', entry.id, new Date(entry.at).toISOString(), entry.ruleId, entry.ruleRevision,
+      entry.format, entry.valid, null, null, entry.violations])).join('') +
+    daily.map(row => csvRow(['daily', null, row.day, row.ruleId, null, row.format, null, row.checks, row.invalid,
+      { valid: row.valid, violations: row.violations }])).join('');
+  return { format: query.format, filename, contentType: 'text/csv; charset=utf-8', text };
+}

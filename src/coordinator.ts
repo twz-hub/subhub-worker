@@ -6,6 +6,7 @@ import { SubscriptionDownloads, type DownloadBudget } from './subscription-downl
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
+import { applyAuditFilterPreset, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -19,6 +20,8 @@ import { appendConfigRollbackAudit, configRollbackAuditExport, configRollbackAud
 import { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
 import { appendExportRuleAudit, exportRuleAuditDownload, exportRuleAuditView, type ExportRuleAuditAction,
   readExportRuleAudit, type ExportRuleAuditReason } from './export-rule-audit';
+import { appendExportValidationStatistic, exportValidationStatistics, readExportValidationStatistics } from './export-validation-statistics';
+import { appendExportExecutionHistory, exportExecutionHistoryDownload, exportExecutionHistoryView } from './export-execution-history';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -76,6 +79,9 @@ const CLEANUP_TEMPLATE_SHARES = 'cleanup-template-shares';
 const CLEANUP_TEMPLATE_SHARE_STATS = 'cleanup-template-share-stats';
 const EXPORT_VALIDATION_RULES = 'export-validation-rules';
 const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
+const AUDIT_FILTER_PRESETS = 'audit-filter-presets';
+const EXPORT_VALIDATION_STATISTICS = 'export-validation-statistics';
+const EXPORT_EXECUTION_HISTORY = 'export-execution-history';
 
 function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
   if (error.message.includes('版本冲突')) return 'revision_conflict';
@@ -228,7 +234,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
         'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
-        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES]);
+        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES, AUDIT_FILTER_PRESETS]);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -442,6 +448,32 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         exportValidationRuleAudit: async query => exportRuleAuditView(await ctx.storage.get(EXPORT_VALIDATION_RULE_AUDIT), query),
         downloadExportValidationRuleAudit: async query => exportRuleAuditDownload(await ctx.storage.get(EXPORT_VALIDATION_RULE_AUDIT), query),
+        exportValidationStatistics: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_VALIDATION_STATISTICS]);
+          return exportValidationStatistics(stored.get(EXPORT_VALIDATION_STATISTICS), query);
+        },
+        recordExportValidationStatistic: async event => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(EXPORT_VALIDATION_STATISTICS);
+          const next = appendExportValidationStatistic(current, event);
+          if (next.degraded || !next.appended) return false;
+          await transaction.put({ [EXPORT_VALIDATION_STATISTICS]: next.state });
+          return true;
+        }),
+        exportExecutionHistory: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_EXECUTION_HISTORY]);
+          return exportExecutionHistoryView(stored.get(EXPORT_EXECUTION_HISTORY), query);
+        },
+        downloadExportExecutionHistory: async query => {
+          const stored = await ctx.storage.get<unknown>([EXPORT_EXECUTION_HISTORY]);
+          return exportExecutionHistoryDownload(stored.get(EXPORT_EXECUTION_HISTORY), query);
+        },
+        recordExportExecutionHistory: async event => ctx.storage.transaction(async transaction => {
+          const current = await transaction.get(EXPORT_EXECUTION_HISTORY);
+          const next = appendExportExecutionHistory(current, event);
+          if (next.degraded || !next.appended) return false;
+          await transaction.put({ [EXPORT_EXECUTION_HISTORY]: next.state });
+          return true;
+        }),
         rollbackConfig: async (target, expected) => {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {
@@ -597,7 +629,31 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const result = recordApiSecurityOutcome(this.securityState, owner, status);
           this.securityState = result.state;
         },
-        adminAuditLog: url => ({ ...auditLogPage(this.auditLog, url), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' }),
+        auditFilterPresets: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return readAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS));
+        },
+        updateAuditFilterPresets: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESETS);
+            try {
+              const change = updateAuditFilterPresets(current, command);
+              if (!change) return { change: null, error: null };
+              await transaction.put({ [AUDIT_FILTER_PRESETS]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        adminAuditLog: async url => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          const urlWithPreset = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
+          return { ...auditLogPage(this.auditLog, urlWithPreset), chainIntegrity: this.auditChainHealthy ? 'verified' : 'invalid' };
+        },
         verifyAuditChain: async () => {
           const consistent = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
             this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
@@ -606,7 +662,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
           return { integrity: consistent ? 'verified' : 'invalid', chainEntries: this.auditChainEntries.length,
             retainedEntries: this.auditLog.entries.length, head: this.auditChainHead };
         },
-        exportAdminAudit: url => auditExport(this.auditLog, url),
+        exportAdminAudit: async url => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return auditExport(this.auditLog, applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS)));
+        },
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
         setSourceLabels: (id, value, existingIds) => {
           this.sourceLabelState = setSourceLabels(pruneSourceLabels(this.sourceLabelState, existingIds), id, value);
