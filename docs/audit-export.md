@@ -11,6 +11,13 @@ be in the future. Equal bounds select one millisecond. Reversed bounds return
 400. Export metadata retains `since: null` when no lower bound is supplied and
 includes `until` only when supplied.
 
+`scope=full` (the default) includes metadata, bounded statistics and entries;
+`scope=summary` omits entry rows; `scope=entries` omits summaries. All three
+scopes are supported by JSON, NDJSON and CSV. CSV exports use a UTF-8 BOM,
+stable fixed columns, CRLF rows, and JSON-encoded `filters`/`summary` cells.
+Entry columns contain only the fixed redacted audit fields. Download checksum
+headers cover the exact bytes, including CSV BOM/line endings.
+
 To download evidence due to expire within 24 hours, read `retention.expiringThrough`
 from `GET /api/audit`. If present, use this event time as `until`, for example
 `GET /api/audit/export?format=ndjson&until=2026-12-07T12:00:00.000Z`. With an

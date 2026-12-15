@@ -101,6 +101,42 @@ test('audit export bounds evidence, strips secrets and emits parseable JSON and 
   assert.equal(lines[1].action, 'POST /api/users/delete');
 });
 
+function parseCsvRow(line: string) {
+  const values: string[] = [];
+  let value = '', quoted = false;
+  for (let index = 0; index < line.length; index++) {
+    const character = line[index];
+    if (character === '"') {
+      if (quoted && line[index + 1] === '"') { value += '"'; index++; }
+      else quoted = !quoted;
+    } else if (character === ',' && !quoted) { values.push(value); value = ''; }
+    else value += character;
+  }
+  values.push(value);
+  assert.equal(quoted, false);
+  return values;
+}
+
+test('CSV audit export preserves scoped projections and redacts fixed entry rows', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 200 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/users/delete', status: 403 }, now);
+  const input = { ...state, entries: state.entries.map(entry => ({ ...entry, password: 'PRIVATE_PASSWORD' })) };
+  for (const scope of ['full', 'summary', 'entries']) {
+    const result = auditExport(input, new URL(`https://panel.invalid/api/audit/export?format=csv&scope=${scope}`), now);
+    assert.equal(result.contentType, 'text/csv; charset=utf-8');
+    assert.ok(result.text.startsWith('\uFEFF"record_type","version"'));
+    assert.ok(result.text.endsWith('\r\n'));
+    assert.doesNotMatch(result.text, /PRIVATE_PASSWORD|password/);
+    const rows = result.text.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+    assert.equal(rows[0][0], 'record_type');
+    assert.equal(rows[1][0], 'metadata');
+    assert.equal(rows[1][4], '2');
+    assert.equal(rows.filter(row => row[0] === 'entry').length, scope === 'summary' ? 0 : 2);
+    assert.equal(rows[1][7] === '', scope === 'entries');
+  }
+});
+
 test('audit export summary follows since filter and remains bounded and deterministic', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 2000);
@@ -207,7 +243,7 @@ test('audit export summarizes the longest consecutive failed-operation run withi
 });
 
 test('audit export rejects invalid filters without reflecting values', () => {
-  for (const query of ['format=csv', 'format=json&format=ndjson', 'since=private', 'since=2026-02-30T00:00:00.000Z',
+  for (const query of ['format=xml', 'format=json&format=ndjson', 'since=private', 'since=2026-02-30T00:00:00.000Z',
     'action=POST%20%2Fapi%2Flogin', 'outcome=unknown', 'token=secret']) {
     assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?' + query)), /^PublicError: 审计导出参数无效$/);
   }

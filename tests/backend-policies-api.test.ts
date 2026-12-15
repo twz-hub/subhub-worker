@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
@@ -51,13 +51,16 @@ function fixture(context: TestContext) {
   }, async batch(statements: Array<{ all(): Promise<unknown> }>) { return Promise.all(statements.map(statement => statement.all())); } };
   const stored = new Map<string, unknown>();
   let alarm: number | null = null;
-  const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
+  let storage: any;
+  storage = {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => { for (const [key, value] of Object.entries(values)) stored.set(key, structuredClone(value)); },
     delete: async (keys: string[] | string) => { for (const key of typeof keys === 'string' ? [keys] : keys) stored.delete(key); },
+    transaction: async (work: (transaction: any) => Promise<unknown>) => work(storage),
     getAlarm: async () => alarm, setAlarm: async (value: number) => { alarm = value; },
-  } } as unknown as DurableObjectState;
+  };
+  const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage } as unknown as DurableObjectState;
   const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
   const env = { DB: db, SESSION_SECRET: secret, REMOTE_HTTP_ENABLED: 'false' } as unknown as Env;
   let coordinator = new SubHubCoordinator(state, env);
@@ -109,6 +112,86 @@ test('admin policies persist across coordinator restart with no D1 mutations and
   assert.equal((await view.call('/api/retention', { account: 'admin', body: { policy: { mode: 'forever' } } })).status, 400);
   assert.equal(view.changes(), before);
   assert.doesNotMatch(JSON.stringify(distribution), /synthetic-only|example\.invalid|session_version/);
+});
+
+test('export validation rule changes and audit evidence persist atomically across restart', async context => {
+  const view = fixture(context), before = view.changes();
+  const command = { action: 'create', id: 'strict-rule', name: 'Strict rule', formats: ['singbox'],
+    requireExpected: true, maxNodes: 20, rejectLossy: true };
+  assert.equal((await view.call('/api/export/validation-rules/audit', { account: 'admin' })).status, 200);
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call('/api/export/validation-rules/audit', { account })).status, account ? 403 : 401);
+  }
+  assert.equal((await view.call('/api/export/validation-rules', { account: 'admin', body: command })).status, 200);
+  assert.equal((await view.call('/api/export/validation-rules', { account: 'admin', body: { action: 'update', id: 'strict-rule',
+    expectedRevision: 99, name: 'Stale name' } })).status, 409);
+  const audit = await (await view.call('/api/export/validation-rules/audit?ruleId=strict-rule', { account: 'admin' })).json() as any;
+  assert.equal(audit.matchingEntries, 2);
+  assert.deepEqual(audit.summary, { success: 1, rejected: 1,
+    byAction: [{ action: 'create', count: 1 }, { action: 'update', count: 1 }],
+    byReason: [{ reason: 'revision_conflict', count: 1 }] });
+  assert.deepEqual(audit.entries.map((entry: any) => entry.status), ['rejected', 'success']);
+  assert.doesNotMatch(JSON.stringify(audit), /Strict rule|Stale name|singbox|secret|password/);
+  const download = await view.call('/api/export/validation-rules/audit?format=ndjson&status=rejected', { account: 'admin' });
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('Content-Disposition') || '', /subhub-export-validation-rules-audit\.ndjson/);
+  assert.equal(download.headers.get('X-Subhub-Audit-Bytes'), String(Buffer.byteLength(await download.clone().text())));
+  const [metadata, rejected] = (await download.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(metadata.matchingEntries, 1);
+  assert.equal(rejected.reason, 'revision_conflict');
+  view.restart();
+  const restored = await (await view.call('/api/export/validation-rules', { account: 'admin' })).json() as any;
+  assert.equal(restored.state.rules[0].id, 'strict-rule');
+  const persisted = await (await view.call('/api/export/validation-rules/audit', { account: 'admin' })).json() as any;
+  assert.equal(persisted.matchingEntries, 2);
+  assert.equal(view.changes(), before);
+});
+
+test('corrupt export rule audit fails closed without overwriting retained bytes or changing rules', async context => {
+  const view = fixture(context);
+  const corrupt = { version: 2, sequence: 9, entries: [{ private: 'keep' }] };
+  view.stored.set('export-validation-rule-audit', structuredClone(corrupt));
+  const response = await view.call('/api/export/validation-rules', { account: 'admin', body: {
+    action: 'create', id: 'blocked-rule', name: 'Blocked rule', formats: ['singbox'], requireExpected: false,
+    maxNodes: 10, rejectLossy: false,
+  } });
+  assert.equal(response.status, 400);
+  assert.deepEqual(view.stored.get('export-validation-rule-audit'), corrupt);
+  assert.equal(view.stored.has('export-validation-rules'), false);
+  const audit = await (await view.call('/api/export/validation-rules/audit', { account: 'admin' })).json() as any;
+  assert.equal(audit.degraded, true);
+  assert.equal(audit.matchingEntries, 0);
+});
+
+test('export plan API revalidates current inventory before returning attachment bytes', async context => {
+  const view = fixture(context), before = view.changes();
+  const intent = { format: 'singbox', limit: 1, offset: 0 };
+  for (const account of [undefined, 'reader']) {
+    const denied = await view.call('/api/export/plans', { account, body: intent });
+    assert.equal(denied.status, account ? 403 : 401);
+  }
+  const planResponse = await view.call('/api/export/plans', { account: 'admin', body: intent });
+  assert.equal(planResponse.status, 200);
+  const plan = (await planResponse.json() as any).plan;
+  assert.equal(plan.outcome, 'ready');
+  assert.equal(plan.executable, true);
+  assert.equal(plan.selectedNodeIds.length, 1);
+  assert.doesNotMatch(JSON.stringify(plan), /synthetic-only|example\.invalid/);
+  const download = await view.call('/api/export/plans/execute', { account: 'admin', body: { plan } });
+  assert.equal(download.status, 200);
+  const bytes = Buffer.from(await download.arrayBuffer());
+  assert.match(download.headers.get('Content-Disposition') || '', /subhub-singbox\.json/);
+  assert.equal(download.headers.get('X-Subhub-Export-Plan-Bytes'), String(bytes.length));
+  assert.equal(download.headers.get('X-Subhub-Export-Plan-SHA256'), createHash('sha256').update(bytes).digest('hex'));
+  const serialized = JSON.parse(bytes.toString('utf8'));
+  assert.equal(serialized.outbounds.filter((outbound: any) => outbound.type === 'trojan').length, 1);
+  view.sqlite.prepare('UPDATE nodes SET detail=? WHERE id=?').run(JSON.stringify({ type: 'trojan', server: 'changed.example.invalid',
+    port: 443, password: 'synthetic-only', tls: true }), plan.selectedNodeIds[0]);
+  const stale = await view.call('/api/export/plans/execute', { account: 'admin', body: { plan } });
+  assert.equal(stale.status, 400);
+  assert.doesNotMatch(await stale.text(), /changed\.example\.invalid|synthetic-only/);
+  assert.equal((await view.call('/api/export/plans?unexpected=1', { account: 'admin', body: intent })).status, 400);
+  assert.equal(view.changes(), before + 1);
 });
 
 test('hinted subscriptions separate representations and conditional requests while rechecking token authorization', async context => {

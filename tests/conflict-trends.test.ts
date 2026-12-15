@@ -48,9 +48,54 @@ test('conflict trend query validates optional export formats and UTC day boundar
   assert.equal(maximum.format, 'jsonl');
   assert.equal(maximum.through - maximum.from + 1, 30 * day);
   assert.equal(parseConflictTrendQuery(new URLSearchParams('days=1'), now).format, null);
-  for (const value of ['format=json', 'format=csv&format=jsonl', 'format=', 'format=CSV']) {
+  assert.equal(parseConflictTrendQuery(new URLSearchParams('compare=previous'), now).compare, 'previous');
+  for (const value of ['format=json', 'format=csv&format=jsonl', 'format=', 'format=CSV', 'compare=current',
+    'compare=previous&compare=previous']) {
     assert.throws(() => parseConflictTrendQuery(new URLSearchParams(value), now));
   }
+});
+
+test('previous comparison uses isolated adjacent UTC windows and reports sample-aware deltas', () => {
+  const query = parseConflictTrendQuery(new URLSearchParams('days=2&compare=previous'), now);
+  const previousDay = Date.parse('2026-12-13T12:00:00.000Z');
+  const currentDay = Date.parse('2026-12-14T12:00:00.000Z');
+  const currentLastDay = Date.parse('2026-12-15T11:00:00.000Z');
+  const report = conflictTrendReport([
+    notice('alpha', previousDay, 1),
+    notice('alpha', currentDay, 2),
+    notice('beta', currentLastDay, 1),
+    notice('alpha', now - 8 * day, 20),
+  ], query, now);
+  assert.deepEqual(report.window, { days: 2, from: '2026-12-14T00:00:00.000Z', through: '2026-12-15T23:59:59.999Z' });
+  assert.equal(report.partial, false);
+  assert.equal(report.totals.changes, 2);
+  assert.equal(report.totals.conflicts, 3);
+  assert.equal(report.comparison.direction, 'current_minus_previous');
+  assert.deepEqual(report.comparison.window,
+    { days: 2, from: '2026-12-12T00:00:00.000Z', through: '2026-12-13T23:59:59.999Z' });
+  assert.deepEqual(report.comparison.partial, { current: false, previous: false, either: false });
+  assert.deepEqual(report.comparison.sampleChanges, { current: 2, previous: 1 });
+  assert.equal(report.comparison.previous.conflicts, 1);
+  assert.equal(report.comparison.delta.changes, 1);
+  assert.equal(report.comparison.delta.conflicts, 2);
+  assert.equal(report.comparison.delta.added, 2);
+  assert.equal(report.comparison.delta.conflictRate, 50);
+});
+
+test('truncation in either comparison period preserves observed counts but suppresses deltas', () => {
+  const query = parseConflictTrendQuery(new URLSearchParams('days=2&compare=previous'), now);
+  const start = Date.parse('2026-12-12T01:00:00.000Z');
+  const rows = Array.from({ length: 101 }, (_, index) => notice('alpha', start + index * 60_000, index % 3));
+  const report = conflictTrendReport(rows, query, now);
+  assert.equal(report.partial, false);
+  assert.deepEqual(report.comparison.partial, { current: false, previous: true, either: true });
+  assert.equal(report.comparison.sampleChanges.current, 0);
+  assert.ok(report.comparison.sampleChanges.previous <= 100);
+  assert.equal(report.comparison.delta, null);
+
+  const malformed = conflictTrendReport([null], query, now);
+  assert.deepEqual(malformed.comparison.partial, { current: true, previous: true, either: true });
+  assert.equal(malformed.comparison.delta, null);
 });
 
 test('conflict trend CSV export has stable metadata, totals, daily and source rows', () => {
@@ -65,6 +110,30 @@ test('conflict trend CSV export has stable metadata, totals, daily and source ro
   assert.ok(exported.text.includes('"source","","","","","","","","false","alpha"'));
   assert.doesNotMatch(exported.text, /beta|nodeIds|detail|password/i);
   assert.ok(exported.text.endsWith('\r\n'));
+});
+
+test('comparison exports preserve previous window, completeness and delta records', () => {
+  const query = parseConflictTrendQuery(new URLSearchParams('days=1&compare=previous&format=csv'), now);
+  const currentAt = Date.parse('2026-12-15T11:00:00.000Z');
+  const previousAt = Date.parse('2026-12-14T11:00:00.000Z');
+  const data = [notice('alpha', currentAt, 2), notice('alpha', previousAt, 1)];
+  const csv = conflictTrendExport(data, query, now);
+  const csvRows = csv.text.slice(1).trimEnd().split('\r\n').map(line => line.split(',').map(cell => cell.slice(1, -1)));
+  const columns = csvRows[0];
+  assert.ok(columns.includes('comparison_from'));
+  assert.ok(columns.includes('comparison_partial'));
+  assert.ok(csvRows.some(row => row[0] === 'comparison-previous' && row[columns.indexOf('period')] === 'previous'));
+  assert.ok(csvRows.some(row => row[0] === 'comparison-delta' && row[columns.indexOf('period')] === 'delta'));
+  const csvMetadata = csvRows[1];
+  assert.equal(csvMetadata[columns.indexOf('comparison_from')], '2026-12-14T00:00:00.000Z');
+  assert.equal(csvMetadata[columns.indexOf('comparison_partial')], 'false');
+
+  const jsonlQuery = { ...query, format: 'jsonl' as const };
+  const records = conflictTrendExport(data, jsonlQuery, now).text.trimEnd().split('\n').map(line => JSON.parse(line));
+  const comparison = records.find(record => record.type === 'comparison');
+  assert.equal(comparison.partial.either, false);
+  assert.equal(comparison.sampleChanges.previous, 1);
+  assert.equal(comparison.delta.conflicts, 1);
 });
 
 test('conflict trend CSV escaping preserves Unicode and quoted delimiters', () => {

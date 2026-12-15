@@ -19,6 +19,7 @@ import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { configRollbackAuditExport, configRollbackAuditQuery, configRollbackAuditView } from './config-rollback-audit';
 import type { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
+import type { exportRuleAuditDownload, exportRuleAuditQuery, exportRuleAuditView } from './export-rule-audit';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
 import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
@@ -243,6 +244,8 @@ export interface CloudRuntime {
   exportConfigRollbackAudit?(query: ReturnType<typeof configRollbackAuditQuery>): ReturnType<typeof configRollbackAuditExport>;
   exportValidationRules?(): Promise<ReturnType<typeof readExportValidationRules>>;
   updateExportValidationRules?(command: unknown): Promise<ReturnType<typeof updateExportValidationRules>>;
+  exportValidationRuleAudit?(query: ReturnType<typeof exportRuleAuditQuery>): Promise<ReturnType<typeof exportRuleAuditView>>;
+  downloadExportValidationRuleAudit?(query: ReturnType<typeof exportRuleAuditQuery>): Promise<ReturnType<typeof exportRuleAuditDownload>>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;

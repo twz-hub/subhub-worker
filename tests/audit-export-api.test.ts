@@ -57,7 +57,7 @@ test('audit export requires admin, is bounded and returns download headers witho
 
 test('audit export rejects unknown and duplicate filters with fixed errors', async () => {
   const admin = fixture('admin');
-  for (const query of ['format=csv', 'format=json&format=ndjson', 'since=bad', 'secret=token', 'scope=token', 'scope=full&scope=entries']) {
+  for (const query of ['format=xml', 'format=json&format=ndjson', 'since=bad', 'secret=token', 'scope=token', 'scope=full&scope=entries']) {
     const response = await admin.request('/api/audit/export?' + query);
     assert.equal(response.status, 400);
     assert.equal(response.headers.has('X-Subhub-Audit-SHA256'), false);
@@ -66,7 +66,7 @@ test('audit export rejects unknown and duplicate filters with fixed errors', asy
 });
 
 test('audit download integrity headers match the actual projected attachment bytes', async () => {
-  for (const format of ['json', 'ndjson']) {
+  for (const format of ['json', 'ndjson', 'csv']) {
     for (const scope of ['full', 'summary', 'entries']) {
       const admin = fixture('admin');
       const response = await admin.request(`/api/audit/export?format=${format}&scope=${scope}`);
@@ -74,10 +74,19 @@ test('audit download integrity headers match the actual projected attachment byt
       const bytes = Buffer.from(await response.arrayBuffer());
       assert.equal(response.headers.get('X-Subhub-Audit-SHA256'), createHash('sha256').update(bytes).digest('hex'));
       assert.equal(response.headers.get('X-Subhub-Audit-Bytes'), String(bytes.length));
-      const [metadata, ...rows] = bytes.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line));
-      assert.equal(metadata.count, 1);
-      assert.equal('summary' in metadata, scope !== 'entries');
-      assert.equal(format === 'json' ? 'entries' in metadata : rows.length === 1, scope !== 'summary');
+      if (format === 'csv') {
+        assert.match(response.headers.get('Content-Type') || '', /^text\/csv/);
+        assert.match(response.headers.get('Content-Disposition') || '', /subhub-audit\.csv/);
+        const text = bytes.toString('utf8');
+        assert.ok(text.startsWith('\uFEFF"record_type"'));
+        assert.ok(text.includes('"metadata"'));
+        assert.equal((text.match(/"entry"/g) || []).length, scope === 'summary' ? 0 : 1);
+      } else {
+        const [metadata, ...rows] = bytes.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+        assert.equal(metadata.count, 1);
+        assert.equal('summary' in metadata, scope !== 'entries');
+        assert.equal(format === 'json' ? 'entries' in metadata : rows.length === 1, scope !== 'summary');
+      }
       assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
     }
   }

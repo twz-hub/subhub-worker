@@ -24,10 +24,12 @@
 - `POST /api/alerts/dedup/preview` 保留纯预览。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
-- `GET /api/audit/export` 可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，并与现有筛选组合；仅改变导出选择，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录；JSON 与 NDJSON 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。
-- `GET /api/subs/conflicts/trends?days=7&sourceId=optional` 按 UTC 日聚合保留的来源内容变更，报告冲突、增删改名及关联变化的趋势和来源分布。窗口为 1–30 日，最多处理 100 条通知；历史不足时标记 `partial`，不返回来源正文或节点标识之外的敏感字段。`format=csv|jsonl` 下载脱敏趋势附件，JSON 默认不变。
+- `GET /api/audit/export` 可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，并与现有筛选组合；仅改变导出选择，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录；JSON、NDJSON 与 CSV 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。
+- `GET /api/subs/conflicts/trends?days=7&sourceId=optional` 按 UTC 日聚合保留的来源内容变更，报告冲突、增删改名及关联变化的趋势和来源分布。窗口为 1–30 日，最多处理 100 条通知；历史不足时标记 `partial`，不返回来源正文或节点标识之外的敏感字段。`compare=previous` 额外比较前一相邻等长 UTC 窗口，任一窗口不完整时不返回差值；`format=csv|jsonl` 下载脱敏趋势附件，JSON 默认响应不变。
 - `GET /api/config/rollback/audit` 查询最近 30 日配置回滚成功及拒绝记录，支持状态、UTC 时间范围、目标/期望/结果版本、拒绝原因和排他 `before` 分页；`resultingRevision=none`、`reason=none` 筛选拒绝/无拒绝原因的记录。`format=jsonl` 下载脱敏 NDJSON 并带完整性摘要。记录仅保留目标/期望/结果版本与固定拒绝原因，不保存策略正文。
 - `GET /api/export/validation-rules` 查询有界校验规则和存储降级状态；`POST /api/export/validation-rules` 支持 `create|update|enable|disable|delete`，每次修改通过规则 revision 乐观并发校验。规则可强制格式白名单、预期身份集、最大节点数及拒绝有损兼容。
+- `GET /api/export/validation-rules/audit` 提供降序分页、状态/动作/规则编号/时间筛选；规则变更和成功或拒绝审计同事务持久化，只保存动作、编号、revision 与固定拒绝原因。`format=json|ndjson` 下载当前页并带附件完整性头。
+- `POST /api/export/plans` 返回单页脱敏导出执行计划；阻断、未验证节点不能执行，有损节点需显式确认。`POST /api/export/plans/execute` 在导出前重读库存和策略并重验计划，变化后失败关闭；附件含 UTF-8 大小和 SHA-256。
 - `POST /api/export/validate` 可选 `ruleId` 应用已启用规则，校验规则版本与违反约束一同返回；不传 `ruleId` 时保留原校验行为。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareStats=1` 返回仍有效模板分享的访问次数、最近成功访问时间及失败访问次数；对有效分享携带覆盖或附加参数的拒绝请求也会计为失败。统计与分享状态分开持久化，过期或撤销分享自动从结果中剔除，不记录请求者或报告正文。
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?shareTrend=1&days=7` 返回有效分享最近 1–30 个 UTC 日的成功与失败访问次数，保留每个分享及合计日序列。旧版统计、损坏历史或被有界保留淘汰的时间段标记 `partial`；可用 `shareId` 限定单个分享。
@@ -99,9 +101,12 @@
 | GET | /api/nodes/dedup-plan-v2 | admin | 跨来源去重字段冲突只读计划 |
 | GET | /api/export/compatibility | admin | 有界导出格式字段兼容预览与无损格式分配 |
 | GET | /api/export/preflight | admin | 按当前分发策略分页导出并回读校验节点连接字段 |
+| POST | /api/export/plans | admin | 为单页导出生成可执行预检计划 |
+| POST | /api/export/plans/execute | admin | 重验计划并执行单页脱敏导出 |
 | POST | /api/export/validate | admin | 校验导出正文格式、解析结果与连接身份一致性 |
 | GET | /api/export/validation-rules | admin | 查询有界导出校验规则 |
 | POST | /api/export/validation-rules | admin | 管理具名导出校验规则 |
+| GET | /api/export/validation-rules/audit | admin | 查询或下载导出规则变更审计 |
 | POST | /api/export/profiles/migrate | admin | 将受支持的旧版导出档案规范迁移至 v2 |
 | POST | /api/export/profiles/negotiate | admin | 按客户端声明协商协议与传输能力，预览或下载兼容配置 |
 | GET | /api/export/profiles/audit | admin | 分页查询脱敏的导出能力协商结果和降级原因 |
@@ -156,7 +161,7 @@
 | GET | /api/health/budget | admin | 测活排队及执行保守预算模型 |
 | GET | /api/audit | admin | 有界脱敏审计记录 |
 | GET | /api/audit/chain/verify | admin | 现场校验持久化审计链与保留记录的一致性 |
-| GET | /api/audit/export | admin | JSON/NDJSON 保留审计导出 |
+| GET | /api/audit/export | admin | JSON/NDJSON/CSV 保留审计导出 |
 | GET | /api/subs/changes/delivery | admin | 查询来源变更通知投递状态 |
 | GET | /api/subs/changes/redrive-budget | admin | 查询死信重投全局预算、来源配额与熔断状态 |
 | GET | /api/subs/changes/redrive-budget/report | admin | 按 UTC 日查询死信重投效果及相邻周期的成功率变化 |

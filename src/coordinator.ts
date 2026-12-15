@@ -17,6 +17,8 @@ import { normalizeConfigHistory, recordConfigChange, rollbackConfig, configHisto
 import { appendConfigRollbackAudit, configRollbackAuditExport, configRollbackAuditView, normalizeConfigRollbackAudit,
   type ConfigRollbackAuditState } from './config-rollback-audit';
 import { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
+import { appendExportRuleAudit, exportRuleAuditDownload, exportRuleAuditView, type ExportRuleAuditAction,
+  readExportRuleAudit, type ExportRuleAuditReason } from './export-rule-audit';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -73,6 +75,27 @@ const AUDIT_CHAIN_MAX_ENTRIES = 4096;
 const CLEANUP_TEMPLATE_SHARES = 'cleanup-template-shares';
 const CLEANUP_TEMPLATE_SHARE_STATS = 'cleanup-template-share-stats';
 const EXPORT_VALIDATION_RULES = 'export-validation-rules';
+const EXPORT_VALIDATION_RULE_AUDIT = 'export-validation-rule-audit';
+
+function exportRuleAuditFailure(error: PublicError): ExportRuleAuditReason {
+  if (error.message.includes('版本冲突')) return 'revision_conflict';
+  if (error.message.includes('存储损坏')) return 'storage_corrupt';
+  if (error.message.includes('没有任何变更') || error.message.includes('已经启用') || error.message.includes('已经停用')) return 'no_change';
+  return 'invalid_request';
+}
+
+function exportRuleCommandAction(command: unknown): ExportRuleAuditAction {
+  if (!command || typeof command !== 'object' || Array.isArray(command)) return 'invalid';
+  const action = (command as Record<string, unknown>).action;
+  return ['create', 'update', 'enable', 'disable', 'delete'].includes(String(action))
+    ? action as ExportRuleAuditAction : 'invalid';
+}
+
+function exportRuleCommandId(command: unknown): string | null {
+  if (!command || typeof command !== 'object' || Array.isArray(command)) return null;
+  const id = (command as Record<string, unknown>).id;
+  return typeof id === 'string' && /^[\w-]{1,64}$/.test(id) ? id : null;
+}
 
 function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now()) {
   const offset = chain.length - auditLog.entries.length;
@@ -381,12 +404,44 @@ export class SubHubCoordinator extends DurableObject<Env> {
         configRollbackAudit: query => configRollbackAuditView(this.configRollbackAudits, query),
         exportConfigRollbackAudit: query => configRollbackAuditExport(this.configRollbackAudits, query),
         exportValidationRules: async () => readExportValidationRules(await ctx.storage.get(EXPORT_VALIDATION_RULES)),
-        updateExportValidationRules: async command => ctx.storage.transaction(async transaction => {
-          const change = updateExportValidationRules(await transaction.get(EXPORT_VALIDATION_RULES), command);
-          if (!change) return null;
-          await transaction.put({ [EXPORT_VALIDATION_RULES]: change.state });
-          return change;
-        }),
+        updateExportValidationRules: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const rulesInput = await transaction.get(EXPORT_VALIDATION_RULES);
+            const before = readExportValidationRules(rulesInput);
+            const auditInput = await transaction.get(EXPORT_VALIDATION_RULE_AUDIT);
+            const audit = readExportRuleAudit(auditInput);
+            if (audit.degraded) return { change: null, error: '导出规则审计存储损坏，拒绝写入' };
+            const action = exportRuleCommandAction(command);
+            const ruleId = exportRuleCommandId(command);
+            const stateRevisionBefore = before.state.revision;
+            const ruleRevisionBefore = ruleId ? before.state.rules.find(rule => rule.id === ruleId)?.revision ?? null : null;
+            try {
+              const change = updateExportValidationRules(rulesInput, command);
+              if (!change) {
+                const nextAudit = appendExportRuleAudit(auditInput, { action, status: 'rejected', ruleId,
+                  stateRevisionBefore, stateRevisionAfter: null, ruleRevisionBefore, ruleRevisionAfter: null, reason: 'not_found' });
+                await transaction.put({ [EXPORT_VALIDATION_RULE_AUDIT]: nextAudit });
+                return { change: null, error: null };
+              }
+              const nextAudit = appendExportRuleAudit(auditInput, { action: change.result.action, status: 'success', ruleId,
+                stateRevisionBefore, stateRevisionAfter: change.state.revision, ruleRevisionBefore,
+                ruleRevisionAfter: change.result.action === 'delete' ? null : change.result.rule.revision });
+              await transaction.put({ [EXPORT_VALIDATION_RULES]: change.state, [EXPORT_VALIDATION_RULE_AUDIT]: nextAudit });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              const nextAudit = appendExportRuleAudit(auditInput, { action, status: 'rejected', ruleId,
+                stateRevisionBefore, stateRevisionAfter: null, ruleRevisionBefore, ruleRevisionAfter: null,
+                reason: exportRuleAuditFailure(error) });
+              await transaction.put({ [EXPORT_VALIDATION_RULE_AUDIT]: nextAudit });
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change;
+        },
+        exportValidationRuleAudit: async query => exportRuleAuditView(await ctx.storage.get(EXPORT_VALIDATION_RULE_AUDIT), query),
+        downloadExportValidationRuleAudit: async query => exportRuleAuditDownload(await ctx.storage.get(EXPORT_VALIDATION_RULE_AUDIT), query),
         rollbackConfig: async (target, expected) => {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {

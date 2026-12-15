@@ -62,6 +62,8 @@ import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBIL
   filterExportReadyNodes, planExportFormatAssignments, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { validateExportText } from './export-validation';
 import { evaluateExportValidationRule, findExportValidationRule } from './export-validation-rules';
+import { exportRuleAuditQuery } from './export-rule-audit';
+import { buildExportExecutionPlan, executeExportExecutionPlan } from './export-execution-plan';
 import { routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
@@ -481,6 +483,26 @@ const routes: Record<string, Handler> = {
     const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
     return ok(exportPreflight(inventory, query, settings, ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.()));
   },
+  'POST /api/export/plans': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出执行计划不接受查询参数');
+    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
+    return ok({ plan: await buildExportExecutionPlan(inventory, ctx.data, settings,
+      ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.()) });
+  },
+  'POST /api/export/plans/execute': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search || Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'plan')) {
+      throw new PublicError('导出执行请求无效');
+    }
+    const [settings, inventory] = await Promise.all([getSettings(ctx.env), exportNodes(ctx.env, 5000)]);
+    const result = await executeExportExecutionPlan(inventory, ctx.data.plan, settings,
+      ctx.env.CLOUD?.exportTemplate?.(), ctx.env.CLOUD?.smartGroups?.());
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Export-Plan-SHA256', result.sha256);
+    response.headers.set('X-Subhub-Export-Plan-Bytes', String(result.bytes));
+    return response;
+  },
   'POST /api/export/profiles/migrate': async ctx => {
     if (ctx.url.search || Object.keys(ctx.data).length !== 1 || !Object.hasOwn(ctx.data, 'profile')) {
       throw new PublicError('导出档案迁移参数无效');
@@ -507,6 +529,17 @@ const routes: Record<string, Handler> = {
     if (ctx.url.search) throw new PublicError('导出校验规则不接受查询参数');
     if (!ctx.env.CLOUD?.exportValidationRules) return fail('导出校验规则需要云端协调器', 503);
     return ok({ ...await ctx.env.CLOUD.exportValidationRules() });
+  },
+  'GET /api/export/validation-rules/audit': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const query = exportRuleAuditQuery(ctx.url.searchParams);
+    if (!ctx.env.CLOUD?.exportValidationRuleAudit) return fail('导出规则审计需要云端协调器', 503);
+    if (query.format !== null) {
+      if (!ctx.env.CLOUD.downloadExportValidationRuleAudit) return fail('导出规则审计需要云端协调器', 503);
+      const result = await ctx.env.CLOUD.downloadExportValidationRuleAudit(query);
+      return auditAttachment(ctx, result.text, result.contentType, result.filename);
+    }
+    return ok(await ctx.env.CLOUD.exportValidationRuleAudit(query));
   },
   'POST /api/export/validation-rules': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -855,7 +888,7 @@ const routes: Record<string, Handler> = {
   'GET /api/audit/export': async ctx => {
     if (!ctx.env.CLOUD?.exportAdminAudit) return fail('审计导出需要云端协调器', 503);
     const result = ctx.env.CLOUD.exportAdminAudit(ctx.url);
-    const filename = 'subhub-audit.' + (result.format === 'json' ? 'json' : 'ndjson');
+    const filename = 'subhub-audit.' + result.format;
     return auditAttachment(ctx, result.text, result.contentType, filename);
   },
   'GET /api/subs/sync/staged': async ctx => {
@@ -1635,7 +1668,7 @@ export async function subscriptionResponse(ctx: Context) {
 const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/export/validation-rules', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
-  'POST /api/export/validate',
+  'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',
   'POST /api/backups/recovery-plan', 'POST /api/nodes/pool-fairness', 'POST /api/alerts/dedup/preview',
   'POST /api/backups/restore-preview', 'POST /api/subs/sla/preview',
