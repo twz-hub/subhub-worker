@@ -1522,6 +1522,7 @@ test('report share registry manages issued codes locally and makes clear that lo
   deactivate.click();
   assert.equal(JSON.parse(storage.get(registryKey)).entries[0].inactive, false);
 
+  stored = JSON.parse(storage.get(registryKey));
   storage.set(registryKey, JSON.stringify({ schema: stored.schema, entries: [{ ...stored.entries[0], name: '外部更新' }] }));
   name.value = '本地改名';
   name.dispatch('input');
@@ -1538,8 +1539,45 @@ test('report share registry manages issued codes locally and makes clear that lo
   reader.control('share-registry-refresh').click();
   const selectAll = reader.control('share-registry-select-all');
   const bulkDelete = reader.control('share-registry-bulk-delete');
+  const registrySearch = reader.control('share-registry-search');
+  registrySearch.value = '晚班';
+  registrySearch.dispatch('input');
+  assert.equal(reader.control('share-registry-choices').querySelectorAll('input').length, 1);
   selectAll.click();
-  assert.equal(reader.control('share-registry-choices').querySelectorAll('input').filter(input => input.checked).length, 2);
+  assert.equal(reader.control('share-registry-choices').querySelectorAll('input').filter(input => input.checked).length, 1);
+  registrySearch.value = '早班';
+  registrySearch.dispatch('input');
+  assert.equal(reader.control('share-registry-choices').querySelectorAll('input').filter(input => input.checked).length, 0);
+  assert.match(reader.control('share-registry-selection-status').textContent, /已选 1 项/);
+  const registryState = reader.control('share-registry-state-filter');
+  registryState.value = 'inactive';
+  registryState.dispatch('change');
+  assert.equal(reader.control('share-registry-choices').querySelectorAll('input').length, 0);
+  registryState.value = 'all';
+  registryState.dispatch('change');
+  registrySearch.value = '';
+  registrySearch.dispatch('input');
+  reader.control('share-registry-clear-selection').click();
+  for (const checkbox of reader.control('share-registry-choices').querySelectorAll('input')) {
+    checkbox.checked = true;
+    checkbox.dispatch('change');
+  }
+  const bulkDeactivate = reader.control('share-registry-bulk-deactivate');
+  bulkDeactivate.click();
+  assert.equal(bulkDeactivate.textContent, '确认批量停用');
+  bulkDeactivate.click();
+  assert.equal(JSON.parse(storage.get(registryKey)).entries.every(entry => entry.inactive), true);
+  registryState.value = 'inactive';
+  registryState.dispatch('change');
+  selectAll.click();
+  const bulkActivate = reader.control('share-registry-bulk-activate');
+  bulkActivate.click();
+  bulkActivate.click();
+  assert.equal(JSON.parse(storage.get(registryKey)).entries.every(entry => !entry.inactive), true);
+  registryState.value = 'all';
+  registryState.dispatch('change');
+  reader.control('share-registry-clear-selection').click();
+  selectAll.click();
   bulkDelete.click();
   assert.equal(bulkDelete.textContent, '确认批量删除所选');
   assert.equal(JSON.parse(storage.get(registryKey)).entries.length, 2);
@@ -1933,6 +1971,86 @@ test('comparison history exports a bounded UTC range without names or account id
   assert.match(csv, /^7,"[0-9-]+","[0-9-]+",2,/m);
 });
 
+test('comparison history builds a bounded multi-series matrix and private-safe statistics export', async () => {
+  const userKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  const key = `subhub.group-health-comparison-history.v1.${userKey('alice')}`;
+  const observed = index => new Date(Date.parse('2026-12-01T00:00:00.000Z') + index * 86400000).toISOString();
+  const evaluated = percent => ({ status: '已评估', healthy_sources: percent,
+    assessed_sources: 100, unknown_sources: 0, health_percent: percent });
+  const pending = { status: '待评估', healthy_sources: 0, assessed_sources: 0, unknown_sources: 1, health_percent: null };
+  const missing = { status: '缺测', healthy_sources: null, assessed_sources: null, unknown_sources: null, health_percent: null };
+  const groups = values => values.map(([group, group_type, current]) => ({ group, group_type, status: current.status, current }));
+  const entries = [
+    [['工作组', '自动', evaluated(100)], ['=危险组', '自定义', evaluated(50)]],
+    [['工作组', '自动', pending], ['=危险组', '自定义', evaluated(60)]],
+    [['新组', '自动', evaluated(75)], ['=危险组', '自定义', evaluated(70)]],
+    [['工作组', '自动', missing], ['=危险组', '自定义', evaluated(80)]],
+    [['工作组', '自动', evaluated(0)], ['=危险组', '自定义', evaluated(90)]],
+  ].map((items, index) => ({
+    name: `私有历史 ${index + 1}`,
+    saved_at_utc: observed(index),
+    template: 'full',
+    file: { format: 'json', window: '全部', sample_index: index + 1, observed_at_utc: observed(index) },
+    current: { window: '全部', sample_index: index + 1, observed_at_utc: observed(index) },
+    omitted_groups: 0,
+    groups: groups(items),
+  }));
+  const storage = new Map([[key, JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries })]]);
+  const view = trendDownloads({ localStorage: { getItem: name => storage.get(name) ?? null, setItem: (name, value) => storage.set(name, value) } });
+  const box = sourceRows(view, ['runtime']);
+  view.api.update(box, [{ id: 'runtime', group: '当前组' }], { user: 'alice' });
+  const reader = trendReader(view);
+  view.button('json').click();
+  await reader.read(view.files.at(-1).blob);
+  const history = view.body.querySelector('.source-card-comparison-history');
+  const control = kind => history.querySelector(`[data-source-card-read="comparison-history-series-${kind}"]`);
+  const choices = view.body.querySelector('[data-source-card-read="comparison-history-series-choices"]');
+  assert.ok(choices, 'multi-series choices should be rendered');
+  const picks = choices.querySelectorAll('input');
+  assert.equal(picks.length, 5);
+  for (let index = 0; index < 4; index++) {
+    const checkbox = choices.querySelectorAll('input')[index];
+    checkbox.checked = true;
+    checkbox.dispatch('change');
+  }
+  const fifth = choices.querySelectorAll('input')[4];
+  fifth.checked = true;
+  fifth.dispatch('change');
+  assert.equal(choices.querySelectorAll('input')[4].checked, false);
+  assert.equal(choices.querySelectorAll('input').filter(input => input.checked).length, 4);
+  assert.equal(control('compare').disabled, false);
+  control('compare').click();
+  assert.match(control('result').textContent, /工作组.*100%.*待评估.*未包含.*缺测/);
+  assert.match(control('result').textContent, /至少一侧未评估，不计算/);
+
+  control('json').click();
+  const data = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(data.schema, 'subhub.group-health-history-matrix.v1');
+  assert.equal(data.alignment, 'group_type_and_name');
+  assert.equal(data.missing_policy, 'null_not_zero');
+  assert.deepEqual(data.series.map(item => item.position), [1, 2, 3, 4]);
+  const automatic = data.rows.find(row => row.group === '工作组' && row.group_type === '自动');
+  assert.deepEqual(automatic.samples.map(sample => sample.status), ['已评估', '待评估', '未包含', '缺测']);
+  assert.equal(automatic.samples[2].health_percent, null);
+  assert.equal(automatic.first_to_last_health_percentage_points, null);
+  const custom = data.rows.find(row => row.group === '=危险组' && row.group_type === '自定义');
+  assert.equal(custom.first_to_last_health_percentage_points, 30);
+  assert.doesNotMatch(JSON.stringify(data), /私有历史|alice/);
+
+  control('csv').click();
+  const csv = (await view.files.at(-1).blob.text()).replace(/^\ufeff/, '');
+  assert.match(csv, /^series_position,saved_at_utc,observed_at_utc,template,omitted_groups,group,group_type,/);
+  assert.match(csv, /"'=危险组","自定义"/);
+  assert.doesNotMatch(csv, /私有历史|alice/);
+});
+
 test('report template library saves, updates, previews, copies and deletes account-scoped entries safely', async () => {
   const storage = new Map();
   const copied = [];
@@ -2316,6 +2434,24 @@ test('filter preset analytics ranks current matches and exports only preset meta
   const csv = await view.files.at(-1).blob.text();
   assert.match(csv.replace(/^\ufeff/, ''), /^name,order,changed_fields,field_count,matches_current\r\n/);
   assert.match(csv, /"命中日报",1,/);
+  const matchFilter = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-match"]');
+  const fieldFilter = panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-field"]');
+  matchFilter.value = 'changed';
+  matchFilter.dispatch('change');
+  assert.equal(rows.children.length, 1);
+  assert.match(rows.children[0].textContent, /命中日报.*差异字段：搜索词/);
+  fieldFilter.value = '搜索词';
+  fieldFilter.dispatch('change');
+  panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-json"]').click();
+  const filtered = JSON.parse(await view.files.at(-1).blob.text());
+  assert.deepEqual(filtered.rows.map(row => row.name), ['命中日报']);
+  matchFilter.value = 'match';
+  matchFilter.dispatch('change');
+  assert.equal(rows.children.length, 0);
+  assert.equal(panel.querySelector('[data-source-card-read="share-template-filter-preset-analytics-export-json"]').disabled, true);
+  matchFilter.value = 'all';
+  fieldFilter.value = 'all';
+  matchFilter.dispatch('change');
   localStorage.setItem('subhub.report-filter-presets.v1.11ht1wn', JSON.stringify({
     schema: 'subhub.report-filter-presets.v1', entries: [{ name: '其他标签', values: { search: '', favorites: false, group: '' } }],
   }));

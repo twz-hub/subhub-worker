@@ -263,6 +263,23 @@
 .source-card-share-registry-selection [data-source-card-read="share-registry-choices"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 4px; }
 .source-card-share-registry-selection label { display: flex; align-items: center; gap: 8px; min-height: 44px; overflow-wrap: anywhere; }
 .source-card-share-registry-selection input[type="checkbox"] { flex: 0 0 auto; width: 20px; height: 20px; }
+.source-card-share-registry-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-share-registry-filters label { flex: 1 1 150px; }
+.source-card-share-registry-filters :is(input, select) { min-height: 44px; }
+.source-card-history-series { display: grid; gap: 6px; min-width: 0; padding-block: 8px; border-block: 1px solid var(--border); }
+.source-card-history-series h4, .source-card-history-series p { margin: 0; }
+.source-card-history-series fieldset { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-history-series fieldset legend { padding-inline: 4px; font-weight: 600; }
+.source-card-history-series-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 4px; }
+.source-card-history-series-choices label { display: flex; align-items: center; gap: 8px; min-height: 44px; overflow-wrap: anywhere; }
+.source-card-history-series-choices input[type="checkbox"] { flex: 0 0 auto; width: 20px; height: 20px; }
+.source-card-history-series-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.source-card-history-series-actions .btn { min-height: 40px; }
+.source-card-history-series-output { max-width: 100%; overflow: auto; }
+.source-card-history-series-table { width: max-content; min-width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.source-card-history-series-table :is(th, td) { padding: 7px; border: 1px solid var(--border); text-align: start; vertical-align: top; overflow-wrap: anywhere; }
+.source-card-history-series-table th { color: var(--text); }
+.source-card-history-series [data-source-card-read="comparison-history-series-status"] { display: block; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-comparison-history ol { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .source-card-comparison-history li { display: grid; gap: 3px; min-width: 0; padding: 7px; border-radius: var(--radius-sm); background: var(--panel); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-comparison-history li strong { color: var(--text); }
@@ -376,7 +393,8 @@
   .source-card-trend-export .btn { min-height: 44px; flex: 1 1 auto; }
   .source-card-trend-reader .btn, .source-card-trend-reader select, .source-card-trend-reader input::file-selector-button { min-height: 44px; }
   .source-card-trend-report .btn { min-height: 44px; flex: 1 1 auto; }
-  .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn { flex: 1 1 100%; min-height: 44px; }
+  .source-card-preference-sync-actions .btn, .source-card-share-registry-controls .btn, .source-card-comparison-history-controls .btn,
+  .source-card-history-series-actions .btn { flex: 1 1 100%; min-height: 44px; }
   .source-card-preference-sync :is(input, select, textarea), .source-card-share-registry :is(input, select, textarea), .source-card-comparison-history :is(input, select) { min-height: 44px; }
   .source-card-snapshot-actions .btn, .source-card-history-trend label { flex-basis: 100%; }
   .source-card-history-period-results { grid-template-columns: minmax(0, 1fr); }
