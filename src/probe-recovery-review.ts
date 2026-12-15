@@ -16,6 +16,7 @@ type CalibrationOutcome = 'applied' | 'unchanged' | 'insufficient_history' | 'pa
 interface AutoCalibration {
   nextAt: number;
   lastRun: { at: number; outcome: CalibrationOutcome; previous: ReviewSensitivity } | null;
+  applied?: { at: number; previous: ReviewSensitivity; current: ReviewSensitivity };
 }
 const REVIEW_TAGS = ['confirmed', 'false_positive', 'needs_follow_up', 'policy_tuning', 'resolved'] as const;
 type ReviewTag = typeof REVIEW_TAGS[number];
@@ -145,6 +146,25 @@ function readSensitivity(input: unknown, revision: unknown): ReviewSensitivity |
 
 const nextMidnight = (nowMs: number) => (Math.floor(nowMs / DAY_MS) + 1) * DAY_MS;
 
+function sameThresholds(left: ReviewSensitivity, right: ReviewSensitivity) {
+  return left.rapidFlipThreshold === right.rapidFlipThreshold && left.spikeMinimum === right.spikeMinimum &&
+    left.spikePeakMargin === right.spikePeakMargin;
+}
+
+function readAppliedCalibration(raw: AutoCalibration['applied'], current: ReviewSensitivity,
+  lastRun: NonNullable<AutoCalibration['lastRun']>): AutoCalibration['applied'] {
+  if (!raw && lastRun.outcome === 'applied') raw = { at: lastRun.at, previous: lastRun.previous, current };
+  if (!raw || !Number.isSafeInteger(raw.at) || raw.at < 0 || raw.at > lastRun.at) return;
+  const previous = readSensitivity(raw.previous, raw.previous?.revision);
+  const applied = readSensitivity(raw.current, raw.current?.revision);
+  if (!previous?.revision || previous.revision + 1 !== current.revision || sameThresholds(previous, current) ||
+      !applied || applied.revision !== current.revision || !sameThresholds(applied, current)) return;
+  if (lastRun.outcome === 'applied') {
+    if (raw.at !== lastRun.at || !sameThresholds(previous, lastRun.previous)) return;
+  } else if (nextMidnight(raw.at) > lastRun.at || !sameThresholds(current, lastRun.previous)) return;
+  return { at: raw.at, previous, current };
+}
+
 function readAutoCalibration(raw: AutoCalibration | undefined, current: ReviewSensitivity, nowMs: number): AutoCalibration | undefined {
   if (!raw || !current.revision || !Number.isSafeInteger(raw.nextAt) || raw.nextAt < DAY_MS ||
       raw.nextAt % DAY_MS !== 0 || raw.nextAt > nextMidnight(nowMs)) return;
@@ -155,7 +175,8 @@ function readAutoCalibration(raw: AutoCalibration | undefined, current: ReviewSe
   if (outcome !== 'applied' && outcome !== 'unchanged' && outcome !== 'insufficient_history' && outcome !== 'partial_history') return;
   const previous = readSensitivity(lastRun.previous, lastRun.previous?.revision);
   if (!previous || previous.revision + Number(outcome === 'applied') !== current.revision) return;
-  return { nextAt, lastRun: { at, outcome, previous } };
+  const applied = readAppliedCalibration(raw.applied, current, lastRun);
+  return { nextAt, lastRun: { at, outcome, previous }, ...(applied && { applied }) };
 }
 
 export function updateReviewSensitivity(state: ProbeRecoveryReviews, input: Record<string, unknown>, nowMs = Date.now()): ProbeRecoveryReviews | null {
@@ -175,8 +196,7 @@ export function updateReviewSensitivity(state: ProbeRecoveryReviews, input: Reco
   if (!requested || input.action !== 'set_sensitivity' || Object.keys(input).length !== 5) {
     throw new PublicError('复盘异常检测配置无效，请指定版本、快速翻转次数（2–10）、突增下限（2–16）和峰值增量（1–8）');
   }
-  const unchanged = requested.rapidFlipThreshold === current.rapidFlipThreshold &&
-    requested.spikeMinimum === current.spikeMinimum && requested.spikePeakMargin === current.spikePeakMargin;
+  const unchanged = sameThresholds(requested, current);
   if (!autoCalibration && unchanged && (requested.revision === current.revision || requested.revision === current.revision - 1)) return state;
   if (requested.revision !== current.revision || current.revision === Number.MAX_SAFE_INTEGER) return null;
   return { ...manual, sensitivity: { ...requested, revision: current.revision + 1 } };
@@ -293,14 +313,16 @@ export function updateProbeRecoveryTags(state: ProbeRecoveryReviews, input: Reco
 }
 
 function reviewFilters(params: URLSearchParams) {
-  const allowed = new Set(['tag', 'outcome', 'trendDays']);
+  const allowed = new Set(['tag', 'outcome', 'trendDays', 'calibrationDays']);
   params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('紧急恢复复盘查询参数无效'); });
   const tag = params.get('tag'), outcome = params.get('outcome');
   if (tag !== null && tag !== 'untagged' && !REVIEW_TAGS.some(value => value === tag) ||
       outcome !== null && !Object.hasOwn(outcomeCounts(), outcome)) throw new PublicError('紧急恢复复盘筛选条件无效');
   const days = params.get('trendDays');
   if (days !== null && !/^[1-7]$/.test(days)) throw new PublicError('复盘标签趋势天数无效');
-  return { filters: { tag, outcome }, trendDays: Number(days) };
+  const calibrationDays = params.get('calibrationDays');
+  if (calibrationDays !== null && !/^[1-4]$/.test(calibrationDays)) throw new PublicError('校准效果评估天数无效');
+  return { filters: { tag, outcome }, trendDays: Number(days), calibrationDays: Number(calibrationDays) };
 }
 
 function reviewStatistics(entries: { tags: ReviewTag[]; outcome: ReviewOutcome }[]) {
@@ -352,21 +374,21 @@ function dailyTagActivity(edits: TagEdit[], start: number, days: number) {
 }
 
 function detectTagAnomalies(series: { day: string; edits: number }[], tags: ReturnType<typeof dailyTagActivity>,
-  { rapidFlipThreshold, spikeMinimum, spikePeakMargin }: Omit<ReviewSensitivity, 'revision'>) {
+  { rapidFlipThreshold, spikeMinimum, spikePeakMargin }: Omit<ReviewSensitivity, 'revision'>, baselineTags = tags) {
   const anomalies: TagAnomaly[] = [];
   const spikeDays: string[] = [];
   for (let index = SPIKE_BASELINE_DAYS; index < series.length; index++) {
     const prior = series.slice(index - SPIKE_BASELINE_DAYS, index);
     if (prior.filter(day => day.edits > 0).length >= 2) spikeDays.push(series[index].day);
   }
-  for (const { tag, activity } of tags) {
+  for (const [position, { tag, activity }] of tags.entries()) {
     for (const [index, current] of activity.entries()) {
       const { day } = series[index];
       if (current.peak >= rapidFlipThreshold) {
         anomalies.push({ day, tag, kind: 'rapid_flip', observed: current.peak, threshold: rapidFlipThreshold, windowMs: FLIP_WINDOW_MS });
       }
       if (!spikeDays.includes(day)) continue;
-      const prior = activity.slice(index - SPIKE_BASELINE_DAYS, index);
+      const prior = baselineTags[position].activity.slice(index - SPIKE_BASELINE_DAYS, index);
       for (const direction of ['added', 'removed'] as const) {
         const baseline = prior.map(row => row[direction]);
         const threshold = Math.max(spikeMinimum, baseline.reduce((total, count) => total + count, 0),
@@ -384,18 +406,28 @@ function lowerMedian(samples: number[]) {
   return [...samples].sort((left, right) => left - right)[Math.floor((samples.length - 1) / 2)];
 }
 
+function calibrationSeries(edits: TagEdit[], from: number, days: number) {
+  const series = Array.from({ length: days }, (_, index) => ({ day: utcDay(from + index * DAY_MS), edits: 0 }));
+  for (const [, , at] of edits) series[Math.floor((at - from) / DAY_MS)].edits++;
+  return series;
+}
+
+function calibrationTruncated({ calibrationIncompleteThrough, entries }: ProbeRecoveryReviews, from: number) {
+  return calibrationIncompleteThrough !== undefined && calibrationIncompleteThrough >= from ||
+    entries.length === REVIEW_LIMIT && entries.every(entry => entry.at >= from);
+}
+
 export function calibrateReviewSensitivity(state: ProbeRecoveryReviews, nowMs = Date.now()) {
   const through = Math.floor(nowMs / DAY_MS) * DAY_MS - 1;
   const from = through + 1 - CALIBRATION_DAYS * DAY_MS;
-  const { entries, tagEdits, sensitivity: current, calibrationIncompleteThrough } = normalizeProbeRecoveryReviews(state, nowMs);
+  const normalized = normalizeProbeRecoveryReviews(state, nowMs);
+  const { entries, tagEdits, sensitivity: current } = normalized;
   const { edits, partial } = tagEditWindow(entries, tagEdits, from, through);
-  const series = Array.from({ length: CALIBRATION_DAYS }, (_, index) => ({ day: utcDay(from + index * DAY_MS), edits: 0 }));
-  for (const [, , at] of edits) series[Math.floor((at - from) / DAY_MS)].edits++;
+  const series = calibrationSeries(edits, from, CALIBRATION_DAYS);
   const active = series.flatMap((row, index) => row.edits ? [index] : []);
   const reviews = new Set(edits.map(([auditId]) => auditId)).size;
   const sample = { from, through, activeDays: active.length, edits: edits.length, reviews, current };
-  const truncated = (calibrationIncompleteThrough !== undefined && calibrationIncompleteThrough >= from) ||
-    entries.length === REVIEW_LIMIT && entries.every(entry => entry.at >= from);
+  const truncated = calibrationTruncated(normalized, from);
   if (partial || truncated || active.length < SPIKE_BASELINE_DAYS || reviews < 3 || edits.length < 6) {
     const status = partial || truncated ? 'partial_history' as const : 'insufficient_history' as const;
     return { ...sample, status, baseline: null, proposal: null, replay: null };
@@ -439,7 +471,46 @@ export function runReviewCalibration(state: ProbeRecoveryReviews, nowMs = Date.n
     }
     outcome = previous === sensitivity ? 'unchanged' : 'applied';
   } else outcome = result.status;
-  return { ...state, sensitivity, autoCalibration: { nextAt: nextMidnight(nowMs), lastRun: { at: nowMs, outcome, previous } } };
+  const applied = outcome === 'applied' ? { at: nowMs, previous, current: sensitivity } : state.autoCalibration.applied;
+  return { ...state, sensitivity, autoCalibration: { nextAt: nextMidnight(nowMs), lastRun: { at: nowMs, outcome, previous },
+    ...(applied && { applied }) } };
+}
+
+function compareAnomalies(previous: TagAnomaly[], current: TagAnomaly[], spikeDays: number) {
+  const keys = (items: TagAnomaly[], kind?: TagAnomaly['kind']) => new Set(items
+    .filter(item => !kind || item.kind === kind).map(item => `${item.day}:${item.tag}:${item.kind}`));
+  const changes = (kind?: TagAnomaly['kind']) => {
+    const before = keys(previous, kind), after = keys(current, kind);
+    let retained = 0;
+    for (const key of before) if (after.has(key)) retained++;
+    return { previous: before.size, current: after.size, introduced: after.size - retained, cleared: before.size - retained, retained };
+  };
+  return { total: changes(), rapid_flip: changes('rapid_flip'),
+    added_spike: spikeDays ? changes('added_spike') : null, removed_spike: spikeDays ? changes('removed_spike') : null };
+}
+
+function calibrationEffect(entries: RecoveryReview[], state: ProbeRecoveryReviews, days: number, through: number) {
+  const applied = state.autoCalibration?.applied;
+  if (!applied) return { days, through, status: 'no_application' as const, appliedAt: null, from: null, comparison: null };
+  const from = Math.max(applied.at, nextMidnight(through) - days * DAY_MS);
+  const baselineFrom = (Math.floor(from / DAY_MS) - SPIKE_BASELINE_DAYS) * DAY_MS;
+  const { edits, partial } = tagEditWindow(entries, state.tagEdits, baselineFrom, through);
+  const observations = edits.filter(([, , at]) => at >= from);
+  const report = { days, from, through, baselineFrom, appliedAt: applied.at, previous: applied.previous, current: applied.current,
+    edits: observations.length, reviews: new Set(observations.map(([auditId]) => auditId)).size };
+  if (partial || calibrationTruncated(state, baselineFrom)) {
+    return { ...report, status: 'partial_history' as const, comparison: null };
+  }
+  if (!observations.length) return { ...report, status: 'insufficient_history' as const, comparison: null };
+  const count = (nextMidnight(through) - baselineFrom) / DAY_MS;
+  const series = calibrationSeries(edits, baselineFrom, count);
+  const baseline = dailyTagActivity(edits, baselineFrom, count);
+  const observed = dailyTagActivity(observations, baselineFrom, count);
+  const previous = detectTagAnomalies(series, observed, applied.previous, baseline);
+  const current = detectTagAnomalies(series, observed, applied.current, baseline);
+  const spikeDays = current.spikeDays.length;
+  return { ...report, status: 'ready' as const, spikeDays,
+    comparison: compareAnomalies(previous.anomalies, current.anomalies, spikeDays) };
 }
 
 function reviewTagTrend(entries: RecoveryReview[], { tagEdits, sensitivity }: ProbeRecoveryReviews, days: number, nowMs: number) {
@@ -467,8 +538,9 @@ function reviewTagTrend(entries: RecoveryReview[], { tagEdits, sensitivity }: Pr
 }
 
 export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Date.now(), params = new URLSearchParams()) {
-  const { filters, trendDays } = reviewFilters(params);
+  const { filters, trendDays, calibrationDays } = reviewFilters(params);
   const normalized = normalizeProbeRecoveryReviews(state, nowMs);
+  const auto = normalized.autoCalibration;
   const entries = normalized.entries.reverse().map(entry => ({ ...entry,
     reason: reviewReason(entry), waivedMs: entry.status === 200 ? entry.expectedCooldownUntil - entry.at : 0,
     outcome: reviewOutcome(entry) })).filter(entry => {
@@ -477,7 +549,8 @@ export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Dat
       return !filters.tag || entry.tags.some(tag => tag === filters.tag);
     });
   return { version: 1, generatedAt: nowMs, retentionMs: AUDIT_RETENTION_MS, limit: REVIEW_LIMIT,
-    availableTags: [...REVIEW_TAGS], sensitivity: normalized.sensitivity, autoCalibration: normalized.autoCalibration ?? null,
+    availableTags: [...REVIEW_TAGS], sensitivity: normalized.sensitivity, autoCalibration: auto ? { nextAt: auto.nextAt, lastRun: auto.lastRun } : null,
     filters, statistics: reviewStatistics(entries), entries,
+    ...(calibrationDays && { calibrationEffect: calibrationEffect(entries, normalized, calibrationDays, nowMs) }),
     ...(trendDays ? { tagTrend: reviewTagTrend(entries, normalized, trendDays, nowMs) } : {}) };
 }

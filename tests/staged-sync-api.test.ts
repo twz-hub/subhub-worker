@@ -332,6 +332,15 @@ test('preview redaction is enforced by default at the API boundary and never rea
   const explicit = await (await view.call(subscriptionsPath, { ...base, redaction: 'none' })).json() as any;
   assert.equal(explicit.variablePreview.lines[0].values.samples, 12);
   assert.equal(explicit.variablePreview.lines[0].values.id, 'PRIVATE_SUBSCRIPTION');
+  const rules = { hide: ['id', 'through', 'deliveredAt', 'successRate'], minimumSamples: 12, aliasPrefix: '业务' };
+  const custom = { ...base, redaction: 'custom', redactionRules: rules };
+  assert.equal((await view.call(alias, custom, 'reader')).status, 403);
+  const masked = await (await view.call(alias, custom)).json() as any;
+  assert.equal(masked.variablePreview.lines[0].values.samples, 12);
+  assert.equal(masked.variablePreview.lines[0].values.id, '业务-1');
+  assert.doesNotMatch(JSON.stringify(masked), /PRIVATE_SUBSCRIPTION|2026-12|"successes"|33\.33%/);
+  const invalidRules = { ...rules, hide: ['id', 'unknown'] };
+  assert.equal((await view.call(subscriptionsPath, { ...custom, redactionRules: invalidRules })).status, 400);
   assert.deepEqual(await (await view.call(subscriptionsPath)).json(), initial);
   await view.waitForAudit();
   assert.equal(view.changes(), before);
@@ -378,6 +387,76 @@ test('admins can merge only equivalent report subscriptions and keep one normali
   const events = (view.stored.get('audit-log') as any).entries.filter((entry: any) => entry.action === `POST ${subscriptionsPath}`);
   assert.deepEqual(events.slice(-2).map((event: any) => event.status), [500, 200]);
   assert.doesNotMatch(JSON.stringify(events), /primary|duplicate|different/);
+});
+
+test('conflict previews require an admin and a matching snapshot before committing once across aliases and restarts', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const policy = { action: 'subscribe', cadence: 'daily', minSuccessPercent: 80 };
+  const preview = { action: 'preview_merge', ids: ['west', 'east'], keep: 'east' };
+  const apply = (expectedVersion: string) => ({ ...preview, action: 'resolve_merge', expectedVersion, confirmed: true });
+  const read = async () => (await view.call(subscriptionsPath)).json();
+  await view.call(subscriptionsPath, { ...policy, id: 'east' });
+  await view.call(subscriptionsPath, { ...policy, id: 'west', minSuccessPercent: 90, mergeMinutes: 10 });
+  const initial = await read();
+  for (const body of [preview, apply('a'.repeat(64))]) {
+    assert.equal((await view.call(alias, body, null)).status, 401);
+    assert.equal((await view.call(subscriptionsPath, body, 'reader')).status, 403);
+    assert.equal((await view.call(alias, { ...body, unknown: true })).status, 400);
+  }
+  const { plan } = await (await view.call(alias, preview)).json() as any;
+  assert.match(plan.version, /^[a-f0-9]{64}$/);
+  assert.deepEqual(plan.conflicts, [{ id: 'west', fields: ['minSuccessPercent', 'mergeMinutes'] }]);
+  assert.deepEqual(plan.blockedBy, []);
+  assert.equal(plan.resolution.keepRulesOf, 'east');
+  assert.equal((await view.call(alias, { ...apply(plan.version), confirmed: false })).status, 400);
+  assert.equal((await view.call(subscriptionsPath, apply('invalid'))).status, 400);
+  assert.deepEqual(await read(), initial);
+  await view.call(alias, { action: 'silence', id: 'west', minutes: 30 });
+  const silenced = await read();
+  const stale = await view.call(subscriptionsPath, apply(plan.version));
+  assert.equal(stale.status, 409);
+  const fresh = await stale.json() as any;
+  assert.equal(fresh.stale, true);
+  assert.notEqual(fresh.plan.version, plan.version);
+  assert.equal(fresh.plan.resolution.silencedUntil, view.time() + 30 * 60_000);
+  const confirmed = apply(fresh.plan.version);
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(alias, confirmed)).status, 500);
+  assert.deepEqual(await read(), silenced);
+  const responses = await Promise.all([view.call(alias, confirmed), view.call(subscriptionsPath, confirmed)]);
+  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+  const applied = await responses.find(response => response.ok)!.json() as any;
+  const rejected = await responses.find(response => !response.ok)!.json() as any;
+  assert.deepEqual(rejected.plan.blockedBy, ['selection_changed']);
+  assert.equal(rejected.plan.resolution, null);
+  assert.equal(applied.subscriptions.length, 1);
+  assert.equal(applied.subscriptions[0].minSuccessPercent, 80);
+  assert.equal(applied.subscriptions[0].mergeMinutes, 10);
+  assert.equal(applied.subscriptions[0].silencedUntil, fresh.plan.resolution.silencedUntil);
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual((await read() as any).subscriptions, applied.subscriptions);
+  const audit = (view.stored.get('audit-log') as any).entries.filter((event: any) => event.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(audit.slice(-4).map((event: any) => event.status), [409, 500, 200, 409]);
+  assert.doesNotMatch(JSON.stringify(audit), /east|west|silencedUntil|expectedVersion/);
+});
+
+test('confirmation cannot override incompatible scopes or expose the underlying source', async context => {
+  const view = fixture(context), policy = { action: 'subscribe', cadence: 'daily', minSuccessPercent: 80 };
+  await view.call(subscriptionsPath, { ...policy, id: 'all' });
+  await view.call(subscriptionsPath, { ...policy, id: 'one', sourceId: 'PRIVATE_SOURCE' });
+  const initial = structuredClone(view.stored.get('redrive-subscriptions'));
+  const preview = { action: 'preview_merge', ids: ['all', 'one'], keep: 'all' };
+  const { plan } = await (await view.call(subscriptionsPath, preview)).json() as any;
+  assert.deepEqual(plan.blockedBy, ['scope_mismatch']);
+  assert.equal(plan.resolution, null);
+  const blocked = await view.call(subscriptionsPath, { ...preview, action: 'resolve_merge', confirmed: true, expectedVersion: plan.version });
+  assert.equal(blocked.status, 409);
+  const response = await blocked.json() as any;
+  assert.equal(response.stale, false);
+  assert.deepEqual(response.plan, plan);
+  assert.doesNotMatch(JSON.stringify(response), /PRIVATE/);
+  assert.deepEqual(view.stored.get('redrive-subscriptions'), initial);
 });
 
 test('template validation previews safe defaults without changing the saved template or exposing invalid variables', async context => {

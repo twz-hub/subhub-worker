@@ -43,6 +43,8 @@
 - `GET /api/ops/capacity-alerts/idempotency/cleanup?effectDays=7` 额外返回 `escalationEffect`。可选天数 1–30，含今天，按 UTC 的告警开启日选取。最多复盘最近 24 条事件，包含尚未恢复的周期。新周期从 `ordinal:0` 开始，按序号和开启时间配对。缺少开头或中间断链的记录不参与统计，`excludedEvents` 给出排除的可见事件数。出现排除或保留上限可能截断窗口时 `partial` 为 `true`。
 - `compare=previous` 可与 `effectDays` 一起请求等长的前一 UTC 窗口，额外返回 `escalationComparison`。当前窗口和上期窗口分别固定在各自的截止时刻，不使用截止时刻之后的恢复事件；报告包含两期完整统计、按完整策略快照配对的变化、`currentDecided`/`previousDecided` 分母和恢复率百分点差值。窗口有断链、截断或其他 `partial` 限制时只返回原始报告，`change` 与按策略变化为 `null`。`compare` 只能取 `previous`，不能单独出现或重复。
 - `format=csv` 可与 `effectDays` 和 `compare=previous` 一起请求对比报告下载，例如 `GET /api/ops/capacity-alerts/idempotency/cleanup?effectDays=7&compare=previous&format=csv`。响应为禁止缓存的 UTF-8 CSV 附件，固定包含总体及按策略的 `scope`、策略快照、`status`、指标、当前值、上期值和差值列；不完整窗口的差值留空，策略或事件标识不会超出脱敏报告。`format` 不能单独使用，也不能用于改变 JSON 报告。
+- CSV 下载可加 `template=full`（默认，全部 34 个指标）、`template=overview`（开启、活动、恢复、定时与阈值升级、提醒、可判定数和恢复率）或 `template=latency`（五组耗时的样本数、p50、p95 和最大值）。各模板共用列定义、分组和窗口规则。
+- 用 `template=custom&metrics=timers.recoveryPercent,recoveryMs.p95,opened` 按指定顺序选择 1–12 个完整报告 `metric` 列中的名称。区分大小写，不能重复。系统在末尾补上缺少的 `timers.decided` 和各耗时的 `.samples`，每类分母只出现一次。仅自定义模板接受 `metrics`，模板参数仅适用于 CSV 对比下载。
 - `overall` 分别统计开启时已严重、按阈值升级、定时升级及升级前恢复的次数。`recoveryMs`、`toCriticalMs`、`afterCriticalMs` 给出从开启到恢复、从警告到严重、从严重到恢复的耗时，包含样本数、p50、p95 和最大值。`byPolicy` 按当时的策略版本及配置归组，跨版本为 `mixed`，缺少历史配置为 `unknown`。更新当前策略不改写历史。
 - `timers` 统计定时升级和提醒。若下一次事件是恢复，计入 `followedByRecovery`，若是再次提醒，计入 `followedByReminder`。`recoveryRate` 为前者占两者之和的比例，无可判定样本时为 `null`。尚无后续事件的 `pending` 及同一时刻恢复的 `coincidentRecoveries` 单列。`latenessMs` 统计相对计划时刻的延迟，`afterNoticeMs` 统计最后一次通知到后续恢复的时长。这些数据描述事件顺序，无法证明提醒导致恢复。
 - `POST /api/ops/capacity-alerts` 接受 `{action:"apply_scale",id,limit,confirmed:true}`。`id` 和 `limit` 必须分别匹配当前活动建议的 `executionId` 与 `applicableLimit`。读写软预算默认分别为每日 400 万行和 4.5 万行，允许提升至最多 470 万行和 8.5 万行以预留应急空间。每种资源同时只允许一个生效目标，保存在 `targets` 中，重启或 UTC 换日后继续生效。该操作只调整本应用的 D1 用量保护，已经暂停的后台任务仍遵循原定恢复时间。
@@ -240,6 +242,12 @@
 
 可用 `{"action":"merge_subscriptions","keep":"ops-daily","ids":["ops-daily","ops-daily-copy"]}` 合并完全相同的订阅。`ids` 中的策略、周期进度、静默状态和待发变化必须完全一致；只保留 `keep`，历史站内消息中的重复变化按规则和周期去重并改指向保留订阅。不存在、重复、不同状态或带多余字段的请求均拒绝。合并是单次持久化操作，失败不会移除任何订阅，并写入管理员审计。
 
+有差异时，先提交 `{"action":"preview_merge","keep":"ops-daily","ids":["ops-daily","ops-daily-copy"]}`。`plan.conflicts` 列出每份订阅与 `keep` 不同的字段名。`plan.resolution` 预告保留的策略、合并等待时间、静默截止、报告数、待发数、下次投递时间和历史去重条数。预览只读订阅，沿用管理员操作审计。
+
+- 同一来源和周期、下次报告时间一致时保留 `keep` 的检测阈值，取更晚的静默截止和更长的合并等待时间。短历史须与最长历史的末尾完全一致。阈值不同的副本需要从可验证的初始状态回放，每期告警状态、样本不足判定和触发或恢复事件均须相同。已投递的变化不再发送，兼容的待发变化只保留一次。
+- `plan.blockedBy` 非空时无法确认，`resolution` 为 `null`。不同范围、不同投递进度、阈值回放不一致及报告、待发或历史证据矛盾分别返回 `scope_mismatch`、`schedule_mismatch`、`policy_history`、`report_mismatch`、`pending_mismatch`、`inbox_mismatch`。应分开保留，或在消除冲突后重新预览。
+- 确认时沿用 `keep` 和 `ids`，把操作改成 `resolve_merge`，增加 `confirmed:true` 和 `expectedVersion`（原 `plan.version`）。协调器复核所选订阅和相关历史的 SHA-256 版本，校验合并后重新读取的报告和待发状态，再一次性保存。版本变化或仍有冲突返回 409 和最新 `plan`。若订阅已被移除，`blockedBy` 含 `selection_changed`，需重新选择。成功响应带 `plan` 及最新订阅列表。
+
 `daily` 在 UTC 午夜汇总前一天，`weekly` 在周一 UTC 午夜汇总前一周。首次在下一个周期边界投递。协调器闹钟将报告、告警与下一次投递时间一起保存，写入失败一分钟后重试。重启后补投过去 30 个 UTC 日内可以比较的周期，每份订阅最多保留最近 12 期。`GET /api/subs/changes/redrive-budget/subscriptions` 返回各订阅的 `nextAt`、`activeAlerts` 和按新到旧排列的 `reports`。`scheduledAt` 是周期截止的次日零点，`generatedAt` 是实际生成时间。查询不会触发投递。
 
 `minimumSamples` 为 1–1000 的整数，默认 6。达到样本门槛后，本期成功率严格低于 `minSuccessPercent`（整数 1–100）触发 `REDRIVE_SUCCESS_LOW`。可选 `dropPercentagePoints`（整数 1–100）启用 `REDRIVE_SUCCESS_DROP`，相邻两期各达到样本门槛且各至少 6 个样本，报告中的降幅达到指定百分点时触发。`events` 只在开启和恢复时产生 `opened`、`recovered`，持续超限不重复发送。来源明细缺失时对应周期数据为 `null`。无法判断的规则在 `insufficient` 中列出并保持原告警状态。
@@ -251,6 +259,12 @@
 向同一订阅接口提交 `{"action":"preview_template","template":{"title":"合并 {changes} 项变化，涉及 {subscriptions} 份订阅","line":"{id} {rule} {status}","maxLines":8}}`，用三条内置样例预览纯文本摘要，不改变订阅状态。返回的 `variablePreview` 还给出标题绑定值和每条明细的格式化变量、原始 `changeIndex` 及是否因 `maxLines` 隐藏。将 `action` 改为 `set_template` 保存所有订阅共用的模板。两种操作均可传 `"template":null` 选择默认模板。
 
 预览请求可选 `redaction`：默认 `strict` 同时以 `订阅-1` 这类稳定别名隐藏订阅标识，并隐藏样本和成功率；`identifiers` 只隐藏标识，`evidence` 只隐藏证据，`none` 才显示原始预览。脱敏会在正文、变量预览、截断明细和 `changes` 返回前统一执行，不改变已保存模板、待发数据、站内消息或审计。未知等级和将 `redaction` 带到 `set_template` 请求均拒绝。需要核对实际来源时应使用 `none`，并避免将响应转发到外部系统。
+
+按请求自定义时，可提交 `{"action":"preview_template","template":null,"redaction":"custom","redactionRules":{"hide":["id","through","deliveredAt","delta"],"aliasPrefix":"业务","minimumSamples":10}}`。`validate_template` 也接受相同规则。规则只作用于这次预览，省略 `redaction` 仍使用 `strict`。
+
+- `hide` 必填，可从 `id`、`through`、`deliveredAt`、`samples`、`successRate`、`delta` 中选择不重复的字段。仅当设置 `minimumSamples` 时可传空数组。未列出的字段在样本达到门槛时可见。
+- 隐藏 `id` 时可用 `aliasPrefix` 指定 1–12 个字母、汉字、数字、下划线或连字符。同次请求中同一订阅共用别名。隐藏 `through` 同时清空原始 `scheduledAt`，隐藏 `deliveredAt` 同时清空顶层时间。缺失变量采用模板 `missing` 回退值。
+- `minimumSamples` 支持 1–1000 的整数。本期样本数低于门槛时，该明细的样本数、成功率和变化值全部隐藏。任意一项证据被隐藏时，原始 `changes[].evidence` 整体省略，避免从成功次数推算出隐藏值。可见的格式化值仍可从 `variablePreview` 读取。
 
 预览也可只读绑定实际数据：在请求中增加 `previewData`，其必须是 `{"source":"custom","changes":[...]}`、`{"source":"pending"}` 或 `{"source":"inbox","deliveredAt":毫秒时间戳}`。`custom` 明细使用最近 30 个完整 UTC 日的 `through`、当前/上一期 `samples` 和 `successes` 计算证据，不接受客户端直接传入成功率或差值；最多 16 条、8 个订阅且同一订阅规则不能重复。`pending` 包括静默期间仍未投递的变化，`inbox` 只回放指定的历史消息及其原始证据。三种来源均不推进闹钟、不写订阅或审计，数据不存在、过期、无法唯一定位或校验失败返回 400。
 
@@ -298,6 +312,10 @@
 
 需要定期闭环时可提交 `{"action":"set_auto_calibration","expectedRevision":0,"enabled":true}`。启用后协调器每天 UTC 午夜后运行一次同样的回放，只有历史完整且样本充分才按版本递增应用建议；应用、无变化、历史不足和历史不完整均记录结果，写入失败一分钟后重试。随后手动 `set_sensitivity` 会关闭自动校准，禁用或版本冲突不会覆盖当前阈值。
 
+`GET /api/health/probe-fairness/emergency-recovery/review?calibrationDays=3` 评估最近一次实际生效的自动校准。可选 1–4 个 UTC 日，含今天，另保留此前三天用于突增基线。可叠加 `tag`、`outcome` 和 `trendDays`。后续校准未改阈值时保留此次应用，手工改配置或关闭自动校准后停止评估。
+
+`calibrationEffect` 从应用时刻与窗口起点中较晚的时间开始，按日、标签和异常类型配对。`status=ready` 时 `comparison` 在同一批生效后编辑上回放原阈值和现阈值，分别给出总计及三类异常的原有、当前、新增、消失和保留数量。`spikeDays=0` 时两类突增无法评估，返回 `null`。没有应用记录、没有生效后样本或历史不完整时，状态分别为 `no_application`、`insufficient_history`、`partial_history`，`comparison` 为 `null`。数量变化只衡量阈值对告警的影响，无法据此判断误报率或处置成效。
+
 GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件各最多出现一次。`tag=untagged` 查询无标签记录。`statistics` 按本次筛选结果统计 `total`、`untagged`、`byOutcome` 及每个标签的 `byTag` 总数与结果分布。多标签复盘在总数中只算一次，分别计入各标签。
 
 可选 `?trendDays=7` 返回 `tagTrend`，接受 1–7 的整数。`series` 按 UTC 日升序列出含今天在内的 `days` 天，空日补零。每日 `edits` 只计成功改变标签集合的操作，`cleared` 为其中清空全部标签的次数，`byTag` 分标签统计新增 `added`、移除 `removed` 和净变化 `net`。一次替换多个标签只计一次编辑。筛选依据是复盘当前标签和结果，查看某标签的全部移除记录时请省略 `tag`。
@@ -341,6 +359,8 @@ GET 可按 `?tag=needs_follow_up&outcome=regressed` 组合筛选，两个条件�
 - `processed` 为本轮已处理数，启用检查点时只计成功保存或已核对的进度。`saved` 是当前检查点记录数，无检查点时为 `null`。`reused` 计复用的成功结果，`reverified` 计本轮开始前已有记录且本轮执行了完整复核的附件，包含重验失败项。`failed` 仅计附件失败数，分页连续性失败时可为 0。通知不含文件路径、附件内容或摘要值。
 
 可用一个或多个 `--subscribe FILE` 从本地 JSON 读取通知订阅；只适用于 `--manifest` 批量任务，且不能与 `--progress-every` 并用。最多 8 份订阅按事件和运行模式取并集，`progressEvery` 取各订阅间隔的并集，不重复输出同一事件。配置版本为 1，`events` 必须是去重的非空事件数组，可选 `modes` 过滤 `batch`、`checkpoint`、`resume`、`restart_expired`，省略时包含全部模式。事件包括 `started`、`progress`、`reverified`、`paused`、`cancelled`、`completed` 和 `failed`。选择 `progress` 时必须同时提供 `progressEvery`（1–320），作为该订阅的进度通知间隔。`reverified` 只在检查点原有附件完成实际复核且结果原子写入检查点后发送；复用 SHA-256 匹配的缓存项和首次检查均不触发。损坏、未知字段、重复文件、链接及无效配置会在创建或重置检查点前被拒绝。通知仍只写到脱敏的标准错误 JSON 流，默认没有订阅时不输出。
+
+提供至少两个 `--subscribe FILE` 时，可通过 `--progress-conflict` 处理同一运行模式的不同进度间隔。默认 `union` 沿用并集，`fastest` 取最短间隔，`slowest` 取最长间隔，均不改变其他事件。`reject` 在任一模式发现冲突时返回 `SUBSCRIPTION_INTERVAL_CONFLICT` 并以 2 退出，不会创建或覆盖检查点。互不重叠的模式可以使用不同的间隔。
 
 默认 `strict` 遇到被拒绝的能力或不兼容节点会阻止整批下载。显式 `omit_unsupported` 仅保留通过声明、档案和回读检查的节点，整项跳过不兼容节点，保留认证和 TLS 选项。模板和状态筛选后上限 500 个节点。预览返回 `accepted`、`rejected`、`excluded`、`nodeIds` 和 `outcome`，不含节点正文。`download:true` 重新校验当前库存，返回 YAML 或 JSON 附件，以 `X-Subhub-Export-Selection` 和 `X-Subhub-Export-Excluded` 标明结果和排除数。被阻止或无可用节点时返回 HTTP 409 和 `report`。协商不改默认分发或订阅缓存。
 

@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { tsImport } from 'tsx/esm/api';
 import { API_JSON_LIMITS, scanJsonText } from '../src/json-structure.mjs';
 
-const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE [--restart-expired]] [--max-items N] [--progress-every N | --subscribe FILE ...])';
+const usage = 'node scripts/verify-negotiation-archive.mjs (--input FILE --sha256 HEX | --manifest FILE [--checkpoint FILE | --resume FILE [--restart-expired]] [--max-items N] [--progress-every N | --subscribe FILE ... [--progress-conflict union|fastest|slowest|reject]])';
 const digestPattern = /^[a-f0-9]{64}$/i;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const checkpointLifetime = 24 * 60 * 60 * 1000;
@@ -78,6 +78,14 @@ function mergeSubscriptions(options) {
       for (const event of events) selected.events.add(event);
       if (progressEvery) selected.intervals.add(progressEvery);
     }
+  }
+  const conflict = options['progress-conflict']?.[0] ?? 'union';
+  for (const { intervals } of byMode.values()) {
+    if (intervals.size < 2 || conflict === 'union') continue;
+    if (conflict === 'reject') return null;
+    const selected = conflict === 'fastest' ? Math.min(...intervals) : Math.max(...intervals);
+    intervals.clear();
+    intervals.add(selected);
   }
   return (mode, event, processed) => {
     const selected = byMode.get(mode);
@@ -323,7 +331,7 @@ async function verify(args) {
   try {
     const flags = { type: 'string', multiple: true };
     options = parseArgs({ args, options: { input: flags, sha256: flags, manifest: flags, subscribe: flags,
-      checkpoint: flags, resume: flags, 'max-items': flags, 'progress-every': flags,
+      checkpoint: flags, resume: flags, 'max-items': flags, 'progress-every': flags, 'progress-conflict': flags,
       'restart-expired': { type: 'boolean', multiple: true } } }).values;
     for (const [name, values] of Object.entries(options)) {
       if (values.some(value => !value)) throw new Error();
@@ -334,6 +342,8 @@ async function verify(args) {
     if (options['restart-expired'] && !options.resume) throw new Error();
     const limit = options['max-items']?.[0];
     const interval = options['progress-every']?.[0];
+    const conflict = options['progress-conflict']?.[0];
+    if (conflict && (!(options.subscribe?.length >= 2) || !['union', 'fastest', 'slowest', 'reject'].includes(conflict))) throw new Error();
     const validCount = value => /^[1-9]\d{0,2}$/.test(value) && Number(value) <= 320;
     if (options.checkpoint && options.resume || (options.checkpoint || options.resume) && !options.manifest ||
         limit && (!(options.checkpoint || options.resume) || !validCount(limit)) ||
@@ -349,6 +359,7 @@ async function verify(args) {
   if (options.subscribe) {
     try {
       subscribed = mergeSubscriptions(options);
+      if (!subscribed) return { ok: false, error: 'SUBSCRIPTION_INTERVAL_CONFLICT' };
     } catch {
       return { ok: false, error: 'INVALID_OR_UNREADABLE_SUBSCRIPTION' };
     }

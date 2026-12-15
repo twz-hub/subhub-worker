@@ -47,7 +47,7 @@ import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservab
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redriveReport, type RedriveHistory,
   type RedriveResultBatch } from './redrive-history';
-import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redrivePreviewData, redriveSubscriptionView,
+import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -525,6 +525,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
         sourceRedriveReport: params => redriveReport(this.redriveHistory, params),
         redriveSubscriptions: () => redriveSubscriptionView(this.subscriptions),
         redrivePreviewData: (input, nowMs) => redrivePreviewData(this.subscriptions, input, nowMs),
+        reviewRedriveMerge: async input => {
+          const { plan, stale, next } = await planRedriveMerge(this.subscriptions, input);
+          if (next) await this.persistSubscriptions(next);
+          return { plan, stale, view: next ? redriveSubscriptionView(next) : null };
+        },
         updateRedriveSubscriptions: async input => {
           await this.persistSubscriptions(updateRedriveSubscriptions(this.subscriptions, input));
           return redriveSubscriptionView(this.subscriptions);

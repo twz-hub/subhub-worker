@@ -616,7 +616,7 @@ const routes: Record<string, Handler> = {
     if (query.format === 'csv') {
       if (!escalationComparison) throw new PublicError('对比报告导出需要 compare=previous');
       const filename = `capacity-cleanup-comparison-${query.days}d.csv`;
-      return textResponse(ctx, cleanupEscalationComparisonCsv(escalationEffect, escalationComparison), 'text/csv', filename, true);
+      return textResponse(ctx, cleanupEscalationComparisonCsv(escalationEffect, escalationComparison, query.metrics), 'text/csv', filename, true);
     }
     return ok({ ...view, escalationEffect, ...(escalationComparison && { escalationComparison }) });
   },
@@ -1195,6 +1195,13 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.updateRedriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
     if (ctx.data.action === 'preview_template' || ctx.data.action === 'validate_template') {
       return ok(previewRedriveDigest(ctx.data, Date.now(), ctx.env.CLOUD.redrivePreviewData));
+    }
+    if (ctx.data.action === 'preview_merge' || ctx.data.action === 'resolve_merge') {
+      if (!ctx.env.CLOUD.reviewRedriveMerge) return fail('订阅冲突处理需要云端协调器', 503);
+      const { plan, stale, view } = await ctx.env.CLOUD.reviewRedriveMerge(ctx.data);
+      if (ctx.data.action === 'preview_merge') return ok({ plan });
+      if (!view) return fail(stale ? '订阅状态已变更，请重新预览' : '存在无法安全合并的订阅冲突', 409, { plan, stale });
+      return ok({ ...view, plan });
     }
     return ok(await ctx.env.CLOUD.updateRedriveSubscriptions(ctx.data));
   },

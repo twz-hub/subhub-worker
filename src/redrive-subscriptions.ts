@@ -3,7 +3,7 @@ import { redriveReport, type RedriveHistory } from './redrive-history';
 import { normalizeDigestTemplate, renderRedriveDigest, requestedDigestTemplate, usesDigestEvidence,
   type DigestChange, type DigestPreviewData, type DigestTemplate } from './redrive-digest';
 import { compareRedriveRates, SOURCE_REDRIVE_MIN_SAMPLES } from './sync-observations';
-import { PublicError } from './util';
+import { PublicError, sha256 } from './util';
 
 const LIMIT = 8;
 const REPORT_LIMIT = 12;
@@ -168,26 +168,161 @@ export function removeRedriveSubscriptions(state: RedriveSubscriptions, remove: 
   return { ...state, subscriptions, inbox: readInbox(state.inbox, subscriptions, nowMs) };
 }
 
-function mergeSubscriptions(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs: number) {
+function mergeSelection(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs: number) {
   const { keep, ids } = input;
-  if (Object.keys(input).length !== 3 || !validId(keep) || !Array.isArray(ids) || ids.length < 2 ||
+  const resolve = input.action === 'resolve_merge';
+  if (resolve && (input.confirmed !== true || typeof input.expectedVersion !== 'string' || !/^[a-f0-9]{64}$/.test(input.expectedVersion))) {
+    throw new PublicError('解决合并冲突需要预览版本和显式确认');
+  }
+  if (Object.keys(input).length !== (resolve ? 5 : 3) || !validId(keep) || !Array.isArray(ids) || ids.length < 2 ||
       ids.length > LIMIT || !ids.every(validId) || new Set(ids).size !== ids.length || !ids.includes(keep)) {
     throw new PublicError('重投报告订阅合并参数无效');
   }
   const current = normalizeRedriveSubscriptions(state, nowMs);
   const selected = current.subscriptions.filter(item => ids.includes(item.id));
-  if (selected.length !== ids.length) throw new PublicError('重投报告订阅合并包含不存在的订阅');
+  if (!resolve && selected.length !== ids.length) throw new PublicError('重投报告订阅合并包含不存在的订阅');
+  return { current, selected, keep, ids };
+}
+
+const changeKey = (change: AlertChange) => `${change.code}:${change.scheduledAt}`;
+
+function remapSubscriptions(current: RedriveSubscriptions, replacement: Subscription, ids: string[], nowMs: number) {
+  const keep = replacement.id;
+  const removed = new Set(ids.filter(id => id !== keep));
+  const subscriptions = current.subscriptions.filter(item => !removed.has(item.id)).map(item => item.id === keep ? replacement : item);
+  const retained = new Set(current.inbox.flatMap(push => push.changes.filter(change => change.id === keep).map(changeKey)));
+  const remapped = current.inbox.map(push => ({ ...push, changes: push.changes.map(change =>
+    removed.has(change.id) && !retained.has(changeKey(change)) ? { ...change, id: keep } : change) }));
+  return { ...current, subscriptions, inbox: readInbox(remapped, subscriptions, nowMs) };
+}
+
+function mergeSubscriptions(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs: number) {
+  const { current, selected, keep, ids } = mergeSelection(state, input, nowMs);
   const comparable = ({ id: _id, ...rest }: Subscription) => JSON.stringify(rest);
   if (new Set(selected.map(comparable)).size !== 1) {
-    throw new PublicError('只有策略、进度、静默及待发状态完全相同的订阅才能合并');
+    throw new PublicError('只有策略、进度、静默及待发状态完全相同的订阅才能合并，请先预览冲突');
   }
-  const removed = new Set(ids.filter(id => id !== keep));
-  const subscriptions = current.subscriptions.filter(item => !removed.has(item.id));
-  const key = (change: DigestChange) => `${change.code}:${change.scheduledAt}`;
-  const retained = new Set(current.inbox.flatMap(push => push.changes.filter(change => change.id === keep).map(key)));
-  const remapped = current.inbox.map(push => ({ ...push, changes: push.changes.map(change =>
-    removed.has(change.id) && !retained.has(key(change)) ? { ...change, id: keep } : change) }));
-  return { ...current, subscriptions, inbox: readInbox(remapped, subscriptions, nowMs) };
+  return remapSubscriptions(current, selected.find(item => item.id === keep)!, ids, nowMs);
+}
+
+const mergeFields = ['sourceId', 'cadence', 'minimumSamples', 'minSuccessPercent', 'dropPercentagePoints',
+  'mergeMinutes', 'nextAt', 'silencedUntil', 'reports', 'pending'] as const;
+type MergeBlocker = 'selection_changed' | 'scope_mismatch' | 'schedule_mismatch' | 'policy_history' |
+  'report_mismatch' | 'pending_mismatch' | 'inbox_mismatch';
+
+function reconcilePending(selected: Subscription[], inbox: DigestChange[], blockers: Set<MergeBlocker>) {
+  const delivered = new Map<string, DigestChange>();
+  for (const sent of inbox) {
+    const key = changeKey(sent), earlier = delivered.get(key);
+    if (earlier && (earlier.transition !== sent.transition || earlier.evidence && sent.evidence &&
+        JSON.stringify(earlier.evidence) !== JSON.stringify(sent.evidence))) blockers.add('inbox_mismatch');
+    if (!earlier || sent.evidence) delivered.set(key, sent);
+  }
+  const pending = new Map<AlertCode, PendingChange>();
+  for (const change of selected.flatMap(item => item.pending)) {
+    const sent = delivered.get(changeKey(change));
+    if (sent?.transition === change.transition) continue;
+    const earlier = pending.get(change.code);
+    if (sent || inbox.some(item => item.code === change.code && item.scheduledAt > change.scheduledAt) ||
+        earlier && JSON.stringify(earlier) !== JSON.stringify(change)) blockers.add('pending_mismatch');
+    pending.set(change.code, change);
+  }
+  return [...pending.values()];
+}
+
+function compatibleRuleHistory(item: Subscription, target: Policy, inbox: DigestChange[]) {
+  const notifications = [...item.pending, ...inbox.filter(sent => sent.id === item.id)];
+  if (item.reports[0]?.wasActive.length) return false;
+  const sameAlerts = (left: AlertCode[], right: AlertCode[]) =>
+    left.length === right.length && left.every(code => right.includes(code));
+  const verified = new Set<string>();
+  let active: AlertCode[] = [];
+  for (const delivery of item.reports) {
+    if (!sameAlerts(delivery.wasActive, active)) return false;
+    const before = evaluate(item, delivery);
+    const after = evaluate(target, { ...delivery, wasActive: active });
+    if (!sameAlerts(before.activeAlerts, after.activeAlerts) || !sameAlerts(before.insufficient, after.insufficient) ||
+        JSON.stringify(before.events) !== JSON.stringify(after.events)) return false;
+    active = after.activeAlerts;
+    for (const event of after.events) {
+      verified.add(`${delivery.scheduledAt}:${event.code}:${event.transition}`);
+    }
+  }
+  return notifications.every(change => verified.has(`${change.scheduledAt}:${change.code}:${change.transition}`));
+}
+
+function validateMergedHistory(candidate: RedriveSubscriptions, merged: Subscription, inbox: DigestChange[], nowMs: number,
+  blockers: Set<MergeBlocker>) {
+  const restored = normalizeRedriveSubscriptions(candidate, nowMs);
+  const projected = restored.subscriptions.find(item => item.id === merged.id);
+  if (!projected || JSON.stringify(merged.reports) !== JSON.stringify(projected.reports)) blockers.add('report_mismatch');
+  if (!projected || JSON.stringify(merged.pending) !== JSON.stringify(projected.pending)) blockers.add('pending_mismatch');
+  const unique = new Set(inbox.map(changeKey));
+  for (const push of restored.inbox) {
+    for (const change of push.changes) {
+      if (change.id === merged.id && !unique.delete(changeKey(change))) blockers.add('inbox_mismatch');
+    }
+  }
+  if (unique.size) blockers.add('inbox_mismatch');
+  for (const change of inbox) {
+    const record = merged.reports.find(item => item.scheduledAt === change.scheduledAt);
+    if (!record) continue;
+    const evaluation = evaluate(merged, record);
+    if (!evaluation.events.some(event => event.code === change.code && event.transition === change.transition)) {
+      blockers.add('inbox_mismatch');
+      continue;
+    }
+    if (change.evidence) {
+      const evidence = reportEvidence(merged, change);
+      if (!evidence || change.evidence.samples !== evidence.samples || change.evidence.successes !== evidence.successes ||
+          change.evidence.deltaPercentagePoints !== evidence.deltaPercentagePoints) blockers.add('inbox_mismatch');
+    }
+  }
+}
+
+export async function planRedriveMerge(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs = Date.now()) {
+  if (input.action !== 'preview_merge' && input.action !== 'resolve_merge') throw new PublicError('订阅合并操作无效');
+  const { current, selected, keep, ids } = mergeSelection(state, input, nowMs);
+  const target = selected.find(item => item.id === keep);
+  const history = current.inbox.flatMap(push => {
+    const changes = push.changes.filter(change => ids.includes(change.id));
+    return changes.length ? [{ ...push, changes }] : [];
+  });
+  const version = await sha256(JSON.stringify(['redrive-merge-v1', keep, [...ids].sort(), selected, history]));
+  const blockers = new Set<MergeBlocker>();
+  if (selected.length !== ids.length) blockers.add('selection_changed');
+  const inbox = history.flatMap(push => push.changes);
+  const conflicts: { id: string; fields: (typeof mergeFields[number])[] }[] = [];
+  const longest = selected.reduce<Delivery[]>((reports, item) => item.reports.length > reports.length ? item.reports : reports, []);
+  for (const item of selected) {
+    if (!target) break;
+    const fields = mergeFields.filter(field => JSON.stringify(item[field]) !== JSON.stringify(target[field]));
+    if (fields.length) conflicts.push({ id: item.id, fields });
+    if (fields.includes('sourceId') || fields.includes('cadence')) blockers.add('scope_mismatch');
+    if (fields.includes('nextAt')) blockers.add('schedule_mismatch');
+    const differentRule = fields.some(field => field === 'minimumSamples' || field === 'minSuccessPercent' || field === 'dropPercentagePoints');
+    if (differentRule && !compatibleRuleHistory(item, target, inbox)) blockers.add('policy_history');
+    const suffix = longest.slice(longest.length - item.reports.length);
+    if (JSON.stringify(item.reports) !== JSON.stringify(suffix)) blockers.add('report_mismatch');
+  }
+  const pending = reconcilePending(selected, inbox, blockers);
+  const replacement = target && { ...target, pending, reports: longest,
+    silencedUntil: Math.max(0, ...selected.map(item => item.silencedUntil ?? 0)) || null,
+    mergeMinutes: Math.max(...selected.map(item => item.mergeMinutes)) };
+  let candidate: RedriveSubscriptions | null = null;
+  if (replacement && !blockers.size) {
+    const merged = remapSubscriptions(current, replacement, ids, nowMs);
+    validateMergedHistory(merged, replacement, inbox, nowMs, blockers);
+    if (!blockers.size) candidate = merged;
+  }
+  const resolution = candidate && replacement && {
+    keepRulesOf: keep, mergeMinutes: replacement.mergeMinutes, silencedUntil: replacement.silencedUntil,
+    retainedReports: longest.length, pending: pending.length, nextPushAt: pending.length ? nextPushAt(replacement) : null,
+    deduplicated: inbox.length - candidate.inbox.flatMap(push => push.changes).filter(change => change.id === keep).length,
+  };
+  const plan = { keep, ids, version, conflicts, blockedBy: [...blockers], resolution };
+  const stale = input.action === 'resolve_merge' && input.expectedVersion !== version;
+  return { plan, stale, next: input.action === 'resolve_merge' && !stale ? candidate : null };
 }
 
 export function updateRedriveSubscriptions(state: RedriveSubscriptions, input: Record<string, unknown>, nowMs = Date.now()): RedriveSubscriptions {

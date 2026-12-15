@@ -888,6 +888,28 @@ test('cleanup comparisons measure independent UTC cohorts at each cutoff and mat
   assert.equal(view.changes(), writes);
 });
 
+test('comparison templates are opt-in CSV projections on both admin routes with safe denominators', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const path of [cleanupPath, cleanupPath.replace('/api/', '/api/v1/')]) {
+    const csv = path + '?effectDays=7&compare=previous&format=csv';
+    const custom = csv + '&template=custom&metrics=timers.recoveryPercent%2CrecoveryMs.p95%2Cactive';
+    assert.equal((await view.call(custom)).status, 401);
+    assert.equal((await view.call(custom, 'reader')).status, 403);
+    const selected = await readComparisonCsv(await view.call(custom, 'admin'));
+    assert.deepEqual(selected.map(row => row.metric), ['timers.recoveryPercent', 'recoveryMs.p95', 'active', 'timers.decided', 'recoveryMs.samples']);
+    assert.deepEqual(selected.map(row => row.current), ['', '', '0', '0', '0']);
+    const latency = await readComparisonCsv(await view.call(csv + '&template=latency', 'admin'));
+    assert.equal(latency.length, 20);
+    const overview = await readComparisonCsv(await view.call(csv + '&template=overview', 'admin'));
+    assert.equal(overview.length, 8);
+    for (const query of ['&template=overview&metrics=active', '&template=custom&metrics=unknown', '&template=latency&template=full']) {
+      assert.equal((await view.call(csv + query, 'admin')).status, 400);
+    }
+    assert.equal((await view.call(path + '?effectDays=7&compare=previous&template=overview', 'admin')).status, 400);
+  }
+  assert.equal(view.changes(), before);
+});
+
 test('comparison queries require a single valid window, and absent samples never produce rates or duration deltas', async context => {
   const view = fixture(context);
   for (const path of [cleanupPath, cleanupPath.replace('/api/', '/api/v1/')]) {
@@ -1538,6 +1560,13 @@ test('scheduled sensitivity calibration commits once despite a failed write and 
   }
   const initial = await read();
   assert.equal(initial.autoCalibration, null);
+  const effect = async () => (await (await view.call(alias + '?calibrationDays=4&trendDays=3&outcome=rejected', 'admin')).json() as any).calibrationEffect;
+  assert.equal(initial.calibrationEffect, undefined);
+  assert.equal((await effect()).status, 'no_application');
+  assert.equal((await view.call(path + '?calibrationDays=1')).status, 401);
+  assert.equal((await view.call(alias + '?calibrationDays=1', 'reader')).status, 403);
+  assert.equal((await view.call(path + '?calibrationDays=5', 'admin')).status, 400);
+  assert.equal((await view.call(alias + '?calibrationDays=1&calibrationDays=2', 'admin')).status, 400);
   assert.equal((await view.call(alias, 'admin', configure)).status, 200);
   assert.equal((await view.call(path, 'admin', configure)).status, 409);
   const enabled = await read();
@@ -1577,6 +1606,23 @@ test('scheduled sensitivity calibration commits once despite a failed write and 
   assert.deepEqual(applied.autoCalibration, { nextAt: midnight + DAY_MS,
     lastRun: { at: now, outcome: 'applied', previous: enabled.sensitivity } });
   assert.deepEqual(applied.entries, enabled.entries);
+  assert.equal((await effect()).status, 'insufficient_history');
+  const entry = applied.entries[0];
+  for (const [offset, tags] of [['resolved'], [], ['resolved']].entries()) {
+    now += 1000;
+    assert.equal((await view.call(path, 'admin', { auditId: entry.auditId, expectedRevision: entry.revision + offset, tags })).status, 200);
+  }
+  await view.waitForAudit();
+  view.restart();
+  const stored = structuredClone(view.stored.get('probe-recovery-reviews'));
+  const evaluated = await effect();
+  assert.equal(evaluated.status, 'ready');
+  assert.deepEqual(evaluated.previous, enabled.sensitivity);
+  assert.deepEqual(evaluated.current, applied.sensitivity);
+  assert.deepEqual(evaluated.comparison.rapid_flip, { previous: 0, current: 1, introduced: 1, cleared: 0, retained: 0 });
+  assert.equal(evaluated.edits, 3);
+  assert.doesNotMatch(JSON.stringify(evaluated), /auditId|sourceId|resolved|confirmed|PRIVATE/);
+  assert.deepEqual(view.stored.get('probe-recovery-reviews'), stored);
   assert.equal((await view.call(alias, 'admin', preview.proposal)).status, 409);
   assert.equal((await view.call(alias, 'admin', { ...preview.proposal, expectedRevision: 2, rapidFlipThreshold: 6 })).status, 200);
   await view.waitForAudit();
@@ -1585,6 +1631,7 @@ test('scheduled sensitivity calibration commits once despite a failed write and 
   await view.tick();
   const manual = await read();
   assert.equal(manual.autoCalibration, null);
+  assert.equal((await effect()).status, 'no_application');
   assert.deepEqual(manual.sensitivity, { ...applied.sensitivity, revision: 3, rapidFlipThreshold: 6 });
 });
 

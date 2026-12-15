@@ -3,7 +3,7 @@ import test from 'node:test';
 import { DAY_MS, utcDay } from '../src/free-policy';
 import { normalizeRedriveHistory, recordRedriveBatch } from '../src/redrive-history';
 import { previewRedriveDigest } from '../src/redrive-digest';
-import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redrivePreviewData, redriveSubscriptionView,
+import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions } from '../src/redrive-subscriptions';
 
 const monday = Date.parse('2026-12-14T00:00:00Z');
@@ -137,6 +137,49 @@ test('preview redaction masks every binding before rendering including changes o
   assert.deepEqual(input, snapshot);
 });
 
+test('custom masks hide selected fields including raw timestamp aliases and apply sample floors to omitted lines', () => {
+  const customTemplate = { ...withRates, title: '{deliveredAt} · {subscriptions}', line: withRates.line + ' {through}', maxLines: 1 };
+  const changes = [
+    { ...previewChange, id: 'PRIVATE_TEAM', current: { samples: 10, successes: 3 }, previous: { samples: 10, successes: 8 } },
+    { ...previewChange, id: 'PRIVATE_TEAM', code: 'REDRIVE_SUCCESS_DROP', current: { samples: 9, successes: 2 } },
+  ];
+  const previewData = { source: 'custom', changes };
+  const render = (hide: string[], minimumSamples = 10) => previewRedriveDigest({ action: 'validate_template',
+    template: customTemplate, redaction: 'custom', previewData, redactionRules: { hide, minimumSamples,
+      ...(hide.includes('id') && { aliasPrefix: '团队_A' }) } }, monday, (data, now) => redrivePreviewData(empty, data, now));
+  const masked = render(['id', 'samples', 'delta', 'deliveredAt', 'through']);
+  assert.equal(masked.deliveredAt, null);
+  assert.equal(masked.digest.title, '不可比 · 1');
+  assert.equal(masked.variablePreview.title.deliveredAt, null);
+  assert.deepEqual(masked.changes.map(row => [row.id, row.scheduledAt]), [['团队_A-1', null], ['团队_A-1', null]]);
+  assert.doesNotMatch(JSON.stringify(masked), /PRIVATE|2026-12|successes|evidence|-50 个百分点|22\.22%/);
+  assert.deepEqual(masked.variablePreview.lines.map(row => row.values.successRate), ['30%', null]);
+  assert.deepEqual(masked.digest.fallbacks, [{ line: 1, variables: ['samples', 'delta', 'through'] }]);
+  const hideRates = render(['successRate']);
+  assert.doesNotMatch(JSON.stringify(hideRates), /30%|successes/);
+  assert.equal(hideRates.variablePreview.lines[0].values.delta, '-50 个百分点');
+  assert.equal(hideRates.variablePreview.lines[0].values.samples, 10);
+  const floor = render([]);
+  assert.equal(floor.changes[0].evidence?.samples, 10);
+  assert.equal(floor.changes[1].evidence, undefined);
+  assert.equal(floor.variablePreview.lines[1].values.samples, null);
+  assert.equal(render([], 9).changes[1].evidence?.samples, 9);
+});
+
+test('custom masks reject misspellings, permissive defaults and unsafe alias strings before reading any data', () => {
+  const input = { action: 'preview_template', template, redaction: 'custom', previewData: { source: 'pending' } };
+  const reject = (rules: unknown, level = 'custom') => assert.throws(() => previewRedriveDigest({ ...input,
+    redaction: level, redactionRules: rules }, monday, () => assert.fail('must validate first')), /脱敏/);
+  for (const invalid of [null, undefined, [], {}, { hide: [] }, { hide: 'samples' }, { hide: ['sample'] },
+    { hide: ['id', 'id'] }, { hide: ['id'], prefix: 'alias' }, { hide: ['delta'], aliasPrefix: 'alias' },
+    ...[null, false, 0, '6', 1.2, 1001].map(minimumSamples => ({ hide: ['id'], minimumSamples })),
+    ...[null, false, '', '<bad>', 'a{code}', 'a\nb', 'a'.repeat(13)].map(aliasPrefix => ({ hide: ['id'], aliasPrefix }))]) {
+    reject(invalid);
+  }
+  for (const preset of ['strict', 'none', 'identifiers', 'evidence']) reject({ hide: ['id'] }, preset);
+  assert.throws(() => updateRedriveSubscriptions(empty, { action: 'set_template', template, redactionRules: { hide: ['id'] } }, monday), /请求无效/);
+});
+
 test('redaction is a preview-only option and rejects unknown levels before reading a stored message', () => {
   const sample = previewRedriveDigest({ action: 'preview_template', template: withRates }, monday);
   assert.equal(sample.redaction, 'strict');
@@ -173,6 +216,110 @@ test('pending and inbox previews redact underlying evidence without changing the
     assert.deepEqual(state, snapshot);
   }
   assert.match(redriveSubscriptionView(inbox, deliveredAt).inbox[0].digest.body, /PRIVATE_SUB 触发 成功率过低 10 次 10% -90 个百分点/);
+});
+
+const previewMerge = { action: 'preview_merge', ids: ['daily', 'copy'], keep: 'daily' };
+const confirmMerge = (version: string) => ({ ...previewMerge, action: 'resolve_merge', expectedVersion: version, confirmed: true });
+
+test('reconciliation retains the longest compatible report history and never resends an already delivered pending alert', async () => {
+  const primary = updateRedriveSubscriptions(empty, { ...subscribe, mergeMinutes: 10 }, monday - 1);
+  const pair = updateRedriveSubscriptions(primary, { ...subscribe, id: 'copy' }, monday - 1);
+  const report = redriveDays([10, 1]);
+  const delivered = deliverRedriveReports(pair, report, monday);
+  const snapshot = structuredClone(delivered);
+  const { plan, next } = await planRedriveMerge(delivered, previewMerge, monday);
+  assert.equal(next, null);
+  assert.deepEqual(plan.blockedBy, []);
+  assert.deepEqual(plan.conflicts, [{ id: 'copy', fields: ['mergeMinutes', 'pending'] }]);
+  assert.equal(plan.resolution?.pending, 0);
+  const resolved = (await planRedriveMerge(delivered, confirmMerge(plan.version), monday)).next!;
+  assert.equal(resolved.subscriptions.length, 1);
+  assert.equal(resolved.subscriptions[0].pending.length, 0);
+  assert.deepEqual(resolved.inbox[0].changes.map(change => change.id), ['daily', 'daily']);
+  assert.deepEqual(normalizeRedriveSubscriptions(resolved, monday), resolved);
+  assert.equal(nextSubscriptionAt(resolved), monday + DAY_MS);
+  assert.equal(deliverRedriveReports(resolved, report, monday + 600_000), resolved);
+  assert.deepEqual(delivered, snapshot);
+  const freshKeeper = updateRedriveSubscriptions(delivered, { ...subscribe, id: 'new' }, monday);
+  const selection = { ...previewMerge, keep: 'new', ids: ['new', 'copy'] };
+  const preview = await planRedriveMerge(freshKeeper, selection, monday);
+  const promoted = await planRedriveMerge(freshKeeper, { ...selection, action: 'resolve_merge', confirmed: true,
+    expectedVersion: preview.plan.version }, monday);
+  assert.deepEqual(promoted.next?.subscriptions.find(row => row.id === 'new')?.reports, delivered.subscriptions[1].reports);
+});
+
+test('resolving a merge preserves pending alerts once, honors the longest silence and detects a timer firing after preview', async () => {
+  const primary = updateRedriveSubscriptions(empty, { ...subscribe, mergeMinutes: 10 }, monday - 1);
+  const pair = updateRedriveSubscriptions(primary, { ...subscribe, id: 'copy', mergeMinutes: 15 }, monday - 1);
+  const report = redriveDays([10, 1]);
+  const pending = deliverRedriveReports(pair, report, monday);
+  const silenced = updateRedriveSubscriptions(pending, { action: 'silence', id: 'copy', minutes: 20 }, monday);
+  const { plan } = await planRedriveMerge(silenced, previewMerge, monday);
+  const due = monday + 20 * 60_000;
+  assert.deepEqual(plan.resolution, { keepRulesOf: 'daily', mergeMinutes: 15, silencedUntil: due, retainedReports: 1,
+    pending: 2, nextPushAt: due, deduplicated: 0 });
+  const apply = confirmMerge(plan.version);
+  const resolved = (await planRedriveMerge(silenced, apply, monday)).next!;
+  assert.deepEqual(normalizeRedriveSubscriptions(resolved, monday), resolved);
+  assert.equal(nextSubscriptionAt(resolved), due);
+  const sent = deliverRedriveReports(resolved, report, due);
+  assert.equal(sent.inbox.length, 1);
+  assert.deepEqual(sent.inbox[0].changes.map(change => change.id), ['daily', 'daily']);
+  const changed = deliverRedriveReports(silenced, report, due);
+  const stale = await planRedriveMerge(changed, apply, due);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.next, null);
+  assert.equal(stale.plan.resolution?.deduplicated, 2);
+  const reversed = await planRedriveMerge(silenced, { ...apply, keep: 'copy' }, monday);
+  assert.equal(reversed.stale, true);
+  assert.equal(reversed.next, null);
+});
+
+test('threshold conflicts are resolvable only if replay preserves every decision, including insufficient samples and recoveries', async () => {
+  const primary = updateRedriveSubscriptions(empty, subscribe, monday - 1);
+  const pair = updateRedriveSubscriptions(primary, { ...subscribe, id: 'copy', minSuccessPercent: 85 }, monday - 1);
+  const now = monday + DAY_MS;
+  const delivered = deliverRedriveReports(pair, redriveDays([10, 1, 9]), now);
+  const { plan } = await planRedriveMerge(delivered, previewMerge, now);
+  assert.deepEqual(plan.conflicts, [{ id: 'copy', fields: ['minSuccessPercent'] }]);
+  assert.equal(plan.resolution?.retainedReports, 2);
+  const merged = (await planRedriveMerge(delivered, confirmMerge(plan.version), now)).next!;
+  assert.equal(merged.subscriptions[0].minSuccessPercent, 80);
+  assert.deepEqual(merged.subscriptions[0].reports, delivered.subscriptions[0].reports);
+  const insufficient = structuredClone(delivered);
+  insufficient.subscriptions[1].minimumSamples = 11;
+  assert.ok((await planRedriveMerge(insufficient, previewMerge, now)).plan.blockedBy.includes('policy_history'));
+  const truncated = structuredClone(delivered);
+  for (const item of truncated.subscriptions) item.reports.shift();
+  assert.deepEqual((await planRedriveMerge(truncated, previewMerge, now)).plan.blockedBy, ['policy_history']);
+  const changed = deliverRedriveReports(pair, redriveDays([10, 1, 8]), now);
+  const conflict = await planRedriveMerge(changed, previewMerge, now);
+  assert.ok(conflict.plan.blockedBy.includes('policy_history'));
+  assert.equal(conflict.plan.resolution, null);
+});
+
+test('merge preview rejects divergent scope, thresholds with history, inconsistent reports, progress and inbox conflicts', async () => {
+  const pair = updateRedriveSubscriptions(updateRedriveSubscriptions(empty, subscribe, monday - 1), { ...subscribe, id: 'copy' }, monday - 1);
+  const delivered = deliverRedriveReports(pair, redriveDays([10, 1]), monday);
+  const cases = [
+    ['scope_mismatch', { sourceId: 'PRIVATE_SOURCE' }],
+    ['schedule_mismatch', { nextAt: monday }],
+    ['policy_history', { minSuccessPercent: 10 }],
+    ['report_mismatch', { reports: [{ ...delivered.subscriptions[1].reports[0], current: { samples: 10, successes: 9 } }] }],
+    ['inbox_mismatch', {}],
+  ] as const;
+  for (const [reason, fields] of cases) {
+    const state = structuredClone(delivered);
+    Object.assign(state.subscriptions[1], fields);
+    if (reason === 'inbox_mismatch') state.inbox[0].changes.find(row => row.id === 'copy')!.transition = 'recovered';
+    const { plan } = await planRedriveMerge(state, previewMerge, monday);
+    assert.ok(plan.blockedBy.includes(reason));
+    assert.equal(plan.resolution, null);
+    assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|successes|generatedAt/);
+    const rejected = await planRedriveMerge(state, confirmMerge(plan.version), monday);
+    assert.equal(rejected.next, null);
+    assert.equal(rejected.stale, false);
+  }
 });
 
 test('custom digest previews bound subscriptions, reject arbitrary variables and derive differences only with enough evidence', () => {
