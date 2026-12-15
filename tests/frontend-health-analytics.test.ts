@@ -24,13 +24,14 @@ class ElementStub {
   click() { return this.listeners.get('click')?.(); }
 }
 function fixture(options: any = {}) {
+  const { ClockDate = Date, ...dependencies } = options;
   const window = {} as any;
   runInNewContext(scoring + '\n' + source, { window, document: {
     createElement: (name: string) => new ElementStub(name),
     createElementNS: (_namespace: string, name: string) => new ElementStub(name),
-  }, fetch: () => { throw Error('Unexpected network request'); } });
+  }, fetch: () => { throw Error('Unexpected network request'); }, Date: ClockDate });
   const analytics = window.SubHubHealthAnalytics;
-  analytics.bind({ authorized: () => true, ...options });
+  analytics.bind({ authorized: () => true, ...dependencies });
   const root = analytics.mount(new ElementStub('main')) as ElementStub;
   return { analytics, root };
 }
@@ -193,8 +194,12 @@ test('failure trend includes accessible sample totals and decorative sample-volu
 });
 
 test('failure trend names the highest observed failure day and explains sample limits', () => {
-  const { analytics, root } = fixture();
-  const secondSample = Date.now() - 30 * 60 * 1000;
+  const now = Date.parse('2026-12-16T12:00:00.000Z');
+  class ClockDate extends Date {
+    static now() { return now; }
+  }
+  const { analytics, root } = fixture({ ClockDate });
+  const secondSample = now - 30 * 60 * 1000;
   const firstSample = secondSample - 30 * 60 * 1000;
   const day = new Date(secondSample + 8 * 3600000).toISOString().slice(0, 10);
   analytics.updateNodes([{ ...healthy, history: [
