@@ -5,6 +5,32 @@
   const MAX_DATE = 8640000000000000;
   const boxes = new Set();
   const cardStates = new WeakMap();
+  const layoutStates = new WeakMap();
+  const STORAGE_KEY = 'subhub.source-card-layout.v2';
+  const TREND_LIMIT = 7;
+  const COMPARE_WINDOWS = new Map([[0, '本页全部快照'], [15, '近 15 分钟'], [60, '近 1 小时'], [1440, '近 24 小时']]);
+  const COMPARE_LINES = [['实线', 'none'], ['长虚线', '8 4'], ['点线', '2 3'], ['点划线', '7 3 2 3']];
+  const TREND_EXPORT_SCHEMA = 'subhub.group-health-trend.v1';
+  const TREND_REPORT_SCHEMA = 'subhub.group-health-comparison.v1';
+  const TREND_SAMPLING = `从最新快照回看，限本页最近 ${TREND_LIMIT} 次刷新。按刷新顺序对齐，组内去重，成员变化重置。`;
+  const TREND_METRIC = '健康率为健康来源数除以已评估来源数，按百分比四舍五入至整数（0–100%）。待评估不计入分母。';
+  const SNAPSHOT_FIELDS = ['status', 'healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percent'];
+  const TREND_FIELDS = ['group', 'group_type', 'sample_index', 'observed_at_utc', ...SNAPSHOT_FIELDS];
+  const TREND_COLUMNS = [...TREND_FIELDS, 'window', 'sampling', 'metric'];
+  const TREND_FILE_LIMIT = 64 * 1024;
+  const REPORT_TEMPLATE_SCHEMA = 'subhub.group-health-comparison-template.v1';
+  const REPORT_TEMPLATE_SHARE_SCHEMA = 'subhub.report-template-share.v1';
+  const REPORT_TEMPLATE_SHARE_PREFIX = 'subhub-report-template.v1:';
+  const REPORT_TEMPLATE_SHARE_LIMIT = 2048;
+  const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
+  const REPORT_RATES = ['status', 'health_percent'];
+  const REPORT_TEMPLATES = new Map([
+    ['full', { label: '完整报告', scope: '全部文件分组', fields: SNAPSHOT_FIELDS, differences: REPORT_DELTAS }],
+    ['summary', { label: '精简摘要', scope: '全部文件分组，省略来源数量和数量差', fields: REPORT_RATES, differences: ['health_percentage_points'] }],
+    ['risk', { label: '仅风险', scope: '已匹配且勾选的组中，本页有非健康或待评估来源，或任一侧缺测、无已评估数据', fields: SNAPSHOT_FIELDS, differences: REPORT_DELTAS }],
+    ['changes', { label: '仅差异', scope: '至少一项来源数量或健康率差值非零', fields: REPORT_RATES, differences: REPORT_DELTAS }],
+  ]);
+  let groupSequence = 0;
   let active = null;
   let menu = null;
   let longPress = null;
@@ -12,6 +38,1598 @@
 
   const integer = value => Number.isSafeInteger(value) && value >= 0;
   const create = tag => document.createElement(tag);
+
+  function safeId(value) {
+    if (value === null || value === undefined) return '';
+    const text = String(value).trim();
+    return text.length > 160 ? text.slice(0, 160) : text;
+  }
+
+  function safeGroupName(value) {
+    if (typeof value !== 'string') return '';
+    return value.normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 40);
+  }
+
+  function autoGroupKey(name) { return 'auto:' + name; }
+  function customGroupKey(name) { return 'custom:' + name; }
+
+  function sourceGroup(source, now = Date.now()) {
+    const candidate = source?.group ?? source?.folder ?? source?.category ?? (Array.isArray(source?.tags) ? source.tags[0] : '');
+    const text = safeId(candidate).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    return text || healthInfo(source, now).label;
+  }
+
+  function userKey(user) {
+    const value = safeId(user);
+    if (!value) return 'default';
+    let hash = 2166136261;
+    for (let index = 0; index < value.length; index++) {
+      hash ^= value.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  }
+
+  function storageKey(user) {
+    return `${STORAGE_KEY}.${userKey(user)}`;
+  }
+
+  function readLayout(user) {
+    const fallback = { order: [], grouped: false, groups: [], assignments: Object.create(null), collapsed: [], references: new Map() };
+    try {
+      const storage = globalThis.localStorage;
+      const parsed = storage?.getItem?.(storageKey(user));
+      if (!parsed) return fallback;
+      const value = JSON.parse(parsed);
+      if (!value || typeof value !== 'object') return fallback;
+      const order = Array.isArray(value.order) ? [...new Set(value.order.map(safeId).filter(Boolean))].slice(0, 500) : [];
+      const groups = Array.isArray(value.groups)
+        ? [...new Map(value.groups.slice(0, 20).map(safeGroupName).filter(Boolean).map(name => [name.toLocaleLowerCase(), name])).values()]
+        : [];
+      const validGroups = new Set(groups);
+      const assignments = Object.create(null);
+      if (value.assignments && typeof value.assignments === 'object' && !Array.isArray(value.assignments)) {
+        for (const [id, group] of Object.entries(value.assignments).slice(0, 500)) {
+          const sourceId = safeId(id), groupName = safeGroupName(group);
+          if (sourceId && validGroups.has(groupName)) assignments[sourceId] = groupName;
+        }
+      }
+      const collapsed = Array.isArray(value.collapsed)
+        ? [...new Set(value.collapsed.filter(key => typeof key === 'string' && /^(?:auto|custom):.{1,160}$/.test(key)))].slice(0, 60)
+        : [];
+      const references = new Map();
+      for (const name of groups) {
+        const members = value.references?.[name];
+        if (!Array.isArray(members)) continue;
+        const ids = new Set(members.slice(0, 500).filter(id => typeof id === 'string').map(safeId));
+        references.set(name, [...ids].filter(id => id && assignments[id] !== name));
+      }
+      return { order, grouped: value.grouped === true, groups, assignments, collapsed, references };
+    } catch { return fallback; }
+  }
+
+  function normalizeLayout(layout) {
+    if (!layout || typeof layout !== 'object') layout = {};
+    if (!Array.isArray(layout.order)) layout.order = [];
+    if (!Array.isArray(layout.groups)) layout.groups = [];
+    if (!layout.assignments || typeof layout.assignments !== 'object' || Array.isArray(layout.assignments)) layout.assignments = Object.create(null);
+    if (!Array.isArray(layout.collapsed)) layout.collapsed = [];
+    if (!layout.references) layout.references = new Map();
+    if (!layout.selected) layout.selected = new Set();
+    return layout;
+  }
+
+  function writeLayout(layout) {
+    try {
+      normalizeLayout(layout);
+      const groups = [...new Set(layout.groups.map(safeGroupName).filter(Boolean))].slice(0, 20);
+      if (!globalThis.localStorage?.setItem) return false;
+      globalThis.localStorage.setItem(storageKey(layout.user), JSON.stringify({
+        order: [...new Set((layout.order || []).map(safeId).filter(Boolean))].slice(0, 500),
+        grouped: layout.grouped === true,
+        groups,
+        references: Object.fromEntries(layout.references),
+        assignments: Object.fromEntries(Object.entries(layout.assignments || {}).slice(0, 500)
+          .filter(([id, group]) => safeId(id) && groups.includes(safeGroupName(group))).map(([id, group]) => [safeId(id), safeGroupName(group)])),
+        collapsed: [...new Set((layout.collapsed || []).filter(key => /^(?:auto|custom):.{1,160}$/.test(key)))].slice(0, 60),
+      }));
+      return true;
+    } catch { return false; }
+  }
+
+  function layoutFor(box, user) {
+    let layout = layoutStates.get(box);
+    if (!layout || arguments.length > 1 && layout.userKey !== userKey(user)) {
+      layout = readLayout(user);
+      layout.user = user;
+      layout.userKey = userKey(user);
+      layoutStates.set(box, layout);
+    }
+    return normalizeLayout(layout);
+  }
+
+  function ensureOrder(layout, list) {
+    const ids = list.map(source => safeId(source?.id)).filter(Boolean);
+    const known = new Set(ids);
+    for (const id of layout.selected) if (!known.has(id)) layout.selected.delete(id);
+    for (const id of Object.keys(layout.assignments)) if (!known.has(id)) delete layout.assignments[id];
+    for (const [name, members] of layout.references) layout.references.set(name, members.filter(id => known.has(id)));
+    layout.order = layout.order.filter(id => known.has(id));
+    for (const id of ids) if (!layout.order.includes(id)) layout.order.push(id);
+  }
+
+  function orderedCards(box, layout) {
+    const cards = [...box.querySelectorAll('.sub-source')];
+    const rank = new Map(layout.order.map((id, index) => [id, index]));
+    return cards.map((card, index) => ({ card, index })).sort((a, b) => {
+      const delta = (rank.get(safeId(a.card.dataset?.id)) ?? Number.MAX_SAFE_INTEGER) - (rank.get(safeId(b.card.dataset?.id)) ?? Number.MAX_SAFE_INTEGER);
+      return delta || a.index - b.index;
+    }).map(item => item.card);
+  }
+
+  function assignedGroup(layout, source, now) {
+    const custom = layout.assignments[safeId(source?.id)];
+    if (custom && layout.groups.includes(custom)) return { key: customGroupKey(custom), name: custom, custom: true };
+    const name = sourceGroup(source, now);
+    return { key: autoGroupKey(name), name, custom: false };
+  }
+
+  function groupStatistics(layout, byId) {
+    const groups = new Map();
+    function groupFor({ key, name, custom }) {
+      if (!groups.has(key)) groups.set(key, {
+        key, name, custom, members: new Set(), references: 0,
+        healthy: 0, attention: 0, expired: 0, stale: 0, unknown: 0,
+        nodes: 0, nodeSources: 0, quotas: 0, used: 0, total: 0, remaining: 0, over: 0,
+      });
+      return groups.get(key);
+    }
+    const evidence = new Map();
+    function include(group, id, reference) {
+      const source = byId.get(id);
+      if (!source || group.members.has(id)) return;
+      group.members.add(id);
+      if (reference) group.references++;
+      if (!evidence.has(id)) evidence.set(id, healthInfo(source, layout.snapshotAt));
+      const { state, traffic } = evidence.get(id);
+      group[state]++;
+      if (integer(source.node_count)) {
+        group.nodes += source.node_count;
+        group.nodeSources++;
+      }
+      if (traffic.known) {
+        group.quotas++;
+        group.used += traffic.used;
+        group.total += traffic.total;
+        group.remaining += traffic.remaining;
+        if (traffic.over) group.over++;
+      }
+    }
+    for (const [id, source] of byId) {
+      if (id && source) include(groupFor(assignedGroup(layout, source, layout.snapshotAt)), id, false);
+    }
+    for (const name of layout.groups) {
+      const group = groupFor({ key: customGroupKey(name), name, custom: true });
+      for (const id of layout.references.get(name) || []) include(group, id, true);
+    }
+    return groups;
+  }
+
+  function quotaSummary(group) {
+    if (!group.quotas) return '配额未知';
+    const coverage = `配额已知 ${group.quotas}/${group.members.size}`;
+    if (![group.used, group.total, group.remaining].every(integer)) return `${coverage} · 汇总超出安全范围`;
+    const over = group.over ? ` · 超额 ${group.over} 个` : '';
+    return `${coverage} · 已用 ${formatBytes(group.used)} / ${formatBytes(group.total)} · 剩余 ${formatBytes(group.remaining)}${over}`;
+  }
+
+  function sampleGroupTrends(layout, groups) {
+    if (!layout.trends) layout.trends = new Map();
+    for (const key of layout.trends.keys()) if (!groups.has(key)) layout.trends.delete(key);
+    for (const group of groups.values()) {
+      const membership = JSON.stringify([...group.members].sort());
+      let trend = layout.trends.get(group.key);
+      if (!trend || trend.membership !== membership) {
+        trend = { membership, points: [], changed: Boolean(trend) };
+        layout.trends.set(group.key, trend);
+      }
+      if (trend.version === layout.snapshotVersion) continue;
+      const assessed = group.members.size - group.unknown;
+      trend.points.push({
+        at: layout.snapshotAt, version: layout.snapshotVersion, healthy: group.healthy, assessed, unknown: group.unknown,
+        percent: assessed ? Math.round(group.healthy / assessed * 100) : null,
+      });
+      trend.points = trend.points.slice(-TREND_LIMIT);
+      trend.version = layout.snapshotVersion;
+    }
+  }
+
+  function renderGroupTrend(group, trend) {
+    const figure = create('figure');
+    figure.className = 'source-card-group-trend';
+    figure.dataset.sourceCardTrend = group.key;
+    figure.dataset.sourceCardTrendSamples = String(trend.points.length);
+    const caption = create('figcaption');
+    const current = trend.points.at(-1);
+    caption.textContent = current.percent === null
+      ? '健康趋势 · 暂无已评估来源'
+      : `健康趋势 · 当前 ${current.percent}%（${current.healthy}/${current.assessed} 已评估，待评估 ${current.unknown}）`;
+    figure.appendChild(caption);
+    const note = create('span');
+    note.className = 'source-card-trend-note';
+    if (!group.members.size) {
+      note.textContent = '分组为空，添加来源后开始记录。';
+      figure.appendChild(note);
+      return figure;
+    }
+    const first = trend.points[0];
+    const difference = first.percent === null || current.percent === null ? null : current.percent - first.percent;
+    const change = difference === null ? '未知点不连线'
+      : difference === 0 ? '较首点持平' : `较首点${difference > 0 ? '上升' : '下降'} ${Math.abs(difference)} 个百分点`;
+    note.textContent = trend.points.length === 1
+      ? `${trend.changed ? '分组成员改变，已重置趋势。' : ''}本页 1 次快照，刷新来源后可比较。`
+      : `本页最近 ${trend.points.length} 次快照 · ${change}`;
+    const description = trend.points.map((point, index) => {
+      return `第 ${index + 1} 点 ${trendTime(point.at)}：${point.percent === null ? '待评估' : `健康 ${point.percent}%（${point.healthy}/${point.assessed}）`}，待评估 ${point.unknown}`;
+    }).join('；');
+    const svg = trendPlot(`${group.name}组健康趋势，纵轴 0 至 100%，横轴为刷新顺序，时间间隔不等。${description}`);
+    plotSeries(svg, trend.points);
+    figure.append(svg, note);
+    return figure;
+  }
+
+  function trendTime(timestamp) {
+    return integer(timestamp) && timestamp <= MAX_DATE
+      ? `${new Date(timestamp).toISOString().slice(5, 16).replace('T', ' ')} UTC` : '时间未知';
+  }
+
+  function trendPlot(description) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 224 64');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', description);
+    const axis = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    axis.setAttribute('d', 'M 8 8 H 216 M 8 56 H 216');
+    axis.setAttribute('class', 'source-card-trend-axis');
+    svg.appendChild(axis);
+    return svg;
+  }
+
+  function plotSeries(svg, points, dash) {
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('class', 'source-card-trend-line');
+    if (dash) path.setAttribute('stroke-dasharray', dash);
+    const commands = [];
+    let connected = false;
+    for (const [index, point] of points.entries()) {
+      if (!point || point.percent === null) { connected = false; continue; }
+      const horizontal = points.length === 1 ? 112 : 8 + index * 208 / (points.length - 1);
+      const vertical = 56 - point.percent * 0.48;
+      commands.push(`${connected ? 'L' : 'M'} ${horizontal.toFixed(1)} ${vertical.toFixed(1)}`);
+      connected = true;
+      const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      dot.setAttribute('cx', horizontal.toFixed(1));
+      dot.setAttribute('cy', vertical.toFixed(1));
+      dot.setAttribute('r', '3');
+      dot.setAttribute('class', 'source-card-trend-point');
+      svg.appendChild(dot);
+    }
+    path.setAttribute('d', commands.join(' '));
+    svg.appendChild(path);
+  }
+
+  function groupLabel(group) {
+    return `${group.name} · ${group.custom ? '自定义' : '自动'}`;
+  }
+
+  function compareSeries(layout, selected, minutes) {
+    const times = new Map();
+    const series = [...selected].map(key => {
+      const points = new Map();
+      for (const point of layout.trends.get(key).points) {
+        const age = layout.snapshotAt - point.at;
+        if (minutes && (age < 0 || age > minutes * 60000)) continue;
+        times.set(point.version, point.at);
+        points.set(point.version, point);
+      }
+      return { key, points };
+    });
+    const versions = [...times.keys()].sort((left, right) => left - right);
+    return {
+      times: versions.map(version => times.get(version)),
+      lines: series.map(({ key, points }) => ({ key, samples: versions.map(version => points.get(version)) })),
+      minutes,
+    };
+  }
+
+  function trendExportData({ times, lines, minutes }, groups) {
+    const samples = lines.flatMap(({ key, samples }) => {
+      const group = groups.get(key);
+      return samples.map((point, index) => ({
+        group: group.name,
+        group_type: group.custom ? '自定义' : '自动',
+        sample_index: index + 1,
+        observed_at_utc: times[index] <= MAX_DATE ? new Date(times[index]).toISOString() : null,
+        status: !point ? '缺测' : point.percent === null ? '待评估' : '已评估',
+        healthy_sources: point?.healthy ?? null,
+        assessed_sources: point?.assessed ?? null,
+        unknown_sources: point?.unknown ?? null,
+        health_percent: point?.percent ?? null,
+      }));
+    });
+    return {
+      schema: TREND_EXPORT_SCHEMA,
+      window: COMPARE_WINDOWS.get(minutes),
+      sampling: TREND_SAMPLING,
+      metric: TREND_METRIC,
+      samples,
+    };
+  }
+
+  function csvText(value) {
+    const text = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').trim();
+    const prefix = /^[=+@\-＝＋＠－]/.test(text) ? "'" : '';
+    return prefix + text;
+  }
+
+  function csvCell(value) {
+    if (typeof value !== 'string') return value ?? '';
+    return `"${csvText(value).replace(/"/g, '""')}"`;
+  }
+
+  function trendExportCsv({ samples, window, sampling, metric }) {
+    const header = TREND_COLUMNS.join(',');
+    const rows = samples.map(sample => [...TREND_FIELDS.map(field => sample[field]), window, sampling, metric].map(csvCell).join(','));
+    return `\ufeff${header}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
+  function parseTrendCsv(text) {
+    const [header, ...rows] = text.split(/\r?\n/);
+    if (header !== TREND_COLUMNS.join(',') || rows.length > TREND_LIMIT * COMPARE_LINES.length) return null;
+    const data = { schema: TREND_EXPORT_SCHEMA, sampling: TREND_SAMPLING, metric: TREND_METRIC, samples: [] };
+    for (const row of rows) {
+      const cell = /(?:"((?:[^"\r\n]|"")*)"|(\d*))(,|$)/y;
+      const entry = {};
+      for (const [index, field] of TREND_COLUMNS.entries()) {
+        const match = cell.exec(row);
+        if (!match || match[3] !== (index === TREND_COLUMNS.length - 1 ? '' : ',')) return null;
+        entry[field] = match[1] !== undefined ? match[1].replace(/""/g, '"') : match[2] ? Number(match[2]) : null;
+        if (String(csvCell(entry[field])) + match[3] !== match[0]) return null;
+      }
+      const { window, sampling, metric, ...sample } = entry;
+      if (sampling !== data.sampling || metric !== data.metric || data.samples.length && window !== data.window) return null;
+      data.window = window;
+      data.samples.push(sample);
+    }
+    return data;
+  }
+
+  function validTrendSample(sample, csv) {
+    if (!sample || Object.keys(sample).length !== TREND_FIELDS.length || !TREND_FIELDS.every(field => Object.hasOwn(sample, field))) return false;
+    const { group, group_type: type, sample_index: index, observed_at_utc: time, status,
+      healthy_sources: healthy, assessed_sources: assessed, unknown_sources: unknown, health_percent: percent } = sample;
+    if (!['自动', '自定义'].includes(type) || typeof group !== 'string' || !group.trim() || /[\u0000-\u001f\u007f]/.test(group)) return false;
+    if (group.length > (type === '自动' ? 160 : 40) + Number(csv) || !integer(index) || index < 1 || index > TREND_LIMIT) return false;
+    if (time !== null && (typeof time !== 'string' || !integer(Date.parse(time)) || new Date(time).toISOString() !== time)) return false;
+    if (status === '缺测') return [healthy, assessed, unknown, percent].every(value => value === null);
+    if (![healthy, assessed, unknown, assessed + unknown].every(integer) || healthy > assessed) return false;
+    return assessed ? status === '已评估' && percent === Math.round(healthy / assessed * 100) : status === '待评估' && percent === null;
+  }
+
+  function parseTrendFile(text) {
+    const csv = !text.startsWith('{');
+    const data = csv ? parseTrendCsv(text) : JSON.parse(text);
+    if (data?.schema !== TREND_EXPORT_SCHEMA || data.metric !== TREND_METRIC || data.sampling !== TREND_SAMPLING ||
+        ![...COMPARE_WINDOWS.values()].includes(data.window) || !Array.isArray(data.samples) || !data.samples.length ||
+        data.samples.length > TREND_LIMIT * COMPARE_LINES.length) return null;
+    const times = new Map();
+    const series = new Map();
+    for (const sample of data.samples) {
+      if (!validTrendSample(sample, csv)) return null;
+      const { sample_index: index, observed_at_utc: time, group: name } = sample;
+      if (times.has(index) && times.get(index) !== time) return null;
+      times.set(index, time);
+      const custom = sample.group_type === '自定义';
+      const key = custom ? customGroupKey(name) : autoGroupKey(name);
+      if (!series.has(key)) series.set(key, { name, custom, samples: new Map() });
+      const { samples } = series.get(key);
+      if (samples.has(index)) return null;
+      samples.set(index, sample);
+    }
+    if (series.size > COMPARE_LINES.length || Math.max(...times.keys()) !== times.size) return null;
+    for (const { samples } of series.values()) {
+      if (samples.size !== times.size || samples.get(times.size).status === '缺测') return null;
+    }
+    return { csv, series, window: data.window, times: Array.from({ length: times.size }, (_, index) => times.get(index + 1)), index: times.size };
+  }
+
+  function downloadTrend(format, data) {
+    const anchor = create('a');
+    if (!('download' in anchor) || typeof Blob !== 'function' || typeof globalThis.URL?.createObjectURL !== 'function' || typeof URL.revokeObjectURL !== 'function') return false;
+    const report = data.schema === TREND_REPORT_SCHEMA || data.schema === REPORT_TEMPLATE_SCHEMA;
+    const text = format === 'json' ? JSON.stringify(data, null, 2) : report ? comparisonReportCsv(data) : trendExportCsv(data);
+    const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    if (!url) return false;
+    try {
+      anchor.href = url;
+      const suffix = data.template ? `-${data.template}` : '';
+      anchor.download = `subhub-group-health-${report ? 'comparison' : 'trend'}${suffix}.${format}`;
+      anchor.hidden = true;
+      document.body.appendChild(anchor);
+      anchor.click();
+      return true;
+    } finally {
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
+  function comparisonColumns(template = 'full') {
+    const { fields, differences } = REPORT_TEMPLATES.get(template);
+    const sideValue = (row, side, field) => row[side]?.[field] ?? row[`${side}_${field}`];
+    const columns = [
+      ['group', row => row.group], ['group_type', row => row.group_type], ['comparison_status', row => row.status ?? row.comparison_status],
+      ['file_format', (row, report) => report.file.format],
+    ];
+    for (const side of ['file', 'current']) {
+      for (const field of ['window', 'sample_index', 'observed_at_utc']) {
+        columns.push([`${side}_${field}`, (row, report) => report[side][field]]);
+      }
+      for (const field of fields) columns.push([`${side}_${field}`, row => sideValue(row, side, field)]);
+    }
+    for (const field of differences) columns.push([`delta_${field}`, row => sideValue(row, 'delta', field)]);
+    if (template === 'risk') columns.push(['risk_reason', row => row.risk_reason]);
+    if (template !== 'full') columns.push(['template', () => template]);
+    columns.push(['direction', (row, report) => report.direction]);
+    return columns;
+  }
+
+  function reportTemplateShareCode(template) {
+    const definition = REPORT_TEMPLATES.get(template);
+    if (!definition) return '';
+    const payload = {
+      schema: REPORT_TEMPLATE_SHARE_SCHEMA,
+      template,
+      scope: definition.scope,
+      fields: [...definition.fields],
+      differences: [...definition.differences],
+      columns: comparisonColumns(template).map(([name]) => name),
+    };
+    const code = REPORT_TEMPLATE_SHARE_PREFIX + encodeURIComponent(JSON.stringify(payload));
+    return code.length <= REPORT_TEMPLATE_SHARE_LIMIT ? code : '';
+  }
+
+  function parseReportTemplateShareCode(value) {
+    if (typeof value !== 'string' || value.length > REPORT_TEMPLATE_SHARE_LIMIT) return null;
+    const code = value.trim();
+    if (!code.startsWith(REPORT_TEMPLATE_SHARE_PREFIX)) return null;
+    try {
+      const payload = JSON.parse(decodeURIComponent(code.slice(REPORT_TEMPLATE_SHARE_PREFIX.length)));
+      const keys = Object.keys(payload || {}).sort();
+      const expectedKeys = ['columns', 'differences', 'fields', 'schema', 'scope', 'template'];
+      if (keys.length !== expectedKeys.length || keys.some((key, index) => key !== expectedKeys[index])) return null;
+      const definition = REPORT_TEMPLATES.get(payload.template);
+      if (payload.schema !== REPORT_TEMPLATE_SHARE_SCHEMA || !definition || payload.scope !== definition.scope) return null;
+      const sameItems = (actual, expected) => Array.isArray(actual) && actual.length === expected.length && actual.every((item, index) => item === expected[index]);
+      if (!sameItems(payload.fields, definition.fields) || !sameItems(payload.differences, definition.differences) ||
+          !sameItems(payload.columns, comparisonColumns(payload.template).map(([name]) => name))) return null;
+      return { template: payload.template, label: definition.label, scope: definition.scope, columns: [...payload.columns] };
+    } catch { return null; }
+  }
+
+  function comparisonReportCsv(report) {
+    const columns = comparisonColumns(report.template);
+    const header = columns.map(([name]) => name).join(',');
+    const rows = report.groups.map(row => columns.map(([, value]) => csvCell(value(row, report))).join(','));
+    return `\ufeff${header}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
+  function comparisonRisk({ current, status }) {
+    if (!current) return '';
+    const reasons = [];
+    if (status === '缺测') reasons.push('缺测');
+    if (status === '待评估') reasons.push('无已评估数据');
+    if (current.healthy_sources < current.assessed_sources) reasons.push('本页有非健康来源');
+    if (current.unknown_sources > 0) reasons.push('本页有待评估来源');
+    return reasons.join('、');
+  }
+
+  function reportTemplateData(report, template) {
+    if (template === 'full') return report;
+    const columns = comparisonColumns(template);
+    const groups = [];
+    for (const row of report.groups) {
+      if (template === 'changes' && !row.delta) continue;
+      if (template === 'changes' && !Object.values(row.delta).some(value => Number.isFinite(value) && value !== 0)) continue;
+      const source = { ...row };
+      if (template === 'risk') {
+        source.risk_reason = comparisonRisk(row);
+        if (!source.risk_reason) continue;
+      }
+      groups.push(Object.fromEntries(columns.map(([name, value]) => [name, value(source, report)])));
+    }
+    return { ...report, schema: REPORT_TEMPLATE_SCHEMA, template, template_label: REPORT_TEMPLATES.get(template).label,
+      template_scope: REPORT_TEMPLATES.get(template).scope, columns: columns.map(([name]) => name),
+      notes: ['缺测表示该快照没有该组数据，指标和差值留空。', '无数据或待评估不等同于健康率 0%，请结合已评估来源数判断。'], groups };
+  }
+
+  function comparisonRow(group, baseline, sample) {
+    const status = group === null ? '组名歧义' : !group ? '未匹配' : !group.members.size ? '空分组' : !sample ? '未勾选'
+      : baseline.status === '缺测' || sample.status === '缺测' ? '缺测'
+      : baseline.health_percent === null || sample.health_percent === null ? '待评估' : '已评估';
+    const values = point => Object.fromEntries(SNAPSHOT_FIELDS.map(field => [field, point[field]]));
+    return {
+      group: sample ? group.name : baseline.group,
+      group_type: baseline.group_type,
+      status,
+      file: values(baseline),
+      current: sample ? values(sample) : null,
+      delta: !sample || status === '缺测' ? null : {
+        healthy_sources: sample.healthy_sources - baseline.healthy_sources,
+        assessed_sources: sample.assessed_sources - baseline.assessed_sources,
+        unknown_sources: sample.unknown_sources - baseline.unknown_sources,
+        health_percentage_points: status === '待评估' ? null : sample.health_percent - baseline.health_percent,
+      },
+    };
+  }
+
+  function snapshotLabel(sample) {
+    if (!sample || sample.status === '缺测') return '缺测';
+    const percent = sample.health_percent === null ? '待评估' : `${sample.health_percent}%`;
+    return `${percent}（健康 ${sample.healthy_sources} / 已评估 ${sample.assessed_sources}，待评估 ${sample.unknown_sources}）`;
+  }
+
+  function snapshotDifference({ status, delta }) {
+    if (!delta) return {
+      '缺测': '缺少快照，无法计算差值。',
+      '组名歧义': 'CSV 组名有歧义，请改用 JSON 文件。',
+      '未匹配': '本页没有同名同类型分组。',
+      '空分组': '本页对应分组为空。',
+      '未勾选': '勾选本页对应分组后可对比。',
+    }[status];
+    const signed = value => value > 0 ? `+${value}` : String(value);
+    const rate = delta.health_percentage_points === null
+      ? '健康率待评估' : `健康率 ${signed(delta.health_percentage_points)} 个百分点`;
+    return `${rate} · 健康 ${signed(delta.healthy_sources)} · 已评估 ${signed(delta.assessed_sources)} · 待评估 ${signed(delta.unknown_sources)}`;
+  }
+
+  function trendReader(panel, layout, groups, box) {
+    const section = create('div');
+    section.className = 'source-card-trend-reader';
+    const label = create('label');
+    label.textContent = '回读对比 · 选择本面板导出的 CSV 或 JSON（最多 64 KiB，仅本页读取）';
+    const file = create('input');
+    file.dataset.sourceCardRead = 'file';
+    file.type = 'file';
+    file.accept = '.csv,.json';
+    label.appendChild(file);
+    const clear = create('button');
+    clear.type = 'button';
+    clear.className = 'btn btn-ghost btn-sm';
+    clear.dataset.sourceCardRead = 'clear';
+    clear.textContent = '清除对比文件';
+    const status = create('span');
+    status.setAttribute('role', 'status');
+    const selectors = create('div');
+    selectors.className = 'source-card-trend-selectors';
+    const reportActions = create('div');
+    reportActions.className = 'source-card-trend-report';
+    const reportHint = create('span');
+    reportHint.id = `source-card-report-scope-${++groupSequence}`;
+    reportHint.setAttribute('aria-live', 'polite');
+    const templateLabel = create('label');
+    templateLabel.textContent = '对比报告模板';
+    const template = create('select');
+    template.className = 'input source-card-layout-select';
+    template.dataset.sourceCardRead = 'report-template';
+    template.setAttribute('data-source-card-report-template', 'true');
+    template.setAttribute('aria-describedby', reportHint.id);
+    for (const [key, { label }] of REPORT_TEMPLATES) {
+      const option = create('option');
+      option.value = key;
+      option.textContent = label;
+      template.appendChild(option);
+    }
+    templateLabel.appendChild(template);
+    const preview = create('details');
+    const columnCount = create('summary');
+    const columnNames = create('code');
+    preview.append(columnCount, columnNames);
+    const shareDetails = create('details');
+    shareDetails.className = 'source-card-report-sharing';
+    const shareSummary = create('summary');
+    shareSummary.textContent = '分享报告模板';
+    const shareHelp = create('p');
+    shareHelp.textContent = '分享码仅包含模板标识、字段与差异定义，不含快照、分组名称、账号或来源数据。复制下方代码发送给其他面板用户。';
+    const createShareCode = create('button');
+    createShareCode.type = 'button';
+    createShareCode.className = 'btn btn-ghost btn-sm';
+    createShareCode.dataset.sourceCardRead = 'share-template-create';
+    createShareCode.textContent = '生成当前模板分享码';
+    const shareCodeLabel = create('label');
+    shareCodeLabel.textContent = '模板分享码';
+    const shareCode = create('textarea');
+    shareCode.className = 'input';
+    shareCode.dataset.sourceCardRead = 'share-template-code';
+    shareCode.setAttribute('aria-label', '只读的对比报告模板分享码');
+    shareCode.setAttribute('readonly', '');
+    shareCode.readOnly = true;
+    shareCode.maxLength = REPORT_TEMPLATE_SHARE_LIMIT;
+    shareCode.rows = 3;
+    shareCode.spellcheck = false;
+    shareCodeLabel.appendChild(shareCode);
+    const copyShare = create('button');
+    copyShare.type = 'button';
+    copyShare.className = 'btn btn-ghost btn-sm';
+    copyShare.dataset.sourceCardRead = 'share-template-copy';
+    copyShare.textContent = '复制模板码';
+    copyShare.disabled = true;
+    const shareStatus = create('span');
+    shareStatus.setAttribute('role', 'status');
+    const importCodeLabel = create('label');
+    importCodeLabel.textContent = '粘贴他人分享的模板码';
+    const importCode = create('textarea');
+    importCode.className = 'input';
+    importCode.dataset.sourceCardRead = 'share-template-import-code';
+    importCode.setAttribute('aria-label', '粘贴对比报告模板分享码');
+    importCode.maxLength = REPORT_TEMPLATE_SHARE_LIMIT;
+    importCode.spellcheck = false;
+    importCode.autocomplete = 'off';
+    importCode.rows = 3;
+    importCodeLabel.appendChild(importCode);
+    const previewImport = create('button');
+    previewImport.type = 'button';
+    previewImport.className = 'btn btn-ghost btn-sm';
+    previewImport.dataset.sourceCardRead = 'share-template-preview';
+    previewImport.textContent = '验证并预览模板';
+    const applyImport = create('button');
+    applyImport.type = 'button';
+    applyImport.className = 'btn btn-ghost btn-sm';
+    applyImport.dataset.sourceCardRead = 'share-template-apply';
+    applyImport.textContent = '应用导入模板';
+    applyImport.disabled = true;
+    const importPreview = create('span');
+    importPreview.dataset.sourceCardRead = 'share-template-preview-result';
+    importPreview.setAttribute('role', 'status');
+    shareDetails.append(shareSummary, shareHelp, createShareCode, shareCodeLabel, copyShare, shareStatus,
+      importCodeLabel, previewImport, importPreview, applyImport);
+    reportActions.append(templateLabel, reportHint, preview, shareDetails);
+    const reportStatus = create('span');
+    reportStatus.setAttribute('role', 'status');
+    const rows = create('ol');
+    rows.setAttribute('aria-label', '当前快照相对文件快照的变化');
+    rows.setAttribute('aria-live', 'polite');
+    section.append(label, clear, status, selectors, rows, reportActions);
+    panel.appendChild(section);
+    let request = 0;
+    let pending = false;
+    let comparison;
+    const current = () => box.isConnected && layoutStates.get(box) === layout && section.isConnected && panel.contains(section);
+    const reportButtons = [];
+    let sourceReport;
+    let selectedReport;
+    let importedTemplate = null;
+    function resetSharing() {
+      shareCode.value = '';
+      copyShare.disabled = true;
+      shareStatus.textContent = '';
+      importCode.value = '';
+      importPreview.textContent = '';
+      importedTemplate = null;
+      applyImport.disabled = true;
+    }
+    template.addEventListener('change', () => {
+      if (!current() || !section.contains(template) || !layout.trendFile) return;
+      if (!pending && REPORT_TEMPLATES.has(template.value)) layout.trendFile.template = template.value;
+      const generated = Boolean(shareCode.value);
+      resetSharing();
+      if (generated) shareStatus.textContent = '当前模板已更改；如需分享，请重新生成分享码。';
+      updateReport();
+    });
+    createShareCode.addEventListener('click', () => {
+      if (!current() || pending || !layout.trendFile || !section.contains(createShareCode)) return;
+      const code = reportTemplateShareCode(layout.trendFile.template || 'full');
+      if (!code) {
+        shareStatus.textContent = '无法生成模板分享码，请重新选择模板。';
+        return;
+      }
+      shareCode.value = code;
+      copyShare.disabled = false;
+      shareCode.focus();
+      shareCode.select?.();
+      shareStatus.textContent = '已生成模板分享码。代码仅包含模板配置，可用键盘复制后发送。';
+    });
+    copyShare.addEventListener('click', async () => {
+      const code = shareCode.value;
+      if (!current() || pending || !layout.trendFile || !code || !section.contains(copyShare) ||
+          code !== reportTemplateShareCode(layout.trendFile.template || 'full')) return;
+      try {
+        await navigator.clipboard.writeText(code);
+        if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
+      } catch {
+        if (!current() || code !== shareCode.value) return;
+        shareCode.focus();
+        shareCode.select?.();
+        shareStatus.textContent = '无法自动复制，请手动复制已选中的模板码。';
+      }
+    });
+    importCode.addEventListener('input', () => {
+      importedTemplate = null;
+      applyImport.disabled = true;
+      importPreview.textContent = '';
+    });
+    previewImport.addEventListener('click', () => {
+      if (!current() || pending || !layout.trendFile || !section.contains(previewImport)) return;
+      importedTemplate = parseReportTemplateShareCode(importCode.value);
+      if (!importedTemplate) {
+        importPreview.textContent = '分享码无效、内容超限或模板版本不兼容；当前模板未更改。';
+        applyImport.disabled = true;
+        return;
+      }
+      importPreview.textContent = `预览：${importedTemplate.label} · ${importedTemplate.scope} · ${importedTemplate.columns.length} 列。不包含报告数据；应用后会按本页当前快照重新计算。`;
+      applyImport.disabled = !layout.trendFile || pending || !sourceReport?.groups.some(row => row.current && row.status !== '空分组');
+    });
+    applyImport.addEventListener('click', () => {
+      if (!current() || pending || !layout.trendFile || !importedTemplate || applyImport.disabled || !section.contains(applyImport)) return;
+      if (parseReportTemplateShareCode(importCode.value)?.template !== importedTemplate.template) {
+        importedTemplate = null;
+        applyImport.disabled = true;
+        importPreview.textContent = '分享码已更改，请重新验证。';
+        return;
+      }
+      const { template: key, label } = importedTemplate;
+      layout.trendFile.template = key;
+      resetSharing();
+      updateReport();
+      importPreview.textContent = `已应用“${label}”；报告已按当前快照和分组重新计算。`;
+      shareStatus.textContent = '模板已应用；原始趋势文件和本页数据未更改。';
+    });
+    for (const format of ['csv', 'json']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardRead = `report-${format}`;
+      button.textContent = `导出 ${format.toUpperCase()} 对比报告`;
+      button.setAttribute('aria-describedby', reportHint.id);
+      button.addEventListener('click', () => {
+        if (!current() || pending || button.disabled || !section.contains(button) || !selectedReport) return;
+        try {
+          const started = downloadTrend(format, selectedReport);
+          reportStatus.textContent = started ? `已发起 ${format.toUpperCase()} 对比报告下载。` : '当前浏览器不支持文件下载。';
+        } catch {
+          reportStatus.textContent = '对比报告导出失败，请检查浏览器下载权限后重试。';
+        }
+      });
+      reportActions.appendChild(button);
+      reportButtons.push(button);
+    }
+    reportActions.appendChild(reportStatus);
+
+    function updateReport(report = sourceReport) {
+      sourceReport = report;
+      const key = layout.trendFile?.template || 'full';
+      const { label, scope } = REPORT_TEMPLATES.get(key);
+      template.value = key;
+      template.disabled = !layout.trendFile || pending;
+      selectedReport = report && !pending ? reportTemplateData(report, key) : null;
+      reportActions.hidden = !layout.trendFile;
+      reportStatus.textContent = '';
+      preview.hidden = !selectedReport;
+      const columns = comparisonColumns(key);
+      columnCount.textContent = `预览 CSV 的 ${columns.length} 列（JSON ${key === 'full' ? '按快照分层' : '按组平铺'}）`;
+      columnNames.textContent = columns.map(([name]) => name).join(', ');
+      const count = selectedReport?.groups.length || 0;
+      const matched = report?.groups.some(row => row.current && row.status !== '空分组') || false;
+      template.disabled = !layout.trendFile || pending || !matched;
+      createShareCode.disabled = !layout.trendFile || pending;
+      previewImport.disabled = createShareCode.disabled;
+      applyImport.disabled = !importedTemplate || !layout.trendFile || pending || !matched;
+      for (const button of reportButtons) button.disabled = !count || !matched;
+      if (pending) {
+        reportHint.textContent = '正在读取文件，暂不可导出对比报告。';
+        return;
+      }
+      if (!report) {
+        reportHint.textContent = '请先勾选本页分组，再导出对比报告。';
+        return;
+      }
+      if (!matched) {
+        reportHint.textContent = '当前快照没有可匹配的本页分组，模板导出已禁用；请切换快照、文件或勾选本页分组。';
+        return;
+      }
+      const paired = report.groups.filter(row => row.delta).length;
+      const range = `文件第 ${report.file.sample_index} 次 → 本页第 ${report.current.sample_index} 次`;
+      const totals = key === 'full' ? `${report.groups.length} 组中 ${paired} 组可计算数量差` : `导出 ${count}/${report.groups.length} 组`;
+      const names = selectedReport.groups.map(row => `${row.group}（${row.group_type}）`).join('、');
+      const included = count ? `包含 ${names}，不含来源明细。` : '无匹配分组，请调整快照、勾选范围或切换模板。';
+      reportHint.textContent = `${range} · ${totals}。${label} · ${scope}。${included}缺测表示该快照没有样本，待评估表示无已评估数据。无数据或无法计算时 CSV 留空、JSON 为 null，0 为实际值。`;
+    }
+
+    function selector(kind, title, times, index, change) {
+      const field = create('label');
+      field.textContent = title;
+      const select = create('select');
+      select.className = 'input source-card-layout-select';
+      select.dataset.sourceCardRead = kind;
+      for (const [offset, time] of times.entries()) {
+        const option = create('option');
+        option.value = String(offset + 1);
+        option.textContent = `第 ${offset + 1} 次 · ${time ? time.replace('T', ' ').replace('Z', ' UTC') : '时间未知'}`;
+        select.appendChild(option);
+      }
+      if (!times.length) {
+        const empty = create('option');
+        empty.textContent = '请先勾选分组';
+        select.appendChild(empty);
+        select.disabled = true;
+      } else select.value = String(index);
+      select.addEventListener('change', () => {
+        const next = Number(select.value);
+        if (current() && selectors.contains(select) && integer(next) && next > 0 && next <= times.length) change(next);
+      });
+      field.appendChild(select);
+      selectors.appendChild(field);
+    }
+
+    function redraw(next = comparison) {
+      comparison = next;
+      const data = layout.trendFile;
+      clear.hidden = !data && !pending;
+      selectors.replaceChildren();
+      rows.replaceChildren();
+      if (!data) return updateReport(null);
+      const local = trendExportData(comparison, groups);
+      const times = local.samples.slice(0, comparison.times.length).map(sample => sample.observed_at_utc);
+      let localIndex = times.length;
+      const matches = new Map();
+      for (const group of groups.values()) {
+        const name = data.csv ? csvText(group.name) : group.name;
+        const key = group.custom ? customGroupKey(name) : autoGroupKey(name);
+        matches.set(key, matches.has(key) ? null : group);
+      }
+      function compare() {
+        rows.replaceChildren();
+        const reportGroups = [];
+        for (const [key, series] of data.series) {
+          const group = matches.get(key);
+          const baseline = series.samples.get(data.index);
+          const sample = group && local.samples.find(row => row.sample_index === localIndex && row.group === group.name && row.group_type === baseline.group_type);
+          const row = comparisonRow(group, baseline, sample);
+          reportGroups.push(row);
+          const item = create('li');
+          const heading = create('strong');
+          heading.textContent = groupLabel(sample ? group : series);
+          const past = create('span');
+          past.textContent = `文件 · ${snapshotLabel(baseline)}`;
+          const result = create('span');
+          item.append(heading, past);
+          if (sample) {
+            const present = create('span');
+            present.textContent = `本页 · ${snapshotLabel(sample)}`;
+            item.appendChild(present);
+          }
+          result.textContent = snapshotDifference(row);
+          item.appendChild(result);
+          rows.appendChild(item);
+        }
+        updateReport(!localIndex ? null : {
+          schema: TREND_REPORT_SCHEMA,
+          direction: '本页减文件',
+          file: { format: data.csv ? 'csv' : 'json', window: data.window, sample_index: data.index, observed_at_utc: data.times[data.index - 1] },
+          current: { window: local.window, sample_index: localIndex, observed_at_utc: times[localIndex - 1] },
+          groups: reportGroups,
+        });
+      }
+      selector('baseline', `${data.csv ? 'CSV' : 'JSON'} 文件 · ${data.window}`, data.times, data.index, index => { data.index = index; compare(); });
+      selector('current', `本页 · ${local.window}`, times, localIndex, index => { localIndex = index; compare(); });
+      const hint = create('span');
+      hint.textContent = '差值为本页减去文件。按组名和类型匹配，成员可能已改变。';
+      selectors.appendChild(hint);
+      compare();
+    }
+
+    clear.addEventListener('click', () => {
+      if (!current()) return;
+      request++;
+      pending = false;
+      resetSharing();
+      delete layout.trendFile;
+      redraw();
+      status.textContent = '已清除对比文件。';
+      file.focus();
+    });
+    file.addEventListener('change', async () => {
+      const selected = file.files?.[0];
+      if (!selected || !current()) return;
+      const token = ++request;
+      file.value = '';
+      pending = true;
+      resetSharing();
+      updateReport();
+      clear.hidden = false;
+      status.textContent = '正在读取文件…';
+      let data;
+      let message = '读取失败，请重新选择文件。';
+      if (!integer(selected.size) || !selected.size || selected.size > TREND_FILE_LIMIT) message = '请选择非空且不超过 64 KiB 的趋势文件。';
+      else {
+        try {
+          const text = await selected.text();
+          if (!current() || token !== request) return;
+          message = '趋势文件格式不符、分组重复或数据不一致，请重新导出 CSV 或 JSON。';
+          if (typeof text === 'string' && text.length <= TREND_FILE_LIMIT) data = parseTrendFile(text.trim());
+        } catch {}
+      }
+      if (!current() || token !== request) return;
+      pending = false;
+      if (data) {
+        layout.trendFile = data;
+        redraw();
+        status.textContent = `已读取 ${data.series.size} 组、${data.times.length} 次快照。`;
+      } else {
+        clear.hidden = !layout.trendFile;
+        updateReport();
+        status.textContent = message + (layout.trendFile ? '仍显示上次读取的文件。' : '');
+      }
+    });
+    return redraw;
+  }
+
+  function drawComparison(result, groups, { times, lines, minutes }) {
+    const summary = create('figcaption');
+    result.replaceChildren(summary);
+    if (lines.length < 2) {
+      summary.textContent = [...groups.values()].filter(group => group.members.size).length < 2
+        ? '有来源的分组不足两个，添加或分配来源后可对比。' : '请选择至少两个有来源的分组进行对比。';
+      return;
+    }
+    const timestamps = times.map(trendTime);
+    const available = lines.filter(line => line.samples.some(point => point && point.percent !== null));
+    const period = `${COMPARE_WINDOWS.get(minutes)} · ${timestamps.length} 次快照`;
+    if (!available.length) {
+      summary.textContent = `${period} · 所选分组都没有已评估的来源。`;
+      return;
+    }
+    const guidance = timestamps.length === 1 ? '仅 1 次快照，可扩大时间窗或刷新来源。' : '按刷新顺序等距对齐，缺测和待评估处断线。';
+    summary.textContent = `${period} · ${available.length}/${lines.length} 组有数据。纵轴为健康率 0–100%。${guidance}`;
+    const svg = trendPlot(`分组健康对比，纵轴 0 至 100%，横轴依次为 ${timestamps.join('、')}。各组数值见图例。`);
+    const range = create('p');
+    range.textContent = timestamps.length === 1 ? timestamps[0] : `${timestamps[0]} → ${timestamps.at(-1)}`;
+    result.append(svg, range);
+    for (const [index, { key, samples }] of lines.entries()) {
+      const [style, dash] = COMPARE_LINES[index];
+      const legend = create('p');
+      const label = create('strong');
+      label.className = `source-card-series-${index}`;
+      label.textContent = `${style} · ${groupLabel(groups.get(key))}`;
+      const values = create('span');
+      values.textContent = samples.map(point => !point ? '缺测' : point.percent === null ? '待评估' : `${point.percent}%`).join(' → ');
+      legend.append(label, values);
+      result.appendChild(legend);
+      const series = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      series.setAttribute('class', label.className);
+      series.dataset.sourceCardSeries = key;
+      plotSeries(series, samples, dash);
+      svg.appendChild(series);
+    }
+  }
+
+  function renderComparison(overview, layout, groups, box) {
+    const panel = overview.querySelector('.source-card-comparison');
+    const keys = [...groups.values()].filter(group => group.members.size).map(group => group.key);
+    const previous = panel.contains(document.activeElement) ? document.activeElement : null;
+    panel.hidden = !groups.size;
+    const title = create('legend');
+    title.textContent = `健康趋势对比 · 选择 2–${COMPARE_LINES.length} 组，单组也可导出`;
+    const period = create('label');
+    period.className = 'source-card-layout-label';
+    period.textContent = '从最新快照回看';
+    const select = create('select');
+    select.className = 'input source-card-layout-select';
+    select.dataset.sourceCardWindow = 'true';
+    for (const [minutes, label] of COMPARE_WINDOWS) {
+      const option = create('option');
+      option.value = String(minutes);
+      option.textContent = label;
+      select.appendChild(option);
+    }
+    select.value = String(layout.compareMinutes || 0);
+    period.appendChild(select);
+    const picks = create('div');
+    picks.className = 'source-card-compare-choices';
+    const inputs = new Map();
+    const selected = layout.compareKeys || new Set(keys.slice(0, 2));
+    for (const key of selected) if (!groups.get(key)?.members.size) selected.delete(key);
+    if (selected.size >= 2) layout.compareKeys = selected;
+    for (const key of keys) {
+      const label = create('label');
+      label.className = 'source-card-pick';
+      const input = create('input');
+      input.type = 'checkbox';
+      input.dataset.sourceCardCompare = key;
+      const text = create('span');
+      text.textContent = groupLabel(groups.get(key));
+      label.append(input, text);
+      picks.appendChild(label);
+      inputs.set(key, input);
+    }
+    const result = create('figure');
+    result.setAttribute('aria-live', 'polite');
+    const actions = create('div');
+    actions.className = 'source-card-trend-export';
+    const scope = create('span');
+    scope.id = `source-card-export-scope-${++groupSequence}`;
+    const status = create('span');
+    status.setAttribute('role', 'status');
+    const buttons = new Map();
+    let comparison;
+    actions.appendChild(scope);
+    for (const format of ['csv', 'json']) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardExport = format;
+      button.textContent = `导出 ${format.toUpperCase()}`;
+      button.setAttribute('aria-describedby', scope.id);
+      button.addEventListener('click', () => {
+        if (button.disabled || !button.isConnected || !box.isConnected || layoutStates.get(box) !== layout || !panel.contains(button)) return;
+        try {
+          const started = downloadTrend(format, trendExportData(comparison, groups));
+          status.textContent = started ? `已发起 ${format.toUpperCase()} 下载。` : '当前浏览器不支持文件下载。';
+        } catch {
+          status.textContent = '导出失败，请检查浏览器下载权限后重试。';
+        }
+      });
+      actions.appendChild(button);
+      buttons.set(format, button);
+    }
+    panel.replaceChildren(title, period, picks, result, actions, status);
+    const updateReader = trendReader(panel, layout, groups, box);
+    function redraw() {
+      for (const [key, input] of inputs) {
+        input.checked = selected.has(key);
+        input.disabled = !input.checked && selected.size >= COMPARE_LINES.length;
+      }
+      comparison = compareSeries(layout, selected, layout.compareMinutes || 0);
+      drawComparison(result, groups, comparison);
+      updateReader(comparison);
+      status.textContent = '';
+      const count = comparison.times.length;
+      for (const button of buttons.values()) button.disabled = !count;
+      const range = selected.size === 1 ? groupLabel(groups.get(comparison.lines[0].key)) : `所选 ${selected.size} 组`;
+      scope.textContent = count
+        ? `仅导出${range} · ${COMPARE_WINDOWS.get(comparison.minutes)} · ${count} 次快照（UTC）。含组名与健康统计，不含来源和节点明细。`
+        : '勾选至少一个有来源的分组即可导出。';
+    }
+    picks.addEventListener('change', event => {
+      const input = event.target;
+      const key = input.dataset.sourceCardCompare;
+      if (inputs.get(key) !== input || !panel.contains(picks)) return;
+      if (!input.checked) selected.delete(key);
+      else if (selected.size < COMPARE_LINES.length) selected.add(key);
+      layout.compareKeys = selected;
+      redraw();
+    });
+    select.addEventListener('change', () => {
+      const minutes = Number(select.value);
+      if (!panel.contains(select) || !COMPARE_WINDOWS.has(minutes)) return;
+      layout.compareMinutes = minutes;
+      redraw();
+    });
+    redraw();
+    if (previous && overview.open) {
+      const control = inputs.get(previous.dataset.sourceCardCompare) || buttons.get(previous.dataset.sourceCardExport)
+        || [...panel.querySelectorAll('[data-source-card-read]')].find(node => node.dataset.sourceCardRead === previous.dataset.sourceCardRead);
+      (control && !control.disabled && !control.hidden ? control : select).focus();
+    }
+  }
+
+  function renderGroupOverview(box, layout, byId) {
+    const overview = box.parentNode?.querySelector?.('[data-source-card-overview]');
+    if (!overview) return;
+    const rows = overview.querySelector('.source-card-overview-rows');
+    const groups = groupStatistics(layout, byId);
+    sampleGroupTrends(layout, groups);
+    renderComparison(overview, layout, groups, box);
+    overview.querySelector('summary').textContent = `分组统计概览 · ${groups.size} 组`;
+    rows.replaceChildren();
+    for (const group of groups.values()) {
+      const row = create('li');
+      row.dataset.sourceCardStats = group.key;
+      const label = create('strong');
+      label.textContent = groupLabel(group);
+      row.appendChild(label);
+      const counts = create('span');
+      const size = group.members.size;
+      if (!size) {
+        counts.textContent = '空分组';
+        row.appendChild(counts);
+      } else {
+        const references = group.references ? `（含 ${group.references} 个引用）` : '';
+        const nodes = !group.nodeSources ? '未知' : integer(group.nodes) ? group.nodes : '超出安全范围';
+        counts.textContent = `${size} 个来源${references} · 节点 ${nodes}（${group.nodeSources}/${size} 个来源已知）`;
+        const health = create('span');
+        health.className = 'source-card-overview-health';
+        health.textContent = `健康 ${group.healthy} · 需关注 ${group.attention} · 已到期 ${group.expired} · 同步过久 ${group.stale} · 待评估 ${group.unknown}`;
+        const quota = create('span');
+        quota.textContent = quotaSummary(group);
+        row.append(counts, health, quota);
+      }
+      row.appendChild(renderGroupTrend(group, layout.trends.get(group.key)));
+      rows.appendChild(row);
+    }
+  }
+
+  function restoreCardsToBox(box, cards) {
+    for (const card of cards) { card.remove?.(); box.appendChild(card); }
+    for (const group of [...box.querySelectorAll('.source-card-group')]) group.remove();
+  }
+
+  function applyLayout(box, subscriptions) {
+    const layout = layoutFor(box);
+    const cards = orderedCards(box, layout);
+    restoreCardsToBox(box, cards);
+    const byId = new Map(subscriptions.map(source => [safeId(source?.id), source]));
+    renderGroupOverview(box, layout, byId);
+    if (!cards.length) return;
+    if (!layout.grouped) return;
+    const groups = new Map();
+    function contentFor({ key, name: groupName, custom }) {
+      let group = groups.get(key);
+      if (!group) {
+        group = create('section');
+        group.className = 'source-card-group';
+        group.dataset.group = groupName;
+        group.dataset.groupKey = key;
+        const heading = create('div');
+        heading.className = 'source-card-group-heading';
+        const toggle = create('button');
+        toggle.type = 'button';
+        toggle.className = 'source-card-group-title';
+        toggle.dataset.sourceCardCollapse = key;
+        toggle.id = `source-card-group-${++groupSequence}`;
+        toggle.textContent = groupName;
+        toggle.setAttribute('aria-expanded', String(!layout.collapsed.includes(key)));
+        const content = create('div');
+        content.className = 'source-card-group-content';
+        content.id = `${toggle.id}-content`;
+        content.hidden = layout.collapsed.includes(key);
+        toggle.setAttribute('aria-controls', content.id);
+        heading.appendChild(toggle);
+        if (custom) {
+          const marker = create('span');
+          marker.className = 'source-card-custom-group-label';
+          marker.textContent = '自定义';
+          heading.appendChild(marker);
+        }
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-labelledby', toggle.id);
+        group.append(heading, content);
+        groups.set(key, content);
+        box.appendChild(group);
+      }
+      return groups.get(key);
+    }
+    const originals = new Map();
+    for (const card of cards) {
+      const id = safeId(card.dataset?.id);
+      originals.set(id, card);
+      card.remove?.();
+      contentFor(assignedGroup(layout, byId.get(id), layout.snapshotAt)).appendChild(card);
+    }
+    for (const [name, members] of layout.references) {
+      for (const id of members) {
+        const card = originals.get(id);
+        if (!card || !byId.has(id)) continue;
+        const content = contentFor({ key: customGroupKey(name), name, custom: true });
+        const row = create('div');
+        row.className = 'source-card-reference';
+        row.dataset.sourceCardReference = id;
+        const label = safeId(byId.get(id).name) || id;
+        const locate = create('button');
+        locate.type = 'button'; locate.className = 'btn btn-ghost btn-sm';
+        locate.textContent = `定位原卡 · ${label}`;
+        locate.addEventListener('click', () => {
+          if (card.parentNode.hidden) card.closest('.source-card-group')?.querySelector('[data-source-card-collapse]')?.click();
+          card.focus();
+        });
+        const remove = create('button');
+        remove.type = 'button'; remove.className = 'btn btn-ghost btn-sm';
+        remove.textContent = '移除引用';
+        remove.setAttribute('aria-label', `从“${name}”移除 ${label} 的引用`);
+        remove.addEventListener('click', () => {
+          layout.references.set(name, members.filter(member => member !== id));
+          applyLayout(box, subscriptions);
+          const toggle = [...box.querySelectorAll('[data-source-card-collapse]')].find(button => button.dataset.sourceCardCollapse === customGroupKey(name));
+          (toggle || box.parentNode.querySelectorAll('[data-source-card-rename-value]')[layout.groups.indexOf(name)])?.focus();
+          saveGroupLayout(box, layout, `已从“${name}”移除引用，原卡保留。`);
+        });
+        row.append(locate, remove);
+        content.appendChild(row);
+      }
+    }
+  }
+
+  function refreshPositions(box) {
+    const scopes = layoutFor(box).grouped ? box.querySelectorAll('.source-card-group-content') : [box];
+    for (const scope of scopes) {
+      const cards = scope.querySelectorAll('.sub-source');
+      cards.forEach((card, index) => {
+        const state = cardStates.get(card);
+        if (!state) return;
+        state.position = index + 1;
+        card.setAttribute('aria-posinset', String(index + 1));
+        card.setAttribute('aria-setsize', String(cards.length));
+        card.setAttribute('aria-label', `订阅来源 ${index + 1}，${state.healthLabel || '待评估'}`);
+        state.trigger?.setAttribute('aria-label', `打开订阅来源 ${index + 1} 快捷操作`);
+        state.moveUp.disabled = index === 0;
+        state.moveDown.disabled = index === cards.length - 1;
+      });
+    }
+  }
+
+  function announceLayout(box, message) {
+    const status = box.parentNode?.querySelector?.('[data-source-card-layout-status]');
+    if (status && status.textContent !== message) status.textContent = message;
+  }
+
+  function moveCard(box, card, direction, target) {
+    const layout = layoutFor(box);
+    if (target && card.parentNode !== target.parentNode) {
+      announceLayout(box, '仅限组内排序，跨组排序请切换到平铺。');
+      return;
+    }
+    const cards = [...card.parentNode.querySelectorAll('.sub-source')];
+    const from = cards.indexOf(card);
+    let to = target ? cards.indexOf(target) : from + (direction === 'up' ? -1 : 1);
+    if (target && from < to) to--;
+    if (from < 0 || to < 0 || to >= cards.length) return;
+    if (from === to) {
+      announceLayout(box, '已在目标位置，顺序未变。');
+      return;
+    }
+    const ids = cards.map(item => safeId(item.dataset.id));
+    const members = new Set(ids);
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    let next = 0;
+    layout.order = layout.order.map(id => members.has(id) ? ids[next++] : id);
+    writeLayout(layout);
+    applyLayout(box, layout.sources || []);
+    refreshPositions(box);
+    announceLayout(box, `已移至${layout.grouped ? '组内' : ''}第 ${to + 1} 位，共 ${cards.length} 项。`);
+    const control = direction && card.querySelector(`[data-source-card-move="${direction}"]`);
+    (control && !control.disabled ? control : card).focus?.({ preventScroll: true });
+  }
+
+  function renderGroupManager(box, toolbar, layout) {
+    const list = toolbar?.querySelector?.('[data-source-card-custom-groups]');
+    if (!list) return;
+    const target = toolbar.querySelector('[data-source-card-batch-target]');
+    const previous = layout.batchTarget;
+    target.replaceChildren();
+    for (const name of [...layout.groups, '']) {
+      const option = create('option');
+      option.value = name;
+      option.textContent = name || '恢复自动分组';
+      target.appendChild(option);
+    }
+    target.value = previous === '' || layout.groups.includes(previous) ? previous : layout.groups[0] || '';
+    if (!layout.groups.length) layout.selected.clear();
+    refreshSelection(box, toolbar, layout);
+    list.replaceChildren();
+    list.hidden = !layout.groups.length;
+    for (const name of layout.groups) {
+      const row = create('div');
+      row.className = 'source-card-custom-group-row';
+      const input = create('input');
+      input.type = 'text'; input.maxLength = 40; input.value = name;
+      input.className = 'input source-card-group-name'; input.dataset.sourceCardRenameValue = name;
+      input.setAttribute('aria-label', `重命名自定义分组 ${name}`);
+      const rename = create('button'); rename.type = 'button'; rename.className = 'btn btn-ghost btn-sm';
+      rename.dataset.sourceCardRename = name; rename.textContent = '重命名';
+      const copy = create('button'); copy.type = 'button'; copy.className = 'btn btn-ghost btn-sm';
+      copy.dataset.sourceCardCopyGroup = name; copy.textContent = '复制分组';
+      copy.setAttribute('aria-label', `复制“${name}”分组和成员引用`);
+      const remove = create('button'); remove.type = 'button'; remove.className = 'btn btn-ghost btn-sm';
+      remove.dataset.sourceCardDeleteGroup = name; remove.textContent = '删除分组';
+      remove.setAttribute('aria-label', `删除分组 ${name}，组内原卡返回自动分组，引用移除`);
+      row.append(input, rename, copy, remove); list.appendChild(row);
+    }
+  }
+
+  function refreshSelection(box, toolbar, layout) {
+    const batch = toolbar?.querySelector('[data-source-card-batch]');
+    if (!batch) return;
+    batch.hidden = !layout.groups.length;
+    const count = layout.selected.size;
+    batch.querySelector('[data-source-card-batch-count]').textContent = `已选 ${count} / ${layout.order.length}`;
+    batch.querySelector('[data-source-card-batch-apply]').disabled = !count;
+    batch.querySelector('[data-source-card-batch-clear]').disabled = !count;
+    for (const input of box.querySelectorAll('[data-source-card-pick]')) {
+      input.parentNode.hidden = batch.hidden;
+      input.checked = layout.selected.has(input.dataset.sourceCardPick);
+    }
+  }
+
+  function assignCards(layout, ids, group) {
+    if (group && !layout.groups.includes(group)) return false;
+    const assigned = new Set(Object.keys(layout.assignments));
+    if (group && new Set([...assigned, ...ids]).size > 500) return false;
+    for (const id of ids) {
+      if (group) layout.assignments[id] = group;
+      else delete layout.assignments[id];
+    }
+    if (layout.references.has(group)) {
+      layout.references.set(group, layout.references.get(group).filter(id => !ids.has(id)));
+    }
+    return true;
+  }
+
+  function moveSelection(box, toolbar, layout) {
+    const target = toolbar.querySelector('[data-source-card-batch-target]');
+    const group = target.value;
+    const count = layout.selected.size;
+    if (!count) return;
+    if (!assignCards(layout, layout.selected, group)) {
+      announceLayout(box, '批量移动未执行，请核对目标分组及 500 张卡片上限。');
+      return;
+    }
+    layout.selected.clear();
+    applyLayout(box, layout.sources);
+    refreshPositions(box);
+    refreshCardGroupSelects(box, layout);
+    refreshSelection(box, toolbar, layout);
+    target.focus();
+    saveGroupLayout(box, layout, `已将 ${count} 张卡片${group ? `移至“${group}”` : '恢复自动分组'}。`);
+  }
+
+  function copyGroup(box, toolbar, layout, original) {
+    if (!layout.groups.includes(original)) return;
+    if (layout.groups.length >= 20) return announceLayout(box, '最多创建 20 个自定义分组。');
+    const names = new Set(layout.groups.map(group => group.toLocaleLowerCase()));
+    let number = 1;
+    let name;
+    do {
+      const suffix = ` 副本${number === 1 ? '' : number}`;
+      name = original.slice(0, 40 - suffix.length).replace(/[\ud800-\udbff]$/, '') + suffix;
+      number++;
+    } while (names.has(name.toLocaleLowerCase()));
+    const originals = layout.order.filter(id => layout.assignments[id] === original);
+    const members = [...new Set([...originals, ...(layout.references.get(original) || [])])];
+    if (members.length > 500) return announceLayout(box, '每组最多复制 500 个成员。');
+    layout.groups.push(name);
+    layout.references.set(name, members);
+    layout.grouped = true;
+    toolbar.querySelector('[data-source-card-group-mode]').value = 'grouped';
+    renderGroupManager(box, toolbar, layout);
+    applyLayout(box, layout.sources);
+    refreshPositions(box);
+    refreshCardGroupSelects(box, layout);
+    toolbar.querySelectorAll('[data-source-card-rename-value]')[layout.groups.indexOf(name)]?.focus();
+    saveGroupLayout(box, layout, `已复制为“${name}”，包含 ${members.length} 个独立引用。原卡位置不变。`);
+  }
+
+  function validateGroupName(value, layout, original = '') {
+    const name = safeGroupName(value);
+    if (!name) return { error: '分组名称不能为空。' };
+    const duplicate = layout.groups.some(group => group !== original && group.toLocaleLowerCase() === name.toLocaleLowerCase());
+    if (duplicate) return { error: '已有同名分组。' };
+    if (!layout.groups.includes(original) && layout.groups.length >= 20) return { error: '最多创建 20 个自定义分组。' };
+    return { name };
+  }
+
+  function saveGroupLayout(box, layout, message) {
+    const saved = writeLayout(layout);
+    announceLayout(box, saved ? message : `${message}本地保存失败，仅本次有效。`);
+  }
+
+  function toggleGroup(box, key, button) {
+    const layout = layoutFor(box);
+    const collapsed = new Set(layout.collapsed);
+    if (collapsed.has(key)) collapsed.delete(key);
+    else collapsed.add(key);
+    layout.collapsed = [...collapsed];
+    const group = button.closest('.source-card-group');
+    const target = group?.querySelector('.source-card-group-content');
+    const isCollapsed = collapsed.has(key);
+    if (target) target.hidden = isCollapsed;
+    button.setAttribute('aria-expanded', String(!isCollapsed));
+    saveGroupLayout(box, layout, `${button.textContent}分组已${isCollapsed ? '折叠' : '展开'}。`);
+  }
+
+  function updateGroupSelect(select, source, layout) {
+    if (!select) return;
+    const id = safeId(source?.id);
+    const current = layout.assignments[id] && layout.groups.includes(layout.assignments[id]) ? layout.assignments[id] : '';
+    select.replaceChildren();
+    const automatic = create('option');
+    automatic.value = '';
+    automatic.textContent = `自动分组（${sourceGroup(source, layout.snapshotAt)}）`;
+    select.appendChild(automatic);
+    for (const name of layout.groups) {
+      const option = create('option');
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    }
+    select.value = current;
+    select.setAttribute('aria-label', `为 ${safeId(source?.name || source?.id) || '订阅源'}选择分组`);
+  }
+
+  function refreshCardGroupSelects(box, layout) {
+    const byId = new Map((layout.sources || []).map(source => [safeId(source?.id), source]));
+    for (const card of box.querySelectorAll('.sub-source')) {
+      const state = cardStates.get(card);
+      const source = byId.get(safeId(card.dataset?.id));
+      if (state?.groupSelect && source) updateGroupSelect(state.groupSelect, source, layout);
+    }
+  }
+
+  function changeCardGroup(box, card, source, value) {
+    const layout = layoutFor(box);
+    const id = safeId(source?.id || card?.dataset?.id);
+    const group = safeGroupName(value);
+    if (!assignCards(layout, new Set([id]), group)) {
+      refreshCardGroupSelects(box, layout);
+      return announceLayout(box, '移动未执行，请核对目标分组及 500 张卡片上限。');
+    }
+    applyLayout(box, layout.sources || []);
+    refreshPositions(box);
+    refreshCardGroupSelects(box, layout);
+    const next = card.parentNode.hidden ? card.closest('.source-card-group')?.querySelector('[data-source-card-collapse]') : card.querySelector('[data-source-card-group-select]');
+    next?.focus?.({ preventScroll: true });
+    saveGroupLayout(box, layout, group ? `已将订阅源移入“${group}”分组。` : '已恢复自动分组。');
+  }
+
+  function replaceGroup(layout, original, replacement) {
+    layout.groups = layout.groups.map(group => group === original ? replacement : group);
+    if (layout.batchTarget === original) layout.batchTarget = replacement;
+    if (layout.references.has(original) && original !== replacement) {
+      layout.references.set(replacement, layout.references.get(original));
+      layout.references.delete(original);
+    }
+    for (const [id, group] of Object.entries(layout.assignments)) {
+      if (group === original) layout.assignments[id] = replacement;
+    }
+    const oldKey = customGroupKey(original);
+    const newKey = customGroupKey(replacement);
+    layout.collapsed = layout.collapsed.map(key => key === oldKey ? newKey : key);
+  }
+
+  function removeGroup(layout, name) {
+    layout.groups = layout.groups.filter(group => group !== name);
+    if (layout.batchTarget === name) delete layout.batchTarget;
+    layout.references.delete(name);
+    for (const [id, group] of Object.entries(layout.assignments)) if (group === name) delete layout.assignments[id];
+    layout.collapsed = layout.collapsed.filter(key => key !== customGroupKey(name));
+  }
+
+  function handleGroupManagerClick(box, toolbar, target) {
+    const layout = layoutFor(box);
+    const copy = target.closest?.('[data-source-card-copy-group]');
+    if (copy) return copyGroup(box, toolbar, layout, copy.dataset.sourceCardCopyGroup);
+    if (target.closest?.('[data-source-card-create-group]')) {
+      const input = toolbar.querySelector('[data-source-card-new-group]');
+      const result = validateGroupName(input?.value, layout);
+      if (result.error) { announceLayout(box, result.error); input?.focus?.(); return; }
+      layout.groups.push(result.name);
+      input.value = '';
+      renderGroupManager(box, toolbar, layout);
+      renderGroupOverview(box, layout, new Map(layout.sources.map(source => [safeId(source?.id), source])));
+      refreshCardGroupSelects(box, layout);
+      saveGroupLayout(box, layout, `已创建“${result.name}”分组。`);
+      input.focus();
+      return;
+    }
+    const rename = target.closest?.('[data-source-card-rename]');
+    if (rename) {
+      const original = safeGroupName(rename.dataset.sourceCardRename);
+      const input = rename.parentNode?.querySelector?.('[data-source-card-rename-value]');
+      const result = validateGroupName(input?.value, layout, original);
+      if (result.error) { announceLayout(box, result.error); input?.focus?.(); return; }
+      replaceGroup(layout, original, result.name);
+      renderGroupManager(box, toolbar, layout);
+      applyLayout(box, layout.sources || []);
+      refreshPositions(box);
+      refreshCardGroupSelects(box, layout);
+      saveGroupLayout(box, layout, `已将分组重命名为“${result.name}”。`);
+      toolbar.querySelectorAll('[data-source-card-rename-value]')[layout.groups.indexOf(result.name)]?.focus();
+      return;
+    }
+    const remove = target.closest?.('[data-source-card-delete-group]');
+    if (remove) {
+      const name = safeGroupName(remove.dataset.sourceCardDeleteGroup);
+      removeGroup(layout, name);
+      renderGroupManager(box, toolbar, layout);
+      applyLayout(box, layout.sources || []);
+      refreshPositions(box);
+      refreshCardGroupSelects(box, layout);
+      saveGroupLayout(box, layout, `已删除“${name}”分组，组内原卡恢复自动分组，引用已移除。`);
+      toolbar.querySelector('[data-source-card-new-group]')?.focus();
+    }
+  }
+
+  function createLayoutToolbar(box) {
+    const parent = box.parentNode;
+    if (!parent || parent.querySelector?.('[data-source-card-layout]')) return parent?.querySelector?.('[data-source-card-layout]') || null;
+    const toolbar = create('div');
+    toolbar.className = 'source-card-layout';
+    toolbar.dataset.sourceCardLayout = 'true';
+    toolbar.setAttribute('role', 'toolbar');
+    toolbar.setAttribute('aria-label', '订阅源布局');
+    const label = create('label'); label.className = 'source-card-layout-label'; label.textContent = '显示方式';
+    const select = create('select'); select.className = 'input source-card-layout-select'; select.dataset.sourceCardGroupMode = 'true';
+    select.setAttribute('aria-label', '订阅源显示方式');
+    for (const [value, text] of [['flat', '平铺排序'], ['grouped', '按分组显示']]) { const option = create('option'); option.value = value; option.textContent = text; select.appendChild(option); }
+    const reset = create('button'); reset.type = 'button'; reset.className = 'btn btn-ghost btn-sm'; reset.dataset.sourceCardReset = 'true'; reset.textContent = '恢复默认顺序';
+    const manager = create('div'); manager.className = 'source-card-group-manager'; manager.dataset.sourceCardGroupManager = 'true';
+    const managerLabel = create('label'); managerLabel.className = 'source-card-group-manager-label'; managerLabel.textContent = '自定义分组';
+    const newGroup = create('input'); newGroup.type = 'text'; newGroup.className = 'input source-card-group-name'; newGroup.maxLength = 40; newGroup.placeholder = '新分组名称'; newGroup.dataset.sourceCardNewGroup = 'true'; newGroup.setAttribute('aria-label', '新建自定义分组名称');
+    const createGroup = create('button'); createGroup.type = 'button'; createGroup.className = 'btn btn-ghost btn-sm'; createGroup.dataset.sourceCardCreateGroup = 'true'; createGroup.textContent = '添加分组';
+    const groupList = create('div'); groupList.className = 'source-card-custom-groups'; groupList.dataset.sourceCardCustomGroups = 'true'; groupList.hidden = true; groupList.setAttribute('aria-label', '自定义分组列表');
+    const batch = create('div'); batch.className = 'source-card-batch'; batch.dataset.sourceCardBatch = 'true';
+    batch.setAttribute('role', 'group'); batch.setAttribute('aria-label', '批量移动订阅卡片');
+    const count = create('span'); count.dataset.sourceCardBatchCount = 'true'; count.setAttribute('role', 'status');
+    const all = create('button'); all.type = 'button'; all.className = 'btn btn-ghost btn-sm'; all.textContent = '全选卡片（含折叠）';
+    all.dataset.sourceCardBatchAll = 'true';
+    const clear = create('button'); clear.type = 'button'; clear.className = 'btn btn-ghost btn-sm'; clear.textContent = '清空选择';
+    clear.dataset.sourceCardBatchClear = 'true';
+    const target = create('select'); target.className = 'input source-card-layout-select';
+    target.dataset.sourceCardBatchTarget = 'true'; target.setAttribute('aria-label', '批量移动目标分组');
+    const apply = create('button'); apply.type = 'button'; apply.className = 'btn btn-ghost btn-sm'; apply.textContent = '移动所选';
+    apply.dataset.sourceCardBatchApply = 'true';
+    batch.append(count, all, clear, target, apply);
+    all.addEventListener('click', () => {
+      const layout = layoutFor(box);
+      layout.selected = new Set(layout.order);
+      refreshSelection(box, toolbar, layout);
+    });
+    clear.addEventListener('click', () => {
+      const layout = layoutFor(box);
+      layout.selected.clear();
+      refreshSelection(box, toolbar, layout);
+      all.focus();
+    });
+    target.addEventListener('change', () => { layoutFor(box).batchTarget = target.value; });
+    apply.addEventListener('click', () => moveSelection(box, toolbar, layoutFor(box)));
+    managerLabel.append(newGroup, createGroup); manager.append(managerLabel, groupList, batch);
+    const status = create('span');
+    status.dataset.sourceCardLayoutStatus = 'true';
+    status.setAttribute('role', 'status');
+    const overview = create('details');
+    overview.className = 'source-card-overview';
+    overview.dataset.sourceCardOverview = 'true';
+    const note = create('p');
+    note.textContent = '每组按来源去重，引用可跨组重复。节点数按来源相加，配额仅汇总已知快照，剩余按各来源分别计算。健康小图仅记录本页最近 7 次来源刷新，按刷新顺序等距显示；待评估不计入分母，成员变化重置，切换账号或刷新页面清除，不代表服务器历史可用率。';
+    const rows = create('ul');
+    rows.className = 'source-card-overview-rows';
+    rows.setAttribute('aria-label', '各组来源健康与流量配额');
+    const comparison = create('fieldset');
+    comparison.className = 'source-card-comparison';
+    overview.append(create('summary'), note, comparison, rows);
+    label.appendChild(select); toolbar.append(status, label, reset, overview, manager);
+    parent.insertBefore(toolbar, box);
+    toolbar.addEventListener('change', event => {
+      if (!event.target?.matches?.('[data-source-card-group-mode]')) return;
+      const layout = layoutFor(box); layout.grouped = event.target.value === 'grouped'; writeLayout(layout); applyLayout(box, layout.sources || []); refreshPositions(box);
+      announceLayout(box, layout.grouped ? '分组显示时仅限组内排序。' : '可拖拽或使用上移、下移排序。');
+    });
+    toolbar.addEventListener('click', event => {
+      if (event.target?.closest?.('[data-source-card-create-group], [data-source-card-rename], [data-source-card-delete-group], [data-source-card-copy-group]')) {
+        handleGroupManagerClick(box, toolbar, event.target);
+        return;
+      }
+      if (!event.target?.closest?.('[data-source-card-reset]')) return;
+      const layout = layoutFor(box);
+      layout.order = (layout.sources || []).map(source => safeId(source?.id)).filter(Boolean);
+      writeLayout(layout);
+      applyLayout(box, layout.sources || []);
+      refreshPositions(box);
+      announceLayout(box, '已恢复默认顺序。');
+    });
+    return toolbar;
+  }
 
   function parseTime(value, now = Date.now()) {
     let parsed = null;
@@ -159,13 +1777,25 @@
   }
 
   function interactive(target) {
-    return Boolean(target?.closest?.('button, a, input, select, textarea, summary, [contenteditable], [role="button"]'));
+    return Boolean(target?.closest?.('button, a, input, label, select, textarea, summary, [contenteditable], [role="button"]'));
   }
 
   function bindBox(box) {
     if (!box || boxes.has(box)) return;
     boxes.add(box);
     box.addEventListener('click', event => {
+      const collapse = event.target?.closest?.('[data-source-card-collapse]');
+      if (collapse && box.contains(collapse)) {
+        event.preventDefault();
+        toggleGroup(box, collapse.dataset.sourceCardCollapse, collapse);
+        return;
+      }
+      const move = event.target?.closest?.('[data-source-card-move]');
+      const movedCard = cardFor(event.target);
+      if (move && movedCard) {
+        if (!move.disabled) moveCard(box, movedCard, move.dataset.sourceCardMove);
+        return;
+      }
       const trigger = event.target?.closest?.('[data-source-card-menu-trigger]');
       const card = cardFor(event.target);
       if (!trigger || !card) return;
@@ -186,6 +1816,46 @@
         event.preventDefault(); openMenu(card);
       }
     });
+    box.addEventListener('dragstart', event => {
+      const card = cardFor(event.target);
+      if (!card || interactive(event.target)) return;
+      card.dataset.sourceCardDragging = 'true';
+      if (event.dataTransfer?.setData) event.dataTransfer.setData('application/x-subhub-source-order', 'move');
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+    });
+    box.addEventListener('dragover', event => {
+      const card = cardFor(event.target);
+      const source = box.querySelector('[data-source-card-dragging="true"]');
+      if (!card || !source || source === card) return;
+      event.preventDefault();
+      if (source.parentNode !== card.parentNode) {
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+        announceLayout(box, '仅限组内排序，跨组排序请切换到平铺。');
+        return;
+      }
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+      announceLayout(box, '松开后移到目标订阅源前。');
+      card.dataset.sourceCardDropTarget = 'true';
+    });
+    box.addEventListener('dragleave', event => {
+      const card = cardFor(event.target);
+      if (card && !card.contains(event.relatedTarget)) delete card.dataset.sourceCardDropTarget;
+    });
+    box.addEventListener('drop', event => {
+      const source = box.querySelector('[data-source-card-dragging="true"]');
+      const target = cardFor(event.target);
+      if (!source || !target || source === target) return;
+      event.preventDefault();
+      moveCard(box, source, null, target);
+      delete source.dataset.sourceCardDragging;
+      delete target.dataset.sourceCardDropTarget;
+    });
+    box.addEventListener('dragend', () => {
+      if (box.querySelector('[data-source-card-dragging]')) announceLayout(box, '未移动订阅源，顺序未变。');
+      box.querySelectorAll('[data-source-card-dragging], [data-source-card-drop-target]').forEach(card => {
+        delete card.dataset.sourceCardDragging; delete card.dataset.sourceCardDropTarget;
+      });
+    });
     box.addEventListener('pointerdown', event => {
       clearLongPress();
       const card = cardFor(event.target);
@@ -199,7 +1869,7 @@
     for (const type of ['pointerup', 'pointercancel', 'pointerleave']) box.addEventListener(type, clearLongPress, { passive: true });
   }
 
-  function enhanceCard(card, subscription, index, now) {
+  function enhanceCard(card, subscription, index, now, box, layout) {
     const info = healthInfo(subscription, now);
     const { expire, known, percent, remaining } = info.traffic;
     if (!cardStates.has(card)) {
@@ -216,18 +1886,52 @@
       trigger.setAttribute('aria-haspopup', 'menu');
       trigger.setAttribute('aria-expanded', 'false');
       trigger.setAttribute('aria-keyshortcuts', 'Shift+F10');
+      const groupSelect = create('select');
+      groupSelect.className = 'input source-card-group-select';
+      groupSelect.dataset.sourceCardGroupSelect = 'true';
+      groupSelect.setAttribute('aria-label', '选择订阅源分组');
+      const moveUp = create('button');
+      moveUp.type = 'button'; moveUp.className = 'btn btn-ghost btn-sm source-card-move'; moveUp.dataset.sourceCardMove = 'up'; moveUp.textContent = '上移';
+      moveUp.setAttribute('aria-label', '上移订阅源');
+      const moveDown = create('button');
+      moveDown.type = 'button'; moveDown.className = 'btn btn-ghost btn-sm source-card-move'; moveDown.dataset.sourceCardMove = 'down'; moveDown.textContent = '下移';
+      moveDown.setAttribute('aria-label', '下移订阅源');
       const details = card.querySelector('.sub-source-info');
       const actions = card.querySelector('.sub-source-actions');
       if (!details || !actions) return;
+      const pickLabel = create('label');
+      pickLabel.className = 'source-card-pick';
+      pickLabel.textContent = '选择';
+      const pick = create('input');
+      pick.type = 'checkbox';
+      pick.addEventListener('change', () => {
+        const current = layoutFor(box);
+        if (pick.checked) current.selected.add(pick.dataset.sourceCardPick);
+        else current.selected.delete(pick.dataset.sourceCardPick);
+        refreshSelection(box, box.parentNode?.querySelector('[data-source-card-layout]'), current);
+      });
+      pickLabel.prepend(pick);
+      details.prepend(pickLabel);
       (details.querySelector('.sub-source-name') || details).prepend(badge);
       details.appendChild(expiry);
-      actions.appendChild(trigger);
+      actions.append(moveUp, moveDown, groupSelect, trigger);
       const progress = card.querySelector('.traffic-bar');
-      cardStates.set(card, { badge, expiry, progress, trigger });
+      card.draggable = true;
+      card.tabIndex = 0;
+      card.setAttribute('aria-roledescription', '可排序订阅源');
+      groupSelect.addEventListener('change', () => changeCardGroup(box, card, subscription, groupSelect.value));
+      cardStates.set(card, { badge, expiry, progress, trigger, moveUp, moveDown, groupSelect, pickLabel, pick });
     }
-    const { badge, expiry, progress, trigger } = cardStates.get(card);
+    const { badge, expiry, progress, trigger, groupSelect } = cardStates.get(card);
+    const state = cardStates.get(card);
+    state.pickLabel.hidden = !layout.groups.length;
+    state.pick.dataset.sourceCardPick = safeId(subscription.id);
+    state.pick.checked = layout.selected.has(state.pick.dataset.sourceCardPick);
+    state.pick.setAttribute('aria-label', `选择 ${safeId(subscription.name || subscription.id)} 进行批量移动`);
     card.setAttribute('role', 'group');
     card.setAttribute('aria-label', `订阅来源 ${index + 1}，${info.label}`);
+    state.healthLabel = info.label;
+    updateGroupSelect(groupSelect, subscription, layout);
     trigger.setAttribute('aria-label', `打开订阅来源 ${index + 1} 快捷操作`);
     badge.dataset.state = info.state;
     badge.textContent = info.label;
@@ -250,10 +1954,15 @@
     const state = cardStates.get(card);
     if (!state) return;
     if (active?.card === card) closeMenu(false);
-    for (const node of [state.badge, state.expiry, state.trigger]) node.remove();
+    for (const node of [state.badge, state.expiry, state.moveUp, state.moveDown, state.groupSelect, state.trigger, state.pickLabel]) node.remove();
     for (const name of ['role', 'aria-label', 'aria-valuenow', 'aria-valuetext']) state.progress?.removeAttribute(name);
     card.removeAttribute('role');
     card.removeAttribute('aria-label');
+    card.removeAttribute('aria-posinset');
+    card.removeAttribute('aria-setsize');
+    card.removeAttribute('aria-roledescription');
+    card.removeAttribute('draggable');
+    card.removeAttribute('tabindex');
     cardStates.delete(card);
   }
 
@@ -261,14 +1970,34 @@
     if (!box || typeof box.querySelectorAll !== 'function') return false;
     bindBox(box);
     const list = Array.isArray(subscriptions) ? subscriptions : [];
+    const previous = layoutStates.get(box);
+    const layout = layoutFor(box, options.user);
+    if (previous && previous !== layout) {
+      const draft = box.parentNode?.querySelector?.('[data-source-card-new-group]');
+      if (draft) draft.value = '';
+      const overview = box.parentNode?.querySelector?.('[data-source-card-overview]');
+      if (overview) overview.open = false;
+    }
+    layout.snapshotAt = integer(options.now) ? options.now : Date.now();
+    layout.snapshotVersion = (layout.snapshotVersion || 0) + 1;
+    layout.sources = list;
+    ensureOrder(layout, list);
+    createLayoutToolbar(box);
+    const toolbar = box.parentNode?.querySelector?.('[data-source-card-layout]');
+    if (toolbar) toolbar.hidden = list.length === 0;
+    renderGroupManager(box, toolbar, layout);
+    const select = toolbar?.querySelector?.('[data-source-card-group-mode]');
+    if (select) select.value = layout.grouped ? 'grouped' : 'flat';
+    announceLayout(box, layout.grouped ? '分组显示时仅限组内排序。' : '可拖拽或使用上移、下移排序。');
+    applyLayout(box, list);
     const byId = new Map(list.filter(source => source?.id).map(source => [String(source.id), source]));
-    const now = integer(options.now) ? options.now : Date.now();
     clearLongPress();
     [...box.querySelectorAll('.sub-source')].forEach((card, index) => {
       const source = byId.get(card.dataset?.id);
-      if (source) enhanceCard(card, source, index, now);
+      if (source) enhanceCard(card, source, index, layout.snapshotAt, box, layout);
       else resetCard(card);
     });
+    refreshPositions(box);
     if (active?.card && !box.contains?.(active.card)) closeMenu(false);
     return true;
   }
@@ -276,7 +2005,27 @@
   function clear() {
     clearLongPress(); closeMenu(false);
     for (const box of boxes) {
-      for (const card of box.querySelectorAll('.sub-source')) resetCard(card);
+      const cards = [...box.querySelectorAll('.sub-source')];
+      for (const card of cards) resetCard(card);
+      for (const card of cards) { card.remove?.(); box.appendChild(card); }
+      for (const group of [...box.querySelectorAll('.source-card-group')]) group.remove();
+      const toolbar = box.parentNode?.querySelector?.('[data-source-card-layout]');
+      if (toolbar) {
+        toolbar.hidden = true;
+        toolbar.querySelector('[data-source-card-new-group]').value = '';
+        toolbar.querySelector('[data-source-card-custom-groups]').replaceChildren();
+        toolbar.querySelector('[data-source-card-batch-target]').replaceChildren();
+        toolbar.querySelector('[data-source-card-batch-count]').textContent = '';
+        toolbar.querySelector('[data-source-card-batch]').hidden = true;
+        toolbar.querySelector('[data-source-card-layout-status]').textContent = '';
+        toolbar.querySelector('[data-source-card-group-mode]').value = 'flat';
+        const overview = toolbar.querySelector('[data-source-card-overview]');
+        overview.open = false;
+        overview.querySelector('summary').textContent = '';
+        overview.querySelector('.source-card-comparison').replaceChildren();
+        overview.querySelector('.source-card-overview-rows').replaceChildren();
+      }
+      layoutStates.delete(box);
     }
   }
 

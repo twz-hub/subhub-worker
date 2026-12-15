@@ -12,10 +12,14 @@ class Element {
   get textContent() { return this.text + this.children.map(child => child.textContent).join(' '); }
   append(...nodes) { nodes.forEach(node => { if (node) { node.parentNode = this; this.children.push(node); } }); }
   appendChild(node) { this.append(node); return node; }
+  insertBefore(node, target) { node.parentNode = this; this.children.splice(this.children.indexOf(target), 0, node); return node; }
   prepend(...nodes) { nodes.reverse().forEach(node => { if (node) { node.parentNode = this; this.children.unshift(node); } }); }
   replaceChildren(...nodes) { this.children = []; this.text = ''; this.append(...nodes); }
   remove() { this.parentNode?.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null; }
-  setAttribute(name, value) { this.attributes[name] = String(value); }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+    if (name === 'class') this.className = String(value);
+  }
   getAttribute(name) { return this.attributes[name]; }
   removeAttribute(name) { delete this.attributes[name]; }
   addEventListener(name, fn) { this.events[name] = fn; }
@@ -50,9 +54,16 @@ class Element {
 }
 function fixture(timers = {}) {
   const body = new Element('body'); const document = { body, activeElement: null, createElement: tag => { const node = new Element(tag); node.ownerDocument = document; return node; }, addEventListener() {} };
+  document.createElementNS = (namespace, tag) => { const element = document.createElement(tag); element.namespaceURI = namespace; return element; };
   const context = { document, setTimeout, clearTimeout, Date, console, innerWidth: 320, innerHeight: 480, ...timers };
   runInNewContext(source, context);
   return { api: context.SubHubSourceCards, document, body };
+}
+function sourceRows(view, ids = ['a', 'b', 'c']) {
+  const box = view.document.createElement('section');
+  for (const id of ids) box.appendChild(card(view.document, id));
+  view.body.appendChild(box);
+  return box;
 }
 function card(document, id, traffic = true) {
   const root = document.createElement('div'); root.className = 'sub-source'; root.dataset.id = id;
@@ -147,3 +158,1429 @@ test('stationary long press opens the menu, scrolling and clearing the card canc
   assert.equal(scheduled, null);
 });
 test('formatBytes never reveals source identity and uses bounded units', () => { const { api } = fixture(); assert.equal(api.formatBytes(0), '0 B'); assert.equal(api.formatBytes(1024), '1.00 KiB'); assert.equal(api.formatBytes(-1), '未知'); });
+
+test('source cards expose a persistent layout toolbar and grouped view without duplicating cards', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view);
+  const sources = [{ id: 'a', group: '工作' }, { id: 'b', group: '娱乐' }, { id: 'c', group: '工作' }];
+  view.api.update(box, sources);
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  assert.equal(box.parentNode.children[0], toolbar);
+  const select = toolbar.querySelector('[data-source-card-group-mode]');
+  assert.equal(select.value, 'flat');
+  select.value = 'grouped';
+  select.dispatch('change', { target: select });
+  assert.equal(box.querySelectorAll('.source-card-group').length, 2);
+  assert.equal(box.querySelectorAll('.sub-source').length, 3);
+  assert.deepEqual(box.querySelectorAll('.source-card-group')[0].querySelectorAll('.sub-source').map(row => row.dataset.id), ['a', 'c']);
+  view.api.update(box, sources);
+  assert.equal(box.querySelectorAll('.source-card-group').length, 2);
+  assert.equal(box.querySelectorAll('.sub-source').length, 3);
+  assert.equal(JSON.parse(storage.get('subhub.source-card-layout.v2.default')).grouped, true);
+});
+
+test('custom groups can be created, renamed, assigned and removed with persisted collapse state', () => {
+  const storage = new Map();
+  const make = () => fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const first = make();
+  const sources = [{ id: 'a', group: '工作' }, { id: 'b', group: '娱乐' }];
+  const box = sourceRows(first, ['a', 'b']);
+  first.api.update(box, sources, { user: 'alice' });
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  const newGroup = toolbar.querySelector('[data-source-card-new-group]');
+  newGroup.value = '稍后处理';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  let saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.deepEqual(saved.groups, ['稍后处理']);
+  assert.equal(toolbar.querySelectorAll('[data-source-card-rename]').length, 1);
+  const cardGroup = box.querySelector('[data-id="a"]').querySelector('[data-source-card-group-select]');
+  cardGroup.value = '稍后处理';
+  cardGroup.dispatch('change', { target: cardGroup });
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.equal(saved.assignments.a, '稍后处理');
+
+  const display = toolbar.querySelector('[data-source-card-group-mode]');
+  display.value = 'grouped';
+  display.dispatch('change', { target: display });
+  const custom = box.querySelector('[data-group="稍后处理"]');
+  assert.equal(custom.querySelectorAll('.sub-source')[0].dataset.id, 'a');
+  const collapse = custom.querySelector('[data-source-card-collapse]');
+  collapse.click();
+  assert.equal(custom.querySelector('.source-card-group-content').hidden, true);
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.ok(saved.collapsed.includes('custom:稍后处理'));
+
+  const renameInput = toolbar.querySelector('[data-source-card-rename-value]');
+  renameInput.value = '固定';
+  toolbar.querySelector('[data-source-card-rename]').click();
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.deepEqual(saved.groups, ['固定']);
+  assert.equal(saved.assignments.a, '固定');
+  assert.ok(saved.collapsed.includes('custom:固定'));
+
+  const restored = make();
+  const restoredBox = sourceRows(restored, ['a', 'b']);
+  restored.api.update(restoredBox, sources, { user: 'alice' });
+  const restoredGroup = restoredBox.querySelector('[data-group="固定"]');
+  const restoredToggle = restoredGroup.querySelector('[data-source-card-collapse]');
+  assert.equal(restoredToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(restoredGroup.querySelector('.source-card-group-content').hidden, true);
+  assert.equal(restoredGroup.querySelector('[data-source-card-group-select]').value, '固定');
+  restoredToggle.click();
+  assert.equal(restoredGroup.querySelector('.source-card-group-content').hidden, false);
+
+  toolbar.querySelector('[data-source-card-delete-group]').click();
+  saved = JSON.parse(storage.get('subhub.source-card-layout.v2.11ht1wn'));
+  assert.deepEqual(saved.groups, []);
+  assert.deepEqual(saved.assignments, {});
+
+  const second = make();
+  const secondBox = sourceRows(second, ['a', 'b']);
+  second.api.update(secondBox, sources, { user: 'alice' });
+  assert.equal(secondBox.parentNode.querySelector('[data-source-card-group-mode]').value, 'grouped');
+  const other = make();
+  const otherBox = sourceRows(other, ['a', 'b']);
+  other.api.update(otherBox, sources, { user: 'bob' });
+  assert.equal(otherBox.parentNode.querySelector('[data-source-card-layout-status]').textContent, '可拖拽或使用上移、下移排序。');
+  otherBox.parentNode.querySelector('[data-source-card-reset]').click();
+  assert.equal(storage.has('subhub.source-card-layout.v2.11e8lhw'), true);
+  assert.equal([...storage.keys()].filter(key => key.startsWith('subhub.source-card-layout.')).length, 2);
+});
+
+test('group storage sanitizes malformed values and ignores failed writes', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', '{not-json']]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem() { throw new Error('quota'); } } });
+  const box = sourceRows(view, ['bad']);
+  view.api.update(box, [{ id: 'bad', group: '自动' }]);
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  const input = toolbar.querySelector('[data-source-card-new-group]');
+  input.value = '\u0000';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /不能为空/);
+  input.value = '本次';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /本地保存失败/);
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]').value, '本次');
+  assert.equal(box.querySelectorAll('[data-source-card-group-select]').length, 1);
+});
+
+test('switching or clearing an account discards an unsaved group draft and isolates group management', () => {
+  const storage = new Map();
+  const aliceKey = 'subhub.source-card-layout.v2.11ht1wn';
+  const bobKey = 'subhub.source-card-layout.v2.11e8lhw';
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const sources = [{ id: 'a', group: '工作' }];
+  view.api.update(box, sources, { user: 'alice' });
+  const toolbar = box.parentNode.querySelector('[data-source-card-layout]');
+  const draft = toolbar.querySelector('[data-source-card-new-group]');
+  const create = toolbar.querySelector('[data-source-card-create-group]');
+  draft.value = '私人分组';
+  create.click();
+  assert.deepEqual(JSON.parse(storage.get(aliceKey)).groups, ['私人分组']);
+  draft.value = '未提交内容';
+  view.api.update(box, sources, { user: 'bob' });
+  assert.equal(draft.value, '');
+  assert.equal(storage.has(bobKey), false);
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]'), null);
+  draft.value = 'Bob 分组';
+  create.click();
+  assert.deepEqual(JSON.parse(storage.get(bobKey)).groups, ['Bob 分组']);
+  draft.value = '未提交 Bob 草稿';
+  view.api.clear();
+  assert.equal(draft.value, '');
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]'), null);
+  assert.equal(toolbar.querySelector('[data-source-card-layout-status]').textContent, '');
+  view.api.update(box, sources, { user: 'alice' });
+  assert.equal(toolbar.querySelector('[data-source-card-rename-value]').value, '私人分组');
+  assert.deepEqual(JSON.parse(storage.get(aliceKey)).groups, ['私人分组']);
+});
+
+test('grouped moves preserve interleaved slots and reject cross-group drops with live feedback', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const sources = [
+    { id: 'first', group: '工作' }, { id: 'solo', group: '休闲' },
+    { id: 'middle', group: '工作' }, { id: 'last', group: '工作' },
+  ];
+  const box = sourceRows(view, sources.map(source => source.id));
+  view.api.update(box, sources);
+  const select = view.body.querySelector('[data-source-card-group-mode]');
+  const status = view.body.querySelector('[data-source-card-layout-status]');
+  assert.equal(status.getAttribute('role'), 'status');
+  select.value = 'grouped';
+  select.dispatch('change');
+  const visible = () => box.querySelectorAll('.sub-source').map(row => row.dataset.id);
+  const persisted = () => JSON.parse(storage.get('subhub.source-card-layout.v2.default')).order;
+  const first = box.querySelector('[data-id="first"]');
+  const solo = box.querySelector('[data-id="solo"]');
+  const last = box.querySelector('[data-id="last"]');
+  assert.equal(solo.querySelector('[data-source-card-move="up"]').disabled, true);
+  assert.equal(solo.querySelector('[data-source-card-move="down"]').disabled, true);
+  assert.equal(last.querySelector('[data-source-card-move="down"]').disabled, true);
+  const down = first.querySelector('[data-source-card-move="down"]');
+  down.click();
+  assert.deepEqual(visible(), ['middle', 'first', 'last', 'solo']);
+  assert.deepEqual(persisted(), ['middle', 'solo', 'first', 'last']);
+  assert.equal(view.document.activeElement, down);
+  assert.match(status.textContent, /组内第 2 位，共 3 项/);
+  const dataTransfer = {};
+  last.dispatch('dragstart', { dataTransfer });
+  solo.dispatch('dragover', { dataTransfer });
+  assert.equal(dataTransfer.dropEffect, 'none');
+  assert.match(status.textContent, /仅限组内排序/);
+  solo.dispatch('drop', { dataTransfer });
+  assert.deepEqual(persisted(), ['middle', 'solo', 'first', 'last']);
+  assert.deepEqual(visible(), ['middle', 'first', 'last', 'solo']);
+  last.dispatch('dragstart', { dataTransfer });
+  first.dispatch('dragover', { dataTransfer });
+  assert.equal(dataTransfer.dropEffect, 'move');
+  first.dispatch('drop', { dataTransfer });
+  assert.deepEqual(visible(), ['middle', 'last', 'first', 'solo']);
+  assert.equal(down.disabled, true);
+  assert.match(status.textContent, /组内第 2 位/);
+  assert.deepEqual(persisted(), ['middle', 'solo', 'last', 'first']);
+  select.value = 'flat';
+  select.dispatch('change');
+  assert.deepEqual(visible(), persisted());
+  assert.equal(solo.querySelector('[data-source-card-move="up"]').disabled, false);
+  last.dispatch('dragstart', { dataTransfer });
+  solo.dispatch('dragover', { dataTransfer });
+  last.dispatch('dragend');
+  assert.match(status.textContent, /顺序未变/);
+  assert.equal(solo.dataset.sourceCardDropTarget, undefined);
+  assert.deepEqual(visible(), persisted());
+});
+
+test('keyboard move buttons reorder cards, persist order and reset to source order', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view);
+  const sources = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  view.api.update(box, sources);
+  const middle = box.querySelector('[data-id="b"]');
+  const up = middle.querySelector('[data-source-card-move="up"]');
+  const order = () => box.querySelectorAll('.sub-source').map(row => row.dataset.id);
+  assert.equal(up.tagName, 'BUTTON');
+  assert.equal(up.type, 'button');
+  up.focus();
+  for (const key of ['Tab', 'ArrowDown', 'Enter']) {
+    const keydown = { key };
+    up.dispatch('keydown', keydown);
+    assert.ok(!keydown.defaultPrevented);
+    assert.deepEqual(order(), ['a', 'b', 'c']);
+    assert.equal(storage.size, 0);
+  }
+  up.click();
+  assert.deepEqual(order(), ['b', 'a', 'c']);
+  assert.equal(up.disabled, true);
+  assert.equal(JSON.parse(storage.get('subhub.source-card-layout.v2.default')).order[0], 'b');
+  const down = middle.querySelector('[data-source-card-move="down"]');
+  down.focus();
+  for (const type of ['keydown', 'keyup']) {
+    const event = { key: ' ' };
+    down.dispatch(type, event);
+    assert.ok(!event.defaultPrevented);
+    assert.deepEqual(order(), ['b', 'a', 'c']);
+  }
+  down.click();
+  assert.deepEqual(order(), ['a', 'b', 'c']);
+  down.click();
+  assert.deepEqual(order(), ['a', 'c', 'b']);
+  assert.equal(down.disabled, true);
+  const reset = box.parentNode.querySelector('[data-source-card-reset]');
+  reset.click();
+  assert.deepEqual(box.querySelectorAll('.sub-source').map(row => row.dataset.id), ['a', 'b', 'c']);
+  assert.deepEqual(JSON.parse(storage.get('subhub.source-card-layout.v2.default')).order, ['a', 'b', 'c']);
+});
+
+test('drag and drop moves a card before its target and survives a fresh fixture', () => {
+  const storage = new Map();
+  const make = () => fixture({ localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } });
+  const first = make(); const box = sourceRows(first); const sources = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]; first.api.update(box, sources);
+  const a = box.querySelector('[data-id="a"]'); const c = box.querySelector('[data-id="c"]');
+  a.dispatch('dragstart', { dataTransfer: { setData() {}, effectAllowed: '' } });
+  c.dispatch('dragover', { dataTransfer: { dropEffect: '' }, preventDefault() {} });
+  c.dispatch('drop', { preventDefault() {} });
+  assert.deepEqual(box.querySelectorAll('.sub-source').map(row => row.dataset.id), ['b', 'a', 'c']);
+  const second = make(); const box2 = sourceRows(second); second.api.update(box2, sources);
+  assert.deepEqual(box2.querySelectorAll('.sub-source').map(row => row.dataset.id), ['b', 'a', 'c']);
+});
+
+function groupFixture(layout, storage = new Map()) {
+  const key = 'subhub.source-card-layout.v2.11ht1wn';
+  if (layout) storage.set(key, JSON.stringify(layout));
+  const view = fixture({ localStorage: { getItem: name => storage.get(name) ?? null, setItem: (name, value) => storage.set(name, value) } });
+  const box = sourceRows(view);
+  const sources = [{ id: 'a', name: '晨间' }, { id: 'b', name: '娱乐' }, { id: 'c', name: '晚间' }];
+  view.api.update(box, sources, { user: 'alice' });
+  const toolbar = view.body.querySelector('[data-source-card-layout]');
+  const pick = id => {
+    const input = box.querySelector(`[data-source-card-pick="${id}"]`);
+    input.checked = !input.checked;
+    input.dispatch('change');
+  };
+  return { view, box, sources, toolbar, storage, pick, saved: () => JSON.parse(storage.get(key)) };
+}
+
+test('moving selected cards spans groups without disturbing sort positions or duplicating references', () => {
+  const { box, toolbar, view, pick, saved } = groupFixture({
+    grouped: true, groups: ['固定', '稍后'], assignments: { a: '固定' },
+    order: ['c', 'b', 'a'], references: { 稍后: ['c', 'b'] },
+  });
+  const batch = toolbar.querySelector('[data-source-card-batch]');
+  const apply = batch.querySelector('[data-source-card-batch-apply]');
+  const target = batch.querySelector('[data-source-card-batch-target]');
+  assert.equal(apply.disabled, true);
+  assert.match(box.querySelector('[data-source-card-pick="a"]').getAttribute('aria-label'), /晨间/);
+  pick('a'); pick('c');
+  assert.equal(batch.querySelector('[role="status"]').textContent, '已选 2 / 3');
+  target.value = '稍后'; target.dispatch('change'); apply.click();
+  assert.deepEqual(saved().assignments, { a: '稍后', c: '稍后' });
+  assert.deepEqual(saved().order, ['c', 'b', 'a']);
+  assert.deepEqual(saved().references, { 稍后: ['b'] });
+  assert.deepEqual(box.querySelector('[data-group="稍后"]').querySelectorAll('.sub-source').map(row => row.dataset.id), ['c', 'a']);
+  assert.equal(view.document.activeElement, target);
+  assert.equal(apply.disabled, true);
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /2 张卡片/);
+  box.querySelector('[data-group="稍后"]').querySelector('[data-source-card-collapse]').click();
+  batch.querySelector('[data-source-card-batch-all]').click();
+  assert.ok(box.querySelectorAll('[data-source-card-pick]').every(input => input.checked));
+  target.value = ''; target.dispatch('change'); apply.click();
+  assert.deepEqual(saved().assignments, {});
+  assert.deepEqual(saved().references, { 稍后: ['b'] });
+});
+
+test('group copies keep independent references through reload, rename, removal and locating a collapsed original', () => {
+  const first = groupFixture({ grouped: true, groups: ['晨报'], assignments: { a: '晨报', c: '晨报' }, collapsed: ['custom:晨报'] });
+  first.toolbar.querySelector('[data-source-card-copy-group]').click();
+  assert.deepEqual(first.saved().groups, ['晨报', '晨报 副本']);
+  assert.deepEqual(first.saved().references, { '晨报 副本': ['a', 'c'] });
+  assert.deepEqual(first.saved().assignments, { a: '晨报', c: '晨报' });
+  assert.equal(first.view.document.activeElement.value, '晨报 副本');
+  assert.equal(first.box.querySelectorAll('.sub-source').length, 3);
+  assert.equal(first.box.querySelectorAll('[data-sync]').length, 3);
+  const { box, toolbar, view, saved } = groupFixture(null, first.storage);
+  const copy = box.querySelector('[data-group="晨报 副本"]');
+  assert.equal(copy.querySelector('.source-card-group-content').hidden, false);
+  const original = box.querySelector('[data-id="a"]');
+  assert.equal(original.parentNode.hidden, true);
+  copy.querySelector('[data-source-card-reference="a"]').querySelector('button').click();
+  assert.equal(view.document.activeElement, original);
+  assert.equal(original.parentNode.hidden, false);
+  copy.querySelector('[data-source-card-reference="a"]').querySelectorAll('button')[1].click();
+  assert.deepEqual(saved().references, { '晨报 副本': ['c'] });
+  assert.equal(view.document.activeElement.dataset.sourceCardCollapse, 'custom:晨报 副本');
+  toolbar.querySelectorAll('[data-source-card-rename-value]')[1].value = '晚报';
+  toolbar.querySelectorAll('[data-source-card-rename]')[1].click();
+  assert.deepEqual(saved().references, { 晚报: ['c'] });
+  toolbar.querySelector('[data-source-card-delete-group="晨报"]').click();
+  assert.deepEqual(saved().assignments, {});
+  assert.deepEqual(saved().references, { 晚报: ['c'] });
+  toolbar.querySelector('[data-source-card-delete-group="晚报"]').click();
+  assert.deepEqual(saved().references, {});
+  assert.equal(box.querySelectorAll('.sub-source').length, 3);
+  assert.equal(toolbar.querySelector('[data-source-card-batch]').hidden, true);
+});
+
+test('copy names respect capacity and selection never leaks into another account or persistent state', () => {
+  const groups = ['固定', '固定 副本', ...Array.from({ length: 17 }, (_, index) => `组${index}`)];
+  const { view, box, toolbar, saved, sources } = groupFixture({ groups, references: { 固定: ['a', 'a', 'missing', 7], 未知: ['c'] } });
+  toolbar.querySelector('[data-source-card-batch-all]').click();
+  toolbar.querySelector('[data-source-card-copy-group="固定"]').click();
+  assert.deepEqual(saved().references, { 固定: ['a'], '固定 副本2': ['a'] });
+  assert.equal(saved().selected, undefined);
+  toolbar.querySelector('[data-source-card-copy-group="固定"]').click();
+  assert.equal(saved().groups.length, 20);
+  assert.match(toolbar.querySelector('[data-source-card-layout-status]').textContent, /最多创建 20/);
+  toolbar.querySelector('[data-source-card-batch-clear]').click();
+  assert.equal(view.document.activeElement, toolbar.querySelector('[data-source-card-batch-all]'));
+  toolbar.querySelector('[data-source-card-batch-all]').click();
+  view.api.update(box, sources, { user: 'bob' });
+  assert.equal(toolbar.querySelector('[data-source-card-batch]').hidden, true);
+  assert.equal(box.querySelectorAll('[data-source-card-reference]').length, 0);
+  assert.ok(box.querySelectorAll('[data-source-card-pick]').every(input => !input.checked));
+  assert.doesNotMatch(toolbar.textContent, /固定/);
+});
+
+test('overview combines per-source health and quota evidence without borrowing remaining traffic from other sources', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a', 'b', 'c', 'd', 'e']);
+  const now = Date.parse('2026-01-02T00:00:00Z');
+  const sources = [
+    { id: 'a', node_count: 5, last_sync: now, traffic: { total: 100, upload: 10, download: 20 } },
+    { id: 'b', node_count: 0, traffic: { total: 20, upload: 20, download: 30 } },
+    { id: 'c', node_count: 8, traffic: { expire: now / 1000 } },
+    { id: 'd', last_sync: now - 8 * 86400000, traffic: { total: 200, upload: -1, download: 0 } },
+    { id: 'e', node_count: '9', url: 'https://private.example/feed?token=secret', name: 'secret' },
+  ].map(source => ({ ...source, group: '工作' }));
+  view.api.update(box, sources, { now });
+  const overview = view.body.querySelector('[data-source-card-overview]');
+  assert.equal(overview.tagName, 'DETAILS');
+  const toggle = overview.querySelector('summary');
+  assert.equal(toggle.textContent, '分组统计概览 · 1 组');
+  assert.equal(overview.querySelector('ul').getAttribute('aria-label'), '各组来源健康与流量配额');
+  const stats = overview.querySelector('[data-source-card-stats="auto:工作"]');
+  assert.match(stats.textContent, /5 个来源 · 节点 13（3\/5 个来源已知）/);
+  assert.match(stats.textContent, /健康 1 · 需关注 1 · 已到期 1 · 同步过久 1 · 待评估 1/);
+  assert.match(stats.textContent, /配额已知 2\/5 · 已用 80 B \/ 120 B · 剩余 70 B · 超额 1 个/);
+  assert.doesNotMatch(overview.textContent, /secret|private\.example/);
+  toggle.focus();
+  overview.open = true;
+  view.api.update(box, sources, { now: now + 3 * 86400000 });
+  assert.equal(view.document.activeElement, toggle);
+  assert.equal(overview.open, true);
+  assert.match(overview.textContent, /健康 0 · 需关注 2/);
+});
+
+test('group overview distinguishes automatic and custom names, updates reference membership and clears account details', () => {
+  const { view, box, toolbar, sources, pick } = groupFixture({
+    grouped: true, groups: ['健康', '空'], assignments: { a: '健康' },
+    references: { 健康: ['a', 'c', 'c', 'absent'] }, collapsed: ['custom:健康'],
+  });
+  const now = Date.parse('2026-01-02T00:00:00Z');
+  sources[0].node_count = 7;
+  sources[1].last_sync = now;
+  sources[2].node_count = 3;
+  view.api.update(box, sources, { now, user: 'alice' });
+  const overview = toolbar.querySelector('[data-source-card-overview]');
+  const stats = key => overview.querySelector(`[data-source-card-stats="${key}"]`);
+  assert.equal(overview.querySelector('summary').textContent, '分组统计概览 · 4 组');
+  assert.match(stats('custom:健康').textContent, /2 个来源（含 1 个引用） · 节点 10/);
+  assert.match(stats('custom:空').textContent, /空分组/);
+  assert.match(stats('auto:健康').textContent, /节点 未知.*健康 1 .*配额未知/);
+  assert.equal(box.querySelector('[data-group-key="auto:健康"]').querySelector('.sub-source').dataset.id, 'b');
+  assert.equal(box.querySelector('[data-group-key="custom:健康"]').querySelector('.source-card-group-content').hidden, true);
+  pick('c');
+  toolbar.querySelector('[data-source-card-batch-apply]').click();
+  assert.match(stats('custom:健康').textContent, /2 个来源 · 节点 10/);
+  assert.equal(stats('auto:待评估'), null);
+  toolbar.querySelector('[data-source-card-copy-group="健康"]').click();
+  assert.match(stats('custom:健康 副本').textContent, /2 个来源（含 2 个引用） · 节点 10/);
+  box.querySelector('[data-source-card-reference="c"]').querySelectorAll('button')[1].click();
+  assert.match(stats('custom:健康 副本').textContent, /1 个来源（含 1 个引用） · 节点 7/);
+  toolbar.querySelector('[data-source-card-new-group]').value = '新建';
+  toolbar.querySelector('[data-source-card-create-group]').click();
+  assert.match(stats('custom:新建').textContent, /空分组/);
+  overview.open = true;
+  view.api.update(box, sources, { now, user: 'bob' });
+  assert.equal(overview.open, false);
+  assert.doesNotMatch(overview.textContent, /副本|新建|自定义/);
+  view.api.clear();
+  assert.equal(overview.querySelectorAll('[data-source-card-stats]').length, 0);
+  assert.equal(overview.querySelector('summary').textContent, '');
+});
+
+test('group overview rejects unsafe aggregate totals and never rounds an unknown quota to zero', () => {
+  const view = fixture();
+  const box = sourceRows(view);
+  view.api.update(box, [
+    { id: 'a', group: '汇总', node_count: Number.MAX_SAFE_INTEGER, traffic: { total: Number.MAX_SAFE_INTEGER, upload: 0, download: 0 } },
+    { id: 'b', group: '汇总', node_count: 1, traffic: { total: 10, upload: 0, download: 0 } },
+    { id: 'c', group: '其他', node_count: -1, traffic: { total: 0, upload: 0, download: 0 } },
+  ]);
+  const overflow = view.body.querySelector('[data-source-card-stats="auto:汇总"]');
+  assert.match(overflow.textContent, /节点 超出安全范围/);
+  assert.match(overflow.textContent, /配额已知 2\/2 · 汇总超出安全范围/);
+  const missing = view.body.querySelector('[data-source-card-stats="auto:其他"]');
+  assert.match(missing.textContent, /节点 未知.*配额未知/);
+  assert.doesNotMatch(missing.textContent, /0 B|NaN|Infinity/);
+});
+
+test('group health trend plots assessed health only and exposes time, coverage and axis semantics', () => {
+  const view = fixture();
+  const box = sourceRows(view);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [
+    { id: 'a', group: '工作', last_sync: now },
+    { id: 'b', group: '工作', traffic: { total: 100, upload: 99, download: 0 } },
+    { id: 'c', group: '工作' },
+  ];
+  view.api.update(box, sources, { now });
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '1');
+  assert.match(trend.textContent, /当前 50%（1\/2 已评估，待评估 1）/);
+  assert.match(trend.textContent, /本页 1 次快照/);
+  let svg = trend.querySelector('svg');
+  assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+  assert.equal(svg.getAttribute('role'), 'img');
+  assert.match(svg.getAttribute('aria-label'), /纵轴 0 至 100%.*刷新顺序.*时间间隔不等/);
+  assert.match(svg.getAttribute('aria-label'), /12-15 00:00 UTC.*健康 50%（1\/2）.*待评估 1/);
+  assert.equal(svg.querySelector('circle').getAttribute('cy'), '32.0');
+  sources[1] = { id: 'b', group: '工作', last_sync: now };
+  view.api.update(box, sources, { now: now + 60000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  svg = trend.querySelector('svg');
+  assert.match(trend.textContent, /当前 100%（2\/2 已评估，待评估 1）/);
+  assert.match(trend.textContent, /本页最近 2 次快照 · 较首点上升 50 个百分点/);
+  assert.equal(svg.querySelectorAll('circle').length, 2);
+  assert.equal(svg.querySelector('.source-card-trend-line').getAttribute('d'), 'M 8.0 32.0 L 216.0 8.0');
+});
+
+test('trend history is bounded and layout-only actions do not create health observations', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', group: '工作', last_sync: now }];
+  view.api.update(box, sources, { now });
+  const display = view.body.querySelector('[data-source-card-group-mode]');
+  for (const value of ['grouped', 'flat', 'grouped']) {
+    display.value = value;
+    display.dispatch('change');
+  }
+  view.body.querySelector('[data-source-card-reset]').click();
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '1');
+  for (let index = 1; index < 12; index++) view.api.update(box, sources, { now: now + index * 60000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '7');
+  assert.equal(trend.querySelectorAll('circle').length, 7);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 1 点 12-15 00:05 UTC/);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 7 点 12-15 00:11 UTC/);
+  assert.doesNotMatch(trend.querySelector('svg').getAttribute('aria-label'), /00:04/);
+  assert.match(trend.textContent, /较首点持平/);
+});
+
+test('unknown group samples remain unknown and interrupt chart connections rather than becoming healthy', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sample = last_sync => [{ id: 'a', group: '工作', ...(last_sync ? { last_sync } : {}) }];
+  view.api.update(box, sample(now), { now });
+  view.api.update(box, sample(null), { now: now + 60000 });
+  let trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.match(trend.textContent, /暂无已评估来源/);
+  assert.match(trend.textContent, /未知点不连线/);
+  assert.match(trend.querySelector('svg').getAttribute('aria-label'), /第 2 点.*待评估，待评估 1/);
+  view.api.update(box, sample(now), { now: now + 120000 });
+  trend = view.body.querySelector('[data-source-card-trend="auto:工作"]');
+  assert.equal(trend.querySelectorAll('circle').length, 2);
+  assert.equal(trend.querySelector('.source-card-trend-line').getAttribute('d'), 'M 8.0 8.0 M 216.0 8.0');
+  assert.doesNotMatch(trend.textContent, /NaN|Infinity/);
+});
+
+test('group member changes reset trends so card moves never masquerade as health improvements', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', JSON.stringify({ groups: ['固定'], assignments: { a: '固定' } })]]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', last_sync: now }, { id: 'b' }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, sources, { now: now + 60000 });
+  let trend = view.body.querySelector('[data-source-card-trend="custom:固定"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '2');
+  const select = box.querySelector('[data-id="b"]').querySelector('[data-source-card-group-select]');
+  select.value = '固定';
+  select.dispatch('change');
+  trend = view.body.querySelector('[data-source-card-trend="custom:固定"]');
+  assert.equal(trend.dataset.sourceCardTrendSamples, '1');
+  assert.match(trend.textContent, /成员改变，已重置趋势/);
+  assert.match(trend.textContent, /当前 100%（1\/1 已评估，待评估 1）/);
+  assert.equal(view.body.querySelector('[data-source-card-trend="auto:待评估"]'), null);
+  assert.equal(trend.querySelectorAll('circle').length, 1);
+});
+
+test('empty groups show a truthful no-data state and copied groups have independent series', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', JSON.stringify({ groups: ['固定', '空'], assignments: { a: '固定' } })]]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', last_sync: now }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, sources, { now: now + 60000 });
+  const empty = view.body.querySelector('[data-source-card-trend="custom:空"]');
+  assert.match(empty.textContent, /暂无已评估来源.*分组为空/);
+  assert.equal(empty.querySelector('svg'), null);
+  view.body.querySelector('[data-source-card-copy-group="固定"]').click();
+  const original = view.body.querySelector('[data-source-card-trend="custom:固定"]');
+  const copy = view.body.querySelector('[data-source-card-trend="custom:固定 副本"]');
+  assert.equal(original.dataset.sourceCardTrendSamples, '2');
+  assert.equal(copy.dataset.sourceCardTrendSamples, '1');
+  assert.match(copy.textContent, /当前 100%（1\/1 已评估/);
+  assert.match(copy.querySelector('svg').getAttribute('aria-label'), /固定 副本组健康趋势/);
+});
+
+test('trend data is cleared across accounts and logout and never persists source details', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a', group: '工作', last_sync: now, url: 'https://private.example/secret' }];
+  view.api.update(box, sources, { user: 'alice', now });
+  view.api.update(box, sources, { user: 'alice', now: now + 60000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '2');
+  view.api.update(box, sources, { user: 'bob', now: now + 120000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
+  view.api.update(box, sources, { user: 'alice', now: now + 180000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
+  assert.doesNotMatch(view.body.querySelector('[data-source-card-trend]').textContent, /private\.example|secret/);
+  assert.equal(storage.size, 0);
+  view.api.clear();
+  assert.equal(view.body.querySelector('[data-source-card-trend]'), null);
+  view.api.update(box, sources, { user: 'alice', now: now + 240000 });
+  assert.equal(view.body.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
+});
+
+test('comparison aligns refreshes by observation even at identical times and breaks lines at unknown samples', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const good = { last_sync: now };
+  const bad = { traffic: { total: 20, upload: 20, download: 0 } };
+  for (const evidence of [good, {}, bad]) {
+    view.api.update(box, [{ id: 'a', group: '日常', ...evidence }, { id: 'b', group: '备份', ...good }], { now });
+  }
+  const panel = view.body.querySelector('.source-card-comparison');
+  assert.equal(panel.tagName, 'FIELDSET');
+  assert.match(panel.querySelector('legend').textContent, /选择 2–4 组/);
+  assert.equal(panel.querySelector('figure').getAttribute('aria-live'), 'polite');
+  assert.match(panel.textContent, /3 次快照 · 2\/2 组有数据/);
+  const svg = panel.querySelector('svg');
+  assert.equal(svg.querySelectorAll('[data-source-card-series]').length, 2);
+  assert.equal(svg.getAttribute('role'), 'img');
+  assert.match(svg.getAttribute('aria-label'), /纵轴 0 至 100%.*12-15 00:00 UTC/);
+  const primary = svg.querySelector('[data-source-card-series="auto:日常"]');
+  const backup = svg.querySelector('[data-source-card-series="auto:备份"]');
+  assert.equal(primary.querySelector('path').getAttribute('d'), 'M 8.0 8.0 M 216.0 56.0');
+  assert.equal(backup.querySelector('path').getAttribute('d'), 'M 8.0 8.0 L 112.0 8.0 L 216.0 8.0');
+  assert.equal(primary.querySelector('path').getAttribute('stroke-dasharray'), 'none');
+  assert.equal(backup.querySelector('path').getAttribute('stroke-dasharray'), '8 4');
+  assert.match(panel.textContent, /实线 · 日常 · 自动.*100% → 待评估 → 0%/);
+  assert.match(panel.textContent, /长虚线 · 备份 · 自动.*100% → 100% → 100%/);
+});
+
+test('comparison filters from the latest refresh with inclusive time boundaries without resampling', () => {
+  const view = fixture();
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const rows = [{ id: 'a', group: '甲', last_sync: now - 1441 * 60000 }, { id: 'b', group: '乙', last_sync: now - 1441 * 60000 }];
+  for (const minutes of [1441, 1440, 61, 60, 16, 15, 0]) {
+    view.api.update(box, rows, { now: now - minutes * 60000 });
+  }
+  const overview = view.body.querySelector('[data-source-card-overview]');
+  overview.open = true;
+  const panel = overview.querySelector('.source-card-comparison');
+  const select = panel.querySelector('[data-source-card-window]');
+  select.focus();
+  for (const [window, count] of [['15', 2], ['60', 4], ['1440', 6], ['0', 7], ['15', 2]]) {
+    select.value = window;
+    select.dispatch('change');
+    assert.equal(panel.querySelectorAll('circle').length, count * 2);
+    assert.equal(view.document.activeElement, select);
+  }
+  assert.match(panel.textContent, /近 15 分钟 · 2 次快照/);
+  assert.match(panel.textContent, /12-15 11:45 UTC → 12-15 12:00 UTC/);
+  assert.match(overview.querySelector('[data-source-card-trend]').querySelector('svg').getAttribute('aria-label'), /第 1 点 12-14 11:59 UTC/);
+  view.api.update(box, rows, { now: now + 3600000 });
+  assert.equal(panel.querySelector('[data-source-card-window]').value, '15');
+  assert.equal(view.document.activeElement, panel.querySelector('select'));
+  assert.match(panel.textContent, /仅 1 次快照/);
+  assert.equal(panel.querySelector('circle').getAttribute('cx'), '112.0');
+});
+
+test('comparison selections cap at four, keep keyboard focus and remain local to this account and page', () => {
+  const storage = new Map();
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const box = sourceRows(view, ids);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = ids.map(id => ({ id, group: id, last_sync: now, url: 'https://private.example/secret' }));
+  view.api.update(box, sources, { now, user: 'alice' });
+  const overview = view.body.querySelector('[data-source-card-overview]');
+  overview.open = true;
+  const panel = overview.querySelector('.source-card-comparison');
+  const pick = id => panel.querySelector(`[data-source-card-compare="auto:${id}"]`);
+  function toggle(id) {
+    const input = pick(id);
+    input.checked = !input.checked;
+    input.dispatch('change');
+  }
+  toggle('c');
+  toggle('d');
+  assert.equal(pick('e').disabled, true);
+  toggle('e');
+  assert.equal(pick('e').checked, false);
+  assert.equal(panel.querySelectorAll('[data-source-card-series]').length, 4);
+  toggle('a');
+  assert.equal(pick('e').disabled, false);
+  pick('e').focus();
+  toggle('e');
+  assert.equal(view.document.activeElement, pick('e'));
+  const select = panel.querySelector('select');
+  select.value = '60';
+  select.dispatch('change');
+  assert.equal(overview.querySelector('[data-source-card-trend]').dataset.sourceCardTrendSamples, '1');
+  view.api.update(box, sources, { user: 'alice', now: now + 60000 });
+  assert.equal(view.document.activeElement, pick('e'));
+  assert.equal(pick('e').checked, true);
+  assert.equal(pick('a').checked, false);
+  assert.equal(panel.querySelectorAll('circle').length, 8);
+  view.api.update(box, sources, { user: 'bob', now: now + 120000 });
+  assert.equal(pick('e').checked, false);
+  assert.equal(pick('a').checked, true);
+  assert.equal(panel.querySelector('select').value, '0');
+  assert.equal(panel.querySelectorAll('circle').length, 2);
+  assert.doesNotMatch(panel.textContent, /secret|private\.example/);
+  assert.equal(storage.size, 0);
+  toggle('b');
+  assert.match(panel.textContent, /请选择至少两个/);
+  assert.equal(panel.querySelector('svg'), null);
+  view.api.clear();
+  assert.equal(panel.textContent, '');
+});
+
+test('comparison separates namesakes, excludes empty groups and leaves gaps before membership changes', () => {
+  const storage = new Map([['subhub.source-card-layout.v2.default', JSON.stringify({ groups: ['同名', '空'], assignments: { a: '同名' } })]]);
+  const view = fixture({ localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a' }, { id: 'b', group: '同名' }, { id: 'c', group: '第三' }];
+  view.api.update(box, sources, { now });
+  const panel = view.body.querySelector('.source-card-comparison');
+  assert.match(panel.textContent, /都没有已评估的来源/);
+  assert.equal(panel.querySelector('svg'), null);
+  assert.equal(panel.querySelector('[data-source-card-compare="custom:空"]'), null);
+  for (const source of sources) source.last_sync = now;
+  view.api.update(box, sources, { now: now + 60000 });
+  const select = box.querySelector('[data-id="c"]').querySelector('[data-source-card-group-select]');
+  select.value = '同名';
+  select.dispatch('change');
+  assert.equal(panel.querySelector('[data-source-card-series="custom:同名"]').querySelector('path').getAttribute('d'), 'M 216.0 8.0');
+  assert.match(panel.textContent, /同名 · 自定义.*缺测 → 100%/);
+  assert.match(panel.textContent, /同名 · 自动.*待评估 → 100%/);
+  view.api.update(box, [sources[0]], { now: now + 120000 });
+  assert.equal(panel.querySelector('svg'), null);
+  assert.match(panel.textContent, /有来源的分组不足两个/);
+});
+
+function trendDownloads(options = {}) {
+  const files = [];
+  const revoked = [];
+  const urls = new Map();
+  const view = fixture({
+    Blob,
+    URL: {
+      createObjectURL(blob) {
+        const url = `blob:test-${urls.size}`;
+        urls.set(url, blob);
+        return url;
+      },
+      revokeObjectURL(url) { revoked.push(url); },
+    },
+    setTimeout: callback => callback(),
+    ...options,
+  });
+  const create = view.document.createElement;
+  view.document.createElement = tag => {
+    const element = create(tag);
+    if (tag === 'a') {
+      element.download = '';
+      element.click = () => {
+        if (options.blocked) throw new Error('private-browser-error');
+        files.push({ name: element.download, blob: urls.get(element.href), connected: element.isConnected });
+      };
+    }
+    return element;
+  };
+  const button = format => view.body.querySelector(`[data-source-card-export="${format}"]`);
+  return { ...view, files, revoked, button };
+}
+
+test('single group JSON follows the selected window, preserves zero and unknown health, and omits private details', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['internal-source']);
+  const now = Date.parse('2026-12-15T00:00:00.123Z');
+  const source = { id: 'internal-source', name: 'private-name', group: '日常', url: 'https://private.example/secret', node_count: 54321 };
+  const updated = { last_sync: now - 16 * 60000 };
+  for (const [minutes, evidence] of [[16, updated], [15, {}], [0, { traffic: { total: 123456, upload: 123456, download: 0 } }], [0, updated]]) {
+    view.api.update(box, [{ ...source, ...evidence }], { now: now - minutes * 60000, user: 'private-user' });
+  }
+  const panel = view.body.querySelector('.source-card-comparison');
+  const window = panel.querySelector('[data-source-card-window]');
+  window.value = '15';
+  window.dispatch('change');
+  assert.equal(panel.querySelector('svg'), null);
+  const button = view.button('json');
+  const scope = panel.querySelector('.source-card-trend-export').querySelector('span');
+  assert.equal(button.getAttribute('aria-describedby'), scope.id);
+  assert.match(scope.textContent, /日常 · 自动.*近 15 分钟 · 3 次快照（UTC）.*不含来源和节点明细/);
+  button.focus();
+  button.click();
+  assert.equal(view.document.activeElement, button);
+  assert.match(panel.querySelector('[role="status"]').textContent, /已发起 JSON 下载/);
+  assert.equal(view.body.querySelector('a'), null);
+  assert.deepEqual(view.revoked, ['blob:test-0']);
+  const [{ name, blob, connected }] = view.files;
+  assert.equal(name, 'subhub-group-health-trend.json');
+  assert.equal(connected, true);
+  assert.equal(blob.type, 'application/json;charset=utf-8');
+  const text = await blob.text();
+  assert.doesNotMatch(text, /private|internal-source|secret|54321|123456|membership|version|url/i);
+  const data = JSON.parse(text);
+  assert.equal(data.window, '近 15 分钟');
+  assert.match(data.metric, /健康来源数除以已评估来源数.*0–100%.*待评估不计入分母/);
+  assert.match(data.sampling, /本页最近 7 次刷新/);
+  assert.deepEqual(data.samples.map(point => [point.sample_index, point.observed_at_utc, point.status, point.health_percent]), [
+    [1, '2026-12-14T23:45:00.123Z', '待评估', null],
+    [2, '2026-12-15T00:00:00.123Z', '已评估', 0],
+    [3, '2026-12-15T00:00:00.123Z', '已评估', 100],
+  ]);
+  assert.deepEqual(data.samples.map(point => [point.healthy_sources, point.assessed_sources, point.unknown_sources]), [[0, 0, 1], [0, 1, 0], [1, 1, 0]]);
+  const input = panel.querySelector('[data-source-card-compare]');
+  input.checked = false;
+  input.dispatch('change');
+  assert.equal(panel.querySelector('[role="status"]').textContent, '');
+  assert.match(panel.textContent, /勾选至少一个/);
+  for (const format of ['csv', 'json']) {
+    assert.equal(view.button(format).disabled, true);
+    view.button(format).click();
+  }
+  assert.equal(view.files.length, 1);
+});
+
+test('trend exports use the current selection and align namesakes across missing and partially assessed refreshes', async () => {
+  const layout = JSON.stringify({ groups: ['常用', '空组'], assignments: { a: '常用' } });
+  const view = trendDownloads({ localStorage: { getItem: () => layout } });
+  const box = sourceRows(view, ['a', 'b', 'c', 'd', 'e']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a' }, { id: 'b', group: '未选中' }, { id: 'c', group: '常用' }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, [
+    ...sources, { id: 'd', group: '常用', last_sync: now }, { id: 'e', group: '常用', last_sync: now - 10 * 86400000 },
+  ], { now: now + 60000 });
+  const panel = view.body.querySelector('.source-card-comparison');
+  for (const key of ['auto:未选中', 'auto:常用']) {
+    const input = panel.querySelector(`[data-source-card-compare="${key}"]`);
+    input.checked = !input.checked;
+    input.dispatch('change');
+  }
+  assert.match(panel.textContent, /缺测 → 50%/);
+  assert.match(panel.textContent, /所选 2 组 · 本页全部快照 · 2 次快照/);
+  view.button('json').click();
+  view.button('csv').click();
+  const text = await view.files[0].blob.text();
+  assert.doesNotMatch(text, /空组|未选中/);
+  const { samples } = JSON.parse(text);
+  assert.deepEqual(samples.map(point => [point.group, point.group_type, point.sample_index, point.status, point.health_percent]), [
+    ['常用', '自定义', 1, '待评估', null], ['常用', '自定义', 2, '待评估', null],
+    ['常用', '自动', 1, '缺测', null], ['常用', '自动', 2, '已评估', 50],
+  ]);
+  assert.equal(samples[2].observed_at_utc, samples[0].observed_at_utc);
+  assert.deepEqual(samples.slice(2).map(point => [point.healthy_sources, point.assessed_sources, point.unknown_sources]), [[null, null, null], [1, 2, 1]]);
+  const csv = await view.files[1].blob.text();
+  assert.doesNotMatch(csv, /空组|未选中/);
+  assert.match(csv, /"待评估",0,0,1,,"本页全部快照"/);
+  assert.match(csv, /"缺测",,,,,"本页全部快照"/);
+  assert.match(csv, /"已评估",1,2,1,50,"本页全部快照"/);
+});
+
+test('CSV quotes special names and neutralizes spreadsheet prefixes without dropping all-unknown groups', async () => {
+  const view = trendDownloads();
+  const groups = ['\u202e\u200b =SUM("1",2)', '+中文\n名称', '-1', '@测试'];
+  const ids = groups.map((group, index) => `source-${index}`);
+  const box = sourceRows(view, ids);
+  view.api.update(box, groups.map((group, index) => ({ id: ids[index], group, url: 'https://private.example' })));
+  const panel = view.body.querySelector('.source-card-comparison');
+  for (const input of panel.querySelectorAll('[data-source-card-compare]').slice(2)) {
+    input.checked = true;
+    input.dispatch('change');
+  }
+  assert.match(panel.textContent, /都没有已评估的来源/);
+  view.button('csv').click();
+  const [{ name, blob }] = view.files;
+  assert.equal(name, 'subhub-group-health-trend.csv');
+  assert.equal(blob.type, 'text/csv;charset=utf-8');
+  const csv = Buffer.from(await blob.arrayBuffer()).toString('utf8');
+  assert.match(csv, /^\ufeffgroup,group_type,sample_index,observed_at_utc,status,/);
+  assert.doesNotMatch(csv, /[\u202e\u200b]|private|source-/);
+  const rows = csv.split('\r\n');
+  assert.equal(rows.length, 6);
+  assert.equal(rows.at(-1), '');
+  assert.ok(rows[1].startsWith(`"'=SUM(""1"",2)",`));
+  assert.ok(rows[2].startsWith(`"'+中文名称",`));
+  assert.ok(rows[3].startsWith(`"'-1",`));
+  assert.ok(rows[4].startsWith(`"'@测试",`));
+});
+
+test('trend download failures are contained, clean up URLs and allow retry without moving focus', () => {
+  const options = { blocked: true };
+  const view = trendDownloads(options);
+  const box = sourceRows(view, ['a']);
+  view.api.update(box, [{ id: 'a' }]);
+  const panel = view.body.querySelector('.source-card-comparison');
+  const button = view.button('csv');
+  button.focus();
+  button.click();
+  assert.match(panel.textContent, /导出失败.*重试/);
+  assert.doesNotMatch(panel.textContent, /private-browser-error/);
+  assert.equal(view.body.querySelector('a'), null);
+  assert.equal(view.document.activeElement, button);
+  assert.equal(view.files.length, 0);
+  options.blocked = false;
+  button.click();
+  assert.match(panel.textContent, /已发起 CSV 下载/);
+  assert.deepEqual(view.revoked, ['blob:test-0', 'blob:test-1']);
+  const unsupported = fixture();
+  unsupported.api.update(sourceRows(unsupported, ['a']), [{ id: 'a' }]);
+  unsupported.body.querySelector('[data-source-card-export]').click();
+  assert.match(unsupported.body.textContent, /当前浏览器不支持文件下载/);
+});
+
+test('trend export restores focus after refresh and rejects detached controls after updates, account changes and logout', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  const sources = [{ id: 'a', group: '日常' }];
+  view.api.update(box, sources, { user: 'alice' });
+  view.body.querySelector('[data-source-card-overview]').open = true;
+  const old = view.button('json');
+  old.focus();
+  view.api.update(box, sources, { user: 'alice' });
+  const previous = view.button('json');
+  assert.equal(view.document.activeElement, previous);
+  old.click();
+  view.api.update(box, sources, { user: 'bob' });
+  previous.click();
+  const current = view.button('json');
+  current.click();
+  view.api.clear();
+  current.click();
+  assert.equal(view.button('json'), null);
+  assert.equal(view.files.length, 1);
+  const data = JSON.parse(await view.files[0].blob.text());
+  assert.equal(data.samples.length, 1);
+});
+
+function trendReader(view) {
+  const control = kind => view.body.querySelector(`[data-source-card-read="${kind}"]`);
+  const read = async file => {
+    const input = control('file');
+    input.files = [file];
+    input.dispatch('change');
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const select = (kind, index) => {
+    const field = control(kind);
+    field.value = String(index);
+    field.dispatch('change');
+  };
+  const rows = () => view.body.querySelector('.source-card-trend-reader').querySelectorAll('li');
+  return { control, read, select, rows };
+}
+
+test('JSON readback compares two selectable snapshots in refresh order and respects current selections and time windows', async () => {
+  const storage = new Map();
+  const view = trendDownloads({ localStorage: { setItem: (key, value) => storage.set(key, value) } });
+  const box = sourceRows(view, ['a']);
+  const reader = trendReader(view);
+  const now = Date.parse('2026-12-15T00:00:00.123Z');
+  const source = { id: 'a', group: '日常' };
+  const update = (extra, time) => view.api.update(box, [{ ...source, ...extra }], { now: time, user: 'alice' });
+  update({}, now);
+  update({ traffic: { total: 10, upload: 10, download: 0 } }, now);
+  view.button('json').click();
+  update({ last_sync: now }, now + 20 * 60000);
+  await reader.read(view.files[0].blob);
+  assert.match(view.body.textContent, /已读取 1 组、2 次快照/);
+  assert.equal(reader.control('baseline').value, '2');
+  assert.equal(reader.control('current').value, '3');
+  assert.match(reader.control('baseline').textContent, /第 1 次 · 2026-12-15 00:00:00.123 UTC.*第 2 次 · 2026-12-15 00:00:00.123 UTC/);
+  const value = () => reader.rows()[0].textContent;
+  assert.match(value(), /日常 · 自动.*文件 · 0%.*本页 · 100%.*健康率 \+100 个百分点 · 健康 \+1 · 已评估 0 · 待评估 0/);
+  reader.select('current', 2);
+  assert.match(value(), /健康率 0 个百分点/);
+  reader.select('baseline', 1);
+  assert.match(value(), /文件 · 待评估.*健康率待评估 · 健康 0 · 已评估 \+1 · 待评估 -1/);
+  const period = view.body.querySelector('[data-source-card-window]');
+  period.value = '15';
+  period.dispatch('change');
+  assert.equal(reader.control('current').children.length, 1);
+  assert.equal(reader.control('baseline').value, '1');
+  assert.match(value(), /本页 · 100%/);
+  const pick = view.body.querySelector('[data-source-card-compare]');
+  pick.checked = false;
+  pick.dispatch('change');
+  assert.equal(reader.control('current').disabled, true);
+  assert.match(value(), /勾选本页对应分组后可对比/);
+  pick.checked = true;
+  pick.dispatch('change');
+  assert.match(value(), /本页 · 100%/);
+  view.body.querySelector('[data-source-card-overview]').open = true;
+  reader.control('baseline').focus();
+  update({}, now + 21 * 60000);
+  assert.equal(view.document.activeElement, reader.control('baseline'));
+  assert.match(value(), /本页 · 待评估/);
+  reader.control('clear').click();
+  assert.equal(reader.rows().length, 0);
+  assert.equal(view.document.activeElement, reader.control('file'));
+  assert.equal(reader.control('clear').hidden, true);
+  assert.equal(storage.size, 0);
+});
+
+test('CSV readback accepts escaped group names and separates absent samples from unknown counts and real zero', async () => {
+  const group = '=SUM("1",2)';
+  const layout = JSON.stringify({ groups: [group], assignments: { a: group } });
+  const view = trendDownloads({ localStorage: { getItem: () => layout } });
+  const box = sourceRows(view);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a' }, { id: 'b', group, last_sync: now }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, [...sources, { id: 'c', group }], { now: now + 60000 });
+  view.button('csv').click();
+  view.api.update(box, [{ id: 'a' }, { id: 'b', group, last_sync: now - 10 * 86400000 }, { id: 'c', group }], { now: now + 120000 });
+  const reader = trendReader(view);
+  await reader.read(view.files[0].blob);
+  assert.equal(reader.rows().length, 2);
+  assert.match(reader.rows()[0].textContent, /自定义.*文件 · 待评估.*本页 · 待评估/);
+  assert.ok(reader.rows()[1].textContent.includes(`${group} · 自动`));
+  assert.match(reader.rows()[1].textContent, /文件 · 100%.*本页 · 0%.*健康率 -100 个百分点/);
+  reader.select('baseline', 1);
+  assert.match(reader.rows()[1].textContent, /文件 · 缺测.*缺少快照/);
+  assert.doesNotMatch(reader.rows()[1].textContent, /百分点/);
+  reader.select('baseline', 2);
+  reader.select('current', 1);
+  assert.match(reader.rows()[1].textContent, /本页 · 缺测.*缺少快照/);
+});
+
+test('CSV group collisions never guess a match, and JSON names stay distinct even as groups disappear', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a', 'b']);
+  const first = { id: 'a', group: '+测试' };
+  const second = { id: 'b', group: "'+测试" };
+  view.api.update(box, [first]);
+  view.button('csv').click();
+  view.button('json').click();
+  view.api.update(box, [first, second]);
+  const reader = trendReader(view);
+  await reader.read(view.files[0].blob);
+  assert.match(reader.rows()[0].textContent, /CSV 组名有歧义.*JSON/);
+  await reader.read(view.files[1].blob);
+  assert.match(reader.rows()[0].textContent, /本页 · 待评估/);
+  view.api.update(box, [second]);
+  assert.match(reader.rows()[0].textContent, /没有同名同类型分组/);
+});
+
+test('trend readback accepts a valid empty-group sample with zero assessed and unknown sources', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  view.api.update(box, [{ id: 'a', group: '空组' }]);
+  view.button('json').click();
+  const data = JSON.parse(await view.files[0].blob.text());
+  assert.equal(data.samples[0].status, '待评估');
+  data.samples[0] = { ...data.samples[0], healthy_sources: 0, assessed_sources: 0, unknown_sources: 0 };
+
+  const reader = trendReader(view);
+  await reader.read(new Blob([JSON.stringify(data)]));
+  assert.match(view.body.textContent, /已读取 1 组、1 次快照/);
+  assert.match(reader.rows()[0].textContent, /文件 · 待评估（健康 0 \/ 已评估 0，待评估 0）/);
+});
+
+test('readback rejects malformed, inconsistent, duplicate or oversized input without replacing a valid comparison', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a', 'b']);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  view.api.update(box, [{ id: 'a', group: '一', last_sync: now }, { id: 'b', group: '二' }], { now });
+  view.button('json').click();
+  view.button('csv').click();
+  const reader = trendReader(view);
+  await reader.read(view.files[0].blob);
+  const original = JSON.parse(await view.files[0].blob.text());
+  const csv = await view.files[1].blob.text();
+  const [first, second] = original.samples;
+  const values = [
+    { ...original, schema: 'not-this-module' }, { ...original, metric: 'other' }, { ...original, samples: [] },
+    { ...original, samples: [first, first] }, { ...original, samples: new Array(29).fill(first) },
+    { ...original, samples: [first, { ...second, observed_at_utc: new Date(now + 1).toISOString() }] },
+    ...[{ health_percent: 72 }, { assessed_sources: -1 }, { unknown_sources: Number.MAX_SAFE_INTEGER }, { status: '缺测' },
+      { sample_index: 2 }, { observed_at_utc: '2026-02-30T00:00:00.000Z' }, { group_type: '未知' }, { group: 'x'.repeat(161) }]
+      .map(changes => ({ ...original, samples: [{ ...first, ...changes }] })),
+  ];
+  for (const invalid of ['{', 'secret-filename,山', csv.replace('"一"', '"一'), csv.replace(',100,', ',99,'), ...values.map(value => JSON.stringify(value))]) {
+    await reader.read(new Blob([invalid]));
+    assert.match(view.body.textContent, /趋势文件格式不符.*仍显示上次读取的文件/);
+    assert.doesNotMatch(view.body.textContent, /secret-filename/);
+    assert.equal(reader.rows().length, 2);
+  }
+  let reads = 0;
+  for (const size of [0, 65537]) {
+    await reader.read({ size, text: () => reads++ });
+    assert.match(view.body.textContent, /非空且不超过 64 KiB/);
+  }
+  assert.equal(reads, 0);
+  await reader.read({ size: 200, text: async () => { throw new Error('sensitive-detail'); } });
+  assert.match(view.body.textContent, /读取失败/);
+  assert.doesNotMatch(view.body.textContent, /sensitive-detail/);
+  assert.equal(reader.rows().length, 2);
+});
+
+test('late file reads cannot overwrite a replacement, survive clearing, cross account changes or repopulate a closed session', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  const update = user => view.api.update(box, [{ id: 'a', group: user }], { user });
+  update('alice');
+  view.button('json').click();
+  const text = await view.files[0].blob.text();
+  const reader = trendReader(view);
+  const pending = async () => {
+    const request = Promise.withResolvers();
+    await reader.read({ size: text.length, text: () => request.promise });
+    return async () => { request.resolve(text); await request.promise; };
+  };
+  const replaced = await pending();
+  await reader.read(new Blob([text.replace('alice', 'new-group')]));
+  await replaced();
+  assert.match(reader.rows()[0].textContent, /new-group/);
+  const cleared = await pending();
+  reader.control('clear').click();
+  await cleared();
+  assert.equal(reader.rows().length, 0);
+  const refreshed = await pending();
+  update('alice');
+  await refreshed();
+  assert.equal(reader.rows().length, 0);
+  await reader.read(view.files[0].blob);
+  assert.equal(reader.rows().length, 1);
+  const changed = await pending();
+  update('bob');
+  await changed();
+  assert.equal(reader.rows().length, 0);
+  assert.doesNotMatch(view.body.textContent, /alice/);
+  const signedOut = await pending();
+  view.api.clear();
+  await signedOut();
+  assert.equal(reader.control('file'), null);
+  assert.equal(view.body.querySelector('.source-card-comparison').textContent, '');
+});
+
+test('comparison report follows the selected snapshots and time window without exporting source data or unrelated observations', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['private-id']);
+  const reader = trendReader(view);
+  const now = Date.parse('2026-12-15T00:00:00.123Z');
+  const source = { id: 'private-id', group: '工作', name: 'private-name', url: 'https://private.example', node_count: 98765 };
+  const update = (extra, minutes) => view.api.update(box, [{ ...source, ...extra }], { now: now + minutes * 60000, user: 'private-user' });
+  update({ last_sync: now }, 0);
+  update({}, 5);
+  view.button('json').click();
+  update({ traffic: { total: 99000, upload: 99000, download: 0 } }, 30);
+  const button = reader.control('report-json');
+  const actions = view.body.querySelector('.source-card-trend-report');
+  assert.equal(actions.hidden, true);
+  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute('aria-describedby'), actions.querySelector('span').id);
+  const original = JSON.parse(await view.files[0].blob.text());
+  await reader.read(new Blob([JSON.stringify({ ...original, private_note: 'private-content' })]));
+  assert.equal(actions.hidden, false);
+  reader.select('current', 1);
+  button.click();
+  const first = JSON.parse(await view.files[1].blob.text());
+  assert.equal(first.file.sample_index, 2);
+  assert.equal(first.current.sample_index, 1);
+  assert.equal(first.groups[0].status, '待评估');
+  assert.deepEqual(first.groups[0].delta, { healthy_sources: 1, assessed_sources: 1, unknown_sources: -1, health_percentage_points: null });
+  reader.select('baseline', 1);
+  const period = view.body.querySelector('[data-source-card-window]');
+  period.value = '15';
+  period.dispatch('change');
+  assert.match(actions.textContent, /文件第 1 次 → 本页第 1 次.*1 组可计算数量差/);
+  assert.doesNotMatch(actions.textContent, /已发起/);
+  button.focus();
+  button.click();
+  assert.equal(view.document.activeElement, button);
+  assert.match(actions.textContent, /已发起 JSON 对比报告下载/);
+  const { name, blob } = view.files[2];
+  assert.equal(name, 'subhub-group-health-comparison.json');
+  assert.equal(blob.type, 'application/json;charset=utf-8');
+  const text = await blob.text();
+  assert.doesNotMatch(text, /private|98765|99000|00:05:00|membership|samples/);
+  const report = JSON.parse(text);
+  assert.equal(report.schema, 'subhub.group-health-comparison.v1');
+  assert.equal(report.direction, '本页减文件');
+  assert.deepEqual(report.file, { format: 'json', window: '本页全部快照', sample_index: 1, observed_at_utc: new Date(now).toISOString() });
+  assert.deepEqual(report.current, { window: '近 15 分钟', sample_index: 1, observed_at_utc: new Date(now + 30 * 60000).toISOString() });
+  assert.deepEqual(report.groups, [{
+    group: '工作', group_type: '自动', status: '已评估',
+    file: { status: '已评估', healthy_sources: 1, assessed_sources: 1, unknown_sources: 0, health_percent: 100 },
+    current: { status: '已评估', healthy_sources: 0, assessed_sources: 1, unknown_sources: 0, health_percent: 0 },
+    delta: { healthy_sources: -1, assessed_sources: 0, unknown_sources: 0, health_percentage_points: -100 },
+  }]);
+  await reader.read(blob);
+  assert.match(view.body.textContent, /趋势文件格式不符.*仍显示上次读取/);
+  assert.equal(button.disabled, false);
+});
+
+test('comparison report templates preview fields, filter risk and changes, and preserve selected scope', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['private-id']);
+  const reader = trendReader(view);
+  const now = Date.parse('2026-12-15T00:00:00.123Z');
+  const source = { id: 'private-id', group: '工作', name: 'private-name', url: 'https://private.example' };
+  const update = (extra, minutes) => view.api.update(box, [{ ...source, ...extra }], { now: now + minutes * 60000, user: 'private-user' });
+  update({ last_sync: now }, 0);
+  update({ traffic: { total: 10, upload: 10, download: 0 } }, 5);
+  view.button('json').click();
+  update({ traffic: { total: 20, upload: 20, download: 0 } }, 30);
+  await reader.read(view.files[0].blob);
+  const template = reader.control('report-template');
+  assert.deepEqual(template.children.map(option => option.value), ['full', 'summary', 'risk', 'changes']);
+  assert.equal(template.value, 'full');
+  reader.select('baseline', 1);
+  reader.select('current', 2);
+  const preview = view.body.querySelector('.source-card-trend-report').querySelector('details');
+  assert.match(preview.textContent, /group.*delta_healthy_sources/);
+  template.value = 'summary';
+  template.dispatch('change');
+  assert.match(preview.textContent, /current_health_percent/);
+  assert.match(view.body.textContent, /精简摘要.*不含来源明细/);
+  const summaryButton = reader.control('report-json');
+  summaryButton.focus();
+  summaryButton.click();
+  assert.equal(view.document.activeElement, summaryButton);
+  const summaryFile = view.files.at(-1);
+  assert.equal(summaryFile.name, 'subhub-group-health-comparison-summary.json');
+  const summary = JSON.parse(await summaryFile.blob.text());
+  assert.equal(summary.schema, 'subhub.group-health-comparison-template.v1');
+  assert.equal(summary.template, 'summary');
+  assert.equal(summary.groups.length, 1);
+  assert.equal(summary.groups[0].file, undefined);
+  assert.deepEqual(Object.keys(summary.groups[0]).filter(key => key.startsWith('file_')).sort(),
+    ['file_format', 'file_health_percent', 'file_observed_at_utc', 'file_sample_index', 'file_status', 'file_window']);
+  assert.equal(summary.groups[0].delta_health_percentage_points, -100);
+  assert.doesNotMatch(await summaryFile.blob.text(), /private|traffic|healthy_sources|assessed_sources|unknown_sources/);
+  template.value = 'risk';
+  template.dispatch('change');
+  assert.match(preview.textContent, /risk_reason/);
+  reader.control('report-csv').click();
+  const riskFile = view.files.at(-1);
+  assert.equal(riskFile.name, 'subhub-group-health-comparison-risk.csv');
+  const riskCsv = await riskFile.blob.text();
+  assert.match(riskCsv, /risk_reason/);
+  assert.match(riskCsv, /本页有非健康来源/);
+  template.value = 'changes';
+  template.dispatch('change');
+  assert.match(preview.textContent, /delta_healthy_sources/);
+  reader.control('report-json').click();
+  const changes = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(changes.template, 'changes');
+  assert.equal(changes.groups.length, 1);
+  assert.deepEqual({ healthy_sources: changes.groups[0].delta_healthy_sources,
+    assessed_sources: changes.groups[0].delta_assessed_sources,
+    unknown_sources: changes.groups[0].delta_unknown_sources,
+    health_percentage_points: changes.groups[0].delta_health_percentage_points },
+  { healthy_sources: -1, assessed_sources: 0, unknown_sources: 0, health_percentage_points: -100 });
+  const pick = view.body.querySelector('[data-source-card-compare]');
+  pick.checked = false;
+  pick.dispatch('change');
+  assert.equal(summaryButton.disabled, true);
+  assert.equal(template.disabled, true);
+  assert.match(view.body.textContent, /请先勾选分组/);
+});
+
+test('report template switching is local, account scoped and safe during pending reads', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['a']);
+  const reader = trendReader(view);
+  view.api.update(box, [{ id: 'a', group: '工作', last_sync: Date.now() }], { user: 'alice' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  const template = reader.control('report-template');
+  template.value = 'changes';
+  template.dispatch('change');
+  assert.equal(template.value, 'changes');
+  const pending = Promise.withResolvers();
+  const oldReport = reader.control('report-json');
+  oldReport.focus();
+  const file = { size: 12, text: () => pending.promise };
+  const read = reader.read(file);
+  assert.equal(template.disabled, true);
+  assert.equal(oldReport.disabled, true);
+  template.value = 'risk';
+  template.dispatch('change');
+  oldReport.dispatch('click');
+  pending.resolve('{"schema":"invalid"}');
+  await read;
+  assert.equal(reader.control('report-template').value, 'changes');
+  view.api.clear();
+  assert.equal(view.body.querySelector('[data-source-card-read="report-template"]'), null);
+  assert.deepEqual(view.files.length, 1);
+});
+
+test('report template share codes preview and apply only validated configuration without carrying report data', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view, ['private-source-id']);
+  const reader = trendReader(view);
+  view.api.update(box, [{ id: 'private-source-id', group: 'private-group', name: 'private-name' }], { user: 'private-account' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  const template = reader.control('report-template');
+  template.value = 'summary';
+  template.dispatch('change');
+  const createButton = reader.control('share-template-create');
+  createButton.focus();
+  createButton.click();
+  const codeField = reader.control('share-template-code');
+  const code = codeField.value;
+  assert.ok(code.startsWith('subhub-report-template.v1:'));
+  assert.ok(code.length <= 2048);
+  assert.equal(view.document.activeElement, codeField);
+  assert.doesNotMatch(code, /private-source-id|private-group|private-name|private-account/);
+  const payload = JSON.parse(decodeURIComponent(code.slice('subhub-report-template.v1:'.length)));
+  assert.equal(payload.schema, 'subhub.report-template-share.v1');
+  assert.equal(payload.template, 'summary');
+  assert.ok(payload.columns.includes('current_health_percent'));
+  assert.doesNotMatch(Object.keys(payload).join(','), /source|node|account|sample|report/i);
+
+  template.value = 'risk';
+  template.dispatch('change');
+  const importCode = reader.control('share-template-import-code');
+  importCode.value = code;
+  const previewButton = reader.control('share-template-preview');
+  previewButton.focus();
+  previewButton.click();
+  assert.match(reader.control('share-template-preview-result').textContent, /精简摘要.*列.*不包含报告数据/);
+  const applyButton = reader.control('share-template-apply');
+  assert.equal(applyButton.disabled, false);
+  applyButton.focus();
+  applyButton.click();
+  assert.equal(template.value, 'summary');
+  assert.equal(view.document.activeElement, applyButton);
+  assert.match(reader.control('share-template-preview-result').textContent, /已应用.*按当前快照和分组重新计算/);
+  assert.equal(importCode.value, '');
+
+  const forged = { ...payload, columns: [...payload.columns, 'account_id'] };
+  importCode.value = `subhub-report-template.v1:${encodeURIComponent(JSON.stringify(forged))}`;
+  previewButton.click();
+  assert.equal(applyButton.disabled, true);
+  assert.equal(template.value, 'summary');
+  assert.match(reader.control('share-template-preview-result').textContent, /无效.*未更改/);
+  importCode.value = 'x'.repeat(2049);
+  previewButton.click();
+  assert.equal(applyButton.disabled, true);
+  assert.match(reader.control('share-template-preview-result').textContent, /内容超限/);
+  importCode.value = 'subhub-report-template.v1:%';
+  previewButton.click();
+  assert.equal(applyButton.disabled, true);
+  assert.doesNotMatch(view.body.textContent, /private-account|private-name|private-source-id/);
+});
+
+test('comparison CSV neutralizes formula-like group names and distinguishes zero from unknown or missing samples', async () => {
+  const group = '=SUM("1",2)';
+  const layout = JSON.stringify({ groups: [group], assignments: { a: group } });
+  const view = trendDownloads({ localStorage: { getItem: () => layout } });
+  const box = sourceRows(view);
+  const now = Date.parse('2026-12-15T00:00:00Z');
+  const sources = [{ id: 'a' }, { id: 'b', group, last_sync: now }];
+  view.api.update(box, sources, { now });
+  view.api.update(box, [...sources, { id: 'c', group }], { now: now + 60000 });
+  view.button('csv').click();
+  const reader = trendReader(view);
+  await reader.read(view.files[0].blob);
+  reader.select('baseline', 1);
+  reader.control('report-csv').click();
+  const { name, blob } = view.files[1];
+  assert.equal(name, 'subhub-group-health-comparison.csv');
+  assert.equal(blob.type, 'text/csv;charset=utf-8');
+  const [header, custom, automatic, end] = Buffer.from(await blob.arrayBuffer()).toString('utf8').split('\r\n');
+  assert.match(header, /^\ufeffgroup,group_type,comparison_status,file_format,file_window,file_sample_index,file_observed_at_utc/);
+  assert.match(header, /current_health_percent,delta_healthy_sources,delta_assessed_sources,delta_unknown_sources,delta_health_percentage_points,direction$/);
+  assert.ok(custom.startsWith(`"'=SUM(""1"",2)","自定义","待评估","csv",`));
+  assert.ok(custom.endsWith('"待评估",0,0,1,,0,0,0,,"本页减文件"'));
+  assert.ok(automatic.startsWith(`"'=SUM(""1"",2)","自动","缺测","csv",`));
+  assert.ok(automatic.includes('"缺测",,,,,"本页全部快照",2,'));
+  assert.ok(automatic.endsWith('"已评估",1,1,1,100,,,,,"本页减文件"'));
+  assert.equal(end, '');
+  reader.control('report-json').click();
+  const { groups } = JSON.parse(await view.files[2].blob.text());
+  assert.equal(groups[1].status, '缺测');
+  assert.equal(groups[1].file.health_percent, null);
+  assert.equal(groups[1].delta, null);
+});
+
+test('reports describe ambiguous, unmatched and unselected groups without filling in hidden page data', async () => {
+  const view = trendDownloads();
+  const box = sourceRows(view);
+  const first = { id: 'a', group: '+测试' };
+  const second = { id: 'b', group: "'+测试" };
+  const third = { id: 'c', group: '其他' };
+  view.api.update(box, [first, third]);
+  view.button('csv').click();
+  view.button('json').click();
+  view.api.update(box, [first, second, third]);
+  const reader = trendReader(view);
+  const download = async () => {
+    reader.control('report-json').click();
+    return JSON.parse(await view.files.at(-1).blob.text()).groups;
+  };
+  await reader.read(view.files[0].blob);
+  const [collision] = await download();
+  assert.equal(collision.status, '组名歧义');
+  assert.equal(collision.current, null);
+  assert.equal(collision.delta, null);
+  await reader.read(view.files[1].blob);
+  const pick = view.body.querySelector('[data-source-card-compare="auto:+测试"]');
+  pick.checked = false;
+  pick.dispatch('change');
+  const [unselected, paired] = await download();
+  assert.equal(unselected.status, '未勾选');
+  assert.equal(unselected.current, null);
+  assert.equal(unselected.delta, null);
+  assert.equal(paired.group, '其他');
+  view.api.update(box, [third]);
+  const [unmatched] = await download();
+  assert.equal(unmatched.status, '未匹配');
+  assert.equal(unmatched.current, null);
+  assert.equal(unmatched.delta, null);
+  const last = view.body.querySelector('[data-source-card-compare]');
+  last.checked = false;
+  last.dispatch('change');
+  assert.equal(reader.control('report-json').disabled, true);
+  assert.equal(reader.control('report-csv').disabled, true);
+  assert.match(view.body.textContent, /请先勾选本页分组，再导出对比报告/);
+});
+
+test('report controls block pending reads and detached sessions, preserve focus on refresh and allow download retries', async () => {
+  const options = {};
+  const view = trendDownloads(options);
+  const box = sourceRows(view, ['a']);
+  const update = user => view.api.update(box, [{ id: 'a', group: '工作' }], { user });
+  update('alice');
+  view.button('json').click();
+  const reader = trendReader(view);
+  const file = view.files[0].blob;
+  await reader.read(file);
+  const old = reader.control('report-csv');
+  options.blocked = true;
+  old.click();
+  assert.match(view.body.textContent, /对比报告导出失败.*重试/);
+  assert.doesNotMatch(view.body.textContent, /private-browser-error/);
+  assert.equal(view.body.querySelector('a'), null);
+  assert.deepEqual(view.revoked, ['blob:test-0', 'blob:test-1']);
+  options.blocked = false;
+  const request = Promise.withResolvers();
+  await reader.read({ size: file.size, text: () => request.promise });
+  assert.equal(old.disabled, true);
+  old.dispatch('click');
+  assert.equal(view.files.length, 1);
+  request.resolve('invalid');
+  await new Promise(resolve => setImmediate(resolve));
+  old.click();
+  assert.equal(view.files.length, 2);
+  view.body.querySelector('[data-source-card-overview]').open = true;
+  old.focus();
+  update('alice');
+  const refreshed = reader.control('report-csv');
+  assert.equal(view.document.activeElement, refreshed);
+  old.click();
+  reader.control('clear').click();
+  refreshed.dispatch('click');
+  assert.equal(view.files.length, 2);
+  await reader.read(file);
+  update('bob');
+  refreshed.click();
+  const current = reader.control('report-csv');
+  assert.equal(current.disabled, true);
+  await reader.read(file);
+  view.api.clear();
+  current.click();
+  assert.equal(view.files.length, 2);
+});

@@ -574,6 +574,31 @@
           <button type="button" class="btn btn-ghost" id="templateSave">另存模板</button>
           <button type="button" class="btn btn-ghost" id="templateDelete" disabled>删除所选模板</button>
         </div>
+        <div class="template-transfer" aria-label="模板文件交换">
+          <button type="button" class="btn btn-ghost" id="templateExport" disabled>导出本机模板 JSON</button>
+          <label>导入模板 JSON 文件<input class="input" id="templateImportFile" type="file" accept=".json,application/json" disabled></label>
+          <div class="template-share" role="group" aria-labelledby="templateShareTitle">
+            <strong id="templateShareTitle">模板分享</strong>
+            <label class="template-share-validity">分享码有效期
+              <select id="templateShareDuration" class="input select" disabled>
+                <option value="0">不限期</option>
+                <option value="1">1 小时</option>
+                <option value="24">1 天</option>
+                <option value="168">7 天</option>
+                <option value="720">30 天</option>
+              </select>
+            </label>
+            <label>分享备注（80 字内）<input id="templateShareNote" class="input" maxlength="80" placeholder="例如：周一核对" autocomplete="off" disabled></label>
+            <button type="button" class="btn btn-ghost" id="templateShareExport" disabled><svg class="ic" aria-hidden="true"><use href="#t-copy"/></svg>复制所选模板分享码</button>
+            <label id="templateShareGenerated" hidden>已生成的分享码 · <span id="templateShareDeadline"></span><input id="templateShareOutput" class="input" readonly autocomplete="off" spellcheck="false"></label>
+            <label>收到的分享码<input id="templateShareInput" class="input" maxlength="1025" placeholder="SHT1.… 或 SHT2.…" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></label>
+            <button type="button" class="btn btn-ghost" id="templateShareRead" aria-controls="templateSharePreview templateImportPreview" disabled>只读预览</button>
+            <p id="templateSharePreview" tabindex="-1" hidden></p>
+          </div>
+          <section id="templateImportPreview" hidden aria-live="polite" aria-label="模板合并预览"></section>
+          <button type="button" class="btn btn-ghost" id="templateImportCancel" hidden>取消导入</button>
+          <button type="button" class="btn btn-primary" id="templateImportApply" hidden disabled>确认合并</button>
+        </div>
         <p class="hint" id="templateStatus" role="status"></p>
       </details>
       <div class="import-panel" id="importPanelUrl" role="tabpanel" aria-labelledby="importTabUrl" hidden>
@@ -726,6 +751,65 @@
       <button type="button" class="btn btn-ghost btn-sm" data-review="schedule" hidden>查看定时测活</button>
       <button type="button" class="btn btn-ghost btn-sm" data-review="shortcuts" hidden>查看快捷键</button>
       <button type="button" class="btn btn-ghost btn-sm" data-review="clash" hidden>查看 Clash 配置</button>
+    </div>
+    <details id="settingsAuditPolicy" class="settings-audit-policy" hidden>
+      <summary>设置审计保留策略 <span id="settingsAuditCapacity"></span></summary>
+      <p class="hint" id="settingsAuditPolicyHint">默认只保留在本页。选择天数后，本浏览器将按账号保存脱敏记录。打开设置和使用期间自动清除过期项，最多保留最近 20 条。共用设备建议仅本页保留。</p>
+      <div class="settings-audit-controls">
+        <label for="settingsAuditDays">保留天数</label>
+        <select class="input select" id="settingsAuditDays" aria-describedby="settingsAuditPolicyHint settingsAuditPolicyPreview">
+          <option value="0">仅本页</option>
+          <option value="1">1 天</option>
+          <option value="7">7 天</option>
+          <option value="30">30 天</option>
+          <option value="90">90 天</option>
+        </select>
+        <button type="button" class="btn btn-ghost" id="settingsAuditApply" disabled>应用保留策略</button>
+      </div>
+      <p id="settingsAuditPolicyPreview" role="status"></p>
+    </details>
+    <details id="settingsAuditPreferences" class="settings-audit-policy" hidden>
+      <summary>审计告警偏好 <span id="settingsAuditPreferenceSummary"></span></summary>
+      <div class="settings-audit-preferences">
+        <label>告警阈值（2–20）
+          <input type="number" class="input" id="settingsAuditThreshold" min="2" max="20" step="1" value="3">
+        </label>
+        <label class="settings-audit-quiet"><input type="checkbox" id="settingsAuditQuiet">每天静默</label>
+        <label>静默开始<input type="time" class="input" id="settingsAuditStart" value="22:00" disabled></label>
+        <label>静默结束<input type="time" class="input" id="settingsAuditEnd" value="07:00" disabled></label>
+      </div>
+      <div class="settings-audit-controls">
+        <button type="button" class="btn btn-ghost" id="settingsAuditSavePreferences" disabled>保存告警偏好</button>
+        <button type="button" class="btn btn-ghost" id="settingsAuditResetPreferences">恢复默认值</button>
+      </div>
+      <p id="settingsAuditPreferenceStatus" role="status"></p>
+    </details>
+    <p class="hint" id="settingsAuditNotice" role="status" hidden></p>
+    <div id="settingsAudit" class="card settings-audit" role="region" aria-labelledby="settingsAuditTitle" hidden>
+      <div class="card-head"><h2 class="card-title" id="settingsAuditTitle">设置变更历史</h2></div>
+      <p class="hint">接口地址与密钥只记录是否已设置。恢复安全项前会先核对当前值，再通过正常设置保存流程提交。</p>
+      <p class="hint">按当前筛选和告警偏好提示敏感项与频繁变更。统计仅覆盖本机保留的记录。</p>
+      <div class="settings-audit-controls" role="group" aria-label="设置审计筛选与导出">
+        <label for="settingsAuditFilter">按设置项筛选</label>
+        <select class="input select" id="settingsAuditFilter">
+          <option value="all">全部设置项</option>
+          <option value="check_interval_min">检查间隔</option>
+          <option value="check_timeout_s">单节点超时</option>
+          <option value="auto_disable_n">自动禁用</option>
+          <option value="exclude_dead_in_sub">排除失效节点</option>
+          <option value="clash_dns">DNS 配置</option>
+          <option value="auto_backup">每日自动备份</option>
+          <option value="auto_sync_min">订阅自动同步</option>
+          <option value="clash_sync_min">Clash 自动同步</option>
+          <option value="clash_api_url">Clash 接口地址</option>
+          <option value="clash_secret_set">Clash 访问密钥</option>
+        </select>
+        <button type="button" class="btn btn-ghost" id="settingsAuditExport">导出筛选结果</button>
+        <span class="muted" id="settingsAuditMatches" role="status"></span>
+      </div>
+      <p id="settingsAuditAlerts" role="status" aria-atomic="true" hidden></p>
+      <ol id="settingsAuditList" aria-label="设置变更记录"></ol>
+      <p id="settingsAuditStatus" role="status" aria-live="polite"></p>
     </div>
     <p class="outbound-policy-notice" id="settingsPolicyNotice" role="status">当前部署已暂停订阅抓取、订阅同步和 Clash 远程调用。原有源记录与设置会保留，备份、导出和 TCP 测活可继续使用。</p>
     <div class="card" id="panelLanguageMount" hidden></div>

@@ -194,9 +194,11 @@ test('failure trend includes accessible sample totals and decorative sample-volu
 
 test('failure trend names the highest observed failure day and explains sample limits', () => {
   const { analytics, root } = fixture();
-  const day = new Date().toISOString().slice(0, 10);
+  const secondSample = Date.now() - 30 * 60 * 1000;
+  const firstSample = secondSample - 30 * 60 * 1000;
+  const day = new Date(secondSample + 8 * 3600000).toISOString().slice(0, 10);
   analytics.updateNodes([{ ...healthy, history: [
-    { t: day + ' 08:00:00', ok: 0 }, { t: day + ' 09:00:00', ok: 1 },
+    { t: new Date(firstSample).toISOString(), ok: 0 }, { t: new Date(secondSample).toISOString(), ok: 1 },
   ] }]);
   assert.match(root.textContent, new RegExp(`样本内失败比例最高：${day} · 1/2 次失败（50%）`));
   assert.match(root.textContent, /样本数量有限，不代表长期可用率/);

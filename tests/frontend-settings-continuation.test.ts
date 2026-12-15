@@ -40,7 +40,7 @@ function harness(initial: typeof baseline | null) {
     refreshPreview() {}, loadSubs() {}, toast() {},
   };
   const loadSettings = runInNewContext(section('let settingsLoadRequest = 0;', 'function updateClashChip()') +
-    section('let excludeDeadSettingRequest = 0;', "$('#btnSaveClash').addEventListener") +
+    section("$('#optExcludeDead').addEventListener", "$('#btnSaveClash').addEventListener") +
     section("$('#optAutoBackup').addEventListener", '/* ---------------- 自动备份管理') +
     section("$('#setAutoSync').addEventListener", 'let tokenLoadRequest') + ';loadSettings', context);
   return { context, read, write, element, loadSettings,

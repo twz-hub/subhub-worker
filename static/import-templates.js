@@ -7,40 +7,139 @@
   ]);
   const builtins = Array.from(formats, ([format, name]) => ({ name, format, group: '', minimum: 0 }));
   const limit = 20;
+  const fileLimit = 64 * 1024;
+  const versionLimit = 10;
+  const shareLimit = 1024;
+  const shareHour = 3600000;
+  const expiryLead = 24 * shareHour;
+  const durations = new Map([['1', '1 小时'], ['24', '1 天'], ['168', '7 天'], ['720', '30 天']]);
+  let generatedShare = null, deadlineTimer = null, registryLabels = [];
+  let batchShares = [], batchIssuedAt = null, batchGroupPlan = null;
+  const batchGroups = new Map();
+  const groupCards = new Map();
+  const trendLimit = 12;
+  const trendMetrics = new Map([
+    ['soon', '24 小时内到期'], ['expired', '已过期'], ['renewable', '可续期'], ['skipped', '跳过'], ['total', '总数'],
+  ]);
+  let batchGroupSequence = 0, batchFilter = 'all', dissolvingGroup = null;
+  let previewedShare = null, copySequence = 0;
   let controls, storageKey = null, saved = [];
+  let pending = null, readSequence = 0, storedText;
+  let historyKey, historyText, versions = [], rollback = null;
+  let registryKey, registryText, registryInvalid = false, importedShares = [];
 
   function validText(value, length) {
-    return typeof value === 'string' && value.length <= length && !/[\u0000-\u001f\u007f]|:\/\/|[?&](token|key)=/i.test(value);
+    return typeof value === 'string' && value.length <= length &&
+      !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]|:\/\/|(?:token|key|password|secret)\s*[:=]|\bbearer\s+/i.test(value);
   }
 
   function validMinimum(value) {
     return Number.isInteger(value) && value >= 0 && value <= 5000;
   }
 
+  function sameSettings(first, second) {
+    return first.format === second.format && first.group === second.group && first.minimum === second.minimum;
+  }
+
+  function validTemplate(row) {
+    return row && formats.has(row.format) && validText(row.name, 32) && row.name.trim() &&
+      validText(row.group, 40) && validMinimum(row.minimum);
+  }
+
   function restore() {
     if (!storageKey) return [];
     try {
-      const rows = JSON.parse(localStorage.getItem(storageKey) || '[]');
-      if (Array.isArray(rows)) return rows.slice(0, limit).filter(row =>
-        row && formats.has(row.format) && validText(row.name, 32) && row.name.trim() &&
-        validText(row.group, 40) && validMinimum(row.minimum)
-      ).map(({ name, format, group, minimum }) => ({ name, format, group, minimum }));
+      const raw = localStorage.getItem(storageKey);
+      const rows = JSON.parse(raw ?? '[]');
+      if (Array.isArray(rows)) {
+        const restored = rows.slice(0, limit).filter(validTemplate)
+          .map(({ name, format, group, minimum }) => ({ name, format, group, minimum }));
+        if (new Set(restored.map(row => row.name)).size === rows.length) storedText = raw;
+        return restored;
+      }
     } catch {
       controls.Status.textContent = '无法读取本地模板，仍可选择内置格式。';
     }
     return [];
   }
 
-  function persist(next) {
-    if (!storageKey) return false;
+  function restoreVersions() {
+    historyText = undefined;
+    if (!storageKey) return [];
     try {
-      localStorage.setItem(storageKey, JSON.stringify(next));
-      saved = next;
-      return true;
+      historyText = localStorage.getItem(historyKey);
+      const rows = JSON.parse(historyText ?? '[]');
+      if (Array.isArray(rows) && rows.length <= limit * versionLimit) {
+        const valid = rows.filter(row => validTemplate(row) && Object.keys(row).length === 5 &&
+          Number.isSafeInteger(row.time) && row.time > 0 && row.time <= 8640000000000000);
+        return saved.flatMap(item => valid.filter(row => row.name === item.name).slice(0, versionLimit));
+      }
     } catch {
-      controls.Status.textContent = '本机存储不可用，模板库未修改。';
+      controls.Status.textContent ||= '无法读取模板版本记录，仍可复用当前模板。';
+    }
+    return [];
+  }
+
+  function nextVersions(next) {
+    return next.flatMap(row => {
+      const previous = saved.find(item => item.name === row.name);
+      if (!previous) return [];
+      const entries = versions.filter(item => item.name === row.name);
+      if (!sameSettings(previous, row)) entries.unshift({ ...previous, time: Date.now() });
+      return entries.slice(0, versionLimit);
+    });
+  }
+
+  function writeOptional(key, text) {
+    if (text === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, text);
+  }
+
+  function persist(next, shared = null) {
+    if (!storageKey) return false;
+    const shares = shared ? nextShares(shared) : null;
+    if (shared && !shares) return false;
+    const registry = shares && JSON.stringify(shares);
+    let wroteVersions = false, wroteRegistry = false;
+    try {
+      if (storedText !== localStorage.getItem(storageKey) || historyText !== localStorage.getItem(historyKey)) {
+        controls.Status.textContent = '本机模板已变更或无法完整读取，模板库未修改。请刷新核对后重试。';
+        return false;
+      }
+      const text = JSON.stringify(next);
+      const history = nextVersions(next);
+      const serialized = history.length ? JSON.stringify(history) : null;
+      if (serialized !== historyText) {
+        writeOptional(historyKey, serialized);
+        wroteVersions = true;
+      }
+      if (shares) {
+        writeOptional(registryKey, registry);
+        wroteRegistry = true;
+      }
+      localStorage.setItem(storageKey, text);
+      storedText = text;
+      historyText = serialized;
+      versions = history;
+      saved = next;
+      if (shares) {
+        importedShares = shares;
+        registryText = registry;
+      }
+    } catch {
+      let incomplete = false;
+      if (wroteRegistry) {
+        try { writeOptional(registryKey, registryText); } catch { incomplete = true; }
+      }
+      if (wroteVersions) {
+        try { writeOptional(historyKey, historyText); } catch { incomplete = true; }
+      }
+      controls.Status.textContent = incomplete ? '模板库未修改，关联记录写入异常。请刷新核对后重试。' : '本机存储不可用，模板库未修改。';
       return false;
     }
+    closeTransfer();
+    renderRegistry();
+    return true;
   }
 
   function snapshot() {
@@ -50,7 +149,7 @@
     const group = controls.Group.value.trim();
     const minimum = Number(controls.Minimum.value);
     if (!formats.has(format) || !validText(group, 40) || !validMinimum(minimum)) return null;
-    const edited = selected.format !== format || selected.group !== group || selected.minimum !== minimum;
+    const edited = controls.Picker.value === 'draft' || selected.format !== format || selected.group !== group || selected.minimum !== minimum;
     return { name: edited ? '自定义' : selected.name, format, group, minimum };
   }
 
@@ -59,13 +158,161 @@
     return builtins[index] || saved[index - builtins.length] || builtins[0];
   }
 
+  function hasDraft(row) {
+    return Boolean(controls.Name.value) || controls.Format.value !== row.format ||
+      controls.Group.value !== row.group || controls.Minimum.value !== String(row.minimum);
+  }
+
+  function selectedVersion() {
+    const selected = selectedTemplate();
+    if (!saved.includes(selected)) return null;
+    return versions.filter(row => row.name === selected.name)[Number(controls.VersionPicker.value)];
+  }
+
+  function disarmRollback() {
+    rollback = null;
+    controls.VersionApply.hidden = controls.VersionCancel.hidden = true;
+    controls.VersionRollback.hidden = !selectedVersion();
+  }
+
+  function compareVersion() {
+    disarmRollback();
+    const current = selectedTemplate();
+    const target = selectedVersion();
+    const diff = controls.VersionDiff;
+    diff.replaceChildren();
+    diff.hidden = !target;
+    if (!target) return;
+    const fields = [
+      ['格式', formats.get(current.format), formats.get(target.format)],
+      ['分组', current.group, target.group],
+      ['至少新增', current.minimum, target.minimum],
+    ];
+    for (const [label, before, after] of fields) {
+      const item = document.createElement('li');
+      const from = before === '' ? '（空，自动分组）' : before;
+      const to = after === '' ? '（空，自动分组）' : after;
+      item.textContent = `${label}　${from}` + (before === after ? '（相同）' : ` → ${to}`);
+      if (before !== after) item.className = 'template-version-change';
+      diff.appendChild(item);
+    }
+    controls.VersionRollback.disabled = sameSettings(current, target);
+  }
+
+  function showVersions() {
+    const selected = selectedTemplate();
+    const local = saved.includes(selected);
+    resetShareOutput();
+    controls.ShareDuration.value = '0';
+    controls.ShareNote.value = '';
+    controls.ShareExport.disabled = controls.ShareNote.disabled = controls.ShareDuration.disabled = !local;
+    const entries = local ? versions.filter(row => row.name === selected.name) : [];
+    controls.Versions.hidden = !local;
+    controls.VersionTitle.textContent = local ? `「${selected.name}」版本历史 · ${entries.length}/${versionLimit}` : '';
+    controls.VersionPicker.replaceChildren(...entries.map((row, index) =>
+      new Option(`前 ${index + 1} 版 · ${new Date(row.time).toLocaleString()} 存档`, String(index))));
+    controls.VersionPicker.value = entries.length ? '0' : '';
+    controls.VersionPicker.hidden = !entries.length;
+    controls.VersionHint.textContent = entries.length ? '当前保存值 → 选中版本。回滚前会存档当前值。' : '修改参数后可保存新版本。';
+    compareVersion();
+  }
+
+  function updateVersion(target, message) {
+    const selected = selectedTemplate();
+    if (!saved.includes(selected)) return;
+    const { format, group, minimum } = target;
+    const next = saved.map(row => row === selected ? { name: row.name, format, group, minimum } : row);
+    if (!persist(next)) return;
+    apply();
+    controls.Status.textContent = message;
+    controls.VersionPicker.focus();
+  }
+
+  function saveVersion() {
+    const row = snapshot();
+    if (!row) return indicate();
+    if (controls.Name.value) {
+      controls.Status.textContent = '另存请使用「另存模板」。更新所选模板前请清空新名称。';
+      controls.Name.focus();
+      return;
+    }
+    if (sameSettings(row, selectedTemplate())) {
+      controls.Status.textContent = '参数未改变，未创建新版本。';
+      return;
+    }
+    updateVersion(row, '已保存新版本，上一个版本可在本机回滚。');
+  }
+
+  function requestRollback() {
+    const target = selectedVersion();
+    const selected = selectedTemplate();
+    if (!target || sameSettings(target, selected)) return;
+    if (hasDraft(selected)) {
+      disarmRollback();
+      controls.Status.textContent = '存在未保存的草稿，请先保存或重新选择模板后再回滚。';
+      return;
+    }
+    rollback = target;
+    controls.VersionRollback.hidden = true;
+    controls.VersionApply.hidden = controls.VersionCancel.hidden = false;
+    controls.Status.textContent = `回滚「${selected.name}」将替换当前保存值，请核对差异。`;
+    controls.VersionCancel.focus();
+  }
+
+  function confirmRollback() {
+    if (!rollback || rollback !== selectedVersion()) return disarmRollback();
+    if (hasDraft(selectedTemplate())) return requestRollback();
+    updateVersion(rollback, '已回滚至所选版本，回滚前的值已存入版本历史。');
+  }
+
+  function buildVersions() {
+    const section = document.createElement('section');
+    controls.Versions = section;
+    section.className = 'template-versions';
+    section.setAttribute('aria-labelledby', 'templateVersionTitle');
+    function add(tag, name, label, handler) {
+      const node = document.createElement(tag);
+      node.id = 'template' + name;
+      if (label) node.textContent = label;
+      if (handler) {
+        node.type = 'button';
+        node.className = 'btn btn-ghost';
+        node.addEventListener('click', handler);
+      }
+      controls[name] = node;
+      section.appendChild(node);
+      return node;
+    }
+    add('strong', 'VersionTitle');
+    add('button', 'VersionSave', '保存为新版本', saveVersion);
+    add('p', 'VersionPolicy', `每个模板在本机保留最近 ${versionLimit} 个旧版本，同名替换也会存档。删除模板同时移除历史，导出不含历史。`);
+    const picker = add('select', 'VersionPicker');
+    picker.className = 'input select';
+    picker.setAttribute('aria-label', '选择历史版本以比较差异');
+    picker.addEventListener('change', compareVersion);
+    add('p', 'VersionHint');
+    const diff = add('ul', 'VersionDiff');
+    diff.setAttribute('aria-live', 'polite');
+    diff.setAttribute('aria-label', '当前模板与历史版本差异');
+    add('button', 'VersionRollback', '回滚到所选版本', requestRollback);
+    add('button', 'VersionCancel', '取消回滚', () => {
+      disarmRollback();
+      controls.Status.textContent = '已取消回滚，保存值未改变。';
+      controls.VersionRollback.focus();
+    });
+    add('button', 'VersionApply', '确认回滚', confirmRollback).className = 'btn btn-primary';
+    controls.root.appendChild(section);
+  }
+
   function indicate() {
+    disarmRollback();
     const current = snapshot();
     controls.Active.textContent = current ? current.name + (current.group ? ' · ' + current.group : '') : '参数无效，将使用默认导入';
     controls.Status.textContent = current ? '预览时将核对格式与新增数量，仍可调整分组。' : '请检查分组和新增预期（0–5000 的整数）。';
   }
 
   function apply() {
+    if (controls.Picker.children.length > builtins.length + saved.length) refreshChoices(controls.Picker.value);
     const row = selectedTemplate();
     controls.Format.value = row.format;
     controls.Minimum.value = String(row.minimum);
@@ -73,12 +320,25 @@
     controls.Delete.disabled = !saved.includes(row);
     controls.Name.value = '';
     indicate();
+    showVersions();
+  }
+
+  function refreshChoices(index) {
+    controls.Picker.replaceChildren(...[...builtins, ...saved].map((row, position) =>
+      new Option((position < builtins.length ? '内置 · ' : '本机 · ') + row.name, String(position))));
+    if (index === 'draft') {
+      const draft = new Option('自定义 · 已保留草稿', 'draft');
+      draft.disabled = true;
+      controls.Picker.appendChild(draft);
+      controls.Delete.disabled = true;
+    }
+    controls.Picker.value = String(index);
+    if (controls.Export) controls.Export.disabled = !saved.length;
+    if (controls.ImportFile) controls.ImportFile.disabled = !storageKey;
   }
 
   function list(index = 0) {
-    controls.Picker.replaceChildren(...[...builtins, ...saved].map((row, position) =>
-      new Option((position < builtins.length ? '内置 · ' : '本机 · ') + row.name, String(position))));
-    controls.Picker.value = String(index);
+    refreshChoices(index);
     apply();
   }
 
@@ -108,25 +368,1215 @@
     controls.Status.textContent = '已删除所选模板，恢复自动识别。';
   }
 
+  function exportTemplates() {
+    if (!storageKey || !saved.length) return;
+    try {
+      const json = JSON.stringify({ version: 1, templates: saved }, null, 2);
+      const link = document.createElement('a');
+      link.download = 'subhub-templates.json';
+      link.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      link.click();
+      controls.Status.textContent = `已请求下载 ${saved.length} 个本机模板，仅含名称、格式、分组与新增预期。`;
+    } catch {
+      controls.Status.textContent = '浏览器无法下载模板文件，请检查下载权限。';
+    }
+  }
+
+  function resetShareOutput() {
+    copySequence++;
+    generatedShare = null;
+    resetBatchOutput();
+    controls.ShareOutput.value = '';
+    controls.ShareDeadline.textContent = '';
+    controls.ShareGenerated.hidden = true;
+    controls.Renewal.hidden = true;
+    controls.RenewPreview.textContent = '';
+    refreshDeadlines();
+  }
+
+  function reviseShare() {
+    if (!controls.ShareGenerated.hidden) controls.Status.textContent = '分享选项已变更，请重新复制分享码。';
+    resetShareOutput();
+  }
+
+  function closeTransfer(keepInput = false) {
+    readSequence++;
+    pending = null;
+    previewedShare = null;
+    resetShareOutput();
+    if (!keepInput) controls.ShareInput.value = '';
+    controls.ShareRead.disabled = !storageKey || !controls.ShareInput.value.trim();
+    controls.SharePreview.hidden = true;
+    controls.SharePreview.textContent = '';
+    if (!controls.ImportFile) return;
+    controls.ImportFile.value = '';
+    controls.ImportPreview.replaceChildren();
+    controls.ImportPreview.hidden = controls.ImportCancel.hidden = controls.ImportApply.hidden = true;
+    controls.ImportApply.disabled = true;
+    controls.ImportApply.textContent = '确认合并';
+  }
+
+  function validateFile(data) {
+    if (data?.version !== 1 || !Array.isArray(data.templates) || Object.keys(data).length !== 2) {
+      return '需要版本 1 的模板 JSON，仅允许 version 和 templates 字段。';
+    }
+    if (!data.templates.length || data.templates.length > limit) return `每个文件需要 1–${limit} 个模板。`;
+    const errors = [];
+    const names = new Set();
+    data.templates.forEach((row, index) => {
+      const prefix = `第 ${index + 1} 项`;
+      if (!row || typeof row !== 'object' || Object.keys(row).length !== 4 ||
+          !validText(row.name, 32) || !row.name || row.name !== row.name.trim() ||
+          !validText(row.group, 40) || row.group !== row.group.trim()) {
+        errors.push(prefix + '字段异常，请检查名称、分组及敏感内容');
+      } else if (!formats.has(row.format) || !validMinimum(row.minimum)) {
+        errors.push(prefix + '格式或新增预期无效');
+      } else if (names.has(row.name)) {
+        errors.push(prefix + '与文件中其他模板同名');
+      } else names.add(row.name);
+    });
+    return errors.join('。');
+  }
+
+  function validShareInfo(expiresAt, note) {
+    return Number.isSafeInteger(expiresAt) && expiresAt >= 0 && expiresAt <= 8640000000000000 &&
+      validText(note, 80) && note.trim() === note && !/[\ud800-\udfff<>\u2028\u2029]/u.test(note);
+  }
+
+  function shareExpired({ expiresAt }) {
+    return expiresAt > 0 && expiresAt <= Date.now();
+  }
+
+  function shareDeadline(expiresAt) {
+    return expiresAt ? `有效至 ${new Date(expiresAt).toLocaleString()}（本机时间）` : '不限期';
+  }
+
+  function shareDetails({ expiresAt, note }) {
+    return shareDeadline(expiresAt) + (note ? ` · 备注「${note}」` : '');
+  }
+
+  function previewBlock(share) {
+    return shareExpired(share) ? '分享码已过期，模板库未修改。请向发送者索取新的分享码。' : shareBlocked(shareFingerprint(share.template));
+  }
+
+  function refreshDeadlines() {
+    if (deadlineTimer !== null) window.clearTimeout(deadlineTimer);
+    deadlineTimer = null;
+    const now = Date.now();
+    let next = Infinity;
+    function reminder(expiresAt) {
+      if (!expiresAt) return '';
+      if (expiresAt <= now) return ' · 已过期';
+      const threshold = expiresAt - expiryLead;
+      const soon = now >= threshold;
+      next = Math.min(next, soon ? expiresAt : threshold);
+      return soon ? ' · 24 小时内到期' : '';
+    }
+    if (generatedShare) {
+      const warning = reminder(generatedShare.expiresAt);
+      controls.ShareDeadline.textContent = shareDeadline(generatedShare.expiresAt) + warning;
+      controls.ShareDeadline.className = warning ? 'template-warning' : '';
+      renderRenewal();
+    }
+    renderBatchRenewal(now, controls.BatchRenewal.open ? reminder : null);
+    if (previewedShare) {
+      const { template, expiresAt } = previewedShare;
+      const warning = reminder(expiresAt);
+      const reason = previewBlock(previewedShare);
+      const message = `只读预览 · 「${template.name}」 · ${describe(template)} · ${shareDetails(previewedShare)}` +
+        (shareExpired(previewedShare) ? '' : warning) + '。' + (reason || '请确认来源后再合并。');
+      if (controls.SharePreview.textContent !== message) controls.SharePreview.textContent = message;
+      controls.SharePreview.className = warning ? 'template-warning' : '';
+      if (pending && reason) {
+        controls.ImportApply.disabled = true;
+        controls.Status.textContent = reason;
+      }
+    }
+    let soon = 0, expired = 0;
+    for (const { entry, label, content, matches } of registryLabels) {
+      const warning = reminder(entry.expiresAt);
+      label.textContent = content + warning;
+      label.className = entry.disabled || !matches || warning ? 'template-warning' : '';
+      if (!warning || entry.disabled) continue;
+      if (entry.expiresAt <= now) expired++;
+      else soon++;
+    }
+    const title = '已导入分享码 · ' + (registryInvalid ? '记录异常' : `${importedShares.length}/${limit}`) +
+      (soon ? ` · 24 小时内到期 ${soon}` : '') + (expired ? ` · 已过期 ${expired}` : '');
+    if (controls.RegistryTitle.textContent !== title) controls.RegistryTitle.textContent = title;
+    if (Number.isFinite(next)) deadlineTimer = window.setTimeout(refreshDeadlines, Math.min(next - now, 2147483647));
+  }
+
+  function encodeShare(template, expiresAt, note) {
+    if (!validShareInfo(expiresAt, note) || validateFile({ version: 1, templates: [template] }) ||
+        [template.name, template.group].some(value => /[\ud800-\udfff]/u.test(value))) return '';
+    const extended = expiresAt || note;
+    const payload = extended ? { template, expiresAt, note } : template;
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    const encoded = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const code = (extended ? 'SHT2.' : 'SHT1.') + encoded;
+    return code.length <= shareLimit ? code : '';
+  }
+
+  function decodeShare(code) {
+    if (code.length > shareLimit || !/^SHT[12]\.[\w-]+$/.test(code)) return null;
+    try {
+      const raw = atob(code.slice(5).replace(/-/g, '+').replace(/_/g, '/'));
+      const bytes = Uint8Array.from(raw, character => character.charCodeAt(0));
+      const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      const { template, expiresAt, note } = code.startsWith('SHT2.') ? payload : { template: payload, expiresAt: 0, note: '' };
+      return encodeShare(template, expiresAt, note) === code ? { code, template, expiresAt, note } : null;
+    } catch { return null; }
+  }
+
+  function shareFingerprint({ name, format, group, minimum }) {
+    const text = JSON.stringify([name, format, group, minimum]);
+    let hash = 0xcbf29ce484222325n;
+    for (const byte of new TextEncoder().encode(text)) {
+      hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+    }
+    return hash.toString(16).padStart(16, '0');
+  }
+
+  function restoreRegistry() {
+    importedShares = [];
+    registryInvalid = false;
+    registryText = undefined;
+    controls.Registry.open = false;
+    if (!registryKey) return;
+    try {
+      registryText = localStorage.getItem(registryKey);
+      if (registryText === null) return;
+      if (registryText.length > 16384) throw Error();
+      const entries = JSON.parse(registryText);
+      const seen = new Set();
+      if (!Array.isArray(entries) || entries.length > limit) throw Error();
+      for (const entry of entries) {
+        const extended = entry && ('expiresAt' in entry || 'note' in entry);
+        if (!entry || Object.keys(entry).length !== (extended ? 6 : 4) ||
+            (extended && !validShareInfo(entry.expiresAt, entry.note)) || !validText(entry.name, 32) || !entry.name ||
+            entry.name !== entry.name.trim() || typeof entry.id !== 'string' || !/^[a-f0-9]{16}$/.test(entry.id) ||
+            seen.has(entry.id) || typeof entry.disabled !== 'boolean' || !Number.isSafeInteger(entry.time) ||
+            entry.time <= 0 || entry.time > 8640000000000000) throw Error();
+        seen.add(entry.id);
+      }
+      importedShares = entries;
+    } catch {
+      registryInvalid = true;
+    }
+  }
+
+  function registryCurrent() {
+    try {
+      if (registryKey && registryText === localStorage.getItem(registryKey)) return true;
+    } catch {}
+    controls.Status.textContent = '分享码记录已变更或无法读取，未写入本机。请刷新后核对。';
+    return false;
+  }
+
+  function shareBlocked(id) {
+    if (registryInvalid) return '分享码记录异常，请先检查「已导入分享码」。';
+    if (importedShares.some(entry => entry.id === id && entry.disabled)) return '此分享码已在本机停用，请先在列表恢复。';
+    if (importedShares.length === limit && importedShares.every(entry => entry.disabled)) return '停用记录已满，请先恢复或移除一条。';
+    return '';
+  }
+
+  function nextShares({ template, expiresAt, note }) {
+    if (!registryCurrent()) return null;
+    const id = shareFingerprint(template);
+    const reason = shareBlocked(id);
+    if (reason) {
+      controls.Status.textContent = reason;
+      return null;
+    }
+    const entries = importedShares.filter(entry => entry.id !== id);
+    if (entries.length === limit) {
+      const oldest = [...entries].reverse().find(entry => !entry.disabled);
+      entries.splice(entries.indexOf(oldest), 1);
+    }
+    const entry = { id, name: template.name, time: Date.now(), disabled: false };
+    if (expiresAt || note) Object.assign(entry, { expiresAt, note });
+    return [entry, ...entries];
+  }
+
+  function updateRegistry(entries, message, index) {
+    if (!registryCurrent()) return;
+    const text = entries.length ? JSON.stringify(entries) : null;
+    try {
+      writeOptional(registryKey, text);
+    } catch {
+      controls.Status.textContent = '无法保存分享码记录，请检查本机存储权限。';
+      return;
+    }
+    registryText = text;
+    registryInvalid = false;
+    importedShares = entries;
+    if (previewedShare) closeTransfer(true);
+    renderRegistry();
+    controls.Status.textContent = message + ' 已保存的模板不变。';
+    const rows = controls.RegistryList.children;
+    (rows[Math.min(index, rows.length - 1)]?.children[1] || controls.RegistryTitle).focus();
+  }
+
+  function renderRegistry() {
+    const current = batchShares.filter(entry => saved.includes(entry.template));
+    if (current.length !== batchShares.length) setBatchShares(current);
+    resetBatchOutput();
+    const list = controls.RegistryList;
+    list.replaceChildren();
+    registryLabels = [];
+    controls.Registry.hidden = !registryKey;
+    controls.RegistryReset.hidden = !registryInvalid || registryText === undefined;
+    controls.RegistryHelp.textContent = registryInvalid
+      ? '无法读取记录。请检查本机存储。重置会清空本账号的分享码记录和停用标记。'
+      : '只记录成功合并的分享码名称、指纹、备注和有效期，不保存原码。到期前 24 小时按本机时间提醒，过期不删除已导入模板。续期请向发送者索取新码并重新预览。同内容停用仅限本机当前账号，无法远程撤销。移除记录会同时解除停用。列表满时替换最早的未停用记录。';
+    const active = importedShares;
+    importedShares.forEach((entry, index) => {
+      const current = saved.find(row => row.name === entry.name);
+      const matches = current && shareFingerprint(current) === entry.id;
+      const state = !current ? '关联失效 · 模板已删除' : matches ? '与本机模板一致' : '关联失效 · 模板已变更';
+      const row = document.createElement('li');
+      const label = document.createElement('span');
+      const identity = `「${entry.name}」#${entry.id.slice(0, 8)}`;
+      const content = `${identity} · ${new Date(entry.time).toLocaleString()} · ${entry.disabled ? '本机已停用 · ' : ''}${state} · ` +
+        shareDetails({ expiresAt: entry.expiresAt || 0, note: entry.note || '' });
+      registryLabels.push({ entry, label, content, matches });
+      row.appendChild(label);
+      function action(title, handler) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-ghost';
+        button.textContent = title;
+        button.setAttribute('aria-label', `${title} ${identity}`);
+        button.addEventListener('click', () => {
+          if (active === importedShares) handler();
+        });
+        row.appendChild(button);
+      }
+      action(entry.disabled ? '恢复接收' : '本机停用', () => {
+        const entries = active.map(item => item === entry ? { ...entry, disabled: !entry.disabled } : item);
+        updateRegistry(entries, entry.disabled ? '已恢复接收，请重新预览分享码。' : '已在本机停用此码。', index);
+      });
+      action('移除记录', () => updateRegistry(active.filter(item => item !== entry), '已移除记录及其停用标记。', index));
+      list.appendChild(row);
+    });
+    refreshDeadlines();
+  }
+
+  function buildRegistry() {
+    controls.Registry = document.createElement('details');
+    controls.Registry.className = 'template-share-registry';
+    for (const [tag, key] of [['summary', 'RegistryTitle'], ['p', 'RegistryHelp'], ['ul', 'RegistryList'], ['button', 'RegistryReset']]) {
+      const node = document.createElement(tag);
+      node.id = 'template' + key;
+      controls[key] = node;
+      controls.Registry.appendChild(node);
+    }
+    controls.RegistryList.setAttribute('aria-labelledby', 'templateRegistryTitle');
+    controls.RegistryTitle.setAttribute('aria-live', 'polite');
+    controls.RegistryReset.type = 'button';
+    controls.RegistryReset.className = 'btn btn-danger-ghost';
+    controls.RegistryReset.textContent = '重置损坏的记录并解除全部停用';
+    controls.RegistryReset.addEventListener('click', () => {
+      if (registryInvalid && registryText !== undefined) updateRegistry([], '已重置分享码记录。', 0);
+    });
+    controls.root.appendChild(controls.Registry);
+  }
+
+  function renewalDuration(section, name, text, onChange) {
+    const label = document.createElement('label');
+    label.textContent = text;
+    const duration = document.createElement('select');
+    duration.id = 'template' + name;
+    duration.className = 'input select';
+    duration.replaceChildren(...Array.from(durations, ([hours, text]) => new Option(text, hours)));
+    duration.addEventListener('change', onChange);
+    controls[name] = duration;
+    label.appendChild(duration);
+    section.appendChild(label);
+  }
+
+  function buildRenewal() {
+    const section = document.createElement('div');
+    section.className = 'template-renewal';
+    section.id = 'templateRenewal';
+    controls.Renewal = section;
+    renewalDuration(section, 'RenewDuration', '续期时长', renderRenewal);
+    const preview = document.createElement('p');
+    preview.id = 'templateRenewPreview';
+    preview.setAttribute('aria-live', 'polite');
+    controls.RenewPreview = preview;
+    section.appendChild(preview);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'templateRenewCopy';
+    button.className = 'btn btn-ghost';
+    button.setAttribute('aria-describedby', 'templateRenewPreview');
+    button.addEventListener('click', renewShare);
+    controls.RenewCopy = button;
+    section.appendChild(button);
+    controls.ShareGenerated.after(section);
+  }
+
+  function renewalDeadline(expiresAt, duration, now) {
+    return durations.has(duration) ? Math.max(now, expiresAt) + Number(duration) * shareHour : 0;
+  }
+
+  function renderRenewal() {
+    if (!generatedShare?.expiresAt) return 0;
+    const now = Date.now();
+    const expired = generatedShare.expiresAt <= now;
+    const duration = controls.RenewDuration.value;
+    const deadline = renewalDeadline(generatedShare.expiresAt, duration, now);
+    controls.Renewal.hidden = false;
+    controls.RenewCopy.textContent = expired ? '重新生成并复制' : '续期并复制新码';
+    controls.RenewCopy.disabled = !deadline;
+    controls.RenewPreview.textContent = controls.RenewCopy.disabled ? '请选择续期时长。' :
+      (expired ? '原码已过期，从复制时起算' : '从原截止时间延长') +
+      `，新码预计${shareDeadline(deadline)}。保留备注，原码不变，请将新码发给接收方。`;
+    return deadline;
+  }
+
+  function templatesCurrent() {
+    try {
+      if (storedText !== undefined && localStorage.getItem(storageKey) === storedText) return true;
+    } catch {}
+    controls.Status.textContent = '本机模板已变更或无法读取，未续期。请刷新后重试。';
+    return false;
+  }
+
+  function renewShare() {
+    const deadline = renderRenewal();
+    if (!deadline || !storageKey || generatedShare.template !== selectedTemplate()) return;
+    const { template, note } = generatedShare;
+    if (!templatesCurrent() || !registryCurrent()) return;
+    const id = shareFingerprint(template);
+    if (renewalBlocked(id)) {
+      controls.Status.textContent = '分享码记录异常或本机已停用，请检查「已导入分享码」。';
+      return;
+    }
+    return publishShare(template, deadline, note, true);
+  }
+
+  function renewalBlocked(id) {
+    return registryInvalid || importedShares.some(entry => entry.disabled && entry.id === id);
+  }
+
+  function visibleBatch() {
+    return batchFilter === 'all' ? batchShares : batchShares.filter(entry => entry.folder === batchFilter);
+  }
+
+  function cancelDissolve() {
+    if (dissolvingGroup !== null) controls.BatchGroupStatus.textContent = '';
+    dissolvingGroup = null;
+    controls.BatchDissolve.textContent = '解散当前组';
+    controls.BatchKeepGroup.hidden = true;
+  }
+
+  function listBatchGroups(target = controls.BatchTarget.value) {
+    cancelDissolve();
+    const choices = () => [['', '未分组'], ...batchGroups].map(([key, name]) => {
+      const count = batchShares.filter(entry => entry.folder === key).length;
+      return new Option(`${name}（${count}）`, key);
+    });
+    controls.BatchFilter.replaceChildren(new Option(`全部分组（${batchShares.length}）`, 'all'), ...choices());
+    controls.BatchFilter.value = batchFilter;
+    controls.BatchTarget.replaceChildren(...choices());
+    controls.BatchTarget.value = batchGroups.has(target) ? target : '';
+    controls.BatchRename.disabled = controls.BatchDissolve.disabled = !batchGroups.has(batchFilter);
+    controls.BatchClear.disabled = batchFilter !== 'all';
+    const rows = visibleBatch();
+    controls.BatchList.replaceChildren(...rows.map(entry => entry.row));
+    controls.BatchEmpty.hidden = rows.length > 0;
+  }
+
+  function changeBatchGroup(folder, message) {
+    batchFilter = folder;
+    for (const { box } of batchShares) box.checked = false;
+    controls.BatchGroupName.value = '';
+    listBatchGroups();
+    controls.BatchGroupStatus.textContent = message;
+    reviseBatch();
+  }
+
+  function saveBatchGroup(rename) {
+    if (!batchShares.length || (rename && !batchGroups.has(batchFilter))) return;
+    const input = controls.BatchGroupName;
+    const name = input.value.normalize('NFKC').trim().replace(/ +/g, ' ');
+    const reserved = ['全部分组', '未分组', ...[...batchGroups]
+      .filter(([key]) => !rename || key !== batchFilter)
+      .map(([, value]) => value)];
+    cancelDissolve();
+    let error = '';
+    if (!name || !validText(name, 32) || /[\ud800-\udfff]/u.test(name)) {
+      error = '请输入 1–32 字的组名，请勿填写链接、密钥或控制字符。';
+    } else if (reserved.some(value => value.toLowerCase() === name.toLowerCase())) {
+      error = '该组名已存在，请换一个名称。';
+    } else if (!rename && batchGroups.size >= limit) {
+      error = `本页最多 ${limit} 个自定义分组，请先解散不用的组。`;
+    }
+    if (error) {
+      controls.BatchGroupStatus.textContent = error;
+      input.focus();
+      return;
+    }
+    const folder = rename ? batchFilter : String(++batchGroupSequence);
+    batchGroups.set(folder, name);
+    input.value = '';
+    listBatchGroups(rename ? controls.BatchTarget.value : folder);
+    reviseBatch();
+    controls.BatchGroupStatus.textContent = rename ? `当前组已更名为「${name}」。` : `已新建「${name}」，可将勾选的分享码移入此组。`;
+    (rename ? controls.BatchFilter : controls.BatchTarget).focus();
+  }
+
+  function dissolveBatchGroup() {
+    if (!batchGroups.has(batchFilter)) return;
+    const name = batchGroups.get(batchFilter);
+    const entries = visibleBatch();
+    if (dissolvingGroup !== batchFilter) {
+      if (batchGroupPlan) reviseBatch();
+      dissolvingGroup = batchFilter;
+      controls.BatchDissolve.textContent = '确认解散当前组';
+      controls.BatchKeepGroup.hidden = false;
+      controls.BatchGroupStatus.textContent = `解散「${name}」后，全部 ${entries.length} 个码将移到未分组，不会改变原码有效期。`;
+      return;
+    }
+    for (const entry of entries) entry.folder = '';
+    batchGroups.delete(batchFilter);
+    changeBatchGroup('', `已解散「${name}」，${entries.length} 个码已移到未分组。`);
+    controls.BatchFilter.focus();
+  }
+
+  function movableShares() {
+    const target = controls.BatchTarget.value;
+    if (target && !batchGroups.has(target)) return [];
+    return visibleBatch().filter(entry => entry.box.checked && !renewalBlocked(entry.id) && entry.folder !== target);
+  }
+
+  function moveBatchShares() {
+    const entries = movableShares();
+    if (!entries.length) return;
+    const target = controls.BatchTarget.value;
+    for (const entry of entries) entry.folder = target;
+    changeBatchGroup(target, `已移动 ${entries.length} 个分享码，当前显示「${batchGroups.get(target) || '未分组'}」。`);
+    controls.BatchFilter.focus();
+  }
+
+  function buildGroupStats(add) {
+    const details = add('details', 'BatchStats');
+    details.className = 'template-batch-stats';
+    add('summary', 'BatchStatsTitle', '分组统计', null, details);
+    add('p', 'BatchStatsHelp', '统计本页限时原码。可续期包括临期和已过期，跳过停用或记录异常的码。切换组会取消勾选并清除续期结果。', null, details);
+    const cards = add('div', 'BatchStatsCards', '', null, details);
+    cards.setAttribute('role', 'group');
+    cards.setAttribute('aria-label', '按分享码分组查看续期情况');
+    cards.setAttribute('aria-describedby', 'templateBatchStatsHelp');
+    const trend = add('section', 'BatchTrend', '', null, details);
+    trend.className = 'template-batch-trend';
+    trend.setAttribute('aria-labelledby', 'templateBatchTrendTitle');
+    add('strong', 'BatchTrendTitle', '当前分组趋势', null, trend);
+    const label = add('label', 'BatchTrendLabel', '趋势指标', null, trend);
+    const metric = add('select', 'BatchTrendMetric', '', null, label);
+    metric.className = 'input select';
+    metric.setAttribute('aria-describedby', 'templateBatchTrendHelp');
+    for (const [key, name] of trendMetrics) metric.appendChild(new Option(name, key));
+    metric.value = 'soon';
+    metric.addEventListener('change', () => {
+      if (!trendMetrics.has(metric.value)) metric.value = 'soon';
+      refreshDeadlines();
+    });
+    add('p', 'BatchTrendHelp', `按上方所选组展示最近 ${trendLimit} 次统计变化，按先后顺序排列，不是等间隔采样。仅本页记录。`, null, trend);
+    add('p', 'BatchTrendSummary', '', null, trend).setAttribute('role', 'status');
+    const chart = add('div', 'BatchTrendBars', '', null, trend);
+    chart.setAttribute('role', 'img');
+    const history = add('details', 'BatchTrendHistory', '', null, trend);
+    add('summary', 'BatchTrendHistoryTitle', '查看各次统计（本机时间）', null, history);
+    add('ol', 'BatchTrendList', '', null, history);
+  }
+
+  function recordGroupChange(card, stats, now) {
+    const { total, skipped, soon, expired } = stats;
+    const sample = { time: now, total, renewable: total - skipped, skipped, soon, expired };
+    const latest = card.samples.at(-1);
+    if (latest && [...trendMetrics.keys()].every(key => latest[key] === sample[key])) return;
+    card.samples.push(sample);
+    if (card.samples.length > trendLimit) card.samples.shift();
+  }
+
+  function renderGroupTrend(name, samples) {
+    const key = controls.BatchTrendMetric.value;
+    const label = trendMetrics.get(key);
+    const values = samples.map(sample => sample[key]);
+    const latest = values.at(-1);
+    const delta = latest - values.at(-2);
+    const change = values.length < 2 ? '首次记录，暂无对比' : delta === 0 ? '较上次持平' : `较上次 ${delta > 0 ? '+' : ''}${delta}`;
+    const peak = Math.max(...values);
+    controls.BatchTrendTitle.textContent = `分组趋势 · ${name}`;
+    const summary = `${label} ${latest} 个 · ${change} · 峰值 ${peak} 个 · ${samples.length} 次记录`;
+    if (controls.BatchTrendSummary.textContent !== summary) controls.BatchTrendSummary.textContent = summary;
+    controls.BatchTrendBars.setAttribute('aria-label', `${name} · ${label}（从早到晚）：${values.join('、')}`);
+    const bars = [], entries = [];
+    for (const [index, sample] of samples.entries()) {
+      const time = new Date(sample.time).toLocaleTimeString();
+      const bar = document.createElement('span');
+      bar.setAttribute('aria-hidden', 'true');
+      bar.title = `第 ${index + 1} 次 · ${time} · ${label} ${values[index]}`;
+      bar.textContent = String(values[index]);
+      const fill = document.createElement('i');
+      fill.setAttribute('style', `height:${peak ? Math.round(64 * values[index] / peak) : 0}px`);
+      bar.appendChild(fill);
+      bars.push(bar);
+      const row = document.createElement('li');
+      row.textContent = `${new Date(sample.time).toLocaleString()} · 总数 ${sample.total} · 可续期 ${sample.renewable} · 跳过 ${sample.skipped} · 临期 ${sample.soon} · 已过期 ${sample.expired}`;
+      entries.push(row);
+    }
+    controls.BatchTrendBars.replaceChildren(...bars);
+    controls.BatchTrendList.replaceChildren(...entries);
+  }
+
+  function createGroupCard(folder) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-ghost template-batch-card';
+    button.setAttribute('aria-controls', 'templateBatchFilter templateBatchList');
+    const title = document.createElement('strong');
+    const counts = document.createElement('span');
+    const deadlines = document.createElement('span');
+    const nearest = document.createElement('span');
+    button.appendChild(title);
+    button.appendChild(counts);
+    button.appendChild(deadlines);
+    button.appendChild(nearest);
+    button.addEventListener('click', () => {
+      if (groupCards.get(folder)?.button !== button || batchFilter === folder) return;
+      const name = folder === 'all' ? '全部分组' : batchGroups.get(folder) || '未分组';
+      changeBatchGroup(folder, `已切换至「${name}」，已取消勾选并清除续期结果。`);
+    });
+    controls.BatchStatsCards.appendChild(button);
+    const card = { button, title, counts, deadlines, nearest, samples: [] };
+    groupCards.set(folder, card);
+    return card;
+  }
+
+  function renderGroupStats(now, reminder) {
+    if (!batchShares.length) return;
+    const folders = new Map([['all', '全部分组'], ['', '未分组'], ...batchGroups]);
+    const totals = new Map();
+    for (const folder of folders.keys()) {
+      totals.set(folder, { total: 0, skipped: 0, expired: 0, soon: 0, next: Infinity });
+    }
+    for (const { folder, id, expiresAt } of batchShares) {
+      const blocked = renewalBlocked(id);
+      if (reminder && !blocked) reminder(expiresAt);
+      for (const stats of [totals.get('all'), totals.get(folder)]) {
+        stats.total++;
+        if (blocked) stats.skipped++;
+        else if (expiresAt <= now) stats.expired++;
+        else {
+          if (expiresAt - now <= expiryLead) stats.soon++;
+          stats.next = Math.min(stats.next, expiresAt);
+        }
+      }
+    }
+    for (const folder of groupCards.keys()) {
+      if (folders.has(folder)) continue;
+      groupCards.delete(folder);
+      controls.BatchStatsCards.replaceChildren(...Array.from(groupCards.values(), card => card.button));
+    }
+    for (const [folder, name] of folders) {
+      const { total, skipped, soon, expired, next } = totals.get(folder);
+      const card = groupCards.get(folder) || createGroupCard(folder);
+      recordGroupChange(card, totals.get(folder), now);
+      if (folder === batchFilter) renderGroupTrend(name, card.samples);
+      card.button.setAttribute('aria-pressed', String(batchFilter === folder));
+      card.title.textContent = `${name} · ${total} 个`;
+      card.counts.textContent = `可续期 ${total - skipped} · 跳过 ${skipped}`;
+      card.deadlines.textContent = `24 小时内到期 ${soon} · 已过期 ${expired}`;
+      card.deadlines.className = soon || expired ? 'template-warning' : '';
+      card.nearest.textContent = Number.isFinite(next) ? `最近到期 ${new Date(next).toLocaleString()}` :
+        total ? '暂无待到期的可续期码' : '空组';
+    }
+    const all = totals.get('all');
+    const title = `分组统计 · 可续期 ${all.total - all.skipped} · 24 小时内到期 ${all.soon} · 已过期 ${all.expired}`;
+    if (controls.BatchStatsTitle.textContent !== title) controls.BatchStatsTitle.textContent = title;
+  }
+
+  function buildBatchGroups(add) {
+    const panel = add('div', 'BatchGroups');
+    panel.className = 'template-batch-groups';
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', '分享码分组管理');
+    const field = (name, title, tag = 'select') => {
+      const label = document.createElement('label');
+      label.textContent = title;
+      panel.appendChild(label);
+      const input = add(tag, name, '', null, label);
+      input.className = tag === 'select' ? 'input select' : 'input';
+      input.autocomplete = 'off';
+      return input;
+    };
+    const filter = field('BatchFilter', '按组筛选');
+    filter.setAttribute('aria-controls', 'templateBatchList');
+    filter.addEventListener('change', () => {
+      if (!batchShares.length || (!['all', ''].includes(filter.value) && !batchGroups.has(filter.value))) {
+        filter.value = batchFilter;
+        return;
+      }
+      changeBatchGroup(filter.value, '已切换分组并取消勾选。');
+    });
+    field('BatchTarget', '移动目标').addEventListener('change', () => {
+      cancelDissolve();
+      controls.BatchMove.disabled = !movableShares().length;
+    });
+    add('button', 'BatchMove', '移动所选', moveBatchShares, panel);
+    const name = field('BatchGroupName', '新组名或当前组的新名称', 'input');
+    name.type = 'text';
+    name.maxLength = 32;
+    name.addEventListener('input', cancelDissolve);
+    add('button', 'BatchCreate', '新建分组', () => saveBatchGroup(false), panel);
+    add('button', 'BatchRename', '重命名当前组', () => saveBatchGroup(true), panel);
+    add('button', 'BatchDissolve', '解散当前组', dissolveBatchGroup, panel).setAttribute('aria-describedby', 'templateBatchGroupStatus');
+    add('button', 'BatchKeepGroup', '取消解散', () => {
+      cancelDissolve();
+      controls.BatchDissolve.focus();
+    }, panel);
+    add('p', 'BatchGroupStatus', '', null, panel).setAttribute('role', 'status');
+    add('p', 'BatchEmpty', '当前组还没有分享码。切回全部分组，勾选后移入此组。');
+  }
+
+  function renewableGroupMembers() {
+    if (!storageKey || batchFilter === 'all' || controls.BatchFilter.value !== batchFilter ||
+        (batchFilter && !batchGroups.has(batchFilter)) || !durations.has(controls.BatchDuration.value)) return [];
+    return visibleBatch().filter(entry => saved.includes(entry.template) && !renewalBlocked(entry.id));
+  }
+
+  function previewGroupRenewal() {
+    const entries = renewableGroupMembers();
+    if (!entries.length || batchGroupPlan) return;
+    cancelDissolve();
+    resetBatchOutput();
+    batchGroupPlan = {
+      folder: batchFilter, name: batchGroups.get(batchFilter) || '未分组',
+      entries, duration: controls.BatchDuration.value, time: Date.now(),
+    };
+    refreshDeadlines();
+    if (batchGroupPlan) controls.BatchGroupSummary.focus();
+  }
+
+  function groupPlanCurrent(plan, now) {
+    if (plan.folder !== batchFilter || plan.duration !== controls.BatchDuration.value) return false;
+    const members = renewableGroupMembers();
+    return members.length === plan.entries.length && members.every((entry, index) =>
+      entry === plan.entries[index] && (entry.expiresAt <= plan.time) === (entry.expiresAt <= now));
+  }
+
+  function confirmGroupRenewal() {
+    if (!batchGroupPlan || batchIssuedAt !== null) return;
+    const now = Date.now();
+    if (!groupPlanCurrent(batchGroupPlan, now)) return refreshDeadlines();
+    return issueBatch(batchGroupPlan.entries, now, batchGroupPlan);
+  }
+
+  function buildGroupPreview(add) {
+    const panel = add('div', 'BatchGroupPreview');
+    panel.className = 'template-group-renewal';
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', '整组续期');
+    const summary = add('p', 'BatchGroupSummary', '', null, panel);
+    summary.tabIndex = -1;
+    summary.setAttribute('aria-live', 'polite');
+    add('button', 'BatchGroupConfirm', '确认整组续期并复制', confirmGroupRenewal, panel)
+      .setAttribute('aria-describedby', 'templateBatchGroupSummary');
+    add('button', 'BatchGroupCancel', '', () => {
+      reviseBatch();
+      controls.BatchGroupStart.focus();
+    }, panel);
+  }
+
+  function buildBatchRenewal() {
+    const section = document.createElement('details');
+    section.id = 'templateBatchRenewal';
+    section.className = 'template-share-registry template-batch-renewal';
+    controls.BatchRenewal = section;
+    function add(tag, name, text = '', handler, parent = section) {
+      const node = document.createElement(tag);
+      node.id = 'template' + name;
+      node.textContent = text;
+      if (handler) {
+        node.type = 'button';
+        node.className = 'btn btn-ghost';
+        node.addEventListener('click', handler);
+      }
+      controls[name] = node;
+      parent.appendChild(node);
+      return node;
+    }
+    add('summary', 'BatchTitle');
+    add('p', 'BatchHelp', `仅列出本页生成的最近 ${limit} 个限时码，不含收到的分享码。筛选单个组后可直接预览整组续期，无需勾选。新码默认未分组。分组仅在本页管理，不写入分享码。刷新或切换账号后清空。`);
+    buildGroupStats(add);
+    buildBatchGroups(add);
+    renewalDuration(section, 'BatchDuration', '统一续期时长', reviseBatch);
+    add('button', 'BatchGroupStart', '', previewGroupRenewal).setAttribute('aria-controls', 'templateBatchList templateBatchGroupPreview');
+    add('button', 'BatchAll', '', () => {
+      const rows = visibleBatch();
+      const select = rows.some(entry => !entry.box.disabled && !entry.box.checked);
+      for (const { box } of rows) box.checked = select && !box.disabled;
+      reviseBatch();
+    });
+    add('button', 'BatchClear', '清空本页全部码和分组', () => {
+      if (batchFilter !== 'all') return;
+      setBatchShares([]);
+      refreshDeadlines();
+      controls.Status.textContent = '本页批量续期列表已清空，已发出的分享码不受影响。';
+      controls.Picker.focus();
+    });
+    add('ul', 'BatchList').setAttribute('aria-labelledby', 'templateBatchTitle');
+    buildGroupPreview(add);
+    add('p', 'BatchPreview').setAttribute('aria-live', 'polite');
+    add('button', 'BatchCopy', '批量续期并复制新码', copyBatch).setAttribute('aria-describedby', 'templateBatchPreview');
+    add('p', 'BatchResult').setAttribute('role', 'status');
+    const output = add('textarea', 'BatchOutput');
+    output.className = 'textarea';
+    output.readOnly = true;
+    output.autocomplete = 'off';
+    output.spellcheck = false;
+    output.wrap = 'off';
+    output.setAttribute('aria-label', '批量续期新码，按列表顺序每行一个');
+    section.addEventListener('toggle', refreshDeadlines);
+    controls.Renewal.after(section);
+    window.addEventListener?.('storage', event => {
+      if (!batchShares.length || ![storageKey, registryKey, null].includes(event.key)) return;
+      if (!templatesCurrent() || !registryCurrent()) {
+        setBatchShares([]);
+        refreshDeadlines();
+      }
+    });
+  }
+
+  function resetBatchOutput() {
+    if (batchIssuedAt !== null) copySequence++;
+    batchIssuedAt = null;
+    batchGroupPlan = null;
+    controls.BatchResult.textContent = '';
+    controls.BatchOutput.value = '';
+    controls.BatchOutput.hidden = true;
+  }
+
+  function reviseBatch() {
+    resetBatchOutput();
+    refreshDeadlines();
+  }
+
+  function setBatchShares(entries) {
+    resetBatchOutput();
+    batchShares = entries;
+    controls.BatchRenewal.hidden = !entries.length;
+    controls.BatchGroupStatus.textContent = '';
+    if (!entries.length) {
+      batchGroups.clear();
+      groupCards.clear();
+      controls.BatchStatsCards.replaceChildren();
+      controls.BatchStatsTitle.textContent = '分组统计';
+      controls.BatchStats.open = false;
+      controls.BatchTrendTitle.textContent = '当前分组趋势';
+      controls.BatchTrendMetric.value = 'soon';
+      controls.BatchTrendHistory.open = false;
+      controls.BatchTrendSummary.textContent = '';
+      controls.BatchTrendBars.replaceChildren();
+      controls.BatchTrendBars.setAttribute('aria-label', '暂无统计');
+      controls.BatchTrendList.replaceChildren();
+      batchFilter = 'all';
+      controls.BatchGroupName.value = '';
+      controls.BatchRenewal.open = false;
+      controls.BatchDuration.value = '24';
+    }
+    listBatchGroups();
+  }
+
+  function rememberTimedShare(share) {
+    if (!share.expiresAt) return;
+    const duplicate = batchShares.find(entry => entry.template === share.template &&
+      entry.expiresAt === share.expiresAt && entry.note === share.note);
+    const others = batchShares.filter(entry => entry !== duplicate);
+    const row = document.createElement('li');
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.autocomplete = 'off';
+    const text = document.createElement('span');
+    const entry = { ...share, id: shareFingerprint(share.template), folder: duplicate?.folder || '', row, box, text };
+    box.addEventListener('change', () => {
+      if (visibleBatch().includes(entry)) reviseBatch();
+      else box.checked = false;
+    });
+    label.appendChild(box);
+    label.appendChild(text);
+    row.appendChild(label);
+    setBatchShares([...others.slice(1 - limit), entry]);
+  }
+
+  function renderBatchRenewal(now, reminder) {
+    renderGroupStats(now, reminder);
+    const stale = batchGroupPlan && batchIssuedAt === null && !groupPlanCurrent(batchGroupPlan, now);
+    const returnFocus = stale && [controls.BatchGroupSummary, controls.BatchGroupConfirm, controls.BatchGroupCancel].includes(document.activeElement);
+    if (stale) {
+      resetBatchOutput();
+      controls.BatchResult.textContent = '分组、时长或到期状态已变化，请重新预览整组续期。本次未复制。';
+    }
+    const duration = controls.BatchDuration.value;
+    const rows = visibleBatch();
+    let available = 0, checked = 0, selected = 0, expired = 0;
+    for (const entry of rows) {
+      const { template, id, expiresAt, note, box, text, folder } = entry;
+      box.disabled = renewalBlocked(id);
+      if (box.disabled) box.checked = false;
+      else available++;
+      if (box.checked) checked++;
+      const warning = box.disabled ? (registryInvalid ? ' · 记录异常' : ' · 本机已停用') :
+        reminder ? reminder(expiresAt) : expiresAt <= now ? ' · 已过期' : '';
+      let content = `${batchGroups.get(folder) || '未分组'} · 「${template.name}」 · 原码${shareDetails({ expiresAt, note })}${warning}`;
+      if (batchGroupPlan ? batchGroupPlan.entries.includes(entry) : box.checked) {
+        selected++;
+        if (expiresAt <= (batchGroupPlan && batchIssuedAt !== null ? batchIssuedAt : now)) expired++;
+        const deadline = renewalDeadline(expiresAt, duration, batchIssuedAt ?? now);
+        if (deadline) content += ` → 第 ${selected} 行 · 新码${batchIssuedAt === null ? '预计' : ''}${shareDeadline(deadline)}` +
+          (batchIssuedAt !== null && reminder ? reminder(deadline) : '');
+      }
+      if (text.textContent !== content) text.textContent = content;
+      text.className = warning ? 'template-warning' : '';
+    }
+    controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}`;
+    controls.BatchAll.textContent = available && checked === available ? '取消全选' : '全选可续期';
+    controls.BatchAll.disabled = !available;
+    controls.BatchMove.disabled = !movableShares().length;
+    controls.BatchGroupStart.hidden = batchFilter === 'all' || !!batchGroupPlan;
+    controls.BatchGroupStart.disabled = !renewableGroupMembers().length;
+    controls.BatchGroupStart.textContent = `预览整组续期（${available}）`;
+    controls.BatchGroupPreview.hidden = !batchGroupPlan;
+    controls.BatchGroupConfirm.hidden = batchIssuedAt !== null;
+    controls.BatchGroupCancel.textContent = batchIssuedAt === null ? '取消整组预览' : '关闭结果并返回勾选';
+    const summary = batchGroupPlan ?
+      `「${batchGroupPlan.name}」整组${batchIssuedAt === null ? '预览' : '结果'} · 续期 ${selected}/${rows.length}，跳过 ${rows.length - selected} 个不可续期码。` +
+      `延长 ${durations.get(duration)}，其中 ${expired} 个已过期码从复制时起算，其余从原截止时间延长。` +
+      '按上方行号生成，与勾选无关。保留备注，原码不变。' : '';
+    if (controls.BatchGroupSummary.textContent !== summary) controls.BatchGroupSummary.textContent = summary;
+    if (returnFocus) (controls.BatchGroupStart.disabled ? controls.BatchDuration : controls.BatchGroupStart).focus();
+    controls.BatchCopy.hidden = controls.BatchPreview.hidden = !!batchGroupPlan;
+    controls.BatchCopy.disabled = !!batchGroupPlan || !checked || !durations.has(duration);
+    const preview = !durations.has(duration) ? '请选择有效的续期时长。' :
+      `已选 ${checked}/${available} · 已过期 ${expired}。从原截止时间延长 ${durations.get(duration)}，已过期的从复制时起算。保留备注，原码不变。`;
+    if (controls.BatchPreview.textContent !== preview) controls.BatchPreview.textContent = preview;
+  }
+
+  function copyBatch() {
+    if (batchGroupPlan) return;
+    return issueBatch(visibleBatch().filter(entry => entry.box.checked), Date.now());
+  }
+
+  async function issueBatch(selected, now, plan = null) {
+    const duration = controls.BatchDuration.value;
+    if (!storageKey || !selected.length || !durations.has(duration)) return reviseBatch();
+    resetBatchOutput();
+    if (!templatesCurrent() || !registryCurrent()) {
+      refreshDeadlines();
+      controls.BatchResult.textContent = controls.Status.textContent;
+      if (plan) controls.BatchGroupStart.focus();
+      return;
+    }
+    const codes = selected.map(({ template, id, expiresAt, note }) =>
+      saved.includes(template) && !renewalBlocked(id) && encodeShare(template, renewalDeadline(expiresAt, duration, now), note));
+    if (codes.some(code => !code)) {
+      refreshDeadlines();
+      controls.BatchResult.textContent = '所选分享码已失效、停用或无法生成，请重新核对。本次未复制。';
+      if (plan) controls.BatchGroupStart.focus();
+      return;
+    }
+    const request = ++copySequence;
+    const output = controls.BatchOutput;
+    const scope = plan ? `「${plan.name}」整组续期 · ` : '';
+    batchGroupPlan = plan;
+    batchIssuedAt = now;
+    output.value = codes.join('\n');
+    output.rows = Math.min(6, codes.length);
+    output.hidden = false;
+    refreshDeadlines();
+    if (plan) controls.BatchGroupCancel.focus();
+    try {
+      await navigator.clipboard.writeText(output.value);
+      if (request === copySequence) controls.BatchResult.textContent = `${scope}已复制 ${codes.length} 个续期新码，按列表顺序每行一个。请分别发送给接收方。`;
+    } catch {
+      if (request !== copySequence) return;
+      controls.BatchResult.textContent = `${scope}无法自动复制，请手动复制 ${codes.length} 个续期新码，每行一个。`;
+      output.focus();
+      output.select();
+    }
+  }
+
+  function copyShare() {
+    const row = selectedTemplate();
+    if (!storageKey || !saved.includes(row)) return;
+    resetShareOutput();
+    const duration = controls.ShareDuration.value;
+    if (duration !== '0' && !durations.has(duration)) {
+      controls.Status.textContent = '无法生成分享码，请选择有效期。';
+      return;
+    }
+    const expiresAt = duration === '0' ? 0 : Date.now() + Number(duration) * shareHour;
+    controls.RenewDuration.value = duration;
+    return publishShare(row, expiresAt, controls.ShareNote.value.trim(), false);
+  }
+
+  async function publishShare(row, expiresAt, note, renewed) {
+    const code = encodeShare(row, expiresAt, note);
+    if (!code) {
+      controls.Status.textContent = '无法生成分享码，请检查模板、有效期与备注。备注最多 80 字，不得含链接、密钥或特殊控制字符。';
+      return;
+    }
+    generatedShare = { template: row, expiresAt, note };
+    rememberTimedShare(generatedShare);
+    const request = ++copySequence;
+    controls.ShareOutput.value = code;
+    controls.ShareGenerated.hidden = false;
+    refreshDeadlines();
+    try {
+      await navigator.clipboard.writeText(code);
+      if (request === copySequence) controls.Status.textContent = `已复制「${row.name}」的${renewed ? '续期新码' : '分享码'} · ${controls.ShareDeadline.textContent}。` +
+        (renewed ? '请将新码发给接收方，原码不变。' : '不含草稿和历史版本。');
+    } catch {
+      if (request !== copySequence) return;
+      controls.Status.textContent = '无法自动复制，请手动复制已生成的分享码。';
+      controls.ShareOutput.focus();
+      controls.ShareOutput.select();
+    }
+  }
+
+  function previewShare() {
+    disarmRollback();
+    closeTransfer(true);
+    if (!storageKey) return;
+    const code = controls.ShareInput.value.trim();
+    const share = decodeShare(code);
+    if (!share) {
+      controls.Status.textContent = '分享码无效或含不支持的内容。请粘贴完整的 SHT1 或 SHT2 分享码，最多 1024 个字符。';
+      controls.ShareInput.focus();
+      return;
+    }
+    previewedShare = share;
+    const row = share.template;
+    const reason = previewBlock(share);
+    controls.SharePreview.hidden = controls.ImportCancel.hidden = false;
+    if (reason) {
+      controls.Status.textContent = reason;
+      if (!shareExpired(share)) controls.Registry.open = true;
+    } else renderTransfer([row], '分享码');
+    refreshDeadlines();
+    controls.SharePreview.focus();
+  }
+
+  function mergePlan() {
+    if (pending[0]?.renew) {
+      controls.ImportApply.textContent = '确认更新分享码记录';
+      controls.ImportApply.disabled = Boolean(previewBlock(previewedShare));
+      controls.Status.textContent = '只更新本机分享码记录的期限、备注和接收时间，原码及已保存模板不变。';
+      return saved;
+    }
+    const next = saved.slice();
+    let replaced = 0;
+    for (const { row, index, choice } of pending) {
+      if (index < 0 && choice?.value === 'add') next.push(row);
+      else if (index >= 0 && choice?.value === 'replace') {
+        next[index] = row;
+        replaced++;
+      }
+    }
+    const added = next.length - saved.length;
+    const remaining = pending.length - added - replaced;
+    controls.ImportApply.disabled = next.length > limit || added + replaced === 0;
+    controls.Status.textContent = `新增 ${added} · 替换 ${replaced} · 跳过 ${remaining} · 合并后 ${next.length}/${limit}。` +
+      (next.length > limit ? '超过上限，请跳过部分新增模板。' : '确认前不会修改本机模板。');
+    if (previewedShare && shareExpired(previewedShare)) {
+      controls.ImportApply.disabled = true;
+      controls.Status.textContent = '分享码已过期，模板库未修改。请索取新码并重新预览。';
+    }
+    return next;
+  }
+
+  function describe(row) {
+    return `${formats.get(row.format)} · ${row.group || '自动分组'} · 至少新增 ${row.minimum}`;
+  }
+
+  function renderTransfer(rows, source = '文件') {
+    const list = document.createElement('ul');
+    list.className = 'template-transfer-list';
+    pending = rows.map(row => {
+      const index = saved.findIndex(item => item.name === row.name);
+      const local = saved[index];
+      const same = local && sameSettings(local, row);
+      const item = document.createElement('li');
+      item.className = 'template-transfer-row';
+      const summary = document.createElement('span');
+      item.appendChild(summary);
+      list.appendChild(item);
+      if (same && previewedShare?.expiresAt) {
+        const id = shareFingerprint(row);
+        const renew = importedShares.find(entry => entry.id === id && !entry.disabled && entry.expiresAt && entry.expiresAt < previewedShare.expiresAt);
+        if (renew) {
+          summary.textContent = `${row.name} · 收到续期码，模板内容相同。原记录：${shareDetails(renew)} → 新记录：${shareDetails(previewedShare)}`;
+          return { row, index, renew };
+        }
+      }
+      summary.textContent = `${row.name} · ` + (same ? '内容相同，自动跳过' : local
+        ? `同名冲突：本机 ${describe(local)} → ${source} ${describe(row)}` : `新增：${describe(row)}`);
+      if (same) return { row, index };
+      const choice = document.createElement('select');
+      choice.className = 'input select template-transfer-choice';
+      choice.setAttribute('aria-label', `模板「${row.name}」合并方式`);
+      choice.replaceChildren(...(local
+        ? [new Option('保留本机', 'keep'), new Option(`用${source}替换`, 'replace')]
+        : [new Option('新增', 'add'), new Option('跳过', 'skip')]));
+      choice.value = local ? 'keep' : 'add';
+      choice.addEventListener('change', () => {
+        if (pending?.some(item => item.choice === choice)) mergePlan();
+      });
+      item.appendChild(choice);
+      return { row, index, choice };
+    });
+    controls.ImportPreview.replaceChildren(list);
+    controls.ImportPreview.hidden = controls.ImportApply.hidden = false;
+    mergePlan();
+  }
+
+  async function importTemplates() {
+    const file = controls.ImportFile.files?.[0];
+    disarmRollback();
+    closeTransfer();
+    if (!file || !storageKey) return;
+    if (!file.size || file.size > fileLimit) {
+      controls.Status.textContent = '请选择非空的模板 JSON 文件，最大 64 KiB。';
+      return;
+    }
+    controls.ImportCancel.hidden = false;
+    controls.Status.textContent = '正在检查模板文件…';
+    const request = readSequence;
+    let data;
+    try {
+      const text = await file.text();
+      if (request !== readSequence) return;
+      const bytes = typeof Blob === 'function' ? new Blob([text]).size : text.length;
+      if (!bytes || bytes > fileLimit) {
+        closeTransfer();
+        controls.Status.textContent = '请选择非空的模板 JSON 文件，最大 64 KiB。';
+        return;
+      }
+      data = JSON.parse(text.replace(/^\uFEFF/, ''));
+    } catch {
+      if (request !== readSequence) return;
+      closeTransfer();
+      controls.Status.textContent = '无法读取模板 JSON，请检查文件格式。';
+      return;
+    }
+    const error = validateFile(data);
+    if (error) {
+      closeTransfer();
+      controls.Status.textContent = `${error} 模板库未修改。`;
+      return;
+    }
+    renderTransfer(data.templates);
+  }
+
+  function confirmMerge() {
+    if (!pending || !storageKey) return;
+    if (previewedShare && previewedShare.code !== controls.ShareInput.value.trim()) {
+      closeTransfer(true);
+      controls.Status.textContent = '分享码已更改，请重新预览。';
+      controls.ShareInput.focus();
+      return;
+    }
+    if (previewedShare && shareExpired(previewedShare)) {
+      controls.ImportApply.disabled = true;
+      controls.Status.textContent = '分享码已过期，模板库未修改。请索取新码并重新预览。';
+      controls.SharePreview.focus();
+      return;
+    }
+    const next = mergePlan();
+    if (controls.ImportApply.disabled) return;
+    if (pending[0]?.renew) {
+      if (!templatesCurrent()) return;
+      const entries = nextShares(previewedShare);
+      if (!entries) return;
+      controls.Registry.open = true;
+      updateRegistry(entries, '已更新本机分享码记录，原码有效期不变。', 0);
+      return;
+    }
+    const index = controls.Picker.value;
+    const selected = selectedTemplate();
+    const edited = hasDraft(selected);
+    if (!persist(next, previewedShare)) return;
+    const replaced = selectedTemplate() !== selected;
+    const keepDraft = index === 'draft' || (replaced && edited);
+    refreshChoices(keepDraft ? 'draft' : index);
+    if (replaced && !keepDraft) apply();
+    else {
+      indicate();
+      showVersions();
+    }
+    controls.Status.textContent = `模板已合并，本机共 ${saved.length} 个。` +
+      (keepDraft ? '已保留草稿，请从列表重新选择模板以应用替换值。' : replaced ? '已应用当前模板的新值。' : '请从列表选择模板复用。');
+    controls.Picker.focus();
+  }
+
   function mount(user) {
     const key = user ? 'subhub.import-templates.v1.' + encodeURIComponent(user) : '';
     if (key === storageKey) return;
     if (!controls) {
       controls = { root: document.getElementById('importTemplates') };
-      for (const name of ['Active', 'Format', 'Group', 'Minimum', 'Picker', 'Name', 'Save', 'Delete', 'Status']) {
+      for (const name of ['Active', 'Format', 'Group', 'Minimum', 'Picker', 'Name', 'Save', 'Delete', 'Status',
+        'ShareExport', 'ShareDuration', 'ShareNote', 'ShareGenerated', 'ShareOutput', 'ShareDeadline', 'ShareInput', 'ShareRead', 'SharePreview',
+        'Export', 'ImportFile', 'ImportPreview', 'ImportApply', 'ImportCancel']) {
         controls[name] = document.getElementById('template' + name);
       }
       controls.Format.replaceChildren(...Array.from(formats, ([format, label]) => new Option(label, format)));
+      buildVersions();
+      buildRegistry();
+      buildRenewal();
+      buildBatchRenewal();
+      controls.Name.addEventListener('input', disarmRollback);
       controls.Picker.addEventListener('change', apply);
       controls.Save.addEventListener('click', save);
       controls.Delete.addEventListener('click', remove);
+      controls.Export?.addEventListener('click', exportTemplates);
+      controls.ShareExport.addEventListener('click', copyShare);
+      controls.ShareDuration.addEventListener('change', reviseShare);
+      controls.ShareNote.addEventListener('input', reviseShare);
+      controls.ShareRead.addEventListener('click', previewShare);
+      controls.ShareInput.addEventListener('input', () => {
+        closeTransfer(true);
+        controls.Status.textContent = controls.ShareRead.disabled ? '' : '请预览分享码，确认前不会修改本机模板。';
+      });
+      controls.ImportFile?.addEventListener('change', importTemplates);
+      controls.ImportApply?.addEventListener('click', confirmMerge);
+      controls.ImportCancel?.addEventListener('click', () => {
+        const origin = previewedShare ? controls.ShareInput : controls.ImportFile;
+        closeTransfer();
+        controls.Status.textContent = '已取消合并，模板库未修改。';
+        origin.focus();
+      });
       for (const field of [controls.Group, controls.Minimum, controls.Format]) field.addEventListener('input', indicate);
     }
+    setBatchShares([]);
+    closeTransfer();
+    storedText = undefined;
     storageKey = key;
+    historyKey = user ? 'subhub.import-template-history.v1.' + encodeURIComponent(user) : '';
+    registryKey = user ? 'subhub.import-template-shares.v1.' + encodeURIComponent(user) : '';
     controls.root.hidden = false;
-    controls.Save.disabled = !storageKey;
+    controls.Save.disabled = controls.ShareInput.disabled = !storageKey;
     controls.Status.textContent = '';
     saved = restore();
+    versions = restoreVersions();
+    restoreRegistry();
+    renderRegistry();
     const error = controls.Status.textContent;
     list();
     if (error) controls.Status.textContent = error;
@@ -134,11 +1584,20 @@
 
   function clear() {
     storageKey = null;
+    storedText = undefined;
     saved = [];
+    historyKey = historyText = undefined;
+    versions = [];
     if (!controls) return;
+    setBatchShares([]);
+    registryKey = '';
+    restoreRegistry();
+    renderRegistry();
+    closeTransfer();
     controls.root.open = false;
     controls.root.hidden = true;
     controls.Picker.replaceChildren();
+    showVersions();
     controls.Name.value = controls.Group.value = controls.Status.textContent = controls.Active.textContent = '';
     controls.Minimum.value = '0';
     controls.Format.value = 'auto';

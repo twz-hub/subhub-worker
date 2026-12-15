@@ -44,7 +44,7 @@ function harness() {
     toast: (message: string) => messages.push(message),
   };
   const loadSettings = runInNewContext(section('let settingsLoadRequest = 0;', 'function updateClashChip()') +
-    section('let excludeDeadSettingRequest = 0;', "$('#btnSaveClash').addEventListener") +
+    section("$('#optExcludeDead').addEventListener", "$('#btnSaveClash').addEventListener") +
     section("$('#optAutoBackup').addEventListener", '/* ---------------- 自动备份管理') +
     section("$('#setAutoSync').addEventListener", 'let tokenLoadRequest') + ';loadSettings', context);
   return { context, reads, writes, messages, element, loadSettings,

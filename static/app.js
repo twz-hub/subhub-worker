@@ -753,9 +753,11 @@ function goto(page, options) {
   if (page === 'settings') loadSettings();
   globalThis.SubHubPanelDeferredAssets?.loadPage?.(page, name => {
     if (page !== state.page || !isAdmin()) return;
-    if (name === 'settingsBrowser') globalThis.SubHubSettingsBrowser?.mount();
+    if (name === 'settingsBrowser') globalThis.SubHubSettingsBrowser?.mount({ api, post, confirm: confirmModal, refresh: loadSettings,
+      remote: remoteHttpAvailable, apply: applySettings, pending: () => scheduleSave ||
+        [...settingWrites.values()].some(write => write.epoch === authEpoch && write.pending) });
     if (name === 'importTemplates') globalThis.SubHubImportTemplates?.mount(state.me.id);
-    if (name === 'sourceCards') globalThis.SubHubSourceCards?.update($('#subSourceList'), state.subs);
+    if (name === 'sourceCards') globalThis.SubHubSourceCards?.update($('#subSourceList'), state.subs, { user: state.me.id });
   });
 }
 
@@ -2485,7 +2487,7 @@ function renderSubs() {
   globalThis.SubHubPanelSubscriptionTraffic?.update();
   if (!state.subs.length) {
     box.innerHTML = '<div class="empty-mini">暂无已保存的订阅源</div>';
-    globalThis.SubHubSourceCards?.update(box, state.subs);
+    globalThis.SubHubSourceCards?.update(box, state.subs, { user: state.me.id });
     globalThis.SubHubSourceSyncStatus?.update(state.subs);
     globalThis.SubHubPanelOnboarding?.update();
     return;
@@ -2506,7 +2508,7 @@ function renderSubs() {
     '<button class="icon-btn danger" data-delsub="' + esc(s.id) + '" title="删除订阅源" aria-label="删除订阅源 ' + esc(s.name) + '">' + iconHTML('trash') + '</button>' +
     '</div></div>'
   ).join('');
-  globalThis.SubHubSourceCards?.update(box, state.subs);
+  globalThis.SubHubSourceCards?.update(box, state.subs, { user: state.me.id });
   for (const sub of state.subs) {
     const feedback = sourceSyncFeedback.get(sub.id);
     if (feedback?.epoch === authEpoch) showSourceFeedback(sub.id, feedback.kind, feedback.message);
@@ -2542,7 +2544,7 @@ $('#subSourceList').addEventListener('click', async e => {
   subActionBusy = owner;
   const current = () => subActionBusy === owner && owner.epoch === authEpoch && isAdmin();
   subLoadRequest++;
-  const buttons = $$('#subSourceList button, #btnRefreshSubs');
+  const buttons = $$('#subSourceList button, #btnRefreshSubs').filter(button => !button.disabled);
   buttons.forEach(button => { button.disabled = true; });
   let changed = false;
   let busy = false;
@@ -2701,84 +2703,42 @@ $('#btnCopyLinks').addEventListener('click', async e => {
   finally { btnBusy(btn, false); }
 });
 
-let excludeDeadSettingRequest = 0;
-let excludeDeadSettingWrite = Promise.resolve();
-$('#optExcludeDead').addEventListener('change', async e => {
-  const input = e.target;
-  const checked = input.checked;
-  const requestId = ++excludeDeadSettingRequest;
-  const epoch = authEpoch;
-  const owner = beginSettingWrite('exclude_dead_in_sub');
-  const current = () => requestId === excludeDeadSettingRequest && epoch === authEpoch && isAdmin();
-  const operation = excludeDeadSettingWrite.then(async () => {
-    try {
-      if (epoch !== authEpoch || !isAdmin()) return;
-      const d = await post('/api/settings', { exclude_dead_in_sub: checked });
-      // Every successful queued write is the rollback baseline, even if a newer
-      // click is waiting. An older login must never repopulate this account.
-      if (epoch !== authEpoch || !isAdmin()) return;
-      state.settings = { ...(state.settings || {}), exclude_dead_in_sub: d.settings.exclude_dead_in_sub };
-      owner.successVersion++;
-      if (!current()) return;
-      input.checked = !!d.settings.exclude_dead_in_sub;
-      toast(checked ? '打包时将排除失效节点' : '打包时包含全部节点');
-      refreshPreview();
-    } catch (err) {
-      if (!current()) return;
-      input.checked = !!(state.settings || {}).exclude_dead_in_sub;
-      refreshPreview();
-      toast(err.message, 'err');
-    } finally { finishSettingWrite(owner); }
-  });
-  excludeDeadSettingWrite = operation.catch(() => undefined);
-  await operation;
+$('#optExcludeDead').addEventListener('change', event => {
+  const input = event.target;
+  return saveInlineSetting('exclude_dead_in_sub', input.checked, input, checked => {
+    toast(checked ? '打包时将排除失效节点' : '打包时包含全部节点');
+    refreshPreview();
+  }, refreshPreview);
 });
 
-let clashDnsSettingRequest = 0;
-let clashDnsSettingWrite = Promise.resolve();
-$('#optClashDns').addEventListener('change', async e => {
-  const input = e.target;
-  const checked = input.checked;
-  const requestId = ++clashDnsSettingRequest;
-  const epoch = authEpoch;
-  const owner = beginSettingWrite('clash_dns');
-  const current = () => requestId === clashDnsSettingRequest && epoch === authEpoch && isAdmin();
-  const operation = clashDnsSettingWrite.then(async () => {
-    try {
-      if (epoch !== authEpoch || !isAdmin()) return;
-      const d = await post('/api/settings', { clash_dns: checked });
-      if (epoch !== authEpoch || !isAdmin()) return;
-      state.settings = { ...(state.settings || {}), clash_dns: d.settings.clash_dns };
-      owner.successVersion++;
-      if (!current()) return;
-      input.checked = !!d.settings.clash_dns;
-      toast(checked ? '生成的配置将附带 DNS（fake-ip）设置' : '生成的配置不再附带 DNS 设置');
-      refreshPreview();
-    } catch (err) {
-      if (!current()) return;
-      input.checked = !!(state.settings || {}).clash_dns;
-      refreshPreview();
-      toast(err.message, 'err');
-    } finally { finishSettingWrite(owner); }
-  });
-  clashDnsSettingWrite = operation.catch(() => undefined);
-  await operation;
+$('#optClashDns').addEventListener('change', event => {
+  const input = event.target;
+  return saveInlineSetting('clash_dns', input.checked, input, checked => {
+    toast(checked ? '生成的配置将附带 DNS（fake-ip）设置' : '生成的配置不再附带 DNS 设置');
+    refreshPreview();
+  }, refreshPreview);
 });
 
 $('#btnSaveClash').addEventListener('click', async () => {
-  if (!requireRemoteHttp()) return;
+  if (!requireRemoteHttp() || globalThis.SubHubSettingsBrowser?.restoring() || settingWriteState('clash_sync_min').pending) return;
   const epoch = authEpoch;
+  const owner = beginSettingWrite('clash_sync_min');
   try {
     const payload = { clash_api_url: $('#clashApiUrl').value.trim() };
     const secret = $('#clashApiSecret').value.trim();
     if (secret) payload.clash_api_secret = secret;   // 留空 = 保持原 secret
     payload.clash_sync_min = parseInt($('#clashSyncMin').value, 10);
-    await post('/api/settings', payload);
+    const previous = state.settings;
+    const saved = await post('/api/settings', payload);
     if (epoch !== authEpoch || !isAdmin()) return;
+    const keys = ['clash_api_url', 'clash_sync_min'];
+    if (secret) keys.push('clash_secret_set');
+    applySettings(keys, saved.settings, previous, 'Clash 配置已保存');
     globalThis.SubHubSettingsBrowser?.savedClash(payload);
     toast('✅ Clash API 配置已保存');
     loadSettings();
   } catch (e) { if (epoch === authEpoch && isAdmin()) toast(e.message, 'err'); }
+  finally { finishSettingWrite(owner); }
 });
 
 $('#btnSyncClash').addEventListener('click', async () => {
@@ -2982,9 +2942,19 @@ function finishSettingWrite(owner) {
 const inlineSettings = { exclude_dead_in_sub: ['#optExcludeDead', 'checked'],
   clash_dns: ['#optClashDns', 'checked'], auto_backup: ['#optAutoBackup', 'checked'],
   auto_sync_min: ['#setAutoSync', 'value'] };
+function applySettings(keys, saved, previous = state.settings, label) {
+  const owner = authEpoch;
+  state.settings = { ...state.settings, ...Object.fromEntries(keys.map(key => [key, saved[key]])) };
+  const record = () => globalThis.SubHubSettingsBrowser?.recordChange(keys, previous, saved, label, owner);
+  if (globalThis.SubHubSettingsBrowser) record();
+  else globalThis.SubHubPanelDeferredAssets?.loadAsset?.('settingsBrowser').then(record);
+}
 const inlineSettingQueues = new Map();
-async function saveInlineSetting(key, value, input, onSuccess) {
+async function saveInlineSetting(key, value, input, onSuccess, onFailure) {
   if (!isAdmin()) return;
+  const property = inlineSettings[key][1];
+  const reset = () => { input[property] = property === 'checked' ? !!state.settings?.[key] : String(state.settings?.[key] || 0); };
+  if (globalThis.SubHubSettingsBrowser?.restoring()) return reset();
   const epoch = authEpoch;
   const owner = beginSettingWrite(key);
   const request = owner.request = (owner.request || 0) + 1;
@@ -2996,15 +2966,16 @@ async function saveInlineSetting(key, value, input, onSuccess) {
       if (!current() || (key === 'auto_sync_min' && !remoteHttpAvailable())) return;
       const d = await post('/api/settings', { [key]: value });
       if (!current()) return;
-      state.settings = { ...(state.settings || {}), [key]: d.settings[key] };
+      applySettings([key], d.settings);
       owner.successVersion++;
       if (latest()) {
-        input[inlineSettings[key][1]] = key === 'auto_backup' ? !!d.settings[key] : String(d.settings[key] || 0);
+        reset();
         onSuccess(d.settings[key]);
       }
     } catch (err) {
       if (!latest()) return;
-      input[inlineSettings[key][1]] = key === 'auto_backup' ? !!state.settings?.[key] : String(state.settings?.[key] || 0);
+      reset();
+      onFailure?.();
       toast(err.message, 'err');
     } finally {
       finishSettingWrite(owner);
@@ -3017,6 +2988,7 @@ let scheduleBaseline = null;
 let scheduleSave = null;
 let scheduleDraft = null;
 const scheduleFields = { check_interval_min: '#setInterval', check_timeout_s: '#setTimeout', auto_disable_n: '#setAutoDisable' };
+
 function requireSchedule(settings) {
   if (!Object.keys(scheduleFields).every(key => Number.isSafeInteger(settings?.[key]) && settings[key] >= 0)
       || settings.check_timeout_s < 1) throw new Error('定时设置响应不完整，请重新读取。');
@@ -3053,7 +3025,7 @@ function finishScheduleFocus(selector) {
 function fillSchedule(settings) {
   for (const [key, selector] of Object.entries(scheduleFields)) $(selector).value = String(settings[key]);
 }
-async function loadSettings() {
+async function loadSettings(response) {
   if (!isAdmin()) return;
   const requestId = ++settingsLoadRequest;
   const epoch = authEpoch;
@@ -3067,7 +3039,7 @@ async function loadSettings() {
   scheduleBaseline = null;
   setScheduleControls(true, '正在读取定时设置…');
   try {
-    const d = await api('/api/settings');
+    const d = response || await api('/api/settings');
     if (!current()) return;
     requireSchedule(d.settings);
     const settings = { ...d.settings };
@@ -3129,7 +3101,7 @@ $('#btnRetrySchedule').addEventListener('click', () => {
 $('#btnSaveSettings').addEventListener('click', async () => {
   const btn = $('#btnSaveSettings');
   const epoch = authEpoch;
-  if (!isAdmin() || state.page !== 'settings' || btn.disabled || scheduleBaseline?.epoch !== epoch || scheduleSave) return;
+  if (!isAdmin() || state.page !== 'settings' || btn.disabled || scheduleBaseline?.epoch !== epoch || scheduleSave || globalThis.SubHubSettingsBrowser?.restoring()) return;
   const previous = scheduleBaseline.settings;
   const changes = scheduleChanges(previous);
   if (!Object.keys(changes).length) { toast('设置没有变化'); return; }
@@ -3151,8 +3123,7 @@ $('#btnSaveSettings').addEventListener('click', async () => {
     if (!current()) return;
     const saved = requireSchedule(d.settings);
     scheduleBaseline = { epoch, settings: saved };
-    state.settings = { ...state.settings, check_interval_min: saved.check_interval_min,
-      check_timeout_s: saved.check_timeout_s, auto_disable_n: saved.auto_disable_n };
+    applySettings(Object.keys(changes), saved, previous);
     fillSchedule(saved);
     renderRuntime(d.runtime);
     toast('设置已保存，定时任务已按新配置运行');
@@ -3596,7 +3567,7 @@ globalThis.SubHubSubLinksUX?.bind({
 globalThis.SubHubSubLinksUX?.mount($('#subLinksUxMount'));
 globalThis.SubHubPanelDeferredAssets?.register('nodeBatchEdit', parent => {
   globalThis.SubHubNodeBatchEdit?.bind({ authorized: isAdmin, epoch: () => authEpoch, getUser: () => state.me.id,
-    getNodes: () => state.nodes, getSelected: () => state.selected, post, confirm: confirmModal, refresh: () => loadNodes(true) });
+    getNodes: () => state.nodes, getSelected: () => state.selected, post, api, confirm: confirmModal, refresh: () => loadNodes(true) });
   globalThis.SubHubNodeBatchEdit?.mount(parent);
 }, { authorized: isAdmin, epoch: () => authEpoch });
 globalThis.SubHubPanelDeferredAssets?.register('offlinePanel', parent => {

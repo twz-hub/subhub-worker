@@ -51,7 +51,7 @@ function checkboxHarness() {
     toast: (message: string) => messages.push(message),
     refreshPreview: () => { previews++; },
   };
-  const source = section('let excludeDeadSettingRequest = 0;', "\n$('#btnSaveClash'");
+  const source = section("$('#optExcludeDead').addEventListener", "\n$('#btnSaveClash'");
   runInNewContext('(() => { ' + section('let settingsLoadRequest = 0;', 'let scheduleBaseline = null;') + source + ' })()', context);
   return {
     element: (selector: string) => elements.get(selector)!, pending, messages,
