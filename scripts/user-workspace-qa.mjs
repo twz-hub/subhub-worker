@@ -49,6 +49,15 @@ export function reusableUserQaSpace(spaces) {
   return previous?.id;
 }
 
+export function decodeWindowsProcessOutput(value) {
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(String(value ?? ''), 'utf8');
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString('utf16le').replace(/^\uFEFF/, '');
+  let zeroes = 0;
+  for (const byte of bytes) if (byte === 0) zeroes++;
+  if (bytes.length >= 2 && bytes.length % 2 === 0 && zeroes * 4 >= bytes.length) return bytes.toString('utf16le').replace(/^\uFEFF/, '');
+  return bytes.toString('utf8').replace(/^\uFEFF/, '');
+}
+
 async function freePort() {
   const server = createServer();
   await new Promise((accept, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', accept); });
@@ -110,9 +119,9 @@ export async function stopUserPreview(value) {
   if (process.platform === 'win32') {
     const processInfo = spawnSync('powershell.exe', ['-NoProfile', '-Command',
       `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${context.pid}').CommandLine`],
-    { windowsHide: true, encoding: 'utf8', timeout: 10000 });
+    { windowsHide: true, encoding: 'buffer', timeout: 10000 });
     if (processInfo.error || processInfo.status !== 0) throw new Error('QA_PREVIEW_PROCESS_UNCONFIRMED');
-    command = processInfo.stdout;
+    command = decodeWindowsProcessOutput(processInfo.stdout);
   } else command = (await readFile(`/proc/${context.pid}/cmdline`, 'utf8')).replaceAll('\0', ' ');
   if (!command.includes(join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')) ||
       !command.includes(context.configPath) || !command.includes(context.statePath)) throw new Error('QA_PREVIEW_PROCESS_UNCONFIRMED');

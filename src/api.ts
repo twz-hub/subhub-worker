@@ -1490,7 +1490,7 @@ export async function exportResponse(ctx: Context, target: string, conditional =
   const selectedNodes = policy && hinted ? orderDistributionNodes(grouped, policy, hints) : grouped;
   const readiness = readyOnly ? filterExportReadyNodes(selectedNodes, target as 'clash' | 'singbox' | 'links' | 'base64') : null;
   const nodes = readiness?.nodes ?? selectedNodes;
-  const text = serializeExport(nodes, target as ExportTemplateTarget, st);
+  const text = serializeExport(nodes, target as ExportTemplateTarget, st, { clashDownload: target === 'clash' });
   return { text, etag: '"' + await sha256(target + '\n' + (readyOnly ? 'ready-only\n' : '') + text) + '"',
     bytes: textEncoder.encode(text).byteLength, excluded: readiness?.excluded ?? null };
   };

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { parsePayload } from '../src/parser.ts';
 import { subscriptionToolRoutes } from '../src/subscription-tools.ts';
 import type { Context, Env } from '../src/types.ts';
 
@@ -19,8 +20,8 @@ class MemoryDB {
     return statement;
   }
   close() { this.sqlite.close(); }
-  addNode(id: string, name: string, server: string, source = 'text') {
-    const detail = { type: 'trojan', server, port: 443, password: 'synthetic-secret', tls: true };
+  addNode(id: string, name: string, server: string, source = 'text', patch: Record<string, unknown> = {}) {
+    const detail = { type: 'trojan', server, port: 443, password: 'synthetic-secret', tls: true, ...patch };
     this.sqlite.prepare(`INSERT INTO nodes(id,name,detail,type,server,port,fingerprint,country,status,created,source)
       VALUES(?,?,?,?,?,443,?,'JP','alive','2026-12-05',?)`)
       .run(id, name, JSON.stringify(detail), detail.type, server, id, source);
@@ -83,6 +84,23 @@ test('source exports include only nodes referenced by the selected source in eac
   assert.match(decoded, /a\.example\.net/);
   assert.match(decoded, /c\.example\.net/);
   assert.doesNotMatch(decoded, /b\.example\.net/);
+});
+
+test('source Clash download skips invalid TLS nodes and remains an attached YAML response', async t => {
+  const { db, context } = fixture(t);
+  db.addNode('node-good', 'Good Node', 'good.example.net', 'sub:source-a');
+  db.addNode('node-invalid', 'Invalid Node', 'invalid.example.net', 'sub:source-a', { 'skip-cert-verify': 'false' });
+  db.addSubscription('source-a', ['node-good', 'node-invalid'], 'https://provider-a.example.net/sub?secret=hidden');
+
+  const response = await subscriptionToolRoutes['GET /api/subs/export'](context('/api/subs/export?id=source-a&target=clash'));
+  const text = await response.text();
+  const parsed = parsePayload(text);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/yaml; charset=utf-8');
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="subhub-source-clash.yaml"');
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.kind, 'clash');
+  assert.deepEqual(parsed.nodes.map(node => node.detail.server), ['good.example.net']);
 });
 
 test('source export rejects unknown sources, invalid IDs and unsupported formats', async t => {

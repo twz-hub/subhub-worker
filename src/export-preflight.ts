@@ -1,3 +1,4 @@
+import { parseDocument } from 'yaml';
 import { diagnoseExportCompatibility, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue, type ExportCompatibilityFormat } from './export-compatibility-v2';
 import { clientProfileIssue, declaredCapabilityIssues, selectClientProfile, type ExportClientProfile,
   type parseExportNegotiation } from './export-client-profiles';
@@ -34,11 +35,34 @@ export function selectExportNodes(inventory: NodeRecord[], format: ExportCompati
 }
 
 export function serializeExport(nodes: NodeRecord[], format: ExportCompatibilityFormat,
-  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>) {
+  settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, options: { clashDownload?: boolean } = {}) {
   const excludeDead = settings.exclude_dead_in_sub;
   if (format === 'singbox') return JSON.stringify(toSingboxConfig(nodes, excludeDead).config, null, 2);
   if (format === 'links' || format === 'base64') return exportLinks(nodes, excludeDead, format === 'base64').text;
-  return configYAML(buildConfig(nodes, excludeDead, settings.clash_dns).config);
+  const built = buildConfig(nodes, excludeDead, settings.clash_dns,
+    options.clashDownload ? { skipInvalidTls: true } : undefined);
+  const text = configYAML(built.config);
+  if (options.clashDownload) validateClashDownload(text, built.config.proxies.length);
+  return text;
+}
+
+function validateClashDownload(text: string, expectedProxyCount: number) {
+  const invalid = () => new PublicError('Clash YAML 生成失败，请检查节点配置后重试');
+  try {
+    const document = parseDocument(text, { uniqueKeys: true, customTags: [] });
+    if (document.errors.length) throw invalid();
+    const config = document.toJS({ maxAliasCount: 20 }) as Record<string, unknown> | null;
+    if (!config || Array.isArray(config) || !Array.isArray(config.proxies) || config.proxies.length !== expectedProxyCount ||
+        !Array.isArray(config['proxy-groups']) || !Array.isArray(config.rules)) throw invalid();
+    for (const proxy of config.proxies) {
+      if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy)) throw invalid();
+      const entry = proxy as Record<string, unknown>;
+      if (typeof entry.name !== 'string' || typeof entry.type !== 'string' || typeof entry.server !== 'string' ||
+          typeof entry.port !== 'number' || !Number.isInteger(entry.port) || entry.port < 1 || entry.port > 65535) throw invalid();
+    }
+  } catch {
+    throw invalid();
+  }
 }
 
 const publicFields = new Set(['type', 'server', 'port', 'udp', 'network', 'tls', 'servername', 'sni', 'skip-cert-verify',

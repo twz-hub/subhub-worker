@@ -25,7 +25,7 @@ function unique(base: string, used: Set<string>) {
   return value;
 }
 
-export function collect(nodes: NodeRecord[], excludeDead = false) {
+export function collect(nodes: NodeRecord[], excludeDead = false, skipInvalidTls = false) {
   const used = new Set([MAIN, AUTO, FALLBACK, 'DIRECT', 'REJECT']);
   const groups = new Map<string, string[]>();
   const labels = new Map<string, string>();
@@ -35,7 +35,10 @@ export function collect(nodes: NodeRecord[], excludeDead = false) {
     if (node.disabled || (excludeDead && node.status === 'dead')) continue;
     const port = normalizeExportPort(node.detail?.port);
     if (typeof node.detail?.server !== 'string' || !node.detail.server.trim() || port === null) continue;
-    assertValidTlsFlags(node.detail);
+    if (!hasValidTlsFlags(node.detail)) {
+      if (skipInvalidTls) continue;
+      assertValidTlsFlags(node.detail);
+    }
     const d = structuredClone(node.detail);
     for (const k of Object.keys(d)) if (d[k] == null || (d[k] === '' && k !== 'password')) delete d[k];
     d.port = port;
@@ -63,8 +66,9 @@ export function collect(nodes: NodeRecord[], excludeDead = false) {
   return { entries, groups, keys, used, labels };
 }
 
-export function buildConfig(nodes: NodeRecord[], excludeDead = false, enableDNS = false) {
-  const { entries, groups: byGroup, keys, used, labels } = collect(nodes, excludeDead);
+export function buildConfig(nodes: NodeRecord[], excludeDead = false, enableDNS = false,
+  options: { skipInvalidTls?: boolean } = {}) {
+  const { entries, groups: byGroup, keys, used, labels } = collect(nodes, excludeDead, options.skipInvalidTls);
   const proxies = entries.map(e => e.proxy), names = proxies.map(p => p.name);
   const groups: any[] = [], autoNames: string[] = [], selectNames: string[] = [];
   const groupNames = new Map<string, string>();

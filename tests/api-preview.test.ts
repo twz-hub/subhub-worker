@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { Context, Env } from '../src/types.ts';
 import { ApplicationCache, invalidateHealthViews } from '../src/cloud-runtime.ts';
+import { parsePayload } from '../src/parser.ts';
 import { parse as parseYAML } from 'yaml';
 
 // This test exercises a read-only route. Any accidental socket use must fail.
@@ -224,6 +225,34 @@ test('Base64 preview skips invalid TLS nodes when structured exports reject them
   assert.equal(base64.info.links_skipped, 1);
   assert.equal(base64.info.singbox_skipped, null);
   await assert.rejects(apiRoutes['GET /api/preview'](context('clash')), /TLS/);
+});
+
+test('Clash downloads skip invalid TLS nodes and return validated YAML attachment headers', async t => {
+  const db = new MemoryD1();
+  t.after(() => db.close());
+  db.addNode('valid', { type: 'trojan', server: 'valid.example.invalid', port: 443, password: 'synthetic-password' });
+  db.addNode('invalid-tls', { type: 'trojan', server: 'invalid.example.invalid', port: 443,
+    password: 'synthetic-password', 'skip-cert-verify': 'false' });
+  const env = { DB: db } as unknown as Env;
+  const context = (path: string) => ({ env, url: new URL(path, 'https://groups.example.invalid'),
+    request: new Request(new URL(path, 'https://groups.example.invalid')), data: {} } as Context);
+
+  const response = await apiRoutes['GET /api/export/yaml'](context('/api/export/yaml?download=1'));
+  const text = await response.text();
+  const yaml = parseYAML(text) as Record<string, any>;
+  const parsed = parsePayload(text);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Type'), 'text/yaml; charset=utf-8');
+  assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="subhub-clash.yaml"');
+  assert.equal(response.headers.get('Content-Length'), String(new TextEncoder().encode(text).byteLength));
+  assert.equal(yaml.proxies.length, 1);
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.kind, 'clash');
+  assert.equal(parsed.nodes[0].name, 'valid');
+
+  const inline = await apiRoutes['GET /api/export/yaml'](context('/api/export/yaml'));
+  assert.equal(inline.headers.get('Content-Type'), 'text/yaml; charset=utf-8');
+  assert.equal(inline.headers.get('Content-Disposition'), null);
 });
 
 for (const change of ['dead', 'disabled'] as const) {
