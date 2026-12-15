@@ -24,6 +24,20 @@ rows, and JSON-encoded `filters`/`summary` cells where present. Entry columns
 contain only the fixed redacted audit fields. Download checksum headers cover
 the exact bytes, including CSV BOM/line endings.
 
+`scope=proof` is a separate chain-evidence projection for offline verification.
+The coordinator verifies the persisted SHA-256 chain, its retention anchor, and
+the correspondence between retained log entries and the chain before exporting.
+The result contains only fixed entry fields (`id`, timestamp, action, status,
+actor, outcome, predecessor hash and hash), the segment anchor/head, the global
+head, retained/chain counts, and `integrity` (`verified` or `invalid`). JSON
+contains an `entries` array; NDJSON has one metadata line followed by entry
+lines; CSV uses fixed metadata and entry columns. A damaged but structurally
+readable chain is exported with `integrity: "invalid"` so operators can archive
+the evidence without mistaking it for proof. Malformed entries, unsupported
+selectors, and any additional audit filters are rejected. `completeRetainedSet`
+only says that the exported entries cover the current retained sample; it is not
+a claim that events outside the retention window never existed.
+
 To download evidence due to expire within 24 hours, read `retention.expiringThrough`
 from `GET /api/audit`. If present, use this event time as `until`, for example
 `GET /api/audit/export?format=ndjson&until=2026-12-07T12:00:00.000Z`. With an

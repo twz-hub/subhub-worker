@@ -1103,6 +1103,31 @@ const routes: Record<string, Handler> = {
       throw error;
     }
   },
+  'GET /api/audit/filter-presets/export': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计筛选预设导出不接受查询参数');
+    if (!ctx.env.CLOUD?.exportAuditFilterPresetBundle) return fail('审计筛选预设需要云端协调器', 503);
+    const bundle = await ctx.env.CLOUD.exportAuditFilterPresetBundle();
+    const text = JSON.stringify(bundle);
+    const response = textResponse(ctx, text, 'application/json; charset=utf-8', 'subhub-audit-filter-presets-v1.json', true);
+    response.headers.set('X-Subhub-Preset-Bundle-SHA256', await sha256(text));
+    response.headers.set('X-Subhub-Preset-Bundle-Bytes', String(textEncoder.encode(text).byteLength));
+    return response;
+  },
+  'POST /api/audit/filter-presets/import': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('审计筛选预设导入不接受查询参数');
+    if (!ctx.env.CLOUD?.importAuditFilterPresetBundle) return fail('审计筛选预设需要云端协调器', 503);
+    try {
+      return ok({ result: await ctx.env.CLOUD.importAuditFilterPresetBundle(ctx.data) });
+    } catch (error) {
+      if (error instanceof PublicError && (error.message.includes('版本冲突') || error.message.includes('编号冲突'))) {
+        return fail(error.message, 409);
+      }
+      if (error instanceof PublicError && error.message.includes('存储损坏')) return fail(error.message, 503);
+      throw error;
+    }
+  },
   'GET /api/audit': async ctx => ctx.env.CLOUD?.adminAuditLog
     ? ok(await ctx.env.CLOUD.adminAuditLog(ctx.url)) : fail('审计记录需要云端协调器', 503),
   'GET /api/audit/chain/verify': async ctx => {
@@ -1758,7 +1783,8 @@ export async function subscriptionResponse(ctx: Context) {
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
-const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets', 'POST /api/distribution/template', 'POST /api/config/rollback',
+const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/audit/filter-presets',
+  'POST /api/audit/filter-presets/import', 'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/export/validation-rules', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
   'POST /api/export/validate', 'POST /api/export/plans', 'POST /api/export/plans/execute',

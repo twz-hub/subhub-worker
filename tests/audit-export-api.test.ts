@@ -3,6 +3,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { register } from 'node:module';
 import test from 'node:test';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
+import { appendChainedAuditEntry, type ChainedAuditEntry } from '../src/audit-chain';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
 
@@ -28,8 +29,12 @@ function fixture(role: 'admin' | 'user') {
   } };
   const env = { SESSION_SECRET: secret, DB: db, CLOUD: {
     adminAuditLog: () => ({ scope: 'retained_admin_operations', entries: log.entries }),
-    exportAdminAudit: (url: URL) => {
-      return auditExport(log, url);
+    exportAdminAudit: async (url: URL) => {
+      if (url.searchParams.get('scope') !== 'proof') return auditExport(log, url);
+      const chain: ChainedAuditEntry[] = [];
+      for (const entry of log.entries) chain.push(await appendChainedAuditEntry(chain, entry));
+      return auditExport(log, url, Date.now(), { integrity: 'verified', globalHead: chain.at(-1)?.hash ?? '0'.repeat(64),
+        chainEntries: chain.length, expectedRetainedEntries: log.entries.length, entries: chain });
     },
     recordAdminAudit: (event: AdminAuditEvent) => { events.push(event); log = appendAuditLog(log, event); },
   } } as unknown as Env;
@@ -90,4 +95,18 @@ test('audit download integrity headers match the actual projected attachment byt
       assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
     }
   }
+});
+
+test('audit proof download exposes chain metadata and rejects ordinary filters', async () => {
+  const admin = fixture('admin');
+  const response = await admin.request('/api/v1/audit/export?scope=proof&format=ndjson');
+  assert.equal(response.status, 200);
+  const lines = (await response.text()).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines[0].scope, 'retained_admin_audit_chain_proof');
+  assert.equal(lines[0].integrity, 'verified');
+  assert.equal(lines[0].completeRetainedSet, true);
+  assert.equal(lines[1].type, 'entry');
+  assert.equal(typeof lines[1].hash, 'string');
+  const invalid = await admin.request('/api/audit/export?scope=proof&outcome=success');
+  assert.equal(invalid.status, 400);
 });

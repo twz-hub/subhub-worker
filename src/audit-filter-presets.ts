@@ -1,7 +1,8 @@
 import { isAuditedAction } from './audit-log';
 import { PublicError } from './util';
 
-export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength: 64, nameLength: 80, lookbackDays: 7 });
+export const AUDIT_FILTER_PRESET_LIMITS = Object.freeze({ presets: 24, idLength: 64, nameLength: 80, lookbackDays: 7,
+  bundleBytes: 16 * 1024 });
 
 export type AuditFilterOutcome = 'success' | 'rejected' | 'failed';
 
@@ -41,6 +42,8 @@ type AuditFilterPresetCommand =
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const stateKeys = new Set(['version', 'revision', 'presets']);
 const presetKeys = new Set(['id', 'name', 'filters', 'revision', 'createdAt', 'updatedAt']);
+const bundlePresetKeys = new Set(['id', 'name', 'filters']);
+const bundleKeys = new Set(['version', 'presets']);
 const filterKeys = new Set(['action', 'outcome', 'status', 'lookbackDays']);
 const commandKeys: Record<AuditFilterPresetCommand['action'], Set<string>> = {
   create: new Set(['action', 'expectedStateRevision', 'id', 'name', 'filters']),
@@ -142,6 +145,77 @@ function normalizeCommandFilters(value: unknown): AuditFilterPresetFilters {
   const filters = parseFilters(value);
   if (!filters) throw invalid();
   return filters;
+}
+
+function serializedBytes(value: unknown) {
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? Number.POSITIVE_INFINITY : new TextEncoder().encode(serialized).byteLength;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+function readAuditFilterPresetBundle(value: unknown): Array<Pick<AuditFilterPreset, 'id' | 'name' | 'filters'>> | null {
+  if (!isRecord(value) || !onlyKeys(value, bundleKeys) || value.version !== 1 || !Array.isArray(value.presets) ||
+      value.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets ||
+      serializedBytes(value) > AUDIT_FILTER_PRESET_LIMITS.bundleBytes) return null;
+  const presets: Array<Pick<AuditFilterPreset, 'id' | 'name' | 'filters'>> = [];
+  for (const candidate of value.presets) {
+    if (!isRecord(candidate) || !onlyKeys(candidate, bundlePresetKeys) || !validId(candidate.id) || !validName(candidate.name)) return null;
+    const filters = parseFilters(candidate.filters);
+    if (!filters || presets.some(preset => preset.id === candidate.id)) return null;
+    presets.push({ id: candidate.id, name: candidate.name, filters });
+  }
+  return presets;
+}
+
+export interface AuditFilterPresetBundle {
+  version: 1;
+  presets: Array<Pick<AuditFilterPreset, 'id' | 'name' | 'filters'>>;
+}
+
+export function exportAuditFilterPresetBundle(input: unknown, nowMs = Date.now()): AuditFilterPresetBundle {
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝导出');
+  return { version: 1, presets: read.state.presets.map(({ id, name, filters }) => ({ id, name, filters: { ...filters } })) };
+}
+
+export function importAuditFilterPresetBundle(input: unknown, command: unknown, nowMs = Date.now()) {
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) throw new PublicError('审计筛选预设存储损坏，拒绝写入');
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000 || !isRecord(command) ||
+      !onlyKeys(command, new Set(['mode', 'expectedStateRevision', 'bundle'])) ||
+      command.mode !== 'merge' && command.mode !== 'replace') throw invalid();
+  const expected = expectedRevision(command.expectedStateRevision);
+  const state = read.state;
+  if (expected !== state.revision) throw new PublicError('审计筛选预设状态版本冲突');
+  if (state.revision >= Number.MAX_SAFE_INTEGER) throw new PublicError('审计筛选预设状态版本已达上限');
+  const incoming = readAuditFilterPresetBundle(command.bundle);
+  if (!incoming) throw new PublicError('审计筛选预设导入包无效');
+
+  if (command.mode === 'merge') {
+    if (incoming.length + state.presets.length > AUDIT_FILTER_PRESET_LIMITS.presets) {
+      throw new PublicError('审计筛选预设数量已达上限');
+    }
+    if (incoming.some(candidate => state.presets.some(preset => preset.id === candidate.id))) {
+      throw new PublicError('审计筛选预设编号冲突');
+    }
+    if (!incoming.length) throw new PublicError('审计筛选预设导入包没有任何变更');
+    const imported = incoming.map(preset => ({ ...preset, revision: 1, createdAt: nowMs, updatedAt: nowMs }));
+    return { state: { version: 1 as const, revision: state.revision + 1, presets: [...state.presets, ...imported] },
+      result: { action: 'import' as const, mode: 'merge' as const, imported: imported.length } };
+  }
+
+  const replacement = incoming.map(preset => ({ ...preset, revision: 1, createdAt: nowMs, updatedAt: nowMs }));
+  const unchanged = replacement.length === state.presets.length && replacement.every((preset, index) => {
+    const current = state.presets[index];
+    return current && current.id === preset.id && current.name === preset.name &&
+      JSON.stringify(current.filters) === JSON.stringify(preset.filters);
+  });
+  if (unchanged) throw new PublicError('审计筛选预设导入包没有任何变更');
+  return { state: { version: 1 as const, revision: state.revision + 1, presets: replacement },
+    result: { action: 'import' as const, mode: 'replace' as const, imported: replacement.length } };
 }
 
 export function updateAuditFilterPresets(input: unknown, command: unknown, nowMs = Date.now()) {

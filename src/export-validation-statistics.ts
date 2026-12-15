@@ -25,6 +25,8 @@ export interface ExportValidationStatisticsState {
 export interface ExportValidationStatisticsQuery {
   days: number;
   ruleId: string | null;
+  valid?: 'all' | 'valid' | 'invalid';
+  violation?: ExportValidationViolationCode | null;
   format: 'json' | 'ndjson' | 'csv';
 }
 
@@ -88,15 +90,20 @@ export function appendExportValidationStatistic(input: unknown, event: Omit<Expo
 }
 
 export function parseExportValidationStatisticsQuery(params: URLSearchParams): ExportValidationStatisticsQuery {
-  const allowed = new Set(['days', 'ruleId', 'format']);
+  const allowed = new Set(['days', 'ruleId', 'valid', 'violation', 'format']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const daysText = params.get('days') ?? '7';
   const ruleId = params.get('ruleId');
+  const valid = params.get('valid') ?? 'all';
+  const violation = params.get('violation');
   const format = params.get('format') ?? 'json';
   if (invalid || !/^(?:[1-9]|[12]\d|30)$/.test(daysText) || ruleId !== null && !validRuleId(ruleId) ||
+      valid !== 'all' && valid !== 'valid' && valid !== 'invalid' ||
+      violation !== null && !violationCodes.has(violation as ExportValidationViolationCode) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv') throw new PublicError('导出校验统计查询无效');
-  return { days: Number(daysText), ruleId, format };
+  return { days: Number(daysText), ruleId, valid: valid as ExportValidationStatisticsQuery['valid'],
+    violation: violation as ExportValidationViolationCode | null, format };
 }
 
 function dayStamp(time: number) {
@@ -108,9 +115,22 @@ function csvCell(value: unknown) {
   return `"${text.replaceAll('"', '""')}"`;
 }
 
+const validationActions: Record<ExportValidationViolationCode, { action: string; instruction: string }> = {
+  RULE_DISABLED: { action: 'enable_rule', instruction: '启用该规则或改用已启用规则后重试' },
+  RULE_FORMAT_NOT_ALLOWED: { action: 'allow_format', instruction: '将目标格式加入规则允许列表后重试' },
+  RULE_EXPECTED_REQUIRED: { action: 'provide_expected', instruction: '提交 expected 连接身份集后重试' },
+  RULE_NODE_LIMIT: { action: 'reduce_selection', instruction: '减少导出节点或提高规则节点上限' },
+  RULE_LOSSY_REJECTED: { action: 'review_lossy_nodes', instruction: '移除有损节点或复核规则的有损拒绝设置' },
+  RULE_DUPLICATE_REJECTED: { action: 'deduplicate_nodes', instruction: '先合并重复连接身份再导出' },
+};
+
 export function exportValidationStatistics(input: unknown, query: ExportValidationStatisticsQuery, nowMs = Date.now()) {
+  const validFilter = query?.valid ?? 'all';
+  const violationFilter = query?.violation ?? null;
   if (!query || !Number.isSafeInteger(query.days) || query.days < 1 || query.days > EXPORT_VALIDATION_STATISTICS_LIMITS.days ||
-      query.ruleId !== null && !validRuleId(query.ruleId) || !['json', 'ndjson', 'csv'].includes(query.format) ||
+      query.ruleId !== null && !validRuleId(query.ruleId) ||
+      validFilter !== 'all' && validFilter !== 'valid' && validFilter !== 'invalid' ||
+      violationFilter !== null && !violationCodes.has(violationFilter) || !['json', 'ndjson', 'csv'].includes(query.format) ||
       !Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > 8_640_000_000_000_000) {
     throw new PublicError('导出校验统计查询无效');
   }
@@ -120,7 +140,9 @@ export function exportValidationStatistics(input: unknown, query: ExportValidati
   const startDay = dayStamp(endAt - (query.days - 1) * 86_400_000);
   const startAt = Date.parse(`${startDay}T00:00:00.000Z`);
   const entries = read.state.entries.filter(entry => entry.at >= startAt && entry.at <= nowMs &&
-    (query.ruleId === null || entry.ruleId === query.ruleId));
+    (query.ruleId === null || entry.ruleId === query.ruleId) &&
+    (validFilter === 'all' || validFilter === 'valid' && entry.valid || validFilter === 'invalid' && !entry.valid) &&
+    (violationFilter === null || entry.violations.some(item => item.code === violationFilter)));
   const buckets = new Map<string, { day: string; ruleId: string; format: ExportCompatibilityFormat;
     valid: number; invalid: number; checks: number; violations: Map<string, number> }>();
   for (const entry of entries) {
@@ -142,10 +164,23 @@ export function exportValidationStatistics(input: unknown, query: ExportValidati
     violations: [...bucket.violations].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
       .map(([code, count]) => ({ code, count })),
   }));
+  const issueCounts = new Map<ExportValidationViolationCode, { count: number; entries: number }>();
+  for (const entry of entries) {
+    for (const violation of entry.violations) {
+      const issue = issueCounts.get(violation.code) ?? { count: 0, entries: 0 };
+      issue.count += violation.count;
+      issue.entries++;
+      issueCounts.set(violation.code, issue);
+    }
+  }
+  const issues = [...issueCounts].sort(([first], [second]) => first < second ? -1 : first > second ? 1 : 0)
+    .map(([code, value]) => ({ code, count: value.count, entries: value.entries }));
+  const nextActions = issues.map(issue => ({ code: issue.code, ...validationActions[issue.code] }));
   const report = { version: 1, scope: 'export_validation_statistics', generatedAt: new Date(nowMs).toISOString(),
     window: { from: startDay, through: endDay }, degraded: read.degraded,
     partial: read.degraded || read.state.sequence > read.state.entries.length,
-    retainedEntries: read.state.entries.length, matchingEntries: entries.length, entries, daily };
+    filters: { ruleId: query.ruleId, valid: validFilter, violation: violationFilter },
+    retainedEntries: read.state.entries.length, matchingEntries: entries.length, issues, nextActions, entries, daily };
   const filename = `subhub-export-validation-statistics.${query.format}`;
   if (query.format === 'json') return { format: query.format, filename, contentType: 'application/json; charset=utf-8',
     text: JSON.stringify(report) };
@@ -153,13 +188,14 @@ export function exportValidationStatistics(input: unknown, query: ExportValidati
     text: [JSON.stringify({ type: 'metadata', ...report, entries: undefined, daily: undefined }),
       ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry })),
       ...daily.map(row => JSON.stringify({ type: 'daily', ...row }))].join('\n') + '\n' };
-  const columns = ['record_type', 'id', 'at', 'rule_id', 'rule_revision', 'format', 'valid', 'checks', 'invalid', 'violations'];
+  const columns = ['record_type', 'id', 'at', 'rule_id', 'rule_revision', 'format', 'valid', 'checks', 'invalid', 'violations',
+    'filters', 'issues', 'next_actions'];
   const csvRow = (values: unknown[]) => values.map(csvCell).join(',') + '\r\n';
   const text = '\uFEFF' + csvRow(columns) + csvRow(['metadata', null, report.generatedAt, null, null, null, null,
-    report.matchingEntries, null, { ...report.window, partial: report.partial }]) +
+    report.matchingEntries, null, { ...report.window, partial: report.partial }, report.filters, report.issues, report.nextActions]) +
     entries.map(entry => csvRow(['entry', entry.id, new Date(entry.at).toISOString(), entry.ruleId, entry.ruleRevision,
-      entry.format, entry.valid, null, null, entry.violations])).join('') +
+      entry.format, entry.valid, null, null, entry.violations, null, null, null])).join('') +
     daily.map(row => csvRow(['daily', null, row.day, row.ruleId, null, row.format, null, row.checks, row.invalid,
-      { valid: row.valid, violations: row.violations }])).join('');
+      { valid: row.valid, violations: row.violations }, null, null, null])).join('');
   return { format: query.format, filename, contentType: 'text/csv; charset=utf-8', text };
 }

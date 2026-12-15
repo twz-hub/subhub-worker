@@ -6,7 +6,8 @@ import { SubscriptionDownloads, type DownloadBudget } from './subscription-downl
 import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLinkActive, type SignedLinksState } from './signed-link-state';
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
-import { applyAuditFilterPreset, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
+import { applyAuditFilterPreset, exportAuditFilterPresetBundle as exportPresetsBundle,
+  importAuditFilterPresetBundle as importPresetsBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -649,6 +650,25 @@ export class SubHubCoordinator extends DurableObject<Env> {
           if (result.error) throw new PublicError(result.error);
           return result.change;
         },
+        exportAuditFilterPresetBundle: async () => {
+          const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
+          return exportPresetsBundle(stored.get(AUDIT_FILTER_PRESETS));
+        },
+        importAuditFilterPresetBundle: async command => {
+          const result = await ctx.storage.transaction(async transaction => {
+            const current = await transaction.get(AUDIT_FILTER_PRESETS);
+            try {
+              const change = importPresetsBundle(current, command);
+              await transaction.put({ [AUDIT_FILTER_PRESETS]: change.state });
+              return { change, error: null };
+            } catch (error) {
+              if (!(error instanceof PublicError)) throw error;
+              return { change: null, error: error.message };
+            }
+          });
+          if (result.error) throw new PublicError(result.error);
+          return result.change!.result;
+        },
         adminAuditLog: async url => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
           const urlWithPreset = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
@@ -664,7 +684,17 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         exportAdminAudit: async url => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
-          return auditExport(this.auditLog, applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS)));
+          const exportUrl = applyAuditFilterPreset(url, stored.get(AUDIT_FILTER_PRESETS));
+          if (exportUrl.searchParams.get('scope') !== 'proof') return auditExport(this.auditLog, exportUrl);
+          const integrity = await verifyAuditChain(this.auditChainEntries, this.auditChainHead, this.auditChainAnchor) &&
+            this.auditChainEntries.length <= AUDIT_CHAIN_MAX_ENTRIES &&
+            (this.auditLog.entries.length > 0 || this.auditChainHead === this.auditChainAnchor) &&
+            retainedAuditChainMatches(this.auditChainEntries, this.auditLog);
+          const retainedCount = Math.min(this.auditLog.entries.length, this.auditChainEntries.length);
+          return auditExport(this.auditLog, exportUrl, Date.now(), { integrity: integrity ? 'verified' : 'invalid',
+            globalHead: this.auditChainHead, chainEntries: this.auditChainEntries.length,
+            expectedRetainedEntries: this.auditLog.entries.length,
+            entries: retainedCount ? this.auditChainEntries.slice(-retainedCount) : [] });
         },
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
         setSourceLabels: (id, value, existingIds) => {

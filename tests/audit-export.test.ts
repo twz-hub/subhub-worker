@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { auditAttachmentIntegrity, auditExport } from '../src/audit-export';
+import { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS, verifyAuditChain, type ChainedAuditEntry } from '../src/audit-chain';
 import { appendAuditLog, auditLogPage } from '../src/audit-log';
 
 test('audit export projections select the same filtered evidence without duplicating omitted data', () => {
@@ -55,6 +56,60 @@ test('audit export scope accepts exactly one supported value on the export route
     assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?' + query)), /^PublicError: 审计导出参数无效$/);
   }
   assert.throws(() => auditLogPage(null, new URL('https://panel.invalid/api/audit?scope=full')), /^PublicError: 审计查询参数无效$/);
+});
+
+test('audit proof export emits an offline-verifiable retained chain in JSON, NDJSON and CSV', async () => {
+  const now = Date.parse('2026-12-16T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now);
+  const chain: ChainedAuditEntry[] = [];
+  for (const entry of state.entries) chain.push(await appendChainedAuditEntry(chain, entry));
+  const proof = { integrity: 'verified' as const, globalHead: chain.at(-1)!.hash, chainEntries: chain.length,
+    expectedRetainedEntries: state.entries.length, entries: chain };
+
+  const json = JSON.parse(auditExport(null, new URL('https://panel.invalid/api/audit/export?scope=proof'), now, proof).text);
+  assert.equal(json.scope, 'retained_admin_audit_chain_proof');
+  assert.equal(json.integrity, 'verified');
+  assert.equal(json.completeRetainedSet, true);
+  assert.equal(json.segment.anchor, AUDIT_CHAIN_GENESIS);
+  assert.equal(json.segment.head, proof.globalHead);
+  assert.deepEqual(json.entries.map((entry: any) => entry.hash), chain.map(entry => entry.hash));
+  assert.equal(await verifyAuditChain(json.entries, json.segment.head, json.segment.anchor), true);
+  const edited = structuredClone(json.entries);
+  edited[0].status = 403;
+  assert.equal(await verifyAuditChain(edited, json.segment.head, json.segment.anchor), false);
+
+  const ndjson = auditExport(null, new URL('https://panel.invalid/api/audit/export?scope=proof&format=ndjson'), now, proof)
+    .text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(ndjson.map(row => row.type), ['metadata', 'entry', 'entry']);
+  assert.equal(ndjson[0].completeRetainedSet, true);
+  assert.equal(ndjson[2].previousHash, chain[1].previousHash);
+
+  const csv = auditExport(null, new URL('https://panel.invalid/api/audit/export?scope=proof&format=csv'), now, proof);
+  assert.equal(csv.contentType, 'text/csv; charset=utf-8');
+  assert.ok(csv.text.startsWith('\uFEFF"record_type","version"'));
+  assert.equal((csv.text.match(/"entry"/g) || []).length, 2);
+  assert.doesNotMatch(csv.text, /PRIVATE|password|secret/);
+});
+
+test('audit proof export marks an invalid chain but rejects malformed evidence and extra selectors', () => {
+  const now = Date.parse('2026-12-16T12:00:00.000Z');
+  const entry = { id: 1, at: new Date(now).toISOString(), action: 'POST /api/settings', status: 200,
+    actor: 'admin' as const, outcome: 'success' as const, previousHash: '0'.repeat(64), hash: 'f'.repeat(64) };
+  const proof = { integrity: 'invalid' as const, globalHead: 'f'.repeat(64), chainEntries: 2,
+    expectedRetainedEntries: 1, entries: [entry] };
+  const report = JSON.parse(auditExport(null, new URL('https://panel.invalid/api/audit/export?scope=proof'), now, proof).text);
+  assert.equal(report.integrity, 'invalid');
+  assert.equal(report.completeRetainedSet, true);
+  assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?scope=proof&outcome=success'), now, proof),
+    /^PublicError: 审计证明导出参数无效$/);
+  assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?scope=proof'), now,
+    { ...proof, entries: [{ ...entry, hash: 'not-a-hash' }] }), /^PublicError: 审计链证据无效$/);
+  const brokenLink = JSON.parse(auditExport(null, new URL('https://panel.invalid/api/audit/export?scope=proof'), now,
+    { ...proof, globalHead: 'a'.repeat(64), entries: [{ ...entry, previousHash: '1'.repeat(64) }] }).text);
+  assert.equal(brokenLink.integrity, 'invalid');
+  assert.equal(brokenLink.segment.anchor, '1'.repeat(64));
+  assert.equal(brokenLink.globalHead, 'a'.repeat(64));
 });
 
 test('audit attachment checksums cover exact UTF-8 bytes including the final NDJSON newline', async () => {

@@ -1,4 +1,4 @@
-import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditEntry, selectAuditEntries, summarizeAuditEntries } from './audit-log';
+import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, isAuditedAction, type AuditEntry, selectAuditEntries, summarizeAuditEntries } from './audit-log';
 import { PublicError, sha256, textEncoder } from './util';
 
 export async function auditAttachmentIntegrity(text: string): Promise<{ sha256: string; bytes: number }> {
@@ -57,6 +57,66 @@ interface AuditStatisticsRow {
   total?: number;
 }
 
+export interface AuditChainProofExport {
+  integrity: 'verified' | 'invalid';
+  globalHead: string;
+  chainEntries: number;
+  expectedRetainedEntries: number;
+  entries: unknown[];
+}
+
+const chainEntryKeys = new Set(['id', 'at', 'action', 'status', 'actor', 'outcome', 'previousHash', 'hash']);
+const auditHash = /^[a-f0-9]{64}$/;
+const AUDIT_PROOF_CHAIN_LIMIT = 4096;
+
+function auditChainProofExport(format: string, proof: AuditChainProofExport, nowMs: number) {
+  if (!proof || (proof.integrity !== 'verified' && proof.integrity !== 'invalid') ||
+      typeof proof.globalHead !== 'string' || !Array.isArray(proof.entries) ||
+      !Number.isSafeInteger(proof.chainEntries) || proof.chainEntries < 0 || proof.chainEntries > AUDIT_PROOF_CHAIN_LIMIT ||
+      !Number.isSafeInteger(proof.expectedRetainedEntries) || proof.expectedRetainedEntries < 0 ||
+      proof.expectedRetainedEntries > AUDIT_MAX_ENTRIES) throw new PublicError('审计链证据无效');
+  const rows = proof.entries.map((candidate, index) => {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) throw new PublicError('审计链证据无效');
+    const entry = candidate as Record<string, unknown>;
+    const expectedOutcome = Number(entry.status) < 400 ? 'success' : Number(entry.status) < 500 ? 'rejected' : 'failed';
+    if (Object.keys(entry).some(key => !chainEntryKeys.has(key)) || !Number.isSafeInteger(entry.id) || Number(entry.id) < 1 ||
+        typeof entry.at !== 'string' || !Number.isFinite(Date.parse(entry.at)) || new Date(Date.parse(entry.at)).toISOString() !== entry.at ||
+        typeof entry.action !== 'string' || !isAuditedAction(entry.action) || !Number.isInteger(entry.status) ||
+        Number(entry.status) < 100 || Number(entry.status) > 599 || entry.actor !== 'admin' || entry.outcome !== expectedOutcome ||
+        typeof entry.previousHash !== 'string' || !auditHash.test(entry.previousHash) ||
+        typeof entry.hash !== 'string' || !auditHash.test(entry.hash) ||
+        proof.integrity === 'verified' && index > 0 && entry.previousHash !== (proof.entries[index - 1] as Record<string, unknown>).hash ||
+        index > 0 && Number(entry.id) <= Number((proof.entries[index - 1] as Record<string, unknown>).id)) {
+      throw new PublicError('审计链证据无效');
+    }
+    return { id: Number(entry.id), at: entry.at, action: entry.action, status: Number(entry.status), actor: 'admin' as const,
+      outcome: entry.outcome as AuditEntry['outcome'], previousHash: entry.previousHash, hash: entry.hash };
+  });
+  if (proof.chainEntries < rows.length || proof.integrity === 'verified' && rows.length !== 0 && rows.at(-1)!.hash !== proof.globalHead ||
+      rows.length === 0 && !auditHash.test(proof.globalHead)) throw new PublicError('审计链证据无效');
+  const segmentAnchor = rows[0]?.previousHash ?? (auditHash.test(proof.globalHead) ? proof.globalHead : null);
+  const globalHead = auditHash.test(proof.globalHead) ? proof.globalHead : null;
+  const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_audit_chain_proof',
+    algorithm: 'SHA-256/subhub-audit-chain-v1', integrity: proof.integrity, expectedRetainedEntries: proof.expectedRetainedEntries,
+    retainedEntries: rows.length, chainEntries: proof.chainEntries, completeRetainedSet: rows.length === proof.expectedRetainedEntries,
+    segment: { firstId: rows[0]?.id ?? null, lastId: rows.at(-1)?.id ?? null,
+      anchor: segmentAnchor, head: rows.at(-1)?.hash ?? globalHead }, globalHead };
+  if (format === 'json') return { format, text: JSON.stringify({ ...metadata, entries: rows }), contentType: 'application/json; charset=utf-8' };
+  if (format === 'ndjson') return { format, text: [JSON.stringify({ type: 'metadata', ...metadata }),
+    ...rows.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',
+  contentType: 'application/x-ndjson; charset=utf-8' };
+  const columns = ['record_type', 'version', 'generated_at', 'integrity', 'algorithm', 'expected_retained_entries',
+    'retained_entries', 'chain_entries', 'complete_retained_set', 'first_id', 'last_id', 'segment_anchor', 'segment_head',
+    'global_head', 'entry_id', 'entry_at', 'action', 'status', 'actor', 'outcome', 'previous_hash', 'hash'];
+  const row = (values: unknown[]) => values.map(auditCsvCell).join(',') + '\r\n';
+  return { format, text: '\uFEFF' + row(columns) + row(['metadata', metadata.version, metadata.generatedAt, metadata.integrity,
+    metadata.algorithm, metadata.expectedRetainedEntries, metadata.retainedEntries, metadata.chainEntries,
+    metadata.completeRetainedSet, metadata.segment.firstId, metadata.segment.lastId, metadata.segment.anchor,
+    metadata.segment.head, metadata.globalHead]) + rows.map(entry => row(['entry', null, null, null, null, null, null, null,
+    null, null, null, null, null, null, entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome,
+    entry.previousHash, entry.hash])).join(''), contentType: 'text/csv; charset=utf-8' };
+}
+
 function auditStatisticsRows(summary: ReturnType<typeof summarizeAuditEntries>): AuditStatisticsRow[] {
   return [
     ...summary.byAction.map(({ action, count }) => ({ dimension: 'action' as const, action, count })),
@@ -70,11 +130,22 @@ function auditStatisticsRows(summary: ReturnType<typeof summarizeAuditEntries>):
   ];
 }
 
-export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
+export function auditExport(input: unknown, url: URL, nowMs = Date.now(), proof?: AuditChainProofExport) {
   const format = url.searchParams.get('format') || 'json';
   const scope = url.searchParams.get('scope') ?? 'full';
-  if (!['json', 'ndjson', 'csv'].includes(format) || !['full', 'summary', 'entries', 'statistics'].includes(scope)) {
+  if (url.searchParams.getAll('format').length > 1 || url.searchParams.getAll('scope').length > 1 ||
+      !['json', 'ndjson', 'csv'].includes(format) || !['full', 'summary', 'entries', 'statistics', 'proof'].includes(scope)) {
     throw new PublicError('审计导出参数无效');
+  }
+  if (scope === 'proof') {
+    let hasUnexpectedParameter = false;
+    url.searchParams.forEach((_value, key) => {
+      if (key !== 'format' && key !== 'scope') hasUnexpectedParameter = true;
+    });
+    if (!proof || hasUnexpectedParameter) {
+      throw new PublicError('审计证明导出参数无效');
+    }
+    return auditChainProofExport(format, proof, nowMs);
   }
   const { entries, filters } = selectAuditEntries(input, url, nowMs, 'export');
   const computedSummary = summarizeAuditEntries(entries);

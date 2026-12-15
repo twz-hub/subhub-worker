@@ -5,7 +5,8 @@ import test from 'node:test';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log';
-import { applyAuditFilterPreset, readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
+import { applyAuditFilterPreset, exportAuditFilterPresetBundle, importAuditFilterPresetBundle,
+  readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -30,6 +31,12 @@ function fixture(role: 'admin' | 'user') {
       const change = updateAuditFilterPresets(state, command, now);
       if (change) state = structuredClone(change.state);
       return change;
+    },
+    exportAuditFilterPresetBundle: async () => exportAuditFilterPresetBundle(state, now),
+    importAuditFilterPresetBundle: async (command: unknown) => {
+      const change = importAuditFilterPresetBundle(state, command, now);
+      state = structuredClone(change.state);
+      return change.result;
     },
     adminAuditLog: async (url: URL) => {
       const page = auditLogPage(log, applyAuditFilterPreset(url, state, now), now);
@@ -74,6 +81,23 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal((await admin.read('/api/audit/filter-presets')).status, 200);
   assert.deepEqual(admin.events, [{ action: 'POST /api/audit/filter-presets', status: 200 }]);
 
+  assert.equal((await admin.read('/api/audit/filter-presets/export', false)).status, 401);
+  const bundleResponse = await admin.read('/api/audit/filter-presets/export');
+  assert.equal(bundleResponse.status, 200);
+  assert.match(bundleResponse.headers.get('Content-Disposition') || '', /subhub-audit-filter-presets-v1\.json/);
+  assert.equal(bundleResponse.headers.get('X-Subhub-Preset-Bundle-Bytes'), String(Buffer.byteLength(await bundleResponse.clone().text())));
+  const bundle = await bundleResponse.json() as any;
+  assert.deepEqual(bundle.presets[0].filters, create.filters);
+  assert.equal('revision' in bundle.presets[0], false);
+
+  const imported = await admin.request('/api/v1/audit/filter-presets/import', { mode: 'merge', expectedStateRevision: 1,
+    bundle: { version: 1, presets: [{ id: 'service-errors', name: 'Service errors', filters: { status: 503 } }] } });
+  assert.equal(imported.status, 200);
+  assert.deepEqual((await imported.json() as any).result, { action: 'import', mode: 'merge', imported: 1 });
+  const conflict = await admin.request('/api/audit/filter-presets/import', { mode: 'merge', expectedStateRevision: 1,
+    bundle: { version: 1, presets: [{ id: 'other', name: 'Other', filters: { status: 500 } }] } });
+  assert.equal(conflict.status, 409);
+
   const pageResponse = await admin.read('/api/audit?presetId=failed-imports');
   assert.equal(pageResponse.status, 200);
   const page = await pageResponse.json() as any;
@@ -92,7 +116,7 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
 
   const stale = await admin.request('/api/audit/filter-presets', { ...create, id: 'another' });
   assert.equal(stale.status, 409);
-  const updated = await admin.request('/api/audit/filter-presets', { action: 'update', expectedStateRevision: 1,
+  const updated = await admin.request('/api/audit/filter-presets', { action: 'update', expectedStateRevision: 2,
     expectedRevision: 1, id: 'failed-imports', name: 'Recent rejected imports',
     filters: { action: 'POST /api/nodes/import', outcome: 'rejected', lookbackDays: 1 } });
   assert.equal(updated.status, 200);

@@ -4,7 +4,7 @@ export const AUDIT_MAX_ENTRIES = 200;
 export const AUDIT_RETENTION_MS = 7 * 86_400_000;
 const actions = new Set([
   'POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy',
-  'POST /api/audit/filter-presets',
+  'POST /api/audit/filter-presets', 'POST /api/audit/filter-presets/import', 'GET /api/audit/filter-presets/export',
   'POST /api/distribution/template', 'POST /api/config/rollback',
   'POST /api/distribution/groups',
   'POST /api/nodes/import', 'POST /api/nodes/delete', 'POST /api/nodes/clear', 'POST /api/nodes/test',

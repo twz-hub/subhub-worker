@@ -90,12 +90,19 @@ test('retention expires old data and records when bounded capacity trims the old
 
 test('history query rejects duplicate, unknown, and unbounded filters', () => {
   assert.deepEqual(parseExportExecutionHistoryQuery(new URLSearchParams('days=7&limit=10&exportFormat=clash&status=rejected')),
-    { days: 7, limit: 10, before: null, exportFormat: 'clash', status: 'rejected', format: 'json' });
+    { days: 7, limit: 10, before: null, exportFormat: 'clash', status: 'rejected', outcome: null, reason: null,
+      minDurationMs: null, maxDurationMs: null, format: 'json' });
   assert.deepEqual(parseExportExecutionHistoryQuery(new URLSearchParams()),
-    { days: 30, limit: 50, before: null, exportFormat: null, status: null, format: 'json' });
+    { days: 30, limit: 50, before: null, exportFormat: null, status: null, outcome: null, reason: null,
+      minDurationMs: null, maxDurationMs: null, format: 'json' });
+  assert.deepEqual(parseExportExecutionHistoryQuery(new URLSearchParams(
+    'outcome=blocked&reason=blocked_plan&minDurationMs=5&maxDurationMs=25')),
+  { days: 30, limit: 50, before: null, exportFormat: null, status: null, outcome: 'blocked', reason: 'blocked_plan',
+    minDurationMs: 5, maxDurationMs: 25, format: 'json' });
   for (const input of [
     'days=0', 'days=91', 'limit=101', 'before=0', 'exportFormat=raw', 'status=success', 'format=xml', 'unknown=1',
-    'days=7&days=8',
+    'days=7&days=8', 'outcome=unknown', 'reason=unknown', 'minDurationMs=-1', 'minDurationMs=3600001',
+    'maxDurationMs=3600001', 'minDurationMs=20&maxDurationMs=10', 'reason=stale_plan&reason=blocked_plan',
   ]) assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(input)), /查询无效/);
 });
 
@@ -133,6 +140,35 @@ test('history pagination exposes an exclusive cursor and keeps trend totals inde
   assert.deepEqual(next.entries.map(entry => entry.id), [1]);
   assert.equal(next.nextBefore, null);
   assert.equal(next.summary.attempts, 3);
+});
+
+test('outcome, rejection reason and duration filters consistently constrain entries and trend aggregates', () => {
+  let state: unknown = null;
+  state = append(state, completed, now - 3000);
+  state = append(state, rejected, now - 2000);
+  state = append(state, { ...completed, durationMs: 120, selectedCount: 3 }, now - 1000);
+  state = append(state, { format: 'singbox', status: 'rejected', outcome: 'review_required', selectedCount: 1,
+    bytes: null, durationMs: 22, reason: 'review_required' }, now);
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams(
+    'days=1&limit=1&outcome=blocked&reason=blocked_plan&minDurationMs=9&maxDurationMs=9'));
+  const view = exportExecutionHistoryView(state, query, now);
+  assert.deepEqual(view.entries.map(entry => entry.id), [2]);
+  assert.equal(view.matchingEntries, 1);
+  assert.deepEqual(view.summary, { completed: 0, rejected: 1, attempts: 1, selectedCount: 2, bytes: 0, averageDurationMs: 9 });
+  assert.deepEqual(view.filters, { exportFormat: null, status: null, outcome: 'blocked', reason: 'blocked_plan',
+    minDurationMs: 9, maxDurationMs: 9 });
+  assert.equal(view.byFormat.find(row => row.format === 'clash')?.attempts, 1);
+  assert.equal(view.byFormat.find(row => row.format === 'singbox')?.attempts, 0);
+  assert.equal(view.daily.find(row => row.day === '2026-06-20' && row.format === 'clash')?.attempts, 1);
+
+  const json = JSON.parse(exportExecutionHistoryDownload(state, query, now).text);
+  assert.deepEqual(json.filters, view.filters);
+  const ndjson = exportExecutionHistoryDownload(state, { ...query, format: 'ndjson' }, now).text;
+  assert.deepEqual(JSON.parse(ndjson.split('\n')[0]).filters, view.filters);
+  const csv = exportExecutionHistoryDownload(state, { ...query, format: 'csv' }, now).text;
+  assert.match(csv, /"entry","2"/);
+  assert.match(csv, /""reason"":""blocked_plan""/);
+  assert.doesNotMatch(csv, /"entry","1"|"entry","3"|"entry","4"/);
 });
 
 test('JSON, NDJSON, and CSV exports carry the same safe rows and trend data', () => {

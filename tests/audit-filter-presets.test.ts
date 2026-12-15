@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, readAuditFilterPresets,
-  resolveAuditFilterPreset, updateAuditFilterPresets } from '../src/audit-filter-presets';
+  exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
+  from '../src/audit-filter-presets';
 
 const now = Date.parse('2026-12-16T12:00:00.000Z');
 const filters = { action: 'POST /api/nodes/import', outcome: 'rejected', status: 422, lookbackDays: 3 };
@@ -105,4 +106,121 @@ test('preset application leaves matching explicit filters alone and rejects conf
   assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=failed-imports&presetId=failed-imports'), state, now),
     /查询无效/);
   assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=absent'), state, now), /不存在/);
+});
+
+test('preset bundles export only portable filters and never source revisions or timestamps', () => {
+  const state = updateAuditFilterPresets(null, create(), now)!.state;
+  const bundle = exportAuditFilterPresetBundle(state, now);
+  assert.deepEqual(bundle, { version: 1, presets: [{ id: 'failed-imports', name: 'Failed imports', filters }] });
+  assert.notEqual(bundle.presets[0].filters, state.presets[0].filters);
+  assert.equal(Object.hasOwn(bundle.presets[0], 'revision'), false);
+  assert.equal(Object.hasOwn(bundle.presets[0], 'createdAt'), false);
+  assert.equal(Object.hasOwn(bundle.presets[0], 'updatedAt'), false);
+  assert.throws(() => exportAuditFilterPresetBundle({ version: 1, revision: 0, presets: [{}] }, now), /损坏/);
+});
+
+test('bundle merge imports atomically with local revisions and timestamps', () => {
+  const initial = updateAuditFilterPresets(null, create(), now)!.state;
+  const bundle = { version: 1, presets: [
+    { id: 'service-errors', name: 'Service errors', filters: { action: 'POST /api/settings', status: 503 } },
+    { id: 'failed-syncs', name: 'Failed syncs', filters: { action: 'POST /api/subs/sync', outcome: 'failed' } },
+  ] };
+  const importedAt = now + 60_000;
+  const result = importAuditFilterPresetBundle(initial, { mode: 'merge', expectedStateRevision: 1, bundle }, importedAt);
+  assert.equal(result.state.revision, 2);
+  assert.deepEqual(result.result, { action: 'import', mode: 'merge', imported: 2 });
+  assert.deepEqual(result.state.presets.map(preset => preset.id), ['failed-imports', 'service-errors', 'failed-syncs']);
+  assert.deepEqual(result.state.presets.slice(1).map(({ revision, createdAt, updatedAt }) => ({ revision, createdAt, updatedAt })), [
+    { revision: 1, createdAt: importedAt, updatedAt: importedAt },
+    { revision: 1, createdAt: importedAt, updatedAt: importedAt },
+  ]);
+});
+
+test('bundle merge rejects stale revisions, ID conflicts and excess count without changing input', () => {
+  const initial = updateAuditFilterPresets(null, create(), now)!.state;
+  const snapshot = structuredClone(initial);
+  const conflict = { version: 1, presets: [{ id: 'failed-imports', name: 'Overwrite attempt', filters: { status: 500 } }] };
+  assert.throws(() => importAuditFilterPresetBundle(initial, { mode: 'merge', expectedStateRevision: 0, bundle: conflict }, now), /版本冲突/);
+  assert.throws(() => importAuditFilterPresetBundle(initial, { mode: 'merge', expectedStateRevision: 1, bundle: conflict }, now), /编号冲突/);
+  assert.deepEqual(initial, snapshot);
+
+  let full = updateAuditFilterPresets(null, create(), now)!.state;
+  for (let index = 1; index < AUDIT_FILTER_PRESET_LIMITS.presets; index++) {
+    const change = updateAuditFilterPresets(full, { action: 'create', expectedStateRevision: full.revision,
+      id: `preset-${index}`, name: `Preset ${index}`, filters: { outcome: 'failed' } }, now + index);
+    full = change!.state;
+  }
+  const extra = { version: 1, presets: [{ id: 'one-more', name: 'One more', filters: { status: 500 } }] };
+  assert.throws(() => importAuditFilterPresetBundle(full, { mode: 'merge', expectedStateRevision: full.revision,
+    bundle: extra }, now + 100), /数量已达上限/);
+  assert.equal(full.presets.length, AUDIT_FILTER_PRESET_LIMITS.presets);
+});
+
+test('bundle validation rejects unknown versions, extra data, invalid filters, duplicates and oversized payloads', () => {
+  const empty = null;
+  const invalidBundles = [
+    { version: 2, presets: [] },
+    { version: 1, presets: [], exportedAt: now },
+    { version: 1, presets: [{ id: 'one', name: 'One', filters: { status: 500 }, revision: 9 }] },
+    { version: 1, presets: [{ id: 'one', name: 'One', filters: { status: 500, token: 'secret' } }] },
+    { version: 1, presets: [{ id: 'one', name: 'One', filters: { status: 500 } },
+      { id: 'one', name: 'Duplicate', filters: { outcome: 'failed' } }] },
+    { version: 1, presets: [{ id: 'one', name: 'x'.repeat(AUDIT_FILTER_PRESET_LIMITS.nameLength + 1), filters: { status: 500 } }] },
+    { version: 1, presets: Array.from({ length: AUDIT_FILTER_PRESET_LIMITS.presets + 1 }, (_, index) =>
+      ({ id: `preset-${index}`, name: `Preset ${index}`, filters: { status: 500 } })) },
+    { version: 1, presets: [{ id: 'one', name: 'x'.repeat(AUDIT_FILTER_PRESET_LIMITS.bundleBytes), filters: { status: 500 } }] },
+  ];
+  for (const bundle of invalidBundles) {
+    assert.throws(() => importAuditFilterPresetBundle(empty, { mode: 'merge', expectedStateRevision: 0, bundle }, now), /导入包无效/);
+  }
+  assert.throws(() => importAuditFilterPresetBundle(empty, { mode: 'merge', expectedStateRevision: 0,
+    bundle: { version: 1, presets: [] }, extra: true }, now), /请求无效/);
+});
+
+test('explicit replace atomically normalizes imported metadata and can intentionally clear the collection', () => {
+  const initial = updateAuditFilterPresets(null, create(), now)!.state;
+  const replacement = { version: 1, presets: [{ id: 'new-default', name: 'New default', filters: { lookbackDays: 1 } }] };
+  const replacedAt = now + 5_000;
+  const replaced = importAuditFilterPresetBundle(initial, { mode: 'replace', expectedStateRevision: 1,
+    bundle: replacement }, replacedAt);
+  assert.deepEqual(replaced.result, { action: 'import', mode: 'replace', imported: 1 });
+  assert.deepEqual(replaced.state.presets, [{ id: 'new-default', name: 'New default', filters: {
+    action: null, outcome: null, status: null, lookbackDays: 1,
+  }, revision: 1, createdAt: replacedAt, updatedAt: replacedAt }]);
+
+  const cleared = importAuditFilterPresetBundle(replaced.state, { mode: 'replace', expectedStateRevision: 2,
+    bundle: { version: 1, presets: [] } }, replacedAt + 1);
+  assert.equal(cleared.state.revision, 3);
+  assert.deepEqual(cleared.state.presets, []);
+  assert.throws(() => importAuditFilterPresetBundle(initial, { mode: 'replace', bundle: replacement }, now), /状态版本无效/);
+  assert.throws(() => importAuditFilterPresetBundle(initial, { mode: 'replace', expectedStateRevision: 1,
+    bundle: { version: 1, presets: [{ id: 'new-default', name: 'New default', filters: { status: 500 },
+      revision: 99, createdAt: 1, updatedAt: 2 }] } }, now), /导入包无效/);
+});
+
+test('invalid bundle rows never partially import and degraded or exhausted states stay untouched', () => {
+  const state = updateAuditFilterPresets(null, create(), now)!.state;
+  const snapshot = structuredClone(state);
+  const bundle = { version: 1, presets: [
+    { id: 'valid-first', name: 'Valid first', filters: { outcome: 'failed' } },
+    { id: 'invalid-last', name: 'Invalid last', filters: { action: 'POST /internal/unknown' } },
+  ] };
+  for (const mode of ['merge', 'replace']) {
+    assert.throws(() => importAuditFilterPresetBundle(state, { mode, expectedStateRevision: 1, bundle }, now), /导入包无效/);
+  }
+  assert.deepEqual(state, snapshot);
+  assert.throws(() => importAuditFilterPresetBundle({ version: 9, revision: 1, presets: [] }, {
+    mode: 'replace', expectedStateRevision: 1, bundle: { version: 1, presets: [] },
+  }, now), /存储损坏/);
+  assert.throws(() => importAuditFilterPresetBundle({ version: 1, revision: Number.MAX_SAFE_INTEGER, presets: [] }, {
+    mode: 'merge', expectedStateRevision: Number.MAX_SAFE_INTEGER, bundle: { version: 1, presets: [] },
+  }, now), /版本已达上限/);
+});
+
+test('empty merge and unchanged replacement reject rather than silently rotating revisions', () => {
+  const state = updateAuditFilterPresets(null, create(), now)!.state;
+  assert.throws(() => importAuditFilterPresetBundle(state, { mode: 'merge', expectedStateRevision: 1,
+    bundle: { version: 1, presets: [] } }, now), /没有任何变更/);
+  assert.throws(() => importAuditFilterPresetBundle(state, { mode: 'replace', expectedStateRevision: 1,
+    bundle: exportAuditFilterPresetBundle(state, now) }, now), /没有任何变更/);
 });

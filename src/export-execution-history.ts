@@ -42,6 +42,10 @@ export interface ExportExecutionHistoryQuery {
   before: number | null;
   exportFormat: ExportCompatibilityFormat | null;
   status: 'completed' | 'rejected' | null;
+  outcome: ExportExecutionHistoryOutcome | null;
+  reason: ExportExecutionHistoryReason | null;
+  minDurationMs: number | null;
+  maxDurationMs: number | null;
   format: 'json' | 'ndjson' | 'csv';
 }
 
@@ -145,7 +149,8 @@ function rejectQuery(): never {
 }
 
 export function parseExportExecutionHistoryQuery(params: URLSearchParams): ExportExecutionHistoryQuery {
-  const allowed = new Set(['days', 'limit', 'before', 'exportFormat', 'status', 'format']);
+  const allowed = new Set(['days', 'limit', 'before', 'exportFormat', 'status', 'outcome', 'reason',
+    'minDurationMs', 'maxDurationMs', 'format']);
   let invalid = false;
   params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
   const daysText = params.get('days') ?? '30';
@@ -153,25 +158,47 @@ export function parseExportExecutionHistoryQuery(params: URLSearchParams): Expor
   const beforeText = params.get('before');
   const exportFormat = params.get('exportFormat');
   const status = params.get('status');
+  const outcome = params.get('outcome');
+  const reason = params.get('reason');
+  const minDurationText = params.get('minDurationMs');
+  const maxDurationText = params.get('maxDurationMs');
   const format = params.get('format') ?? 'json';
   if (invalid || !/^(?:[1-9]|[1-8]\d|90)$/.test(daysText) || !/^(?:[1-9]|[1-9]\d|100)$/.test(limitText) ||
       beforeText !== null && !/^[1-9]\d{0,15}$/.test(beforeText) ||
       beforeText !== null && !Number.isSafeInteger(Number(beforeText)) ||
       exportFormat !== null && !formats.has(exportFormat as ExportCompatibilityFormat) ||
       status !== null && status !== 'completed' && status !== 'rejected' ||
+      outcome !== null && !outcomes.has(outcome as ExportExecutionHistoryOutcome) ||
+      reason !== null && !reasons.has(reason as ExportExecutionHistoryReason) ||
+      minDurationText !== null && !/^(?:0|[1-9]\d{0,6})$/.test(minDurationText) ||
+      maxDurationText !== null && !/^(?:0|[1-9]\d{0,6})$/.test(maxDurationText) ||
+      minDurationText !== null && Number(minDurationText) > EXPORT_EXECUTION_HISTORY_LIMITS.durationMs ||
+      maxDurationText !== null && Number(maxDurationText) > EXPORT_EXECUTION_HISTORY_LIMITS.durationMs ||
+      minDurationText !== null && maxDurationText !== null && Number(minDurationText) > Number(maxDurationText) ||
       format !== 'json' && format !== 'ndjson' && format !== 'csv') return rejectQuery();
   return { days: Number(daysText), limit: Number(limitText), before: beforeText === null ? null : Number(beforeText),
     exportFormat: exportFormat as ExportCompatibilityFormat | null, status: status as 'completed' | 'rejected' | null,
+    outcome: outcome as ExportExecutionHistoryOutcome | null, reason: reason as ExportExecutionHistoryReason | null,
+    minDurationMs: minDurationText === null ? null : Number(minDurationText),
+    maxDurationMs: maxDurationText === null ? null : Number(maxDurationText),
     format: format as ExportExecutionHistoryQuery['format'] };
 }
 
 function validQuery(query: ExportExecutionHistoryQuery) {
-  return isRecord(query) && Object.keys(query).every(key => ['days', 'limit', 'before', 'exportFormat', 'status', 'format'].includes(key)) &&
+  return isRecord(query) && Object.keys(query).every(key => ['days', 'limit', 'before', 'exportFormat', 'status', 'outcome',
+    'reason', 'minDurationMs', 'maxDurationMs', 'format'].includes(key)) &&
     Number.isSafeInteger(query.days) && query.days >= 1 && query.days <= EXPORT_EXECUTION_HISTORY_LIMITS.days &&
     Number.isSafeInteger(query.limit) && query.limit >= 1 && query.limit <= EXPORT_EXECUTION_HISTORY_LIMITS.page &&
     (query.before === null || Number.isSafeInteger(query.before) && query.before > 0) &&
     (query.exportFormat === null || formats.has(query.exportFormat)) &&
     (query.status === null || query.status === 'completed' || query.status === 'rejected') &&
+    (query.outcome === null || outcomes.has(query.outcome)) &&
+    (query.reason === null || reasons.has(query.reason)) &&
+    (query.minDurationMs === null || Number.isSafeInteger(query.minDurationMs) && query.minDurationMs >= 0 &&
+      query.minDurationMs <= EXPORT_EXECUTION_HISTORY_LIMITS.durationMs) &&
+    (query.maxDurationMs === null || Number.isSafeInteger(query.maxDurationMs) && query.maxDurationMs >= 0 &&
+      query.maxDurationMs <= EXPORT_EXECUTION_HISTORY_LIMITS.durationMs) &&
+    (query.minDurationMs === null || query.maxDurationMs === null || query.minDurationMs <= query.maxDurationMs) &&
     (query.format === 'json' || query.format === 'ndjson' || query.format === 'csv');
 }
 
@@ -205,7 +232,11 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
   const fromAt = Date.parse(`${from}T00:00:00.000Z`);
   const matching = read.state.entries.filter(entry => entry.at >= fromAt && entry.at <= nowMs &&
     (query.exportFormat === null || entry.format === query.exportFormat) &&
-    (query.status === null || entry.status === query.status)).sort((left, right) => left.id - right.id);
+    (query.status === null || entry.status === query.status) &&
+    (query.outcome === null || entry.outcome === query.outcome) &&
+    (query.reason === null || entry.reason === query.reason) &&
+    (query.minDurationMs === null || entry.durationMs >= query.minDurationMs) &&
+    (query.maxDurationMs === null || entry.durationMs <= query.maxDurationMs)).sort((left, right) => left.id - right.id);
   const older = matching.filter(entry => query.before === null || entry.id < query.before);
   const entries = older.slice(-query.limit).reverse();
   const nextBefore = older.length > entries.length && entries.length ? String(entries.at(-1)!.id) : null;
@@ -252,7 +283,8 @@ export function exportExecutionHistoryView(input: unknown, query: ExportExecutio
     window: { from, through, days: query.days }, degraded: read.degraded, partial: read.partial,
     retention: { maxEntries: EXPORT_EXECUTION_HISTORY_LIMITS.entries,
       maxAgeDays: EXPORT_EXECUTION_HISTORY_LIMITS.maxAgeMs / 86_400_000, retainedEntries: read.state.entries.length },
-    filters: { exportFormat: query.exportFormat, status: query.status }, matchingEntries: matching.length,
+    filters: { exportFormat: query.exportFormat, status: query.status, outcome: query.outcome, reason: query.reason,
+      minDurationMs: query.minDurationMs, maxDurationMs: query.maxDurationMs }, matchingEntries: matching.length,
     summary, byFormat, daily, entries, nextBefore };
 }
 
@@ -277,17 +309,17 @@ export function exportExecutionHistoryDownload(input: unknown, query: ExportExec
       ...view.daily.map(row => JSON.stringify({ type: 'daily', ...row })),
       ...view.byFormat.map(row => JSON.stringify({ type: 'format', ...row }))].join('\n') + '\n', nextBefore: view.nextBefore };
   const columns = ['record_type', 'id', 'at', 'export_format', 'status', 'outcome', 'selected_count', 'bytes',
-    'duration_ms', 'reason', 'attempts', 'completed', 'rejected', 'average_duration_ms'];
+    'duration_ms', 'reason', 'attempts', 'completed', 'rejected', 'average_duration_ms', 'filters'];
   const row = (values: unknown[]) => `${values.map(csvCell).join(',')}\r\n`;
   const text = '\uFEFF' + row(columns) + row(['metadata', null, view.generatedAt, null, null, null,
     view.summary.selectedCount, view.summary.bytes, null, null, view.summary.attempts,
-    view.summary.completed, view.summary.rejected, view.summary.averageDurationMs]) +
+    view.summary.completed, view.summary.rejected, view.summary.averageDurationMs, view.filters]) +
     view.entries.map(entry => row(['entry', entry.id, new Date(entry.at).toISOString(), entry.format, entry.status,
-      entry.outcome, entry.selectedCount, entry.bytes, entry.durationMs, entry.reason])).join('') +
+      entry.outcome, entry.selectedCount, entry.bytes, entry.durationMs, entry.reason, null, null, null, null, null])).join('') +
     view.daily.map(item => row(['daily', null, item.day, item.format, null, null, item.selectedCount, item.bytes,
-      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs])).join('') +
+      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null])).join('') +
     view.byFormat.map(item => row(['format', null, null, item.format, null, null, item.selectedCount, item.bytes,
-      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs])).join('');
+      null, null, item.attempts, item.completed, item.rejected, item.averageDurationMs, null])).join('');
   return { format: query.format, filename: `${base}.csv`, contentType: 'text/csv; charset=utf-8', text,
     nextBefore: view.nextBefore };
 }

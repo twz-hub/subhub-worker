@@ -14,7 +14,7 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
-import type { readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
+import type { exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
@@ -318,6 +318,8 @@ export interface CloudRuntime {
   recordAdminAudit?(event: { action: string; status: number }): void;
   auditFilterPresets?(): Promise<ReturnType<typeof readAuditFilterPresets>>;
   updateAuditFilterPresets?(command: unknown): Promise<ReturnType<typeof updateAuditFilterPresets> | null>;
+  exportAuditFilterPresetBundle?(): Promise<ReturnType<typeof exportAuditFilterPresetBundle>>;
+  importAuditFilterPresetBundle?(command: unknown): Promise<ReturnType<typeof importAuditFilterPresetBundle>['result']>;
   tokenPermissionTier?(id: string): string | undefined;
   setTokenPermissionTier?(id: string, tier: string): void;
   forgetTokenPermissionTier?(id: string): void;

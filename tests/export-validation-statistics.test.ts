@@ -59,6 +59,16 @@ test('statistics aggregate real rule checks by UTC day and export deterministic 
   ]);
   const filtered = exportValidationStatistics(state, { ...query, ruleId: 'strict-rule' }, now);
   assert.equal(JSON.parse(filtered.text).matchingEntries, 2);
+  const invalidOnly = JSON.parse(exportValidationStatistics(state, { ...query, valid: 'invalid' }, now).text);
+  assert.equal(invalidOnly.matchingEntries, 1);
+  assert.deepEqual(invalidOnly.filters, { ruleId: null, valid: 'invalid', violation: null });
+  assert.deepEqual(invalidOnly.issues, [{ code: 'RULE_DUPLICATE_REJECTED', count: 2, entries: 1 }]);
+  assert.deepEqual(invalidOnly.nextActions, [{ code: 'RULE_DUPLICATE_REJECTED', action: 'deduplicate_nodes',
+    instruction: '先合并重复连接身份再导出' }]);
+  const focused = JSON.parse(exportValidationStatistics(state,
+    { ...query, violation: 'RULE_DUPLICATE_REJECTED' }, now).text);
+  assert.equal(focused.matchingEntries, 1);
+  assert.equal(focused.issues[0].code, 'RULE_DUPLICATE_REJECTED');
 
   const ndjson = exportValidationStatistics(state, { ...query, format: 'ndjson' }, now).text.trimEnd().split('\n');
   assert.equal(JSON.parse(ndjson[0]).type, 'metadata');
@@ -71,9 +81,11 @@ test('statistics aggregate real rule checks by UTC day and export deterministic 
 });
 
 test('validation statistics query rejects duplicate, unknown and unbounded parameters', () => {
-  assert.deepEqual(parseExportValidationStatisticsQuery(new URLSearchParams('days=30&ruleId=rule_1&format=csv')),
-    { days: 30, ruleId: 'rule_1', format: 'csv' });
-  for (const value of ['days=0', 'days=31', 'days=01', 'format=xml', 'ruleId=bad%2Fid', 'days=1&days=2', 'unknown=1']) {
+  assert.deepEqual(parseExportValidationStatisticsQuery(new URLSearchParams(
+    'days=30&ruleId=rule_1&valid=invalid&violation=RULE_NODE_LIMIT&format=csv')),
+    { days: 30, ruleId: 'rule_1', valid: 'invalid', violation: 'RULE_NODE_LIMIT', format: 'csv' });
+  for (const value of ['days=0', 'days=31', 'days=01', 'format=xml', 'ruleId=bad%2Fid', 'valid=maybe',
+    'violation=NOPE', 'days=1&days=2', 'unknown=1']) {
     assert.throws(() => parseExportValidationStatisticsQuery(new URLSearchParams(value)), /查询无效/);
   }
   assert.throws(() => exportValidationStatistics(null, { days: 0, ruleId: null, format: 'json' }, now), /查询无效/);
