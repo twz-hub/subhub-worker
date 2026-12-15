@@ -27,6 +27,8 @@
   let pending = null, readSequence = 0, storedText;
   let historyKey, historyText, versions = [], rollback = null;
   let registryKey, registryText, registryInvalid = false, importedShares = [];
+  let trendExportState = null;
+  const trendExportSchema = 'subhub.template-group-trend.v1';
 
   function validText(value, length) {
     return typeof value === 'string' && value.length <= length &&
@@ -893,6 +895,11 @@
     const history = add('details', 'BatchTrendHistory', '', null, trend);
     add('summary', 'BatchTrendHistoryTitle', '查看各次统计（本机时间）', null, history);
     add('ol', 'BatchTrendList', '', null, history);
+    const actions = add('div', 'BatchTrendExportActions', '', null, trend);
+    actions.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendExportCsv', '导出趋势 CSV', () => exportGroupTrend('csv'), actions);
+    add('button', 'BatchTrendExportJson', '导出趋势 JSON', () => exportGroupTrend('json'), actions);
+    add('p', 'BatchTrendExportStatus', '', null, trend).setAttribute('role', 'status');
   }
 
   function recordGroupChange(card, stats, now) {
@@ -933,6 +940,87 @@
     }
     controls.BatchTrendBars.replaceChildren(...bars);
     controls.BatchTrendList.replaceChildren(...entries);
+    trendExportState = {
+      account: storageKey, folder: batchFilter, name, key, samples,
+      signature: trendSignature(samples),
+    };
+    controls.BatchTrendExportCsv.disabled = !samples.length;
+    controls.BatchTrendExportJson.disabled = !samples.length;
+    if (!samples.length) controls.BatchTrendExportStatus.textContent = '暂无可导出的趋势记录。';
+    else if (/暂无可导出/.test(controls.BatchTrendExportStatus.textContent)) controls.BatchTrendExportStatus.textContent = '';
+  }
+
+  function trendSignature(samples) {
+    return samples.map(sample => [sample.time, sample.total, sample.renewable, sample.skipped,
+      sample.soon, sample.expired].join(':')).join('|');
+  }
+
+  function trendExportRows(state) {
+    const label = trendMetrics.get(state.key);
+    return state.samples.map((sample, index) => ({
+      sample: index + 1,
+      observedAt: new Date(sample.time).toISOString(),
+      value: sample[state.key],
+      metric: state.key,
+      metricLabel: label,
+    }));
+  }
+
+  function csvCell(value) {
+    let text = String(value ?? '').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').trim();
+    if (/^[=+\-@＝＋－＠]/.test(text)) text = `'${text}`;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }
+
+  function trendCsv(state, rows) {
+    const header = ['schema', 'version', 'group', 'metric', 'metric_label', 'sample', 'observed_at', 'value'];
+    const lines = rows.map(row => [trendExportSchema, 1, state.name, row.metric, row.metricLabel,
+      row.sample, row.observedAt, row.value].map(csvCell).join(','));
+    return `\ufeff${header.join(',')}\r\n${lines.join('\r\n')}\r\n`;
+  }
+
+  function trendJson(state, rows) {
+    return JSON.stringify({ schema: trendExportSchema, version: 1, group: state.name,
+      metric: state.key, metricLabel: trendMetrics.get(state.key), sampleCount: rows.length,
+      rows }, null, 2);
+  }
+
+  function downloadTrendFile(state, format, content) {
+    const link = document.createElement('a');
+    const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json';
+    const url = URL.createObjectURL(new Blob([content], { type: mime }));
+    try {
+      link.href = url;
+      link.download = `subhub-template-group-trend-${state.key}.${format}`;
+      link.click();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
+  function exportGroupTrend(format) {
+    const state = trendExportState;
+    const card = groupCards.get(batchFilter);
+    const currentKey = controls.BatchTrendMetric.value;
+    const currentSignature = card ? trendSignature(card.samples) : '';
+    if (!state || !storageKey || state.account !== storageKey || state.folder !== batchFilter ||
+        state.samples !== card?.samples || state.key !== currentKey || state.signature !== currentSignature) {
+      controls.BatchTrendExportStatus.textContent = '趋势已变化或账号已切换，请重新查看后导出。';
+      refreshDeadlines();
+      return;
+    }
+    if (!['csv', 'json'].includes(format) || !state.samples.length) {
+      controls.BatchTrendExportStatus.textContent = '暂无可导出的趋势记录。';
+      return;
+    }
+    try {
+      const rows = trendExportRows(state);
+      const content = format === 'csv' ? trendCsv(state, rows) : trendJson(state, rows);
+      downloadTrendFile(state, format, content);
+      controls.BatchTrendExportStatus.textContent = `已导出 ${rows.length} 次「${trendMetrics.get(state.key)}」趋势记录；文件不含分享码或模板内容。`;
+    } catch {
+      controls.BatchTrendExportStatus.textContent = '趋势导出失败，请检查浏览器下载权限后重试。';
+    }
   }
 
   function createGroupCard(folder) {
@@ -1186,6 +1274,10 @@
       controls.BatchTrendBars.replaceChildren();
       controls.BatchTrendBars.setAttribute('aria-label', '暂无统计');
       controls.BatchTrendList.replaceChildren();
+      controls.BatchTrendExportCsv.disabled = true;
+      controls.BatchTrendExportJson.disabled = true;
+      controls.BatchTrendExportStatus.textContent = '';
+      trendExportState = null;
       batchFilter = 'all';
       controls.BatchGroupName.value = '';
       controls.BatchRenewal.open = false;

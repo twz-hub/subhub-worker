@@ -22,6 +22,8 @@
   const REPORT_TEMPLATE_SHARE_SCHEMA = 'subhub.report-template-share.v1';
   const REPORT_TEMPLATE_SHARE_PREFIX = 'subhub-report-template.v1:';
   const REPORT_TEMPLATE_SHARE_LIMIT = 2048;
+  const REPORT_TEMPLATE_LIBRARY_SCHEMA = 'subhub.report-template-library.v1';
+  const REPORT_TEMPLATE_LIBRARY_LIMIT = 12;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
   const REPORT_RATES = ['status', 'health_percent'];
   const REPORT_TEMPLATES = new Map([
@@ -518,6 +520,211 @@
     } catch { return null; }
   }
 
+  function safeReportTemplateName(value) {
+    if (typeof value !== 'string') return '';
+    const name = value.normalize('NFC').trim();
+    return name.length > 40 || /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(name) ? '' : name;
+  }
+
+  function readReportTemplateLibrary(key) {
+    try {
+      if (!key) return null;
+      const stored = globalThis.localStorage.getItem(key);
+      if (stored == null) return [];
+      if (typeof stored !== 'string' || stored.length > 4096) return null;
+      const data = JSON.parse(stored);
+      if (data?.schema !== REPORT_TEMPLATE_LIBRARY_SCHEMA || Object.keys(data).length !== 2 ||
+          !Array.isArray(data.entries) || data.entries.length > REPORT_TEMPLATE_LIBRARY_LIMIT) return null;
+      const names = new Set();
+      for (const entry of data.entries) {
+        const name = safeReportTemplateName(entry?.name);
+        if (!name || name !== entry.name || Object.keys(entry).length !== 2 ||
+            !REPORT_TEMPLATES.has(entry.template) || names.has(name.toLowerCase())) return null;
+        names.add(name.toLowerCase());
+      }
+      return data.entries;
+    } catch { return null; }
+  }
+
+  function reportTemplateLibrary(layout, current, apply, copy, imported) {
+    const key = safeId(layout.user) ? `${REPORT_TEMPLATE_LIBRARY_SCHEMA}.${layout.userKey}` : '';
+    const library = create('fieldset');
+    library.className = 'source-card-template-library';
+    const legend = create('legend');
+    const selectLabel = create('label');
+    selectLabel.textContent = '选择本机收藏';
+    const list = create('select');
+    list.dataset.sourceCardRead = 'share-template-library';
+    list.className = 'input';
+    selectLabel.appendChild(list);
+    const nameLabel = create('label');
+    nameLabel.textContent = '收藏名称（最多 40 字）';
+    const name = create('input');
+    name.dataset.sourceCardRead = 'share-template-name';
+    name.className = 'input';
+    name.type = 'text';
+    name.maxLength = 40;
+    name.autocomplete = 'off';
+    nameLabel.appendChild(name);
+    const status = create('span');
+    status.id = `source-card-library-status-${++groupSequence}`;
+    status.setAttribute('role', 'status');
+    const actions = create('div');
+    const action = (kind, label, callback) => {
+      const button = create('button');
+      button.type = 'button';
+      button.dataset.sourceCardRead = `share-template-${kind}`;
+      button.className = 'btn btn-ghost btn-sm';
+      button.textContent = label;
+      button.setAttribute('aria-describedby', status.id);
+      button.addEventListener('click', () => {
+        if (!current() || button.disabled || !button.isConnected || !layout.trendFile) return;
+        if (removing && button !== remove) resetDeletion();
+        const fresh = readReportTemplateLibrary(key);
+        if (!fresh || JSON.stringify(fresh) !== JSON.stringify(entries)) {
+          entries = fresh;
+          render('', '本机模板库已更改，操作已取消。请核对最新列表后重试。');
+          return;
+        }
+        const entry = selected();
+        if (['library-apply', 'library-copy', 'library-delete'].includes(kind) && !entry) return;
+        callback(entry);
+      });
+      return button;
+    };
+    const use = action('library-apply', '应用所选模板', entry => {
+      apply(entry.template);
+      status.textContent = `已应用“${entry.name}”，报告已按当前快照重新计算。`;
+    });
+    const share = action('library-copy', '复制所选模板码', entry => copy(entry.template));
+    const remove = action('library-delete', '删除所选模板', entry => {
+      if (removing === entry) {
+        if (write(entries.filter(item => item !== entry), '', `已删除本机收藏“${entry.name}”。`)) {
+          (list.disabled ? name : list).focus();
+        }
+        return;
+      }
+      removing = entry;
+      remove.textContent = '确认删除';
+      cancel.hidden = false;
+      status.textContent = `确定删除“${entry.name}”？已生成的分享码仍可用。`;
+    });
+    const cancel = create('button');
+    cancel.className = 'btn btn-ghost btn-sm';
+    cancel.type = 'button';
+    cancel.textContent = '取消删除';
+    cancel.dataset.sourceCardRead = 'share-template-library-cancel';
+    cancel.addEventListener('click', () => {
+      resetDeletion();
+      status.textContent = '已取消删除。';
+      remove.focus();
+    });
+    const saveCurrent = action('save', '', () => save(layout.trendFile.template || 'full'));
+    const saveImport = action('import-save', '', () => {
+      const preview = imported();
+      if (preview) save(preview.template);
+    });
+    actions.append(use, share, remove, cancel);
+    library.append(legend, selectLabel, actions, nameLabel, saveCurrent, saveImport, status);
+    let entries = readReportTemplateLibrary(key);
+    let removing;
+    let canApply = false;
+    let hasPreview = false;
+    const selected = () => entries?.find(entry => entry.name === list.value);
+    const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
+
+    function resetDeletion() {
+      if (removing) status.textContent = '';
+      removing = undefined;
+      remove.textContent = '删除所选模板';
+      cancel.hidden = true;
+    }
+
+    function sync() {
+      resetDeletion();
+      const title = safeReportTemplateName(name.value);
+      const duplicate = existing(title);
+      const locked = library.disabled || !entries;
+      name.disabled = locked;
+      list.disabled = locked || !entries.length;
+      share.disabled = remove.disabled = locked || !selected();
+      use.disabled = share.disabled || !canApply;
+      saveCurrent.disabled = locked || !title;
+      saveCurrent.textContent = duplicate ? '用当前模板更新同名收藏' : '收藏当前模板';
+      saveImport.disabled = saveCurrent.disabled || !hasPreview;
+      saveImport.textContent = duplicate ? '用预览模板更新同名收藏' : '按上方名称收藏预览模板';
+    }
+
+    function render(selection, message) {
+      legend.textContent = `本机模板库 · ${entries?.length || 0}/${REPORT_TEMPLATE_LIBRARY_LIMIT}`;
+      const placeholder = create('option');
+      placeholder.value = '';
+      placeholder.textContent = entries?.length ? '请选择' : '暂无收藏';
+      list.replaceChildren(placeholder);
+      for (const entry of entries || []) {
+        const option = create('option');
+        option.value = entry.name;
+        option.textContent = `${entry.name} · ${REPORT_TEMPLATES.get(entry.template).label}`;
+        list.appendChild(option);
+      }
+      list.value = name.value = selection;
+      sync();
+      status.textContent = entries ? message : '本机模板库不可用或格式无效，已锁定以保护原数据。仍可直接分享和应用模板。';
+    }
+
+    function write(next, selection, message) {
+      try {
+        globalThis.localStorage.setItem(key, JSON.stringify({ schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: next }));
+      } catch {
+        resetDeletion();
+        status.textContent = '无法写入本机模板库。请检查浏览器存储权限与容量，原收藏未更改。';
+        return false;
+      }
+      entries = next;
+      render(selection, message);
+      return true;
+    }
+
+    function save(template) {
+      const title = safeReportTemplateName(name.value);
+      if (!entries || library.disabled || !title || !REPORT_TEMPLATES.has(template)) return;
+      const duplicate = existing(title);
+      if (!duplicate && entries.length >= REPORT_TEMPLATE_LIBRARY_LIMIT) {
+        status.textContent = `最多保存 ${REPORT_TEMPLATE_LIBRARY_LIMIT} 项，请先删除一项。`;
+        return;
+      }
+      const updated = { name: title, template };
+      const next = duplicate ? entries.map(entry => entry === duplicate ? updated : entry) : [...entries, updated];
+      write(next, title, `已${duplicate ? '更新' : '收藏'}“${title}” · ${REPORT_TEMPLATES.get(template).label}。`);
+    }
+
+    list.addEventListener('change', () => {
+      name.value = selected()?.name || '';
+      status.textContent = '';
+      sync();
+    });
+    name.addEventListener('input', () => {
+      sync();
+      status.textContent = name.value && !safeReportTemplateName(name.value) ? '请输入 1–40 字的名称，不能包含控制字符。' : '';
+    });
+    library.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !removing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel.click();
+    });
+    render('', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
+    return {
+      library,
+      refresh(locked, matched, preview) {
+        library.disabled = locked;
+        canApply = matched;
+        hasPreview = Boolean(preview);
+        sync();
+      },
+    };
+  }
+
   function comparisonReportCsv(report) {
     const columns = comparisonColumns(report.template);
     const header = columns.map(([name]) => name).join(',');
@@ -641,7 +848,7 @@
     const shareSummary = create('summary');
     shareSummary.textContent = '分享报告模板';
     const shareHelp = create('p');
-    shareHelp.textContent = '分享码仅包含模板标识、字段与差异定义，不含快照、分组名称、账号或来源数据。复制下方代码发送给其他面板用户。';
+    shareHelp.textContent = '本机模板库按账号隔离，最多收藏 12 项；仅保存名称和内置模板编号。分享码仅含模板配置，不含快照、分组名称或来源数据。';
     const createShareCode = create('button');
     createShareCode.type = 'button';
     createShareCode.className = 'btn btn-ghost btn-sm';
@@ -710,14 +917,56 @@
     let sourceReport;
     let selectedReport;
     let importedTemplate = null;
+    let shareCodeTemplate = '';
+    const templateLibrary = reportTemplateLibrary(layout, current, templateKey => {
+      if (!sourceReport?.groups.some(row => row.current && row.status !== '空分组')) return false;
+      layout.trendFile.template = templateKey;
+      resetSharing();
+      updateReport();
+      return true;
+    }, copyTemplateCode, () => validatedImport());
+    shareDetails.appendChild(templateLibrary.library);
+    function syncSharing() {
+      const matched = Boolean(sourceReport?.groups.some(row => row.current && row.status !== '空分组'));
+      const locked = !layout.trendFile || pending;
+      applyImport.disabled = locked || !matched || !importedTemplate;
+      templateLibrary.refresh(locked, matched, importedTemplate);
+    }
+    function validatedImport() {
+      if (!importedTemplate) return null;
+      const validated = parseReportTemplateShareCode(importCode.value);
+      if (validated?.template === importedTemplate.template) return validated;
+      importedTemplate = null;
+      importPreview.textContent = '分享码已更改，请重新验证。';
+      syncSharing();
+      return null;
+    }
     function resetSharing() {
       shareCode.value = '';
+      shareCodeTemplate = '';
       copyShare.disabled = true;
       shareStatus.textContent = '';
       importCode.value = '';
       importPreview.textContent = '';
       importedTemplate = null;
-      applyImport.disabled = true;
+      syncSharing();
+    }
+    async function copyTemplateCode(templateKey) {
+      if (!current() || pending || !layout.trendFile || !REPORT_TEMPLATES.has(templateKey)) return;
+      const code = reportTemplateShareCode(templateKey);
+      if (!code) return;
+      shareCodeTemplate = templateKey;
+      shareCode.value = code;
+      copyShare.disabled = false;
+      try {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
+      } catch {
+        if (!current() || code !== shareCode.value) return;
+        shareCode.focus();
+        shareCode.select?.();
+        shareStatus.textContent = '无法自动复制，请手动复制已选中的模板码。';
+      }
     }
     template.addEventListener('change', () => {
       if (!current() || !section.contains(template) || !layout.trendFile) return;
@@ -735,6 +984,7 @@
         return;
       }
       shareCode.value = code;
+      shareCodeTemplate = layout.trendFile.template || 'full';
       copyShare.disabled = false;
       shareCode.focus();
       shareCode.select?.();
@@ -743,42 +993,30 @@
     copyShare.addEventListener('click', async () => {
       const code = shareCode.value;
       if (!current() || pending || !layout.trendFile || !code || !section.contains(copyShare) ||
-          code !== reportTemplateShareCode(layout.trendFile.template || 'full')) return;
-      try {
-        await navigator.clipboard.writeText(code);
-        if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
-      } catch {
-        if (!current() || code !== shareCode.value) return;
-        shareCode.focus();
-        shareCode.select?.();
-        shareStatus.textContent = '无法自动复制，请手动复制已选中的模板码。';
-      }
+          code !== reportTemplateShareCode(shareCodeTemplate)) return;
+      await copyTemplateCode(shareCodeTemplate);
     });
     importCode.addEventListener('input', () => {
       importedTemplate = null;
-      applyImport.disabled = true;
       importPreview.textContent = '';
+      syncSharing();
     });
     previewImport.addEventListener('click', () => {
       if (!current() || pending || !layout.trendFile || !section.contains(previewImport)) return;
       importedTemplate = parseReportTemplateShareCode(importCode.value);
       if (!importedTemplate) {
         importPreview.textContent = '分享码无效、内容超限或模板版本不兼容；当前模板未更改。';
-        applyImport.disabled = true;
+        syncSharing();
         return;
       }
       importPreview.textContent = `预览：${importedTemplate.label} · ${importedTemplate.scope} · ${importedTemplate.columns.length} 列。不包含报告数据；应用后会按本页当前快照重新计算。`;
-      applyImport.disabled = !layout.trendFile || pending || !sourceReport?.groups.some(row => row.current && row.status !== '空分组');
+      syncSharing();
     });
     applyImport.addEventListener('click', () => {
       if (!current() || pending || !layout.trendFile || !importedTemplate || applyImport.disabled || !section.contains(applyImport)) return;
-      if (parseReportTemplateShareCode(importCode.value)?.template !== importedTemplate.template) {
-        importedTemplate = null;
-        applyImport.disabled = true;
-        importPreview.textContent = '分享码已更改，请重新验证。';
-        return;
-      }
-      const { template: key, label } = importedTemplate;
+      const validated = validatedImport();
+      if (!validated) return;
+      const { template: key, label } = validated;
       layout.trendFile.template = key;
       resetSharing();
       updateReport();
@@ -824,7 +1062,7 @@
       template.disabled = !layout.trendFile || pending || !matched;
       createShareCode.disabled = !layout.trendFile || pending;
       previewImport.disabled = createShareCode.disabled;
-      applyImport.disabled = !importedTemplate || !layout.trendFile || pending || !matched;
+      syncSharing();
       for (const button of reportButtons) button.disabled = !count || !matched;
       if (pending) {
         reportHint.textContent = '正在读取文件，暂不可导出对比报告。';

@@ -1463,6 +1463,148 @@ test('report template share codes preview and apply only validated configuration
   assert.doesNotMatch(view.body.textContent, /private-account|private-name|private-source-id/);
 });
 
+test('report template library saves, updates, previews, copies and deletes account-scoped entries safely', async () => {
+  const storage = new Map();
+  const copied = [];
+  const userKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  storage.set(`subhub.report-template-library.v1.${userKey('bob')}`, JSON.stringify({
+    schema: 'subhub.report-template-library.v1', entries: [{ name: '仅 Bob', template: 'full' }],
+  }));
+  const view = trendDownloads({
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+    navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
+  });
+  const box = sourceRows(view, ['library-source']);
+  const reader = trendReader(view);
+  const source = { id: 'library-source', group: '工作组' };
+  view.api.update(box, [source], { user: 'alice' });
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+
+  const list = reader.control('share-template-library');
+  const name = reader.control('share-template-name');
+  const save = reader.control('share-template-save');
+  assert.equal(list.children.length, 1);
+  name.value = 'Weekly Check';
+  name.dispatch('input');
+  assert.equal(save.disabled, false);
+  save.click();
+  assert.match(view.body.querySelector('.source-card-template-library').querySelector('[role="status"]').textContent, /已收藏“Weekly Check”/);
+  assert.equal(list.value, 'Weekly Check');
+
+  const template = reader.control('report-template');
+  template.value = 'risk';
+  template.dispatch('change');
+  name.value = ' weekly check ';
+  name.dispatch('input');
+  save.click();
+  assert.match(list.textContent, /仅风险/);
+  const storedKey = `subhub.report-template-library.v1.${userKey('alice')}`;
+  assert.ok(storedKey);
+  let stored = JSON.parse(storage.get(storedKey));
+  assert.deepEqual(stored.entries, [{ name: 'weekly check', template: 'risk' }]);
+
+  const createButton = reader.control('share-template-create');
+  template.value = 'summary';
+  template.dispatch('change');
+  createButton.click();
+  const code = reader.control('share-template-code').value;
+  const importCode = reader.control('share-template-import-code');
+  importCode.value = code;
+  reader.control('share-template-preview').click();
+  name.value = '导入摘要';
+  name.dispatch('input');
+  const saveImport = reader.control('share-template-import-save');
+  assert.equal(saveImport.disabled, false);
+  saveImport.click();
+  stored = JSON.parse(storage.get(storedKey));
+  assert.deepEqual(stored.entries.map(entry => entry.name), ['weekly check', '导入摘要']);
+  assert.equal(stored.entries[1].template, 'summary');
+
+  list.value = '导入摘要';
+  list.dispatch('change');
+  reader.control('share-template-library-apply').click();
+  assert.equal(reader.control('report-template').value, 'summary');
+  reader.control('report-template').value = 'full';
+  reader.control('report-template').dispatch('change');
+  reader.control('share-template-library-copy').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(copied.length, 1);
+  assert.equal(JSON.parse(decodeURIComponent(copied[0].slice('subhub-report-template.v1:'.length))).template, 'summary');
+  assert.equal(reader.control('report-template').value, 'full');
+
+  storage.set(storedKey, JSON.stringify({ schema: 'subhub.report-template-library.v1', entries: [{ name: '外部更新', template: 'full' }] }));
+  list.value = 'weekly check';
+  list.dispatch('change');
+  reader.control('share-template-library-copy').click();
+  assert.match(view.body.textContent, /本机模板库已更改.*操作已取消/);
+  assert.equal(copied.length, 1);
+
+  list.value = '外部更新';
+  list.dispatch('change');
+  const remove = reader.control('share-template-library-delete');
+  remove.click();
+  assert.match(view.body.textContent, /确定删除“外部更新”/);
+  reader.control('share-template-library-cancel').click();
+  assert.match(view.body.textContent, /已取消删除/);
+  remove.click();
+  reader.control('share-template-library').dispatch('keydown', { key: 'Escape' });
+  assert.match(view.body.textContent, /已取消删除/);
+  remove.click();
+  remove.click();
+  stored = JSON.parse(storage.get(storedKey));
+  assert.deepEqual(stored.entries, []);
+
+  view.api.update(box, [source], { user: 'bob' });
+  const bobList = view.body.querySelector('[data-source-card-read="share-template-library"]');
+  assert.deepEqual(bobList.children.map(option => option.value), ['', '仅 Bob']);
+  view.api.update(box, [source], { user: 'alice' });
+  const aliceList = view.body.querySelector('[data-source-card-read="share-template-library"]');
+  assert.deepEqual(aliceList.children.map(option => option.value), ['']);
+});
+
+test('report template library fails closed on invalid storage and keeps saved codes selectable when clipboard access fails', async () => {
+  const invalidView = trendDownloads({ localStorage: { getItem: () => '{invalid', setItem() { assert.fail('invalid data must not be overwritten'); } } });
+  const invalidBox = sourceRows(invalidView, ['invalid-library-source']);
+  const invalidReader = trendReader(invalidView);
+  invalidView.api.update(invalidBox, [{ id: 'invalid-library-source', group: '工作组' }], { user: 'alice' });
+  invalidView.button('json').click();
+  await invalidReader.read(invalidView.files[0].blob);
+  assert.equal(invalidReader.control('share-template-save').disabled, true);
+  assert.match(invalidView.body.querySelector('.source-card-template-library').textContent, /格式无效，已锁定/);
+
+  const storage = new Map();
+  const deniedView = trendDownloads({
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    navigator: { clipboard: { writeText: async () => { throw new Error('clipboard denied'); } } },
+  });
+  const box = sourceRows(deniedView, ['copy-source']);
+  const reader = trendReader(deniedView);
+  deniedView.api.update(box, [{ id: 'copy-source', group: '工作组' }], { user: 'alice' });
+  deniedView.button('json').click();
+  await reader.read(deniedView.files[0].blob);
+  const name = reader.control('share-template-name');
+  name.value = '备用模板';
+  name.dispatch('input');
+  reader.control('share-template-save').click();
+  reader.control('share-template-library-copy').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const codeField = reader.control('share-template-code');
+  assert.ok(codeField.value.startsWith('subhub-report-template.v1:'));
+  assert.equal(deniedView.document.activeElement, codeField);
+  assert.match(reader.control('share-template-copy').parentNode.textContent, /无法自动复制，请手动复制已选中的模板码/);
+});
+
 test('comparison CSV neutralizes formula-like group names and distinguishes zero from unknown or missing samples', async () => {
   const group = '=SUM("1",2)';
   const layout = JSON.stringify({ groups: [group], assignments: { a: group } });

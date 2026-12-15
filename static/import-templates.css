@@ -166,6 +166,13 @@ body.light .template-warning { color: #814200; }
 #templateBatchTrendBars i { width: min(100%, 3rem); background: var(--accent); border-radius: .2rem .2rem 0 0; }
 #templateBatchTrendList { margin: 0; padding: 0; max-height: 14rem; overflow-y: auto; }
 #templateBatchTrendList li { padding-block: .375rem; }
+.template-batch-trend-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.template-batch-trend-actions button { min-width: 0; min-height: 44px; white-space: normal; }
+#templateBatchTrendExportStatus:empty { display: none; }
+@media (max-width: 420px) {
+  .template-batch-trend-actions { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .template-batch-trend-actions button { width: 100%; }
+}
 @media (forced-colors: active) {
   #templateBatchTrendBars i { background: CanvasText; forced-color-adjust: none; }
 }

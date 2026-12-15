@@ -26,7 +26,7 @@ function fixture(clipboard, clock = Date) {
     set id(value) { fields[value] = this; }
     addEventListener(type, listener) { this.events[type] = listener; }
     setAttribute(name, value) { this[name] = value; }
-    click() { download.filename = this.download; }
+    click() { download.filename = this.download; download.clicks = (download.clicks || 0) + 1; }
     focus() { document.activeElement = this; }
     select() { this.selected = true; }
   }
@@ -220,6 +220,76 @@ test('share group trends track changed counts, cap recent observations and clear
   assert.equal(fields.templateBatchTrendBars.children.length, 0);
   assert.equal(fields.templateBatchTrendList.children.length, 0);
   assert.equal(fields.templateBatchStatsCards.children.length, 0);
+});
+
+test('group trend CSV and JSON exports are scoped, privacy-safe and reject stale account state', async () => {
+  const { api, fields, openCode, clock, download, pick, issue } = batchFixture();
+  const secondTemplate = { ...template, name: '备用', format: 'base64' };
+  api.mount('alice');
+  for (const row of [template, secondTemplate]) {
+    openCode(shareCode(row));
+    fields.templateImportApply.events.click();
+  }
+  pick(6);
+  await issue('24', 'private note');
+  pick(7);
+  await issue('24', 'private note');
+  fields.templateBatchRenewal.open = true;
+  fields.templateBatchRenewal.events.toggle();
+  fields.templateBatchGroupName.value = '=报告, 数据';
+  fields.templateBatchCreate.events.click();
+
+  fields.templateBatchList.children[0].children[0].children[0].checked = true;
+  fields.templateBatchList.children[0].children[0].children[0].events.change();
+  fields.templateBatchTarget.value = '1';
+  fields.templateBatchTarget.events.change();
+  fields.templateBatchMove.events.click();
+
+  fields.templateBatchFilter.value = 'all';
+  fields.templateBatchFilter.events.change();
+  fields.templateBatchList.children[1].children[0].children[0].checked = true;
+  fields.templateBatchList.children[1].children[0].children[0].events.change();
+  fields.templateBatchTarget.value = '1';
+  fields.templateBatchTarget.events.change();
+  fields.templateBatchMove.events.click();
+
+  fields.templateBatchTrendMetric.value = 'total';
+  fields.templateBatchTrendMetric.events.change();
+  assert.match(fields.templateBatchTrendTitle.textContent, /分组趋势 · =报告, 数据/);
+  assert.equal(fields.templateBatchTrendList.children.length, 3);
+
+  fields.templateBatchTrendExportCsv.events.click();
+  assert.equal(download.filename, 'subhub-template-group-trend-total.csv');
+  const csv = await download.content.text();
+  assert.match(csv, /^schema,version,group,metric,metric_label,sample,observed_at,value\r\n/);
+  assert.match(csv, /"'=报告, 数据",total,总数,1,[^,]+,0\r\n/);
+  assert.match(csv, /"'=报告, 数据",total,总数,2,[^,]+,1\r\n/);
+  assert.match(csv, /"'=报告, 数据",total,总数,3,[^,]+,2\r\n/);
+  assert.doesNotMatch(csv, /SHT2|private note|办公|备用|template.*format|account/i);
+  assert.match(fields.templateBatchTrendExportStatus.textContent, /文件不含分享码或模板内容/);
+
+  fields.templateBatchTrendExportJson.events.click();
+  assert.equal(download.filename, 'subhub-template-group-trend-total.json');
+  const json = JSON.parse(await download.content.text());
+  assert.deepEqual(JSON.parse(JSON.stringify(json)), {
+    schema: 'subhub.template-group-trend.v1', version: 1, group: '=报告, 数据', metric: 'total',
+    metricLabel: '总数', sampleCount: 3,
+    rows: json.rows,
+  });
+  assert.equal(json.rows[0].sample, 1);
+  assert.equal(json.rows[1].sample, 2);
+  assert.equal(json.rows[2].sample, 3);
+  assert.equal(json.rows[0].value, 0);
+  assert.equal(json.rows[1].value, 1);
+  assert.equal(json.rows[2].value, 2);
+  assert.ok(json.rows.every(row => Number.isFinite(Date.parse(row.observedAt))));
+  assert.doesNotMatch(JSON.stringify(json), /SHT2|private note|办公|备用|account/i);
+
+  const completedDownloads = download.clicks;
+  api.mount('bob');
+  fields.templateBatchTrendExportJson.events.click();
+  assert.equal(download.clicks, completedDownloads);
+  assert.match(fields.templateBatchTrendExportStatus.textContent, /账号已切换/);
 });
 
 test('group statistic cards track empty groups, preserve active choices, and clear stale plans on group changes', async () => {

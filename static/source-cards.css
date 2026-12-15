@@ -73,6 +73,14 @@
 }
 .source-card-report-sharing [role="status"]:not(:empty) { display: block; margin-block: .5rem; }
 .source-card-report-sharing :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-card-template-library { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; max-width: 100%; margin-block-start: .75rem; padding: .75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-template-library legend { max-width: 100%; padding-inline: .25rem; color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
+.source-card-template-library label { display: grid; gap: 4px; min-width: 0; margin: 0; color: var(--text-dim); }
+.source-card-template-library .input { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.source-card-template-library > div { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.source-card-template-library > div .btn { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+.source-card-template-library > .btn { justify-self: start; max-width: 100%; }
+.source-card-template-library [role="status"] { min-width: 0; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-trend-report [role="status"] { color: var(--text); }
 .source-card-trend-reader :is([hidden], ol:empty, div:empty) { display: none; }
 .source-card-series-0 { color: var(--accent); }
@@ -85,6 +93,11 @@
   .source-card-trend-axis { stroke: GrayText; }
   .source-card-trend-line { stroke: CanvasText; }
   .source-card-trend-point { fill: CanvasText; stroke: Canvas; }
+}
+@media (max-width: 420px) {
+  .source-card-template-library { padding: .625rem; }
+  .source-card-template-library > div .btn { flex-basis: 100%; min-height: 44px; }
+  .source-card-template-library > .btn { width: 100%; min-height: 44px; }
 }
 .source-card-group { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 18px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--panel) 55%, transparent); }
 .source-card-group-heading { display: flex; align-items: center; gap: 8px; min-height: 32px; }

@@ -39,6 +39,11 @@
     ['brief', { label: '精简趋势', fields: ['period', 'start_utc', 'end_exclusive_utc', 'alerts', 'alert_percent'], delta: ['alerts', 'percentage_points'] }],
     ['coverage', { label: '覆盖审计', fields: ['period', 'start_utc', 'end_exclusive_utc', 'covered_units', 'records', 'alerts'], delta: ['alerts'] }],
   ]);
+  const alertPeriodFields = ['period', 'start_utc', 'end_exclusive_utc', 'covered_units', 'records', 'alerts', 'alert_percent'];
+  const alertDeltaFields = ['alerts', 'percentage_points'];
+  const alertTemplateSchema = 'subhub.settings-alert-export-template.v1';
+  let alertTemplateKey = '', alertTemplateSnapshot = null;
+  let customAlertTemplate = { fields: [...alertPeriodFields], delta: [...alertDeltaFields] };
   const defaultAlerts = Object.freeze({ threshold: 3, quiet: false, start: '22:00', end: '07:00' });
   const frequencyMinutes = 10;
   const frequencyWindow = frequencyMinutes * 60000;
@@ -284,6 +289,77 @@
     return state.me?.id ? `subhub.settings-audit-alerts.v1.${encodeURIComponent(state.me.id)}` : '';
   }
 
+  function alertTemplateStorageKey(accountId = state.me?.id) {
+    return accountId ? `subhub.settings-alert-export-template.v1.${encodeURIComponent(accountId)}` : '';
+  }
+
+  function validAlertTemplate(value) {
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype ||
+        Object.keys(value).sort().join(',') !== 'delta,fields,schema,version' ||
+        value.schema !== alertTemplateSchema || value.version !== 1 ||
+        !Array.isArray(value.fields) || !Array.isArray(value.delta) ||
+        !value.fields.length || value.fields.length > alertPeriodFields.length || value.delta.length > alertDeltaFields.length ||
+        new Set(value.fields).size !== value.fields.length || new Set(value.delta).size !== value.delta.length ||
+        value.fields.some(field => !alertPeriodFields.includes(field)) || value.delta.some(field => !alertDeltaFields.includes(field))) return null;
+    return { fields: [...value.fields], delta: [...value.delta] };
+  }
+
+  function loadAlertTemplate() {
+    alertTemplateKey = alertTemplateStorageKey();
+    customAlertTemplate = { fields: [...alertPeriodFields], delta: [...alertDeltaFields] };
+    alertTemplateSnapshot = null;
+    policy.alertTemplateMessage = '';
+    if (!alertTemplateKey) return;
+    try {
+      alertTemplateSnapshot = globalThis.localStorage.getItem(alertTemplateKey);
+      if (alertTemplateSnapshot === null) return;
+      if (alertTemplateSnapshot.length > 1024) throw new Error();
+      const saved = validAlertTemplate(JSON.parse(alertTemplateSnapshot));
+      if (!saved) throw new Error();
+      customAlertTemplate = saved;
+    } catch {
+      policy.alertTemplateMessage = '无法读取自定义导出模板，已使用完整字段；更改字段后可替换本机配置。';
+    }
+  }
+
+  function saveAlertTemplate(comparison) {
+    if (!sameAuditAccount() || !alertTemplateKey || comparison.templateKey !== alertTemplateKey) return false;
+    const next = {
+      fields: comparison.fieldInputs.filter(input => input.checked && alertPeriodFields.includes(input.value)).map(input => input.value),
+      delta: comparison.deltaInputs.filter(input => input.checked && alertDeltaFields.includes(input.value)).map(input => input.value),
+    };
+    try {
+      const storage = globalThis.localStorage;
+      if (storage.getItem(alertTemplateKey) !== alertTemplateSnapshot) {
+        comparison.templateNotice.textContent = '其他标签页已更改自定义模板，请重新打开设置后核对。';
+        return false;
+      }
+      const isDefault = next.fields.length === alertPeriodFields.length && next.delta.length === alertDeltaFields.length &&
+        alertPeriodFields.every(field => next.fields.includes(field)) && alertDeltaFields.every(field => next.delta.includes(field));
+      const text = isDefault ? null : JSON.stringify({ schema: alertTemplateSchema, version: 1, ...next });
+      if (text?.length > 1024) throw new Error();
+      if (text === null) storage.removeItem(alertTemplateKey);
+      else storage.setItem(alertTemplateKey, text);
+      alertTemplateSnapshot = text;
+      customAlertTemplate = next;
+      comparison.templateNotice.textContent = '自定义字段已按账号保存在本机。';
+      return true;
+    } catch {
+      comparison.templateNotice.textContent = '无法保存自定义模板，本次选择仅在当前页面生效。';
+      return false;
+    }
+  }
+
+  function syncAlertTemplate(event) {
+    if (!sameAuditAccount() || ![null, alertTemplateKey].includes(event.key)) return;
+    loadAlertTemplate();
+    if (!alertLog?.trend?.comparison) return;
+    const comparison = alertLog.trend.comparison;
+    renderCustomTemplateFields(comparison);
+    if (comparison.report) updateAlertExport(comparison, comparison.report);
+    if (!policy.alertTemplateMessage) comparison.templateNotice.textContent = '已同步其他标签页的自定义字段；未保存的选择已替换。';
+  }
+
   function fillAlerts(alerts) {
     if (!element('settingsAuditPreferences')) return;
     element('settingsAuditThreshold').value = String(alerts.threshold);
@@ -397,6 +473,8 @@
     auditHistory.length = auditSequence = 0;
     policy = { key, owner: authEpoch, accountId: String(state.me?.id || ''), days: 0, snapshot: null, recoverySeconds: '60' };
     loadAlerts();
+    loadAlertTemplate();
+    if (alertLog) renderCustomTemplateFields(alertLog.trend.comparison);
     mountRecoveryPreference();
     auditNotice('');
     const days = element('settingsAuditDays');
@@ -502,6 +580,29 @@
     file.accept = '.json,application/json';
     file.id = 'settingsReminderImportFile';
     file.setAttribute('aria-describedby', 'settingsReminderTransferHelp settingsReminderTransferStatus');
+    const resolutions = document.createElement('fieldset');
+    resolutions.className = 'settings-reminder-resolutions';
+    resolutions.hidden = true;
+    const legend = document.createElement('legend');
+    legend.textContent = '逐项处理与本机偏好不同的值';
+    resolutions.appendChild(legend);
+    const choices = {};
+    for (const [key, labelText] of [['node', '改名撤销提醒'], ['audit', '审计撤销提醒']]) {
+      const label = document.createElement('label');
+      label.textContent = labelText;
+      const select = document.createElement('select');
+      select.className = 'input select';
+      select.dataset.reminderConflict = key;
+      for (const [value, text] of [['import', '使用导入文件'], ['local', '保留本机']]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
+      }
+      label.appendChild(select);
+      resolutions.appendChild(label);
+      choices[key] = select;
+    }
     const apply = document.createElement('button');
     apply.type = 'button';
     apply.className = 'btn btn-primary';
@@ -515,17 +616,18 @@
     status.id = 'settingsReminderTransferStatus';
     status.setAttribute('role', 'status');
     actions.append(exportButton, label, file, apply);
-    box.append(summary, help, actions, preview, status);
+    box.append(summary, help, actions, resolutions, preview, status);
     panel.appendChild(box);
     const keys = reminderStorageKeys(active.accountId);
     const isCurrent = () => active === policy && sameAuditAccount();
-    const transfer = { file, apply, plan: null, request: 0, changed() {
+    const transfer = { file, apply, choices, resolutions, plan: null, request: 0, changed() {
       if (transfer.plan) invalidate('本机提醒偏好已更改，请重新选择文件核对。');
     } };
     active.reminderTransfer = transfer;
     const invalidate = message => {
       transfer.plan = null;
       apply.disabled = true;
+      resolutions.hidden = true;
       preview.textContent = '';
       status.textContent = message;
     };
@@ -567,8 +669,10 @@
       try {
         const node = storedReminder(keys.node), audit = storedReminder(keys.audit);
         transfer.plan = { data, node, audit };
+        choices.node.value = choices.audit.value = 'import';
+        resolutions.hidden = false;
         const describe = seconds => seconds === '0' ? '关闭' : `提前 ${seconds} 秒`;
-        preview.textContent = `改名提醒 ${describe(node)} → ${describe(data.nodeCleanupSeconds)}。审计提醒 ${describe(audit)} → ${describe(data.auditCleanupSeconds)}。`;
+        preview.textContent = `改名提醒 ${describe(node)} → ${describe(data.nodeCleanupSeconds)}。审计提醒 ${describe(audit)} → ${describe(data.auditCleanupSeconds)}。左侧为本机值，右侧为文件值，请逐项选择。`;
         status.textContent = '请核对后确认应用。';
         apply.disabled = false;
       } catch {
@@ -581,7 +685,20 @@
         invalidate('账号、权限或设置状态已变化，请重新选择文件并核对。');
         return;
       }
-      const writes = [[keys.node, plan.data.nodeCleanupSeconds], [keys.audit, plan.data.auditCleanupSeconds]];
+      if (Object.values(choices).some(choice => !['import', 'local'].includes(choice.value))) {
+        invalidate('取舍选项无效，请重新选择文件核对。');
+        return;
+      }
+      const selectedNode = choices.node.value === 'import' ? plan.data.nodeCleanupSeconds : plan.node;
+      const selectedAudit = choices.audit.value === 'import' ? plan.data.auditCleanupSeconds : plan.audit;
+      const writes = [
+        ...(choices.node.value === 'import' ? [[keys.node, selectedNode]] : []),
+        ...(choices.audit.value === 'import' ? [[keys.audit, selectedAudit]] : []),
+      ];
+      if (!writes.length) {
+        invalidate('已保留两项本机偏好，没有写入文件中的值。');
+        return;
+      }
       const previous = [];
       try {
         const storage = globalThis.localStorage;
@@ -602,9 +719,11 @@
         invalidate('无法保存提醒偏好，已尝试恢复原值，请刷新核对。');
         return;
       }
-      active.syncReminder(plan.data.auditCleanupSeconds);
-      globalThis.SubHubNodeBatchEdit?.remindersChanged?.();
-      invalidate('已应用到当前账号本机，并更新当前页面的提醒。');
+      if (choices.audit.value === 'import') active.syncReminder(selectedAudit);
+      if (choices.node.value === 'import') globalThis.SubHubNodeBatchEdit?.remindersChanged?.();
+      invalidate(choices.node.value === 'local' || choices.audit.value === 'local'
+        ? '已按逐项选择应用偏好；选择保留的本机值未写入。'
+        : '已应用到当前账号本机，并更新当前页面的提醒。');
       file.focus();
     });
   }
@@ -870,6 +989,7 @@
     if (policy.reminderTransfer) {
       policy.reminderTransfer.file.disabled = select.disabled;
       policy.reminderTransfer.apply.disabled = select.disabled || !policy.reminderTransfer.plan;
+      for (const choice of Object.values(policy.reminderTransfer.choices)) choice.disabled = select.disabled;
     }
     for (const button of policy.presets.values()) button.disabled = select.disabled;
     const days = Number(select.value);
@@ -967,11 +1087,27 @@
     if (key === 'full') return report;
     const select = (row, fields) => Object.fromEntries(fields.map(field => [field, row[field]]));
     return {
-      schema: 'subhub.settings-alert-comparison-template.v1', template: key,
+      schema: key === 'custom' ? 'subhub.settings-alert-comparison-custom.v1' : 'subhub.settings-alert-comparison-template.v1', template: key,
       ...select(report, alertScopeFields), direction: report.direction,
       periods: report.periods.map(period => select(period, template.fields)),
       delta: report.delta && select(report.delta, template.delta),
     };
+  }
+
+  function selectedAlertTemplate(key, comparison) {
+    return key === 'custom' ? { label: '自定义字段',
+      fields: comparison.fieldInputs.filter(input => input.checked).map(input => input.value),
+      delta: comparison.deltaInputs.filter(input => input.checked).map(input => input.value),
+    } : alertExportTemplates.get(key);
+  }
+
+  function renderCustomTemplateFields(comparison) {
+    for (const input of comparison.fieldInputs) input.checked = customAlertTemplate.fields.includes(input.value);
+    for (const input of comparison.deltaInputs) input.checked = customAlertTemplate.delta.includes(input.value);
+    comparison.saveTemplate.disabled = !sameAuditAccount() || !alertTemplateKey;
+    comparison.resetTemplate.disabled = !sameAuditAccount();
+    comparison.templateKey = alertTemplateKey;
+    comparison.templateNotice.textContent = policy?.alertTemplateMessage || '';
   }
 
   function alertComparisonCsv(report, template) {
@@ -993,9 +1129,9 @@
       return;
     }
     const key = comparison.picker.value;
-    const template = alertExportTemplates.get(key);
-    if (!template) {
-      comparison.status.textContent = '请选择有效的告警对比导出模板。';
+    const template = selectedAlertTemplate(key, comparison);
+    if (!template || !template.fields.length) {
+      comparison.status.textContent = '请选择有效的告警对比导出模板，周期字段至少保留一项。';
       return;
     }
     try {
@@ -1013,6 +1149,7 @@
     comparison.report = report;
     status.textContent = '';
     fields.hidden = !report;
+    comparison.editor.hidden = !report || picker.value !== 'custom';
     if (!report) {
       picker.value = 'full';
       columns.textContent = '';
@@ -1020,7 +1157,7 @@
       scope.textContent = '';
       return;
     }
-    const template = alertExportTemplates.get(picker.value);
+    const template = selectedAlertTemplate(picker.value, comparison);
     if (!template) {
       scope.textContent = '模板无效，请重新选择。';
       columns.textContent = '';
@@ -1028,9 +1165,13 @@
       return;
     }
     const description = picker.value === 'full' ? '导出完整周期汇总' : picker.value === 'brief'
-      ? '仅保留告警数、占比及其差值，不含记录总数和覆盖量' : '保留覆盖量、记录数、告警数及告警数差值，不含占比';
+      ? '仅保留告警数、占比及其差值，不含记录总数和覆盖量' : picker.value === 'coverage'
+        ? '保留覆盖量、记录数、告警数及告警数差值，不含占比'
+        : '仅导出下方勾选的周期与差值字段';
     scope.textContent = `${report.field} · ${report.category} · ${report.direction}。${description}，不受历史下钻影响。UTC 截止时间不含在内，缺失指标和差值留空。`;
     columns.textContent = alertComparisonColumns(template).join(', ');
+    for (const button of actions.children) button.disabled = !template.fields.length;
+    if (!template.fields.length) status.textContent = '自定义模板至少需要一个周期字段。';
     if (actions.children.length) return;
     for (const format of ['json', 'csv']) {
       const button = document.createElement('button');
@@ -1039,6 +1180,7 @@
       button.dataset.alertExport = format;
       button.textContent = `导出告警对比 ${format.toUpperCase()}`;
       button.setAttribute('aria-describedby', scope.id);
+      button.disabled = !template.fields.length;
       button.addEventListener('click', () => {
         if (actions.contains(button)) exportAlertComparison(comparison, format);
       });
@@ -1089,21 +1231,111 @@
       option.textContent = template.label;
       picker.appendChild(option);
     }
+    const customOption = document.createElement('option');
+    customOption.value = 'custom';
+    customOption.textContent = '自定义字段';
+    picker.appendChild(customOption);
     picker.value = 'full';
     const preview = document.createElement('details');
     const summary = document.createElement('summary');
     summary.textContent = '预览导出列（JSON 按周期分层）';
     const columns = document.createElement('code');
     preview.append(summary, columns);
-    fields.append(label, picker, preview);
+    const editor = document.createElement('fieldset');
+    editor.className = 'settings-alert-custom-editor';
+    editor.setAttribute('aria-describedby', 'settingsAlertCustomHelp settingsAlertCustomStatus');
+    const editorTitle = document.createElement('legend');
+    editorTitle.textContent = '自定义告警导出字段';
+    const editorHelp = document.createElement('p');
+    editorHelp.id = 'settingsAlertCustomHelp';
+    editorHelp.textContent = '勾选后实时预览并用于本次导出；周期字段至少保留一项，差值可不选。保存后按当前账号在本机复用，跨标签页同步。';
+    const templateNotice = document.createElement('p');
+    templateNotice.id = 'settingsAlertCustomStatus';
+    templateNotice.setAttribute('role', 'status');
+    const fieldInputs = [], deltaInputs = [];
+    const addChoice = (field, group, target) => {
+      const choice = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = field;
+      const name = fieldNames[field] || ({ period: '周期名称', start_utc: 'UTC 起始', end_exclusive_utc: 'UTC 截止（不含）',
+        covered_units: '覆盖时间桶', records: '记录数', alerts: '告警数', alert_percent: '告警比例', percentage_points: '百分点' })[field] || field;
+      const text = document.createElement('span');
+      text.textContent = name;
+      choice.append(input, text);
+      group.appendChild(choice);
+      target.push(input);
+    };
+    const periodGroup = document.createElement('div');
+    periodGroup.className = 'settings-alert-custom-choices';
+    periodGroup.setAttribute('role', 'group');
+    periodGroup.setAttribute('aria-label', '周期字段');
+    const deltaGroup = document.createElement('div');
+    deltaGroup.className = 'settings-alert-custom-choices';
+    deltaGroup.setAttribute('role', 'group');
+    deltaGroup.setAttribute('aria-label', '差值字段');
+    for (const field of alertPeriodFields) addChoice(field, periodGroup, fieldInputs);
+    for (const field of alertDeltaFields) addChoice(field, deltaGroup, deltaInputs);
+    const saveTemplate = document.createElement('button');
+    saveTemplate.type = 'button';
+    saveTemplate.className = 'btn btn-ghost btn-sm';
+    saveTemplate.textContent = '保存此自定义模板';
+    const resetTemplate = document.createElement('button');
+    resetTemplate.type = 'button';
+    resetTemplate.className = 'btn btn-ghost btn-sm';
+    resetTemplate.textContent = '恢复完整字段';
+    const periodTitle = document.createElement('h5');
+    periodTitle.textContent = '周期字段';
+    const deltaTitle = document.createElement('h5');
+    deltaTitle.textContent = '对比差值';
+    editor.append(editorTitle, editorHelp, periodTitle, periodGroup, deltaTitle, deltaGroup, saveTemplate, resetTemplate, templateNotice);
+    fields.append(label, picker, editor, preview);
     const actions = document.createElement('div');
     actions.className = 'settings-alert-exports';
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
     section.append(controls, periods, difference, hint, scope, fields, actions, status);
-    const comparison = { section, baseline, periods, difference, scope, fields, picker, columns, actions, status };
+    const comparison = { section, baseline, periods, difference, scope, fields, picker, columns, actions, status,
+      editor, fieldInputs, deltaInputs, saveTemplate, resetTemplate, templateNotice, templateKey: alertTemplateKey };
+    renderCustomTemplateFields(comparison);
     picker.addEventListener('change', () => {
       if (sameAuditAccount() && comparison.report) updateAlertExport(comparison, comparison.report);
+      editor.hidden = picker.value !== 'custom';
+    });
+    editor.hidden = true;
+    for (const input of [...fieldInputs, ...deltaInputs]) input.addEventListener('change', () => {
+      if (!sameAuditAccount()) return;
+      if (picker.value !== 'custom') picker.value = 'custom';
+      editor.hidden = false;
+      templateNotice.textContent = '字段选择尚未保存，本次导出将使用当前勾选。';
+      if (comparison.report) updateAlertExport(comparison, comparison.report);
+    });
+    saveTemplate.addEventListener('click', () => {
+      if (!sameAuditAccount()) return;
+      const nextFields = fieldInputs.filter(input => input.checked).map(input => input.value);
+      if (!nextFields.length) {
+        templateNotice.textContent = '自定义模板至少需要一个周期字段。';
+        fieldInputs[0].focus();
+        return;
+      }
+      if (saveAlertTemplate(comparison)) {
+        editor.hidden = false;
+        picker.value = 'custom';
+        if (comparison.report) updateAlertExport(comparison, comparison.report);
+        saveTemplate.focus();
+      }
+    });
+    resetTemplate.addEventListener('click', () => {
+      if (!sameAuditAccount()) return;
+      for (const input of fieldInputs) input.checked = true;
+      for (const input of deltaInputs) input.checked = true;
+      if (saveAlertTemplate(comparison)) {
+        customAlertTemplate = { fields: [...alertPeriodFields], delta: [...alertDeltaFields] };
+        renderCustomTemplateFields(comparison);
+        if (picker.value === 'custom' && comparison.report) updateAlertExport(comparison, comparison.report);
+        templateNotice.textContent = '已恢复完整字段，并清除本机自定义配置。';
+        resetTemplate.focus();
+      }
     });
     return comparison;
   }
@@ -1769,7 +2001,10 @@
     auditDeps = options;
     if (!search) {
       search = element('settingsSearch');
-      window.addEventListener('storage', syncStoredReminder);
+      window.addEventListener('storage', event => {
+        syncStoredReminder(event);
+        syncAlertTemplate(event);
+      });
       const page = element('page-settings');
       groupSections(page);
       element('settingsSearchBar').hidden = false;
@@ -1829,6 +2064,10 @@
     element('settingsAuditPolicy')?.querySelector('.settings-reminder-transfer')?.remove();
     policy?.reminder?.remove();
     policy = null;
+    alertTemplateKey = '';
+    alertTemplateSnapshot = null;
+    customAlertTemplate = { fields: [...alertPeriodFields], delta: [...alertDeltaFields] };
+    if (alertLog) renderCustomTemplateFields(alertLog.trend.comparison);
     auditHistory.length = auditSequence = 0;
     auditNotice('');
     auditDeps = {};
