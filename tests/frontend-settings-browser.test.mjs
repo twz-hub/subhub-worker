@@ -2218,7 +2218,7 @@ test('chart sharing statistics count successful actions, separate library action
   const savedTemplates = storage.getItem('subhub.reminder-chart-template-library.v1.admin%20one');
   assert.ok(![...storage.data.keys()].some(key => key.includes('share-stats')));
 
-  const clear = stats.querySelector('button');
+  const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
   clear.dispatch('click');
   assert.match(clear.textContent, /再次确认/);
   clear.dispatch('click');
@@ -2286,6 +2286,90 @@ test('chart sharing trend buckets successful sources in UTC hours and days', asy
   assert.match(trend.querySelector('[aria-live="polite"]').textContent, /2026-04-25 至 2026-05-01 UTC/);
 });
 
+test('chart sharing trend JSON export follows the selected metric, fills empty UTC hours and contains aggregates only', async () => {
+  const { view, chart, copy } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  const [csv, json] = trend.querySelectorAll('button');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  metric.value = 'generated';
+  metric.dispatch('change');
+  assert.equal(json.disabled, false);
+  json.dispatch('click');
+
+  assert.equal(view.downloads.length, 1);
+  assert.match(view.downloads[0].name, /^subhub-chart-share-trend-hours-generated-\d{4}-\d{2}-\d{2}\.json$/);
+  const report = JSON.parse(await view.downloads[0].blob.text());
+  assert.deepEqual(Object.keys(report), ['schema', 'range', 'metric', 'metric_label', 'timezone', 'exported_at_utc', 'buckets']);
+  assert.equal(report.schema, 'subhub.chart-share-trend.v1');
+  assert.equal(report.range, 'hours');
+  assert.equal(report.metric, 'generated');
+  assert.equal(report.timezone, 'UTC');
+  assert.equal(report.buckets.length, 6);
+  assert.deepEqual(report.buckets.map(bucket => bucket.count), [0, 0, 0, 0, 0, 1]);
+  assert.ok(report.buckets.every(bucket => Object.keys(bucket).join(',') === 'start_utc,count'));
+  assert.doesNotMatch(await view.downloads[0].blob.text(), /admin one|subhub-reminder-chart|incoming|node/);
+  assert.match(trend.querySelector('[role="status"]').textContent, /已导出.*JSON/);
+  assert.equal(csv.disabled, false);
+  assert.equal(axis.value, 'hours');
+});
+
+test('chart sharing trend CSV export uses the selected day range and exports zero-filled buckets', async () => {
+  const { view, chart, paste } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  const [csv] = trend.querySelectorAll('button');
+  paste('subhub-reminder-chart.v1:percent|green|001');
+  axis.value = 'days';
+  axis.dispatch('change');
+  metric.value = 'compared';
+  metric.dispatch('change');
+  csv.dispatch('click');
+
+  assert.equal(view.downloads.length, 1);
+  assert.match(view.downloads[0].name, /^subhub-chart-share-trend-days-compared-\d{4}-\d{2}-\d{2}\.csv$/);
+  const report = await view.downloads[0].blob.text();
+  assert.ok(report.startsWith('range,metric,metric_label,timezone,start_utc,count\r\n'));
+  const rows = report.trimEnd().split('\r\n').slice(1).map(row => row.split(','));
+  assert.equal(rows.length, 7);
+  assert.ok(rows.every(row => row[0] === 'days' && row[1] === 'compared' && row[3] === 'UTC'));
+  assert.deepEqual(rows.map(row => Number(row[5])), [0, 0, 0, 0, 0, 0, 1]);
+  assert.match(trend.querySelector('[role="status"]').textContent, /按日.*CSV/);
+});
+
+test('chart sharing trend exports reject cleared snapshots and remain retryable after download errors', async () => {
+  const { view, chart, copy } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const trend = stats.querySelector('.settings-chart-share-trend');
+  const [, json] = trend.querySelectorAll('button');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  const originalCreate = view.context.URL.createObjectURL;
+  view.context.URL.createObjectURL = blob => {
+    const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
+    clear.dispatch('click');
+    clear.dispatch('click');
+    return originalCreate(blob);
+  };
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.match(trend.querySelector('[role="status"]').textContent, /筛选已变化|过期数据/);
+  assert.equal(json.disabled, true);
+
+  view.context.URL.createObjectURL = () => { throw new Error('download unavailable'); };
+  await copy.events.click();
+  assert.equal(json.disabled, false);
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.match(trend.querySelector('[role="status"]').textContent, /未能下载.*重试/);
+
+  view.context.URL.createObjectURL = originalCreate;
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 1);
+  assert.match(trend.querySelector('[role="status"]').textContent, /已导出.*JSON/);
+});
+
 test('clearing chart sharing statistics resets trend controls and ignores pending clipboard results', async () => {
   const { view, chart, copy } = chartSharing();
   const stats = chart.editor.querySelector('.settings-chart-share-stats');
@@ -2298,7 +2382,7 @@ test('clearing chart sharing statistics resets trend controls and ignores pendin
   axis.dispatch('change');
   metric.value = 'generated';
   metric.dispatch('change');
-  const clear = stats.querySelector('button');
+  const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
   clear.dispatch('click');
   clear.dispatch('click');
   assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');

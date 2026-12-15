@@ -806,33 +806,106 @@
     metric.setAttribute('aria-label', '分享趋势指标');
     metric.appendChild(settingsOption('all', '全部分项'));
     for (const group of chartShareMetricGroups) metric.appendChild(settingsOption(group.key, group.label));
-    controls.append(axis, metric);
+    const csvExport = settingsButton('导出 CSV');
+    const jsonExport = settingsButton('导出 JSON');
+    const exportControls = document.createElement('div');
+    exportControls.className = 'settings-chart-share-exports';
+    exportControls.setAttribute('aria-label', '导出当前分享趋势');
+    exportControls.append(csvExport, jsonExport);
+    controls.append(axis, metric, exportControls);
     const summary = document.createElement('p');
     summary.setAttribute('aria-live', 'polite');
     summary.setAttribute('aria-atomic', 'true');
+    const exportStatus = document.createElement('p');
+    exportStatus.className = 'settings-chart-share-export-status';
+    exportStatus.setAttribute('role', 'status');
+    exportStatus.setAttribute('aria-live', 'polite');
+    exportStatus.setAttribute('aria-atomic', 'true');
     const bars = document.createElement('dl');
     bars.className = 'settings-chart-share-periods';
-    section.append(heading, hint, controls, summary, bars);
+    section.append(heading, hint, controls, summary, exportStatus, bars);
+
+    function selectedRange() {
+      const choice = chartShareWindows.find(candidate => candidate.key === axis.value) || chartShareWindows[0];
+      const group = chartShareMetricGroups.find(candidate => candidate.key === metric.value);
+      return { ...choice, group, periods: metrics.periods[choice.key] };
+    }
+    function binsFor(choice) {
+      if (!choice.periods.size) return [];
+      const last = Math.max(...choice.periods.keys());
+      return Array.from({ length: choice.size }, (_, index) => {
+        const start = last - (choice.size - 1 - index) * choice.unit;
+        return { start, count: choice.periods.has(start) ? chartShareCount(choice.periods.get(start), choice.group) : 0 };
+      });
+    }
+    function stateSignature() {
+      const choice = selectedRange();
+      const periods = [...choice.periods.entries()].sort(([left], [right]) => left - right)
+        .map(([start, counts]) => [start, ...chartShareMetricFields.map(field => counts[field])]);
+      return JSON.stringify([chartShareMetricState === metrics, metrics.generation, choice.key, metric.value, periods]);
+    }
+    function csvValue(value) {
+      const text = String(value);
+      return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    }
+    function exportTrend(format) {
+      if (chartShareMetricState !== metrics || !metrics.periods[selectedRange().key].size) {
+        exportStatus.textContent = '当前分享趋势已失效或暂无成功操作，未生成文件。';
+        return;
+      }
+      const signature = stateSignature();
+      const choice = selectedRange();
+      const label = choice.group?.label || '全部分项';
+      const buckets = binsFor(choice).map(bin => ({ start_utc: new Date(bin.start).toISOString(), count: bin.count }));
+      const content = format === 'csv'
+        ? `\ufeff${['range', 'metric', 'metric_label', 'timezone', 'start_utc', 'count'].join(',')}\r\n${buckets.map(bucket => [choice.key, metric.value, label, 'UTC', bucket.start_utc, bucket.count].map(csvValue).join(',')).join('\r\n')}\r\n`
+        : JSON.stringify({
+          schema: 'subhub.chart-share-trend.v1',
+          range: choice.key,
+          metric: metric.value,
+          metric_label: label,
+          timezone: 'UTC',
+          exported_at_utc: new Date().toISOString(),
+          buckets,
+        }, null, 2);
+      let url = '';
+      try {
+        const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+        url = URL.createObjectURL(new Blob([content], { type }));
+        if (stateSignature() !== signature) {
+          exportStatus.textContent = '趋势或筛选已变化，未下载过期数据；请重新导出。';
+          return;
+        }
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `subhub-chart-share-trend-${choice.key}-${metric.value}-${new Date().toISOString().slice(0, 10)}.${format}`;
+        link.click();
+        exportStatus.textContent = `已导出 ${choice.key === 'hours' ? '按小时' : '按日'} · ${label} 的 ${format.toUpperCase()} 趋势文件。`;
+      } catch {
+        exportStatus.textContent = '趋势文件未能下载，请检查浏览器下载设置后重试。';
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    }
 
     function reset() {
       axis.value = 'hours';
       metric.value = 'all';
     }
     function render() {
-      const { key, unit, size } = chartShareWindows.find(choice => choice.key === axis.value) || chartShareWindows[0];
-      const group = chartShareMetricGroups.find(choice => choice.key === metric.value);
-      const periods = metrics.periods[key];
+      const choice = selectedRange();
+      const { key, group, periods } = choice;
       bars.replaceChildren();
+      exportStatus.textContent = '';
+      csvExport.disabled = jsonExport.disabled = !periods.size || chartShareMetricState !== metrics;
       if (!periods.size) {
         summary.textContent = '本页暂无成功操作，分享后会自动更新趋势。';
         return;
       }
-      const last = Math.max(...periods.keys());
-      const bins = Array.from({ length: size }, (_, index) => {
-        const start = last - (size - 1 - index) * unit;
-        const iso = new Date(start).toISOString();
+      const bins = binsFor(choice).map(bin => {
+        const iso = new Date(bin.start).toISOString();
         const time = key === 'hours' ? iso.slice(0, 16).replace('T', ' ') : iso.slice(0, 10);
-        return { time, count: periods.has(start) ? chartShareCount(periods.get(start), group) : 0 };
+        return { time, count: bin.count };
       });
       const total = bins.reduce((sum, bin) => sum + bin.count, 0);
       const peak = Math.max(...bins.map(bin => bin.count));
@@ -856,6 +929,8 @@
     }
     axis.addEventListener('change', render);
     metric.addEventListener('change', render);
+    csvExport.addEventListener('click', () => exportTrend('csv'));
+    jsonExport.addEventListener('click', () => exportTrend('json'));
     reset();
     return { section, render, reset };
   }

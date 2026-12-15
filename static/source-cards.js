@@ -25,6 +25,12 @@
   const REPORT_TEMPLATE_LIBRARY_SCHEMA = 'subhub.report-template-library.v1';
   const REPORT_TEMPLATE_LIBRARY_LIMIT = 12;
   const REPORT_TEMPLATE_LIBRARY_SIZE = 4096;
+  const REPORT_SHARE_REGISTRY_SCHEMA = 'subhub.report-share-registry.v1';
+  const REPORT_SHARE_REGISTRY_LIMIT = 12;
+  const REPORT_SHARE_REGISTRY_SIZE = 32 * 1024;
+  const REPORT_COMPARISON_HISTORY_SCHEMA = 'subhub.group-health-comparison-history.v1';
+  const REPORT_COMPARISON_HISTORY_LIMIT = 8;
+  const REPORT_COMPARISON_HISTORY_SIZE = 24 * 1024;
   const REPORT_FILTER_PRESET_SCHEMA = 'subhub.report-filter-presets.v1';
   const REPORT_FILTER_PRESET_LIMIT = 8;
   const REPORT_FILTER_PRESET_SIZE = 4096;
@@ -36,6 +42,7 @@
   const BULK_HISTORY_SIZE = 24 * 1024;
   const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
   const UNDO_REMINDER_SCHEMA = 'subhub.report-template-undo-reminders.v1';
+  const UNDO_REMINDER_SHARE_PREFIX = 'subhub-undo-reminder.v1:';
   const UNDO_EXPORT_HISTORY_LIMIT = 10;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
   const REPORT_RATES = ['status', 'health_percent'];
@@ -972,7 +979,68 @@
     const reload = action('trend-preferences-reload', '重新读取已保存偏好', preferenceStatus);
     const defaults = action('trend-preferences-defaults', '恢复默认（全部关闭）', preferenceStatus);
     preferenceActions.append(save, reload, defaults);
-    preferences.append(preferenceTitle, preferenceHelp, indicators, preferenceActions, preferenceStatus);
+    const preferenceSync = create('details');
+    preferenceSync.className = 'source-card-preference-sync';
+    const preferenceSyncTitle = create('summary');
+    preferenceSyncTitle.textContent = '跨设备同步提醒偏好';
+    const preferenceSyncHelp = create('p');
+    preferenceSyncHelp.textContent = '同步码只包含周期和三项提醒阈值，不含账号、趋势或撤销记录。接收后先预览并确认；应用只更改本页草稿，仍需单独保存。';
+    const preferenceSyncActions = create('div');
+    preferenceSyncActions.className = 'source-card-preference-sync-actions';
+    const preferenceSyncExport = create('button');
+    preferenceSyncExport.type = 'button';
+    preferenceSyncExport.className = 'btn btn-ghost btn-sm';
+    preferenceSyncExport.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-export';
+    preferenceSyncExport.textContent = '生成本页同步码';
+    const preferenceSyncCopy = create('button');
+    preferenceSyncCopy.type = 'button';
+    preferenceSyncCopy.className = 'btn btn-ghost btn-sm';
+    preferenceSyncCopy.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-copy';
+    preferenceSyncCopy.textContent = '复制同步码';
+    const preferenceSyncOutputLabel = create('label');
+    preferenceSyncOutputLabel.textContent = '本页提醒偏好同步码';
+    const preferenceSyncOutput = create('textarea');
+    preferenceSyncOutput.className = 'input';
+    preferenceSyncOutput.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-output';
+    preferenceSyncOutput.setAttribute('aria-label', '只读的提醒偏好同步码');
+    preferenceSyncOutput.readOnly = true;
+    preferenceSyncOutput.rows = 2;
+    preferenceSyncOutput.spellcheck = false;
+    preferenceSyncOutput.maxLength = 1024;
+    preferenceSyncOutputLabel.appendChild(preferenceSyncOutput);
+    const preferenceSyncInputLabel = create('label');
+    preferenceSyncInputLabel.textContent = '粘贴其他设备的提醒偏好同步码';
+    const preferenceSyncInput = create('textarea');
+    preferenceSyncInput.className = 'input';
+    preferenceSyncInput.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-input';
+    preferenceSyncInput.setAttribute('aria-label', '粘贴其他设备的提醒偏好同步码');
+    preferenceSyncInput.rows = 2;
+    preferenceSyncInput.maxLength = 1024;
+    preferenceSyncInput.spellcheck = false;
+    preferenceSyncInput.autocomplete = 'off';
+    preferenceSyncInputLabel.appendChild(preferenceSyncInput);
+    const preferenceSyncPreviewButton = create('button');
+    preferenceSyncPreviewButton.type = 'button';
+    preferenceSyncPreviewButton.className = 'btn btn-ghost btn-sm';
+    preferenceSyncPreviewButton.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-preview';
+    preferenceSyncPreviewButton.textContent = '预览同步差异';
+    const preferenceSyncApply = create('button');
+    preferenceSyncApply.type = 'button';
+    preferenceSyncApply.className = 'btn btn-ghost btn-sm';
+    preferenceSyncApply.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-apply';
+    preferenceSyncApply.textContent = '应用到本页草稿';
+    preferenceSyncApply.disabled = true;
+    const preferenceSyncPreview = create('div');
+    preferenceSyncPreview.className = 'source-card-preference-sync-preview';
+    preferenceSyncPreview.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-preview-result';
+    preferenceSyncPreview.setAttribute('aria-live', 'polite');
+    const preferenceSyncStatus = create('span');
+    preferenceSyncStatus.setAttribute('role', 'status');
+    preferenceSyncStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-preference-status';
+    preferenceSyncActions.append(preferenceSyncExport, preferenceSyncCopy, preferenceSyncPreviewButton, preferenceSyncApply);
+    preferenceSync.append(preferenceSyncTitle, preferenceSyncHelp, preferenceSyncActions,
+      preferenceSyncOutputLabel, preferenceSyncInputLabel, preferenceSyncPreview, preferenceSyncStatus);
+    preferences.append(preferenceTitle, preferenceHelp, indicators, preferenceActions, preferenceSync, preferenceStatus);
     trend.append(trendTitle, trendControls, preferences, trendChart, trendStatus, reminder, trendRows);
     panel.append(summary, help, stats, exports.panel, trend, list, status, clear, cancel);
     let displayed;
@@ -984,6 +1052,94 @@
     let savedSettings = defaultSettings();
     let draft = defaultSettings();
     let storedSettings;
+    let preferencePreview;
+
+    function reminderSettingsCode(settings) {
+      return UNDO_REMINDER_SHARE_PREFIX + encodeURIComponent(JSON.stringify({ schema: UNDO_REMINDER_SCHEMA, ...settings }));
+    }
+
+    function parseReminderSettingsCode(code) {
+      if (typeof code !== 'string' || code.length > 1024 || !code.startsWith(UNDO_REMINDER_SHARE_PREFIX)) return null;
+      try {
+        const data = JSON.parse(decodeURIComponent(code.slice(UNDO_REMINDER_SHARE_PREFIX.length)));
+        if (!validSettings(data) || Object.keys(data).some(key => !['schema', 'period', 'limits'].includes(key))) return null;
+        return { period: data.period, limits: { ...data.limits } };
+      } catch { return null; }
+    }
+
+    function reminderSettingsSummary(settings) {
+      const window = settings.period === 'today' ? '仅今日 UTC' : '当前趋势范围';
+      return [`检查范围 · ${window}`,
+        ...[...metrics].map(([metric, label]) => `${label} · ${Number(settings.limits[metric]) ? `单日 ≥ ${settings.limits[metric]}` : '关闭'}`)];
+    }
+
+    function resetPreferencePreview() {
+      preferencePreview = null;
+      preferenceSyncPreview.replaceChildren();
+      preferenceSyncApply.disabled = true;
+    }
+
+    preferenceSyncExport.addEventListener('click', () => {
+      if (!canEdit(preferenceSyncExport)) return;
+      const settings = { period: draft.period, limits: { ...draft.limits } };
+      preferenceSyncOutput.value = reminderSettingsCode(settings);
+      preferenceSyncStatus.textContent = '已生成同步码。码中仅含当前草稿，可复制到另一设备；本页偏好没有写入存储。';
+      preferenceSyncOutput.focus();
+      preferenceSyncOutput.select?.();
+    });
+    preferenceSyncCopy.addEventListener('click', async () => {
+      const code = preferenceSyncOutput.value;
+      if (!canEdit(preferenceSyncCopy) || !code || code !== reminderSettingsCode(draft)) return;
+      try {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (canEdit(preferenceSyncCopy) && preferenceSyncOutput.value === code) preferenceSyncStatus.textContent = '已复制同步码。复制不会保存或发送偏好。';
+      } catch {
+        if (!canEdit(preferenceSyncCopy) || preferenceSyncOutput.value !== code) return;
+        preferenceSyncOutput.focus();
+        preferenceSyncOutput.select?.();
+        preferenceSyncStatus.textContent = '剪贴板不可用，请手动复制已选中的同步码。';
+      }
+    });
+    preferenceSyncInput.addEventListener('input', () => {
+      resetPreferencePreview();
+      preferenceSyncStatus.textContent = preferenceSyncInput.value ? '同步码已更改，请重新预览。' : '';
+    });
+    preferenceSyncPreviewButton.addEventListener('click', () => {
+      if (!canEdit(preferenceSyncPreviewButton)) return;
+      const settings = parseReminderSettingsCode(preferenceSyncInput.value.trim());
+      resetPreferencePreview();
+      if (!settings) {
+        preferenceSyncStatus.textContent = '同步码版本、长度或阈值无效；当前草稿保持不变。';
+        return;
+      }
+      const currentDraft = { period: draft.period, limits: { ...draft.limits } };
+      const before = reminderSettingsSummary(currentDraft);
+      const after = reminderSettingsSummary(settings);
+      preferenceSyncPreview.replaceChildren(...after.map((value, index) => {
+        const line = create('span');
+        line.textContent = `${before[index] === value ? '相同' : `${before[index]} → `}${value}`;
+        if (before[index] !== value) line.className = 'is-changed';
+        return line;
+      }));
+      preferencePreview = { code: preferenceSyncInput.value.trim(), settings, baseline: JSON.stringify(currentDraft) };
+      preferenceSyncApply.disabled = false;
+      preferenceSyncStatus.textContent = '已预览同步差异。确认后只更新本页草稿，不会覆盖已保存偏好。';
+    });
+    preferenceSyncApply.addEventListener('click', () => {
+      if (!canEdit(preferenceSyncApply) || preferenceSyncApply.disabled || !preferencePreview) return;
+      const settings = parseReminderSettingsCode(preferenceSyncInput.value.trim());
+      if (!settings || preferencePreview.code !== preferenceSyncInput.value.trim() ||
+          preferencePreview.baseline !== JSON.stringify(draft)) {
+        resetPreferencePreview();
+        preferenceSyncStatus.textContent = '同步码或本页草稿已变化，请重新预览。';
+        return;
+      }
+      draft = { period: settings.period, limits: { ...settings.limits } };
+      resetPreferencePreview();
+      preferenceSyncStatus.textContent = '已应用同步偏好到本页草稿。需要持久化时，请另行保存提醒偏好。';
+      renderUndoTrend();
+      preferenceSyncTitle.focus();
+    });
 
     function canEdit(control) {
       return current() && !trend.hidden && control.isConnected && !control.disabled && trend.contains(control);
@@ -2454,6 +2610,549 @@
     return `\ufeff${header}\r\n${rows.join('\r\n')}\r\n`;
   }
 
+  function reportShareRegistry(layout, current, candidate, loadCode) {
+    const key = safeId(layout.user) ? `${REPORT_SHARE_REGISTRY_SCHEMA}.${layout.userKey}` : '';
+    const panel = create('details');
+    panel.className = 'source-card-share-registry';
+    const summary = create('summary');
+    summary.textContent = '本机分享码管理';
+    const help = create('p');
+    help.textContent = '仅在本机管理最多 12 个报告模板码，可重命名、复制、重新预览或本机停用。停用和删除不会撤回已发给他人的代码。';
+    const nameLabel = create('label');
+    nameLabel.textContent = '分享码备注（最多 40 字）';
+    const name = create('input');
+    name.className = 'input';
+    name.maxLength = 40;
+    name.autocomplete = 'off';
+    name.dataset.sourceCardRead = 'share-registry-name';
+    nameLabel.appendChild(name);
+    const controls = create('div');
+    controls.className = 'source-card-share-registry-controls';
+    const listLabel = create('label');
+    listLabel.textContent = '本机分享码';
+    const list = create('select');
+    list.className = 'input';
+    list.dataset.sourceCardRead = 'share-registry-list';
+    listLabel.appendChild(list);
+    const status = create('span');
+    status.setAttribute('role', 'status');
+    status.dataset.sourceCardRead = 'share-registry-status';
+    const codeLabel = create('label');
+    codeLabel.textContent = '所选分享码';
+    const codeView = create('textarea');
+    codeView.className = 'input';
+    codeView.dataset.sourceCardRead = 'share-registry-code';
+    codeView.setAttribute('aria-label', '所选报告模板分享码');
+    codeView.readOnly = true;
+    codeView.rows = 2;
+    codeView.spellcheck = false;
+    codeView.maxLength = REPORT_TEMPLATE_SHARE_LIMIT;
+    codeLabel.appendChild(codeView);
+    const makeButton = (kind, text, callback) => {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardRead = `share-registry-${kind}`;
+      button.textContent = text;
+      button.addEventListener('click', callback);
+      controls.appendChild(button);
+      return button;
+    };
+    let entries = [];
+    let snapshot;
+    let pending = '';
+    const selected = () => entries.find(entry => entry.name === list.value);
+    const add = makeButton('add', '收录当前有效分享码', () => {
+      const share = candidate();
+      const clean = safeReportTemplateName(name.value);
+      if (!ready(add) || !share || !clean || clean !== name.value.trim() || entries.length >= REPORT_SHARE_REGISTRY_LIMIT) return;
+      if (entries.some(entry => entry.name.toLocaleLowerCase() === clean.toLocaleLowerCase())) {
+        status.textContent = '备注重名，请换一个名称；原分享码保持不变。';
+        return;
+      }
+      save([...entries, { name: clean, source: share.source, code: share.code, saved_at_utc: new Date().toISOString(), inactive: false }], clean,
+        `已收录“${clean}”的${share.source === 'sent' ? '本机生成' : '收到的'}分享码。`);
+    });
+    const rename = makeButton('rename', '重命名所选', () => {
+      const entry = selected();
+      const clean = safeReportTemplateName(name.value);
+      if (!ready(rename) || !entry || !clean || clean !== name.value.trim()) return;
+      if (entries.some(item => item !== entry && item.name.toLocaleLowerCase() === clean.toLocaleLowerCase())) {
+        status.textContent = '备注重名，请换一个名称。';
+        return;
+      }
+      save(entries.map(item => item === entry ? { ...item, name: clean } : item), clean, `已重命名为“${clean}”。`);
+    });
+    const copy = makeButton('copy', '复制所选分享码', async () => {
+      const entry = selected();
+      if (!ready(copy) || !entry || entry.inactive) return;
+      try {
+        await globalThis.navigator.clipboard.writeText(entry.code);
+        if (ready(copy) && selected() === entry) status.textContent = '已复制本机保存的分享码。复制成功不代表对方已收到。';
+      } catch {
+        if (!ready(copy) || selected() !== entry) return;
+        codeView.focus();
+        codeView.select?.();
+        status.textContent = '剪贴板不可用，请手动复制已选中的分享码。';
+      }
+    });
+    const preview = makeButton('preview', '重新载入并预览', () => {
+      const entry = selected();
+      if (!ready(preview) || !entry || entry.inactive) return;
+      if (!parseReportTemplateShareCode(entry.code)) {
+        status.textContent = '分享码无效，未载入导入框。';
+        return;
+      }
+      loadCode(entry.code);
+      status.textContent = `已载入“${entry.name}”，请在上方重新核对模板预览。`;
+    });
+    const deactivate = makeButton('deactivate', '本机停用', () => {
+      const entry = selected();
+      if (!ready(deactivate) || !entry) return;
+      if (pending !== `toggle:${entry.name}`) {
+        pending = `toggle:${entry.name}`;
+        render(`再次确认本机${entry.inactive ? '启用' : '停用'}“${entry.name}”。不会撤销已发出的副本。`);
+        return;
+      }
+      save(entries.map(item => item === entry ? { ...item, inactive: !item.inactive } : item), entry.name,
+        `已${entry.inactive ? '恢复' : '本机停用'}“${entry.name}”。已发出的代码不受影响。`);
+    });
+    const remove = makeButton('delete', '删除所选', () => {
+      const entry = selected();
+      if (!ready(remove) || !entry) return;
+      if (pending !== `delete:${entry.name}`) {
+        pending = `delete:${entry.name}`;
+        render(`再次确认从本机删除“${entry.name}”。该操作不会撤回已发出的副本。`);
+        return;
+      }
+      save(entries.filter(item => item !== entry), '', `已从本机删除“${entry.name}”。`);
+    });
+    const refresh = makeButton('refresh', '重新读取本机列表', () => {
+      if (!ready(refresh)) return;
+      read('已重新读取本机分享码，原始分享仍有效。');
+    });
+    panel.append(summary, help, nameLabel, listLabel, controls, codeLabel, status);
+    name.addEventListener('input', () => sync());
+
+    function validate(value) {
+      return Array.isArray(value) && value.length <= REPORT_SHARE_REGISTRY_LIMIT &&
+        value.every(entry => entry && Object.keys(entry).length === 5 &&
+          typeof entry.name === 'string' && entry.name === safeReportTemplateName(entry.name) && entry.name.length <= 40 &&
+          ['sent', 'received'].includes(entry.source) && typeof entry.code === 'string' &&
+          entry.code.length <= REPORT_TEMPLATE_SHARE_LIMIT && Boolean(parseReportTemplateShareCode(entry.code)) &&
+          typeof entry.saved_at_utc === 'string' && Number.isFinite(Date.parse(entry.saved_at_utc)) &&
+          new Date(entry.saved_at_utc).toISOString() === entry.saved_at_utc && typeof entry.inactive === 'boolean') &&
+        new Set(value.map(entry => entry.name.toLocaleLowerCase())).size === value.length;
+    }
+
+    function ready(button) {
+      return current() && panel.isConnected && !button.disabled && button.isConnected && panel.contains(button);
+    }
+
+    function sync(message = '') {
+      const locked = !key || snapshot === undefined || !current();
+      const entry = selected();
+      const clean = safeReportTemplateName(name.value);
+      const share = candidate();
+      summary.textContent = `分享码管理 · ${entries.length}/${REPORT_SHARE_REGISTRY_LIMIT}`;
+      list.disabled = locked || !entries.length;
+      name.disabled = locked;
+      add.disabled = locked || !share || !clean || clean !== name.value.trim() || entries.length >= REPORT_SHARE_REGISTRY_LIMIT ||
+        entries.some(item => item.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
+      rename.disabled = locked || !entry || !clean || clean !== name.value.trim() || clean === entry.name ||
+        entries.some(item => item !== entry && item.name.toLocaleLowerCase() === clean.toLocaleLowerCase());
+      copy.disabled = preview.disabled = !entry || entry.inactive || !current();
+      deactivate.disabled = remove.disabled = !entry || !current();
+      deactivate.textContent = entry?.inactive ? '本机重新启用' : '本机停用';
+      codeView.value = entry?.code || '';
+      status.textContent = locked ? '本机分享码库不可用；原数据保留且不会被覆盖。' : message ||
+        (entry ? `${entry.source === 'sent' ? '本机生成' : '收到'} · ${new Date(entry.saved_at_utc).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${entry.inactive ? '本机已停用' : '本机有效'}`
+          : '选择分享码可查看本机记录、再次复制或预览。');
+    }
+
+    function render(message = '', selection = list.value) {
+      list.replaceChildren(...[['', '选择分享码'], ...entries.map(entry => [entry.name,
+        `${entry.inactive ? '已停用' : '有效'} · ${entry.source === 'sent' ? '本机生成' : '收到'} · ${entry.name}`])].map(([value, label]) => {
+        const option = create('option');
+        option.value = value;
+        option.textContent = label;
+        return option;
+      }));
+      list.value = entries.some(entry => entry.name === selection) ? selection : '';
+      name.value = list.value;
+      sync(message);
+    }
+
+    function read(message = '') {
+      try {
+        if (!key) throw new Error();
+        snapshot = globalThis.localStorage.getItem(key);
+        if (snapshot === null) entries = [];
+        else {
+          if (typeof snapshot !== 'string' || snapshot.length > REPORT_SHARE_REGISTRY_SIZE) throw new Error();
+          const data = JSON.parse(snapshot);
+          if (data?.schema !== REPORT_SHARE_REGISTRY_SCHEMA || Object.keys(data).length !== 2 || !validate(data.entries)) throw new Error();
+          entries = data.entries;
+        }
+      } catch {
+        entries = [];
+        snapshot = undefined;
+      }
+      pending = '';
+      render(message, '');
+    }
+
+    function save(next, selection, message) {
+      pending = '';
+      const serialized = JSON.stringify({ schema: REPORT_SHARE_REGISTRY_SCHEMA, entries: next });
+      if (!validate(next) || serialized.length > REPORT_SHARE_REGISTRY_SIZE) {
+        sync('分享码库超出容量或数据无效，原存档保持不变。');
+        return;
+      }
+      try {
+        if (!key || snapshot === undefined || globalThis.localStorage.getItem(key) !== snapshot) {
+          read('检测到其他标签页更新，操作已取消。请核对最新列表后重试。');
+          return;
+        }
+        globalThis.localStorage.setItem(key, serialized);
+      } catch {
+        sync('写入失败，原分享码库保持不变。请检查本机存储权限或容量。');
+        return;
+      }
+      snapshot = serialized;
+      entries = next;
+      render(message, selection);
+    }
+
+    list.addEventListener('change', () => {
+      if (!ready(list)) return;
+      let unchanged = false;
+      try { unchanged = globalThis.localStorage.getItem(key) === snapshot; } catch {}
+      if (!unchanged) {
+        read('检测到其他标签页更新，已载入最新列表。');
+        return;
+      }
+      pending = '';
+      name.value = selected()?.name || '';
+      sync();
+    });
+    name.addEventListener('input', () => { pending = ''; sync(); });
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !pending) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pending = '';
+      sync('已取消本机确认操作。');
+      (selected() ? remove : name).focus();
+    });
+    read();
+    return { panel, refresh: () => sync() };
+  }
+
+  function comparisonHistoryPanel(layout, current, getReport) {
+    const key = safeId(layout.user) ? `${REPORT_COMPARISON_HISTORY_SCHEMA}.${layout.userKey}` : '';
+    const panel = create('details');
+    panel.className = 'source-card-comparison-history';
+    const summary = create('summary');
+    summary.textContent = '本机对比历史';
+    const help = create('p');
+    help.textContent = '保存前需主动命名。每份只保留最近 32 组的健康汇总与 UTC 快照时间，按账号存于本机；不保存来源明细、节点数据或上传的原文件。';
+    const controls = create('div');
+    controls.className = 'source-card-comparison-history-controls';
+    const nameLabel = create('label');
+    nameLabel.textContent = '本次对比名称（最多 40 字）';
+    const name = create('input');
+    name.className = 'input';
+    name.maxLength = 40;
+    name.autocomplete = 'off';
+    name.dataset.sourceCardRead = 'comparison-history-name';
+    nameLabel.appendChild(name);
+    const listLabel = create('label');
+    listLabel.textContent = '已保存的对比';
+    const list = create('select');
+    list.className = 'input';
+    list.dataset.sourceCardRead = 'comparison-history-list';
+    listLabel.appendChild(list);
+    const baselineLabel = create('label');
+    baselineLabel.textContent = '基准历史';
+    const baseline = create('select');
+    baseline.className = 'input';
+    baseline.dataset.sourceCardRead = 'comparison-history-baseline';
+    baselineLabel.appendChild(baseline);
+    const targetLabel = create('label');
+    targetLabel.textContent = '目标历史';
+    const target = create('select');
+    target.className = 'input';
+    target.dataset.sourceCardRead = 'comparison-history-target';
+    targetLabel.appendChild(target);
+    const save = create('button');
+    save.type = 'button';
+    save.className = 'btn btn-ghost btn-sm';
+    save.dataset.sourceCardRead = 'comparison-history-save';
+    save.textContent = '保存本次对比';
+    const compare = create('button');
+    compare.type = 'button';
+    compare.className = 'btn btn-ghost btn-sm';
+    compare.dataset.sourceCardRead = 'comparison-history-compare';
+    compare.textContent = '比较两份历史';
+    const remove = create('button');
+    remove.type = 'button';
+    remove.className = 'btn btn-ghost btn-sm';
+    remove.dataset.sourceCardRead = 'comparison-history-delete';
+    remove.textContent = '删除所选历史';
+    const clear = create('button');
+    clear.type = 'button';
+    clear.className = 'btn btn-ghost btn-sm';
+    clear.dataset.sourceCardRead = 'comparison-history-clear';
+    clear.textContent = '清空全部历史';
+    controls.append(save, compare, remove, clear);
+    const output = create('ol');
+    output.dataset.sourceCardRead = 'comparison-history-result';
+    output.setAttribute('aria-live', 'polite');
+    output.setAttribute('aria-label', '两份历史对比结果');
+    const status = create('span');
+    status.setAttribute('role', 'status');
+    status.dataset.sourceCardRead = 'comparison-history-status';
+    panel.append(summary, help, nameLabel, listLabel, baselineLabel, targetLabel, controls, output, status);
+    let entries = [];
+    let snapshot;
+    let pending = '';
+    const selected = () => entries.find(entry => entry.name === list.value);
+    const record = nameValue => ({
+      name: nameValue,
+      saved_at_utc: new Date().toISOString(),
+      template: REPORT_TEMPLATES.has(layout.trendFile?.template) ? layout.trendFile.template : 'full',
+      file: { ...getReport().file },
+      current: { ...getReport().current },
+      omitted_groups: Math.max(0, getReport().groups.length - 32),
+      groups: getReport().groups.slice(0, 32).map(row => ({
+        group: String(row.group || '').slice(0, 160),
+        group_type: row.group_type,
+        status: row.current?.status || row.status,
+        current: row.current ? Object.fromEntries(SNAPSHOT_FIELDS.map(field => [field, row.current[field]])) : null,
+      })),
+    });
+    const capture = () => {
+      const report = getReport();
+      if (!report || !report.file || !report.current || !Array.isArray(report.groups) || !report.groups.length) return null;
+      const clean = safeReportTemplateName(name.value);
+      if (!clean || clean !== name.value.trim() || entries.length >= REPORT_COMPARISON_HISTORY_LIMIT ||
+          entries.some(entry => entry.name.toLocaleLowerCase() === clean.toLocaleLowerCase())) return null;
+      return record(clean);
+    };
+
+    function validMeta(value) {
+      return value && Object.keys(value).length === 4 && ['csv', 'json'].includes(value.format) &&
+        typeof value.window === 'string' && value.window.length <= 40 && integer(value.sample_index) && value.sample_index > 0 &&
+        (value.observed_at_utc === null || typeof value.observed_at_utc === 'string' && Number.isFinite(Date.parse(value.observed_at_utc)) &&
+          new Date(value.observed_at_utc).toISOString() === value.observed_at_utc);
+    }
+
+    function validCurrentMeta(value) {
+      return value && Object.keys(value).length === 3 && typeof value.window === 'string' && value.window.length <= 40 &&
+        integer(value.sample_index) && value.sample_index > 0 &&
+        (value.observed_at_utc === null || typeof value.observed_at_utc === 'string' && Number.isFinite(Date.parse(value.observed_at_utc)) &&
+          new Date(value.observed_at_utc).toISOString() === value.observed_at_utc);
+    }
+
+    function validSnapshot(value) {
+      if (!value || Object.keys(value).length !== SNAPSHOT_FIELDS.length || !SNAPSHOT_FIELDS.every(field => Object.hasOwn(value, field)) ||
+          !['已评估', '待评估', '缺测'].includes(value.status)) return false;
+      if (value.status === '缺测') return SNAPSHOT_FIELDS.slice(1).every(field => value[field] === null);
+      return integer(value.healthy_sources) && integer(value.assessed_sources) && integer(value.unknown_sources) &&
+        value.healthy_sources <= value.assessed_sources && (value.health_percent === null || integer(value.health_percent) && value.health_percent <= 100) &&
+        (value.assessed_sources ? value.status === '已评估' && value.health_percent !== null : value.status === '待评估' && value.health_percent === null);
+    }
+
+    function validHistory(value) {
+      return Array.isArray(value) && value.length <= REPORT_COMPARISON_HISTORY_LIMIT && value.every(entry =>
+        entry && Object.keys(entry).length === 7 && typeof entry.name === 'string' &&
+        entry.name === safeReportTemplateName(entry.name) && entry.name.length <= 40 &&
+        typeof entry.saved_at_utc === 'string' && Number.isFinite(Date.parse(entry.saved_at_utc)) &&
+        new Date(entry.saved_at_utc).toISOString() === entry.saved_at_utc && REPORT_TEMPLATES.has(entry.template) &&
+        validMeta(entry.file) && validCurrentMeta(entry.current) && integer(entry.omitted_groups) &&
+        Array.isArray(entry.groups) && entry.groups.length <= 32 && entry.groups.every(group =>
+          group && Object.keys(group).length === 4 && typeof group.group === 'string' && group.group.length <= 160 &&
+          ['自动', '自定义'].includes(group.group_type) && ['已评估', '待评估', '缺测', '组名歧义', '未匹配', '空分组', '未勾选'].includes(group.status) &&
+          (group.current === null || validSnapshot(group.current))) &&
+        new Set(entry.groups.map(group => `${group.group_type}:${group.group}`)).size === entry.groups.length) &&
+        new Set(value.map(entry => entry.name.toLocaleLowerCase())).size === value.length;
+    }
+
+    function ready(button) {
+      return current() && panel.isConnected && !button.disabled && button.isConnected && panel.contains(button);
+    }
+
+    function populate(select, selection) {
+      const options = [['', entries.length ? '选择历史' : '暂无已保存历史'], ...entries.map(entry => [entry.name,
+        `${entry.name} · ${entry.saved_at_utc.replace('T', ' ').replace('.000Z', ' UTC')}`])].map(([value, text]) => {
+        const option = create('option');
+        option.value = value;
+        option.textContent = text;
+        return option;
+      });
+      select.replaceChildren(...options);
+      select.value = entries.some(entry => entry.name === selection) ? selection : '';
+    }
+
+    function refresh(message = '') {
+      const locked = !key || snapshot === undefined || !current();
+      const item = selected();
+      const canSave = Boolean(capture());
+      summary.textContent = `对比历史 · ${entries.length}/${REPORT_COMPARISON_HISTORY_LIMIT}`;
+      list.disabled = locked || !entries.length;
+      baseline.disabled = target.disabled = locked || entries.length < 2;
+      save.disabled = locked || !canSave;
+      compare.disabled = locked || !baseline.value || !target.value || baseline.value === target.value;
+      remove.disabled = locked || !item;
+      clear.disabled = locked || !entries.length;
+      status.textContent = locked ? '本机对比历史不可用；原存档保留且不会被覆盖。' : message ||
+        (item ? `已选中“${item.name}” · ${item.groups.length} 组${item.omitted_groups ? `，另有 ${item.omitted_groups} 组未存档` : ''}。` :
+          '历史仅在本机保留；选择两份记录即可查看健康率和计数差异。');
+    }
+
+    function render(message = '', selectedName = list.value, baseName = baseline.value, targetName = target.value) {
+      populate(list, selectedName);
+      populate(baseline, baseName);
+      populate(target, targetName);
+      refresh(message);
+    }
+
+    function read(message = '') {
+      try {
+        if (!key) throw new Error();
+        snapshot = globalThis.localStorage.getItem(key);
+        if (snapshot === null) entries = [];
+        else {
+          if (typeof snapshot !== 'string' || snapshot.length > REPORT_COMPARISON_HISTORY_SIZE) throw new Error();
+          const data = JSON.parse(snapshot);
+          if (data?.schema !== REPORT_COMPARISON_HISTORY_SCHEMA || Object.keys(data).length !== 2 || !validHistory(data.entries)) throw new Error();
+          entries = data.entries;
+        }
+      } catch {
+        entries = [];
+        snapshot = undefined;
+      }
+      pending = '';
+      output.replaceChildren();
+      render(message, '', entries.length > 1 ? entries.at(-2).name : '', entries.at(-1)?.name || '');
+    }
+
+    function write(next, selectedName, message) {
+      pending = '';
+      const serialized = JSON.stringify({ schema: REPORT_COMPARISON_HISTORY_SCHEMA, entries: next });
+      if (!validHistory(next) || serialized.length > REPORT_COMPARISON_HISTORY_SIZE) {
+        refresh('历史条目无效或超出本机容量，原存档保持不变。');
+        return false;
+      }
+      try {
+        if (!key || snapshot === undefined || globalThis.localStorage.getItem(key) !== snapshot) {
+          read('检测到其他标签页更新，操作已取消。已载入最新历史，请重新预览。');
+          return false;
+        }
+        globalThis.localStorage.setItem(key, serialized);
+      } catch {
+        refresh('本机写入失败，原历史保持不变。请检查浏览器存储权限或容量。');
+        return false;
+      }
+      snapshot = serialized;
+      entries = next;
+      output.replaceChildren();
+      render(message, selectedName, next.length > 1 ? next.at(-2).name : '', next.at(-1)?.name || '');
+      return true;
+    }
+
+    function compareEntries() {
+      const from = entries.find(entry => entry.name === baseline.value);
+      const to = entries.find(entry => entry.name === target.value);
+      if (!from || !to || from === to) return;
+      const byKey = entry => new Map(entry.groups.map(group => [`${group.group_type}:${group.group}`, group]));
+      const before = byKey(from);
+      const after = byKey(to);
+      const keys = [...new Set([...before.keys(), ...after.keys()])];
+      output.replaceChildren();
+      for (const keyName of keys) {
+        const left = before.get(keyName);
+        const right = after.get(keyName);
+        const heading = create('strong');
+        const item = create('li');
+        heading.textContent = `${right?.group || left.group} · ${right?.group_type || left.group_type}`;
+        const leftValue = left?.current;
+        const rightValue = right?.current;
+        const details = create('span');
+        const label = value => !value ? '无本页匹配样本' : value.status === '已评估'
+          ? `${value.health_percent}%（健康 ${value.healthy_sources}/${value.assessed_sources}，待评估 ${value.unknown_sources}）`
+          : value.status === '缺测' ? '缺测' : `待评估（健康 ${value.healthy_sources}/${value.assessed_sources}，待评估 ${value.unknown_sources}）`;
+        const delta = create('span');
+        if (leftValue && rightValue && leftValue.status === '已评估' && rightValue.status === '已评估') {
+          const points = rightValue.health_percent - leftValue.health_percent;
+          const signed = value => value > 0 ? `+${value}` : String(value);
+          delta.textContent = `变化 · 健康率 ${signed(points)} 个百分点 · 健康 ${signed(rightValue.healthy_sources - leftValue.healthy_sources)} · 已评估 ${signed(rightValue.assessed_sources - leftValue.assessed_sources)} · 待评估 ${signed(rightValue.unknown_sources - leftValue.unknown_sources)}`;
+        } else delta.textContent = leftValue && rightValue ? '变化 · 至少一侧待评估，健康率差值不计算。' : '变化 · 一侧没有匹配样本。';
+        details.textContent = `基准 · ${label(leftValue)} → 目标 · ${label(rightValue)}`;
+        item.append(heading, details, delta);
+        output.appendChild(item);
+      }
+      if (from.omitted_groups || to.omitted_groups) {
+        const note = create('li');
+        note.textContent = `存档范围有限：基准省略 ${from.omitted_groups} 组，目标省略 ${to.omitted_groups} 组。`;
+        output.appendChild(note);
+      }
+      status.textContent = `已比较“${from.name}”与“${to.name}” · ${keys.length} 组；健康率仅在双方均已评估时计算。`;
+    }
+
+    save.addEventListener('click', () => {
+      const entry = capture();
+      const clean = safeReportTemplateName(name.value);
+      if (!ready(save) || !entry || !clean) return;
+      if (entries.some(item => item.name.toLocaleLowerCase() === clean.toLocaleLowerCase())) {
+        status.textContent = '历史名称重复，请换一个名称。';
+        return;
+      }
+      write([...entries, entry].slice(-REPORT_COMPARISON_HISTORY_LIMIT), clean, `已保存“${clean}”到本机对比历史。`);
+    });
+    list.addEventListener('change', () => {
+      if (!ready(list)) return;
+      name.value = '';
+      output.replaceChildren();
+      refresh();
+    });
+    baseline.addEventListener('change', () => { if (ready(baseline)) { output.replaceChildren(); refresh(); } });
+    target.addEventListener('change', () => { if (ready(target)) { output.replaceChildren(); refresh(); } });
+    compare.addEventListener('click', () => { if (ready(compare)) compareEntries(); });
+    remove.addEventListener('click', () => {
+      const entry = selected();
+      if (!ready(remove) || !entry) return;
+      if (pending !== `remove:${entry.name}`) {
+        pending = `remove:${entry.name}`;
+        refresh(`再次确认删除“${entry.name}”。`);
+        return;
+      }
+      write(entries.filter(item => item !== entry), '', `已删除“${entry.name}”。`);
+    });
+    clear.addEventListener('click', () => {
+      if (!ready(clear)) return;
+      if (pending !== 'clear') {
+        pending = 'clear';
+        refresh('再次确认清空所有本机对比历史。');
+        return;
+      }
+      write([], '', '已清空本机对比历史；已导出的文件不受影响。');
+    });
+    name.addEventListener('input', () => { pending = ''; refresh(); });
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !pending) return;
+      const returnControl = pending === 'clear' ? clear : remove;
+      event.preventDefault();
+      event.stopPropagation();
+      pending = '';
+      refresh('已取消删除。');
+      returnControl.focus();
+    });
+    read();
+    return { panel, refresh };
+  }
+
   function comparisonRisk({ current, status }) {
     if (!current) return '';
     const reasons = [];
@@ -2640,6 +3339,8 @@
     let selectedReport;
     let importedTemplate = null;
     let shareCodeTemplate = '';
+    const comparisonHistory = comparisonHistoryPanel(layout, current, () => sourceReport);
+    section.appendChild(comparisonHistory.panel);
     const templateLibrary = reportTemplateLibrary(layout, current, templateKey => {
       if (!sourceReport?.groups.some(row => row.current && row.status !== '空分组')) return false;
       layout.trendFile.template = templateKey;
@@ -2648,11 +3349,28 @@
       return true;
     }, copyTemplateCode, () => validatedImport());
     shareDetails.appendChild(templateLibrary.library);
+    const shareRegistry = reportShareRegistry(layout, () => current() && !pending, () => {
+      const generated = shareCode.value;
+      if (generated && generated === reportTemplateShareCode(shareCodeTemplate) && parseReportTemplateShareCode(generated)) {
+        return { code: generated, source: 'sent' };
+      }
+      const received = String(importCode.value || '').trim();
+      const parsed = parseReportTemplateShareCode(received);
+      if (parsed && importedTemplate?.template === parsed.template) return { code: received, source: 'received' };
+      return null;
+    }, code => {
+      importCode.value = code;
+      importCode.dispatch('input');
+      previewImport.click();
+      importCode.focus();
+    });
+    shareDetails.appendChild(shareRegistry.panel);
     function syncSharing() {
       const matched = Boolean(sourceReport?.groups.some(row => row.current && row.status !== '空分组'));
       const locked = !layout.trendFile || pending;
       applyImport.disabled = locked || !matched || !importedTemplate;
       templateLibrary.refresh(locked, matched, importedTemplate);
+      shareRegistry.refresh();
     }
     function validatedImport() {
       if (!importedTemplate) return null;
@@ -2680,6 +3398,7 @@
       shareCodeTemplate = templateKey;
       shareCode.value = code;
       copyShare.disabled = false;
+      syncSharing();
       try {
         await globalThis.navigator.clipboard.writeText(code);
         if (current() && code === shareCode.value) shareStatus.textContent = '已复制模板分享码。';
@@ -2708,6 +3427,7 @@
       shareCode.value = code;
       shareCodeTemplate = layout.trendFile.template || 'full';
       copyShare.disabled = false;
+      syncSharing();
       shareCode.focus();
       shareCode.select?.();
       shareStatus.textContent = '已生成模板分享码。代码仅包含模板配置，可用键盘复制后发送。';
@@ -2781,6 +3501,7 @@
       columnNames.textContent = columns.map(([name]) => name).join(', ');
       const count = selectedReport?.groups.length || 0;
       const matched = report?.groups.some(row => row.current && row.status !== '空分组') || false;
+      comparisonHistory.refresh();
       template.disabled = !layout.trendFile || pending || !matched;
       createShareCode.disabled = !layout.trendFile || pending;
       previewImport.disabled = createShareCode.disabled;
