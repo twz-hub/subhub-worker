@@ -47,6 +47,8 @@ import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
 import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
 import { configRollbackAuditQuery } from './config-rollback-audit';
+import { parseAuditFilterPresetListQuery } from './audit-filter-presets';
+import { parseAuditTrendQuery } from './audit-trends';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
 import { duplicateSourcePairs, readDuplicateSourcePlan, sealDuplicateSourcePlan, sourceGovernanceProfile } from './source-governance';
@@ -965,6 +967,24 @@ const routes: Record<string, Handler> = {
     const filename = 'subhub-audit.' + result.format;
     return auditAttachment(ctx, result.text, result.contentType, filename);
   },
+  'GET /api/audit/trends': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    const formatValues = ctx.url.searchParams.getAll('format');
+    if (formatValues.length > 1 || formatValues[0] !== undefined && !['json', 'ndjson', 'csv'].includes(formatValues[0])) {
+      throw new PublicError('审计趋势查询参数无效');
+    }
+    const trendParams = new URLSearchParams(ctx.url.searchParams);
+    trendParams.delete('format');
+    const query = parseAuditTrendQuery(trendParams);
+    if (!ctx.env.CLOUD?.auditTrends) return fail('审计趋势需要云端协调器', 503);
+    if (!formatValues.length) return ok({ ...await ctx.env.CLOUD.auditTrends(query) });
+    if (!ctx.env.CLOUD.downloadAuditTrends) return fail('审计趋势需要云端协调器', 503);
+    const result = await ctx.env.CLOUD.downloadAuditTrends(query, formatValues[0] as 'json' | 'ndjson' | 'csv');
+    const response = textResponse(ctx, result.text, result.contentType, result.filename, true);
+    response.headers.set('X-Subhub-Audit-Trend-SHA256', await sha256(result.text));
+    response.headers.set('X-Subhub-Audit-Trend-Bytes', String(textEncoder.encode(result.text).byteLength));
+    return response;
+  },
   'GET /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
     return ok(await ctx.env.CLOUD.stagedSyncStatus());
@@ -1086,9 +1106,9 @@ const routes: Record<string, Handler> = {
   },
   'GET /api/audit/filter-presets': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-    if (ctx.url.search) throw new PublicError('审计筛选预设查询不接受查询参数');
+    const query = parseAuditFilterPresetListQuery(ctx.url.searchParams);
     return ctx.env.CLOUD?.auditFilterPresets
-      ? ok({ ...await ctx.env.CLOUD.auditFilterPresets() }) : fail('审计筛选预设需要云端协调器', 503);
+      ? ok({ ...await ctx.env.CLOUD.auditFilterPresets(query) }) : fail('审计筛选预设需要云端协调器', 503);
   },
   'POST /api/audit/filter-presets': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);

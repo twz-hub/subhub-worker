@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, readAuditFilterPresets,
+import { applyAuditFilterPreset, AUDIT_FILTER_PRESET_LIMITS, filterAuditFilterPresets, parseAuditFilterPresetListQuery, readAuditFilterPresets,
   exportAuditFilterPresetBundle, importAuditFilterPresetBundle, resolveAuditFilterPreset, updateAuditFilterPresets }
   from '../src/audit-filter-presets';
 
@@ -106,6 +106,27 @@ test('preset application leaves matching explicit filters alone and rejects conf
   assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=failed-imports&presetId=failed-imports'), state, now),
     /查询无效/);
   assert.throws(() => applyAuditFilterPreset(new URL('https://panel.invalid/api/audit?presetId=absent'), state, now), /不存在/);
+});
+
+test('preset listing applies strict text and exact filter criteria without mutating persisted state', () => {
+  let state = updateAuditFilterPresets(null, create(), now)!.state;
+  state = updateAuditFilterPresets(state, { action: 'create', expectedStateRevision: 1, id: 'server-errors',
+    name: 'Server errors', filters: { status: 503 } }, now + 1)!.state;
+  const query = parseAuditFilterPresetListQuery(new URLSearchParams('q=errors&status=503'));
+  assert.deepEqual(query, { q: 'errors', action: null, outcome: null, status: 503, lookbackDays: null });
+  const result = filterAuditFilterPresets(state, query, now + 2);
+  assert.equal(result.degraded, false);
+  assert.deepEqual(result.state.presets.map(preset => preset.id), ['server-errors']);
+  assert.equal(result.state.revision, 2);
+  assert.equal(state.presets.length, 2);
+  const byAction = filterAuditFilterPresets(state, parseAuditFilterPresetListQuery(
+    new URLSearchParams('action=POST%20%2Fapi%2Fnodes%2Fimport&outcome=rejected&lookbackDays=3')), now + 2);
+  assert.deepEqual(byAction.state.presets.map(preset => preset.id), ['failed-imports']);
+  for (const value of ['status=200&status=200', 'q=%20errors', 'q=', 'unknown=1', 'lookbackDays=8',
+    'action=POST%20%2Fapi%2Flogin']) {
+    assert.throws(() => parseAuditFilterPresetListQuery(new URLSearchParams(value)), /查询参数无效/);
+  }
+  assert.throws(() => filterAuditFilterPresets(state, { ...query, status: 600 }, now), /查询参数无效/);
 });
 
 test('preset bundles export only portable filters and never source revisions or timestamps', () => {

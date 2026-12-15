@@ -34,6 +34,14 @@ export interface AuditFilterPresetsRead {
   migrated: false;
 }
 
+export interface AuditFilterPresetListQuery {
+  q: string | null;
+  action: string | null;
+  outcome: AuditFilterOutcome | null;
+  status: number | null;
+  lookbackDays: number | null;
+}
+
 type AuditFilterPresetCommand =
   | { action: 'create'; expectedStateRevision: number; id: string; name: string; filters: unknown }
   | { action: 'update'; expectedStateRevision: number; expectedRevision: number; id: string; name?: string; filters?: unknown }
@@ -116,6 +124,49 @@ export function readAuditFilterPresets(input: unknown, nowMs = Date.now()): Audi
 
 export function normalizeAuditFilterPresets(input: unknown, nowMs = Date.now()): AuditFilterPresetsState {
   return readAuditFilterPresets(input, nowMs).state;
+}
+
+export function parseAuditFilterPresetListQuery(params: URLSearchParams): AuditFilterPresetListQuery {
+  const allowed = new Set(['q', 'action', 'outcome', 'status', 'lookbackDays']);
+  let invalid = false;
+  params.forEach((_value, key) => { if (!allowed.delete(key)) invalid = true; });
+  const q = params.get('q');
+  const action = params.get('action');
+  const outcome = params.get('outcome');
+  const statusText = params.get('status');
+  const lookbackText = params.get('lookbackDays');
+  const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
+  const lookbackDays = lookbackText === null ? null : /^[1-7]$/.test(lookbackText) ? Number(lookbackText) : null;
+  if (invalid || q !== null && (q.trim() !== q || q.length < 1 || q.length > 64 || /[\u0000-\u001f\u007f]/.test(q)) ||
+      action !== null && !isAuditedAction(action) || outcome !== null &&
+      outcome !== 'success' && outcome !== 'rejected' && outcome !== 'failed' ||
+      statusText !== null && status === null || lookbackText !== null && lookbackDays === null) {
+    throw new PublicError('审计筛选预设查询参数无效');
+  }
+  return { q, action, outcome: outcome as AuditFilterOutcome | null, status, lookbackDays };
+}
+
+export function filterAuditFilterPresets(input: unknown, query: AuditFilterPresetListQuery, nowMs = Date.now()): AuditFilterPresetsRead {
+  if (!query || Object.keys(query).some(key => !['q', 'action', 'outcome', 'status', 'lookbackDays'].includes(key)) ||
+      query.q !== null && (typeof query.q !== 'string' || query.q.trim() !== query.q || !query.q.length || query.q.length > 64 ||
+        /[\u0000-\u001f\u007f]/.test(query.q)) ||
+      query.action !== null && !isAuditedAction(query.action) || query.outcome !== null &&
+      query.outcome !== 'success' && query.outcome !== 'rejected' && query.outcome !== 'failed' ||
+      query.status !== null && (!Number.isSafeInteger(query.status) || query.status < 100 || query.status > 599) ||
+      query.lookbackDays !== null && (!Number.isSafeInteger(query.lookbackDays) || query.lookbackDays < 1 || query.lookbackDays > 7)) {
+    throw new PublicError('审计筛选预设查询参数无效');
+  }
+  const read = readAuditFilterPresets(input, nowMs);
+  if (read.degraded) return read;
+  const needle = query.q?.toLocaleLowerCase('en-US') ?? null;
+  const presets = read.state.presets.filter(preset =>
+    (needle === null || preset.id.toLocaleLowerCase('en-US').includes(needle) ||
+      preset.name.toLocaleLowerCase('en-US').includes(needle)) &&
+    (query.action === null || preset.filters.action === query.action) &&
+    (query.outcome === null || preset.filters.outcome === query.outcome) &&
+    (query.status === null || preset.filters.status === query.status) &&
+    (query.lookbackDays === null || preset.filters.lookbackDays === query.lookbackDays));
+  return { ...read, state: { ...read.state, presets } };
 }
 
 function invalid() {

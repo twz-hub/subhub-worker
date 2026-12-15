@@ -106,6 +106,42 @@ test('history query rejects duplicate, unknown, and unbounded filters', () => {
   ]) assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(input)), /查询无效/);
 });
 
+test('summary scopes and previous-window comparison export complete real aggregates', () => {
+  let state: unknown = null;
+  const previousFrom = Date.UTC(2026, 5, 19, 0, 0, 0);
+  state = append(state, completed, previousFrom + 1000);
+  state = append(state, rejected, Date.UTC(2026, 5, 20, 0, 0, 0) + 1000);
+  const compared = parseExportExecutionHistoryQuery(new URLSearchParams('days=1&compare=previous&scope=summary'));
+  const report = exportExecutionHistoryView(state, compared, now);
+  assert.equal(report.reportScope, 'summary');
+  assert.equal(report.summary.attempts, 1);
+  assert.equal(report.comparison?.complete, true);
+  assert.deepEqual(report.comparison?.delta, { attempts: 0, completed: -1, rejected: 1,
+    selectedCount: -2, bytes: -2048, averageDurationMs: -26 });
+  assert.deepEqual(report.entries, []);
+  assert.deepEqual(report.daily, []);
+  const full = exportExecutionHistoryView(state, { ...compared, scope: 'full' }, now);
+  assert.equal(full.entries.length, 1);
+  assert.ok(full.daily.length > 0);
+  const tooOld = exportExecutionHistoryView(state,
+    parseExportExecutionHistoryQuery(new URLSearchParams('days=90&compare=previous&scope=statistics')), now);
+  assert.equal(tooOld.comparison?.complete, false);
+  assert.equal(tooOld.comparison?.delta, null);
+  for (const query of ['compare=last', 'scope=xml', 'compare=previous&before=2', 'scope=full&scope=summary']) {
+    assert.throws(() => parseExportExecutionHistoryQuery(new URLSearchParams(query)), /查询无效/);
+  }
+});
+
+test('comparison accepts a complete log whose first event is in the current window', () => {
+  const state = { version: 1, sequence: 1, entries: [{ ...completed, id: 1, at: now - 1000 }] };
+  const query = parseExportExecutionHistoryQuery(new URLSearchParams('days=1&compare=previous&scope=summary'));
+  const report = exportExecutionHistoryView(state, query, now);
+  assert.equal(report.partial, false);
+  assert.equal(report.comparison?.complete, true);
+  assert.deepEqual(report.comparison?.previous, { attempts: 0, completed: 0, rejected: 0,
+    selectedCount: 0, bytes: 0, averageDurationMs: 0 });
+});
+
 test('history pages are stable by sequence while trend buckets use UTC days and format filters', () => {
   let state: unknown = null;
   state = append(state, completed, Date.UTC(2026, 5, 19, 23, 50));

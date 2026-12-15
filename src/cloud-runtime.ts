@@ -14,7 +14,7 @@ import type { StagedSync } from './staged-sync';
 import type { DistributionOrderPolicy } from './distribution-order';
 import type { RetentionPolicy } from './retention-policy';
 import type { auditExport } from './audit-export';
-import type { exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
+import type { AuditFilterPresetListQuery, exportAuditFilterPresetBundle, importAuditFilterPresetBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
@@ -42,6 +42,7 @@ import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-c
 import type { redriveReport } from './redrive-history';
 import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
 import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
+import type { auditTrendDownload, auditTrendReport, AuditTrendQuery } from './audit-trends';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -316,7 +317,7 @@ export interface CloudRuntime {
   captureScoreSnapshots?(trends: ReturnType<typeof buildHealthTrends>): Pick<ReturnType<typeof captureScoreSnapshots>, 'captured' | 'skipped'>;
   syncWriteBudget?(): { remaining: number; limit: number };
   recordAdminAudit?(event: { action: string; status: number }): void;
-  auditFilterPresets?(): Promise<ReturnType<typeof readAuditFilterPresets>>;
+  auditFilterPresets?(query?: AuditFilterPresetListQuery): Promise<ReturnType<typeof readAuditFilterPresets>>;
   updateAuditFilterPresets?(command: unknown): Promise<ReturnType<typeof updateAuditFilterPresets> | null>;
   exportAuditFilterPresetBundle?(): Promise<ReturnType<typeof exportAuditFilterPresetBundle>>;
   importAuditFilterPresetBundle?(command: unknown): Promise<ReturnType<typeof importAuditFilterPresetBundle>['result']>;
@@ -328,6 +329,8 @@ export interface CloudRuntime {
   adminAuditLog?(url: URL): Promise<Record<string, unknown>> | Record<string, unknown>;
   verifyAuditChain?(): Promise<{ integrity: 'verified' | 'invalid'; chainEntries: number; retainedEntries: number; head: string }>;
   exportAdminAudit?(url: URL): Promise<ReturnType<typeof auditExport>> | ReturnType<typeof auditExport>;
+  auditTrends?(query: AuditTrendQuery): Promise<ReturnType<typeof auditTrendReport>>;
+  downloadAuditTrends?(query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv'): Promise<ReturnType<typeof auditTrendDownload>>;
   sourceLabels?(ids: string[]): ReturnType<typeof sourceLabelsView>;
   setSourceLabels?(id: string, value: unknown, existingIds: string[]): void;
   forgetSourceLabels?(id: string): void;

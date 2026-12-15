@@ -80,6 +80,33 @@ test('statistics aggregate real rule checks by UTC day and export deterministic 
   assert.equal(csv.split('\r\n').length, 9);
 });
 
+test('validation reports compare aligned windows and suppress deltas when retained coverage is incomplete', () => {
+  let state: unknown;
+  state = appendExportValidationStatistic(state, event({ valid: true, violations: [] }), now - 2 * 86_400_000).state;
+  state = appendExportValidationStatistic(state, event(), now - 86_400_000).state;
+  state = appendExportValidationStatistic(state, event({ valid: true, violations: [] }), now - 1000).state;
+  const query = parseExportValidationStatisticsQuery(new URLSearchParams('days=1&compare=previous&format=json'));
+  const report = JSON.parse(exportValidationStatistics(state, query, now).text);
+  assert.deepEqual(report.summary, { checks: 1, valid: 1, invalid: 0, violations: 0 });
+  assert.equal(report.comparison.complete, true);
+  assert.deepEqual(report.comparison.previous, { checks: 1, valid: 0, invalid: 1, violations: 2 });
+  assert.deepEqual(report.comparison.delta, { checks: 0, valid: 1, invalid: -1, violations: -2 });
+  const incomplete = JSON.parse(exportValidationStatistics(state, { ...query, days: 30 }, now).text);
+  assert.equal(incomplete.comparison.complete, false);
+  assert.equal(incomplete.comparison.delta, null);
+  assert.throws(() => parseExportValidationStatisticsQuery(new URLSearchParams('compare=yesterday')),
+    /查询无效/);
+});
+
+test('comparison treats a first-ever validation sample as complete history for its window', () => {
+  const state = { version: 1, sequence: 1, entries: [{ ...event({ valid: true, violations: [] }), id: 1, at: now - 1000 }] };
+  const query = parseExportValidationStatisticsQuery(new URLSearchParams('days=1&compare=previous'));
+  const report = JSON.parse(exportValidationStatistics(state, query, now).text);
+  assert.equal(report.comparison.complete, true);
+  assert.deepEqual(report.comparison.previous, { checks: 0, valid: 0, invalid: 0, violations: 0 });
+  assert.deepEqual(report.comparison.delta, { checks: 1, valid: 1, invalid: 0, violations: 0 });
+});
+
 test('validation statistics query rejects duplicate, unknown and unbounded parameters', () => {
   assert.deepEqual(parseExportValidationStatisticsQuery(new URLSearchParams(
     'days=30&ruleId=rule_1&valid=invalid&violation=RULE_NODE_LIMIT&format=csv')),

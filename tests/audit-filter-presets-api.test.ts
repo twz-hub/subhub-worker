@@ -5,7 +5,7 @@ import test from 'node:test';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
 import { appendAuditLog, auditLogPage, type AdminAuditEvent } from '../src/audit-log';
-import { applyAuditFilterPreset, exportAuditFilterPresetBundle, importAuditFilterPresetBundle,
+import { applyAuditFilterPreset, exportAuditFilterPresetBundle, filterAuditFilterPresets, importAuditFilterPresetBundle,
   readAuditFilterPresets, updateAuditFilterPresets } from '../src/audit-filter-presets';
 import { FINGERPRINT_VERSION } from '../src/parser';
 
@@ -26,7 +26,8 @@ function fixture(role: 'admin' | 'user') {
   let log = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 422 }, now - 1000);
   const events: AdminAuditEvent[] = [];
   const env = { SESSION_SECRET: secret, CLOUD: {
-    auditFilterPresets: async () => readAuditFilterPresets(state, now),
+    auditFilterPresets: async (query?: Parameters<typeof filterAuditFilterPresets>[1]) => query
+      ? filterAuditFilterPresets(state, query, now) : readAuditFilterPresets(state, now),
     updateAuditFilterPresets: async (command: unknown) => {
       const change = updateAuditFilterPresets(state, command, now);
       if (change) state = structuredClone(change.state);
@@ -80,6 +81,9 @@ test('audit filter presets are admin-managed and apply to audit queries and atta
   assert.equal(createdBody.result.preset.revision, 1);
   assert.equal((await admin.read('/api/audit/filter-presets')).status, 200);
   assert.deepEqual(admin.events, [{ action: 'POST /api/audit/filter-presets', status: 200 }]);
+  const filteredPresets = await admin.read('/api/audit/filter-presets?q=FAILED%20IMPORTS&status=422');
+  assert.deepEqual((await filteredPresets.json() as any).state.presets.map((preset: any) => preset.id), ['failed-imports']);
+  assert.equal((await admin.read('/api/audit/filter-presets?status=422&status=422')).status, 400);
 
   assert.equal((await admin.read('/api/audit/filter-presets/export', false)).status, 401);
   const bundleResponse = await admin.read('/api/audit/filter-presets/export');

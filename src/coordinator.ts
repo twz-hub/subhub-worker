@@ -7,7 +7,8 @@ import { normalizeSignedLinks, registerSignedLink, revokeSignedLink, isSignedLin
 import { evaluateHealthAlerts, normalizeHealthAlertState, previewHealthAlerts, type HealthAlertState } from './health-alerts';
 import { appendAuditLog, auditLogPage, normalizeAuditLog, AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditLogState } from './audit-log';
 import { applyAuditFilterPreset, exportAuditFilterPresetBundle as exportPresetsBundle,
-  importAuditFilterPresetBundle as importPresetsBundle, readAuditFilterPresets, updateAuditFilterPresets } from './audit-filter-presets';
+  filterAuditFilterPresets, importAuditFilterPresetBundle as importPresetsBundle, readAuditFilterPresets, updateAuditFilterPresets,
+  type AuditFilterPresetListQuery } from './audit-filter-presets';
 import { normalizeSourceLabels, setSourceLabels, pruneSourceLabels, sourceLabelsView, type SourceLabelsState } from './source-labels';
 import { normalizeRegionalProbes, applyRegionalProbes, regionalProbeReport, type RegionalProbesState } from './regional-probes';
 import { validateMetadataBackup } from './metadata-backup';
@@ -59,6 +60,7 @@ import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redri
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
+import { auditTrendDownload, auditTrendReport, type AuditTrendQuery } from './audit-trends';
 import { recordTemplateShareAccess, sharedTemplateQuery, templateShareStats, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -630,9 +632,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
           const result = recordApiSecurityOutcome(this.securityState, owner, status);
           this.securityState = result.state;
         },
-        auditFilterPresets: async () => {
+        auditFilterPresets: async (query?: AuditFilterPresetListQuery) => {
           const stored = await ctx.storage.get<unknown>([AUDIT_FILTER_PRESETS]);
-          return readAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS));
+          return query ? filterAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS), query) : readAuditFilterPresets(stored.get(AUDIT_FILTER_PRESETS));
         },
         updateAuditFilterPresets: async command => {
           const result = await ctx.storage.transaction(async transaction => {
@@ -696,6 +698,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
             expectedRetainedEntries: this.auditLog.entries.length,
             entries: retainedCount ? this.auditChainEntries.slice(-retainedCount) : [] });
         },
+        auditTrends: async (query: AuditTrendQuery) => auditTrendReport(this.auditLog, query),
+        downloadAuditTrends: async (query: AuditTrendQuery, format: 'json' | 'ndjson' | 'csv') =>
+          auditTrendDownload(this.auditLog, query, format),
         sourceLabels: ids => sourceLabelsView(this.sourceLabelState, ids),
         setSourceLabels: (id, value, existingIds) => {
           this.sourceLabelState = setSourceLabels(pruneSourceLabels(this.sourceLabelState, existingIds), id, value);

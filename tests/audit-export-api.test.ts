@@ -6,6 +6,7 @@ import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
 import { appendChainedAuditEntry, type ChainedAuditEntry } from '../src/audit-chain';
 import type { Env } from '../src/types';
 import { auditExport } from '../src/audit-export';
+import { auditTrendDownload, auditTrendReport } from '../src/audit-trends';
 
 register('data:text/javascript,' + encodeURIComponent(`
   export function resolve(specifier, context, nextResolve) {
@@ -29,6 +30,9 @@ function fixture(role: 'admin' | 'user') {
   } };
   const env = { SESSION_SECRET: secret, DB: db, CLOUD: {
     adminAuditLog: () => ({ scope: 'retained_admin_operations', entries: log.entries }),
+    auditTrends: (query: any) => auditTrendReport({ version: 1, sequence: log.sequence, entries: log.entries }, query),
+    downloadAuditTrends: (query: any, format: 'json' | 'ndjson' | 'csv') =>
+      auditTrendDownload({ version: 1, sequence: log.sequence, entries: log.entries }, query, format),
     exportAdminAudit: async (url: URL) => {
       if (url.searchParams.get('scope') !== 'proof') return auditExport(log, url);
       const chain: ChainedAuditEntry[] = [];
@@ -58,6 +62,27 @@ test('audit export requires admin, is bounded and returns download headers witho
   assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
   assert.equal((await fixture('user').request('/api/audit/export')).status, 403);
   assert.equal((await admin.request('/api/audit/export', false)).status, 401);
+});
+
+test('audit trend endpoint is admin-only, validates filters and exports integrity-checked reports', async () => {
+  const admin = fixture('admin');
+  const reportResponse = await admin.request('/api/audit/trends?bucket=day&periods=1&compare=previous');
+  assert.equal(reportResponse.status, 200);
+  const report = await reportResponse.json() as any;
+  assert.equal(report.scope, 'retained_admin_audit_trend');
+  assert.equal(report.series.length, 1);
+  assert.equal(report.comparison.partial.either, false);
+  assert.equal(report.comparison.delta.total, 1);
+  const download = await admin.request('/api/audit/trends?bucket=day&periods=1&format=csv');
+  assert.equal(download.status, 200);
+  const bytes = Buffer.from(await download.arrayBuffer());
+  assert.match(download.headers.get('Content-Disposition') || '', /subhub-audit-trends\.csv/);
+  assert.equal(download.headers.get('X-Subhub-Audit-Trend-SHA256'), createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(download.headers.get('X-Subhub-Audit-Trend-Bytes'), String(bytes.length));
+  assert.equal((await fixture('user').request('/api/audit/trends')).status, 403);
+  assert.equal((await admin.request('/api/audit/trends?periods=91')).status, 400);
+  assert.equal((await admin.request('/api/audit/trends?format=xml')).status, 400);
+  assert.equal((await admin.request('/api/audit/trends?format=json&format=csv')).status, 400);
 });
 
 test('audit export rejects unknown and duplicate filters with fixed errors', async () => {
