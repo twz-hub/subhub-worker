@@ -2235,6 +2235,8 @@ test('chart share activity keeps a bounded, filterable session log and exports o
   const activity = stats.querySelector('.settings-chart-share-activity');
   const operation = activity.querySelector('[data-chart-share-activity="operation"]');
   const source = activity.querySelector('[data-chart-share-activity="source"]');
+  const startDate = activity.querySelector('[data-chart-share-activity="start-date"]');
+  const endDate = activity.querySelector('[data-chart-share-activity="end-date"]');
   const rows = activity.querySelector('[data-chart-share-activity="rows"]');
   const json = activity.querySelector('[data-chart-share-activity="json"]');
   const csv = activity.querySelector('[data-chart-share-activity="csv"]');
@@ -2254,13 +2256,15 @@ test('chart share activity keeps a bounded, filterable session log and exports o
   json.dispatch('click');
   const report = JSON.parse(await view.downloads.at(-1).blob.text());
   assert.equal(report.schema, 'subhub.chart-share-activity.v1');
-  assert.deepEqual(report.filters, { operation: 'compared', source: 'incoming' });
+  assert.deepEqual(report.filters, {
+    operation: 'compared', source: 'incoming', start_date_utc: null, end_date_utc: null,
+  });
   assert.equal(report.events.length, 1);
   assert.deepEqual(Object.keys(report.events[0]), ['at_utc', 'action', 'source']);
   assert.doesNotMatch(JSON.stringify(report), /subhub-reminder-chart|admin one|green|account/i);
   csv.dispatch('click');
   const csvText = await view.downloads.at(-1).blob.text();
-  assert.match(csvText, /^at_utc,action,source\r\n/);
+  assert.match(csvText, /filter_start_date_utc,filter_end_date_utc,at_utc,action,source\r\n/);
   assert.match(csvText, /"成功对照","收到的分享码"\r\n/);
 
   operation.value = 'all';
@@ -2276,6 +2280,129 @@ test('chart share activity keeps a bounded, filterable session log and exports o
   assert.equal(rows.children.length, 0);
   assert.equal(json.disabled, true);
   assert.equal(csv.disabled, true);
+});
+
+test('chart share activity applies inclusive UTC date filters to rows and both exports', async () => {
+  const { view, chart, copy, paste } = chartSharing();
+  const activity = chart.editor.querySelector('.settings-chart-share-stats').querySelector('.settings-chart-share-activity');
+  const startDate = activity.querySelector('[data-chart-share-activity="start-date"]');
+  const endDate = activity.querySelector('[data-chart-share-activity="end-date"]');
+  const rows = activity.querySelector('[data-chart-share-activity="rows"]');
+  const json = activity.querySelector('[data-chart-share-activity="json"]');
+  const csv = activity.querySelector('[data-chart-share-activity="csv"]');
+  const operation = activity.querySelector('[data-chart-share-activity="operation"]');
+  const source = activity.querySelector('[data-chart-share-activity="source"]');
+  const reset = activity.querySelector('[data-chart-share-activity="reset"]');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  paste('subhub-reminder-chart.v1:percent|green|001');
+
+  const today = '2026-05-01';
+  startDate.value = today;
+  startDate.dispatch('input');
+  endDate.value = today;
+  endDate.dispatch('change');
+  assert.equal(rows.children.length, 3);
+  assert.match(activity.querySelector('[role="status"]').textContent, /首尾日期均包含/);
+  json.dispatch('click');
+  const report = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.deepEqual(report.filters, {
+    operation: 'all', source: 'all', start_date_utc: today, end_date_utc: today,
+  });
+  assert.equal(report.events.length, 3);
+  csv.dispatch('click');
+  const lines = (await view.downloads.at(-1).blob.text()).trim().split('\r\n');
+  assert.match(lines[0], /filter_start_date_utc,filter_end_date_utc,at_utc,action,source/);
+  assert.equal(lines.length, 4);
+  assert.ok(lines.slice(1).every(line => line.startsWith(`"${today}","${today}","`)));
+
+  operation.value = 'compared';
+  operation.dispatch('change');
+  source.value = 'incoming';
+  source.dispatch('change');
+  assert.equal(rows.children.length, 1);
+  json.dispatch('click');
+  const filtered = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.equal(filtered.events.length, 1);
+  assert.equal(filtered.events[0].action, '成功对照');
+
+  startDate.value = '2026-02-30';
+  startDate.dispatch('change');
+  assert.equal(startDate.getAttribute('aria-invalid'), 'true');
+  assert.equal(json.disabled, true);
+  assert.match(activity.querySelector('[role="status"]').textContent, /开始日期无效/);
+  const beforeInvalidExport = view.downloads.length;
+  json.dispatch('click');
+  assert.equal(view.downloads.length, beforeInvalidExport);
+
+  startDate.value = '2026-05-02';
+  endDate.value = '2026-05-01';
+  startDate.dispatch('change');
+  endDate.dispatch('change');
+  assert.equal(startDate.getAttribute('aria-invalid'), 'true');
+  assert.equal(endDate.getAttribute('aria-invalid'), 'true');
+  assert.equal(csv.disabled, true);
+  assert.match(activity.querySelector('[role="status"]').textContent, /开始日期晚于结束日期/);
+
+  startDate.value = '2000-01-01';
+  endDate.value = '2000-01-01';
+  startDate.dispatch('change');
+  endDate.dispatch('change');
+  assert.equal(rows.children.length, 0);
+  assert.equal(json.disabled, true);
+  assert.match(activity.querySelector('[role="status"]').textContent, /没有匹配流水/);
+  const beforeEmptyExport = view.downloads.length;
+  csv.dispatch('click');
+  assert.equal(view.downloads.length, beforeEmptyExport);
+
+  reset.dispatch('click');
+  assert.equal(startDate.value, '');
+  assert.equal(endDate.value, '');
+  assert.equal(operation.value, 'all');
+  assert.equal(source.value, 'all');
+  assert.equal(rows.children.length, 3);
+  assert.equal(view.document.activeElement, operation);
+});
+
+test('chart share activity blocks changed filters, session changes and cleared snapshots during download creation', async () => {
+  const { view, chart, copy, paste } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const activity = stats.querySelector('.settings-chart-share-activity');
+  const startDate = activity.querySelector('[data-chart-share-activity="start-date"]');
+  const json = activity.querySelector('[data-chart-share-activity="json"]');
+  const reset = activity.querySelector('[data-chart-share-activity="reset"]');
+  const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  const create = view.context.URL.createObjectURL;
+  view.context.URL.createObjectURL = blob => {
+    startDate.value = '2000-01-01';
+    return create(blob);
+  };
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.match(activity.querySelector('[role="status"]').textContent, /流水或筛选已变化/);
+  reset.dispatch('click');
+
+  view.context.URL.createObjectURL = blob => {
+    clear.dispatch('click');
+    clear.dispatch('click');
+    return create(blob);
+  };
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.equal(json.disabled, true);
+  view.context.URL.createObjectURL = create;
+  paste('subhub-reminder-chart.v1:percent|green|001');
+  assert.equal(json.disabled, false);
+  view.context.URL.createObjectURL = blob => {
+    view.state.me.id = 'other';
+    return create(blob);
+  };
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.match(activity.querySelector('[role="status"]').textContent, /流水或筛选已变化/);
+  assert.equal(view.blobs.size, 0);
 });
 
 test('chart sharing statistics survive same-account redraws and ignore late clipboard completions after account changes', async () => {

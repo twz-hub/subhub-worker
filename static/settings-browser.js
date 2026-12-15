@@ -756,6 +756,7 @@
     { key: 'days', label: '按日 · 7 天', unit: dayMs, size: 7 },
   ];
   let chartShareMetricState = null;
+  let chartShareActivitySequence = 0;
 
   function emptyChartShareCounts() {
     return Object.fromEntries(chartShareMetricFields.map(field => [field, 0]));
@@ -772,6 +773,7 @@
         accountId,
         counts: emptyChartShareCounts(),
         activity: [],
+        activityGeneration: 0,
         periods: { hours: new Map(), days: new Map() },
         generation: 0,
         render: null,
@@ -1288,7 +1290,7 @@
     activityTitle.textContent = `最近分享操作 · 最多 ${chartShareActivityLimit} 条`;
     const activityHint = document.createElement('p');
     activityHint.className = 'hint';
-    activityHint.textContent = '只保留本页最近成功操作的时间、类型和来源。不会记录分享码、模板字段值或账号；导出前仍请核对时间与操作类别。';
+    activityHint.textContent = '只保留本页最近成功操作的时间、类型和来源；可组合操作、来源及 UTC 日期筛选，首尾日期均包含。不会记录分享码、模板字段值或账号。';
     const activityControls = document.createElement('div');
     activityControls.className = 'settings-audit-controls settings-chart-share-activity-controls';
     const activityOperationLabel = document.createElement('label');
@@ -1310,11 +1312,30 @@
       settingsOption('incoming', '收到的分享'), settingsOption('library', '本机模板'));
     activitySource.value = 'all';
     activitySourceLabel.appendChild(activitySource);
+    const activityStartLabel = document.createElement('label');
+    activityStartLabel.textContent = '开始 UTC 日期（含）';
+    const activityStart = document.createElement('input');
+    activityStart.className = 'input';
+    activityStart.type = 'date';
+    activityStart.dataset.chartShareActivity = 'start-date';
+    activityStart.setAttribute('aria-label', '分享流水开始 UTC 日期（含）');
+    activityStartLabel.appendChild(activityStart);
+    const activityEndLabel = document.createElement('label');
+    activityEndLabel.textContent = '结束 UTC 日期（含）';
+    const activityEnd = document.createElement('input');
+    activityEnd.className = 'input';
+    activityEnd.type = 'date';
+    activityEnd.dataset.chartShareActivity = 'end-date';
+    activityEnd.setAttribute('aria-label', '分享流水结束 UTC 日期（含）');
+    activityEndLabel.appendChild(activityEnd);
     const activityJson = settingsButton('导出流水 JSON');
     const activityCsv = settingsButton('导出流水 CSV');
+    const activityReset = settingsButton('重置全部筛选');
     activityJson.dataset.chartShareActivity = 'json';
     activityCsv.dataset.chartShareActivity = 'csv';
-    activityControls.append(activityOperationLabel, activitySourceLabel, activityJson, activityCsv);
+    activityReset.dataset.chartShareActivity = 'reset';
+    activityControls.append(activityOperationLabel, activitySourceLabel, activityStartLabel, activityEndLabel,
+      activityJson, activityCsv, activityReset);
     const activityRows = document.createElement('div');
     activityRows.dataset.chartShareActivity = 'rows';
     activityRows.setAttribute('role', 'list');
@@ -1323,6 +1344,9 @@
     const activityStatus = document.createElement('p');
     activityStatus.setAttribute('role', 'status');
     activityStatus.setAttribute('aria-live', 'polite');
+    activityStatus.id = `settingsChartShareActivityStatus-${++chartShareActivitySequence}`;
+    activityStart.setAttribute('aria-describedby', activityStatus.id);
+    activityEnd.setAttribute('aria-describedby', activityStatus.id);
     activityPanel.append(activityTitle, activityHint, activityControls, activityStatus, activityRows);
     const clearMetrics = settingsButton('清空本页分享统计');
     const metricsStatus = document.createElement('p');
@@ -1331,18 +1355,43 @@
     metricsPanel.append(metricsTitle, metricsHint, metricsList, trend.section, activityPanel, clearMetrics, metricsStatus);
     editor.appendChild(metricsPanel);
     let confirmingMetricsClear = false;
+    function parseActivityDate(control) {
+      const value = control.value;
+      if (control.validity?.badInput) return false;
+      if (!value) return null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const time = Date.parse(`${value}T00:00:00.000Z`);
+      return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? time : false;
+    }
+    function activityDateRange() {
+      const start = parseActivityDate(activityStart);
+      const end = parseActivityDate(activityEnd);
+      if (start === false) return { valid: false, invalid: 'start', message: '开始日期无效；请使用真实的 UTC 日历日期。' };
+      if (end === false) return { valid: false, invalid: 'end', message: '结束日期无效；请使用真实的 UTC 日历日期。' };
+      if (start !== null && end !== null && start > end) {
+        return { valid: false, invalid: 'range', message: '开始日期晚于结束日期；请调整 UTC 日期范围。' };
+      }
+      return { valid: true, start, end: end === null ? null : end + dayMs };
+    }
     function filteredActivity() {
+      const range = activityDateRange();
+      if (!range.valid) return null;
       return metrics.activity.filter(event => {
         const descriptor = chartShareActivityFields.get(event.field);
-        return descriptor && (activityOperation.value === 'all' || descriptor.operation === activityOperation.value) &&
-          (activitySource.value === 'all' || descriptor.source === activitySource.value);
+        const time = Date.parse(event.at_utc);
+        return descriptor && Number.isFinite(time) &&
+          (activityOperation.value === 'all' || descriptor.operation === activityOperation.value) &&
+          (activitySource.value === 'all' || descriptor.source === activitySource.value) &&
+          (range.start === null || time >= range.start) && (range.end === null || time < range.end);
       });
     }
     function renderActivity(message = '') {
-      const events = filteredActivity();
+      const range = activityDateRange();
+      const events = range.valid ? filteredActivity() : [];
       activityRows.replaceChildren(...events.map(event => {
         const descriptor = chartShareActivityFields.get(event.field);
         const row = document.createElement('div');
+        row.setAttribute('role', 'listitem');
         const time = document.createElement('time');
         time.dateTime = event.at_utc;
         time.textContent = event.at_utc.replace('T', ' ').replace('.000Z', ' UTC');
@@ -1351,33 +1400,39 @@
         row.append(time, detail);
         return row;
       }));
-      activityJson.disabled = activityCsv.disabled = !events.length || chartShareMetricState !== metrics;
-      activityStatus.textContent = message || (metrics.activity.length
-        ? `显示 ${events.length}/${metrics.activity.length} 条本页操作，最多保留 ${chartShareActivityLimit} 条；数据仅在内存中。`
+      activityStart.setAttribute('aria-invalid', String(range.invalid === 'start' || range.invalid === 'range'));
+      activityEnd.setAttribute('aria-invalid', String(range.invalid === 'end' || range.invalid === 'range'));
+      activityJson.disabled = activityCsv.disabled = !range.valid || !events.length || chartShareMetricState !== metrics;
+      activityStatus.textContent = message || (!range.valid ? range.message : metrics.activity.length
+        ? events.length ? `显示 ${events.length}/${metrics.activity.length} 条本页操作，最多保留 ${chartShareActivityLimit} 条；日期按 UTC 计算，首尾日期均包含。`
+          : '当前操作、来源或 UTC 日期范围没有匹配流水；请调整筛选后再导出。'
         : '暂无成功操作；完成分享、对照、套用或收录后会在这里显示。');
     }
     function exportActivity(format) {
       const button = format === 'json' ? activityJson : activityCsv;
       const events = filteredActivity();
-      if (!ready() || chartShareMetricState !== metrics || button.disabled || !events.length) return;
-      const generation = metrics.generation;
-      const signature = JSON.stringify([activityOperation.value, activitySource.value, events]);
+      if (!ready() || chartShareMetricState !== metrics || button.disabled || !events?.length) return;
+      const generation = metrics.activityGeneration;
+      const filters = { operation: activityOperation.value, source: activitySource.value,
+        start_date_utc: activityStart.value || null, end_date_utc: activityEnd.value || null };
+      const signature = JSON.stringify([filters, events]);
       const rows = events.map(event => {
         const descriptor = chartShareActivityFields.get(event.field);
         return { at_utc: event.at_utc, action: descriptor.action, source: descriptor.sourceLabel };
       });
       const data = { schema: 'subhub.chart-share-activity.v1', version: 1,
-        filters: { operation: activityOperation.value, source: activitySource.value },
+        filters,
         exported_at_utc: new Date().toISOString(), events: rows };
       const csvCell = value => `"${String(value).replace(/"/g, '""')}"`;
       const content = format === 'json' ? JSON.stringify(data, null, 2)
-        : `\ufeffat_utc,action,source\r\n${rows.map(row => [row.at_utc, row.action, row.source].map(csvCell).join(',')).join('\r\n')}\r\n`;
+        : `\ufefffilter_start_date_utc,filter_end_date_utc,at_utc,action,source\r\n${rows.map(row => [filters.start_date_utc || '', filters.end_date_utc || '', row.at_utc, row.action, row.source].map(csvCell).join(',')).join('\r\n')}\r\n`;
       let url = '';
       try {
         const type = format === 'json' ? 'application/json;charset=utf-8' : 'text/csv;charset=utf-8';
         url = URL.createObjectURL(new Blob([content], { type }));
-        if (chartShareMetricState !== metrics || metrics.generation !== generation ||
-            JSON.stringify([activityOperation.value, activitySource.value, filteredActivity()]) !== signature) {
+        if (!ready() || chartShareMetricState !== metrics || metrics.activityGeneration !== generation ||
+            JSON.stringify([{ operation: activityOperation.value, source: activitySource.value,
+              start_date_utc: activityStart.value || null, end_date_utc: activityEnd.value || null }, filteredActivity()]) !== signature) {
           URL.revokeObjectURL(url);
           activityStatus.textContent = '流水或筛选已变化，未下载过期数据；请重新导出。';
           return;
@@ -1395,6 +1450,19 @@
     }
     activityOperation.addEventListener('change', () => renderActivity());
     activitySource.addEventListener('change', () => renderActivity());
+    activityStart.addEventListener('input', () => renderActivity());
+    activityEnd.addEventListener('input', () => renderActivity());
+    activityStart.addEventListener('change', () => renderActivity());
+    activityEnd.addEventListener('change', () => renderActivity());
+    activityReset.addEventListener('click', () => {
+      if (!ready() || chartShareMetricState !== metrics) return;
+      activityOperation.value = 'all';
+      activitySource.value = 'all';
+      activityStart.value = '';
+      activityEnd.value = '';
+      renderActivity('已重置所有流水筛选。');
+      activityOperation.focus();
+    });
     activityJson.addEventListener('click', () => exportActivity('json'));
     activityCsv.addEventListener('click', () => exportActivity('csv'));
     function renderMetrics(message = '') {
@@ -1428,6 +1496,7 @@
       if (!ready() || chartShareMetricState !== metrics) return false;
       if (!chartShareActivityFields.has(field)) return false;
       metrics.counts[field]++;
+      metrics.activityGeneration++;
       metrics.activity.unshift({ at_utc: new Date().toISOString(), field });
       if (metrics.activity.length > chartShareActivityLimit) metrics.activity.length = chartShareActivityLimit;
       recordChartSharePeriod(metrics, field);
@@ -1444,6 +1513,7 @@
       }
       for (const field of chartShareMetricFields) metrics.counts[field] = 0;
       metrics.activity.length = 0;
+      metrics.activityGeneration++;
       metrics.generation++;
       for (const periods of Object.values(metrics.periods)) periods.clear();
       confirmingMetricsClear = false;

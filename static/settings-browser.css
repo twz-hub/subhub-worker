@@ -310,10 +310,11 @@
 .settings-chart-share-activity summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
 .settings-chart-share-activity-controls { display: flex; flex-wrap: wrap; gap: .5rem; min-width: 0; }
 .settings-chart-share-activity-controls label { display: grid; flex: 1 1 10rem; gap: .25rem; min-width: 0; color: var(--text-dim); font-size: .8125rem; }
-.settings-chart-share-activity-controls :is(select, button) { box-sizing: border-box; min-height: 44px; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.settings-chart-share-activity-controls :is(input, select, button) { box-sizing: border-box; min-height: 44px; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.settings-chart-share-activity-controls input[type="date"] { width: 100%; }
 .settings-chart-share-activity [role="status"] { min-height: 1.25em; color: var(--text-dim); overflow-wrap: anywhere; }
 .settings-chart-share-activity [role="list"] { display: grid; gap: .375rem; max-height: 18rem; overflow: auto; margin: 0; padding: 0; }
-.settings-chart-share-activity li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .375rem; min-width: 0; padding: .375rem; border-radius: var(--radius-sm); background: var(--panel); overflow-wrap: anywhere; }
+.settings-chart-share-activity [role="listitem"] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .375rem; min-width: 0; padding: .375rem; border-radius: var(--radius-sm); background: var(--panel); overflow-wrap: anywhere; }
 .settings-chart-share-activity time { color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .settings-chart-share-activity :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-chart-share-periods {
@@ -580,6 +581,7 @@
   .settings-reminder-resolutions .select { flex: 1 1 100%; width: 100%; }
   .settings-chart-share-periods > div { grid-template-columns: minmax(0, 8.5rem) minmax(0, 1fr); gap: .375rem; }
   .settings-chart-share-periods dd { gap: .375rem; }
+  .settings-chart-share-activity-controls label, .settings-chart-share-activity-controls button { flex-basis: 100%; width: 100%; }
 }
 .settings-alert-bars {
   display: grid;
