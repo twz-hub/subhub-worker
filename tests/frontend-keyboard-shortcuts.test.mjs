@@ -351,23 +351,27 @@ test('help traps focus, closes with Escape and avoids restoring another account 
   assert.equal(view.mask.hidden, true); assert.equal(view.document.activeElement, close);
 });
 
-test('existing page number shortcuts pause while help, editing, composition or modifier keys are active', () => {
+test('page number shortcuts follow both navigation orders and pause in unsafe contexts', () => {
   const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
   const start = app.indexOf('/* 数字键 1-5');
   const end = app.indexOf('/* Escape only', start);
   const actions = [];
   let handle;
   let helpOpen = false;
+  let admin = true;
   runInNewContext(app.slice(start, end), {
     document: { addEventListener(_name, callback) { handle = callback; } },
     SubHubKeyboardShortcuts: { isOpen: () => helpOpen },
-    $: () => ({ hidden: true }), isAdmin: () => true, ADMIN_PAGES: new Set(),
+    $: () => ({ hidden: true }), isAdmin: () => admin, ADMIN_PAGES: new Set(['dashboard', 'nodes', 'import', 'sub', 'settings']),
     goto: page => actions.push(page),
   });
-  const key = options => handle({ key: '2', target: { closest: () => null }, ...options });
-  helpOpen = true; key();
-  helpOpen = false; key({ isComposing: true }); key({ ctrlKey: true }); key({ defaultPrevented: true });
-  key({ target: { closest: () => ({}) } });
+  const key = (value, options = {}) => handle({ key: value, target: { closest: () => null }, ...options });
+  helpOpen = true; key('2');
+  helpOpen = false; key('2', { isComposing: true }); key('2', { ctrlKey: true }); key('2', { defaultPrevented: true });
+  key('2', { target: { closest: () => ({}) } });
   assert.deepEqual(actions, []);
-  key(); assert.deepEqual(actions, ['nodes']);
+  key('1'); key('2'); assert.deepEqual(actions, ['dashboard', 'nodes']);
+  actions.length = 0;
+  admin = false;
+  key('1'); key('2'); assert.deepEqual(actions, ['my-subscription', 'my-home']);
 });

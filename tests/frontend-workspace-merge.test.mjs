@@ -24,7 +24,15 @@ test('admin panel and personal workspace assets and routes coexist after merge',
   assert.match(app, /window\.SubHubUserWorkspace\?\.sync\?\.\(\)/);
   assert.match(app, /globalThis\.SubHubCommandPalette\?\.mount\(/);
   assert.match(app, /globalThis\.SubHubPanelDashboardV2\?\.mount\(/);
-  assert.match(app, /'1': 'my-home'.*'5': 'my-account'/s);
+  const shortcutSource = app.slice(app.indexOf('/* 数字键 1-5'), app.indexOf('/* Escape only'));
+  const maps = shortcutSource.match(/const map = admin\s*\?\s*\{([^}]+)\}\s*:\s*\{([^}]+)\}/);
+  assert.ok(maps, 'page shortcut maps remain explicit for both account roles');
+  const pagesInMap = source => [...source.matchAll(/'([1-5])': '([^']+)'/g)]
+    .sort(([left], [right]) => Number(left) - Number(right)).map(([, , page]) => page);
+  const pagesInNavigation = role => [...html.matchAll(new RegExp(`<button class="[^"]*\\b${role}\\b[^"]*" data-page="([^"]+)"`, 'g'))]
+    .map(([, page]) => page);
+  assert.deepEqual(pagesInMap(maps[1]), pagesInNavigation('role-admin-only'));
+  assert.deepEqual(pagesInMap(maps[2]), pagesInNavigation('role-user-only'));
 });
 
 test('verification workflow remains manually dispatched only', () => {
