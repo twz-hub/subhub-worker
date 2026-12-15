@@ -648,7 +648,7 @@
     box.setAttribute('role', 'group');
     box.setAttribute('aria-label', '取舍记录统计与提醒项筛选');
     const hint = document.createElement('p');
-    hint.textContent = '取舍统计按上方筛选计算，每项差异计一次。选择卡片可查看和导出对应记录。';
+    hint.textContent = '取舍统计按上方结果筛选和所选提醒项计算，每项差异计一次；方向以本机原值与最终生效值比较。选择卡片可查看和导出对应记录。';
     box.appendChild(hint);
     const labels = new Map([['all', '全部提醒'], ...reminderLabels]);
     const cards = new Map();
@@ -662,9 +662,11 @@
       const bar = document.createElement('progress');
       bar.setAttribute('aria-hidden', 'true');
       const outcome = document.createElement('span');
-      button.append(heading, ratio, bar, outcome);
+      const direction = document.createElement('span');
+      direction.className = 'settings-decision-direction';
+      button.append(heading, ratio, bar, outcome, direction);
       box.appendChild(button);
-      cards.set(key, { button, label, heading, ratio, bar, outcome });
+      cards.set(key, { button, label, heading, ratio, bar, outcome, direction });
       button.addEventListener('click', () => {
         if (key === field) return;
         field = key;
@@ -677,6 +679,14 @@
         const count = matches.length;
         const imports = matches.filter(row => row.decision === 'import').length;
         const disabled = matches.filter(row => decisionSeconds(row) === '0').length;
+        const directions = { retained: 0, enabled: 0, disabled: 0, adjusted: 0 };
+        for (const row of matches) {
+          const result = decisionSeconds(row);
+          if (result === row.before) directions.retained++;
+          else if (row.before === '0') directions.enabled++;
+          else if (result === '0') directions.disabled++;
+          else directions.adjusted++;
+        }
         card.button.setAttribute('aria-pressed', String(key === field));
         card.heading.textContent = `${card.label} · ${count} 项`;
         card.ratio.textContent = count ? `使用文件 ${imports}（${Math.round(100 * imports / count)}%）· 保留本机 ${count - imports}` : '暂无取舍';
@@ -684,6 +694,8 @@
         card.bar.value = imports;
         card.bar.hidden = !count;
         card.outcome.textContent = count ? `最终开启 ${count - disabled} · 关闭 ${disabled}` : '';
+        card.direction.textContent = count
+          ? `本机值保持 ${directions.retained} · 新启用 ${directions.enabled} · 关闭 ${directions.disabled} · 调整 ${directions.adjusted}` : '';
       }
     }
     return { box, render, reset() { field = 'all'; }, get field() { return field; }, get label() { return labels.get(field); } };
@@ -2966,6 +2978,28 @@
     const groupFilter = document.createElement('select');
     groupFilter.className = 'input select';
     groupFilter.setAttribute('aria-label', '按收录分组筛选');
+    const fieldFilter = document.createElement('select');
+    fieldFilter.className = 'input select';
+    fieldFilter.setAttribute('aria-label', '按字段筛选分享库');
+    fieldFilter.append(settingsOption('all', '全部字段'),
+      ...alertPeriodFields.map(field => settingsOption(`period:${field}`, `周期 · ${field}`)),
+      ...alertDeltaFields.map(field => settingsOption(`delta:${field}`, `差值 · ${field}`)));
+    function dateFilter(kind, labelText) {
+      const label = document.createElement('label');
+      label.textContent = labelText;
+      const input = document.createElement('input');
+      input.className = 'input';
+      input.type = 'date';
+      input.dataset.shareLibraryFilter = kind;
+      label.appendChild(input);
+      return { label, input };
+    }
+    const { label: fromLabel, input: fromDate } = dateFilter('from', 'UTC 收录开始日期（含）');
+    const { label: toLabel, input: toDate } = dateFilter('to', 'UTC 收录结束日期（含）');
+    const filterStatus = document.createElement('p');
+    filterStatus.className = 'settings-share-library-filter-status';
+    filterStatus.setAttribute('role', 'status');
+    filterStatus.setAttribute('aria-live', 'polite');
     const select = document.createElement('select');
     select.className = 'input select';
     select.id = 'settingsShareLibrarySelection';
@@ -2974,7 +3008,7 @@
     columns.id = 'settingsShareLibraryColumns';
     columns.setAttribute('aria-live', 'polite');
     select.setAttribute('aria-describedby', columns.id);
-    controls.append(filter, groupFilter, select);
+    controls.append(filter, groupFilter, fieldFilter, fromLabel, toLabel, select);
     const actions = document.createElement('div');
     actions.className = 'settings-audit-controls';
     const preview = settingsButton('重新预览');
@@ -2982,9 +3016,11 @@
     const remove = settingsButton('移除所选');
     const clear = settingsButton('清空分享库');
     const cancel = settingsButton('取消移除');
+    const resetFilters = settingsButton('重置分享库筛选');
+    resetFilters.dataset.shareLibraryFilter = 'reset';
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
-    actions.append(preview, copy, remove, clear, cancel);
+    actions.append(preview, copy, remove, clear, cancel, resetFilters);
     const organizer = document.createElement('div');
     organizer.className = 'settings-audit-controls settings-share-groups';
     organizer.setAttribute('role', 'group');
@@ -3002,7 +3038,7 @@
     const move = settingsButton('移动所选');
     move.setAttribute('aria-controls', select.id);
     organizer.append(destination, groupName, move);
-    shelf.append(help, save, title, controls, columns, actions, organizer, status);
+    shelf.append(help, save, title, controls, filterStatus, columns, actions, organizer, status);
     panel.appendChild(shelf);
 
     const storageKey = () => sameAuditAccount() ? `subhub.settings-field-shares.v1.${encodeURIComponent(policy.accountId)}` : '';
@@ -3017,7 +3053,37 @@
     const groupLabel = item => item.group ? `组「${item.group}」` : '未分组';
     const describe = item => `${sources.get(item.source)} · ${groupLabel(item)} · ` +
       [...item.fields, ...item.delta.map(field => `delta_${field}`)].join(', ');
-    const bySource = () => items.filter(item => filter.value === 'all' || item.source === filter.value);
+    function utcDay(input) {
+      if (input.validity?.badInput) return false;
+      if (!input.value) return null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.value)) return false;
+      const time = Date.parse(`${input.value}T00:00:00.000Z`);
+      return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === input.value ? time : false;
+    }
+    function libraryFilterState() {
+      const from = utcDay(fromDate);
+      const to = utcDay(toDate);
+      const field = fieldFilter.value;
+      const validField = field === 'all' || field.startsWith('period:') && alertPeriodFields.includes(field.slice(7)) ||
+        field.startsWith('delta:') && alertDeltaFields.includes(field.slice(6));
+      const reversed = from !== null && to !== null && from > to;
+      fromDate.setAttribute('aria-invalid', String(from === false || reversed));
+      toDate.setAttribute('aria-invalid', String(to === false || reversed));
+      return { valid: from !== false && to !== false && validField && !reversed, from, to, field };
+    }
+    const bySource = () => {
+      const criteria = libraryFilterState();
+      if (!criteria.valid) return [];
+      return items.filter(item => {
+        const included = filter.value === 'all' || item.source === filter.value;
+        const timestamp = item.time;
+        const fieldMatches = criteria.field === 'all' || criteria.field.startsWith('period:')
+          ? criteria.field === 'all' || item.fields.includes(criteria.field.slice(7))
+          : item.delta.includes(criteria.field.slice(6));
+        return included && fieldMatches && (criteria.from === null || timestamp >= criteria.from) &&
+          (criteria.to === null || timestamp < criteria.to + dayMs);
+      });
+    };
     const visible = () => bySource().filter(item => groupFilter.value === 'all' || groupKey(item) === groupFilter.value);
     const selected = () => visible().find(item => identity(item) === select.value);
     const batch = createGroupBatch();
@@ -3500,6 +3566,7 @@
     }
     function render(message = '', preferred = '', scope = groupFilter.value) {
       cancelRemoval(message);
+      const criteria = libraryFilterState();
       const groups = new Map([['none', '未分组']]);
       for (const item of items) groups.set(groupKey(item), groupLabel(item));
       const sourceRows = bySource();
@@ -3512,6 +3579,10 @@
       destination.replaceChildren(...shareGroupOptions(groups));
       const rows = visible();
       title.textContent = `本机分享库 · 显示 ${rows.length}/${items.length} 项 · 上限 ${limit} 项`;
+      const fieldLabel = criteria.field === 'all' ? '全部字段' : criteria.field.replace('period:', '周期 · ').replace('delta:', '差值 · ');
+      filterStatus.textContent = !criteria.valid
+        ? '日期范围或字段筛选无效；请使用真实 UTC 日期并确保开始日期不晚于结束日期。'
+        : `当前筛选命中 ${rows.length}/${items.length} 项 · ${fieldLabel} · 周期列 ${rows.reduce((sum, item) => sum + item.fields.length, 0)} · 差值列 ${rows.reduce((sum, item) => sum + item.delta.length, 0)}。日期按 UTC 首尾含日。`;
       select.replaceChildren(...rows.map(item => settingsOption(identity(item),
         `${groupLabel(item)} · ${sources.get(item.source)} · ${new Date(item.time).toLocaleString()} · ${item.fields.length} 周期列 / ${item.delta.length} 差值列`)));
       const chosen = rows.find(item => identity(item) === preferred) || rows[0];
@@ -3529,6 +3600,8 @@
       items = (store?.read() || []).map(row => previous.find(item => identity(item) === identity(row) &&
         item.time === row.time && item.group === row.group) || row);
       filter.value = 'all';
+      fieldFilter.value = 'all';
+      fromDate.value = toDate.value = '';
       stage();
       render(message, '', 'all');
       help.textContent = key && !store.available ? '本机分享库无法读取，原存档未更改。仍可预览分享码。' : helpText;
@@ -3562,6 +3635,20 @@
     });
     filter.addEventListener('change', () => render());
     groupFilter.addEventListener('change', () => render());
+    fieldFilter.addEventListener('change', () => render());
+    fromDate.addEventListener('input', () => render());
+    toDate.addEventListener('input', () => render());
+    fromDate.addEventListener('change', () => render());
+    toDate.addEventListener('change', () => render());
+    resetFilters.addEventListener('click', () => {
+      if (!ready()) return;
+      filter.value = 'all';
+      groupFilter.value = 'all';
+      fieldFilter.value = 'all';
+      fromDate.value = toDate.value = '';
+      render('已重置来源、分组、字段与 UTC 日期筛选。', '', 'all');
+      filter.focus();
+    });
     select.addEventListener('change', () => { cancelRemoval(); showSelection(); });
     destination.addEventListener('change', () => {
       cancelRemoval();

@@ -751,6 +751,38 @@
       historyExports.appendChild(button);
     }
     historyExports.appendChild(historyExportStatus);
+    const comparison = create('fieldset');
+    comparison.className = 'source-card-undo-export-comparison';
+    const comparisonTitle = create('legend');
+    comparisonTitle.textContent = '对比两次留存导出';
+    const comparisonHelp = create('p');
+    comparisonHelp.textContent = '只比较本页仍保留且符合当前筛选的汇总元数据；不代表文件已保存，也不能恢复原始文件。';
+    const comparisonControls = create('div');
+    comparisonControls.className = 'source-card-undo-export-comparison-controls';
+    function comparisonPicker(kind, labelText) {
+      const label = create('label');
+      label.textContent = labelText;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `share-template-bulk-history-undo-exports-compare-${kind}`;
+      label.appendChild(select);
+      comparisonControls.appendChild(label);
+      return select;
+    }
+    const comparisonBase = comparisonPicker('base', '基准导出');
+    const comparisonTarget = comparisonPicker('target', '对比导出');
+    const comparisonStatus = create('span');
+    comparisonStatus.id = `source-card-undo-export-comparison-${++groupSequence}`;
+    comparisonStatus.setAttribute('role', 'status');
+    comparisonStatus.setAttribute('aria-live', 'polite');
+    comparisonStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-compare-status';
+    const comparisonJson = action('undo-exports-compare-json', '导出对比 JSON', comparisonStatus);
+    const comparisonCsv = action('undo-exports-compare-csv', '导出对比 CSV', comparisonStatus);
+    comparisonControls.append(comparisonJson, comparisonCsv);
+    const comparisonRows = create('dl');
+    comparisonRows.className = 'source-card-undo-export-comparison-results';
+    comparisonRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-compare-results';
+    comparison.append(comparisonTitle, comparisonHelp, comparisonControls, comparisonStatus, comparisonRows);
     const trend = create('fieldset');
     trend.className = 'source-card-undo-export-trend';
     const trendTitle = create('legend');
@@ -847,7 +879,7 @@
         render();
       },
     });
-    panel.append(summary, help, filters, controls, status, presets.panel, list, historyExports, trend);
+    panel.append(summary, help, filters, controls, status, presets.panel, list, historyExports, comparison, trend);
 
     function utcDay(input) {
       if (input.validity?.badInput) return NaN;
@@ -895,6 +927,88 @@
         result: record.result,
         ...record.counts,
       }));
+    }
+
+    let comparisonRecords = [];
+    let comparisonBaseRecord = null;
+    let comparisonTargetRecord = null;
+    const comparisonMetrics = [
+      ['total_batches', '撤销批次'], ['full_batches', '完整撤销批次'], ['partial_batches', '部分撤销批次'],
+      ['total_restored_items', '恢复项目'], ['total_skipped_items', '跳过项目'],
+    ];
+
+    function comparisonLabel(record) {
+      return `${new Date(record.at).toISOString().replace('T', ' ').replace('.000Z', ' UTC')} · ${record.format.toUpperCase()} · ${record.result === 'partial' ? '含跳过项' : '完整'}`;
+    }
+
+    function comparisonReport(visible = comparisonRecords) {
+      if (!comparisonBaseRecord || !comparisonTargetRecord || comparisonBaseRecord === comparisonTargetRecord ||
+          !visible.includes(comparisonBaseRecord) || !visible.includes(comparisonTargetRecord)) return null;
+      const values = record => Object.fromEntries(comparisonMetrics.map(([key]) => [key, record.counts[key]]));
+      const base = values(comparisonBaseRecord);
+      const target = values(comparisonTargetRecord);
+      return { schema: 'subhub.report-template-undo-export-comparison.v1', version: 1,
+        baseline: { exported_at_utc: new Date(comparisonBaseRecord.at).toISOString(), format: comparisonBaseRecord.format,
+          result: comparisonBaseRecord.result, counts: base },
+        comparison: { exported_at_utc: new Date(comparisonTargetRecord.at).toISOString(), format: comparisonTargetRecord.format,
+          result: comparisonTargetRecord.result, counts: target },
+        delta: Object.fromEntries(comparisonMetrics.map(([key]) => [key, target[key] - base[key]])) };
+    }
+
+    function renderExportComparison(visible) {
+      comparisonRecords = visible;
+      if (!visible.includes(comparisonBaseRecord)) comparisonBaseRecord = visible[1] || null;
+      if (!visible.includes(comparisonTargetRecord) || comparisonTargetRecord === comparisonBaseRecord) {
+        comparisonTargetRecord = visible.find(record => record !== comparisonBaseRecord) || null;
+      }
+      for (const [select, selected] of [[comparisonBase, comparisonBaseRecord], [comparisonTarget, comparisonTargetRecord]]) {
+        select.replaceChildren(...visible.map((record, index) => {
+          const option = create('option');
+          option.value = String(index);
+          option.textContent = comparisonLabel(record);
+          return option;
+        }));
+        select.disabled = visible.length < 2;
+        select.value = selected ? String(visible.indexOf(selected)) : '';
+      }
+      const report = comparisonReport(visible);
+      comparisonJson.disabled = comparisonCsv.disabled = !current() || !report;
+      if (!report) {
+        comparisonRows.replaceChildren();
+        comparisonStatus.textContent = visible.length < 2
+          ? '至少需要两条符合当前筛选的留存记录才能比较。'
+          : '请选择两条不同的留存记录。';
+        return;
+      }
+      comparisonRows.replaceChildren(...comparisonMetrics.map(([key, label]) => {
+        const term = create('dt');
+        term.textContent = label;
+        const value = create('dd');
+        const difference = report.delta[key];
+        value.textContent = `${report.baseline.counts[key]} → ${report.comparison.counts[key]}（${difference > 0 ? '+' : ''}${difference}）`;
+        return [term, value];
+      }).flat());
+      comparisonStatus.textContent = `基准 ${comparisonLabel(comparisonBaseRecord)}；对比 ${comparisonLabel(comparisonTargetRecord)}。差值为“对比 − 基准”，只使用留存汇总。`;
+    }
+
+    function exportComparison(format) {
+      const button = format === 'json' ? comparisonJson : comparisonCsv;
+      const criteria = selected();
+      const visible = invalidCriteria(criteria) ? [] : records.filter(record => matching(record, criteria));
+      const report = comparisonReport(visible);
+      if (!current() || button.disabled || !button.isConnected || !report) return;
+      const toCsv = data => {
+        const columns = ['metric', 'baseline', 'comparison', 'delta'];
+        const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+        const rows = comparisonMetrics.map(([key, label]) => [label, data.baseline.counts[key], data.comparison.counts[key], data.delta[key]]);
+        return `\ufeff${columns.join(',')}\r\n${rows.map(row => row.map(cell).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, report, 'subhub-report-template-undo-export-comparison', toCsv);
+        comparisonStatus.textContent = started ? `已发起两条留存导出汇总对比 ${format.toUpperCase()} 下载。` : '当前浏览器不支持对比下载。';
+      } catch {
+        comparisonStatus.textContent = '导出历史对比失败，请检查浏览器下载权限后重试。';
+      }
     }
 
     function trendRowsFor(visible) {
@@ -1002,6 +1116,7 @@
         row.append(format, historyTime(record.at), counts);
         list.appendChild(row);
       }
+      renderExportComparison(visible);
       trendRows.replaceChildren();
       if (!trendData.length) trendStatus.textContent = records.length && !visible.length
         ? '当前筛选没有可绘制的留存数据。' : '导出撤销统计后，可查看本页最近 7 或 30 个留存日。';
@@ -1054,6 +1169,20 @@
       if (!ready(trendMetric)) return;
       render('已更新留存统计趋势指标。');
     });
+    comparisonBase.addEventListener('change', () => {
+      if (!ready(comparisonBase)) return;
+      const visible = comparisonRecords;
+      comparisonBaseRecord = visible[Number(comparisonBase.value)] || null;
+      renderExportComparison(visible);
+    });
+    comparisonTarget.addEventListener('change', () => {
+      if (!ready(comparisonTarget)) return;
+      const visible = comparisonRecords;
+      comparisonTargetRecord = visible[Number(comparisonTarget.value)] || null;
+      renderExportComparison(visible);
+    });
+    comparisonJson.addEventListener('click', () => exportComparison('json'));
+    comparisonCsv.addEventListener('click', () => exportComparison('csv'));
     resetFilters.addEventListener('click', () => {
       if (!ready(resetFilters)) return;
       for (const input of inputs) input.value = '';
@@ -1198,6 +1327,7 @@
     trendDays.value = '7';
     trendMetric.value = 'batches';
     trendFormat.value = 'json';
+    const reminderActionLabels = new Map([['presented', '新提醒'], ['acknowledged', '已读'], ['snoozed', '暂缓'], ['resumed', '手动恢复']]);
     const trendExport = create('button');
     trendExport.type = 'button';
     trendExport.className = 'btn btn-ghost btn-sm';
@@ -1277,6 +1407,47 @@
     reminderStatisticsRows.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-metrics';
     reminderStatisticsRows.setAttribute('role', 'list');
     reminderStatisticsRows.setAttribute('aria-label', '当前范围内各指标的提醒统计');
+    const reminderDailyTrend = create('fieldset');
+    reminderDailyTrend.className = 'source-card-reminder-daily-trend';
+    const reminderDailyLegend = create('legend');
+    reminderDailyLegend.textContent = '筛选内 UTC 日趋势';
+    const reminderDailyControls = create('div');
+    reminderDailyControls.className = 'source-card-reminder-daily-controls';
+    function reminderDailySelect(kind, labelText, choices) {
+      const label = create('label');
+      label.textContent = labelText;
+      const select = create('select');
+      select.className = 'input';
+      select.dataset.sourceCardRead = `share-template-bulk-history-trend-reminder-statistics-daily-${kind}`;
+      for (const [value, text] of choices) {
+        const option = create('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
+      }
+      label.appendChild(select);
+      reminderDailyControls.appendChild(label);
+      return select;
+    }
+    const reminderDailyWindow = reminderDailySelect('window', '窗口', [['7', '最近 7 日'], ['30', '最近 30 日']]);
+    const reminderDailyMetric = reminderDailySelect('metric', '趋势指标', [
+      ['all', '全部提醒操作'], ...reminderActionLabels,
+    ]);
+    reminderDailyWindow.value = '7';
+    reminderDailyMetric.value = 'all';
+    const reminderDailyStatus = create('span');
+    reminderDailyStatus.id = `source-card-reminder-daily-${++groupSequence}`;
+    reminderDailyStatus.setAttribute('role', 'status');
+    reminderDailyStatus.setAttribute('aria-live', 'polite');
+    reminderDailyStatus.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-daily-status';
+    const reminderDailyRows = create('ol');
+    reminderDailyRows.className = 'source-card-reminder-daily-rows';
+    reminderDailyRows.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-daily-rows';
+    reminderDailyRows.setAttribute('aria-label', '按 UTC 日期统计筛选内提醒操作');
+    const reminderDailyJson = action('trend-reminder-statistics-daily-json', '导出日趋势 JSON', reminderDailyStatus);
+    const reminderDailyCsv = action('trend-reminder-statistics-daily-csv', '导出日趋势 CSV', reminderDailyStatus);
+    reminderDailyControls.append(reminderDailyJson, reminderDailyCsv);
+    reminderDailyTrend.append(reminderDailyLegend, reminderDailyControls, reminderDailyStatus, reminderDailyRows);
     const reminderStatisticsLog = create('ol');
     reminderStatisticsLog.dataset.sourceCardRead = 'share-template-bulk-history-trend-reminder-statistics-log';
     reminderStatisticsLog.setAttribute('aria-label', '最近提醒状态及手动操作');
@@ -1291,7 +1462,7 @@
     const reminderStatisticsActions = create('div');
     reminderStatisticsActions.append(reminderStatisticsExport, reminderStatisticsCsv, reminderStatisticsClear);
     reminderStatistics.append(reminderStatisticsTitle, reminderStatisticsHelp, reminderStatisticsTotals,
-      reminderFilters, reminderStatisticsRows, reminderStatisticsLog, reminderStatisticsActions, reminderStatisticsStatus);
+      reminderFilters, reminderStatisticsRows, reminderDailyTrend, reminderStatisticsLog, reminderStatisticsActions, reminderStatisticsStatus);
     const preferences = create('details');
     preferences.className = 'source-card-reminder-preferences';
     const preferenceTitle = create('summary');
@@ -1399,7 +1570,6 @@
     let checkedReminderMetrics = [];
     const reminderEvents = [];
     const reminderCounts = { presented: 0, acknowledged: 0, snoozed: 0, resumed: 0 };
-    const reminderActionLabels = new Map([['presented', '新提醒'], ['acknowledged', '已读'], ['snoozed', '暂缓'], ['resumed', '手动恢复']]);
 
     function recordReminderActivity(operation) {
       const metric = trendMetric.value;
@@ -1445,6 +1615,54 @@
       });
     }
 
+    function reminderDailyRowsFor(events) {
+      const days = Number(reminderDailyWindow.value);
+      if (!events.length || ![7, 30].includes(days)) return [];
+      const timestamps = events.map(event => Date.parse(event.at_utc)).filter(Number.isFinite);
+      if (!timestamps.length) return [];
+      const latest = Math.max(...timestamps);
+      const anchor = Date.parse(`${new Date(latest).toISOString().slice(0, 10)}T00:00:00.000Z`);
+      const byDate = new Map();
+      for (const event of events) {
+        const date = event.at_utc.slice(0, 10);
+        const row = byDate.get(date) || { events: 0, presented: 0, acknowledged: 0, snoozed: 0, resumed: 0 };
+        row.events++;
+        row[event.operation]++;
+        byDate.set(date, row);
+      }
+      return Array.from({ length: days }, (_, index) => {
+        const date = new Date(anchor - (days - index - 1) * DAY).toISOString().slice(0, 10);
+        return { date_utc: date, ...(byDate.get(date) || { events: 0, presented: 0, acknowledged: 0, snoozed: 0, resumed: 0 }) };
+      });
+    }
+
+    function renderReminderDailyTrend(events, criteria) {
+      const rows = reminderDailyRowsFor(events);
+      const metric = reminderActionLabels.has(reminderDailyMetric.value) ? reminderDailyMetric.value : 'all';
+      const valueFor = row => metric === 'all' ? row.events : row[metric];
+      const maximum = Math.max(1, ...rows.map(valueFor));
+      reminderDailyRows.replaceChildren(...rows.map(row => {
+        const item = create('li');
+        const date = create('time');
+        date.dateTime = row.date_utc;
+        date.textContent = `${row.date_utc} UTC`;
+        const summary = create('span');
+        summary.textContent = `${row.events} 次 · 新提醒 ${row.presented} · 已读 ${row.acknowledged} · 暂缓 ${row.snoozed} · 恢复 ${row.resumed}`;
+        const bar = create('span');
+        bar.className = 'source-card-reminder-daily-bar';
+        bar.setAttribute('aria-hidden', 'true');
+        bar.style.width = `${Math.round(valueFor(row) / maximum * 100)}%`;
+        item.append(date, summary, bar);
+        return item;
+      }));
+      const label = metric === 'all' ? '全部操作' : reminderActionLabels.get(metric);
+      reminderDailyStatus.textContent = rows.length
+        ? `${rows[0].date_utc} 至 ${rows.at(-1).date_utc} UTC · ${events.length} 条筛选内流水 · 按${label}绘图 · 窗口锚定最新匹配事件。`
+        : criteria ? '当前筛选没有提醒流水，无法绘制或导出日趋势。' : '日期筛选无效，无法绘制或导出日趋势。';
+      reminderDailyJson.disabled = reminderDailyCsv.disabled = !current() || !rows.length;
+      return rows;
+    }
+
     function renderReminderStatistics() {
       reminderStatistics.hidden = trend.hidden;
       const criteria = reminderEventFilter();
@@ -1467,10 +1685,37 @@
         item.textContent = `${event.at_utc.replace('T', ' ').replace('Z', ' UTC')} · ${reminderActionLabels.get(event.operation)} · ${metrics.get(event.metric)} ≥ ${event.threshold} · 连续 ${event.required_streak} 日条件 · 范围内最长 ${event.consecutive_days} 日连续达标 · ${event.streak_dates.join('、')} · 共 ${event.matched_days} 日达标`;
         return item;
       }));
+      renderReminderDailyTrend(events, criteria);
       reminderStatisticsExport.disabled = reminderStatisticsCsv.disabled = !current() || !criteria || !events.length;
       reminderFilterReset.disabled = !current();
       reminderStatisticsClear.disabled = !current() || !reminderEvents.length;
       reminderStatisticsClear.textContent = clearingReminderStatistics ? '再次确认清空提醒统计' : '清空本页提醒统计';
+    }
+
+    function exportReminderDailyTrend(format) {
+      const button = format === 'json' ? reminderDailyJson : reminderDailyCsv;
+      const criteria = reminderEventFilter();
+      const events = filteredReminderEvents(criteria);
+      const rows = reminderDailyRowsFor(events);
+      if (!current() || button.disabled || !button.isConnected || !criteria || !rows.length || !unchanged('导出提醒日趋势')) return;
+      const data = { schema: 'subhub.undo-reminder-daily-trend.v1', version: 1,
+        window_days: Number(reminderDailyWindow.value), anchor_date_utc: rows.at(-1).date_utc,
+        metric: reminderDailyMetric.value,
+        filters: { operation: criteria.operation, metric: criteria.metric,
+          start_date_utc: criteria.start, end_date_utc: criteria.end }, rows };
+      const toCsv = report => {
+        const columns = ['date_utc', 'events', 'presented', 'acknowledged', 'snoozed', 'resumed'];
+        const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+        return `\ufeff${columns.join(',')}\r\n${report.rows.map(row => columns.map(column => cell(row[column])).join(',')).join('\r\n')}\r\n`;
+      };
+      try {
+        const started = downloadExport(format, data, 'subhub-undo-reminder-daily-trend', toCsv);
+        reminderDailyStatus.textContent = started
+          ? `已发起 ${rows.length} 日 UTC 趋势 ${format.toUpperCase()} 下载，窗口仅包含筛选内提醒操作。`
+          : '当前浏览器不支持日趋势下载。';
+      } catch {
+        reminderDailyStatus.textContent = '提醒日趋势导出失败，请检查下载权限后重试。';
+      }
     }
 
     function resetReminderStatistics() {
@@ -1509,6 +1754,10 @@
     }
     reminderStatisticsExport.addEventListener('click', () => exportReminderStatistics('json'));
     reminderStatisticsCsv.addEventListener('click', () => exportReminderStatistics('csv'));
+    reminderDailyJson.addEventListener('click', () => exportReminderDailyTrend('json'));
+    reminderDailyCsv.addEventListener('click', () => exportReminderDailyTrend('csv'));
+    reminderDailyWindow.addEventListener('change', renderReminderStatistics);
+    reminderDailyMetric.addEventListener('change', renderReminderStatistics);
     for (const input of [reminderOperationFilter, reminderMetricFilter, reminderFromFilter, reminderToFilter]) {
       input.addEventListener('change', () => {
         clearingReminderStatistics = false;

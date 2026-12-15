@@ -177,6 +177,16 @@
 .source-card-reminder-statistics-filters [role="status"] { flex: 1 1 100%; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-reminder-statistics-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 6px; margin-block: 8px; }
 .source-card-reminder-statistics-metrics > div { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.source-card-reminder-daily-trend { min-width: 0; margin-block: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-reminder-daily-trend legend { color: var(--text); font-weight: 650; }
+.source-card-reminder-daily-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-reminder-daily-controls label { display: grid; flex: 1 1 135px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-reminder-daily-controls :is(select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
+.source-card-reminder-daily-rows { display: grid; gap: 4px; max-height: 240px; margin-block: 8px 0; padding-inline-start: 24px; overflow: auto; }
+.source-card-reminder-daily-rows > li { display: grid; gap: 3px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.source-card-reminder-daily-rows time { color: var(--text); font-weight: 650; }
+.source-card-reminder-daily-bar { display: block; max-width: 100%; min-width: 0; height: 8px; background: var(--accent); }
+.source-card-reminder-daily-trend [role="status"] { color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-reminder-statistics ol { display: grid; gap: 4px; max-height: 200px; overflow: auto; padding: 0; list-style: none; }
 .source-card-reminder-statistics li { min-width: 0; padding: 6px; border-block-end: 1px solid var(--border); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-reminder-statistics .btn { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
@@ -188,6 +198,15 @@
 .source-card-undo-exports li > span { grid-column: 1 / -1; }
 .source-card-undo-export-actions, .source-card-undo-export-trend-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; margin-block: 8px; }
 .source-card-undo-export-actions :is(button, textarea), .source-card-undo-export-trend-controls :is(button, select) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.source-card-undo-export-comparison { min-width: 0; margin-block: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-undo-export-comparison legend { color: var(--text); font-weight: 650; }
+.source-card-undo-export-comparison > p, .source-card-undo-export-comparison [role="status"] { color: var(--text-dim); overflow-wrap: anywhere; }
+.source-card-undo-export-comparison-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.source-card-undo-export-comparison-controls label { display: grid; flex: 1 1 220px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-undo-export-comparison-controls :is(select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
+.source-card-undo-export-comparison-results { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 8px; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+.source-card-undo-export-comparison-results dt { color: var(--text-dim); }
+.source-card-undo-export-comparison-results dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 .source-card-undo-export-trend { min-width: 0; margin-block: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-undo-export-trend legend { color: var(--text); font-weight: 650; }
 .source-card-undo-export-trend-controls label { display: grid; gap: 4px; min-width: min(100%, 180px); color: var(--text-dim); }

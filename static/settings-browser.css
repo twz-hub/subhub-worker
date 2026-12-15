@@ -171,6 +171,7 @@
 .settings-decision-stats .btn[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
 .settings-decision-stats [aria-pressed="true"] strong { text-decoration: underline; text-underline-offset: .2em; }
 .settings-decision-stats progress { width: 100%; height: .625rem; accent-color: var(--accent); }
+.settings-decision-direction { color: var(--text-dim); overflow-wrap: anywhere; }
 .settings-decision-trend {
   margin-block: .875rem;
   padding-block-start: .75rem;
@@ -427,6 +428,10 @@
 }
 .settings-share-library strong { display: block; margin-block: .75rem .5rem; }
 .settings-share-library .settings-audit-controls button { flex: 1 1 7rem; }
+.settings-share-library .settings-audit-controls > label { display: grid; flex: 1 1 11rem; gap: .25rem; min-width: 0; color: var(--text-dim); font-size: .8125rem; }
+.settings-share-library .settings-audit-controls :is(input, select, button) { box-sizing: border-box; min-width: 0; max-width: 100%; min-height: 44px; }
+.settings-share-library [aria-invalid="true"] { border-color: var(--bad); }
+.settings-share-library-filter-status { min-height: 1.25em; color: var(--text-dim); overflow-wrap: anywhere; }
 .settings-share-library select[aria-describedby] { flex-basis: 100%; }
 .settings-share-groups { padding-block-start: .5rem; border-block-start: 1px solid var(--border); }
 .settings-share-groups[hidden], .settings-share-groups .input[hidden] { display: none; }
