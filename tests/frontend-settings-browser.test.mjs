@@ -2254,6 +2254,66 @@ test('chart sharing statistics survive same-account redraws and ignore late clip
   assert.equal(chartShareMetric(otherStats, '复制成功'), '0 次当前样式 0 · 模板库 0');
 });
 
+test('chart sharing trend buckets successful sources in UTC hours and days', async () => {
+  const { view, chart, copy, paste } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  view.advance(60 * 60 * 1000, false);
+  view.context.navigator.clipboard.writeText = async () => { throw new Error('clipboard denied'); };
+  await copy.events.click();
+  paste('invalid');
+  paste('subhub-reminder-chart.v1:percent|green|001');
+
+  const counts = () => trend.querySelectorAll('dt').map(term => term.parentNode.querySelector('strong').textContent);
+  assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '2 次', '2 次']);
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /共 4 次，峰值 2 次/);
+  metric.value = 'generated';
+  metric.dispatch('change');
+  assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '1 次', '1 次']);
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /分享码生成.*共 2 次/);
+  metric.value = 'compared';
+  metric.dispatch('change');
+  assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '0 次', '1 次']);
+  metric.value = 'generated';
+  metric.dispatch('change');
+  axis.value = 'days';
+  axis.dispatch('change');
+  assert.equal(counts().length, 7);
+  assert.deepEqual(counts().slice(0, 6), ['0 次', '0 次', '0 次', '0 次', '0 次', '0 次']);
+  assert.equal(counts()[6], '2 次');
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /2026-04-25 至 2026-05-01 UTC/);
+});
+
+test('clearing chart sharing statistics resets trend controls and ignores pending clipboard results', async () => {
+  const { view, chart, copy } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const trend = stats.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  const finishCopies = [];
+  view.context.navigator = { clipboard: { writeText: () => new Promise(resolve => { finishCopies.push(resolve); }) } };
+  const pending = copy.events.click();
+  axis.value = 'days';
+  axis.dispatch('change');
+  metric.value = 'generated';
+  metric.dispatch('change');
+  const clear = stats.querySelector('button');
+  clear.dispatch('click');
+  clear.dispatch('click');
+  assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '0 次当前样式 0 · 模板库 0');
+  assert.equal(axis.value, 'hours');
+  assert.equal(metric.value, 'all');
+  assert.equal(trend.querySelector('.settings-chart-share-periods').children.length, 0);
+
+  finishCopies.shift()();
+  await pending;
+  assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '0 次当前样式 0 · 模板库 0');
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /暂无成功操作/);
+});
+
 test('chart template library preserves drafts, isolates accounts and permits safe edits at its cap', () => {
   const templates = Array.from({ length: 12 }, (_, index) => ({
     name: `报表 ${index + 1}`, group: '日报', code: `subhub-reminder-chart.v1:totals|green|11${index % 2}`,

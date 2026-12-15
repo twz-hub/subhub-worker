@@ -240,6 +240,45 @@
 }
 .settings-chart-share-stats h4 { margin: 0; font-size: .9375rem; }
 .settings-chart-share-stats > p { font-size: .8125rem; margin-block: .375rem .625rem; }
+.settings-chart-share-trend {
+  min-width: 0;
+  margin-block: .75rem;
+  padding-block-start: .625rem;
+  border-block-start: 1px solid var(--border);
+}
+.settings-chart-share-trend h5 { margin: 0; font-size: .9375rem; }
+.settings-chart-share-trend > p { font-size: .8125rem; margin-block: .375rem .625rem; }
+.settings-chart-share-trend .settings-audit-controls .select {
+  flex: 1 1 11rem;
+  width: auto;
+  min-width: 0;
+  min-height: 44px;
+}
+.settings-chart-share-periods {
+  display: grid;
+  gap: .375rem;
+  margin: 0;
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.settings-chart-share-periods > div {
+  display: grid;
+  grid-template-columns: minmax(0, 10rem) minmax(0, 1fr);
+  align-items: center;
+  gap: .625rem;
+  min-width: 0;
+}
+.settings-chart-share-periods dt { overflow-wrap: anywhere; }
+.settings-chart-share-periods dd {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .625rem;
+  min-width: 0;
+  margin: 0;
+}
+.settings-chart-share-periods progress { width: 100%; height: .75rem; accent-color: var(--accent); }
+.settings-chart-share-periods strong { white-space: nowrap; }
 .settings-chart-share-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
@@ -477,6 +516,8 @@
   .settings-alert-exports button { flex: 1 1 100%; }
   .settings-alert-custom-editor button { width: 100%; margin-block-start: .25rem; }
   .settings-reminder-resolutions .select { flex: 1 1 100%; width: 100%; }
+  .settings-chart-share-periods > div { grid-template-columns: minmax(0, 8.5rem) minmax(0, 1fr); gap: .375rem; }
+  .settings-chart-share-periods dd { gap: .375rem; }
 }
 .settings-alert-bars {
   display: grid;

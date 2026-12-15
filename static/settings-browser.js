@@ -731,15 +731,36 @@
   ]);
   const defaultChartStyle = { mode: 'full', color: 'blue', empty: true, mark: true, newest: false };
   const chartTemplateLimit = 12;
-  const chartShareMetricFields = ['generated', 'copiedCurrent', 'copiedLibrary', 'comparedShared', 'comparedLibrary',
-    'appliedShared', 'appliedLibrary', 'collectedCurrent', 'collectedReceived'];
+  const chartShareMetricGroups = [
+    { key: 'generated', label: '分享码生成', fields: ['generated'] },
+    { key: 'copied', label: '复制成功', fields: ['copiedCurrent', 'copiedLibrary'] },
+    { key: 'compared', label: '成功对照', fields: ['comparedShared', 'comparedLibrary'] },
+    { key: 'applied', label: '成功套用', fields: ['appliedShared', 'appliedLibrary'] },
+    { key: 'collected', label: '模板收录', fields: ['collectedCurrent', 'collectedReceived'] },
+  ];
+  const chartShareMetricFields = chartShareMetricGroups.flatMap(group => group.fields);
+  const chartShareWindows = [
+    { key: 'hours', label: '按小时 · 6 小时', unit: dayMs / 24, size: 6 },
+    { key: 'days', label: '按日 · 7 天', unit: dayMs, size: 7 },
+  ];
   let chartShareMetricState = null;
+
+  function emptyChartShareCounts() {
+    return Object.fromEntries(chartShareMetricFields.map(field => [field, 0]));
+  }
+
+  function chartShareCount(counts, group) {
+    const fields = group?.fields || chartShareMetricFields;
+    return fields.reduce((total, field) => total + counts[field], 0);
+  }
 
   function chartShareMetrics(accountId) {
     if (chartShareMetricState?.accountId !== accountId) {
       chartShareMetricState = {
         accountId,
-        counts: Object.fromEntries(chartShareMetricFields.map(field => [field, 0])),
+        counts: emptyChartShareCounts(),
+        periods: { hours: new Map(), days: new Map() },
+        generation: 0,
         render: null,
       };
     }
@@ -748,6 +769,95 @@
 
   function renderChartShareMetrics(state, message = '') {
     state.render?.(message);
+  }
+
+  function recordChartSharePeriod(metrics, field) {
+    const now = Date.now();
+    for (const { key, unit, size } of chartShareWindows) {
+      const periods = metrics.periods[key];
+      const start = Math.floor(now / unit) * unit;
+      const latest = Math.max(start, ...periods.keys());
+      const first = latest - (size - 1) * unit;
+      if (start < first) continue;
+      for (const time of periods.keys()) if (time < first) periods.delete(time);
+      if (!periods.has(start)) periods.set(start, emptyChartShareCounts());
+      periods.get(start)[field]++;
+    }
+  }
+
+  function mountChartShareTrend(metrics) {
+    const section = document.createElement('section');
+    section.className = 'settings-chart-share-trend';
+    const heading = document.createElement('h5');
+    heading.id = 'settingsChartShareTrendHeading';
+    heading.textContent = '分享趋势';
+    section.setAttribute('aria-labelledby', heading.id);
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = '截至最近一次成功操作所在的 UTC 时段。各项分别计数，例如生成并成功复制分享码共计 2 次。';
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const axis = document.createElement('select');
+    axis.className = 'input select';
+    axis.setAttribute('aria-label', '分享趋势时间范围');
+    for (const choice of chartShareWindows) axis.appendChild(settingsOption(choice.key, choice.label));
+    const metric = document.createElement('select');
+    metric.className = 'input select';
+    metric.setAttribute('aria-label', '分享趋势指标');
+    metric.appendChild(settingsOption('all', '全部分项'));
+    for (const group of chartShareMetricGroups) metric.appendChild(settingsOption(group.key, group.label));
+    controls.append(axis, metric);
+    const summary = document.createElement('p');
+    summary.setAttribute('aria-live', 'polite');
+    summary.setAttribute('aria-atomic', 'true');
+    const bars = document.createElement('dl');
+    bars.className = 'settings-chart-share-periods';
+    section.append(heading, hint, controls, summary, bars);
+
+    function reset() {
+      axis.value = 'hours';
+      metric.value = 'all';
+    }
+    function render() {
+      const { key, unit, size } = chartShareWindows.find(choice => choice.key === axis.value) || chartShareWindows[0];
+      const group = chartShareMetricGroups.find(choice => choice.key === metric.value);
+      const periods = metrics.periods[key];
+      bars.replaceChildren();
+      if (!periods.size) {
+        summary.textContent = '本页暂无成功操作，分享后会自动更新趋势。';
+        return;
+      }
+      const last = Math.max(...periods.keys());
+      const bins = Array.from({ length: size }, (_, index) => {
+        const start = last - (size - 1 - index) * unit;
+        const iso = new Date(start).toISOString();
+        const time = key === 'hours' ? iso.slice(0, 16).replace('T', ' ') : iso.slice(0, 10);
+        return { time, count: periods.has(start) ? chartShareCount(periods.get(start), group) : 0 };
+      });
+      const total = bins.reduce((sum, bin) => sum + bin.count, 0);
+      const peak = Math.max(...bins.map(bin => bin.count));
+      const range = `${bins[0].time} 至 ${bins.at(-1).time} UTC`;
+      summary.textContent = `${group?.label || '全部分项'} · ${range} · 共 ${total} 次，峰值 ${peak} 次`;
+      for (const bin of bins) {
+        const row = document.createElement('div');
+        const time = document.createElement('dt');
+        time.textContent = bin.time;
+        const value = document.createElement('dd');
+        const bar = document.createElement('progress');
+        bar.setAttribute('aria-hidden', 'true');
+        bar.max = peak || 1;
+        bar.value = bin.count;
+        const count = document.createElement('strong');
+        count.textContent = `${bin.count} 次`;
+        value.append(bar, count);
+        row.append(time, value);
+        bars.appendChild(row);
+      }
+    }
+    axis.addEventListener('change', render);
+    metric.addEventListener('change', render);
+    reset();
+    return { section, render, reset };
   }
 
   function validChartTemplates(rows) {
@@ -896,6 +1006,7 @@
     const metricsHint = document.createElement('p');
     metricsHint.className = 'hint';
     metricsHint.textContent = '只统计本页当前账号的成功操作；复制成功仅表示浏览器剪贴板写入成功，不代表对方已收到或采用。计数仅保存在内存，刷新、登出或切换账号后重置，不保存分享码。';
+    const trend = mountChartShareTrend(metrics);
     const metricsList = document.createElement('dl');
     metricsList.className = 'settings-chart-share-metrics';
     const metricItems = [];
@@ -920,7 +1031,7 @@
     const metricsStatus = document.createElement('p');
     metricsStatus.setAttribute('role', 'status');
     metricsStatus.setAttribute('aria-live', 'polite');
-    metricsPanel.append(metricsTitle, metricsHint, metricsList, clearMetrics, metricsStatus);
+    metricsPanel.append(metricsTitle, metricsHint, metricsList, trend.section, clearMetrics, metricsStatus);
     editor.appendChild(metricsPanel);
     let confirmingMetricsClear = false;
     function renderMetrics(message = '') {
@@ -945,12 +1056,14 @@
       clearMetrics.disabled = !hasMetrics;
       clearMetrics.textContent = confirmingMetricsClear ? '再次确认清空本页统计' : '清空本页分享统计';
       if (message) metricsStatus.textContent = message;
+      trend.render();
     }
     metrics.render = renderMetrics;
     renderMetrics();
     function recordMetric(field) {
       if (!ready() || chartShareMetricState !== metrics) return false;
       metrics.counts[field]++;
+      recordChartSharePeriod(metrics, field);
       confirmingMetricsClear = false;
       renderChartShareMetrics(metrics, '本页成功操作统计已更新。');
       return true;
@@ -963,7 +1076,10 @@
         return;
       }
       for (const field of chartShareMetricFields) metrics.counts[field] = 0;
+      metrics.generation++;
+      for (const periods of Object.values(metrics.periods)) periods.clear();
       confirmingMetricsClear = false;
+      trend.reset();
       renderChartShareMetrics(metrics, '已清空本页分享统计。');
     });
     metricsPanel.addEventListener('keydown', event => {
@@ -999,10 +1115,11 @@
       output.value = code;
       output.hidden = discard.disabled = false;
       if (generated) recordMetric('generated');
+      const generation = metrics.generation;
       try {
         await globalThis.navigator.clipboard.writeText(code);
         if (!ready()) return;
-        recordMetric(source === 'library' ? 'copiedLibrary' : 'copiedCurrent');
+        if (metrics.generation === generation) recordMetric(source === 'library' ? 'copiedLibrary' : 'copiedCurrent');
         if (ticket === pending) feedback.textContent = '已复制图表模板分享码。';
       } catch {
         if (ticket !== pending || !ready()) return;
