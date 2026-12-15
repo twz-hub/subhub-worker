@@ -2403,6 +2403,49 @@ test('bulk undo statistics count committed full and partial restores, excluding 
   assert.match(list.children[1].textContent, /完整撤销，恢复 2 项，跳过 0 项/);
 });
 
+test('undo trend groups retained successful restores by UTC day, filters metrics and exports private summaries', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '工作' };
+  const weekly = { ...daily, name: '周报' };
+  const { view, control, localStorage } = await templateLibraryFixture([daily, weekly]);
+  const days = control('bulk-history-trend-days');
+  const metric = control('bulk-history-trend-metric');
+  const format = control('bulk-history-trend-format');
+  const exportTrend = control('bulk-history-trend-export');
+  const rows = control('bulk-history-trend-status').parentNode.querySelector('.source-card-undo-trend-rows');
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  assert.match(control('bulk-history-trend-status').textContent, /7 天 UTC · 撤销批次 · 共 1/);
+  const today = new Date().toISOString().slice(0, 10);
+  assert.match(rows.textContent, new RegExp(`${today} UTC.*1 批 · 恢复 2 · 跳过 0`));
+  metric.value = 'restored';
+  metric.dispatch('change');
+  assert.match(control('bulk-history-trend-status').textContent, /恢复项目 · 共 2/);
+  days.value = '30';
+  days.dispatch('change');
+  format.value = 'json';
+  format.dispatch('change');
+  exportTrend.click();
+  const json = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(json.schema, 'subhub.report-template-undo-trend.v1');
+  assert.equal(json.windowDays, 30);
+  assert.equal(json.metric, 'restored');
+  assert.equal(json.rows.find(row => row.date === today).restored, 2);
+  assert.doesNotMatch(JSON.stringify(json), /日报|周报|工作|admin|account/i);
+  format.value = 'csv';
+  format.dispatch('change');
+  exportTrend.click();
+  const csvBlob = view.files.at(-1).blob;
+  assert.deepEqual([...new Uint8Array(await csvBlob.arrayBuffer()).slice(0, 3)], [239, 187, 191]);
+  assert.match(await csvBlob.text(), /^date_utc,batches,restored_items,skipped_items\r\n/);
+  const saved = localStorage.getItem(historyKey);
+  localStorage.setItem(historyKey, saved.replace('归档', '外部变更'));
+  const downloads = view.files.length;
+  exportTrend.click();
+  assert.equal(view.files.length, downloads);
+  assert.match(control('bulk-history').textContent, /历史已更改，已取消导出/);
+});
+
 test('bulk undo statistics follow retained history, successful clearing and the current account panel', async () => {
   const { control, localStorage, switchUser } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
   const stats = () => control('bulk-history-undo-stats').textContent;
@@ -2616,6 +2659,64 @@ test('undo export history keeps ten newest UTC summaries, independent of current
   assert.equal(view.files.length, 12);
 });
 
+test('undo export history combines UTC date and outcome filters, handles invalid ranges and resets with keyboard-safe controls', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '原组' };
+  const weekly = { ...daily, name: '周报' };
+  const { view, control } = await templateLibraryFixture([daily, weekly]);
+  const panel = control('bulk-history-undo-exports');
+  const list = control('bulk-history-undo-exports-list');
+  const result = control('bulk-history-undo-exports-result');
+  const from = control('bulk-history-undo-exports-from');
+  const to = control('bulk-history-undo-exports-to');
+  const reset = control('bulk-history-undo-exports-reset');
+  const status = panel.querySelector('[role="status"]');
+  const today = new Date().toISOString().slice(0, 10);
+  const undo = () => {
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  moveAllFavorites(control, '归档');
+  undo();
+  control('bulk-history-undo-stats-json').click();
+  moveAllFavorites(control, '归档');
+  control('library').value = weekly.name;
+  control('library').dispatch('change');
+  control('library-favorite').click();
+  undo();
+  control('bulk-history-undo-stats-csv').click();
+  assert.equal(list.children.length, 2);
+  result.value = 'partial';
+  result.dispatch('change');
+  assert.equal(list.children.length, 1);
+  assert.match(list.textContent, /CSV/);
+  assert.match(status.textContent, /显示 1\/2 条/);
+  from.value = today;
+  from.dispatch('change');
+  to.value = today;
+  to.dispatch('change');
+  assert.equal(list.children.length, 1);
+  from.value = '2099-01-01';
+  to.value = '2099-01-01';
+  from.dispatch('change');
+  assert.equal(list.children.length, 0);
+  assert.match(status.textContent, /当前筛选暂无/);
+  from.value = 'not-a-date';
+  from.dispatch('change');
+  assert.match(status.textContent, /日期范围无效/);
+  from.value = today;
+  to.value = '2020-01-01';
+  to.dispatch('change');
+  assert.match(status.textContent, /日期范围无效/);
+  reset.focus();
+  reset.click();
+  assert.equal(view.document.activeElement, reset);
+  assert.equal(result.value, '');
+  assert.equal(from.value, '');
+  assert.equal(to.value, '');
+  assert.equal(list.children.length, 2);
+  assert.match(status.textContent, /已重置导出筛选/);
+});
+
 test('undo export clearing confirms all formats, resets stale prompts and leaves undo statistics and stored history intact', async () => {
   const { control, view, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
   moveAllFavorites(control, '归档');
@@ -2624,6 +2725,7 @@ test('undo export clearing confirms all formats, resets stale prompts and leaves
   const panel = control('bulk-history-undo-exports');
   const list = control('bulk-history-undo-exports-list');
   const filter = control('bulk-history-undo-exports-filter');
+  const from = control('bulk-history-undo-exports-from');
   const clear = control('bulk-history-undo-exports-clear');
   const cancel = control('bulk-history-undo-exports-cancel');
   const json = control('bulk-history-undo-stats-json');
@@ -2643,6 +2745,11 @@ test('undo export clearing confirms all formats, resets stale prompts and leaves
   clear.click();
   filter.value = 'json';
   filter.dispatch('change');
+  assert.equal(cancel.hidden, true);
+  clear.click();
+  assert.match(panel.textContent, /确定清空全部 2 条导出历史.*包含被筛选隐藏的记录/);
+  from.value = new Date().toISOString().slice(0, 10);
+  from.dispatch('change');
   assert.equal(cancel.hidden, true);
   clear.click();
   assert.match(panel.textContent, /确定清空全部 2 条导出历史.*包含被筛选隐藏的记录/);

@@ -1902,8 +1902,9 @@ function customDecisionChart(view) {
 
 const chartStyleKey = 'subhub.reminder-chart-style.v1.admin%20one';
 
-function chartSharing() {
+function chartSharing(templates = []) {
   const storage = auditStorage();
+  if (templates.length) storage.setItem('subhub.reminder-chart-template-library.v1.admin%20one', JSON.stringify(templates));
   const rows = [{ decision: 'import', time: Date.UTC(2026, 4, 1), field: 'node', before: '0', incoming: '10' }];
   storage.setItem('subhub.reminder-decisions.v1.admin%20one', JSON.stringify(rows));
   const view = auditFixture({ storage });
@@ -2069,6 +2070,149 @@ test('custom trend template controls order, visible periods, selection and color
   assert.equal(preview.querySelector('pre').textContent, table);
   assert.equal(view.blobs.size, 0);
   assert.deepEqual(view.calls, []);
+});
+
+test('chart sharing library saves per-account grouped codes, searches, previews, applies only after review and guards stale writes', () => {
+  const { view, storage, chart, box } = chartSharing();
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, rename, preview, copy, remove] = library.querySelectorAll('button');
+  const fields = library.querySelectorAll('input, select');
+  const [search, group, list, name, category] = fields;
+  const status = library.querySelector('[role="status"]');
+  chart.change('mode', 'totals');
+  chart.change('color', 'green');
+  name.value = '日报样式';
+  name.dispatch('input');
+  category.value = '日报';
+  category.dispatch('input');
+  save.dispatch('click');
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  const stored = JSON.parse(storage.getItem(key));
+  assert.deepEqual(stored, [{
+    name: '日报样式', group: '日报', code: 'subhub-reminder-chart.v1:totals|green|110',
+  }]);
+  assert.equal(storage.getItem(chartStyleKey), null);
+
+  search.value = '日报';
+  search.dispatch('input');
+  assert.equal(list.children.length, 2);
+  assert.match(list.children[1].textContent, /日报样式/);
+  group.value = '日报';
+  group.dispatch('change');
+  assert.equal(list.children.length, 2);
+  list.value = '日报样式';
+  list.dispatch('change');
+  chart.change('mode', 'full');
+  chart.change('color', 'blue');
+  list.value = '日报样式';
+  list.dispatch('change');
+  preview.dispatch('click');
+  assert.match(box.textContent, /2 项不同/);
+  assert.match(status.textContent, /已预览/);
+  const apply = box.querySelectorAll('button')[3];
+  apply.dispatch('click');
+  assert.equal(chart.field('mode').value, 'totals');
+  assert.equal(chart.field('color').value, 'green');
+  assert.match(chart.editor.textContent, /模板有未保存的更改/);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  assert.deepEqual(JSON.parse(storage.getItem(key)), stored);
+
+  name.value = '晨报样式';
+  category.value = '晨报';
+  rename.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(key)), [{ ...stored[0], name: '晨报样式', group: '晨报' }]);
+
+  remove.dispatch('click');
+  assert.match(status.textContent, /再次确认/);
+  remove.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(key)), []);
+  assert.deepEqual(view.calls, []);
+  assert.equal(receive.disabled, false);
+  receive.dispatch('click');
+  assert.match(status.textContent, /请先粘贴分享码/);
+  assert.equal(copy.disabled, true);
+});
+
+test('chart sharing library only collects a reviewed external code and preserves malformed or stale storage', () => {
+  const { storage, chart, paste } = chartSharing();
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, rename] = library.querySelectorAll('button');
+  const fields = library.querySelectorAll('input, select');
+  const [, , list, name, category] = fields;
+  const status = library.querySelector('[role="status"]');
+  name.value = '共享样式';
+  category.value = '打印';
+  receive.dispatch('click');
+  assert.match(status.textContent, /请先粘贴分享码/);
+  paste('subhub-reminder-chart.v1:percent|gray|010');
+  receive.dispatch('click');
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  assert.deepEqual(JSON.parse(storage.getItem(key)), [{
+    name: '共享样式', group: '打印', code: 'subhub-reminder-chart.v1:percent|gray|010',
+  }]);
+  const saved = storage.getItem(key);
+  storage.setItem(key, '[{"name":"malformed"}]');
+  name.value = '不得覆盖';
+  save.dispatch('click');
+  assert.match(status.textContent, /模板库已变化或不可用/);
+  assert.equal(storage.getItem(key), '[{"name":"malformed"}]');
+  storage.setItem(key, saved);
+  storage.setItem = () => { throw new Error('quota'); };
+  list.value = '共享样式';
+  list.dispatch('change');
+  name.value = '重命名';
+  rename.dispatch('click');
+  assert.match(status.textContent, /保存失败/);
+  assert.equal(storage.getItem(key), saved);
+});
+
+test('chart template library preserves drafts, isolates accounts and permits safe edits at its cap', () => {
+  const templates = Array.from({ length: 12 }, (_, index) => ({
+    name: `报表 ${index + 1}`, group: '日报', code: `subhub-reminder-chart.v1:totals|green|11${index % 2}`,
+  }));
+  const { storage, chart, box } = chartSharing(templates);
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, rename, , , remove] = library.querySelectorAll('button');
+  const [search, group, list, name, category] = library.querySelectorAll('input, select');
+  const status = library.querySelector('[role="status"]');
+  assert.match(library.querySelector('summary').textContent, /12\/12/);
+  assert.equal(save.disabled, true);
+  assert.equal(receive.disabled, true);
+  list.value = '报表 1';
+  list.dispatch('change');
+  assert.equal(rename.disabled, false);
+  name.value = '季度报表';
+  name.dispatch('input');
+  category.value = '季度';
+  category.dispatch('input');
+  assert.equal(name.value, '季度报表');
+  assert.equal(category.value, '季度');
+  rename.dispatch('click');
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  const saved = JSON.parse(storage.getItem(key));
+  assert.equal(saved.length, 12);
+  assert.deepEqual(saved[0], { ...templates[0], name: '季度报表', group: '季度' });
+  assert.equal(list.value, '季度报表');
+  assert.equal(save.disabled, true);
+
+  search.value = '没有匹配';
+  search.dispatch('input');
+  assert.equal(list.value, '');
+  assert.equal(rename.disabled, true);
+  search.value = '';
+  search.dispatch('input');
+  list.value = '季度报表';
+  list.dispatch('change');
+  remove.dispatch('click');
+  library.dispatch('keydown', { key: 'Escape', preventDefault() { this.defaultPrevented = true; } });
+  assert.match(status.textContent, /已取消删除确认/);
+  assert.equal(storage.getItem(key), JSON.stringify(saved));
+
+  const other = auditFixture({ storage, user: 'other' });
+  const otherLibrary = customDecisionChart(other).editor.querySelector('.settings-chart-library');
+  assert.match(otherLibrary.querySelector('summary').textContent, /0\/12/);
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.other'), null);
+  assert.equal(box.querySelectorAll('button')[3].disabled, true);
 });
 
 test('custom chart style persists only on request, isolates accounts and guards stale or failed writes', async () => {

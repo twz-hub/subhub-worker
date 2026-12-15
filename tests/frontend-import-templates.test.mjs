@@ -1101,6 +1101,123 @@ test('reminder conflict trends bucket local hours and days, drill into rows and 
   assert.match(fields.templateBatchTrendPreferenceHistoryTrendSummary.textContent, /暂无冲突/);
 });
 
+test('conflict trend snapshots freeze selected buckets, compare only aligned windows, download retries and clear safely', async () => {
+  const { api, fields, storage, windowEvents, save, issue, clock, download } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('1', 'private note');
+  const reminder = fields.templateBatchTrendPlanReminder;
+  const storageKey = reminderKey('60');
+  const history = fields.templateBatchTrendPreferenceHistory;
+  const capture = fields.templateBatchTrendSnapshotCapture;
+  const picker = fields.templateBatchTrendSnapshotPicker;
+  const summary = fields.templateBatchTrendSnapshotSummary;
+  const rows = fields.templateBatchTrendSnapshotRows;
+  const exportSnapshot = fields.templateBatchTrendSnapshotExport;
+  const remove = fields.templateBatchTrendSnapshotRemove;
+  const createConflict = (value, result) => {
+    reminder.value = value;
+    reminder.events.change();
+    storage.set(storageKey, result);
+    windowEvents.storage({ key: storageKey });
+  };
+
+  assert.equal(capture.disabled, true);
+  assert.equal(exportSnapshot.disabled, true);
+  createConflict('off', '5');
+  assert.equal(capture.disabled, false);
+  const pending = fields.templateBatchTrendPreferenceHistoryTrendChart.children.find(button => /待处理 1 条/.test(button['aria-label']));
+  pending.events.click();
+  capture.events.click();
+  assert.match(fields.templateBatchTrendSnapshotsTitle.textContent, /1\/8/);
+  assert.equal(picker.value, '1');
+  assert.equal(rows.children.length, 6);
+  assert.ok(rows.children.some(row => /保存时选中/.test(row.textContent)));
+  assert.match(summary.textContent, /窗口内 1 条，窗口外 0 条.*快照 → 当前.*待处理 1 → 1/);
+  assert.equal(picker['aria-controls'], 'templateBatchTrendSnapshotSummary templateBatchTrendSnapshotRows');
+
+  fields.templateBatchTrendPreferenceKeep.events.click();
+  assert.match(summary.textContent, /待处理 1 → 0/);
+  assert.ok(rows.children.some(row => /保存时选中.*待处理 1/.test(row.textContent)));
+  fields.templateBatchTrendPreferenceHistoryTrendDays.events.click();
+  assert.match(summary.textContent, /时间窗口.*仅显示快照/);
+  assert.ok(rows.children.some(row => /保存时选中.*待处理 1/.test(row.textContent)));
+  fields.templateBatchTrendPreferenceHistoryTrendHours.events.click();
+  assert.match(summary.textContent, /快照 → 当前.*已保留本页 0 → 1/);
+
+  exportSnapshot.events.click();
+  assert.equal(download.filename, 'subhub-template-group-trend-reminder-conflict-snapshot-hours.json');
+  const content = await download.content.text();
+  const snapshot = JSON.parse(content);
+  assert.equal(snapshot.schema, 'subhub.reminder-conflict-snapshot.v1');
+  assert.equal(snapshot.version, 1);
+  assert.equal(snapshot.summary.totals.total, 1);
+  const savedRow = snapshot.summary.rows.find(row => row.selected);
+  assert.equal(savedRow.pending, 1);
+  assert.doesNotMatch(content, /alice|SHT2|private note|办公|工作|clash|关闭提醒|本机默认/);
+
+  createConflict('off', '15');
+  assert.equal(JSON.parse(await download.content.text()).summary.totals.pending, 1);
+  assert.match(summary.textContent, /当前/);
+  download.fail = true;
+  exportSnapshot.events.click();
+  assert.match(fields.templateBatchTrendSnapshotStatus.textContent, /下载失败.*已保留/);
+  assert.equal(remove.disabled, false);
+  download.fail = false;
+  exportSnapshot.events.click();
+  assert.equal(download.clicks, 2);
+
+  remove.events.click();
+  assert.equal(rows.children.length, 0);
+  assert.equal(exportSnapshot.disabled, true);
+  createConflict('1', '5');
+  capture.events.click();
+  assert.equal(rows.children.length, 6);
+  fields.templateBatchTrendPreferenceHistoryClear.events.click();
+  assert.match(fields.templateBatchTrendSnapshotStatus.textContent, /清空冲突记录及对应快照/);
+  assert.equal(picker.disabled, true);
+  assert.equal(capture.disabled, true);
+  assert.equal(rows.children.length, 0);
+  assert.equal(storage.has(storageKey), true);
+  assert.equal(history.open, true);
+});
+
+test('conflict snapshots are isolated to the active page and cap retention without changing scheduled exports', async () => {
+  const { api, fields, storage, windowEvents, save, issue, clock, timers, tick } = batchFixture();
+  const storageKey = reminderKey('60');
+  api.mount('alice');
+  save();
+  await issue('1');
+  const reminder = fields.templateBatchTrendPlanReminder;
+  reminder.value = 'off';
+  reminder.events.change();
+  fields.templateBatchTrendPlanStart.events.click();
+  storage.set(storageKey, '5');
+  windowEvents.storage({ key: storageKey });
+  clock.advance(3600000);
+  tick();
+  assert.equal(fields.templateBatchTrendPlanDownload.disabled, false);
+  fields.templateBatchTrendSnapshotCapture.events.click();
+  for (let index = 1; index < 10; index++) {
+    clock.advance(60000);
+    storage.set(storageKey, index % 2 ? '15' : '1');
+    windowEvents.storage({ key: storageKey });
+    fields.templateBatchTrendSnapshotCapture.events.click();
+  }
+  assert.match(fields.templateBatchTrendSnapshotsTitle.textContent, /8\/8/);
+  assert.match(fields.templateBatchTrendSnapshotStatus.textContent, /最早的一份已移出/);
+  assert.equal(fields.templateBatchTrendSnapshotPicker.children.length, 8);
+  assert.equal(fields.templateBatchTrendPlanDownload.disabled, false);
+  assert.equal(timers.size, 0);
+  api.mount('bob');
+  assert.equal(fields.templateBatchTrendSnapshotSummary.textContent, '本页尚无冲突趋势快照。');
+  assert.equal(fields.templateBatchTrendSnapshotPicker.children.length, 0);
+  assert.equal(fields.templateBatchTrendSnapshotExport.disabled, true);
+  assert.equal(fields.templateBatchTrendPlanDownload.disabled, true);
+  api.clear();
+  assert.equal(fields.templateBatchTrendSnapshotSummary.textContent, '本页尚无冲突趋势快照。');
+});
+
 test('reminder conflict trend native buttons preserve focus, empty hours and every terminal result', async () => {
   const { api, fields, storage, windowEvents, save, issue, clock, document, download } = batchFixture();
   api.mount('alice');

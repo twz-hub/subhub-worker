@@ -730,6 +730,14 @@
     ['gray', { label: '黑白打印', ink: '#263238' }],
   ]);
   const defaultChartStyle = { mode: 'full', color: 'blue', empty: true, mark: true, newest: false };
+  const chartTemplateLimit = 12;
+
+  function validChartTemplates(rows) {
+    return rows.length <= chartTemplateLimit && rows.every(row => row && Object.keys(row).length === 3 &&
+      validPresetName(row.name) && (row.group === '' || validPresetName(row.group)) &&
+      typeof row.code === 'string' && row.code && chartStyleCode(parseChartStyleCode(row.code)) === row.code) &&
+      new Set(rows.map(row => row.name.normalize().toLowerCase())).size === rows.length;
+  }
 
   function validChartStyle(style) {
     return style && Object.keys(style).length === 5 && decisionChartTemplates.has(style.mode) && chartColors.has(style.color) &&
@@ -835,7 +843,7 @@
     const output = document.createElement('input');
     output.className = 'input';
     output.readOnly = true;
-    output.setAttribute('aria-label', '当前样式分享码');
+    output.setAttribute('aria-label', '待复制的图表模板分享码');
     const input = document.createElement('input');
     input.className = 'input';
     input.id = 'settingsChartShareInput';
@@ -855,6 +863,7 @@
     feedback.id = 'settingsChartShareStatus';
     const diff = document.createElement('ul');
     diff.id = 'settingsChartShareDiff';
+    diff.tabIndex = -1;
     diff.setAttribute('aria-label', '当前样式与分享样式对照');
     apply.setAttribute('aria-describedby', `${feedback.id} ${diff.id}`);
     controls.append(preview, discard);
@@ -874,10 +883,10 @@
     }
     reset();
     input.addEventListener('input', () => reset());
-    copy.addEventListener('click', async () => {
+    async function copyCode(code) {
       if (!ready()) return;
       reset();
-      const code = chartStyleCode(read());
+      panel.open = true;
       if (!code) {
         feedback.textContent = '当前样式无效，请检查统计方式和配色。';
         return;
@@ -894,9 +903,12 @@
         output.select();
         feedback.textContent = '请手动复制已选中的分享码。';
       }
-    });
-    preview.addEventListener('click', () => {
+    }
+    copy.addEventListener('click', () => copyCode(chartStyleCode(read())));
+    function previewCode(code, current) {
       if (!ready()) return;
+      panel.open = true;
+      input.value = code;
       reset();
       const incoming = parseChartStyleCode(input.value);
       const local = read();
@@ -921,22 +933,30 @@
       }
       diff.hidden = false;
       feedback.textContent = changes ? `${changes} 项不同，套用将替换当前样式。` : '五项均与当前样式一致。';
-      if (!changes) return;
-      apply.disabled = false;
-      plan = { incoming, original: chartStyleCode(local), text: input.value };
-    });
-    apply.addEventListener('click', () => {
-      if (!plan || !ready()) return;
-      if (plan.text !== input.value || plan.original !== chartStyleCode(read())) {
+      apply.disabled = !changes;
+      plan = { incoming, original: chartStyleCode(local), text: input.value, current };
+      if (current) diff.focus();
+    }
+    preview.addEventListener('click', () => previewCode(input.value));
+    function reviewedCode() {
+      if (!plan || plan.text !== input.value || plan.original !== chartStyleCode(read()) ||
+          (plan.current && !plan.current())) return '';
+      return chartStyleCode(plan.incoming);
+    }
+    function applyPlan() {
+      if (!plan || apply.disabled || !ready()) return;
+      if (!reviewedCode()) {
         reset();
         feedback.textContent = '内容已变化，请重新对照。';
-        return;
+        return false;
       }
       useStyle(plan.incoming);
       reset(true);
       feedback.textContent = '已套用分享样式，尚未保存。';
       copy.focus();
-    });
+      return true;
+    }
+    apply.addEventListener('click', () => applyPlan());
     function clear() {
       reset(true);
       input.focus();
@@ -948,7 +968,180 @@
       event.stopPropagation();
       clear();
     });
-    return reset;
+    return { reset, previewCode, copyCode, reviewedCode };
+  }
+
+  function chartTemplateLibrary(editor, accountId, read, ready, sharing) {
+    const key = `subhub.reminder-chart-template-library.v1.${encodeURIComponent(accountId)}`;
+    const store = settingsList(key, validChartTemplates);
+    let rows = store.read();
+    let removing;
+    const library = document.createElement('details');
+    library.className = 'settings-chart-library';
+    const legend = document.createElement('summary');
+    const help = document.createElement('p');
+    help.textContent = `本机按账号保存最多 ${chartTemplateLimit} 个模板。填写新名称可收录当前样式或上方已对照的分享样式。复制时不含名称和分组。`;
+    const fields = document.createElement('div');
+    fields.className = 'settings-chart-library-fields';
+    function field(title, type = 'text') {
+      const label = document.createElement('label');
+      label.textContent = title;
+      const control = document.createElement(type === 'select' ? 'select' : 'input');
+      control.className = type === 'select' ? 'input select' : 'input';
+      if (type !== 'select') {
+        control.type = type;
+        control.maxLength = type === 'search' ? 50 : 24;
+      }
+      control.autocomplete = 'off';
+      label.appendChild(control);
+      fields.appendChild(label);
+      return control;
+    }
+    const search = field('搜索名称或分组', 'search');
+    const group = field('按模板分组筛选', 'select');
+    const list = field('已收录的图表模板', 'select');
+    list.setAttribute('aria-describedby', 'settingsChartLibraryStatus');
+    const name = field('模板名称（最多 24 字）');
+    const category = field('模板分组（可留空）');
+    const actions = document.createElement('div');
+    actions.className = 'settings-audit-controls';
+    const save = settingsButton('收录当前样式');
+    const receive = settingsButton('收录已对照样式');
+    const rename = settingsButton('更新名称和分组');
+    const preview = settingsButton('对照所选模板');
+    const copy = settingsButton('复制所选分享码');
+    const remove = settingsButton('删除所选模板');
+    actions.append(save, receive, rename, preview, copy, remove);
+    const status = document.createElement('p');
+    status.id = 'settingsChartLibraryStatus';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    library.append(legend, help, fields, actions, status);
+    editor.appendChild(library);
+
+    function selected() { return rows.find(row => row.name === list.value); }
+    function live(control = save) {
+      if (!ready() || !library.contains(control) || control.disabled) return false;
+      if (store.current()) return true;
+      status.textContent = '本机模板库已在其他标签页变化。请同步后核对，原数据尚未覆盖。';
+      return false;
+    }
+    function render(message = '', selectedName = list.value) {
+      const query = search.value.trim().toLocaleLowerCase();
+      const groups = [...new Set(rows.map(row => row.group).filter(Boolean))].sort((left, right) => left.localeCompare(right));
+      const currentGroup = group.value;
+      group.replaceChildren(settingsOption('', '全部分组'), ...groups.map(value => settingsOption(value, value)));
+      group.value = groups.includes(currentGroup) ? currentGroup : '';
+      const matching = rows.filter(row => (!group.value || row.group === group.value) &&
+        (!query || `${row.name} ${row.group}`.toLocaleLowerCase().includes(query)));
+      list.replaceChildren(settingsOption('', '选择模板'), ...matching.map(row => settingsOption(row.name, `${row.name}${row.group ? ` · ${row.group}` : ''}`)));
+      list.value = matching.some(row => row.name === selectedName) ? selectedName : '';
+      const chosen = selected();
+      legend.textContent = `分享模板库 · ${rows.length}/${chartTemplateLimit}`;
+      save.disabled = !store.available || !validChartStyle(read()) || rows.length >= chartTemplateLimit;
+      receive.disabled = !store.available || rows.length >= chartTemplateLimit;
+      rename.disabled = copy.disabled = remove.disabled = !chosen || !store.available;
+      preview.disabled = !chosen || !store.available;
+      remove.textContent = removing ? '再次确认删除所选模板' : '删除所选模板';
+      status.textContent = message || (rows.length ? `显示 ${matching.length}/${rows.length} 个模板。仅保存分享码与名称、分组。` :
+        store.available ? '本机模板库为空，修改当前样式后可保存。' : '无法读取本机模板库；保留原数据，不允许覆盖。');
+    }
+    function changed() {
+      removing = undefined;
+      render();
+    }
+    search.addEventListener('input', () => { list.value = ''; changed(); });
+    group.addEventListener('change', () => { list.value = ''; changed(); });
+    list.addEventListener('change', () => {
+      const entry = selected();
+      if (entry) { name.value = entry.name; category.value = entry.group; }
+      removing = undefined;
+      render();
+    });
+    function cancelRemoval() {
+      if (removing) status.textContent = '已取消删除确认，模板未更改。';
+      removing = undefined;
+      remove.textContent = '删除所选模板';
+    }
+    name.addEventListener('input', cancelRemoval);
+    category.addEventListener('input', cancelRemoval);
+    library.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !removing) return;
+      event.preventDefault();
+      cancelRemoval();
+      status.textContent = '已取消删除确认，模板未更改。';
+      remove.focus();
+    });
+    function saveCode(code, replace, control) {
+      if (!live(control) || !validChartStyle(read())) return render('本机模板库已变化或不可用。请载入最新列表后重试。');
+      const cleanName = name.value.trim().normalize('NFC');
+      const cleanGroup = category.value.trim().normalize('NFC');
+      if (!validPresetName(cleanName) || cleanName.length > 24 || (cleanGroup && !validPresetName(cleanGroup)) || cleanGroup.length > 24 ||
+          /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(cleanGroup)) return render('请输入 1 至 24 字的模板名称；分组最多 24 字。');
+      if (typeof code !== 'string' || !parseChartStyleCode(code)) return render('请先选择或对照有效的图表样式。');
+      const entry = selected();
+      const duplicate = rows.find(row => row.name.normalize().toLowerCase() === cleanName.normalize().toLowerCase());
+      if (!replace && duplicate) return render('已有同名模板；请先选择后再更新，或使用其他名称。');
+      if (replace && (!entry || duplicate && duplicate !== entry)) return render('请保持原名称或选择其他名称。');
+      const record = { name: cleanName, group: cleanGroup, code };
+      const next = replace ? rows.map(row => row === entry ? record : row) : [record, ...rows];
+      if (!store.write(next)) return render('模板库已变化或保存失败。请载入最新列表，核对后重试。');
+      rows = next;
+      search.value = group.value = '';
+      name.value = cleanName;
+      category.value = cleanGroup;
+      cancelRemoval();
+      render(`已保存“${cleanName}”分享模板。`, cleanName);
+    }
+    save.addEventListener('click', () => saveCode(chartStyleCode(read()), false, save));
+    receive.addEventListener('click', () => {
+      if (!live(receive)) return;
+      const code = sharing.reviewedCode();
+      if (!code) return render('请先粘贴分享码并完成逐项对照，再收录。');
+      saveCode(code, false, receive);
+    });
+    rename.addEventListener('click', () => {
+      const entry = selected();
+      if (entry) saveCode(entry.code, true, rename);
+    });
+    preview.addEventListener('click', () => {
+      const entry = selected();
+      if (!entry || !live(preview)) return;
+      sharing.previewCode(entry.code, () => live(preview) && selected() === entry);
+      status.textContent = `已预览“${entry.name}”。请检查逐项差异后，再确认应用。`;
+    });
+    copy.addEventListener('click', () => {
+      const entry = selected();
+      if (!entry || !live(copy)) return;
+      void sharing.copyCode(entry.code);
+      status.textContent = `已准备复制“${entry.name}”的分享码。`;
+    });
+    remove.addEventListener('click', () => {
+      const entry = selected();
+      if (!entry || !live(remove)) return;
+      if (removing !== entry.name) {
+        removing = entry.name;
+        status.textContent = `再次确认以删除“${entry.name}”；该分享码仅从本机模板库移除。`;
+        remove.textContent = '确认删除所选模板';
+        return;
+      }
+      const next = rows.filter(row => row !== entry);
+      if (!store.write(next)) return render('模板库已变化或删除失败。请重新载入后重试。');
+      rows = next;
+      name.value = category.value = '';
+      cancelRemoval();
+      render(`已删除“${entry.name}”。已发出的分享码不受影响。`);
+      list.focus();
+    });
+    function sync() {
+      rows = store.read();
+      list.value = '';
+      removing = undefined;
+      name.value = category.value = '';
+      render(store.available ? '本机模板库已同步。' : '无法读取本机模板库，原数据保持不变。');
+    }
+    render();
+    return { key, render, sync };
   }
 
   function chartStyleEditor(accountId, isCurrent, update) {
@@ -990,10 +1183,12 @@
     status.setAttribute('role', 'status');
     actions.append(save, reload, reset);
     editor.append(actions, status);
-    const resetShare = chartStyleSharing(editor, read, () => !editor.hidden && isCurrent() && !auditBusy(), style => {
+    const sharing = chartStyleSharing(editor, read, () => !editor.hidden && isCurrent() && !auditBusy(), style => {
       apply(style);
       changed();
     });
+    const resetShare = sharing.reset;
+    const library = chartTemplateLibrary(editor, accountId, read, () => !editor.hidden && isCurrent() && !auditBusy(), sharing);
 
     function read() {
       return { mode: mode.value, color: color.value, empty: empty.checked, mark: mark.checked, newest: newest.checked };
@@ -1016,6 +1211,7 @@
     function changed() {
       resetShare();
       status.textContent = validChartStyle(read()) ? '模板有未保存的更改。' : '请选择有效的统计方式和图表配色。';
+      library.render();
       update();
     }
     options.addEventListener('change', changed);
@@ -1040,7 +1236,9 @@
     });
     apply(defaultChartStyle);
     load();
+    library.render();
     return { editor, read, resetShare, sync(event) {
+      if (event.key === library.key || event.key === null) library.sync();
       if (event.key !== key && event.key !== null) return;
       status.textContent = '其他标签页已更新模板。当前选择保持不变，可载入本机模板查看。';
     } };

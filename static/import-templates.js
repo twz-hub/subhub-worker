@@ -32,6 +32,9 @@
   const trendPreferences = new Map();
   const trendConflictLimit = 10;
   const trendConflicts = [];
+  const trendSnapshotLimit = 8;
+  const trendSnapshots = [];
+  let trendSnapshotSequence = 0;
   let trendConflictWindow = 'hours', trendConflictBucket = null;
   const emptyConflictSummary = '暂无可导出的冲突趋势汇总。';
   const trendConflictResults = new Map([
@@ -1024,8 +1027,10 @@
       .setAttribute('aria-describedby', 'templateBatchTrendPreferenceHistoryHelp');
     add('button', 'BatchTrendPreferenceHistoryClear', '清空冲突记录', () => {
       trendConflicts.length = 0;
+      trendSnapshots.length = 0;
       trendConflictWindow = 'hours';
       renderTrendConflicts();
+      listTrendSnapshots('已清空冲突记录及对应快照。');
       controls.BatchTrendPreferenceHistoryTitle.focus();
     }, historyActions).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
     add('p', 'BatchTrendPreferenceHistoryExportStatus', '', null, history).setAttribute('role', 'status');
@@ -1076,6 +1081,114 @@
     const status = add('p', 'BatchTrendPreferenceHistoryTrendExportStatus', '', null, trend);
     status.setAttribute('role', 'status');
     status.setAttribute('aria-atomic', 'true');
+    buildTrendSnapshots(add, trend);
+  }
+
+  function buildTrendSnapshots(add, trend) {
+    const panel = add('details', 'BatchTrendSnapshots', '', null, trend);
+    add('summary', 'BatchTrendSnapshotsTitle', '冲突趋势快照', null, panel);
+    add('p', 'BatchTrendSnapshotsHelp', `本页保留最近 ${trendSnapshotLimit} 份手动快照。保存整个窗口的统计和选中标记，不含冲突明细。清空记录、清空本页全部码、刷新或切换账号时清除。`, null, panel);
+    const capture = add('button', 'BatchTrendSnapshotCapture', '保存当前趋势快照', captureTrendSnapshot, panel);
+    capture.setAttribute('aria-describedby', 'templateBatchTrendSnapshotsHelp templateBatchTrendPreferenceHistoryTrendSummary');
+    const label = add('label', 'BatchTrendSnapshotLabel', '查看快照（UTC）', null, panel);
+    const picker = add('select', 'BatchTrendSnapshotPicker', '', null, label);
+    picker.className = 'input select';
+    picker.autocomplete = 'off';
+    picker.setAttribute('aria-controls', 'templateBatchTrendSnapshotSummary templateBatchTrendSnapshotRows');
+    picker.addEventListener('change', () => renderTrendSnapshot());
+    add('p', 'BatchTrendSnapshotSummary', '', null, panel).setAttribute('aria-live', 'polite');
+    const rows = add('ol', 'BatchTrendSnapshotRows', '', null, panel);
+    rows.setAttribute('aria-label', '快照各时段的处理结果，时间为 UTC');
+    const actions = add('div', 'BatchTrendSnapshotActions', '', null, panel);
+    actions.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendSnapshotExport', '下载所选快照 JSON', exportTrendSnapshot, actions);
+    add('button', 'BatchTrendSnapshotRemove', '移除所选快照', () => {
+      const snapshot = selectedTrendSnapshot();
+      if (!snapshot) return;
+      trendSnapshots.splice(trendSnapshots.indexOf(snapshot), 1);
+      listTrendSnapshots('已移除所选快照，原冲突记录不变。');
+      (picker.disabled ? capture : picker).focus();
+    }, actions);
+    add('p', 'BatchTrendSnapshotStatus', '', null, panel).setAttribute('role', 'status');
+  }
+
+  function currentTrendSummary() {
+    const { buckets, totals, outsideCount } = trendConflictBuckets();
+    const rows = buckets.map(({ start, end, rows, pending, kept, loaded, other }) => ({
+      startAt: new Date(start).toISOString(), endAt: new Date(end).toISOString(), selected: start === trendConflictBucket,
+      total: rows.length, pending, kept, loaded, other,
+    }));
+    return { window: trendConflictWindow, totals, outsideCount, rows };
+  }
+
+  function captureTrendSnapshot() {
+    if (!storageKey || !trendPreferencePrefix || !batchShares.length || !trendConflicts.length) return;
+    const snapshot = { id: String(++trendSnapshotSequence), capturedAt: new Date().toISOString(), data: currentTrendSummary() };
+    trendSnapshots.unshift(snapshot);
+    const evicted = trendSnapshots.splice(trendSnapshotLimit).length;
+    listTrendSnapshots(evicted ? '已保存快照，最早的一份已移出。' : '已保存快照。');
+  }
+
+  function listTrendSnapshots(message = '') {
+    const picker = controls.BatchTrendSnapshotPicker;
+    controls.BatchTrendSnapshotsTitle.textContent = `冲突趋势快照 · ${trendSnapshots.length}/${trendSnapshotLimit}`;
+    picker.replaceChildren(...trendSnapshots.map(({ id, capturedAt, data }, index) => {
+      const windowLabel = data.window === 'hours' ? '6 小时' : '7 天';
+      return new Option(`${index + 1} · ${capturedAt.slice(0, 19).replace('T', ' ')} · ${windowLabel} · ${data.totals.total} 条`, id);
+    }));
+    picker.value = trendSnapshots[0]?.id || '';
+    picker.disabled = !trendSnapshots.length;
+    renderTrendSnapshot(message);
+  }
+
+  function selectedTrendSnapshot() {
+    if (!storageKey || !batchShares.length || !trendConflicts.length) return null;
+    return trendSnapshots.find(snapshot => snapshot.id === controls.BatchTrendSnapshotPicker.value);
+  }
+
+  function renderTrendSnapshot(message = '', live) {
+    const snapshot = selectedTrendSnapshot();
+    const summary = controls.BatchTrendSnapshotSummary;
+    const rows = controls.BatchTrendSnapshotRows;
+    controls.BatchTrendSnapshotExport.disabled = controls.BatchTrendSnapshotRemove.disabled = !snapshot;
+    controls.BatchTrendSnapshotCapture.disabled = !storageKey || !trendPreferencePrefix || !batchShares.length || !trendConflicts.length;
+    controls.BatchTrendSnapshotStatus.textContent = message;
+    rows.hidden = !snapshot;
+    if (!snapshot) {
+      summary.textContent = trendSnapshots.length ? '请选择有效快照。' : '本页尚无冲突趋势快照。';
+      rows.replaceChildren();
+      return;
+    }
+    const { data, capturedAt } = snapshot;
+    const current = live || trendConflictBuckets();
+    const aligned = data.window === trendConflictWindow && data.rows.every((row, index) => {
+      const bucket = current.buckets[index];
+      return bucket.start === Date.parse(row.startAt) && bucket.end === Date.parse(row.endAt);
+    });
+    const results = (saved, latest) => [...trendConflictResults].map(([key, label]) =>
+      `${label} ${saved[key]}${latest ? ` → ${latest[key]}` : ''}`).join(' · ');
+    const compare = aligned ? '快照 → 当前' : '当前时间窗口或时段边界不同，仅显示快照';
+    summary.textContent = `${capturedAt} · 窗口内 ${data.totals.total} 条，窗口外 ${data.outsideCount} 条。${compare}：${results(data.totals, aligned && current.totals)}。`;
+    rows.replaceChildren(...data.rows.map((row, index) => {
+      const item = document.createElement('li');
+      const time = row.startAt.slice(0, 16).replace('T', ' ');
+      item.textContent = `${row.selected ? '保存时选中 · ' : ''}${time} UTC · ${results(row, aligned && current.buckets[index])}`;
+      return item;
+    }));
+  }
+
+  function exportTrendSnapshot() {
+    const snapshot = selectedTrendSnapshot();
+    if (!snapshot) return;
+    const { data, capturedAt } = snapshot;
+    const status = controls.BatchTrendSnapshotStatus;
+    try {
+      const content = JSON.stringify({ schema: 'subhub.reminder-conflict-snapshot.v1', version: 1, capturedAt, summary: data }, null, 2);
+      downloadTrendFile({ key: `reminder-conflict-snapshot-${data.window}`, format: 'json', content });
+      status.textContent = '已请求下载所选快照，文件只含保存时的汇总和时间。';
+    } catch {
+      status.textContent = '下载失败，快照已保留，请检查浏览器下载权限后重试。';
+    }
   }
 
   function storedTrendReminder(interval) {
@@ -1144,7 +1257,9 @@
   function renderTrendConflictChart() {
     const chart = controls.BatchTrendPreferenceHistoryTrendChart;
     const activeBucket = document.activeElement?.conflictBucket;
-    const { buckets, totals, outsideCount } = trendConflictBuckets();
+    const live = trendConflictBuckets();
+    const { buckets, totals, outsideCount } = live;
+    renderTrendSnapshot('', live);
     if (trendConflictBucket !== null && !buckets.some(bucket => bucket.start === trendConflictBucket)) trendConflictBucket = null;
     controls.BatchTrendPreferenceHistoryTrendHours.setAttribute('aria-pressed', String(trendConflictWindow === 'hours'));
     controls.BatchTrendPreferenceHistoryTrendDays.setAttribute('aria-pressed', String(trendConflictWindow === 'days'));
@@ -1236,22 +1351,18 @@
     }
     try {
       const schema = 'subhub.template-group-trend-reminder-conflict-summary.v1';
-      const { buckets, totals, outsideCount } = trendConflictBuckets();
-      const rows = buckets.map(({ start, end, rows, pending, kept, loaded, other }) => ({
-        startAt: new Date(start).toISOString(), endAt: new Date(end).toISOString(), selected: start === trendConflictBucket,
-        total: rows.length, pending, kept, loaded, other,
-      }));
+      const { window, totals, outsideCount, rows } = currentTrendSummary();
       let content;
       if (format === 'csv') {
         const header = 'schema,version,window,window_total,window_pending,window_kept,window_loaded,window_other,outside_count,start_at,end_at,selected,total,pending,kept,loaded,other';
-        const lines = rows.map(row => [schema, 1, trendConflictWindow, totals.total, totals.pending, totals.kept,
+        const lines = rows.map(row => [schema, 1, window, totals.total, totals.pending, totals.kept,
           totals.loaded, totals.other, outsideCount, row.startAt, row.endAt, row.selected, row.total, row.pending,
           row.kept, row.loaded, row.other].map(csvCell).join(','));
         content = `\ufeff${header}\r\n${lines.join('\r\n')}\r\n`;
       } else {
-        content = JSON.stringify({ schema, version: 1, window: trendConflictWindow, totals, outsideCount, rows }, null, 2);
+        content = JSON.stringify({ schema, version: 1, window, totals, outsideCount, rows }, null, 2);
       }
-      downloadTrendFile({ key: `reminder-conflict-summary-${trendConflictWindow}`, format, content });
+      downloadTrendFile({ key: `reminder-conflict-summary-${window}`, format, content });
       status.textContent = `已导出 ${rows.length} 个时段的冲突趋势汇总（${trendFormats.get(format)}），窗口内 ${totals.total} 条，窗口外 ${outsideCount} 条。`;
     } catch {
       status.textContent = '冲突趋势汇总导出失败，请检查浏览器下载权限后重试。';
@@ -1949,9 +2060,11 @@
       controls.BatchTrendPlanFormat.value = 'csv';
       controls.BatchTrendPlanInterval.value = '60';
       trendConflicts.length = 0;
+      trendSnapshots.length = 0;
       trendConflictWindow = 'hours';
       trendConflictBucket = null;
       controls.BatchTrendPreferenceHistory.open = false;
+      if (controls.BatchTrendSnapshotPicker) listTrendSnapshots();
       loadTrendPreferences();
       renderTrendReminder();
       controls.BatchTrendPlanFormat.disabled = controls.BatchTrendPlanInterval.disabled = false;

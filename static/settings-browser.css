@@ -230,6 +230,21 @@
 .settings-chart-sharing ul { background: var(--bg); border-radius: var(--radius-sm); padding: .5rem .75rem .5rem 1.75rem; }
 .settings-chart-sharing li { border: 0; padding-block: .25rem; }
 .settings-chart-sharing [role="status"]:empty { display: none; }
+.settings-chart-library {
+  flex: 1 1 100%;
+  min-width: 0;
+  border-block-start: 1px solid var(--border);
+  padding-block-start: .5rem;
+  overflow-wrap: anywhere;
+}
+.settings-chart-library summary { min-height: 44px; padding-block: .625rem; cursor: pointer; font-weight: 650; }
+.settings-chart-library > p { font-size: .875rem; }
+.settings-chart-library-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .5rem; }
+.settings-chart-library-fields label { display: grid; gap: .25rem; min-width: 0; font-size: .875rem; font-weight: 600; }
+.settings-chart-library-fields .input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
+.settings-chart-library .settings-audit-controls button { min-width: 0; min-height: 44px; white-space: normal; }
+.settings-chart-library [role="status"] { font-size: .875rem; }
+.settings-chart-library :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-decision-columns {
   flex: 1 1 100%;
   min-width: 0;
