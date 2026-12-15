@@ -2229,6 +2229,55 @@ test('chart sharing statistics count successful actions, separate library action
   assert.ok(clipboard.length >= 2);
 });
 
+test('chart share activity keeps a bounded, filterable session log and exports only operation metadata', async () => {
+  const { view, chart, copy, paste } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const activity = stats.querySelector('.settings-chart-share-activity');
+  const operation = activity.querySelector('[data-chart-share-activity="operation"]');
+  const source = activity.querySelector('[data-chart-share-activity="source"]');
+  const rows = activity.querySelector('[data-chart-share-activity="rows"]');
+  const json = activity.querySelector('[data-chart-share-activity="json"]');
+  const csv = activity.querySelector('[data-chart-share-activity="csv"]');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  paste('subhub-reminder-chart.v1:percent|green|001');
+  assert.equal(rows.children.length, 3);
+  assert.match(rows.textContent, /成功对照.*收到的分享码.*复制成功.*本页样式.*分享码生成.*本页样式/);
+  assert.doesNotMatch(rows.textContent, /subhub-reminder-chart|admin one|green/);
+
+  operation.value = 'compared';
+  operation.dispatch('change');
+  source.value = 'incoming';
+  source.dispatch('change');
+  assert.equal(rows.children.length, 1);
+  assert.match(rows.textContent, /成功对照 · 收到的分享码/);
+  json.dispatch('click');
+  const report = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.equal(report.schema, 'subhub.chart-share-activity.v1');
+  assert.deepEqual(report.filters, { operation: 'compared', source: 'incoming' });
+  assert.equal(report.events.length, 1);
+  assert.deepEqual(Object.keys(report.events[0]), ['at_utc', 'action', 'source']);
+  assert.doesNotMatch(JSON.stringify(report), /subhub-reminder-chart|admin one|green|account/i);
+  csv.dispatch('click');
+  const csvText = await view.downloads.at(-1).blob.text();
+  assert.match(csvText, /^at_utc,action,source\r\n/);
+  assert.match(csvText, /"成功对照","收到的分享码"\r\n/);
+
+  operation.value = 'all';
+  operation.dispatch('change');
+  source.value = 'all';
+  source.dispatch('change');
+  for (let index = 0; index < 20; index++) await copy.events.click();
+  assert.equal(rows.children.length, 40);
+  assert.match(activity.querySelector('[role="status"]').textContent, /显示 40\/40 条.*最多保留 40 条/);
+  const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
+  clear.dispatch('click');
+  clear.dispatch('click');
+  assert.equal(rows.children.length, 0);
+  assert.equal(json.disabled, true);
+  assert.equal(csv.disabled, true);
+});
+
 test('chart sharing statistics survive same-account redraws and ignore late clipboard completions after account changes', async () => {
   const { view, chart, copy } = chartSharing();
   const stats = chart.editor.querySelector('.settings-chart-share-stats');

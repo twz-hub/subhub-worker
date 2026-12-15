@@ -739,6 +739,18 @@
     { key: 'collected', label: '模板收录', fields: ['collectedCurrent', 'collectedReceived'] },
   ];
   const chartShareMetricFields = chartShareMetricGroups.flatMap(group => group.fields);
+  const chartShareActivityLimit = 40;
+  const chartShareActivityFields = new Map([
+    ['generated', { operation: 'generated', action: '分享码生成', source: 'current', sourceLabel: '本页样式' }],
+    ['copiedCurrent', { operation: 'copied', action: '复制成功', source: 'current', sourceLabel: '本页样式' }],
+    ['copiedLibrary', { operation: 'copied', action: '复制成功', source: 'library', sourceLabel: '本机模板' }],
+    ['comparedShared', { operation: 'compared', action: '成功对照', source: 'incoming', sourceLabel: '收到的分享码' }],
+    ['comparedLibrary', { operation: 'compared', action: '成功对照', source: 'library', sourceLabel: '本机模板' }],
+    ['appliedShared', { operation: 'applied', action: '成功套用', source: 'incoming', sourceLabel: '收到的分享码' }],
+    ['appliedLibrary', { operation: 'applied', action: '成功套用', source: 'library', sourceLabel: '本机模板' }],
+    ['collectedCurrent', { operation: 'collected', action: '模板收录', source: 'current', sourceLabel: '本页样式' }],
+    ['collectedReceived', { operation: 'collected', action: '模板收录', source: 'incoming', sourceLabel: '收到的分享' }],
+  ]);
   const chartShareWindows = [
     { key: 'hours', label: '按小时 · 6 小时', unit: dayMs / 24, size: 6 },
     { key: 'days', label: '按日 · 7 天', unit: dayMs, size: 7 },
@@ -759,6 +771,7 @@
       chartShareMetricState = {
         accountId,
         counts: emptyChartShareCounts(),
+        activity: [],
         periods: { hours: new Map(), days: new Map() },
         generation: 0,
         render: null,
@@ -1269,13 +1282,121 @@
     addMetric('comparedShared', '成功对照');
     addMetric('appliedShared', '成功套用');
     addMetric('collectedCurrent', '模板收录');
+    const activityPanel = document.createElement('details');
+    activityPanel.className = 'settings-chart-share-activity';
+    const activityTitle = document.createElement('summary');
+    activityTitle.textContent = `最近分享操作 · 最多 ${chartShareActivityLimit} 条`;
+    const activityHint = document.createElement('p');
+    activityHint.className = 'hint';
+    activityHint.textContent = '只保留本页最近成功操作的时间、类型和来源。不会记录分享码、模板字段值或账号；导出前仍请核对时间与操作类别。';
+    const activityControls = document.createElement('div');
+    activityControls.className = 'settings-audit-controls settings-chart-share-activity-controls';
+    const activityOperationLabel = document.createElement('label');
+    activityOperationLabel.textContent = '按操作筛选';
+    const activityOperation = document.createElement('select');
+    activityOperation.className = 'input select';
+    activityOperation.dataset.chartShareActivity = 'operation';
+    activityOperation.setAttribute('aria-label', '分享操作流水筛选');
+    activityOperation.append(settingsOption('all', '全部操作'), ...chartShareMetricGroups.map(group => settingsOption(group.key, group.label)));
+    activityOperation.value = 'all';
+    activityOperationLabel.appendChild(activityOperation);
+    const activitySourceLabel = document.createElement('label');
+    activitySourceLabel.textContent = '按来源筛选';
+    const activitySource = document.createElement('select');
+    activitySource.className = 'input select';
+    activitySource.dataset.chartShareActivity = 'source';
+    activitySource.setAttribute('aria-label', '分享操作来源筛选');
+    activitySource.append(settingsOption('all', '全部来源'), settingsOption('current', '本页样式'),
+      settingsOption('incoming', '收到的分享'), settingsOption('library', '本机模板'));
+    activitySource.value = 'all';
+    activitySourceLabel.appendChild(activitySource);
+    const activityJson = settingsButton('导出流水 JSON');
+    const activityCsv = settingsButton('导出流水 CSV');
+    activityJson.dataset.chartShareActivity = 'json';
+    activityCsv.dataset.chartShareActivity = 'csv';
+    activityControls.append(activityOperationLabel, activitySourceLabel, activityJson, activityCsv);
+    const activityRows = document.createElement('div');
+    activityRows.dataset.chartShareActivity = 'rows';
+    activityRows.setAttribute('role', 'list');
+    activityRows.setAttribute('aria-label', '本页分享操作流水');
+    activityRows.tabIndex = 0;
+    const activityStatus = document.createElement('p');
+    activityStatus.setAttribute('role', 'status');
+    activityStatus.setAttribute('aria-live', 'polite');
+    activityPanel.append(activityTitle, activityHint, activityControls, activityStatus, activityRows);
     const clearMetrics = settingsButton('清空本页分享统计');
     const metricsStatus = document.createElement('p');
     metricsStatus.setAttribute('role', 'status');
     metricsStatus.setAttribute('aria-live', 'polite');
-    metricsPanel.append(metricsTitle, metricsHint, metricsList, trend.section, clearMetrics, metricsStatus);
+    metricsPanel.append(metricsTitle, metricsHint, metricsList, trend.section, activityPanel, clearMetrics, metricsStatus);
     editor.appendChild(metricsPanel);
     let confirmingMetricsClear = false;
+    function filteredActivity() {
+      return metrics.activity.filter(event => {
+        const descriptor = chartShareActivityFields.get(event.field);
+        return descriptor && (activityOperation.value === 'all' || descriptor.operation === activityOperation.value) &&
+          (activitySource.value === 'all' || descriptor.source === activitySource.value);
+      });
+    }
+    function renderActivity(message = '') {
+      const events = filteredActivity();
+      activityRows.replaceChildren(...events.map(event => {
+        const descriptor = chartShareActivityFields.get(event.field);
+        const row = document.createElement('div');
+        const time = document.createElement('time');
+        time.dateTime = event.at_utc;
+        time.textContent = event.at_utc.replace('T', ' ').replace('.000Z', ' UTC');
+        const detail = document.createElement('span');
+        detail.textContent = `${descriptor.action} · ${descriptor.sourceLabel}`;
+        row.append(time, detail);
+        return row;
+      }));
+      activityJson.disabled = activityCsv.disabled = !events.length || chartShareMetricState !== metrics;
+      activityStatus.textContent = message || (metrics.activity.length
+        ? `显示 ${events.length}/${metrics.activity.length} 条本页操作，最多保留 ${chartShareActivityLimit} 条；数据仅在内存中。`
+        : '暂无成功操作；完成分享、对照、套用或收录后会在这里显示。');
+    }
+    function exportActivity(format) {
+      const button = format === 'json' ? activityJson : activityCsv;
+      const events = filteredActivity();
+      if (!ready() || chartShareMetricState !== metrics || button.disabled || !events.length) return;
+      const generation = metrics.generation;
+      const signature = JSON.stringify([activityOperation.value, activitySource.value, events]);
+      const rows = events.map(event => {
+        const descriptor = chartShareActivityFields.get(event.field);
+        return { at_utc: event.at_utc, action: descriptor.action, source: descriptor.sourceLabel };
+      });
+      const data = { schema: 'subhub.chart-share-activity.v1', version: 1,
+        filters: { operation: activityOperation.value, source: activitySource.value },
+        exported_at_utc: new Date().toISOString(), events: rows };
+      const csvCell = value => `"${String(value).replace(/"/g, '""')}"`;
+      const content = format === 'json' ? JSON.stringify(data, null, 2)
+        : `\ufeffat_utc,action,source\r\n${rows.map(row => [row.at_utc, row.action, row.source].map(csvCell).join(',')).join('\r\n')}\r\n`;
+      let url = '';
+      try {
+        const type = format === 'json' ? 'application/json;charset=utf-8' : 'text/csv;charset=utf-8';
+        url = URL.createObjectURL(new Blob([content], { type }));
+        if (chartShareMetricState !== metrics || metrics.generation !== generation ||
+            JSON.stringify([activityOperation.value, activitySource.value, filteredActivity()]) !== signature) {
+          URL.revokeObjectURL(url);
+          activityStatus.textContent = '流水或筛选已变化，未下载过期数据；请重新导出。';
+          return;
+        }
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `subhub-chart-share-activity.${format}`;
+        link.click();
+        activityStatus.textContent = `已导出 ${rows.length} 条本页操作流水（${format.toUpperCase()}），不含分享码或模板值。`;
+      } catch {
+        activityStatus.textContent = '流水下载失败，请检查浏览器下载权限后重试。';
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    }
+    activityOperation.addEventListener('change', () => renderActivity());
+    activitySource.addEventListener('change', () => renderActivity());
+    activityJson.addEventListener('click', () => exportActivity('json'));
+    activityCsv.addEventListener('click', () => exportActivity('csv'));
     function renderMetrics(message = '') {
       const counts = metrics.counts;
       const copied = counts.copiedCurrent + counts.copiedLibrary;
@@ -1299,12 +1420,16 @@
       clearMetrics.textContent = confirmingMetricsClear ? '再次确认清空本页统计' : '清空本页分享统计';
       if (message) metricsStatus.textContent = message;
       trend.render();
+      renderActivity();
     }
     metrics.render = renderMetrics;
     renderMetrics();
     function recordMetric(field) {
       if (!ready() || chartShareMetricState !== metrics) return false;
+      if (!chartShareActivityFields.has(field)) return false;
       metrics.counts[field]++;
+      metrics.activity.unshift({ at_utc: new Date().toISOString(), field });
+      if (metrics.activity.length > chartShareActivityLimit) metrics.activity.length = chartShareActivityLimit;
       recordChartSharePeriod(metrics, field);
       confirmingMetricsClear = false;
       renderChartShareMetrics(metrics, '本页成功操作统计已更新。');
@@ -1318,6 +1443,7 @@
         return;
       }
       for (const field of chartShareMetricFields) metrics.counts[field] = 0;
+      metrics.activity.length = 0;
       metrics.generation++;
       for (const periods of Object.values(metrics.periods)) periods.clear();
       confirmingMetricsClear = false;
