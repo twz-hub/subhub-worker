@@ -51,6 +51,8 @@
   const recoveryOptions = ['15', '30', '60', '120', '300'];
   const reminderOptions = ['0', '5', '10', '30', '60'];
   const reminderPackageSchema = 'subhub.panel-reminder-preferences.v1';
+  const reminderLabels = new Map([['node', '改名撤销提醒'], ['audit', '审计撤销提醒']]);
+  const reminderDescription = seconds => seconds === '0' ? '关闭' : `提前 ${seconds} 秒`;
   const retentionDays = [1, 7, 30, 90];
   const auditLabels = new Set(['设置已保存', 'Clash 配置已保存', '恢复历史设置', '恢复结果与目标不同']);
   let policy = null, cleanupTimer = null, cleanupList, alertLog;
@@ -296,12 +298,15 @@
   function validAlertTemplate(value) {
     if (!value || Object.getPrototypeOf(value) !== Object.prototype ||
         Object.keys(value).sort().join(',') !== 'delta,fields,schema,version' ||
-        value.schema !== alertTemplateSchema || value.version !== 1 ||
-        !Array.isArray(value.fields) || !Array.isArray(value.delta) ||
-        !value.fields.length || value.fields.length > alertPeriodFields.length || value.delta.length > alertDeltaFields.length ||
-        new Set(value.fields).size !== value.fields.length || new Set(value.delta).size !== value.delta.length ||
-        value.fields.some(field => !alertPeriodFields.includes(field)) || value.delta.some(field => !alertDeltaFields.includes(field))) return null;
+        value.schema !== alertTemplateSchema || value.version !== 1 || !validAlertFields(value)) return null;
     return { fields: [...value.fields], delta: [...value.delta] };
+  }
+
+  function validAlertFields(value) {
+    if (!Array.isArray(value.fields) || !Array.isArray(value.delta) ||
+        !value.fields.length || value.fields.length > alertPeriodFields.length || value.delta.length > alertDeltaFields.length ||
+        new Set(value.fields).size !== value.fields.length || new Set(value.delta).size !== value.delta.length) return false;
+    return value.fields.every(field => alertPeriodFields.includes(field)) && value.delta.every(field => alertDeltaFields.includes(field));
   }
 
   function loadAlertTemplate() {
@@ -351,7 +356,9 @@
   }
 
   function syncAlertTemplate(event) {
-    if (!sameAuditAccount() || ![null, alertTemplateKey].includes(event.key)) return;
+    if (!sameAuditAccount()) return;
+    alertLog?.trend.comparison.presets.sync(event);
+    if (![null, alertTemplateKey].includes(event.key)) return;
     loadAlertTemplate();
     if (!alertLog?.trend?.comparison) return;
     const comparison = alertLog.trend.comparison;
@@ -545,8 +552,197 @@
     return reminderOptions.includes(saved) ? saved : '10';
   }
 
+  function settingsList(key, valid) {
+    let snapshot;
+    return {
+      get available() { return snapshot !== undefined; },
+      get saved() { return typeof snapshot === 'string'; },
+      current() {
+        try {
+          return this.available && globalThis.localStorage.getItem(key) === snapshot;
+        } catch {
+          return false;
+        }
+      },
+      read() {
+        try {
+          const text = globalThis.localStorage.getItem(key);
+          const rows = text === null ? [] : text.length <= 8192 && JSON.parse(text);
+          if (!Array.isArray(rows) || !valid(rows)) throw new Error();
+          snapshot = text;
+          return rows;
+        } catch {
+          snapshot = undefined;
+          return [];
+        }
+      },
+      write(rows) {
+        try {
+          const storage = globalThis.localStorage;
+          if (!this.current()) return false;
+          if (rows !== null && !valid(rows)) return false;
+          const text = rows === null ? null : JSON.stringify(rows);
+          if (text?.length > 8192) return false;
+          if (text === null) storage.removeItem(key);
+          else storage.setItem(key, text);
+          snapshot = text;
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    };
+  }
+
+  function settingsButton(title) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-ghost btn-sm';
+    button.textContent = title;
+    return button;
+  }
+
+  function settingsOption(value, title) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = title;
+    return option;
+  }
+
+  function mountReminderHistory(box, active, isCurrent) {
+    const limit = 20;
+    const key = `subhub.reminder-decisions.v1.${encodeURIComponent(active.accountId)}`;
+    const store = settingsList(key, rows => rows.length <= limit && rows.every(row =>
+      row && Object.keys(row).length === 5 && Number.isSafeInteger(row.time) && row.time > 0 && row.time <= 8640000000000000 &&
+      reminderLabels.has(row.field) && ['import', 'local'].includes(row.decision) &&
+      reminderOptions.includes(row.before) && reminderOptions.includes(row.incoming) && row.before !== row.incoming));
+    const history = document.createElement('details');
+    history.className = 'settings-reminder-history';
+    const title = document.createElement('summary');
+    const hint = document.createElement('p');
+    hint.textContent = `仅记录已确认的差异，最近 ${limit} 项，按本机时间倒序显示。关闭本机保存会删除存档，本页记录仍可查看。`;
+    const retain = document.createElement('label');
+    retain.textContent = '按账号在本机保存取舍记录';
+    const remember = document.createElement('input');
+    remember.type = 'checkbox';
+    remember.autocomplete = 'off';
+    retain.appendChild(remember);
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const filter = document.createElement('select');
+    filter.className = 'input select';
+    filter.setAttribute('aria-label', '按取舍筛选冲突记录');
+    filter.append(settingsOption('all', '全部取舍'), settingsOption('local', '保留本机'), settingsOption('import', '使用文件'));
+    filter.value = 'all';
+    const clear = settingsButton('清空全部记录');
+    const cancel = settingsButton('取消清空');
+    const retry = settingsButton('重试保存记录');
+    controls.append(filter, clear, cancel, retry);
+    const notice = document.createElement('p');
+    notice.setAttribute('role', 'status');
+    const list = document.createElement('ol');
+    list.setAttribute('aria-label', '偏好冲突解决记录');
+    list.tabIndex = 0;
+    history.append(title, hint, retain, controls, notice, list);
+    box.appendChild(history);
+    let rows = store.read(), unsaved = false;
+    const unavailable = '无法读取本机取舍记录，原存档未更改。新记录仅在本页可见。';
+    const failed = '未保存取舍记录，请检查本机存储或其他标签页的修改。提醒偏好不受影响。';
+
+    function render(message = '') {
+      const visible = rows.filter(row => filter.value === 'all' || row.decision === filter.value);
+      const state = unsaved ? '有记录未保存' : store.saved ? '本机保存' : '仅本页';
+      title.textContent = `偏好冲突解决记录 · ${visible.length}/${rows.length} 项 · ${state}`;
+      remember.checked = store.saved;
+      remember.disabled = !store.available;
+      clear.disabled = !rows.length;
+      clear.textContent = '清空全部记录';
+      cancel.hidden = true;
+      retry.hidden = !unsaved;
+      notice.textContent = message || (unsaved ? failed : !store.available ? unavailable : !visible.length ? '当前没有符合条件的记录。' : '');
+      list.hidden = !visible.length;
+      list.replaceChildren();
+      for (const row of visible) {
+        const item = document.createElement('li');
+        const heading = document.createElement('strong');
+        heading.textContent = `${reminderLabels.get(row.field)} · ${new Date(row.time).toLocaleString()}`;
+        const detail = document.createElement('span');
+        const keep = row.decision === 'local';
+        detail.textContent = `本机 ${reminderDescription(row.before)}，文件 ${reminderDescription(row.incoming)}。` +
+          `${keep ? '保留本机' : '使用文件'}，结果为${reminderDescription(keep ? row.before : row.incoming)}。`;
+        item.append(heading, detail);
+        list.appendChild(item);
+      }
+    }
+
+    filter.addEventListener('change', () => render());
+    remember.addEventListener('change', () => {
+      if (!isCurrent() || auditBusy()) return render();
+      if (!store.write(remember.checked ? rows : null)) return render(failed);
+      unsaved = false;
+      render(store.saved ? '已开启本机保存，包含本页记录。' : '本机存档已删除，刷新后清空。');
+    });
+    retry.addEventListener('click', () => {
+      if (!unsaved || !store.saved || !isCurrent() || auditBusy()) return;
+      if (!store.write(rows)) return render(failed);
+      unsaved = false;
+      render('已保存本页取舍记录。');
+      filter.focus();
+    });
+    clear.addEventListener('click', () => {
+      if (!isCurrent() || auditBusy() || !rows.length) return;
+      if (cancel.hidden) {
+        cancel.hidden = false;
+        clear.textContent = '确认清空';
+        notice.textContent = `将清空全部 ${rows.length} 项取舍记录，包含筛选外的记录。提醒偏好保持不变。`;
+        return;
+      }
+      if (store.saved && !store.write([])) return render(failed);
+      unsaved = false;
+      rows = [];
+      render('已清空取舍记录，提醒偏好保持不变。');
+      filter.focus();
+    });
+    function cancelClear() {
+      render('已取消清空。');
+      clear.focus();
+    }
+    cancel.addEventListener('click', cancelClear);
+    history.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || cancel.hidden || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelClear();
+    });
+    render();
+    return {
+      sync(event) {
+        if (!isCurrent() || ![null, key].includes(event.key)) return;
+        rows = store.read();
+        unsaved = false;
+        render(store.available ? '已同步本机取舍记录。' : unavailable);
+      },
+      record(plan, choices) {
+        const time = Date.now();
+        const additions = [];
+        for (const field of reminderLabels.keys()) {
+          const incoming = plan.data[`${field}CleanupSeconds`];
+          if (incoming !== plan[field]) additions.push({ time, field, before: plan[field], incoming, decision: choices[field].value });
+        }
+        if (!additions.length) return '文件与本机一致，无冲突记录。';
+        rows = [...additions, ...rows].slice(0, limit);
+        unsaved = store.saved && !store.write(rows);
+        const message = unsaved ? failed : `本次记录 ${additions.length} 项取舍。`;
+        filter.value = 'all';
+        render(store.available ? message : unavailable);
+        return message;
+      },
+    };
+  }
+
   function syncStoredReminder(event) {
     if (!sameAuditAccount()) return;
+    policy.reminderHistory?.sync(event);
     const keys = reminderStorageKeys(policy.accountId);
     if (![null, keys.audit, keys.node].includes(event.key)) return;
     policy.reminderTransfer?.changed();
@@ -587,18 +783,13 @@
     legend.textContent = '逐项处理与本机偏好不同的值';
     resolutions.appendChild(legend);
     const choices = {};
-    for (const [key, labelText] of [['node', '改名撤销提醒'], ['audit', '审计撤销提醒']]) {
+    for (const [key, labelText] of reminderLabels) {
       const label = document.createElement('label');
       label.textContent = labelText;
       const select = document.createElement('select');
       select.className = 'input select';
       select.dataset.reminderConflict = key;
-      for (const [value, text] of [['import', '使用导入文件'], ['local', '保留本机']]) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = text;
-        select.appendChild(option);
-      }
+      select.append(settingsOption('import', '使用导入文件'), settingsOption('local', '保留本机'));
       label.appendChild(select);
       resolutions.appendChild(label);
       choices[key] = select;
@@ -615,11 +806,12 @@
     const status = document.createElement('p');
     status.id = 'settingsReminderTransferStatus';
     status.setAttribute('role', 'status');
-    actions.append(exportButton, label, file, apply);
-    box.append(summary, help, actions, resolutions, preview, status);
+    actions.append(exportButton, label, file);
+    box.append(summary, help, actions, preview, resolutions, apply, status);
     panel.appendChild(box);
     const keys = reminderStorageKeys(active.accountId);
     const isCurrent = () => active === policy && sameAuditAccount();
+    active.reminderHistory = mountReminderHistory(box, active, isCurrent);
     const transfer = { file, apply, choices, resolutions, plan: null, request: 0, changed() {
       if (transfer.plan) invalidate('本机提醒偏好已更改，请重新选择文件核对。');
     } };
@@ -671,8 +863,8 @@
         transfer.plan = { data, node, audit };
         choices.node.value = choices.audit.value = 'import';
         resolutions.hidden = false;
-        const describe = seconds => seconds === '0' ? '关闭' : `提前 ${seconds} 秒`;
-        preview.textContent = `改名提醒 ${describe(node)} → ${describe(data.nodeCleanupSeconds)}。审计提醒 ${describe(audit)} → ${describe(data.auditCleanupSeconds)}。左侧为本机值，右侧为文件值，请逐项选择。`;
+        preview.textContent = `改名提醒 ${reminderDescription(node)} → ${reminderDescription(data.nodeCleanupSeconds)}。` +
+          `审计提醒 ${reminderDescription(audit)} → ${reminderDescription(data.auditCleanupSeconds)}。左侧为本机值，右侧为文件值，请逐项选择。`;
         status.textContent = '请核对后确认应用。';
         apply.disabled = false;
       } catch {
@@ -695,10 +887,6 @@
         ...(choices.node.value === 'import' ? [[keys.node, selectedNode]] : []),
         ...(choices.audit.value === 'import' ? [[keys.audit, selectedAudit]] : []),
       ];
-      if (!writes.length) {
-        invalidate('已保留两项本机偏好，没有写入文件中的值。');
-        return;
-      }
       const previous = [];
       try {
         const storage = globalThis.localStorage;
@@ -721,9 +909,10 @@
       }
       if (choices.audit.value === 'import') active.syncReminder(selectedAudit);
       if (choices.node.value === 'import') globalThis.SubHubNodeBatchEdit?.remindersChanged?.();
-      invalidate(choices.node.value === 'local' || choices.audit.value === 'local'
+      const result = !writes.length ? '已保留两项本机偏好，没有写入文件中的值。' : writes.length === 1
         ? '已按逐项选择应用偏好；选择保留的本机值未写入。'
-        : '已应用到当前账号本机，并更新当前页面的提醒。');
+        : '已应用到当前账号本机，并更新当前页面的提醒。';
+      invalidate(result + active.reminderHistory.record(plan, choices));
       file.focus();
     });
   }
@@ -1108,6 +1297,151 @@
     comparison.resetTemplate.disabled = !sameAuditAccount();
     comparison.templateKey = alertTemplateKey;
     comparison.templateNotice.textContent = policy?.alertTemplateMessage || '';
+    comparison.presets.load();
+  }
+
+  function mountAlertPresets(comparison) {
+    const limit = 8;
+    const box = document.createElement('details');
+    box.className = 'settings-alert-presets';
+    const title = document.createElement('summary');
+    const help = document.createElement('p');
+    help.id = 'settingsAlertPresetHelp';
+    help.textContent = `按账号在本机保存最多 ${limit} 套字段组合。套用只更改当前勾选，默认模板及筛选范围保持不变。`;
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const select = document.createElement('select');
+    select.className = 'input select';
+    select.setAttribute('aria-label', '选择已存字段预设');
+    select.setAttribute('aria-describedby', 'settingsAlertPresetColumns');
+    const apply = settingsButton('套用到当前字段');
+    const remove = settingsButton('删除预设');
+    const preview = document.createElement('span');
+    preview.className = 'settings-alert-preset-columns';
+    preview.id = 'settingsAlertPresetColumns';
+    preview.setAttribute('aria-live', 'polite');
+    const name = document.createElement('input');
+    name.className = 'input';
+    name.type = 'text';
+    name.maxLength = 24;
+    name.autocomplete = 'off';
+    name.placeholder = '输入预设名，最多 24 字';
+    name.setAttribute('aria-label', '新建或覆盖的字段预设名');
+    name.setAttribute('aria-describedby', help.id);
+    const save = settingsButton('将勾选存为预设');
+    const cancel = settingsButton('取消确认');
+    const status = document.createElement('p');
+    status.setAttribute('role', 'status');
+    controls.append(select, apply, remove, preview, name, save, cancel);
+    box.append(title, help, controls, status);
+    comparison.editor.appendChild(box);
+
+    let key, store, items = [], pendingAction;
+    const validName = value => typeof value === 'string' && value.length > 0 && value.length <= name.maxLength &&
+      value === value.trim() && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value);
+    const valid = rows => rows.length <= limit && rows.every(item => item && Object.keys(item).length === 3 &&
+      validName(item.name) && validAlertFields(item)) && new Set(rows.map(item => item.name)).size === rows.length;
+    const selected = () => items.find(item => item.name === select.value);
+    const storageKey = () => sameAuditAccount() ? `subhub.settings-alert-presets.v1.${encodeURIComponent(policy.accountId)}` : '';
+    function reset(message = '') {
+      pendingAction = null;
+      save.textContent = '将勾选存为预设';
+      remove.textContent = '删除预设';
+      cancel.hidden = true;
+      status.textContent = message;
+    }
+    function showSelection() {
+      const item = selected();
+      apply.disabled = remove.disabled = !item;
+      preview.textContent = item ? alertComparisonColumns(item).join(', ') : '暂无预设，可将当前勾选命名保存。';
+    }
+    function render(preferred, message) {
+      reset(message);
+      title.textContent = `我的字段预设 · ${items.length}/${limit}`;
+      name.value = '';
+      name.disabled = save.disabled = !store?.available;
+      select.disabled = !items.length;
+      select.replaceChildren(...items.map(item => settingsOption(item.name, item.name)));
+      select.value = preferred || items[0]?.name || '';
+      showSelection();
+    }
+    function load(message) {
+      key = storageKey();
+      store = key ? settingsList(key, valid) : null;
+      items = store?.read() || [];
+      if (!key) box.open = false;
+      render('', key && !store.available ? '无法读取本机字段预设，原存档未更改。' : message);
+    }
+    function ready() {
+      if (!key || key !== storageKey() || comparison.templateKey !== alertTemplateKey ||
+          !comparison.report || comparison.picker.value !== 'custom' || auditBusy()) return false;
+      if (store.current()) return true;
+      load('字段预设已变化，请核对最新列表后重试。');
+      return false;
+    }
+    function commit(next, preferred, message) {
+      if (!store.write(next.length ? next : null)) return reset('无法写入预设，请检查本机存储或其他标签页的修改。');
+      items = next;
+      render(preferred, message);
+      (items.length ? select : name).focus();
+    }
+    function confirmAction(action, item, button, text) {
+      const signature = JSON.stringify([action, item]);
+      if (signature === pendingAction) return true;
+      reset(`再次点击确认${text}「${item.name}」，也可按 Escape 取消。`);
+      pendingAction = signature;
+      button.textContent = `确认${text}`;
+      cancel.hidden = false;
+      return false;
+    }
+    function cancelAction() {
+      const target = remove.textContent === '确认删除' ? remove : save;
+      reset('已取消，原预设未变更。');
+      target.focus();
+    }
+    select.addEventListener('change', () => { reset(); showSelection(); });
+    name.addEventListener('input', () => reset());
+    cancel.addEventListener('click', cancelAction);
+    box.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !pendingAction) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelAction();
+    });
+    apply.addEventListener('click', () => {
+      if (!ready()) return;
+      const item = selected();
+      if (!item) return;
+      for (const input of comparison.fieldInputs) input.checked = item.fields.includes(input.value);
+      for (const input of comparison.deltaInputs) input.checked = item.delta.includes(input.value);
+      updateAlertExport(comparison, comparison.report);
+      comparison.templateNotice.textContent = '当前导出已使用预设字段，默认模板未改动。';
+      reset(`已套用「${item.name}」。`);
+    });
+    save.addEventListener('click', () => {
+      if (!ready()) return;
+      const value = name.value.trim();
+      if (!validName(value)) {
+        name.focus();
+        return reset('请输入 1 至 24 字的预设名，不得包含控制字符。');
+      }
+      const { fields, delta } = selectedAlertTemplate('custom', comparison);
+      const item = { name: value, fields, delta };
+      if (!validAlertFields(item)) return reset('周期字段至少保留一项，请核对所选字段。');
+      const existing = items.find(entry => entry.name === value);
+      if (!existing && items.length >= limit) return reset(`预设已满 ${limit} 项，请先删除或覆盖已有预设。`);
+      if (existing && !confirmAction('replace', item, save, '覆盖')) return;
+      commit([item, ...items.filter(entry => entry !== existing)], value, `已保存「${value}」。`);
+    });
+    remove.addEventListener('click', () => {
+      if (!ready()) return;
+      const item = selected();
+      if (!item || !confirmAction('remove', item, remove, '删除')) return;
+      commit(items.filter(entry => entry !== item), '', `已删除「${item.name}」，当前勾选不变。`);
+    });
+    return { load, reset, sync(event) {
+      if (key && (event.key === key || event.key === null)) load('已同步其他标签页的字段预设。');
+    } };
   }
 
   function alertComparisonCsv(report, template) {
@@ -1297,14 +1631,17 @@
     section.append(controls, periods, difference, hint, scope, fields, actions, status);
     const comparison = { section, baseline, periods, difference, scope, fields, picker, columns, actions, status,
       editor, fieldInputs, deltaInputs, saveTemplate, resetTemplate, templateNotice, templateKey: alertTemplateKey };
+    comparison.presets = mountAlertPresets(comparison);
     renderCustomTemplateFields(comparison);
     picker.addEventListener('change', () => {
+      comparison.presets.reset();
       if (sameAuditAccount() && comparison.report) updateAlertExport(comparison, comparison.report);
       editor.hidden = picker.value !== 'custom';
     });
     editor.hidden = true;
     for (const input of [...fieldInputs, ...deltaInputs]) input.addEventListener('change', () => {
       if (!sameAuditAccount()) return;
+      comparison.presets.reset();
       if (picker.value !== 'custom') picker.value = 'custom';
       editor.hidden = false;
       templateNotice.textContent = '字段选择尚未保存，本次导出将使用当前勾选。';

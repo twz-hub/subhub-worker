@@ -1573,6 +1573,190 @@ test('report template library saves, updates, previews, copies and deletes accou
   assert.deepEqual(aliceList.children.map(option => option.value), ['']);
 });
 
+async function templateLibraryFixture(entries, denyWrites = false) {
+  const schema = 'subhub.report-template-library.v1';
+  const key = `${schema}.11ht1wn`;
+  const storage = new Map();
+  const replace = next => storage.set(key, JSON.stringify({ schema, entries: next }));
+  const stored = () => JSON.parse(storage.get(key)).entries;
+  replace(entries);
+  const copied = [];
+  const view = trendDownloads({
+    localStorage: {
+      getItem: name => storage.get(name) ?? null,
+      setItem(name, value) {
+        if (denyWrites && name === key) throw new Error('quota');
+        storage.set(name, value);
+      },
+    },
+    navigator: { clipboard: { writeText: async value => { copied.push(value); } } },
+  });
+  const box = sourceRows(view, ['library-source']);
+  const reader = trendReader(view);
+  const switchUser = user => view.api.update(box, [{ id: 'library-source', group: '工作组' }], { user });
+  switchUser('alice');
+  view.button('json').click();
+  await reader.read(view.files[0].blob);
+  const control = kind => reader.control(`share-template-${kind}`);
+  return { view, reader, control, switchUser, stored, replace, copied };
+}
+
+test('template search matches normalized names and built-in types, clears by keyboard and protects hidden selections', async () => {
+  const entries = [{ name: 'Café Ops', template: 'risk' }, { name: '周报', template: 'summary' }];
+  const { view, reader, control, stored, copied } = await templateLibraryFixture(entries);
+  const search = control('search');
+  const clear = control('search-clear');
+  const results = control('results');
+  const list = control('library');
+  const name = control('name');
+  const remove = control('library-delete');
+  const options = () => list.children.map(option => option.value);
+  const filter = query => {
+    search.value = query;
+    search.dispatch('input');
+  };
+  assert.equal(search.type, 'search');
+  assert.equal(search.getAttribute('aria-describedby'), results.id);
+  assert.equal(results.getAttribute('aria-live'), 'polite');
+  assert.equal(clear.disabled, true);
+  filter('  CAFE\u0301  ');
+  assert.deepEqual(options(), ['', 'Café Ops']);
+  assert.match(results.textContent, /1\/2/);
+  search.focus();
+  search.dispatch('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(view.document.activeElement, search);
+  search.dispatch('keydown', { key: 'Enter' });
+  assert.equal(view.document.activeElement, list);
+  list.value = 'Café Ops';
+  list.dispatch('change');
+  remove.click();
+  assert.equal(remove.textContent, '确认删除');
+  filter('RISK');
+  assert.equal(list.value, 'Café Ops');
+  assert.equal(remove.textContent, '删除所选模板');
+  remove.click();
+  search.dispatch('keydown', { key: 'Escape' });
+  assert.equal(search.value, 'RISK');
+  assert.equal(control('library-cancel').hidden, true);
+  filter('摘要');
+  assert.deepEqual(options(), ['', '周报']);
+  assert.equal(list.value, '');
+  assert.equal(name.value, '');
+  list.value = 'Café Ops';
+  list.dispatch('change');
+  for (const action of ['library-apply', 'library-copy', 'library-favorite', 'library-delete']) {
+    assert.equal(control(action).disabled, true);
+    control(action).click();
+  }
+  name.value = 'café ops';
+  name.dispatch('input');
+  assert.equal(control('save').disabled, true);
+  assert.match(view.body.textContent, /同名模板已被隐藏/);
+  assert.equal(reader.control('report-template').value, 'full');
+  assert.deepEqual(copied, []);
+  filter('不存在的名称');
+  assert.deepEqual(options(), ['']);
+  assert.equal(list.disabled, true);
+  assert.match(results.textContent, /没有匹配/);
+  clear.click();
+  assert.equal(view.document.activeElement, search);
+  assert.equal(search.value, '');
+  assert.equal(list.value, '');
+  assert.deepEqual(options(), ['', 'Café Ops', '周报']);
+  filter('周报');
+  search.dispatch('keydown', { key: 'Escape' });
+  assert.equal(search.value, '');
+  assert.deepEqual(stored(), entries);
+});
+
+test('stars persist per account through same-name saves and preview updates without changing share codes', async () => {
+  const other = { name: '另一项', template: 'risk' };
+  const { view, reader, control, switchUser, stored, copied } = await templateLibraryFixture([{ name: 'Daily', template: 'full' }, other]);
+  const list = control('library');
+  const favorite = control('library-favorite');
+  const only = control('favorites-only');
+  const search = control('search');
+  const template = reader.control('report-template');
+  list.value = 'Daily';
+  list.dispatch('change');
+  assert.equal(favorite.getAttribute('aria-pressed'), 'false');
+  control('library-delete').click();
+  favorite.click();
+  assert.equal(control('library-cancel').hidden, true);
+  assert.equal(favorite.getAttribute('aria-pressed'), 'true');
+  assert.match(list.textContent, /★ Daily/);
+  assert.deepEqual(stored(), [{ name: 'Daily', template: 'full', favorite: true }, other]);
+  only.click();
+  assert.equal(only.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(list.children.map(option => option.value), ['', 'Daily']);
+  template.value = 'summary';
+  template.dispatch('change');
+  control('name').value = ' daily ';
+  control('name').dispatch('input');
+  control('save').click();
+  assert.deepEqual(stored(), [{ name: 'daily', template: 'summary', favorite: true }, other]);
+  template.value = 'changes';
+  template.dispatch('change');
+  control('create').click();
+  const code = control('code').value;
+  control('import-code').value = code;
+  control('preview').click();
+  control('import-save').click();
+  assert.deepEqual(stored(), [{ name: 'daily', template: 'changes', favorite: true }, other]);
+  control('library-copy').click();
+  assert.deepEqual(copied, [code]);
+  assert.doesNotMatch(decodeURIComponent(code), /daily|favorite|★/i);
+  search.value = '风险';
+  search.dispatch('input');
+  assert.equal(list.disabled, true);
+  assert.equal(favorite.disabled, true);
+  switchUser('bob');
+  assert.equal(control('search').value, '');
+  assert.equal(control('favorites-only').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(control('library').children.map(option => option.value), ['']);
+  switchUser('alice');
+  await reader.read(view.files[0].blob);
+  const restored = control('library');
+  assert.match(restored.textContent, /★ daily · 仅差异/);
+  restored.value = 'daily';
+  restored.dispatch('change');
+  control('favorites-only').click();
+  control('library-favorite').click();
+  assert.deepEqual(stored(), [{ name: 'daily', template: 'changes' }, other]);
+  assert.equal(restored.value, '');
+  assert.equal(control('name').value, '');
+  assert.equal(control('library-apply').disabled, true);
+  assert.equal(view.document.activeElement, control('favorites-only'));
+  assert.match(control('results').textContent, /暂无星标收藏/);
+  control('favorites-only').click();
+  assert.deepEqual(restored.children.map(option => option.value), ['', 'daily', '另一项']);
+});
+
+test('star changes reject invalid records, stale storage and failed writes without overwriting templates', async () => {
+  const entry = { name: '日报', template: 'full' };
+  for (const invalid of [{ ...entry, favorite: 'true' }, { ...entry, favorite: true, extra: 1 }]) {
+    const { control, stored } = await templateLibraryFixture([invalid]);
+    assert.equal(control('search').disabled, true);
+    assert.equal(control('library-favorite').disabled, true);
+    assert.equal(control('save').disabled, true);
+    assert.deepEqual(stored(), [invalid]);
+  }
+  const { view, control, stored, replace } = await templateLibraryFixture([entry], true);
+  const list = control('library');
+  list.value = entry.name;
+  list.dispatch('change');
+  control('library-favorite').click();
+  assert.match(view.body.textContent, /无法写入本机模板库/);
+  assert.equal(control('library-favorite').getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(stored(), [entry]);
+  replace([{ ...entry, favorite: true }]);
+  control('library-favorite').click();
+  assert.match(view.body.textContent, /本机模板库已更改.*操作已取消/);
+  assert.equal(list.value, '');
+  assert.match(list.textContent, /★ 日报/);
+  assert.deepEqual(stored(), [{ ...entry, favorite: true }]);
+});
+
 test('report template library fails closed on invalid storage and keeps saved codes selectable when clipboard access fails', async () => {
   const invalidView = trendDownloads({ localStorage: { getItem: () => '{invalid', setItem() { assert.fail('invalid data must not be overwritten'); } } });
   const invalidBox = sourceRows(invalidView, ['invalid-library-source']);

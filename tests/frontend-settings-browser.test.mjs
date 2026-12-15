@@ -1574,7 +1574,168 @@ test('reminder conflict choices reject invalid selections and roll back a partia
   assert.equal(view.policy.querySelector('#settingsAuditReminder').value, '30');
   assert.match(transfer.textContent, /无法保存.*恢复原值/);
   assert.doesNotMatch(transfer.textContent, /PRIVATE/);
+  assert.equal(transfer.querySelector('.settings-reminder-history').querySelectorAll('li').length, 0);
   assert.deepEqual(view.calls, []);
+});
+
+function reminderDecisions(view) {
+  const transfer = view.policy.querySelector('.settings-reminder-transfer');
+  const file = transfer.querySelector('input');
+  const apply = transfer.querySelectorAll('button')[1];
+  const [node, audit] = transfer.querySelector('fieldset').querySelectorAll('select');
+  const history = transfer.querySelector('.settings-reminder-history');
+  const [clear, cancel, retry] = history.querySelectorAll('button');
+  return { history, clear, cancel, retry, apply, node, audit, filter: history.querySelector('select'),
+    remember: history.querySelector('input'), items: () => history.querySelectorAll('li'),
+    async preview(nodeCleanupSeconds, auditCleanupSeconds) {
+      const payload = JSON.stringify({ schema: 'subhub.panel-reminder-preferences.v1', version: 1,
+        reminders: { nodeCleanupSeconds, auditCleanupSeconds } });
+      file.files = [{ name: 'PRIVATE.json', size: payload.length, text: async () => payload }];
+      await file.events.change();
+    },
+  };
+}
+
+test('preference decisions record only confirmed conflicts with before, incoming and final values', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  assert.equal(records.remember.checked, false);
+  await records.preview('0', '60');
+  assert.equal(records.items().length, 0);
+  records.node.value = 'local';
+  records.apply.dispatch('click');
+  assert.equal(records.items().length, 2);
+  assert.match(records.items()[0].textContent, /改名撤销提醒.*本机 提前 10 秒，文件 关闭.*保留本机.*结果为提前 10 秒/);
+  assert.match(records.items()[1].textContent, /审计撤销提醒.*使用文件.*结果为提前 60 秒/);
+  assert.doesNotMatch(records.history.textContent, /PRIVATE|admin/);
+  assert.deepEqual([...storage.data.keys()], ['subhub.audit-cleanup-reminder.v1.admin%20one']);
+  await records.preview('10', '60');
+  records.apply.dispatch('click');
+  assert.equal(records.items().length, 2);
+  await records.preview('5', '60');
+  records.node.value = records.audit.value = 'local';
+  records.apply.dispatch('click');
+  assert.equal(records.items().length, 3);
+  assert.match(records.items()[0].textContent, /文件 提前 5 秒.*保留本机/);
+  records.filter.value = 'import';
+  records.filter.dispatch('change');
+  assert.equal(records.items().length, 1);
+  assert.match(records.history.querySelector('summary').textContent, /1\/3/);
+  records.clear.dispatch('click');
+  assert.match(records.history.textContent, /全部 3 项.*包含筛选外/);
+  records.cancel.dispatch('click');
+  assert.equal(view.document.activeElement, records.clear);
+  assert.equal(records.items().length, 1);
+  records.clear.dispatch('click');
+  records.clear.dispatch('click');
+  assert.equal(records.items().length, 0);
+  assert.equal(view.document.activeElement, records.filter);
+  assert.equal(storage.getItem('subhub.audit-cleanup-reminder.v1.admin%20one'), '60');
+  assert.deepEqual(view.calls, []);
+});
+
+test('decision retention is opt-in, bounded, isolated and independent from reminder exports and audit retention', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.reminder-decisions.v1.admin%20one';
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  records.remember.checked = true;
+  records.remember.dispatch('change');
+  for (let index = 0; index < 11; index++) {
+    await records.preview('5', '0');
+    records.node.value = records.audit.value = 'local';
+    records.apply.dispatch('click');
+    view.advance(1000);
+  }
+  const saved = JSON.parse(storage.getItem(key));
+  assert.equal(saved.length, 20);
+  assert.deepEqual(saved[0], { time: Date.UTC(2026, 4, 1) + 10000, field: 'node', before: '10', incoming: '5', decision: 'local' });
+  assert.equal(saved.at(-1).time, Date.UTC(2026, 4, 1) + 1000);
+  assert.equal(storage.data.size, 1);
+  const reload = reminderDecisions(auditFixture({ storage }));
+  assert.equal(reload.items().length, 20);
+  assert.equal(reload.remember.checked, true);
+  assert.equal(reminderDecisions(auditFixture({ storage, user: 'other' })).items().length, 0);
+  view.policy.querySelector('.settings-reminder-transfer').querySelector('button').dispatch('click');
+  assert.doesNotMatch(await view.downloads[0].blob.text(), /decision|before|incoming|time|PRIVATE|admin/);
+  reload.remember.checked = false;
+  reload.remember.dispatch('change');
+  assert.equal(storage.getItem(key), null);
+  assert.equal(reload.items().length, 20);
+  view.windowEvents.get('storage')({ key });
+  assert.equal(records.items().length, 0);
+  assert.equal(records.remember.checked, false);
+  assert.equal(reminderDecisions(auditFixture({ storage })).items().length, 0);
+});
+
+test('unsaved decisions keep a warning across filters and retry separately from applying preferences', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.reminder-decisions.v1.admin%20one';
+  const nodeKey = 'subhub.node-cleanup-reminder.v1.admin%20one';
+  storage.setItem(key, '[]');
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  const write = storage.setItem;
+  storage.setItem = (name, value) => {
+    if (name === key) throw new Error('PRIVATE');
+    write(name, value);
+  };
+  await records.preview('5', '10');
+  records.apply.dispatch('click');
+  assert.equal(storage.getItem(nodeKey), '5');
+  assert.equal(storage.getItem(key), '[]');
+  records.filter.value = 'local';
+  records.filter.dispatch('change');
+  assert.match(records.history.querySelector('summary').textContent, /有记录未保存/);
+  assert.match(records.history.textContent, /未保存取舍记录/);
+  assert.doesNotMatch(records.history.textContent, /PRIVATE/);
+  records.clear.dispatch('click');
+  records.history.dispatch('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() { this.cancelBubble = true; } });
+  assert.equal(records.cancel.hidden, true);
+  assert.equal(view.document.activeElement, records.clear);
+  assert.equal(records.retry.hidden, false);
+  storage.setItem = write;
+  storage.setItem(nodeKey, '60');
+  records.retry.dispatch('click');
+  assert.equal(storage.getItem(nodeKey), '60');
+  assert.equal(JSON.parse(storage.getItem(key))[0].incoming, '5');
+  assert.equal(records.retry.hidden, true);
+  assert.equal(view.document.activeElement, records.filter);
+  assert.match(records.history.querySelector('summary').textContent, /本机保存/);
+});
+
+test('stale, rejected and failed decisions cannot overwrite other tabs or mark failed imports as applied', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.reminder-decisions.v1.admin%20one';
+  const nodeKey = 'subhub.node-cleanup-reminder.v1.admin%20one';
+  storage.setItem(key, '[]');
+  const view = auditFixture({ storage });
+  const records = reminderDecisions(view);
+  await records.preview('5', '30');
+  records.node.value = records.audit.value = 'local';
+  storage.setItem(nodeKey, '60');
+  records.apply.dispatch('click');
+  assert.equal(records.items().length, 0);
+  await records.preview('5', '30');
+  const invalid = '[{"decision":"PRIVATE"}]';
+  storage.setItem(key, invalid);
+  records.apply.dispatch('click');
+  assert.equal(storage.getItem(nodeKey), '5');
+  assert.equal(storage.getItem(key), invalid);
+  assert.match(records.history.textContent, /未保存取舍记录/);
+  records.retry.dispatch('click');
+  assert.equal(storage.getItem(key), invalid);
+  view.windowEvents.get('storage')({ key });
+  assert.equal(records.remember.disabled, true);
+  assert.doesNotMatch(records.history.textContent, /PRIVATE/);
+  await records.preview('30', '0');
+  view.setAdmin(false);
+  records.apply.dispatch('click');
+  assert.equal(storage.getItem(nodeKey), '5');
+  assert.equal(records.items().length, 0);
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(view.policy.querySelector('.settings-reminder-history'), null);
 });
 
 function customAlertControls(view) {
@@ -1587,6 +1748,137 @@ function customAlertControls(view) {
     notice: editor.querySelector('#settingsAlertCustomStatus'),
     exports: graph.comparison.querySelectorAll('[data-alert-export]') };
 }
+
+function alertPresets(view) {
+  view.save({ check_interval_min: 12 });
+  const controls = customAlertControls(view);
+  controls.picker.value = 'custom';
+  controls.picker.dispatch('change');
+  const box = controls.editor.querySelector('.settings-alert-presets');
+  const name = box.querySelector('input');
+  const [apply, remove, store, cancel] = box.querySelectorAll('button');
+  return { ...controls, box, name, apply, remove, store, cancel, select: box.querySelector('select'),
+    setFields(fields, delta) {
+      for (const input of controls.fields) input.checked = fields.includes(input.value);
+      for (const input of controls.delta) input.checked = delta.includes(input.value);
+      controls.fields[0].dispatch('change');
+    },
+    add(value) {
+      name.value = value;
+      name.dispatch('input');
+      store.dispatch('click');
+    },
+  };
+}
+
+test('named field presets preview and apply reusable selections without changing the default template or exporting names', async () => {
+  const storage = auditStorage();
+  const key = 'subhub.settings-alert-presets.v1.admin%20one';
+  const view = auditFixture({ storage });
+  const controls = alertPresets(view);
+  controls.setFields(['alerts', 'period'], ['alerts']);
+  controls.add('  早班  ');
+  controls.setFields(['records'], []);
+  controls.add('记录量');
+  assert.equal(controls.select.value, '记录量');
+  assert.deepEqual(JSON.parse(storage.getItem(key)), [
+    { name: '记录量', fields: ['records'], delta: [] }, { name: '早班', fields: ['period', 'alerts'], delta: ['alerts'] },
+  ]);
+  const next = auditFixture({ storage });
+  const restored = alertPresets(next);
+  assert.equal(restored.select.children.length, 2);
+  assert.equal(restored.fields.filter(input => input.checked).length, 7);
+  restored.select.value = '早班';
+  restored.select.dispatch('change');
+  assert.match(restored.box.querySelector('#settingsAlertPresetColumns').textContent, /period, alerts, delta_alerts$/);
+  assert.equal(restored.fields.filter(input => input.checked).length, 7);
+  restored.apply.dispatch('click');
+  assert.deepEqual(restored.fields.filter(input => input.checked).map(input => input.value), ['period', 'alerts']);
+  assert.deepEqual(restored.delta.filter(input => input.checked).map(input => input.value), ['alerts']);
+  restored.exports[0].dispatch('click');
+  restored.exports[1].dispatch('click');
+  const json = await next.downloads[0].blob.text();
+  assert.deepEqual(JSON.parse(json).periods[0], { period: '本期', alerts: 0 });
+  assert.doesNotMatch(json, /早班|记录量|admin|records/);
+  assert.match(await next.downloads[1].blob.text(), /^field,category,unit,window_size,period,alerts,delta_alerts\r\n/);
+  assert.equal(storage.getItem('subhub.settings-alert-export-template.v1.admin%20one'), null);
+  assert.equal(alertPresets(auditFixture({ storage, user: 'other' })).select.children.length, 0);
+  assert.deepEqual(next.calls, []);
+});
+
+test('preset replacement and deletion require confirmation and reject stale fields, invalid names and empty selections', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const controls = alertPresets(view);
+  const key = 'subhub.settings-alert-presets.v1.admin%20one';
+  for (const value of ['', 'bad\u200dname', 'bad\u2028name', 'bad\ud800name', 'a'.repeat(25)]) controls.add(value);
+  assert.equal(storage.getItem(key), null);
+  controls.setFields([], []);
+  controls.add('跟踪');
+  assert.equal(storage.getItem(key), null);
+  assert.match(controls.box.textContent, /周期字段至少/);
+  controls.setFields(['records'], []);
+  controls.add('跟踪');
+  controls.setFields(['period'], []);
+  controls.add('跟踪');
+  assert.match(controls.store.textContent, /确认覆盖/);
+  controls.setFields(['alerts'], []);
+  controls.store.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(key))[0].fields, ['records']);
+  controls.store.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(key))[0].fields, ['alerts']);
+  controls.remove.dispatch('click');
+  controls.box.dispatch('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() { this.cancelBubble = true; } });
+  assert.equal(view.document.activeElement, controls.remove);
+  assert.equal(controls.cancel.hidden, true);
+  controls.remove.dispatch('click');
+  assert.notEqual(storage.getItem(key), null);
+  controls.remove.dispatch('click');
+  assert.equal(storage.getItem(key), null);
+  assert.equal(view.document.activeElement, controls.name);
+  assert.equal(controls.fields.find(input => input.value === 'alerts').checked, true);
+});
+
+test('field presets enforce limits, synchronize tabs, guard permission changes and leave malformed storage intact', () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const controls = alertPresets(view);
+  const key = 'subhub.settings-alert-presets.v1.admin%20one';
+  for (let index = 0; index < 9; index++) controls.add('组合' + index);
+  assert.equal(controls.select.children.length, 8);
+  assert.match(controls.box.textContent, /预设已满/);
+  controls.remove.dispatch('click');
+  const competing = JSON.stringify([{ name: '另一页', fields: ['alerts'], delta: [] }]);
+  storage.setItem(key, competing);
+  controls.remove.dispatch('click');
+  assert.equal(storage.getItem(key), competing);
+  assert.equal(controls.select.value, '另一页');
+  assert.match(controls.box.textContent, /已变化/);
+  view.setAdmin(false);
+  controls.apply.dispatch('click');
+  controls.add('越权写入');
+  view.setAdmin(true);
+  assert.equal(controls.fields.filter(input => input.checked).length, 7);
+  assert.equal(storage.getItem(key), competing);
+  const corrupted = JSON.stringify([{ name: 'PRIVATE', fields: ['period', 'period'], delta: [] }]);
+  storage.setItem(key, corrupted);
+  view.windowEvents.get('storage')({ key });
+  assert.equal(controls.store.disabled, true);
+  assert.doesNotMatch(controls.box.textContent, /PRIVATE/);
+  assert.equal(controls.select.children.length, 0);
+  assert.match(controls.box.textContent, /无法读取/);
+  controls.add('覆盖');
+  assert.equal(storage.getItem(key), corrupted);
+  storage.removeItem(key);
+  view.windowEvents.get('storage')({ key });
+  assert.equal(controls.store.disabled, false);
+  storage.setItem = () => { throw Error('PRIVATE'); };
+  controls.add('失败');
+  assert.match(controls.box.textContent, /无法写入/);
+  assert.doesNotMatch(controls.box.textContent, /PRIVATE/);
+  assert.equal(controls.select.children.length, 0);
+  assert.equal(storage.getItem(key), null);
+});
 
 test('custom alert templates preview draft fields, persist per account, and export only chosen columns', async () => {
   const storage = auditStorage();

@@ -538,7 +538,8 @@
       const names = new Set();
       for (const entry of data.entries) {
         const name = safeReportTemplateName(entry?.name);
-        if (!name || name !== entry.name || Object.keys(entry).length !== 2 ||
+        if (!name || name !== entry.name || Object.keys(entry).some(field => !['name', 'template', 'favorite'].includes(field)) ||
+            (entry.favorite !== undefined && typeof entry.favorite !== 'boolean') ||
             !REPORT_TEMPLATES.has(entry.template) || names.has(name.toLowerCase())) return null;
         names.add(name.toLowerCase());
       }
@@ -551,14 +552,45 @@
     const library = create('fieldset');
     library.className = 'source-card-template-library';
     const legend = create('legend');
+    const filters = create('div');
+    filters.className = 'source-card-template-filters';
+    const searchLabel = create('label');
+    searchLabel.textContent = '搜索模板';
+    const search = create('input');
+    search.dataset.sourceCardRead = 'share-template-search';
+    search.className = 'input';
+    search.type = 'search';
+    search.value = '';
+    search.maxLength = 80;
+    search.autocomplete = 'off';
+    search.placeholder = '输入名称或类型，如精简摘要、risk';
+    searchLabel.appendChild(search);
+    const results = create('span');
+    results.id = `source-card-library-results-${++groupSequence}`;
+    results.dataset.sourceCardRead = 'share-template-results';
+    results.setAttribute('aria-live', 'polite');
+    search.setAttribute('aria-describedby', results.id);
+    const clearSearch = create('button');
+    clearSearch.type = 'button';
+    clearSearch.className = 'btn btn-ghost btn-sm';
+    clearSearch.dataset.sourceCardRead = 'share-template-search-clear';
+    clearSearch.textContent = '清空搜索';
+    const favorites = create('button');
+    favorites.type = 'button';
+    favorites.className = 'btn btn-ghost btn-sm';
+    favorites.dataset.sourceCardRead = 'share-template-favorites-only';
+    favorites.setAttribute('aria-label', '仅看收藏');
+    favorites.setAttribute('aria-describedby', results.id);
+    filters.append(searchLabel, clearSearch, favorites);
     const selectLabel = create('label');
-    selectLabel.textContent = '选择本机收藏';
+    selectLabel.textContent = '选择本机模板';
     const list = create('select');
     list.dataset.sourceCardRead = 'share-template-library';
     list.className = 'input';
+    list.setAttribute('aria-describedby', results.id);
     selectLabel.appendChild(list);
     const nameLabel = create('label');
-    nameLabel.textContent = '收藏名称（最多 40 字）';
+    nameLabel.textContent = '模板名称（最多 40 字）';
     const name = create('input');
     name.dataset.sourceCardRead = 'share-template-name';
     name.className = 'input';
@@ -587,7 +619,7 @@
           return;
         }
         const entry = selected();
-        if (['library-apply', 'library-copy', 'library-delete'].includes(kind) && !entry) return;
+        if (kind.startsWith('library-') && !entry) return;
         callback(entry);
       });
       return button;
@@ -597,9 +629,19 @@
       status.textContent = `已应用“${entry.name}”，报告已按当前快照重新计算。`;
     });
     const share = action('library-copy', '复制所选模板码', entry => copy(entry.template));
+    const favorite = action('library-favorite', '', entry => {
+      const updated = { name: entry.name, template: entry.template };
+      if (!entry.favorite) updated.favorite = true;
+      const next = entries.map(item => item === entry ? updated : item);
+      const message = `已${entry.favorite ? '取消星标收藏' : '星标收藏'}“${entry.name}”。`;
+      if (write(next, entry.name, message, name.value) && favorite.disabled) {
+        (list.disabled ? favorites : list).focus();
+      }
+    });
+    favorite.setAttribute('aria-label', '星标收藏所选模板');
     const remove = action('library-delete', '删除所选模板', entry => {
       if (removing === entry) {
-        if (write(entries.filter(item => item !== entry), '', `已删除本机收藏“${entry.name}”。`)) {
+        if (write(entries.filter(item => item !== entry), '', `已删除本机模板“${entry.name}”。`)) {
           (list.disabled ? name : list).focus();
         }
         return;
@@ -624,13 +666,15 @@
       const preview = imported();
       if (preview) save(preview.template);
     });
-    actions.append(use, share, remove, cancel);
-    library.append(legend, selectLabel, actions, nameLabel, saveCurrent, saveImport, status);
+    actions.append(favorite, use, share, remove, cancel);
+    library.append(legend, filters, results, selectLabel, actions, nameLabel, saveCurrent, saveImport, status);
     let entries = readReportTemplateLibrary(key);
+    let visible = [];
+    let favoritesOnly = false;
     let removing;
     let canApply = false;
     let hasPreview = false;
-    const selected = () => entries?.find(entry => entry.name === list.value);
+    const selected = () => visible.find(entry => entry.name === list.value);
     const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
 
     function resetDeletion() {
@@ -644,44 +688,61 @@
       resetDeletion();
       const title = safeReportTemplateName(name.value);
       const duplicate = existing(title);
+      const hiddenDuplicate = Boolean(duplicate && !visible.includes(duplicate));
       const locked = library.disabled || !entries;
-      name.disabled = locked;
-      list.disabled = locked || !entries.length;
-      share.disabled = remove.disabled = locked || !selected();
+      const entry = selected();
+      name.disabled = search.disabled = favorites.disabled = locked;
+      clearSearch.disabled = locked || !search.value;
+      favorites.setAttribute('aria-pressed', String(favoritesOnly));
+      favorites.textContent = favoritesOnly ? '★ 仅看收藏' : '☆ 仅看收藏';
+      list.disabled = locked || !visible.length;
+      share.disabled = remove.disabled = favorite.disabled = locked || !entry;
+      favorite.setAttribute('aria-pressed', String(Boolean(entry?.favorite)));
+      favorite.textContent = entry?.favorite ? '★ 取消星标收藏' : '☆ 星标收藏';
       use.disabled = share.disabled || !canApply;
-      saveCurrent.disabled = locked || !title;
-      saveCurrent.textContent = duplicate ? '用当前模板更新同名收藏' : '收藏当前模板';
+      saveCurrent.disabled = locked || !title || hiddenDuplicate;
+      saveCurrent.textContent = duplicate ? '用当前模板更新同名模板' : '保存当前模板';
       saveImport.disabled = saveCurrent.disabled || !hasPreview;
-      saveImport.textContent = duplicate ? '用预览模板更新同名收藏' : '按上方名称收藏预览模板';
+      saveImport.textContent = duplicate ? '用预览模板更新同名模板' : '按上方名称保存预览模板';
+      if (name.value && !title) return '请输入 1–40 字的名称，不能包含控制字符。';
+      if (hiddenDuplicate) return '同名模板已被隐藏，请调整筛选条件再更新。';
+      return '';
     }
 
-    function render(selection, message) {
+    function render(selection, message, draft = selection) {
+      const query = search.value.normalize('NFC').trim().toLowerCase();
+      visible = (entries || []).filter(entry => (!favoritesOnly || entry.favorite) &&
+        (entry.name.toLowerCase().includes(query) || entry.template.includes(query) || REPORT_TEMPLATES.get(entry.template).label.includes(query)));
       legend.textContent = `本机模板库 · ${entries?.length || 0}/${REPORT_TEMPLATE_LIBRARY_LIMIT}`;
+      if (!entries?.length) results.textContent = entries ? '模板库为空，请先保存模板。' : '';
+      else if (visible.length) results.textContent = `显示 ${visible.length}/${entries.length} 项`;
+      else results.textContent = favoritesOnly && !query ? '暂无星标收藏，请关闭“仅看收藏”后选择模板加星。' : '没有匹配的模板，请调整筛选条件。';
       const placeholder = create('option');
       placeholder.value = '';
-      placeholder.textContent = entries?.length ? '请选择' : '暂无收藏';
+      placeholder.textContent = visible.length ? '请选择' : entries?.length ? '无匹配模板' : '暂无模板';
       list.replaceChildren(placeholder);
-      for (const entry of entries || []) {
+      for (const entry of visible) {
         const option = create('option');
         option.value = entry.name;
-        option.textContent = `${entry.name} · ${REPORT_TEMPLATES.get(entry.template).label}`;
+        option.textContent = `${entry.favorite ? '★ ' : ''}${entry.name} · ${REPORT_TEMPLATES.get(entry.template).label}`;
         list.appendChild(option);
       }
-      list.value = name.value = selection;
-      sync();
-      status.textContent = entries ? message : '本机模板库不可用或格式无效，已锁定以保护原数据。仍可直接分享和应用模板。';
+      list.value = visible.some(entry => entry.name === selection) ? selection : '';
+      name.value = draft === selection ? list.value : draft;
+      const warning = sync();
+      status.textContent = entries ? message || warning : '本机模板库不可用或格式无效，已锁定以保护原数据。仍可直接分享和应用模板。';
     }
 
-    function write(next, selection, message) {
+    function write(next, selection, message, draft) {
       try {
         globalThis.localStorage.setItem(key, JSON.stringify({ schema: REPORT_TEMPLATE_LIBRARY_SCHEMA, entries: next }));
       } catch {
         resetDeletion();
-        status.textContent = '无法写入本机模板库。请检查浏览器存储权限与容量，原收藏未更改。';
+        status.textContent = '无法写入本机模板库。请检查浏览器存储权限与容量，原模板未更改。';
         return false;
       }
       entries = next;
-      render(selection, message);
+      render(selection, message, draft);
       return true;
     }
 
@@ -689,29 +750,47 @@
       const title = safeReportTemplateName(name.value);
       if (!entries || library.disabled || !title || !REPORT_TEMPLATES.has(template)) return;
       const duplicate = existing(title);
+      if (duplicate && !visible.includes(duplicate)) return;
       if (!duplicate && entries.length >= REPORT_TEMPLATE_LIBRARY_LIMIT) {
         status.textContent = `最多保存 ${REPORT_TEMPLATE_LIBRARY_LIMIT} 项，请先删除一项。`;
         return;
       }
       const updated = { name: title, template };
+      if (duplicate?.favorite) updated.favorite = true;
       const next = duplicate ? entries.map(entry => entry === duplicate ? updated : entry) : [...entries, updated];
-      write(next, title, `已${duplicate ? '更新' : '收藏'}“${title}” · ${REPORT_TEMPLATES.get(template).label}。`);
+      const message = `已${duplicate ? '更新' : '收藏'}“${title}” · ${REPORT_TEMPLATES.get(template).label}。`;
+      write(next, title, duplicate ? message : `${message}新模板未加星，可选择后点“星标收藏”。`);
     }
 
+    const filter = () => render(selected()?.name || '', '', name.value);
+    search.addEventListener('input', filter);
+    clearSearch.addEventListener('click', () => {
+      search.value = '';
+      filter();
+      search.focus();
+    });
+    favorites.addEventListener('click', () => {
+      favoritesOnly = !favoritesOnly;
+      filter();
+    });
     list.addEventListener('change', () => {
-      name.value = selected()?.name || '';
+      list.value = name.value = selected()?.name || '';
       status.textContent = '';
       sync();
     });
-    name.addEventListener('input', () => {
-      sync();
-      status.textContent = name.value && !safeReportTemplateName(name.value) ? '请输入 1–40 字的名称，不能包含控制字符。' : '';
-    });
+    name.addEventListener('input', () => { status.textContent = sync(); });
     library.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || !removing) return;
+      if (event.isComposing) return;
+      if (event.target === search && event.key === 'Enter') {
+        event.preventDefault();
+        if (!list.disabled) list.focus();
+        return;
+      }
+      if (event.key !== 'Escape' || (!removing && (event.target !== search || !search.value))) return;
       event.preventDefault();
       event.stopPropagation();
-      cancel.click();
+      if (removing) cancel.click();
+      else clearSearch.click();
     });
     render('', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
     return {
@@ -848,7 +927,7 @@
     const shareSummary = create('summary');
     shareSummary.textContent = '分享报告模板';
     const shareHelp = create('p');
-    shareHelp.textContent = '本机模板库按账号隔离，最多收藏 12 项；仅保存名称和内置模板编号。分享码仅含模板配置，不含快照、分组名称或来源数据。';
+    shareHelp.textContent = '本机模板库按账号隔离，最多保存 12 项，仅记录名称、内置模板编号和收藏星标。分享码仅含模板配置，不含名称、星标、快照、分组名称或来源数据。';
     const createShareCode = create('button');
     createShareCode.type = 'button';
     createShareCode.className = 'btn btn-ghost btn-sm';

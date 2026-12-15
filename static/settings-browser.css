@@ -134,6 +134,27 @@
 .settings-reminder-transfer button, .settings-reminder-transfer input::file-selector-button { min-height: 44px; }
 .settings-reminder-transfer :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-reminder-transfer [role="status"] { font-size: .875rem; }
+.settings-reminder-history, .settings-alert-presets {
+  border-block-start: 1px solid var(--border);
+  margin-block-start: .75rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-reminder-history > summary, .settings-alert-presets > summary {
+  padding-block: .75rem;
+  font-weight: 600;
+  min-height: 44px;
+}
+.settings-reminder-history > label { display: flex; gap: .5rem; align-items: center; min-height: 44px; }
+.settings-reminder-history input { width: 1.25rem; height: 1.25rem; accent-color: var(--accent); }
+.settings-reminder-history ol { max-height: min(40vh, 20rem); overflow-y: auto; padding-inline-start: 1.75rem; }
+.settings-reminder-history li { padding-block: .5rem; border-block-end: 1px solid var(--border); }
+.settings-reminder-history li span { display: block; font-size: .875rem; margin-block-start: .25rem; }
+.settings-reminder-history button { max-width: 100%; white-space: normal; }
+.settings-reminder-history .select, .settings-alert-presets .input { min-height: 44px; flex: 1 1 12rem; min-width: 0; max-width: 100%; }
+.settings-alert-presets .settings-alert-preset-columns { flex: 1 0 100%; min-width: 0; white-space: normal; }
+.settings-alert-presets :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings-alert-presets [role="status"]:empty, .settings-reminder-history [role="status"]:empty { margin: 0; }
 .settings-audit-presets button[aria-pressed="true"] {
   border-color: var(--accent);
   font-weight: 700;
