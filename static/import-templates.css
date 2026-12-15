@@ -184,8 +184,23 @@ body.light .template-warning { color: #814200; }
   gap: .5rem;
 }
 #templateBatchTrendPlanOptions label { display: grid; min-width: 0; gap: .25rem; }
-#templateBatchTrendPlanStatus { color: var(--text); }
-#templateBatchTrendExportStatus:empty, #templateBatchTrendPlanStatus:empty { display: none; }
+#templateBatchTrendPreferences {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .375rem;
+  padding-block: .625rem;
+  border-block: 1px solid var(--border);
+}
+#templateBatchTrendPreferencePreview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: .375rem;
+  color: var(--text-dim);
+}
+#templateBatchTrendPreferencePreview [aria-current="true"] { color: var(--text); font-weight: 650; }
+#templateBatchTrendPreferenceActions button { margin: 0; height: auto; overflow-wrap: anywhere; }
+#templateBatchTrendPlanStatus, #templateBatchTrendPreferenceStatus { color: var(--text); }
+#templateBatchTrendExportStatus:empty, #templateBatchTrendPlanStatus:empty, #templateBatchTrendPreferenceStatus:empty { display: none; }
 .template-trend-notice:not([hidden]) {
   display: flex;
   flex-wrap: wrap;

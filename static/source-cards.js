@@ -618,20 +618,24 @@
     status.setAttribute('role', 'status');
     const grouping = create('div');
     grouping.className = 'source-card-template-grouping';
-    const groupLabel = create('label');
-    groupLabel.textContent = '星标模板分组（最多 40 字）';
     const suggestions = create('datalist');
     suggestions.id = `source-card-library-groups-${++groupSequence}`;
-    const groupName = create('input');
-    groupName.type = 'text';
-    groupName.className = 'input';
-    groupName.maxLength = 40;
-    groupName.autocomplete = 'off';
-    groupName.placeholder = '输入新组名或选择已有组';
-    groupName.dataset.sourceCardRead = 'share-template-group-name';
-    groupName.setAttribute('list', suggestions.id);
-    groupName.setAttribute('aria-describedby', status.id);
-    groupLabel.appendChild(groupName);
+    function groupField(kind, title) {
+      const label = create('label');
+      label.textContent = `${title}（最多 40 字）`;
+      const input = create('input');
+      input.type = 'text';
+      input.className = 'input';
+      input.maxLength = 40;
+      input.autocomplete = 'off';
+      input.placeholder = '输入新组名或选择已有组';
+      input.dataset.sourceCardRead = `share-template-${kind}`;
+      input.setAttribute('list', suggestions.id);
+      input.setAttribute('aria-describedby', status.id);
+      label.appendChild(input);
+      return [label, input];
+    }
+    const [groupLabel, groupName] = groupField('group-name', '星标模板分组');
     const actions = create('div');
     const action = (kind, label, callback) => {
       const button = create('button');
@@ -641,11 +645,13 @@
       button.textContent = label;
       button.setAttribute('aria-describedby', status.id);
       button.addEventListener('click', () => {
-        if (!current() || button.disabled || !button.isConnected || !layout.trendFile) return;
+        if (!current() || library.disabled || button.disabled || !button.isConnected || !layout.trendFile) return;
         if (removing && button !== remove) resetDeletion();
+        if (pendingMove && button !== bulkConfirm && button !== bulkCancel) resetBulkPreview();
         const fresh = readReportTemplateLibrary(key);
         if (!fresh || JSON.stringify(fresh) !== JSON.stringify(entries)) {
           load(fresh, '', '本机模板库已更改，操作已取消。请核对最新列表后重试。');
+          if (button === bulkConfirm || button === bulkCancel) bulkSummary.focus();
           return;
         }
         const entry = selected();
@@ -675,6 +681,43 @@
     });
     const ungroup = action('library-ungroup', '移回未分组', entry => move(entry, ''));
     grouping.append(groupLabel, suggestions, assign, ungroup);
+    const bulk = create('details');
+    bulk.className = 'source-card-template-bulk';
+    const bulkSummary = create('summary');
+    bulkSummary.textContent = '批量整理收藏分组';
+    const bulkHelp = create('span');
+    bulkHelp.textContent = '仅列出当前筛选可见的星标模板。更改筛选会清空勾选。';
+    const bulkCount = create('span');
+    bulkCount.dataset.sourceCardRead = 'share-template-bulk-count';
+    bulkCount.setAttribute('aria-live', 'polite');
+    const bulkAll = action('bulk-all', '全选可见收藏', () => setBulkChecked(true));
+    const bulkClear = action('bulk-clear', '取消全选', () => setBulkChecked(false));
+    const bulkChoices = create('div');
+    bulkChoices.className = 'source-card-template-bulk-picks';
+    bulkChoices.setAttribute('role', 'group');
+    bulkChoices.setAttribute('aria-label', '可见的星标模板');
+    const [bulkLabel, bulkGroup] = groupField('bulk-group-name', '批量移入的分组');
+    const bulkAssign = action('bulk-group', '预览批量移入', () => {
+      const group = targetGroup(bulkGroup);
+      if (group) previewBulk(group);
+    });
+    const bulkUngroup = action('bulk-ungroup', '预览移回未分组', () => previewBulk(''));
+    const bulkPreview = create('span');
+    bulkPreview.id = `source-card-library-bulk-preview-${++groupSequence}`;
+    bulkPreview.dataset.sourceCardRead = 'share-template-bulk-preview';
+    bulkPreview.setAttribute('aria-live', 'polite');
+    const bulkConfirm = action('bulk-confirm', '确认批量移动', confirmBulk);
+    bulkConfirm.setAttribute('aria-describedby', bulkPreview.id);
+    const bulkCancel = action('bulk-cancel', '取消批量移动', () => {
+      const trigger = pendingMove.group ? bulkAssign : bulkUngroup;
+      resetBulkPreview();
+      status.textContent = '已取消批量移动。';
+      trigger.focus();
+    });
+    const bulkPanel = create('div');
+    bulkPanel.append(bulkHelp, bulkCount, bulkAll, bulkClear, bulkChoices, bulkLabel, bulkAssign, bulkUngroup,
+      bulkPreview, bulkConfirm, bulkCancel);
+    bulk.append(bulkSummary, bulkPanel);
     const remove = action('library-delete', '删除所选模板', entry => {
       if (removing === entry) {
         if (write(entries.filter(item => item !== entry), '', `已删除本机模板“${entry.name}”。`)) {
@@ -703,31 +746,111 @@
       if (preview) save(preview.template);
     });
     actions.append(favorite, use, share, remove, cancel);
-    library.append(legend, filters, results, selectLabel, actions, grouping, nameLabel, saveCurrent, saveImport, status);
+    library.append(legend, filters, results, selectLabel, actions, grouping, nameLabel, saveCurrent, saveImport, bulk, status);
     let entries;
     let visible = [];
     let favoritesOnly = false;
     let removing;
+    let pendingMove;
+    const bulkPicks = new Map();
     let canApply = false;
     let hasPreview = false;
     const selected = () => visible.find(entry => entry.name === list.value);
     const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
     const groupKey = group => group ? `group:${group}` : 'ungrouped';
 
-    function targetGroup() {
-      const group = safeReportTemplateName(groupName.value);
+    function targetGroup(input = groupName) {
+      const group = safeReportTemplateName(input.value);
       return entries?.find(entry => entry.group?.toLowerCase() === group.toLowerCase())?.group || group;
     }
 
+    function moveEntries(changed, group) {
+      return entries.map(entry => {
+        if (!changed.includes(entry)) return entry;
+        const updated = { name: entry.name, template: entry.template, favorite: true };
+        if (group) updated.group = group;
+        return updated;
+      });
+    }
+
+    const destination = group => group ? `移入“${group}”` : '移回未分组';
+
     function move(entry, group) {
       if (!entry.favorite || group === (entry.group || '')) return;
-      const updated = { name: entry.name, template: entry.template, favorite: true };
-      if (group) updated.group = group;
-      const next = entries.map(item => item === entry ? updated : item);
-      const message = `已将“${entry.name}”移${group ? `入“${group}”` : '回未分组'}。`;
+      const next = moveEntries([entry], group);
+      const message = `已将“${entry.name}”${destination(group)}。`;
       if (write(next, entry.name, message, name.value)) {
         (selected() ? groupName : list.disabled ? groupFilter : list).focus();
       }
+    }
+
+    function resetBulkPreview() {
+      pendingMove = undefined;
+      bulkPreview.textContent = '';
+      bulkConfirm.hidden = bulkConfirm.disabled = bulkCancel.hidden = bulkCancel.disabled = true;
+    }
+
+    function setBulkChecked(checked) {
+      for (const pick of bulkPicks.values()) pick.checked = checked;
+      status.textContent = sync();
+      (checked ? bulkClear : bulkAll).focus();
+    }
+
+    function bulkSelection() {
+      return visible.filter(entry => entry.favorite && bulkPicks.get(entry)?.checked);
+    }
+
+    function syncBulk(locked) {
+      resetBulkPreview();
+      for (const pick of bulkPicks.values()) {
+        pick.disabled = locked;
+        if (locked) pick.checked = false;
+      }
+      const picked = bulkSelection();
+      bulkCount.textContent = bulkPicks.size ? `已勾选 ${picked.length}/${bulkPicks.size} 项收藏` : '当前没有可勾选的收藏。';
+      bulkAll.disabled = locked || picked.length === bulkPicks.size;
+      bulkClear.disabled = locked || !picked.length;
+      bulkGroup.disabled = locked || !bulkPicks.size;
+      if (bulkGroup.disabled) bulkGroup.value = '';
+      const group = targetGroup(bulkGroup);
+      bulkAssign.disabled = locked || !group || !picked.some(entry => entry.group !== group);
+      bulkUngroup.disabled = locked || !picked.some(entry => entry.group);
+      return bulkGroup.value && !group;
+    }
+
+    function previewBulk(group) {
+      const picked = bulkSelection();
+      const changed = picked.filter(entry => (entry.group || '') !== group);
+      if (!changed.length) return;
+      const oldGroups = new Set(changed.map(entry => entry.group).filter(Boolean));
+      const empty = [...oldGroups].filter(name => !entries.some(entry => entry.group === name && !changed.includes(entry)));
+      const details = changed.map(entry => `“${entry.name}”（${entry.group || '未分组'}）`).join('、');
+      const skipped = picked.length - changed.length;
+      bulkPreview.textContent = `将 ${changed.length} 项收藏${destination(group)}，保留星标。${details}。` +
+        (skipped ? `跳过 ${skipped} 项已在目标分组的收藏。` : '') +
+        (empty.length ? `“${empty.join('”、“')}”将成为空组并消失。` : '');
+      pendingMove = { group, picked, changed };
+      status.textContent = '';
+      bulkConfirm.hidden = bulkConfirm.disabled = bulkCancel.hidden = bulkCancel.disabled = false;
+      bulkConfirm.focus();
+    }
+
+    function confirmBulk() {
+      if (!pendingMove) return;
+      const { group, picked, changed } = pendingMove;
+      const checked = bulkSelection();
+      const matches = matchingEntries();
+      if ((group && group !== targetGroup(bulkGroup)) || checked.length !== picked.length ||
+          picked.some((entry, index) => checked[index] !== entry || !matches.includes(entry))) {
+        render(list.value, '勾选项、筛选或分组已变化，请重新预览。', name.value, groupName.value);
+        bulkSummary.focus();
+        return;
+      }
+      resetBulkPreview();
+      const message = `已将 ${changed.length} 项收藏${destination(group)}。`;
+      if (write(moveEntries(changed, group), list.value, message, name.value)) {
+        (bulkAll.disabled ? groupFilter : bulkAll).focus();
+      } else (group ? bulkAssign : bulkUngroup).focus();
     }
 
     function resetDeletion() {
@@ -743,6 +866,7 @@
       const duplicate = existing(title);
       const hiddenDuplicate = Boolean(duplicate && !visible.includes(duplicate));
       const locked = library.disabled || !entries;
+      const invalidBulkGroup = syncBulk(locked);
       const entry = selected();
       name.disabled = search.disabled = favorites.disabled = groupFilter.disabled = locked;
       clearSearch.disabled = locked || !search.value;
@@ -761,7 +885,7 @@
       saveCurrent.textContent = duplicate ? '用当前模板更新同名模板' : '保存当前模板';
       saveImport.disabled = saveCurrent.disabled || !hasPreview;
       saveImport.textContent = duplicate ? '用预览模板更新同名模板' : '按上方名称保存预览模板';
-      if (groupName.value && !group) return '请输入 1–40 字的组名，不能包含控制字符。';
+      if ((groupName.value && !group) || invalidBulkGroup) return '请输入 1–40 字的组名，不能包含控制字符。';
       if (name.value && !title) return '请输入 1–40 字的名称，不能包含控制字符。';
       if (hiddenDuplicate) return '同名模板已被隐藏，请调整筛选条件再更新。';
       return '';
@@ -793,19 +917,41 @@
       }
     }
 
-    function render(selection, message, draft, groupDraft) {
+    function matchingEntries() {
       const query = search.value.normalize('NFC').trim().toLowerCase();
-      visible = (entries || []).filter(entry => (!favoritesOnly || entry.favorite) &&
+      return (entries || []).filter(entry => (!favoritesOnly || entry.favorite) &&
         (!groupFilter.value || groupKey(entry.group) === groupFilter.value) &&
         (entry.name.toLowerCase().includes(query) || entry.template.includes(query) || REPORT_TEMPLATES.get(entry.template).label.includes(query)));
+    }
+
+    function render(selection, message, draft, groupDraft) {
+      visible = matchingEntries();
       legend.textContent = `本机模板库 · ${entries?.length || 0}/${REPORT_TEMPLATE_LIBRARY_LIMIT}`;
       if (!entries?.length) results.textContent = entries ? '模板库为空，请先保存模板。' : '';
       else if (visible.length) results.textContent = `显示 ${visible.length}/${entries.length} 项`;
-      else results.textContent = favoritesOnly && !query && !groupFilter.value ? '暂无星标收藏，请关闭“仅看收藏”后选择模板加星。' : '没有匹配的模板，请调整筛选条件。';
+      else results.textContent = favoritesOnly && !search.value.trim() && !groupFilter.value ? '暂无星标收藏，请关闭“仅看收藏”后选择模板加星。' : '没有匹配的模板，请调整筛选条件。';
       list.replaceChildren(option('', visible.length ? '请选择' : entries?.length ? '无匹配模板' : '暂无模板'));
+      bulkChoices.replaceChildren();
+      bulkPicks.clear();
+      bulkGroup.value = '';
       for (const entry of visible) {
         const label = `${entry.favorite ? '★ ' : ''}${entry.name} · ${REPORT_TEMPLATES.get(entry.template).label}`;
         list.appendChild(option(entry.name, entry.group ? `${label} · ${entry.group}` : label));
+        if (!entry.favorite) continue;
+        const row = create('label');
+        row.textContent = `${label} · ${entry.group || '未分组'}`;
+        const pick = create('input');
+        pick.type = 'checkbox';
+        pick.autocomplete = 'off';
+        pick.dataset.sourceCardRead = 'share-template-bulk-pick';
+        pick.value = entry.name;
+        pick.checked = false;
+        pick.addEventListener('change', () => {
+          if (current() && pick.isConnected && !pick.disabled) status.textContent = sync();
+        });
+        row.prepend(pick);
+        bulkChoices.appendChild(row);
+        bulkPicks.set(entry, pick);
       }
       list.value = visible.some(entry => entry.name === selection) ? selection : '';
       name.value = draft === selection ? list.value : draft;
@@ -866,6 +1012,10 @@
     });
     name.addEventListener('input', () => { status.textContent = sync(); });
     groupName.addEventListener('input', () => { status.textContent = sync(); });
+    bulkGroup.addEventListener('input', () => { status.textContent = sync(); });
+    bulk.addEventListener('toggle', () => {
+      if (!bulk.open) resetBulkPreview();
+    });
     library.addEventListener('keydown', event => {
       if (event.isComposing) return;
       if (event.target === search && event.key === 'Enter') {
@@ -875,11 +1025,16 @@
       }
       if (event.key !== 'Escape') return;
       const revertGroup = event.target === groupName && groupName.value !== (selected()?.group || '');
-      if (!removing && !revertGroup && (event.target !== search || !search.value)) return;
+      const clearBulkGroup = event.target === bulkGroup && bulkGroup.value;
+      if (!pendingMove && !removing && !revertGroup && !clearBulkGroup && (event.target !== search || !search.value)) return;
       event.preventDefault();
       event.stopPropagation();
-      if (removing) cancel.click();
-      else if (revertGroup) {
+      if (pendingMove) bulkCancel.click();
+      else if (removing) cancel.click();
+      else if (clearBulkGroup) {
+        bulkGroup.value = '';
+        status.textContent = sync();
+      } else if (revertGroup) {
         groupName.value = selected()?.group || '';
         status.textContent = sync();
       } else clearSearch.click();

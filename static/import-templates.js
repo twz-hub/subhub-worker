@@ -28,6 +28,8 @@
   let historyKey, historyText, versions = [], rollback = null;
   let registryKey, registryText, registryInvalid = false, importedShares = [];
   let trendExportState = null, trendPlan = null;
+  let trendPreferencePrefix = '';
+  const trendPreferences = new Map();
   const trendExportSchema = 'subhub.template-group-trend.v1';
   const trendFormats = new Map([['csv', 'CSV'], ['json', 'JSON']]);
   const trendIntervals = new Map([['5', '每 5 分钟'], ['60', '每小时'], ['1440', '每 24 小时']]);
@@ -931,17 +933,9 @@
     choice('BatchTrendPlanReminder', '页内提醒', trendReminders);
     add('p', 'BatchTrendPlanReminderHelp', '提前时间须短于生成周期。选择提前提醒时，快照就绪后还会再提醒一次。可随时关闭提醒，计划照常运行。', null, panel);
     controls.BatchTrendPlanReminder.setAttribute('aria-describedby', 'templateBatchTrendPlanReminderHelp');
-    controls.BatchTrendPlanInterval.addEventListener('change', updateTrendReminderOptions);
-    controls.BatchTrendPlanReminder.addEventListener('change', () => {
-      if (!trendPlan) return;
-      const value = controls.BatchTrendPlanReminder.value;
-      if (!validTrendReminder(value, trendPlan.interval)) {
-        controls.BatchTrendPlanReminder.value = trendPlan.reminder;
-        return;
-      }
-      trendPlan.reminder = value;
-      refreshDeadlines();
-    });
+    controls.BatchTrendPlanInterval.addEventListener('change', () => loadTrendPreferences());
+    controls.BatchTrendPlanReminder.addEventListener('change', changeTrendReminder);
+    buildTrendPreferences(add, panel);
     const actions = add('div', 'BatchTrendPlanActions', '', null, panel);
     actions.className = 'template-batch-trend-actions';
     add('button', 'BatchTrendPlanStart', '启用计划', startTrendPlan, actions)
@@ -982,14 +976,108 @@
   }
 
   function validTrendReminder(value, interval) {
-    return trendReminders.has(value) && (value === 'off' || Number(value) < Number(interval));
+    return trendIntervals.has(interval) && trendReminders.has(value) && (value === 'off' || Number(value) < Number(interval));
   }
 
-  function updateTrendReminderOptions() {
+  function buildTrendPreferences(add, panel) {
+    const group = add('div', 'BatchTrendPreferences', '', null, panel);
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceTitle');
+    add('strong', 'BatchTrendPreferenceTitle', '提醒偏好', null, group);
+    add('p', 'BatchTrendPreferenceHelp', '更改提醒立即在本页生效。保存后，本机当前账号切换周期或重开页面时会载入对应偏好。计划和快照仅保留在本页。', null, group);
+    add('div', 'BatchTrendPreferencePreview', '', null, group);
+    const actions = add('div', 'BatchTrendPreferenceActions', '', null, group);
+    actions.className = 'template-batch-trend-actions';
+    const description = 'templateBatchTrendPreferenceHelp templateBatchTrendPreferencePreview';
+    add('button', 'BatchTrendPreferenceSave', '保存本周期偏好', () => saveTrendPreference(false), actions)
+      .setAttribute('aria-describedby', description);
+    add('button', 'BatchTrendPreferenceReset', '恢复本周期默认', () => saveTrendPreference(true), actions)
+      .setAttribute('aria-describedby', description);
+    add('p', 'BatchTrendPreferenceStatus', '', null, group).setAttribute('role', 'status');
+  }
+
+  function storedTrendReminder(interval) {
+    const value = trendPreferences.get(interval);
+    return validTrendReminder(value, interval) ? value : '0';
+  }
+
+  function renderTrendPreferences(message) {
+    const current = controls.BatchTrendPlanInterval.value;
+    const preview = controls.BatchTrendPreferencePreview;
+    const rows = [];
+    for (const [interval, value] of trendPreferences) {
+      const row = document.createElement('span');
+      const label = value === null ? '默认（仅就绪时）' : value === undefined ? '无法读取' :
+        validTrendReminder(value, interval) ? `已保存（${trendReminders.get(value)}）` : '偏好已损坏';
+      row.textContent = `${trendIntervals.get(interval)} · ${label}`;
+      row.setAttribute('aria-current', String(current === interval));
+      rows.push(row);
+    }
+    preview.replaceChildren(...rows);
+    const savedValue = trendPreferences.get(current);
+    if (trendPreferences.has(current) && savedValue === undefined) message += '无法读取本周期偏好，请检查本机存储。本页仍可调整提醒。';
+    else if (savedValue != null && !validTrendReminder(savedValue, current)) message += '本周期偏好已损坏，请恢复本周期默认后再保存。';
+    controls.BatchTrendPreferenceStatus.textContent = message;
+  }
+
+  function loadTrendPreferences(keepSelection = false, message = '') {
+    trendPreferences.clear();
+    if (trendPreferencePrefix) {
+      for (const interval of trendIntervals.keys()) {
+        try { trendPreferences.set(interval, localStorage.getItem(trendPreferencePrefix + interval)); }
+        catch { trendPreferences.set(interval, undefined); }
+      }
+    }
+    if (trendPlan) controls.BatchTrendPlanInterval.value = trendPlan.interval;
     const interval = controls.BatchTrendPlanInterval.value;
     const select = controls.BatchTrendPlanReminder;
     for (const option of select.children) option.disabled = !validTrendReminder(option.value, interval);
-    if (!validTrendReminder(select.value, interval)) select.value = '0';
+    if (trendPlan) select.value = trendPlan.reminder;
+    else if (!keepSelection || !validTrendReminder(select.value, interval)) select.value = storedTrendReminder(interval);
+    renderTrendPreferences(message);
+  }
+
+  function changeTrendReminder() {
+    const select = controls.BatchTrendPlanReminder;
+    const interval = controls.BatchTrendPlanInterval.value;
+    if (!validTrendReminder(select.value, interval) || (trendPlan && interval !== trendPlan.interval)) {
+      select.value = trendPlan?.reminder ?? storedTrendReminder(interval);
+      controls.BatchTrendPreferenceStatus.textContent = '提醒无效，请选择短于生成周期的提前时间。';
+      return;
+    }
+    if (trendPlan && trendPlan.reminder !== select.value) {
+      trendPlan.reminder = select.value;
+      refreshDeadlines();
+    }
+    renderTrendPreferences(select.value === storedTrendReminder(interval) ? '' : '当前选择仅在本页生效，尚未保存。');
+  }
+
+  function saveTrendPreference(reset) {
+    if (!trendPreferencePrefix || !batchShares.length) return;
+    const interval = controls.BatchTrendPlanInterval.value;
+    const value = reset ? null : controls.BatchTrendPlanReminder.value;
+    const status = controls.BatchTrendPreferenceStatus;
+    if (!trendIntervals.has(interval) || (trendPlan && interval !== trendPlan.interval) || (!reset && !validTrendReminder(value, interval))) {
+      status.textContent = '偏好未修改，请核对生成周期和提醒时间。';
+      return;
+    }
+    const key = trendPreferencePrefix + interval;
+    try {
+      const previous = localStorage.getItem(key);
+      if (previous !== trendPreferences.get(interval)) {
+        loadTrendPreferences(true, '本机提醒偏好已变化，未修改。请核对预览后重试。');
+        return;
+      }
+      if (!reset && previous !== null && !validTrendReminder(previous, interval)) return renderTrendPreferences('');
+      writeOptional(key, value);
+    } catch {
+      status.textContent = '无法修改本机提醒偏好，已保留本页选择。请检查存储权限和剩余空间。';
+      return;
+    }
+    trendPreferences.set(interval, value);
+    if (reset) controls.BatchTrendPlanReminder.value = '0';
+    changeTrendReminder();
+    status.textContent = `${trendIntervals.get(interval)}已${reset ? '恢复默认' : '保存提醒偏好'}（${trendReminders.get(value ?? '0')}）。`;
   }
 
   function trendReminderAt() {
@@ -1449,6 +1537,11 @@
     section.addEventListener('toggle', refreshDeadlines);
     controls.Renewal.after(section);
     window.addEventListener?.('storage', event => {
+      if (trendPreferencePrefix && (event.key === null || [...trendIntervals.keys()].some(interval => event.key === trendPreferencePrefix + interval))) {
+        const interval = controls.BatchTrendPlanInterval.value;
+        const keep = !!trendPlan || controls.BatchTrendPlanReminder.value !== storedTrendReminder(interval);
+        loadTrendPreferences(keep, keep ? '其他标签页已更改提醒偏好，本页选择不变。' : '已同步其他标签页的提醒偏好。');
+      }
       if (!batchShares.length || ![storageKey, registryKey, null].includes(event.key)) return;
       if (!templatesCurrent() || !registryCurrent()) {
         setBatchShares([]);
@@ -1475,6 +1568,7 @@
     resetBatchOutput();
     batchShares = entries;
     controls.BatchRenewal.hidden = !entries.length;
+    controls.BatchTrendPreferenceSave.disabled = controls.BatchTrendPreferenceReset.disabled = !entries.length;
     controls.BatchGroupStatus.textContent = '';
     if (!entries.length) {
       batchGroups.clear();
@@ -1496,8 +1590,7 @@
       trendPlan = null;
       controls.BatchTrendPlanFormat.value = 'csv';
       controls.BatchTrendPlanInterval.value = '60';
-      controls.BatchTrendPlanReminder.value = '0';
-      updateTrendReminderOptions();
+      loadTrendPreferences();
       renderTrendReminder();
       controls.BatchTrendPlanFormat.disabled = controls.BatchTrendPlanInterval.disabled = false;
       controls.BatchTrendPlanStart.disabled = controls.BatchTrendPlanCancel.disabled = controls.BatchTrendPlanDownload.disabled = true;
@@ -1880,6 +1973,7 @@
       });
       for (const field of [controls.Group, controls.Minimum, controls.Format]) field.addEventListener('input', indicate);
     }
+    trendPreferencePrefix = user ? 'subhub.import-template-trend-reminder.v1.' + encodeURIComponent(user) + '.' : '';
     setBatchShares([]);
     closeTransfer();
     storedText = undefined;
@@ -1900,6 +1994,7 @@
 
   function clear() {
     storageKey = null;
+    trendPreferencePrefix = '';
     storedText = undefined;
     saved = [];
     historyKey = historyText = undefined;
