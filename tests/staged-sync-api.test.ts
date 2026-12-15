@@ -303,6 +303,162 @@ test('only administrators can preview or persist the inbox template, failed writ
   assert.deepEqual((await read()).inbox, delivered.inbox);
 });
 
+test('preview redaction is enforced by default at the API boundary and never reaches stored state or audit', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const template = { title: '{subscriptions} 份', line: '{id} {status} {rule} {samples} {successRate} {delta}', missing: '隐藏', maxLines: 2 };
+  const row = { id: 'PRIVATE_SUBSCRIPTION', code: 'REDRIVE_SUCCESS_LOW', transition: 'opened', through: '2026-12-11',
+    current: { samples: 12, successes: 4 }, previous: { samples: 8, successes: 7 } };
+  const base = { action: 'preview_template', template, previewData: { source: 'custom', changes: [row] } };
+  const initial = await (await view.call(subscriptionsPath)).json();
+  const before = view.changes(), alarm = view.alarm();
+  for (const path of [subscriptionsPath, alias]) {
+    assert.equal((await view.call(path, base, null)).status, 401);
+    assert.equal((await view.call(path, base, 'reader')).status, 403);
+    assert.equal((await view.call(path, { ...base, redaction: 'raw' })).status, 400);
+  }
+  const strict = await (await view.call(alias, base)).json() as any;
+  assert.equal(strict.redaction, 'strict');
+  assert.equal(strict.changes[0].id, '订阅-1');
+  assert.equal(strict.variablePreview.lines[0].values.id, '订阅-1');
+  assert.equal(strict.variablePreview.lines[0].values.samples, null);
+  assert.equal(strict.digest.body, '订阅-1 触发 成功率过低 隐藏 隐藏 隐藏');
+  assert.doesNotMatch(JSON.stringify(strict), /PRIVATE_SUBSCRIPTION|"evidence"|"successes"|33\.33%|54\.17/);
+  const identifiers = await (await view.call(subscriptionsPath, { ...base, redaction: 'identifiers' })).json() as any;
+  assert.equal(identifiers.variablePreview.lines[0].values.samples, 12);
+  assert.doesNotMatch(JSON.stringify(identifiers), /PRIVATE_SUBSCRIPTION/);
+  const evidence = await (await view.call(subscriptionsPath, { ...base, redaction: 'evidence' })).json() as any;
+  assert.equal(evidence.variablePreview.lines[0].values.id, 'PRIVATE_SUBSCRIPTION');
+  assert.equal(evidence.variablePreview.lines[0].values.samples, null);
+  const explicit = await (await view.call(subscriptionsPath, { ...base, redaction: 'none' })).json() as any;
+  assert.equal(explicit.variablePreview.lines[0].values.samples, 12);
+  assert.equal(explicit.variablePreview.lines[0].values.id, 'PRIVATE_SUBSCRIPTION');
+  const rules = { hide: ['id', 'through', 'deliveredAt', 'successRate'], minimumSamples: 12, aliasPrefix: '业务' };
+  const custom = { ...base, redaction: 'custom', redactionRules: rules };
+  assert.equal((await view.call(alias, custom, 'reader')).status, 403);
+  const masked = await (await view.call(alias, custom)).json() as any;
+  assert.equal(masked.variablePreview.lines[0].values.samples, 12);
+  assert.equal(masked.variablePreview.lines[0].values.id, '业务-1');
+  assert.doesNotMatch(JSON.stringify(masked), /PRIVATE_SUBSCRIPTION|2026-12|"successes"|33\.33%/);
+  const invalidRules = { ...rules, hide: ['id', 'unknown'] };
+  assert.equal((await view.call(subscriptionsPath, { ...custom, redactionRules: invalidRules })).status, 400);
+  assert.deepEqual(await (await view.call(subscriptionsPath)).json(), initial);
+  await view.waitForAudit();
+  assert.equal(view.changes(), before);
+  assert.equal(view.alarm(), alarm);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('audit-log')), /PRIVATE_SUBSCRIPTION|samples|33\.33%|54\.17/);
+});
+
+test('admins can merge only equivalent report subscriptions and keep one normalized inbox copy across restart', async context => {
+  const view = fixture(context), midnight = Date.parse('2026-12-13T00:00:00Z');
+  view.stored.set('redrive-history', { version: 1, days: [
+    { day: '2026-12-12', total: [10, 0, 0, 0, 0, 0], sources: { source: [10, 0, 0, 0, 0, 0] } },
+  ] });
+  view.restart();
+  const policy = { action: 'subscribe', cadence: 'daily', minSuccessPercent: 80, minimumSamples: 1 };
+  for (const id of ['primary', 'duplicate', 'different']) {
+    assert.equal((await view.call(subscriptionsPath, { ...policy, id, ...(id === 'different' ? { minSuccessPercent: 90 } : {}) })).status, 200);
+  }
+  const merge = { action: 'merge_subscriptions', keep: 'primary', ids: ['duplicate', 'primary'] };
+  const alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  assert.equal((await view.call(subscriptionsPath, merge, null)).status, 401);
+  assert.equal((await view.call(alias, merge, 'reader')).status, 403);
+  for (const invalid of [{ reason: 'extra' }, { ids: ['primary'] }, { ids: ['primary', 'primary'] }, { keep: 'different' },
+    { ids: ['primary', 'different'] }, { ids: ['primary', 'missing'] }, { ids: ['primary', null] }]) {
+    assert.equal((await view.call(alias, { ...merge, ...invalid })).status, 400);
+  }
+  await view.call(subscriptionsPath, { action: 'silence', id: 'duplicate', minutes: 10 });
+  assert.equal((await view.call(alias, merge)).status, 400);
+  await view.call(subscriptionsPath, { action: 'resume', id: 'duplicate' });
+  await view.tick(midnight - view.time());
+  const beforeMerge = await (await view.call(subscriptionsPath)).json() as any;
+  assert.equal(beforeMerge.inbox.length, 1);
+  assert.deepEqual(beforeMerge.inbox[0].changes.map((change: any) => change.id), ['primary', 'duplicate', 'different']);
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(subscriptionsPath, merge)).status, 500);
+  assert.deepEqual(await (await view.call(alias)).json(), beforeMerge);
+  const merged = await (await view.call(alias, merge)).json() as any;
+  assert.deepEqual(merged.subscriptions.map((item: any) => item.id), ['primary', 'different']);
+  assert.deepEqual(merged.subscriptions[0], beforeMerge.subscriptions[0]);
+  assert.deepEqual(merged.inbox[0].changes.map((change: any) => change.id), ['primary', 'different']);
+  assert.doesNotMatch(merged.inbox[0].digest.body, /duplicate/);
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual(await (await view.call(subscriptionsPath)).json(), merged);
+  const events = (view.stored.get('audit-log') as any).entries.filter((entry: any) => entry.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(events.slice(-2).map((event: any) => event.status), [500, 200]);
+  assert.doesNotMatch(JSON.stringify(events), /primary|duplicate|different/);
+});
+
+test('conflict previews require an admin and a matching snapshot before committing once across aliases and restarts', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const policy = { action: 'subscribe', cadence: 'daily', minSuccessPercent: 80 };
+  const preview = { action: 'preview_merge', ids: ['west', 'east'], keep: 'east' };
+  const apply = (expectedVersion: string) => ({ ...preview, action: 'resolve_merge', expectedVersion, confirmed: true });
+  const read = async () => (await view.call(subscriptionsPath)).json();
+  await view.call(subscriptionsPath, { ...policy, id: 'east' });
+  await view.call(subscriptionsPath, { ...policy, id: 'west', minSuccessPercent: 90, mergeMinutes: 10 });
+  const initial = await read();
+  for (const body of [preview, apply('a'.repeat(64))]) {
+    assert.equal((await view.call(alias, body, null)).status, 401);
+    assert.equal((await view.call(subscriptionsPath, body, 'reader')).status, 403);
+    assert.equal((await view.call(alias, { ...body, unknown: true })).status, 400);
+  }
+  const { plan } = await (await view.call(alias, preview)).json() as any;
+  assert.match(plan.version, /^[a-f0-9]{64}$/);
+  assert.deepEqual(plan.conflicts, [{ id: 'west', fields: ['minSuccessPercent', 'mergeMinutes'] }]);
+  assert.deepEqual(plan.blockedBy, []);
+  assert.equal(plan.resolution.keepRulesOf, 'east');
+  assert.equal((await view.call(alias, { ...apply(plan.version), confirmed: false })).status, 400);
+  assert.equal((await view.call(subscriptionsPath, apply('invalid'))).status, 400);
+  assert.deepEqual(await read(), initial);
+  await view.call(alias, { action: 'silence', id: 'west', minutes: 30 });
+  const silenced = await read();
+  const stale = await view.call(subscriptionsPath, apply(plan.version));
+  assert.equal(stale.status, 409);
+  const fresh = await stale.json() as any;
+  assert.equal(fresh.stale, true);
+  assert.notEqual(fresh.plan.version, plan.version);
+  assert.equal(fresh.plan.resolution.silencedUntil, view.time() + 30 * 60_000);
+  const confirmed = apply(fresh.plan.version);
+  view.failSubscriptionOnce();
+  assert.equal((await view.call(alias, confirmed)).status, 500);
+  assert.deepEqual(await read(), silenced);
+  const responses = await Promise.all([view.call(alias, confirmed), view.call(subscriptionsPath, confirmed)]);
+  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+  const applied = await responses.find(response => response.ok)!.json() as any;
+  const rejected = await responses.find(response => !response.ok)!.json() as any;
+  assert.deepEqual(rejected.plan.blockedBy, ['selection_changed']);
+  assert.equal(rejected.plan.resolution, null);
+  assert.equal(applied.subscriptions.length, 1);
+  assert.equal(applied.subscriptions[0].minSuccessPercent, 80);
+  assert.equal(applied.subscriptions[0].mergeMinutes, 10);
+  assert.equal(applied.subscriptions[0].silencedUntil, fresh.plan.resolution.silencedUntil);
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual((await read() as any).subscriptions, applied.subscriptions);
+  const audit = (view.stored.get('audit-log') as any).entries.filter((event: any) => event.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(audit.slice(-4).map((event: any) => event.status), [409, 500, 200, 409]);
+  assert.doesNotMatch(JSON.stringify(audit), /east|west|silencedUntil|expectedVersion/);
+});
+
+test('confirmation cannot override incompatible scopes or expose the underlying source', async context => {
+  const view = fixture(context), policy = { action: 'subscribe', cadence: 'daily', minSuccessPercent: 80 };
+  await view.call(subscriptionsPath, { ...policy, id: 'all' });
+  await view.call(subscriptionsPath, { ...policy, id: 'one', sourceId: 'PRIVATE_SOURCE' });
+  const initial = structuredClone(view.stored.get('redrive-subscriptions'));
+  const preview = { action: 'preview_merge', ids: ['all', 'one'], keep: 'all' };
+  const { plan } = await (await view.call(subscriptionsPath, preview)).json() as any;
+  assert.deepEqual(plan.blockedBy, ['scope_mismatch']);
+  assert.equal(plan.resolution, null);
+  const blocked = await view.call(subscriptionsPath, { ...preview, action: 'resolve_merge', confirmed: true, expectedVersion: plan.version });
+  assert.equal(blocked.status, 409);
+  const response = await blocked.json() as any;
+  assert.equal(response.stale, false);
+  assert.deepEqual(response.plan, plan);
+  assert.doesNotMatch(JSON.stringify(response), /PRIVATE/);
+  assert.deepEqual(view.stored.get('redrive-subscriptions'), initial);
+});
+
 test('template validation previews safe defaults without changing the saved template or exposing invalid variables', async context => {
   const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
   const template = { title: '原模板 {changes}', line: '{id} {status} {code} {successRate} {delta}', maxLines: 3, missing: '无对照' };
@@ -339,7 +495,7 @@ test('template previews and validation share custom data without writing it to t
   const template = { title: '{subscriptions} 份', line: '{id} {status} {code} {successRate} {delta}', maxLines: 3 };
   const row = { id: 'PRIVATE_TEST', code: 'REDRIVE_SUCCESS_DROP', transition: 'opened', through: '2026-12-11',
     current: { samples: 10, successes: 3 }, previous: { samples: 6, successes: 4 } };
-  const input = { action: 'preview_template', template, previewData: { source: 'custom', changes: [row] } };
+  const input = { action: 'preview_template', template, redaction: 'none', previewData: { source: 'custom', changes: [row] } };
   const before = await (await view.call(subscriptionsPath)).json();
   const alarm = view.alarm(), writes = view.changes();
   for (const path of [alias, subscriptionsPath]) {
@@ -375,7 +531,7 @@ test('delayed digest reports use the actual opening period and saved missing-val
   assert.equal((await view.call(alias, { action: 'set_template', template })).status, 200);
   assert.equal((await view.call(alias, { action: 'subscribe', id: 'ops', cadence: 'daily', minSuccessPercent: 80, mergeMinutes: 5 })).status, 200);
   await view.tick(midnight - view.time());
-  const pending = { action: 'preview_template', template, previewData: { source: 'pending' } };
+  const pending = { action: 'preview_template', template, redaction: 'none', previewData: { source: 'pending' } };
   const saved = structuredClone(view.stored.get('redrive-subscriptions'));
   const alarm = view.alarm();
   const preview = await (await view.call(alias, pending)).json() as any;

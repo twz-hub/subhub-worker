@@ -803,6 +803,24 @@ test('cleanup backlog opens, escalates once and recovers only on a committed tra
 const cleanupPath = '/api/ops/capacity-alerts/idempotency/cleanup';
 const escalation = { expectedRevision: 0, escalateAfterMinutes: 1, reminderMinutes: 5, maxReminders: 1 };
 
+async function readComparisonCsv(response: Response) {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Type'), 'text/csv; charset=utf-8');
+  assert.equal(response.headers.get('Cache-Control'), 'no-store, private');
+  assert.match(response.headers.get('Content-Disposition') ?? '', /^attachment; filename="capacity-cleanup-comparison-\d+d\.csv"$/);
+  const csv = await response.text();
+  assert.ok(csv.endsWith('\r\n'));
+  assert.doesNotMatch(csv, /PRIVATE|keyHash|receipt|trigger|overdue|NaN|undefined|null|\.invalid/i);
+  const [header, ...rows] = csv.slice(0, -2).split('\r\n').map(line => line.slice(1, -1).split('","'));
+  assert.deepEqual(header, ['scope', 'policy_revision', 'escalate_after_minutes', 'reminder_minutes', 'max_reminders',
+    'status', 'metric', 'current', 'previous', 'delta', 'current_from_utc', 'current_through_utc', 'current_partial',
+    'current_excluded_events', 'previous_from_utc', 'previous_through_utc', 'previous_partial', 'previous_excluded_events']);
+  return rows.map(row => {
+    assert.equal(row.length, header.length);
+    return Object.fromEntries(header.map((key, index) => [key, row[index]]));
+  });
+}
+
 test('cleanup comparisons measure independent UTC cohorts at each cutoff and match complete policy snapshots', async context => {
   const midnight = Date.parse('2026-12-15T00:00:00Z'), now = midnight + 3_600_000;
   context.mock.method(Date, 'now', () => now);
@@ -848,8 +866,48 @@ test('cleanup comparisons measure independent UTC cohorts at each cutoff and mat
   assert.equal(change.timers.latenessMs.p95, 10_000);
   assert.equal(change.timers.afterNoticeMs.p50, -10_000);
   assert.deepEqual(byPolicy, [{ group: 'single', policy, status: 'matched', change }]);
+  const file = await view.call(alias + '?format=csv&compare=previous&effectDays=1', 'admin');
+  assert.equal(file.headers.get('X-Subhub-API-Version'), '1');
+  const rows = await readComparisonCsv(file);
+  assert.equal(rows.length, 68);
+  for (const scope of ['overall', 'single']) {
+    const entries = rows.filter(row => row.scope === scope);
+    assert.equal(new Set(entries.map(row => row.metric)).size, 34);
+    assert.ok(entries.every(row => row.status === 'matched' && row.current_through_utc === new Date(now).toISOString() &&
+      row.previous_through_utc === new Date(midnight - 1).toISOString() && row.policy_revision === (scope === 'single' ? '1' : '')));
+    const values = (name: string) => {
+      const row = entries.find(entry => entry.metric === name)!;
+      return [row.current, row.previous, row.delta];
+    };
+    assert.deepEqual(values('active'), ['0', '1', '-1']);
+    assert.deepEqual(values('timers.decided'), ['1', '2', '-1']);
+    assert.deepEqual(values('timers.recoveryPercent'), ['100', '50', '50']);
+    assert.deepEqual(values('recoveryMs.p50'), ['1000', '380000', '-379000']);
+  }
   assert.deepEqual(view.stored.get(CAPACITY_CLEANUP_METRICS), { ...metrics, backlogEvents });
   assert.equal(view.changes(), writes);
+});
+
+test('comparison templates are opt-in CSV projections on both admin routes with safe denominators', async context => {
+  const view = fixture(context), before = view.changes();
+  for (const path of [cleanupPath, cleanupPath.replace('/api/', '/api/v1/')]) {
+    const csv = path + '?effectDays=7&compare=previous&format=csv';
+    const custom = csv + '&template=custom&metrics=timers.recoveryPercent%2CrecoveryMs.p95%2Cactive';
+    assert.equal((await view.call(custom)).status, 401);
+    assert.equal((await view.call(custom, 'reader')).status, 403);
+    const selected = await readComparisonCsv(await view.call(custom, 'admin'));
+    assert.deepEqual(selected.map(row => row.metric), ['timers.recoveryPercent', 'recoveryMs.p95', 'active', 'timers.decided', 'recoveryMs.samples']);
+    assert.deepEqual(selected.map(row => row.current), ['', '', '0', '0', '0']);
+    const latency = await readComparisonCsv(await view.call(csv + '&template=latency', 'admin'));
+    assert.equal(latency.length, 20);
+    const overview = await readComparisonCsv(await view.call(csv + '&template=overview', 'admin'));
+    assert.equal(overview.length, 8);
+    for (const query of ['&template=overview&metrics=active', '&template=custom&metrics=unknown', '&template=latency&template=full']) {
+      assert.equal((await view.call(csv + query, 'admin')).status, 400);
+    }
+    assert.equal((await view.call(path + '?effectDays=7&compare=previous&template=overview', 'admin')).status, 400);
+  }
+  assert.equal(view.changes(), before);
 });
 
 test('comparison queries require a single valid window, and absent samples never produce rates or duration deltas', async context => {
@@ -860,7 +918,8 @@ test('comparison queries require a single valid window, and absent samples never
     assert.equal((await view.call(query, 'reader')).status, 403);
     for (const suffix of ['compare=previous', 'effectDays=1&compare=', 'effectDays=30&compare=weekly',
       'effectDays=30&compare=previous&compare=previous', 'effectDays=3&effectDays=3&compare=previous',
-      'effectDays=7&compare=previous&other=true']) {
+      'effectDays=7&compare=previous&other=true', 'effectDays=7&format=csv', 'format=csv&compare=previous',
+      'effectDays=7&compare=previous&format=json', 'format=csv&compare=previous&effectDays=7&format=csv']) {
       assert.equal((await view.call(`${path}?${suffix}`, 'admin')).status, 400);
     }
     const { escalationEffect, escalationComparison } = await (await view.call(query, 'admin')).json() as any;
@@ -869,6 +928,17 @@ test('comparison queries require a single valid window, and absent samples never
     assert.equal(escalationComparison.change.timers.recoveryRateDeltaPercentagePoints, null);
     assert.deepEqual(escalationComparison.change.afterCriticalMs, { samples: 0, p50: null, p95: null, max: null });
     assert.deepEqual(escalationComparison.byPolicy, []);
+    const download = query + '&format=csv';
+    assert.equal((await view.call(download)).status, 401);
+    assert.equal((await view.call(download, 'reader')).status, 403);
+    const rows = await readComparisonCsv(await view.call(download, 'admin'));
+    assert.equal(rows.length, 34);
+    assert.ok(rows.every(row => row.scope === 'overall'));
+    assert.equal(rows.find(row => row.metric === 'timers.decided')?.delta, '0');
+    for (const name of ['timers.recoveryPercent', 'recoveryMs.p50', 'timers.latenessMs.max']) {
+      const row = rows.find(entry => entry.metric === name)!;
+      assert.deepEqual([row.current, row.previous, row.delta], ['', '', '']);
+    }
   }
 });
 
@@ -896,6 +966,12 @@ test('cleanup comparisons refuse to attribute changes to mismatched, mixed or un
     { group: 'single', policy, status: 'previous_only', change: null },
   ]);
   assert.equal(comparison.change.recovered, 0);
+  const download = async () => readComparisonCsv(await view.call(cleanupPath + '?effectDays=1&compare=previous&format=csv', 'admin'));
+  const rows = await download();
+  assert.deepEqual(rows.filter(row => row.metric === 'opened' && row.scope === 'single')
+    .map(row => [row.status, row.max_reminders, row.current, row.previous, row.delta]),
+    [['current_only', '2', '1', '', ''], ['previous_only', '1', '', '1', '']]);
+  assert.ok(rows.filter(row => row.scope !== 'overall').every(row => row.delta === ''));
   view.stored.set(CAPACITY_CLEANUP_METRICS, { ...metrics, backlogEvents: backlogEvents.slice(1) });
   view.restart();
   const broken = await read();
@@ -903,6 +979,9 @@ test('cleanup comparisons refuse to attribute changes to mismatched, mixed or un
   assert.equal(broken.partial, true);
   assert.equal(broken.change, null);
   assert.ok(broken.byPolicy.every((row: any) => row.status === 'partial' && row.change === null));
+  const partial = await download();
+  assert.ok(partial.every(row => row.status === 'partial' && row.previous_excluded_events === '1' &&
+    row.previous_partial === 'true' && row.current_partial === 'false' && row.delta === ''));
 });
 
 test('cleanup effects use the original policy and opening UTC day, separate old snapshots and reject malformed windows', async context => {
@@ -1411,6 +1490,16 @@ test('review sensitivity is admin-only, independently versioned and durable even
   const initial = await read();
   assert.deepEqual(initial.sensitivity, { revision: 0, rapidFlipThreshold: 4, spikeMinimum: 4, spikePeakMargin: 2 });
   for (const route of [path, alias]) {
+    assert.equal((await view.call(route, undefined, { action: 'calibrate_sensitivity' })).status, 401);
+    assert.equal((await view.call(route, 'reader', { action: 'calibrate_sensitivity' })).status, 403);
+    assert.equal((await view.call(route + '?trendDays=2', 'admin', { action: 'calibrate_sensitivity' })).status, 400);
+  }
+  const calibration = await (await view.call(alias, 'admin', { action: 'calibrate_sensitivity' })).json() as any;
+  assert.equal(calibration.status, 'insufficient_history');
+  assert.equal(calibration.proposal, null);
+  assert.equal(calibration.replay, null);
+  assert.deepEqual(calibration.current, initial.sensitivity);
+  for (const route of [path, alias]) {
     assert.equal((await view.call(route, undefined, body)).status, 401);
     assert.equal((await view.call(route, 'reader', body)).status, 403);
     assert.equal((await view.call(route + '?trendDays=2', 'admin', body)).status, 400);
@@ -1444,6 +1533,106 @@ test('review sensitivity is admin-only, independently versioned and durable even
   assert.deepEqual(events.slice(-5).map((event: any) => event.status), [500, 200, 409, 200, 500]);
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE|rapidFlipThreshold|spikeMinimum/);
   assert.equal(view.changes(), before);
+});
+
+test('scheduled sensitivity calibration commits once despite a failed write and quota pause, then yields to manual settings', async context => {
+  const midnight = Date.parse('2026-12-15T00:00:00Z');
+  let now = midnight - 4 * DAY_MS;
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), recovery = '/api/health/probe-fairness/emergency-recovery';
+  const path = recovery + '/review', alias = path.replace('/api/', '/api/v1/');
+  const read = async () => await (await view.call(path, 'admin')).json() as any;
+  const configure = { action: 'set_auto_calibration', expectedRevision: 0, enabled: true };
+  for (const route of [path, alias]) {
+    assert.equal((await view.call(route, undefined, configure)).status, 401);
+    assert.equal((await view.call(route, 'reader', configure)).status, 403);
+    assert.equal((await view.call(route, 'admin', { ...configure, enabled: 1 })).status, 400);
+    assert.equal((await view.call(route, 'admin', { action: 'calibrate_sensitivity', enabled: true })).status, 400);
+  }
+  for (let day = 0; day < 3; day++) {
+    now += DAY_MS;
+    const request = { expectedDecisionAt: now - 1, expectedCooldownUntil: now + 1000, confirmed: true };
+    assert.equal((await view.call(recovery, 'admin', request)).status, 409);
+    const { auditId } = (await read()).entries[0];
+    for (const [expectedRevision, tags] of [['confirmed'], []].entries()) {
+      assert.equal((await view.call(path, 'admin', { auditId, expectedRevision, tags })).status, 200);
+    }
+  }
+  const initial = await read();
+  assert.equal(initial.autoCalibration, null);
+  const effect = async () => (await (await view.call(alias + '?calibrationDays=4&trendDays=3&outcome=rejected', 'admin')).json() as any).calibrationEffect;
+  assert.equal(initial.calibrationEffect, undefined);
+  assert.equal((await effect()).status, 'no_application');
+  assert.equal((await view.call(path + '?calibrationDays=1')).status, 401);
+  assert.equal((await view.call(alias + '?calibrationDays=1', 'reader')).status, 403);
+  assert.equal((await view.call(path + '?calibrationDays=5', 'admin')).status, 400);
+  assert.equal((await view.call(alias + '?calibrationDays=1&calibrationDays=2', 'admin')).status, 400);
+  assert.equal((await view.call(alias, 'admin', configure)).status, 200);
+  assert.equal((await view.call(path, 'admin', configure)).status, 409);
+  const enabled = await read();
+  assert.deepEqual(enabled.autoCalibration, { nextAt: midnight, lastRun: null });
+  assert.deepEqual(enabled.sensitivity, { ...initial.sensitivity, revision: 1 });
+  await view.waitForAudit();
+  const pause = midnight + 2 * DAY_MS;
+  view.stored.set('scheduler', { ...createSchedulerState(now), quotaPausedUntil: pause });
+  view.stored.set('backend-policies', { cleanup: { nextAt: pause, metadataAt: pause, cursor: '' } });
+  view.dropAlarm();
+  view.restart();
+  assert.deepEqual((await read()).autoCalibration, enabled.autoCalibration);
+  assert.equal(view.alarm(), midnight);
+  now = midnight;
+  const body = { action: 'calibrate_sensitivity' };
+  const preview = await (await view.call(alias, 'admin', body)).json() as any;
+  assert.equal(preview.status, 'ready');
+  assert.deepEqual(preview.proposal, { action: 'set_sensitivity', expectedRevision: 1, rapidFlipThreshold: 3,
+    spikeMinimum: 2, spikePeakMargin: 1 });
+  assert.doesNotMatch(JSON.stringify(preview), /auditId|tagEdits|confirmed|sourceId|PRIVATE/);
+  assert.deepEqual((await read()).sensitivity, enabled.sensitivity);
+  view.failReviewWrite();
+  const queries = view.queries.length;
+  await view.tick();
+  assert.equal(view.alarm(), midnight + 60_000);
+  assert.deepEqual((view.stored.get('probe-recovery-reviews') as any).autoCalibration, enabled.autoCalibration);
+  now = view.alarm()!;
+  await view.tick();
+  assert.equal(view.alarm(), midnight + DAY_MS);
+  assert.equal(view.queries.length, queries);
+  await view.waitForAudit();
+  const history = (view.stored.get('audit-log') as any).entries.filter((event: any) => event.action === `ALARM ${path}`);
+  assert.deepEqual(history.map((event: any) => event.status), [500, 200]);
+  view.restart();
+  const applied = await read();
+  assert.deepEqual(applied.sensitivity, { revision: 2, rapidFlipThreshold: 3, spikeMinimum: 2, spikePeakMargin: 1 });
+  assert.deepEqual(applied.autoCalibration, { nextAt: midnight + DAY_MS,
+    lastRun: { at: now, outcome: 'applied', previous: enabled.sensitivity } });
+  assert.deepEqual(applied.entries, enabled.entries);
+  assert.equal((await effect()).status, 'insufficient_history');
+  const entry = applied.entries[0];
+  for (const [offset, tags] of [['resolved'], [], ['resolved']].entries()) {
+    now += 1000;
+    assert.equal((await view.call(path, 'admin', { auditId: entry.auditId, expectedRevision: entry.revision + offset, tags })).status, 200);
+  }
+  await view.waitForAudit();
+  view.restart();
+  const stored = structuredClone(view.stored.get('probe-recovery-reviews'));
+  const evaluated = await effect();
+  assert.equal(evaluated.status, 'ready');
+  assert.deepEqual(evaluated.previous, enabled.sensitivity);
+  assert.deepEqual(evaluated.current, applied.sensitivity);
+  assert.deepEqual(evaluated.comparison.rapid_flip, { previous: 0, current: 1, introduced: 1, cleared: 0, retained: 0 });
+  assert.equal(evaluated.edits, 3);
+  assert.doesNotMatch(JSON.stringify(evaluated), /auditId|sourceId|resolved|confirmed|PRIVATE/);
+  assert.deepEqual(view.stored.get('probe-recovery-reviews'), stored);
+  assert.equal((await view.call(alias, 'admin', preview.proposal)).status, 409);
+  assert.equal((await view.call(alias, 'admin', { ...preview.proposal, expectedRevision: 2, rapidFlipThreshold: 6 })).status, 200);
+  await view.waitForAudit();
+  view.restart();
+  now += DAY_MS;
+  await view.tick();
+  const manual = await read();
+  assert.equal(manual.autoCalibration, null);
+  assert.equal((await effect()).status, 'no_application');
+  assert.deepEqual(manual.sensitivity, { ...applied.sensitivity, revision: 3, rapidFlipThreshold: 6 });
 });
 
 test('review tags enforce revisions across aliases, isolate failed writes and audit changes without free text', async context => {

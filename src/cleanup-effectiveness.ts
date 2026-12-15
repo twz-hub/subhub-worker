@@ -15,14 +15,53 @@ interface Episode {
   group: 'single' | 'mixed' | 'unknown';
 }
 
+const eventCounters = ['opened', 'active', 'recovered', 'directCritical', 'resolvedBeforeEscalation',
+  'timedEscalations', 'thresholdEscalations'] as const;
+const timerCounters = ['reminders', 'pending', 'coincidentRecoveries', 'followedByRecovery', 'followedByReminder'] as const;
+const episodeDurations = ['recoveryMs', 'toCriticalMs', 'afterCriticalMs'] as const;
+const timerDurations = ['latenessMs', 'afterNoticeMs'] as const;
+const timingFields = ['samples', 'p50', 'p95', 'max'] as const;
+const overviewMetrics = ['opened', 'active', 'recovered', 'timedEscalations', 'thresholdEscalations',
+  'timers.reminders', 'timers.decided', 'timers.recoveryPercent'] as const;
+const latencyMetrics = [...episodeDurations, ...timerDurations.map(name => `timers.${name}`)]
+  .flatMap(name => timingFields.map(field => `${name}.${field}`));
+const availableMetrics = new Set([...eventCounters, ...timerCounters.map(name => `timers.${name}`),
+  'timers.decided', 'timers.recoveryPercent', ...latencyMetrics]);
+
+function comparisonTemplate(template: string | null, raw: string | null): readonly string[] | undefined {
+  if (template !== 'custom') {
+    if (raw !== null) throw new PublicError('仅自定义对比模板可选择指标');
+    if (template === null || template === 'full') return;
+    if (template === 'overview') return overviewMetrics;
+    if (template === 'latency') return latencyMetrics;
+    throw new PublicError('积压升级对比模板无效');
+  }
+  if (!raw || raw.length > 512) throw new PublicError('需要指定自定义对比模板指标');
+  const requested = raw.split(',');
+  const selected = new Set(requested);
+  if (requested.length > 12 || selected.size !== requested.length || requested.some(name => !availableMetrics.has(name))) {
+    throw new PublicError('请选择 1–12 个不重复的对比指标');
+  }
+  for (const name of requested) {
+    if (name === 'timers.recoveryPercent') selected.add('timers.decided');
+    if (/\.(p50|p95|max)$/.test(name)) selected.add(name.slice(0, name.lastIndexOf('.')) + '.samples');
+  }
+  return [...selected];
+}
+
 export function cleanupEffectQuery(params: URLSearchParams) {
   if (!params.size) return null;
-  const rawDays = params.get('effectDays'), compare = params.get('compare');
-  if (!rawDays || !/^(?:[1-9]|[12]\d|30)$/.test(rawDays) ||
-      compare !== null && compare !== 'previous' || params.size !== (compare === null ? 1 : 2)) {
+  const rawDays = params.get('effectDays'), compare = params.get('compare'), format = params.get('format');
+  const template = params.get('template'), selection = params.get('metrics');
+  if (!rawDays || !/^(?:[1-9]|[12]\d|30)$/.test(rawDays) || compare !== null && compare !== 'previous' ||
+      format !== null && (format !== 'csv' || compare !== 'previous') ||
+      (template !== null || selection !== null) && format !== 'csv' ||
+      params.size !== 1 + [compare, format, template, selection].filter(value => value !== null).length) {
     throw new PublicError('积压升级效果查询窗口无效');
   }
-  return { days: Number(rawDays), compare: compare === 'previous' };
+  const metrics = comparisonTemplate(template, selection);
+  return { days: Number(rawDays), compare: compare === 'previous', format: format === 'csv' ? 'csv' as const : null,
+    ...(metrics && { metrics }) };
 }
 
 function policyKey(policy: Policy) {
@@ -91,7 +130,7 @@ function episodesSince(events: BacklogEvent[], from: number, through: number) {
 
 function timing(samples: number[]) {
   samples.sort((left, right) => left - right);
-  const percentile = (rank: number) => samples[Math.ceil(samples.length * rank) - 1] ?? null;
+  const percentile = (rank: number) => samples.length ? samples[Math.ceil(samples.length * rank) - 1] : null;
   return { samples: samples.length, p50: percentile(0.5), p95: percentile(0.95), max: samples.at(-1) ?? null };
 }
 
@@ -184,8 +223,12 @@ function compareMeasure(current: ReturnType<typeof measure>, previous: ReturnTyp
 
 type EffectReport = ReturnType<typeof cleanupEscalationEffect>;
 
+function policyIdentity(row: { group: Episode['group']; policy: Policy | null }) {
+  return row.policy ? policyKey(row.policy) : row.group;
+}
+
 function indexPolicies(report: EffectReport) {
-  return new Map(report.byPolicy.map(row => [row.policy ? policyKey(row.policy) : row.group, row]));
+  return new Map(report.byPolicy.map(row => [policyIdentity(row), row]));
 }
 
 export function cleanupEscalationComparison(view: CleanupView, current: EffectReport) {
@@ -200,4 +243,67 @@ export function cleanupEscalationComparison(view: CleanupView, current: EffectRe
   });
   return { comparison: 'previous_utc_window', previous, partial, byPolicy,
     change: partial ? null : compareMeasure(current.overall, previous.overall) };
+}
+
+type Measurement = ReturnType<typeof measure>;
+type Change = ReturnType<typeof compareMeasure>;
+type Metric = [string, number | null | undefined, number | null | undefined, number | null | undefined];
+
+function comparisonMetrics(current: Measurement | undefined, previous: Measurement | undefined, change: Change | null) {
+  const metrics: Metric[] = [];
+  for (const key of eventCounters) {
+    metrics.push([key, current?.[key], previous?.[key], change?.[key]]);
+  }
+  const percent = (value?: number | null) => value == null ? null : Math.round(value * 10_000) / 100;
+  const after = current?.timers, before = previous?.timers, delta = change?.timers;
+  for (const key of timerCounters) {
+    metrics.push([`timers.${key}`, after?.[key], before?.[key], delta?.[key]]);
+  }
+  const decided = (timers?: Measurement['timers']) => timers && timers.followedByRecovery + timers.followedByReminder;
+  metrics.push(['timers.decided', decided(after), decided(before), delta && delta.currentDecided - delta.previousDecided]);
+  metrics.push(['timers.recoveryPercent', percent(after?.recoveryRate), percent(before?.recoveryRate),
+    delta?.recoveryRateDeltaPercentagePoints]);
+  const addTiming = (name: string, recent?: ReturnType<typeof timing>, earlier?: ReturnType<typeof timing>,
+    difference?: ReturnType<typeof timing>) => {
+    for (const field of timingFields) {
+      metrics.push([`${name}.${field}`, recent?.[field], earlier?.[field], difference?.[field]]);
+    }
+  };
+  for (const key of episodeDurations) {
+    addTiming(key, current?.[key], previous?.[key], change?.[key]);
+  }
+  for (const key of timerDurations) {
+    addTiming(`timers.${key}`, after?.[key], before?.[key], delta?.[key]);
+  }
+  return metrics;
+}
+
+export function cleanupEscalationComparisonCsv(current: EffectReport, comparison: ReturnType<typeof cleanupEscalationComparison>,
+  selected?: readonly string[]) {
+  const csvRow = (cells: (string | number | boolean | undefined | null)[]) => cells
+    .map(cell => `"${String(cell ?? '').replaceAll('"', '""')}"`).join(',');
+  const output = [csvRow(['scope', 'policy_revision', 'escalate_after_minutes', 'reminder_minutes', 'max_reminders',
+    'status', 'metric', 'current', 'previous', 'delta', 'current_from_utc', 'current_through_utc', 'current_partial',
+    'current_excluded_events', 'previous_from_utc', 'previous_through_utc', 'previous_partial', 'previous_excluded_events'])];
+  const { previous } = comparison;
+  const windows = [current, previous].flatMap(report => [new Date(report.from).toISOString(),
+    new Date(report.through).toISOString(), report.partial, report.excludedEvents]);
+  const addGroup = (scope: string, policy: Policy | null, status: string, metrics: Metric[]) => {
+    if (selected) {
+      const byName = new Map(metrics.map(metric => [metric[0], metric]));
+      metrics = selected.map(name => byName.get(name)!);
+    }
+    for (const metric of metrics) {
+      output.push(csvRow([scope, policy?.revision, policy?.escalateAfterMinutes, policy?.reminderMinutes, policy?.maxReminders,
+        status, ...metric, ...windows]));
+    }
+  };
+  addGroup('overall', null, comparison.partial ? 'partial' : 'matched',
+    comparisonMetrics(current.overall, previous.overall, comparison.change));
+  const after = indexPolicies(current), before = indexPolicies(previous);
+  for (const row of comparison.byPolicy) {
+    const key = policyIdentity(row);
+    addGroup(row.group, row.policy, row.status, comparisonMetrics(after.get(key), before.get(key), row.change));
+  }
+  return output.join('\r\n') + '\r\n';
 }

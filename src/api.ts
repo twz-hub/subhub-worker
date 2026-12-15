@@ -7,7 +7,7 @@ import { migrateExportClientProfile, parseExportNegotiation } from './export-cli
 import { confirmedDeadLetterId, discardSourceDeadLetter, sourceDeadLetterQueue, sourceDeliveryStatus } from './source-change-delivery';
 import { CapacityRevisionConflict } from './capacity-alerts';
 import { CapacityKeyConflict, capacityRetryIdentity } from './capacity-retries';
-import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationEffect } from './cleanup-effectiveness';
+import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationComparisonCsv, cleanupEscalationEffect } from './cleanup-effectiveness';
 import { previewRedriveDigest } from './redrive-digest';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
@@ -612,8 +612,13 @@ const routes: Record<string, Handler> = {
     const view = await ctx.env.CLOUD.capacityCleanupMetrics();
     if (!query) return ok(view);
     const escalationEffect = cleanupEscalationEffect(view, query.days);
-    return ok({ ...view, escalationEffect,
-      ...(query.compare && { escalationComparison: cleanupEscalationComparison(view, escalationEffect) }) });
+    const escalationComparison = query.compare ? cleanupEscalationComparison(view, escalationEffect) : null;
+    if (query.format === 'csv') {
+      if (!escalationComparison) throw new PublicError('对比报告导出需要 compare=previous');
+      const filename = `capacity-cleanup-comparison-${query.days}d.csv`;
+      return textResponse(ctx, cleanupEscalationComparisonCsv(escalationEffect, escalationComparison, query.metrics), 'text/csv', filename, true);
+    }
+    return ok({ ...view, escalationEffect, ...(escalationComparison && { escalationComparison }) });
   },
   'POST /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -705,9 +710,15 @@ const routes: Record<string, Handler> = {
   'POST /api/health/probe-fairness/emergency-recovery/review': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('复盘更新不接受查询参数');
+    if (ctx.data.action === 'calibrate_sensitivity') {
+      if (Object.keys(ctx.data).length !== 1) throw new PublicError('异常检测校准请求无效');
+      if (!ctx.env.CLOUD?.calibrateReviewSensitivity) return fail('异常检测校准需要云端协调器', 503);
+      return ok(ctx.env.CLOUD.calibrateReviewSensitivity());
+    }
     if (!ctx.env.CLOUD?.updateProbeRecoveryReview || !ctx.env.CLOUD.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
     if (!await ctx.env.CLOUD.updateProbeRecoveryReview(ctx.data)) {
-      return fail(ctx.data.action === 'set_sensitivity' ? '异常检测配置版本已变更，请刷新后重试' : '复盘已过期或标签版本已变更，请刷新后重试', 409);
+      return fail(ctx.data.action === 'set_sensitivity' || ctx.data.action === 'set_auto_calibration'
+        ? '异常检测配置版本已变更，请刷新后重试' : '复盘已过期或标签版本已变更，请刷新后重试', 409);
     }
     return ok(ctx.env.CLOUD.probeRecoveryReview());
   },
@@ -1184,6 +1195,13 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.updateRedriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
     if (ctx.data.action === 'preview_template' || ctx.data.action === 'validate_template') {
       return ok(previewRedriveDigest(ctx.data, Date.now(), ctx.env.CLOUD.redrivePreviewData));
+    }
+    if (ctx.data.action === 'preview_merge' || ctx.data.action === 'resolve_merge') {
+      if (!ctx.env.CLOUD.reviewRedriveMerge) return fail('订阅冲突处理需要云端协调器', 503);
+      const { plan, stale, view } = await ctx.env.CLOUD.reviewRedriveMerge(ctx.data);
+      if (ctx.data.action === 'preview_merge') return ok({ plan });
+      if (!view) return fail(stale ? '订阅状态已变更，请重新预览' : '存在无法安全合并的订阅冲突', 409, { plan, stale });
+      return ok({ ...view, plan });
     }
     return ok(await ctx.env.CLOUD.updateRedriveSubscriptions(ctx.data));
   },

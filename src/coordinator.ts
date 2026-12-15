@@ -47,7 +47,7 @@ import { normalizeOperationsState, normalizeOperationsPolicy, operationsObservab
 import { deliverSourceChanges, replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redriveReport, type RedriveHistory,
   type RedriveResultBatch } from './redrive-history';
-import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, redrivePreviewData, redriveSubscriptionView,
+import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
@@ -55,8 +55,8 @@ import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDE
   logCleanupTransitions, nextCapacityExpiry, normalizeCapacityCleanup, prepareCapacityRetry, pruneCapacityRetries,
   type CapacityCleanupMetrics, type CapacityRetryIdentity } from './capacity-retries';
 import { authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
-import { normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
-  updateProbeRecoveryTags, updateReviewSensitivity, type ProbeRecoveryReviews } from './probe-recovery-review';
+import { calibrateReviewSensitivity, normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
+  runReviewCalibration, updateProbeRecoveryTags, updateReviewSensitivity, type ProbeRecoveryReviews } from './probe-recovery-review';
 import { negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit,
   pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
 
@@ -126,6 +126,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
   private savedProbeFairness = '';
   private recoveryReviews!: ProbeRecoveryReviews;
   private savedRecoveryReviews?: ProbeRecoveryReviews;
+  private calibrationRetryAt = 0;
   private savedUsage = '';
   private downloads!: SubscriptionDownloads;
   private resumableSync!: ResumableSubscriptionSync;
@@ -524,6 +525,11 @@ export class SubHubCoordinator extends DurableObject<Env> {
         sourceRedriveReport: params => redriveReport(this.redriveHistory, params),
         redriveSubscriptions: () => redriveSubscriptionView(this.subscriptions),
         redrivePreviewData: (input, nowMs) => redrivePreviewData(this.subscriptions, input, nowMs),
+        reviewRedriveMerge: async input => {
+          const { plan, stale, next } = await planRedriveMerge(this.subscriptions, input);
+          if (next) await this.persistSubscriptions(next);
+          return { plan, stale, view: next ? redriveSubscriptionView(next) : null };
+        },
         updateRedriveSubscriptions: async input => {
           await this.persistSubscriptions(updateRedriveSubscriptions(this.subscriptions, input));
           return redriveSubscriptionView(this.subscriptions);
@@ -541,9 +547,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
             return { ...entry, auditRetained };
           }) };
         },
+        calibrateReviewSensitivity: () => calibrateReviewSensitivity(this.recoveryReviews),
         updateProbeRecoveryReview: async input => {
-          const reviews = input.action === 'set_sensitivity' ? updateReviewSensitivity(this.recoveryReviews, input)
-            : updateProbeRecoveryTags(this.recoveryReviews, input);
+          const reviews = input.action === 'set_sensitivity' || input.action === 'set_auto_calibration'
+            ? updateReviewSensitivity(this.recoveryReviews, input) : updateProbeRecoveryTags(this.recoveryReviews, input);
           if (!reviews) return false;
           if (reviews !== this.recoveryReviews) await this.persistScheduledState({}, this.scheduler.probeFairness, reviews);
           return true;
@@ -806,8 +813,25 @@ export class SubHubCoordinator extends DurableObject<Env> {
 
   private maintenanceAt() {
     return Math.min(cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup),
+      Math.max(this.calibrationRetryAt, this.recoveryReviews.autoCalibration?.nextAt ?? Infinity),
       cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt),
       Math.max(this.subscriptionRetryAt, nextSubscriptionAt(this.subscriptions)));
+  }
+
+  private async calibrateReviews(nowMs: number) {
+    if (nowMs < this.calibrationRetryAt) return;
+    const reviews = runReviewCalibration(this.recoveryReviews, nowMs);
+    if (reviews === this.recoveryReviews) return;
+    const action = 'ALARM /api/health/probe-fairness/emergency-recovery/review';
+    try {
+      await this.persistScheduledState({}, this.scheduler.probeFairness, reviews);
+      this.calibrationRetryAt = 0;
+      this.auditLog = appendAuditLog(this.auditLog, { action, status: 200 }, nowMs);
+    } catch {
+      this.calibrationRetryAt = nowMs + 60_000;
+      this.auditLog = appendAuditLog(this.auditLog, { action, status: 500 }, nowMs);
+    }
+    void this.persistAuditLog().catch(() => console.error('calibration_audit_failed'));
   }
 
   private async persistSubscriptions(next: RedriveSubscriptions) {
@@ -1088,6 +1112,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
     return this.serialized(async () => {
       const startedAt = Date.now();
       if (this.maintenanceAt() <= startedAt) {
+        await this.calibrateReviews(startedAt);
         if (cleanupAlarmAt(this.capacityExpiry, this.capacityCleanup) <= startedAt) {
           await this.cleanCapacityRetries('alarm', startedAt).catch(() => console.error('capacity_retry_cleanup_failed'));
         } else if (cleanupEscalationAt(this.capacityCleanup, this.escalationRetryAt) <= startedAt) {

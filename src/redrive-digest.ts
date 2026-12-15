@@ -27,6 +27,16 @@ export interface DigestPreviewData {
   changes: DigestChange[];
 }
 
+const evidenceFields = ['samples', 'successRate', 'delta'] as const;
+const redactable = ['id', 'deliveredAt', 'through', ...evidenceFields] as const;
+type PreviewField = typeof redactable[number];
+interface PreviewMask {
+  level: 'none' | 'identifiers' | 'evidence' | 'strict' | 'custom';
+  hide: Set<PreviewField>;
+  aliasPrefix: string;
+  minimumSamples: number;
+}
+
 const defaultTemplate: DigestTemplate = {
   title: '重投告警 · {subscriptions} 份订阅，触发 {opened} 项，恢复 {recovered} 项',
   line: '[{status}] {id} · {rule} · {through}',
@@ -114,8 +124,8 @@ export function normalizeDigestTemplate(input: unknown) {
 }
 
 function inspectRequest(input: Record<string, unknown>, preview = false) {
-  const fieldCount = preview && Object.hasOwn(input, 'previewData') ? 3 : 2;
-  if (Object.keys(input).length !== fieldCount || !Object.hasOwn(input, 'template') || !Object.hasOwn(input, 'action')) {
+  const allowed = preview ? ['action', 'template', 'previewData', 'redaction', 'redactionRules'] : ['action', 'template'];
+  if (!Object.hasOwn(input, 'template') || !Object.hasOwn(input, 'action') || Object.keys(input).some(key => !allowed.includes(key))) {
     throw new PublicError('合并推送模板请求无效');
   }
   return inspectTemplate(input.template);
@@ -131,6 +141,51 @@ export function usesDigestEvidence(template: DigestTemplate) {
   return /\{(?:samples|successRate|delta)\}/.test(template.line);
 }
 
+function requestedPreviewRedaction(input: Record<string, unknown>): PreviewMask {
+  const level = Object.hasOwn(input, 'redaction') ? input.redaction : 'strict';
+  if (level === 'custom') {
+    const rules = input.redactionRules;
+    if (!rules || typeof rules !== 'object' || Array.isArray(rules) ||
+        Object.keys(rules).some(key => !['hide', 'minimumSamples', 'aliasPrefix'].includes(key))) {
+      throw new PublicError('摘要预览需要有效的自定义脱敏规则');
+    }
+    const { hide, minimumSamples, aliasPrefix } = rules as Record<string, unknown>;
+    if (!Array.isArray(hide) || hide.length > redactable.length || !hide.every(field => redactable.includes(field)) ||
+        new Set(hide).size !== hide.length || !hide.length && minimumSamples === undefined) {
+      throw new PublicError('摘要预览脱敏字段无效或重复');
+    }
+    if (minimumSamples !== undefined && (typeof minimumSamples !== 'number' || !Number.isInteger(minimumSamples) ||
+        minimumSamples < 1 || minimumSamples > 1000)) throw new PublicError('脱敏样本门槛应为 1–1000 的整数');
+    if (aliasPrefix !== undefined && (!hide.includes('id') || typeof aliasPrefix !== 'string' ||
+        !/^[\p{L}\p{N}_-]{1,12}$/u.test(aliasPrefix))) throw new PublicError('脱敏订阅别名前缀无效');
+    return { level, hide: new Set(hide), aliasPrefix: aliasPrefix ?? '订阅', minimumSamples: minimumSamples ?? 0 };
+  }
+  if (Object.hasOwn(input, 'redactionRules')) throw new PublicError('仅自定义脱敏等级可指定规则');
+  if (level !== 'none' && level !== 'identifiers' && level !== 'evidence' && level !== 'strict') {
+    throw new PublicError('摘要预览脱敏等级无效');
+  }
+  const hide = new Set<PreviewField>(level === 'evidence' || level === 'strict' ? evidenceFields : []);
+  if (level === 'identifiers' || level === 'strict') hide.add('id');
+  return { level, hide, aliasPrefix: '订阅', minimumSamples: 0 };
+}
+
+function redactPreviewChanges(changes: DigestChange[], mask: PreviewMask): DigestChange[] {
+  const aliases = new Map<string, string>();
+  return changes.map(({ id, code, transition, scheduledAt, evidence }) => {
+    let displayId = id;
+    if (mask.hide.has('id')) {
+      displayId = aliases.get(id) ?? `${mask.aliasPrefix}-${aliases.size + 1}`;
+      aliases.set(id, displayId);
+    }
+    const change: DigestChange = { id: displayId, code, transition, scheduledAt };
+    if (evidence && evidence.samples >= mask.minimumSamples) {
+      const { samples, successes, deltaPercentagePoints } = evidence;
+      change.evidence = { samples, successes, deltaPercentagePoints };
+    }
+    return change;
+  });
+}
+
 function format(pattern: string, fields: Record<string, string | number | null>, missing = '暂无数据', skipped?: string[]) {
   return pattern.replace(placeholder, (_match, field: string) => {
     if (Object.hasOwn(fields, field) && fields[field] != null) return String(fields[field]);
@@ -139,7 +194,7 @@ function format(pattern: string, fields: Record<string, string | number | null>,
   });
 }
 
-function digestBindings(changes: DigestChange[], deliveredAt: number, maxLines: number) {
+function digestBindings(changes: DigestChange[], deliveredAt: number, maxLines: number, hidden?: Set<PreviewField>) {
   const order = changes.map((change, changeIndex) => ({ change, changeIndex }));
   const opened = order.filter(row => row.change.transition === 'opened');
   const recovered = order.filter(row => row.change.transition === 'recovered');
@@ -148,7 +203,7 @@ function digestBindings(changes: DigestChange[], deliveredAt: number, maxLines: 
     changes: changes.length,
     opened: opened.length,
     recovered: recovered.length,
-    deliveredAt: new Date(deliveredAt).toISOString(),
+    deliveredAt: hidden?.has('deliveredAt') ? null : new Date(deliveredAt).toISOString(),
   };
   const lines = [...opened, ...recovered].map(({ change, changeIndex }, position) => {
     const evidence = change.evidence;
@@ -158,10 +213,10 @@ function digestBindings(changes: DigestChange[], deliveredAt: number, maxLines: 
       rule: rules[change.code],
       code: change.code,
       status: change.transition === 'opened' ? '触发' : '恢复',
-      through: utcDay(change.scheduledAt - DAY_MS),
-      samples: evidence?.samples ?? null,
-      successRate: evidence?.samples ? `${Math.round(evidence.successes * 10_000 / evidence.samples) / 100}%` : null,
-      delta: delta == null ? null : `${delta > 0 ? '+' : ''}${delta} 个百分点`,
+      through: hidden?.has('through') ? null : utcDay(change.scheduledAt - DAY_MS),
+      samples: hidden?.has('samples') ? null : evidence?.samples ?? null,
+      successRate: evidence?.samples && !hidden?.has('successRate') ? `${Math.round(evidence.successes * 10_000 / evidence.samples) / 100}%` : null,
+      delta: delta == null || hidden?.has('delta') ? null : `${delta > 0 ? '+' : ''}${delta} 个百分点`,
     };
     return { changeIndex, line: position < maxLines ? position + 1 : null, values };
   });
@@ -169,7 +224,7 @@ function digestBindings(changes: DigestChange[], deliveredAt: number, maxLines: 
 }
 
 function renderBindings(template: DigestTemplate, bindings: ReturnType<typeof digestBindings>) {
-  const title = format(template.title, bindings.title);
+  const title = format(template.title, bindings.title, template.missing);
   const fallbacks: { line: number; variables: string[] }[] = [];
   const lines: string[] = [];
   for (const { line, values } of bindings.lines) {
@@ -203,12 +258,16 @@ export function previewRedriveDigest(input: Record<string, unknown>, nowMs = Dat
   readData?: (data: unknown, nowMs: number) => DigestPreviewData) {
   const validation = input.action === 'validate_template' ? inspectRequest(input, true) : null;
   const template = validation?.template ?? requestedDigestTemplate(input, true);
+  const mask = requestedPreviewRedaction(input);
   const frame = Object.hasOwn(input, 'previewData') ? readData?.(input.previewData, nowMs) : sampleDigestData(nowMs);
   if (!frame) throw new PublicError('摘要预览数据不可用');
-  const { source, deliveredAt } = frame;
-  const bindings = digestBindings(frame.changes, deliveredAt, template.maxLines);
-  const changes = source === 'sample' && !usesDigestEvidence(template)
-    ? frame.changes.map(({ evidence: _evidence, ...change }) => change) : frame.changes;
-  return { template, changes, deliveredAt, digest: renderBindings(template, bindings), variablePreview: { source, ...bindings },
+  const { source } = frame;
+  const changes = redactPreviewChanges(frame.changes, mask);
+  const bindings = digestBindings(changes, frame.deliveredAt, template.maxLines, mask.hide);
+  const deliveredAt = mask.hide.has('deliveredAt') ? null : frame.deliveredAt;
+  const includeEvidence = !evidenceFields.some(field => mask.hide.has(field)) && (source !== 'sample' || usesDigestEvidence(template));
+  const visibleChanges = changes.map(({ scheduledAt, evidence, ...change }) => ({ ...change,
+    scheduledAt: mask.hide.has('through') ? null : scheduledAt, ...(includeEvidence && evidence && { evidence }) }));
+  return { template, redaction: mask.level, changes: visibleChanges, deliveredAt, digest: renderBindings(template, bindings), variablePreview: { source, ...bindings },
     ...(validation && { valid: !validation.issues.length, issues: validation.issues, allowedVariables: variables }) };
 }

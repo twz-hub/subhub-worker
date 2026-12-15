@@ -20,7 +20,7 @@ import type { configHistoryView } from './config-history';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
 import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
-import type { probeRecoveryReviewView } from './probe-recovery-review';
+import type { calibrateReviewSensitivity, probeRecoveryReviewView } from './probe-recovery-review';
 import type { apiRateLimitView } from './api-rate-limits';
 import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
@@ -33,7 +33,7 @@ import type { capacityCleanupView, CapacityReport, CapacityRetryIdentity } from 
 import type { NegotiationReport, negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
 import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import type { redriveReport } from './redrive-history';
-import type { redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
+import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -251,6 +251,11 @@ export interface CloudRuntime {
   sourceRedriveReport?(params: URLSearchParams): ReturnType<typeof redriveReport>;
   redriveSubscriptions?(): ReturnType<typeof redriveSubscriptionView>;
   redrivePreviewData?(input: unknown, nowMs: number): ReturnType<typeof redrivePreviewData>;
+  reviewRedriveMerge?(input: Record<string, unknown>): Promise<{
+    plan: Awaited<ReturnType<typeof planRedriveMerge>>['plan'];
+    stale: boolean;
+    view: ReturnType<typeof redriveSubscriptionView> | null;
+  }>;
   updateRedriveSubscriptions?(input: Record<string, unknown>): Promise<ReturnType<typeof redriveSubscriptionView>>;
   replaySourceDeadLetter?(id: number): ReturnType<typeof replaySourceDeadLetter>;
   smartGroups?(): SmartGroupsPolicy;
@@ -311,6 +316,7 @@ export interface CloudRuntime {
   probeDecisions?(): ProbeFairness['recent'];
   probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;
   probeRecoveryReview?(params?: URLSearchParams): ReturnType<typeof probeRecoveryReviewView>;
+  calibrateReviewSensitivity?(): ReturnType<typeof calibrateReviewSensitivity>;
   updateProbeRecoveryReview?(input: Record<string, unknown>): Promise<boolean>;
   authorizeProbeRecovery?(decisionAt: number, cooldownUntil: number): Promise<ReturnType<typeof probeFairnessAudit>['weightRollback'] | null>;
   deliverSourceChanges?(): Promise<void>;
