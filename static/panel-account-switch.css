@@ -1,13 +1,12 @@
 .panel-account-switch { position: relative; display: inline-flex; margin-inline-end: .5rem; }
-.panel-account-switch :is(button, [role="group"]) { max-width: min(28rem, calc(100vw - 2rem)); }
-.panel-account-switch [role="group"] { position: absolute; z-index: 30; inset-inline-end: 0; top: calc(100% + .5rem); width: 26rem; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); box-shadow: 0 12px 36px rgb(0 0 0 / .24); overflow-wrap: anywhere; }
+.panel-account-switch [role="group"] { position: absolute; z-index: 30; inset-inline-start: 0; bottom: 100%; width: min(26rem,calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow: auto; padding: 1rem; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); box-shadow: 0 12px 36px rgb(0 0 0 / .24); overflow-wrap: anywhere; }
 .panel-account-switch h2 { margin-block: 0 .75rem; font-size: 1.1rem; }
 .panel-account-switch p { line-height: 1.55; }
 .panel-account-switch-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .panel-account-switch-actions button { min-height: 44px; }
 .panel-account-switch [role="status"] { min-height: 1.5em; }
 .panel-account-switch :is(button, [role="group"]):focus-visible { outline: 3px solid var(--accent, #729bff); outline-offset: 3px; }
-@media (max-width: 480px) {
-  .panel-account-switch [role="group"] { position: fixed; inset: auto 1rem 1rem; width: auto; max-width: none; max-height: calc(100dvh - 2rem); overflow-y: auto; }
+@media (max-width: 760px) {
+  .panel-account-switch [role="group"] { position: fixed; inset: auto 1rem calc(78px + env(safe-area-inset-bottom) + 1rem); width: auto; max-height: calc(100dvh - 110px); }
   .panel-account-switch-actions button { flex: 1 1 100%; }
 }

@@ -88,6 +88,8 @@ class Element {
 
   focus(options) { this.ownerDocument.activeElement = this; this.focusOptions = options; }
 
+  select() { this.selected = true; }
+
   contains(node) {
     return node === this || this.children.some(child => child.contains(node));
   }
@@ -1879,6 +1881,632 @@ test('opening a trend preview shows the exact SVG and CSV and refreshes while sw
   assert.deepEqual(view.calls, []);
 });
 
+function customDecisionChart(view) {
+  const records = reminderDecisions(view);
+  const chart = records.history.querySelector('.settings-decision-trend');
+  const template = chart.querySelector('#settingsDecisionChartTemplate');
+  const editor = chart.querySelector('.settings-chart-style');
+  const preview = chart.querySelector('.settings-decision-preview');
+  const [save, load, reset] = editor.querySelectorAll('button');
+  const [svg, csv] = chart.querySelectorAll('[data-decision-chart]');
+  const field = key => editor.querySelector(`[data-chart-style="${key}"]`);
+  const choose = value => { template.value = value; template.dispatch('change'); };
+  choose('custom');
+  return { records, chart, editor, preview, save, load, reset, svg, csv, field, choose,
+    change(key, value) {
+      const control = field(key);
+      if (control.type === 'checkbox') control.checked = value;
+      else control.value = value;
+      control.dispatch('change');
+    },
+  };
+}
+
+const chartStyleKey = 'subhub.reminder-chart-style.v1.admin%20one';
+
+function chartSharing(templates = []) {
+  const storage = auditStorage();
+  if (templates.length) storage.setItem('subhub.reminder-chart-template-library.v1.admin%20one', JSON.stringify(templates));
+  const rows = [{ decision: 'import', time: Date.UTC(2026, 4, 1), field: 'node', before: '0', incoming: '10' }];
+  storage.setItem('subhub.reminder-decisions.v1.admin%20one', JSON.stringify(rows));
+  const view = auditFixture({ storage });
+  const chart = customDecisionChart(view);
+  const box = chart.editor.querySelector('.settings-chart-sharing');
+  const [copy, preview, discard, apply] = box.querySelectorAll('button');
+  const [output, input] = box.querySelectorAll('input');
+  return { storage, view, chart, box, copy, preview, discard, apply, output, input,
+    paste(code) {
+      input.value = code;
+      input.dispatch('input');
+      preview.dispatch('click');
+    },
+  };
+}
+
+test('chart template codes share only five style choices and preview before applying without saving', async () => {
+  const sender = chartSharing();
+  const copied = [];
+  sender.view.context.navigator = { clipboard: { writeText: async text => copied.push(text) } };
+  sender.chart.change('mode', 'percent');
+  sender.chart.change('color', 'green');
+  sender.chart.change('empty', false);
+  sender.chart.change('mark', false);
+  sender.chart.change('newest', true);
+  await sender.copy.events.click();
+  assert.deepEqual(copied, ['subhub-reminder-chart.v1:percent|green|001']);
+  assert.equal(sender.output.value, copied[0]);
+  assert.equal(sender.output.readOnly, true);
+  assert.match(sender.box.textContent, /已复制/);
+  const receiver = chartSharing();
+  const { view, storage, chart, box, apply } = receiver;
+  const initial = [...storage.data];
+  receiver.paste(` ${copied[0]}\n`);
+  assert.match(box.textContent, /5 项不同/);
+  assert.equal(box.querySelectorAll('li').length, 5);
+  assert.match(box.textContent, /深蓝 → 墨绿/);
+  assert.equal(apply.disabled, false);
+  assert.equal(chart.field('color').value, 'blue');
+  chart.preview.open = true;
+  chart.preview.dispatch('toggle');
+  apply.dispatch('click');
+  assert.equal(chart.field('mode').value, 'percent');
+  assert.match(chart.preview.querySelector('pre').textContent, /import_percent,local_percent,total\r/);
+  assert.match(decodeURIComponent(chart.preview.querySelector('img').src), /#086353/);
+  assert.equal(receiver.input.value, '');
+  assert.equal(apply.disabled, true);
+  assert.equal(view.document.activeElement, receiver.copy);
+  assert.deepEqual([...storage.data], initial);
+  receiver.paste(copied[0]);
+  assert.equal(apply.disabled, true);
+  assert.match(box.textContent, /五项均与当前样式一致/);
+  chart.save.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(chartStyleKey)), [
+    { mode: 'percent', color: 'green', empty: false, mark: false, newest: true },
+  ]);
+  assert.deepEqual(view.calls, []);
+  assert.deepEqual(view.downloads, []);
+});
+
+test('chart sharing rejects unknown versions, extra data, invalid flags and stale comparisons', () => {
+  const { paste, input, box, chart, apply, storage } = chartSharing();
+  const code = 'subhub-reminder-chart.v1:totals|gray|010';
+  const initial = [...storage.data];
+  for (const invalid of [code.replace('v1', 'v2'), code + '|extra', code + '1', code + ' '.repeat(100),
+    code.replace('gray', 'pink'), code.replace('totals', 'custom'), code.replace('010', '021'), '<svg>']) {
+    paste(invalid);
+    assert.match(box.textContent, /无法对照/);
+    assert.equal(box.querySelectorAll('li').length, 0);
+    assert.equal(apply.disabled, true);
+    apply.dispatch('click');
+    assert.equal(chart.field('mode').value, 'full');
+  }
+  paste(code);
+  assert.equal(apply.disabled, false);
+  input.value = code + 'extra';
+  apply.dispatch('click');
+  assert.match(box.textContent, /重新对照/);
+  paste(code);
+  chart.field('mode').value = 'percent';
+  apply.dispatch('click');
+  assert.match(box.textContent, /重新对照/);
+  paste(code);
+  chart.change('empty', false);
+  assert.equal(apply.disabled, true);
+  paste(code);
+  chart.choose('full');
+  assert.equal(input.value, '');
+  assert.equal(apply.disabled, true);
+  assert.equal(chart.field('mode').value, 'percent');
+  assert.deepEqual([...storage.data], initial);
+});
+
+test('chart sharing handles denied or late clipboard writes and detached editors', async () => {
+  const { view, chart, box, copy, input, output, discard, paste, apply } = chartSharing();
+  let selected = false;
+  output.select = () => { selected = true; };
+  await copy.events.click();
+  assert.equal(selected, true);
+  assert.equal(view.document.activeElement, output);
+  assert.match(box.textContent, /手动复制/);
+  assert.equal(output.value, 'subhub-reminder-chart.v1:full|blue|110');
+  discard.dispatch('click');
+  assert.equal(output.value, '');
+  let finish;
+  view.context.navigator = { clipboard: { writeText: () => new Promise(resolve => { finish = resolve; }) } };
+  const pending = copy.events.click();
+  box.dispatch('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  finish();
+  await pending;
+  assert.equal(view.document.activeElement, input);
+  assert.equal(output.hidden, true);
+  assert.doesNotMatch(box.textContent, /已复制/);
+  paste('subhub-reminder-chart.v1:totals|gray|010');
+  view.SubHubSettingsBrowser.clear();
+  apply.dispatch('click');
+  assert.equal(chart.field('mode').value, 'full');
+  assert.deepEqual(view.calls, []);
+});
+
+test('custom trend template controls order, visible periods, selection and colors in both previews and downloads', async () => {
+  const storage = auditStorage();
+  const midnight = Date.UTC(2026, 4, 1);
+  const rows = ['local', 'import', 'import'].map((decision, index) => ({
+    decision, time: index === 2 ? midnight - 1 : midnight, field: 'node', before: '0', incoming: '10',
+  }));
+  storage.setItem('subhub.reminder-decisions.v1.admin%20one', JSON.stringify(rows));
+  const view = auditFixture({ storage });
+  const { records, chart, editor, preview, choose, change, svg, csv } = customDecisionChart(view);
+  assert.equal(editor.hidden, false);
+  chart.querySelectorAll('[data-decision-time]')[5].dispatch('click');
+  preview.open = true;
+  preview.dispatch('toggle');
+  change('mode', 'percent');
+  change('color', 'green');
+  change('empty', false);
+  change('mark', false);
+  change('newest', true);
+  assert.match(chart.querySelector('#settingsDecisionChartScope').textContent, /导出 2 个时段，最新在前，省略空时段，隐藏选中标记/);
+  assert.equal(records.items().length, 1);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  svg.dispatch('click');
+  csv.dispatch('click');
+  const image = await view.downloads[0].blob.text();
+  const table = await view.downloads[1].blob.text();
+  assert.equal(view.downloads[0].name, 'subhub-reminder-trend-day-custom-2026-05-01.svg');
+  assert.equal(decodeURIComponent(preview.querySelector('img').src.split(',')[1]), image);
+  assert.match(image, /取舍占比/);
+  assert.match(image, /#086353/);
+  assert.doesNotMatch(image, /#1856bd|已选|undefined|NaN/);
+  assert.equal(image.match(/transform="translate/g).length, 2);
+  assert.equal(preview.querySelector('pre').textContent, table);
+  assert.deepEqual(table.trim().split('\r\n'), [
+    'field,decision,unit,start_utc,import_percent,local_percent,total',
+    'all,all,day,2026-05-01T00:00:00.000Z,50.0,50.0,2',
+    'all,all,day,2026-04-30T00:00:00.000Z,100.0,0.0,1',
+  ]);
+  choose('full');
+  assert.equal(editor.hidden, true);
+  assert.match(preview.querySelector('pre').textContent, /import_count,local_count,total,selected/);
+  assert.equal(preview.querySelector('pre').textContent.trim().split('\r\n').length, 8);
+  choose('custom');
+  assert.equal(preview.querySelector('pre').textContent, table);
+  assert.equal(view.blobs.size, 0);
+  assert.deepEqual(view.calls, []);
+});
+
+test('chart sharing library saves per-account grouped codes, searches, previews, applies only after review and guards stale writes', () => {
+  const { view, storage, chart, box } = chartSharing();
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, rename, preview, copy, remove] = library.querySelectorAll('button');
+  const fields = library.querySelectorAll('input, select');
+  const [search, group, list, name, category] = fields;
+  const status = library.querySelector('[role="status"]');
+  chart.change('mode', 'totals');
+  chart.change('color', 'green');
+  name.value = '日报样式';
+  name.dispatch('input');
+  category.value = '日报';
+  category.dispatch('input');
+  save.dispatch('click');
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  const stored = JSON.parse(storage.getItem(key));
+  assert.deepEqual(stored, [{
+    name: '日报样式', group: '日报', code: 'subhub-reminder-chart.v1:totals|green|110',
+  }]);
+  assert.equal(storage.getItem(chartStyleKey), null);
+
+  search.value = '日报';
+  search.dispatch('input');
+  assert.equal(list.children.length, 2);
+  assert.match(list.children[1].textContent, /日报样式/);
+  group.value = '日报';
+  group.dispatch('change');
+  assert.equal(list.children.length, 2);
+  list.value = '日报样式';
+  list.dispatch('change');
+  chart.change('mode', 'full');
+  chart.change('color', 'blue');
+  list.value = '日报样式';
+  list.dispatch('change');
+  preview.dispatch('click');
+  assert.match(box.textContent, /2 项不同/);
+  assert.match(status.textContent, /已预览/);
+  const apply = box.querySelectorAll('button')[3];
+  apply.dispatch('click');
+  assert.equal(chart.field('mode').value, 'totals');
+  assert.equal(chart.field('color').value, 'green');
+  assert.match(chart.editor.textContent, /模板有未保存的更改/);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  assert.deepEqual(JSON.parse(storage.getItem(key)), stored);
+
+  name.value = '晨报样式';
+  category.value = '晨报';
+  rename.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(key)), [{ ...stored[0], name: '晨报样式', group: '晨报' }]);
+
+  remove.dispatch('click');
+  assert.match(status.textContent, /再次确认/);
+  remove.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(key)), []);
+  assert.deepEqual(view.calls, []);
+  assert.equal(receive.disabled, false);
+  receive.dispatch('click');
+  assert.match(status.textContent, /请先粘贴分享码/);
+  assert.equal(copy.disabled, true);
+});
+
+test('chart sharing library only collects a reviewed external code and preserves malformed or stale storage', () => {
+  const { storage, chart, paste } = chartSharing();
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, rename] = library.querySelectorAll('button');
+  const fields = library.querySelectorAll('input, select');
+  const [, , list, name, category] = fields;
+  const status = library.querySelector('[role="status"]');
+  name.value = '共享样式';
+  category.value = '打印';
+  receive.dispatch('click');
+  assert.match(status.textContent, /请先粘贴分享码/);
+  paste('subhub-reminder-chart.v1:percent|gray|010');
+  receive.dispatch('click');
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  assert.deepEqual(JSON.parse(storage.getItem(key)), [{
+    name: '共享样式', group: '打印', code: 'subhub-reminder-chart.v1:percent|gray|010',
+  }]);
+  const saved = storage.getItem(key);
+  storage.setItem(key, '[{"name":"malformed"}]');
+  name.value = '不得覆盖';
+  save.dispatch('click');
+  assert.match(status.textContent, /模板库已变化或不可用/);
+  assert.equal(storage.getItem(key), '[{"name":"malformed"}]');
+  storage.setItem(key, saved);
+  storage.setItem = () => { throw new Error('quota'); };
+  list.value = '共享样式';
+  list.dispatch('change');
+  name.value = '重命名';
+  rename.dispatch('click');
+  assert.match(status.textContent, /保存失败/);
+  assert.equal(storage.getItem(key), saved);
+});
+
+function chartShareMetric(stats, label) {
+  const term = stats.querySelectorAll('dt').find(item => item.textContent === label);
+  return term.parentNode.querySelector('dd').textContent;
+}
+
+test('chart sharing statistics count successful actions, separate library actions and clear without changing templates', async () => {
+  const { view, storage, chart, box, copy, paste } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const clipboard = [];
+  view.context.navigator = { clipboard: { writeText: async text => clipboard.push(text) } };
+  await copy.events.click();
+  assert.equal(chartShareMetric(stats, '分享码生成'), '1 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+
+  view.context.navigator.clipboard.writeText = async () => { throw new Error('clipboard denied'); };
+  await copy.events.click();
+  assert.equal(chartShareMetric(stats, '分享码生成'), '2 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+
+  view.context.navigator.clipboard.writeText = async text => clipboard.push(text);
+  paste('subhub-reminder-chart.v1:percent|green|001');
+  assert.equal(chartShareMetric(stats, '成功对照'), '1 次收到的分享码 1 · 模板库 0');
+  box.querySelectorAll('button')[3].dispatch('click');
+  assert.equal(chartShareMetric(stats, '成功套用'), '1 次收到的分享码 1 · 模板库 0');
+
+  paste('subhub-reminder-chart.v1:totals|gray|010');
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, , previewSaved, copySaved] = library.querySelectorAll('button');
+  const [, , list, name] = library.querySelectorAll('input, select');
+  name.value = '收到的模板';
+  receive.dispatch('click');
+  assert.equal(chartShareMetric(stats, '模板收录'), '1 次当前样式 0 · 收到的分享 1');
+  assert.equal(list.value, '收到的模板');
+  await copySaved.events.click();
+  assert.equal(chartShareMetric(stats, '复制成功'), '2 次当前样式 1 · 模板库 1');
+  list.value = '收到的模板';
+  list.dispatch('change');
+  previewSaved.dispatch('click');
+  assert.equal(chartShareMetric(stats, '成功对照'), '3 次收到的分享码 2 · 模板库 1');
+  box.querySelectorAll('button')[3].dispatch('click');
+  assert.equal(chartShareMetric(stats, '成功套用'), '2 次收到的分享码 1 · 模板库 1');
+
+  name.value = '本页模板';
+  save.dispatch('click');
+  assert.equal(chartShareMetric(stats, '模板收录'), '2 次当前样式 1 · 收到的分享 1');
+  save.dispatch('click');
+  assert.equal(chartShareMetric(stats, '模板收录'), '2 次当前样式 1 · 收到的分享 1');
+  const savedTemplates = storage.getItem('subhub.reminder-chart-template-library.v1.admin%20one');
+  assert.ok(![...storage.data.keys()].some(key => key.includes('share-stats')));
+
+  const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
+  clear.dispatch('click');
+  assert.match(clear.textContent, /再次确认/);
+  clear.dispatch('click');
+  assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '0 次当前样式 0 · 模板库 0');
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.admin%20one'), savedTemplates);
+  assert.deepEqual(view.calls, []);
+  assert.ok(clipboard.length >= 2);
+});
+
+test('chart sharing statistics survive same-account redraws and ignore late clipboard completions after account changes', async () => {
+  const { view, chart, copy } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const finishCopies = [];
+  view.context.navigator = { clipboard: { writeText: () => new Promise(resolve => { finishCopies.push(resolve); }) } };
+  const pending = copy.events.click();
+  assert.equal(chartShareMetric(stats, '分享码生成'), '1 次本页生成');
+  view.windowEvents.get('storage')({ key: 'subhub.reminder-chart-template-library.v1.admin%20one' });
+  assert.equal(chartShareMetric(stats, '分享码生成'), '1 次本页生成');
+  finishCopies.shift()();
+  await pending;
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+
+  const pendingAfterSwitch = copy.events.click();
+  view.state.me.id = 'other';
+  view.SubHubSettingsBrowser.mount();
+  const otherChart = customDecisionChart(view);
+  const otherStats = otherChart.editor.querySelector('.settings-chart-share-stats');
+  assert.equal(chartShareMetric(otherStats, '分享码生成'), '0 次本页生成');
+  finishCopies.shift()();
+  await pendingAfterSwitch;
+  assert.equal(chartShareMetric(stats, '复制成功'), '1 次当前样式 1 · 模板库 0');
+  assert.equal(chartShareMetric(otherStats, '复制成功'), '0 次当前样式 0 · 模板库 0');
+});
+
+test('chart sharing trend buckets successful sources in UTC hours and days', async () => {
+  const { view, chart, copy, paste } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  view.advance(60 * 60 * 1000, false);
+  view.context.navigator.clipboard.writeText = async () => { throw new Error('clipboard denied'); };
+  await copy.events.click();
+  paste('invalid');
+  paste('subhub-reminder-chart.v1:percent|green|001');
+
+  const counts = () => trend.querySelectorAll('dt').map(term => term.parentNode.querySelector('strong').textContent);
+  assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '2 次', '2 次']);
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /共 4 次，峰值 2 次/);
+  metric.value = 'generated';
+  metric.dispatch('change');
+  assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '1 次', '1 次']);
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /分享码生成.*共 2 次/);
+  metric.value = 'compared';
+  metric.dispatch('change');
+  assert.deepEqual(counts(), ['0 次', '0 次', '0 次', '0 次', '0 次', '1 次']);
+  metric.value = 'generated';
+  metric.dispatch('change');
+  axis.value = 'days';
+  axis.dispatch('change');
+  assert.equal(counts().length, 7);
+  assert.deepEqual(counts().slice(0, 6), ['0 次', '0 次', '0 次', '0 次', '0 次', '0 次']);
+  assert.equal(counts()[6], '2 次');
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /2026-04-25 至 2026-05-01 UTC/);
+});
+
+test('chart sharing trend JSON export follows the selected metric, fills empty UTC hours and contains aggregates only', async () => {
+  const { view, chart, copy } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  const [csv, json] = trend.querySelectorAll('button');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  metric.value = 'generated';
+  metric.dispatch('change');
+  assert.equal(json.disabled, false);
+  json.dispatch('click');
+
+  assert.equal(view.downloads.length, 1);
+  assert.match(view.downloads[0].name, /^subhub-chart-share-trend-hours-generated-\d{4}-\d{2}-\d{2}\.json$/);
+  const report = JSON.parse(await view.downloads[0].blob.text());
+  assert.deepEqual(Object.keys(report), ['schema', 'range', 'metric', 'metric_label', 'timezone', 'exported_at_utc', 'buckets']);
+  assert.equal(report.schema, 'subhub.chart-share-trend.v1');
+  assert.equal(report.range, 'hours');
+  assert.equal(report.metric, 'generated');
+  assert.equal(report.timezone, 'UTC');
+  assert.equal(report.buckets.length, 6);
+  assert.deepEqual(report.buckets.map(bucket => bucket.count), [0, 0, 0, 0, 0, 1]);
+  assert.ok(report.buckets.every(bucket => Object.keys(bucket).join(',') === 'start_utc,count'));
+  assert.doesNotMatch(await view.downloads[0].blob.text(), /admin one|subhub-reminder-chart|incoming|node/);
+  assert.match(trend.querySelector('[role="status"]').textContent, /已导出.*JSON/);
+  assert.equal(csv.disabled, false);
+  assert.equal(axis.value, 'hours');
+});
+
+test('chart sharing trend CSV export uses the selected day range and exports zero-filled buckets', async () => {
+  const { view, chart, paste } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  const [csv] = trend.querySelectorAll('button');
+  paste('subhub-reminder-chart.v1:percent|green|001');
+  axis.value = 'days';
+  axis.dispatch('change');
+  metric.value = 'compared';
+  metric.dispatch('change');
+  csv.dispatch('click');
+
+  assert.equal(view.downloads.length, 1);
+  assert.match(view.downloads[0].name, /^subhub-chart-share-trend-days-compared-\d{4}-\d{2}-\d{2}\.csv$/);
+  const report = await view.downloads[0].blob.text();
+  assert.ok(report.startsWith('range,metric,metric_label,timezone,start_utc,count\r\n'));
+  const rows = report.trimEnd().split('\r\n').slice(1).map(row => row.split(','));
+  assert.equal(rows.length, 7);
+  assert.ok(rows.every(row => row[0] === 'days' && row[1] === 'compared' && row[3] === 'UTC'));
+  assert.deepEqual(rows.map(row => Number(row[5])), [0, 0, 0, 0, 0, 0, 1]);
+  assert.match(trend.querySelector('[role="status"]').textContent, /按日.*CSV/);
+});
+
+test('chart sharing trend exports reject cleared snapshots and remain retryable after download errors', async () => {
+  const { view, chart, copy } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const trend = stats.querySelector('.settings-chart-share-trend');
+  const [, json] = trend.querySelectorAll('button');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  const originalCreate = view.context.URL.createObjectURL;
+  view.context.URL.createObjectURL = blob => {
+    const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
+    clear.dispatch('click');
+    clear.dispatch('click');
+    return originalCreate(blob);
+  };
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.match(trend.querySelector('[role="status"]').textContent, /筛选已变化|过期数据/);
+  assert.equal(json.disabled, true);
+
+  view.context.URL.createObjectURL = () => { throw new Error('download unavailable'); };
+  await copy.events.click();
+  assert.equal(json.disabled, false);
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.match(trend.querySelector('[role="status"]').textContent, /未能下载.*重试/);
+
+  view.context.URL.createObjectURL = originalCreate;
+  json.dispatch('click');
+  assert.equal(view.downloads.length, 1);
+  assert.match(trend.querySelector('[role="status"]').textContent, /已导出.*JSON/);
+});
+
+test('clearing chart sharing statistics resets trend controls and ignores pending clipboard results', async () => {
+  const { view, chart, copy } = chartSharing();
+  const stats = chart.editor.querySelector('.settings-chart-share-stats');
+  const trend = stats.querySelector('.settings-chart-share-trend');
+  const [axis, metric] = trend.querySelectorAll('select');
+  const finishCopies = [];
+  view.context.navigator = { clipboard: { writeText: () => new Promise(resolve => { finishCopies.push(resolve); }) } };
+  const pending = copy.events.click();
+  axis.value = 'days';
+  axis.dispatch('change');
+  metric.value = 'generated';
+  metric.dispatch('change');
+  const clear = stats.querySelectorAll('button').find(button => button.textContent.includes('清空本页分享统计'));
+  clear.dispatch('click');
+  clear.dispatch('click');
+  assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '0 次当前样式 0 · 模板库 0');
+  assert.equal(axis.value, 'hours');
+  assert.equal(metric.value, 'all');
+  assert.equal(trend.querySelector('.settings-chart-share-periods').children.length, 0);
+
+  finishCopies.shift()();
+  await pending;
+  assert.equal(chartShareMetric(stats, '分享码生成'), '0 次本页生成');
+  assert.equal(chartShareMetric(stats, '复制成功'), '0 次当前样式 0 · 模板库 0');
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /暂无成功操作/);
+});
+
+test('chart template library preserves drafts, isolates accounts and permits safe edits at its cap', () => {
+  const templates = Array.from({ length: 12 }, (_, index) => ({
+    name: `报表 ${index + 1}`, group: '日报', code: `subhub-reminder-chart.v1:totals|green|11${index % 2}`,
+  }));
+  const { storage, chart, box } = chartSharing(templates);
+  const library = chart.editor.querySelector('.settings-chart-library');
+  const [save, receive, rename, , , remove] = library.querySelectorAll('button');
+  const [search, group, list, name, category] = library.querySelectorAll('input, select');
+  const status = library.querySelector('[role="status"]');
+  assert.match(library.querySelector('summary').textContent, /12\/12/);
+  assert.equal(save.disabled, true);
+  assert.equal(receive.disabled, true);
+  list.value = '报表 1';
+  list.dispatch('change');
+  assert.equal(rename.disabled, false);
+  name.value = '季度报表';
+  name.dispatch('input');
+  category.value = '季度';
+  category.dispatch('input');
+  assert.equal(name.value, '季度报表');
+  assert.equal(category.value, '季度');
+  rename.dispatch('click');
+  const key = 'subhub.reminder-chart-template-library.v1.admin%20one';
+  const saved = JSON.parse(storage.getItem(key));
+  assert.equal(saved.length, 12);
+  assert.deepEqual(saved[0], { ...templates[0], name: '季度报表', group: '季度' });
+  assert.equal(list.value, '季度报表');
+  assert.equal(save.disabled, true);
+
+  search.value = '没有匹配';
+  search.dispatch('input');
+  assert.equal(list.value, '');
+  assert.equal(rename.disabled, true);
+  search.value = '';
+  search.dispatch('input');
+  list.value = '季度报表';
+  list.dispatch('change');
+  remove.dispatch('click');
+  library.dispatch('keydown', { key: 'Escape', preventDefault() { this.defaultPrevented = true; } });
+  assert.match(status.textContent, /已取消删除确认/);
+  assert.equal(storage.getItem(key), JSON.stringify(saved));
+
+  const other = auditFixture({ storage, user: 'other' });
+  const otherLibrary = customDecisionChart(other).editor.querySelector('.settings-chart-library');
+  assert.match(otherLibrary.querySelector('summary').textContent, /0\/12/);
+  assert.equal(storage.getItem('subhub.reminder-chart-template-library.v1.other'), null);
+  assert.equal(box.querySelectorAll('button')[3].disabled, true);
+});
+
+test('custom chart style persists only on request, isolates accounts and guards stale or failed writes', async () => {
+  const storage = auditStorage();
+  const view = auditFixture({ storage });
+  const controls = customDecisionChart(view);
+  await controls.records.preview('0', '60');
+  controls.records.apply.dispatch('click');
+  controls.change('mode', 'totals');
+  controls.change('empty', false);
+  controls.change('color', 'gray');
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('quota'); };
+  controls.save.dispatch('click');
+  assert.match(controls.editor.textContent, /保存失败/);
+  storage.setItem = write;
+  controls.save.dispatch('click');
+  const saved = storage.getItem(chartStyleKey);
+  assert.deepEqual(JSON.parse(saved), [{ mode: 'totals', color: 'gray', empty: false, mark: true, newest: false }]);
+  const restored = customDecisionChart(auditFixture({ storage }));
+  assert.equal(restored.field('color').value, 'gray');
+  assert.equal(restored.field('empty').checked, false);
+  const other = customDecisionChart(auditFixture({ storage, user: 'bob' }));
+  assert.equal(other.field('color').value, 'blue');
+  controls.reset.dispatch('click');
+  assert.equal(controls.field('mode').value, 'full');
+  assert.equal(storage.getItem(chartStyleKey), saved);
+  storage.removeItem(chartStyleKey);
+  view.windowEvents.get('storage')({ key: chartStyleKey });
+  assert.match(controls.editor.textContent, /其他标签页已更新模板/);
+  controls.save.dispatch('click');
+  assert.match(controls.editor.textContent, /本机模板已变化/);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  controls.load.dispatch('click');
+  controls.change('color', 'red"/><script>');
+  controls.save.dispatch('click');
+  controls.svg.dispatch('click');
+  assert.equal(view.downloads.length, 0);
+  assert.equal(storage.getItem(chartStyleKey), null);
+  controls.reset.dispatch('click');
+  view.SubHubSettingsBrowser.clear();
+  controls.save.dispatch('click');
+  assert.equal(storage.getItem(chartStyleKey), null);
+});
+
+test('a corrupt chart style is protected without disabling temporary customization', async () => {
+  const storage = auditStorage();
+  const corrupt = '[{"mode":"full","color":"invalid","empty":true,"mark":true,"newest":false}]';
+  storage.setItem(chartStyleKey, corrupt);
+  const view = auditFixture({ storage });
+  const controls = customDecisionChart(view);
+  await controls.records.preview('0', '60');
+  controls.records.apply.dispatch('click');
+  assert.match(controls.editor.textContent, /无法读取本机模板/);
+  assert.equal(controls.save.disabled, true);
+  controls.change('color', 'gray');
+  controls.save.dispatch('click');
+  controls.svg.dispatch('click');
+  assert.equal(storage.getItem(chartStyleKey), corrupt);
+  assert.match(await view.downloads[0].blob.text(), /#263238/);
+});
+
 test('trend files use the current hourly filters and guard empty, pending, stale or detached downloads', async () => {
   const storage = auditStorage();
   const key = 'subhub.reminder-decisions.v1.admin%20one';
@@ -2641,6 +3269,297 @@ test('batch group history keeps ten successful batches in this page and resets o
   assert.equal(history.querySelectorAll('details').length, 0);
   assert.doesNotMatch(history.textContent, /分组 11|period/);
   assert.equal(history.open, false);
+});
+
+function batchUndo(batch, index = 0) {
+  const box = batch.library.shelf.querySelector('.settings-share-history');
+  const row = box.querySelectorAll('details')[index];
+  const [trigger, confirm, cancel] = row.querySelectorAll('button');
+  const preview = row.querySelector('.settings-share-undo-review');
+  return { box, row, trigger, confirm, cancel, preview };
+}
+
+test('preset undo log shows successful restores in execution order with original times and filterable skips', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  const log = batch.library.shelf.querySelector('.settings-share-undo-log');
+  const filter = log.querySelector('select');
+  const rows = () => log.querySelectorAll('details');
+  assert.equal(filter.disabled, true);
+  for (const name of ['第一组', '<第二组>']) {
+    batch.all.dispatch('click');
+    batch.prepare('new', name);
+    batch.confirm.dispatch('click');
+    view.advance(1000);
+  }
+  assert.equal(rows().length, 0);
+  const second = batchUndo(batch);
+  second.trigger.dispatch('click');
+  second.confirm.dispatch('click');
+  assert.equal(filter.disabled, false);
+  assert.match(rows()[0].textContent, /00:00:02 UTC.*组「<第二组>」.*完整撤销.*00:00:01 UTC/);
+  assert.equal(rows()[0].querySelector('span').children.length, 0);
+  assert.equal(rows()[0].querySelectorAll('li').length, 4);
+  batch.library.source('generated');
+  batch.library.moveTo('none');
+  const first = batchUndo(batch, 1);
+  first.trigger.dispatch('click');
+  first.confirm.dispatch('click');
+  assert.equal(rows().length, 2);
+  assert.match(rows()[0].textContent, /组「第一组」.*部分撤销，恢复 3 项，跳过 1 项.*跳过（分组已变化）/);
+  assert.match(rows()[1].textContent, /组「<第二组>」.*完整撤销/);
+  assert.match(log.textContent, /显示 2\/2 批，恢复 7 项，跳过 1 项/);
+  assert.doesNotMatch(log.textContent, /admin one|subhub-alert-fields/);
+  const snapshot = [...storage.data];
+  for (const [value, expected] of [['full', /恢复 4 项，跳过 0 项/], ['partial', /恢复 3 项，跳过 1 项/]]) {
+    filter.value = value;
+    filter.dispatch('change');
+    assert.equal(rows().length, 1);
+    assert.match(log.querySelector('[role="status"]').textContent, expected);
+    assert.equal(batch.library.filter.value, 'generated');
+  }
+  const [erase, cancel] = first.box.querySelectorAll('button');
+  erase.dispatch('click');
+  assert.match(first.box.textContent, /撤销记录也会清空/);
+  cancel.dispatch('click');
+  assert.equal(rows().length, 1);
+  erase.dispatch('click');
+  erase.dispatch('click');
+  assert.equal(rows().length, 0);
+  assert.equal(filter.value, 'all');
+  assert.equal(filter.disabled, true);
+  assert.deepEqual([...storage.data], snapshot);
+  assert.deepEqual(view.calls, []);
+});
+
+test('preset undo log excludes cancellations and write failures and expires with its original batch or account', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  const log = batch.library.shelf.querySelector('.settings-share-undo-log');
+  const moveAll = name => {
+    batch.all.dispatch('click');
+    batch.prepare('new', name);
+    batch.confirm.dispatch('click');
+  };
+  moveAll('保留期限');
+  const undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  undo.cancel.dispatch('click');
+  assert.equal(log.querySelector('details'), null);
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('quota'); };
+  undo.trigger.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.match(undo.preview.textContent, /撤销未写入/);
+  assert.equal(log.querySelector('details'), null);
+  storage.setItem = write;
+  undo.trigger.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.match(log.textContent, /保留期限/);
+  const fresh = libraryBatch(auditFixture({ storage }));
+  assert.doesNotMatch(fresh.library.shelf.querySelector('.settings-share-undo-log').textContent, /保留期限/);
+  for (let index = 1; index <= 9; index++) moveAll(`分组 ${index}`);
+  assert.match(log.textContent, /保留期限/);
+  moveAll('阈值');
+  assert.equal(log.querySelector('details'), null);
+  assert.doesNotMatch(log.textContent, /保留期限/);
+  const recent = batchUndo(batch);
+  recent.trigger.dispatch('click');
+  recent.confirm.dispatch('click');
+  assert.match(log.textContent, /组「阈值」/);
+  log.open = true;
+  view.context.authEpoch++;
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(log.open, false);
+  assert.equal(log.querySelector('details'), null);
+  assert.doesNotMatch(log.textContent, /阈值|分组 9/);
+  assert.deepEqual(view.calls, []);
+});
+
+test('confirmed preset undo restores the original groups across filters in one write and cannot replay', () => {
+  const storage = batchStorage();
+  const before = JSON.parse(storage.getItem(shareLibraryKey));
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('group:甲');
+  batch.confirm.dispatch('click');
+  batch.library.source('generated');
+  const { box, row, trigger, confirm, preview } = batchUndo(batch);
+  const writes = [];
+  const write = storage.setItem;
+  storage.setItem = (key, text) => { writes.push(key); write(key, text); };
+  trigger.dispatch('click');
+  assert.equal(view.document.activeElement, confirm);
+  assert.equal(confirm.getAttribute('aria-describedby'), preview.id);
+  assert.match(preview.textContent, /将恢复 2 项，跳过 0 项/);
+  assert.match(preview.textContent, /收到的分享 · 组「乙」 · alerts, delta_alerts/);
+  assert.match(preview.textContent, /未分组 · records/);
+  assert.doesNotMatch(preview.textContent, /本机生成|period|subhub-alert/);
+  confirm.dispatch('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() { this.cancelBubble = true; } });
+  assert.equal(view.document.activeElement, trigger);
+  assert.equal(confirm.disabled, true);
+  confirm.dispatch('click');
+  assert.deepEqual(writes, []);
+  trigger.dispatch('click');
+  confirm.dispatch('click');
+  assert.deepEqual(JSON.parse(storage.getItem(shareLibraryKey)), before);
+  assert.deepEqual(writes, [shareLibraryKey]);
+  assert.equal(view.document.activeElement, row.querySelector('summary'));
+  assert.match(row.textContent, /已完整撤销，恢复 2 项，跳过 0 项/);
+  assert.equal(row.querySelector('button'), null);
+  assert.equal(batch.library.filter.value, 'generated');
+  assert.equal(batch.picks().length, 1);
+  trigger.dispatch('click');
+  confirm.dispatch('click');
+  box.querySelector('select').dispatch('change');
+  assert.match(box.textContent, /已完整撤销/);
+  assert.deepEqual(writes, [shareLibraryKey]);
+  assert.deepEqual(view.calls, []);
+});
+
+test('partial preset undo skips re-collected, manually moved back and removed entries', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('new', '月底');
+  batch.confirm.dispatch('click');
+  batch.library.source('generated');
+  batch.library.moveTo('none');
+  batch.library.moveTo('group:月底');
+  batch.library.source('received');
+  batch.library.forget.dispatch('click');
+  batch.library.forget.dispatch('click');
+  batch.library.collectCode('alerts|alerts');
+  const { row, trigger, confirm, preview } = batchUndo(batch);
+  trigger.dispatch('click');
+  assert.match(preview.textContent, /将恢复 1 项，跳过 3 项/);
+  assert.match(preview.textContent, /跳过（预设已更新）/);
+  assert.match(preview.textContent, /跳过（已移除）/);
+  assert.match(preview.textContent, /跳过（已重新收录）/);
+  confirm.dispatch('click');
+  assert.match(row.textContent, /已部分撤销，恢复 1 项，跳过 3 项/);
+  const result = JSON.parse(storage.getItem(shareLibraryKey));
+  assert.deepEqual(result.map(item => item.group), ['月底', '月底', undefined]);
+  assert.equal(result[0].time, Date.UTC(2026, 4, 1));
+  assert.deepEqual(view.calls, []);
+});
+
+test('preset undo handles a no-longer-retained original group and permits no restore when all members changed', () => {
+  const storage = batchStorage();
+  const before = storage.getItem(shareLibraryKey);
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('group:乙');
+  batch.confirm.dispatch('click');
+  assert.doesNotMatch(batch.library.groups.textContent, /组「甲」/);
+  let undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  assert.match(undo.preview.textContent, /将恢复 3 项/);
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), before);
+  assert.match(batch.library.groups.textContent, /组「甲」/);
+  batch.all.dispatch('click');
+  batch.prepare('new', '之后');
+  batch.confirm.dispatch('click');
+  batch.all.dispatch('click');
+  batch.prepare('none');
+  batch.confirm.dispatch('click');
+  undo = batchUndo(batch, 1);
+  const { trigger, confirm, preview } = undo;
+  const snapshot = storage.getItem(shareLibraryKey);
+  trigger.dispatch('click');
+  assert.match(preview.textContent, /暂无可恢复的预设/);
+  assert.match(preview.textContent, /分组已变化/);
+  assert.equal(confirm.disabled, true);
+  confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), snapshot);
+  assert.deepEqual(view.calls, []);
+});
+
+test('successive preset undo restores the earlier move identity and protects against stale storage and failed writes', () => {
+  const storage = batchStorage();
+  const before = storage.getItem(shareLibraryKey);
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  for (const name of ['初次', '再次']) {
+    batch.all.dispatch('click');
+    batch.prepare('new', name);
+    batch.confirm.dispatch('click');
+  }
+  let undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  const write = storage.setItem;
+  const moved = storage.getItem(shareLibraryKey);
+  storage.setItem = () => { throw new Error('quota'); };
+  undo.confirm.dispatch('click');
+  assert.match(undo.preview.textContent, /撤销未写入/);
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  storage.setItem = write;
+  undo.trigger.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.ok(JSON.parse(storage.getItem(shareLibraryKey)).every(item => item.group === '初次'));
+  view.windowEvents.get('storage')({ key: shareLibraryKey });
+  undo = batchUndo(batch, 1);
+  undo.trigger.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), before);
+  batch.all.dispatch('click');
+  batch.prepare('new', '陈旧');
+  batch.confirm.dispatch('click');
+  undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  storage.setItem(shareLibraryKey, before);
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), before);
+  assert.match(batch.library.shelf.textContent, /分享库已变化/);
+  undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  assert.match(undo.preview.textContent, /暂无可恢复的预设/);
+  view.context.authEpoch++;
+  undo.confirm.dispatch('click');
+  view.SubHubSettingsBrowser.clear();
+  assert.equal(undo.box.querySelectorAll('details').length, 0);
+  assert.equal(storage.getItem(shareLibraryKey), before);
+});
+
+test('new moves, filtering and removal confirmations expire any pending preset undo', () => {
+  const storage = batchStorage();
+  const view = auditFixture({ storage });
+  const batch = libraryBatch(view);
+  batch.all.dispatch('click');
+  batch.prepare('new', '完成');
+  batch.confirm.dispatch('click');
+  const moved = storage.getItem(shareLibraryKey);
+  let undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  batch.pick(0);
+  undo.confirm.dispatch('click');
+  assert.equal(undo.confirm.disabled, true);
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  undo.trigger.dispatch('click');
+  batch.library.forget.dispatch('click');
+  assert.equal(undo.confirm.disabled, true);
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  batch.library.cancelForget.dispatch('click');
+  undo.trigger.dispatch('click');
+  batch.library.source('received');
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  undo = batchUndo(batch);
+  undo.trigger.dispatch('click');
+  const [erase] = undo.box.querySelectorAll('button');
+  erase.dispatch('click');
+  undo.confirm.dispatch('click');
+  assert.equal(storage.getItem(shareLibraryKey), moved);
+  erase.dispatch('click');
+  assert.equal(undo.box.querySelectorAll('details').length, 0);
+  assert.equal(storage.getItem(shareLibraryKey), moved);
 });
 
 test('batch preset moves preview only filtered shares and write one snapshot with unchanged IDs, fields and times', async () => {

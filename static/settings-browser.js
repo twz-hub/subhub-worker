@@ -724,29 +724,261 @@
     return `使用文件 ${period.imports}，保留本机 ${period.retained}`;
   }
 
-  function decisionChartColumns(template) {
-    return ['field', 'decision', 'unit', 'start_utc', ...decisionChartTemplates.get(template).columns, 'selected'];
+  const chartColors = new Map([
+    ['blue', { label: '深蓝', ink: '#1856bd' }],
+    ['green', { label: '墨绿', ink: '#086353' }],
+    ['gray', { label: '黑白打印', ink: '#263238' }],
+  ]);
+  const defaultChartStyle = { mode: 'full', color: 'blue', empty: true, mark: true, newest: false };
+  const chartTemplateLimit = 12;
+  const chartShareMetricGroups = [
+    { key: 'generated', label: '分享码生成', fields: ['generated'] },
+    { key: 'copied', label: '复制成功', fields: ['copiedCurrent', 'copiedLibrary'] },
+    { key: 'compared', label: '成功对照', fields: ['comparedShared', 'comparedLibrary'] },
+    { key: 'applied', label: '成功套用', fields: ['appliedShared', 'appliedLibrary'] },
+    { key: 'collected', label: '模板收录', fields: ['collectedCurrent', 'collectedReceived'] },
+  ];
+  const chartShareMetricFields = chartShareMetricGroups.flatMap(group => group.fields);
+  const chartShareWindows = [
+    { key: 'hours', label: '按小时 · 6 小时', unit: dayMs / 24, size: 6 },
+    { key: 'days', label: '按日 · 7 天', unit: dayMs, size: 7 },
+  ];
+  let chartShareMetricState = null;
+
+  function emptyChartShareCounts() {
+    return Object.fromEntries(chartShareMetricFields.map(field => [field, 0]));
   }
 
-  function decisionTrendCsv(chart, template) {
-    const header = decisionChartColumns(template).join(',');
+  function chartShareCount(counts, group) {
+    const fields = group?.fields || chartShareMetricFields;
+    return fields.reduce((total, field) => total + counts[field], 0);
+  }
+
+  function chartShareMetrics(accountId) {
+    if (chartShareMetricState?.accountId !== accountId) {
+      chartShareMetricState = {
+        accountId,
+        counts: emptyChartShareCounts(),
+        periods: { hours: new Map(), days: new Map() },
+        generation: 0,
+        render: null,
+      };
+    }
+    return chartShareMetricState;
+  }
+
+  function renderChartShareMetrics(state, message = '') {
+    state.render?.(message);
+  }
+
+  function recordChartSharePeriod(metrics, field) {
+    const now = Date.now();
+    for (const { key, unit, size } of chartShareWindows) {
+      const periods = metrics.periods[key];
+      const start = Math.floor(now / unit) * unit;
+      const latest = Math.max(start, ...periods.keys());
+      const first = latest - (size - 1) * unit;
+      if (start < first) continue;
+      for (const time of periods.keys()) if (time < first) periods.delete(time);
+      if (!periods.has(start)) periods.set(start, emptyChartShareCounts());
+      periods.get(start)[field]++;
+    }
+  }
+
+  function mountChartShareTrend(metrics) {
+    const section = document.createElement('section');
+    section.className = 'settings-chart-share-trend';
+    const heading = document.createElement('h5');
+    heading.id = 'settingsChartShareTrendHeading';
+    heading.textContent = '分享趋势';
+    section.setAttribute('aria-labelledby', heading.id);
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = '截至最近一次成功操作所在的 UTC 时段。各项分别计数，例如生成并成功复制分享码共计 2 次。';
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const axis = document.createElement('select');
+    axis.className = 'input select';
+    axis.setAttribute('aria-label', '分享趋势时间范围');
+    for (const choice of chartShareWindows) axis.appendChild(settingsOption(choice.key, choice.label));
+    const metric = document.createElement('select');
+    metric.className = 'input select';
+    metric.setAttribute('aria-label', '分享趋势指标');
+    metric.appendChild(settingsOption('all', '全部分项'));
+    for (const group of chartShareMetricGroups) metric.appendChild(settingsOption(group.key, group.label));
+    const csvExport = settingsButton('导出 CSV');
+    const jsonExport = settingsButton('导出 JSON');
+    const exportControls = document.createElement('div');
+    exportControls.className = 'settings-chart-share-exports';
+    exportControls.setAttribute('aria-label', '导出当前分享趋势');
+    exportControls.append(csvExport, jsonExport);
+    controls.append(axis, metric, exportControls);
+    const summary = document.createElement('p');
+    summary.setAttribute('aria-live', 'polite');
+    summary.setAttribute('aria-atomic', 'true');
+    const exportStatus = document.createElement('p');
+    exportStatus.className = 'settings-chart-share-export-status';
+    exportStatus.setAttribute('role', 'status');
+    exportStatus.setAttribute('aria-live', 'polite');
+    exportStatus.setAttribute('aria-atomic', 'true');
+    const bars = document.createElement('dl');
+    bars.className = 'settings-chart-share-periods';
+    section.append(heading, hint, controls, summary, exportStatus, bars);
+
+    function selectedRange() {
+      const choice = chartShareWindows.find(candidate => candidate.key === axis.value) || chartShareWindows[0];
+      const group = chartShareMetricGroups.find(candidate => candidate.key === metric.value);
+      return { ...choice, group, periods: metrics.periods[choice.key] };
+    }
+    function binsFor(choice) {
+      if (!choice.periods.size) return [];
+      const last = Math.max(...choice.periods.keys());
+      return Array.from({ length: choice.size }, (_, index) => {
+        const start = last - (choice.size - 1 - index) * choice.unit;
+        return { start, count: choice.periods.has(start) ? chartShareCount(choice.periods.get(start), choice.group) : 0 };
+      });
+    }
+    function stateSignature() {
+      const choice = selectedRange();
+      const periods = [...choice.periods.entries()].sort(([left], [right]) => left - right)
+        .map(([start, counts]) => [start, ...chartShareMetricFields.map(field => counts[field])]);
+      return JSON.stringify([chartShareMetricState === metrics, metrics.generation, choice.key, metric.value, periods]);
+    }
+    function csvValue(value) {
+      const text = String(value);
+      return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    }
+    function exportTrend(format) {
+      if (chartShareMetricState !== metrics || !metrics.periods[selectedRange().key].size) {
+        exportStatus.textContent = '当前分享趋势已失效或暂无成功操作，未生成文件。';
+        return;
+      }
+      const signature = stateSignature();
+      const choice = selectedRange();
+      const label = choice.group?.label || '全部分项';
+      const buckets = binsFor(choice).map(bin => ({ start_utc: new Date(bin.start).toISOString(), count: bin.count }));
+      const content = format === 'csv'
+        ? `\ufeff${['range', 'metric', 'metric_label', 'timezone', 'start_utc', 'count'].join(',')}\r\n${buckets.map(bucket => [choice.key, metric.value, label, 'UTC', bucket.start_utc, bucket.count].map(csvValue).join(',')).join('\r\n')}\r\n`
+        : JSON.stringify({
+          schema: 'subhub.chart-share-trend.v1',
+          range: choice.key,
+          metric: metric.value,
+          metric_label: label,
+          timezone: 'UTC',
+          exported_at_utc: new Date().toISOString(),
+          buckets,
+        }, null, 2);
+      let url = '';
+      try {
+        const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+        url = URL.createObjectURL(new Blob([content], { type }));
+        if (stateSignature() !== signature) {
+          exportStatus.textContent = '趋势或筛选已变化，未下载过期数据；请重新导出。';
+          return;
+        }
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `subhub-chart-share-trend-${choice.key}-${metric.value}-${new Date().toISOString().slice(0, 10)}.${format}`;
+        link.click();
+        exportStatus.textContent = `已导出 ${choice.key === 'hours' ? '按小时' : '按日'} · ${label} 的 ${format.toUpperCase()} 趋势文件。`;
+      } catch {
+        exportStatus.textContent = '趋势文件未能下载，请检查浏览器下载设置后重试。';
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    }
+
+    function reset() {
+      axis.value = 'hours';
+      metric.value = 'all';
+    }
+    function render() {
+      const choice = selectedRange();
+      const { key, group, periods } = choice;
+      bars.replaceChildren();
+      exportStatus.textContent = '';
+      csvExport.disabled = jsonExport.disabled = !periods.size || chartShareMetricState !== metrics;
+      if (!periods.size) {
+        summary.textContent = '本页暂无成功操作，分享后会自动更新趋势。';
+        return;
+      }
+      const bins = binsFor(choice).map(bin => {
+        const iso = new Date(bin.start).toISOString();
+        const time = key === 'hours' ? iso.slice(0, 16).replace('T', ' ') : iso.slice(0, 10);
+        return { time, count: bin.count };
+      });
+      const total = bins.reduce((sum, bin) => sum + bin.count, 0);
+      const peak = Math.max(...bins.map(bin => bin.count));
+      const range = `${bins[0].time} 至 ${bins.at(-1).time} UTC`;
+      summary.textContent = `${group?.label || '全部分项'} · ${range} · 共 ${total} 次，峰值 ${peak} 次`;
+      for (const bin of bins) {
+        const row = document.createElement('div');
+        const time = document.createElement('dt');
+        time.textContent = bin.time;
+        const value = document.createElement('dd');
+        const bar = document.createElement('progress');
+        bar.setAttribute('aria-hidden', 'true');
+        bar.max = peak || 1;
+        bar.value = bin.count;
+        const count = document.createElement('strong');
+        count.textContent = `${bin.count} 次`;
+        value.append(bar, count);
+        row.append(time, value);
+        bars.appendChild(row);
+      }
+    }
+    axis.addEventListener('change', render);
+    metric.addEventListener('change', render);
+    csvExport.addEventListener('click', () => exportTrend('csv'));
+    jsonExport.addEventListener('click', () => exportTrend('json'));
+    reset();
+    return { section, render, reset };
+  }
+
+  function validChartTemplates(rows) {
+    return rows.length <= chartTemplateLimit && rows.every(row => row && Object.keys(row).length === 3 &&
+      validPresetName(row.name) && (row.group === '' || validPresetName(row.group)) &&
+      typeof row.code === 'string' && row.code && chartStyleCode(parseChartStyleCode(row.code)) === row.code) &&
+      new Set(rows.map(row => row.name.normalize().toLowerCase())).size === rows.length;
+  }
+
+  function validChartStyle(style) {
+    return style && Object.keys(style).length === 5 && decisionChartTemplates.has(style.mode) && chartColors.has(style.color) &&
+      ['empty', 'mark', 'newest'].every(key => typeof style[key] === 'boolean');
+  }
+
+  function chartForExport(chart, style) {
+    if (!chart || !validChartStyle(style)) return null;
+    const periods = chart.periods.filter(period => style.empty || period.imports + period.retained);
+    if (style.newest) periods.reverse();
+    const layout = decisionChartTemplates.get(style.mode);
+    const columns = ['field', 'decision', 'unit', 'start_utc', ...layout.columns];
+    if (style.mark) columns.push('selected');
+    return { ...chart, periods, layout, columns, style, ink: chartColors.get(style.color).ink };
+  }
+
+  function decisionTrendCsv(chart) {
+    const header = chart.columns.join(',');
     const lines = chart.periods.map(period => {
       const start = new Date(period.start).toISOString().replace(/^\+/, "'+");
-      return [chart.field, chart.filter, chart.unit, start, ...decisionChartValues(period, template), period.selected].join(',');
+      const values = [chart.field, chart.filter, chart.unit, start, ...decisionChartValues(period, chart.style.mode)];
+      if (chart.style.mark) values.push(period.selected);
+      return values.join(',');
     });
     return `\ufeff${header}\r\n${lines.join('\r\n')}\r\n`;
   }
 
-  function decisionTrendSvg(chart, template) {
-    const { periods, range, peak, total, label, filter, unit } = chart;
+  function decisionTrendSvg(chart) {
+    const { periods, range, peak, total, label, filter, unit, layout, style, ink } = chart;
+    const template = style.mode;
     const choice = { all: '全部取舍', import: '使用文件', local: '保留本机' }[filter];
     const totals = template === 'totals';
     const percent = template === 'percent';
-    const layout = decisionChartTemplates.get(template);
     const title = `取舍趋势 · ${label} · ${choice}${template === 'full' ? '' : ` · ${layout.label}`}`;
     const summary = `${range} · 共 ${total} 项 · 峰值 ${peak} 项`;
+    const order = `${style.newest ? '由新到旧' : '由旧到新'}${style.empty ? '' : ' · 省略空时段'}`;
     const legend = totals ? '<text x="774" y="74">总数（项）</text>' : `
-        <rect x="618" y="58" width="18" height="18" fill="#1856bd"/><text x="644" y="74">使用文件</text>
+        <rect x="618" y="58" width="18" height="18" fill="${ink}"/><text x="644" y="74">使用文件</text>
         <rect x="748" y="58" width="18" height="18" fill="url(#retained)"/><text x="774" y="74">保留本机</text>`;
     const span = 840 / periods.length;
     const bars = periods.map((period, index) => {
@@ -759,25 +991,27 @@
       const tick = unit === 'hour' ? period.time.slice(-5) : period.time.slice(-5).replace('-', '/');
       const [imports, retained] = decisionChartValues(period, template);
       const detail = percent ? (count ? `${imports}% / ${retained}%` : '—') : `${period.imports} / ${period.retained}`;
+      const highlight = style.mark && period.selected;
       return `<g transform="translate(${center} 0)">
         <title>${period.time} UTC，${decisionChartBreakdown(period, template)}</title>
-        ${period.selected ? '<rect x="-53" y="104" width="106" height="260" rx="10" fill="#eef4ff" stroke="#1856bd" stroke-width="2"/>' : ''}
+        ${highlight ? `<rect x="-53" y="104" width="106" height="260" rx="10" fill="${ink}" fill-opacity="0.06" stroke="${ink}" stroke-width="2"/>` : ''}
         ${totals ? '' : `<rect x="-28" y="${base - stacked}" width="56" height="${stacked - solid}" fill="url(#retained)"/>`}
-        <rect x="-28" y="${base - solid}" width="56" height="${solid}" fill="#1856bd"/>
+        <rect x="-28" y="${base - solid}" width="56" height="${solid}" fill="${ink}"/>
         <text y="${base - stacked - 10}" font-weight="bold">${count || '—'}</text>
         <text y="313" font-weight="bold">${tick}</text>
         ${totals ? '' : `<text y="337" font-size="${percent ? 13 : 15}">${detail}</text>`}
-        ${period.selected ? '<text y="356" font-size="14" fill="#1856bd">已选</text>' : ''}
+        ${highlight ? `<text y="356" font-size="14" fill="${ink}">已选</text>` : ''}
       </g>`;
     });
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 912 388" width="912" height="388" role="img" aria-labelledby="title description">
-      <title id="title">${title}</title><desc id="description">${summary}。${layout.hint}</desc>
+      <title id="title">${title}</title><desc id="description">${summary}。${order}。${layout.hint}</desc>
       <defs><pattern id="retained" patternUnits="userSpaceOnUse" width="8" height="8">
-        <rect width="8" height="8" fill="#fff"/><path d="M-2 2L2 -2M0 8L8 0M6 10L10 6" stroke="#1856bd" stroke-width="3"/>
+        <rect width="8" height="8" fill="#fff"/><path d="M-2 2L2 -2M0 8L8 0M6 10L10 6" stroke="${ink}" stroke-width="3"/>
       </pattern></defs>
       <rect width="912" height="388" rx="12" fill="#fff"/>
       <g font-family="sans-serif" font-size="17" fill="#172e49">
         <text x="36" y="39" font-size="23" font-weight="bold">${title}</text>
+        <text x="36" y="378" font-size="13">${order}</text>
         <text x="36" y="75">${summary}</text>
         ${legend}
         <path d="M36 288H876" stroke="#8e9cad"/><g text-anchor="middle">${bars.join('')}</g>
@@ -785,7 +1019,537 @@
     </svg>`;
   }
 
-  function mountDecisionTrend(onChange, canDownload) {
+  function chartStyleCode(style) {
+    if (!validChartStyle(style)) return '';
+    const flags = [style.empty, style.mark, style.newest].map(Number).join('');
+    return `subhub-reminder-chart.v1:${style.mode}|${style.color}|${flags}`;
+  }
+
+  function parseChartStyleCode(text) {
+    if (text.length > 96) return null;
+    const code = text.trim();
+    const match = /^subhub-reminder-chart\.v1:([a-z]+)\|([a-z]+)\|([01]{3})$/.exec(code);
+    if (!match) return null;
+    const [, mode, color, flags] = match;
+    const style = { mode, color, empty: flags[0] === '1', mark: flags[1] === '1', newest: flags[2] === '1' };
+    return validChartStyle(style) ? style : null;
+  }
+
+  function chartStyleSharing(editor, accountId, read, ready, useStyle) {
+    const panel = document.createElement('details');
+    panel.className = 'settings-chart-sharing';
+    const title = document.createElement('summary');
+    title.textContent = '分享或接收图表模板';
+    const hint = document.createElement('p');
+    hint.textContent = '分享码只包含当前五项样式。粘贴后可逐项对照，套用只更新本页预览和下载。需要保留时请另行保存。';
+    const copy = settingsButton('复制当前样式分享码');
+    const output = document.createElement('input');
+    output.className = 'input';
+    output.readOnly = true;
+    output.setAttribute('aria-label', '待复制的图表模板分享码');
+    const input = document.createElement('input');
+    input.className = 'input';
+    input.id = 'settingsChartShareInput';
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    input.placeholder = 'subhub-reminder-chart.v1:…';
+    const label = document.createElement('label');
+    label.htmlFor = input.id;
+    label.textContent = '收到的图表模板分享码';
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const preview = settingsButton('对照模板');
+    const discard = settingsButton('清除分享码');
+    const apply = settingsButton('套用分享样式');
+    const feedback = document.createElement('p');
+    feedback.setAttribute('role', 'status');
+    feedback.id = 'settingsChartShareStatus';
+    const diff = document.createElement('ul');
+    diff.id = 'settingsChartShareDiff';
+    diff.tabIndex = -1;
+    diff.setAttribute('aria-label', '当前样式与分享样式对照');
+    apply.setAttribute('aria-describedby', `${feedback.id} ${diff.id}`);
+    controls.append(preview, discard);
+    panel.append(title, hint, copy, output, label, input, controls, feedback, diff, apply);
+    editor.appendChild(panel);
+    const metrics = chartShareMetrics(accountId);
+    const metricsPanel = document.createElement('section');
+    metricsPanel.className = 'settings-chart-share-stats';
+    metricsPanel.setAttribute('aria-label', '图表分享统计');
+    const metricsTitle = document.createElement('h4');
+    metricsTitle.textContent = '本页分享统计';
+    const metricsHint = document.createElement('p');
+    metricsHint.className = 'hint';
+    metricsHint.textContent = '只统计本页当前账号的成功操作；复制成功仅表示浏览器剪贴板写入成功，不代表对方已收到或采用。计数仅保存在内存，刷新、登出或切换账号后重置，不保存分享码。';
+    const trend = mountChartShareTrend(metrics);
+    const metricsList = document.createElement('dl');
+    metricsList.className = 'settings-chart-share-metrics';
+    const metricItems = [];
+    function addMetric(key, label) {
+      const row = document.createElement('div');
+      const term = document.createElement('dt');
+      term.textContent = label;
+      const definition = document.createElement('dd');
+      const value = document.createElement('strong');
+      const detail = document.createElement('span');
+      definition.append(value, detail);
+      row.append(term, definition);
+      metricsList.appendChild(row);
+      metricItems.push({ key, value, detail });
+    }
+    addMetric('generated', '分享码生成');
+    addMetric('copiedCurrent', '复制成功');
+    addMetric('comparedShared', '成功对照');
+    addMetric('appliedShared', '成功套用');
+    addMetric('collectedCurrent', '模板收录');
+    const clearMetrics = settingsButton('清空本页分享统计');
+    const metricsStatus = document.createElement('p');
+    metricsStatus.setAttribute('role', 'status');
+    metricsStatus.setAttribute('aria-live', 'polite');
+    metricsPanel.append(metricsTitle, metricsHint, metricsList, trend.section, clearMetrics, metricsStatus);
+    editor.appendChild(metricsPanel);
+    let confirmingMetricsClear = false;
+    function renderMetrics(message = '') {
+      const counts = metrics.counts;
+      const copied = counts.copiedCurrent + counts.copiedLibrary;
+      const compared = counts.comparedShared + counts.comparedLibrary;
+      const applied = counts.appliedShared + counts.appliedLibrary;
+      const collected = counts.collectedCurrent + counts.collectedReceived;
+      const values = {
+        generated: [counts.generated, '本页生成'],
+        copiedCurrent: [copied, `当前样式 ${counts.copiedCurrent} · 模板库 ${counts.copiedLibrary}`],
+        comparedShared: [compared, `收到的分享码 ${counts.comparedShared} · 模板库 ${counts.comparedLibrary}`],
+        appliedShared: [applied, `收到的分享码 ${counts.appliedShared} · 模板库 ${counts.appliedLibrary}`],
+        collectedCurrent: [collected, `当前样式 ${counts.collectedCurrent} · 收到的分享 ${counts.collectedReceived}`],
+      };
+      for (const metric of metricItems) {
+        const [value, detail] = values[metric.key];
+        metric.value.textContent = `${value} 次`;
+        metric.detail.textContent = detail;
+      }
+      const hasMetrics = chartShareMetricFields.some(field => counts[field] > 0);
+      clearMetrics.disabled = !hasMetrics;
+      clearMetrics.textContent = confirmingMetricsClear ? '再次确认清空本页统计' : '清空本页分享统计';
+      if (message) metricsStatus.textContent = message;
+      trend.render();
+    }
+    metrics.render = renderMetrics;
+    renderMetrics();
+    function recordMetric(field) {
+      if (!ready() || chartShareMetricState !== metrics) return false;
+      metrics.counts[field]++;
+      recordChartSharePeriod(metrics, field);
+      confirmingMetricsClear = false;
+      renderChartShareMetrics(metrics, '本页成功操作统计已更新。');
+      return true;
+    }
+    clearMetrics.addEventListener('click', () => {
+      if (!ready() || chartShareMetricState !== metrics) return;
+      if (!confirmingMetricsClear) {
+        confirmingMetricsClear = true;
+        renderMetrics('再次点击以清空本页统计；不会更改模板库或分享码。');
+        return;
+      }
+      for (const field of chartShareMetricFields) metrics.counts[field] = 0;
+      metrics.generation++;
+      for (const periods of Object.values(metrics.periods)) periods.clear();
+      confirmingMetricsClear = false;
+      trend.reset();
+      renderChartShareMetrics(metrics, '已清空本页分享统计。');
+    });
+    metricsPanel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !confirmingMetricsClear) return;
+      event.preventDefault();
+      confirmingMetricsClear = false;
+      renderMetrics('已取消清空统计，模板库未更改。');
+      clearMetrics.focus();
+    });
+    let ticket = 0;
+    let plan;
+
+    function reset(clear = false) {
+      ticket++;
+      plan = null;
+      if (clear) input.value = '';
+      output.value = feedback.textContent = '';
+      output.hidden = apply.disabled = diff.hidden = true;
+      preview.disabled = discard.disabled = !input.value;
+      diff.replaceChildren();
+    }
+    reset();
+    input.addEventListener('input', () => reset());
+    async function copyCode(code, source = 'current', generated = false) {
+      if (!ready()) return;
+      reset();
+      panel.open = true;
+      if (!code) {
+        feedback.textContent = '当前样式无效，请检查统计方式和配色。';
+        return;
+      }
+      const pending = ticket;
+      output.value = code;
+      output.hidden = discard.disabled = false;
+      if (generated) recordMetric('generated');
+      const generation = metrics.generation;
+      try {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (!ready()) return;
+        if (metrics.generation === generation) recordMetric(source === 'library' ? 'copiedLibrary' : 'copiedCurrent');
+        if (ticket === pending) feedback.textContent = '已复制图表模板分享码。';
+      } catch {
+        if (ticket !== pending || !ready()) return;
+        output.focus();
+        output.select();
+        feedback.textContent = '请手动复制已选中的分享码。';
+      }
+    }
+    copy.addEventListener('click', () => copyCode(chartStyleCode(read()), 'current', true));
+    function previewCode(code, current) {
+      if (!ready()) return;
+      panel.open = true;
+      input.value = code;
+      reset();
+      const incoming = parseChartStyleCode(input.value);
+      const local = read();
+      if (!incoming || !validChartStyle(local)) {
+        feedback.textContent = '无法对照，请检查分享码版本、内容和当前样式。';
+        return;
+      }
+      const fields = [
+        ['mode', '统计方式', value => decisionChartTemplates.get(value).label],
+        ['color', '图表配色', value => chartColors.get(value).label],
+        ['empty', '空时段', value => value ? '保留' : '省略'],
+        ['mark', '选中标记', value => value ? '显示' : '隐藏'],
+        ['newest', '时间顺序', value => value ? '最新在前' : '最早在前'],
+      ];
+      let changes = 0;
+      for (const [field, name, describe] of fields) {
+        const row = document.createElement('li');
+        const same = local[field] === incoming[field];
+        if (!same) changes++;
+        row.textContent = `${name} · ${describe(local[field])}` + (same ? '（相同）' : ` → ${describe(incoming[field])}`);
+        diff.appendChild(row);
+      }
+      diff.hidden = false;
+      feedback.textContent = changes ? `${changes} 项不同，套用将替换当前样式。` : '五项均与当前样式一致。';
+      apply.disabled = !changes;
+      plan = { incoming, original: chartStyleCode(local), text: input.value, current };
+      recordMetric(typeof current === 'function' ? 'comparedLibrary' : 'comparedShared');
+      if (current) diff.focus();
+    }
+    preview.addEventListener('click', () => previewCode(input.value));
+    function reviewedCode() {
+      if (!plan || plan.text !== input.value || plan.original !== chartStyleCode(read()) ||
+          (plan.current && !plan.current())) return '';
+      return chartStyleCode(plan.incoming);
+    }
+    function applyPlan() {
+      if (!plan || apply.disabled || !ready()) return;
+      if (!reviewedCode()) {
+        reset();
+        feedback.textContent = '内容已变化，请重新对照。';
+        return false;
+      }
+      const fromLibrary = typeof plan.current === 'function';
+      useStyle(plan.incoming);
+      recordMetric(fromLibrary ? 'appliedLibrary' : 'appliedShared');
+      reset(true);
+      feedback.textContent = '已套用分享样式，尚未保存。';
+      copy.focus();
+      return true;
+    }
+    apply.addEventListener('click', () => applyPlan());
+    function clear() {
+      reset(true);
+      input.focus();
+    }
+    discard.addEventListener('click', clear);
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || discard.disabled) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clear();
+    });
+    return { reset, previewCode, copyCode, reviewedCode,
+      recordCollection(received) { recordMetric(received ? 'collectedReceived' : 'collectedCurrent'); } };
+  }
+
+  function chartTemplateLibrary(editor, accountId, read, ready, sharing) {
+    const key = `subhub.reminder-chart-template-library.v1.${encodeURIComponent(accountId)}`;
+    const store = settingsList(key, validChartTemplates);
+    let rows = store.read();
+    let removing;
+    const library = document.createElement('details');
+    library.className = 'settings-chart-library';
+    const legend = document.createElement('summary');
+    const help = document.createElement('p');
+    help.textContent = `本机按账号保存最多 ${chartTemplateLimit} 个模板。填写新名称可收录当前样式或上方已对照的分享样式。复制时不含名称和分组。`;
+    const fields = document.createElement('div');
+    fields.className = 'settings-chart-library-fields';
+    function field(title, type = 'text') {
+      const label = document.createElement('label');
+      label.textContent = title;
+      const control = document.createElement(type === 'select' ? 'select' : 'input');
+      control.className = type === 'select' ? 'input select' : 'input';
+      if (type !== 'select') {
+        control.type = type;
+        control.maxLength = type === 'search' ? 50 : 24;
+      }
+      control.autocomplete = 'off';
+      label.appendChild(control);
+      fields.appendChild(label);
+      return control;
+    }
+    const search = field('搜索名称或分组', 'search');
+    const group = field('按模板分组筛选', 'select');
+    const list = field('已收录的图表模板', 'select');
+    list.setAttribute('aria-describedby', 'settingsChartLibraryStatus');
+    const name = field('模板名称（最多 24 字）');
+    const category = field('模板分组（可留空）');
+    const actions = document.createElement('div');
+    actions.className = 'settings-audit-controls';
+    const save = settingsButton('收录当前样式');
+    const receive = settingsButton('收录已对照样式');
+    const rename = settingsButton('更新名称和分组');
+    const preview = settingsButton('对照所选模板');
+    const copy = settingsButton('复制所选分享码');
+    const remove = settingsButton('删除所选模板');
+    actions.append(save, receive, rename, preview, copy, remove);
+    const status = document.createElement('p');
+    status.id = 'settingsChartLibraryStatus';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    library.append(legend, help, fields, actions, status);
+    editor.appendChild(library);
+
+    function selected() { return rows.find(row => row.name === list.value); }
+    function live(control = save) {
+      if (!ready() || !library.contains(control) || control.disabled) return false;
+      if (store.current()) return true;
+      status.textContent = '本机模板库已在其他标签页变化。请同步后核对，原数据尚未覆盖。';
+      return false;
+    }
+    function render(message = '', selectedName = list.value) {
+      const query = search.value.trim().toLocaleLowerCase();
+      const groups = [...new Set(rows.map(row => row.group).filter(Boolean))].sort((left, right) => left.localeCompare(right));
+      const currentGroup = group.value;
+      group.replaceChildren(settingsOption('', '全部分组'), ...groups.map(value => settingsOption(value, value)));
+      group.value = groups.includes(currentGroup) ? currentGroup : '';
+      const matching = rows.filter(row => (!group.value || row.group === group.value) &&
+        (!query || `${row.name} ${row.group}`.toLocaleLowerCase().includes(query)));
+      list.replaceChildren(settingsOption('', '选择模板'), ...matching.map(row => settingsOption(row.name, `${row.name}${row.group ? ` · ${row.group}` : ''}`)));
+      list.value = matching.some(row => row.name === selectedName) ? selectedName : '';
+      const chosen = selected();
+      legend.textContent = `分享模板库 · ${rows.length}/${chartTemplateLimit}`;
+      save.disabled = !store.available || !validChartStyle(read()) || rows.length >= chartTemplateLimit;
+      receive.disabled = !store.available || rows.length >= chartTemplateLimit;
+      rename.disabled = copy.disabled = remove.disabled = !chosen || !store.available;
+      preview.disabled = !chosen || !store.available;
+      remove.textContent = removing ? '再次确认删除所选模板' : '删除所选模板';
+      status.textContent = message || (rows.length ? `显示 ${matching.length}/${rows.length} 个模板。仅保存分享码与名称、分组。` :
+        store.available ? '本机模板库为空，修改当前样式后可保存。' : '无法读取本机模板库；保留原数据，不允许覆盖。');
+    }
+    function changed() {
+      removing = undefined;
+      render();
+    }
+    search.addEventListener('input', () => { list.value = ''; changed(); });
+    group.addEventListener('change', () => { list.value = ''; changed(); });
+    list.addEventListener('change', () => {
+      const entry = selected();
+      if (entry) { name.value = entry.name; category.value = entry.group; }
+      removing = undefined;
+      render();
+    });
+    function cancelRemoval() {
+      if (removing) status.textContent = '已取消删除确认，模板未更改。';
+      removing = undefined;
+      remove.textContent = '删除所选模板';
+    }
+    name.addEventListener('input', cancelRemoval);
+    category.addEventListener('input', cancelRemoval);
+    library.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !removing) return;
+      event.preventDefault();
+      cancelRemoval();
+      status.textContent = '已取消删除确认，模板未更改。';
+      remove.focus();
+    });
+    function saveCode(code, replace, control, received = false) {
+      if (!live(control) || !validChartStyle(read())) return render('本机模板库已变化或不可用。请载入最新列表后重试。');
+      const cleanName = name.value.trim().normalize('NFC');
+      const cleanGroup = category.value.trim().normalize('NFC');
+      if (!validPresetName(cleanName) || cleanName.length > 24 || (cleanGroup && !validPresetName(cleanGroup)) || cleanGroup.length > 24 ||
+          /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(cleanGroup)) return render('请输入 1 至 24 字的模板名称；分组最多 24 字。');
+      if (typeof code !== 'string' || !parseChartStyleCode(code)) return render('请先选择或对照有效的图表样式。');
+      const entry = selected();
+      const duplicate = rows.find(row => row.name.normalize().toLowerCase() === cleanName.normalize().toLowerCase());
+      if (!replace && duplicate) return render('已有同名模板；请先选择后再更新，或使用其他名称。');
+      if (replace && (!entry || duplicate && duplicate !== entry)) return render('请保持原名称或选择其他名称。');
+      const record = { name: cleanName, group: cleanGroup, code };
+      const next = replace ? rows.map(row => row === entry ? record : row) : [record, ...rows];
+      if (!store.write(next)) return render('模板库已变化或保存失败。请载入最新列表，核对后重试。');
+      rows = next;
+      if (!replace) sharing.recordCollection(received);
+      search.value = group.value = '';
+      name.value = cleanName;
+      category.value = cleanGroup;
+      cancelRemoval();
+      render(`已保存“${cleanName}”分享模板。`, cleanName);
+    }
+    save.addEventListener('click', () => saveCode(chartStyleCode(read()), false, save));
+    receive.addEventListener('click', () => {
+      if (!live(receive)) return;
+      const code = sharing.reviewedCode();
+      if (!code) return render('请先粘贴分享码并完成逐项对照，再收录。');
+      saveCode(code, false, receive, true);
+    });
+    rename.addEventListener('click', () => {
+      const entry = selected();
+      if (entry) saveCode(entry.code, true, rename);
+    });
+    preview.addEventListener('click', () => {
+      const entry = selected();
+      if (!entry || !live(preview)) return;
+      sharing.previewCode(entry.code, () => live(preview) && selected() === entry);
+      status.textContent = `已预览“${entry.name}”。请检查逐项差异后，再确认应用。`;
+    });
+    copy.addEventListener('click', () => {
+      const entry = selected();
+      if (!entry || !live(copy)) return;
+      const copying = sharing.copyCode(entry.code, 'library');
+      status.textContent = `已准备复制“${entry.name}”的分享码。`;
+      return copying;
+    });
+    remove.addEventListener('click', () => {
+      const entry = selected();
+      if (!entry || !live(remove)) return;
+      if (removing !== entry.name) {
+        removing = entry.name;
+        status.textContent = `再次确认以删除“${entry.name}”；该分享码仅从本机模板库移除。`;
+        remove.textContent = '确认删除所选模板';
+        return;
+      }
+      const next = rows.filter(row => row !== entry);
+      if (!store.write(next)) return render('模板库已变化或删除失败。请重新载入后重试。');
+      rows = next;
+      name.value = category.value = '';
+      cancelRemoval();
+      render(`已删除“${entry.name}”。已发出的分享码不受影响。`);
+      list.focus();
+    });
+    function sync() {
+      rows = store.read();
+      list.value = '';
+      removing = undefined;
+      name.value = category.value = '';
+      render(store.available ? '本机模板库已同步。' : '无法读取本机模板库，原数据保持不变。');
+    }
+    render();
+    return { key, render, sync };
+  }
+
+  function chartStyleEditor(accountId, isCurrent, update) {
+    const key = `subhub.reminder-chart-style.v1.${encodeURIComponent(accountId)}`;
+    const store = settingsList(key, rows => rows.length <= 1 && rows.every(validChartStyle));
+    const editor = document.createElement('fieldset');
+    editor.className = 'settings-chart-style';
+    const legend = document.createElement('legend');
+    legend.textContent = '自定义图表模板';
+    const hint = document.createElement('p');
+    hint.textContent = '更改立即用于下方预览和下载。可按账号在本机保存一套模板，仅保存这五项设置。';
+    const options = document.createElement('div');
+    editor.append(legend, hint, options);
+
+    function option(name, title, choices) {
+      const label = document.createElement('label');
+      label.textContent = title;
+      const input = document.createElement(choices ? 'select' : 'input');
+      input.dataset.chartStyle = name;
+      if (choices) {
+        input.className = 'input select';
+        for (const [value, item] of choices) input.appendChild(settingsOption(value, item.label));
+      } else input.type = 'checkbox';
+      label.appendChild(input);
+      options.appendChild(label);
+      return input;
+    }
+    const mode = option('mode', '统计方式', decisionChartTemplates);
+    const color = option('color', '图表配色', chartColors);
+    const empty = option('empty', '保留空时段');
+    const mark = option('mark', '包含选中标记');
+    const newest = option('newest', '最新时段在前');
+    const actions = document.createElement('div');
+    actions.className = 'settings-audit-controls';
+    const save = settingsButton('保存自定义模板');
+    const reload = settingsButton('载入本机模板');
+    const reset = settingsButton('恢复默认样式');
+    const status = document.createElement('p');
+    status.setAttribute('role', 'status');
+    actions.append(save, reload, reset);
+    editor.append(actions, status);
+    const sharing = chartStyleSharing(editor, accountId, read, () => !editor.hidden && isCurrent() && !auditBusy(), style => {
+      apply(style);
+      changed();
+    });
+    const resetShare = sharing.reset;
+    const library = chartTemplateLibrary(editor, accountId, read, () => !editor.hidden && isCurrent() && !auditBusy(), sharing);
+
+    function read() {
+      return { mode: mode.value, color: color.value, empty: empty.checked, mark: mark.checked, newest: newest.checked };
+    }
+    function apply(style) {
+      mode.value = style.mode;
+      color.value = style.color;
+      empty.checked = style.empty;
+      mark.checked = style.mark;
+      newest.checked = style.newest;
+    }
+    function load() {
+      resetShare(true);
+      const [style] = store.read();
+      save.disabled = !store.available;
+      if (store.available) apply(style || defaultChartStyle);
+      status.textContent = !store.available ? '无法读取本机模板，已保留当前选择。仍可预览并下载。' :
+        style ? '已载入本机保存的自定义模板。' : '尚未保存自定义模板，当前使用默认样式。';
+    }
+    function changed() {
+      resetShare();
+      status.textContent = validChartStyle(read()) ? '模板有未保存的更改。' : '请选择有效的统计方式和图表配色。';
+      library.render();
+      update();
+    }
+    options.addEventListener('change', changed);
+    reset.addEventListener('click', () => {
+      apply(defaultChartStyle);
+      changed();
+    });
+    reload.addEventListener('click', () => {
+      if (!isCurrent() || auditBusy()) return;
+      load();
+      update();
+    });
+    save.addEventListener('click', () => {
+      if (!isCurrent() || auditBusy() || save.disabled) return;
+      const style = read();
+      if (!validChartStyle(style)) return changed();
+      if (!store.current()) {
+        status.textContent = '本机模板已变化或无法读取。请载入本机模板，核对后再保存。';
+        return;
+      }
+      status.textContent = store.write([style]) ? '已在本机保存自定义模板。' : '保存失败，已保留当前选择，请重试。';
+    });
+    apply(defaultChartStyle);
+    load();
+    library.render();
+    return { editor, read, resetShare, sync(event) {
+      if (event.key === library.key || event.key === null) library.sync();
+      if (event.key !== key && event.key !== null) return;
+      status.textContent = '其他标签页已更新模板。当前选择保持不变，可载入本机模板查看。';
+    } };
+  }
+
+  function mountDecisionTrend(onChange, canDownload, accountId, isCurrent) {
     const box = document.createElement('section');
     box.className = 'settings-decision-trend';
     const heading = document.createElement('h4');
@@ -816,6 +1580,8 @@
     template.id = templateLabel.htmlFor = 'settingsDecisionChartTemplate';
     template.className = 'input select';
     for (const [key, layout] of decisionChartTemplates) template.appendChild(settingsOption(key, layout.label));
+    template.appendChild(settingsOption('custom', '自定义模板'));
+    const custom = chartStyleEditor(accountId, isCurrent, previewTemplate);
     template.value = 'full';
     const scope = document.createElement('span');
     scope.id = 'settingsDecisionChartScope';
@@ -831,19 +1597,20 @@
     preview.append(previewTitle, files);
     const result = document.createElement('p');
     result.setAttribute('role', 'status');
-    exports.append(templateLabel, template, scope, columns, preview);
+    exports.append(templateLabel, template, custom.editor, scope, columns, preview);
     const downloads = ['svg', 'csv'].map(format => {
       const button = settingsButton(format === 'svg' ? '下载趋势图 SVG' : '下载趋势汇总 CSV');
       button.dataset.decisionChart = format;
       button.setAttribute('aria-describedby', scope.id);
       button.addEventListener('click', () => {
         const selectedTemplate = template.value;
-        if (button.disabled || !chart || !decisionChartTemplates.has(selectedTemplate) || !canDownload(result)) return;
+        const output = prepareChart();
+        if (button.disabled || !output || !canDownload(result)) return;
         try {
-          const content = format === 'svg' ? decisionTrendSvg(chart, selectedTemplate) : decisionTrendCsv(chart, selectedTemplate);
+          const content = format === 'svg' ? decisionTrendSvg(output) : decisionTrendCsv(output);
           const suffix = selectedTemplate === 'full' ? '' : `-${selectedTemplate}`;
           downloadAuditFile(`reminder-trend-${chart.unit}${suffix}`, content, format);
-          result.textContent = `已请求下载 ${chart.periods.length} 个时段的趋势（${format.toUpperCase()}），共 ${chart.total} 项。`;
+          result.textContent = `已请求下载 ${output.periods.length} 个时段的趋势（${format.toUpperCase()}），共 ${chart.total} 项。`;
         } catch {
           result.textContent = '无法下载趋势，请检查浏览器下载权限后重试。';
         }
@@ -855,31 +1622,42 @@
     let chart;
     let selected = null;
 
+    function prepareChart() {
+      const style = template.value === 'custom' ? custom.read() : { ...defaultChartStyle, mode: template.value };
+      return chartForExport(chart, style);
+    }
+
     function showFiles() {
       files.replaceChildren();
-      const layout = decisionChartTemplates.get(template.value);
-      if (!preview.open || !chart || !layout) return;
+      if (!preview.open) return;
+      const output = prepareChart();
+      if (!output) return;
+      const { layout } = output;
       const image = document.createElement('img');
       image.alt = `${layout.label} · ${chart.label} · ${chart.range}，共 ${chart.total} 项。各时段数据见 CSV 预览。`;
-      image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(decisionTrendSvg(chart, template.value))}`;
+      image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(decisionTrendSvg(output))}`;
       const csv = document.createElement('pre');
       csv.tabIndex = 0;
       csv.setAttribute('role', 'region');
-      csv.setAttribute('aria-label', `${layout.label} CSV 预览，共 ${chart.periods.length} 个时段，可横向滚动`);
-      csv.textContent = decisionTrendCsv(chart, template.value).slice(1);
+      csv.setAttribute('aria-label', `${layout.label} CSV 预览，共 ${output.periods.length} 个时段，可横向滚动`);
+      csv.textContent = decisionTrendCsv(output).slice(1);
       files.append(image, csv);
     }
     preview.addEventListener('toggle', showFiles);
 
     function previewTemplate() {
-      const layout = decisionChartTemplates.get(template.value);
+      custom.editor.hidden = template.value !== 'custom';
+      if (custom.editor.hidden || !chart) custom.resetShare(true);
+      const output = prepareChart();
       result.textContent = scope.textContent = columns.textContent = '';
       showFiles();
-      if (!chart || !layout) return;
+      if (!output) return;
+      const { layout, style, periods } = output;
       const sample = chart.periods.find(period => period.selected) || chart.periods.at(-1);
-      scope.textContent = `导出整张趋势图，包含空时段和已选标记。${layout.hint}` +
-        `${sample.selected ? '已选' : '最近'}时段 ${sample.time} UTC，${decisionChartBreakdown(sample, template.value)}。`;
-      columns.textContent = `CSV 列 · ${decisionChartColumns(template.value).join(', ')}`;
+      scope.textContent = `导出 ${periods.length} 个时段，${style.newest ? '最新在前' : '最早在前'}，` +
+        `${style.empty ? '保留' : '省略'}空时段，${style.mark ? '包含' : '隐藏'}选中标记。${layout.hint}` +
+        `${sample.selected ? '已选' : '最近'}时段 ${sample.time} UTC，${decisionChartBreakdown(sample, style.mode)}。`;
+      columns.textContent = `CSV 列 · ${output.columns.join(', ')}`;
     }
     template.addEventListener('change', previewTemplate);
 
@@ -971,7 +1749,7 @@
       summary.textContent = `${range} · 图中 ${total}/${rows.length} 项，峰值 ${peak} 项。` + (selected ?
         `已选 ${selected.time} UTC，使用文件 ${selected.imports}，保留本机 ${selected.retained}。` : '列表和明细下载包含所有匹配时段。');
     }
-    return { box, render, reset() { selected = null; },
+    return { box, render, sync: custom.sync, reset() { selected = null; },
       pauseDownloads() {
         result.textContent = '';
         for (const button of downloads) button.disabled = true;
@@ -1036,7 +1814,7 @@
     controls.append(filter, clear, cancel, retry);
     const notice = document.createElement('p');
     notice.setAttribute('role', 'status');
-    const trend = mountDecisionTrend(() => render(), canDownload);
+    const trend = mountDecisionTrend(() => render(), canDownload, active.accountId, isCurrent);
     const stats = mountDecisionStats(changeScope);
     const list = document.createElement('ol');
     list.id = 'settingsDecisionRows';
@@ -1176,7 +1954,9 @@
     render();
     return {
       sync(event) {
-        if (!isCurrent() || ![null, key].includes(event.key)) return;
+        if (!isCurrent()) return;
+        trend.sync(event);
+        if (![null, key].includes(event.key)) return;
         rows = store.read();
         unsaved = false;
         changeScope(store.available ? '已同步本机取舍记录。' : unavailable);
@@ -1849,6 +2629,75 @@
     const batch = createGroupBatch();
     const history = createGroupHistory();
 
+    function historyTime(iso) {
+      const time = document.createElement('time');
+      time.dateTime = iso;
+      time.textContent = `${iso.slice(0, 19).replace('T', ' ')} UTC`;
+      return time;
+    }
+
+    function createUndoLog(records) {
+      const log = document.createElement('details');
+      log.className = 'settings-share-history settings-share-undo-log';
+      const title = document.createElement('summary');
+      const hint = document.createElement('p');
+      hint.textContent = '按撤销时间倒序显示，每批可查看当时的恢复结果与跳过原因。只保留本页分组历史中仍在的批次，清空历史时一起清除。';
+      const filter = document.createElement('select');
+      filter.className = 'input select';
+      filter.setAttribute('aria-label', '按分组撤销结果筛选');
+      filter.append(settingsOption('all', '全部撤销结果'), settingsOption('full', '完整撤销'), settingsOption('partial', '部分撤销'));
+      const status = document.createElement('p');
+      status.setAttribute('role', 'status');
+      const list = document.createElement('div');
+      log.append(title, hint, filter, status, list);
+      shelf.appendChild(log);
+      let sequence = 0;
+
+      function entry(record) {
+        const { time, message, notes } = record.outcome;
+        const row = document.createElement('details');
+        const heading = document.createElement('summary');
+        const result = document.createElement('span');
+        result.textContent = `${groupLabel(record)} · ${message}`;
+        heading.append(historyTime(time), result);
+        const source = document.createElement('p');
+        source.textContent = `原批次 · ${record.source} · 移动 ${record.entries.length} 项 · `;
+        source.appendChild(historyTime(record.time));
+        const items = document.createElement('ul');
+        for (const note of notes) {
+          const item = document.createElement('li');
+          item.textContent = note;
+          items.appendChild(item);
+        }
+        row.append(heading, source, items);
+        return row;
+      }
+
+      function render() {
+        const results = records.filter(record => record.outcome).sort((left, right) => right.outcome.order - left.outcome.order);
+        title.textContent = `分组撤销记录 · ${results.length} 批`;
+        filter.disabled = results.length === 0;
+        if (filter.disabled) {
+          filter.value = 'all';
+          if (!records.length) log.open = false;
+        }
+        const matches = results.filter(({ outcome }) => filter.value === 'all' || filter.value === (outcome.skipped ? 'partial' : 'full'));
+        const restored = matches.reduce((sum, { outcome }) => sum + outcome.restored, 0);
+        const skipped = matches.reduce((sum, { outcome }) => sum + outcome.skipped, 0);
+        status.textContent = matches.length ? `显示 ${matches.length}/${results.length} 批，恢复 ${restored} 项，跳过 ${skipped} 项。` :
+          results.length ? '当前筛选下没有撤销记录。' : '本页暂无成功撤销的分组操作。';
+        list.replaceChildren(...matches.map(entry));
+      }
+      filter.addEventListener('change', render);
+      return {
+        render,
+        record(batch, result) {
+          batch.outcome = { ...result, time: new Date().toISOString(), order: ++sequence };
+          render();
+        },
+      };
+    }
+
     function createGroupHistory() {
       const historyLimit = 10;
       const records = [];
@@ -1856,7 +2705,7 @@
       box.className = 'settings-share-history';
       const summary = document.createElement('summary');
       const hint = document.createElement('p');
-      hint.textContent = `仅在本页保留最近 ${historyLimit} 次成功的批量移动。展开批次可查看移动前的分组和字段。刷新、切换账号或清空分享库会清除历史。`;
+      hint.textContent = `仅在本页保留最近 ${historyLimit} 次成功的批量移动。展开后可预览并撤销整批移动，包含当前筛选外的预设。后续改动会跳过。刷新、切换账号或清空分享库会清除历史。`;
       const controls = document.createElement('div');
       controls.className = 'settings-audit-controls';
       const target = document.createElement('select');
@@ -1872,10 +2721,108 @@
       const list = document.createElement('div');
       box.append(summary, hint, controls, feedback, list);
       shelf.appendChild(box);
+      const undoLog = createUndoLog(records);
       let owner;
       let account;
+      let pendingUndo;
+
+      function undoPreview(record) {
+        const restores = new Map();
+        const notes = [];
+        for (const { before, after } of record.entries) {
+          const item = items.find(candidate => identity(candidate) === identity(after));
+          const label = describe(before);
+          if (item === after) {
+            restores.set(after, before);
+            notes.push(`恢复至原位置 · ${label}`);
+          } else {
+            const reason = !item ? '已移除' : item.time !== after.time ? '已重新收录' :
+              item.group !== after.group ? '分组已变化' : '预设已更新';
+            notes.push(`跳过（${reason}） · ${label}`);
+          }
+        }
+        return { restores, notes, skipped: record.entries.length - restores.size };
+      }
+
+      function appendUndo(row, heading, record) {
+        function showOutcome() {
+          const outcome = document.createElement('span');
+          outcome.textContent = record.outcome.message;
+          heading.appendChild(outcome);
+        }
+        if (record.outcome) return showOutcome();
+        const toolbar = document.createElement('div');
+        toolbar.className = 'settings-audit-controls';
+        const trigger = settingsButton('撤销本批分组');
+        const confirm = settingsButton('确认恢复原分组');
+        const abort = settingsButton('取消撤销');
+        const review = document.createElement('p');
+        review.setAttribute('role', 'status');
+        review.className = 'settings-share-undo-review';
+        review.id = `settingsShareUndoReview${records.indexOf(record)}`;
+        confirm.setAttribute('aria-describedby', review.id);
+        toolbar.append(trigger, confirm, abort);
+        row.append(review, toolbar);
+
+        function close(message = '') {
+          if (pendingUndo?.record === record) pendingUndo = null;
+          review.textContent = message;
+          confirm.hidden = confirm.disabled = abort.hidden = abort.disabled = true;
+          trigger.hidden = false;
+        }
+        close();
+        trigger.addEventListener('click', () => {
+          if (!list.contains(row) || record.outcome || !ready()) return;
+          pendingUndo?.close();
+          cancelRemoval();
+          batch.invalidate();
+          if (!cancel.hidden) {
+            cancel.hidden = cancel.disabled = true;
+            erase.textContent = '清空分组历史';
+            feedback.textContent = '';
+          }
+          const { restores, notes, skipped } = undoPreview(record);
+          const message = restores.size ? `将恢复 ${restores.size} 项，跳过 ${skipped} 项。每批只能成功撤销一次。` : '暂无可恢复的预设。';
+          review.textContent = [message, ...notes].join('\n');
+          if (!restores.size) return;
+          pendingUndo = { record, close, restores, trigger };
+          trigger.hidden = true;
+          confirm.hidden = confirm.disabled = abort.hidden = abort.disabled = false;
+          confirm.focus();
+        });
+        confirm.addEventListener('click', () => {
+          if (!list.contains(row) || pendingUndo?.record !== record || record.outcome || !ready()) return;
+          const { restores, skipped, notes } = undoPreview(record);
+          if (restores.size !== pendingUndo.restores.size || [...restores.keys()].some(item => !pendingUndo.restores.has(item))) {
+            close('分享库已变化，请重新预览。');
+            trigger.focus();
+            return;
+          }
+          const next = items.map(item => restores.get(item) || item);
+          const message = `已${skipped ? '部分' : '完整'}撤销，恢复 ${restores.size} 项，跳过 ${skipped} 项。`;
+          if (!commit(next, message)) {
+            close('撤销未写入，请检查本机存储后重新预览。');
+            trigger.focus();
+            return;
+          }
+          undoLog.record(record, { message, notes, restored: restores.size, skipped });
+          toolbar.remove();
+          review.remove();
+          showOutcome();
+          feedback.textContent = message;
+          heading.focus();
+        });
+        abort.addEventListener('click', () => {
+          close('已取消撤销。');
+          trigger.focus();
+        });
+        row.addEventListener('toggle', () => {
+          if (!row.open && pendingUndo?.record === record) close();
+        });
+      }
 
       function renderHistory(message) {
+        pendingUndo?.close();
         const matches = records.filter(row => target.value === 'all' || groupKey(row) === target.value);
         const moved = matches.reduce((total, row) => total + row.entries.length, 0);
         const skipped = matches.reduce((total, row) => total + row.skipped, 0);
@@ -1888,19 +2835,17 @@
         for (const record of matches) {
           const row = document.createElement('details');
           const heading = document.createElement('summary');
-          const time = document.createElement('time');
-          time.dateTime = record.time;
-          time.textContent = `${record.time.slice(0, 19).replace('T', ' ')} UTC`;
           const description = document.createElement('span');
           description.textContent = `${record.source} · 移动 ${record.entries.length} 项至${groupLabel(record)}，跳过 ${record.skipped} 项`;
-          heading.append(time, description);
+          heading.append(historyTime(record.time), description);
           const entries = document.createElement('ul');
-          for (const text of record.entries) {
+          for (const entry of record.entries) {
             const item = document.createElement('li');
-            item.textContent = text;
+            item.textContent = describe(entry.before);
             entries.appendChild(item);
           }
           row.append(heading, entries);
+          appendUndo(row, heading, record);
           list.appendChild(row);
         }
       }
@@ -1911,6 +2856,7 @@
           ...Array.from(options, ([value, label]) => settingsOption(value, label)));
         target.value = 'all';
         renderHistory(message);
+        undoLog.render();
       }
 
       function dismiss() {
@@ -1921,8 +2867,9 @@
       target.addEventListener('change', () => renderHistory());
       erase.addEventListener('click', () => {
         if (!records.length || !current() || account !== storageKey() || owner !== authEpoch) return;
+        pendingUndo?.close();
         if (cancel.hidden) {
-          feedback.textContent = `将清空本页全部 ${records.length} 批历史，包括其他目标分组。分享库保持不变。`;
+          feedback.textContent = `将清空本页全部 ${records.length} 批历史，包括其他目标分组。撤销记录也会清空。分享库保持不变。`;
           erase.textContent = '确认清空分组历史';
           cancel.hidden = cancel.disabled = false;
           cancel.focus();
@@ -1934,14 +2881,19 @@
       });
       cancel.addEventListener('click', dismiss);
       box.addEventListener('keydown', event => {
-        if (cancel.hidden || event.key !== 'Escape' || event.isComposing) return;
+        if ((!pendingUndo && cancel.hidden) || event.key !== 'Escape' || event.isComposing) return;
         event.preventDefault();
         event.stopPropagation();
-        dismiss();
+        if (!pendingUndo) return dismiss();
+        const { trigger, close } = pendingUndo;
+        close('已取消撤销。');
+        trigger.focus();
       });
-      box.addEventListener('toggle', () => { if (!box.open && !cancel.hidden) renderHistory(); });
+      box.addEventListener('toggle', () => { if (!box.open && (pendingUndo || !cancel.hidden)) renderHistory(); });
       return {
+        invalidate() { pendingUndo?.close(); },
         sync() {
+          pendingUndo?.close();
           if (!key || account !== key || owner !== authEpoch || !items.length) {
             account = key;
             owner = authEpoch;
@@ -1951,8 +2903,9 @@
           } else if (!cancel.hidden) renderHistory();
         },
         add(group, source, changes, skipped) {
+          const entries = changes.map(before => ({ before, after: items.find(item => identity(item) === identity(before)) }));
           records.unshift({ time: new Date().toISOString(), group, source: sources.get(source) || '全部来源',
-            entries: changes.map(describe), skipped });
+            entries, skipped });
           if (records.length > historyLimit) records.pop();
           refresh();
         },
@@ -2028,6 +2981,7 @@
       }
 
       function revise() {
+        history.invalidate();
         cancelRemoval();
         updateChecks();
       }
@@ -2128,6 +3082,7 @@
       status.textContent = message;
     }
     function stage(source, item) {
+      history.invalidate();
       batch.invalidate();
       candidate = item && { source, ...orderedAlertFields(item) };
       save.textContent = candidate ? `收录分享码（${sources.get(source)}）` : '收录当前分享码';
@@ -2174,9 +3129,11 @@
       history.sync();
     }
     function load(message) {
+      const previous = key && key === storageKey() ? items : [];
       key = storageKey();
       store = key ? settingsList(key, valid) : null;
-      items = store?.read() || [];
+      items = (store?.read() || []).map(row => previous.find(item => identity(item) === identity(row) &&
+        item.time === row.time && item.group === row.group) || row);
       filter.value = 'all';
       stage();
       render(message, '', 'all');
@@ -2240,6 +3197,7 @@
       if (!ready() || !items.length) return;
       const item = selected();
       if (!all && !item) return;
+      history.invalidate();
       const target = all ? clear : remove;
       const token = all ? 'all' : identity(item);
       if (pending !== token) {
@@ -3505,6 +4463,7 @@
     element('settingsAuditPolicy')?.querySelector('.settings-reminder-transfer')?.remove();
     policy?.reminder?.remove();
     policy = null;
+    chartShareMetricState = null;
     alertTemplateKey = '';
     alertTemplateSnapshot = null;
     customAlertTemplate = { fields: [...alertPeriodFields], delta: [...alertDeltaFields] };

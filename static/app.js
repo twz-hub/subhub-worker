@@ -3229,7 +3229,7 @@ document.addEventListener('keydown', e => {
   const admin = typeof isAdmin === 'function' ? isAdmin() : true;
   const map = admin
     ? { '1': 'dashboard', '2': 'nodes', '3': 'import', '4': 'sub', '5': 'settings' }
-    : { '1': 'my-home', '2': 'my-subscription', '3': 'my-nodes', '4': 'my-tools', '5': 'my-account' };
+    : { '1': 'my-subscription', '2': 'my-home', '3': 'my-nodes', '4': 'my-tools', '5': 'my-account' };
   if (!map[e.key] || !$('#authMask').hidden) return;
   if (typeof isAdmin === 'function' && !isAdmin() && ADMIN_PAGES.has(map[e.key])) return;
   for (const id of ['modalMask', 'detailMask', 'previewMask', 'backupMask', 'selfSecurityMask']) {
