@@ -8,7 +8,8 @@
 }
 .import-templates summary { cursor: pointer; font-weight: 650; }
 #templateActive { margin-inline-start: 8px; color: var(--text-dim); font-weight: 400; }
-#importModeTabs:has(#importTabUrl[aria-selected="true"]) + .import-templates { display: none; }
+#importModeTabs:has(#importTabUrl[aria-selected="true"]) + .import-templates,
+#importModeTabs:has(#importTabUrl[aria-selected="true"]) + .import-templates + .template-trend-notice { display: none; }
 .template-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
@@ -185,9 +186,24 @@ body.light .template-warning { color: #814200; }
 #templateBatchTrendPlanOptions label { display: grid; min-width: 0; gap: .25rem; }
 #templateBatchTrendPlanStatus { color: var(--text); }
 #templateBatchTrendExportStatus:empty, #templateBatchTrendPlanStatus:empty { display: none; }
+.template-trend-notice:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .75rem;
+  margin-block: 0 1rem;
+  padding: .75rem;
+  background: var(--panel-strong);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+.template-trend-notice p { flex: 1 1 18rem; min-width: 0; margin: 0; line-height: 1.6; }
+.template-trend-notice :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 420px) {
   .template-batch-trend-actions { display: grid; grid-template-columns: minmax(0, 1fr); }
   .template-batch-trend-actions button { width: 100%; }
+  .template-trend-notice .template-batch-trend-actions { flex: 1 1 100%; }
 }
 @media (forced-colors: active) {
   #templateBatchTrendBars i { background: CanvasText; forced-color-adjust: none; }

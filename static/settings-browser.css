@@ -151,10 +151,28 @@
 .settings-reminder-history li { padding-block: .5rem; border-block-end: 1px solid var(--border); }
 .settings-reminder-history li span { display: block; font-size: .875rem; margin-block-start: .25rem; }
 .settings-reminder-history button { max-width: 100%; white-space: normal; }
+.settings-decision-exports { border-block-start: 1px solid var(--border); padding-block-start: .5rem; }
+.settings-decision-exports span { flex: 1 1 100%; font-size: .875rem; }
+.settings-decision-exports button { flex: 1 1 9rem; min-width: 0; }
 .settings-reminder-history .select, .settings-alert-presets .input { min-height: 44px; flex: 1 1 12rem; min-width: 0; max-width: 100%; }
 .settings-alert-presets .settings-alert-preset-columns { flex: 1 0 100%; min-width: 0; white-space: normal; }
 .settings-alert-presets :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-alert-presets [role="status"]:empty, .settings-reminder-history [role="status"]:empty { margin: 0; }
+.settings-preset-sharing { border-inline-start: 3px solid var(--accent); padding-inline-start: .75rem; }
+.settings-preset-sharing p { font-size: .875rem; margin-block: .375rem; }
+.settings-preset-sharing label { display: block; margin-block-start: .75rem; }
+.settings-preset-sharing textarea.input {
+  box-sizing: border-box;
+  width: 100%;
+  margin-block-start: .375rem;
+  min-height: 4.5rem;
+  resize: vertical;
+  font-family: monospace;
+  overflow-wrap: anywhere;
+}
+.settings-preset-sharing textarea[readonly] { background: var(--bg); }
+.settings-preset-sharing textarea[hidden] { display: none; }
+.settings-preset-sharing [role="status"] { white-space: normal; overflow-wrap: anywhere; }
 .settings-audit-presets button[aria-pressed="true"] {
   border-color: var(--accent);
   font-weight: 700;

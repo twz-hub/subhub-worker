@@ -536,11 +536,19 @@
       if (data?.schema !== REPORT_TEMPLATE_LIBRARY_SCHEMA || Object.keys(data).length !== 2 ||
           !Array.isArray(data.entries) || data.entries.length > REPORT_TEMPLATE_LIBRARY_LIMIT) return null;
       const names = new Set();
+      const groups = new Map();
       for (const entry of data.entries) {
         const name = safeReportTemplateName(entry?.name);
-        if (!name || name !== entry.name || Object.keys(entry).some(field => !['name', 'template', 'favorite'].includes(field)) ||
+        if (!name || name !== entry.name || Object.keys(entry).some(field => !['name', 'template', 'favorite', 'group'].includes(field)) ||
             (entry.favorite !== undefined && typeof entry.favorite !== 'boolean') ||
             !REPORT_TEMPLATES.has(entry.template) || names.has(name.toLowerCase())) return null;
+        if (entry.group !== undefined) {
+          const group = safeReportTemplateName(entry.group);
+          if (!entry.favorite || !group || group !== entry.group) return null;
+          const id = group.toLowerCase();
+          if (groups.has(id) && groups.get(id) !== group) return null;
+          groups.set(id, group);
+        }
         names.add(name.toLowerCase());
       }
       return data.entries;
@@ -581,7 +589,14 @@
     favorites.dataset.sourceCardRead = 'share-template-favorites-only';
     favorites.setAttribute('aria-label', '仅看收藏');
     favorites.setAttribute('aria-describedby', results.id);
-    filters.append(searchLabel, clearSearch, favorites);
+    const groupFilterLabel = create('label');
+    groupFilterLabel.textContent = '筛选收藏分组';
+    const groupFilter = create('select');
+    groupFilter.className = 'input';
+    groupFilter.dataset.sourceCardRead = 'share-template-group-filter';
+    groupFilter.setAttribute('aria-describedby', results.id);
+    groupFilterLabel.appendChild(groupFilter);
+    filters.append(searchLabel, clearSearch, favorites, groupFilterLabel);
     const selectLabel = create('label');
     selectLabel.textContent = '选择本机模板';
     const list = create('select');
@@ -601,6 +616,22 @@
     const status = create('span');
     status.id = `source-card-library-status-${++groupSequence}`;
     status.setAttribute('role', 'status');
+    const grouping = create('div');
+    grouping.className = 'source-card-template-grouping';
+    const groupLabel = create('label');
+    groupLabel.textContent = '星标模板分组（最多 40 字）';
+    const suggestions = create('datalist');
+    suggestions.id = `source-card-library-groups-${++groupSequence}`;
+    const groupName = create('input');
+    groupName.type = 'text';
+    groupName.className = 'input';
+    groupName.maxLength = 40;
+    groupName.autocomplete = 'off';
+    groupName.placeholder = '输入新组名或选择已有组';
+    groupName.dataset.sourceCardRead = 'share-template-group-name';
+    groupName.setAttribute('list', suggestions.id);
+    groupName.setAttribute('aria-describedby', status.id);
+    groupLabel.appendChild(groupName);
     const actions = create('div');
     const action = (kind, label, callback) => {
       const button = create('button');
@@ -614,8 +645,7 @@
         if (removing && button !== remove) resetDeletion();
         const fresh = readReportTemplateLibrary(key);
         if (!fresh || JSON.stringify(fresh) !== JSON.stringify(entries)) {
-          entries = fresh;
-          render('', '本机模板库已更改，操作已取消。请核对最新列表后重试。');
+          load(fresh, '', '本机模板库已更改，操作已取消。请核对最新列表后重试。');
           return;
         }
         const entry = selected();
@@ -639,6 +669,12 @@
       }
     });
     favorite.setAttribute('aria-label', '星标收藏所选模板');
+    const assign = action('library-group', '移入分组', entry => {
+      const group = targetGroup();
+      if (group) move(entry, group);
+    });
+    const ungroup = action('library-ungroup', '移回未分组', entry => move(entry, ''));
+    grouping.append(groupLabel, suggestions, assign, ungroup);
     const remove = action('library-delete', '删除所选模板', entry => {
       if (removing === entry) {
         if (write(entries.filter(item => item !== entry), '', `已删除本机模板“${entry.name}”。`)) {
@@ -667,8 +703,8 @@
       if (preview) save(preview.template);
     });
     actions.append(favorite, use, share, remove, cancel);
-    library.append(legend, filters, results, selectLabel, actions, nameLabel, saveCurrent, saveImport, status);
-    let entries = readReportTemplateLibrary(key);
+    library.append(legend, filters, results, selectLabel, actions, grouping, nameLabel, saveCurrent, saveImport, status);
+    let entries;
     let visible = [];
     let favoritesOnly = false;
     let removing;
@@ -676,6 +712,23 @@
     let hasPreview = false;
     const selected = () => visible.find(entry => entry.name === list.value);
     const existing = value => entries?.find(entry => entry.name.toLowerCase() === value.toLowerCase());
+    const groupKey = group => group ? `group:${group}` : 'ungrouped';
+
+    function targetGroup() {
+      const group = safeReportTemplateName(groupName.value);
+      return entries?.find(entry => entry.group?.toLowerCase() === group.toLowerCase())?.group || group;
+    }
+
+    function move(entry, group) {
+      if (!entry.favorite || group === (entry.group || '')) return;
+      const updated = { name: entry.name, template: entry.template, favorite: true };
+      if (group) updated.group = group;
+      const next = entries.map(item => item === entry ? updated : item);
+      const message = `已将“${entry.name}”移${group ? `入“${group}”` : '回未分组'}。`;
+      if (write(next, entry.name, message, name.value)) {
+        (selected() ? groupName : list.disabled ? groupFilter : list).focus();
+      }
+    }
 
     function resetDeletion() {
       if (removing) status.textContent = '';
@@ -691,7 +744,7 @@
       const hiddenDuplicate = Boolean(duplicate && !visible.includes(duplicate));
       const locked = library.disabled || !entries;
       const entry = selected();
-      name.disabled = search.disabled = favorites.disabled = locked;
+      name.disabled = search.disabled = favorites.disabled = groupFilter.disabled = locked;
       clearSearch.disabled = locked || !search.value;
       favorites.setAttribute('aria-pressed', String(favoritesOnly));
       favorites.textContent = favoritesOnly ? '★ 仅看收藏' : '☆ 仅看收藏';
@@ -699,36 +752,65 @@
       share.disabled = remove.disabled = favorite.disabled = locked || !entry;
       favorite.setAttribute('aria-pressed', String(Boolean(entry?.favorite)));
       favorite.textContent = entry?.favorite ? '★ 取消星标收藏' : '☆ 星标收藏';
+      const group = targetGroup();
+      groupName.disabled = locked || !entry?.favorite;
+      assign.disabled = groupName.disabled || !group || entry.group === group;
+      ungroup.disabled = groupName.disabled || !entry.group;
       use.disabled = share.disabled || !canApply;
       saveCurrent.disabled = locked || !title || hiddenDuplicate;
       saveCurrent.textContent = duplicate ? '用当前模板更新同名模板' : '保存当前模板';
       saveImport.disabled = saveCurrent.disabled || !hasPreview;
       saveImport.textContent = duplicate ? '用预览模板更新同名模板' : '按上方名称保存预览模板';
+      if (groupName.value && !group) return '请输入 1–40 字的组名，不能包含控制字符。';
       if (name.value && !title) return '请输入 1–40 字的名称，不能包含控制字符。';
       if (hiddenDuplicate) return '同名模板已被隐藏，请调整筛选条件再更新。';
       return '';
     }
 
-    function render(selection, message, draft = selection) {
+    function option(value, label) {
+      const item = create('option');
+      item.value = value;
+      item.textContent = label;
+      return item;
+    }
+
+    function load(next, selection, message, draft = selection) {
+      entries = next;
+      const activeGroup = groupFilter.value || '';
+      const groups = new Map((entries || []).filter(entry => entry.group).map(entry => [groupKey(entry.group), entry.group]));
+      groupFilter.replaceChildren(option('', '不限分组'), option('ungrouped', '未分组收藏'));
+      suggestions.replaceChildren();
+      for (const [value, group] of groups) {
+        groupFilter.appendChild(option(value, `分组 · ${group}`));
+        suggestions.appendChild(option(group, group));
+      }
+      if (activeGroup && activeGroup !== 'ungrouped' && !groups.has(activeGroup)) {
+        groupFilter.value = '';
+        render('', `${message}原分组已为空，已解除分组筛选。`, draft === selection ? '' : draft);
+      } else {
+        groupFilter.value = activeGroup;
+        render(selection, message, draft);
+      }
+    }
+
+    function render(selection, message, draft, groupDraft) {
       const query = search.value.normalize('NFC').trim().toLowerCase();
       visible = (entries || []).filter(entry => (!favoritesOnly || entry.favorite) &&
+        (!groupFilter.value || groupKey(entry.group) === groupFilter.value) &&
         (entry.name.toLowerCase().includes(query) || entry.template.includes(query) || REPORT_TEMPLATES.get(entry.template).label.includes(query)));
       legend.textContent = `本机模板库 · ${entries?.length || 0}/${REPORT_TEMPLATE_LIBRARY_LIMIT}`;
       if (!entries?.length) results.textContent = entries ? '模板库为空，请先保存模板。' : '';
       else if (visible.length) results.textContent = `显示 ${visible.length}/${entries.length} 项`;
-      else results.textContent = favoritesOnly && !query ? '暂无星标收藏，请关闭“仅看收藏”后选择模板加星。' : '没有匹配的模板，请调整筛选条件。';
-      const placeholder = create('option');
-      placeholder.value = '';
-      placeholder.textContent = visible.length ? '请选择' : entries?.length ? '无匹配模板' : '暂无模板';
-      list.replaceChildren(placeholder);
+      else results.textContent = favoritesOnly && !query && !groupFilter.value ? '暂无星标收藏，请关闭“仅看收藏”后选择模板加星。' : '没有匹配的模板，请调整筛选条件。';
+      list.replaceChildren(option('', visible.length ? '请选择' : entries?.length ? '无匹配模板' : '暂无模板'));
       for (const entry of visible) {
-        const option = create('option');
-        option.value = entry.name;
-        option.textContent = `${entry.favorite ? '★ ' : ''}${entry.name} · ${REPORT_TEMPLATES.get(entry.template).label}`;
-        list.appendChild(option);
+        const label = `${entry.favorite ? '★ ' : ''}${entry.name} · ${REPORT_TEMPLATES.get(entry.template).label}`;
+        list.appendChild(option(entry.name, entry.group ? `${label} · ${entry.group}` : label));
       }
       list.value = visible.some(entry => entry.name === selection) ? selection : '';
       name.value = draft === selection ? list.value : draft;
+      const entry = selected();
+      groupName.value = entry?.favorite ? groupDraft ?? entry.group ?? '' : '';
       const warning = sync();
       status.textContent = entries ? message || warning : '本机模板库不可用或格式无效，已锁定以保护原数据。仍可直接分享和应用模板。';
     }
@@ -741,8 +823,7 @@
         status.textContent = '无法写入本机模板库。请检查浏览器存储权限与容量，原模板未更改。';
         return false;
       }
-      entries = next;
-      render(selection, message, draft);
+      load(next, selection, message, draft);
       return true;
     }
 
@@ -755,14 +836,13 @@
         status.textContent = `最多保存 ${REPORT_TEMPLATE_LIBRARY_LIMIT} 项，请先删除一项。`;
         return;
       }
-      const updated = { name: title, template };
-      if (duplicate?.favorite) updated.favorite = true;
+      const updated = { ...duplicate, name: title, template };
       const next = duplicate ? entries.map(entry => entry === duplicate ? updated : entry) : [...entries, updated];
       const message = `已${duplicate ? '更新' : '收藏'}“${title}” · ${REPORT_TEMPLATES.get(template).label}。`;
       write(next, title, duplicate ? message : `${message}新模板未加星，可选择后点“星标收藏”。`);
     }
 
-    const filter = () => render(selected()?.name || '', '', name.value);
+    const filter = () => render(selected()?.name || '', '', name.value, groupName.value);
     search.addEventListener('input', filter);
     clearSearch.addEventListener('click', () => {
       search.value = '';
@@ -771,14 +851,21 @@
     });
     favorites.addEventListener('click', () => {
       favoritesOnly = !favoritesOnly;
+      if (!favoritesOnly) groupFilter.value = '';
+      filter();
+    });
+    groupFilter.addEventListener('change', () => {
+      if (groupFilter.value) favoritesOnly = true;
       filter();
     });
     list.addEventListener('change', () => {
       list.value = name.value = selected()?.name || '';
+      groupName.value = selected()?.group || '';
       status.textContent = '';
       sync();
     });
     name.addEventListener('input', () => { status.textContent = sync(); });
+    groupName.addEventListener('input', () => { status.textContent = sync(); });
     library.addEventListener('keydown', event => {
       if (event.isComposing) return;
       if (event.target === search && event.key === 'Enter') {
@@ -786,13 +873,18 @@
         if (!list.disabled) list.focus();
         return;
       }
-      if (event.key !== 'Escape' || (!removing && (event.target !== search || !search.value))) return;
+      if (event.key !== 'Escape') return;
+      const revertGroup = event.target === groupName && groupName.value !== (selected()?.group || '');
+      if (!removing && !revertGroup && (event.target !== search || !search.value)) return;
       event.preventDefault();
       event.stopPropagation();
       if (removing) cancel.click();
-      else clearSearch.click();
+      else if (revertGroup) {
+        groupName.value = selected()?.group || '';
+        status.textContent = sync();
+      } else clearSearch.click();
     });
-    render('', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
+    load(readReportTemplateLibrary(key), '', '名称仅保留在当前账号的浏览器中，不随分享码发送。');
     return {
       library,
       refresh(locked, matched, preview) {
@@ -927,7 +1019,7 @@
     const shareSummary = create('summary');
     shareSummary.textContent = '分享报告模板';
     const shareHelp = create('p');
-    shareHelp.textContent = '本机模板库按账号隔离，最多保存 12 项，仅记录名称、内置模板编号和收藏星标。分享码仅含模板配置，不含名称、星标、快照、分组名称或来源数据。';
+    shareHelp.textContent = '本机模板库按账号隔离，最多保存 12 项，仅记录名称、内置模板编号、星标和收藏分组。取消星标会移出分组，空组自动消失。分享码仅含模板配置，不含名称、星标、快照、分组名称或来源数据。';
     const createShareCode = create('button');
     createShareCode.type = 'button';
     createShareCode.className = 'btn btn-ghost btn-sm';

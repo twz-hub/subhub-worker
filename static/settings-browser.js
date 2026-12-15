@@ -42,6 +42,7 @@
   const alertPeriodFields = ['period', 'start_utc', 'end_exclusive_utc', 'covered_units', 'records', 'alerts', 'alert_percent'];
   const alertDeltaFields = ['alerts', 'percentage_points'];
   const alertTemplateSchema = 'subhub.settings-alert-export-template.v1';
+  const alertPresetPrefix = 'subhub-alert-fields.v1:';
   let alertTemplateKey = '', alertTemplateSnapshot = null;
   let customAlertTemplate = { fields: [...alertPeriodFields], delta: [...alertDeltaFields] };
   const defaultAlerts = Object.freeze({ threshold: 3, quiet: false, start: '22:00', end: '07:00' });
@@ -307,6 +308,25 @@
         !value.fields.length || value.fields.length > alertPeriodFields.length || value.delta.length > alertDeltaFields.length ||
         new Set(value.fields).size !== value.fields.length || new Set(value.delta).size !== value.delta.length) return false;
     return value.fields.every(field => alertPeriodFields.includes(field)) && value.delta.every(field => alertDeltaFields.includes(field));
+  }
+
+  function alertPresetCode(item) {
+    return alertPresetPrefix + item.fields.join(',') + '|' + item.delta.join(',');
+  }
+
+  function readAlertPresetCode(value) {
+    if (value.length > 256) return null;
+    const text = value.trim();
+    if (!text.startsWith(alertPresetPrefix)) return null;
+    const parts = text.slice(alertPresetPrefix.length).split('|');
+    if (parts.length !== 2) return null;
+    const fields = parts[0].split(',');
+    const delta = parts[1] ? parts[1].split(',') : [];
+    if (!validAlertFields({ fields, delta })) return null;
+    return {
+      fields: alertPeriodFields.filter(field => fields.includes(field)),
+      delta: alertDeltaFields.filter(field => delta.includes(field)),
+    };
   }
 
   function loadAlertTemplate() {
@@ -609,6 +629,26 @@
     return option;
   }
 
+  function reminderDecisionFile(rows, filter, format) {
+    const entries = rows.map(row => ({
+      time_utc: new Date(row.time).toISOString(),
+      field: row.field,
+      before_seconds: Number(row.before),
+      incoming_seconds: Number(row.incoming),
+      decision: row.decision,
+      result_seconds: Number(row.decision === 'local' ? row.before : row.incoming),
+    }));
+    if (format === 'json') return JSON.stringify({
+      schema: 'subhub.reminder-decisions.v1', exportedAt: new Date().toISOString(), filter, entries,
+    }, null, 2);
+    const columns = Object.keys(entries[0]);
+    const lines = entries.map(entry => columns.map(key => {
+      const text = String(entry[key]);
+      return /^[=+@-]/.test(text) ? `'${text}` : text;
+    }).join(','));
+    return `\ufeff${columns.join(',')}\r\n${lines.join('\r\n')}\r\n`;
+  }
+
   function mountReminderHistory(box, active, isCurrent) {
     const limit = 20;
     const key = `subhub.reminder-decisions.v1.${encodeURIComponent(active.accountId)}`;
@@ -643,14 +683,49 @@
     const list = document.createElement('ol');
     list.setAttribute('aria-label', '偏好冲突解决记录');
     list.tabIndex = 0;
-    history.append(title, hint, retain, controls, notice, list);
+    const exports = document.createElement('div');
+    exports.className = 'settings-audit-controls settings-decision-exports';
+    const scope = document.createElement('span');
+    scope.id = 'settingsDecisionExportScope';
+    exports.appendChild(scope);
+    const downloads = ['csv', 'json'].map(format => {
+      const button = settingsButton(`导出取舍 ${format.toUpperCase()}`);
+      button.dataset.decisionExport = format;
+      button.setAttribute('aria-describedby', scope.id);
+      button.addEventListener('click', () => download(format));
+      exports.appendChild(button);
+      return button;
+    });
+    const result = document.createElement('p');
+    result.setAttribute('role', 'status');
+    history.append(title, hint, retain, controls, notice, list, exports, result);
     box.appendChild(history);
     let rows = store.read(), unsaved = false;
     const unavailable = '无法读取本机取舍记录，原存档未更改。新记录仅在本页可见。';
     const failed = '未保存取舍记录，请检查本机存储或其他标签页的修改。提醒偏好不受影响。';
 
+    function visibleRows() {
+      return rows.filter(row => filter.value === 'all' || row.decision === filter.value);
+    }
+
+    function download(format) {
+      if (!isCurrent() || auditBusy() || !cancel.hidden) return;
+      const visible = visibleRows();
+      if (!visible.length) return;
+      if (store.saved && !store.current()) {
+        result.textContent = '本机存档已变化或暂时无法读取，请核对最新记录后导出。';
+        return;
+      }
+      try {
+        downloadAuditFile('reminder-decisions', reminderDecisionFile(visible, filter.value, format), format);
+        result.textContent = `已请求下载 ${visible.length} 项取舍记录（${format.toUpperCase()}），不含账号和文件名。`;
+      } catch {
+        result.textContent = '无法下载取舍记录，请检查浏览器下载权限后重试。';
+      }
+    }
+
     function render(message = '') {
-      const visible = rows.filter(row => filter.value === 'all' || row.decision === filter.value);
+      const visible = visibleRows();
       const state = unsaved ? '有记录未保存' : store.saved ? '本机保存' : '仅本页';
       title.textContent = `偏好冲突解决记录 · ${visible.length}/${rows.length} 项 · ${state}`;
       remember.checked = store.saved;
@@ -659,6 +734,9 @@
       clear.textContent = '清空全部记录';
       cancel.hidden = true;
       retry.hidden = !unsaved;
+      scope.textContent = `导出当前筛选的 ${visible.length} 项记录${unsaved ? '（含本页未保存的取舍）' : ''}。时间为 UTC，0 秒表示关闭。`;
+      result.textContent = '';
+      for (const button of downloads) button.disabled = !visible.length;
       notice.textContent = message || (unsaved ? failed : !store.available ? unavailable : !visible.length ? '当前没有符合条件的记录。' : '');
       list.hidden = !visible.length;
       list.replaceChildren();
@@ -694,6 +772,8 @@
       if (cancel.hidden) {
         cancel.hidden = false;
         clear.textContent = '确认清空';
+        result.textContent = '';
+        for (const button of downloads) button.disabled = true;
         notice.textContent = `将清空全部 ${rows.length} 项取舍记录，包含筛选外的记录。提醒偏好保持不变。`;
         return;
       }
@@ -1300,6 +1380,112 @@
     comparison.presets.load();
   }
 
+  function mountPresetSharing(box, comparison, { ready, current, selected, reset, applyFields }) {
+    const panel = document.createElement('details');
+    panel.className = 'settings-preset-sharing';
+    const title = document.createElement('summary');
+    title.textContent = '分享与接收字段预设';
+    const help = document.createElement('p');
+    help.id = 'settingsPresetShareHelp';
+    help.textContent = '分享码仅含周期和差值字段。接收后先预览，再套用到当前导出。如需保留，可在上方命名保存。';
+    const copy = settingsButton('复制所选预设分享码');
+    const outgoing = document.createElement('textarea');
+    outgoing.className = 'input';
+    outgoing.rows = 2;
+    outgoing.readOnly = true;
+    outgoing.setAttribute('aria-label', '所选预设的只读分享码');
+    const label = document.createElement('label');
+    label.textContent = '接收分享码';
+    const incoming = document.createElement('textarea');
+    incoming.className = 'input';
+    incoming.rows = 2;
+    incoming.autocomplete = 'off';
+    incoming.spellcheck = false;
+    incoming.placeholder = `粘贴以 ${alertPresetPrefix} 开头的分享码`;
+    incoming.setAttribute('aria-describedby', help.id);
+    label.appendChild(incoming);
+    const read = settingsButton('预览分享字段');
+    const discard = settingsButton('清除分享码');
+    const actions = document.createElement('div');
+    actions.className = 'settings-audit-controls';
+    actions.append(read, discard);
+    const preview = document.createElement('p');
+    preview.id = 'settingsPresetSharePreview';
+    preview.setAttribute('role', 'status');
+    const apply = settingsButton('套用预览字段');
+    apply.setAttribute('aria-describedby', preview.id);
+    panel.append(title, help, copy, outgoing, label, actions, preview, apply);
+    box.appendChild(panel);
+
+    let plan, request = 0;
+    const draft = () => selectedAlertTemplate('custom', comparison);
+    function invalidate(clear = false) {
+      request++;
+      plan = null;
+      apply.disabled = true;
+      outgoing.hidden = true;
+      outgoing.value = '';
+      preview.textContent = '';
+      if (clear) incoming.value = '';
+      read.disabled = discard.disabled = !incoming.value;
+    }
+    copy.addEventListener('click', async () => {
+      if (!ready()) return;
+      const item = selected();
+      if (!item) return;
+      reset();
+      const ticket = request;
+      const code = alertPresetCode(item);
+      outgoing.value = code;
+      outgoing.hidden = false;
+      discard.disabled = false;
+      try {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (request === ticket && current()) preview.textContent = '已复制分享码，仅包含字段标识。';
+      } catch {
+        if (request !== ticket || !current()) return;
+        outgoing.focus();
+        outgoing.select();
+        preview.textContent = '浏览器未允许复制，请手动复制已选中的分享码。';
+      }
+    });
+    incoming.addEventListener('input', () => reset());
+    discard.addEventListener('click', () => {
+      incoming.value = '';
+      reset();
+      incoming.focus();
+    });
+    read.addEventListener('click', () => {
+      if (!current()) return;
+      reset();
+      const item = readAlertPresetCode(incoming.value);
+      if (!item) {
+        preview.textContent = '分享码无效。请检查版本、字段名称和重复项，至少需要一个周期字段。';
+        return;
+      }
+      const before = draft();
+      const previous = alertComparisonColumns(before);
+      const next = alertComparisonColumns(item);
+      const added = next.filter(column => !previous.includes(column));
+      const removed = previous.filter(column => !next.includes(column));
+      plan = { code: incoming.value, before: alertPresetCode(before), item };
+      preview.textContent = `预览列 ${next.join(', ')}。` +
+        (added.length || removed.length ? `新增 ${added.join(', ') || '无'}。移除 ${removed.join(', ') || '无'}。` : '与当前勾选一致。');
+      apply.disabled = false;
+    });
+    apply.addEventListener('click', () => {
+      if (!current() || !plan) return;
+      if (plan.code !== incoming.value || plan.before !== alertPresetCode(draft())) {
+        reset();
+        preview.textContent = '分享码或勾选已变化，请重新预览。';
+        return;
+      }
+      incoming.value = '';
+      applyFields(plan.item, '已套用分享字段，可命名保存为本机预设。');
+    });
+    return { invalidate, select(item) { copy.disabled = !item; } };
+  }
+
   function mountAlertPresets(comparison) {
     const limit = 8;
     const box = document.createElement('details');
@@ -1343,7 +1529,9 @@
       validName(item.name) && validAlertFields(item)) && new Set(rows.map(item => item.name)).size === rows.length;
     const selected = () => items.find(item => item.name === select.value);
     const storageKey = () => sameAuditAccount() ? `subhub.settings-alert-presets.v1.${encodeURIComponent(policy.accountId)}` : '';
-    function reset(message = '') {
+    const sharing = mountPresetSharing(box, comparison, { ready, current, selected, reset, applyFields });
+    function reset(message = '', clearShare = false) {
+      sharing.invalidate(clearShare);
       pendingAction = null;
       save.textContent = '将勾选存为预设';
       remove.textContent = '删除预设';
@@ -1352,11 +1540,12 @@
     }
     function showSelection() {
       const item = selected();
+      sharing.select(item);
       apply.disabled = remove.disabled = !item;
       preview.textContent = item ? alertComparisonColumns(item).join(', ') : '暂无预设，可将当前勾选命名保存。';
     }
     function render(preferred, message) {
-      reset(message);
+      reset(message, true);
       title.textContent = `我的字段预设 · ${items.length}/${limit}`;
       name.value = '';
       name.disabled = save.disabled = !store?.available;
@@ -1372,9 +1561,12 @@
       if (!key) box.open = false;
       render('', key && !store.available ? '无法读取本机字段预设，原存档未更改。' : message);
     }
+    function current() {
+      return key && key === storageKey() && comparison.templateKey === alertTemplateKey &&
+        comparison.report && comparison.picker.value === 'custom' && !auditBusy();
+    }
     function ready() {
-      if (!key || key !== storageKey() || comparison.templateKey !== alertTemplateKey ||
-          !comparison.report || comparison.picker.value !== 'custom' || auditBusy()) return false;
+      if (!current()) return false;
       if (store.current()) return true;
       load('字段预设已变化，请核对最新列表后重试。');
       return false;
@@ -1408,15 +1600,21 @@
       event.stopPropagation();
       cancelAction();
     });
-    apply.addEventListener('click', () => {
-      if (!ready()) return;
-      const item = selected();
-      if (!item) return;
+    function applyFields(item, message) {
       for (const input of comparison.fieldInputs) input.checked = item.fields.includes(input.value);
       for (const input of comparison.deltaInputs) input.checked = item.delta.includes(input.value);
       updateAlertExport(comparison, comparison.report);
       comparison.templateNotice.textContent = '当前导出已使用预设字段，默认模板未改动。';
-      reset(`已套用「${item.name}」。`);
+      reset(message);
+      if (!item.name) {
+        name.value = '';
+        (name.disabled ? comparison.fieldInputs[0] : name).focus();
+      }
+    }
+    apply.addEventListener('click', () => {
+      if (!ready()) return;
+      const item = selected();
+      if (item) applyFields(item, `已套用「${item.name}」。`);
     });
     save.addEventListener('click', () => {
       if (!ready()) return;

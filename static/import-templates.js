@@ -31,6 +31,9 @@
   const trendExportSchema = 'subhub.template-group-trend.v1';
   const trendFormats = new Map([['csv', 'CSV'], ['json', 'JSON']]);
   const trendIntervals = new Map([['5', '每 5 分钟'], ['60', '每小时'], ['1440', '每 24 小时']]);
+  const trendReminders = new Map([
+    ['off', '关闭提醒'], ['0', '仅就绪时'], ['1', '提前 1 分钟'], ['5', '提前 5 分钟'], ['15', '提前 15 分钟'], ['60', '提前 1 小时'],
+  ]);
 
   function validText(value, length) {
     return typeof value === 'string' && value.length <= length &&
@@ -484,7 +487,10 @@
       renderRenewal();
     }
     renderBatchRenewal(now, controls.BatchRenewal.open ? reminder : null);
-    if (trendPlan && !trendPlan.file) next = Math.min(next, trendPlan.dueAt);
+    if (trendPlan && !trendPlan.file) {
+      const remindAt = trendReminderAt();
+      next = Math.min(next, remindAt > now ? remindAt : trendPlan.dueAt);
+    }
     if (previewedShare) {
       const { template, expiresAt } = previewedShare;
       const warning = reminder(expiresAt);
@@ -922,6 +928,20 @@
     }
     choice('BatchTrendPlanFormat', '快照格式', trendFormats);
     choice('BatchTrendPlanInterval', '生成周期', trendIntervals);
+    choice('BatchTrendPlanReminder', '页内提醒', trendReminders);
+    add('p', 'BatchTrendPlanReminderHelp', '提前时间须短于生成周期。选择提前提醒时，快照就绪后还会再提醒一次。可随时关闭提醒，计划照常运行。', null, panel);
+    controls.BatchTrendPlanReminder.setAttribute('aria-describedby', 'templateBatchTrendPlanReminderHelp');
+    controls.BatchTrendPlanInterval.addEventListener('change', updateTrendReminderOptions);
+    controls.BatchTrendPlanReminder.addEventListener('change', () => {
+      if (!trendPlan) return;
+      const value = controls.BatchTrendPlanReminder.value;
+      if (!validTrendReminder(value, trendPlan.interval)) {
+        controls.BatchTrendPlanReminder.value = trendPlan.reminder;
+        return;
+      }
+      trendPlan.reminder = value;
+      refreshDeadlines();
+    });
     const actions = add('div', 'BatchTrendPlanActions', '', null, panel);
     actions.className = 'template-batch-trend-actions';
     add('button', 'BatchTrendPlanStart', '启用计划', startTrendPlan, actions)
@@ -935,6 +955,68 @@
       controls.BatchTrendPlanStart.focus();
     }, actions);
     add('p', 'BatchTrendPlanStatus', '', null, panel).setAttribute('role', 'status');
+    const notice = document.createElement('div');
+    controls.BatchTrendPlanNotice = notice;
+    notice.id = 'templateBatchTrendPlanNotice';
+    notice.className = 'template-trend-notice';
+    notice.hidden = true;
+    const message = add('p', 'BatchTrendPlanMessage', '', null, notice);
+    message.setAttribute('role', 'status');
+    message.setAttribute('aria-atomic', 'true');
+    const shortcuts = add('div', 'BatchTrendPlanShortcuts', '', null, notice);
+    shortcuts.className = 'template-batch-trend-actions';
+    add('button', 'BatchTrendPlanJump', '前往导出计划', () => {
+      if (!trendPlan || notice.hidden) return;
+      controls.root.open = controls.BatchRenewal.open = controls.BatchStats.open = true;
+      (trendPlan.file ? controls.BatchTrendPlanDownload : controls.BatchTrendPlanReminder).focus();
+    }, shortcuts).setAttribute('aria-controls', 'templateBatchTrendPlan');
+    add('button', 'BatchTrendPlanDismiss', '收起本次提醒', () => {
+      if (!trendPlan || notice.hidden) return;
+      trendPlan.dismissed = trendPlan.file ? 'ready' : 'soon';
+      refreshDeadlines();
+      const target = !controls.root.open ? controls.Active.parentElement : !controls.BatchRenewal.open ? controls.BatchTitle :
+        !controls.BatchStats.open ? controls.BatchStatsTitle : controls.BatchTrendPlanReminder;
+      target?.focus();
+    }, shortcuts).setAttribute('aria-describedby', 'templateBatchTrendPlanMessage');
+    controls.root.after(notice);
+  }
+
+  function validTrendReminder(value, interval) {
+    return trendReminders.has(value) && (value === 'off' || Number(value) < Number(interval));
+  }
+
+  function updateTrendReminderOptions() {
+    const interval = controls.BatchTrendPlanInterval.value;
+    const select = controls.BatchTrendPlanReminder;
+    for (const option of select.children) option.disabled = !validTrendReminder(option.value, interval);
+    if (!validTrendReminder(select.value, interval)) select.value = '0';
+  }
+
+  function trendReminderAt() {
+    return trendPlan.dueAt - (Number(trendPlan.reminder) || 0) * 60000;
+  }
+
+  function renderTrendReminder(now) {
+    let text = '';
+    if (trendPlan && trendPlan.reminder !== 'off') {
+      const { name, key, format, dueAt, file, dismissed } = trendPlan;
+      const scope = `「${name}」· ${trendMetrics.get(key)} · ${trendFormats.get(format)}`;
+      if (file && dismissed !== 'ready') text = `${scope} 趋势快照已就绪，含 ${file.count} 次记录，请手动下载。`;
+      else if (!file && dismissed !== 'soon' && now >= trendReminderAt()) {
+        text = `${scope} 趋势快照即将生成，计划时间为 ${new Date(dueAt).toLocaleString()}（本机时间）。`;
+      }
+    }
+    const message = controls.BatchTrendPlanMessage;
+    if (message.textContent === text) return;
+    controls.BatchTrendPlanNotice.hidden = !text;
+    const planVisible = controls.root.open && controls.BatchRenewal.open && controls.BatchStats.open;
+    message.setAttribute('aria-live', planVisible && trendPlan?.file ? 'off' : 'polite');
+    message.textContent = text;
+  }
+
+  function trendPlanHint() {
+    if (trendPlan?.file) return ' · 趋势快照待下载';
+    return controls.BatchTrendPlanNotice.hidden ? '' : ' · 趋势快照即将生成';
   }
 
   function recordGroupChange(card, stats, now) {
@@ -1076,6 +1158,7 @@
     const state = currentTrendState();
     const format = controls.BatchTrendPlanFormat.value;
     const interval = controls.BatchTrendPlanInterval.value;
+    const reminder = controls.BatchTrendPlanReminder.value;
     if (!state?.samples.some(sample => sample.total)) {
       controls.BatchTrendPlanStatus.textContent = '当前组暂无可用趋势记录，请核对分组和指标。';
       return;
@@ -1084,13 +1167,18 @@
       controls.BatchTrendPlanStatus.textContent = '请选择快照格式和生成周期。';
       return;
     }
+    if (!validTrendReminder(reminder, interval)) {
+      controls.BatchTrendPlanStatus.textContent = '请选择有效的页内提醒，提前时间须短于生成周期。';
+      return;
+    }
     const { account, folder, name, key } = state;
-    trendPlan = { account, folder, name, key, format, interval };
+    trendPlan = { account, folder, name, key, format, interval, reminder };
     scheduleTrendSnapshot('已启用计划。');
   }
 
   function scheduleTrendSnapshot(message) {
     trendPlan.file = null;
+    trendPlan.dismissed = null;
     trendPlan.dueAt = Date.now() + Number(trendPlan.interval) * 60000;
     const { name, key, format, interval, dueAt } = trendPlan;
     controls.BatchTrendPlanStatus.textContent = `${message}「${name}」· ${trendMetrics.get(key)} · ${trendFormats.get(format)} · ${trendIntervals.get(interval)}，下次生成于 ${new Date(dueAt).toLocaleString()}（本机时间）。`;
@@ -1127,6 +1215,7 @@
     controls.BatchTrendPlanStart.disabled = empty || !!trendPlan;
     controls.BatchTrendPlanCancel.disabled = !trendPlan;
     controls.BatchTrendPlanDownload.disabled = !trendPlan?.file;
+    renderTrendReminder(now);
   }
 
   function downloadTrendSnapshot() {
@@ -1212,8 +1301,7 @@
     }
     refreshTrendPlan(now);
     const all = totals.get('all');
-    const title = `分组统计 · 可续期 ${all.total - all.skipped} · 24 小时内到期 ${all.soon} · 已过期 ${all.expired}` +
-      (trendPlan?.file ? ' · 趋势快照待下载' : '');
+    const title = `分组统计 · 可续期 ${all.total - all.skipped} · 24 小时内到期 ${all.soon} · 已过期 ${all.expired}` + trendPlanHint();
     if (controls.BatchStatsTitle.textContent !== title) controls.BatchStatsTitle.textContent = title;
   }
 
@@ -1408,6 +1496,9 @@
       trendPlan = null;
       controls.BatchTrendPlanFormat.value = 'csv';
       controls.BatchTrendPlanInterval.value = '60';
+      controls.BatchTrendPlanReminder.value = '0';
+      updateTrendReminderOptions();
+      renderTrendReminder();
       controls.BatchTrendPlanFormat.disabled = controls.BatchTrendPlanInterval.disabled = false;
       controls.BatchTrendPlanStart.disabled = controls.BatchTrendPlanCancel.disabled = controls.BatchTrendPlanDownload.disabled = true;
       controls.BatchTrendPlanStatus.textContent = '';
@@ -1471,8 +1562,7 @@
       if (text.textContent !== content) text.textContent = content;
       text.className = warning ? 'template-warning' : '';
     }
-    controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}` +
-      (trendPlan?.file ? ' · 趋势快照待下载' : '');
+    controls.BatchTitle.textContent = `批量续期 · 本页限时码 ${batchShares.length}/${limit}` + trendPlanHint();
     controls.BatchAll.textContent = available && checked === available ? '取消全选' : '全选可续期';
     controls.BatchAll.disabled = !available;
     controls.BatchMove.disabled = !movableShares().length;

@@ -79,8 +79,10 @@
 .source-card-template-library .input { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
 .source-card-template-library > div { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .source-card-template-library > div .btn { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
-.source-card-template-library .source-card-template-filters { align-items: end; }
-.source-card-template-library .source-card-template-filters .btn { flex: 0 1 auto; }
+.source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) { align-items: end; }
+.source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) .btn { flex: 0 1 auto; }
+.source-card-template-library .source-card-template-filters label:where(:last-child) { flex-basis: 165px; }
+.source-card-template-grouping { border-block-end: 1px solid var(--border); padding-block-end: 8px; }
 .source-card-template-library .btn[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); color: var(--text); font-weight: 650; }
 .source-card-template-library [data-source-card-read="share-template-results"] { color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .source-card-template-library > .btn { justify-self: start; max-width: 100%; }
@@ -101,8 +103,8 @@
 @media (max-width: 420px) {
   .source-card-template-library { padding: .625rem; }
   .source-card-template-library > div .btn { flex-basis: 100%; min-height: 44px; }
-  .source-card-template-library .source-card-template-filters label { flex-basis: 100%; }
-  .source-card-template-library .source-card-template-filters .btn { flex: 1 1 auto; }
+  .source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) label { flex-basis: 100%; }
+  .source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) .btn { flex: 1 1 auto; }
   .source-card-template-library input { min-height: 44px; }
   .source-card-template-library > .btn { width: 100%; min-height: 44px; }
 }
