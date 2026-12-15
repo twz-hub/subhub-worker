@@ -28,6 +28,8 @@ test('execution plans page the filtered inventory and serialize only after fresh
   assert.equal(plan.selectedCount, 2);
   assert.deepEqual(plan.selectedNodeIds, ['first']);
   assert.equal(plan.nextOffset, 1);
+  assert.match(plan.snapshot, /^[a-f0-9]{64}$/);
+  assert.equal(plan.nextCursor, `${plan.snapshot}.1`);
   assert.equal(plan.steps.find(step => step.id === 'serialize')?.status, 'pending');
   assert.doesNotMatch(JSON.stringify(plan), /private-password|example\.invalid|Private first/);
 
@@ -40,9 +42,13 @@ test('execution plans page the filtered inventory and serialize only after fresh
   assert.equal(exported.plan.steps.find(step => step.id === 'serialize')?.status, 'complete');
   assert.ok(parsed.outbounds.some(outbound => outbound.server === 'private-password.example.invalid'));
 
-  const secondPage = await buildExportExecutionPlan(inventory, { format: 'links', limit: 1, offset: 1 }, settings);
+  const secondPage = await buildExportExecutionPlan(inventory,
+    { format: 'singbox', limit: 1, offset: 1, cursor: plan.nextCursor }, settings);
   assert.deepEqual(secondPage.selectedNodeIds, ['last']);
   assert.equal(secondPage.nextOffset, null);
+  assert.equal(secondPage.nextCursor, null);
+  await assert.rejects(buildExportExecutionPlan(inventory,
+    { format: 'singbox', limit: 1, offset: 0, cursor: plan.nextCursor }, settings), /续页位置已变化/);
 });
 
 test('lossy conversion requires explicit review and safe plans exclude issue detail', async () => {
@@ -88,15 +94,35 @@ test('blocked, empty, and stale plans fail closed before producing bytes', async
   await assert.rejects(executeExportExecutionPlan([one], { ...original, format: 'clash' }, settings), /参数无效/);
 });
 
+test('continuation cursors reject changed membership or ordering before building the next page', async () => {
+  const inventory = [node('first', trojan()), node('disabled', trojan(), { disabled: true }), node('last', trojan('third'))];
+  const first = await buildExportExecutionPlan(inventory, { format: 'links', limit: 1, offset: 0 }, settings);
+  assert.equal(first.nextCursor, `${first.snapshot}.1`);
+
+  const enabled = inventory.map(row => row.id === 'disabled' ? { ...row, disabled: false } : row);
+  await assert.rejects(buildExportExecutionPlan(enabled,
+    { format: 'links', limit: 1, offset: first.nextOffset!, cursor: first.nextCursor }, settings), /库存或续页位置已变化/);
+
+  await assert.rejects(buildExportExecutionPlan([inventory[2], inventory[0], inventory[1]],
+    { format: 'links', limit: 1, offset: first.nextOffset!, cursor: first.nextCursor }, settings), /库存或续页位置已变化/);
+
+  const changedContents = inventory.map(row => row.id === 'last' ? { ...row, detail: trojan('updated') } : row);
+  const secondPage = await buildExportExecutionPlan(inventory,
+    { format: 'links', limit: 1, offset: first.nextOffset!, cursor: first.nextCursor }, settings);
+  await assert.rejects(executeExportExecutionPlan(changedContents, secondPage, settings), /计划已过期/);
+  assert.doesNotMatch(first.nextCursor!, /password|example\.invalid|third/);
+});
+
 test('execution intent accepts only bounded formats and explicit lossy acknowledgement', () => {
   assert.deepEqual(parseExportExecutionIntent({ format: 'mihomo', limit: 50, offset: 4999 }),
-    { format: 'mihomo', limit: 50, offset: 4999, acceptLossy: false });
+    { format: 'mihomo', limit: 50, offset: 4999, acceptLossy: false, cursor: null });
   for (const invalid of [
     { format: 'unknown', limit: 1, offset: 0 },
     { format: 'links', limit: 0, offset: 0 },
     { format: 'links', limit: 51, offset: 0 },
     { format: 'links', limit: 1, offset: 5000 },
     { format: 'links', limit: 1, offset: 0, acceptLossy: 'yes' },
+    { format: 'links', limit: 1, offset: 0, cursor: 'password' },
     { format: 'links', limit: 1, offset: 0, raw: true },
   ]) assert.throws(() => parseExportExecutionIntent(invalid), /计划参数无效/);
 });

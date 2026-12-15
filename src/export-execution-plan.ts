@@ -12,6 +12,7 @@ export interface ExportExecutionIntent {
   limit: number;
   offset: number;
   acceptLossy: boolean;
+  cursor: string | null;
 }
 
 export interface ExportExecutionCheck {
@@ -31,6 +32,8 @@ export interface ExportExecutionPlan {
   selectedCount: number;
   offset: number;
   nextOffset: number | null;
+  snapshot: string;
+  nextCursor: string | null;
   selectedNodeIds: string[];
   checks: ExportExecutionCheck[];
   outcome: ExportExecutionOutcome;
@@ -55,14 +58,27 @@ function invalid() {
   return new PublicError('导出执行计划参数无效');
 }
 
+const cursorPattern = /^([a-f0-9]{64})\.(0|[1-9]\d{0,3})$/;
+
+function parseCursor(value: string) {
+  const match = cursorPattern.exec(value);
+  if (!match) throw invalid();
+  const offset = Number(match[2]);
+  if (!Number.isSafeInteger(offset) || offset > EXPORT_EXECUTION_PLAN_LIMITS.offset) throw invalid();
+  return { snapshot: match[1], offset };
+}
+
 export function parseExportExecutionIntent(input: unknown): ExportExecutionIntent {
-  if (!isRecord(input) || Object.keys(input).some(key => !['format', 'limit', 'offset', 'acceptLossy'].includes(key)) ||
+  if (!isRecord(input) || Object.keys(input).some(key => !['format', 'limit', 'offset', 'acceptLossy', 'cursor'].includes(key)) ||
       !EXPORT_COMPATIBILITY_FORMATS.includes(input.format as ExportCompatibilityFormat) ||
       !Number.isSafeInteger(input.limit) || Number(input.limit) < 1 || Number(input.limit) > EXPORT_EXECUTION_PLAN_LIMITS.page ||
       !Number.isSafeInteger(input.offset) || Number(input.offset) < 0 || Number(input.offset) > EXPORT_EXECUTION_PLAN_LIMITS.offset ||
-      input.acceptLossy !== undefined && typeof input.acceptLossy !== 'boolean') throw invalid();
+      input.acceptLossy !== undefined && typeof input.acceptLossy !== 'boolean' ||
+      input.cursor !== undefined && input.cursor !== null && typeof input.cursor !== 'string') throw invalid();
+  const cursor = input.cursor === undefined || input.cursor === null ? null : input.cursor as string;
+  if (cursor !== null) parseCursor(cursor);
   return { format: input.format as ExportCompatibilityFormat, limit: Number(input.limit), offset: Number(input.offset),
-    acceptLossy: input.acceptLossy === true };
+    acceptLossy: input.acceptLossy === true, cursor };
 }
 
 function outputMetadata(format: ExportCompatibilityFormat) {
@@ -89,6 +105,13 @@ export async function buildExportExecutionPlan(inventory: NodeRecord[], request:
   }
   const selected = selectExportNodes(inventory, intent.format, template, groups)
     .filter(node => !node.disabled && !(settings.exclude_dead_in_sub && node.status === 'dead'));
+  const snapshot = await sha256(JSON.stringify({ format: intent.format, selectedNodeIds: selected.map(node => node.id) }));
+  if (intent.cursor !== null) {
+    const cursor = parseCursor(intent.cursor);
+    if (cursor.offset !== intent.offset || cursor.snapshot !== snapshot) {
+      throw new PublicError('导出库存或续页位置已变化，请从第一页重新预检');
+    }
+  }
   const page = selected.slice(intent.offset, intent.offset + intent.limit);
   const checks = checkExportPage(page, intent.format, settings);
   const blocked = checks.filter(check => check.status === 'blocked' || check.status === 'unverified');
@@ -105,6 +128,8 @@ export async function buildExportExecutionPlan(inventory: NodeRecord[], request:
     selectedCount: selected.length,
     offset: intent.offset,
     nextOffset,
+    snapshot,
+    nextCursor: nextOffset === null ? null : `${snapshot}.${nextOffset}`,
     selectedNodeIds: page.map(node => node.id),
     checks,
     outcome,
@@ -123,12 +148,16 @@ export async function executeExportExecutionPlan(inventory: NodeRecord[], input:
   settings: Pick<Settings, 'exclude_dead_in_sub' | 'clash_dns'>, template?: ExportTemplatePolicy,
   groups?: SmartGroupsPolicy): Promise<ExportExecutionResult> {
   if (!isRecord(input) || Object.keys(input).some(key => ![
-    'version', 'scope', 'intent', 'inventoryCount', 'selectedCount', 'offset', 'nextOffset', 'selectedNodeIds',
+    'version', 'scope', 'intent', 'inventoryCount', 'selectedCount', 'offset', 'nextOffset', 'snapshot', 'nextCursor', 'selectedNodeIds',
     'checks', 'outcome', 'executable', 'steps', 'fingerprint',
   ].includes(key)) || input.version !== 1 || input.scope !== 'revalidated_export_execution_plan' ||
-      typeof input.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(input.fingerprint)) throw invalid();
+      typeof input.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(input.fingerprint) ||
+      typeof input.snapshot !== 'string' || !/^[a-f0-9]{64}$/.test(input.snapshot) ||
+      input.nextCursor !== null && (typeof input.nextCursor !== 'string' || !cursorPattern.test(input.nextCursor))) throw invalid();
   const plan = await buildExportExecutionPlan(inventory, input.intent, settings, template, groups);
-  if (plan.fingerprint !== input.fingerprint) throw new PublicError('导出执行计划已过期，请重新预检');
+  if (plan.fingerprint !== input.fingerprint || plan.snapshot !== input.snapshot || plan.nextCursor !== input.nextCursor) {
+    throw new PublicError('导出执行计划已过期，请重新预检');
+  }
   if (plan.outcome === 'empty') throw new PublicError('导出执行计划没有可导出的节点');
   if (plan.outcome === 'blocked') throw new PublicError('导出执行计划包含不能安全序列化的节点');
   if (plan.outcome === 'review_required') throw new PublicError('导出执行计划需要确认有损字段');

@@ -116,13 +116,19 @@ test('admin policies persist across coordinator restart with no D1 mutations and
 
 test('export validation rule changes and audit evidence persist atomically across restart', async context => {
   const view = fixture(context), before = view.changes();
-  const command = { action: 'create', id: 'strict-rule', name: 'Strict rule', formats: ['singbox'],
-    requireExpected: true, maxNodes: 20, rejectLossy: true };
+  const command = { action: 'create', id: 'strict-rule', name: 'Strict rule', formats: ['links'],
+    requireExpected: true, maxNodes: 20, rejectLossy: true, rejectDuplicates: true };
   assert.equal((await view.call('/api/export/validation-rules/audit', { account: 'admin' })).status, 200);
   for (const account of [undefined, 'reader']) {
     assert.equal((await view.call('/api/export/validation-rules/audit', { account })).status, account ? 403 : 401);
   }
   assert.equal((await view.call('/api/export/validation-rules', { account: 'admin', body: command })).status, 200);
+  const duplicateBody = { format: 'links', text: 'trojan://private-password@edge.example.invalid:443#one\ntrojan://private-password@edge.example.invalid:443#two',
+    expected: [{ detail: { type: 'trojan', server: 'edge.example.invalid', port: 443, password: 'private-password' } },
+      { detail: { type: 'trojan', server: 'edge.example.invalid', port: 443, password: 'private-password' } }], ruleId: 'strict-rule' };
+  const checked = await (await view.call('/api/export/validate', { account: 'admin', body: duplicateBody })).json() as any;
+  assert.equal(checked.valid, false);
+  assert.deepEqual(checked.rule.violations, [{ code: 'RULE_DUPLICATE_REJECTED', count: 1 }]);
   assert.equal((await view.call('/api/export/validation-rules', { account: 'admin', body: { action: 'update', id: 'strict-rule',
     expectedRevision: 99, name: 'Stale name' } })).status, 409);
   const audit = await (await view.call('/api/export/validation-rules/audit?ruleId=strict-rule', { account: 'admin' })).json() as any;
@@ -142,6 +148,7 @@ test('export validation rule changes and audit evidence persist atomically acros
   view.restart();
   const restored = await (await view.call('/api/export/validation-rules', { account: 'admin' })).json() as any;
   assert.equal(restored.state.rules[0].id, 'strict-rule');
+  assert.equal(restored.state.rules[0].rejectDuplicates, true);
   const persisted = await (await view.call('/api/export/validation-rules/audit', { account: 'admin' })).json() as any;
   assert.equal(persisted.matchingEntries, 2);
   assert.equal(view.changes(), before);
@@ -176,7 +183,17 @@ test('export plan API revalidates current inventory before returning attachment 
   assert.equal(plan.outcome, 'ready');
   assert.equal(plan.executable, true);
   assert.equal(plan.selectedNodeIds.length, 1);
+  assert.equal(typeof plan.nextCursor, 'string');
   assert.doesNotMatch(JSON.stringify(plan), /synthetic-only|example\.invalid/);
+  const nextPlanResponse = await view.call('/api/export/plans', { account: 'admin', body: {
+    ...intent, offset: plan.nextOffset, cursor: plan.nextCursor,
+  } });
+  assert.equal(nextPlanResponse.status, 200);
+  const nextPlan = (await nextPlanResponse.json() as any).plan;
+  assert.equal(nextPlan.selectedCount, 2);
+  assert.equal(nextPlan.selectedNodeIds.length, 1);
+  assert.notDeepEqual(nextPlan.selectedNodeIds, plan.selectedNodeIds);
+  assert.doesNotMatch(JSON.stringify(nextPlan), /synthetic-only|example\.invalid/);
   const download = await view.call('/api/export/plans/execute', { account: 'admin', body: { plan } });
   assert.equal(download.status, 200);
   const bytes = Buffer.from(await download.arrayBuffer());

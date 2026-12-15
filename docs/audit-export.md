@@ -12,11 +12,17 @@ be in the future. Equal bounds select one millisecond. Reversed bounds return
 includes `until` only when supplied.
 
 `scope=full` (the default) includes metadata, bounded statistics and entries;
-`scope=summary` omits entry rows; `scope=entries` omits summaries. All three
-scopes are supported by JSON, NDJSON and CSV. CSV exports use a UTF-8 BOM,
-stable fixed columns, CRLF rows, and JSON-encoded `filters`/`summary` cells.
-Entry columns contain only the fixed redacted audit fields. Download checksum
-headers cover the exact bytes, including CSV BOM/line endings.
+`scope=summary` omits entry rows; `scope=entries` omits summaries;
+`scope=statistics` emits aggregate rows without entry rows or an embedded
+summary object. All four scopes are supported by JSON, NDJSON and CSV. The
+statistics projection includes sorted rows for action counts, action/outcome
+cross-tabs, HTTP status counts, outcome counts, and UTC-day counts. JSON places
+these in a `statistics` array; NDJSON emits one `type: "statistic"` record per
+row after metadata; CSV emits corresponding `record_type=statistic` rows in
+fixed `stat_*` columns. CSV exports use a UTF-8 BOM, stable fixed columns, CRLF
+rows, and JSON-encoded `filters`/`summary` cells where present. Entry columns
+contain only the fixed redacted audit fields. Download checksum headers cover
+the exact bytes, including CSV BOM/line endings.
 
 To download evidence due to expire within 24 hours, read `retention.expiringThrough`
 from `GET /api/audit`. If present, use this event time as `until`, for example
@@ -24,10 +30,13 @@ from `GET /api/audit`. If present, use this event time as `until`, for example
 unchanged retained log, `summary.byAction` matches `retention.expiringByAction`.
 An export request records its own audit event after the download is prepared.
 
-Optional `action=<fixed audited action>` and `outcome=success|rejected|failed`
-filters compose with both time bounds. All filters are validated against fixed allowlists
-and are included in the export metadata. The summary reflects exactly the
-filtered entry set. With the same retained records and filters, `count` equals
+Optional `action=<fixed audited action>`, `outcome=success|rejected|failed`, and
+`status=<HTTP status>` filters compose with both time bounds and all scopes.
+`status` accepts one exact three-digit status from 100 through 599. Action and
+outcome are validated against fixed allowlists; status is range-checked. All
+supplied filters are included in the export metadata. The summary and
+statistics rows reflect exactly the filtered entry set. With the same retained
+records and filters, `count` equals
 `matchingEntries` from [GET /api/audit](audit-log-api.md), independently of
 the page size and cursor. The export lists entries in ascending audit ID order,
 while the query returns the highest IDs first.

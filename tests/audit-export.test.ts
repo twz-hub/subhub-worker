@@ -117,6 +117,68 @@ function parseCsvRow(line: string) {
   return values;
 }
 
+test('statistics scope exports deterministic action, status, outcome and UTC-day rows', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 500 }, now);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 403 }, now);
+  const json = JSON.parse(auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?scope=statistics'), now).text);
+  assert.equal(json.count, 3);
+  assert.equal('entries' in json, false);
+  assert.equal('summary' in json, false);
+  assert.deepEqual(json.statistics, [
+    { dimension: 'action', action: 'POST /api/restore', count: 1 },
+    { dimension: 'action', action: 'POST /api/settings', count: 2 },
+    { dimension: 'action_outcome', action: 'POST /api/restore', success: 0, rejected: 1, failed: 0, total: 1 },
+    { dimension: 'action_outcome', action: 'POST /api/settings', success: 1, rejected: 0, failed: 1, total: 2 },
+    { dimension: 'status', status: 200, count: 1 },
+    { dimension: 'status', status: 403, count: 1 },
+    { dimension: 'status', status: 500, count: 1 },
+    { dimension: 'outcome', outcome: 'success', count: 1 },
+    { dimension: 'outcome', outcome: 'rejected', count: 1 },
+    { dimension: 'outcome', outcome: 'failed', count: 1 },
+    { dimension: 'utc_day', day: '2026-12-12', count: 1, success: 1, rejected: 0, failed: 0 },
+    { dimension: 'utc_day', day: '2026-12-13', count: 2, success: 0, rejected: 1, failed: 1 },
+  ]);
+
+  const ndjson = auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?scope=statistics&format=ndjson'), now).text;
+  const ndjsonRows = ndjson.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(ndjsonRows[0].type, 'metadata');
+  assert.equal('summary' in ndjsonRows[0], false);
+  assert.deepEqual(ndjsonRows.slice(1), json.statistics.map((statistic: object) => ({ type: 'statistic', ...statistic })));
+
+  const csv = auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?scope=statistics&format=csv'), now).text;
+  const csvRows = csv.slice(1).trimEnd().split('\r\n').map(parseCsvRow);
+  assert.equal(csvRows[0].length, 24);
+  assert.equal(csvRows[1][0], 'metadata');
+  assert.equal(csvRows[1][7], '');
+  const statRows = csvRows.slice(2);
+  assert.equal(statRows.length, json.statistics.length);
+  assert.ok(statRows.every(row => row[0] === 'statistic' && row.length === csvRows[0].length));
+  assert.deepEqual(JSON.parse(JSON.stringify(statRows.map(row => ({ dimension: row[14], action: row[15] || undefined,
+    status: row[16] === '' ? undefined : Number(row[16]), outcome: row[17] || undefined, day: row[18] || undefined,
+    count: row[19] === '' ? undefined : Number(row[19]), success: row[20] === '' ? undefined : Number(row[20]),
+    rejected: row[21] === '' ? undefined : Number(row[21]), failed: row[22] === '' ? undefined : Number(row[22]),
+    total: row[23] === '' ? undefined : Number(row[23]) })))), json.statistics);
+
+  const filtered = JSON.parse(auditExport(state,
+    new URL('https://panel.invalid/api/audit/export?scope=statistics&status=500'), now).text);
+  assert.equal(filtered.count, 1);
+  assert.deepEqual(filtered.filters, { since: null, action: null, outcome: null, status: 500 });
+  assert.deepEqual(filtered.statistics, [
+    { dimension: 'action', action: 'POST /api/settings', count: 1 },
+    { dimension: 'action_outcome', action: 'POST /api/settings', success: 0, rejected: 0, failed: 1, total: 1 },
+    { dimension: 'status', status: 500, count: 1 },
+    { dimension: 'outcome', outcome: 'success', count: 0 },
+    { dimension: 'outcome', outcome: 'rejected', count: 0 },
+    { dimension: 'outcome', outcome: 'failed', count: 1 },
+    { dimension: 'utc_day', day: '2026-12-13', count: 1, success: 0, rejected: 0, failed: 1 },
+  ]);
+});
+
 test('CSV audit export preserves scoped projections and redacts fixed entry rows', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');
   let state = appendAuditLog(null, { action: 'POST /api/nodes/import', status: 200 }, now - 1000);

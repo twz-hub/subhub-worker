@@ -183,6 +183,31 @@ test('audit pagination filters by fixed action and outcome before applying its c
   }
 });
 
+test('audit query and export apply an exact HTTP status filter before pagination', () => {
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 200 }, now - 3);
+  state = appendAuditLog(state, { action: 'POST /api/settings', status: 201 }, now - 2);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 500 }, now - 1);
+  const query = new URLSearchParams({ action: 'POST /api/settings', status: '200' });
+  const page = auditLogPage(state, new URL(`https://panel.invalid/api/audit?${query}&limit=1`), now);
+  const exported = JSON.parse(auditExport(state, new URL(`https://panel.invalid/api/audit/export?${query}`), now).text);
+  assert.equal(page.matchingEntries, 1);
+  assert.deepEqual(page.entries.map(entry => entry.id), [1]);
+  assert.deepEqual(page.filters, { action: 'POST /api/settings', outcome: null, status: 200 });
+  assert.equal(exported.count, page.matchingEntries);
+  assert.deepEqual(exported.entries.map((entry: { id: number }) => entry.id), [1]);
+  assert.deepEqual(exported.filters, { since: null, action: 'POST /api/settings', outcome: null, status: 200 });
+  for (const status of ['', '99', '099', '600', '200.0', '+200', '2e2', 'PRIVATE']) {
+    assert.throws(() => auditLogPage(state, new URL(`https://panel.invalid/api/audit?status=${encodeURIComponent(status)}`), now),
+      /^PublicError: 审计查询参数无效$/);
+    assert.throws(() => auditExport(state, new URL(`https://panel.invalid/api/audit/export?status=${encodeURIComponent(status)}`), now),
+      /^PublicError: 审计导出参数无效$/);
+  }
+  assert.throws(() => auditLogPage(state, new URL('https://panel.invalid/api/audit?status=200&status=200'), now),
+    /^PublicError: 审计查询参数无效$/);
+  assert.throws(() => auditExport(state, new URL('https://panel.invalid/api/audit/export?status=200&status=200'), now),
+    /^PublicError: 审计导出参数无效$/);
+});
+
 test('after cursor retrieves newer matching audit IDs and composes with before without changing totals', () => {
   let state = normalizeAuditLog(undefined, now);
   for (const status of [200, 500, 403, 503, 200]) {

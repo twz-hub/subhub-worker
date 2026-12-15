@@ -174,25 +174,30 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
-  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
+  const allowed = new Set(['since', 'until', 'action', 'outcome', 'status', ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
   });
   const since = url.searchParams.get('since'), until = url.searchParams.get('until');
   const action = url.searchParams.get('action'), outcome = url.searchParams.get('outcome');
+  const statusText = url.searchParams.get('status');
+  const status = statusText === null ? null : /^(?:[1-5]\d\d)$/.test(statusText) ? Number(statusText) : null;
   const expiring = mode === 'export' ? url.searchParams.get('expiring') : null;
   if (expiring !== null && expiring !== '24h') throw invalid();
   const { sinceMs, untilMs } = auditTimeRange(since, until, nowMs, invalid);
-  if (action !== null && !actions.has(action) || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome)) throw invalid();
+  if (action !== null && !actions.has(action) || outcome !== null && !['success', 'rejected', 'failed'].includes(outcome) ||
+      statusText !== null && status === null) throw invalid();
   const retained = normalizeAuditLog(input, nowMs).entries;
   const entries = retained.filter(entry => {
-    if (action !== null && entry.action !== action || outcome !== null && entry.outcome !== outcome) return false;
+    if (action !== null && entry.action !== action || outcome !== null && entry.outcome !== outcome ||
+        status !== null && entry.status !== status) return false;
     if (expiring === '24h' && nowMs - Date.parse(entry.at) < AUDIT_RETENTION_MS - 86_400_000) return false;
     if (sinceMs === null && untilMs === null) return true;
     const at = Date.parse(entry.at);
     return (sinceMs === null || at >= sinceMs) && (untilMs === null || at <= untilMs);
   });
   const filters = { ...(mode === 'export' || since !== null ? { since } : {}), ...(until === null ? {} : { until }), action, outcome,
+    ...(status === null ? {} : { status }),
     ...(expiring === null ? {} : { expiring }) };
   return { retained, entries, filters };
 }

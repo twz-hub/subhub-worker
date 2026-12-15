@@ -44,30 +44,63 @@ function auditTimeStatistics(entries: AuditEntry[], nowMs: number) {
   };
 }
 
+interface AuditStatisticsRow {
+  dimension: 'action' | 'action_outcome' | 'status' | 'outcome' | 'utc_day';
+  action?: string;
+  status?: number;
+  outcome?: string;
+  day?: string;
+  count?: number;
+  success?: number;
+  rejected?: number;
+  failed?: number;
+  total?: number;
+}
+
+function auditStatisticsRows(summary: ReturnType<typeof summarizeAuditEntries>): AuditStatisticsRow[] {
+  return [
+    ...summary.byAction.map(({ action, count }) => ({ dimension: 'action' as const, action, count })),
+    ...summary.byActionOutcome.map(({ action, success, rejected, failed, total }) =>
+      ({ dimension: 'action_outcome' as const, action, success, rejected, failed, total })),
+    ...summary.byStatus.map(({ status, count }) => ({ dimension: 'status' as const, status, count })),
+    ...Object.entries(summary.byOutcome).map(([outcome, count]) =>
+      ({ dimension: 'outcome' as const, outcome, count })),
+    ...summary.byUtcDay.map(({ day, count, byOutcome }) =>
+      ({ dimension: 'utc_day' as const, day, count, ...byOutcome })),
+  ];
+}
+
 export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
   const format = url.searchParams.get('format') || 'json';
   const scope = url.searchParams.get('scope') ?? 'full';
-  if (!['json', 'ndjson', 'csv'].includes(format) || !['full', 'summary', 'entries'].includes(scope)) {
+  if (!['json', 'ndjson', 'csv'].includes(format) || !['full', 'summary', 'entries', 'statistics'].includes(scope)) {
     throw new PublicError('审计导出参数无效');
   }
   const { entries, filters } = selectAuditEntries(input, url, nowMs, 'export');
+  const computedSummary = summarizeAuditEntries(entries);
+  const summary = scope === 'entries' || scope === 'statistics' ? undefined : computedSummary;
+  const statistics = scope === 'statistics' ? auditStatisticsRows(computedSummary) : undefined;
   const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
     maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
-    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)),
-    filters, summary: scope === 'entries' ? undefined : summarizeAuditEntries(entries) };
-  const rows = scope === 'summary' ? undefined : entries;
+    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)), filters, summary };
+  const rows = scope === 'summary' || scope === 'statistics' ? undefined : entries;
   if (format === 'csv') {
     const columns = ['record_type', 'version', 'generated_at', 'scope', 'count', 'complete_history', 'filters', 'summary',
-      'entry_id', 'entry_at', 'action', 'status', 'actor', 'outcome'];
+      'entry_id', 'entry_at', 'action', 'status', 'actor', 'outcome', 'stat_dimension', 'stat_action', 'stat_status',
+      'stat_outcome', 'stat_day', 'stat_count', 'stat_success', 'stat_rejected', 'stat_failed', 'stat_total'];
     const row = (values: unknown[]) => values.map(auditCsvCell).join(',') + '\r\n';
     const metadataRow = ['metadata', metadata.version, metadata.generatedAt, metadata.scope, metadata.count,
       metadata.completeHistory, metadata.filters, metadata.summary];
     const entryRows = (rows ?? []).map(entry => ['entry', null, null, null, null, null, null, null,
       entry.id, entry.at, entry.action, entry.status, entry.actor, entry.outcome]);
-    const text = '\uFEFF' + row(columns) + row(metadataRow) + entryRows.map(row).join('');
+    const statisticRows = (statistics ?? []).map(statistic => ['statistic', null, null, null, null, null, null, null,
+      null, null, null, null, null, null, statistic.dimension, statistic.action, statistic.status,
+      statistic.outcome, statistic.day, statistic.count, statistic.success, statistic.rejected, statistic.failed, statistic.total]);
+    const text = '\uFEFF' + row(columns) + row(metadataRow) + [...entryRows, ...statisticRows].map(row).join('');
     return { format, text, contentType: 'text/csv; charset=utf-8' };
   }
-  return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries: rows }) :
-    [JSON.stringify({ type: 'metadata', ...metadata }), ...(rows ?? []).map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',
+  return { format, text: format === 'json' ? JSON.stringify({ ...metadata, ...(scope === 'statistics' ? { statistics } : {}), entries: rows }) :
+    [JSON.stringify({ type: 'metadata', ...metadata }), ...(rows ?? []).map(entry => JSON.stringify({ type: 'entry', ...entry })),
+      ...(statistics ?? []).map(statistic => JSON.stringify({ type: 'statistic', ...statistic }))].join('\n') + '\n',
     contentType: format === 'json' ? 'application/json' : 'application/x-ndjson' };
 }
