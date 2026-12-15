@@ -75,10 +75,12 @@ test('mount and cleanup do not persist credentials or retain duplicate UI', () =
   assert.equal(view.parent.children.length, 1);
 });
 
-test('switch trigger has visible focus, touch-sized actions and narrow viewport rules', () => {
+test('switch trigger has visible focus, touch-sized actions and viewport-safe panel rules', () => {
   assert.match(css, /:focus-visible/);
   assert.match(css, /min-height: 44px/);
-  assert.match(css, /max-width: 480px/);
+  assert.match(css, /inset-inline-start: 0; bottom: 100%/);
+  assert.match(css, /width: min\(26rem,calc\(100vw - 2rem\)\); max-height: calc\(100dvh - 2rem\); overflow: auto/);
+  assert.match(css, /@media \(max-width: 760px\)[\s\S]*position: fixed; inset: auto 1rem calc\(78px \+ env\(safe-area-inset-bottom\) \+ 1rem\); width: auto; max-height: calc\(100dvh - 110px\)/);
 });
 
 test('detached triggers and previous-session controls cannot open a new switch panel', () => {
