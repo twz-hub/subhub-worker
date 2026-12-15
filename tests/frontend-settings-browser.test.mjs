@@ -2550,8 +2550,8 @@ test('chart sharing trend filters UTC dates and minimum counts consistently acro
   csv.dispatch('click');
   const csvText = await view.downloads.at(-1).blob.text();
   assert.equal(csvText.trimEnd().split('\r\n').length, 3);
-  assert.match(csvText, /2026-05-01T00:00:00\.000Z,2\r\n/);
-  assert.match(csvText, /2026-05-01T01:00:00\.000Z,1\r\n/);
+  assert.match(csvText, /2026-05-01T00:00:00\.000Z,2,2026-05-01,2026-05-01,1,true,全部来源\r\n/);
+  assert.match(csvText, /2026-05-01T01:00:00\.000Z,1,2026-05-01,2026-05-01,1,true,全部来源\r\n/);
 
   start.value = '2026-05-02';
   start.dispatch('change');
@@ -2572,6 +2572,48 @@ test('chart sharing trend filters UTC dates and minimum counts consistently acro
   assert.equal(hideEmpty.checked, false);
   assert.equal(bars().length, 6);
   assert.equal(json.disabled, false);
+});
+
+test('chart sharing trend filters by operation source and preserves the selection in downloads', async () => {
+  const { view, chart, copy, paste } = chartSharing();
+  const trend = chart.editor.querySelector('.settings-chart-share-trend');
+  const source = trend.querySelector('[data-chart-share-filter="source"]');
+  const metric = trend.querySelectorAll('select')[1];
+  const [csv, json] = trend.querySelector('.settings-chart-share-exports').querySelectorAll('button');
+  view.context.navigator = { clipboard: { writeText: async () => {} } };
+  await copy.events.click();
+  paste('subhub-reminder-chart.v1:percent|green|001');
+
+  source.value = 'incoming';
+  source.dispatch('change');
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /收到的分享.*共 1 次/);
+  json.dispatch('click');
+  const jsonReport = JSON.parse(await view.downloads.at(-1).blob.text());
+  assert.deepEqual(jsonReport.filters, {
+    start_date_utc: null, end_date_utc: null, minimum_count: 0, hide_empty: false, source: 'incoming',
+  });
+  assert.deepEqual(jsonReport.buckets.map(row => row.count), [0, 0, 0, 0, 0, 1]);
+
+  csv.dispatch('click');
+  const csvReport = await view.downloads.at(-1).blob.text();
+  assert.match(csvReport, /filter_start_date_utc,filter_end_date_utc,filter_minimum_count,filter_hide_empty,filter_source/);
+  const csvLines = csvReport.trim().split('\r\n');
+  assert.equal(csvLines.length, 7);
+  assert.ok(csvLines.slice(1).every(line => line.endsWith(',收到的分享')));
+  assert.equal(csvLines.slice(1).filter(line => line.includes(',1,,,0,false,收到的分享')).length, 1);
+
+  source.value = 'library';
+  source.dispatch('change');
+  assert.equal(json.disabled, true);
+  assert.match(trend.querySelector('[aria-live="polite"]').textContent, /没有匹配时段/);
+  trend.querySelector('[data-chart-share-filter="reset"]').dispatch('click');
+  assert.equal(source.value, 'all');
+  assert.equal(json.disabled, false);
+  metric.value = 'generated';
+  metric.dispatch('change');
+  source.value = 'incoming';
+  source.dispatch('change');
+  assert.equal(json.disabled, true);
 });
 
 test('chart share trend export templates apply one validated field list to JSON and CSV', async () => {

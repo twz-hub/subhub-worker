@@ -287,7 +287,7 @@
   color: var(--text-dim);
   font-size: .8125rem;
 }
-.settings-chart-share-filter-fields input, .settings-chart-share-template select {
+.settings-chart-share-filter-fields :is(input, select), .settings-chart-share-template select {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;

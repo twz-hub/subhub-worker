@@ -567,7 +567,9 @@ test('group overview distinguishes automatic and custom names, updates reference
   overview.open = true;
   view.api.update(box, sources, { now, user: 'bob' });
   assert.equal(overview.open, false);
-  assert.doesNotMatch(overview.textContent, /副本|新建|自定义/);
+  const visibleGroupRows = [...overview.querySelectorAll('[data-source-card-stats]')];
+  assert.deepEqual(visibleGroupRows.map(row => row.dataset.sourceCardStats), ['auto:待评估', 'auto:健康']);
+  assert.doesNotMatch(visibleGroupRows.map(row => row.textContent).join(' '), /副本|新建|自定义/);
   view.api.clear();
   assert.equal(overview.querySelectorAll('[data-source-card-stats]').length, 0);
   assert.equal(overview.querySelector('summary').textContent, '');
@@ -1528,6 +1530,28 @@ test('report share registry manages issued codes locally and makes clear that lo
   assert.deepEqual(reader.control('share-registry-list').children.map(option => option.value), ['', '外部更新']);
   assert.equal(copied.length, 1);
 
+  stored = JSON.parse(storage.get(registryKey));
+  storage.set(registryKey, JSON.stringify({ schema: stored.schema, entries: [
+    ...stored.entries, { ...stored.entries[0], name: '晚班模板', saved_at_utc: new Date().toISOString() },
+  ] }));
+  const registryPanel = view.body.querySelector('.source-card-share-registry');
+  reader.control('share-registry-refresh').click();
+  const selectAll = reader.control('share-registry-select-all');
+  const bulkDelete = reader.control('share-registry-bulk-delete');
+  selectAll.click();
+  assert.equal(reader.control('share-registry-choices').querySelectorAll('input').filter(input => input.checked).length, 2);
+  bulkDelete.click();
+  assert.equal(bulkDelete.textContent, '确认批量删除所选');
+  assert.equal(JSON.parse(storage.get(registryKey)).entries.length, 2);
+  registryPanel.dispatch('keydown', { key: 'Escape' });
+  assert.match(reader.control('share-registry-status').textContent, /已取消本机确认操作/);
+  assert.equal(JSON.parse(storage.get(registryKey)).entries.length, 2);
+  selectAll.click();
+  bulkDelete.click();
+  bulkDelete.click();
+  assert.deepEqual(JSON.parse(storage.get(registryKey)).entries, []);
+  assert.match(reader.control('share-registry-status').textContent, /已从本机删除 2 个分享码/);
+
   const other = trendDownloads({ localStorage });
   const otherBox = sourceRows(other, ['private-source']);
   other.api.update(otherBox, [{ id: 'private-source', group: '工作组' }], { user: 'bob' });
@@ -2067,6 +2091,24 @@ test('template filter presets persist named filters, apply group and favorite st
   const saved = JSON.parse(localStorage.getItem(presetKey));
   assert.equal(saved.schema, 'subhub.report-filter-presets.v1');
   assert.deepEqual(saved.entries, [{ name: '工作日报', values: { search: '日报', favorites: true, group: 'group:工作' } }]);
+  const presetSearch = control('filter-preset-search');
+  const presetSearchResults = control('filter-preset-search-results');
+  presetSearch.value = '不存在';
+  presetSearch.dispatch('input');
+  assert.match(presetSearchResults.textContent, /搜索结果 0\/1 套/);
+  assert.deepEqual(picker.children.map(option => option.value), ['', '工作日报']);
+  assert.match(picker.children[1].textContent, /已选，不匹配搜索/);
+  presetSearch.value = '';
+  presetSearch.dispatch('input');
+  name.value = '晨会';
+  name.dispatch('input');
+  save.click();
+  const presetSort = control('filter-preset-sort');
+  presetSort.value = 'name';
+  presetSort.dispatch('change');
+  assert.deepEqual(picker.children.map(option => option.value).slice(1),
+    ['晨会', '工作日报'].sort((left, right) => left.localeCompare(right, 'zh-CN')));
+  assert.match(presetSearchResults.textContent, /显示全部 2 套预设/);
 
   search.value = '';
   search.dispatch('input');
@@ -3478,13 +3520,37 @@ test('undo trend reminder statistics count transitions, export private-safe summ
   assert.match(stats('log').textContent, /已读.*手动恢复.*暂缓.*新提醒/);
   assert.doesNotMatch(stats('log').textContent, /日报|周报|工作|alice|template/);
 
+  const today = new Date().toISOString().slice(0, 10);
+  stats('filter-operation').value = 'presented';
+  stats('filter-metric').value = 'batches';
+  stats('filter-from').value = today;
+  stats('filter-to').value = today;
+  for (const kind of ['operation', 'metric', 'from', 'to']) stats(`filter-${kind}`).dispatch('change');
+  assert.equal(stats('log').children.length, 1);
+  assert.match(stats('totals').textContent, /新提醒 1 · 已读 0 · 暂缓 0 · 手动恢复 0/);
+  stats('export-csv').click();
+  const csv = await view.files.at(-1).blob.text();
+  assert.ok(csv.startsWith('at_utc,operation,metric,threshold,required_streak,consecutive_days,matched_days,streak_dates\r\n'));
+  assert.equal(csv.trim().split('\r\n').length, 2);
+  assert.match(csv, /,"presented","batches",/);
+  assert.doesNotMatch(csv, /日报|周报|工作|alice|account/i);
   stats('export').click();
   const data = JSON.parse(await view.files.at(-1).blob.text());
   assert.equal(data.schema, 'subhub.undo-reminder-statistics.v1');
-  assert.deepEqual(data.counts, { presented: 1, acknowledged: 1, snoozed: 1, resumed: 1 });
-  assert.equal(data.recent_events.length, 4);
+  assert.deepEqual(data.filters, { operation: 'presented', metric: 'batches', start_date_utc: today, end_date_utc: today });
+  assert.deepEqual(data.counts, { presented: 1, acknowledged: 0, snoozed: 0, resumed: 0 });
+  assert.equal(data.recent_events.length, 1);
   assert.deepEqual(Object.keys(data.recent_events[0]), ['at_utc', 'operation', 'metric', 'threshold', 'required_streak', 'consecutive_days', 'matched_days', 'streak_dates']);
   assert.doesNotMatch(JSON.stringify(data), /日报|周报|工作|alice|account|group|moveId/i);
+
+  stats('filter-to').value = '2000-01-01';
+  stats('filter-to').dispatch('change');
+  assert.equal(stats('log').children.length, 0);
+  assert.equal(stats('export').disabled, true);
+  stats('filter-reset').click();
+  assert.equal(stats('filter-operation').value, 'all');
+  assert.equal(stats('filter-metric').value, 'all');
+  assert.equal(stats('log').children.length, 4);
 
   stats('clear').click();
   assert.match(stats('status').textContent, /再次点击清空/);

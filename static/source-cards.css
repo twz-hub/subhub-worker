@@ -89,6 +89,7 @@
 .source-card-filter-preset-controls label { display: grid; flex: 1 1 145px; gap: 4px; min-width: 0; color: var(--text-dim); }
 .source-card-filter-preset-controls :is(input, select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
 .source-card-filter-preset-controls .btn { flex: 1 1 130px; white-space: normal; overflow-wrap: anywhere; }
+.source-card-filter-preset-search-results { flex: 1 1 100%; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-filter-presets [aria-live] { display: block; margin-block-start: 4px; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-filter-preset-preview { display: grid; gap: 4px; min-width: 0; margin-block: 6px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-filter-preset-preview .is-changed { color: var(--text); font-weight: 650; }
@@ -169,6 +170,11 @@
 .source-card-reminder-statistics { min-width: 0; margin-block: 8px; }
 .source-card-reminder-statistics summary { min-height: 44px; color: var(--text); font-weight: 650; cursor: pointer; }
 .source-card-reminder-statistics :is(p, strong, span) { overflow-wrap: anywhere; }
+.source-card-reminder-statistics-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; margin-block: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-reminder-statistics-filters legend { padding-inline: 4px; font-weight: 600; }
+.source-card-reminder-statistics-filters label { display: grid; flex: 1 1 145px; gap: 4px; min-width: 0; color: var(--text-dim); }
+.source-card-reminder-statistics-filters :is(input, select, button) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; }
+.source-card-reminder-statistics-filters [role="status"] { flex: 1 1 100%; color: var(--text-dim); overflow-wrap: anywhere; }
 .source-card-reminder-statistics-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 6px; margin-block: 8px; }
 .source-card-reminder-statistics-metrics > div { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
 .source-card-reminder-statistics ol { display: grid; gap: 4px; max-height: 200px; overflow: auto; padding: 0; list-style: none; }
@@ -215,6 +221,11 @@
 .source-card-preference-sync-preview { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
 .source-card-preference-sync-preview .is-changed { color: var(--text); font-weight: 650; }
 .source-card-share-registry [role="status"], .source-card-comparison-history [role="status"] { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
+.source-card-share-registry-selection { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-share-registry-selection legend { padding-inline: 4px; font-weight: 600; }
+.source-card-share-registry-selection [data-source-card-read="share-registry-choices"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 4px; }
+.source-card-share-registry-selection label { display: flex; align-items: center; gap: 8px; min-height: 44px; overflow-wrap: anywhere; }
+.source-card-share-registry-selection input[type="checkbox"] { flex: 0 0 auto; width: 20px; height: 20px; }
 .source-card-comparison-history ol { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .source-card-comparison-history li { display: grid; gap: 3px; min-width: 0; padding: 7px; border-radius: var(--radius-sm); background: var(--panel); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-comparison-history li strong { color: var(--text); }

@@ -751,6 +751,9 @@
     ['collectedCurrent', { operation: 'collected', action: '模板收录', source: 'current', sourceLabel: '本页样式' }],
     ['collectedReceived', { operation: 'collected', action: '模板收录', source: 'incoming', sourceLabel: '收到的分享' }],
   ]);
+  const chartShareSourceLabels = new Map([
+    ['all', '全部来源'], ['current', '本页样式'], ['incoming', '收到的分享'], ['library', '本机模板'],
+  ]);
   const chartShareWindows = [
     { key: 'hours', label: '按小时 · 6 小时', unit: dayMs / 24, size: 6 },
     { key: 'days', label: '按日 · 7 天', unit: dayMs, size: 7 },
@@ -763,7 +766,10 @@
   }
 
   function chartShareCount(counts, group) {
-    const fields = group?.fields || chartShareMetricFields;
+    const fields = (group?.fields || chartShareMetricFields).filter(field => {
+      const source = group?.source || 'all';
+      return source === 'all' || chartShareActivityFields.get(field)?.source === source;
+    });
     return fields.reduce((total, field) => total + counts[field], 0);
   }
 
@@ -863,6 +869,16 @@
     hideLabel.append(hideEmpty, hideText);
     const resetFilters = settingsButton('重置时段筛选');
     resetFilters.dataset.chartShareFilter = 'reset';
+    const sourceLabel = document.createElement('label');
+    sourceLabel.textContent = '操作来源';
+    const source = document.createElement('select');
+    source.className = 'input select';
+    source.dataset.chartShareFilter = 'source';
+    source.setAttribute('aria-label', '分享趋势操作来源');
+    for (const [value, label] of chartShareSourceLabels) source.appendChild(settingsOption(value, label));
+    source.value = 'all';
+    sourceLabel.appendChild(source);
+    filterFields.appendChild(sourceLabel);
     filters.append(filterTitle, filterHelp, filterFields, hideLabel, resetFilters);
     const exportTemplate = document.createElement('details');
     exportTemplate.className = 'settings-chart-share-template';
@@ -918,7 +934,9 @@
 
     function selectedRange() {
       const choice = chartShareWindows.find(candidate => candidate.key === axis.value) || chartShareWindows[0];
-      const group = chartShareMetricGroups.find(candidate => candidate.key === metric.value);
+      const selectedGroup = chartShareMetricGroups.find(candidate => candidate.key === metric.value);
+      const group = selectedGroup ? { ...selectedGroup, source: source.value }
+        : { fields: chartShareMetricFields, source: source.value };
       return { ...choice, group, periods: metrics.periods[choice.key] };
     }
     function binsFor(choice) {
@@ -941,14 +959,15 @@
       const count = minimum.value === '' ? 0 : Number(minimum.value);
       const validCount = /^(0|[1-9]\d{0,6})$/.test(minimum.value || '0') && Number.isSafeInteger(count) && count <= 1000000;
       const reversed = from !== null && to !== null && from > to;
-      const invalid = Number.isNaN(from) || Number.isNaN(to) || !validCount || reversed;
+      const invalid = Number.isNaN(from) || Number.isNaN(to) || !validCount || reversed || !chartShareSourceLabels.has(source.value);
       startDate.setAttribute('aria-invalid', String(Number.isNaN(from) || reversed));
       endDate.setAttribute('aria-invalid', String(Number.isNaN(to) || reversed));
       minimum.setAttribute('aria-invalid', String(!validCount));
       return {
         valid: !invalid, from, to, count,
-        active: Boolean(startDate.value || endDate.value || count || hideEmpty.checked),
-        export: { start_date_utc: startDate.value || null, end_date_utc: endDate.value || null, minimum_count: count, hide_empty: hideEmpty.checked },
+        active: Boolean(startDate.value || endDate.value || count || hideEmpty.checked || source.value !== 'all'),
+        export: { start_date_utc: startDate.value || null, end_date_utc: endDate.value || null,
+          minimum_count: count, hide_empty: hideEmpty.checked, ...(source.value === 'all' ? {} : { source: source.value }) },
       };
     }
     function filteredBins(choice, filter) {
@@ -976,7 +995,7 @@
       const periods = [...choice.periods.entries()].sort(([left], [right]) => left - right)
         .map(([start, counts]) => [start, ...chartShareMetricFields.map(field => counts[field])]);
       return JSON.stringify([chartShareMetricState === metrics, metrics.generation, choice.key, metric.value,
-        startDate.value, endDate.value, minimum.value, hideEmpty.checked, template.value, templateFields(), periods]);
+        source.value, startDate.value, endDate.value, minimum.value, hideEmpty.checked, template.value, templateFields(), periods]);
     }
     function csvValue(value) {
       const text = String(value);
@@ -993,7 +1012,8 @@
       const filter = filterValues();
       const fields = templateFields();
       const bins = filteredBins(choice, filter);
-      if (!filter.valid || !bins.length || !validTemplate(fields)) {
+      const hasActivity = binsFor(choice).some(bin => bin.count > 0);
+      if (!filter.valid || !bins.length || !hasActivity || !validTemplate(fields)) {
         exportStatus.textContent = '筛选或字段无效、结果为空，未生成文件；请调整条件后重试。';
         return;
       }
@@ -1014,11 +1034,19 @@
         data.rows = flatRows;
         delete data.buckets;
       }
+      const filterColumns = filter.active
+        ? ['filter_start_date_utc', 'filter_end_date_utc', 'filter_minimum_count', 'filter_hide_empty', 'filter_source'] : [];
+      const filterMetadata = filter.active
+        ? [filter.export.start_date_utc || '', filter.export.end_date_utc || '', filter.export.minimum_count,
+          filter.export.hide_empty, chartShareSourceLabels.get(source.value)] : [];
       const content = format === 'csv'
-        ? `\ufeff${['range', 'metric', 'metric_label', 'timezone', 'start_utc', 'count'].join(',')}\r\n${buckets.map(bucket => [choice.key, metric.value, label, 'UTC', bucket.start_utc, bucket.count].map(csvValue).join(',')).join('\r\n')}\r\n`
+        ? `\ufeff${['range', 'metric', 'metric_label', 'timezone', 'start_utc', 'count', ...filterColumns].join(',')}\r\n${buckets.map(bucket => [choice.key, metric.value, label, 'UTC', bucket.start_utc, bucket.count,
+          ...filterMetadata].map(csvValue).join(',')).join('\r\n')}\r\n`
         : JSON.stringify(data, null, 2);
       const output = format === 'csv' && template.value !== 'full'
-        ? `\ufeff${fields.join(',')}\r\n${flatRows.map(row => fields.map(field => csvValue(row[field])).join(',')).join('\r\n')}\r\n` : content;
+        ? `\ufeff${[...filterColumns, ...fields].join(',')}\r\n${flatRows.map(row => [
+          ...filterMetadata, ...fields.map(field => row[field]),
+        ].map(csvValue).join(',')).join('\r\n')}\r\n` : content;
       let url = '';
       try {
         const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
@@ -1042,6 +1070,7 @@
     function reset() {
       axis.value = 'hours';
       metric.value = 'all';
+      source.value = 'all';
       startDate.value = endDate.value = minimum.value = '';
       hideEmpty.checked = false;
       template.value = 'full';
@@ -1054,9 +1083,10 @@
       exportStatus.textContent = '';
       const filter = filterValues();
       const selectedBins = filteredBins(choice, filter);
+      const hasActivity = binsFor(choice).some(bin => bin.count > 0);
       renderTemplate();
       csvExport.disabled = jsonExport.disabled = !periods.size || chartShareMetricState !== metrics ||
-        !selectedBins.length || !validTemplate(templateFields());
+        !selectedBins.length || !hasActivity || !validTemplate(templateFields());
       if (!filter.valid) {
         summary.textContent = '时段筛选无效：请输入有效 UTC 日期，起始日期不能晚于结束日期，最低次数为 0–1000000 的整数。';
         return;
@@ -1065,7 +1095,7 @@
         summary.textContent = '本页暂无成功操作，分享后会自动更新趋势。';
         return;
       }
-      if (!selectedBins.length) {
+      if (!selectedBins.length || !hasActivity) {
         summary.textContent = '当前筛选没有匹配时段；没有匹配不代表来源不健康，重置筛选可查看原窗口。';
         return;
       }
@@ -1077,7 +1107,7 @@
       const total = bins.reduce((sum, bin) => sum + bin.count, 0);
       const peak = Math.max(...bins.map(bin => bin.count));
       const range = `${bins[0].time} 至 ${bins.at(-1).time} UTC`;
-      summary.textContent = `${group?.label || '全部分项'} · ${range} · 共 ${total} 次，峰值 ${peak} 次${filter.active ? ` · 筛选后 ${bins.length}/${choice.size} 个时段` : ''}`;
+      summary.textContent = `${group?.label || '全部分项'} · ${chartShareSourceLabels.get(source.value)} · ${range} · 共 ${total} 次，峰值 ${peak} 次${filter.active ? ` · 筛选后 ${bins.length}/${choice.size} 个时段` : ''}`;
       for (const bin of bins) {
         const row = document.createElement('div');
         const time = document.createElement('dt');
@@ -1096,11 +1126,12 @@
     }
     axis.addEventListener('change', render);
     metric.addEventListener('change', render);
-    for (const input of [startDate, endDate, minimum, hideEmpty]) input.addEventListener('change', render);
+    for (const input of [startDate, endDate, minimum, hideEmpty, source]) input.addEventListener('change', render);
     template.addEventListener('change', render);
     for (const check of fieldChecks.values()) check.addEventListener('change', render);
     resetFilters.addEventListener('click', () => {
       startDate.value = endDate.value = minimum.value = '';
+      source.value = 'all';
       hideEmpty.checked = false;
       render();
       startDate.focus();
