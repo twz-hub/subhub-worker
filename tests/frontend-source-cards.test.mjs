@@ -2359,6 +2359,65 @@ test('template filter presets share only filter values through a reviewed, stale
   assert.equal(control('filter-preset-share-input').value, '');
 });
 
+test('filter preset sharing selects a portable subset and requires a receiver-side merge preview', async () => {
+  const sender = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  const savePreset = (presetName, query) => {
+    sender.control('search').value = query;
+    sender.control('search').dispatch('input');
+    sender.control('filter-preset-name').value = presetName;
+    sender.control('filter-preset-name').dispatch('input');
+    sender.control('filter-preset-save').click();
+  };
+  savePreset('每日检查', 'private daily');
+  savePreset('周末检查', 'private weekly');
+  const marker = '[data-source-card-read="share-template-filter-preset-share-bundle-choice"]';
+  const choices = sender.view.body.querySelectorAll(marker);
+  assert.equal(choices.length, 2);
+  for (const choice of choices) {
+    choice.checked = true;
+    choice.dispatch('change');
+  }
+  sender.control('filter-preset-share-bundle-generate').click();
+  const code = sender.control('filter-preset-share-bundle-output').value;
+  const prefix = 'subhub-filter-preset-bundle.v1:';
+  assert.ok(code.startsWith(prefix));
+  const payload = JSON.parse(decodeURIComponent(code.slice(prefix.length)));
+  assert.equal(payload.schema, 'subhub.report-filter-presets-transfer.v1');
+  assert.equal(payload.kind, 'library');
+  assert.deepEqual(payload.entries.map(entry => [entry.name, entry.values.search]), [
+    ['每日检查', 'private daily'], ['周末检查', 'private weekly'],
+  ]);
+  assert.doesNotMatch(code, /alice|subhub\.report-template-library/);
+  assert.match(sender.control('filter-preset-bundle-status').textContent, /包含名称和筛选值/);
+
+  const receiver = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
+  const input = receiver.control('filter-preset-share-bundle-input');
+  input.value = code;
+  input.dispatch('input');
+  const preview = receiver.control('filter-preset-share-bundle-preview');
+  const apply = receiver.control('filter-preset-share-bundle-apply');
+  preview.click();
+  assert.equal(apply.disabled, false);
+  assert.match(receiver.control('filter-preset-share-bundle-preview-result').textContent, /每日检查.*新增.*周末检查.*新增/);
+  assert.equal(receiver.control('search').value, '');
+  const key = 'subhub.report-filter-presets.v1.11ht1wn';
+  assert.equal(receiver.localStorage.getItem(key), null);
+  apply.click();
+  const imported = JSON.parse(receiver.localStorage.getItem(key));
+  assert.deepEqual(imported.entries.map(entry => entry.name), ['每日检查', '周末检查']);
+  assert.equal(receiver.control('search').value, '');
+  assert.match(receiver.control('filter-preset-bundle-status').textContent, /当前筛选保持不变/);
+
+  input.value = code;
+  input.dispatch('input');
+  preview.click();
+  const replacement = JSON.stringify({ schema: imported.schema, entries: [{ name: '外部并发项', values: { search: '', favorites: false, group: '' } }] });
+  receiver.localStorage.setItem(key, replacement);
+  apply.click();
+  assert.equal(receiver.localStorage.getItem(key), replacement);
+  assert.match(receiver.control('filter-preset-bundle-status').textContent, /预设库或分享预览已变化/);
+});
+
 test('filter preset share codes reject malformed, oversized and cross-kind values without changing filters', async () => {
   const { control, localStorage, view } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
   const presetName = control('filter-preset-name');
@@ -2403,7 +2462,7 @@ test('filter preset share codes reject malformed, oversized and cross-kind value
   const exportCode = control('bulk-history-undo-exports-filter-preset-share-output').value;
   const prefix = 'subhub-filter-preset.v1:';
   assert.deepEqual(JSON.parse(decodeURIComponent(exportCode.slice(prefix.length))), {
-    kind: 'exports', values: { format: 'json', result: '', from: '', to: '' },
+    kind: 'exports', values: { format: 'json', result: '', from: '', to: '', minRestored: '', maxRestored: '', minSkipped: '', maxSkipped: '' },
   });
   const exportInput = control('bulk-history-undo-exports-filter-preset-share-input');
   exportInput.value = libraryCode;
@@ -2432,7 +2491,9 @@ test('undo export-history filter presets save only filter fields and do not incl
   name.dispatch('input');
   control('bulk-history-undo-exports-filter-preset-save').click();
   const stored = JSON.parse(localStorage.getItem('subhub.report-filter-presets.v1.11ht1wn.exports'));
-  assert.deepEqual(stored.entries, [{ name: 'JSON 撤销', values: { format: 'json', result: '', from: '', to: '' } }]);
+  assert.deepEqual(stored.entries, [{ name: 'JSON 撤销', values: {
+    format: 'json', result: '', from: '', to: '', minRestored: '', maxRestored: '', minSkipped: '', maxSkipped: '',
+  } }]);
   format.value = '';
   format.dispatch('change');
   preset.value = 'JSON 撤销';
@@ -3298,6 +3359,60 @@ test('undo trend groups retained successful restores by UTC day, filters metrics
   assert.match(control('bulk-history').textContent, /历史已更改，已取消导出/);
 });
 
+test('undo trend reminders require a consecutive UTC-day streak within the selected window', async () => {
+  let clock = Date.parse('2026-12-14T12:00:00Z');
+  class ClockDate extends Date {
+    static now() { return clock; }
+  }
+  const { control, localStorage } = await templateLibraryFixture([
+    { name: '日报', template: 'risk', favorite: true },
+    { name: '周报', template: 'summary', favorite: true },
+  ], false, webcrypto, ClockDate);
+  const undo = () => {
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  const trend = kind => control(`bulk-history-trend-${kind}`);
+  const reminder = trend('reminder');
+  const preferences = kind => trend(`preferences-${kind}`);
+  moveAllFavorites(control, '归档');
+  undo();
+  clock += 86400000;
+  moveAllFavorites(control, '归档');
+  undo();
+  trend('metric').value = 'batches';
+  trend('metric').dispatch('change');
+  trend('threshold').value = '1';
+  trend('threshold').dispatch('change');
+  assert.match(reminder.textContent, /趋势提醒.*单日 ≥ 1/);
+  trend('streak').value = '2';
+  trend('streak').dispatch('change');
+  assert.match(reminder.textContent, /连续条件 2 日.*连续达标日期 2026-12-14、2026-12-15/);
+  assert.equal(trend('acknowledge').disabled, false);
+  const key = 'subhub.report-template-undo-reminders.v1.11ht1wn';
+  preferences('save').click();
+  assert.equal(JSON.parse(localStorage.getItem(key)).streak, '2');
+  trend('acknowledge').click();
+  assert.match(reminder.textContent, /已读/);
+  trend('streak').value = '3';
+  trend('streak').dispatch('change');
+  assert.match(reminder.textContent, /范围内最长连续 2 日，尚未满足提醒条件/);
+  assert.equal(trend('acknowledge').hidden, true);
+
+  clock += 86400000;
+  trend('format').dispatch('change');
+  assert.match(reminder.textContent, /范围内最长连续 2 日，尚未满足提醒条件/);
+  assert.equal(trend('acknowledge').hidden, true);
+  assert.equal(trend('snooze').hidden, true);
+
+  trend('period').value = 'today';
+  trend('period').dispatch('change');
+  assert.equal(trend('streak').value, '1');
+  assert.equal(trend('streak').disabled, true);
+  preferences('save').click();
+  assert.equal(JSON.parse(localStorage.getItem(key)).streak, '1');
+});
+
 test('undo trend reminder snooze is scoped to the matching alert and expires on the next redraw', async () => {
   let clock = Date.now();
   class ClockDate extends Date {
@@ -3351,7 +3466,7 @@ test('undo trend reminder statistics count transitions, export private-safe summ
   trend('threshold').value = '1';
   trend('threshold').dispatch('change');
   assert.match(stats('totals').textContent, /新提醒 1 · 已读 0 · 暂缓 0 · 手动恢复 0/);
-  assert.match(stats('metrics').textContent, /撤销批次 · 单日 ≥ 1 · 1 天达标.*恢复项目 · 提醒关闭.*跳过项目 · 提醒关闭/);
+  assert.match(stats('metrics').textContent, /撤销批次 · 单日 ≥ 1 · 连续条件 1 日 · 范围内最长连续 1 日 · 1 日达标.*恢复项目 · 提醒关闭.*跳过项目 · 提醒关闭/);
 
   trend('snooze').click();
   assert.match(stats('totals').textContent, /新提醒 1 · 已读 0 · 暂缓 1/);
@@ -3368,7 +3483,7 @@ test('undo trend reminder statistics count transitions, export private-safe summ
   assert.equal(data.schema, 'subhub.undo-reminder-statistics.v1');
   assert.deepEqual(data.counts, { presented: 1, acknowledged: 1, snoozed: 1, resumed: 1 });
   assert.equal(data.recent_events.length, 4);
-  assert.deepEqual(Object.keys(data.recent_events[0]), ['at_utc', 'operation', 'metric', 'threshold', 'matched_days']);
+  assert.deepEqual(Object.keys(data.recent_events[0]), ['at_utc', 'operation', 'metric', 'threshold', 'required_streak', 'consecutive_days', 'matched_days', 'streak_dates']);
   assert.doesNotMatch(JSON.stringify(data), /日报|周报|工作|alice|account|group|moveId/i);
 
   stats('clear').click();
@@ -3410,7 +3525,7 @@ test('undo trend reminder preferences persist by account, detect cross-tab edits
   let stored = JSON.parse(localStorage.getItem(key));
   assert.deepEqual(stored, {
     schema: 'subhub.report-template-undo-reminders.v1',
-    period: 'today', limits: { batches: '1', restored: '0', skipped: '0' },
+    period: 'today', streak: '1', limits: { batches: '1', restored: '0', skipped: '0' },
   });
 
   trend('threshold').value = '3';
@@ -3771,6 +3886,67 @@ test('undo export history combines UTC date and outcome filters, handles invalid
   assert.match(status.textContent, /已重置导出筛选/);
 });
 
+test('undo export filters constrain restored and skipped counts, report totals and persist count presets', async () => {
+  const { control, localStorage, view } = await templateLibraryFixture([
+    { name: '日报', template: 'risk', favorite: true },
+    { name: '周报', template: 'summary', favorite: true },
+  ]);
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  control('bulk-history-undo-stats-json').click();
+  const list = control('bulk-history-undo-exports-list');
+  const minimum = control('bulk-history-undo-exports-restored-min');
+  const maximum = control('bulk-history-undo-exports-restored-max');
+  const skipped = control('bulk-history-undo-exports-skipped-max');
+  const status = control('bulk-history-undo-exports').querySelector('[role="status"]');
+  minimum.value = '2';
+  skipped.value = '0';
+  minimum.dispatch('change');
+  skipped.dispatch('change');
+  assert.equal(list.children.length, 1);
+  assert.match(status.textContent, /显示 1\/1 条.*恢复 2 项.*跳过 0 项/);
+  control('bulk-history-undo-exports-json').click();
+  const filtered = JSON.parse(await view.files.at(-1).blob.text());
+  assert.deepEqual(filtered.filters, {
+    format: 'all', result: 'all', from_utc: null, to_utc: null,
+    min_restored_items: 2, max_restored_items: null, min_skipped_items: null, max_skipped_items: 0,
+  });
+  assert.deepEqual(filtered.filtered_totals, { records: 1, restored_items: 2, skipped_items: 0 });
+
+  const presetName = control('bulk-history-undo-exports-filter-preset-name');
+  presetName.value = '数量边界';
+  presetName.dispatch('input');
+  control('bulk-history-undo-exports-filter-preset-save').click();
+  const presets = JSON.parse(localStorage.getItem('subhub.report-filter-presets.v1.11ht1wn.exports'));
+  assert.deepEqual(presets.entries[0].values, {
+    format: '', result: '', from: '', to: '', minRestored: '2', maxRestored: '', minSkipped: '', maxSkipped: '0',
+  });
+
+  minimum.value = '3';
+  minimum.dispatch('change');
+  assert.equal(list.children.length, 0);
+  const picker = control('bulk-history-undo-exports-filter-preset');
+  picker.value = '数量边界';
+  picker.dispatch('change');
+  control('bulk-history-undo-exports-filter-preset-preview').click();
+  control('bulk-history-undo-exports-filter-preset-apply').click();
+  assert.equal(minimum.value, '2');
+  assert.equal(skipped.value, '0');
+  assert.equal(list.children.length, 1);
+
+  maximum.value = '1';
+  maximum.dispatch('change');
+  assert.equal(list.children.length, 0);
+  assert.equal(control('bulk-history-undo-exports-json').disabled, true);
+  assert.match(status.textContent, /最小值不大于最大值/);
+  control('bulk-history-undo-exports-reset').click();
+  assert.equal(minimum.value, '');
+  assert.equal(maximum.value, '');
+  assert.equal(skipped.value, '');
+  assert.equal(list.children.length, 1);
+});
+
 test('retained undo exports can be downloaded safely and summarized as zero-filled UTC daily trends', async () => {
   let clock = Date.parse('2026-12-16T12:00:00Z');
   class ClockDate extends Date {
@@ -3816,7 +3992,7 @@ test('retained undo exports can be downloaded safely and summarized as zero-fill
   const exportHistoryCsv = control('bulk-history-undo-exports-csv');
   exportHistoryCsv.click();
   const historyCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
-  assert.match(historyCsv, /^\ufeffschema,version,filter_format,filter_result,filter_from_utc,filter_to_utc,exported_at_utc,format,result,total_batches,full_batches,partial_batches,total_restored_items,total_skipped_items\r\n/);
+  assert.match(historyCsv, /^\ufeffschema,version,filter_format,filter_result,filter_from_utc,filter_to_utc,filter_min_restored,filter_max_restored,filter_min_skipped,filter_max_skipped,exported_at_utc,format,result,total_batches,full_batches,partial_batches,total_restored_items,total_skipped_items\r\n/);
   assert.match(historyCsv, /"csv","partial",2,1,1,3,1\r\n$/);
   assert.doesNotMatch(historyCsv, /私有日报|私有周报|私有组|私有归档/);
 
@@ -3854,7 +4030,7 @@ test('retained undo exports can be downloaded safely and summarized as zero-fill
   const trendCsvButton = control('bulk-history-undo-exports-trend-csv');
   trendCsvButton.click();
   const trendCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
-  assert.match(trendCsv, /^\ufeffschema,version,window_days,anchor_date_utc,filter_format,filter_result,filter_from_utc,filter_to_utc,metric,date_utc,json,csv,full,partial,total,restored_items,skipped_items\r\n/);
+  assert.match(trendCsv, /^\ufeffschema,version,window_days,anchor_date_utc,filter_format,filter_result,filter_from_utc,filter_to_utc,filter_min_restored,filter_max_restored,filter_min_skipped,filter_max_skipped,metric,date_utc,json,csv,full,partial,total,restored_items,skipped_items\r\n/);
   assert.match(trendCsv, /"2026-12-17",0,1,0,1,1,3,1/);
 });
 
