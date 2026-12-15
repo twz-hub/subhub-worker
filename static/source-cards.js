@@ -29,6 +29,7 @@
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
   const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
+  const UNDO_EXPORT_HISTORY_LIMIT = 10;
   const REPORT_DELTAS = ['healthy_sources', 'assessed_sources', 'unknown_sources', 'health_percentage_points'];
   const REPORT_RATES = ['status', 'health_percent'];
   const REPORT_TEMPLATES = new Map([
@@ -633,6 +634,111 @@
     return `\ufeff${columns.join(',')}\r\n${lines.join('\r\n')}\r\n`;
   }
 
+  function undoStatsSummary(counts) {
+    return `共 ${counts.total_batches} 批，完整撤销 ${counts.full_batches} 批，部分撤销 ${counts.partial_batches} 批，实际恢复 ${counts.total_restored_items} 项，撤销时跳过 ${counts.total_skipped_items} 项。`;
+  }
+
+  function undoExportHistory({ action, current, beforeClear }) {
+    const records = [];
+    const panel = create('details');
+    panel.className = 'source-card-undo-exports';
+    panel.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports';
+    const summary = create('summary');
+    const help = create('p');
+    help.textContent = `仅在当前账号的本页面板保留最近 ${UNDO_EXPORT_HISTORY_LIMIT} 次发起的下载，最新的在前。记录格式、发起时间和当时的统计摘要，无法确认文件是否已保存。刷新、切换账号或清空批量操作历史后重置。`;
+    const status = create('span');
+    status.id = `source-card-undo-exports-status-${++groupSequence}`;
+    status.setAttribute('role', 'status');
+    const label = create('label');
+    label.textContent = '筛选导出格式';
+    const filter = create('select');
+    filter.className = 'input';
+    filter.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-filter';
+    filter.setAttribute('aria-describedby', status.id);
+    for (const format of ['', 'json', 'csv']) {
+      const option = create('option');
+      option.value = format;
+      option.textContent = format.toUpperCase() || '全部格式';
+      filter.appendChild(option);
+    }
+    label.appendChild(filter);
+    const list = create('ol');
+    list.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-list';
+    list.setAttribute('aria-label', '撤销统计导出记录，最新的在前');
+    const clear = action('undo-exports-clear', '清空全部导出历史', status);
+    const cancel = action('undo-exports-cancel', '取消清空导出历史', status);
+    const controls = create('div');
+    controls.append(label, clear, cancel);
+    panel.append(summary, help, controls, status, list);
+
+    function render(message = '') {
+      summary.textContent = `撤销统计导出历史 · ${records.length} 条`;
+      filter.disabled = clear.disabled = !records.length;
+      clear.textContent = '清空全部导出历史';
+      cancel.hidden = cancel.disabled = true;
+      const visible = records.filter(record => !filter.value || record.format === filter.value);
+      status.textContent = message || (!records.length ? '暂无撤销统计导出记录。'
+        : visible.length ? `显示 ${visible.length}/${records.length} 条导出记录。` : '此格式暂无导出记录，请调整筛选。');
+      list.replaceChildren();
+      for (const record of visible) {
+        const row = create('li');
+        const format = create('strong');
+        format.textContent = record.format.toUpperCase();
+        const counts = create('span');
+        counts.textContent = record.summary;
+        row.append(format, historyTime(record.at), counts);
+        list.appendChild(row);
+      }
+    }
+
+    function empty(message) {
+      records.length = 0;
+      filter.value = '';
+      render(message);
+    }
+
+    function reset() {
+      if (!cancel.hidden) render();
+    }
+
+    const ready = control => current() && control.isConnected && panel.contains(control) && !control.disabled;
+    filter.addEventListener('change', () => { if (ready(filter)) render(); });
+    clear.addEventListener('click', () => {
+      if (!ready(clear)) return;
+      if (cancel.hidden) {
+        beforeClear();
+        clear.textContent = '确认清空导出历史';
+        cancel.hidden = cancel.disabled = false;
+        status.textContent = `确定清空全部 ${records.length} 条导出历史？包含被筛选隐藏的记录。批量操作历史和撤销统计保持不变。`;
+        cancel.focus();
+        return;
+      }
+      empty('已清空导出历史。');
+      summary.focus();
+    });
+    cancel.addEventListener('click', () => {
+      if (!ready(cancel)) return;
+      render('已取消清空导出历史。');
+      clear.focus();
+    });
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || cancel.hidden) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel.click();
+    });
+    panel.addEventListener('toggle', () => { if (!panel.open) reset(); });
+    empty();
+    return {
+      panel, reset, empty,
+      record(format, counts) {
+        records.unshift({ format, at: Date.now(), summary: undoStatsSummary(counts) });
+        records.splice(UNDO_EXPORT_HISTORY_LIMIT);
+        render();
+      },
+    };
+  }
+
   function bulkHistoryPanel(key, { current, beforeChange, prepareUndo, restore }) {
     const panel = create('details');
     panel.className = 'source-card-template-history';
@@ -666,6 +772,13 @@
     }
     const clear = action('clear', '清空批量操作历史');
     const cancel = action('cancel', '取消清空');
+    const exports = undoExportHistory({
+      action, current,
+      beforeClear() {
+        reset();
+        beforeChange();
+      },
+    });
     const exportActions = create('div');
     const exportStatus = create('span');
     exportStatus.setAttribute('role', 'status');
@@ -678,6 +791,7 @@
         try {
           const started = downloadExport(format, exportData, 'subhub-report-template-undo-stats', undoStatsCsv);
           exportStatus.textContent = started ? `已发起 ${format.toUpperCase()} 撤销统计下载。` : '当前浏览器不支持文件下载。';
+          if (started) exports.record(format, exportData.totals);
         } catch {
           exportStatus.textContent = '撤销统计导出失败，请检查浏览器下载权限后重试。';
         }
@@ -686,7 +800,7 @@
       exportButtons.push(button);
     }
     stats.append(exportActions, exportStatus);
-    panel.append(summary, help, stats, list, status, clear, cancel);
+    panel.append(summary, help, stats, exports.panel, list, status, clear, cancel);
     let displayed;
     let pending;
 
@@ -721,10 +835,11 @@
         totals: { total_batches: batches.length, full_batches: full, partial_batches: partial, total_restored_items: restored, total_skipped_items: skipped },
         batches,
       };
-      totals.textContent = `撤销统计 · 共 ${batches.length} 批，完整撤销 ${full} 批，部分撤销 ${partial} 批，实际恢复 ${restored} 项，撤销时跳过 ${skipped} 项。`;
+      totals.textContent = `撤销统计 · ${undoStatsSummary(exportData.totals)}`;
     }
 
     function reset() {
+      exports.reset();
       if (pending) {
         pending.confirm.remove();
         pending.cancel.remove();
@@ -820,6 +935,7 @@
 
     function render(records, message = '') {
       reset();
+      if (records?.length === 0) exports.empty();
       for (const record of displayed || []) {
         if (!undos.has(record.id)) continue;
         const retained = records?.find(item => item.id === record.id);
@@ -859,6 +975,7 @@
         render(null);
         return false;
       }
+      if (!records.length) exports.empty();
       const items = changed.map(entry => ({ name: entry.name, from: entry.group || '', template: id ? entry.template : undefined }));
       const next = [{ id, at: Date.now(), to, skipped, items }, ...records].slice(0, BULK_HISTORY_LIMIT);
       const serialized = JSON.stringify({ schema: BULK_HISTORY_SCHEMA, records: next });
@@ -883,7 +1000,7 @@
         beforeChange();
         clear.textContent = '确认清空历史';
         cancel.hidden = cancel.disabled = false;
-        status.textContent = `确定清空当前账号的 ${displayed.length} 条历史？本页撤销统计也会清空。此操作无法撤销，不会更改模板或分组。`;
+        status.textContent = `确定清空当前账号的 ${displayed.length} 条历史？本页撤销统计和导出历史也会清空。此操作无法撤销，不会更改模板或分组。`;
         cancel.focus();
         return;
       }

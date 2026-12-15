@@ -2495,6 +2495,7 @@ test('bulk undo exports match panel totals and UTC outcomes without identifiers,
 test('bulk undo export rechecks history, drops replaced batches and disables empty or unreadable results', async () => {
   const { view, control, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
   const button = control('bulk-history-undo-stats-json');
+  const exports = control('bulk-history-undo-exports-list');
   assert.equal(button.disabled, true);
   button.dispatch('click');
   for (const group of ['第一组', '第二组']) {
@@ -2506,6 +2507,7 @@ test('bulk undo export rechecks history, drops replaced batches and disables emp
   localStorage.setItem(historyKey, changed);
   button.click();
   assert.equal(view.files.length, 1);
+  assert.equal(exports.children.length, 0);
   assert.match(control('bulk-history').textContent, /历史已更改，已取消导出/);
   assert.match(control('bulk-history-undo-stats').textContent, /共 1 批/);
   assert.equal(localStorage.getItem(historyKey), changed);
@@ -2517,6 +2519,7 @@ test('bulk undo export rechecks history, drops replaced batches and disables emp
   assert.match(control('bulk-history-undo-stats').textContent, /暂不可用/);
   assert.equal(localStorage.getItem(historyKey), '{invalid');
   assert.equal(view.files.length, 2);
+  assert.equal(exports.children.length, 1);
 });
 
 test('bulk undo export retries failed downloads and blocks pending reads, detached controls and other accounts', async () => {
@@ -2526,11 +2529,13 @@ test('bulk undo export retries failed downloads and blocks pending reads, detach
   control('bulk-history-undo-confirm').click();
   const button = control('bulk-history-undo-stats-csv');
   const stats = control('bulk-history-undo-stats');
+  const exports = control('bulk-history-undo-exports-list');
   downloadOptions.blocked = true;
   button.focus();
   button.click();
   assert.match(stats.textContent, /撤销统计导出失败.*重试/);
   assert.doesNotMatch(stats.textContent, /private-browser-error/);
+  assert.equal(exports.children.length, 0);
   assert.equal(view.document.activeElement, button);
   assert.equal(view.body.querySelector('a'), null);
   downloadOptions.blocked = false;
@@ -2540,10 +2545,12 @@ test('bulk undo export retries failed downloads and blocks pending reads, detach
   const request = Promise.withResolvers();
   await reader.read({ size: 10, text: () => request.promise });
   button.dispatch('click');
+  assert.equal(exports.children.length, 1);
   request.resolve('invalid');
   await new Promise(resolve => setImmediate(resolve));
   reader.control('clear').click();
   button.dispatch('click');
+  assert.equal(exports.children.length, 1);
   for (const user of ['bob', 'alice', '']) {
     switchUser(user);
     await reader.read(view.files[0].blob);
@@ -2551,10 +2558,115 @@ test('bulk undo export retries failed downloads and blocks pending reads, detach
     const current = control('bulk-history-undo-stats-csv');
     assert.equal(current.disabled, true);
     current.dispatch('click');
+    assert.equal(control('bulk-history-undo-exports-list').children.length, 0);
   }
   view.api.clear();
   button.dispatch('click');
   assert.equal(view.files.length, 2);
+});
+
+test('undo export history keeps ten newest UTC summaries, independent of current totals and format filters', async () => {
+  const daily = { name: '日报', template: 'risk', favorite: true, group: '原组' };
+  const { view, control, localStorage } = await templateLibraryFixture([daily, { ...daily, name: '周报' }]);
+  const panel = control('bulk-history-undo-exports');
+  const list = control('bulk-history-undo-exports-list');
+  const filter = control('bulk-history-undo-exports-filter');
+  const status = panel.querySelector('[role="status"]');
+  assert.match(panel.textContent, /最近 10 次.*无法确认文件是否已保存.*刷新.*切换账号.*暂无撤销统计导出记录/);
+  assert.equal(filter.disabled, true);
+  assert.equal(filter.getAttribute('aria-describedby'), status.id);
+  assert.equal(control('bulk-history-undo-exports-clear').disabled, true);
+  const select = value => {
+    filter.value = value;
+    filter.dispatch('change');
+  };
+  const undo = () => {
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  moveAllFavorites(control, '归档');
+  undo();
+  const before = Date.now();
+  control('bulk-history-undo-stats-json').click();
+  const timestamp = Date.parse(list.querySelector('time').dateTime);
+  assert.ok(timestamp >= before && timestamp <= Date.now());
+  assert.equal(filter.disabled, false);
+  select('csv');
+  assert.equal(list.children.length, 0);
+  assert.match(status.textContent, /此格式暂无导出记录/);
+  moveAllFavorites(control, '归档');
+  control('library').value = '周报';
+  control('library').dispatch('change');
+  control('library-favorite').click();
+  undo();
+  const changes = [];
+  localStorage.setItem = localStorage.removeItem = key => changes.push(key);
+  control('bulk-history-undo-stats-csv').click();
+  assert.match(status.textContent, /显示 1\/2 条/);
+  select('');
+  assert.match(list.children[0].textContent, /CSV.*UTC.*共 2 批，完整撤销 1 批，部分撤销 1 批，实际恢复 3 项，撤销时跳过 1 项/);
+  assert.match(list.children[1].textContent, /JSON.*UTC.*共 1 批.*实际恢复 2 项，撤销时跳过 0 项/);
+  for (let index = 0; index < 9; index++) control('bulk-history-undo-stats-json').click();
+  assert.equal(list.children.length, 10);
+  assert.match(list.children.at(-1).textContent, /CSV/);
+  assert.doesNotMatch(panel.textContent, /共 1 批|日报|周报|原组|归档|工作组|library-source|alice|risk|subhub-report-template|[\da-f-]{36}/);
+  select('json');
+  assert.equal(list.children.length, 9);
+  assert.deepEqual(changes, []);
+  assert.equal(view.files.length, 12);
+});
+
+test('undo export clearing confirms all formats, resets stale prompts and leaves undo statistics and stored history intact', async () => {
+  const { control, view, localStorage } = await templateLibraryFixture([{ name: '日报', template: 'full', favorite: true }]);
+  moveAllFavorites(control, '归档');
+  control('bulk-history-undo').click();
+  control('bulk-history-undo-confirm').click();
+  const panel = control('bulk-history-undo-exports');
+  const list = control('bulk-history-undo-exports-list');
+  const filter = control('bulk-history-undo-exports-filter');
+  const clear = control('bulk-history-undo-exports-clear');
+  const cancel = control('bulk-history-undo-exports-cancel');
+  const json = control('bulk-history-undo-stats-json');
+  const saved = localStorage.getItem(historyKey);
+  json.click();
+  clear.click();
+  assert.equal(view.document.activeElement, cancel);
+  assert.equal(cancel.getAttribute('aria-describedby'), panel.querySelector('[role="status"]').id);
+  cancel.dispatch('keydown', { key: 'Escape', isComposing: true });
+  assert.equal(cancel.hidden, false);
+  cancel.dispatch('keydown', { key: 'Escape' });
+  assert.equal(view.document.activeElement, clear);
+  assert.equal(list.children.length, 1);
+  clear.click();
+  control('bulk-history-undo-stats-csv').click();
+  assert.equal(cancel.hidden, true);
+  clear.click();
+  filter.value = 'json';
+  filter.dispatch('change');
+  assert.equal(cancel.hidden, true);
+  clear.click();
+  assert.match(panel.textContent, /确定清空全部 2 条导出历史.*包含被筛选隐藏的记录/);
+  clear.click();
+  assert.equal(view.document.activeElement, panel.querySelector('summary'));
+  assert.equal(clear.disabled, true);
+  assert.equal(filter.value, '');
+  assert.equal(list.children.length, 0);
+  assert.equal(localStorage.getItem(historyKey), saved);
+  assert.match(control('bulk-history-undo-stats').textContent, /共 1 批/);
+  json.click();
+  const clearHistory = control('bulk-history-clear');
+  clearHistory.click();
+  control('bulk-history-cancel').click();
+  const remove = localStorage.removeItem;
+  localStorage.removeItem = () => { throw new Error('denied'); };
+  clearHistory.click();
+  clearHistory.click();
+  assert.equal(list.children.length, 1);
+  localStorage.removeItem = remove;
+  clearHistory.click();
+  clearHistory.click();
+  assert.equal(list.children.length, 0);
+  assert.equal(json.disabled, true);
 });
 
 test('history clearing requires fresh confirmation and handles cancellation, storage conflicts and removal failures independently', async () => {

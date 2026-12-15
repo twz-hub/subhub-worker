@@ -808,6 +808,149 @@
     </svg>`;
   }
 
+  function chartStyleCode(style) {
+    if (!validChartStyle(style)) return '';
+    const flags = [style.empty, style.mark, style.newest].map(Number).join('');
+    return `subhub-reminder-chart.v1:${style.mode}|${style.color}|${flags}`;
+  }
+
+  function parseChartStyleCode(text) {
+    if (text.length > 96) return null;
+    const code = text.trim();
+    const match = /^subhub-reminder-chart\.v1:([a-z]+)\|([a-z]+)\|([01]{3})$/.exec(code);
+    if (!match) return null;
+    const [, mode, color, flags] = match;
+    const style = { mode, color, empty: flags[0] === '1', mark: flags[1] === '1', newest: flags[2] === '1' };
+    return validChartStyle(style) ? style : null;
+  }
+
+  function chartStyleSharing(editor, read, ready, useStyle) {
+    const panel = document.createElement('details');
+    panel.className = 'settings-chart-sharing';
+    const title = document.createElement('summary');
+    title.textContent = '分享或接收图表模板';
+    const hint = document.createElement('p');
+    hint.textContent = '分享码只包含当前五项样式。粘贴后可逐项对照，套用只更新本页预览和下载。需要保留时请另行保存。';
+    const copy = settingsButton('复制当前样式分享码');
+    const output = document.createElement('input');
+    output.className = 'input';
+    output.readOnly = true;
+    output.setAttribute('aria-label', '当前样式分享码');
+    const input = document.createElement('input');
+    input.className = 'input';
+    input.id = 'settingsChartShareInput';
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    input.placeholder = 'subhub-reminder-chart.v1:…';
+    const label = document.createElement('label');
+    label.htmlFor = input.id;
+    label.textContent = '收到的图表模板分享码';
+    const controls = document.createElement('div');
+    controls.className = 'settings-audit-controls';
+    const preview = settingsButton('对照模板');
+    const discard = settingsButton('清除分享码');
+    const apply = settingsButton('套用分享样式');
+    const feedback = document.createElement('p');
+    feedback.setAttribute('role', 'status');
+    feedback.id = 'settingsChartShareStatus';
+    const diff = document.createElement('ul');
+    diff.id = 'settingsChartShareDiff';
+    diff.setAttribute('aria-label', '当前样式与分享样式对照');
+    apply.setAttribute('aria-describedby', `${feedback.id} ${diff.id}`);
+    controls.append(preview, discard);
+    panel.append(title, hint, copy, output, label, input, controls, feedback, diff, apply);
+    editor.appendChild(panel);
+    let ticket = 0;
+    let plan;
+
+    function reset(clear = false) {
+      ticket++;
+      plan = null;
+      if (clear) input.value = '';
+      output.value = feedback.textContent = '';
+      output.hidden = apply.disabled = diff.hidden = true;
+      preview.disabled = discard.disabled = !input.value;
+      diff.replaceChildren();
+    }
+    reset();
+    input.addEventListener('input', () => reset());
+    copy.addEventListener('click', async () => {
+      if (!ready()) return;
+      reset();
+      const code = chartStyleCode(read());
+      if (!code) {
+        feedback.textContent = '当前样式无效，请检查统计方式和配色。';
+        return;
+      }
+      const pending = ticket;
+      output.value = code;
+      output.hidden = discard.disabled = false;
+      try {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (ticket === pending && ready()) feedback.textContent = '已复制图表模板分享码。';
+      } catch {
+        if (ticket !== pending || !ready()) return;
+        output.focus();
+        output.select();
+        feedback.textContent = '请手动复制已选中的分享码。';
+      }
+    });
+    preview.addEventListener('click', () => {
+      if (!ready()) return;
+      reset();
+      const incoming = parseChartStyleCode(input.value);
+      const local = read();
+      if (!incoming || !validChartStyle(local)) {
+        feedback.textContent = '无法对照，请检查分享码版本、内容和当前样式。';
+        return;
+      }
+      const fields = [
+        ['mode', '统计方式', value => decisionChartTemplates.get(value).label],
+        ['color', '图表配色', value => chartColors.get(value).label],
+        ['empty', '空时段', value => value ? '保留' : '省略'],
+        ['mark', '选中标记', value => value ? '显示' : '隐藏'],
+        ['newest', '时间顺序', value => value ? '最新在前' : '最早在前'],
+      ];
+      let changes = 0;
+      for (const [field, name, describe] of fields) {
+        const row = document.createElement('li');
+        const same = local[field] === incoming[field];
+        if (!same) changes++;
+        row.textContent = `${name} · ${describe(local[field])}` + (same ? '（相同）' : ` → ${describe(incoming[field])}`);
+        diff.appendChild(row);
+      }
+      diff.hidden = false;
+      feedback.textContent = changes ? `${changes} 项不同，套用将替换当前样式。` : '五项均与当前样式一致。';
+      if (!changes) return;
+      apply.disabled = false;
+      plan = { incoming, original: chartStyleCode(local), text: input.value };
+    });
+    apply.addEventListener('click', () => {
+      if (!plan || !ready()) return;
+      if (plan.text !== input.value || plan.original !== chartStyleCode(read())) {
+        reset();
+        feedback.textContent = '内容已变化，请重新对照。';
+        return;
+      }
+      useStyle(plan.incoming);
+      reset(true);
+      feedback.textContent = '已套用分享样式，尚未保存。';
+      copy.focus();
+    });
+    function clear() {
+      reset(true);
+      input.focus();
+    }
+    discard.addEventListener('click', clear);
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || discard.disabled) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clear();
+    });
+    return reset;
+  }
+
   function chartStyleEditor(accountId, isCurrent, update) {
     const key = `subhub.reminder-chart-style.v1.${encodeURIComponent(accountId)}`;
     const store = settingsList(key, rows => rows.length <= 1 && rows.every(validChartStyle));
@@ -847,6 +990,10 @@
     status.setAttribute('role', 'status');
     actions.append(save, reload, reset);
     editor.append(actions, status);
+    const resetShare = chartStyleSharing(editor, read, () => !editor.hidden && isCurrent() && !auditBusy(), style => {
+      apply(style);
+      changed();
+    });
 
     function read() {
       return { mode: mode.value, color: color.value, empty: empty.checked, mark: mark.checked, newest: newest.checked };
@@ -859,6 +1006,7 @@
       newest.checked = style.newest;
     }
     function load() {
+      resetShare(true);
       const [style] = store.read();
       save.disabled = !store.available;
       if (store.available) apply(style || defaultChartStyle);
@@ -866,6 +1014,7 @@
         style ? '已载入本机保存的自定义模板。' : '尚未保存自定义模板，当前使用默认样式。';
     }
     function changed() {
+      resetShare();
       status.textContent = validChartStyle(read()) ? '模板有未保存的更改。' : '请选择有效的统计方式和图表配色。';
       update();
     }
@@ -891,7 +1040,7 @@
     });
     apply(defaultChartStyle);
     load();
-    return { editor, read, sync(event) {
+    return { editor, read, resetShare, sync(event) {
       if (event.key !== key && event.key !== null) return;
       status.textContent = '其他标签页已更新模板。当前选择保持不变，可载入本机模板查看。';
     } };
@@ -995,6 +1144,7 @@
 
     function previewTemplate() {
       custom.editor.hidden = template.value !== 'custom';
+      if (custom.editor.hidden || !chart) custom.resetShare(true);
       const output = prepareChart();
       result.textContent = scope.textContent = columns.textContent = '';
       showFiles();
@@ -1976,6 +2126,75 @@
     const batch = createGroupBatch();
     const history = createGroupHistory();
 
+    function historyTime(iso) {
+      const time = document.createElement('time');
+      time.dateTime = iso;
+      time.textContent = `${iso.slice(0, 19).replace('T', ' ')} UTC`;
+      return time;
+    }
+
+    function createUndoLog(records) {
+      const log = document.createElement('details');
+      log.className = 'settings-share-history settings-share-undo-log';
+      const title = document.createElement('summary');
+      const hint = document.createElement('p');
+      hint.textContent = '按撤销时间倒序显示，每批可查看当时的恢复结果与跳过原因。只保留本页分组历史中仍在的批次，清空历史时一起清除。';
+      const filter = document.createElement('select');
+      filter.className = 'input select';
+      filter.setAttribute('aria-label', '按分组撤销结果筛选');
+      filter.append(settingsOption('all', '全部撤销结果'), settingsOption('full', '完整撤销'), settingsOption('partial', '部分撤销'));
+      const status = document.createElement('p');
+      status.setAttribute('role', 'status');
+      const list = document.createElement('div');
+      log.append(title, hint, filter, status, list);
+      shelf.appendChild(log);
+      let sequence = 0;
+
+      function entry(record) {
+        const { time, message, notes } = record.outcome;
+        const row = document.createElement('details');
+        const heading = document.createElement('summary');
+        const result = document.createElement('span');
+        result.textContent = `${groupLabel(record)} · ${message}`;
+        heading.append(historyTime(time), result);
+        const source = document.createElement('p');
+        source.textContent = `原批次 · ${record.source} · 移动 ${record.entries.length} 项 · `;
+        source.appendChild(historyTime(record.time));
+        const items = document.createElement('ul');
+        for (const note of notes) {
+          const item = document.createElement('li');
+          item.textContent = note;
+          items.appendChild(item);
+        }
+        row.append(heading, source, items);
+        return row;
+      }
+
+      function render() {
+        const results = records.filter(record => record.outcome).sort((left, right) => right.outcome.order - left.outcome.order);
+        title.textContent = `分组撤销记录 · ${results.length} 批`;
+        filter.disabled = results.length === 0;
+        if (filter.disabled) {
+          filter.value = 'all';
+          if (!records.length) log.open = false;
+        }
+        const matches = results.filter(({ outcome }) => filter.value === 'all' || filter.value === (outcome.skipped ? 'partial' : 'full'));
+        const restored = matches.reduce((sum, { outcome }) => sum + outcome.restored, 0);
+        const skipped = matches.reduce((sum, { outcome }) => sum + outcome.skipped, 0);
+        status.textContent = matches.length ? `显示 ${matches.length}/${results.length} 批，恢复 ${restored} 项，跳过 ${skipped} 项。` :
+          results.length ? '当前筛选下没有撤销记录。' : '本页暂无成功撤销的分组操作。';
+        list.replaceChildren(...matches.map(entry));
+      }
+      filter.addEventListener('change', render);
+      return {
+        render,
+        record(batch, result) {
+          batch.outcome = { ...result, time: new Date().toISOString(), order: ++sequence };
+          render();
+        },
+      };
+    }
+
     function createGroupHistory() {
       const historyLimit = 10;
       const records = [];
@@ -1999,6 +2218,7 @@
       const list = document.createElement('div');
       box.append(summary, hint, controls, feedback, list);
       shelf.appendChild(box);
+      const undoLog = createUndoLog(records);
       let owner;
       let account;
       let pendingUndo;
@@ -2024,7 +2244,7 @@
       function appendUndo(row, heading, record) {
         function showOutcome() {
           const outcome = document.createElement('span');
-          outcome.textContent = record.outcome;
+          outcome.textContent = record.outcome.message;
           heading.appendChild(outcome);
         }
         if (record.outcome) return showOutcome();
@@ -2069,7 +2289,7 @@
         });
         confirm.addEventListener('click', () => {
           if (!list.contains(row) || pendingUndo?.record !== record || record.outcome || !ready()) return;
-          const { restores, skipped } = undoPreview(record);
+          const { restores, skipped, notes } = undoPreview(record);
           if (restores.size !== pendingUndo.restores.size || [...restores.keys()].some(item => !pendingUndo.restores.has(item))) {
             close('分享库已变化，请重新预览。');
             trigger.focus();
@@ -2082,7 +2302,7 @@
             trigger.focus();
             return;
           }
-          record.outcome = message;
+          undoLog.record(record, { message, notes, restored: restores.size, skipped });
           toolbar.remove();
           review.remove();
           showOutcome();
@@ -2112,12 +2332,9 @@
         for (const record of matches) {
           const row = document.createElement('details');
           const heading = document.createElement('summary');
-          const time = document.createElement('time');
-          time.dateTime = record.time;
-          time.textContent = `${record.time.slice(0, 19).replace('T', ' ')} UTC`;
           const description = document.createElement('span');
           description.textContent = `${record.source} · 移动 ${record.entries.length} 项至${groupLabel(record)}，跳过 ${record.skipped} 项`;
-          heading.append(time, description);
+          heading.append(historyTime(record.time), description);
           const entries = document.createElement('ul');
           for (const entry of record.entries) {
             const item = document.createElement('li');
@@ -2136,6 +2353,7 @@
           ...Array.from(options, ([value, label]) => settingsOption(value, label)));
         target.value = 'all';
         renderHistory(message);
+        undoLog.render();
       }
 
       function dismiss() {
@@ -2148,7 +2366,7 @@
         if (!records.length || !current() || account !== storageKey() || owner !== authEpoch) return;
         pendingUndo?.close();
         if (cancel.hidden) {
-          feedback.textContent = `将清空本页全部 ${records.length} 批历史，包括其他目标分组。分享库保持不变。`;
+          feedback.textContent = `将清空本页全部 ${records.length} 批历史，包括其他目标分组。撤销记录也会清空。分享库保持不变。`;
           erase.textContent = '确认清空分组历史';
           cancel.hidden = cancel.disabled = false;
           cancel.focus();

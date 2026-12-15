@@ -33,6 +33,7 @@
   const trendConflictLimit = 10;
   const trendConflicts = [];
   let trendConflictWindow = 'hours', trendConflictBucket = null;
+  const emptyConflictSummary = '暂无可导出的冲突趋势汇总。';
   const trendConflictResults = new Map([
     ['pending', '待处理'], ['kept', '已保留本页'], ['loaded', '已加载本机'], ['other', '其他结束结果'],
   ]);
@@ -1010,7 +1011,7 @@
     sync.setAttribute('aria-live', 'polite');
     const history = add('details', 'BatchTrendPreferenceHistory', '', null, group);
     add('summary', 'BatchTrendPreferenceHistoryTitle', '', null, history);
-    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。趋势合并所有周期，不受分享码分组筛选影响。JSON 和 CSV 导出始终包含本页全部最近 ${trendConflictLimit} 条记录；清空也针对全部记录。导出仅含 UTC 时间、周期、本页与本机提醒及处理结果。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
+    add('p', 'BatchTrendPreferenceHistoryHelp', `仅本页保留当前账号最近 ${trendConflictLimit} 条冲突，按本机时间从新到旧排列。趋势合并所有周期，不受分享码分组筛选影响。明细导出始终包含本页全部最近 ${trendConflictLimit} 条记录，清空也针对全部记录。明细仅含 UTC 时间、周期、本页与本机提醒及处理结果。刷新、清空本页全部码或切换账号后清除。清空记录不影响当前选择和计划。`, null, history);
     buildTrendConflictChart(add, history);
     const list = add('ol', 'BatchTrendPreferenceHistoryList', '', null, history);
     list.setAttribute('aria-labelledby', 'templateBatchTrendPreferenceHistoryTitle');
@@ -1064,6 +1065,17 @@
       renderTrendConflictList();
       controls.BatchTrendPreferenceHistoryList.focus();
     }, trend).setAttribute('aria-controls', 'templateBatchTrendPreferenceHistoryList');
+    add('p', 'BatchTrendPreferenceHistoryTrendExportHelp', '趋势汇总包含当前窗口的全部时段（含空时段）、各类处理结果计数、总数和窗口外条数。起止时间使用 UTC，包含开始时间，不含结束时间。筛选只标记选中时段，文件不含冲突明细。', null, trend);
+    const actions = add('div', 'BatchTrendPreferenceHistoryTrendExportActions', '', null, trend);
+    actions.className = 'template-batch-trend-actions';
+    const description = 'templateBatchTrendPreferenceHistoryTrendExportHelp templateBatchTrendPreferenceHistoryTrendSummary';
+    add('button', 'BatchTrendPreferenceHistoryTrendExportJson', '导出趋势汇总 JSON', () => exportTrendConflictSummary('json'), actions)
+      .setAttribute('aria-describedby', description);
+    add('button', 'BatchTrendPreferenceHistoryTrendExportCsv', '导出趋势汇总 CSV', () => exportTrendConflictSummary('csv'), actions)
+      .setAttribute('aria-describedby', description);
+    const status = add('p', 'BatchTrendPreferenceHistoryTrendExportStatus', '', null, trend);
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-atomic', 'true');
   }
 
   function storedTrendReminder(interval) {
@@ -1094,6 +1106,7 @@
     const isHours = trendConflictWindow === 'hours';
     const count = isHours ? 6 : 7;
     const buckets = [];
+    const totals = { total: 0, pending: 0, kept: 0, loaded: 0, other: 0 };
     if (isHours) latestDate.setTime(latest - (latest - latestDate.getTimezoneOffset() * 60000) % shareHour);
     for (let index = count - 1; index >= 0; index--) {
       const start = new Date(latestDate);
@@ -1102,20 +1115,20 @@
         start.setDate(start.getDate() - index);
         start.setHours(0, 0, 0, 0);
       }
-      buckets.push({ start: start.getTime(), rows: [], pending: 0, kept: 0, loaded: 0, other: 0 });
+      const end = isHours ? start.getTime() + shareHour : new Date(start).setHours(24, 0, 0, 0);
+      buckets.push({ start: start.getTime(), end, rows: [], pending: 0, kept: 0, loaded: 0, other: 0 });
     }
     for (const row of trendConflicts) {
-      let bucket = null;
-      for (const candidate of buckets) {
-        if (row.at >= candidate.start) bucket = candidate;
-      }
+      const bucket = buckets.find(candidate => row.at >= candidate.start && row.at < candidate.end);
       if (!bucket) continue;
       bucket.rows.push(row);
       const result = row.result === '待处理' ? 'pending' : row.result.startsWith('已保留本页选择') ? 'kept' :
         row.result === '已加载本机偏好' ? 'loaded' : 'other';
       bucket[result]++;
+      totals[result]++;
+      totals.total++;
     }
-    return buckets;
+    return { buckets, totals, outsideCount: trendConflicts.length - totals.total };
   }
 
   function trendConflictBucketLabel(bucket) {
@@ -1131,7 +1144,7 @@
   function renderTrendConflictChart() {
     const chart = controls.BatchTrendPreferenceHistoryTrendChart;
     const activeBucket = document.activeElement?.conflictBucket;
-    const buckets = trendConflictBuckets();
+    const { buckets, totals, outsideCount } = trendConflictBuckets();
     if (trendConflictBucket !== null && !buckets.some(bucket => bucket.start === trendConflictBucket)) trendConflictBucket = null;
     controls.BatchTrendPreferenceHistoryTrendHours.setAttribute('aria-pressed', String(trendConflictWindow === 'hours'));
     controls.BatchTrendPreferenceHistoryTrendDays.setAttribute('aria-pressed', String(trendConflictWindow === 'days'));
@@ -1181,16 +1194,17 @@
     const matching = selected ? selected.rows : trendConflicts;
     const windowLabel = trendConflictWindow === 'hours' ? '最近 6 小时' : '最近 7 个本地自然日';
     const selectionLabel = selected ? `${trendConflictBucketLabel(selected)} · 显示 ${matching.length} 条` : `显示全部 ${trendConflicts.length} 条`;
-    const chartCount = buckets.reduce((value, bucket) => value + bucket.rows.length, 0);
     const endpointLabel = trendConflicts.length ? '截至最新冲突所在时段' : '截至当前本机时段';
     const legend = controls.BatchTrendPreferenceHistoryTrendLegend;
     [...trendConflictResults].forEach(([result, label], index) => {
-      const total = buckets.reduce((value, bucket) => value + bucket[result], 0);
-      legend.children[index].textContent = `${label} ${total}`;
+      legend.children[index].textContent = `${label} ${totals[result]}`;
     });
     const emptyLabel = trendConflicts.length ? '' : '暂无冲突记录，仅显示空时段 · ';
-    controls.BatchTrendPreferenceHistoryTrendSummary.textContent = `${emptyLabel}${windowLabel} · ${endpointLabel} · ${timezone}（本机时区） · 合并所有周期 · 图内 ${chartCount} 条，窗口外 ${trendConflicts.length - chartCount} 条 · ${selectionLabel} · 导出始终包含全部 ${trendConflicts.length} 条最近记录。`;
+    controls.BatchTrendPreferenceHistoryTrendSummary.textContent = `${emptyLabel}${windowLabel} · ${endpointLabel} · ${timezone}（本机时区） · 合并所有周期 · 图内 ${totals.total} 条，窗口外 ${outsideCount} 条 · ${selectionLabel} · 明细导出始终包含全部 ${trendConflicts.length} 条最近记录。`;
     controls.BatchTrendPreferenceHistoryTrendAll.disabled = trendConflictBucket === null;
+    controls.BatchTrendPreferenceHistoryTrendExportJson.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryTrendExportCsv.disabled = !trendConflicts.length;
+    controls.BatchTrendPreferenceHistoryTrendExportStatus.textContent = trendConflicts.length ? '' : emptyConflictSummary;
     return matching;
   }
 
@@ -1212,6 +1226,36 @@
       row.textContent = `${new Date(at).toLocaleString()} · ${trendIntervals.get(interval)} · 本页「${trendReminders.get(choice)}」，本机${trendPreferenceLabel(savedValue, interval)} · ${result}`;
       return row;
     }));
+  }
+
+  function exportTrendConflictSummary(format) {
+    const status = controls.BatchTrendPreferenceHistoryTrendExportStatus;
+    if (!storageKey || !trendPreferencePrefix || !batchShares.length || !trendConflicts.length || !trendFormats.has(format)) {
+      status.textContent = emptyConflictSummary;
+      return;
+    }
+    try {
+      const schema = 'subhub.template-group-trend-reminder-conflict-summary.v1';
+      const { buckets, totals, outsideCount } = trendConflictBuckets();
+      const rows = buckets.map(({ start, end, rows, pending, kept, loaded, other }) => ({
+        startAt: new Date(start).toISOString(), endAt: new Date(end).toISOString(), selected: start === trendConflictBucket,
+        total: rows.length, pending, kept, loaded, other,
+      }));
+      let content;
+      if (format === 'csv') {
+        const header = 'schema,version,window,window_total,window_pending,window_kept,window_loaded,window_other,outside_count,start_at,end_at,selected,total,pending,kept,loaded,other';
+        const lines = rows.map(row => [schema, 1, trendConflictWindow, totals.total, totals.pending, totals.kept,
+          totals.loaded, totals.other, outsideCount, row.startAt, row.endAt, row.selected, row.total, row.pending,
+          row.kept, row.loaded, row.other].map(csvCell).join(','));
+        content = `\ufeff${header}\r\n${lines.join('\r\n')}\r\n`;
+      } else {
+        content = JSON.stringify({ schema, version: 1, window: trendConflictWindow, totals, outsideCount, rows }, null, 2);
+      }
+      downloadTrendFile({ key: `reminder-conflict-summary-${trendConflictWindow}`, format, content });
+      status.textContent = `已导出 ${rows.length} 个时段的冲突趋势汇总（${trendFormats.get(format)}），窗口内 ${totals.total} 条，窗口外 ${outsideCount} 条。`;
+    } catch {
+      status.textContent = '冲突趋势汇总导出失败，请检查浏览器下载权限后重试。';
+    }
   }
 
   function exportTrendConflicts(format) {

@@ -96,6 +96,12 @@
 .source-card-template-history > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-block-end: 8px; }
 .source-card-template-undo-stats { padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .source-card-template-undo-stats strong { color: var(--text); }
+.source-card-undo-exports { margin-block-end: 8px; }
+.source-card-undo-exports > div { display: flex; align-items: end; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.source-card-undo-exports .input { min-height: 44px; }
+.source-card-undo-exports > ol { margin-block-end: 8px; }
+.source-card-undo-exports > ol > li { grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; border: 1px solid var(--border); }
+.source-card-undo-exports li > span { grid-column: 1 / -1; }
 .source-card-template-undo-result:not(:empty) { display: block; margin-block-start: 4px; font-weight: 500; overflow-wrap: anywhere; }
 .source-card-template-history details { padding-inline: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-template-history time { display: inline-block; margin-inline-end: 8px; max-width: 100%; color: var(--text-dim); font-variant-numeric: tabular-nums; }

@@ -1299,6 +1299,103 @@ test('reminder conflict exports share a privacy-safe UTC history with the latest
   assert.deepEqual([...storage], before);
 });
 
+test('conflict trend summaries export every local bucket with UTC bounds, result totals and selection only', async () => {
+  const { api, fields, storage, windowEvents, save, issue, clock, download, document } = batchFixture();
+  api.mount('alice');
+  save();
+  await issue('720', 'private note');
+  const key = reminderKey('60');
+  const reminder = fields.templateBatchTrendPlanReminder;
+  const chart = fields.templateBatchTrendPreferenceHistoryTrendChart;
+  const json = fields.templateBatchTrendPreferenceHistoryTrendExportJson;
+  const csv = fields.templateBatchTrendPreferenceHistoryTrendExportCsv;
+  const status = fields.templateBatchTrendPreferenceHistoryTrendExportStatus;
+  assert.equal(status.role, 'status');
+  assert.equal(status['aria-atomic'], 'true');
+  assert.match(fields.templateBatchTrendPreferenceHistoryTrendExportHelp.textContent, /全部时段.*空时段.*窗口外.*UTC.*选中时段/);
+  for (const button of [json, csv]) {
+    assert.equal(button.type, 'button');
+    assert.equal(button['aria-describedby'], 'templateBatchTrendPreferenceHistoryTrendExportHelp templateBatchTrendPreferenceHistoryTrendSummary');
+  }
+  const change = value => {
+    storage.set(key, value);
+    windowEvents.storage({ key });
+  };
+  const hour = 3600000;
+  reminder.value = 'off';
+  reminder.events.change();
+  change('1');
+  fields.templateBatchTrendPreferenceKeep.events.click();
+  clock.advance(8 * 24 * hour);
+  change('5');
+  fields.templateBatchTrendPreferenceKeep.events.click();
+  change('15');
+  fields.templateBatchTrendPreferenceLoad.events.click();
+  reminder.value = 'off';
+  reminder.events.change();
+  clock.advance(2 * hour);
+  change('1');
+  change('5');
+  const before = [...storage];
+  chart.children[4].events.click();
+  assert.equal(fields.templateBatchTrendPreferenceHistoryList.children.length, 0);
+  assert.equal(download.clicks, undefined);
+  fields.templateBatchTrendPreferenceHistoryExportJson.events.click();
+  assert.equal(JSON.parse(await download.content.text()).count, 5);
+  const detailStatus = fields.templateBatchTrendPreferenceHistoryExportStatus.textContent;
+  chart.children[4].title = '=injected';
+  json.focus();
+  json.events.click();
+  assert.equal(document.activeElement, json);
+  assert.equal(download.filename, 'subhub-template-group-trend-reminder-conflict-summary-hours.json');
+  assert.equal(download.content.type, 'application/json');
+  assert.match(status.textContent, /已导出 6 个时段.*JSON.*窗口内 4 条，窗口外 1 条/);
+  const schema = 'subhub.template-group-trend-reminder-conflict-summary.v1';
+  const totals = { total: 4, pending: 1, kept: 1, loaded: 1, other: 1 };
+  const rows = chart.children.map(({ conflictBucket }, index) => ({
+    startAt: new Date(conflictBucket).toISOString(), endAt: new Date(conflictBucket + hour).toISOString(), selected: index === 4,
+    total: index === 3 || index === 5 ? 2 : 0, pending: Number(index === 5), kept: Number(index === 3),
+    loaded: Number(index === 3), other: Number(index === 5),
+  }));
+  const text = await download.content.text();
+  assert.deepEqual(JSON.parse(text), { schema, version: 1, window: 'hours', totals, outsideCount: 1, rows });
+  csv.events.click();
+  assert.equal(download.filename, 'subhub-template-group-trend-reminder-conflict-summary-hours.csv');
+  assert.equal(download.content.type, 'text/csv;charset=utf-8');
+  assert.deepEqual([...new Uint8Array(await download.content.slice(0, 3).arrayBuffer())], [239, 187, 191]);
+  const table = await download.content.text();
+  assert.equal(table, 'schema,version,window,window_total,window_pending,window_kept,window_loaded,window_other,outside_count,start_at,end_at,selected,total,pending,kept,loaded,other\r\n' +
+    rows.map(row => `${schema},1,hours,4,1,1,1,1,1,${Object.values(row).join(',')}\r\n`).join(''));
+  assert.doesNotMatch(text + table, /alice|SHT2|private note|办公|工作|clash|injected|关闭提醒|已保留|account|intervalMinutes/i);
+  assert.equal(chart.children[4]['aria-pressed'], 'true');
+  assert.equal(fields.templateBatchTrendPreferenceHistoryList.children.length, 0);
+  assert.equal(fields.templateBatchTrendPreferenceHistoryExportStatus.textContent, detailStatus);
+
+  fields.templateBatchTrendPreferenceHistoryTrendDays.events.click();
+  assert.equal(status.textContent, '');
+  json.events.click();
+  assert.equal(download.filename, 'subhub-template-group-trend-reminder-conflict-summary-days.json');
+  const daily = JSON.parse(await download.content.text());
+  assert.equal(daily.window, 'days');
+  assert.equal(daily.outsideCount, 1);
+  assert.deepEqual(daily.totals, totals);
+  assert.equal(daily.rows.length, 7);
+  daily.rows.forEach((row, index) => {
+    const start = new Date(chart.children[index].conflictBucket);
+    assert.equal(row.startAt, start.toISOString());
+    start.setDate(start.getDate() + 1);
+    assert.equal(row.endAt, start.toISOString());
+    assert.equal(row.selected, false);
+  });
+  chart.children[6].events.click();
+  csv.events.click();
+  assert.equal(download.filename, 'subhub-template-group-trend-reminder-conflict-summary-days.csv');
+  const lines = (await download.content.text()).trimEnd().split('\r\n');
+  assert.equal(lines.length, 8);
+  assert.match(lines[7], /,days,4,1,1,1,1,1,.*Z,.*Z,true,/);
+  assert.deepEqual([...storage], before);
+});
+
 test('reminder conflict downloads reject empty history and stale clicks after clearing or switching accounts', async () => {
   const { api, fields, storage, windowEvents, save, issue, download } = batchFixture();
   api.mount('alice');
@@ -1307,10 +1404,17 @@ test('reminder conflict downloads reject empty history and stale clicks after cl
   const key = reminderKey('60');
   const json = fields.templateBatchTrendPreferenceHistoryExportJson;
   const csv = fields.templateBatchTrendPreferenceHistoryExportCsv;
+  const summaryJson = fields.templateBatchTrendPreferenceHistoryTrendExportJson;
+  const summaryCsv = fields.templateBatchTrendPreferenceHistoryTrendExportCsv;
   const expectEmpty = () => {
     assert.equal(json.disabled, true);
     assert.equal(csv.disabled, true);
     assert.match(fields.templateBatchTrendPreferenceHistoryExportStatus.textContent, /暂无可导出/);
+    assert.equal(summaryJson.disabled, true);
+    assert.equal(summaryCsv.disabled, true);
+    assert.match(fields.templateBatchTrendPreferenceHistoryTrendExportStatus.textContent, /暂无可导出/);
+    summaryJson.events.click();
+    summaryCsv.events.click();
     json.events.click();
     csv.events.click();
     assert.equal(download.clicks, undefined);
@@ -1323,6 +1427,8 @@ test('reminder conflict downloads reject empty history and stale clicks after cl
   storage.set(key, '5');
   windowEvents.storage({ key });
   assert.equal(json.disabled, false);
+  assert.equal(summaryJson.disabled, false);
+  assert.equal(summaryCsv.disabled, false);
   fields.templateBatchTrendPreferenceHistoryClear.events.click();
   expectEmpty();
   assert.equal(fields.templateBatchTrendPreferenceHistoryTrendHours['aria-pressed'], 'true');
@@ -1363,6 +1469,18 @@ test('retrying conflict exports keeps the ten newest records, running deadline a
   }
   assert.equal(fields.templateBatchTrendPreferenceHistoryList.children.length, 10);
   assert.deepEqual([...timers], deadlines);
+  const summaryJson = fields.templateBatchTrendPreferenceHistoryTrendExportJson;
+  const summaryCsv = fields.templateBatchTrendPreferenceHistoryTrendExportCsv;
+  const summaryStatus = fields.templateBatchTrendPreferenceHistoryTrendExportStatus;
+  const running = fields.templateBatchTrendPlanStatus.textContent;
+  download.fail = true;
+  summaryJson.events.click();
+  assert.match(summaryStatus.textContent, /导出失败.*重试/);
+  assert.equal(summaryJson.disabled, false);
+  assert.deepEqual([...timers], deadlines);
+  assert.equal(fields.templateBatchTrendPlanStatus.textContent, running);
+  assert.equal(download.clicks, undefined);
+  download.fail = false;
   clock.advance(5 * 60000);
   tick();
   const ready = fields.templateBatchTrendPlanStatus.textContent;
@@ -1379,6 +1497,15 @@ test('retrying conflict exports keeps the ten newest records, running deadline a
   assert.match(fields.templateBatchTrendPreferenceHistoryExportStatus.textContent, /已导出 10 条冲突记录.*CSV/);
   assert.equal(download.filename, 'subhub-template-group-trend-reminder-conflicts.csv');
   assert.match(await download.content.text(), /schema,version,observed_at,interval_minutes,page_reminder,local_reminder,result/);
+  summaryJson.events.click();
+  const summary = JSON.parse(await download.content.text());
+  assert.deepEqual(summary.totals, { total: 10, pending: 1, kept: 0, loaded: 0, other: 9 });
+  assert.equal(summary.outsideCount, 0);
+  assert.match(summaryStatus.textContent, /已导出 6 个时段.*JSON/);
+  fields.templateBatchTrendPreferenceKeep.events.click();
+  summaryCsv.events.click();
+  assert.match(await download.content.text(), /,hours,10,0,1,0,9,0,/);
+  assert.match(summaryStatus.textContent, /已导出 6 个时段.*CSV/);
   assert.equal(fields.templateBatchTrendPlanStatus.textContent, ready);
   assert.deepEqual([...timers], readyDeadlines);
   assert.equal(fields.templateBatchTrendPlanDownload.disabled, false);
