@@ -45,7 +45,7 @@ import { applyExportTemplate, validateExportTemplatePolicy, type ExportTemplateT
 import { subscriptionAnomalyReport } from './subscription-anomalies';
 import { nodeHistoryReplay } from './node-history-replay';
 import { previewSyncConflicts } from './sync-conflicts';
-import { conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
+import { conflictTrendExport, conflictTrendReport, parseConflictTrendQuery } from './conflict-trends';
 import { configRollbackAuditQuery } from './config-rollback-audit';
 import { healthReport, healthReportText } from './health-report';
 import { compareSourceSla, evaluateSourceSla, validateSourceSlaPolicy } from './source-sla';
@@ -61,6 +61,7 @@ import { buildDedupPolicyV2 } from './dedup-policy-v2';
 import { buildExportCompatibilityPlan, compareFormatReadiness, EXPORT_COMPATIBILITY_FORMATS, hasExportIssue,
   filterExportReadyNodes, planExportFormatAssignments, recommendExportFallbacks, type ExportCompatibilityFormat, type ExportCompatibilityPlan } from './export-compatibility-v2';
 import { validateExportText } from './export-validation';
+import { evaluateExportValidationRule, findExportValidationRule } from './export-validation-rules';
 import { routeAlertChannels } from './alert-channels-v2';
 import { buildCrossDomainAudit } from './cross-domain-audit';
 import type { SchedulerState } from './scheduler';
@@ -81,7 +82,8 @@ function sourceMutationLimited(retry: number): Response {
 }
 
 function textResponse(ctx: Context, text: string, contentType: string, filename: string, download = ctx.url.searchParams.get('download') === '1') {
-  return new Response(text, { headers: { 'Content-Type': contentType + '; charset=utf-8', 'Cache-Control': 'no-store, private',
+  const type = /(?:^|;)\s*charset=/i.test(contentType) ? contentType : contentType + '; charset=utf-8';
+  return new Response(text, { headers: { 'Content-Type': type, 'Cache-Control': 'no-store, private',
     ...(download ? { 'Content-Disposition': `attachment; filename="${filename}"` } : {}) } });
 }
 
@@ -390,6 +392,10 @@ const routes: Record<string, Handler> = {
   'GET /api/subs/conflicts/trends': async ctx => {
     if (!ctx.env.CLOUD?.sourceChanges) return fail('冲突趋势需要云端协调器', 503);
     const query = parseConflictTrendQuery(ctx.url.searchParams);
+    if (query.format) {
+      const result = conflictTrendExport(ctx.env.CLOUD.sourceChanges(), query);
+      return textResponse(ctx, result.text, result.contentType, result.filename, true);
+    }
     return ok(conflictTrendReport(ctx.env.CLOUD.sourceChanges(), query));
   },
   'GET /api/health/report': async ctx => {
@@ -496,13 +502,40 @@ const routes: Record<string, Handler> = {
     response.headers.set('X-Subhub-Export-Excluded', String(report.excluded.length));
     return response;
   },
+  'GET /api/export/validation-rules': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出校验规则不接受查询参数');
+    if (!ctx.env.CLOUD?.exportValidationRules) return fail('导出校验规则需要云端协调器', 503);
+    return ok({ ...await ctx.env.CLOUD.exportValidationRules() });
+  },
+  'POST /api/export/validation-rules': async ctx => {
+    if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+    if (ctx.url.search) throw new PublicError('导出校验规则不接受查询参数');
+    if (!ctx.env.CLOUD?.updateExportValidationRules) return fail('导出校验规则需要云端协调器', 503);
+    try {
+      const change = await ctx.env.CLOUD.updateExportValidationRules(ctx.data);
+      return change ? ok(change) : fail('导出校验规则不存在，请刷新后重试', 404);
+    } catch (error) {
+      if (error instanceof PublicError && error.message === '校验规则版本冲突') return fail(error.message, 409);
+      throw error;
+    }
+  },
   'POST /api/export/validate': async ctx => {
-    if (ctx.url.search || Object.keys(ctx.data).some(key => !['format', 'text', 'expected'].includes(key)) ||
+    if (ctx.url.search || Object.keys(ctx.data).some(key => !['format', 'text', 'expected', 'ruleId'].includes(key)) ||
         typeof ctx.data.format !== 'string' || typeof ctx.data.text !== 'string' ||
-        (ctx.data.expected !== undefined && !Array.isArray(ctx.data.expected))) {
+        (ctx.data.expected !== undefined && !Array.isArray(ctx.data.expected)) ||
+        (ctx.data.ruleId !== undefined && typeof ctx.data.ruleId !== 'string')) {
       throw new PublicError('导出校验参数无效');
     }
-    return ok({ ...validateExportText(ctx.data.text, ctx.data.format as ExportCompatibilityFormat, ctx.data.expected) });
+    const report = validateExportText(ctx.data.text, ctx.data.format as ExportCompatibilityFormat, ctx.data.expected);
+    if (ctx.data.ruleId === undefined) return ok({ ...report });
+    if (!ctx.env.CLOUD?.exportValidationRules) return fail('导出校验规则需要云端协调器', 503);
+    const rules = await ctx.env.CLOUD.exportValidationRules();
+    if (rules.degraded) return fail('导出校验规则存储损坏', 503);
+    const rule = findExportValidationRule(rules.state, ctx.data.ruleId);
+    if (!rule) return fail('导出校验规则不存在', 404);
+    const evaluation = evaluateExportValidationRule(rule, ctx.data.format as ExportCompatibilityFormat, report);
+    return ok({ ...report, valid: evaluation.valid, rule: evaluation });
   },
   'GET /api/export/profiles/audit': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
@@ -649,7 +682,7 @@ const routes: Record<string, Handler> = {
   'GET /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
     const params = ctx.url.searchParams;
     let query: ReturnType<typeof cleanupEffectQuery>;
-    if (params.has('shares') || params.has('shareId') || params.has('shareStats')) {
+    if (params.has('shares') || params.has('shareId') || params.has('shareStats') || params.has('shareTrend')) {
       if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
       if (params.has('shares')) {
         if (!ctx.env.CLOUD?.cleanupTemplateShares) return fail('模板分享需要云端协调器', 503);
@@ -658,6 +691,10 @@ const routes: Record<string, Handler> = {
       if (params.has('shareStats')) {
         if (!ctx.env.CLOUD?.cleanupTemplateShareStats) return fail('模板分享统计需要云端协调器', 503);
         return ok({ stats: await ctx.env.CLOUD.cleanupTemplateShareStats(params) });
+      }
+      if (params.has('shareTrend')) {
+        if (!ctx.env.CLOUD?.cleanupTemplateShareStats) return fail('模板分享趋势需要云端协调器', 503);
+        return ok({ trend: await ctx.env.CLOUD.cleanupTemplateShareStats(params) });
       }
       if (!ctx.env.CLOUD?.sharedCleanupTemplate) return fail('模板分享需要云端协调器', 503);
       const shareId = params.get('shareId')!;
@@ -1595,7 +1632,8 @@ export async function subscriptionResponse(ctx: Context) {
 
 // Coordinate mutations across Worker isolates, including imports, restores and Cron.
 // Health progress uses its own lease and checks the active job in every write.
-const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
+const unlockedPosts = new Set(['POST /api/nodes/tag-rules', 'POST /api/audit/alerts/policy', 'POST /api/distribution/template', 'POST /api/config/rollback',
+  'POST /api/export/validation-rules', 'POST /api/nodes/preview-import', 'POST /api/health/advance', 'POST /api/subs/preflight',
   'POST /api/export/profiles/migrate', 'POST /api/export/profiles/negotiate',
   'POST /api/export/validate',
   'POST /api/subs/failover/preview', 'POST /api/alerts/channels/preview',

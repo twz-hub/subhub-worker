@@ -1,4 +1,5 @@
 import { cleanupEffectQuery } from './cleanup-effectiveness';
+import { DAY_MS, utcDay } from './free-policy';
 import { PublicError } from './util';
 
 const SHARE_LIMIT = 16;
@@ -235,9 +236,21 @@ interface TemplateShareStat {
   views: number;
   lastViewedAt: number | null;
   failedViews: number;
+  historyFrom: number;
+  lastAccessAt: number;
+  days: { day: string; views: number; failedViews: number }[];
 }
 
-function validStat(value: unknown, nowMs: number): value is TemplateShareStat {
+interface TemplateShareStatsState {
+  trackingFrom: number | null;
+  truncatedThrough: number | null;
+  entries: TemplateShareStat[];
+  legacy: boolean;
+  malformed: boolean;
+}
+
+function validStat(value: unknown, nowMs: number): value is Record<string, unknown> & Pick<TemplateShareStat,
+  'shareId' | 'views' | 'lastViewedAt' | 'failedViews'> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
   return validShareId(row.shareId) && Number.isSafeInteger(row.views) && Number(row.views) >= 0 &&
@@ -245,31 +258,144 @@ function validStat(value: unknown, nowMs: number): value is TemplateShareStat {
     (row.lastViewedAt === null || Number.isSafeInteger(row.lastViewedAt) && Number(row.lastViewedAt) <= nowMs && Number(row.lastViewedAt) >= 0);
 }
 
-function readShareStats(raw: unknown, nowMs: number): TemplateShareStat[] {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+function validShareDay(value: unknown): value is TemplateShareStat['days'][number] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  const dayAt = typeof row.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(row.day) ? Date.parse(`${row.day}T00:00:00.000Z`) : NaN;
+  return Number.isFinite(dayAt) && new Date(dayAt).toISOString().slice(0, 10) === row.day &&
+    Number.isSafeInteger(row.views) && Number(row.views) >= 0 &&
+    Number.isSafeInteger(row.failedViews) && Number(row.failedViews) >= 0;
+}
+
+function readShareStatsState(raw: unknown, nowMs: number): TemplateShareStatsState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { trackingFrom: null, truncatedThrough: null, entries: [], legacy: raw !== undefined, malformed: raw !== undefined };
+  }
   const state = raw as Record<string, unknown>;
-  if (state.version !== 1 || !Array.isArray(state.entries)) return [];
-  return state.entries.filter(value => validStat(value, nowMs)).slice(-SHARE_STATS_LIMIT).map(value => ({
-    shareId: value.shareId, views: value.views, lastViewedAt: value.lastViewedAt, failedViews: value.failedViews,
-  }));
+  const allowed = state.version === 1 ? new Set(['version', 'entries']) : new Set(['version', 'trackingFrom', 'truncatedThrough', 'entries']);
+  if ((state.version !== 1 && state.version !== 2) || Object.keys(state).some(key => !allowed.has(key)) ||
+      !Array.isArray(state.entries) || state.entries.length > SHARE_STATS_LIMIT) {
+    return { trackingFrom: null, truncatedThrough: null, entries: [], legacy: false, malformed: true };
+  }
+  const legacy = state.version === 1;
+  const trackingFrom = state.version === 2 && Number.isSafeInteger(state.trackingFrom) && Number(state.trackingFrom) >= 0 &&
+    Number(state.trackingFrom) <= nowMs ? Number(state.trackingFrom) : null;
+  const truncatedThrough = state.version === 2 && (state.truncatedThrough === null || Number.isSafeInteger(state.truncatedThrough) &&
+    Number(state.truncatedThrough) >= 0 && Number(state.truncatedThrough) <= nowMs)
+    ? state.truncatedThrough as number | null : null;
+  let malformed = !legacy && (trackingFrom === null || state.truncatedThrough !== null && truncatedThrough === null);
+  const entries: TemplateShareStat[] = [];
+  for (const value of state.entries) {
+    if (!validStat(value, nowMs) || entries.some(entry => entry.shareId === value.shareId)) { malformed = true; continue; }
+    const validHistoryFrom = Number.isSafeInteger(value.historyFrom) && Number(value.historyFrom) >= 0 && Number(value.historyFrom) <= nowMs;
+    const validLastAccessAt = Number.isSafeInteger(value.lastAccessAt) && Number(value.lastAccessAt) >= 0 && Number(value.lastAccessAt) <= nowMs;
+    const days = Array.isArray(value.days) ? value.days.filter(validShareDay) : [];
+    if (!legacy && (!validHistoryFrom || !validLastAccessAt || !Array.isArray(value.days) || days.length !== value.days.length ||
+        new Set(days.map(row => row.day)).size !== days.length || days.length > 31)) malformed = true;
+    entries.push({ shareId: value.shareId, views: value.views, lastViewedAt: value.lastViewedAt, failedViews: value.failedViews,
+      historyFrom: legacy || !validHistoryFrom ? trackingFrom ?? nowMs : Number(value.historyFrom),
+      lastAccessAt: legacy || !validLastAccessAt ? Number(value.lastViewedAt) || nowMs : Number(value.lastAccessAt),
+      days: [...days].sort((left, right) => left.day.localeCompare(right.day)).slice(-31) });
+  }
+  if (entries.length !== state.entries.length) malformed = true;
+  return { trackingFrom, truncatedThrough, entries, legacy, malformed };
 }
 
 export function recordTemplateShareAccess(raw: unknown, shareId: string, success: boolean, nowMs = Date.now()) {
   if (!validShareId(shareId) || !Number.isSafeInteger(nowMs) || nowMs < 0) return raw;
-  const entries = readShareStats(raw, nowMs);
-  const current = entries.find(entry => entry.shareId === shareId) ?? { shareId, views: 0, lastViewedAt: null, failedViews: 0 };
-  if (success) { current.views++; current.lastViewedAt = nowMs; } else current.failedViews++;
-  const next = [current, ...entries.filter(entry => entry.shareId !== shareId)].slice(0, SHARE_STATS_LIMIT);
-  return { version: 1, entries: next };
+  const state = readShareStatsState(raw, nowMs);
+  if (state.malformed) return raw;
+  const entries = state.entries;
+  const current = entries.find(entry => entry.shareId === shareId) ??
+    { shareId, views: 0, lastViewedAt: null, failedViews: 0, historyFrom: nowMs,
+      lastAccessAt: nowMs, days: [] };
+  const day = utcDay(nowMs);
+  let daily = current.days.find(item => item.day === day);
+  if (!daily) {
+    daily = { day, views: 0, failedViews: 0 };
+    current.days.push(daily);
+  }
+  if (success) { current.views = Math.min(Number.MAX_SAFE_INTEGER, current.views + 1); current.lastViewedAt = nowMs; }
+  else current.failedViews = Math.min(Number.MAX_SAFE_INTEGER, current.failedViews + 1);
+  current.lastAccessAt = nowMs;
+  if (success) daily.views = Math.min(Number.MAX_SAFE_INTEGER, daily.views + 1);
+  else daily.failedViews = Math.min(Number.MAX_SAFE_INTEGER, daily.failedViews + 1);
+  current.days.sort((left, right) => left.day.localeCompare(right.day));
+  current.days = current.days.slice(-31);
+  const ordered = [current, ...entries.filter(entry => entry.shareId !== shareId)];
+  const evicted = ordered.slice(SHARE_STATS_LIMIT);
+  const truncatedThrough = evicted.length ? Math.max(state.truncatedThrough ?? 0, nowMs) : state.truncatedThrough;
+  return { version: 2, trackingFrom: state.trackingFrom ?? nowMs,
+    truncatedThrough: state.legacy ? Math.max(truncatedThrough ?? 0, nowMs) : truncatedThrough, entries: ordered.slice(0, SHARE_STATS_LIMIT) };
 }
 
 export function templateShareStats(raw: unknown, sharesRaw: unknown, nowMs = Date.now(), params?: URLSearchParams) {
   const active = templateShares(sharesRaw, nowMs);
   const activeIds = new Set(active.map(share => share.shareId));
-  const stats = readShareStats(raw, nowMs).filter(entry => activeIds.has(entry.shareId));
-  if (!params) return stats;
+  const shareState = readShareStatsState(raw, nowMs);
+  const stats = shareState.entries.filter(entry => activeIds.has(entry.shareId));
+  if (!params) return stats.map(entry => ({ shareId: entry.shareId, views: entry.views,
+    lastViewedAt: entry.lastViewedAt, failedViews: entry.failedViews }));
+  if (params.has('shareTrend')) {
+    let invalidKey = false;
+    params.forEach((_value, key) => { if (!['shareTrend', 'days', 'shareId'].includes(key)) invalidKey = true; });
+    if (params.get('shareTrend') !== '1' || params.getAll('shareTrend').length !== 1 ||
+        invalidKey ||
+        params.getAll('days').length > 1 || params.getAll('shareId').length > 1) {
+      throw new PublicError('模板分享趋势查询无效');
+    }
+    const daysText = params.get('days') ?? '7';
+    if (!/^(?:[1-9]|[12]\d|30)$/.test(daysText)) throw new PublicError('模板分享趋势窗口无效');
+    const shareId = params.get('shareId');
+    if (shareId !== null && !validShareId(shareId)) throw new PublicError('模板分享编号无效');
+    const selectedShares = active.filter(share => shareId === null || share.shareId === shareId);
+    const selectedStats = new Map(stats.map(entry => [entry.shareId, entry]));
+    const days = Number(daysText);
+    const throughDay = Math.floor(nowMs / DAY_MS) * DAY_MS;
+    const from = throughDay - (days - 1) * DAY_MS;
+    const series = Array.from({ length: days }, (_value, index) => ({
+      day: utcDay(from + index * DAY_MS), views: 0, failedViews: 0, attempts: 0,
+    }));
+    let partial = selectedShares.length > 0 && (shareState.malformed || shareState.legacy ||
+      shareState.truncatedThrough !== null && from <= shareState.truncatedThrough);
+    const perShare = selectedShares.map(share => {
+      const stat = selectedStats.get(share.shareId);
+      const dailyRows = new Map((stat?.days ?? []).map(row => [row.day, row]));
+      const trackedFrom = stat?.historyFrom ?? shareState.trackingFrom ?? nowMs;
+      const shareSeries = series.map(row => {
+        const dayStart = Date.parse(`${row.day}T00:00:00.000Z`);
+        const dayEnd = dayStart + DAY_MS - 1;
+        const existsDuringDay = dayEnd >= share.createdAt;
+        const dayPartial = existsDuringDay && (dayStart < share.createdAt || trackedFrom > share.createdAt && dayStart < trackedFrom || dayEnd > nowMs);
+        if (dayPartial) partial = true;
+        const observed = dailyRows.get(row.day);
+        const views = observed?.views ?? 0, failedViews = observed?.failedViews ?? 0;
+        return { day: row.day, views, failedViews, attempts: views + failedViews, partial: dayPartial };
+      });
+      return { shareId: share.shareId, createdAt: new Date(share.createdAt).toISOString(),
+        expiresAt: new Date(share.expiresAt).toISOString(), partial: shareSeries.some(row => row.partial), series: shareSeries,
+        totals: shareSeries.reduce((totals, row) => ({ views: totals.views + row.views,
+          failedViews: totals.failedViews + row.failedViews, attempts: totals.attempts + row.attempts }),
+        { views: 0, failedViews: 0, attempts: 0 }) };
+    });
+    const addSafe = (left: number, right: number) => Math.min(Number.MAX_SAFE_INTEGER, left + right);
+    const combined = series.map((row, index) => perShare.reduce((total, share) => ({ day: row.day,
+      views: addSafe(total.views, share.series[index].views),
+      failedViews: addSafe(total.failedViews, share.series[index].failedViews),
+      attempts: addSafe(total.attempts, share.series[index].attempts),
+    }), { day: row.day, views: 0, failedViews: 0, attempts: 0 }));
+    return { version: 1 as const, scope: 'template_share_access_trend' as const,
+      window: { days, from: new Date(from).toISOString(), through: new Date(throughDay + DAY_MS - 1).toISOString() },
+      partial, shares: perShare, series: combined, totals: combined.reduce((totals, row) => ({
+        views: addSafe(totals.views, row.views), failedViews: addSafe(totals.failedViews, row.failedViews),
+        attempts: addSafe(totals.attempts, row.attempts),
+      }), { views: 0, failedViews: 0, attempts: 0 }),
+      limits: { maxDays: 30, maxShares: SHARE_LIMIT, maxRetainedStats: SHARE_STATS_LIMIT } };
+  }
   if (params.get('shareStats') !== '1' || params.getAll('shareStats').length !== 1 || params.size !== 1) {
     throw new PublicError('模板分享统计查询参数无效');
   }
-  return stats.sort((left, right) => (right.lastViewedAt ?? 0) - (left.lastViewedAt ?? 0));
+  return stats.sort((left, right) => (right.lastViewedAt ?? 0) - (left.lastViewedAt ?? 0)).map(entry => ({
+    shareId: entry.shareId, views: entry.views, lastViewedAt: entry.lastViewedAt, failedViews: entry.failedViews,
+  }));
 }

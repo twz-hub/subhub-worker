@@ -239,12 +239,34 @@ test('export validation and conflict trend APIs are admin-only, bounded and do n
   assert.doesNotMatch(JSON.stringify(validation), /PRIVATE|endpoint|\.invalid|password/);
   assert.equal((await view.call('/api/export/validate?format=links', 'admin', { format: 'links', text: links })).status, 400);
 
+  const rulePath = '/api/export/validation-rules';
+  const rule = { action: 'create', id: 'release-links', name: 'Release links', formats: ['links'],
+    enabled: true, requireExpected: true, maxNodes: 10, rejectLossy: true };
+  assert.equal((await view.call(rulePath, undefined, rule)).status, 401);
+  assert.equal((await view.call(rulePath, 'reader', rule)).status, 403);
+  const created = await view.call(rulePath, 'admin', rule);
+  assert.equal(created.status, 200);
+  const createdBody = await created.json() as any;
+  assert.equal(createdBody.result.rule.revision, 1);
+  const validatedByRule = await view.call('/api/export/validate', 'admin', { format: 'links', text: links, ruleId: 'release-links' });
+  assert.equal(validatedByRule.status, 200);
+  assert.equal((await validatedByRule.json() as any).rule.violations[0].code, 'RULE_EXPECTED_REQUIRED');
+  assert.equal((await view.call(rulePath, 'admin', { action: 'update', id: 'release-links', expectedRevision: 1,
+    maxNodes: 9 })).status, 200);
+  assert.equal((await view.call(rulePath, 'admin', { action: 'disable', id: 'release-links', expectedRevision: 1 })).status, 409);
+  const listed = await (await view.call(rulePath, 'admin')).json() as any;
+  assert.equal(listed.state.rules[0].maxNodes, 9);
+
   const trends = await view.call('/api/subs/conflicts/trends?days=2', 'admin');
   assert.equal(trends.status, 200);
   const report = await trends.json() as any;
   assert.deepEqual(report.series.map((row: any) => row.changes), [0, 0]);
   assert.equal(report.partial, false);
   assert.equal((await view.call('/api/subs/conflicts/trends?days=31', 'admin')).status, 400);
+  const trendCsv = await view.call('/api/subs/conflicts/trends?days=2&format=csv', 'admin');
+  assert.equal(trendCsv.status, 200);
+  assert.match(trendCsv.headers.get('Content-Disposition')!, /subhub-source-conflict-trends\.csv/);
+  assert.match(await trendCsv.text(), /record_type/);
   assert.equal(view.changes(), before);
 });
 
@@ -901,6 +923,9 @@ test('shared templates recompute current comparison data for admins and cannot b
   assert.equal(fresh[0].current, '1');
   const accessStats = await (await view.call(cleanupPath + '?shareStats=1', 'admin')).json() as any;
   assert.deepEqual(accessStats.stats, [{ shareId: share.shareId, views: 2, lastViewedAt: now, failedViews: 4 }]);
+  const accessTrend = await (await view.call(cleanupPath + '?shareTrend=1&days=1', 'admin')).json() as any;
+  assert.deepEqual(accessTrend.trend.totals, { views: 2, failedViews: 4, attempts: 6 });
+  assert.equal(accessTrend.trend.shares[0].shareId, share.shareId);
   assert.doesNotMatch(JSON.stringify(view.stored.get('cleanup-template-shares')), /PRIVATE|backlogEvents|current|\.csv/);
   now = share.expiresAt;
   assert.equal((await view.call(cleanupPath + link, 'admin')).status, 404);

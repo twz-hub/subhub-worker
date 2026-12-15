@@ -172,3 +172,28 @@ test('share access statistics persist, distinguish failed lookups and hide expir
     shareId: share.shareId, views: 2, lastViewedAt: now + 2, failedViews: 1,
   }]);
 });
+
+test('share access trends persist UTC daily counts and mark legacy or truncated windows partial', () => {
+  const { state, share } = createTemplateShare(undefined, { ...base, ttlMinutes: 10080 }, now);
+  let stats: unknown = { version: 2, trackingFrom: now - 1000, truncatedThrough: null, entries: [] };
+  stats = recordTemplateShareAccess(stats, share.shareId, true, now + 1);
+  stats = recordTemplateShareAccess(stats, share.shareId, false, now + 2);
+  const nextDay = Math.floor(now / DAY_MS) * DAY_MS + DAY_MS + 1;
+  stats = recordTemplateShareAccess(stats, share.shareId, true, nextDay);
+
+  const report = templateShareStats(stats, state, nextDay + 10, new URLSearchParams('shareTrend=1&days=2')) as any;
+  assert.equal(report.scope, 'template_share_access_trend');
+  assert.equal(report.partial, true);
+  assert.equal(report.shares[0].partial, true);
+  assert.deepEqual(report.series.map((row: any) => [row.views, row.failedViews, row.attempts]), [[1, 1, 2], [1, 0, 1]]);
+  assert.deepEqual(report.totals, { views: 2, failedViews: 1, attempts: 3 });
+  assert.equal(report.shares[0].shareId, share.shareId);
+
+  const legacy = { version: 1, entries: [{ shareId: share.shareId, views: 4, lastViewedAt: now + 1, failedViews: 0 }] };
+  const legacyTrend = templateShareStats(legacy, state, nextDay, new URLSearchParams('shareTrend=1&days=2')) as any;
+  assert.equal(legacyTrend.partial, true);
+  for (const query of ['shareTrend=1&days=0', 'shareTrend=1&days=31', 'shareTrend=1&days=1&days=2',
+    'shareTrend=1&format=csv', 'shareTrend=1&shareId=invalid']) {
+    assert.throws(() => templateShareStats(stats, state, nextDay, new URLSearchParams(query)), PublicError);
+  }
+});

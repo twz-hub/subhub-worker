@@ -9,6 +9,7 @@ const sourcePattern = /^[\w-]{1,128}$/;
 export interface ConflictTrendQuery {
   days: number;
   sourceId: string | null;
+  format: 'csv' | 'jsonl' | null;
   from: number;
   through: number;
 }
@@ -50,18 +51,20 @@ function parseDays(value: string | null) {
 }
 
 export function parseConflictTrendQuery(params: URLSearchParams, nowMs = Date.now()): ConflictTrendQuery {
-  const allowed = new Set(['days', 'sourceId']);
+  const allowed = new Set(['days', 'sourceId', 'format']);
   params.forEach((_value, key) => { if (!allowed.delete(key)) throw new PublicError('冲突趋势查询参数无效'); });
-  if (params.getAll('days').length > 1 || params.getAll('sourceId').length > 1) {
+  if (params.getAll('days').length > 1 || params.getAll('sourceId').length > 1 || params.getAll('format').length > 1) {
     throw new PublicError('冲突趋势查询参数无效');
   }
   const days = parseDays(params.get('days'));
   const sourceId = params.get('sourceId');
   if (sourceId !== null && !sourcePattern.test(sourceId)) throw new PublicError('冲突趋势来源无效');
+  const format = params.get('format');
+  if (format !== null && format !== 'csv' && format !== 'jsonl') throw new PublicError('冲突趋势导出格式无效');
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new PublicError('冲突趋势时间无效');
   const through = Math.floor(nowMs / DAY_MS) * DAY_MS + DAY_MS - 1;
   const from = through - (days - 1) * DAY_MS - DAY_MS + 1;
-  return { days, sourceId, from, through };
+  return { days, sourceId, format, from, through };
 }
 
 function safeNotice(value: SourceChangeNotice, nowMs: number): value is SourceChangeNotice {
@@ -113,4 +116,49 @@ export function conflictTrendReport(raw: unknown, query: ConflictTrendQuery, now
     totals: finishCounts(totals),
     limits: { maxDays: MAX_DAYS, maxNotices: MAX_NOTICES },
   };
+}
+
+export function conflictTrendCsvCell(value: string | number | boolean | null): string {
+  return `"${String(value ?? '').replaceAll('"', '""')}"`;
+}
+
+function conflictTrendCsv(report: ReturnType<typeof conflictTrendReport>) {
+  const columns = ['record_type', 'version', 'scope', 'generated_at', 'window_days', 'window_from', 'window_through',
+    'source_filter', 'partial', 'source_id', 'day', 'changes', 'conflicts', 'added', 'removed', 'renamed', 'retained',
+    'linked', 'unlinked', 'conflict_rate', 'max_days', 'max_notices'];
+  const row = (values: unknown[]) => values.map(value => conflictTrendCsvCell(value as string | number | boolean | null)).join(',') + '\r\n';
+  const metadata = ['metadata', report.version, report.scope, new Date(report.generatedAt).toISOString(), report.window.days,
+    report.window.from, report.window.through, report.sourceId, report.partial, null, null, null, null, null, null, null,
+    null, null, null, null, report.limits.maxDays, report.limits.maxNotices];
+  const counts = (recordType: string, sourceId: string | null, day: string | null,
+    values: TrendCounts) => [recordType, null, null, null, null, null, null, null, report.partial, sourceId, day,
+    values.changes, values.conflicts, values.added, values.removed, values.renamed, values.retained, values.linked,
+    values.unlinked, values.conflictRate, null, null];
+  return '\uFEFF' + row(columns) + row(metadata) + row(counts('totals', null, null, report.totals)) +
+    report.series.map(entry => row(counts('day', null, entry.day, entry))).join('') +
+    report.bySource.map(entry => row(counts('source', entry.sourceId, null, entry))).join('');
+}
+
+function conflictTrendJsonl(report: ReturnType<typeof conflictTrendReport>) {
+  const records = [
+    { type: 'metadata', version: report.version, scope: report.scope, generatedAt: report.generatedAt,
+      window: report.window, sourceId: report.sourceId, partial: report.partial, limits: report.limits },
+    { type: 'totals', ...report.totals },
+    ...report.series.map(entry => ({ type: 'day', ...entry })),
+    ...report.bySource.map(entry => ({ type: 'source', ...entry })),
+  ];
+  return records.map(record => JSON.stringify(record)).join('\n') + '\n';
+}
+
+export function conflictTrendExport(raw: unknown, query: ConflictTrendQuery, nowMs = Date.now()) {
+  const report = conflictTrendReport(raw, query, nowMs);
+  if (query.format === 'csv') {
+    return { text: conflictTrendCsv(report), contentType: 'text/csv; charset=utf-8',
+      filename: 'subhub-source-conflict-trends.csv' };
+  }
+  if (query.format === 'jsonl') {
+    return { text: conflictTrendJsonl(report), contentType: 'application/x-ndjson; charset=utf-8',
+      filename: 'subhub-source-conflict-trends.ndjson' };
+  }
+  throw new PublicError('冲突趋势导出格式无效');
 }

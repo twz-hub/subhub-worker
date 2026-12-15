@@ -77,7 +77,8 @@ function parseBound(value: string | null, nowMs: number) {
 }
 
 export function configRollbackAuditQuery(params: URLSearchParams, nowMs = Date.now()) {
-  const allowed = new Set(['limit', 'before', 'status', 'since', 'until', 'format']);
+  const allowed = new Set(['limit', 'before', 'status', 'since', 'until', 'targetRevision', 'expectedRevision',
+    'resultingRevision', 'reason', 'format']);
   let duplicate = false;
   params.forEach((_value, key) => { if (!allowed.delete(key) || params.getAll(key).length !== 1) duplicate = true; });
   if (duplicate) throw new PublicError('回滚审计查询参数无效');
@@ -90,22 +91,49 @@ export function configRollbackAuditQuery(params: URLSearchParams, nowMs = Date.n
   if (status !== null && status !== 'success' && status !== 'rejected') throw new PublicError('回滚审计状态无效');
   const since = parseBound(params.get('since'), nowMs), until = parseBound(params.get('until'), nowMs);
   if (since !== null && until !== null && since > until) throw new PublicError('回滚审计时间范围无效');
+  const parseRevision = (key: string) => {
+    const value = params.get(key);
+    if (value === null) return null;
+    if (!/^(?:0|[1-9]\d{0,15})$/.test(value) || !Number.isSafeInteger(Number(value))) {
+      throw new PublicError('回滚审计版本筛选无效');
+    }
+    return Number(value);
+  };
+  const targetRevision = parseRevision('targetRevision');
+  const expectedRevision = parseRevision('expectedRevision');
+  const resultingRevisionText = params.get('resultingRevision');
+  const resultingRevision = resultingRevisionText === null ? undefined : resultingRevisionText === 'none' ? null :
+    /^(?:0|[1-9]\d{0,15})$/.test(resultingRevisionText) && Number.isSafeInteger(Number(resultingRevisionText))
+      ? Number(resultingRevisionText) : NaN;
+  if (Number.isNaN(resultingRevision)) throw new PublicError('回滚审计结果版本筛选无效');
+  const reasonText = params.get('reason');
+  const validReasons = ['stale_revision', 'missing_target', 'state_changed', 'invalid_request', 'none'];
+  if (reasonText !== null && !validReasons.includes(reasonText)) throw new PublicError('回滚审计拒绝原因无效');
+  const reason = reasonText as ConfigRollbackAuditEntry['reason'] | 'none' | null;
   const format = params.get('format');
   if (format !== null && format !== 'jsonl') throw new PublicError('回滚审计导出格式无效');
-  return { limit, before, status: status as ConfigRollbackAuditStatus | null, since, until, format: format as 'jsonl' | null };
+  return { limit, before, status: status as ConfigRollbackAuditStatus | null, since, until, targetRevision,
+    expectedRevision, resultingRevision, reason, format: format as 'jsonl' | null };
 }
 
 export function configRollbackAuditView(input: unknown, query: ReturnType<typeof configRollbackAuditQuery>, nowMs = Date.now()) {
   const state = normalizeConfigRollbackAudit(input, nowMs);
   const matching = state.entries.filter(entry => (query.before === null || entry.id < query.before) &&
     (query.status === null || entry.status === query.status) &&
+    (query.targetRevision === null || entry.targetRevision === query.targetRevision) &&
+    (query.expectedRevision === null || entry.expectedRevision === query.expectedRevision) &&
+    (query.resultingRevision === undefined || entry.resultingRevision === query.resultingRevision) &&
+    (query.reason === null || (query.reason === 'none' ? entry.reason === undefined : entry.reason === query.reason)) &&
     (query.since === null || entry.at >= query.since) && (query.until === null || entry.at <= query.until));
   const entries = matching.slice(-query.limit).reverse();
   const nextBefore = matching.length > entries.length && entries.length ? entries.at(-1)!.id : null;
   return { version: 1 as const, scope: 'config_rollback_operations_audit' as const,
     retention: { maxEntries: CONFIG_ROLLBACK_AUDIT_LIMITS.entries, maxAgeDays: 30, retainedEntries: state.entries.length },
     filters: { status: query.status, since: query.since === null ? null : new Date(query.since).toISOString(),
-      until: query.until === null ? null : new Date(query.until).toISOString() },
+      until: query.until === null ? null : new Date(query.until).toISOString(), targetRevision: query.targetRevision,
+      expectedRevision: query.expectedRevision, resultingRevision: query.resultingRevision === undefined ? null :
+        query.resultingRevision === null ? 'none' : query.resultingRevision,
+      reason: query.reason },
     entries: entries.map(entry => ({ ...entry, at: new Date(entry.at).toISOString() })), nextBefore: nextBefore === null ? null : String(nextBefore) };
 }
 

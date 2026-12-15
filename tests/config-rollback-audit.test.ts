@@ -36,3 +36,28 @@ test('rollback audit filters, exclusive cursor and ndjson export are determinist
   }
   assert.throws(() => configRollbackAuditQuery(new URLSearchParams('before=9007199254740992'), now));
 });
+
+test('rollback audit filters exact revisions and distinguishes successful entries without a reason', () => {
+  let state = appendConfigRollbackAudit(undefined, success, now);
+  state = appendConfigRollbackAudit(state, rejected, now + 1);
+  state = appendConfigRollbackAudit(state, { ...success, targetRevision: 4, expectedRevision: 5, resultingRevision: 6 }, now + 2);
+
+  const byTarget = configRollbackAuditView(state, configRollbackAuditQuery(
+    new URLSearchParams('targetRevision=1&expectedRevision=2&resultingRevision=3&reason=none'), now + 3), now + 3);
+  assert.deepEqual(byTarget.entries.map(entry => entry.id), [1]);
+  assert.deepEqual(byTarget.filters, { status: null, since: null, until: null, targetRevision: 1, expectedRevision: 2,
+    resultingRevision: 3, reason: 'none' });
+
+  const rejectedOnly = configRollbackAuditView(state, configRollbackAuditQuery(
+    new URLSearchParams('resultingRevision=none&reason=stale_revision'), now + 3), now + 3);
+  assert.deepEqual(rejectedOnly.entries.map(entry => entry.id), [2]);
+  assert.equal(rejectedOnly.filters.resultingRevision, 'none');
+  const noMatches = configRollbackAuditView(state, configRollbackAuditQuery(
+    new URLSearchParams('targetRevision=0&resultingRevision=3'), now + 3), now + 3);
+  assert.deepEqual(noMatches.entries, []);
+
+  for (const value of ['targetRevision=-1', 'targetRevision=01', 'expectedRevision=9007199254740992',
+    'resultingRevision=NaN', 'reason=unknown', 'reason=none&reason=none']) {
+    assert.throws(() => configRollbackAuditQuery(new URLSearchParams(value), now + 3));
+  }
+});

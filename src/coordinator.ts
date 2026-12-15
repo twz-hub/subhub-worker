@@ -16,6 +16,7 @@ import { normalizeExportTemplatePolicy, type ExportTemplatePolicy } from './expo
 import { normalizeConfigHistory, recordConfigChange, rollbackConfig, configHistoryView, type ConfigHistory, type ConfigPolicyBundle } from './config-history';
 import { appendConfigRollbackAudit, configRollbackAuditExport, configRollbackAuditView, normalizeConfigRollbackAudit,
   type ConfigRollbackAuditState } from './config-rollback-audit';
+import { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
 import { normalizeUsageRollup, recordUsageSnapshot, usageRollupView, type UsageRollup } from './usage-rollup';
 import { normalizeNodeTagPolicy, type NodeTagPolicy } from './node-tag-rules';
 import { auditAlertPolicyDefaults, evaluateAuditAlerts, normalizeAuditAlertSuppression, validateAuditAlertPolicy,
@@ -71,6 +72,7 @@ const RETENTION_ROLLBACK_TTL_MS = 24 * 60 * 60_000;
 const AUDIT_CHAIN_MAX_ENTRIES = 4096;
 const CLEANUP_TEMPLATE_SHARES = 'cleanup-template-shares';
 const CLEANUP_TEMPLATE_SHARE_STATS = 'cleanup-template-share-stats';
+const EXPORT_VALIDATION_RULES = 'export-validation-rules';
 
 function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now()) {
   const offset = chain.length - auditLog.entries.length;
@@ -202,7 +204,8 @@ export class SubHubCoordinator extends DurableObject<Env> {
         'health-alerts', 'audit-log', 'audit-chain', 'audit-chain-head', 'audit-chain-initialized', 'source-labels', 'regional-probes',
         'score-snapshots', 'device-sessions', 'backend-policies', 'api-rate-limits', 'config-history', 'usage-history', 'audit-alert-suppression',
         'retention-pending-plan', 'operation-observations', 'capacity-alerts', CAPACITY_RETRY_INDEX, CAPACITY_CLEANUP_METRICS,
-        'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit', CLEANUP_TEMPLATE_SHARE_STATS]);
+        'probe-recovery-reviews', 'redrive-subscriptions', 'export-negotiation-audit', 'export-negotiation-archive', 'config-rollback-audit',
+        CLEANUP_TEMPLATE_SHARE_STATS, EXPORT_VALIDATION_RULES]);
       this.capacityExpiry = nextCapacityExpiry(stored.get(CAPACITY_RETRY_INDEX));
       this.capacityCleanup = normalizeCapacityCleanup(stored.get(CAPACITY_CLEANUP_METRICS));
       const reviews = stored.get('probe-recovery-reviews');
@@ -377,6 +380,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
         configHistory: () => configHistoryView(this.policyHistory),
         configRollbackAudit: query => configRollbackAuditView(this.configRollbackAudits, query),
         exportConfigRollbackAudit: query => configRollbackAuditExport(this.configRollbackAudits, query),
+        exportValidationRules: async () => readExportValidationRules(await ctx.storage.get(EXPORT_VALIDATION_RULES)),
+        updateExportValidationRules: async command => ctx.storage.transaction(async transaction => {
+          const change = updateExportValidationRules(await transaction.get(EXPORT_VALIDATION_RULES), command);
+          if (!change) return null;
+          await transaction.put({ [EXPORT_VALIDATION_RULES]: change.state });
+          return change;
+        }),
         rollbackConfig: async (target, expected) => {
           const targetRevision = Number(target), expectedRevision = Number(expected);
           try {
@@ -420,8 +430,10 @@ export class SubHubCoordinator extends DurableObject<Env> {
         cleanupTemplateShareStats: async params => templateShareStats(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARE_STATS),
           await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), Date.now(), params),
         recordCleanupTemplateShareAccess: async (shareId, success) => {
-          const next = recordTemplateShareAccess(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARE_STATS), shareId, success);
-          await this.ctx.storage.put({ [CLEANUP_TEMPLATE_SHARE_STATS]: next });
+          await this.ctx.storage.transaction(async transaction => {
+            const next = recordTemplateShareAccess(await transaction.get(CLEANUP_TEMPLATE_SHARE_STATS), shareId, success);
+            if (next !== undefined) await transaction.put({ [CLEANUP_TEMPLATE_SHARE_STATS]: next });
+          });
         },
         updateCleanupTemplateShare: async input => {
           const change = updateTemplateShares(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), input);

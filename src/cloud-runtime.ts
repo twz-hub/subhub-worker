@@ -18,6 +18,7 @@ import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
 import type { configRollbackAuditExport, configRollbackAuditQuery, configRollbackAuditView } from './config-rollback-audit';
+import type { readExportValidationRules, updateExportValidationRules } from './export-validation-rules';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
 import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
@@ -240,6 +241,8 @@ export interface CloudRuntime {
   rollbackConfig?(target: unknown, expected: unknown): Promise<ReturnType<typeof configHistoryView>>;
   configRollbackAudit?(query: ReturnType<typeof configRollbackAuditQuery>): ReturnType<typeof configRollbackAuditView>;
   exportConfigRollbackAudit?(query: ReturnType<typeof configRollbackAuditQuery>): ReturnType<typeof configRollbackAuditExport>;
+  exportValidationRules?(): Promise<ReturnType<typeof readExportValidationRules>>;
+  updateExportValidationRules?(command: unknown): Promise<ReturnType<typeof updateExportValidationRules>>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
