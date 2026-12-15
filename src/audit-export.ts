@@ -1,11 +1,11 @@
-import { selectAuditEntries, summarizeAuditEntries } from './audit-log';
-import { PublicError } from './util';
+import { AUDIT_MAX_ENTRIES, AUDIT_RETENTION_MS, type AuditEntry, selectAuditEntries, summarizeAuditEntries } from './audit-log';
+import { PublicError, sha256, textEncoder } from './util';
 
-export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
-  const format = url.searchParams.get('format') || 'json';
-  if (!['json', 'ndjson'].includes(format)) throw new PublicError('审计导出参数无效');
-  const { entries, filters } = selectAuditEntries(input, url, nowMs, 'export');
-  const summary = summarizeAuditEntries(entries);
+export async function auditAttachmentIntegrity(text: string): Promise<{ sha256: string; bytes: number }> {
+  return { sha256: await sha256(text), bytes: textEncoder.encode(text).byteLength };
+}
+
+function auditTimeStatistics(entries: AuditEntry[], nowMs: number) {
   const timestamps = entries.map(entry => entry.at).sort();
   const timeRange = { from: timestamps[0] ?? null, through: timestamps.at(-1) ?? null };
   const ageDistribution = { underOneHour: 0, oneToTwentyFourHours: 0, atLeastTwentyFourHours: 0 };
@@ -28,8 +28,7 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
       largestGapMs = Math.max(largestGapMs, Date.parse(timestamps[index]) - Date.parse(timestamps[index - 1]));
     }
   }
-  const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
-    maxEntries: 200, retentionDays: 7, count: entries.length, completeHistory: false,
+  return {
     timeRange,
     timeRangeAgeMs: { oldest: timeRange.from === null ? null : nowMs - Date.parse(timeRange.from),
       newest: timeRange.through === null ? null : nowMs - Date.parse(timeRange.through) },
@@ -37,8 +36,22 @@ export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
     ageDistribution,
     medianAgeMs,
     p90AgeMs,
-    filters, summary };
-  return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries }) :
-    [JSON.stringify({ type: 'metadata', ...metadata }), ...entries.map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',
+  };
+}
+
+export function auditExport(input: unknown, url: URL, nowMs = Date.now()) {
+  const format = url.searchParams.get('format') || 'json';
+  const scope = url.searchParams.get('scope') ?? 'full';
+  if (!['json', 'ndjson'].includes(format) || !['full', 'summary', 'entries'].includes(scope)) {
+    throw new PublicError('审计导出参数无效');
+  }
+  const { entries, filters } = selectAuditEntries(input, url, nowMs, 'export');
+  const metadata = { version: 1, generatedAt: new Date(nowMs).toISOString(), scope: 'retained_admin_operations',
+    maxEntries: AUDIT_MAX_ENTRIES, retentionDays: AUDIT_RETENTION_MS / 86_400_000, count: entries.length, completeHistory: false,
+    ...(scope === 'entries' ? {} : auditTimeStatistics(entries, nowMs)),
+    filters, summary: scope === 'entries' ? undefined : summarizeAuditEntries(entries) };
+  const rows = scope === 'summary' ? undefined : entries;
+  return { format, text: format === 'json' ? JSON.stringify({ ...metadata, entries: rows }) :
+    [JSON.stringify({ type: 'metadata', ...metadata }), ...(rows ?? []).map(entry => JSON.stringify({ type: 'entry', ...entry }))].join('\n') + '\n',
     contentType: format === 'json' ? 'application/json' : 'application/x-ndjson' };
 }

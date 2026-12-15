@@ -24,7 +24,7 @@
 - `POST /api/alerts/dedup/preview` 保留纯预览。定时监控 webhook 发送路径另按告警码执行有状态同码合并、冷却和升级；成功通知启用时必须配置队列文件，否则失败关闭。默认通知仍关闭。
 - `POST /api/nodes/pool-fairness` 保留争抢情境模拟。实际同步选源支持 `equal_share`、`weighted_share`、`proportional_demand` 与 `priority_first`；权重优先策略只重排已到期且预算可承受的来源，不绕过同步间隔或写预算。管理员 `POST /api/settings` 的策略变更会记录审计事件。
 - `GET /api/export/yaml`、`GET /api/export/singbox` 与 `GET /api/export/links` 可选 `readyOnly=1`，只输出该格式诊断为无损且必需凭证齐全的节点；响应头给出固定原因的排除数量。缺省导出行为不变，不适用于订阅分发路径。
-- `GET /api/audit/export` 可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，并与现有筛选组合；仅改变导出选择，不延长保留期。
+- `GET /api/audit/export` 可选 `expiring=24h` 导出即将在七天保留窗口到期的记录，并与现有筛选组合；仅改变导出选择，不延长保留期。`scope=full`（默认）返回元数据、统计和记录，`scope=summary` 仅返回元数据与统计，`scope=entries` 仅返回元数据和脱敏记录；JSON 与 NDJSON 均保持对应结构。下载响应带 `X-Subhub-Audit-SHA256`（正文 UTF-8 字节的小写 SHA-256）和 `X-Subhub-Audit-Bytes`，客户端可在落盘后复核完整附件。
 - `POST /api/ops/consistency-repair` 的 `action: "plan"` 创建限时、加密的 dry-run 计划；确认应用必须提交原计划令牌及 `confirmed: true`。仅移除订阅中指向不存在节点的引用，更新前核对原快照，使用数据写锁和条件写，并记录管理员审计；库存变化或计划过期时必须重新生成计划。
 - `POST /api/nodes/failed-cleanup` 的 `action: "plan"` 支持 `minFailStreak`、`minDeadHours`、`maxDeletes`、`includePinned`、`includeManual` 配置并返回有界 dry-run 候选。仅超过失败次数与失效时间阈值、未被订阅引用的 `dead` 节点可列入计划；相同身份组会保留一个稳定节点。`action: "apply"` 必须携带计划 token 和 `confirmed: true`，五分钟内使用写锁、订阅引用摘要与节点快照条件删除；任何变化都要求重新生成计划。返回候选 ID 仅限管理员，计划令牌加密封装快照，不包括节点凭证或指纹。
 - `POST /api/retention` 保留 `{policy:{mode:"standard"|"compact"}}` 更新策略；管理员也可提交 `{action:"plan"}` 获取有界 dry-run 摘要和有效期内 digest，再用 `{action:"apply",confirmed:true,digest}` 执行，或用 `{action:"rollback",confirmed:true,digest}` 在 24 小时内回滚最近一次执行。计划最多扫描 50 个节点，回滚快照上限 96 KiB；响应不包含历史正文。调度器也会先持久化并审计计划，再于下一次 alarm 条件执行；并发数据变化会阻止整个批次提交。
@@ -46,7 +46,7 @@
 - CSV 下载可加 `template=full`（默认，全部 34 个指标）、`template=overview`（开启、活动、恢复、定时与阈值升级、提醒、可判定数和恢复率）或 `template=latency`（五组耗时的样本数、p50、p95 和最大值）。各模板共用列定义、分组和窗口规则。
 - 用 `template=custom&metrics=timers.recoveryPercent,recoveryMs.p95,opened` 按指定顺序选择 1–12 个完整报告 `metric` 列中的名称。区分大小写，不能重复。系统在末尾补上缺少的 `timers.decided` 和各耗时的 `.samples`，每类分母只出现一次。仅自定义模板接受 `metrics`，模板参数仅适用于 CSV 对比下载。
 - 管理员在同一清理接口 `POST` 提交 `{"action":"share_template","effectDays":7,"template":"overview","ttlMinutes":1440}` 创建站内分享。`template` 可选上述四种模板，`custom` 必须提供与 CSV 相同的 `metrics`。`ttlMinutes` 为 1–10080 的整数，默认 24 小时，最多同时保留 16 个有效分享。响应包含 `share` 和可复制的相对路径 `downloadPath`。只保存模板定义、窗口、编号及有效期。
-- 管理员访问 `downloadPath` 时按当前数据生成 CSV。`GET /api/ops/capacity-alerts/idempotency/cleanup?shares=1` 列出有效分享。提交 `{"action":"revoke_template","shareId":"..."}` 立即撤销，重复撤销返回 `revoked:false`。这两种 GET 查询都不接受额外参数。编号格式不合法返回 400，已过期、撤销或找不到有效分享返回 404。链接本身不授予访问权限。
+- 管理员访问 `downloadPath` 时按当前数据生成 CSV。`GET /api/ops/capacity-alerts/idempotency/cleanup?shares=1` 列出有效分享，也可加 `template=overview|full|latency|custom` 或 `expiringMinutes=1–10080` 筛选即将到期项。提交 `{"action":"revoke_template","shareId":"..."}` 立即撤销，重复撤销返回 `revoked:false`；`extend_template` 需提交 `shareId`、`expectedExpiresAt` 和 `extendMinutes`，`rotate_template` 用相同乐观到期时间校验换发新编号，`revoke_templates` 则以 `targets` 和 `confirmed:true` 原子批量撤销。过期时间从创建起最多七天，版本冲突返回 409。编号格式不合法返回 400，已过期、撤销或找不到有效分享返回 404。链接本身不授予访问权限。
 - `overall` 分别统计开启时已严重、按阈值升级、定时升级及升级前恢复的次数。`recoveryMs`、`toCriticalMs`、`afterCriticalMs` 给出从开启到恢复、从警告到严重、从严重到恢复的耗时，包含样本数、p50、p95 和最大值。`byPolicy` 按当时的策略版本及配置归组，跨版本为 `mixed`，缺少历史配置为 `unknown`。更新当前策略不改写历史。
 - `timers` 统计定时升级和提醒。若下一次事件是恢复，计入 `followedByRecovery`，若是再次提醒，计入 `followedByReminder`。`recoveryRate` 为前者占两者之和的比例，无可判定样本时为 `null`。尚无后续事件的 `pending` 及同一时刻恢复的 `coincidentRecoveries` 单列。`latenessMs` 统计相对计划时刻的延迟，`afterNoticeMs` 统计最后一次通知到后续恢复的时长。这些数据描述事件顺序，无法证明提醒导致恢复。
 - `POST /api/ops/capacity-alerts` 接受 `{action:"apply_scale",id,limit,confirmed:true}`。`id` 和 `limit` 必须分别匹配当前活动建议的 `executionId` 与 `applicableLimit`。读写软预算默认分别为每日 400 万行和 4.5 万行，允许提升至最多 470 万行和 8.5 万行以预留应急空间。每种资源同时只允许一个生效目标，保存在 `targets` 中，重启或 UTC 换日后继续生效。该操作只调整本应用的 D1 用量保护，已经暂停的后台任务仍遵循原定恢复时间。
@@ -312,7 +312,7 @@
 
 默认及自定义脱敏预览也会写入 `redrive-redaction-audit`，仅保存操作、预览来源、脱敏等级、隐藏字段名、最低样本门槛是否开启自定义别名及结果；不保存模板正文、别名、标识符、日期、证据或预览文本。规则校验失败记为拒绝；若审计写入失败，接口返回错误而不返回预览。管理员可用同一订阅 GET 路径查询 `?history=redaction`，可筛选 `level`、用递增的 `before`/`limit` 翻页，或加 `format=jsonl` 导出。
 
-管理员确认 `resolve_merge` 时，解决摘要与订阅状态同一 Durable Object 写入，记录预览版本、选中数量、冲突字段名、阻止原因以及有限的结果项；不记订阅 ID、期望版本输入、策略正文或消息内容。过期预览及不兼容方案也记入审计；若合并事务失败不会留下成功事件。使用 `?history=resolutions` 查询，可用 `planVersion` 过滤，及用 `before`/`limit` 翻页或 `format=jsonl` 导出。两种审计最多各保留 64 条、7 天，输出仅管理员可访问。
+管理员确认 `resolve_merge` 时，解决摘要与订阅状态同一 Durable Object 写入，记录预览版本、选中数量、冲突字段名、阻止原因以及有限的结果项；不记订阅 ID、期望版本输入、策略正文或消息内容。过期预览及不兼容方案也记入审计；若合并事务失败不会留下成功事件。使用 `?history=resolutions` 查询，可用 `planVersion`、`field`、`blocker`、`outcome` 和 UTC `since`/`until` 过滤，及用 `before`/`limit` 翻页。`format=json` 返回带匹配总数和 `snapshot` 的分页 JSON，`format=jsonl` 返回 NDJSON，`format=csv` 仅适用于脱敏规则审计；下载均返回 `X-Subhub-Audit-SHA256`、`X-Subhub-Audit-Bytes` 和 `X-Subhub-Audit-Snapshot`，用上次快照继续翻页时可改变格式但不能跨记录变更。`view=stats` 返回完整保留窗口内按结果、冲突字段、阻止原因、UTC 日和方案版本聚合的实际计数，不能与分页或下载参数混用。两种审计最多各保留 64 条、7 天，输出仅管理员可访问。
 
 管理员也可提交 `{"action":"calibrate_sensitivity"}` 只读回放校准结果。校准只使用最近六个完整 UTC 日和可核实的标签编辑，返回样本窗口、活跃天数、基线、当前阈值与建议阈值的异常数量对比；历史不完整、被淘汰或样本不足时返回 `partial_history` 或 `insufficient_history`，不返回建议。默认建议带当前 `expectedRevision`，必须由管理员另行提交 `set_sensitivity` 才会应用；只读校准不会改配置或调度，并按管理员 POST 记录审计。
 
@@ -320,7 +320,7 @@
 
 `GET /api/health/probe-fairness/emergency-recovery/review?calibrationDays=3` 评估最近一次实际生效的自动校准。可选 1–4 个 UTC 日，含今天，另保留此前三天用于突增基线。可叠加 `tag`、`outcome` 和 `trendDays`。后续校准未改阈值时保留此次应用，手工改配置或关闭自动校准后停止评估。
 
-复盘 GET 额外返回 `calibrationRollback` 只读确认预览。管理员可提交 `{"action":"rollback_calibration","expectedRevision":2,"confirmed":true}` 回滚最近一次有效自动校准前的阈值，版本递增且自动校准同时关闭。请求必须匹配当前版本并明确确认；重复、过期、没有有效快照或已被手工接管的回滚返回 409。更新和快照清理由一次持久化写入完成，重启后不重复回滚。
+复盘 GET 额外返回 `calibrationRollback` 只读确认预览。管理员可提交 `{"action":"rollback_calibration","expectedRevision":2,"confirmed":true}` 回滚最近一次有效自动校准前的阈值，版本递增且自动校准同时关闭。请求必须匹配当前版本并明确确认；重复、过期、没有有效快照或已被手工接管的回滚返回 409。更新和快照清理由一次持久化写入完成，重启后不重复回滚。使用同一路径的 `?history=rollbacks` 可查询最近七天最多 16 条已提交回滚，支持 `before`（按恢复版本排他分页）和 `limit`；记录只含前后阈值、应用时间和确认时间，不含复盘正文。
 
 `calibrationEffect` 从应用时刻与窗口起点中较晚的时间开始，按日、标签和异常类型配对。`status=ready` 时 `comparison` 在同一批生效后编辑上回放原阈值和现阈值，分别给出总计及三类异常的原有、当前、新增、消失和保留数量。`spikeDays=0` 时两类突增无法评估，返回 `null`。没有应用记录、没有生效后样本或历史不完整时，状态分别为 `no_application`、`insufficient_history`、`partial_history`，`comparison` 为 `null`。数量变化只衡量阈值对告警的影响，无法据此判断误报率或处置成效。
 

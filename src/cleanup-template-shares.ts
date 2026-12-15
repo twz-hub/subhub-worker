@@ -6,6 +6,8 @@ const MAX_TTL_MINUTES = 7 * 1440;
 const definitionKeys = ['effectDays', 'template', 'metrics'];
 const createKeys = new Set(['action', 'ttlMinutes', ...definitionKeys]);
 const storedKeys = new Set(['version', 'shareId', 'createdAt', 'expiresAt', ...definitionKeys]);
+export const templateShareActions = ['share_template', 'revoke_template', 'extend_template', 'rotate_template',
+  'preview_revoke_templates', 'revoke_templates'] as const;
 
 interface TemplateDefinition {
   effectDays: number;
@@ -18,6 +20,10 @@ interface TemplateShare extends TemplateDefinition {
   shareId: string;
   createdAt: number;
   expiresAt: number;
+}
+
+function validTemplate(value: unknown): value is TemplateDefinition['template'] {
+  return value === 'full' || value === 'overview' || value === 'latency' || value === 'custom';
 }
 
 function validShareId(value: unknown): value is string {
@@ -33,7 +39,7 @@ function comparisonQuery({ effectDays, template, metrics }: TemplateDefinition) 
 function definition(input: Record<string, unknown>): TemplateDefinition {
   const { effectDays, template, metrics } = input;
   if (typeof effectDays !== 'number' || !Number.isSafeInteger(effectDays) ||
-      template !== 'full' && template !== 'overview' && template !== 'latency' && template !== 'custom' ||
+      !validTemplate(template) ||
       metrics !== undefined && (typeof metrics !== 'string' || metrics.length > 512)) {
     throw new PublicError('分享的对比模板参数无效');
   }
@@ -74,8 +80,22 @@ function readShares(raw: unknown, nowMs: number, writing = false): TemplateShare
   return active;
 }
 
-export function templateShares(raw: unknown, nowMs = Date.now()) {
-  return readShares(raw, nowMs);
+export function templateShares(raw: unknown, nowMs = Date.now(), params?: URLSearchParams) {
+  const active = readShares(raw, nowMs);
+  if (!params) return active;
+  const template = params.get('template'), minutes = params.get('expiringMinutes');
+  if (params.get('shares') !== '1' || params.getAll('shares').length !== 1 ||
+      template !== null && params.getAll('template').length !== 1 ||
+      minutes !== null && params.getAll('expiringMinutes').length !== 1 ||
+      params.size !== 1 + Number(template !== null) + Number(minutes !== null) ||
+      template !== null && !validTemplate(template) ||
+      minutes !== null && (!/^[1-9]\d{0,4}$/.test(minutes) || Number(minutes) > MAX_TTL_MINUTES)) {
+    throw new PublicError('模板分享列表请求无效');
+  }
+  const matching = template === null ? active : active.filter(item => item.template === template);
+  if (minutes === null) return matching;
+  const cutoff = nowMs + Number(minutes) * 60_000;
+  return matching.filter(item => item.expiresAt <= cutoff).sort((left, right) => left.expiresAt - right.expiresAt);
 }
 
 export function createTemplateShare(raw: unknown, input: Record<string, unknown>, nowMs = Date.now()) {
@@ -99,6 +119,108 @@ export function revokeTemplateShare(raw: unknown, input: Record<string, unknown>
   const active = readShares(raw, nowMs, true);
   const shares = active.filter(share => share.shareId !== input.shareId);
   return { state: { version: 1, shares }, revoked: shares.length !== active.length };
+}
+
+interface ShareTarget {
+  shareId: string;
+  expectedExpiresAt: number;
+}
+
+interface RevocationPreview {
+  canRevoke: boolean;
+  targets: {
+    index: number;
+    status: 'ready' | 'changed' | 'unavailable';
+    expiresAt: number | null;
+    template: TemplateDefinition['template'] | null;
+  }[];
+}
+
+export type TemplateShareResult = { share: TemplateShare } | { revoked: boolean } | { revokedCount: number } |
+  { preview: RevocationPreview };
+
+function shareTarget(value: unknown): ShareTarget {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2) {
+    throw new PublicError('请指定模板分享编号和原到期时间');
+  }
+  const { shareId, expectedExpiresAt } = value as Partial<ShareTarget>;
+  if (!validShareId(shareId) || typeof expectedExpiresAt !== 'number' ||
+      !Number.isSafeInteger(expectedExpiresAt) || expectedExpiresAt < 1) {
+    throw new PublicError('模板分享编号或原到期时间无效');
+  }
+  return { shareId, expectedExpiresAt };
+}
+
+function matchesShare(item: TemplateShare, target: ShareTarget) {
+  return item.shareId === target.shareId && item.expiresAt === target.expectedExpiresAt;
+}
+
+function previewRevocations(active: TemplateShare[], selected: ShareTarget[]): RevocationPreview {
+  const byId = new Map(active.map(item => [item.shareId, item]));
+  const targets = selected.map((target, index): RevocationPreview['targets'][number] => {
+    const item = byId.get(target.shareId);
+    if (!item) return { index, status: 'unavailable', expiresAt: null, template: null };
+    return { index, status: matchesShare(item, target) ? 'ready' : 'changed',
+      expiresAt: item.expiresAt, template: item.template };
+  });
+  return { canRevoke: targets.every(target => target.status === 'ready'), targets };
+}
+
+function revokeBatch(active: TemplateShare[], input: Record<string, unknown>) {
+  const { action, targets, confirmed } = input;
+  const previewOnly = action === 'preview_revoke_templates';
+  if (Object.keys(input).length !== (previewOnly ? 2 : 3) || !previewOnly && confirmed !== true ||
+      !Array.isArray(targets) || !targets.length || targets.length > SHARE_LIMIT) {
+    throw new PublicError('请指定 1–16 个分享，执行批量撤销时需要明确确认');
+  }
+  const selected = targets.map(shareTarget);
+  const ids = new Set(selected.map(target => target.shareId));
+  if (ids.size !== selected.length) throw new PublicError('批量撤销不能包含重复的分享');
+  const preview = previewRevocations(active, selected);
+  if (previewOnly) return { state: null, result: { preview } };
+  if (!preview.canRevoke) return null;
+  const shares = active.filter(item => !ids.has(item.shareId));
+  return { state: { version: 1, shares }, result: { revokedCount: ids.size } };
+}
+
+function replaceShare(active: TemplateShare[], input: Record<string, unknown>) {
+  const { action, ...fields } = input;
+  if (action !== 'extend_template' && action !== 'rotate_template') throw new PublicError('模板分享操作无效');
+  let extension = 0;
+  if (action === 'extend_template') {
+    const minutes = fields.extendMinutes;
+    if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_TTL_MINUTES) {
+      throw new PublicError('延期分钟数无效');
+    }
+    extension = minutes * 60_000;
+    delete fields.extendMinutes;
+  }
+  const target = shareTarget(fields);
+  const current = active.find(item => matchesShare(item, target));
+  if (!current) return null;
+  if (current.expiresAt + extension > current.createdAt + MAX_TTL_MINUTES * 60_000) {
+    throw new PublicError('分享有效期从创建起不能超过七天');
+  }
+  const share = action === 'rotate_template'
+    ? { ...current, shareId: crypto.randomUUID() }
+    : { ...current, expiresAt: current.expiresAt + extension };
+  const shares = active.map(item => item === current ? share : item);
+  return { state: { version: 1, shares }, result: { share } };
+}
+
+export function updateTemplateShares(raw: unknown, input: Record<string, unknown>, nowMs = Date.now()):
+    { state: { version: number; shares: TemplateShare[] } | null; result: TemplateShareResult } | null {
+  if (input.action === 'share_template') {
+    const { state, share } = createTemplateShare(raw, input, nowMs);
+    return { state, result: { share } };
+  }
+  if (input.action === 'revoke_template') {
+    const { state, revoked } = revokeTemplateShare(raw, input, nowMs);
+    return { state: revoked ? state : null, result: { revoked } };
+  }
+  const active = readShares(raw, nowMs, true);
+  if (input.action === 'revoke_templates' || input.action === 'preview_revoke_templates') return revokeBatch(active, input);
+  return replaceShare(active, input);
 }
 
 export function sharedTemplateQuery(raw: unknown, shareId: string, nowMs = Date.now()) {

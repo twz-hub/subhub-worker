@@ -8,8 +8,10 @@ import { confirmedDeadLetterId, discardSourceDeadLetter, sourceDeadLetterQueue, 
 import { CapacityRevisionConflict } from './capacity-alerts';
 import { CapacityKeyConflict, capacityRetryIdentity } from './capacity-retries';
 import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationComparisonCsv, cleanupEscalationEffect } from './cleanup-effectiveness';
+import { templateShareActions } from './cleanup-template-shares';
 import { previewRedriveDigest } from './redrive-digest';
-import { redactionEvent, redriveAuditQuery } from './redrive-audit';
+import { redactionEvent, redriveAuditQuery, redriveConflictStats } from './redrive-audit';
+import { auditAttachmentIntegrity } from './audit-export';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -78,6 +80,14 @@ function sourceMutationLimited(retry: number): Response {
 function textResponse(ctx: Context, text: string, contentType: string, filename: string, download = ctx.url.searchParams.get('download') === '1') {
   return new Response(text, { headers: { 'Content-Type': contentType + '; charset=utf-8', 'Cache-Control': 'no-store, private',
     ...(download ? { 'Content-Disposition': `attachment; filename="${filename}"` } : {}) } });
+}
+
+async function auditAttachment(ctx: Context, text: string, contentType: string, filename: string) {
+  const { sha256, bytes } = await auditAttachmentIntegrity(text);
+  const response = textResponse(ctx, text, contentType, filename, true);
+  response.headers.set('X-Subhub-Audit-SHA256', sha256);
+  response.headers.set('X-Subhub-Audit-Bytes', String(bytes));
+  return response;
 }
 
 async function subscriptions(env: Env) {
@@ -612,12 +622,11 @@ const routes: Record<string, Handler> = {
     let query: ReturnType<typeof cleanupEffectQuery>;
     if (params.has('shares') || params.has('shareId')) {
       if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
-      if (params.size !== 1) throw new PublicError('模板分享不接受附加参数');
       if (params.has('shares')) {
-        if (params.get('shares') !== '1') throw new PublicError('模板分享列表请求无效');
         if (!ctx.env.CLOUD?.cleanupTemplateShares) return fail('模板分享需要云端协调器', 503);
-        return ok({ shares: await ctx.env.CLOUD.cleanupTemplateShares() });
+        return ok({ shares: await ctx.env.CLOUD.cleanupTemplateShares(params) });
       }
+      if (params.size !== 1) throw new PublicError('模板分享编号查询不接受附加参数');
       if (!ctx.env.CLOUD?.sharedCleanupTemplate) return fail('模板分享需要云端协调器', 503);
       query = await ctx.env.CLOUD.sharedCleanupTemplate(params.get('shareId')!);
       if (!query) return fail('模板分享不存在、已撤销或已过期', 404);
@@ -637,9 +646,10 @@ const routes: Record<string, Handler> = {
   'POST /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('清理积压升级策略不接受查询参数');
-    if (ctx.data.action === 'share_template' || ctx.data.action === 'revoke_template') {
+    if (templateShareActions.includes(ctx.data.action)) {
       if (!ctx.env.CLOUD?.updateCleanupTemplateShare) return fail('模板分享需要云端协调器', 503);
       const result = await ctx.env.CLOUD.updateCleanupTemplateShare(ctx.data);
+      if (!result) return fail('模板分享已变更或不存在，请刷新后重试', 409);
       if ('share' in result) return ok({ ...result, downloadPath: `${ctx.url.pathname}?shareId=${result.share.shareId}` });
       return ok(result);
     }
@@ -724,6 +734,11 @@ const routes: Record<string, Handler> = {
     return ok(ctx.env.CLOUD.probeFairnessAudit());
   },
   'GET /api/health/probe-fairness/emergency-recovery/review': async ctx => {
+    if (ctx.url.searchParams.has('history')) {
+      if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+      if (!ctx.env.CLOUD?.calibrationRollbackHistory) return fail('校准回滚记录需要云端协调器', 503);
+      return ok(ctx.env.CLOUD.calibrationRollbackHistory(ctx.url.searchParams));
+    }
     if (!ctx.env.CLOUD?.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
     return ok(ctx.env.CLOUD.probeRecoveryReview(ctx.url.searchParams));
   },
@@ -768,9 +783,7 @@ const routes: Record<string, Handler> = {
     if (!ctx.env.CLOUD?.exportAdminAudit) return fail('审计导出需要云端协调器', 503);
     const result = ctx.env.CLOUD.exportAdminAudit(ctx.url);
     const filename = 'subhub-audit.' + (result.format === 'json' ? 'json' : 'ndjson');
-    const response = textResponse(ctx, result.text, result.contentType, filename);
-    response.headers.set('Content-Disposition', 'attachment; filename="' + filename + '"');
-    return response;
+    return auditAttachment(ctx, result.text, result.contentType, filename);
   },
   'GET /api/subs/sync/staged': async ctx => {
     if (!ctx.env.CLOUD?.stagedSyncStatus) return fail('分片同步需要云端协调器', 503);
@@ -1209,13 +1222,18 @@ const routes: Record<string, Handler> = {
     if (ctx.url.search) {
       if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
       const query = redriveAuditQuery(ctx.url.searchParams);
+      if (query.format) {
+        if (!ctx.env.CLOUD?.exportRedriveAudit) return fail('重投订阅审计导出需要云端协调器', 503);
+        const result = await ctx.env.CLOUD.exportRedriveAudit(query);
+        if (!result) return fail('审计记录或筛选条件已变更，请从第一页重新导出', 409);
+        const file = await auditAttachment(ctx, result.text, result.contentType, result.filename);
+        file.headers.set('X-Subhub-Audit-Snapshot', result.snapshot);
+        if (result.nextBefore !== null) file.headers.set('X-Next-Before', String(result.nextBefore));
+        return file;
+      }
       if (!ctx.env.CLOUD?.redriveAudit) return fail('重投订阅历史需要云端协调器', 503);
       const page = await ctx.env.CLOUD.redriveAudit(query);
-      if (query.format !== 'jsonl') return ok(page);
-      const body = page.entries.map(entry => JSON.stringify(entry) + '\n').join('');
-      const file = textResponse(ctx, body, 'application/x-ndjson', `redrive-${query.history}.jsonl`, true);
-      if (page.nextBefore !== null) file.headers.set('X-Next-Before', String(page.nextBefore));
-      return file;
+      return ok(query.view === 'stats' ? redriveConflictStats(page) : page);
     }
     if (!ctx.env.CLOUD?.redriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
     return ok(ctx.env.CLOUD.redriveSubscriptions());

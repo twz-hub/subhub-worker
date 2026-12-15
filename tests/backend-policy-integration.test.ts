@@ -901,6 +901,78 @@ test('template revocation is durable, idempotent, audited and isolated from esca
   assert.doesNotMatch(JSON.stringify(events), /shareId|share_template|overview|revoke_template/);
 });
 
+test('renewal and link rotation are guarded across aliases, write failures and coordinator restarts', async context => {
+  const now = Date.parse('2026-12-15T01:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const request = { action: 'share_template', effectDays: 1, template: 'latency', ttlMinutes: 5 };
+  const { share, downloadPath } = await (await view.call(alias, 'admin', request)).json() as any;
+  const extend = { action: 'extend_template', shareId: share.shareId, expectedExpiresAt: share.expiresAt, extendMinutes: 5 };
+  assert.equal((await view.call(alias, 'reader', extend)).status, 403);
+  const concurrent = await Promise.all([alias, cleanupPath].map(route => view.call(route, 'admin', extend)));
+  assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 409]);
+  const replacement = await concurrent.find(response => response.ok)!.json() as any;
+  assert.equal(replacement.downloadPath, downloadPath);
+  assert.deepEqual(replacement.share, { ...share, expiresAt: now + 600_000 });
+  const rotate = { action: 'rotate_template', shareId: share.shareId, expectedExpiresAt: replacement.share.expiresAt };
+  assert.equal((await view.call(cleanupPath, 'admin', { ...rotate, expectedExpiresAt: share.expiresAt })).status, 409);
+  view.failShareWrite();
+  assert.equal((await view.call(alias, 'admin', rotate)).status, 500);
+  const initial = await readComparisonCsv(await view.call(downloadPath, 'admin'));
+  const rotated = await (await view.call(alias, 'admin', rotate)).json() as any;
+  assert.notEqual(rotated.downloadPath, downloadPath);
+  assert.deepEqual(rotated.share, { ...replacement.share, shareId: rotated.share.shareId });
+  await view.waitForAudit();
+  view.restart();
+  assert.equal((await view.call(downloadPath, 'admin')).status, 404);
+  assert.deepEqual(await readComparisonCsv(await view.call(rotated.downloadPath, 'admin')), initial);
+  assert.equal((await view.call(cleanupPath, 'admin', rotate)).status, 409);
+  const list = async (query: string) => (await (await view.call(alias + '?shares=1&' + query, 'admin')).json() as any).shares;
+  assert.deepEqual(await list('expiringMinutes=9'), []);
+  assert.deepEqual(await list('expiringMinutes=10&template=latency'), [rotated.share]);
+  assert.deepEqual(await list('template=full'), []);
+});
+
+test('bulk revocation previews never write shares and all targets must still match on confirmation', async context => {
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const create = async () => (await (await view.call(cleanupPath, 'admin', {
+    action: 'share_template', template: 'overview', effectDays: 3,
+  })).json() as any).share;
+  const first = await create(), second = await create(), kept = await create();
+  const targets = [first, second].map(item => ({ shareId: item.shareId, expectedExpiresAt: item.expiresAt }));
+  const preview = { action: 'preview_revoke_templates', targets };
+  const confirm = { action: 'revoke_templates', confirmed: true, targets };
+  const list = async () => (await (await view.call(cleanupPath + '?shares=1', 'admin')).json() as any).shares;
+  for (const request of [preview, confirm]) {
+    assert.equal((await view.call(alias, undefined, request)).status, 401);
+    assert.equal((await view.call(alias, 'reader', request)).status, 403);
+  }
+  view.failShareWrite();
+  const report = await (await view.call(alias, 'admin', preview)).json() as any;
+  assert.deepEqual(report.preview, { canRevoke: true, targets: targets.map((target, index) => ({
+    index, status: 'ready', expiresAt: target.expectedExpiresAt, template: 'overview',
+  })) });
+  assert.equal((await view.call(cleanupPath, 'admin', confirm)).status, 500);
+  assert.deepEqual(await list(), [kept, second, first]);
+  const extend = { action: 'extend_template', ...targets[1], extendMinutes: 10 };
+  const { share: changed } = await (await view.call(alias, 'admin', extend)).json() as any;
+  const stale = await (await view.call(cleanupPath, 'admin', preview)).json() as any;
+  assert.equal(stale.preview.canRevoke, false);
+  assert.equal(stale.preview.targets[1].status, 'changed');
+  assert.equal(stale.preview.targets[1].expiresAt, changed.expiresAt);
+  assert.equal((await view.call(alias, 'admin', confirm)).status, 409);
+  assert.deepEqual(await list(), [kept, changed, first]);
+  targets[1].expectedExpiresAt = changed.expiresAt;
+  assert.deepEqual(await (await view.call(alias, 'admin', confirm)).json(), { ok: true, revokedCount: 2 });
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual(await list(), [kept]);
+  const missing = await (await view.call(alias, 'admin', preview)).json() as any;
+  assert.equal(missing.preview.canRevoke, false);
+  assert.deepEqual(missing.preview.targets.map((item: any) => item.status), ['unavailable', 'unavailable']);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('audit-log')), /shareId|expectedExpiresAt|overview/);
+});
+
 test('cleanup comparisons measure independent UTC cohorts at each cutoff and match complete policy snapshots', async context => {
   const midnight = Date.parse('2026-12-15T00:00:00Z'), now = midnight + 3_600_000;
   context.mock.method(Date, 'now', () => now);
@@ -1742,6 +1814,7 @@ test('calibration rollback is versioned, admin-only and durable when concurrent 
   view.failReviewWrite();
   assert.equal((await view.call(alias, 'admin', rollback)).status, 500);
   assert.deepEqual((await read()).calibrationRollback, initial.calibrationRollback);
+  assert.deepEqual((await (await view.call(path + '?history=rollbacks', 'admin')).json() as any).entries, []);
   const results = await Promise.all([path, alias].map(route => view.call(route, 'admin', rollback)));
   assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
   await view.waitForAudit();
@@ -1750,6 +1823,12 @@ test('calibration rollback is versioned, admin-only and durable when concurrent 
   assert.deepEqual(restored.sensitivity, { ...previous, revision: 3 });
   assert.equal(restored.autoCalibration, null);
   assert.equal(restored.calibrationRollback, null);
+  const rollbackHistory = await (await view.call(alias + '?history=rollbacks&limit=1', 'admin')).json() as any;
+  assert.deepEqual(rollbackHistory.entries, [{ at: now, appliedAt, before: current, after: { ...previous, revision: 3 } }]);
+  assert.equal(rollbackHistory.nextBefore, null);
+  assert.equal((await view.call(alias + '?history=rollbacks&tag=confirmed', 'admin')).status, 400);
+  assert.equal((await view.call(path + '?history=rollbacks')).status, 401);
+  assert.equal((await view.call(alias + '?history=rollbacks', 'reader')).status, 403);
   assert.deepEqual(restored.entries, []);
   const records = (view.stored.get('probe-recovery-reviews') as any);
   assert.equal(records.autoCalibration, undefined);

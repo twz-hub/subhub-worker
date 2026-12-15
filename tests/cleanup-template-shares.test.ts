@@ -3,7 +3,7 @@ import test from 'node:test';
 import { capacityCleanupView, normalizeCapacityCleanup } from '../src/capacity-retries';
 import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationComparisonCsv,
   cleanupEscalationEffect } from '../src/cleanup-effectiveness';
-import { createTemplateShare, revokeTemplateShare, sharedTemplateQuery, templateShares } from '../src/cleanup-template-shares';
+import { createTemplateShare, revokeTemplateShare, sharedTemplateQuery, templateShares, updateTemplateShares } from '../src/cleanup-template-shares';
 import { DAY_MS } from '../src/free-policy';
 import { PublicError } from '../src/util';
 
@@ -95,4 +95,65 @@ test('invalid records and ambiguous IDs cannot produce a report or leak arbitrar
     assert.deepEqual(templateShares(raw, now), []);
     assert.throws(() => createTemplateShare(raw, base, now), PublicError);
   }
+});
+
+test('share management filters, extends, rotates and batch revokes with optimistic expiry checks', () => {
+  const first = createTemplateShare(undefined, { ...base, ttlMinutes: 30 }, now);
+  const { share: second, state } = createTemplateShare(first.state, { ...custom, ttlMinutes: 120 }, now);
+  const filtered = templateShares(state, now, new URLSearchParams('shares=1&template=overview'));
+  assert.deepEqual(filtered.map(share => share.shareId), [first.share.shareId]);
+  const expiring = templateShares(state, now, new URLSearchParams('shares=1&expiringMinutes=31'));
+  assert.deepEqual(expiring.map(share => share.shareId), [first.share.shareId]);
+  assert.deepEqual(templateShares(state, now, new URLSearchParams('shares=1&expiringMinutes=120')), [first.share, second]);
+  const extended = updateTemplateShares(state,
+    { action: 'extend_template', shareId: first.share.shareId, expectedExpiresAt: first.share.expiresAt, extendMinutes: 30 }, now)!;
+  assert.equal('share' in extended.result && extended.result.share.expiresAt, now + 60 * 60_000);
+  assert.equal(updateTemplateShares(extended.state, { action: 'extend_template', shareId: first.share.shareId,
+    expectedExpiresAt: first.share.expiresAt, extendMinutes: 30 }, now), null);
+  const rotated = updateTemplateShares(extended.state, { action: 'rotate_template', shareId: first.share.shareId,
+    expectedExpiresAt: now + 60 * 60_000 }, now)!;
+  assert.ok('share' in rotated.result && rotated.result.share.shareId !== first.share.shareId);
+  const batch = updateTemplateShares(rotated.state, { action: 'revoke_templates',
+    targets: [{ shareId: second.shareId, expectedExpiresAt: second.expiresAt },
+      { shareId: rotated.result.share.shareId, expectedExpiresAt: rotated.result.share.expiresAt }], confirmed: true }, now)!;
+  assert.deepEqual(batch.result, { revokedCount: 2 });
+  assert.deepEqual(batch.state?.shares, []);
+});
+
+test('share filters and mutations reject mixed selectors, ambiguous targets and unconfirmed batches', () => {
+  const { share, state } = createTemplateShare(undefined, base, now);
+  for (const extra of ['expiringMinutes=01', 'expiringMinutes=0', 'expiringMinutes=10081', 'expiringMinutes=1&expiringMinutes=2',
+    'template=other', 'template=full&template=full', 'shares=1', `shareId=${share.shareId}`, 'format=csv']) {
+    assert.throws(() => templateShares(state, now, new URLSearchParams('shares=1&' + extra)), PublicError);
+  }
+  const target = { shareId: share.shareId, expectedExpiresAt: share.expiresAt };
+  const batch = { action: 'revoke_templates', targets: [target], confirmed: true };
+  for (const patch of [{ confirmed: false }, { confirmed: 1 }, { targets: [] }, { targets: [target, target] },
+    { targets: [null] }, { targets: [{ ...target, extra: 'bad' }] }, { targets: [target, { shareId: share.shareId }] },
+    { targets: Array(17).fill(target) }, { action: 'preview_revoke_templates' }, { shareId: share.shareId }]) {
+    assert.throws(() => updateTemplateShares(state, { ...batch, ...patch }, now), PublicError);
+  }
+  for (const patch of [{ expectedExpiresAt: '1' }, { expectedExpiresAt: 1.1 }, { extendMinutes: 1 }, { shareId: 'abc' }]) {
+    assert.throws(() => updateTemplateShares(state, { action: 'rotate_template', ...target, ...patch }, now), PublicError);
+  }
+  assert.deepEqual(templateShares(state, now), [share]);
+});
+
+test('extending from the old deadline and rotating cannot exceed the original seven day lifetime or revive expired shares', () => {
+  const { share, state } = createTemplateShare(undefined, { ...custom, ttlMinutes: 1 }, now);
+  const extend = { action: 'extend_template', shareId: share.shareId, expectedExpiresAt: share.expiresAt, extendMinutes: 10079 };
+  for (const extendMinutes of [0, -1, 1.5, 10080, 10081, '5']) {
+    assert.throws(() => updateTemplateShares(state, { ...extend, extendMinutes }, now + 1), PublicError);
+  }
+  const extended = updateTemplateShares(state, extend, share.expiresAt - 1)!;
+  const expectedExpiresAt = now + 7 * DAY_MS;
+  const rotate = { action: 'rotate_template', shareId: share.shareId, expectedExpiresAt };
+  const rotated = updateTemplateShares(extended.state, rotate, expectedExpiresAt - 1)!;
+  assert.ok('share' in rotated.result);
+  const current = rotated.result.share;
+  assert.deepEqual(current, { ...share, shareId: current.shareId, expiresAt: expectedExpiresAt });
+  assert.throws(() => updateTemplateShares(rotated.state, { ...extend, shareId: current.shareId,
+    expectedExpiresAt, extendMinutes: 1 }, expectedExpiresAt - 1), PublicError);
+  assert.equal(updateTemplateShares(state, extend, share.expiresAt), null);
+  assert.equal(updateTemplateShares(extended.state, rotate, expectedExpiresAt), null);
 });

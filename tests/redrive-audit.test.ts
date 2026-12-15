@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AUDIT_RETENTION_MS } from '../src/audit-log';
-import { appendRedriveAudit, redactionEvent, redriveAuditPage, redriveAuditQuery, resolutionEvent } from '../src/redrive-audit';
+import { appendRedriveAudit, redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery,
+  redriveConflictStats, resolutionEvent } from '../src/redrive-audit';
 import { previewRedriveDigest } from '../src/redrive-digest';
 import { normalizeRedriveSubscriptions, planRedriveMerge, updateRedriveSubscriptions } from '../src/redrive-subscriptions';
 import { PublicError } from '../src/util';
 
 const now = Date.parse('2026-12-15T12:00:00Z');
 const base = { action: 'preview_template', template: null };
-const query = (search = 'history=redaction') => redriveAuditQuery(new URLSearchParams(search));
+const query = (search = 'history=redaction', nowMs = now) => redriveAuditQuery(new URLSearchParams(search), nowMs);
 const preview = previewRedriveDigest(base, now);
 
 test('the rule audit records an allowlisted decision instead of raw input or rendered template data', () => {
@@ -55,6 +56,11 @@ test('history queries reject ambiguous pagination, unknown filters, cross-histor
     'history=redaction&limit=0', 'history=redaction&limit=65', 'history=redaction&limit=01', 'history=redaction&before=0',
     'history=redaction&before=9007199254740992', 'history=redaction&before=Infinity', 'history=redaction&level=private',
     'history=resolutions&level=custom', 'history=redaction&planVersion=' + 'a'.repeat(64), 'history=resolutions&planVersion=no',
+    'history=resolutions&view=stats&format=json', 'history=resolutions&view=stats&before=2', 'history=resolutions&view=stats&limit=1',
+    'history=redaction&view=stats', 'history=redaction&outcome=applied', 'history=resolutions&outcome=rejected',
+    'history=redaction&field=sourceId', 'history=resolutions&field=unknown', 'history=resolutions&blocker=unknown',
+    'history=redaction&format=json&snapshot=invalid', 'history=redaction&snapshot=' + 'a'.repeat(64),
+    'history=redaction&since=2026-12-15', 'history=redaction&since=2026-12-14T01:00:00.000Z&until=2026-12-14T00:00:00.000Z',
     'history=redaction&limit=2&unknown=1', 'history=redaction&format=jsonl&format=jsonl']) {
     assert.throws(() => query(search), PublicError);
   }
@@ -102,4 +108,99 @@ test('resolution records explain applied and stale decisions without retaining s
   assert.deepEqual(current.entries.map(row => row.history === 'resolutions' && row.outcome), ['stale', 'applied']);
   const invalid = { ...recorded, entries: [{ ...journal.entries[0], applied: { ...event.applied, pending: 0, nextPushAt: now } }] };
   assert.deepEqual(redriveAuditPage(invalid, query('history=resolutions'), now).entries, []);
+});
+
+test('resolution statistics aggregate the complete retained window and honor UTC filters', async () => {
+  const policy = { action: 'subscribe', id: 'one', cadence: 'daily', minSuccessPercent: 80 };
+  let state = updateRedriveSubscriptions(normalizeRedriveSubscriptions(undefined, now), policy, now);
+  state = updateRedriveSubscriptions(state, { ...policy, id: 'two', mergeMinutes: 10 }, now);
+  const { plan } = await planRedriveMerge(state, { action: 'preview_merge', ids: ['one', 'two'], keep: 'one' }, now);
+  const applied = await planRedriveMerge(state, { action: 'resolve_merge', ids: ['one', 'two'], keep: 'one',
+    expectedVersion: plan.version, confirmed: true }, now);
+  const stale = await planRedriveMerge(applied.next!, { action: 'resolve_merge', ids: ['one', 'two'], keep: 'one',
+    expectedVersion: plan.version, confirmed: true }, now + 1);
+  let journal = appendRedriveAudit(undefined, resolutionEvent(applied), now);
+  journal = appendRedriveAudit(journal, resolutionEvent(stale), now + 1);
+  const page = redriveAuditPage(journal, query('history=resolutions&view=stats', now + 1), now + 1);
+  const stats = redriveConflictStats(page);
+  assert.deepEqual({ attempts: stats.attempts, applied: stats.applied, stale: stats.stale, blocked: stats.blocked,
+    distinctPlans: stats.distinctPlans, repeatAttempts: stats.repeatAttempts },
+    { attempts: 2, applied: 1, stale: 1, blocked: 0, distinctPlans: 2, repeatAttempts: 0 });
+  assert.equal(stats.byField[0].field, 'mergeMinutes');
+  const bound = new Date(now + 1).toISOString();
+  const search = `history=resolutions&since=${bound}&until=${bound}`;
+  const filtered = redriveAuditPage(journal, query(search, now + 1), now + 1);
+  assert.deepEqual(filtered.entries.map(entry => entry.id), [2]);
+  assert.throws(() => query(search, now), PublicError);
+  assert.deepEqual(stats.byBlocker, [{ blocker: 'selection_changed', attempts: 1, applied: 0, blocked: 0, stale: 1 }]);
+  assert.deepEqual(stats.byPlan.map(item => item.planVersion), [stale.plan.version, plan.version]);
+});
+
+test('statistics count retries and multi-field conflicts once per attempt within the retention cap', () => {
+  const event = { history: 'resolutions' as const, outcome: 'blocked' as const, planVersion: 'b'.repeat(64), selected: 2,
+    fields: ['sourceId', 'cadence'] as const, blockedBy: ['scope_mismatch', 'schedule_mismatch'] as const, applied: null };
+  const entries = Array.from({ length: 68 }, (_, index) => ({ ...event, id: index + 1,
+    at: index < 52 ? now - 86_400_000 : now }));
+  const state = { version: 1, sequence: entries.length, entries };
+  const report = (filter = '') => redriveConflictStats(redriveAuditPage(state,
+    query('history=resolutions&view=stats' + filter), now));
+  const stats = report('&field=cadence&blocker=scope_mismatch&outcome=blocked');
+  assert.equal(stats.attempts, 64);
+  assert.equal(stats.withFieldConflicts, 64);
+  assert.equal(stats.distinctPlans, 1);
+  assert.equal(stats.repeatAttempts, 63);
+  assert.deepEqual(stats.byUtcDay.map(row => [row.day, row.blocked]), [['2026-12-14', 48], ['2026-12-15', 16]]);
+  assert.deepEqual(stats.byBlocker.map(row => row.blocked), [64, 64]);
+  assert.deepEqual(stats.byField.map(row => row.blocked), [64, 64]);
+  assert.deepEqual(stats.byPlan, [{ planVersion: event.planVersion, attempts: 64, blocked: 64, applied: 0,
+    stale: 0, latestId: 68, latestOutcome: 'blocked' }]);
+  assert.equal(report('&since=2026-12-15T00:00:00.000Z').attempts, 16);
+  for (const filter of ['&blocker=policy_history', '&field=reports', '&outcome=stale']) {
+    assert.deepEqual(report(filter).byPlan, []);
+  }
+  assert.throws(() => redriveConflictStats(redriveAuditPage(state, query('history=resolutions&limit=1'), now)), PublicError);
+});
+
+test('paged redaction downloads pin filtered evidence across format changes and reject expiry or changed selection', async () => {
+  const event = redactionEvent(base, preview);
+  const first = appendRedriveAudit(undefined, event, now - AUDIT_RETENTION_MS + 1);
+  const state = appendRedriveAudit(first, event, now);
+  const page = await redriveAuditDownload(state, query('history=redaction&level=strict&format=json&limit=1'), now);
+  assert.ok(page);
+  const body = JSON.parse(page.text);
+  assert.deepEqual(body.entries, state.entries.slice(1));
+  assert.equal(body.filters.level, 'strict');
+  assert.equal(body.matched, 2);
+  assert.equal(body.nextBefore, 2);
+  assert.equal(body.snapshot, page.snapshot);
+  const cursor = `history=redaction&format=jsonl&before=${page.nextBefore}&snapshot=${page.snapshot}`;
+  const next = query(cursor + '&level=strict');
+  const remaining = await redriveAuditDownload(structuredClone(state), next, now);
+  assert.equal(remaining?.nextBefore, null);
+  assert.equal(remaining?.text, JSON.stringify(first.entries[0]) + '\n');
+  assert.equal(await redriveAuditDownload(state, query(cursor), now), null);
+  assert.equal(await redriveAuditDownload(state, next, now + 1), null);
+  const edited = structuredClone(state);
+  edited.entries[1].at--;
+  assert.equal(await redriveAuditDownload(edited, next, now), null);
+  const unrelated = appendRedriveAudit(state, redactionEvent({ ...base, redaction: 'none' }, preview), now);
+  assert.deepEqual(await redriveAuditDownload(unrelated, next, now), remaining);
+});
+
+test('redaction CSV exports only normalized rule columns and distinguishes invalid rules from zero thresholds', async () => {
+  const input = { ...base, redaction: 'custom', redactionRules: { hide: ['through', 'id'], aliasPrefix: 'PRIVATE' } };
+  const first = appendRedriveAudit(undefined, redactionEvent(input, previewRedriveDigest(input, now)), now);
+  const state = appendRedriveAudit(first, redactionEvent({ ...input, redactionRules: null }), now);
+  const raw = { ...state, entries: state.entries.map(row => ({ ...row, secret: 'PRIVATE' })) };
+  const request = 'history=redaction&format=csv';
+  const file = await redriveAuditDownload(raw, query(request), now);
+  assert.equal(file?.filename, 'redrive-redaction.csv');
+  const [header, rejected, valid, end] = file!.text.split('\r\n');
+  assert.equal(end, '');
+  assert.match(header, /"level","hidden_fields","minimum_samples","custom_alias"$/);
+  assert.match(rejected, /"rejected","","","","",""$/);
+  assert.match(valid, /"previewed","sample","custom","id\|through","0","true"$/);
+  assert.doesNotMatch(file!.text, /PRIVATE|aliasPrefix|previewData/);
+  const empty = await redriveAuditDownload(raw, query(request + '&outcome=valid'), now);
+  assert.equal(empty?.text, header + '\r\n');
 });

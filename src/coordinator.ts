@@ -49,15 +49,15 @@ import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redri
   type RedriveResultBatch } from './redrive-history';
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
-import { appendRedriveAudit, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
-import { createTemplateShare, revokeTemplateShare, sharedTemplateQuery, templateShares } from './cleanup-template-shares';
+import { appendRedriveAudit, redriveAuditDownload, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
+import { sharedTemplateQuery, templateShares, updateTemplateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
   cleanupAlarmAt, cleanupEscalationAt, cleanupFailed, updateCleanupEscalation,
   logCleanupTransitions, nextCapacityExpiry, normalizeCapacityCleanup, prepareCapacityRetry, pruneCapacityRetries,
   type CapacityCleanupMetrics, type CapacityRetryIdentity } from './capacity-retries';
 import { authorizeProbeRecovery, normalizeProbeFairness, probeFairnessAudit } from './probe-fairness';
-import { calibrateReviewSensitivity, normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
+import { calibrateReviewSensitivity, calibrationRollbackHistory, normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
   runReviewCalibration, updateProbeRecoveryTags, updateReviewSensitivity, type ProbeRecoveryReviews } from './probe-recovery-review';
 import { negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView, normalizeNegotiationAudit,
   pruneNegotiationAudit, recordNegotiation, type NegotiationAuditState } from './export-negotiation-audit';
@@ -392,18 +392,13 @@ export class SubHubCoordinator extends DurableObject<Env> {
         capacityAlerts: () => this.capacityAlertView(),
         capacityCleanupMetrics: async () => capacityCleanupView(await this.ctx.storage.get(CAPACITY_RETRY_INDEX),
           this.capacityCleanup, Date.now(), this.escalationRetryAt),
-        cleanupTemplateShares: async () => templateShares(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES)),
+        cleanupTemplateShares: async params => templateShares(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), Date.now(), params),
         sharedCleanupTemplate: async shareId => sharedTemplateQuery(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), shareId),
         updateCleanupTemplateShare: async input => {
-          const current = await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES);
-          if (input.action === 'share_template') {
-            const { state, share } = createTemplateShare(current, input);
-            await this.ctx.storage.put({ [CLEANUP_TEMPLATE_SHARES]: state });
-            return { share };
-          }
-          const { state, revoked } = revokeTemplateShare(current, input);
-          if (revoked) await this.ctx.storage.put({ [CLEANUP_TEMPLATE_SHARES]: state });
-          return { revoked };
+          const change = updateTemplateShares(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), input);
+          if (!change) return null;
+          if (change.state) await this.ctx.storage.put({ [CLEANUP_TEMPLATE_SHARES]: change.state });
+          return change.result;
         },
         updateCleanupEscalation: async input => {
           const next = updateCleanupEscalation(this.capacityCleanup, input);
@@ -541,6 +536,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         sourceRedriveReport: params => redriveReport(this.redriveHistory, params),
         redriveSubscriptions: () => redriveSubscriptionView(this.subscriptions),
         redriveAudit: async query => redriveAuditPage(await this.ctx.storage.get(redriveAuditKeys[query.history]), query),
+        exportRedriveAudit: async query => redriveAuditDownload(await this.ctx.storage.get(redriveAuditKeys[query.history]), query),
         recordRedactionAudit: async event => {
           const key = redriveAuditKeys.redaction;
           await this.ctx.storage.put({ [key]: appendRedriveAudit(await this.ctx.storage.get(key), event) });
@@ -574,6 +570,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
             return { ...entry, auditRetained };
           }) };
         },
+        calibrationRollbackHistory: params => calibrationRollbackHistory(this.recoveryReviews, params),
         calibrateReviewSensitivity: () => calibrateReviewSensitivity(this.recoveryReviews),
         updateProbeRecoveryReview: async input => {
           const reviews = input.action === 'set_sensitivity' || input.action === 'set_auto_calibration' || input.action === 'rollback_calibration'
