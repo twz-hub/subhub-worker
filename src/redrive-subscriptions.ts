@@ -205,10 +205,11 @@ function mergeSubscriptions(state: RedriveSubscriptions, input: Record<string, u
   return remapSubscriptions(current, selected.find(item => item.id === keep)!, ids, nowMs);
 }
 
-const mergeFields = ['sourceId', 'cadence', 'minimumSamples', 'minSuccessPercent', 'dropPercentagePoints',
+export const mergeFields = ['sourceId', 'cadence', 'minimumSamples', 'minSuccessPercent', 'dropPercentagePoints',
   'mergeMinutes', 'nextAt', 'silencedUntil', 'reports', 'pending'] as const;
-type MergeBlocker = 'selection_changed' | 'scope_mismatch' | 'schedule_mismatch' | 'policy_history' |
-  'report_mismatch' | 'pending_mismatch' | 'inbox_mismatch';
+export const mergeBlockers = ['selection_changed', 'scope_mismatch', 'schedule_mismatch', 'policy_history',
+  'report_mismatch', 'pending_mismatch', 'inbox_mismatch'] as const;
+type MergeBlocker = typeof mergeBlockers[number];
 
 function reconcilePending(selected: Subscription[], inbox: DigestChange[], blockers: Set<MergeBlocker>) {
   const delivered = new Map<string, DigestChange>();
@@ -315,11 +316,11 @@ export async function planRedriveMerge(state: RedriveSubscriptions, input: Recor
     validateMergedHistory(merged, replacement, inbox, nowMs, blockers);
     if (!blockers.size) candidate = merged;
   }
-  const resolution = candidate && replacement && {
+  const resolution = candidate && replacement ? {
     keepRulesOf: keep, mergeMinutes: replacement.mergeMinutes, silencedUntil: replacement.silencedUntil,
     retainedReports: longest.length, pending: pending.length, nextPushAt: pending.length ? nextPushAt(replacement) : null,
     deduplicated: inbox.length - candidate.inbox.flatMap(push => push.changes).filter(change => change.id === keep).length,
-  };
+  } : null;
   const plan = { keep, ids, version, conflicts, blockedBy: [...blockers], resolution };
   const stale = input.action === 'resolve_merge' && input.expectedVersion !== version;
   return { plan, stale, next: input.action === 'resolve_merge' && !stale ? candidate : null };

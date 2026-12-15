@@ -30,10 +30,12 @@ import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, g
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import type { CapacityAction } from './capacity-alerts';
 import type { capacityCleanupView, CapacityReport, CapacityRetryIdentity } from './capacity-retries';
+import type { sharedTemplateQuery, templateShares } from './cleanup-template-shares';
 import type { NegotiationReport, negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
 import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import type { redriveReport } from './redrive-history';
 import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
+import type { redactionEvent, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -240,6 +242,9 @@ export interface CloudRuntime {
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
   capacityAlerts?(): CapacityReport;
   capacityCleanupMetrics?(): Promise<ReturnType<typeof capacityCleanupView>>;
+  cleanupTemplateShares?(): Promise<ReturnType<typeof templateShares>>;
+  sharedCleanupTemplate?(shareId: string): Promise<ReturnType<typeof sharedTemplateQuery>>;
+  updateCleanupTemplateShare?(input: Record<string, unknown>): Promise<{ share: ReturnType<typeof templateShares>[number] } | { revoked: boolean }>;
   updateCleanupEscalation?(input: Record<string, unknown>): Promise<ReturnType<typeof capacityCleanupView>['escalationPolicy'] | null>;
   capacityAlertAction?(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number,
     identity?: CapacityRetryIdentity): Promise<CapacityReport & { replayed?: boolean }>;
@@ -250,6 +255,8 @@ export interface CloudRuntime {
   sourceRedriveBudget?(sourceId?: string): ReturnType<typeof sourceRedriveBudgetView>;
   sourceRedriveReport?(params: URLSearchParams): ReturnType<typeof redriveReport>;
   redriveSubscriptions?(): ReturnType<typeof redriveSubscriptionView>;
+  redriveAudit?(query: ReturnType<typeof redriveAuditQuery>): Promise<ReturnType<typeof redriveAuditPage>>;
+  recordRedactionAudit?(event: ReturnType<typeof redactionEvent>): Promise<void>;
   redrivePreviewData?(input: unknown, nowMs: number): ReturnType<typeof redrivePreviewData>;
   reviewRedriveMerge?(input: Record<string, unknown>): Promise<{
     plan: Awaited<ReturnType<typeof planRedriveMerge>>['plan'];

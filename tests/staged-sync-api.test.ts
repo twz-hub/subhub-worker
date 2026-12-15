@@ -66,10 +66,15 @@ function fixture(context: TestContext) {
   let failInbox = false, interruptDelivery = false, failReservation = false;
   let failReport = false;
   let failSubscription = false;
+  let failRedaction = false;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys))
       : new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => {
+      if (failRedaction && values['redrive-redaction-audit']) {
+        failRedaction = false;
+        throw new Error('synthetic_redaction_failure');
+      }
       if (failSubscription && values['redrive-subscriptions']) {
         failSubscription = false;
         throw new Error('synthetic_subscription_failure');
@@ -109,6 +114,7 @@ function fixture(context: TestContext) {
     failReservationOnce() { failReservation = true; },
     failReportOnce() { failReport = true; },
     failSubscriptionOnce() { failSubscription = true; },
+    failRedactionOnce() { failRedaction = true; },
     async interruptAfterCommit() {
       const internal = coordinator as any;
       await internal.ready;
@@ -303,7 +309,7 @@ test('only administrators can preview or persist the inbox template, failed writ
   assert.deepEqual((await read()).inbox, delivered.inbox);
 });
 
-test('preview redaction is enforced by default at the API boundary and never reaches stored state or audit', async context => {
+test('preview redaction defaults to strict and preview data never reaches subscriptions or the administrator audit', async context => {
   const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
   const template = { title: '{subscriptions} 份', line: '{id} {status} {rule} {samples} {successRate} {delta}', missing: '隐藏', maxLines: 2 };
   const row = { id: 'PRIVATE_SUBSCRIPTION', code: 'REDRIVE_SUCCESS_LOW', transition: 'opened', through: '2026-12-11',
@@ -346,6 +352,71 @@ test('preview redaction is enforced by default at the API boundary and never rea
   assert.equal(view.changes(), before);
   assert.equal(view.alarm(), alarm);
   assert.doesNotMatch(JSON.stringify(view.stored.get('audit-log')), /PRIVATE_SUBSCRIPTION|samples|33\.33%|54\.17/);
+});
+
+test('redaction audits retain normalized rules and decisions only, with stable pagination across restart', async context => {
+  const view = fixture(context), alias = subscriptionsPath.replace('/api/', '/api/v1/');
+  const path = alias + '?history=redaction';
+  const template = { title: 'PRIVATE_TITLE {changes}', line: '{id} {status} {rule} {samples}', maxLines: 2 };
+  const input = { action: 'preview_template', template, redaction: 'custom',
+    redactionRules: { hide: ['through', 'id'], minimumSamples: 15, aliasPrefix: 'PRIVATE' },
+    previewData: { source: 'custom', changes: [{ id: 'PRIVATE_SUB', code: 'REDRIVE_SUCCESS_LOW', transition: 'opened',
+      through: '2026-12-11', current: { samples: 12345, successes: 4567 } }] } };
+  for (const account of [null, 'reader']) {
+    const status = account ? 403 : 401;
+    assert.equal((await view.call(path, undefined, account)).status, status);
+    assert.equal((await view.call(path + '&format=jsonl', undefined, account)).status, status);
+    assert.equal((await view.call(alias, input, account)).status, status);
+  }
+  assert.equal(view.stored.has('redrive-redaction-audit'), false);
+  const writes = view.changes();
+  const preview = await (await view.call(alias, input)).json() as any;
+  assert.match(preview.digest.body, /PRIVATE-1.*12345/);
+  assert.equal((await view.call(alias, { ...input, redactionRules: { hide: ['PRIVATE_FIELD'] } })).status, 400);
+  assert.equal((await view.call(subscriptionsPath, { ...input, action: 'validate_template', template: {} })).status, 200);
+  assert.equal((await view.call(alias, { action: 'validate_template', template: null })).status, 200);
+  const stored = view.stored.get('redrive-redaction-audit');
+  assert.doesNotMatch(JSON.stringify(stored), /PRIVATE|12345|4567|2026-12|aliasPrefix|evidence|successes|digest|\{id\}/);
+  assert.equal(view.stored.has('redrive-subscriptions'), false);
+  await view.waitForAudit();
+  view.restart();
+  const page = await (await view.call(path + '&limit=2')).json() as any;
+  assert.equal(page.nextBefore, 3);
+  assert.deepEqual(page.entries.map((item: any) => item.outcome), ['valid', 'fallback']);
+  assert.equal(page.entries[0].rule.level, 'strict');
+  const file = await view.call(path + '&format=jsonl&limit=2');
+  assert.equal(file.headers.get('X-Next-Before'), '3');
+  assert.equal(file.headers.get('Cache-Control'), 'no-store, private');
+  assert.match(file.headers.get('Content-Disposition')!, /redrive-redaction\.jsonl/);
+  assert.deepEqual((await file.text()).trim().split('\n').map(line => JSON.parse(line)), page.entries);
+  const rest = await (await view.call(path + '&before=3')).json() as any;
+  assert.equal(rest.nextBefore, null);
+  assert.deepEqual(rest.entries[0], { id: 2, at: view.time(), history: 'redaction', action: 'preview_template',
+    outcome: 'rejected', source: null, rule: null });
+  assert.deepEqual(rest.entries[1].rule, { level: 'custom', hide: ['id', 'through'], minimumSamples: 15, customAlias: true });
+  assert.equal(rest.entries[1].source, 'custom');
+  const filtered = await (await view.call(path + '&level=custom')).json() as any;
+  assert.deepEqual(filtered.entries.map((item: any) => item.id), [3, 1]);
+  assert.deepEqual(view.stored.get('redrive-redaction-audit'), stored);
+  assert.equal(view.changes(), writes);
+});
+
+test('an unavailable rule audit prevents a raw preview and leaves no partial record', async context => {
+  const view = fixture(context);
+  const input = { action: 'preview_template', template: null, redaction: 'none' };
+  view.failRedactionOnce();
+  const failure = await view.call(subscriptionsPath, input);
+  assert.equal(failure.status, 500);
+  assert.doesNotMatch(await failure.text(), /daily|synthetic|variablePreview/);
+  assert.equal(view.stored.has('redrive-redaction-audit'), false);
+  assert.equal((await view.call(subscriptionsPath, input)).status, 200);
+  const { entries } = await (await view.call(subscriptionsPath + '?history=redaction&level=none')).json() as any;
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].outcome, 'previewed');
+  assert.deepEqual(entries[0].rule.hide, []);
+  await view.waitForAudit();
+  const audit = (view.stored.get('audit-log') as any).entries.filter((item: any) => item.action === `POST ${subscriptionsPath}`);
+  assert.deepEqual(audit.map((item: any) => item.status), [500, 200]);
 });
 
 test('admins can merge only equivalent report subscriptions and keep one normalized inbox copy across restart', async context => {
@@ -420,9 +491,16 @@ test('conflict previews require an admin and a matching snapshot before committi
   assert.notEqual(fresh.plan.version, plan.version);
   assert.equal(fresh.plan.resolution.silencedUntil, view.time() + 30 * 60_000);
   const confirmed = apply(fresh.plan.version);
+  const history = alias + '?history=resolutions';
+  assert.equal((await view.call(history, undefined, null)).status, 401);
+  assert.equal((await view.call(history + '&format=jsonl', undefined, 'reader')).status, 403);
+  const stalePage = await (await view.call(history)).json() as any;
+  assert.deepEqual(stalePage.entries.map((event: any) => event.outcome), ['stale']);
+  assert.equal(stalePage.entries[0].applied, null);
   view.failSubscriptionOnce();
   assert.equal((await view.call(alias, confirmed)).status, 500);
   assert.deepEqual(await read(), silenced);
+  assert.deepEqual(await (await view.call(history)).json(), stalePage);
   const responses = await Promise.all([view.call(alias, confirmed), view.call(subscriptionsPath, confirmed)]);
   assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
   const applied = await responses.find(response => response.ok)!.json() as any;
@@ -436,6 +514,18 @@ test('conflict previews require an admin and a matching snapshot before committi
   await view.waitForAudit();
   view.restart();
   assert.deepEqual((await read() as any).subscriptions, applied.subscriptions);
+  const records = await (await view.call(history)).json() as any;
+  assert.deepEqual(records.entries.map((entry: any) => entry.outcome), ['stale', 'applied', 'stale']);
+  assert.deepEqual(records.entries[0].blockedBy, ['selection_changed']);
+  const committed = records.entries[1];
+  assert.equal(committed.planVersion, fresh.plan.version);
+  assert.deepEqual(committed.fields, ['minSuccessPercent', 'mergeMinutes', 'silencedUntil']);
+  assert.deepEqual(committed.applied, { mergeMinutes: 10, silencedUntil: fresh.plan.resolution.silencedUntil,
+    retainedReports: 0, pending: 0, nextPushAt: null, deduplicated: 0 });
+  const file = await view.call(history + '&format=jsonl&planVersion=' + fresh.plan.version);
+  assert.match(file.headers.get('Content-Disposition')!, /redrive-resolutions\.jsonl/);
+  assert.deepEqual((await file.text()).trim().split('\n').map(line => JSON.parse(line)), records.entries.slice(1));
+  assert.doesNotMatch(JSON.stringify(view.stored.get('redrive-merge-resolutions')), /east|west|PRIVATE|expectedVersion/);
   const audit = (view.stored.get('audit-log') as any).entries.filter((event: any) => event.action === `POST ${subscriptionsPath}`);
   assert.deepEqual(audit.slice(-4).map((event: any) => event.status), [409, 500, 200, 409]);
   assert.doesNotMatch(JSON.stringify(audit), /east|west|silencedUntil|expectedVersion/);
@@ -455,6 +545,9 @@ test('confirmation cannot override incompatible scopes or expose the underlying 
   const response = await blocked.json() as any;
   assert.equal(response.stale, false);
   assert.deepEqual(response.plan, plan);
+  const { entries } = await (await view.call(subscriptionsPath + '?history=resolutions')).json() as any;
+  assert.deepEqual(entries, [{ id: 1, at: view.time(), history: 'resolutions', outcome: 'blocked', planVersion: plan.version,
+    selected: 2, fields: ['sourceId'], blockedBy: ['scope_mismatch'], applied: null }]);
   assert.doesNotMatch(JSON.stringify(response), /PRIVATE/);
   assert.deepEqual(view.stored.get('redrive-subscriptions'), initial);
 });

@@ -9,6 +9,7 @@ import { CapacityRevisionConflict } from './capacity-alerts';
 import { CapacityKeyConflict, capacityRetryIdentity } from './capacity-retries';
 import { cleanupEffectQuery, cleanupEscalationComparison, cleanupEscalationComparisonCsv, cleanupEscalationEffect } from './cleanup-effectiveness';
 import { previewRedriveDigest } from './redrive-digest';
+import { redactionEvent, redriveAuditQuery } from './redrive-audit';
 import { fetchSubscription, parseTraffic, publicURL } from './fetch';
 import { inspectRecoveryPoints, normalizeSettings, previewStoredBackupRestore, readVerifiedBackup, restoreBackup, restoreStoredBackup, saveAutoBackup } from './backups';
 import { advanceChecks, queueChecks, runtime } from './health';
@@ -607,7 +608,20 @@ const routes: Record<string, Handler> = {
     return ok({ ...report, history: report.history.filter(row => row.day >= cutoff), requestedDays: Number(days) });
   },
   'GET /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
-    const query = cleanupEffectQuery(ctx.url.searchParams);
+    const params = ctx.url.searchParams;
+    let query: ReturnType<typeof cleanupEffectQuery>;
+    if (params.has('shares') || params.has('shareId')) {
+      if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+      if (params.size !== 1) throw new PublicError('模板分享不接受附加参数');
+      if (params.has('shares')) {
+        if (params.get('shares') !== '1') throw new PublicError('模板分享列表请求无效');
+        if (!ctx.env.CLOUD?.cleanupTemplateShares) return fail('模板分享需要云端协调器', 503);
+        return ok({ shares: await ctx.env.CLOUD.cleanupTemplateShares() });
+      }
+      if (!ctx.env.CLOUD?.sharedCleanupTemplate) return fail('模板分享需要云端协调器', 503);
+      query = await ctx.env.CLOUD.sharedCleanupTemplate(params.get('shareId')!);
+      if (!query) return fail('模板分享不存在、已撤销或已过期', 404);
+    } else query = cleanupEffectQuery(params);
     if (!ctx.env.CLOUD?.capacityCleanupMetrics) return fail('幂等清理指标需要云端协调器', 503);
     const view = await ctx.env.CLOUD.capacityCleanupMetrics();
     if (!query) return ok(view);
@@ -623,6 +637,12 @@ const routes: Record<string, Handler> = {
   'POST /api/ops/capacity-alerts/idempotency/cleanup': async ctx => {
     if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
     if (ctx.url.search) throw new PublicError('清理积压升级策略不接受查询参数');
+    if (ctx.data.action === 'share_template' || ctx.data.action === 'revoke_template') {
+      if (!ctx.env.CLOUD?.updateCleanupTemplateShare) return fail('模板分享需要云端协调器', 503);
+      const result = await ctx.env.CLOUD.updateCleanupTemplateShare(ctx.data);
+      if ('share' in result) return ok({ ...result, downloadPath: `${ctx.url.pathname}?shareId=${result.share.shareId}` });
+      return ok(result);
+    }
     if (!ctx.env.CLOUD?.updateCleanupEscalation) return fail('清理积压升级策略需要云端协调器', 503);
     const escalationPolicy = await ctx.env.CLOUD.updateCleanupEscalation(ctx.data);
     if (!escalationPolicy) return fail('清理积压升级策略版本冲突，请刷新后重试', 409);
@@ -717,6 +737,7 @@ const routes: Record<string, Handler> = {
     }
     if (!ctx.env.CLOUD?.updateProbeRecoveryReview || !ctx.env.CLOUD.probeRecoveryReview) return fail('紧急恢复复盘需要云端协调器', 503);
     if (!await ctx.env.CLOUD.updateProbeRecoveryReview(ctx.data)) {
+      if (ctx.data.action === 'rollback_calibration') return fail('校准已变更或没有可回滚的校准，请刷新复盘后重试', 409);
       return fail(ctx.data.action === 'set_sensitivity' || ctx.data.action === 'set_auto_calibration'
         ? '异常检测配置版本已变更，请刷新后重试' : '复盘已过期或标签版本已变更，请刷新后重试', 409);
     }
@@ -1185,7 +1206,17 @@ const routes: Record<string, Handler> = {
     return ok(ctx.env.CLOUD.sourceRedriveReport(ctx.url.searchParams));
   },
   'GET /api/subs/changes/redrive-budget/subscriptions': async ctx => {
-    if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
+    if (ctx.url.search) {
+      if (ctx.session?.role !== 'admin') return fail(ctx.session ? '需要管理员权限' : '请先登录', ctx.session ? 403 : 401);
+      const query = redriveAuditQuery(ctx.url.searchParams);
+      if (!ctx.env.CLOUD?.redriveAudit) return fail('重投订阅历史需要云端协调器', 503);
+      const page = await ctx.env.CLOUD.redriveAudit(query);
+      if (query.format !== 'jsonl') return ok(page);
+      const body = page.entries.map(entry => JSON.stringify(entry) + '\n').join('');
+      const file = textResponse(ctx, body, 'application/x-ndjson', `redrive-${query.history}.jsonl`, true);
+      if (page.nextBefore !== null) file.headers.set('X-Next-Before', String(page.nextBefore));
+      return file;
+    }
     if (!ctx.env.CLOUD?.redriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
     return ok(ctx.env.CLOUD.redriveSubscriptions());
   },
@@ -1194,7 +1225,15 @@ const routes: Record<string, Handler> = {
     if (ctx.url.search) throw new PublicError('重投报告订阅不接受查询参数');
     if (!ctx.env.CLOUD?.updateRedriveSubscriptions) return fail('重投报告订阅需要云端协调器', 503);
     if (ctx.data.action === 'preview_template' || ctx.data.action === 'validate_template') {
-      return ok(previewRedriveDigest(ctx.data, Date.now(), ctx.env.CLOUD.redrivePreviewData));
+      if (!ctx.env.CLOUD.recordRedactionAudit) return fail('脱敏规则审计需要云端协调器', 503);
+      let preview;
+      try { preview = previewRedriveDigest(ctx.data, Date.now(), ctx.env.CLOUD.redrivePreviewData); }
+      catch (error) {
+        if (error instanceof PublicError) await ctx.env.CLOUD.recordRedactionAudit(redactionEvent(ctx.data));
+        throw error;
+      }
+      await ctx.env.CLOUD.recordRedactionAudit(redactionEvent(ctx.data, preview));
+      return ok(preview);
     }
     if (ctx.data.action === 'preview_merge' || ctx.data.action === 'resolve_merge') {
       if (!ctx.env.CLOUD.reviewRedriveMerge) return fail('订阅冲突处理需要云端协调器', 503);

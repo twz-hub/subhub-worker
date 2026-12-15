@@ -49,6 +49,8 @@ import { normalizeRedriveHistory, pruneRedriveHistory, recordRedriveBatch, redri
   type RedriveResultBatch } from './redrive-history';
 import { deliverRedriveReports, nextSubscriptionAt, normalizeRedriveSubscriptions, planRedriveMerge, redrivePreviewData, redriveSubscriptionView,
   removeRedriveSubscriptions, updateRedriveSubscriptions, type RedriveSubscriptions } from './redrive-subscriptions';
+import { appendRedriveAudit, redriveAuditKeys, redriveAuditPage, resolutionEvent } from './redrive-audit';
+import { createTemplateShare, revokeTemplateShare, sharedTemplateQuery, templateShares } from './cleanup-template-shares';
 import { applyCapacityAction, capacityAlertView, capacityLimits, normalizeCapacityAlertState, type CapacityAction, type CapacityAlertState } from './capacity-alerts';
 import { advanceCleanupEscalation, CAPACITY_CLEANUP_METRICS, CAPACITY_RETRY_INDEX, capacityCleanupView,
   cleanupAlarmAt, cleanupEscalationAt, cleanupFailed, updateCleanupEscalation,
@@ -65,6 +67,7 @@ const SMALL_BODY_REQUEST_LIMIT = 4;
 const BUFFERED_BODY_REQUEST_LIMIT = 1;
 const RETENTION_ROLLBACK_TTL_MS = 24 * 60 * 60_000;
 const AUDIT_CHAIN_MAX_ENTRIES = 4096;
+const CLEANUP_TEMPLATE_SHARES = 'cleanup-template-shares';
 
 function retainedAuditChainMatches(chain: ChainedAuditEntry[], auditLog: AuditLogState, nowMs = Date.now()) {
   const offset = chain.length - auditLog.entries.length;
@@ -389,6 +392,19 @@ export class SubHubCoordinator extends DurableObject<Env> {
         capacityAlerts: () => this.capacityAlertView(),
         capacityCleanupMetrics: async () => capacityCleanupView(await this.ctx.storage.get(CAPACITY_RETRY_INDEX),
           this.capacityCleanup, Date.now(), this.escalationRetryAt),
+        cleanupTemplateShares: async () => templateShares(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES)),
+        sharedCleanupTemplate: async shareId => sharedTemplateQuery(await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES), shareId),
+        updateCleanupTemplateShare: async input => {
+          const current = await this.ctx.storage.get(CLEANUP_TEMPLATE_SHARES);
+          if (input.action === 'share_template') {
+            const { state, share } = createTemplateShare(current, input);
+            await this.ctx.storage.put({ [CLEANUP_TEMPLATE_SHARES]: state });
+            return { share };
+          }
+          const { state, revoked } = revokeTemplateShare(current, input);
+          if (revoked) await this.ctx.storage.put({ [CLEANUP_TEMPLATE_SHARES]: state });
+          return { revoked };
+        },
         updateCleanupEscalation: async input => {
           const next = updateCleanupEscalation(this.capacityCleanup, input);
           if (!next) return null;
@@ -524,10 +540,21 @@ export class SubHubCoordinator extends DurableObject<Env> {
         sourceRedriveBudget: sourceId => sourceRedriveBudgetView(this.syncObservations, Date.now(), sourceId),
         sourceRedriveReport: params => redriveReport(this.redriveHistory, params),
         redriveSubscriptions: () => redriveSubscriptionView(this.subscriptions),
+        redriveAudit: async query => redriveAuditPage(await this.ctx.storage.get(redriveAuditKeys[query.history]), query),
+        recordRedactionAudit: async event => {
+          const key = redriveAuditKeys.redaction;
+          await this.ctx.storage.put({ [key]: appendRedriveAudit(await this.ctx.storage.get(key), event) });
+        },
         redrivePreviewData: (input, nowMs) => redrivePreviewData(this.subscriptions, input, nowMs),
         reviewRedriveMerge: async input => {
-          const { plan, stale, next } = await planRedriveMerge(this.subscriptions, input);
-          if (next) await this.persistSubscriptions(next);
+          const result = await planRedriveMerge(this.subscriptions, input);
+          const { plan, stale, next } = result;
+          if (input.action === 'resolve_merge') {
+            const key = redriveAuditKeys.resolutions;
+            const history = appendRedriveAudit(await this.ctx.storage.get(key), resolutionEvent(result));
+            if (next) await this.persistSubscriptions(next, history);
+            else await this.ctx.storage.put({ [key]: history });
+          }
           return { plan, stale, view: next ? redriveSubscriptionView(next) : null };
         },
         updateRedriveSubscriptions: async input => {
@@ -549,7 +576,7 @@ export class SubHubCoordinator extends DurableObject<Env> {
         },
         calibrateReviewSensitivity: () => calibrateReviewSensitivity(this.recoveryReviews),
         updateProbeRecoveryReview: async input => {
-          const reviews = input.action === 'set_sensitivity' || input.action === 'set_auto_calibration'
+          const reviews = input.action === 'set_sensitivity' || input.action === 'set_auto_calibration' || input.action === 'rollback_calibration'
             ? updateReviewSensitivity(this.recoveryReviews, input) : updateProbeRecoveryTags(this.recoveryReviews, input);
           if (!reviews) return false;
           if (reviews !== this.recoveryReviews) await this.persistScheduledState({}, this.scheduler.probeFairness, reviews);
@@ -834,9 +861,9 @@ export class SubHubCoordinator extends DurableObject<Env> {
     void this.persistAuditLog().catch(() => console.error('calibration_audit_failed'));
   }
 
-  private async persistSubscriptions(next: RedriveSubscriptions) {
+  private async persistSubscriptions(next: RedriveSubscriptions, resolutions?: ReturnType<typeof appendRedriveAudit>) {
     if (next === this.savedSubscriptions) return;
-    await this.ctx.storage.put({ 'redrive-subscriptions': next });
+    await this.ctx.storage.put({ 'redrive-subscriptions': next, ...(resolutions && { [redriveAuditKeys.resolutions]: resolutions }) });
     this.subscriptions = this.savedSubscriptions = next;
     this.subscriptionRetryAt = 0;
   }
