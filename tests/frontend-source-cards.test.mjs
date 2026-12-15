@@ -2128,6 +2128,60 @@ test('template filter presets persist named filters, apply group and favorite st
   assert.equal(control('filter-preset-save').disabled, true);
 });
 
+test('filter preset applications can be undone once without overwriting later filter edits', async () => {
+  const { control } = await templateLibraryFixture([
+    { name: '日报', template: 'risk', favorite: true, group: '工作' },
+  ]);
+  const search = control('search');
+  const favorite = control('favorites-only');
+  const group = control('group-filter');
+  const name = control('filter-preset-name');
+  const picker = control('filter-preset');
+  const save = control('filter-preset-save');
+  const preview = control('filter-preset-preview');
+  const apply = control('filter-preset-apply');
+  const undo = control('filter-preset-undo-apply');
+  search.value = '目标';
+  search.dispatch('input');
+  favorite.click();
+  group.value = 'group:工作';
+  group.dispatch('change');
+  name.value = '工作筛选';
+  name.dispatch('input');
+  save.click();
+
+  search.value = '临时选择';
+  search.dispatch('input');
+  favorite.click();
+  group.value = '';
+  group.dispatch('change');
+  picker.value = '工作筛选';
+  picker.dispatch('change');
+  preview.click();
+  apply.click();
+  assert.equal(search.value, '目标');
+  assert.equal(favorite.getAttribute('aria-pressed'), 'true');
+  assert.equal(group.value, 'group:工作');
+  assert.equal(undo.disabled, false);
+
+  undo.click();
+  assert.equal(search.value, '临时选择');
+  assert.equal(favorite.getAttribute('aria-pressed'), 'false');
+  assert.equal(group.value, '');
+  assert.equal(undo.disabled, true);
+
+  picker.value = '工作筛选';
+  picker.dispatch('change');
+  preview.click();
+  apply.click();
+  search.value = '用户后来选择';
+  search.dispatch('input');
+  undo.click();
+  assert.equal(search.value, '用户后来选择');
+  assert.match(control('filter-preset-status').textContent, /撤销已失效.*没有恢复旧筛选/);
+  assert.equal(undo.disabled, true);
+});
+
 test('filter preset bundles export portable data and preview merge choices without applying filters', async () => {
   const { control, localStorage, view } = await templateLibraryFixture([{ name: '日报', template: 'risk', favorite: true }]);
   const key = 'subhub.report-filter-presets.v1.11ht1wn';
@@ -3715,6 +3769,93 @@ test('undo export history combines UTC date and outcome filters, handles invalid
   assert.equal(to.value, '');
   assert.equal(list.children.length, 2);
   assert.match(status.textContent, /已重置导出筛选/);
+});
+
+test('retained undo exports can be downloaded safely and summarized as zero-filled UTC daily trends', async () => {
+  let clock = Date.parse('2026-12-16T12:00:00Z');
+  class ClockDate extends Date {
+    static now() { return clock; }
+  }
+  const daily = { name: '私有日报', template: 'risk', favorite: true, group: '机密组' };
+  const weekly = { ...daily, name: '私有周报' };
+  const { control, view } = await templateLibraryFixture([daily, weekly], false, webcrypto, ClockDate);
+  const undo = () => {
+    control('bulk-history-undo').click();
+    control('bulk-history-undo-confirm').click();
+  };
+  moveAllFavorites(control, '私有归档');
+  undo();
+  control('bulk-history-undo-stats-json').click();
+  clock += 86400000;
+  moveAllFavorites(control, '私有归档');
+  control('library').value = weekly.name;
+  control('library').dispatch('change');
+  control('library-favorite').click();
+  undo();
+  control('bulk-history-undo-stats-csv').click();
+
+  const filter = control('bulk-history-undo-exports-filter');
+  filter.value = 'json';
+  filter.dispatch('change');
+  const exportHistoryJson = control('bulk-history-undo-exports-json');
+  exportHistoryJson.focus();
+  exportHistoryJson.click();
+  const history = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(history.schema, 'subhub.report-template-undo-export-history.v1');
+  assert.equal(history.retention_limit, 10);
+  assert.equal(history.records.length, 1);
+  assert.equal(history.records[0].format, 'json');
+  assert.equal(history.records[0].result, 'full');
+  assert.equal(history.records[0].total_restored_items, 2);
+  assert.doesNotMatch(JSON.stringify(history), /alice|私有日报|私有周报|私有组|私有归档/);
+  assert.equal(view.document.activeElement, exportHistoryJson);
+
+  filter.value = 'csv';
+  control('bulk-history-undo-exports-result').value = 'partial';
+  filter.dispatch('change');
+  const exportHistoryCsv = control('bulk-history-undo-exports-csv');
+  exportHistoryCsv.click();
+  const historyCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
+  assert.match(historyCsv, /^\ufeffschema,version,filter_format,filter_result,filter_from_utc,filter_to_utc,exported_at_utc,format,result,total_batches,full_batches,partial_batches,total_restored_items,total_skipped_items\r\n/);
+  assert.match(historyCsv, /"csv","partial",2,1,1,3,1\r\n$/);
+  assert.doesNotMatch(historyCsv, /私有日报|私有周报|私有组|私有归档/);
+
+  control('bulk-history-undo-exports-reset').click();
+  const trendWindow = control('bulk-history-undo-exports-trend-window');
+  const trendRows = control('bulk-history-undo-exports-trend-rows');
+  const trendStatus = control('bulk-history-undo-exports-trend-status');
+  assert.equal(trendRows.children.length, 7);
+  assert.match(trendRows.children[5].textContent, /2026-12-16 UTC.*1 次 · JSON 1 · CSV 0 · 完整 1/);
+  assert.match(trendRows.children[6].textContent, /2026-12-17 UTC.*1 次 · JSON 0 · CSV 1 · 完整 0 · 含跳过 1/);
+  assert.match(trendStatus.textContent, /2026-12-11 至 2026-12-17 UTC.*最多保留 10 次/);
+  trendWindow.value = '30';
+  trendWindow.dispatch('change');
+  assert.equal(trendRows.children.length, 30);
+  const trendMetric = control('bulk-history-undo-exports-trend-metric');
+  trendMetric.value = 'skipped_items';
+  trendMetric.dispatch('change');
+  assert.equal(trendRows.children[28].children[2].style.width, '0%');
+  assert.equal(trendRows.children[29].children[2].style.width, '100%');
+  assert.match(trendStatus.textContent, /当前按跳过项绘图/);
+
+  const trendJsonButton = control('bulk-history-undo-exports-trend-json');
+  trendJsonButton.click();
+  const trend = JSON.parse(await view.files.at(-1).blob.text());
+  assert.equal(trend.schema, 'subhub.report-template-undo-export-trend.v1');
+  assert.equal(trend.window_days, 30);
+  assert.equal(trend.anchor_date_utc, '2026-12-17');
+  assert.equal(trend.metric, 'skipped_items');
+  assert.equal(trend.retained_records, 2);
+  assert.deepEqual(trend.rows.slice(-2).map(row => [row.date_utc, row.json, row.csv, row.full, row.partial, row.total]), [
+    ['2026-12-16', 1, 0, 1, 0, 1], ['2026-12-17', 0, 1, 0, 1, 1],
+  ]);
+  assert.equal(trend.rows.length, 30);
+  assert.doesNotMatch(JSON.stringify(trend), /alice|私有日报|私有周报|私有组|私有归档/);
+  const trendCsvButton = control('bulk-history-undo-exports-trend-csv');
+  trendCsvButton.click();
+  const trendCsv = Buffer.from(await view.files.at(-1).blob.arrayBuffer()).toString('utf8');
+  assert.match(trendCsv, /^\ufeffschema,version,window_days,anchor_date_utc,filter_format,filter_result,filter_from_utc,filter_to_utc,metric,date_utc,json,csv,full,partial,total,restored_items,skipped_items\r\n/);
+  assert.match(trendCsv, /"2026-12-17",0,1,0,1,1,3,1/);
 });
 
 test('undo export clearing confirms all formats, resets stale prompts and leaves undo statistics and stored history intact', async () => {

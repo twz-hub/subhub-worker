@@ -123,16 +123,80 @@
     const section = doc.createElement('div'); section.className = 'import-preview-conflicts';
     const note = doc.createElement('p'); note.className = 'import-preview-v2-note';
     section.appendChild(note); parent.appendChild(section);
+    const duplicates = data.items.flatMap((item, index) => item.duplicate ? [index] : []);
+    const rows = new Map(), visible = new Map();
+    let busy = false;
+    let navigationPosition = -1;
+    const navigation = doc.createElement('div'); navigation.className = 'import-preview-conflict-nav';
+    navigation.setAttribute('role', 'group');
+    navigation.setAttribute('aria-label', label('重复项导航', 'Duplicate item navigation'));
+    const previous = doc.createElement('button'); previous.type = 'button'; previous.className = 'btn btn-ghost';
+    previous.textContent = label('上一条重复项', 'Previous duplicate');
+    previous.setAttribute('aria-label', label('定位上一条重复项', 'Go to previous duplicate'));
+    const next = doc.createElement('button'); next.type = 'button'; next.className = 'btn btn-ghost';
+    next.textContent = label('下一条重复项', 'Next duplicate');
+    next.setAttribute('aria-label', label('定位下一条重复项', 'Go to next duplicate'));
+    const navigationStatus = doc.createElement('span');
+    navigationStatus.setAttribute('role', 'status');
+    navigationStatus.setAttribute('aria-live', 'polite');
+    const updateNavigation = () => {
+      const total = duplicates.length;
+      navigation.hidden = !total;
+      previous.disabled = busy || !total || navigationPosition === 0;
+      next.disabled = busy || !total || navigationPosition === total - 1;
+      if (!total) navigationStatus.textContent = label('当前预览没有重复项。', 'There are no duplicates in this preview.');
+      else if (navigationPosition < 0) navigationStatus.textContent = label(`当前预览 ${total} 条重复项；可逐项定位复核。`, `${total} duplicates in this preview; navigate to review each item.`);
+      else {
+        const index = duplicates[navigationPosition];
+        navigationStatus.textContent = rows.has(index)
+          ? label(`第 ${navigationPosition + 1}/${total} 条重复项，已定位。`, `Duplicate ${navigationPosition + 1} of ${total}, focused.`)
+          : label(`第 ${navigationPosition + 1}/${total} 条重复项当前被筛选隐藏；使用导航定位。`, `Duplicate ${navigationPosition + 1} of ${total} is filtered out; use navigation to locate it.`);
+      }
+    };
+    const focusConflictAt = position => {
+      if (!current() || busy || parent.inert || !duplicates.length) return;
+      if (position < 0 || position >= duplicates.length) return;
+      navigationPosition = position;
+      const index = duplicates[position];
+      if (!rows.has(index)) resetFilters();
+      const target = visible.get(index) || rows.get(index);
+      target?.focus?.();
+      rows.get(index)?.scrollIntoView?.({ block: 'nearest' });
+      updateNavigation();
+    };
+    const focusConflict = direction => {
+      const position = navigationPosition < 0
+        ? direction > 0 ? 0 : duplicates.length - 1
+        : navigationPosition + direction;
+      focusConflictAt(position);
+    };
+    previous.addEventListener('click', () => focusConflict(-1));
+    next.addEventListener('click', () => focusConflict(1));
+    navigation.append(previous, next, navigationStatus);
+    const appendNavigationRow = (row, item, index) => {
+      if (!item.duplicate) return;
+      rows.set(index, row);
+      if (!mapping) {
+        row.tabIndex = -1;
+        row.setAttribute('aria-label', label(`第 ${index + 1} 条重复预览项`, `Duplicate preview item ${index + 1}`));
+      }
+    };
+    updateNavigation();
     if (!mapping) {
       note.textContent = label('现有接口保留已有节点，无法覆盖。仅可处理预览中标为重复的本地链接，要求每行一个链接、解析无误且行数与预览计数一致。', 'Existing nodes cannot be overwritten. Editable duplicates must appear in the preview of local links with one link per line, no errors and matching counts.');
-      return null;
+      section.appendChild(navigation);
+      return {
+        clear() { rows.clear(); updateNavigation(); },
+        setBusy(value) { if (!current()) return; busy = value === true; updateNavigation(); },
+        showScope() { updateNavigation(); },
+        append(row, item) { appendNavigationRow(row, item, data.items.indexOf(item)); updateNavigation(); },
+      };
     }
     const { targets, sourceLines } = mapping;
     note.textContent = label('保留会提交原行，由服务端去重。跳过会从本次提交中移除该行。无法覆盖库存节点。', 'Keep submits the line for server deduplication. Skip excludes it. Existing nodes cannot be overwritten.');
     if (data.errors.length) note.textContent += label(' 已定位的解析错误行会原样保留；无法识别行号时仅显示错误，禁用冲突编辑。', ' Parse-error lines with recognized line numbers are preserved unchanged; errors without reliable line numbers disable conflict editing.');
     if (targets.size) note.textContent += label(' 仅连接部分完全相同的链接可覆盖本批首条新增项的名称。多行覆盖同一项时取行号最大者。', ' Only matching links can replace the name of the first new entry in this batch. The last matching line selected for replacement wins.');
-    const choices = new Map(), visible = new Map();
-    let busy = false;
+    const choices = new Map();
     const status = doc.createElement('p'); status.setAttribute('role', 'status');
     const restore = doc.createElement('button'); restore.type = 'button'; restore.className = 'btn btn-ghost';
     restore.textContent = label('恢复所有重复项为保留原行', 'Reset all duplicates to Keep line');
@@ -143,8 +207,7 @@
       if (!current() || busy || parent.inert) return;
       const hidden = hiddenChanges();
       if (!hidden.length) return;
-      resetFilters();
-      visible.get(Math.min(...hidden)).focus();
+      focusConflictAt(duplicates.indexOf(Math.min(...hidden)));
     });
     const replacements = new Map();
     const update = () => {
@@ -209,18 +272,19 @@
       showScope(); update();
       (batch.disabled ? confirm : batch)?.focus();
     });
-    section.append(batch, apply, status, restore, review);
+    section.append(batch, apply, status, restore, review, navigation);
     return {
-      clear() { visible.clear(); },
+      clear() { visible.clear(); rows.clear(); updateNavigation(); },
       setBusy(value) {
         if (!current()) return;
         busy = value === true;
         visible.forEach(select => { select.disabled = busy; });
-        showScope(); update();
+        showScope(); update(); updateNavigation();
       },
-      showScope() { showScope(); update(); },
+      showScope() { showScope(); update(); updateNavigation(); },
       append(row, item) {
         const index = data.items.indexOf(item);
+        appendNavigationRow(row, item, index);
         const firstIndex = targets.get(index);
         const first = targets.has(index) ? firstIndex + 1 : null;
         if (first !== null) {
@@ -245,6 +309,7 @@
           update();
         });
         row.appendChild(select);
+        updateNavigation();
       },
       resolve(value) {
         if (!current() || choices.size === data.count) return '';

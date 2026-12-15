@@ -171,6 +171,15 @@
 .source-card-undo-exports > ol { margin-block-end: 8px; }
 .source-card-undo-exports > ol > li { grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; border: 1px solid var(--border); }
 .source-card-undo-exports li > span { grid-column: 1 / -1; }
+.source-card-undo-export-actions, .source-card-undo-export-trend-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; margin-block: 8px; }
+.source-card-undo-export-actions :is(button, textarea), .source-card-undo-export-trend-controls :is(button, select) { box-sizing: border-box; min-height: 44px; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.source-card-undo-export-trend { min-width: 0; margin-block: 10px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.source-card-undo-export-trend legend { color: var(--text); font-weight: 650; }
+.source-card-undo-export-trend-controls label { display: grid; gap: 4px; min-width: min(100%, 180px); color: var(--text-dim); }
+.source-card-undo-export-trend-rows { display: grid; gap: 6px; max-height: 320px; margin-block: 8px 0; padding-inline-start: 24px; overflow: auto; }
+.source-card-undo-export-trend-rows > li { display: grid; gap: 4px; min-width: 0; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.source-card-undo-export-trend-bar { display: block; min-width: 0; max-width: 100%; height: 10px; background: var(--accent); }
+.source-card-undo-export-trend :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-card-template-undo-result:not(:empty) { display: block; margin-block-start: 4px; font-weight: 500; overflow-wrap: anywhere; }
 .source-card-template-history details { padding-inline: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .source-card-template-history time { display: inline-block; margin-inline-end: 8px; max-width: 100%; color: var(--text-dim); font-variant-numeric: tabular-nums; }
@@ -250,7 +259,7 @@
   .source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) label { flex-basis: 100%; }
   .source-card-template-library :is(.source-card-template-filters, .source-card-template-grouping) .btn { flex: 1 1 auto; }
   .source-card-template-library input.input { min-height: 44px; }
-  .source-card-undo-export-filters label, .source-card-undo-trend-controls label, .source-card-filter-preset-controls label { flex-basis: 100%; }
+  .source-card-undo-export-filters label, .source-card-undo-export-trend-controls label, .source-card-undo-trend-controls label, .source-card-filter-preset-controls label { flex-basis: 100%; }
   .source-card-template-bulk > div > label { flex-basis: 100%; }
   .source-card-template-bulk .btn { flex: 1 1 100%; }
   .source-card-template-history dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }

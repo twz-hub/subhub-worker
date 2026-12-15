@@ -12,6 +12,7 @@ const duplicatePreview = (duplicates, overrides = {}) => ({
   kind: 'links', errors: [], items: duplicates.slice(0, 60).map((dup, index) => ({ name: `Item-${index}`, type: 'ss', dup })), ...overrides,
 });
 const selectOption = (select, value) => { select.value = value; select.events.change(); };
+const sectionControl = (section, zh, en) => section.children.find(child => child.tagName === 'button' && (child.textContent.includes(zh) || child.textContent.includes(en)));
 
 test('conflict choices follow original line numbers across filters and bulk changes affect visible duplicates only', () => {
   const { api, document } = createApi(); const parent = new Element('main', document);
@@ -162,7 +163,8 @@ test('hidden conflict edits are disclosed and can be reviewed with keyboard focu
   const payload = { mode: 'text', value: 'ss://same#first\nss://same#second\nss://other#third' };
   const view = api.render(parent, duplicatePreview([false, true, false]), {}, payload);
   const section = parent.children.find(node => node.className === 'import-preview-conflicts');
-  const review = section.children.at(-1);
+  const review = sectionControl(section, '清除筛选并查看隐藏的改动', 'Clear filters and review hidden changes');
+  const navigationStatus = section.children.find(node => node.className === 'import-preview-conflict-nav').children[2];
   const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
   const search = controls.children.flatMap(node => node.children || []).find(node => node.type === 'search');
   const duplicate = view.list.children[1].children.at(-1);
@@ -175,8 +177,88 @@ test('hidden conflict edits are disclosed and can be reviewed with keyboard focu
   review.click();
   assert.equal(search.value, '');
   assert.equal(document.activeElement, view.list.children[1].children.at(-1));
+  assert.match(navigationStatus.textContent, /第 1\/1 条重复项/);
   assert.equal(review.hidden, true);
   assert.equal(view.resolve(payload.value), 'ss://same#first\nss://other#third');
+});
+
+test('duplicate navigation crosses preview filters, follows conflict order and preserves decisions', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const lines = ['ss://one#First', 'ss://one#Second', 'ss://two#Third', 'ss://two#Fourth', 'ss://two#Fifth'];
+  const payload = { mode: 'text', value: lines.join('\n') };
+  const view = api.render(parent, duplicatePreview([false, true, false, true, true]), {}, payload);
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const navigation = section.children.find(node => node.className === 'import-preview-conflict-nav');
+  const [previous, next, status] = navigation.children;
+  const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
+  const search = controls.children.flatMap(node => node.children || []).find(node => node.type === 'search');
+  assert.equal(navigation.attributes.role, 'group');
+  assert.equal(previous.disabled, false);
+  assert.equal(next.disabled, false);
+  assert.match(status.textContent, /3 条重复项/);
+
+  view.setFilter('new');
+  assert.equal(view.list.children.length, 2);
+  next.click();
+  assert.equal(search.value, '');
+  assert.equal(view.list.children.length, 5);
+  assert.equal(document.activeElement, view.list.children[1].children.at(-1));
+  assert.match(status.textContent, /第 1\/3 条重复项/);
+
+  next.click();
+  assert.equal(document.activeElement, view.list.children[3].children.at(-1));
+  assert.match(status.textContent, /第 2\/3 条重复项/);
+  next.click();
+  const finalConflict = view.list.children[4].children.at(-1);
+  assert.equal(document.activeElement, finalConflict);
+  assert.match(status.textContent, /第 3\/3 条重复项/);
+  assert.equal(next.disabled, true);
+  selectOption(finalConflict, 'skip');
+
+  view.setFilter('new');
+  assert.match(status.textContent, /当前被筛选隐藏/);
+  assert.equal(previous.disabled, false);
+  previous.click();
+  assert.equal(document.activeElement, view.list.children[3].children.at(-1));
+  assert.equal(view.list.children[4].children.at(-1).value, 'skip');
+  assert.match(status.textContent, /第 2\/3 条重复项/);
+
+  view.setBusy(true);
+  assert.equal(previous.disabled, true);
+  assert.equal(next.disabled, true);
+  const active = document.activeElement;
+  next.click();
+  assert.equal(document.activeElement, active);
+  view.setBusy(false);
+  view.destroy();
+  const afterDestroy = document.activeElement;
+  next.click();
+  assert.equal(document.activeElement, afterDestroy);
+});
+
+test('read-only duplicate previews remain navigable without enabling unsupported conflict edits', () => {
+  const { api, document } = createApi(); const parent = new Element('main', document);
+  const view = api.render(parent, duplicatePreview([false, true, true]), { language: 'en' }, {
+    mode: 'subscription', source_url: 'https://provider.invalid/feed', value: 'ss://same#first\nss://same#second\nss://same#third',
+  });
+  const section = parent.children.find(node => node.className === 'import-preview-conflicts');
+  const navigation = section.children.find(node => node.className === 'import-preview-conflict-nav');
+  const [previous, next, status] = navigation.children;
+  assert.equal(view.resolve, undefined);
+  assert.match(section.textContent, /Existing nodes cannot be overwritten/);
+  next.click();
+  const firstDuplicate = view.list.children[1];
+  assert.equal(firstDuplicate.tabIndex, -1);
+  assert.equal(document.activeElement, firstDuplicate);
+  assert.match(status.textContent, /Duplicate 1 of 2, focused/);
+  view.setBusy(true);
+  assert.equal(previous.disabled, true);
+  assert.equal(next.disabled, true);
+  view.setBusy(false);
+  view.destroy();
+  const active = document.activeElement;
+  next.click();
+  assert.equal(document.activeElement, active);
 });
 
 test('skipping every duplicate blocks empty imports and keeps unlisted rows outside bulk scope', () => {
@@ -197,17 +279,19 @@ test('skipping every duplicate blocks empty imports and keeps unlisted rows outs
     if (total <= 60) {
       assert.match(status.textContent, /Every preview line is skipped, so an empty import cannot be submitted/);
       assert.match(status.textContent, /Reset all duplicates to Keep line/);
-      assert.equal(section.children.at(-2).disabled, false);
+      const restore = sectionControl(section, '恢复所有重复项为保留原行', 'Reset all duplicates to Keep line');
+      const review = sectionControl(section, '清除筛选并查看隐藏的改动', 'Clear filters and review hidden changes');
+      assert.equal(restore.disabled, false);
       const controls = parent.children.find(node => node.className === 'import-preview-v2-controls');
       const search = controls.children.flatMap(node => node.children || []).find(node => node.type === 'search');
       search.value = 'Item-0'; search.events.input();
       assert.match(status.textContent, /filtered-out lines/);
-      assert.equal(section.children.at(-1).hidden, false);
+      assert.equal(review.hidden, false);
       view.setBusy(true);
-      assert.equal(section.children.at(-2).disabled, true);
+      assert.equal(restore.disabled, true);
       view.setBusy(false);
       search.value = ''; search.events.input();
-      section.children.at(-2).click();
+      restore.click();
       assert.equal(confirm.disabled, false);
       assert.equal(view.resolve(payload.value), payload.value);
       selectOption(batch, 'skip'); apply.click();

@@ -48,6 +48,8 @@
   const BULK_HISTORY_LIMIT = 10;
   const BULK_HISTORY_SIZE = 24 * 1024;
   const UNDO_STATS_SCHEMA = 'subhub.report-template-undo-stats.v1';
+  const UNDO_EXPORT_HISTORY_SCHEMA = 'subhub.report-template-undo-export-history.v1';
+  const UNDO_EXPORT_TREND_SCHEMA = 'subhub.report-template-undo-export-trend.v1';
   const UNDO_REMINDER_SCHEMA = 'subhub.report-template-undo-reminders.v1';
   const UNDO_REMINDER_SHARE_PREFIX = 'subhub-undo-reminder.v1:';
   const UNDO_EXPORT_HISTORY_LIMIT = 10;
@@ -665,6 +667,20 @@
     return `共 ${counts.total_batches} 批，完整撤销 ${counts.full_batches} 批，部分撤销 ${counts.partial_batches} 批，实际恢复 ${counts.total_restored_items} 项，撤销时跳过 ${counts.total_skipped_items} 项。`;
   }
 
+  function undoExportHistoryCsv({ filters, records }) {
+    const columns = ['schema', 'version', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc', 'exported_at_utc', 'format', 'result', 'total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items'];
+    const rows = records.map(record => [UNDO_EXPORT_HISTORY_SCHEMA, 1, filters.format, filters.result, filters.from_utc, filters.to_utc,
+      ...columns.slice(6).map(column => record[column])].map(csvCell).join(','));
+    return `\ufeff${columns.join(',')}\r\n${rows.join('\r\n')}\r\n`;
+  }
+
+  function undoExportTrendCsv({ filters, window_days, anchor_date_utc, metric, rows }) {
+    const columns = ['schema', 'version', 'window_days', 'anchor_date_utc', 'filter_format', 'filter_result', 'filter_from_utc', 'filter_to_utc',
+      'metric', 'date_utc', 'json', 'csv', 'full', 'partial', 'total', 'restored_items', 'skipped_items'];
+    const metadata = [UNDO_EXPORT_TREND_SCHEMA, 1, window_days, anchor_date_utc, filters.format, filters.result, filters.from_utc, filters.to_utc, metric];
+    return `\ufeff${columns.join(',')}\r\n${rows.map(row => [...metadata, ...columns.slice(8).map(column => row[column])].map(csvCell).join(',')).join('\r\n')}\r\n`;
+  }
+
   function undoExportHistory({ action, current, beforeClear, presetKey }) {
     const records = [];
     const panel = create('details');
@@ -709,6 +725,72 @@
     const cancel = action('undo-exports-cancel', '取消清空导出历史', status);
     const controls = create('div');
     controls.append(resetFilters, clear, cancel);
+    const historyExports = create('div');
+    historyExports.className = 'source-card-undo-export-actions';
+    const historyExportStatus = create('span');
+    historyExportStatus.setAttribute('role', 'status');
+    historyExportStatus.id = `source-card-undo-export-download-status-${++groupSequence}`;
+    const historyExportButtons = new Map();
+    for (const format of ['json', 'csv']) {
+      const button = action(`undo-exports-${format}`, `导出筛选内留存 ${format.toUpperCase()}`, historyExportStatus);
+      button.addEventListener('click', () => exportHistory(format, button));
+      historyExportButtons.set(format, button);
+      historyExports.appendChild(button);
+    }
+    historyExports.appendChild(historyExportStatus);
+    const trend = create('fieldset');
+    trend.className = 'source-card-undo-export-trend';
+    const trendTitle = create('legend');
+    trendTitle.textContent = '留存导出统计趋势';
+    const trendControls = create('div');
+    trendControls.className = 'source-card-undo-export-trend-controls';
+    const trendWindowLabel = create('label');
+    trendWindowLabel.textContent = '窗口';
+    const trendWindow = create('select');
+    trendWindow.className = 'input';
+    trendWindow.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-trend-window';
+    trendWindow.setAttribute('aria-describedby', status.id);
+    for (const [value, text] of [['7', '最近 7 个留存日'], ['30', '最近 30 个留存日']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      trendWindow.appendChild(option);
+    }
+    trendWindow.value = '7';
+    trendWindowLabel.appendChild(trendWindow);
+    trendControls.appendChild(trendWindowLabel);
+    const trendMetricLabel = create('label');
+    trendMetricLabel.textContent = '图表指标';
+    const trendMetric = create('select');
+    trendMetric.className = 'input';
+    trendMetric.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-trend-metric';
+    trendMetric.setAttribute('aria-describedby', status.id);
+    for (const [value, text] of [['total', '下载次数'], ['partial', '含跳过下载'], ['restored_items', '恢复项'], ['skipped_items', '跳过项']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      trendMetric.appendChild(option);
+    }
+    trendMetric.value = 'total';
+    trendMetricLabel.appendChild(trendMetric);
+    trendControls.appendChild(trendMetricLabel);
+    const trendExports = new Map();
+    for (const format of ['json', 'csv']) {
+      const button = action(`undo-exports-trend-${format}`, `导出统计趋势 ${format.toUpperCase()}`, status);
+      button.addEventListener('click', () => exportTrend(format, button));
+      trendExports.set(format, button);
+      trendControls.appendChild(button);
+    }
+    const trendStatus = create('span');
+    trendStatus.setAttribute('role', 'status');
+    trendStatus.setAttribute('aria-live', 'polite');
+    trendStatus.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-trend-status';
+    const trendRows = create('ol');
+    trendRows.className = 'source-card-undo-export-trend-rows';
+    trendRows.dataset.sourceCardRead = 'share-template-bulk-history-undo-exports-trend-rows';
+    trendRows.setAttribute('role', 'list');
+    trendRows.setAttribute('aria-label', '按 UTC 日期统计本页留存导出次数');
+    trend.append(trendTitle, trendControls, trendStatus, trendRows);
     const presets = savedFilters({
       key: presetKey, scope: 'bulk-history-undo-exports-', label: '导出历史',
       help: '只保存格式、撤销结果和 UTC 日期范围，不含下载记录。',
@@ -732,7 +814,7 @@
         render();
       },
     });
-    panel.append(summary, help, filters, controls, status, presets.panel, list);
+    panel.append(summary, help, filters, controls, status, presets.panel, list, historyExports, trend);
 
     function utcDay(input) {
       if (input.validity?.badInput) return NaN;
@@ -751,6 +833,85 @@
         && (criteria.from === null || record.at >= criteria.from) && (criteria.to === null || record.at < criteria.to + DAY);
     }
 
+    function retainedRows(visible) {
+      return visible.map(record => ({
+        exported_at_utc: new Date(record.at).toISOString(),
+        format: record.format,
+        result: record.result,
+        ...record.counts,
+      }));
+    }
+
+    function trendRowsFor(visible) {
+      const days = Number(trendWindow.value);
+      if (!visible.length || ![7, 30].includes(days)) return [];
+      const anchor = Math.max(...visible.map(record => Date.parse(new Date(record.at).toISOString().slice(0, 10) + 'T00:00:00.000Z')));
+      const byDate = new Map();
+      for (const record of visible) {
+        const date = new Date(record.at).toISOString().slice(0, 10);
+        const row = byDate.get(date) || { json: 0, csv: 0, full: 0, partial: 0, total: 0, restored_items: 0, skipped_items: 0 };
+        row[record.format] += 1;
+        row[record.result] += 1;
+        row.total += 1;
+        row.restored_items += record.counts.total_restored_items;
+        row.skipped_items += record.counts.total_skipped_items;
+        byDate.set(date, row);
+      }
+      return Array.from({ length: days }, (_, index) => {
+        const date = new Date(anchor - (days - index - 1) * DAY).toISOString().slice(0, 10);
+        return { date_utc: date, ...(byDate.get(date) || { json: 0, csv: 0, full: 0, partial: 0, total: 0, restored_items: 0, skipped_items: 0 }) };
+      });
+    }
+
+    function exportHistory(format, button) {
+      if (!ready(button)) return;
+      const criteria = selected();
+      const invalidRange = Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
+        (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to);
+      const visible = invalidRange ? [] : records.filter(record => matching(record, criteria));
+      if (!visible.length) return;
+      const data = {
+        schema: UNDO_EXPORT_HISTORY_SCHEMA,
+        version: 1,
+        generated_at_utc: new Date().toISOString(),
+        retention_limit: UNDO_EXPORT_HISTORY_LIMIT,
+        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null },
+        records: retainedRows(visible),
+      };
+      try {
+        const started = downloadExport(format, data, 'subhub-report-template-undo-export-history', undoExportHistoryCsv);
+        historyExportStatus.textContent = started ? `已导出筛选内 ${visible.length} 条本页留存记录；不包含账号或批次标识。` : '当前浏览器不支持文件下载。';
+      } catch {
+        historyExportStatus.textContent = '留存记录导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
+    function exportTrend(format, button) {
+      if (!ready(button)) return;
+      const criteria = selected();
+      const invalidRange = Number.isNaN(criteria.from) || Number.isNaN(criteria.to) ||
+        (criteria.from !== null && criteria.to !== null && criteria.from > criteria.to);
+      const visible = invalidRange ? [] : records.filter(record => matching(record, criteria));
+      const rows = trendRowsFor(visible);
+      if (!rows.length) return;
+      const data = {
+        schema: UNDO_EXPORT_TREND_SCHEMA,
+        version: 1,
+        window_days: Number(trendWindow.value),
+        anchor_date_utc: rows.at(-1).date_utc,
+        metric: trendMetric.value,
+        filters: { format: criteria.format || 'all', result: criteria.result || 'all', from_utc: from.value || null, to_utc: to.value || null },
+        retained_records: visible.length,
+        rows,
+      };
+      try {
+        const started = downloadExport(format, data, 'subhub-report-template-undo-export-trend', undoExportTrendCsv);
+        trendStatus.textContent = started ? `已导出 ${data.window_days} 日 UTC 统计趋势，窗口以筛选结果最新留存日为止。` : '当前浏览器不支持文件下载。';
+      } catch {
+        trendStatus.textContent = '留存统计趋势导出失败，请检查浏览器下载权限后重试。';
+      }
+    }
+
     function render(message = '') {
       summary.textContent = `撤销统计导出历史 · ${records.length} 条`;
       const criteria = selected();
@@ -759,9 +920,13 @@
       for (const input of inputs) input.disabled = !records.length;
       presets.panel.hidden = !records.length;
       resetFilters.disabled = clear.disabled = !records.length;
+      trendWindow.disabled = historyExportStatus.hidden = !records.length;
       clear.textContent = '清空全部导出历史';
       cancel.hidden = cancel.disabled = true;
       const visible = invalidRange ? [] : records.filter(record => matching(record, criteria));
+      for (const button of historyExportButtons.values()) button.disabled = !visible.length;
+      const trendData = trendRowsFor(visible);
+      for (const button of trendExports.values()) button.disabled = !trendData.length;
       status.textContent = message || (!records.length ? '暂无撤销统计导出记录。'
         : invalidRange ? '日期范围无效：请填写有效的 UTC 日期，且开始日期不晚于结束日期。'
           : visible.length ? `显示 ${visible.length}/${records.length} 条导出记录。`
@@ -776,6 +941,30 @@
         counts.textContent = record.summary;
         row.append(format, historyTime(record.at), counts);
         list.appendChild(row);
+      }
+      trendRows.replaceChildren();
+      if (!trendData.length) trendStatus.textContent = records.length && !visible.length
+        ? '当前筛选没有可绘制的留存数据。' : '导出撤销统计后，可查看本页最近 7 或 30 个留存日。';
+      else {
+        const metric = ['total', 'partial', 'restored_items', 'skipped_items'].includes(trendMetric.value) ? trendMetric.value : 'total';
+        const maximum = Math.max(1, ...trendData.map(row => row[metric]));
+        for (const item of trendData) {
+          const row = create('li');
+          row.setAttribute('role', 'listitem');
+          const date = create('time');
+          date.dateTime = item.date_utc;
+          date.textContent = `${item.date_utc} UTC`;
+          const counts = create('span');
+          counts.textContent = `${item.total} 次 · JSON ${item.json} · CSV ${item.csv} · 完整 ${item.full} · 含跳过 ${item.partial} · 恢复 ${item.restored_items} 项 · 跳过 ${item.skipped_items} 项`;
+          const bar = create('span');
+          bar.className = 'source-card-undo-export-trend-bar';
+          bar.setAttribute('aria-hidden', 'true');
+          bar.style.width = `${Math.round(item[metric] / maximum * 100)}%`;
+          row.append(date, counts, bar);
+          trendRows.appendChild(row);
+        }
+        const metricLabel = new Map([['total', '下载次数'], ['partial', '含跳过下载'], ['restored_items', '恢复项'], ['skipped_items', '跳过项']]).get(metric);
+        trendStatus.textContent = `${trendData[0].date_utc} 至 ${trendData.at(-1).date_utc} UTC · ${visible.length} 条筛选内留存导出 · 当前按${metricLabel}绘图 · 最多保留 ${UNDO_EXPORT_HISTORY_LIMIT} 次 · 窗口以最新匹配记录日为锚点。`;
       }
       presets.refresh();
     }
@@ -796,6 +985,14 @@
       if (!ready(input)) return;
       presets.reset();
       render();
+    });
+    trendWindow.addEventListener('change', () => {
+      if (!ready(trendWindow)) return;
+      render('已更新留存统计趋势窗口。');
+    });
+    trendMetric.addEventListener('change', () => {
+      if (!ready(trendMetric)) return;
+      render('已更新留存统计趋势指标。');
     });
     resetFilters.addEventListener('click', () => {
       if (!ready(resetFilters)) return;
@@ -834,7 +1031,9 @@
     return {
       panel, reset, empty, refresh: () => presets.refresh(),
       record(format, counts) {
-        records.unshift({ format, at: Date.now(), result: counts.total_skipped_items ? 'partial' : 'full', summary: undoStatsSummary(counts) });
+        const safeCounts = Object.fromEntries(['total_batches', 'full_batches', 'partial_batches', 'total_restored_items', 'total_skipped_items']
+          .map(key => [key, integer(counts?.[key]) ? counts[key] : 0]));
+        records.unshift({ format, at: Date.now(), result: safeCounts.total_skipped_items ? 'partial' : 'full', counts: safeCounts, summary: undoStatsSummary(safeCounts) });
         records.splice(UNDO_EXPORT_HISTORY_LIMIT);
         render();
       },
@@ -2004,6 +2203,7 @@
     const refresh = field('button', '重新读取预设', '-refresh');
     const previewButton = field('button', '预览所选筛选', '-preview');
     const applyButton = field('button', '确认应用筛选', '-apply');
+    const undoApplyButton = field('button', '撤销最近一次筛选应用', '-undo-apply');
     const previewArea = create('div');
     previewArea.className = 'source-card-filter-preset-preview';
     previewArea.dataset.sourceCardRead = `${prefix}-preview-result`;
@@ -2051,6 +2251,7 @@
     let pending;
     let preview;
     let transferPreviewData;
+    let lastAppliedFilters;
     const selected = () => records.find(record => record.name === picker.value);
     const ready = control => current() && !control.disabled && control.isConnected && panel.contains(control);
     const cleanName = value => {
@@ -2125,14 +2326,41 @@
           preview.values !== JSON.stringify(record.values) || preview.baseline !== JSON.stringify(capture())) return false;
       return true;
     }
+
+    function applyWithUndo(values) {
+      const before = JSON.stringify(capture());
+      const warning = apply(values);
+      if (warning) return warning;
+      const after = JSON.stringify(capture());
+      lastAppliedFilters = before === after ? null : { before: JSON.parse(before), after };
+      return '';
+    }
+
+    function undoLastApply() {
+      if (!ready(undoApplyButton) || !lastAppliedFilters) return;
+      if (JSON.stringify(capture()) !== lastAppliedFilters.after) {
+        lastAppliedFilters = null;
+        sync('当前筛选已变化，撤销已失效；为避免覆盖新选择，没有恢复旧筛选。');
+        return;
+      }
+      const warning = apply(lastAppliedFilters.before);
+      if (warning) {
+        sync(warning);
+        return;
+      }
+      lastAppliedFilters = null;
+      sync('已恢复最近一次筛选应用前的条件。');
+      undoApplyButton.focus();
+    }
+
     const sharing = filterPresetSharing({
       kind: scope ? 'exports' : 'library', label, field, ready, selected, unchanged, cancelDeletion, capture, valid, describe,
       apply(values) {
-        const warning = apply(values);
+        const warning = applyWithUndo(values);
         if (warning) return warning;
         pending = null;
         name.value = picker.value = '';
-        sync('已套用分享筛选。输入新名称可另存为预设。');
+        sync(`已套用分享筛选${lastAppliedFilters ? '；可撤销一次' : '；本次没有筛选变化'}。输入新名称可另存为预设。`);
         name.focus();
       },
     });
@@ -2165,6 +2393,7 @@
       name.disabled = locked;
       previewButton.disabled = locked || !record;
       applyButton.disabled = locked || !previewCurrent();
+      undoApplyButton.disabled = locked || !lastAppliedFilters;
       refresh.disabled = !key;
       transferExport.disabled = locked || !records.length;
       transferInput.disabled = transferMode.disabled = locked;
@@ -2359,7 +2588,7 @@
         return;
       }
       const record = selected();
-      const warning = apply(record.values);
+      const warning = applyWithUndo(record.values);
       clearPreview();
       if (warning) {
         sync(warning);
@@ -2367,9 +2596,10 @@
       }
       pending = null;
       name.value = picker.value = '';
-      sync(`已应用“${record.name}”（已确认）。`);
-      name.focus();
+      sync(`已应用“${record.name}”（已确认）${lastAppliedFilters ? '；可撤销一次。' : '；当前筛选未变化。'}`);
+      undoApplyButton.focus();
     });
+    undoApplyButton.addEventListener('click', undoLastApply);
     save.addEventListener('click', () => {
       if (!ready(save)) return;
       const draft = cleanName(name.value);
