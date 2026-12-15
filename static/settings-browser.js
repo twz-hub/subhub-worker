@@ -813,6 +813,82 @@
     exportControls.setAttribute('aria-label', '导出当前分享趋势');
     exportControls.append(csvExport, jsonExport);
     controls.append(axis, metric, exportControls);
+    const filters = document.createElement('details');
+    filters.className = 'settings-chart-share-filters';
+    const filterTitle = document.createElement('summary');
+    filterTitle.textContent = '筛选趋势时段';
+    const filterHelp = document.createElement('p');
+    filterHelp.textContent = '起止日期均按 UTC、包含首尾日。筛选同时用于图表与下载；留空不限，不会补入当前窗口外的数据。';
+    const filterFields = document.createElement('div');
+    filterFields.className = 'settings-chart-share-filter-fields';
+    function filterInput(kind, title, type) {
+      const label = document.createElement('label');
+      label.textContent = title;
+      const input = document.createElement('input');
+      input.className = 'input';
+      input.type = type;
+      input.dataset.chartShareFilter = kind;
+      label.appendChild(input);
+      filterFields.appendChild(label);
+      return input;
+    }
+    const startDate = filterInput('start', 'UTC 起始日期', 'date');
+    const endDate = filterInput('end', 'UTC 结束日期', 'date');
+    const minimum = filterInput('minimum', '每时段至少成功次数', 'number');
+    minimum.min = '0';
+    minimum.max = '1000000';
+    minimum.step = '1';
+    const hideLabel = document.createElement('label');
+    hideLabel.className = 'settings-chart-share-empty-filter';
+    const hideEmpty = document.createElement('input');
+    hideEmpty.type = 'checkbox';
+    hideEmpty.dataset.chartShareFilter = 'hide-empty';
+    const hideText = document.createElement('span');
+    hideText.textContent = '隐藏零次时段';
+    hideLabel.append(hideEmpty, hideText);
+    const resetFilters = settingsButton('重置时段筛选');
+    resetFilters.dataset.chartShareFilter = 'reset';
+    filters.append(filterTitle, filterHelp, filterFields, hideLabel, resetFilters);
+    const exportTemplate = document.createElement('details');
+    exportTemplate.className = 'settings-chart-share-template';
+    const templateTitle = document.createElement('summary');
+    templateTitle.textContent = '趋势导出模板与字段';
+    const templateLabel = document.createElement('label');
+    templateLabel.textContent = '导出模板';
+    const template = document.createElement('select');
+    template.className = 'input select';
+    template.dataset.chartShareTemplate = 'mode';
+    template.append(settingsOption('full', '完整汇总（兼容原格式）'), settingsOption('compact', '精简计数'), settingsOption('custom', '自定义字段'));
+    templateLabel.appendChild(template);
+    const templateHelp = document.createElement('p');
+    templateHelp.textContent = '完整汇总保留原格式。精简和自定义模板的 JSON 与 CSV 使用同一列清单；至少保留 UTC 起点和次数。只影响本页下载，不保存到账号设置。';
+    const fieldset = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = '自定义导出字段';
+    fieldset.appendChild(legend);
+    const exportFields = new Map([
+      ['range', '时间范围'], ['metric', '指标编号'], ['metric_label', '指标名称'],
+      ['timezone', '时区'], ['start_utc', 'UTC 起点（必选）'], ['count', '次数（必选）'],
+    ]);
+    const fieldChecks = new Map();
+    for (const [field, title] of exportFields) {
+      const label = document.createElement('label');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = true;
+      check.dataset.chartShareField = field;
+      const fieldTitle = document.createElement('span');
+      fieldTitle.textContent = title;
+      label.append(check, fieldTitle);
+      fieldChecks.set(field, check);
+      fieldset.appendChild(label);
+    }
+    const templatePreview = document.createElement('p');
+    templatePreview.className = 'settings-chart-share-field-preview';
+    templatePreview.dataset.chartShareTemplate = 'preview';
+    const resetTemplate = settingsButton('恢复完整导出模板');
+    resetTemplate.dataset.chartShareTemplate = 'reset';
+    exportTemplate.append(templateTitle, templateHelp, templateLabel, fieldset, templatePreview, resetTemplate);
     const summary = document.createElement('p');
     summary.setAttribute('aria-live', 'polite');
     summary.setAttribute('aria-atomic', 'true');
@@ -823,7 +899,7 @@
     exportStatus.setAttribute('aria-atomic', 'true');
     const bars = document.createElement('dl');
     bars.className = 'settings-chart-share-periods';
-    section.append(heading, hint, controls, summary, exportStatus, bars);
+    section.append(heading, hint, controls, filters, exportTemplate, summary, exportStatus, bars);
 
     function selectedRange() {
       const choice = chartShareWindows.find(candidate => candidate.key === axis.value) || chartShareWindows[0];
@@ -838,11 +914,54 @@
         return { start, count: choice.periods.has(start) ? chartShareCount(choice.periods.get(start), choice.group) : 0 };
       });
     }
+    function filterValues() {
+      function utcDate(value) {
+        if (!value) return null;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
+        const time = Date.parse(`${value}T00:00:00.000Z`);
+        return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? time : NaN;
+      }
+      const from = utcDate(startDate.value);
+      const to = utcDate(endDate.value);
+      const count = minimum.value === '' ? 0 : Number(minimum.value);
+      const validCount = /^(0|[1-9]\d{0,6})$/.test(minimum.value || '0') && Number.isSafeInteger(count) && count <= 1000000;
+      const reversed = from !== null && to !== null && from > to;
+      const invalid = Number.isNaN(from) || Number.isNaN(to) || !validCount || reversed;
+      startDate.setAttribute('aria-invalid', String(Number.isNaN(from) || reversed));
+      endDate.setAttribute('aria-invalid', String(Number.isNaN(to) || reversed));
+      minimum.setAttribute('aria-invalid', String(!validCount));
+      return {
+        valid: !invalid, from, to, count,
+        active: Boolean(startDate.value || endDate.value || count || hideEmpty.checked),
+        export: { start_date_utc: startDate.value || null, end_date_utc: endDate.value || null, minimum_count: count, hide_empty: hideEmpty.checked },
+      };
+    }
+    function filteredBins(choice, filter) {
+      return filter.valid ? binsFor(choice).filter(bin =>
+        (filter.from === null || bin.start >= filter.from) &&
+        (filter.to === null || bin.start < filter.to + dayMs) &&
+        bin.count >= filter.count && (!hideEmpty.checked || bin.count > 0)) : [];
+    }
+    function templateFields() {
+      if (template.value === 'full') return [...exportFields.keys()];
+      if (template.value === 'compact') return ['start_utc', 'count'];
+      if (template.value !== 'custom') return [];
+      return [...fieldChecks].filter(([, check]) => check.checked).map(([field]) => field);
+    }
+    function validTemplate(fields) {
+      return ['full', 'compact', 'custom'].includes(template.value) && fields.includes('start_utc') && fields.includes('count');
+    }
+    function renderTemplate() {
+      for (const check of fieldChecks.values()) check.disabled = template.value !== 'custom';
+      const fields = templateFields();
+      templatePreview.textContent = validTemplate(fields) ? `文件字段 · ${fields.join(', ')}` : '字段无效：必须同时选择 UTC 起点和次数，当前不能导出。';
+    }
     function stateSignature() {
       const choice = selectedRange();
       const periods = [...choice.periods.entries()].sort(([left], [right]) => left - right)
         .map(([start, counts]) => [start, ...chartShareMetricFields.map(field => counts[field])]);
-      return JSON.stringify([chartShareMetricState === metrics, metrics.generation, choice.key, metric.value, periods]);
+      return JSON.stringify([chartShareMetricState === metrics, metrics.generation, choice.key, metric.value,
+        startDate.value, endDate.value, minimum.value, hideEmpty.checked, template.value, templateFields(), periods]);
     }
     function csvValue(value) {
       const text = String(value);
@@ -856,22 +975,39 @@
       const signature = stateSignature();
       const choice = selectedRange();
       const label = choice.group?.label || '全部分项';
-      const buckets = binsFor(choice).map(bin => ({ start_utc: new Date(bin.start).toISOString(), count: bin.count }));
+      const filter = filterValues();
+      const fields = templateFields();
+      const bins = filteredBins(choice, filter);
+      if (!filter.valid || !bins.length || !validTemplate(fields)) {
+        exportStatus.textContent = '筛选或字段无效、结果为空，未生成文件；请调整条件后重试。';
+        return;
+      }
+      const buckets = bins.map(bin => ({ start_utc: new Date(bin.start).toISOString(), count: bin.count }));
+      const flatRows = buckets.map(bucket => {
+        const values = { range: choice.key, metric: metric.value, metric_label: label, timezone: 'UTC', ...bucket };
+        return Object.fromEntries(fields.map(field => [field, values[field]]));
+      });
+      const data = {
+        schema: 'subhub.chart-share-trend.v1', range: choice.key, metric: metric.value,
+        metric_label: label, timezone: 'UTC', exported_at_utc: new Date().toISOString(), buckets,
+      };
+      if (filter.active) data.filters = filter.export;
+      if (template.value !== 'full') {
+        data.schema = 'subhub.chart-share-trend-template.v1';
+        data.template = template.value;
+        data.fields = fields;
+        data.rows = flatRows;
+        delete data.buckets;
+      }
       const content = format === 'csv'
         ? `\ufeff${['range', 'metric', 'metric_label', 'timezone', 'start_utc', 'count'].join(',')}\r\n${buckets.map(bucket => [choice.key, metric.value, label, 'UTC', bucket.start_utc, bucket.count].map(csvValue).join(',')).join('\r\n')}\r\n`
-        : JSON.stringify({
-          schema: 'subhub.chart-share-trend.v1',
-          range: choice.key,
-          metric: metric.value,
-          metric_label: label,
-          timezone: 'UTC',
-          exported_at_utc: new Date().toISOString(),
-          buckets,
-        }, null, 2);
+        : JSON.stringify(data, null, 2);
+      const output = format === 'csv' && template.value !== 'full'
+        ? `\ufeff${fields.join(',')}\r\n${flatRows.map(row => fields.map(field => csvValue(row[field])).join(',')).join('\r\n')}\r\n` : content;
       let url = '';
       try {
         const type = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
-        url = URL.createObjectURL(new Blob([content], { type }));
+        url = URL.createObjectURL(new Blob([output], { type }));
         if (stateSignature() !== signature) {
           exportStatus.textContent = '趋势或筛选已变化，未下载过期数据；请重新导出。';
           return;
@@ -891,18 +1027,34 @@
     function reset() {
       axis.value = 'hours';
       metric.value = 'all';
+      startDate.value = endDate.value = minimum.value = '';
+      hideEmpty.checked = false;
+      template.value = 'full';
+      for (const check of fieldChecks.values()) check.checked = true;
     }
     function render() {
       const choice = selectedRange();
       const { key, group, periods } = choice;
       bars.replaceChildren();
       exportStatus.textContent = '';
-      csvExport.disabled = jsonExport.disabled = !periods.size || chartShareMetricState !== metrics;
+      const filter = filterValues();
+      const selectedBins = filteredBins(choice, filter);
+      renderTemplate();
+      csvExport.disabled = jsonExport.disabled = !periods.size || chartShareMetricState !== metrics ||
+        !selectedBins.length || !validTemplate(templateFields());
+      if (!filter.valid) {
+        summary.textContent = '时段筛选无效：请输入有效 UTC 日期，起始日期不能晚于结束日期，最低次数为 0–1000000 的整数。';
+        return;
+      }
       if (!periods.size) {
         summary.textContent = '本页暂无成功操作，分享后会自动更新趋势。';
         return;
       }
-      const bins = binsFor(choice).map(bin => {
+      if (!selectedBins.length) {
+        summary.textContent = '当前筛选没有匹配时段；没有匹配不代表来源不健康，重置筛选可查看原窗口。';
+        return;
+      }
+      const bins = selectedBins.map(bin => {
         const iso = new Date(bin.start).toISOString();
         const time = key === 'hours' ? iso.slice(0, 16).replace('T', ' ') : iso.slice(0, 10);
         return { time, count: bin.count };
@@ -910,7 +1062,7 @@
       const total = bins.reduce((sum, bin) => sum + bin.count, 0);
       const peak = Math.max(...bins.map(bin => bin.count));
       const range = `${bins[0].time} 至 ${bins.at(-1).time} UTC`;
-      summary.textContent = `${group?.label || '全部分项'} · ${range} · 共 ${total} 次，峰值 ${peak} 次`;
+      summary.textContent = `${group?.label || '全部分项'} · ${range} · 共 ${total} 次，峰值 ${peak} 次${filter.active ? ` · 筛选后 ${bins.length}/${choice.size} 个时段` : ''}`;
       for (const bin of bins) {
         const row = document.createElement('div');
         const time = document.createElement('dt');
@@ -929,6 +1081,21 @@
     }
     axis.addEventListener('change', render);
     metric.addEventListener('change', render);
+    for (const input of [startDate, endDate, minimum, hideEmpty]) input.addEventListener('change', render);
+    template.addEventListener('change', render);
+    for (const check of fieldChecks.values()) check.addEventListener('change', render);
+    resetFilters.addEventListener('click', () => {
+      startDate.value = endDate.value = minimum.value = '';
+      hideEmpty.checked = false;
+      render();
+      startDate.focus();
+    });
+    resetTemplate.addEventListener('click', () => {
+      template.value = 'full';
+      for (const check of fieldChecks.values()) check.checked = true;
+      render();
+      template.focus();
+    });
     csvExport.addEventListener('click', () => exportTrend('csv'));
     jsonExport.addEventListener('click', () => exportTrend('json'));
     reset();

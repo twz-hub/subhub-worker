@@ -1607,6 +1607,144 @@ test('comparison history saves bounded per-account summaries and compares stored
   assert.equal(storage.get(historyKey), JSON.stringify(saved));
 });
 
+test('health summary snapshot codes require review, omit private identifiers, and import only after preview and naming', async () => {
+  const accountKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  const storage = new Map();
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const sender = trendDownloads({ localStorage });
+  const senderBox = sourceRows(sender, ['private-source-id']);
+  const senderReader = trendReader(sender);
+  const observed = Date.parse('2026-12-01T00:00:00.000Z');
+  sender.api.update(senderBox, [{ id: 'private-source-id', name: 'private-name', group: '敏感组名', last_sync: observed,
+    url: 'https://secret.example/path' }], { user: 'private-account', now: observed });
+  sender.button('json').click();
+  await senderReader.read(sender.files[0].blob);
+  const historyName = senderReader.control('comparison-history-name');
+  historyName.value = '出发前健康';
+  historyName.dispatch('input');
+  senderReader.control('comparison-history-save').click();
+  const review = senderReader.control('snapshot-review');
+  const generate = senderReader.control('snapshot-generate');
+  const codeField = senderReader.control('snapshot-output');
+  assert.equal(generate.disabled, true);
+  review.checked = true;
+  review.dispatch('change');
+  generate.click();
+  const code = codeField.value;
+  assert.ok(code.startsWith('subhub-health-snapshot.v1:'));
+  assert.ok(code.length <= 48 * 1024);
+  assert.doesNotMatch(code, /private-source-id|private-name|private-account|secret\.example|出发前健康/);
+  const payload = JSON.parse(decodeURIComponent(code.slice('subhub-health-snapshot.v1:'.length)));
+  assert.equal(payload.schema, 'subhub.group-health-snapshot.v1');
+  assert.equal(payload.observed_at_utc, new Date(observed).toISOString());
+  assert.equal(payload.groups[0].group, '敏感组名');
+  review.checked = false;
+  review.dispatch('change');
+  assert.equal(codeField.value, '');
+  assert.equal(senderReader.control('snapshot-copy').disabled, true);
+
+  const receiver = trendDownloads({ localStorage });
+  const receiverBox = sourceRows(receiver, ['private-source-id']);
+  const receiverReader = trendReader(receiver);
+  receiver.api.update(receiverBox, [{ id: 'private-source-id', group: '本地组' }], { user: 'bob' });
+  const receivedCode = receiverReader.control('snapshot-input');
+  const preview = receiverReader.control('snapshot-preview');
+  const save = receiverReader.control('snapshot-import');
+  const name = receiverReader.control('snapshot-name');
+  receivedCode.value = code;
+  receivedCode.dispatch('input');
+  preview.click();
+  assert.match(receiverReader.control('snapshot-preview-result').textContent, /敏感组名.*100%/);
+  assert.match(receiverReader.control('snapshot-status').textContent, /请核对组名、观察时间和健康计数/);
+  assert.equal(save.disabled, true);
+  name.value = '收到的基准';
+  name.dispatch('input');
+  assert.equal(save.disabled, false);
+  const key = `subhub.group-health-comparison-history.v1.${accountKey('bob')}`;
+  assert.equal(storage.has(key), false);
+
+  receivedCode.value = `${code}x`;
+  receivedCode.dispatch('input');
+  assert.equal(save.disabled, true);
+  save.click();
+  assert.equal(storage.has(key), false);
+  receivedCode.value = code;
+  receivedCode.dispatch('input');
+  preview.click();
+  save.click();
+  const saved = JSON.parse(storage.get(key));
+  assert.deepEqual(saved.entries.map(entry => entry.name), ['收到的基准']);
+  assert.deepEqual(saved.entries[0].groups[0], payload.groups[0]);
+  assert.doesNotMatch(JSON.stringify(saved), /private-source-id|private-account|private-name|secret\.example/);
+
+  const forged = { ...payload, groups: [{ ...payload.groups[0], current: { ...payload.groups[0].current, health_percent: 101 } }] };
+  receivedCode.value = `subhub-health-snapshot.v1:${encodeURIComponent(JSON.stringify(forged))}`;
+  receivedCode.dispatch('input');
+  preview.click();
+  assert.match(receiverReader.control('snapshot-status').textContent, /无效/);
+  assert.equal(storage.get(key), JSON.stringify(saved));
+  receivedCode.value = 'x'.repeat(48 * 1024 + 1);
+  receivedCode.dispatch('input');
+  preview.click();
+  assert.match(receiverReader.control('snapshot-status').textContent, /超过 48 KiB/);
+  assert.equal(storage.get(key), JSON.stringify(saved));
+});
+
+test('saved health trends filter by UTC observation window and preserve gaps for missing assessments', () => {
+  const accountKey = user => {
+    let hash = 2166136261;
+    for (let index = 0; index < user.length; index++) {
+      hash ^= user.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+  const observedTimes = ['2026-10-01T00:00:00.000Z', '2026-10-20T00:00:00.000Z', '2026-11-01T00:00:00.000Z'];
+  const values = [
+    { status: '已评估', healthy_sources: 4, assessed_sources: 4, unknown_sources: 0, health_percent: 100 },
+    null,
+    { status: '已评估', healthy_sources: 1, assessed_sources: 3, unknown_sources: 3, health_percent: 33 },
+  ];
+  const entries = observedTimes.map((observed_at_utc, index) => {
+    const meta = { window: '分享摘要快照', sample_index: 1, observed_at_utc };
+    const current = values[index];
+    return { name: `健康记录${index + 1}`, saved_at_utc: observed_at_utc, template: 'full', file: { format: 'json', ...meta },
+      current: meta, omitted_groups: 0, groups: [{ group: '周报', group_type: '自动', status: current?.status || '缺测', current }] };
+  });
+  const storage = new Map([[`subhub.group-health-comparison-history.v1.${accountKey('alice')}`,
+    JSON.stringify({ schema: 'subhub.group-health-comparison-history.v1', entries })]]);
+  const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+  const view = trendDownloads({ localStorage });
+  const box = sourceRows(view, ['private-source-id']);
+  view.api.update(box, [{ id: 'private-source-id', group: '当前组' }], { user: 'alice' });
+  const select = kind => view.body.querySelector(`[data-source-card-read="history-trend-${kind}"]`);
+  const summary = view.body.querySelector('[data-source-card-read="history-trend-summary"]');
+  const chart = view.body.querySelector('.source-card-history-trend').querySelector('figure');
+  const rows = view.body.querySelector('[data-source-card-read="history-trend-rows"]');
+  assert.equal(select('group').value, '自动:周报');
+  assert.match(summary.textContent, /2\/3 份有已评估数据.*首尾健康率变化 -67 个百分点/);
+  assert.equal(rows.children.length, 3);
+  assert.match(rows.children[1].textContent, /缺测/);
+  assert.match(rows.children[2].textContent, /3\/6（50%）/);
+  const path = chart.querySelector('.source-card-trend-line');
+  assert.match(path.getAttribute('d'), /^M .* M /);
+  assert.doesNotMatch(path.getAttribute('d'), / L /);
+  select('window').value = '7';
+  select('window').dispatch('change');
+  assert.equal(rows.children.length, 1);
+  assert.match(summary.textContent, /1\/1 份有已评估数据/);
+  select('window').value = '0';
+  select('window').dispatch('change');
+  assert.equal(rows.children.length, 3);
+});
+
 test('report template library saves, updates, previews, copies and deletes account-scoped entries safely', async () => {
   const storage = new Map();
   const copied = [];

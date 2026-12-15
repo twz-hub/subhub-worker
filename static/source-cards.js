@@ -31,6 +31,9 @@
   const REPORT_COMPARISON_HISTORY_SCHEMA = 'subhub.group-health-comparison-history.v1';
   const REPORT_COMPARISON_HISTORY_LIMIT = 8;
   const REPORT_COMPARISON_HISTORY_SIZE = 24 * 1024;
+  const HEALTH_SNAPSHOT_SCHEMA = 'subhub.group-health-snapshot.v1';
+  const HEALTH_SNAPSHOT_PREFIX = 'subhub-health-snapshot.v1:';
+  const HEALTH_SNAPSHOT_LIMIT = 48 * 1024;
   const REPORT_FILTER_PRESET_SCHEMA = 'subhub.report-filter-presets.v1';
   const REPORT_FILTER_PRESET_LIMIT = 8;
   const REPORT_FILTER_PRESET_SIZE = 4096;
@@ -2913,10 +2916,134 @@
     const status = create('span');
     status.setAttribute('role', 'status');
     status.dataset.sourceCardRead = 'comparison-history-status';
-    panel.append(summary, help, nameLabel, listLabel, baselineLabel, targetLabel, controls, output, status);
+    const sharing = create('details');
+    sharing.className = 'source-card-snapshot-sharing';
+    const sharingTitle = create('summary');
+    sharingTitle.textContent = '分享或接收健康摘要快照';
+    const sharingHelp = create('p');
+    sharingHelp.textContent = '快照包含组名、组类型、健康汇总和观察时间，可能敏感；不含本机历史名称、账号、来源或节点明细。分享后不能撤回，收到的数据未经服务端核验，不代表实时状态。接收只在本机预览，确认保存后才加入历史。';
+    const selectedSnapshot = create('div');
+    selectedSnapshot.className = 'source-card-snapshot-preview';
+    selectedSnapshot.dataset.sourceCardRead = 'snapshot-selected';
+    selectedSnapshot.tabIndex = 0;
+    selectedSnapshot.setAttribute('role', 'region');
+    selectedSnapshot.setAttribute('aria-label', '即将分享的所选历史摘要');
+    const sharingControls = create('div');
+    sharingControls.className = 'source-card-snapshot-actions';
+    const receivingControls = create('div');
+    receivingControls.className = 'source-card-snapshot-actions';
+    const shareReviewLabel = create('label');
+    const shareReview = create('input');
+    shareReview.type = 'checkbox';
+    shareReview.checked = false;
+    shareReview.dataset.sourceCardRead = 'snapshot-review';
+    shareReviewLabel.textContent = '我已核对所选历史的组名和健康汇总，可以分享';
+    shareReviewLabel.prepend(shareReview);
+    function shareButton(kind, text, controls = sharingControls) {
+      const button = create('button');
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.dataset.sourceCardRead = `snapshot-${kind}`;
+      button.textContent = text;
+      controls.appendChild(button);
+      return button;
+    }
+    function shareField(kind, text, readOnly = false) {
+      const label = create('label');
+      label.textContent = text;
+      const field = create('textarea');
+      field.className = 'input';
+      field.rows = 3;
+      field.maxLength = HEALTH_SNAPSHOT_LIMIT;
+      field.readOnly = readOnly;
+      field.spellcheck = false;
+      field.autocomplete = 'off';
+      field.dataset.sourceCardRead = `snapshot-${kind}`;
+      label.appendChild(field);
+      sharing.appendChild(label);
+      return field;
+    }
+    sharing.append(sharingTitle, sharingHelp, selectedSnapshot, shareReviewLabel, sharingControls);
+    const generateSnapshot = shareButton('generate', '生成所选历史快照码');
+    const copySnapshot = shareButton('copy', '复制快照码');
+    const snapshotCode = shareField('output', '只读健康快照分享码', true);
+    const snapshotInput = shareField('input', '粘贴收到的健康快照码');
+    const previewSnapshot = shareButton('preview', '验证并预览快照', receivingControls);
+    const importSnapshot = shareButton('import', '确认保存预览快照', receivingControls);
+    const importNameLabel = create('label');
+    importNameLabel.textContent = '接收后保存的本机名称（最多 40 字）';
+    const importName = create('input');
+    importName.className = 'input';
+    importName.maxLength = 40;
+    importName.autocomplete = 'off';
+    importName.dataset.sourceCardRead = 'snapshot-name';
+    importNameLabel.appendChild(importName);
+    const snapshotPreview = create('div');
+    snapshotPreview.className = 'source-card-snapshot-preview';
+    snapshotPreview.dataset.sourceCardRead = 'snapshot-preview-result';
+    snapshotPreview.tabIndex = 0;
+    snapshotPreview.setAttribute('role', 'region');
+    snapshotPreview.setAttribute('aria-label', '收到的健康摘要快照预览');
+    const snapshotStatus = create('span');
+    snapshotStatus.setAttribute('role', 'status');
+    snapshotStatus.dataset.sourceCardRead = 'snapshot-status';
+    sharing.append(importNameLabel, receivingControls, snapshotPreview, snapshotStatus);
+
+    const healthTrend = create('section');
+    healthTrend.className = 'source-card-history-trend';
+    const healthTitle = create('h4');
+    healthTitle.textContent = '已保存快照的组健康趋势';
+    const healthControls = create('div');
+    const healthGroupLabel = create('label');
+    healthGroupLabel.textContent = '趋势分组';
+    const healthGroup = create('select');
+    healthGroup.className = 'input';
+    healthGroup.dataset.sourceCardRead = 'history-trend-group';
+    healthGroupLabel.appendChild(healthGroup);
+    const healthWindowLabel = create('label');
+    healthWindowLabel.textContent = '从最新观察时间回看';
+    const healthWindow = create('select');
+    healthWindow.className = 'input';
+    healthWindow.dataset.sourceCardRead = 'history-trend-window';
+    for (const [value, text] of [['0', '全部历史'], ['7', '最近 7 天'], ['30', '最近 30 天']]) {
+      const option = create('option');
+      option.value = value;
+      option.textContent = text;
+      healthWindow.appendChild(option);
+    }
+    healthWindow.value = '0';
+    healthWindowLabel.appendChild(healthWindow);
+    healthControls.append(healthGroupLabel, healthWindowLabel);
+    const healthSummary = create('p');
+    healthSummary.dataset.sourceCardRead = 'history-trend-summary';
+    healthSummary.setAttribute('role', 'status');
+    const healthChart = create('figure');
+    const healthDetails = create('details');
+    const healthDetailsTitle = create('summary');
+    healthDetailsTitle.textContent = '逐快照样本与评估覆盖';
+    const healthTable = create('table');
+    healthTable.setAttribute('aria-label', '已保存健康快照的逐点计数与评估覆盖');
+    const healthTableHead = create('thead');
+    const healthTableTitles = create('tr');
+    for (const text of ['历史名称 / UTC 观察时间', '健康汇总', '评估覆盖']) {
+      const heading = create('th');
+      heading.setAttribute('scope', 'col');
+      heading.textContent = text;
+      healthTableTitles.appendChild(heading);
+    }
+    const healthTableBody = create('tbody');
+    healthTableBody.dataset.sourceCardRead = 'history-trend-rows';
+    healthTableHead.appendChild(healthTableTitles);
+    healthTable.append(healthTableHead, healthTableBody);
+    healthDetails.append(healthDetailsTitle, healthTable);
+    healthTrend.append(healthTitle, healthControls, healthSummary, healthChart, healthDetails);
+    panel.append(summary, help, nameLabel, listLabel, baselineLabel, targetLabel, controls, output, status, sharing, healthTrend);
     let entries = [];
     let snapshot;
     let pending = '';
+    let receivedSnapshot;
+    let generatedSnapshot = '';
+    let snapshotGeneration = 0;
     const selected = () => entries.find(entry => entry.name === list.value);
     const record = nameValue => ({
       name: nameValue,
@@ -2964,6 +3091,121 @@
         (value.assessed_sources ? value.status === '已评估' && value.health_percent !== null : value.status === '待评估' && value.health_percent === null);
     }
 
+    function snapshotPayload(entry) {
+      return { schema: HEALTH_SNAPSHOT_SCHEMA, observed_at_utc: entry.current.observed_at_utc,
+        omitted_groups: entry.omitted_groups, groups: entry.groups };
+    }
+
+    function parseSnapshot(code) {
+      if (typeof code !== 'string' || code.length > HEALTH_SNAPSHOT_LIMIT || !code.startsWith(HEALTH_SNAPSHOT_PREFIX)) return null;
+      try {
+        const data = JSON.parse(decodeURIComponent(code.slice(HEALTH_SNAPSHOT_PREFIX.length)));
+        if (!data || Object.keys(data).length !== 4 || data.schema !== HEALTH_SNAPSHOT_SCHEMA || !integer(data.omitted_groups) ||
+            !validCurrentMeta({ window: '分享摘要快照', sample_index: 1, observed_at_utc: data.observed_at_utc }) || !data.groups?.length) return null;
+        const entry = snapshotEntry(data, '预览');
+        if (!validHistory([entry]) || !data.groups.every(validSharedGroup)) return null;
+        return data;
+      } catch { return null; }
+    }
+
+    function validSharedGroup(group) {
+      if (!group.group.trim() || /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(group.group)) return false;
+      const value = group.current;
+      if (!value) return !['已评估', '待评估', '缺测'].includes(group.status);
+      if (value.status !== group.status) return false;
+      if (value.status === '缺测') return true;
+      return integer(value.assessed_sources + value.unknown_sources) && (!value.assessed_sources ||
+        value.health_percent === Math.round(value.healthy_sources / value.assessed_sources * 100));
+    }
+
+    function showSnapshotPreview(container, data) {
+      container.replaceChildren();
+      if (!data) return;
+      const description = create('p');
+      description.textContent = `${data.observed_at_utc || '观察时间未知'} · ${data.groups.length} 组，另有 ${data.omitted_groups} 组未包含。`;
+      container.appendChild(description);
+      for (const group of data.groups) {
+        const line = create('p');
+        line.textContent = `${group.group} · ${group.group_type} · ${group.current ? snapshotLabel(group.current) : group.status}`;
+        container.appendChild(line);
+      }
+    }
+
+    function snapshotEntry(data, title) {
+      const meta = { window: '分享摘要快照', sample_index: 1, observed_at_utc: data.observed_at_utc };
+      return { name: title, saved_at_utc: new Date().toISOString(), template: 'full', file: { format: 'json', ...meta },
+        current: meta, omitted_groups: data.omitted_groups, groups: data.groups };
+    }
+
+    function resetSnapshotSharing() {
+      snapshotGeneration++;
+      generatedSnapshot = '';
+      receivedSnapshot = null;
+      shareReview.checked = false;
+      snapshotCode.value = '';
+      snapshotPreview.replaceChildren();
+      snapshotStatus.textContent = '';
+    }
+
+    function historyUnchanged() {
+      try { if (key && snapshot !== undefined && globalThis.localStorage.getItem(key) === snapshot) return true; } catch {}
+      read('本机历史已变化或无法读取，请核对后重试。');
+      return false;
+    }
+
+    function renderHealthTrend() {
+      const chosen = healthGroup.value;
+      const groups = new Map(entries.flatMap(entry => entry.groups.map(group => [`${group.group_type}:${group.group}`, group])));
+      healthGroup.replaceChildren(...[...groups].map(([value, group]) => {
+        const option = create('option');
+        option.value = value;
+        option.textContent = `${group.group} · ${group.group_type}`;
+        return option;
+      }));
+      healthGroup.value = groups.has(chosen) ? chosen : groups.keys().next().value || '';
+      healthGroup.disabled = healthWindow.disabled = !groups.size;
+      healthChart.replaceChildren();
+      healthTableBody.replaceChildren();
+      const timed = entries.filter(entry => entry.current.observed_at_utc !== null)
+        .sort((left, right) => Date.parse(left.current.observed_at_utc) - Date.parse(right.current.observed_at_utc));
+      const latest = timed.length ? Date.parse(timed.at(-1).current.observed_at_utc) : 0;
+      const days = ['0', '7', '30'].includes(healthWindow.value) ? Number(healthWindow.value) : 0;
+      const visible = timed.filter(entry => !days || Date.parse(entry.current.observed_at_utc) >= latest - days * DAY);
+      if (!groups.size || !visible.length) {
+        healthSummary.textContent = entries.length ? '没有带有效观察时间的快照；未知时间不参与趋势。' : '保存或接收快照后可查看组级趋势。';
+        healthDetails.hidden = true;
+        return;
+      }
+      healthDetails.hidden = false;
+      const points = visible.map(entry => {
+        const group = entry.groups.find(group => `${group.group_type}:${group.group}` === healthGroup.value);
+        const value = group?.current;
+        const row = create('tr');
+        const heading = create('th');
+        heading.setAttribute('scope', 'row');
+        heading.textContent = `${entry.name} · ${entry.current.observed_at_utc.replace('T', ' ').replace('Z', ' UTC')}`;
+        const counts = create('td');
+        counts.textContent = value ? snapshotLabel(value) : group ? group.status : '该快照未包含此组';
+        const coverage = create('td');
+        const total = value && integer(value.assessed_sources + value.unknown_sources) ? value.assessed_sources + value.unknown_sources : 0;
+        coverage.textContent = total ? `${value.assessed_sources}/${total}（${Math.round(value.assessed_sources / total * 100)}%）` : '无可计算覆盖';
+        row.append(heading, counts, coverage);
+        healthTableBody.appendChild(row);
+        return { percent: value?.status === '已评估' ? value.health_percent : null };
+      });
+      const assessed = points.filter(point => point.percent !== null).length;
+      const first = points[0].percent;
+      const last = points.at(-1).percent;
+      const delta = first === null || last === null ? '首尾至少一侧未评估，不计算差值' : `首尾健康率变化 ${last - first > 0 ? '+' : ''}${last - first} 个百分点`;
+      const description = `${groups.get(healthGroup.value).group}组 · ${assessed}/${visible.length} 份有已评估数据 · ${delta}`;
+      healthSummary.textContent = `${description}。另有 ${entries.length - timed.length} 份观察时间未知。按 UTC 观察时间排序，同一时刻保留保存顺序；等距绘制不代表等间隔，缺测和待评估处断线，成员可能不同。`;
+      if (assessed) {
+        const svg = trendPlot(`${description}。完整时间、计数与覆盖见逐快照表格。`);
+        plotSeries(svg, points);
+        healthChart.appendChild(svg);
+      }
+    }
+
     function validHistory(value) {
       return Array.isArray(value) && value.length <= REPORT_COMPARISON_HISTORY_LIMIT && value.every(entry =>
         entry && Object.keys(entry).length === 7 && typeof entry.name === 'string' &&
@@ -3006,6 +3248,12 @@
       compare.disabled = locked || !baseline.value || !target.value || baseline.value === target.value;
       remove.disabled = locked || !item;
       clear.disabled = locked || !entries.length;
+      generateSnapshot.disabled = locked || !item || !shareReview.checked;
+      copySnapshot.disabled = locked || !generatedSnapshot || !snapshotCode.value;
+      showSnapshotPreview(selectedSnapshot, item && snapshotPayload(item));
+      importSnapshot.disabled = locked || !receivedSnapshot || !safeReportTemplateName(importName.value) ||
+        safeReportTemplateName(importName.value) !== importName.value.trim() || entries.length >= REPORT_COMPARISON_HISTORY_LIMIT ||
+        entries.some(entry => entry.name.toLocaleLowerCase() === safeReportTemplateName(importName.value).toLocaleLowerCase());
       status.textContent = locked ? '本机对比历史不可用；原存档保留且不会被覆盖。' : message ||
         (item ? `已选中“${item.name}” · ${item.groups.length} 组${item.omitted_groups ? `，另有 ${item.omitted_groups} 组未存档` : ''}。` :
           '历史仅在本机保留；选择两份记录即可查看健康率和计数差异。');
@@ -3015,6 +3263,7 @@
       populate(list, selectedName);
       populate(baseline, baseName);
       populate(target, targetName);
+      renderHealthTrend();
       refresh(message);
     }
 
@@ -3034,6 +3283,7 @@
         snapshot = undefined;
       }
       pending = '';
+      resetSnapshotSharing();
       output.replaceChildren();
       render(message, '', entries.length > 1 ? entries.at(-2).name : '', entries.at(-1)?.name || '');
     }
@@ -3057,6 +3307,7 @@
       }
       snapshot = serialized;
       entries = next;
+      resetSnapshotSharing();
       output.replaceChildren();
       render(message, selectedName, next.length > 1 ? next.at(-2).name : '', next.at(-1)?.name || '');
       return true;
@@ -3114,6 +3365,7 @@
     list.addEventListener('change', () => {
       if (!ready(list)) return;
       name.value = '';
+      resetSnapshotSharing();
       output.replaceChildren();
       refresh();
     });
@@ -3140,6 +3392,83 @@
       write([], '', '已清空本机对比历史；已导出的文件不受影响。');
     });
     name.addEventListener('input', () => { pending = ''; refresh(); });
+    shareReview.addEventListener('change', () => {
+      snapshotGeneration++;
+      generatedSnapshot = '';
+      snapshotCode.value = '';
+      refresh();
+    });
+    generateSnapshot.addEventListener('click', () => {
+      const entry = selected();
+      if (!ready(generateSnapshot) || !entry || !shareReview.checked || !historyUnchanged()) return;
+      const code = HEALTH_SNAPSHOT_PREFIX + encodeURIComponent(JSON.stringify(snapshotPayload(entry)));
+      if (!parseSnapshot(code)) {
+        snapshotStatus.textContent = '此快照无法分享或超过 48 KiB，请改用其他快照。';
+        return;
+      }
+      snapshotCode.value = code;
+      snapshotGeneration++;
+      generatedSnapshot = JSON.stringify(snapshotPayload(entry));
+      snapshotStatus.textContent = '已生成快照分享码；包含组名与健康汇总，发出后无法撤回。';
+      refresh();
+      snapshotCode.focus();
+      snapshotCode.select?.();
+    });
+    copySnapshot.addEventListener('click', async () => {
+      const entry = selected();
+      const code = snapshotCode.value;
+      const generation = snapshotGeneration;
+      if (!ready(copySnapshot) || !entry || !shareReview.checked || !historyUnchanged() ||
+          generatedSnapshot !== JSON.stringify(snapshotPayload(entry)) || code !== HEALTH_SNAPSHOT_PREFIX + encodeURIComponent(generatedSnapshot)) return;
+      try {
+        await globalThis.navigator.clipboard.writeText(code);
+        if (ready(copySnapshot) && snapshotCode.value === code && generation === snapshotGeneration) snapshotStatus.textContent = '已复制快照码；复制成功不代表对方已接收。';
+      } catch {
+        if (!ready(copySnapshot) || snapshotCode.value !== code || generation !== snapshotGeneration) return;
+        snapshotCode.focus();
+        snapshotCode.select?.();
+        snapshotStatus.textContent = '剪贴板不可用，请手动复制已选中的快照码。';
+      }
+    });
+    snapshotInput.addEventListener('input', () => {
+      receivedSnapshot = null;
+      snapshotPreview.replaceChildren();
+      snapshotStatus.textContent = '内容已更改，请重新预览。';
+      refresh();
+    });
+    previewSnapshot.addEventListener('click', () => {
+      if (!ready(previewSnapshot)) return;
+      const code = String(snapshotInput.value || '').trim();
+      const data = parseSnapshot(code);
+      receivedSnapshot = null;
+      snapshotPreview.replaceChildren();
+      if (!data) snapshotStatus.textContent = '快照码无效、数据不一致或超过 48 KiB；本机历史未更改。';
+      else {
+        receivedSnapshot = { code, data };
+        showSnapshotPreview(snapshotPreview, data);
+        snapshotStatus.textContent = '已预览收到的健康摘要；请核对组名、观察时间和健康计数，另取本机名称再确认保存。';
+      }
+      refresh();
+    });
+    importName.addEventListener('input', () => refresh());
+    importSnapshot.addEventListener('click', () => {
+      if (!ready(importSnapshot) || !receivedSnapshot) return;
+      const code = String(snapshotInput.value || '').trim();
+      if (code !== receivedSnapshot.code || !parseSnapshot(code)) {
+        receivedSnapshot = null;
+        snapshotStatus.textContent = '快照码已变化，请重新预览。';
+        refresh();
+        return;
+      }
+      const title = safeReportTemplateName(importName.value);
+      if (write([...entries, snapshotEntry(receivedSnapshot.data, title)], title, `已接收“${title}”到本机历史；未请求服务端。`)) {
+        snapshotInput.value = '';
+        importName.value = '';
+        list.focus();
+      }
+    });
+    healthGroup.addEventListener('change', () => { if (ready(healthGroup)) renderHealthTrend(); });
+    healthWindow.addEventListener('change', () => { if (ready(healthWindow)) renderHealthTrend(); });
     panel.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing || !pending) return;
       const returnControl = pending === 'clear' ? clear : remove;

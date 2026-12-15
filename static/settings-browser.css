@@ -263,6 +263,49 @@
 }
 .settings-chart-share-exports button { flex: 1 1 8rem; min-width: 0; }
 .settings-chart-share-export-status { min-height: 1.25em; }
+.settings-chart-share-filters, .settings-chart-share-template {
+  min-width: 0;
+  margin-block: .625rem;
+  padding: .625rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.settings-chart-share-filters summary, .settings-chart-share-template summary {
+  min-height: 44px;
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.settings-chart-share-filters p, .settings-chart-share-template p { color: var(--text-dim); font-size: .8125rem; overflow-wrap: anywhere; }
+.settings-chart-share-filter-fields { display: flex; flex-wrap: wrap; gap: .5rem; min-width: 0; }
+.settings-chart-share-filter-fields label, .settings-chart-share-template > label {
+  display: grid;
+  flex: 1 1 10rem;
+  min-width: 0;
+  gap: .25rem;
+  color: var(--text-dim);
+  font-size: .8125rem;
+}
+.settings-chart-share-filter-fields input, .settings-chart-share-template select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+}
+.settings-chart-share-empty-filter, .settings-chart-share-template fieldset label {
+  display: flex;
+  align-items: center;
+  gap: .375rem;
+  min-height: 44px;
+  overflow-wrap: anywhere;
+}
+.settings-chart-share-template fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .25rem .5rem; min-width: 0; margin-block: .625rem; }
+.settings-chart-share-template fieldset input, .settings-chart-share-empty-filter input { flex: 0 0 auto; width: 1rem; height: 1rem; accent-color: var(--accent); }
+.settings-chart-share-filters .btn, .settings-chart-share-template .btn { max-width: 100%; min-height: 44px; white-space: normal; }
+.settings-chart-share-filters [aria-invalid="true"] { border-color: var(--bad); }
+.settings-chart-share-filters :focus-visible, .settings-chart-share-template :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-chart-share-periods {
   display: grid;
   gap: .375rem;
