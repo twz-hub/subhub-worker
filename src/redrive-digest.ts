@@ -169,6 +169,12 @@ function requestedPreviewRedaction(input: Record<string, unknown>): PreviewMask 
   return { level, hide, aliasPrefix: '订阅', minimumSamples: 0 };
 }
 
+export function previewRedactionRule(input: Record<string, unknown>) {
+  const mask = requestedPreviewRedaction(input);
+  return { level: mask.level, hide: redactable.filter(field => mask.hide.has(field)),
+    minimumSamples: mask.minimumSamples, customAlias: mask.aliasPrefix !== '订阅' };
+}
+
 function redactPreviewChanges(changes: DigestChange[], mask: PreviewMask): DigestChange[] {
   const aliases = new Map<string, string>();
   return changes.map(({ id, code, transition, scheduledAt, evidence }) => {

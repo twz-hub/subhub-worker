@@ -902,6 +902,42 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/config/rollback/audit": {
+      "get": {
+        "operationId": "getApiConfigRollbackAudit",
+        "summary": "配置回滚操作审计及导出",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/config/rollback/audit"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/countries": {
       "get": {
         "operationId": "getApiCountries",
@@ -1508,6 +1544,42 @@
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }
     },
+    "/api/export/validate": {
+      "post": {
+        "operationId": "postApiExportValidate",
+        "summary": "校验导出正文格式、解析结果与连接身份一致性",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/export/validate"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
     "/api/export/yaml": {
       "get": {
         "operationId": "getApiExportYaml",
@@ -1799,7 +1871,7 @@
     "/api/health/probe-fairness/emergency-recovery/review": {
       "get": {
         "operationId": "getApiHealthProbeFairnessEmergencyRecoveryReview",
-        "summary": "筛选紧急恢复复盘并查询后续探测表现、标签趋势与异常变化",
+        "summary": "查询复盘、标签趋势、异常变化、校准效果和回滚预览",
         "security": [
           {
             "PanelSession": []
@@ -1833,7 +1905,7 @@
       },
       "post": {
         "operationId": "postApiHealthProbeFairnessEmergencyRecoveryReview",
-        "summary": "按审计编号和版本更新复盘结论标签",
+        "summary": "更新复盘标签、配置灵敏度或回滚自动校准",
         "security": [
           {
             "PanelSession": []
@@ -3475,7 +3547,7 @@
     "/api/ops/capacity-alerts/idempotency/cleanup": {
       "get": {
         "operationId": "getApiOpsCapacityAlertsIdempotencyCleanup",
-        "summary": "查询幂等回执积压、清理结果、升级策略、提醒时间与策略效果",
+        "summary": "查询幂等清理、策略效果、分享模板和报告",
         "security": [
           {
             "PanelSession": []
@@ -3509,7 +3581,7 @@
       },
       "post": {
         "operationId": "postApiOpsCapacityAlertsIdempotencyCleanup",
-        "summary": "按版本设置清理积压的自动升级时间、提醒间隔和次数",
+        "summary": "管理清理策略和限时对比模板分享",
         "security": [
           {
             "PanelSession": []
@@ -4535,7 +4607,7 @@
     "/api/subs/changes/redrive-budget/subscriptions": {
       "get": {
         "operationId": "getApiSubsChangesRedriveBudgetSubscriptions",
-        "summary": "读取重投报告订阅、待推送告警、摘要模板和站内合并消息",
+        "summary": "读取重投订阅、解决记录和脱敏规则审计",
         "security": [
           {
             "PanelSession": []
@@ -4569,7 +4641,7 @@
       },
       "post": {
         "operationId": "postApiSubsChangesRedriveBudgetSubscriptions",
-        "summary": "管理重投报告订阅、静默及合并窗口，校验、预览或设置摘要模板",
+        "summary": "管理重投订阅、解决冲突、审计规则和摘要模板",
         "security": [
           {
             "PanelSession": []
@@ -4634,6 +4706,42 @@
         "x-subhub-access-class": "admin",
         "x-subhub-api-aliases": [
           "/api/v1/subs/conflicts/preview"
+        ],
+        "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
+      }
+    },
+    "/api/subs/conflicts/trends": {
+      "get": {
+        "operationId": "getApiSubsConflictsTrends",
+        "summary": "来源内容变更冲突趋势",
+        "security": [
+          {
+            "PanelSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success; route-specific JSON or non-JSON response as documented."
+          },
+          "400": {
+            "description": "Invalid request where applicable."
+          },
+          "401": {
+            "description": "Authentication required where applicable."
+          },
+          "403": {
+            "description": "Insufficient role or request rejected where applicable."
+          },
+          "429": {
+            "description": "Rate limited where applicable; may include Retry-After."
+          },
+          "500": {
+            "description": "Service error; public response does not expose internal error codes consistently."
+          }
+        },
+        "x-subhub-access-class": "admin",
+        "x-subhub-api-aliases": [
+          "/api/v1/subs/conflicts/trends"
         ],
         "x-subhub-response-contract": "JSON responses usually use {ok:true,...} or {ok:false,error}; some downloads and subscription/export bodies are non-JSON. See docs/api-reference.md."
       }

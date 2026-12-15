@@ -1,7 +1,69 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { auditExport } from '../src/audit-export';
-import { appendAuditLog } from '../src/audit-log';
+import { auditAttachmentIntegrity, auditExport } from '../src/audit-export';
+import { appendAuditLog, auditLogPage } from '../src/audit-log';
+
+test('audit export projections select the same filtered evidence without duplicating omitted data', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  let state = appendAuditLog(null, { action: 'POST /api/settings', status: 500 }, now - 1000);
+  state = appendAuditLog(state, { action: 'POST /api/restore', status: 200 }, now);
+  const input = { ...state, entries: state.entries.map(entry => ({ ...entry, secret: 'PRIVATE' })) };
+  const url = new URL('https://panel.invalid/api/audit/export?outcome=failed');
+  const original = auditExport(input, url, now);
+  url.searchParams.set('scope', 'full');
+  assert.deepEqual(auditExport(input, url, now), original);
+  const { entries, ...metadata } = JSON.parse(original.text);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].id, 1);
+  url.searchParams.set('scope', 'summary');
+  const summary = auditExport(input, url, now);
+  assert.deepEqual(JSON.parse(summary.text), metadata);
+  assert.doesNotMatch(summary.text, /"actor"|"id"|PRIVATE/);
+  url.searchParams.set('scope', 'entries');
+  const details = JSON.parse(auditExport(input, url, now).text);
+  assert.deepEqual(details.entries, entries);
+  assert.deepEqual(details.filters, metadata.filters);
+  assert.equal(details.count, 1);
+  assert.equal(details.completeHistory, false);
+  assert.equal('summary' in details, false);
+  assert.equal('timeRange' in details, false);
+  assert.doesNotMatch(JSON.stringify(details), /PRIVATE/);
+});
+
+test('NDJSON projections keep one metadata line and a final newline for both empty and bounded exports', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  const entries = Array.from({ length: 205 }, (_, index) => ({ id: index + 1, at: new Date(now).toISOString(),
+    action: 'POST /api/settings', status: 200 }));
+  for (const scope of ['summary', 'entries', 'full']) {
+    for (const outcome of ['success', 'rejected']) {
+      const url = new URL(`https://panel.invalid/api/audit/export?scope=${scope}&outcome=${outcome}&format=ndjson`);
+      const output = auditExport({ version: 1, entries }, url, now);
+      assert.ok(output.text.endsWith('\n'));
+      const [metadata, ...rows] = output.text.slice(0, -1).split('\n').map(line => JSON.parse(line));
+      assert.equal(metadata.type, 'metadata');
+      assert.equal(metadata.count, outcome === 'success' ? 200 : 0);
+      assert.equal('summary' in metadata, scope !== 'entries');
+      assert.equal(rows.length, scope === 'summary' ? 0 : metadata.count);
+      assert.ok(rows.every((row, index) => row.type === 'entry' && row.id === index + 6));
+    }
+  }
+});
+
+test('audit export scope accepts exactly one supported value on the export route only', () => {
+  for (const query of ['scope=', 'scope=PRIVATE', 'scope=summary&scope=full', 'scope=entries&scope=entries']) {
+    assert.throws(() => auditExport(null, new URL('https://panel.invalid/api/audit/export?' + query)), /^PublicError: 审计导出参数无效$/);
+  }
+  assert.throws(() => auditLogPage(null, new URL('https://panel.invalid/api/audit?scope=full')), /^PublicError: 审计查询参数无效$/);
+});
+
+test('audit attachment checksums cover exact UTF-8 bytes including the final NDJSON newline', async () => {
+  for (const text of ['', '{"字段":"校准后"}', '{"字段":"校准后"}\n']) {
+    assert.deepEqual(await auditAttachmentIntegrity(text), {
+      sha256: createHash('sha256').update(text).digest('hex'), bytes: Buffer.byteLength(text),
+    });
+  }
+});
 
 test('audit export bounds evidence, strips secrets and emits parseable JSON and NDJSON', () => {
   const now = Date.parse('2026-12-12T12:00:00.000Z');

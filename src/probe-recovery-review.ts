@@ -9,14 +9,21 @@ const TAG_EDIT_LIMIT = 128;
 const FLIP_WINDOW_MS = 10 * 60_000;
 const SPIKE_BASELINE_DAYS = 3;
 const CALIBRATION_DAYS = 6;
+const ROLLBACK_LIMIT = 16;
 const DEFAULT_SENSITIVITY = { revision: 0, rapidFlipThreshold: 4, spikeMinimum: 4, spikePeakMargin: 2 };
 const SENSITIVITY_BOUNDS = { rapidFlipThreshold: [2, 10], spikeMinimum: [2, 16], spikePeakMargin: [1, 8] } as const;
 type ReviewSensitivity = typeof DEFAULT_SENSITIVITY;
+interface CalibrationRollback {
+  at: number;
+  appliedAt: number;
+  before: ReviewSensitivity;
+  after: ReviewSensitivity;
+}
 type CalibrationOutcome = 'applied' | 'unchanged' | 'insufficient_history' | 'partial_history';
 interface AutoCalibration {
   nextAt: number;
   lastRun: { at: number; outcome: CalibrationOutcome; previous: ReviewSensitivity } | null;
-  applied?: { at: number; previous: ReviewSensitivity; current: ReviewSensitivity };
+  applied?: { at: number; previous: ReviewSensitivity; current: ReviewSensitivity } | null;
 }
 const REVIEW_TAGS = ['confirmed', 'false_positive', 'needs_follow_up', 'policy_tuning', 'resolved'] as const;
 type ReviewTag = typeof REVIEW_TAGS[number];
@@ -50,6 +57,7 @@ export interface ProbeRecoveryReviews {
   tagEdits: TagEdit[];
   sensitivity: ReviewSensitivity;
   autoCalibration?: AutoCalibration;
+  calibrationRollbacks?: CalibrationRollback[];
   calibrationIncompleteThrough?: number;
 }
 
@@ -104,6 +112,11 @@ function retained(at: number, nowMs: number) {
 }
 
 function prune(state: ProbeRecoveryReviews, nowMs: number): ProbeRecoveryReviews {
+  if (state.calibrationRollbacks?.some(item => !retained(item.at, nowMs))) {
+    const { calibrationRollbacks = [], ...rest } = state;
+    const remaining = calibrationRollbacks.filter(item => retained(item.at, nowMs));
+    state = remaining.length ? { ...rest, calibrationRollbacks: remaining } : rest;
+  }
   if (state.entries.every(entry => retained(entry.at, nowMs))) return state;
   return retainEntries(state, state.entries.filter(entry => retained(entry.at, nowMs)), nowMs);
 }
@@ -153,7 +166,7 @@ function sameThresholds(left: ReviewSensitivity, right: ReviewSensitivity) {
 
 function readAppliedCalibration(raw: AutoCalibration['applied'], current: ReviewSensitivity,
   lastRun: NonNullable<AutoCalibration['lastRun']>): AutoCalibration['applied'] {
-  if (!raw && lastRun.outcome === 'applied') raw = { at: lastRun.at, previous: lastRun.previous, current };
+  if (raw === undefined && lastRun.outcome === 'applied') raw = { at: lastRun.at, previous: lastRun.previous, current };
   if (!raw || !Number.isSafeInteger(raw.at) || raw.at < 0 || raw.at > lastRun.at) return;
   const previous = readSensitivity(raw.previous, raw.previous?.revision);
   const applied = readSensitivity(raw.current, raw.current?.revision);
@@ -176,12 +189,62 @@ function readAutoCalibration(raw: AutoCalibration | undefined, current: ReviewSe
   const previous = readSensitivity(lastRun.previous, lastRun.previous?.revision);
   if (!previous || previous.revision + Number(outcome === 'applied') !== current.revision) return;
   const applied = readAppliedCalibration(raw.applied, current, lastRun);
-  return { nextAt, lastRun: { at, outcome, previous }, ...(applied && { applied }) };
+  return { nextAt, lastRun: { at, outcome, previous },
+    ...(applied || outcome === 'applied' ? { applied: applied ?? null } : {}) };
+}
+
+function calibrationRollback(auto: AutoCalibration | undefined) {
+  const applied = auto?.applied;
+  if (!applied || applied.current.revision === Number.MAX_SAFE_INTEGER) return null;
+  const expectedRevision = applied.current.revision;
+  return { appliedAt: applied.at, expectedRevision, restore: { ...applied.previous, revision: expectedRevision + 1 } };
+}
+
+function readCalibrationRollbacks(input: unknown, current: ReviewSensitivity, nowMs: number) {
+  const records: CalibrationRollback[] = [];
+  if (!Array.isArray(input)) return records;
+  for (const row of input.slice(-ROLLBACK_LIMIT).reverse()) {
+    if (!row || !retained(row.at, nowMs) || !Number.isSafeInteger(row.appliedAt) || row.appliedAt < 0 || row.appliedAt > row.at) continue;
+    const before = readSensitivity(row.before, row.before?.revision);
+    const after = readSensitivity(row.after, row.after?.revision);
+    const later = records.at(-1);
+    if (!before || !after || before.revision < 2 || after.revision !== before.revision + 1 || sameThresholds(before, after) ||
+        after.revision > current.revision || after.revision === current.revision && !sameThresholds(after, current) ||
+        later && (after.revision + 1 >= later.before.revision || row.at > later.appliedAt)) continue;
+    records.push({ at: row.at, appliedAt: row.appliedAt, before, after });
+  }
+  return records.reverse();
+}
+
+export function calibrationRollbackHistory(state: ProbeRecoveryReviews, params: URLSearchParams, nowMs = Date.now()) {
+  const before = params.get('before'), count = params.get('limit');
+  if (params.get('history') !== 'rollbacks' || params.size !== 1 + Number(before !== null) + Number(count !== null) ||
+      before !== null && (!/^[1-9]\d*$/.test(before) || !Number.isSafeInteger(Number(before))) ||
+      count !== null && (!/^[1-9]\d?$/.test(count) || Number(count) > ROLLBACK_LIMIT)) {
+    throw new PublicError('校准回滚记录查询参数无效');
+  }
+  const records = readCalibrationRollbacks(state.calibrationRollbacks, state.sensitivity, nowMs);
+  const matches = records.reverse().filter(entry => before === null || entry.after.revision < Number(before));
+  const entries = matches.slice(0, count ? Number(count) : ROLLBACK_LIMIT);
+  return { history: 'rollbacks' as const, retentionMs: AUDIT_RETENTION_MS, limit: ROLLBACK_LIMIT, entries,
+    nextBefore: matches.length > entries.length ? entries.at(-1)!.after.revision : null };
 }
 
 export function updateReviewSensitivity(state: ProbeRecoveryReviews, input: Record<string, unknown>, nowMs = Date.now()): ProbeRecoveryReviews | null {
   const { autoCalibration, ...manual } = state;
   const current = state.sensitivity;
+  if (input.action === 'rollback_calibration') {
+    const { expectedRevision, confirmed } = input;
+    if (Object.keys(input).length !== 3 || confirmed !== true || typeof expectedRevision !== 'number' ||
+        !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new PublicError('回滚校准需要版本和明确确认');
+    const before = readSensitivity(current, current.revision);
+    if (!before) return null;
+    const rollback = calibrationRollback(readAutoCalibration(autoCalibration, before, nowMs));
+    if (!rollback || rollback.expectedRevision !== expectedRevision) return null;
+    const records = readCalibrationRollbacks(state.calibrationRollbacks, before, nowMs);
+    records.push({ at: nowMs, appliedAt: rollback.appliedAt, before, after: { ...rollback.restore } });
+    return { ...manual, sensitivity: rollback.restore, calibrationRollbacks: records.slice(-ROLLBACK_LIMIT) };
+  }
   if (input.action === 'set_auto_calibration') {
     const { expectedRevision, enabled } = input;
     if (Object.keys(input).length !== 3 || typeof enabled !== 'boolean' || typeof expectedRevision !== 'number' ||
@@ -260,9 +323,11 @@ export function normalizeProbeRecoveryReviews(input: unknown, nowMs = Date.now()
   const stored = raw?.version === 1 ? raw.sensitivity : undefined;
   const sensitivity = readSensitivity(stored, stored?.revision) ?? { ...DEFAULT_SENSITIVITY };
   const autoCalibration = readAutoCalibration(raw?.autoCalibration, sensitivity, nowMs);
+  const calibrationRollbacks = readCalibrationRollbacks(raw?.calibrationRollbacks, sensitivity, nowMs);
   const calibrationIncompleteThrough = raw?.version === 1 ? calibrationCoverage(raw, new Set(entries.map(entry => entry.auditId)), nowMs) : undefined;
   return { version: 1, entries: entries.sort((left, right) => left.auditId - right.auditId),
     tagEdits: normalizeTagEdits(raw?.tagEdits, entries), sensitivity, ...(autoCalibration && { autoCalibration }),
+    ...(calibrationRollbacks.length && { calibrationRollbacks }),
     ...(calibrationIncompleteThrough !== undefined && { calibrationIncompleteThrough }) };
 }
 
@@ -550,7 +615,7 @@ export function probeRecoveryReviewView(state: ProbeRecoveryReviews, nowMs = Dat
     });
   return { version: 1, generatedAt: nowMs, retentionMs: AUDIT_RETENTION_MS, limit: REVIEW_LIMIT,
     availableTags: [...REVIEW_TAGS], sensitivity: normalized.sensitivity, autoCalibration: auto ? { nextAt: auto.nextAt, lastRun: auto.lastRun } : null,
-    filters, statistics: reviewStatistics(entries), entries,
+    calibrationRollback: calibrationRollback(auto), filters, statistics: reviewStatistics(entries), entries,
     ...(calibrationDays && { calibrationEffect: calibrationEffect(entries, normalized, calibrationDays, nowMs) }),
     ...(trendDays ? { tagTrend: reviewTagTrend(entries, normalized, trendDays, nowMs) } : {}) };
 }

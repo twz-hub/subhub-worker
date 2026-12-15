@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { register } from 'node:module';
 import test from 'node:test';
 import { appendAuditLog, type AdminAuditEvent } from '../src/audit-log';
@@ -57,9 +57,28 @@ test('audit export requires admin, is bounded and returns download headers witho
 
 test('audit export rejects unknown and duplicate filters with fixed errors', async () => {
   const admin = fixture('admin');
-  for (const query of ['format=csv', 'format=json&format=ndjson', 'since=bad', 'secret=token']) {
+  for (const query of ['format=csv', 'format=json&format=ndjson', 'since=bad', 'secret=token', 'scope=token', 'scope=full&scope=entries']) {
     const response = await admin.request('/api/audit/export?' + query);
     assert.equal(response.status, 400);
+    assert.equal(response.headers.has('X-Subhub-Audit-SHA256'), false);
     assert.doesNotMatch(await response.text(), /csv|bad|token/);
+  }
+});
+
+test('audit download integrity headers match the actual projected attachment bytes', async () => {
+  for (const format of ['json', 'ndjson']) {
+    for (const scope of ['full', 'summary', 'entries']) {
+      const admin = fixture('admin');
+      const response = await admin.request(`/api/audit/export?format=${format}&scope=${scope}`);
+      assert.equal(response.status, 200);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      assert.equal(response.headers.get('X-Subhub-Audit-SHA256'), createHash('sha256').update(bytes).digest('hex'));
+      assert.equal(response.headers.get('X-Subhub-Audit-Bytes'), String(bytes.length));
+      const [metadata, ...rows] = bytes.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+      assert.equal(metadata.count, 1);
+      assert.equal('summary' in metadata, scope !== 'entries');
+      assert.equal(format === 'json' ? 'entries' in metadata : rows.length === 1, scope !== 'summary');
+      assert.deepEqual(admin.events, [{ action: 'GET /api/audit/export', status: 200 }]);
+    }
   }
 });

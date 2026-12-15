@@ -1,5 +1,6 @@
 import type { Context, Handler, NodeRecord } from './types';
-import { buildConfig, configYAML, exportLinks, toSingboxConfig } from './exporter';
+import { exportLinks, toSingboxConfig } from './exporter';
+import { serializeExport } from './export-preflight';
 import { groupNodesBySource } from './source-groups';
 import { parseNode, getSettings } from './store';
 import { fail, ok, parseJSON, PublicError } from './util';
@@ -57,7 +58,7 @@ export const subscriptionToolRoutes: Record<string, Handler> = {
       body = exportLinks(nodes, settings.exclude_dead_in_sub, true).text;
       contentType = 'text/plain; charset=utf-8'; filename = 'subhub-source-base64.txt';
     } else {
-      body = configYAML(buildConfig(nodes, settings.exclude_dead_in_sub, settings.clash_dns).config);
+      body = serializeExport(nodes, 'clash', settings, { clashDownload: true });
       contentType = 'text/yaml; charset=utf-8'; filename = 'subhub-source-clash.yaml';
     }
     return new Response(body, { headers: {

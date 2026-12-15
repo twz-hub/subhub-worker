@@ -173,7 +173,7 @@ export function auditTimeRange(since: string | null, until: string | null, nowMs
 
 export function selectAuditEntries(input: unknown, url: URL, nowMs: number, mode: 'page' | 'export') {
   const invalid = () => new PublicError(mode === 'page' ? '审计查询参数无效' : '审计导出参数无效');
-  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring'])]);
+  const allowed = new Set(['since', 'until', 'action', 'outcome', ...(mode === 'page' ? ['limit', 'before', 'after', 'around'] : ['format', 'expiring', 'scope'])]);
   url.searchParams.forEach((_value, key) => {
     if (!allowed.delete(key)) throw invalid();
   });

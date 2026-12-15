@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createUserQaConfiguration, reusableUserQaSpace, seedUserQa, USER_QA_SPACE, userQaBackup } from '../scripts/user-workspace-qa.mjs';
+import { createUserQaConfiguration, decodeWindowsProcessOutput, reusableUserQaSpace, seedUserQa, USER_QA_SPACE, userQaBackup } from '../scripts/user-workspace-qa.mjs';
 import { setWorkspaceViewport, workspaceLayoutFailures } from '../scripts/user-workspace-check.mjs';
 
 test('user workspace QA uses local independent resources and disabled remote networking', () => {
@@ -12,6 +12,13 @@ test('user workspace QA uses local independent resources and disabled remote net
   assert.equal(config.d1_databases[0].remote, false);
   assert.equal(config.d1_databases[0].database_name, 'subhub-user-workspace-qa');
   for (const key of ['account_id', 'routes', 'triggers', 'env']) assert.equal(key in config, false);
+});
+
+test('Windows process inspection decodes PowerShell UTF-16 output and preserves Unicode paths', () => {
+  const command = 'node C:\\工作区\\wrangler.js --config C:\\中文\\wrangler.json --persist-to C:\\中文\\state';
+  const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(command, 'utf16le')]);
+  assert.equal(decodeWindowsProcessOutput(utf16), command);
+  assert.equal(decodeWindowsProcessOutput(Buffer.from(command, 'utf8')), command);
 });
 
 test('the synthetic inventory covers pagination, eligible policy, compatibility and all status states', () => {

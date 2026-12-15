@@ -3,7 +3,7 @@ import test from 'node:test';
 import { AUDIT_RETENTION_MS } from '../src/audit-log';
 import { DAY_MS } from '../src/free-policy';
 import { allocateProbes, authorizeProbeRecovery, PROBE_STARVATION_AGE_MS } from '../src/probe-fairness';
-import { calibrateReviewSensitivity, normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
+import { calibrateReviewSensitivity, calibrationRollbackHistory, normalizeProbeRecoveryReviews, observeProbeRecovery, probeRecoveryReviewView, recordProbeRecoveryReview,
   runReviewCalibration, updateProbeRecoveryTags, updateReviewSensitivity, type ProbeRecoveryReviews } from '../src/probe-recovery-review';
 import { PublicError } from '../src/util';
 
@@ -684,6 +684,10 @@ test('a later automatic adjustment starts a new comparison at its actual commit 
   assert.deepEqual(result.current, second.sensitivity);
   assert.equal(result.edits, 0);
   assert.equal(result.comparison, null);
+  const rollback = { action: 'rollback_calibration', expectedRevision: first.sensitivity.revision, confirmed: true };
+  assert.equal(updateReviewSensitivity(second, rollback, appliedAt), null);
+  const restored = updateReviewSensitivity(second, { ...rollback, expectedRevision: second.sensitivity.revision }, appliedAt)!;
+  assert.deepEqual(restored.sensitivity, { ...first.sensitivity, revision: second.sensitivity.revision + 1 });
 });
 
 test('calibration effect rejects invalid windows and withholds comparisons for truncated history and mismatched revisions', () => {
@@ -708,5 +712,175 @@ test('calibration effect rejects invalid windows and withholds comparisons for t
     const report = readEffect(altered, tomorrow);
     assert.equal(report.status, 'no_application');
     assert.equal(report.comparison, null);
+  }
+});
+
+const rollbackCalibration = { action: 'rollback_calibration', expectedRevision: 2, confirmed: true };
+
+test('confirmed rollback restores previous anomaly detection, preserves edits and pauses automatic reapplication', () => {
+  const enabled = scheduledCalibration();
+  const applied = runReviewCalibration(enabled, calibrationEnd);
+  const edited = recordFlips(applied, 201, calibrationEnd, 'resolved', 2);
+  const at = calibrationEnd + 1;
+  const trend = new URLSearchParams('trendDays=1');
+  const snapshot = structuredClone(edited);
+  const view = probeRecoveryReviewView(edited, at, trend);
+  assert.deepEqual(view.calibrationRollback, { appliedAt: calibrationEnd, expectedRevision: 2,
+    restore: { ...enabled.sensitivity, revision: 3 } });
+  assert.equal(view.tagTrend?.anomalies[0]?.kind, 'rapid_flip');
+  const restored = updateReviewSensitivity(edited, rollbackCalibration, at)!;
+  assert.deepEqual(edited, snapshot);
+  assert.deepEqual(restored.sensitivity, view.calibrationRollback.restore);
+  assert.deepEqual(restored.entries, edited.entries);
+  assert.deepEqual(restored.tagEdits, edited.tagEdits);
+  const restarted = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(restored)), at);
+  const after = probeRecoveryReviewView(restarted, at, trend);
+  assert.deepEqual(after.tagTrend?.series, view.tagTrend?.series);
+  assert.deepEqual(after.tagTrend?.anomalies, []);
+  assert.equal(after.calibrationRollback, null);
+  assert.equal(after.autoCalibration, null);
+  assert.equal(readEffect(restarted, at).status, 'no_application');
+  assert.equal(runReviewCalibration(restarted, at + DAY_MS), restarted);
+  assert.equal(updateReviewSensitivity(restarted, rollbackCalibration, at), null);
+  assert.equal(updateReviewSensitivity(restarted, { ...rollbackCalibration, expectedRevision: 3 }, at), null);
+});
+
+test('rollback follows the last application across legacy reads and scheduled runs without threshold changes', () => {
+  const enabled = scheduledCalibration();
+  const legacy = runReviewCalibration(enabled, calibrationEnd);
+  delete legacy.autoCalibration!.applied;
+  const preview = { appliedAt: calibrationEnd, expectedRevision: 2, restore: { ...enabled.sensitivity, revision: 3 } };
+  assert.deepEqual(probeRecoveryReviewView(legacy, calibrationEnd).calibrationRollback, preview);
+  const tomorrow = calibrationEnd + DAY_MS;
+  const unchanged = runReviewCalibration(normalizeProbeRecoveryReviews(legacy, tomorrow), tomorrow);
+  assert.equal(unchanged.autoCalibration?.lastRun?.outcome, 'unchanged');
+  const later = calibrationEnd + 5 * DAY_MS;
+  const sparse = runReviewCalibration(unchanged, later);
+  assert.equal(sparse.autoCalibration?.lastRun?.outcome, 'insufficient_history');
+  const restarted = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(sparse)), later);
+  assert.deepEqual(probeRecoveryReviewView(restarted, later).calibrationRollback, preview);
+  assert.deepEqual(updateReviewSensitivity(restarted, rollbackCalibration, later)?.sensitivity, preview.restore);
+});
+
+test('rollback requires explicit confirmation and rejects stale, manual, unapplied and exhausted revisions', () => {
+  const enabled = scheduledCalibration();
+  const applied = runReviewCalibration(enabled, calibrationEnd);
+  for (const change of [{ confirmed: false }, { confirmed: 1 }, { confirmed: 'true' }, { confirmed: undefined },
+    { expectedRevision: '2' }, { expectedRevision: 1.5 }, { expectedRevision: -1 }, { expectedRevision: Number.MAX_SAFE_INTEGER + 1 },
+    { restore: enabled.sensitivity }]) {
+    assert.throws(() => updateReviewSensitivity(applied, { ...rollbackCalibration, ...change }, calibrationEnd), PublicError);
+  }
+  assert.equal(updateReviewSensitivity(applied, { ...rollbackCalibration, expectedRevision: 1 }, calibrationEnd), null);
+  const manual = updateReviewSensitivity(applied, { ...sensitive, expectedRevision: 2 }, calibrationEnd)!;
+  const reenabled = updateReviewSensitivity(manual, { action: 'set_auto_calibration', expectedRevision: 3, enabled: true }, calibrationEnd)!;
+  const lastRevision = runReviewCalibration({ ...enabled,
+    sensitivity: { ...enabled.sensitivity, revision: Number.MAX_SAFE_INTEGER - 1 } }, calibrationEnd);
+  assert.equal(lastRevision.sensitivity.revision, Number.MAX_SAFE_INTEGER);
+  for (const state of [enabled, manual, reenabled, lastRevision]) {
+    assert.equal(probeRecoveryReviewView(state, calibrationEnd).calibrationRollback, null);
+    const request = { ...rollbackCalibration, expectedRevision: state.sensitivity.revision };
+    assert.equal(updateReviewSensitivity(state, request, calibrationEnd), null);
+  }
+});
+
+test('invalid applied snapshots cannot become legacy rollback candidates on a second normalization', () => {
+  const applied = runReviewCalibration(scheduledCalibration(), calibrationEnd);
+  const snapshot = applied.autoCalibration!.applied!;
+  for (const invalid of [null, { ...snapshot, at: calibrationEnd - 1 }, { ...snapshot, current: snapshot.previous },
+    { ...snapshot, previous: { ...snapshot.previous, rapidFlipThreshold: 7 } },
+    { ...snapshot, previous: { ...snapshot.previous, revision: 0 } }]) {
+    const corrupted = { ...applied, autoCalibration: { ...applied.autoCalibration!, applied: invalid } };
+    assert.equal(updateReviewSensitivity(corrupted, rollbackCalibration, calibrationEnd), null);
+    const normalized = normalizeProbeRecoveryReviews(corrupted, calibrationEnd);
+    const restarted = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(normalized)), calibrationEnd);
+    assert.equal(probeRecoveryReviewView(restarted, calibrationEnd).calibrationRollback, null);
+    assert.equal(updateReviewSensitivity(restarted, rollbackCalibration, calibrationEnd), null);
+    assert.equal(readEffect(restarted, calibrationEnd).status, 'no_application');
+  }
+});
+
+function rollbackPage(state: ProbeRecoveryReviews, at: number, query = '') {
+  return calibrationRollbackHistory(state, new URLSearchParams(`history=rollbacks${query}`), at);
+}
+
+test('only committed calibration rollbacks enter history and paginate by restored revision across reloads', () => {
+  const first = runReviewCalibration(scheduledCalibration(), calibrationEnd);
+  const at = calibrationEnd + 100;
+  assert.equal(updateReviewSensitivity(first, { ...rollbackCalibration, expectedRevision: 1 }, at), null);
+  const restored = updateReviewSensitivity(first, rollbackCalibration, at)!;
+  assert.deepEqual(rollbackPage(first, at).entries, []);
+  const firstEntry = { at, appliedAt: calibrationEnd, before: first.sensitivity, after: restored.sensitivity };
+  assert.equal(updateReviewSensitivity(restored, rollbackCalibration, at), null);
+  assert.deepEqual(rollbackPage(restored, at).entries, [firstEntry]);
+  const edited = recordFlips(restored, 201, at + 1, 'resolved');
+  const manual = updateReviewSensitivity(edited, { ...sensitive, rapidFlipThreshold: 10, expectedRevision: 3 }, at + 2)!;
+  const enabled = updateReviewSensitivity(manual, { action: 'set_auto_calibration', enabled: true, expectedRevision: 4 }, at + 3)!;
+  const tomorrow = calibrationEnd + DAY_MS;
+  const second = runReviewCalibration(enabled, tomorrow);
+  assert.equal(second.sensitivity.revision, 6);
+  const updated = updateReviewSensitivity(second, { ...rollbackCalibration, expectedRevision: 6 }, tomorrow + 5)!;
+  const restarted = normalizeProbeRecoveryReviews(JSON.parse(JSON.stringify(updated)), tomorrow + 5);
+  const page = rollbackPage(restarted, tomorrow + 5, '&limit=1');
+  const latest = { at: tomorrow + 5, appliedAt: tomorrow, before: second.sensitivity, after: updated.sensitivity };
+  assert.deepEqual(page, { history: 'rollbacks', retentionMs: AUDIT_RETENTION_MS, limit: 16, entries: [latest], nextBefore: 7 });
+  const older = rollbackPage(restarted, tomorrow + 5, `&before=${page.nextBefore}&limit=1`);
+  assert.deepEqual(older.entries, [firstEntry]);
+  assert.equal(older.nextBefore, null);
+  assert.deepEqual(rollbackPage(restarted, tomorrow + 5, '&before=3').entries, []);
+  page.entries[0].after.revision = 0;
+  assert.deepEqual(rollbackPage(restarted, tomorrow + 5).entries, [latest, firstEntry]);
+  assert.equal(Object.hasOwn(probeRecoveryReviewView(restarted, tomorrow + 5), 'calibrationRollbacks'), false);
+});
+
+test('rollback retention starts at the confirmed change and expires independently of review evidence', () => {
+  const applied = runReviewCalibration(scheduledCalibration(), calibrationEnd);
+  const at = calibrationEnd + AUDIT_RETENTION_MS;
+  const sparse = runReviewCalibration(applied, at);
+  assert.equal(sparse.autoCalibration?.lastRun?.outcome, 'insufficient_history');
+  const restored = updateReviewSensitivity(sparse, rollbackCalibration, at)!;
+  const expiresAt = at + AUDIT_RETENTION_MS;
+  const restarted = normalizeProbeRecoveryReviews(restored, expiresAt - 1);
+  assert.deepEqual(restarted.entries, []);
+  assert.deepEqual(rollbackPage(restarted, expiresAt - 1).entries, [
+    { at, appliedAt: calibrationEnd, before: applied.sensitivity, after: restored.sensitivity },
+  ]);
+  assert.deepEqual(rollbackPage(restarted, expiresAt).entries, []);
+  assert.equal(normalizeProbeRecoveryReviews(restarted, expiresAt).calibrationRollbacks, undefined);
+  const pruned = observeProbeRecovery(restarted, undefined, expiresAt);
+  assert.equal(pruned.calibrationRollbacks, undefined);
+  assert.equal(observeProbeRecovery(pruned, undefined, expiresAt), pruned);
+});
+
+test('rollback normalization bounds the ledger and discards malformed records and unrecognized fields', () => {
+  const base = normalizeProbeRecoveryReviews(undefined, now);
+  const rows = Array.from({ length: 20 }, (_, index) => ({
+    at: now + index * 2 + 1, appliedAt: now + index * 2,
+    before: { ...base.sensitivity, revision: 3 * index + 2, rapidFlipThreshold: 2 },
+    after: { ...base.sensitivity, revision: 3 * index + 3 },
+  }));
+  const through = now + 40;
+  const last = rows.at(-1)!;
+  const state = { ...base, sensitivity: last.after, calibrationRollbacks: rows };
+  const bounded = normalizeProbeRecoveryReviews(state, through);
+  assert.deepEqual(bounded.calibrationRollbacks, rows.slice(-16));
+  assert.deepEqual(rollbackPage(bounded, through).entries, rows.slice(-16).reverse());
+  const extra = { ...last, token: 'private', before: { ...last.before, tagEdits: 'private' }, after: { ...last.after, key: 'private' } };
+  const duplicate = normalizeProbeRecoveryReviews({ ...state, calibrationRollbacks: [last, extra] }, through);
+  assert.deepEqual(duplicate.calibrationRollbacks, [last]);
+  for (const invalid of [null, {}, { ...last, at: through + 1 }, { ...last, appliedAt: through }, { ...last, appliedAt: -1 },
+    { ...last, before: { ...last.before, revision: 58 } }, { ...last, before: { ...last.before, spikeMinimum: 17 } },
+    { ...last, before: { ...last.after, revision: 59 } }, { ...last, after: { ...last.after, spikeMinimum: 8 } },
+    { ...last, before: { ...last.before, revision: 60 }, after: { ...last.after, revision: 61 } }]) {
+    const result = normalizeProbeRecoveryReviews({ ...state, calibrationRollbacks: [rows[0], invalid] }, through);
+    assert.deepEqual(result.calibrationRollbacks, [rows[0]]);
+  }
+});
+
+test('rollback history rejects invalid, duplicate and mixed review parameters', () => {
+  const state = normalizeProbeRecoveryReviews(undefined, now);
+  for (const query of ['', 'history=other', 'history=rollbacks&history=rollbacks', 'history=rollbacks&tag=resolved',
+    ...['before=', 'before=0', 'before=1.5', 'before=9007199254740992', 'before=3&before=3', 'limit=01', 'limit=0',
+      'limit=17', 'limit=1&limit=2'].map(value => `history=rollbacks&${value}`)]) {
+    assert.throws(() => calibrationRollbackHistory(state, new URLSearchParams(query), now), PublicError);
   }
 });

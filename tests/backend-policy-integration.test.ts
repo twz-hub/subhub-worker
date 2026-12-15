@@ -26,7 +26,8 @@ const { appendChainedAuditEntry, AUDIT_CHAIN_GENESIS } = await import('../src/au
 const origin = 'https://backend-policy.example.invalid';
 const secret = 'synthetic-backend-policy-secret-at-least-32-characters';
 const paths = ['/subs/quality', '/health/scores', '/nodes/dedup-preview', '/nodes/dedup-plan-v2', '/export/compatibility',
-  '/distribution/template', '/config/history', '/usage', '/ops/consistency-audit', '/export/preflight', '/analytics/probes', '/subs/changes',
+  '/distribution/template', '/config/history', '/config/rollback/audit', '/usage', '/ops/consistency-audit', '/export/preflight',
+  '/subs/conflicts/trends', '/analytics/probes', '/subs/changes',
   '/subs/changes/delivery', '/subs/changes/redrive-budget', '/subs/changes/redrive-budget/report', '/export/profiles/audit', '/export/profiles/audit/archive',
   '/export/profiles/audit/archive/export', '/ops/capacity-alerts',
   '/health/probe-decisions', '/health/probe-fairness', '/health/probe-fairness/emergency-recovery/review',
@@ -70,11 +71,21 @@ function fixture(context: TestContext) {
   let rejectReviewWrite = false;
   let rejectCleanup = false;
   let rejectCleanupMetrics = false;
+  let rejectShareWrite = false;
+  let rejectRollbackAuditWrite = false;
   let alarm: number | null = null;
   const state = { blockConcurrencyWhile: (work: () => Promise<void>) => work(), storage: {
     get: async (keys: string[] | string) => typeof keys === 'string' ? structuredClone(stored.get(keys)) :
       new Map(keys.filter(key => stored.has(key)).map(key => [key, structuredClone(stored.get(key))])),
     put: async (values: Record<string, unknown>) => {
+      if (rejectRollbackAuditWrite && values['config-rollback-audit']) {
+        rejectRollbackAuditWrite = false;
+        throw new Error('ROLLBACK_AUDIT_UNAVAILABLE');
+      }
+      if (rejectShareWrite && values['cleanup-template-shares']) {
+        rejectShareWrite = false;
+        throw new Error('TEMPLATE_SHARE_UNAVAILABLE');
+      }
       if (rejectCleanupMetrics && values[CAPACITY_CLEANUP_METRICS]) {
         rejectCleanupMetrics = false;
         throw new Error('CLEANUP_METRICS_UNAVAILABLE');
@@ -126,6 +137,8 @@ function fixture(context: TestContext) {
     dropAlarm() { alarm = null; },
     failCleanup() { rejectCleanup = true; },
     failCleanupMetrics() { rejectCleanupMetrics = true; },
+    failShareWrite() { rejectShareWrite = true; },
+    failRollbackAuditWrite() { rejectRollbackAuditWrite = true; },
     failFairnessWrite() { rejectFairnessWrite = true; },
     failReviewWrite() { rejectReviewWrite = true; },
     failCapacityWrite() { rejectCapacityWrite = true; },
@@ -150,7 +163,10 @@ test('backend policy APIs authorize legacy and v1 aliases before reading invento
   for (const prefix of ['/api', '/api/v1']) for (const path of paths) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(prefix + path, account)).status, account ? 403 : 401);
   }
-  for (const path of ['/api/distribution/template', '/api/config/rollback', '/api/alerts/channels/preview']) {
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call('/api/ops/capacity-alerts/idempotency/cleanup?shareStats=1', account)).status, account ? 403 : 401);
+  }
+  for (const path of ['/api/distribution/template', '/api/config/rollback', '/api/export/validate', '/api/alerts/channels/preview']) {
     for (const account of [undefined, 'reader']) assert.equal((await view.call(path, account, {})).status, account ? 403 : 401);
   }
   for (const account of [undefined, 'reader']) assert.equal((await view.call('/api/export/profiles/migrate', account, { profile: {} })).status, account ? 403 : 401);
@@ -206,6 +222,29 @@ test('export preflight uses actual template selection, rejects ambiguous paginat
     migratedProfile);
   assert.equal((await view.call('/api/export/profiles/migrate?extra=1', 'admin', { profile: legacyProfile })).status, 400);
   assert.equal((await view.call('/api/export/profiles/migrate', 'admin', { profile: { ...legacyProfile, protocols: ['ss'] } })).status, 400);
+  assert.equal(view.changes(), before);
+});
+
+test('export validation and conflict trend APIs are admin-only, bounded and do not write D1', async context => {
+  const view = fixture(context), before = view.changes();
+  const links = await (await view.call('/api/export/links', 'admin')).text();
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call('/api/export/validate', account, { format: 'links', text: links })).status, account ? 403 : 401);
+  }
+  const validated = await view.call('/api/export/validate', 'admin', { format: 'links', text: links });
+  assert.equal(validated.status, 200);
+  const validation = await validated.json() as any;
+  assert.equal(validation.valid, true);
+  assert.equal(validation.nodeCount, 2);
+  assert.doesNotMatch(JSON.stringify(validation), /PRIVATE|endpoint|\.invalid|password/);
+  assert.equal((await view.call('/api/export/validate?format=links', 'admin', { format: 'links', text: links })).status, 400);
+
+  const trends = await view.call('/api/subs/conflicts/trends?days=2', 'admin');
+  assert.equal(trends.status, 200);
+  const report = await trends.json() as any;
+  assert.deepEqual(report.series.map((row: any) => row.changes), [0, 0]);
+  assert.equal(report.partial, false);
+  assert.equal((await view.call('/api/subs/conflicts/trends?days=31', 'admin')).status, 400);
   assert.equal(view.changes(), before);
 });
 
@@ -820,6 +859,154 @@ async function readComparisonCsv(response: Response) {
     return Object.fromEntries(header.map((key, index) => [key, row[index]]));
   });
 }
+
+test('shared templates recompute current comparison data for admins and cannot be overridden or used after expiry', async context => {
+  let now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const request = { action: 'share_template', effectDays: 1, template: 'custom', metrics: 'opened,recoveryMs.p95', ttlMinutes: 1 };
+  const list = async () => (await (await view.call(alias + '?shares=1', 'admin')).json() as any).shares;
+  for (const account of [undefined, 'reader']) {
+    const denied = account ? 403 : 401;
+    assert.equal((await view.call(alias, account, request)).status, denied);
+    assert.equal((await view.call(cleanupPath + '?shares=1', account)).status, denied);
+  }
+  assert.equal((await view.call(alias, 'admin', { ...request, metrics: 'PRIVATE' })).status, 400);
+  assert.deepEqual(await list(), []);
+  view.failShareWrite();
+  assert.equal((await view.call(cleanupPath, 'admin', request)).status, 500);
+  assert.deepEqual(await list(), []);
+  const { share, downloadPath } = await (await view.call(alias, 'admin', request)).json() as any;
+  assert.equal(share.expiresAt, now + 60_000);
+  const link = '?shareId=' + share.shareId;
+  assert.equal(downloadPath, cleanupPath + link);
+  assert.equal((await view.call(cleanupPath + link)).status, 401);
+  assert.equal((await view.call(alias + link, 'reader')).status, 403);
+  for (const query of ['?shares=0', '?shares=1&shares=1', '?shareId=invalid', link + link.replace('?', '&'),
+    link + '&template=full', link + '&metrics=opened', link + '&effectDays=30', link + '&shares=1']) {
+    assert.equal((await view.call(alias + query, 'admin')).status, 400);
+  }
+  const rows = await readComparisonCsv(await view.call(downloadPath, 'admin'));
+  assert.deepEqual(rows.map(row => row.metric), ['opened', 'recoveryMs.p95', 'recoveryMs.samples']);
+  assert.equal(rows[0].current, '0');
+  await view.waitForAudit();
+  now += 20_000;
+  const metrics = cleanupFailed(cleanupFailed(normalizeCapacityCleanup(undefined, now), 'alarm', now), 'alarm', now);
+  view.stored.set(CAPACITY_CLEANUP_METRICS, metrics);
+  view.restart();
+  assert.deepEqual(await list(), [share]);
+  const fresh = await readComparisonCsv(await view.call(alias + link, 'admin'));
+  const direct = cleanupPath + '?effectDays=1&compare=previous&format=csv&template=custom&metrics=opened,recoveryMs.p95';
+  assert.deepEqual(fresh, await readComparisonCsv(await view.call(direct, 'admin')));
+  assert.equal(fresh[0].current, '1');
+  const accessStats = await (await view.call(cleanupPath + '?shareStats=1', 'admin')).json() as any;
+  assert.deepEqual(accessStats.stats, [{ shareId: share.shareId, views: 2, lastViewedAt: now, failedViews: 4 }]);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('cleanup-template-shares')), /PRIVATE|backlogEvents|current|\.csv/);
+  now = share.expiresAt;
+  assert.equal((await view.call(cleanupPath + link, 'admin')).status, 404);
+  assert.deepEqual(await list(), []);
+});
+
+test('template revocation is durable, idempotent, audited and isolated from escalation policy changes', async context => {
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const request = { action: 'share_template', effectDays: 7, template: 'overview' };
+  const policy = async () => (await (await view.call(cleanupPath, 'admin')).json() as any).escalationPolicy;
+  const original = await policy();
+  const created = await Promise.all([cleanupPath, alias].map(route => view.call(route, 'admin', request)));
+  const [first, second] = await Promise.all(created.map(async response => (await response.json() as any).share));
+  assert.notEqual(first.shareId, second.shareId);
+  const revoke = { action: 'revoke_template', shareId: first.shareId };
+  const link = cleanupPath + '?shareId=' + first.shareId;
+  assert.equal((await view.call(alias, 'reader', revoke)).status, 403);
+  assert.equal((await view.call(alias + '?shares=1', 'admin', revoke)).status, 400);
+  view.failShareWrite();
+  assert.equal((await view.call(cleanupPath, 'admin', revoke)).status, 500);
+  assert.equal((await view.call(link, 'admin')).status, 200);
+  assert.deepEqual(await (await view.call(alias, 'admin', revoke)).json(), { ok: true, revoked: true });
+  await view.waitForAudit();
+  view.restart();
+  assert.equal((await view.call(link, 'admin')).status, 404);
+  assert.deepEqual(await (await view.call(alias, 'admin', revoke)).json(), { ok: true, revoked: false });
+  assert.deepEqual(await (await view.call(alias + '?shares=1', 'admin')).json(), { ok: true, shares: [second] });
+  assert.deepEqual(await policy(), original);
+  await view.waitForAudit();
+  const events = (view.stored.get('audit-log') as any).entries.filter((entry: any) =>
+    entry.action === `POST ${cleanupPath}`);
+  assert.deepEqual(events.map((entry: any) => entry.status), [200, 200, 400, 500, 200, 200]);
+  assert.doesNotMatch(JSON.stringify(events), /shareId|share_template|overview|revoke_template/);
+});
+
+test('renewal and link rotation are guarded across aliases, write failures and coordinator restarts', async context => {
+  const now = Date.parse('2026-12-15T01:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const request = { action: 'share_template', effectDays: 1, template: 'latency', ttlMinutes: 5 };
+  const { share, downloadPath } = await (await view.call(alias, 'admin', request)).json() as any;
+  const extend = { action: 'extend_template', shareId: share.shareId, expectedExpiresAt: share.expiresAt, extendMinutes: 5 };
+  assert.equal((await view.call(alias, 'reader', extend)).status, 403);
+  const concurrent = await Promise.all([alias, cleanupPath].map(route => view.call(route, 'admin', extend)));
+  assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 409]);
+  const replacement = await concurrent.find(response => response.ok)!.json() as any;
+  assert.equal(replacement.downloadPath, downloadPath);
+  assert.deepEqual(replacement.share, { ...share, expiresAt: now + 600_000 });
+  const rotate = { action: 'rotate_template', shareId: share.shareId, expectedExpiresAt: replacement.share.expiresAt };
+  assert.equal((await view.call(cleanupPath, 'admin', { ...rotate, expectedExpiresAt: share.expiresAt })).status, 409);
+  view.failShareWrite();
+  assert.equal((await view.call(alias, 'admin', rotate)).status, 500);
+  const initial = await readComparisonCsv(await view.call(downloadPath, 'admin'));
+  const rotated = await (await view.call(alias, 'admin', rotate)).json() as any;
+  assert.notEqual(rotated.downloadPath, downloadPath);
+  assert.deepEqual(rotated.share, { ...replacement.share, shareId: rotated.share.shareId });
+  await view.waitForAudit();
+  view.restart();
+  assert.equal((await view.call(downloadPath, 'admin')).status, 404);
+  assert.deepEqual(await readComparisonCsv(await view.call(rotated.downloadPath, 'admin')), initial);
+  assert.equal((await view.call(cleanupPath, 'admin', rotate)).status, 409);
+  const list = async (query: string) => (await (await view.call(alias + '?shares=1&' + query, 'admin')).json() as any).shares;
+  assert.deepEqual(await list('expiringMinutes=9'), []);
+  assert.deepEqual(await list('expiringMinutes=10&template=latency'), [rotated.share]);
+  assert.deepEqual(await list('template=full'), []);
+});
+
+test('bulk revocation previews never write shares and all targets must still match on confirmation', async context => {
+  const view = fixture(context), alias = cleanupPath.replace('/api/', '/api/v1/');
+  const create = async () => (await (await view.call(cleanupPath, 'admin', {
+    action: 'share_template', template: 'overview', effectDays: 3,
+  })).json() as any).share;
+  const first = await create(), second = await create(), kept = await create();
+  const targets = [first, second].map(item => ({ shareId: item.shareId, expectedExpiresAt: item.expiresAt }));
+  const preview = { action: 'preview_revoke_templates', targets };
+  const confirm = { action: 'revoke_templates', confirmed: true, targets };
+  const list = async () => (await (await view.call(cleanupPath + '?shares=1', 'admin')).json() as any).shares;
+  for (const request of [preview, confirm]) {
+    assert.equal((await view.call(alias, undefined, request)).status, 401);
+    assert.equal((await view.call(alias, 'reader', request)).status, 403);
+  }
+  view.failShareWrite();
+  const report = await (await view.call(alias, 'admin', preview)).json() as any;
+  assert.deepEqual(report.preview, { canRevoke: true, targets: targets.map((target, index) => ({
+    index, status: 'ready', expiresAt: target.expectedExpiresAt, template: 'overview',
+  })) });
+  assert.equal((await view.call(cleanupPath, 'admin', confirm)).status, 500);
+  assert.deepEqual(await list(), [kept, second, first]);
+  const extend = { action: 'extend_template', ...targets[1], extendMinutes: 10 };
+  const { share: changed } = await (await view.call(alias, 'admin', extend)).json() as any;
+  const stale = await (await view.call(cleanupPath, 'admin', preview)).json() as any;
+  assert.equal(stale.preview.canRevoke, false);
+  assert.equal(stale.preview.targets[1].status, 'changed');
+  assert.equal(stale.preview.targets[1].expiresAt, changed.expiresAt);
+  assert.equal((await view.call(alias, 'admin', confirm)).status, 409);
+  assert.deepEqual(await list(), [kept, changed, first]);
+  targets[1].expectedExpiresAt = changed.expiresAt;
+  assert.deepEqual(await (await view.call(alias, 'admin', confirm)).json(), { ok: true, revokedCount: 2 });
+  await view.waitForAudit();
+  view.restart();
+  assert.deepEqual(await list(), [kept]);
+  const missing = await (await view.call(alias, 'admin', preview)).json() as any;
+  assert.equal(missing.preview.canRevoke, false);
+  assert.deepEqual(missing.preview.targets.map((item: any) => item.status), ['unavailable', 'unavailable']);
+  assert.doesNotMatch(JSON.stringify(view.stored.get('audit-log')), /shareId|expectedExpiresAt|overview/);
+});
 
 test('cleanup comparisons measure independent UTC cohorts at each cutoff and match complete policy snapshots', async context => {
   const midnight = Date.parse('2026-12-15T00:00:00Z'), now = midnight + 3_600_000;
@@ -1635,6 +1822,56 @@ test('scheduled sensitivity calibration commits once despite a failed write and 
   assert.deepEqual(manual.sensitivity, { ...applied.sensitivity, revision: 3, rapidFlipThreshold: 6 });
 });
 
+test('calibration rollback is versioned, admin-only and durable when concurrent writes race', async context => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  context.mock.method(Date, 'now', () => now);
+  const view = fixture(context), path = '/api/health/probe-fairness/emergency-recovery/review';
+  const alias = path.replace('/api/', '/api/v1/');
+  const previous = { revision: 1, rapidFlipThreshold: 4, spikeMinimum: 4, spikePeakMargin: 2 };
+  const current = { revision: 2, rapidFlipThreshold: 3, spikeMinimum: 2, spikePeakMargin: 1 };
+  const appliedAt = now - 1000;
+  const nextAt = Math.floor(appliedAt / DAY_MS) * DAY_MS + DAY_MS;
+  const autoCalibration = { nextAt, lastRun: { at: appliedAt, outcome: 'applied', previous },
+    applied: { at: appliedAt, previous, current } };
+  view.stored.set('probe-recovery-reviews', { version: 1, entries: [], tagEdits: [], sensitivity: current, autoCalibration });
+  view.restart();
+  const read = async () => await (await view.call(alias, 'admin')).json() as any;
+  const initial = await read();
+  const rollback = { action: 'rollback_calibration', expectedRevision: 2, confirmed: true };
+  assert.deepEqual(initial.calibrationRollback, { appliedAt, expectedRevision: 2,
+    restore: { ...previous, revision: 3 } });
+  for (const account of [undefined, 'reader']) {
+    assert.equal((await view.call(path, account, rollback)).status, account ? 403 : 401);
+    assert.equal((await view.call(path, account, { ...rollback, confirmed: false })).status, account ? 403 : 401);
+  }
+  assert.equal((await view.call(path, 'admin', { ...rollback, expectedRevision: 1 })).status, 409);
+  assert.equal((await view.call(path, 'admin', { ...rollback, extra: true })).status, 400);
+  view.failReviewWrite();
+  assert.equal((await view.call(alias, 'admin', rollback)).status, 500);
+  assert.deepEqual((await read()).calibrationRollback, initial.calibrationRollback);
+  assert.deepEqual((await (await view.call(path + '?history=rollbacks', 'admin')).json() as any).entries, []);
+  const results = await Promise.all([path, alias].map(route => view.call(route, 'admin', rollback)));
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+  await view.waitForAudit();
+  view.restart();
+  const restored = await read();
+  assert.deepEqual(restored.sensitivity, { ...previous, revision: 3 });
+  assert.equal(restored.autoCalibration, null);
+  assert.equal(restored.calibrationRollback, null);
+  const rollbackHistory = await (await view.call(alias + '?history=rollbacks&limit=1', 'admin')).json() as any;
+  assert.deepEqual(rollbackHistory.entries, [{ at: now, appliedAt, before: current, after: { ...previous, revision: 3 } }]);
+  assert.equal(rollbackHistory.nextBefore, null);
+  assert.equal((await view.call(alias + '?history=rollbacks&tag=confirmed', 'admin')).status, 400);
+  assert.equal((await view.call(path + '?history=rollbacks')).status, 401);
+  assert.equal((await view.call(alias + '?history=rollbacks', 'reader')).status, 403);
+  assert.deepEqual(restored.entries, []);
+  const records = (view.stored.get('probe-recovery-reviews') as any);
+  assert.equal(records.autoCalibration, undefined);
+  const audit = (view.stored.get('audit-log') as any).entries.filter((entry: any) => entry.action === `POST ${path}`);
+  assert.deepEqual(audit.map((entry: any) => entry.status), [409, 400, 500, 200, 409]);
+  assert.doesNotMatch(JSON.stringify(audit), /expectedRevision|rapidFlipThreshold|appliedAt|spikeMinimum/);
+});
+
 test('review tags enforce revisions across aliases, isolate failed writes and audit changes without free text', async context => {
   let now = Date.parse('2026-12-15T12:00:00Z');
   context.mock.method(Date, 'now', () => now);
@@ -2246,9 +2483,34 @@ test('export template changes invalidate format cache and rollback survives rest
   assert.deepEqual(parse(await restored.text()), originalConfig);
   assert.equal(restored.headers.get('ETag'), original.headers.get('ETag'));
   assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 2);
+  const audit = await (await view.call('/api/config/rollback/audit?limit=2', 'admin')).json() as any;
+  assert.deepEqual(audit.entries.map((entry: any) => [entry.status, entry.reason ?? null, entry.resultingRevision]), [
+    ['success', null, 2], ['rejected', 'stale_revision', null],
+  ]);
+  const auditFile = await view.call('/api/config/rollback/audit?format=jsonl', 'admin');
+  assert.match(auditFile.headers.get('Content-Disposition')!, /subhub-config-rollback-audit\.ndjson/);
+  assert.equal((await auditFile.text()).trim().split('\n').length, 2);
   assert.equal((await view.call('/api/distribution/template', 'admin', { policy: { ...policy, namePrefix: '\u0000' } })).status, 400);
   assert.equal((await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 2, secret: 'PRIVATE' })).status, 400);
   assert.equal(view.changes(), before);
+});
+
+test('configuration rollback and its audit commit together and recover after storage failure', async context => {
+  const view = fixture(context);
+  const policy = { version: 1, enabled: true, target: 'clash', includeCountries: ['US'], includeProtocols: [], namePrefix: 'Changed · ' };
+  assert.equal((await view.call('/api/distribution/template', 'admin', { policy })).status, 200);
+  view.failRollbackAuditWrite();
+  const failed = await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 }).catch(() => null);
+  assert.ok(!failed || failed.status >= 500);
+
+  view.restart();
+  assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 1);
+  assert.deepEqual((await (await view.call('/api/config/rollback/audit', 'admin')).json() as any).entries, []);
+  assert.equal((await view.call('/api/config/rollback', 'admin', { targetRevision: 0, expectedRevision: 1 })).status, 200);
+  view.restart();
+  assert.equal((await (await view.call('/api/config/history', 'admin')).json() as any).revision, 2);
+  const audit = await (await view.call('/api/config/rollback/audit', 'admin')).json() as any;
+  assert.deepEqual(audit.entries.map((entry: any) => entry.status), ['success']);
 });
 
 test('summary-only compatibility matches each filtered format, omits node metadata and distinguishes inventory overflow', async context => {

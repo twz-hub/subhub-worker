@@ -17,10 +17,11 @@ import type { auditExport } from './audit-export';
 import type { SmartGroupsPolicy } from './smart-groups';
 import type { ExportTemplatePolicy } from './export-templates';
 import type { configHistoryView } from './config-history';
+import type { configRollbackAuditExport, configRollbackAuditQuery, configRollbackAuditView } from './config-rollback-audit';
 import type { usageRollupView } from './usage-rollup';
 import type { OperationsPolicy, operationsObservabilityView } from './operations-observability';
 import type { ProbeFairness, probeFairnessAudit } from './probe-fairness';
-import type { calibrateReviewSensitivity, probeRecoveryReviewView } from './probe-recovery-review';
+import type { calibrateReviewSensitivity, calibrationRollbackHistory, probeRecoveryReviewView } from './probe-recovery-review';
 import type { apiRateLimitView } from './api-rate-limits';
 import type { NodeTagPolicy } from './node-tag-rules';
 import type { AuditAlertPolicy } from './audit-alerts';
@@ -30,10 +31,12 @@ import type { advanceRecoveryDrill, confirmRecoveryDrill, createRecoveryDrill, g
 import type { ResumableSubscriptionSync } from './resumable-subscription-sync';
 import type { CapacityAction } from './capacity-alerts';
 import type { capacityCleanupView, CapacityReport, CapacityRetryIdentity } from './capacity-retries';
+import type { sharedTemplateQuery, templateShares, templateShareStats, TemplateShareResult } from './cleanup-template-shares';
 import type { NegotiationReport, negotiationAuditArchiveExport, negotiationAuditArchiveView, negotiationAuditView } from './export-negotiation-audit';
 import type { replaySourceDeadLetter, sourceRedriveBudgetView } from './source-change-delivery';
 import type { redriveReport } from './redrive-history';
 import type { planRedriveMerge, redrivePreviewData, redriveSubscriptionView } from './redrive-subscriptions';
+import type { redactionEvent, redriveAuditDownload, redriveAuditPage, redriveAuditQuery } from './redrive-audit';
 
 export const READ_SOFT_LIMIT = 4_000_000;
 export const WRITE_SOFT_LIMIT = 45_000;
@@ -234,12 +237,19 @@ export interface CloudRuntime {
   exportTemplate?(): ExportTemplatePolicy;
   setExportTemplate?(policy: ExportTemplatePolicy): void;
   configHistory?(): ReturnType<typeof configHistoryView>;
-  rollbackConfig?(target: unknown, expected: unknown): ReturnType<typeof configHistoryView>;
+  rollbackConfig?(target: unknown, expected: unknown): Promise<ReturnType<typeof configHistoryView>>;
+  configRollbackAudit?(query: ReturnType<typeof configRollbackAuditQuery>): ReturnType<typeof configRollbackAuditView>;
+  exportConfigRollbackAudit?(query: ReturnType<typeof configRollbackAuditQuery>): ReturnType<typeof configRollbackAuditExport>;
   usageReport?(days: number): ReturnType<typeof usageRollupView>;
   operationsObservability?(windowMs: number): ReturnType<typeof operationsObservabilityView>;
   setOperationsPolicy?(policy: unknown): OperationsPolicy;
   capacityAlerts?(): CapacityReport;
   capacityCleanupMetrics?(): Promise<ReturnType<typeof capacityCleanupView>>;
+  cleanupTemplateShares?(params: URLSearchParams): Promise<ReturnType<typeof templateShares>>;
+  sharedCleanupTemplate?(shareId: string): Promise<ReturnType<typeof sharedTemplateQuery>>;
+  cleanupTemplateShareStats?(params: URLSearchParams): Promise<ReturnType<typeof templateShareStats>>;
+  recordCleanupTemplateShareAccess?(shareId: string, success: boolean): Promise<void>;
+  updateCleanupTemplateShare?(input: Record<string, unknown>): Promise<TemplateShareResult | null>;
   updateCleanupEscalation?(input: Record<string, unknown>): Promise<ReturnType<typeof capacityCleanupView>['escalationPolicy'] | null>;
   capacityAlertAction?(action: CapacityAction, id: string, value?: unknown, expectedRevision?: number,
     identity?: CapacityRetryIdentity): Promise<CapacityReport & { replayed?: boolean }>;
@@ -250,6 +260,9 @@ export interface CloudRuntime {
   sourceRedriveBudget?(sourceId?: string): ReturnType<typeof sourceRedriveBudgetView>;
   sourceRedriveReport?(params: URLSearchParams): ReturnType<typeof redriveReport>;
   redriveSubscriptions?(): ReturnType<typeof redriveSubscriptionView>;
+  redriveAudit?(query: ReturnType<typeof redriveAuditQuery>): Promise<ReturnType<typeof redriveAuditPage>>;
+  exportRedriveAudit?(query: ReturnType<typeof redriveAuditQuery>): ReturnType<typeof redriveAuditDownload>;
+  recordRedactionAudit?(event: ReturnType<typeof redactionEvent>): Promise<void>;
   redrivePreviewData?(input: unknown, nowMs: number): ReturnType<typeof redrivePreviewData>;
   reviewRedriveMerge?(input: Record<string, unknown>): Promise<{
     plan: Awaited<ReturnType<typeof planRedriveMerge>>['plan'];
@@ -316,6 +329,7 @@ export interface CloudRuntime {
   probeDecisions?(): ProbeFairness['recent'];
   probeFairnessAudit?(): ReturnType<typeof probeFairnessAudit>;
   probeRecoveryReview?(params?: URLSearchParams): ReturnType<typeof probeRecoveryReviewView>;
+  calibrationRollbackHistory?(params: URLSearchParams): ReturnType<typeof calibrationRollbackHistory>;
   calibrateReviewSensitivity?(): ReturnType<typeof calibrateReviewSensitivity>;
   updateProbeRecoveryReview?(input: Record<string, unknown>): Promise<boolean>;
   authorizeProbeRecovery?(decisionAt: number, cooldownUntil: number): Promise<ReturnType<typeof probeFairnessAudit>['weightRollback'] | null>;
